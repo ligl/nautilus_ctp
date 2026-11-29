@@ -1,0 +1,1122 @@
+{
+  "ctp_full_compatibility": "UNVERIFIED",
+  "expectations_matched": true,
+  "experiment_completed": true,
+  "id": "CTP-FIELD-DIFF-008",
+  "live_node_runs": 0,
+  "official_adapter_runtime_executed": false,
+  "origin": "synthetic_authored_ctp_shaped_counterexamples_not_captured_callbacks",
+  "results": [
+    {
+      "details": {
+        "attribute_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "attribute_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "business_a": {
+          "available_today": 3,
+          "available_yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": true,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "business_b": {
+          "available_today": 1,
+          "available_yesterday": 4,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 4,
+          "request_permitted": false,
+          "today": 1,
+          "total": 5,
+          "yesterday": 4
+        },
+        "side_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        },
+        "side_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        }
+      },
+      "expected": {
+        "attribute_identity_differs": false,
+        "available_today": [
+          3,
+          1
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      },
+      "id": "today_yesterday",
+      "matched": true,
+      "observed": {
+        "attribute_identity_differs": false,
+        "available_today": [
+          3,
+          1
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      }
+    },
+    {
+      "details": {
+        "attribute_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "attribute_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "business_a": {
+          "available_today": 1,
+          "available_yesterday": 2,
+          "frozen_today": 2,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": false,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "business_b": {
+          "available_today": 3,
+          "available_yesterday": 0,
+          "frozen_today": 0,
+          "frozen_yesterday": 2,
+          "raw_YdPosition": 2,
+          "request_permitted": true,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "side_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        },
+        "side_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        }
+      },
+      "expected": {
+        "attribute_identity_differs": false,
+        "available_today": [
+          1,
+          3
+        ],
+        "raw_position_row_equal": true,
+        "request_permitted": [
+          false,
+          true
+        ],
+        "side_projection_equal": true
+      },
+      "id": "freeze_allocation",
+      "matched": true,
+      "observed": {
+        "attribute_identity_differs": false,
+        "available_today": [
+          1,
+          3
+        ],
+        "raw_position_row_equal": true,
+        "request_permitted": [
+          false,
+          true
+        ],
+        "side_projection_equal": true
+      }
+    },
+    {
+      "details": {
+        "attribute_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "attribute_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"3\",\"U1\"]"
+        },
+        "business_a": {
+          "available_today": 3,
+          "available_yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": true,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "business_b": {
+          "available_today": 3,
+          "available_yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": false,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "side_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        },
+        "side_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        }
+      },
+      "expected": {
+        "attribute_identity_differs": true,
+        "available_today": [
+          3,
+          3
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      },
+      "id": "hedge_attribute",
+      "matched": true,
+      "observed": {
+        "attribute_identity_differs": true,
+        "available_today": [
+          3,
+          3
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      }
+    },
+    {
+      "details": {
+        "attribute_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "attribute_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U2\"]"
+        },
+        "business_a": {
+          "available_today": 3,
+          "available_yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": true,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "business_b": {
+          "available_today": 3,
+          "available_yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": false,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "side_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        },
+        "side_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        }
+      },
+      "expected": {
+        "attribute_identity_differs": true,
+        "available_today": [
+          3,
+          3
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      },
+      "id": "investment_unit",
+      "matched": true,
+      "observed": {
+        "attribute_identity_differs": true,
+        "available_today": [
+          3,
+          3
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      }
+    },
+    {
+      "details": {
+        "attribute_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "attribute_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\",\"1\",\"U1\"]"
+        },
+        "business_a": {
+          "available_today": 3,
+          "available_yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 2,
+          "request_permitted": true,
+          "today": 3,
+          "total": 5,
+          "yesterday": 2
+        },
+        "business_b": {
+          "available_today": 0,
+          "available_yesterday": 5,
+          "frozen_today": 0,
+          "frozen_yesterday": 0,
+          "raw_YdPosition": 5,
+          "request_permitted": false,
+          "today": 0,
+          "total": 5,
+          "yesterday": 5
+        },
+        "side_projection_a": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        },
+        "side_projection_b": {
+          "account_id": "CTP-A",
+          "avg_px_open": "100",
+          "avg_px_open_precision": null,
+          "avg_px_open_reconciliation": "MATCH",
+          "instrument_id": "I.CTP",
+          "liquidation_price": null,
+          "position_side": "LONG",
+          "quantity": "5",
+          "signed_decimal_qty": "5",
+          "type": "PositionStatusReport",
+          "venue_position_id": "CTP:[\"TEST\",\"A\",\"SYNTHETIC\",\"I\",\"2\"]"
+        }
+      },
+      "expected": {
+        "attribute_identity_differs": false,
+        "available_today": [
+          3,
+          0
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      },
+      "id": "day_roll",
+      "matched": true,
+      "observed": {
+        "attribute_identity_differs": false,
+        "available_today": [
+          3,
+          0
+        ],
+        "raw_position_row_equal": false,
+        "request_permitted": [
+          true,
+          false
+        ],
+        "side_projection_equal": true
+      }
+    },
+    {
+      "details": {
+        "order_report_a": {
+          "account_id": "CTP-A",
+          "activation_price": null,
+          "avg_px": null,
+          "cancel_reason": null,
+          "client_order_id": null,
+          "contingency_type": "NO_CONTINGENCY",
+          "display_qty": null,
+          "expire_time": null,
+          "filled_qty": "0",
+          "instrument_id": "I.CTP",
+          "limit_offset": null,
+          "linked_order_ids": null,
+          "order_list_id": null,
+          "order_side": "SELL",
+          "order_status": "ACCEPTED",
+          "order_type": "LIMIT",
+          "parent_order_id": null,
+          "post_only": false,
+          "price": "105",
+          "quantity": "2",
+          "reduce_only": true,
+          "time_in_force": "DAY",
+          "trailing_offset": null,
+          "trailing_offset_type": "NO_TRAILING_OFFSET",
+          "trigger_price": null,
+          "trigger_type": "NO_TRIGGER",
+          "ts_triggered": null,
+          "type": "OrderStatusReport",
+          "venue_order_id": "ALTERNATIVE-ORDER",
+          "venue_position_id": null
+        },
+        "order_report_b": {
+          "account_id": "CTP-A",
+          "activation_price": null,
+          "avg_px": null,
+          "cancel_reason": null,
+          "client_order_id": null,
+          "contingency_type": "NO_CONTINGENCY",
+          "display_qty": null,
+          "expire_time": null,
+          "filled_qty": "0",
+          "instrument_id": "I.CTP",
+          "limit_offset": null,
+          "linked_order_ids": null,
+          "order_list_id": null,
+          "order_side": "SELL",
+          "order_status": "ACCEPTED",
+          "order_type": "LIMIT",
+          "parent_order_id": null,
+          "post_only": false,
+          "price": "105",
+          "quantity": "2",
+          "reduce_only": true,
+          "time_in_force": "DAY",
+          "trailing_offset": null,
+          "trailing_offset_type": "NO_TRAILING_OFFSET",
+          "trigger_price": null,
+          "trigger_type": "NO_TRIGGER",
+          "ts_triggered": null,
+          "type": "OrderStatusReport",
+          "venue_order_id": "ALTERNATIVE-ORDER",
+          "venue_position_id": null
+        }
+      },
+      "expected": {
+        "common_order_report_equal": true,
+        "raw_offset_differs": true
+      },
+      "id": "queried_order_offset",
+      "matched": true,
+      "observed": {
+        "common_order_report_equal": true,
+        "raw_offset_differs": true
+      }
+    }
+  ],
+  "spec": {
+    "cases": [
+      {
+        "a": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "b": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 1,
+            "TradingDay": "20261111",
+            "YdPosition": 4
+          }
+        },
+        "expected": {
+          "attribute_identity_differs": false,
+          "available_today": [
+            3,
+            1
+          ],
+          "raw_position_row_equal": false,
+          "request_permitted": [
+            true,
+            false
+          ],
+          "side_projection_equal": true
+        },
+        "id": "today_yesterday",
+        "kind": "position",
+        "request": {
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "InvestUnitID": "U1",
+          "VolumeTotalOriginal": 2
+        }
+      },
+      {
+        "a": {
+          "active_close_orders": [
+            {
+              "acknowledged_assumption": true,
+              "fields": {
+                "CombHedgeFlag": "1",
+                "CombOffsetFlag": "3",
+                "Direction": "1",
+                "InvestUnitID": "U1",
+                "VolumeTotal": 2,
+                "VolumeTraded": 0
+              }
+            }
+          ],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 2,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "b": {
+          "active_close_orders": [
+            {
+              "acknowledged_assumption": true,
+              "fields": {
+                "CombHedgeFlag": "1",
+                "CombOffsetFlag": "4",
+                "Direction": "1",
+                "InvestUnitID": "U1",
+                "VolumeTotal": 2,
+                "VolumeTraded": 0
+              }
+            }
+          ],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 2,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "expected": {
+          "attribute_identity_differs": false,
+          "available_today": [
+            1,
+            3
+          ],
+          "raw_position_row_equal": true,
+          "request_permitted": [
+            false,
+            true
+          ],
+          "side_projection_equal": true
+        },
+        "id": "freeze_allocation",
+        "kind": "position",
+        "request": {
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "InvestUnitID": "U1",
+          "VolumeTotalOriginal": 2
+        }
+      },
+      {
+        "a": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "b": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "3",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "expected": {
+          "attribute_identity_differs": true,
+          "available_today": [
+            3,
+            3
+          ],
+          "raw_position_row_equal": false,
+          "request_permitted": [
+            true,
+            false
+          ],
+          "side_projection_equal": true
+        },
+        "id": "hedge_attribute",
+        "kind": "position",
+        "request": {
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "InvestUnitID": "U1",
+          "VolumeTotalOriginal": 2
+        }
+      },
+      {
+        "a": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "b": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U2",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "expected": {
+          "attribute_identity_differs": true,
+          "available_today": [
+            3,
+            3
+          ],
+          "raw_position_row_equal": false,
+          "request_permitted": [
+            true,
+            false
+          ],
+          "side_projection_equal": true
+        },
+        "id": "investment_unit",
+        "kind": "position",
+        "request": {
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "InvestUnitID": "U1",
+          "VolumeTotalOriginal": 2
+        }
+      },
+      {
+        "a": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "1",
+            "ShortFrozen": 0,
+            "TodayPosition": 3,
+            "TradingDay": "20261111",
+            "YdPosition": 2
+          }
+        },
+        "b": {
+          "active_close_orders": [],
+          "avg_px_assumption": "100",
+          "position_row": {
+            "BrokerID": "TEST",
+            "ExchangeID": "SYNTHETIC",
+            "HedgeFlag": "1",
+            "InstrumentID": "I",
+            "InvestUnitID": "U1",
+            "InvestorID": "A",
+            "LongFrozen": 0,
+            "PosiDirection": "2",
+            "Position": 5,
+            "PositionDate": "2",
+            "ShortFrozen": 0,
+            "TodayPosition": 0,
+            "TradingDay": "20261112",
+            "YdPosition": 5
+          }
+        },
+        "expected": {
+          "attribute_identity_differs": false,
+          "available_today": [
+            3,
+            0
+          ],
+          "raw_position_row_equal": false,
+          "request_permitted": [
+            true,
+            false
+          ],
+          "side_projection_equal": true
+        },
+        "id": "day_roll",
+        "kind": "position",
+        "request": {
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "InvestUnitID": "U1",
+          "VolumeTotalOriginal": 2
+        }
+      },
+      {
+        "a": {
+          "BrokerID": "TEST",
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "InvestUnitID": "U1",
+          "InvestorID": "A",
+          "LimitPrice": "105",
+          "OrderStatus": "3",
+          "OrderSysID": "ALTERNATIVE-ORDER",
+          "VolumeTotal": 2,
+          "VolumeTotalOriginal": 2,
+          "VolumeTraded": 0
+        },
+        "b": {
+          "BrokerID": "TEST",
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "4",
+          "Direction": "1",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "InvestUnitID": "U1",
+          "InvestorID": "A",
+          "LimitPrice": "105",
+          "OrderStatus": "3",
+          "OrderSysID": "ALTERNATIVE-ORDER",
+          "VolumeTotal": 2,
+          "VolumeTotalOriginal": 2,
+          "VolumeTraded": 0
+        },
+        "expected": {
+          "common_order_report_equal": true,
+          "raw_offset_differs": true
+        },
+        "id": "queried_order_offset",
+        "kind": "order"
+      }
+    ],
+    "id": "CTP-FIELD-DIFF-008",
+    "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+    "origin": "synthetic_authored_ctp_shaped_counterexamples_not_captured_callbacks",
+    "profile": "HISTORICAL_GUIDE_AGGREGATE_PLUS_EXPLICIT_ACTIVE_CLOSE_ORDERS_NOT_CURRENT_MARKET_RULES",
+    "sources": [
+      "H-STRUCT",
+      "H-TYPE",
+      "S-HIST-3.1-section-4.4",
+      "official-OKX-Bybit-IB-pinned-source"
+    ]
+  },
+  "date_local": "2026-11-12",
+  "timezone": "Asia/Shanghai",
+  "execution_status": "FIELD_INFORMATION_LOSS_WITNESSES_CONFIRMED",
+  "compatibility_verdict": "UNVERIFIED_REQUIRES_CTP_SEMANTIC_EXTENSION_AND_CONSUMER_PROOF",
+  "method": "Construct real public reports for authored CTP-shaped alternatives using the reviewed official side/identity pattern; compare business fields excluding random report IDs and receive timestamps. Does not execute official adapter converters.",
+  "source_audit": {
+    "fixture_field_names_checked_against_ctp_structs": true,
+    "ctp_ascii_codes_checked": true,
+    "public_report_fields": {
+      "position": [
+        "account_id",
+        "instrument_id",
+        "position_side",
+        "quantity",
+        "signed_decimal_qty",
+        "report_id",
+        "ts_last",
+        "ts_init",
+        "venue_position_id",
+        "avg_px_open",
+        "avg_px_open_reconciliation",
+        "avg_px_open_precision",
+        "liquidation_price"
+      ],
+      "order": [
+        "account_id",
+        "instrument_id",
+        "client_order_id",
+        "venue_order_id",
+        "order_side",
+        "order_type",
+        "time_in_force",
+        "order_status",
+        "quantity",
+        "filled_qty",
+        "report_id",
+        "ts_accepted",
+        "ts_last",
+        "ts_init",
+        "order_list_id",
+        "venue_position_id",
+        "linked_order_ids",
+        "parent_order_id",
+        "contingency_type",
+        "expire_time",
+        "price",
+        "activation_price",
+        "trigger_price",
+        "trigger_type",
+        "limit_offset",
+        "trailing_offset",
+        "trailing_offset_type",
+        "avg_px",
+        "display_qty",
+        "post_only",
+        "reduce_only",
+        "cancel_reason",
+        "ts_triggered"
+      ]
+    },
+    "upstream_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+    "ctp2rs_revision": "2bad971d48d30ee5923f75e82f39dd58b8fe0af9",
+    "source_sha256": {
+      "crates/adapters/bybit/src/common/parse.rs": "cce25c1f6a16387abd9c554f5d6df1e38b3c851a8facfc9db4f7bb51ba15edb5",
+      "crates/adapters/okx/src/common/parse.rs": "ccf5e91929e17b1ef693930eaec6d5411425a0cf3ea63703cc5347beada3adc1",
+      "crates/adapters/interactive_brokers/src/execution/transform/tags.rs": "55024c1eeb439f4f4303fc3dac3acb37ad56d1b4ade4f69b2792053a00c87ba8",
+      "crates/model/src/reports/position.rs": "a34ac1e3a950e24943fd7554fc8577c6f0d52d7099978989aaaeecb972168816",
+      "crates/model/src/reports/order.rs": "8b23d5d0f6ce7694087c11dee0b65506662b29fecf166331ba474b2afe1398c4",
+      "crates/model/src/data/custom.rs": "139bef07bf6fc7503034c975e833a465a5ac02f717dfabf410daaf7b70a483f5",
+      "crates/common/src/actor/data_actor.rs": "fd0b5e517345b040e2a345f0a8553724ff30ddb4dd221561cb2cb63fde7721e1",
+      "crates/common/src/messages/execution/submit.rs": "24a691e15a3f5bb4cd35aaadf3abdde56c0324f3f09085459137b909282f5199",
+      "crates/risk/src/engine/mod.rs": "425bbdc08b89b7fbce6cc9c685d54460bba89b24bc4238e3df023374c72acb20",
+      "ThostFtdcUserApiStruct.h": "f139b592965fa7915fad863aabcbef3f0ceb60a2948cb50409376a7f3e869d29",
+      "ThostFtdcUserApiDataType.h": "7e8cb54e8870b7b956e01ed8f73bbf5b688aa9fc0a4062c494fa070829a8c242"
+    },
+    "historical_guide_sha256": "3372664ce55e8ef77ae60733d64d43249fcd4eb4264bf08471db0f4e8a24154a"
+  },
+  "verification": {
+    "new_binary_locked_offline_build": true,
+    "cargo_fmt_check": true,
+    "manifest_locks_and_original_position_probe_unchanged": true,
+    "no_shared_probe_source_edits": true,
+    "existing_node_experiments_not_rerun": "No shared implementation changed; tests focus only on the identified CTP differences"
+  },
+  "limits": [
+    "Synthetic partial CTP field-shaped examples, not captured callbacks or approved current market rows",
+    "Historical aggregate profile only; no general exchange-specific current position/freeze formula",
+    "Frozen buckets derived only from explicit complete accepted unfilled close orders, not raw frozen-field names",
+    "Attribute IDs distinguish static state only; no end-to-end fine-grained position reconciliation or strategy ownership proof",
+    "No custom-data strategy consumer, live node, SDK, actual settlement or current market rule verification",
+    "Information loss in the chosen direct projection is not proof all public composition paths fail"
+  ],
+  "file_sha256": {
+    "Cargo.toml": "f659e765991292e88f8855df03fc4c741c05a848ec89c51d0fe34dca1259f3b4",
+    "Cargo.lock": "d99d29a28ac9d470ba4f581cdead9e2a0144e106484fba5b9dcaa7517727f21e",
+    "tools/semantic-probe/Cargo.toml": "b2ac65afbc10a2eaca4be628752ff2f58424bf139807e8992eaa9f2e8af05e42",
+    "tools/semantic-probe/Cargo.lock": "fe2f18bf950a8b5f3093969232f2374e12af704cc2114b90375a9f4ffae71429",
+    "tools/semantic-probe/src/main.rs": "2b504d4cdc2e18912e6b69d21657c140c14a2d38dd28845a3f65a04b2eed20b3",
+    "tools/semantic-probe/src/bin/ctp-field-differences.rs": "8063f3438aa22f52487e6c6b268ec9aebfed501bd1df281f5f733147db8cd88e",
+    "tools/semantic-probe/CTP-FIELD-DIFFERENCES.md": "13aec20673faf0ed54c3d2dd8937dd9a51475ac87c35a3c9492fc440543c7337",
+    "docs/validation/fixtures/ctp-field-differences.json": "9ab4da3cc32709996b166f90be890a28920ef8756cbd84cd56758640475ce08b",
+    "target/debug/ctp-field-differences": "316f88fdedff16320597417692d0f6749f3a819f345e0048683fb7370bc1ef66",
+    "target/validation/ctp-field-differences.json": "59675ab8f9c445b3e3c9c9264b4d3c143cabbbb8bfd52b925a6d7f8b69c3f827",
+    "target/validation/ctp-field-differences.log": "6da89ada056bb44c4cd448328f7e8fd945fb92c1c9aa825bff13b216bdb79a87"
+  }
+}

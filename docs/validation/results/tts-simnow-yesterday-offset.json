@@ -1,0 +1,114 @@
+{
+  "id": "CTP-YESTERDAY-OFFSET-031",
+  "independent_simnow_final_flat": {
+    "directory": "target/test-environment-state/simnow/run-1795876674380767805-2",
+    "sha256": "b8a714ae186512765a0f8018a9ac7ab003e40acbfd90f82b81dd706ddee32623"
+  },
+  "native_wrong_bucket_controls": [
+    {
+      "callbacks": [
+        "insert_response"
+      ],
+      "close_today_cleanup_flat": true,
+      "directory": "target/test-environment-state/tts-7x24/run-1795876542877568439-3",
+      "environment": "tts",
+      "error_id": 1009,
+      "flag": "4",
+      "no_queried_order_or_fill": true,
+      "post_control_today_lots": 1,
+      "pre_control_today_lots": 1,
+      "pre_control_yesterday_lots": 0,
+      "sha256": "809f5a30735c24a3f89a01623f253158e36381a4278d5f1caf578673fb149034",
+      "trading_day": "20261129"
+    },
+    {
+      "callbacks": [
+        "insert_response"
+      ],
+      "close_today_cleanup_flat": true,
+      "directory": "target/test-environment-state/tts-7x24/run-1795876576498872091-8",
+      "environment": "tts",
+      "error_id": 1009,
+      "flag": "1",
+      "no_queried_order_or_fill": true,
+      "post_control_today_lots": 1,
+      "pre_control_today_lots": 1,
+      "pre_control_yesterday_lots": 0,
+      "sha256": "60f1cf9df015ff348eb5915b2f33653470b295f896adda6534edb10e8350ea17",
+      "trading_day": "20261129"
+    },
+    {
+      "callbacks": [
+        "insert_response",
+        "insert_error"
+      ],
+      "close_today_cleanup_flat": true,
+      "directory": "target/test-environment-state/simnow/run-1795876543100280362-3",
+      "environment": "simnow",
+      "error_id": 51,
+      "flag": "4",
+      "no_queried_order_or_fill": true,
+      "post_control_today_lots": 1,
+      "pre_control_today_lots": 1,
+      "pre_control_yesterday_lots": 0,
+      "sha256": "d4ef4869c968da834f26f7d92750922e0e03823c06ceadc3e2c73e468ed7738a",
+      "trading_day": "20261127"
+    },
+    {
+      "callbacks": [
+        "insert_response",
+        "insert_error"
+      ],
+      "close_today_cleanup_flat": true,
+      "directory": "target/test-environment-state/simnow/run-1795876578845917616-25",
+      "environment": "simnow",
+      "error_id": 51,
+      "flag": "1",
+      "no_queried_order_or_fill": true,
+      "post_control_today_lots": 1,
+      "pre_control_today_lots": 1,
+      "pre_control_yesterday_lots": 0,
+      "sha256": "76c9e1beb3eefb148121fa0981ecd33b2657e4bccac7bee0cd6da05ad6f7b381",
+      "trading_day": "20261127"
+    }
+  ],
+  "positive_tts_carry": {
+    "active_orders": 0,
+    "first_poll_capture": {
+      "directory": "target/test-environment-state/tts-7x24/run-1795876762349359430-5",
+      "sha256": "4e9611f9cc46fbc2da6e9f86987bd080cf3bcc9bbaf1d3787c37544ffb6d84bd"
+    },
+    "frozen_lots": 0,
+    "new_orders_during_same_day_recheck": 0,
+    "opening_capture": {
+      "directory": "target/test-environment-state/tts-7x24/run-1795876674161635076-2",
+      "sha256": "9fb62014e87db0f355e298690b627d8daba5afe4105044db4b80cd5e6092bcd7"
+    },
+    "opening_day": "20261129",
+    "opening_system_order": "758",
+    "opening_trade_id": "756",
+    "private_state_directory": "target/validation/tts-rollover-031",
+    "same_opening_in_fresh_trader_query": true,
+    "status": "WAITING_FOR_NEW_TRADER_DAY",
+    "today_lots": 1,
+    "watch_deadline_hours": 30,
+    "watch_interval_seconds": 600,
+    "yesterday_lots": 0
+  },
+  "settlement": [
+    {
+      "complete_without_body": true,
+      "directory": "target/test-environment-state/tts-7x24/run-1795876318103652904-2",
+      "requested_day": "20261128",
+      "session_day": "20261129",
+      "sha256": "8e55c571d41b7c51145c08404b4ddc17a8fc4f4e32a49412ebf768b85d1a04dc"
+    },
+    {
+      "complete_without_body": true,
+      "directory": "target/test-environment-state/simnow/run-1795876318348931767-2",
+      "requested_day": "20261127",
+      "session_day": "20261127",
+      "sha256": "7e826865710ccb92e4f2af331a44879a52231983d9b5ca0287c19f829ced740a"
+    }
+  ]
+}

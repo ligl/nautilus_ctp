@@ -1,0 +1,139 @@
+{
+  "complete_native_partial_capture": "NOT_OBSERVED",
+  "core_field_shaped_replay": {
+    "assertions": "PASS",
+    "capture": "target/test-environment-state/tts-7x24/run-1795875536859707135-2",
+    "id": "CTP-PARTIAL-CLOSE-030",
+    "recovery": {
+      "after_cancel": {
+        "available_today": 3,
+        "frozen_today": 0,
+        "position_lots": 3,
+        "status": "CANCELED"
+      },
+      "after_partial": {
+        "available_today": 0,
+        "filled_lots": 1,
+        "frozen_today": 3,
+        "leaves_lots": 3,
+        "position_lots": 3,
+        "status": "PARTIALLY_FILLED"
+      },
+      "closing_commission": "UNKNOWN",
+      "duplicate_fills_skipped": 1,
+      "pid": 14,
+      "rejected_inputs": [
+        "MISSING_FREEZE",
+        "MISSING_TRADE",
+        "DUPLICATE_TRADE",
+        "CONFLICTING_LEAVES"
+      ]
+    },
+    "resubmissions": 0,
+    "seed": {
+      "closing_status": "SUBMITTED",
+      "pid": 4,
+      "position_lots": 4
+    },
+    "source": "FIELD_SHAPED_VARIANT_OF_NATIVE_FULL_FILL"
+  },
+  "id": "CTP-PARTIAL-CLOSE-030",
+  "independent_final_verification": {
+    "directory": "target/test-environment-state/tts-7x24/run-1795876044968515117-2",
+    "same_trades_as_native": true,
+    "sha256": "69a988dcddeabc2a60b47c30164169b422f6478f2c4efd79fd89b41fb5c01411",
+    "zero_active_orders": true,
+    "zero_frozen_lots": true,
+    "zero_live_position_details": true,
+    "zero_positions": true
+  },
+  "native_attempts": [
+    {
+      "active_partial_seen": false,
+      "close_fill_callback_count": 1,
+      "close_lots": 4,
+      "directory": "target/test-environment-state/tts-7x24/run-1795875536859707135-2",
+      "final_flat": true,
+      "sha256": "fb9991d4eef61a1ad84579c93a0d16fab42a2794ac72d33590c48508cac0dd69",
+      "terminal_status": "0",
+      "trader_day": "20261129"
+    },
+    {
+      "active_partial_seen": false,
+      "close_fill_callback_count": 1,
+      "close_lots": 4,
+      "directory": "target/test-environment-state/tts-7x24/run-1795875634086889995-3",
+      "final_flat": true,
+      "sha256": "de13b43a73504c1b78785602663377739b17fa8856f0152390e901424fbb6eec",
+      "terminal_status": "0",
+      "trader_day": "20261129"
+    },
+    {
+      "active_partial_seen": false,
+      "close_fill_callback_count": 1,
+      "close_lots": 4,
+      "directory": "target/test-environment-state/tts-7x24/run-1795875665890603593-10",
+      "final_flat": true,
+      "sha256": "dbb36582dc8234977b052ee48b5d068d44ac5523b5f4593635a6128ef4216b4f",
+      "terminal_status": "0",
+      "trader_day": "20261129"
+    },
+    {
+      "active_partial_seen": false,
+      "close_fill_callback_count": 1,
+      "close_lots": 4,
+      "directory": "target/test-environment-state/tts-7x24/run-1795875697694357346-17",
+      "final_flat": true,
+      "sha256": "ebac1a28702a76fa8752982038801046433936e6c4ad0ad08d77a32b9f9d14b4",
+      "terminal_status": "0",
+      "trader_day": "20261129"
+    },
+    {
+      "active_partial_seen": false,
+      "close_fill_callback_count": 1,
+      "close_lots": 8,
+      "directory": "target/test-environment-state/tts-7x24/run-1795875832301495606-3",
+      "final_flat": true,
+      "sha256": "5570e6278cb24020b8a817caae57beb9f0947df2bbd5a91dea626b7e7f1f93fb",
+      "terminal_status": "0",
+      "trader_day": "20261129"
+    },
+    {
+      "active_partial_seen": false,
+      "close_fill_callback_count": 1,
+      "close_lots": 12,
+      "directory": "target/test-environment-state/tts-7x24/run-1795875863754528016-10",
+      "final_flat": true,
+      "sha256": "91de44824178016a65e8dc888415169221c903f026f69881f9590056b6a96f7a",
+      "terminal_status": "0",
+      "trader_day": "20261129"
+    }
+  ],
+  "native_replay_refused_original_full_fill_capture": true,
+  "thin_bid_attempt": {
+    "attempted_target_close": false,
+    "directory": "target/test-environment-state/tts-7x24/run-1795875965773533880-2",
+    "eligible_bid": "1_TO_11_LOTS",
+    "maximum_bid_lots": 936,
+    "minimum_positive_bid_lots": 721,
+    "native_cleanup_flat": true,
+    "quote_count": 20,
+    "sha256": "ac3e98b6f580d43fe66c95cd2ff07096ca2c74a1ef6bfab9fc6f161622bd8365",
+    "target_lots": 12
+  },
+  "trader_rollover": {
+    "after": {
+      "day": "20261129",
+      "directory": "target/test-environment-state/tts-7x24/run-1795875856212787171-2",
+      "sha256": "7e542ff809782649ccbf1739371ebc8125a8adc326341a268d51c67dae7fa6c1"
+    },
+    "before": {
+      "day": "20261128",
+      "directory": "target/test-environment-state/tts-7x24/run-1795862764859219777-2",
+      "sha256": "9ae75c2b9ffcf42af9afa73a651c394d5799b2672eb3a51f620a7a1c2a8903a1"
+    },
+    "closed_positions_before_rollover": true,
+    "settlement_requested_day": "20261128",
+    "settlement_success_empty": true
+  }
+}

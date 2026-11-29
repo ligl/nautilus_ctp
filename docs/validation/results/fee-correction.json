@@ -1,0 +1,5655 @@
+{
+  "id": "FEE-CORRECTION-002",
+  "date_local": "2026-11-12",
+  "timezone": "Asia/Shanghai",
+  "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+  "execution_status": "PASS",
+  "execution_status_meaning": "Experiment completed and observations checked; not compatibility acceptance",
+  "ctp_full_compatibility": "UNVERIFIED",
+  "r09_full_acceptance": "INCOMPLETE",
+  "gap_fee": "OPEN",
+  "case_count": 8,
+  "real_node_runs": 8,
+  "harness_errors": 0,
+  "observed_outcome_counts": {
+    "LATER_KNOWN_FEE_NOT_APPLIED": 6,
+    "KNOWN_FEE_CORE_SUBCASE_PASS": 2
+  },
+  "method": {
+    "real_live_node_and_strategy": true,
+    "real_risk_engine": true,
+    "core_raw_fill_report_observed": true,
+    "core_cache_direct_writes": false,
+    "sdk_or_counter_involved": false,
+    "late_per_fill_authority": "Synthetic explicit assumption, not CTP Trade field",
+    "mass_status_route": "ExecutionEvent runtime to ExecutionEngine, not direct Live ExecutionManager startup reconciliation",
+    "completion_barrier": "Post-report AccountState processed after queued execution reports",
+    "snapshot_collection": "Original fill ts retained; MassStatus collection starts original ts+1ns"
+  },
+  "verification": {
+    "offline_build": "PASS",
+    "format": "PASS",
+    "original_funds_16_case_regression": [
+      {
+        "id": "exact_frozen_with_available",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "equity_as_total",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "cash_component_as_total",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "frozen_sum_derived_free",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "raw_fields_in_info_only",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "live_unknown",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "live_known_zero",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "live_known_2_5",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "live_unknown_then_account_fee",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "live_unknown_then_fee_report",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "live_unknown_then_same_fill_known_fee",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "recovery_known_zero",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "recovery_known_2_5",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "recovery_unknown_omit_fill_generate",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "recovery_unknown_omit_fill_no_generate",
+        "business_assertions_and_outcome_unchanged": true
+      },
+      {
+        "id": "recovery_unknown_null_fillreport",
+        "business_assertions_and_outcome_unchanged": true
+      }
+    ],
+    "root_manifest_lock_and_position_main_unchanged": true,
+    "upstream_source_diff_quiet": true
+  },
+  "limits": [
+    "No delayed receipt after live dedup TTL experiment; bundled routes avoid the single-Fill entry filter but still encounter internal TradeID dedup",
+    "No persisted-history replay or strategy ownership recovery; fresh controls use OPEN/EXTERNAL not the original FEE-LIVE/Probe-001",
+    "No fee-rate provenance, actual bill attribution, cross-day or real counter fee evidence",
+    "No proof all public correction combinations are impossible"
+  ],
+  "results": [
+    {
+      "assessment": {
+        "assertions": {
+          "core_received_known_fee_reports": true,
+          "later_known_fee_applied": false,
+          "order_fee_corrected": false,
+          "original_trade_identity_quantity_price": true,
+          "position_fee_corrected": false,
+          "position_quantity_one": true,
+          "single_strategy_fill_callback": true,
+          "single_transport_submission": true
+        },
+        "observed_outcome": "LATER_KNOWN_FEE_NOT_APPLIED",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "814aa2c7-6283-4d04-8c18-6a4580fa3ffb",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902375288067,
+            "ts_init": 1794468902375288067,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          }
+        ]
+      },
+      "case_input": {
+        "aggregate_fee": "2.5",
+        "authority_note": "Synthetic new per-fill authority; not a CTP Trade fee callback",
+        "fee": null,
+        "id": "live_then_order_with_fills_unknown",
+        "knowledge": "UNKNOWN",
+        "post_free": "797.5",
+        "post_total": "997.5",
+        "report_repetitions": 1,
+        "resolved_per_fill_fee": "2.5",
+        "route": "live_then_order_with_fills"
+      },
+      "final_state": "Stopped",
+      "id": "live_then_order_with_fills_unknown",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "6bf20b03-0f9e-4f29-8f0c-63e4a8b44b3b",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902372972031,
+        "ts_init": 1794468902372972031
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {},
+        "lookback_start": null,
+        "order_reports": {},
+        "position_reports": {},
+        "report_id": "a8d558ee-9cee-47ea-8698-61c911d8c598",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "797.50 CNY",
+            "locked": "200.00 CNY",
+            "total": "997.50 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "797.5",
+            "Balance": "997.5",
+            "Commission": "2.5",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "post",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "42802142-d9cf-41c2-99f9-235e14657a4c",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": false,
+                  "reduce_only": false,
+                  "strategy_id": "Probe-001",
+                  "tags": null,
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902374763813,
+                  "ts_init": 1794468902374763813,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Submitted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "5c4d0a77-4bcc-4638-9f52-f795b9e831a7",
+                  "instrument_id": "I.FUNDCTP",
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902375288067,
+                  "ts_init": 1794468902375288067,
+                  "type": "OrderSubmitted"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "ef7bbdde-26bd-4ace-af40-a1fdd1f6b4f0",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902375288067,
+                  "ts_init": 1794468902375288067,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "commission": null,
+                  "currency": "CNY",
+                  "event_id": "814aa2c7-6283-4d04-8c18-6a4580fa3ffb",
+                  "info": {
+                    "ctp.fee_knowledge": "UNKNOWN"
+                  },
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902375288067,
+                  "ts_init": 1794468902375288067,
+                  "type": "OrderFilled",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              }
+            ],
+            "id": "FEE-LIVE",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "997.50",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "797.50 CNY",
+              "locked": "200.00 CNY",
+              "total": "997.50 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "997.50 CNY",
+          "event_id": "ac6bdbe6-e81b-44c3-a520-ddb595c435f2",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "997.50 CNY"
+          ],
+          "ts_event": 1794468902379362556,
+          "ts_init": 1794468902379362556,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {},
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "FEE-LIVE",
+                "commission": null,
+                "currency": "CNY",
+                "event_id": "814aa2c7-6283-4d04-8c18-6a4580fa3ffb",
+                "info": {
+                  "ctp.fee_knowledge": "UNKNOWN"
+                },
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": false,
+                "strategy_id": "Probe-001",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794468902375288067,
+                "ts_init": 1794468902375288067,
+                "type": "OrderFilled",
+                "venue_order_id": "FEE-LIVE"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "live_then_order_with_fills",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6bf20b03-0f9e-4f29-8f0c-63e4a8b44b3b",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902372972031,
+            "ts_init": 1794468902372972031
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "fills": [
+              {
+                "account_id": "FUNDCTP-A",
+                "avg_px": null,
+                "client_order_id": "FEE-LIVE",
+                "commission": "2.50 CNY",
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "report_id": "fb7bf029-db7e-4d72-a804-91862a240b21",
+                "trade_id": "T1",
+                "ts_event": 1794468902375288067,
+                "ts_init": 1794468902375288067,
+                "type": "FillReport",
+                "venue_order_id": "FEE-LIVE",
+                "venue_position_id": "A-I-L"
+              }
+            ],
+            "order": {
+              "account_id": "FUNDCTP-A",
+              "activation_price": null,
+              "avg_px": "100",
+              "cancel_reason": null,
+              "client_order_id": "FEE-LIVE",
+              "contingency_type": "NO_CONTINGENCY",
+              "display_qty": null,
+              "expire_time": null,
+              "filled_qty": "1",
+              "instrument_id": "I.FUNDCTP",
+              "limit_offset": null,
+              "linked_order_ids": null,
+              "order_list_id": null,
+              "order_side": "BUY",
+              "order_status": "FILLED",
+              "order_type": "LIMIT",
+              "parent_order_id": null,
+              "post_only": false,
+              "price": "100",
+              "quantity": "1",
+              "reduce_only": false,
+              "report_id": "ef8e3c34-bc0c-4419-a332-f61ea2149348",
+              "time_in_force": "DAY",
+              "trailing_offset": null,
+              "trailing_offset_type": "NO_TRAILING_OFFSET",
+              "trigger_price": null,
+              "trigger_type": "NO_TRIGGER",
+              "ts_accepted": 1794468902375288067,
+              "ts_init": 1794468902375288067,
+              "ts_last": 1794468902375288067,
+              "ts_triggered": null,
+              "type": "OrderStatusReport",
+              "venue_order_id": "FEE-LIVE",
+              "venue_position_id": "A-I-L"
+            },
+            "type": "OrderWithFills"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6bf20b03-0f9e-4f29-8f0c-63e4a8b44b3b",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902372972031,
+            "ts_init": 1794468902372972031
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "event_id": "ef7bbdde-26bd-4ace-af40-a1fdd1f6b4f0",
+            "instrument_id": "I.FUNDCTP",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902375288067,
+            "ts_init": 1794468902375288067,
+            "type": "OrderAccepted",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_accepted"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "814aa2c7-6283-4d04-8c18-6a4580fa3ffb",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902375288067,
+            "ts_init": 1794468902375288067,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_filled"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6bf20b03-0f9e-4f29-8f0c-63e4a8b44b3b",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902372972031,
+            "ts_init": 1794468902372972031
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "fb7bf029-db7e-4d72-a804-91862a240b21",
+            "trade_id": "T1",
+            "ts_event": 1794468902375288067,
+            "ts_init": 1794468902375288067,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "797.50 CNY",
+                "locked": "200.00 CNY",
+                "total": "997.50 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "c64a3ee3-464e-4c42-a1bf-76b6f0c4efb5",
+            "info": {
+              "ctp": {
+                "Available": "797.5",
+                "Balance": "997.5",
+                "Commission": "2.5",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "post",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902375288067,
+            "ts_init": 1794468902375288067
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": [
+        {
+          "client_id": "FUND-CLIENT",
+          "client_order_id": "FEE-LIVE",
+          "command_id": "f8172dad-c68b-4324-aaa4-f63d40568aa9",
+          "correlation_id": null,
+          "exec_algorithm_id": null,
+          "instrument_id": "I.FUNDCTP",
+          "order_init": {
+            "activation_price": null,
+            "client_order_id": "FEE-LIVE",
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "emulation_trigger": "NO_TRIGGER",
+            "event_id": "42802142-d9cf-41c2-99f9-235e14657a4c",
+            "exec_algorithm_id": null,
+            "exec_algorithm_params": null,
+            "exec_spawn_id": null,
+            "expire_time": null,
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "quote_quantity": false,
+            "reconciliation": false,
+            "reduce_only": false,
+            "strategy_id": "Probe-001",
+            "tags": null,
+            "time_in_force": "DAY",
+            "trader_id": "FUND-001",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_instrument_id": null,
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_event": 1794468902374763813,
+            "ts_init": 1794468902374763813,
+            "type": "OrderInitialized"
+          },
+          "params": null,
+          "position_id": null,
+          "strategy_id": "Probe-001",
+          "trader_id": "FUND-001",
+          "ts_init": 1794468902374778608,
+          "type": "SubmitOrder"
+        }
+      ]
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "core_received_known_fee_reports": true,
+          "later_known_fee_applied": false,
+          "order_fee_corrected": false,
+          "original_trade_identity_quantity_price": true,
+          "position_fee_corrected": false,
+          "position_quantity_one": true,
+          "single_strategy_fill_callback": true,
+          "single_transport_submission": true
+        },
+        "observed_outcome": "LATER_KNOWN_FEE_NOT_APPLIED",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "26d65f97-0264-45ef-a778-5c1b3835da4f",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902384454809,
+            "ts_init": 1794468902384454809,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          }
+        ]
+      },
+      "case_input": {
+        "aggregate_fee": "2.5",
+        "authority_note": "Synthetic new per-fill authority; not a CTP Trade fee callback",
+        "fee": null,
+        "id": "live_then_order_with_fills_unknown_repeated",
+        "knowledge": "UNKNOWN",
+        "post_free": "797.5",
+        "post_total": "997.5",
+        "report_repetitions": 2,
+        "resolved_per_fill_fee": "2.5",
+        "route": "live_then_order_with_fills"
+      },
+      "final_state": "Stopped",
+      "id": "live_then_order_with_fills_unknown_repeated",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "6d1c0a9d-f19c-4878-aaab-42b9deee5a3d",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902383266194,
+        "ts_init": 1794468902383266194
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {},
+        "lookback_start": null,
+        "order_reports": {},
+        "position_reports": {},
+        "report_id": "400b2e44-36d5-4915-87a7-f01ea5b7b0a8",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "797.50 CNY",
+            "locked": "200.00 CNY",
+            "total": "997.50 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "797.5",
+            "Balance": "997.5",
+            "Commission": "2.5",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "post",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "2a8d90de-c778-409c-990c-49db91cc5ee4",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": false,
+                  "reduce_only": false,
+                  "strategy_id": "Probe-001",
+                  "tags": null,
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902384017949,
+                  "ts_init": 1794468902384017949,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Submitted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "271f1ae5-6166-4c8d-b132-962d821ee1cb",
+                  "instrument_id": "I.FUNDCTP",
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902384454809,
+                  "ts_init": 1794468902384454809,
+                  "type": "OrderSubmitted"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "d2198880-9f15-4b6e-a749-2f384e648136",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902384454809,
+                  "ts_init": 1794468902384454809,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "commission": null,
+                  "currency": "CNY",
+                  "event_id": "26d65f97-0264-45ef-a778-5c1b3835da4f",
+                  "info": {
+                    "ctp.fee_knowledge": "UNKNOWN"
+                  },
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902384454809,
+                  "ts_init": 1794468902384454809,
+                  "type": "OrderFilled",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              }
+            ],
+            "id": "FEE-LIVE",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "997.50",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "797.50 CNY",
+              "locked": "200.00 CNY",
+              "total": "997.50 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "997.50 CNY",
+          "event_id": "4696e330-6e30-4c56-abf3-787c353bd176",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "997.50 CNY"
+          ],
+          "ts_event": 1794468902388388077,
+          "ts_init": 1794468902388388077,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {},
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "FEE-LIVE",
+                "commission": null,
+                "currency": "CNY",
+                "event_id": "26d65f97-0264-45ef-a778-5c1b3835da4f",
+                "info": {
+                  "ctp.fee_knowledge": "UNKNOWN"
+                },
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": false,
+                "strategy_id": "Probe-001",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794468902384454809,
+                "ts_init": 1794468902384454809,
+                "type": "OrderFilled",
+                "venue_order_id": "FEE-LIVE"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "live_then_order_with_fills",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6d1c0a9d-f19c-4878-aaab-42b9deee5a3d",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902383266194,
+            "ts_init": 1794468902383266194
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "fills": [
+              {
+                "account_id": "FUNDCTP-A",
+                "avg_px": null,
+                "client_order_id": "FEE-LIVE",
+                "commission": "2.50 CNY",
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "report_id": "878b73d1-ae9b-4a3a-aa0d-519773493ab3",
+                "trade_id": "T1",
+                "ts_event": 1794468902384454809,
+                "ts_init": 1794468902384454809,
+                "type": "FillReport",
+                "venue_order_id": "FEE-LIVE",
+                "venue_position_id": "A-I-L"
+              }
+            ],
+            "order": {
+              "account_id": "FUNDCTP-A",
+              "activation_price": null,
+              "avg_px": "100",
+              "cancel_reason": null,
+              "client_order_id": "FEE-LIVE",
+              "contingency_type": "NO_CONTINGENCY",
+              "display_qty": null,
+              "expire_time": null,
+              "filled_qty": "1",
+              "instrument_id": "I.FUNDCTP",
+              "limit_offset": null,
+              "linked_order_ids": null,
+              "order_list_id": null,
+              "order_side": "BUY",
+              "order_status": "FILLED",
+              "order_type": "LIMIT",
+              "parent_order_id": null,
+              "post_only": false,
+              "price": "100",
+              "quantity": "1",
+              "reduce_only": false,
+              "report_id": "e3684224-a4a0-41e6-b18a-e5915667f752",
+              "time_in_force": "DAY",
+              "trailing_offset": null,
+              "trailing_offset_type": "NO_TRAILING_OFFSET",
+              "trigger_price": null,
+              "trigger_type": "NO_TRIGGER",
+              "ts_accepted": 1794468902384454809,
+              "ts_init": 1794468902384454809,
+              "ts_last": 1794468902384454809,
+              "ts_triggered": null,
+              "type": "OrderStatusReport",
+              "venue_order_id": "FEE-LIVE",
+              "venue_position_id": "A-I-L"
+            },
+            "type": "OrderWithFills"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "fills": [
+              {
+                "account_id": "FUNDCTP-A",
+                "avg_px": null,
+                "client_order_id": "FEE-LIVE",
+                "commission": "2.50 CNY",
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "report_id": "878b73d1-ae9b-4a3a-aa0d-519773493ab3",
+                "trade_id": "T1",
+                "ts_event": 1794468902384454809,
+                "ts_init": 1794468902384454809,
+                "type": "FillReport",
+                "venue_order_id": "FEE-LIVE",
+                "venue_position_id": "A-I-L"
+              }
+            ],
+            "order": {
+              "account_id": "FUNDCTP-A",
+              "activation_price": null,
+              "avg_px": "100",
+              "cancel_reason": null,
+              "client_order_id": "FEE-LIVE",
+              "contingency_type": "NO_CONTINGENCY",
+              "display_qty": null,
+              "expire_time": null,
+              "filled_qty": "1",
+              "instrument_id": "I.FUNDCTP",
+              "limit_offset": null,
+              "linked_order_ids": null,
+              "order_list_id": null,
+              "order_side": "BUY",
+              "order_status": "FILLED",
+              "order_type": "LIMIT",
+              "parent_order_id": null,
+              "post_only": false,
+              "price": "100",
+              "quantity": "1",
+              "reduce_only": false,
+              "report_id": "e3684224-a4a0-41e6-b18a-e5915667f752",
+              "time_in_force": "DAY",
+              "trailing_offset": null,
+              "trailing_offset_type": "NO_TRAILING_OFFSET",
+              "trigger_price": null,
+              "trigger_type": "NO_TRIGGER",
+              "ts_accepted": 1794468902384454809,
+              "ts_init": 1794468902384454809,
+              "ts_last": 1794468902384454809,
+              "ts_triggered": null,
+              "type": "OrderStatusReport",
+              "venue_order_id": "FEE-LIVE",
+              "venue_position_id": "A-I-L"
+            },
+            "type": "OrderWithFills"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6d1c0a9d-f19c-4878-aaab-42b9deee5a3d",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902383266194,
+            "ts_init": 1794468902383266194
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "event_id": "d2198880-9f15-4b6e-a749-2f384e648136",
+            "instrument_id": "I.FUNDCTP",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902384454809,
+            "ts_init": 1794468902384454809,
+            "type": "OrderAccepted",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_accepted"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "26d65f97-0264-45ef-a778-5c1b3835da4f",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902384454809,
+            "ts_init": 1794468902384454809,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_filled"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6d1c0a9d-f19c-4878-aaab-42b9deee5a3d",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902383266194,
+            "ts_init": 1794468902383266194
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "878b73d1-ae9b-4a3a-aa0d-519773493ab3",
+            "trade_id": "T1",
+            "ts_event": 1794468902384454809,
+            "ts_init": 1794468902384454809,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "878b73d1-ae9b-4a3a-aa0d-519773493ab3",
+            "trade_id": "T1",
+            "ts_event": 1794468902384454809,
+            "ts_init": 1794468902384454809,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "797.50 CNY",
+                "locked": "200.00 CNY",
+                "total": "997.50 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "622351a2-6076-410a-9c69-9ea9e3fae56e",
+            "info": {
+              "ctp": {
+                "Available": "797.5",
+                "Balance": "997.5",
+                "Commission": "2.5",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "post",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902384454809,
+            "ts_init": 1794468902384454809
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": [
+        {
+          "client_id": "FUND-CLIENT",
+          "client_order_id": "FEE-LIVE",
+          "command_id": "2088b526-2a11-47c7-8fb4-dcb0fe60b8b9",
+          "correlation_id": null,
+          "exec_algorithm_id": null,
+          "instrument_id": "I.FUNDCTP",
+          "order_init": {
+            "activation_price": null,
+            "client_order_id": "FEE-LIVE",
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "emulation_trigger": "NO_TRIGGER",
+            "event_id": "2a8d90de-c778-409c-990c-49db91cc5ee4",
+            "exec_algorithm_id": null,
+            "exec_algorithm_params": null,
+            "exec_spawn_id": null,
+            "expire_time": null,
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "quote_quantity": false,
+            "reconciliation": false,
+            "reduce_only": false,
+            "strategy_id": "Probe-001",
+            "tags": null,
+            "time_in_force": "DAY",
+            "trader_id": "FUND-001",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_instrument_id": null,
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_event": 1794468902384017949,
+            "ts_init": 1794468902384017949,
+            "type": "OrderInitialized"
+          },
+          "params": null,
+          "position_id": null,
+          "strategy_id": "Probe-001",
+          "trader_id": "FUND-001",
+          "ts_init": 1794468902384026809,
+          "type": "SubmitOrder"
+        }
+      ]
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "core_received_known_fee_reports": true,
+          "later_known_fee_applied": false,
+          "order_fee_corrected": false,
+          "original_trade_identity_quantity_price": true,
+          "position_fee_corrected": false,
+          "position_quantity_one": true,
+          "single_strategy_fill_callback": true,
+          "single_transport_submission": true
+        },
+        "observed_outcome": "LATER_KNOWN_FEE_NOT_APPLIED",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": "0.00 CNY",
+            "currency": "CNY",
+            "event_id": "e0be4b8e-e773-4be0-a5df-122d1d4d7bf7",
+            "info": {
+              "ctp.fee_knowledge": "KNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902393462280,
+            "ts_init": 1794468902393462280,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          }
+        ]
+      },
+      "case_input": {
+        "aggregate_fee": "2.5",
+        "authority_note": "Synthetic new per-fill authority; not a CTP Trade fee callback",
+        "fee": "0",
+        "id": "live_then_order_with_fills_known_zero",
+        "knowledge": "KNOWN",
+        "post_free": "797.5",
+        "post_total": "997.5",
+        "report_repetitions": 1,
+        "resolved_per_fill_fee": "2.5",
+        "route": "live_then_order_with_fills"
+      },
+      "final_state": "Stopped",
+      "id": "live_then_order_with_fills_known_zero",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "7533d671-a10e-4c76-ba4b-b3ff032c7334",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902392366409,
+        "ts_init": 1794468902392366409
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {},
+        "lookback_start": null,
+        "order_reports": {},
+        "position_reports": {},
+        "report_id": "e2d99ff2-a7ca-4620-ab0f-ed9bd0b0c964",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "797.50 CNY",
+            "locked": "200.00 CNY",
+            "total": "997.50 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "797.5",
+            "Balance": "997.5",
+            "Commission": "2.5",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "post",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "d2ebfc0b-279c-4e32-9c0e-2536ea5c0eda",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": false,
+                  "reduce_only": false,
+                  "strategy_id": "Probe-001",
+                  "tags": null,
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902393048193,
+                  "ts_init": 1794468902393048193,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Submitted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "a284c441-4c34-4fc1-a2c2-4cf4bf6d899a",
+                  "instrument_id": "I.FUNDCTP",
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902393462280,
+                  "ts_init": 1794468902393462280,
+                  "type": "OrderSubmitted"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "28113133-f63e-4db8-96f5-f4f3d3048412",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902393462280,
+                  "ts_init": 1794468902393462280,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "commission": "0.00 CNY",
+                  "currency": "CNY",
+                  "event_id": "e0be4b8e-e773-4be0-a5df-122d1d4d7bf7",
+                  "info": {
+                    "ctp.fee_knowledge": "KNOWN"
+                  },
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902393462280,
+                  "ts_init": 1794468902393462280,
+                  "type": "OrderFilled",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              }
+            ],
+            "id": "FEE-LIVE",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "997.50",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "797.50 CNY",
+              "locked": "200.00 CNY",
+              "total": "997.50 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "997.50 CNY",
+          "event_id": "a9dcd33b-c561-45d5-a5cc-a87a667bd9a2",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "997.50 CNY"
+          ],
+          "ts_event": 1794468902397241910,
+          "ts_init": 1794468902397241910,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {
+              "CNY": "0.00 CNY"
+            },
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "FEE-LIVE",
+                "commission": "0.00 CNY",
+                "currency": "CNY",
+                "event_id": "e0be4b8e-e773-4be0-a5df-122d1d4d7bf7",
+                "info": {
+                  "ctp.fee_knowledge": "KNOWN"
+                },
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": false,
+                "strategy_id": "Probe-001",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794468902393462280,
+                "ts_init": 1794468902393462280,
+                "type": "OrderFilled",
+                "venue_order_id": "FEE-LIVE"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "live_then_order_with_fills",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "7533d671-a10e-4c76-ba4b-b3ff032c7334",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902392366409,
+            "ts_init": 1794468902392366409
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "fills": [
+              {
+                "account_id": "FUNDCTP-A",
+                "avg_px": null,
+                "client_order_id": "FEE-LIVE",
+                "commission": "2.50 CNY",
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "report_id": "64634f2c-4b6c-420c-9906-5c8f6414ce6e",
+                "trade_id": "T1",
+                "ts_event": 1794468902393462280,
+                "ts_init": 1794468902393462280,
+                "type": "FillReport",
+                "venue_order_id": "FEE-LIVE",
+                "venue_position_id": "A-I-L"
+              }
+            ],
+            "order": {
+              "account_id": "FUNDCTP-A",
+              "activation_price": null,
+              "avg_px": "100",
+              "cancel_reason": null,
+              "client_order_id": "FEE-LIVE",
+              "contingency_type": "NO_CONTINGENCY",
+              "display_qty": null,
+              "expire_time": null,
+              "filled_qty": "1",
+              "instrument_id": "I.FUNDCTP",
+              "limit_offset": null,
+              "linked_order_ids": null,
+              "order_list_id": null,
+              "order_side": "BUY",
+              "order_status": "FILLED",
+              "order_type": "LIMIT",
+              "parent_order_id": null,
+              "post_only": false,
+              "price": "100",
+              "quantity": "1",
+              "reduce_only": false,
+              "report_id": "f2904158-f17a-4d4a-9990-38d58d092bc1",
+              "time_in_force": "DAY",
+              "trailing_offset": null,
+              "trailing_offset_type": "NO_TRAILING_OFFSET",
+              "trigger_price": null,
+              "trigger_type": "NO_TRIGGER",
+              "ts_accepted": 1794468902393462280,
+              "ts_init": 1794468902393462280,
+              "ts_last": 1794468902393462280,
+              "ts_triggered": null,
+              "type": "OrderStatusReport",
+              "venue_order_id": "FEE-LIVE",
+              "venue_position_id": "A-I-L"
+            },
+            "type": "OrderWithFills"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "7533d671-a10e-4c76-ba4b-b3ff032c7334",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902392366409,
+            "ts_init": 1794468902392366409
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "event_id": "28113133-f63e-4db8-96f5-f4f3d3048412",
+            "instrument_id": "I.FUNDCTP",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902393462280,
+            "ts_init": 1794468902393462280,
+            "type": "OrderAccepted",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_accepted"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": "0.00 CNY",
+            "currency": "CNY",
+            "event_id": "e0be4b8e-e773-4be0-a5df-122d1d4d7bf7",
+            "info": {
+              "ctp.fee_knowledge": "KNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902393462280,
+            "ts_init": 1794468902393462280,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_filled"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "7533d671-a10e-4c76-ba4b-b3ff032c7334",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902392366409,
+            "ts_init": 1794468902392366409
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "64634f2c-4b6c-420c-9906-5c8f6414ce6e",
+            "trade_id": "T1",
+            "ts_event": 1794468902393462280,
+            "ts_init": 1794468902393462280,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "797.50 CNY",
+                "locked": "200.00 CNY",
+                "total": "997.50 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "4a1b7ed0-a30c-4cef-a195-662bb9880187",
+            "info": {
+              "ctp": {
+                "Available": "797.5",
+                "Balance": "997.5",
+                "Commission": "2.5",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "post",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902393462280,
+            "ts_init": 1794468902393462280
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": [
+        {
+          "client_id": "FUND-CLIENT",
+          "client_order_id": "FEE-LIVE",
+          "command_id": "8f8cfba3-86a3-4fbb-b9ca-8e3df9d2a695",
+          "correlation_id": null,
+          "exec_algorithm_id": null,
+          "instrument_id": "I.FUNDCTP",
+          "order_init": {
+            "activation_price": null,
+            "client_order_id": "FEE-LIVE",
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "emulation_trigger": "NO_TRIGGER",
+            "event_id": "d2ebfc0b-279c-4e32-9c0e-2536ea5c0eda",
+            "exec_algorithm_id": null,
+            "exec_algorithm_params": null,
+            "exec_spawn_id": null,
+            "expire_time": null,
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "quote_quantity": false,
+            "reconciliation": false,
+            "reduce_only": false,
+            "strategy_id": "Probe-001",
+            "tags": null,
+            "time_in_force": "DAY",
+            "trader_id": "FUND-001",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_instrument_id": null,
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_event": 1794468902393048193,
+            "ts_init": 1794468902393048193,
+            "type": "OrderInitialized"
+          },
+          "params": null,
+          "position_id": null,
+          "strategy_id": "Probe-001",
+          "trader_id": "FUND-001",
+          "ts_init": 1794468902393057132,
+          "type": "SubmitOrder"
+        }
+      ]
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "core_received_known_fee_reports": true,
+          "later_known_fee_applied": false,
+          "order_fee_corrected": false,
+          "original_trade_identity_quantity_price": true,
+          "position_fee_corrected": false,
+          "position_quantity_one": true,
+          "single_strategy_fill_callback": true,
+          "single_transport_submission": true
+        },
+        "observed_outcome": "LATER_KNOWN_FEE_NOT_APPLIED",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "166b0586-30cf-4724-be52-bd3b22d80944",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902401877822,
+            "ts_init": 1794468902401877822,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          }
+        ]
+      },
+      "case_input": {
+        "aggregate_fee": "2.5",
+        "authority_note": "Synthetic new per-fill authority; not a CTP Trade fee callback",
+        "fee": null,
+        "id": "live_then_mass_status_unknown",
+        "knowledge": "UNKNOWN",
+        "post_free": "797.5",
+        "post_total": "997.5",
+        "report_repetitions": 1,
+        "resolved_per_fill_fee": "2.5",
+        "route": "live_then_mass_status"
+      },
+      "final_state": "Stopped",
+      "id": "live_then_mass_status_unknown",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "64d143bb-df94-481d-a5a4-1056d98eccd4",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902400687731,
+        "ts_init": 1794468902400687731
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {},
+        "lookback_start": null,
+        "order_reports": {},
+        "position_reports": {},
+        "report_id": "c9f7a5fd-442b-432a-a9d4-a918d071713c",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "797.50 CNY",
+            "locked": "200.00 CNY",
+            "total": "997.50 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "797.5",
+            "Balance": "997.5",
+            "Commission": "2.5",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "post",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "7e07840c-91ae-44eb-9834-605313d48aa6",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": false,
+                  "reduce_only": false,
+                  "strategy_id": "Probe-001",
+                  "tags": null,
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902401394376,
+                  "ts_init": 1794468902401394376,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Submitted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "c3d54c30-7035-4972-8dab-abff4f371f0d",
+                  "instrument_id": "I.FUNDCTP",
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902401877822,
+                  "ts_init": 1794468902401877822,
+                  "type": "OrderSubmitted"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "627253e5-8a9e-4b27-b8c2-a4a73dbb729b",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902401877822,
+                  "ts_init": 1794468902401877822,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "commission": null,
+                  "currency": "CNY",
+                  "event_id": "166b0586-30cf-4724-be52-bd3b22d80944",
+                  "info": {
+                    "ctp.fee_knowledge": "UNKNOWN"
+                  },
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902401877822,
+                  "ts_init": 1794468902401877822,
+                  "type": "OrderFilled",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              }
+            ],
+            "id": "FEE-LIVE",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "997.50",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "797.50 CNY",
+              "locked": "200.00 CNY",
+              "total": "997.50 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "997.50 CNY",
+          "event_id": "e7c7bced-d352-459f-a254-12b6cf1ade69",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "997.50 CNY"
+          ],
+          "ts_event": 1794468902405741812,
+          "ts_init": 1794468902405741812,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {},
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "FEE-LIVE",
+                "commission": null,
+                "currency": "CNY",
+                "event_id": "166b0586-30cf-4724-be52-bd3b22d80944",
+                "info": {
+                  "ctp.fee_knowledge": "UNKNOWN"
+                },
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": false,
+                "strategy_id": "Probe-001",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794468902401877822,
+                "ts_init": 1794468902401877822,
+                "type": "OrderFilled",
+                "venue_order_id": "FEE-LIVE"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "live_then_mass_status",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "64d143bb-df94-481d-a5a4-1056d98eccd4",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902400687731,
+            "ts_init": 1794468902400687731
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "mass": {
+              "account_id": "FUNDCTP-A",
+              "client_id": "FUND-CLIENT",
+              "fill_reports": {
+                "FEE-LIVE": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px": null,
+                    "client_order_id": "FEE-LIVE",
+                    "commission": "2.50 CNY",
+                    "instrument_id": "I.FUNDCTP",
+                    "last_px": "100",
+                    "last_qty": "1",
+                    "liquidity_side": "TAKER",
+                    "order_side": "BUY",
+                    "report_id": "5de256da-9ec5-4f93-b671-5febedc758d6",
+                    "trade_id": "T1",
+                    "ts_event": 1794468902401877822,
+                    "ts_init": 1794468902401877822,
+                    "type": "FillReport",
+                    "venue_order_id": "FEE-LIVE",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "lookback_start": null,
+              "order_reports": {
+                "FEE-LIVE": {
+                  "account_id": "FUNDCTP-A",
+                  "activation_price": null,
+                  "avg_px": "100",
+                  "cancel_reason": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "expire_time": null,
+                  "filled_qty": "1",
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_status": "FILLED",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "reduce_only": false,
+                  "report_id": "4dc4eadc-fb16-4407-970f-c1975b66d0bf",
+                  "time_in_force": "DAY",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_accepted": 1794468902401877822,
+                  "ts_init": 1794468902401877822,
+                  "ts_last": 1794468902401877822,
+                  "ts_triggered": null,
+                  "type": "OrderStatusReport",
+                  "venue_order_id": "FEE-LIVE",
+                  "venue_position_id": "A-I-L"
+                }
+              },
+              "position_reports": {
+                "I.FUNDCTP": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px_open": "100",
+                    "avg_px_open_precision": null,
+                    "avg_px_open_reconciliation": "MATCH",
+                    "instrument_id": "I.FUNDCTP",
+                    "liquidation_price": null,
+                    "position_side": "LONG",
+                    "quantity": "1",
+                    "report_id": "feda572c-4ff7-4784-bc04-44de94ddb243",
+                    "signed_decimal_qty": "1",
+                    "ts_init": 1794468902401877822,
+                    "ts_last": 1794468902401877822,
+                    "type": "PositionStatusReport",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "report_id": "ea5a291a-8148-4cb4-9479-e4643fc8d498",
+              "reports_complete": true,
+              "ts_init": 1794468902401877823,
+              "type": "ExecutionMassStatus",
+              "venue": "FUNDCTP"
+            },
+            "type": "MassStatus"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "64d143bb-df94-481d-a5a4-1056d98eccd4",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902400687731,
+            "ts_init": 1794468902400687731
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "event_id": "627253e5-8a9e-4b27-b8c2-a4a73dbb729b",
+            "instrument_id": "I.FUNDCTP",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902401877822,
+            "ts_init": 1794468902401877822,
+            "type": "OrderAccepted",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_accepted"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "166b0586-30cf-4724-be52-bd3b22d80944",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902401877822,
+            "ts_init": 1794468902401877822,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_filled"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "64d143bb-df94-481d-a5a4-1056d98eccd4",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902400687731,
+            "ts_init": 1794468902400687731
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "5de256da-9ec5-4f93-b671-5febedc758d6",
+            "trade_id": "T1",
+            "ts_event": 1794468902401877822,
+            "ts_init": 1794468902401877822,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "797.50 CNY",
+                "locked": "200.00 CNY",
+                "total": "997.50 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "5d491352-7385-4c4d-9cbf-2e6d15c1ed1f",
+            "info": {
+              "ctp": {
+                "Available": "797.5",
+                "Balance": "997.5",
+                "Commission": "2.5",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "post",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902401877822,
+            "ts_init": 1794468902401877822
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": [
+        {
+          "client_id": "FUND-CLIENT",
+          "client_order_id": "FEE-LIVE",
+          "command_id": "84c51fc9-1d82-4bd9-8de2-c67dcade49d0",
+          "correlation_id": null,
+          "exec_algorithm_id": null,
+          "instrument_id": "I.FUNDCTP",
+          "order_init": {
+            "activation_price": null,
+            "client_order_id": "FEE-LIVE",
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "emulation_trigger": "NO_TRIGGER",
+            "event_id": "7e07840c-91ae-44eb-9834-605313d48aa6",
+            "exec_algorithm_id": null,
+            "exec_algorithm_params": null,
+            "exec_spawn_id": null,
+            "expire_time": null,
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "quote_quantity": false,
+            "reconciliation": false,
+            "reduce_only": false,
+            "strategy_id": "Probe-001",
+            "tags": null,
+            "time_in_force": "DAY",
+            "trader_id": "FUND-001",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_instrument_id": null,
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_event": 1794468902401394376,
+            "ts_init": 1794468902401394376,
+            "type": "OrderInitialized"
+          },
+          "params": null,
+          "position_id": null,
+          "strategy_id": "Probe-001",
+          "trader_id": "FUND-001",
+          "ts_init": 1794468902401403580,
+          "type": "SubmitOrder"
+        }
+      ]
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "core_received_known_fee_reports": true,
+          "later_known_fee_applied": false,
+          "order_fee_corrected": false,
+          "original_trade_identity_quantity_price": true,
+          "position_fee_corrected": false,
+          "position_quantity_one": true,
+          "single_strategy_fill_callback": true,
+          "single_transport_submission": true
+        },
+        "observed_outcome": "LATER_KNOWN_FEE_NOT_APPLIED",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "af3c360c-38d6-47ad-82b3-d483c4eb7012",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902410864288,
+            "ts_init": 1794468902410864288,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          }
+        ]
+      },
+      "case_input": {
+        "aggregate_fee": "2.5",
+        "authority_note": "Synthetic new per-fill authority; not a CTP Trade fee callback",
+        "fee": null,
+        "id": "live_then_mass_status_unknown_repeated",
+        "knowledge": "UNKNOWN",
+        "post_free": "797.5",
+        "post_total": "997.5",
+        "report_repetitions": 2,
+        "resolved_per_fill_fee": "2.5",
+        "route": "live_then_mass_status"
+      },
+      "final_state": "Stopped",
+      "id": "live_then_mass_status_unknown_repeated",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "26e9ce22-9121-4f06-b500-aec52b87c762",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902409593983,
+        "ts_init": 1794468902409593983
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {},
+        "lookback_start": null,
+        "order_reports": {},
+        "position_reports": {},
+        "report_id": "c83d7191-671a-4a62-9b3a-b3cc56dc6636",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "797.50 CNY",
+            "locked": "200.00 CNY",
+            "total": "997.50 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "797.5",
+            "Balance": "997.5",
+            "Commission": "2.5",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "UNKNOWN",
+          "phase": "post",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "d6ef40f7-bf83-47aa-a291-e75fe5a77c20",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": false,
+                  "reduce_only": false,
+                  "strategy_id": "Probe-001",
+                  "tags": null,
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902410402271,
+                  "ts_init": 1794468902410402271,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Submitted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "68856c3b-6f78-46d8-a4cb-8f0aa6d11606",
+                  "instrument_id": "I.FUNDCTP",
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902410864288,
+                  "ts_init": 1794468902410864288,
+                  "type": "OrderSubmitted"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "dd53b746-29bf-4193-9ef5-f6576eb08e56",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902410864288,
+                  "ts_init": 1794468902410864288,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "commission": null,
+                  "currency": "CNY",
+                  "event_id": "af3c360c-38d6-47ad-82b3-d483c4eb7012",
+                  "info": {
+                    "ctp.fee_knowledge": "UNKNOWN"
+                  },
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902410864288,
+                  "ts_init": 1794468902410864288,
+                  "type": "OrderFilled",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              }
+            ],
+            "id": "FEE-LIVE",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "997.50",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "797.50 CNY",
+              "locked": "200.00 CNY",
+              "total": "997.50 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "997.50 CNY",
+          "event_id": "a5d930bf-5702-467e-8fd1-7dc0236010fc",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "997.50 CNY"
+          ],
+          "ts_event": 1794468902415157129,
+          "ts_init": 1794468902415157129,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {},
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "FEE-LIVE",
+                "commission": null,
+                "currency": "CNY",
+                "event_id": "af3c360c-38d6-47ad-82b3-d483c4eb7012",
+                "info": {
+                  "ctp.fee_knowledge": "UNKNOWN"
+                },
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": false,
+                "strategy_id": "Probe-001",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794468902410864288,
+                "ts_init": 1794468902410864288,
+                "type": "OrderFilled",
+                "venue_order_id": "FEE-LIVE"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "live_then_mass_status",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "26e9ce22-9121-4f06-b500-aec52b87c762",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902409593983,
+            "ts_init": 1794468902409593983
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "mass": {
+              "account_id": "FUNDCTP-A",
+              "client_id": "FUND-CLIENT",
+              "fill_reports": {
+                "FEE-LIVE": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px": null,
+                    "client_order_id": "FEE-LIVE",
+                    "commission": "2.50 CNY",
+                    "instrument_id": "I.FUNDCTP",
+                    "last_px": "100",
+                    "last_qty": "1",
+                    "liquidity_side": "TAKER",
+                    "order_side": "BUY",
+                    "report_id": "f85d7e9b-004e-47bd-b0bd-99e46478226d",
+                    "trade_id": "T1",
+                    "ts_event": 1794468902410864288,
+                    "ts_init": 1794468902410864288,
+                    "type": "FillReport",
+                    "venue_order_id": "FEE-LIVE",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "lookback_start": null,
+              "order_reports": {
+                "FEE-LIVE": {
+                  "account_id": "FUNDCTP-A",
+                  "activation_price": null,
+                  "avg_px": "100",
+                  "cancel_reason": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "expire_time": null,
+                  "filled_qty": "1",
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_status": "FILLED",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "reduce_only": false,
+                  "report_id": "2f8df59a-ded4-450c-909b-c81c49f73e67",
+                  "time_in_force": "DAY",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_accepted": 1794468902410864288,
+                  "ts_init": 1794468902410864288,
+                  "ts_last": 1794468902410864288,
+                  "ts_triggered": null,
+                  "type": "OrderStatusReport",
+                  "venue_order_id": "FEE-LIVE",
+                  "venue_position_id": "A-I-L"
+                }
+              },
+              "position_reports": {
+                "I.FUNDCTP": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px_open": "100",
+                    "avg_px_open_precision": null,
+                    "avg_px_open_reconciliation": "MATCH",
+                    "instrument_id": "I.FUNDCTP",
+                    "liquidation_price": null,
+                    "position_side": "LONG",
+                    "quantity": "1",
+                    "report_id": "2705ad67-317a-4664-8be5-0e60148fc40d",
+                    "signed_decimal_qty": "1",
+                    "ts_init": 1794468902410864288,
+                    "ts_last": 1794468902410864288,
+                    "type": "PositionStatusReport",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "report_id": "175cf33d-8c0a-4963-949f-958cd4feec6f",
+              "reports_complete": true,
+              "ts_init": 1794468902410864289,
+              "type": "ExecutionMassStatus",
+              "venue": "FUNDCTP"
+            },
+            "type": "MassStatus"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "mass": {
+              "account_id": "FUNDCTP-A",
+              "client_id": "FUND-CLIENT",
+              "fill_reports": {
+                "FEE-LIVE": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px": null,
+                    "client_order_id": "FEE-LIVE",
+                    "commission": "2.50 CNY",
+                    "instrument_id": "I.FUNDCTP",
+                    "last_px": "100",
+                    "last_qty": "1",
+                    "liquidity_side": "TAKER",
+                    "order_side": "BUY",
+                    "report_id": "f85d7e9b-004e-47bd-b0bd-99e46478226d",
+                    "trade_id": "T1",
+                    "ts_event": 1794468902410864288,
+                    "ts_init": 1794468902410864288,
+                    "type": "FillReport",
+                    "venue_order_id": "FEE-LIVE",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "lookback_start": null,
+              "order_reports": {
+                "FEE-LIVE": {
+                  "account_id": "FUNDCTP-A",
+                  "activation_price": null,
+                  "avg_px": "100",
+                  "cancel_reason": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "expire_time": null,
+                  "filled_qty": "1",
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_status": "FILLED",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "reduce_only": false,
+                  "report_id": "2f8df59a-ded4-450c-909b-c81c49f73e67",
+                  "time_in_force": "DAY",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_accepted": 1794468902410864288,
+                  "ts_init": 1794468902410864288,
+                  "ts_last": 1794468902410864288,
+                  "ts_triggered": null,
+                  "type": "OrderStatusReport",
+                  "venue_order_id": "FEE-LIVE",
+                  "venue_position_id": "A-I-L"
+                }
+              },
+              "position_reports": {
+                "I.FUNDCTP": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px_open": "100",
+                    "avg_px_open_precision": null,
+                    "avg_px_open_reconciliation": "MATCH",
+                    "instrument_id": "I.FUNDCTP",
+                    "liquidation_price": null,
+                    "position_side": "LONG",
+                    "quantity": "1",
+                    "report_id": "2705ad67-317a-4664-8be5-0e60148fc40d",
+                    "signed_decimal_qty": "1",
+                    "ts_init": 1794468902410864288,
+                    "ts_last": 1794468902410864288,
+                    "type": "PositionStatusReport",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "report_id": "175cf33d-8c0a-4963-949f-958cd4feec6f",
+              "reports_complete": true,
+              "ts_init": 1794468902410864289,
+              "type": "ExecutionMassStatus",
+              "venue": "FUNDCTP"
+            },
+            "type": "MassStatus"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "26e9ce22-9121-4f06-b500-aec52b87c762",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902409593983,
+            "ts_init": 1794468902409593983
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "event_id": "dd53b746-29bf-4193-9ef5-f6576eb08e56",
+            "instrument_id": "I.FUNDCTP",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902410864288,
+            "ts_init": 1794468902410864288,
+            "type": "OrderAccepted",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_accepted"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": null,
+            "currency": "CNY",
+            "event_id": "af3c360c-38d6-47ad-82b3-d483c4eb7012",
+            "info": {
+              "ctp.fee_knowledge": "UNKNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902410864288,
+            "ts_init": 1794468902410864288,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_filled"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "26e9ce22-9121-4f06-b500-aec52b87c762",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902409593983,
+            "ts_init": 1794468902409593983
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "f85d7e9b-004e-47bd-b0bd-99e46478226d",
+            "trade_id": "T1",
+            "ts_event": 1794468902410864288,
+            "ts_init": 1794468902410864288,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "f85d7e9b-004e-47bd-b0bd-99e46478226d",
+            "trade_id": "T1",
+            "ts_event": 1794468902410864288,
+            "ts_init": 1794468902410864288,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "797.50 CNY",
+                "locked": "200.00 CNY",
+                "total": "997.50 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "6d7214f9-bb02-4405-8711-ca7132ac2fb4",
+            "info": {
+              "ctp": {
+                "Available": "797.5",
+                "Balance": "997.5",
+                "Commission": "2.5",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "UNKNOWN",
+              "phase": "post",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902410864288,
+            "ts_init": 1794468902410864288
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": [
+        {
+          "client_id": "FUND-CLIENT",
+          "client_order_id": "FEE-LIVE",
+          "command_id": "3abd78f8-fa2b-48c6-bdcb-73b76fb742d6",
+          "correlation_id": null,
+          "exec_algorithm_id": null,
+          "instrument_id": "I.FUNDCTP",
+          "order_init": {
+            "activation_price": null,
+            "client_order_id": "FEE-LIVE",
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "emulation_trigger": "NO_TRIGGER",
+            "event_id": "d6ef40f7-bf83-47aa-a291-e75fe5a77c20",
+            "exec_algorithm_id": null,
+            "exec_algorithm_params": null,
+            "exec_spawn_id": null,
+            "expire_time": null,
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "quote_quantity": false,
+            "reconciliation": false,
+            "reduce_only": false,
+            "strategy_id": "Probe-001",
+            "tags": null,
+            "time_in_force": "DAY",
+            "trader_id": "FUND-001",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_instrument_id": null,
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_event": 1794468902410402271,
+            "ts_init": 1794468902410402271,
+            "type": "OrderInitialized"
+          },
+          "params": null,
+          "position_id": null,
+          "strategy_id": "Probe-001",
+          "trader_id": "FUND-001",
+          "ts_init": 1794468902410411666,
+          "type": "SubmitOrder"
+        }
+      ]
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "core_received_known_fee_reports": true,
+          "later_known_fee_applied": false,
+          "order_fee_corrected": false,
+          "original_trade_identity_quantity_price": true,
+          "position_fee_corrected": false,
+          "position_quantity_one": true,
+          "single_strategy_fill_callback": true,
+          "single_transport_submission": true
+        },
+        "observed_outcome": "LATER_KNOWN_FEE_NOT_APPLIED",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": "0.00 CNY",
+            "currency": "CNY",
+            "event_id": "73f6f072-b53a-4eb6-8183-9b90f6ecc565",
+            "info": {
+              "ctp.fee_knowledge": "KNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902420842497,
+            "ts_init": 1794468902420842497,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          }
+        ]
+      },
+      "case_input": {
+        "aggregate_fee": "2.5",
+        "authority_note": "Synthetic new per-fill authority; not a CTP Trade fee callback",
+        "fee": "0",
+        "id": "live_then_mass_status_known_zero",
+        "knowledge": "KNOWN",
+        "post_free": "797.5",
+        "post_total": "997.5",
+        "report_repetitions": 1,
+        "resolved_per_fill_fee": "2.5",
+        "route": "live_then_mass_status"
+      },
+      "final_state": "Stopped",
+      "id": "live_then_mass_status_known_zero",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "bb0064e4-1511-4c50-a885-18099ceba2d7",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902419378838,
+        "ts_init": 1794468902419378838
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {},
+        "lookback_start": null,
+        "order_reports": {},
+        "position_reports": {},
+        "report_id": "ad8ab633-38e6-49a6-8482-70f005577daa",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "797.50 CNY",
+            "locked": "200.00 CNY",
+            "total": "997.50 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "797.5",
+            "Balance": "997.5",
+            "Commission": "2.5",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "post",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "26b73853-02d5-423e-a010-d26e5be930f7",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": false,
+                  "reduce_only": false,
+                  "strategy_id": "Probe-001",
+                  "tags": null,
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902420290380,
+                  "ts_init": 1794468902420290380,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Submitted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "87d0d57e-142a-4576-b006-d32dd1d5f57e",
+                  "instrument_id": "I.FUNDCTP",
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902420842497,
+                  "ts_init": 1794468902420842497,
+                  "type": "OrderSubmitted"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "event_id": "b5bee412-11ad-411e-b158-716e2cc86ce0",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902420842497,
+                  "ts_init": 1794468902420842497,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "FEE-LIVE",
+                  "commission": "0.00 CNY",
+                  "currency": "CNY",
+                  "event_id": "73f6f072-b53a-4eb6-8183-9b90f6ecc565",
+                  "info": {
+                    "ctp.fee_knowledge": "KNOWN"
+                  },
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": false,
+                  "strategy_id": "Probe-001",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794468902420842497,
+                  "ts_init": 1794468902420842497,
+                  "type": "OrderFilled",
+                  "venue_order_id": "FEE-LIVE"
+                }
+              }
+            ],
+            "id": "FEE-LIVE",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "997.50",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "797.50 CNY",
+              "locked": "200.00 CNY",
+              "total": "997.50 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "997.50 CNY",
+          "event_id": "3de49071-1005-416b-963e-c1bae4a1feef",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "997.50 CNY"
+          ],
+          "ts_event": 1794468902425108915,
+          "ts_init": 1794468902425108915,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {
+              "CNY": "0.00 CNY"
+            },
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "FEE-LIVE",
+                "commission": "0.00 CNY",
+                "currency": "CNY",
+                "event_id": "73f6f072-b53a-4eb6-8183-9b90f6ecc565",
+                "info": {
+                  "ctp.fee_knowledge": "KNOWN"
+                },
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": false,
+                "strategy_id": "Probe-001",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794468902420842497,
+                "ts_init": 1794468902420842497,
+                "type": "OrderFilled",
+                "venue_order_id": "FEE-LIVE"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "live_then_mass_status",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "bb0064e4-1511-4c50-a885-18099ceba2d7",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902419378838,
+            "ts_init": 1794468902419378838
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "mass": {
+              "account_id": "FUNDCTP-A",
+              "client_id": "FUND-CLIENT",
+              "fill_reports": {
+                "FEE-LIVE": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px": null,
+                    "client_order_id": "FEE-LIVE",
+                    "commission": "2.50 CNY",
+                    "instrument_id": "I.FUNDCTP",
+                    "last_px": "100",
+                    "last_qty": "1",
+                    "liquidity_side": "TAKER",
+                    "order_side": "BUY",
+                    "report_id": "25478fa0-509f-41e4-88df-b71c7496339a",
+                    "trade_id": "T1",
+                    "ts_event": 1794468902420842497,
+                    "ts_init": 1794468902420842497,
+                    "type": "FillReport",
+                    "venue_order_id": "FEE-LIVE",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "lookback_start": null,
+              "order_reports": {
+                "FEE-LIVE": {
+                  "account_id": "FUNDCTP-A",
+                  "activation_price": null,
+                  "avg_px": "100",
+                  "cancel_reason": null,
+                  "client_order_id": "FEE-LIVE",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "expire_time": null,
+                  "filled_qty": "1",
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_status": "FILLED",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "reduce_only": false,
+                  "report_id": "fe58d193-e268-4146-b4d5-c03fa4f038c8",
+                  "time_in_force": "DAY",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_accepted": 1794468902420842497,
+                  "ts_init": 1794468902420842497,
+                  "ts_last": 1794468902420842497,
+                  "ts_triggered": null,
+                  "type": "OrderStatusReport",
+                  "venue_order_id": "FEE-LIVE",
+                  "venue_position_id": "A-I-L"
+                }
+              },
+              "position_reports": {
+                "I.FUNDCTP": [
+                  {
+                    "account_id": "FUNDCTP-A",
+                    "avg_px_open": "100",
+                    "avg_px_open_precision": null,
+                    "avg_px_open_reconciliation": "MATCH",
+                    "instrument_id": "I.FUNDCTP",
+                    "liquidation_price": null,
+                    "position_side": "LONG",
+                    "quantity": "1",
+                    "report_id": "d7f3fe70-417a-4f27-a60d-ac81529db175",
+                    "signed_decimal_qty": "1",
+                    "ts_init": 1794468902420842497,
+                    "ts_last": 1794468902420842497,
+                    "type": "PositionStatusReport",
+                    "venue_position_id": "A-I-L"
+                  }
+                ]
+              },
+              "report_id": "4fb5f544-9616-448a-9731-9df1a9ac0a2f",
+              "reports_complete": true,
+              "ts_init": 1794468902420842498,
+              "type": "ExecutionMassStatus",
+              "venue": "FUNDCTP"
+            },
+            "type": "MassStatus"
+          },
+          "kind": "input_later_bundled_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "bb0064e4-1511-4c50-a885-18099ceba2d7",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902419378838,
+            "ts_init": 1794468902419378838
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "event_id": "b5bee412-11ad-411e-b158-716e2cc86ce0",
+            "instrument_id": "I.FUNDCTP",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902420842497,
+            "ts_init": 1794468902420842497,
+            "type": "OrderAccepted",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_accepted"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "FEE-LIVE",
+            "commission": "0.00 CNY",
+            "currency": "CNY",
+            "event_id": "73f6f072-b53a-4eb6-8183-9b90f6ecc565",
+            "info": {
+              "ctp.fee_knowledge": "KNOWN"
+            },
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": false,
+            "strategy_id": "Probe-001",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794468902420842497,
+            "ts_init": 1794468902420842497,
+            "type": "OrderFilled",
+            "venue_order_id": "FEE-LIVE"
+          },
+          "kind": "strategy_filled"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "bb0064e4-1511-4c50-a885-18099ceba2d7",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902419378838,
+            "ts_init": 1794468902419378838
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": "FEE-LIVE",
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "25478fa0-509f-41e4-88df-b71c7496339a",
+            "trade_id": "T1",
+            "ts_event": 1794468902420842497,
+            "ts_init": 1794468902420842497,
+            "type": "FillReport",
+            "venue_order_id": "FEE-LIVE",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "797.50 CNY",
+                "locked": "200.00 CNY",
+                "total": "997.50 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "d6523111-13fa-4a3b-89e5-0c66b5b148e4",
+            "info": {
+              "ctp": {
+                "Available": "797.5",
+                "Balance": "997.5",
+                "Commission": "2.5",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "post",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902420842497,
+            "ts_init": 1794468902420842497
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": [
+        {
+          "client_id": "FUND-CLIENT",
+          "client_order_id": "FEE-LIVE",
+          "command_id": "88420302-dc14-4141-a2c3-f748023c0596",
+          "correlation_id": null,
+          "exec_algorithm_id": null,
+          "instrument_id": "I.FUNDCTP",
+          "order_init": {
+            "activation_price": null,
+            "client_order_id": "FEE-LIVE",
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "emulation_trigger": "NO_TRIGGER",
+            "event_id": "26b73853-02d5-423e-a010-d26e5be930f7",
+            "exec_algorithm_id": null,
+            "exec_algorithm_params": null,
+            "exec_spawn_id": null,
+            "expire_time": null,
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "quote_quantity": false,
+            "reconciliation": false,
+            "reduce_only": false,
+            "strategy_id": "Probe-001",
+            "tags": null,
+            "time_in_force": "DAY",
+            "trader_id": "FUND-001",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_instrument_id": null,
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_event": 1794468902420290380,
+            "ts_init": 1794468902420290380,
+            "type": "OrderInitialized"
+          },
+          "params": null,
+          "position_id": null,
+          "strategy_id": "Probe-001",
+          "trader_id": "FUND-001",
+          "ts_init": 1794468902420300276,
+          "type": "SubmitOrder"
+        }
+      ]
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "authored_trade_present": true,
+          "known_fee_pnl_and_position": true,
+          "later_known_fee_applied": null,
+          "position_quantity_one": true,
+          "unknown_commission_null_preserved": false
+        },
+        "observed_outcome": "KNOWN_FEE_CORE_SUBCASE_PASS",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "OPEN",
+            "commission": "0.00 CNY",
+            "currency": "CNY",
+            "event_id": "52f11477-ade7-4d96-a118-791f5579f4b1",
+            "info": null,
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": true,
+            "strategy_id": "EXTERNAL",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794300001000000000,
+            "ts_init": 1794468902429409092,
+            "type": "OrderFilled",
+            "venue_order_id": "OPEN"
+          }
+        ],
+        "snapshot_is_stale": false
+      },
+      "case_input": {
+        "fee": "0",
+        "id": "recovery_control_0",
+        "knowledge": "KNOWN",
+        "route": "recovery"
+      },
+      "final_state": "Stopped",
+      "id": "recovery_control_0",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "c59c2375-805f-4230-a807-4bbcb604f38f",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902428545168,
+        "ts_init": 1794468902428545168
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {
+          "OPEN": [
+            {
+              "account_id": "FUNDCTP-A",
+              "avg_px": null,
+              "client_order_id": null,
+              "commission": "0.00 CNY",
+              "instrument_id": "I.FUNDCTP",
+              "last_px": "100",
+              "last_qty": "1",
+              "liquidity_side": "TAKER",
+              "order_side": "BUY",
+              "report_id": "52f11477-ade7-4d96-a118-791f5579f4b1",
+              "trade_id": "T1",
+              "ts_event": 1794300001000000000,
+              "ts_init": 1794300001000000000,
+              "type": "FillReport",
+              "venue_order_id": "OPEN",
+              "venue_position_id": "A-I-L"
+            }
+          ]
+        },
+        "lookback_start": null,
+        "order_reports": {
+          "OPEN": {
+            "account_id": "FUNDCTP-A",
+            "activation_price": null,
+            "avg_px": "100",
+            "cancel_reason": null,
+            "client_order_id": null,
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "expire_time": null,
+            "filled_qty": "1",
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_status": "FILLED",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "reduce_only": false,
+            "report_id": "cf19255f-6133-4a9b-918f-d2d2e7f02ba7",
+            "time_in_force": "DAY",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_accepted": 1794300001000000000,
+            "ts_init": 1794300001000000000,
+            "ts_last": 1794300001000000000,
+            "ts_triggered": null,
+            "type": "OrderStatusReport",
+            "venue_order_id": "OPEN",
+            "venue_position_id": "A-I-L"
+          }
+        },
+        "position_reports": {
+          "I.FUNDCTP": [
+            {
+              "account_id": "FUNDCTP-A",
+              "avg_px_open": "100",
+              "avg_px_open_precision": null,
+              "avg_px_open_reconciliation": "MATCH",
+              "instrument_id": "I.FUNDCTP",
+              "liquidation_price": null,
+              "position_side": "LONG",
+              "quantity": "1",
+              "report_id": "7b6b5d4e-6a24-4b32-bf52-d748362cc690",
+              "signed_decimal_qty": "1",
+              "ts_init": 1794300001000000000,
+              "ts_last": 1794300001000000000,
+              "type": "PositionStatusReport",
+              "venue_position_id": "A-I-L"
+            }
+          ]
+        },
+        "report_id": "0658aea9-fc68-4900-a66f-bdc914896f97",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "OPEN",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "d1b1edee-4a88-4087-b225-1df6dfbc984c",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": true,
+                  "reduce_only": false,
+                  "strategy_id": "EXTERNAL",
+                  "tags": [
+                    "VENUE"
+                  ],
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902429364574,
+                  "ts_init": 1794468902429364574,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "OPEN",
+                  "event_id": "66165d3c-4f45-4e1b-b802-ebfea1fee9ef",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": true,
+                  "strategy_id": "EXTERNAL",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794300001000000000,
+                  "ts_init": 1794468902429520980,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "OPEN"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "OPEN",
+                  "commission": "0.00 CNY",
+                  "currency": "CNY",
+                  "event_id": "52f11477-ade7-4d96-a118-791f5579f4b1",
+                  "info": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": true,
+                  "strategy_id": "EXTERNAL",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794300001000000000,
+                  "ts_init": 1794468902429409092,
+                  "type": "OrderFilled",
+                  "venue_order_id": "OPEN"
+                }
+              }
+            ],
+            "id": "OPEN",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "1000.00",
+        "portfolio_realized": "0.00",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "800.00 CNY",
+              "locked": "200.00 CNY",
+              "total": "1000.00 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "1000.00 CNY",
+          "event_id": "facce53d-7e92-4483-92b9-8d7c256a7adb",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "0.00 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "1000.00 CNY"
+          ],
+          "ts_event": 1794468902432895722,
+          "ts_init": 1794468902432895722,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {
+              "CNY": "0.00 CNY"
+            },
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "OPEN",
+                "commission": "0.00 CNY",
+                "currency": "CNY",
+                "event_id": "52f11477-ade7-4d96-a118-791f5579f4b1",
+                "info": null,
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": true,
+                "strategy_id": "EXTERNAL",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794300001000000000,
+                "ts_init": 1794468902429409092,
+                "type": "OrderFilled",
+                "venue_order_id": "OPEN"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "0.00 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "recovery",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "c59c2375-805f-4230-a807-4bbcb604f38f",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902428545168,
+            "ts_init": 1794468902428545168
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": null,
+            "commission": "0.00 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "52f11477-ade7-4d96-a118-791f5579f4b1",
+            "trade_id": "T1",
+            "ts_event": 1794300001000000000,
+            "ts_init": 1794300001000000000,
+            "type": "FillReport",
+            "venue_order_id": "OPEN",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "c59c2375-805f-4230-a807-4bbcb604f38f",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902428545168,
+            "ts_init": 1794468902428545168
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "c59c2375-805f-4230-a807-4bbcb604f38f",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902428545168,
+            "ts_init": 1794468902428545168
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": []
+    },
+    {
+      "assessment": {
+        "assertions": {
+          "authored_trade_present": true,
+          "known_fee_pnl_and_position": true,
+          "later_known_fee_applied": null,
+          "position_quantity_one": true,
+          "unknown_commission_null_preserved": false
+        },
+        "observed_outcome": "KNOWN_FEE_CORE_SUBCASE_PASS",
+        "order_fill_facts": [
+          {
+            "account_id": "FUNDCTP-A",
+            "client_order_id": "OPEN",
+            "commission": "2.50 CNY",
+            "currency": "CNY",
+            "event_id": "2c799310-7101-4bfa-a862-82748356582d",
+            "info": null,
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "position_id": "A-I-L",
+            "reconciliation": true,
+            "strategy_id": "EXTERNAL",
+            "trade_id": "T1",
+            "trader_id": "FUND-001",
+            "ts_event": 1794300001000000000,
+            "ts_init": 1794468902438297288,
+            "type": "OrderFilled",
+            "venue_order_id": "OPEN"
+          }
+        ],
+        "snapshot_is_stale": false
+      },
+      "case_input": {
+        "fee": "2.5",
+        "id": "recovery_control_2_5",
+        "knowledge": "KNOWN",
+        "route": "recovery"
+      },
+      "final_state": "Stopped",
+      "id": "recovery_control_2_5",
+      "input_account": {
+        "account_id": "FUNDCTP-A",
+        "account_type": "MARGIN",
+        "balances": [
+          {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        ],
+        "base_currency": "CNY",
+        "event_id": "d7334bf7-0bf5-40e5-b432-8d83151f3855",
+        "info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "is_reported": true,
+        "margins": [
+          {
+            "currency": "CNY",
+            "initial": "40.00 CNY",
+            "instrument_id": null,
+            "maintenance": "100.00 CNY"
+          }
+        ],
+        "ts_event": 1794468902437390762,
+        "ts_init": 1794468902437390762
+      },
+      "input_mass": {
+        "account_id": "FUNDCTP-A",
+        "client_id": "FUND-CLIENT",
+        "fill_reports": {
+          "OPEN": [
+            {
+              "account_id": "FUNDCTP-A",
+              "avg_px": null,
+              "client_order_id": null,
+              "commission": "2.50 CNY",
+              "instrument_id": "I.FUNDCTP",
+              "last_px": "100",
+              "last_qty": "1",
+              "liquidity_side": "TAKER",
+              "order_side": "BUY",
+              "report_id": "2c799310-7101-4bfa-a862-82748356582d",
+              "trade_id": "T1",
+              "ts_event": 1794300001000000000,
+              "ts_init": 1794300001000000000,
+              "type": "FillReport",
+              "venue_order_id": "OPEN",
+              "venue_position_id": "A-I-L"
+            }
+          ]
+        },
+        "lookback_start": null,
+        "order_reports": {
+          "OPEN": {
+            "account_id": "FUNDCTP-A",
+            "activation_price": null,
+            "avg_px": "100",
+            "cancel_reason": null,
+            "client_order_id": null,
+            "contingency_type": "NO_CONTINGENCY",
+            "display_qty": null,
+            "expire_time": null,
+            "filled_qty": "1",
+            "instrument_id": "I.FUNDCTP",
+            "limit_offset": null,
+            "linked_order_ids": null,
+            "order_list_id": null,
+            "order_side": "BUY",
+            "order_status": "FILLED",
+            "order_type": "LIMIT",
+            "parent_order_id": null,
+            "post_only": false,
+            "price": "100",
+            "quantity": "1",
+            "reduce_only": false,
+            "report_id": "bb637da5-d59d-4184-8f0d-66360c67415c",
+            "time_in_force": "DAY",
+            "trailing_offset": null,
+            "trailing_offset_type": "NO_TRAILING_OFFSET",
+            "trigger_price": null,
+            "trigger_type": "NO_TRIGGER",
+            "ts_accepted": 1794300001000000000,
+            "ts_init": 1794300001000000000,
+            "ts_last": 1794300001000000000,
+            "ts_triggered": null,
+            "type": "OrderStatusReport",
+            "venue_order_id": "OPEN",
+            "venue_position_id": "A-I-L"
+          }
+        },
+        "position_reports": {
+          "I.FUNDCTP": [
+            {
+              "account_id": "FUNDCTP-A",
+              "avg_px_open": "100",
+              "avg_px_open_precision": null,
+              "avg_px_open_reconciliation": "MATCH",
+              "instrument_id": "I.FUNDCTP",
+              "liquidation_price": null,
+              "position_side": "LONG",
+              "quantity": "1",
+              "report_id": "55ea0ab0-66d3-49b3-917f-fa627b6c4d26",
+              "signed_decimal_qty": "1",
+              "ts_init": 1794300001000000000,
+              "ts_last": 1794300001000000000,
+              "type": "PositionStatusReport",
+              "venue_position_id": "A-I-L"
+            }
+          ]
+        },
+        "report_id": "5c263ea3-e9c1-4dc5-b3d5-11840c03ccf6",
+        "reports_complete": true,
+        "ts_init": 1794300001000000000,
+        "type": "ExecutionMassStatus",
+        "venue": "FUNDCTP"
+      },
+      "kind": "fee",
+      "node_run": true,
+      "observed": {
+        "balances": {
+          "CNY": {
+            "currency": "CNY",
+            "free": "800.00 CNY",
+            "locked": "200.00 CNY",
+            "total": "1000.00 CNY"
+          }
+        },
+        "calculated_account_state": false,
+        "last_account_info": {
+          "ctp": {
+            "Available": "800",
+            "Balance": "1000",
+            "Commission": "0",
+            "CurrMargin": "100",
+            "CurrencyID": "CNY",
+            "FrozenCash": "0",
+            "FrozenCommission": "10",
+            "FrozenMargin": "40",
+            "PositionProfit": "0"
+          },
+          "fee_knowledge": "KNOWN",
+          "phase": "initial",
+          "projection": null
+        },
+        "margins": {
+          "account": {
+            "CNY": {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          },
+          "instrument": {}
+        },
+        "orders": [
+          {
+            "events": [
+              {
+                "Initialized": {
+                  "activation_price": null,
+                  "client_order_id": "OPEN",
+                  "contingency_type": "NO_CONTINGENCY",
+                  "display_qty": null,
+                  "emulation_trigger": "NO_TRIGGER",
+                  "event_id": "e048d548-cedb-45bb-b015-7b200bb0b54c",
+                  "exec_algorithm_id": null,
+                  "exec_algorithm_params": null,
+                  "exec_spawn_id": null,
+                  "expire_time": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "limit_offset": null,
+                  "linked_order_ids": null,
+                  "order_list_id": null,
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "parent_order_id": null,
+                  "post_only": false,
+                  "price": "100",
+                  "quantity": "1",
+                  "quote_quantity": false,
+                  "reconciliation": true,
+                  "reduce_only": false,
+                  "strategy_id": "EXTERNAL",
+                  "tags": [
+                    "VENUE"
+                  ],
+                  "time_in_force": "DAY",
+                  "trader_id": "FUND-001",
+                  "trailing_offset": null,
+                  "trailing_offset_type": "NO_TRAILING_OFFSET",
+                  "trigger_instrument_id": null,
+                  "trigger_price": null,
+                  "trigger_type": "NO_TRIGGER",
+                  "ts_event": 1794468902438270668,
+                  "ts_init": 1794468902438270668,
+                  "type": "OrderInitialized"
+                }
+              },
+              {
+                "Accepted": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "OPEN",
+                  "event_id": "182db774-1e84-43aa-92dd-63185485773f",
+                  "instrument_id": "I.FUNDCTP",
+                  "reconciliation": true,
+                  "strategy_id": "EXTERNAL",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794300001000000000,
+                  "ts_init": 1794468902438402900,
+                  "type": "OrderAccepted",
+                  "venue_order_id": "OPEN"
+                }
+              },
+              {
+                "Filled": {
+                  "account_id": "FUNDCTP-A",
+                  "client_order_id": "OPEN",
+                  "commission": "2.50 CNY",
+                  "currency": "CNY",
+                  "event_id": "2c799310-7101-4bfa-a862-82748356582d",
+                  "info": null,
+                  "instrument_id": "I.FUNDCTP",
+                  "last_px": "100",
+                  "last_qty": "1",
+                  "liquidity_side": "TAKER",
+                  "order_side": "BUY",
+                  "order_type": "LIMIT",
+                  "position_id": "A-I-L",
+                  "reconciliation": true,
+                  "strategy_id": "EXTERNAL",
+                  "trade_id": "T1",
+                  "trader_id": "FUND-001",
+                  "ts_event": 1794300001000000000,
+                  "ts_init": 1794468902438297288,
+                  "type": "OrderFilled",
+                  "venue_order_id": "OPEN"
+                }
+              }
+            ],
+            "id": "OPEN",
+            "status": "FILLED"
+          }
+        ],
+        "portfolio_equity": "1000.00",
+        "portfolio_realized": "-2.50",
+        "portfolio_snapshot": {
+          "account_id": "FUNDCTP-A",
+          "account_type": "MARGIN",
+          "balances": [
+            {
+              "currency": "CNY",
+              "free": "800.00 CNY",
+              "locked": "200.00 CNY",
+              "total": "1000.00 CNY"
+            }
+          ],
+          "base_currency": "CNY",
+          "base_currency_equity": "1000.00 CNY",
+          "event_id": "a63bc685-521c-44b3-82c0-51b43d95b4e2",
+          "is_stale": false,
+          "margins": [
+            {
+              "currency": "CNY",
+              "initial": "40.00 CNY",
+              "instrument_id": null,
+              "maintenance": "100.00 CNY"
+            }
+          ],
+          "realized_pnls": [
+            "-2.50 CNY"
+          ],
+          "stale_currencies": [],
+          "stale_instruments": [],
+          "total_equity": [
+            "1000.00 CNY"
+          ],
+          "ts_event": 1794468902441369051,
+          "ts_init": 1794468902441369051,
+          "unpriced_instruments": [],
+          "unrealized_pnls": [
+            "0.00 CNY"
+          ]
+        },
+        "portfolio_unrealized": "0.00",
+        "positions": [
+          {
+            "commissions": {
+              "CNY": "2.50 CNY"
+            },
+            "events": [
+              {
+                "account_id": "FUNDCTP-A",
+                "client_order_id": "OPEN",
+                "commission": "2.50 CNY",
+                "currency": "CNY",
+                "event_id": "2c799310-7101-4bfa-a862-82748356582d",
+                "info": null,
+                "instrument_id": "I.FUNDCTP",
+                "last_px": "100",
+                "last_qty": "1",
+                "liquidity_side": "TAKER",
+                "order_side": "BUY",
+                "order_type": "LIMIT",
+                "position_id": "A-I-L",
+                "reconciliation": true,
+                "strategy_id": "EXTERNAL",
+                "trade_id": "T1",
+                "trader_id": "FUND-001",
+                "ts_event": 1794300001000000000,
+                "ts_init": 1794468902438297288,
+                "type": "OrderFilled",
+                "venue_order_id": "OPEN"
+              }
+            ],
+            "id": "A-I-L",
+            "quantity": "1",
+            "realized_pnl": "-2.50 CNY",
+            "side": "LONG"
+          }
+        ]
+      },
+      "route": "recovery",
+      "run_error": null,
+      "startup_strategy_started": true,
+      "strategy_events": [
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "d7334bf7-0bf5-40e5-b432-8d83151f3855",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902437390762,
+            "ts_init": 1794468902437390762
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "avg_px": null,
+            "client_order_id": null,
+            "commission": "2.50 CNY",
+            "instrument_id": "I.FUNDCTP",
+            "last_px": "100",
+            "last_qty": "1",
+            "liquidity_side": "TAKER",
+            "order_side": "BUY",
+            "report_id": "2c799310-7101-4bfa-a862-82748356582d",
+            "trade_id": "T1",
+            "ts_event": 1794300001000000000,
+            "ts_init": 1794300001000000000,
+            "type": "FillReport",
+            "venue_order_id": "OPEN",
+            "venue_position_id": "A-I-L"
+          },
+          "kind": "core_raw_fill_report"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "d7334bf7-0bf5-40e5-b432-8d83151f3855",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902437390762,
+            "ts_init": 1794468902437390762
+          },
+          "kind": "account_event"
+        },
+        {
+          "event": {
+            "account_id": "FUNDCTP-A",
+            "account_type": "MARGIN",
+            "balances": [
+              {
+                "currency": "CNY",
+                "free": "800.00 CNY",
+                "locked": "200.00 CNY",
+                "total": "1000.00 CNY"
+              }
+            ],
+            "base_currency": "CNY",
+            "event_id": "d7334bf7-0bf5-40e5-b432-8d83151f3855",
+            "info": {
+              "ctp": {
+                "Available": "800",
+                "Balance": "1000",
+                "Commission": "0",
+                "CurrMargin": "100",
+                "CurrencyID": "CNY",
+                "FrozenCash": "0",
+                "FrozenCommission": "10",
+                "FrozenMargin": "40",
+                "PositionProfit": "0"
+              },
+              "fee_knowledge": "KNOWN",
+              "phase": "initial",
+              "projection": null
+            },
+            "is_reported": true,
+            "margins": [
+              {
+                "currency": "CNY",
+                "initial": "40.00 CNY",
+                "instrument_id": null,
+                "maintenance": "100.00 CNY"
+              }
+            ],
+            "ts_event": 1794468902437390762,
+            "ts_init": 1794468902437390762
+          },
+          "kind": "account_event"
+        }
+      ],
+      "transport_commands": []
+    }
+  ],
+  "file_sha256": {
+    "Cargo.toml": "f659e765991292e88f8855df03fc4c741c05a848ec89c51d0fe34dca1259f3b4",
+    "Cargo.lock": "d99d29a28ac9d470ba4f581cdead9e2a0144e106484fba5b9dcaa7517727f21e",
+    "tools/semantic-probe/Cargo.toml": "a29690f41bf8d25ac6872816aabb976d5bfa87057d7687654f2cce7952a4ee93",
+    "tools/semantic-probe/Cargo.lock": "7ca191b2ae214597daa70894f5c60287fc0fd2633ea30ba72c9a3ee4427ae42f",
+    "tools/semantic-probe/src/main.rs": "2b504d4cdc2e18912e6b69d21657c140c14a2d38dd28845a3f65a04b2eed20b3",
+    "tools/semantic-probe/src/bin/funds-fees.rs": "08c38f7b904a03c51369d49c78df309cb3c17214203d84d8380d5656f250323e",
+    "docs/validation/fixtures/fee-correction.json": "c1fa701bc78add4c3bff51358e4a89162c27c83af03d643b791f57e54b5edaa0",
+    "tools/semantic-probe/FEE-CORRECTION.md": "d05981b81b72ef581a611ef4643c753ea68b7b0fb1ea92fd5af9fb8b9f69b22a",
+    "target/debug/funds-fees": "1f533aa5361f5c201ea0700b8272f6ea40090f13ff5e24294348d96054fe9414",
+    "target/validation/fee-correction.json": "1e2ba79b5618a782e0dddb690194734dedcf775553ec32a33f1811a82be95477",
+    "target/validation/fee-correction.log": "63615e435220693378551411a86e91f966d1cdcbd46e7cf132c71052db82572c",
+    "target/validation/funds-fees-regression.json": "359ff4d3e1684e4509dacd4b26bf6ac6fc9e817752e4580885eb85f14cefabce",
+    "target/validation/funds-fees-regression.log": "c8dccbe2834d045913c754425528e4f0a5324bb3946b9273ddbd88e67b2d6413"
+  }
+}

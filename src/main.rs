@@ -1,5 +1,5 @@
 //! Out-of-tree, pure-Rust Nautilus client factory registration smoke test.
-//! Source-reviewed against upstream 4fe0e3c3; NOT YET cargo-checked or run.
+//! Compiled and run against upstream 4fe0e3c3; see docs/validation/results/g0-registration.md.
 //! It tests registration only, NOT actual client construction or event delivery.
 use std::{any::Any, cell::RefCell, rc::Rc};
 

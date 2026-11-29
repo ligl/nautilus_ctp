@@ -1,0 +1,62 @@
+# Consumed by tools/tts-probe; transport evidence only, not a Nautilus adapter.
+schema_version = 1
+environment_id = "tts-7x24"
+role = "primary_online_testing"
+readiness = "FRONTS_CONNECTED_LOGIN_AND_BUSINESS_PENDING"
+account_available_reported_by_user = true
+platform = "linux-x86_64"
+timezone = "Asia/Shanghai"
+
+[binding]
+package = "ctp2rs"
+revision = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9"
+default_features = false
+features = ["v1alpha1", "openctp", "ctp_v6_7_11"]
+build_status = "PASS_ISOLATED_TTS_PROBE"
+
+[sdk]
+version = "6.7.11"
+source_url = "http://openctp.cn/download/CTPAPI/TTS/tts_6.7.11.zip"
+archive_sha256 = "f9d4aec4aa3b3d1ec9f0587d37a447f6bfe4158745226279cc078257faa3a6ee"
+raw_include_dir = "target/test-environments/tts/6.7.11/include"
+utf8_build_include_dir = "target/test-environments/tts/6.7.11/build-include"
+md_library = "target/test-environments/tts/6.7.11/lib/thostmduserapi_se.so"
+md_sha256 = "c81a6fdb0c70110190fa6a64d138c0fcb13c33cca076a3dde9f479af6c45a887"
+trader_library = "target/test-environments/tts/6.7.11/lib/thosttraderapi_se.so"
+trader_sha256 = "6f4b31f178be5433d12deb8533f9cb3876f5429e8bbd76ed0d4e64fadb1486ad"
+md_version_observed = "openctp-tts v6.7.11"
+trader_version_observed = "openctp-tts v6.7.11"
+
+[connection]
+source_url = "http://openctp.cn/Trading.html"
+source_date = "2026-11-11"
+md_front = "tcp://trading.openctp.cn:30011"
+trader_front = "tcp://trading.openctp.cn:30001"
+broker_id_published = "9999"
+front_addresses_verified_by_connection = true
+service_window = "supplier_advertised_7x24_except_nightly_settlement_pause"
+production_mode = false
+production_mode_status = "EXPLICIT_TTS_SIMULATION_MODE"
+# The supplier's interface table says ReqUserLogin BrokerID need not be filled;
+# retain the published environment value pending an actual login test.
+
+[credentials]
+user_id_env = "CTP_TTS_USER_ID"
+password_env = "CTP_TTS_PASSWORD"
+terminal_authentication = "SUPPLIER_REPORTS_UNCONDITIONAL_SUCCESS_NOT_CTP_AUTH_EVIDENCE"
+
+[state]
+root = "target/test-environment-state/tts-7x24"
+namespace_rule = "environment/account_alias/run_id; isolate from SimNow"
+
+[execution]
+scope = "connect_and_read_only_queries"
+login_enabled = true
+orders_enabled = false
+
+[verification]
+native_library_loading = "PASS"
+header_layout_and_full_abi = "NOT_RUN"
+front_connectivity = "PASS_CONNECT_ONLY_2026_11_11"
+authentication = "NOT_RUN"
+business_semantics = "NOT_RUN"

@@ -1,0 +1,415 @@
+{
+  "id": "NODE-LIFECYCLE-001",
+  "date_local": "2026-11-11",
+  "timezone": "Asia/Shanghai",
+  "scope": "public_live_node_lifecycle_and_real_tts_prelogin_failure_cleanup",
+  "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "binding_revision": "2bad971d48d30ee5923f75e82f39dd58b8fe0af9",
+  "sdk": "TTS 6.7.11",
+  "platform": "linux-x86_64",
+  "rust_version": "1.99.1",
+  "results": {
+    "cargo_check": "PASS",
+    "cargo_build": "PASS",
+    "fixture_normal_runs": 2,
+    "fixture_failure_runs": 1,
+    "native_prelogin_guard": "PASS",
+    "g1_01_overall": "NOT_RUN",
+    "ctp_business_compatibility": "UNVERIFIED",
+    "probe_refactor_unit_tests_passed": 2,
+    "missing_credentials_cli": "PASS_REJECTED_EXIT_1_BEFORE_API_CREATION",
+    "format_check": "PASS"
+  },
+  "fixture_results": [
+    {
+      "assertions": "PASS",
+      "business_ready": false,
+      "ctp_business_compatibility": "UNVERIFIED",
+      "events": [
+        {
+          "domain": "MD",
+          "kind": "created"
+        },
+        {
+          "domain": "Trader",
+          "kind": "created"
+        },
+        {
+          "domain": "MD",
+          "kind": "started"
+        },
+        {
+          "domain": "Trader",
+          "kind": "started"
+        },
+        {
+          "domain": "MD",
+          "kind": "connect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "connected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connected"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "MD",
+          "kind": "stopped"
+        },
+        {
+          "domain": "Trader",
+          "kind": "stopped"
+        },
+        {
+          "domain": "MD",
+          "kind": "disposed"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disposed"
+        }
+      ],
+      "final_state": "Stopped",
+      "label": "Lifecycle-A",
+      "mode": "Fixture",
+      "native_run_dir": null,
+      "order_transport_implemented": false,
+      "reconciliation_enabled": false,
+      "running_after_start": true,
+      "start_error": null
+    },
+    {
+      "assertions": "PASS",
+      "business_ready": false,
+      "ctp_business_compatibility": "UNVERIFIED",
+      "events": [
+        {
+          "domain": "MD",
+          "kind": "created"
+        },
+        {
+          "domain": "Trader",
+          "kind": "created"
+        },
+        {
+          "domain": "MD",
+          "kind": "started"
+        },
+        {
+          "domain": "Trader",
+          "kind": "started"
+        },
+        {
+          "domain": "MD",
+          "kind": "connect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "connected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connected"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "MD",
+          "kind": "stopped"
+        },
+        {
+          "domain": "Trader",
+          "kind": "stopped"
+        },
+        {
+          "domain": "MD",
+          "kind": "disposed"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disposed"
+        }
+      ],
+      "final_state": "Stopped",
+      "label": "Lifecycle-B",
+      "mode": "Fixture",
+      "native_run_dir": null,
+      "order_transport_implemented": false,
+      "reconciliation_enabled": false,
+      "running_after_start": true,
+      "start_error": null
+    },
+    {
+      "assertions": "PASS",
+      "business_ready": false,
+      "ctp_business_compatibility": "UNVERIFIED",
+      "events": [
+        {
+          "domain": "MD",
+          "kind": "created"
+        },
+        {
+          "domain": "Trader",
+          "kind": "created"
+        },
+        {
+          "domain": "MD",
+          "kind": "started"
+        },
+        {
+          "domain": "Trader",
+          "kind": "started"
+        },
+        {
+          "domain": "MD",
+          "kind": "connect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "connected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "initialization_failed_injected"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "MD",
+          "kind": "stopped"
+        },
+        {
+          "domain": "Trader",
+          "kind": "stopped"
+        },
+        {
+          "domain": "MD",
+          "kind": "disposed"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disposed"
+        }
+      ],
+      "final_state": "Stopped",
+      "label": "Lifecycle-Failure",
+      "mode": "FixtureExecFailure",
+      "native_run_dir": null,
+      "order_transport_implemented": false,
+      "reconciliation_enabled": true,
+      "running_after_start": false,
+      "start_error": "Failed to connect execution clients: CTP-PROBE-TRADER"
+    }
+  ],
+  "native_results": [
+    {
+      "assertions": "PASS",
+      "business_ready": false,
+      "ctp_business_compatibility": "UNVERIFIED",
+      "events": [
+        {
+          "domain": "MD",
+          "kind": "created"
+        },
+        {
+          "domain": "Trader",
+          "kind": "created"
+        },
+        {
+          "domain": "MD",
+          "kind": "started"
+        },
+        {
+          "domain": "Trader",
+          "kind": "started"
+        },
+        {
+          "domain": "MD",
+          "kind": "connect_requested"
+        },
+        {
+          "callback": {
+            "data": null,
+            "domain": "MD",
+            "error_id": null,
+            "is_last": null,
+            "kind": "front_connected",
+            "received_ns": "1794388879537792455",
+            "request_id": null
+          },
+          "source": "native_sdk"
+        },
+        {
+          "domain": "MD",
+          "kind": "connected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connect_requested"
+        },
+        {
+          "callback": {
+            "data": null,
+            "domain": "Trader",
+            "error_id": null,
+            "is_last": null,
+            "kind": "front_connected",
+            "received_ns": "1794388879571022409",
+            "request_id": null
+          },
+          "source": "native_sdk"
+        },
+        {
+          "domain": "Trader",
+          "kind": "connected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "mass_status_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "MD",
+          "kind": "native_api_released"
+        },
+        {
+          "domain": "MD",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnect_requested"
+        },
+        {
+          "domain": "Trader",
+          "kind": "native_api_released"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disconnected"
+        },
+        {
+          "domain": "MD",
+          "kind": "stopped"
+        },
+        {
+          "domain": "Trader",
+          "kind": "stopped"
+        },
+        {
+          "domain": "MD",
+          "kind": "disposed"
+        },
+        {
+          "domain": "Trader",
+          "kind": "disposed"
+        }
+      ],
+      "final_state": "Stopped",
+      "label": "TTS-Fronts",
+      "mode": "TtsFronts",
+      "native_run_dir": "target/test-environment-state/tts-7x24/node-1794388879485058235-381373",
+      "order_transport_implemented": false,
+      "reconciliation_enabled": true,
+      "running_after_start": false,
+      "start_error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: Trader login, account and query coverage not established"
+    }
+  ],
+  "dependency_checks": {
+    "nautilus_packages_one_revision": 14,
+    "ctp2rs_packages_one_revision": 1,
+    "pyo3_in_resolved_dependency_tree": false,
+    "root_manifest_and_lock_unchanged": true
+  },
+  "file_sha256": {
+    "Cargo.toml": "f659e765991292e88f8855df03fc4c741c05a848ec89c51d0fe34dca1259f3b4",
+    "Cargo.lock": "d99d29a28ac9d470ba4f581cdead9e2a0144e106484fba5b9dcaa7517727f21e",
+    "tools/tts-node/Cargo.toml": "f8d6bfa6de2961760baddae5100b47dbcc8e4e814d7d253307a1f19ed21e1669",
+    "tools/tts-node/Cargo.lock": "39b47c29aefd746c8ca70ceb2301653520a29477ff4645f5b13ea7667ceabcc4",
+    "tools/tts-node/src/main.rs": "7e260dc7b787a013d531e56602f02dcab0c9d53afcf3152adadfd29621638faa",
+    "tools/tts-probe/Cargo.toml": "08dcf019d7a0ec5db2ffffd188faf34f41e9fc07867f0544a5b8daddb362e4dc",
+    "tools/tts-probe/Cargo.lock": "f140283f2fb05b39013b0f985bdb2d2ecb7b006a8fa399279ba63492b1fcf7ff",
+    "tools/tts-probe/src/main.rs": "f1c1ede4ac36d3e70dbf06b2c2dcda0b1a526da33e25b9ab248739eb8d612c02",
+    "tools/tts-probe/src/lib.rs": "4fd3e11224dddf54510498c253a728804304de98bb9085667ef676ca6a020de0",
+    "target/debug/nautilus-ctp-tts-node": "b42211b646a947df4e0f0a692aa286df2f8275fbc7bf050593638d21c2a50e91",
+    "target/validation/tts-node-build.log": "d38f8323575af4fa77a82583ba51260c7757c81cc36110e6d4a6c0cec1c8df57",
+    "target/validation/tts-node-link.log": "d69ae7427dabb23b9f79fd8a776244e23521406fc17c1885d91992f241a2e873",
+    "target/validation/tts-node-features.log": "8dfc8679de6643ef50ce052f3093b6747d2e81d431ccc73c75cca204b7c5e0aa",
+    "target/validation/node-lifecycle.json": "c78388ed5e891c394152b7e1356dd3a4f1645663c94d1dcd9b66d2734a66aa29",
+    "target/validation/node-lifecycle.log": "16eeb66d7e551c65595a224f5218122daa1d9efceb3e44201899d3f62e26f8ab",
+    "target/validation/tts-node-fronts.log": "8946604c62c9d8a0a9737cb048efad48a150ff99d5915d148ae9895e9daf3f05",
+    "target/validation/tts-probe-refactor-tests.log": "d501c00ef1c46bc44d68f39c9867d891ed816c0b4238e932b82987791b0eda07",
+    "target/validation/tts-probe-refactor-link.log": "c1090e088a40a4ccdbbc6a0c03689f3df8bf27dca230dbc955b782550619a863",
+    "target/validation/tts-probe-refactor-missing-credentials.log": "53f1d5b61d3617ececa729b4cf7d29e93564c5f7f4fe2efea07e4450ba3561b4",
+    "target/test-environment-state/tts-7x24/node-1794388879485058235-381373/node-result.json": "546a23597de8b7edd7395c683e4f83f527de64269537ecc99f61716873cb2c3c",
+    "config/test-environments/tts-7x24.example.toml": "2fe9cf797913649a7b8180ecc7ae41b1f81d0a9fc68e8db9ec2137708c6ed80b"
+  },
+  "limits": [
+    "Fixture success disables reconciliation and has no account, instrument or strategy",
+    "Native failure is an explicit adapter RECOVERY_REQUIRED propagated by Core, not automatic CTP semantic validation",
+    "No authentication, login, queries, subscriptions, settlement confirmation, submit or cancel API calls",
+    "No position/account/fill/strategy/event-loop business assertions",
+    "No full callback shutdown race, ABI, resource leak or restart persistence validation"
+  ]
+}

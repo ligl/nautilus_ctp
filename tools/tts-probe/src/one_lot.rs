@@ -1,0 +1,1237 @@
+//! Bounded TTS smoke for the original callbacks of an open, a resting close, and its cancel.
+use super::*;
+
+#[path = "rollover.rs"]
+mod rollover;
+
+const SYMBOL: &str = "rb2701";
+const EXCHANGE: &str = "SHFE";
+const MAX_PARTIAL_LOTS: i32 = 12;
+
+struct Test<'a> {
+    md: &'a MdApi,
+    trader: TraderConnection,
+    collector: &'a mut Collector,
+    login: &'a Login,
+    session: Value,
+    submitted: &'a mut usize,
+    next_ref: u64,
+    bridge_commands: Option<Receiver<String>>,
+    bridge_failed: bool,
+    crash_dir: Option<PathBuf>,
+    recovered_client: Option<String>,
+}
+
+struct Snapshot {
+    positions: Vec<Value>,
+    details: Vec<Value>,
+    orders: Vec<Value>,
+    trades: Vec<Value>,
+    accounts: Vec<Value>,
+}
+
+fn publish_checkpoint(dir: &Path, name: &str, body: &Value) -> Result<()> {
+    let pending = dir.join(format!("{name}.pending"));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&pending)?;
+    serde_json::to_writer(&mut file, body)?;
+    file.sync_all()?;
+    fs::rename(pending, dir.join(name))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn await_checkpoint(dir: &Path, name: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if dir.join(name).is_file() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    false
+}
+
+impl Test<'_> {
+    fn query_rows(&mut self, kind: &str, id: i32, code: i32) -> Result<Vec<Value>> {
+        ensure!(code == 0, "{kind} request {id} returned {code}");
+        let mut rows = Vec::new();
+        self.collector.wait(kind, |event| {
+            if event["domain"] == "Trader" && event["request_id"] == id && event["kind"] == kind {
+                if !event["data"].is_null() {
+                    rows.push(event["data"].clone());
+                }
+                event["is_last"] == true
+            } else {
+                false
+            }
+        })?;
+        Ok(rows)
+    }
+
+    fn snapshot(&mut self, base: i32) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
+        self.snapshot_with(base, |_| Ok(()))
+    }
+
+    fn snapshot_with(
+        &mut self,
+        base: i32,
+        after_position: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>)> {
+        let snapshot = self.complete_snapshot(base, after_position)?;
+        Ok((snapshot.positions, snapshot.orders, snapshot.trades))
+    }
+
+    fn complete_snapshot(
+        &mut self,
+        base: i32,
+        after_position: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Snapshot> {
+        macro_rules! query {
+            ($kind:literal, $id:expr, $ty:ident, $method:ident) => {{
+                std::thread::sleep(Duration::from_millis(1100));
+                let mut req = $ty::default();
+                put(&mut req.BrokerID, &self.login.broker, "BrokerID")?;
+                put(&mut req.InvestorID, &self.login.user, "InvestorID")?;
+                let code = self.trader.api.$method(&mut req, $id);
+                self.query_rows($kind, $id, code)?
+            }};
+        }
+        let positions = query!(
+            "position",
+            base,
+            CThostFtdcQryInvestorPositionField,
+            req_qry_investor_position
+        );
+        after_position(self)?;
+        let details = query!(
+            "position_detail",
+            base + 1,
+            CThostFtdcQryInvestorPositionDetailField,
+            req_qry_investor_position_detail
+        );
+        let orders = query!("order", base + 2, CThostFtdcQryOrderField, req_qry_order);
+        let trades = query!("trade", base + 3, CThostFtdcQryTradeField, req_qry_trade);
+        let accounts = query!(
+            "account",
+            base + 4,
+            CThostFtdcQryTradingAccountField,
+            req_qry_trading_account
+        );
+        Ok(Snapshot {
+            positions,
+            details,
+            orders,
+            trades,
+            accounts,
+        })
+    }
+
+    fn retry_after_cancel(
+        &mut self,
+        original: &Value,
+        reference: &str,
+        canceled: &mut bool,
+    ) -> Result<()> {
+        let revision = self.collector.execution_epoch();
+        let (positions, orders, _) = self.snapshot_with(130, |test| {
+            let terminal = test.cancel(71, reference, Some(original))?;
+            *canceled = terminal["OrderStatus"] == "5";
+            ensure!(
+                *canceled && terminal["OrderSysID"] == original["OrderSysID"],
+                "Original close not canceled during query"
+            );
+            Ok(())
+        })?;
+        let original_order = |row: &Value| {
+            row["OrderSysID"] == original["OrderSysID"]
+                && row["SessionID"] == original["SessionID"]
+                && row["FrontID"] == original["FrontID"]
+        };
+        ensure!(
+            self.collector.execution_epoch() > revision
+                && today_long(&positions)? == 1
+                && positions.iter().any(|row| row["ShortFrozen"] == 1)
+                && orders.iter().all(terminal)
+                && orders
+                    .iter()
+                    .any(|row| original_order(row) && row["OrderStatus"] == "5"),
+            "Expected an execution update and conflicting frozen quantity across native query streams"
+        );
+        self.collector.record(&json!({"kind":"test_recovery_batch_rejected","request_id":130,
+            "received_ns":now_ns().to_string(),"data":{"reason":"EXECUTION_ACTIVITY_AND_FROZEN_ORDER_MISMATCH"}}))?;
+        let revision = self.collector.execution_epoch();
+        let (positions, orders, trades) = self.snapshot(140)?;
+        ensure!(
+            today_long(&positions)? == 1
+                && positions
+                    .iter()
+                    .all(|row| row["ShortFrozen"] == 0 && row["LongFrozen"] == 0)
+                && orders.iter().all(terminal)
+                && orders
+                    .iter()
+                    .any(|row| original_order(row) && row["OrderStatus"] == "5")
+                && trades.iter().all(|row| !same_ref(row, reference))
+                && self.collector.can_publish_execution(revision),
+            "Fresh native query batch did not reconcile the canceled close and restored availability"
+        );
+        self.collector.record(&json!({"kind":"test_recovery_batch_accepted","request_id":140,
+            "received_ns":now_ns().to_string(),"data":{"available_today":1,"active_close_remaining":0}}))?;
+        Ok(())
+    }
+
+    fn flatten(&mut self) -> Result<String> {
+        let quote = self.quote()?;
+        let bid = price(&quote, "BidPrice1")?;
+        let limit =
+            price(&quote, "LowerLimitPrice").map_or(bid - 2.0, |floor| (bid - 2.0).max(floor));
+        ensure!(limit <= bid, "Lower limit above best bid");
+        let reference = self.submit(100, b'1' as i8, b'3' as i8, limit)?;
+        match self.wait_order(&reference, true) {
+            Ok(row) => ensure!(
+                row["OrderStatus"] == "0",
+                "CloseToday did not fully execute"
+            ),
+            Err(error) => {
+                let cleanup = self.cancel(101, &reference, None);
+                return Err(error.context(format!(
+                    "Flattening order cancel attempt completed: {}",
+                    cleanup.is_ok()
+                )));
+            }
+        }
+        Ok(reference)
+    }
+
+    fn retry_after_fill(&mut self) -> Result<String> {
+        let revision = self.collector.execution_epoch();
+        let mut close = None;
+        let (positions, orders, trades) = self.snapshot_with(130, |test| {
+            close = Some(test.flatten()?);
+            Ok(())
+        })?;
+        let close = close.context("Missing closing order")?;
+        ensure!(
+            today_long(&positions)? == 1
+                && positions.iter().all(|r| r["ShortFrozen"] == 0)
+                && orders.iter().all(terminal)
+                && real_fill(&trades, &close, "3")
+                && self.collector.execution_epoch() > revision,
+            "Expected conflicting native inventory and closing trade during query"
+        );
+        self.collector.record(&json!({"kind":"test_recovery_batch_rejected","request_id":130,
+            "received_ns":now_ns().to_string(),"data":{"reason":"EXECUTION_ACTIVITY_AND_POSITION_TRADE_MISMATCH"}}))?;
+        let revision = self.collector.execution_epoch();
+        let (positions, orders, trades) = self.snapshot(140)?;
+        ensure!(
+            today_long(&positions)? == 0
+                && orders.iter().all(terminal)
+                && real_fill(&trades, &close, "3")
+                && self.collector.can_publish_execution(revision),
+            "Fresh native query batch did not reconcile the closing fill"
+        );
+        self.collector.record(&json!({"kind":"test_recovery_batch_accepted","request_id":140,
+            "received_ns":now_ns().to_string(),"data":{"available_today":0,"active_close_remaining":0,
+                "execution_epoch":revision}}))?;
+        Ok(close)
+    }
+
+    fn quote(&mut self) -> Result<Value> {
+        self.quote_matching(Duration::from_secs(25), |_| true)
+    }
+
+    fn quote_matching(
+        &mut self,
+        timeout: Duration,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) -> Result<Value> {
+        let mut quote = None;
+        self.collector.wait_for("rb2701 quote", timeout, |e| {
+            if e["domain"] == "MD"
+                && e["kind"] == "quote_snapshot"
+                && e["data"]["InstrumentID"] == SYMBOL
+                && matches(&e["data"])
+            {
+                quote = Some(e["data"].clone());
+            }
+            quote.is_some()
+        })?;
+        quote.context("Missing quote")
+    }
+
+    fn command(&mut self, id: i32, expected: Value) -> Result<Option<String>> {
+        if self.bridge_commands.is_none() {
+            return Ok(None);
+        }
+        let checked = (|| -> Result<String> {
+            self.collector
+                .record(&json!({"kind":"command_required","request_id":id,
+                "received_ns":now_ns().to_string(),"data":expected}))?;
+            let raw = self
+                .bridge_commands
+                .as_ref()
+                .context("Missing protocol input")?
+                .recv_timeout(Duration::from_secs(9))
+                .context("Nautilus command timed out")?;
+            let message: Value = serde_json::from_str(&raw)?;
+            ensure!(
+                message["request_id"] == id && message["order"] == expected,
+                "Nautilus command did not match the bounded native phase"
+            );
+            if id == 71
+                && let Some(client) = &self.recovered_client
+            {
+                ensure!(
+                    message["client_order_id"] == client.as_str(),
+                    "Wrong recovered client order"
+                );
+            }
+            Ok(message["client_order_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Missing Nautilus order identity")?
+                .to_owned())
+        })();
+        match checked {
+            Ok(id) => Ok(Some(id)),
+            Err(error) => {
+                self.bridge_failed = true;
+                self.bridge_commands = None;
+                self.collector.bridge = false;
+                if matches!(id, 71 | 100) {
+                    // Only cancellation and one-lot flatten can continue as bounded cleanup.
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    fn submit(&mut self, id: i32, direction: i8, offset: i8, price: f64) -> Result<String> {
+        self.submit_quantity(id, direction, offset, price, 1)
+    }
+
+    fn submit_quantity(
+        &mut self,
+        id: i32,
+        direction: i8,
+        offset: i8,
+        price: f64,
+        quantity: i32,
+    ) -> Result<String> {
+        ensure!(price.is_finite() && price > 0.0, "Invalid test limit price");
+        ensure!(
+            (1..=MAX_PARTIAL_LOTS).contains(&quantity),
+            "Bounded simulated volume exceeded"
+        );
+        let ctp_intent = json!({"operation":"insert","side":char::from(direction as u8),
+            "offset":char::from(offset as u8),"price":price,"quantity":quantity});
+        let client_order = self.command(id, ctp_intent)?;
+        self.next_ref = self.next_ref.checked_add(1).context("OrderRef overflow")?;
+        let reference = self.next_ref.to_string();
+        let mut order = CThostFtdcInputOrderField::default();
+        put(&mut order.BrokerID, &self.login.broker, "BrokerID")?;
+        put(&mut order.InvestorID, &self.login.user, "InvestorID")?;
+        put(&mut order.UserID, &self.login.user, "UserID")?;
+        put(&mut order.InstrumentID, SYMBOL, "InstrumentID")?;
+        put(&mut order.ExchangeID, EXCHANGE, "ExchangeID")?;
+        put(&mut order.OrderRef, &reference, "OrderRef")?;
+        order.OrderPriceType = b'2' as i8; // Limit
+        order.Direction = direction;
+        order.CombOffsetFlag[0] = offset;
+        order.CombHedgeFlag[0] = b'1' as i8; // Speculation
+        order.LimitPrice = price;
+        order.VolumeTotalOriginal = quantity;
+        order.TimeCondition = b'3' as i8; // Good for day, with explicit cleanup below
+        order.VolumeCondition = b'1' as i8; // Any volume
+        order.MinVolume = 1;
+        order.ContingentCondition = b'1' as i8; // Immediately
+        order.ForceCloseReason = b'0' as i8;
+        order.RequestID = id;
+        let sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
+            "data":{"InstrumentID":SYMBOL,"ExchangeID":EXCHANGE,"OrderRef":reference,
+                "Direction":char::from(direction as u8),"CombOffsetFlag":char::from(offset as u8),
+                "VolumeTotalOriginal":quantity,"LimitPrice":price,"nautilus_client_order_id":client_order,
+                "TradingDay":self.session["TradingDay"],"FrontID":self.session["FrontID"],
+                "SessionID":self.session["SessionID"]}});
+        if id == 70
+            && let Some(dir) = &self.crash_dir
+        {
+            publish_checkpoint(dir, "intent.json", &sending)?;
+        }
+        self.collector.record(&sending)?;
+        let code = self.trader.api.req_order_insert(&mut order, id);
+        ensure!(code == 0, "SDK order insert {id} returned {code}");
+        *self.submitted += 1;
+        Ok(reference)
+    }
+
+    fn wait_order(&mut self, reference: &str, terminal_only: bool) -> Result<Value> {
+        let mut observed = None;
+        self.collector
+            .wait_for("one-lot order update", Duration::from_secs(14), |event| {
+                if event["kind"] == "order_update" && same_ref(&event["data"], reference) {
+                    let row = &event["data"];
+                    if terminal(row) || (!terminal_only && row["OrderStatus"] == "3") {
+                        observed = Some(row.clone());
+                    }
+                }
+                observed.is_some()
+            })?;
+        observed.context("Missing requested order")
+    }
+
+    fn cancel(&mut self, id: i32, reference: &str, row: Option<&Value>) -> Result<Value> {
+        let client_order = if id == 71 {
+            self.command(
+                id,
+                json!({"operation":"cancel","venue_order_id":row.and_then(|r|r["OrderSysID"].as_str()).map(str::trim)}),
+            )?
+        } else {
+            None
+        };
+        let mut request = CThostFtdcInputOrderActionField::default();
+        put(&mut request.BrokerID, &self.login.broker, "BrokerID")?;
+        put(&mut request.InvestorID, &self.login.user, "InvestorID")?;
+        put(&mut request.UserID, &self.login.user, "UserID")?;
+        put(&mut request.InstrumentID, SYMBOL, "InstrumentID")?;
+        put(&mut request.ExchangeID, EXCHANGE, "ExchangeID")?;
+        put(&mut request.OrderRef, reference, "OrderRef")?;
+        if let Some(order_sys_id) = row
+            .and_then(|r| r["OrderSysID"].as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            put(&mut request.OrderSysID, order_sys_id, "OrderSysID")?;
+        }
+        let order_session = row.unwrap_or(&self.session);
+        request.FrontID = i32::try_from(
+            order_session["FrontID"]
+                .as_i64()
+                .context("Missing order FrontID")?,
+        )?;
+        request.SessionID = i32::try_from(
+            order_session["SessionID"]
+                .as_i64()
+                .context("Missing order SessionID")?,
+        )?;
+        request.OrderActionRef = id;
+        request.RequestID = id;
+        request.ActionFlag = b'0' as i8; // Delete
+        self.collector.record(
+            &json!({"kind":"test_cancel","request_id":id,"received_ns":now_ns().to_string(),
+            "data":{"OrderRef":reference,"FrontID":request.FrontID,"SessionID":request.SessionID,
+                "OrderSysID":row.map(|r| &r["OrderSysID"]),
+                "current_session":self.session["SessionID"],"nautilus_client_order_id":client_order}}),
+        )?;
+        let code = self.trader.api.req_order_action(&mut request, id);
+        ensure!(code == 0, "SDK cancel {id} returned {code}");
+        self.wait_order(reference, true)
+    }
+
+    fn replace_trader(&mut self, next: TraderConnection) -> Result<()> {
+        next.api.init();
+        self.collector.wait("replacement Trader connect", |event| {
+            event["domain"] == "Trader" && event["kind"] == "front_connected"
+        })?;
+        let mut req = CThostFtdcReqUserLoginField::default();
+        put(&mut req.BrokerID, &self.login.broker, "BrokerID")?;
+        put(&mut req.UserID, &self.login.user, "UserID")?;
+        put(&mut req.Password, &self.login.password, "Password")?;
+        let accepted = next.api.req_user_login(&mut req, 120);
+        req.Password.fill(0);
+        ensure!(accepted == 0, "Replacement Trader login request failed");
+        let mut session = Value::Null;
+        self.collector.wait("replacement Trader login", |event| {
+            let done = login_completed(event, "Trader", 120);
+            if done {
+                session = event["data"].clone();
+            }
+            done
+        })?;
+        let distinct = session["SessionID"] != self.session["SessionID"]
+            || session["FrontID"] != self.session["FrontID"];
+        let same_day = session["TradingDay"] == self.session["TradingDay"];
+        let next_ref = session["MaxOrderRef"]
+            .as_str()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        let original_session = std::mem::replace(&mut self.session, session);
+        drop(std::mem::replace(&mut self.trader, next));
+        if let Some(next_ref) = next_ref {
+            self.next_ref = self.next_ref.max(next_ref);
+        }
+        self.collector.record(&json!({
+            "kind":"test_trader_released",
+            "received_ns":now_ns().to_string(),
+            "data":{
+                "old_front":original_session["FrontID"],"old_session":original_session["SessionID"],
+                "new_front":self.session["FrontID"],"new_session":self.session["SessionID"],
+            },
+        }))?;
+        ensure!(
+            distinct && same_day,
+            "Expected distinct Trader session on the same trading day"
+        );
+        Ok(())
+    }
+
+    fn resume(&mut self, dir: &Path) -> Result<()> {
+        let intent: Value = serde_json::from_slice(&fs::read(dir.join("intent.json"))?)?;
+        let intent = &intent["data"];
+        let revision = self.collector.execution_epoch();
+        let snapshot = self.complete_snapshot(130, |_| Ok(()))?;
+        if env::var("CTP_BRIDGE_CLOSE_BEFORE_ACK").as_deref() == Ok("1")
+            && snapshot.orders.iter().all(terminal)
+            && today_long(&snapshot.positions)? == 0
+        {
+            ensure!(
+                self.collector.can_publish_execution(revision),
+                "Execution changed during the terminal restart snapshot"
+            );
+            return self.publish_resume(dir, intent, &snapshot, Some(now_ns().to_string()));
+        }
+        let active: Vec<_> = snapshot
+            .orders
+            .iter()
+            .filter(|row| !terminal(row))
+            .collect();
+        let [original] = active.as_slice() else {
+            bail!("Cold restart requires exactly one active order");
+        };
+        let reference = intent["OrderRef"]
+            .as_str()
+            .context("No original order reference")?;
+        let system = original["OrderSysID"].as_str().unwrap_or_default().trim();
+        ensure!(
+            [
+                "TradingDay",
+                "FrontID",
+                "SessionID",
+                "OrderRef",
+                "ExchangeID",
+                "InstrumentID",
+                "Direction",
+                "CombOffsetFlag",
+                "VolumeTotalOriginal"
+            ]
+            .iter()
+            .all(|field| intent[field] == original[field])
+                && original["TradingDay"] == self.session["TradingDay"]
+                && original["SessionID"] != self.session["SessionID"]
+                && original["InstrumentID"] == SYMBOL
+                && original["ExchangeID"] == EXCHANGE
+                && original["Direction"] == "1"
+                && original["CombOffsetFlag"] == "3"
+                && original["OrderStatus"] == "3"
+                && original["VolumeTotal"] == 1
+                && original["VolumeTraded"] == 0
+                && !system.is_empty()
+                && original["LimitPrice"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    == intent["LimitPrice"].as_f64()
+                && today_long(&snapshot.positions)? == 1
+                && snapshot
+                    .positions
+                    .iter()
+                    .map(|row| row["ShortFrozen"].as_i64())
+                    .sum::<Option<i64>>()
+                    == Some(1)
+                && snapshot.positions.iter().all(|row| row["LongFrozen"] == 0)
+                && snapshot
+                    .trades
+                    .iter()
+                    .all(|row| row["OrderSysID"].as_str().map(str::trim) != Some(system))
+                && self.collector.can_publish_execution(revision),
+            "Cold broker snapshot did not prove the same order and frozen today lot"
+        );
+        let client = intent["nautilus_client_order_id"]
+            .as_str()
+            .context("No original client id")?;
+        self.recovered_client = Some(client.to_owned());
+        for order in &snapshot.orders {
+            if let Some(reference) = order["OrderRef"]
+                .as_str()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+            {
+                self.next_ref = self.next_ref.max(reference);
+            }
+        }
+        ensure!(
+            self.md.subscribe_market_data(&[SYMBOL]) == 0,
+            "Quote subscription request failed"
+        );
+        let expected_working = env::var("CTP_BRIDGE_CLOSE_BEFORE_ACK").as_deref() != Ok("1");
+        if expected_working {
+            self.publish_resume(dir, original, &snapshot, None)?;
+        } else {
+            self.bridge_commands = None;
+            self.collector.bridge = false;
+        }
+        let canceled = self.cancel(71, reference, Some(original))?;
+        ensure!(
+            canceled["OrderStatus"] == "5" && canceled["OrderSysID"] == original["OrderSysID"],
+            "Cold restart did not cancel the same order"
+        );
+        let (after_cancel, orders, _) = self.snapshot(90)?;
+        ensure!(
+            today_long(&after_cancel)? == 1
+                && orders.iter().all(terminal)
+                && after_cancel
+                    .iter()
+                    .all(|row| row["ShortFrozen"] == 0 && row["LongFrozen"] == 0),
+            "Canceled order did not release the original freeze"
+        );
+        let flatten = self.flatten()?;
+        let (finished, orders, trades) = self.snapshot(110)?;
+        ensure!(
+            today_long(&finished)? == 0
+                && orders.iter().all(terminal)
+                && real_fill(&trades, &flatten, "3"),
+            "Cold restart did not verify flat cleanup"
+        );
+        ensure!(
+            expected_working && !self.bridge_failed,
+            "Cold restart needed native safety fallback"
+        );
+        Ok(())
+    }
+
+    fn publish_resume(
+        &self,
+        dir: &Path,
+        original: &Value,
+        snapshot: &Snapshot,
+        capture_completed_ns: Option<String>,
+    ) -> Result<()> {
+        publish_checkpoint(
+            dir,
+            "fresh-query.json",
+            &json!({
+                "old_session":original["SessionID"],"new_login":self.session,
+                "position":snapshot.positions,"orders":snapshot.orders,
+                "position_detail":snapshot.details,"trades":snapshot.trades,
+                "account_count":snapshot.accounts.len(),
+                "fill_capture_completed_ns":capture_completed_ns,
+            }),
+        )
+    }
+
+    fn partial_close(&mut self, replacement: TraderConnection) -> Result<()> {
+        let target = match env::var("CTP_PARTIAL_LOTS") {
+            Ok(raw) => raw.parse::<i32>().context("Invalid CTP_PARTIAL_LOTS")?,
+            Err(env::VarError::NotPresent) => 4,
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            (2..=MAX_PARTIAL_LOTS).contains(&target),
+            "Partial test requires 2–12 simulated lots"
+        );
+        let bound = u64::try_from(target)?;
+        let require_thin_bid = env::var("CTP_PARTIAL_REQUIRE_THIN_BID").as_deref() == Ok("1");
+        let quote = self.quote()?;
+        let ask = price(&quote, "AskPrice1")?;
+        let limit =
+            price(&quote, "UpperLimitPrice").map_or(ask + 2.0, |ceiling| (ask + 2.0).min(ceiling));
+        ensure!(limit >= ask, "Invalid opening limit");
+        let open = self.submit_quantity(50, b'0' as i8, b'0' as i8, limit, target)?;
+        let scope = (|| -> Result<()> {
+            self.wait_order(&open, true)?;
+            let (opened, orders, _) = self.snapshot(60)?;
+            let quantity = today_long(&opened)?;
+            ensure!(
+                quantity <= bound && orders.iter().all(terminal),
+                "Unresolved opening order"
+            );
+            if quantity < 2 {
+                return Ok(());
+            }
+            let quote = self.quote_matching(Duration::from_secs(35), |quote| {
+                !require_thin_bid
+                    || quote["BidVolume1"]
+                        .as_u64()
+                        .is_some_and(|bid| bid > 0 && bid < quantity)
+            });
+            let quote = match quote {
+                Ok(quote) => quote,
+                Err(error)
+                    if require_thin_bid && error.to_string() == "Timeout during rb2701 quote" =>
+                {
+                    self.collector.record(&json!({
+                        "kind":"test_partial_observation","request_id":70,"received_ns":now_ns().to_string(),
+                        "data":{"partial_observed":false,"reason":"THIN_BID_NOT_SEEN","original":quantity},
+                    }))?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let bid = price(&quote, "BidPrice1")?;
+            self.collector.record(&json!({
+                "kind":"test_partial_quote","request_id":70,"received_ns":now_ns().to_string(),
+                "data":{"bid":bid,"bid_lots":quote["BidVolume1"],"target_lots":quantity},
+            }))?;
+            let reference =
+                self.submit_quantity(70, b'1' as i8, b'3' as i8, bid, i32::try_from(quantity)?)?;
+            let mut order = None;
+            let result = self.collector.wait_for(
+                "initial result of the bounded close",
+                Duration::from_secs(12),
+                |event| {
+                    if event["kind"] == "order_update" && same_ref(&event["data"], &reference) {
+                        let row = &event["data"];
+                        if terminal(row) || row["OrderStatus"] == "1" {
+                            order = Some(row.clone());
+                        }
+                    }
+                    order.is_some()
+                },
+            );
+            if let Some(observed) = &order
+                && observed["OrderStatus"] == "1"
+            {
+                let mut req = CThostFtdcQryInvestorPositionField::default();
+                put(&mut req.BrokerID, &self.login.broker, "BrokerID")?;
+                put(&mut req.InvestorID, &self.login.user, "InvestorID")?;
+                let code = self.trader.api.req_qry_investor_position(&mut req, 80);
+                let positions = self.query_rows("position", 80, code)?;
+                self.replace_trader(replacement)?;
+                let epoch = self.collector.execution_epoch();
+                let snapshot = self.complete_snapshot(130, |_| Ok(()))?;
+                let active: Vec<_> = snapshot
+                    .orders
+                    .iter()
+                    .filter(|row| !terminal(row))
+                    .collect();
+                let observed_inventory = today_long(&positions)?;
+                let replacement_inventory = today_long(&snapshot.positions)?;
+                let frozen: Vec<_> = snapshot
+                    .positions
+                    .iter()
+                    .map(|r| r["ShortFrozen"].clone())
+                    .collect();
+                self.collector.record(&json!({
+                    "kind":"test_partial_observation","request_id":130,"received_ns":now_ns().to_string(),
+                    "data":{"partial_observed":true,"portion":observed["VolumeTraded"],
+                        "original":quantity,"remainder":observed["VolumeTotal"],"old_position":observed_inventory,
+                        "new_position":replacement_inventory,"native_short_frozen":frozen,
+                        "same_order_still_partial":matches!(active.as_slice(),[row]
+                            if row["OrderSysID"]==observed["OrderSysID"] && row["SessionID"]==observed["SessionID"]
+                            && row["OrderStatus"]=="1" && row["VolumeTraded"]==observed["VolumeTraded"]
+                            && row["VolumeTotal"]==observed["VolumeTotal"]),
+                        "execution_epoch_unchanged":self.collector.can_publish_execution(epoch)}}))?;
+            } else {
+                self.collector.record(&json!({
+                    "kind":"test_partial_observation","request_id":70,"received_ns":now_ns().to_string(),
+                    "data":{"partial_observed":false,"terminal_status":order.as_ref().map(|o| &o["OrderStatus"]),
+                        "callback_arrived":result.is_ok(),"original":quantity}}))?;
+            }
+            Ok(())
+        })();
+        let (positions, orders, _) = self.snapshot(90)?;
+        for order in orders.iter().filter(|r| !terminal(r)) {
+            ensure!(
+                orders.iter().filter(|r| !terminal(r)).count() == 1
+                    && order["InstrumentID"] == SYMBOL
+                    && order["ExchangeID"] == EXCHANGE
+                    && orders.iter().any(|row| same_ref(row, &open))
+                    && order["OrderRef"]
+                        .as_str()
+                        .and_then(|r| r.trim().parse::<u64>().ok())
+                        .is_some_and(|r| r == self.next_ref),
+                "Refusing cleanup of another active order"
+            );
+            let reference = order["OrderRef"]
+                .as_str()
+                .context("Missing cleanup reference")?
+                .trim();
+            self.cancel(91, reference, Some(order))?;
+        }
+        let mut remaining = today_long(&positions)?;
+        for attempt in 0..3 {
+            // Recheck before sending anything after a cancellation or a marketable close.
+            let (positions, orders, _) = self.snapshot(140 + attempt * 10)?;
+            remaining = today_long(&positions)?;
+            ensure!(
+                remaining <= bound && orders.iter().all(terminal),
+                "Unexpected exposure during cleanup"
+            );
+            if remaining == 0 {
+                break;
+            }
+            let quote = self.quote()?;
+            let bid = price(&quote, "BidPrice1")?;
+            let limit =
+                price(&quote, "LowerLimitPrice").map_or(bid - 2.0, |floor| (bid - 2.0).max(floor));
+            ensure!(limit <= bid, "Invalid cleanup limit");
+            let reference = self.submit_quantity(
+                100 + attempt * 2,
+                b'1' as i8,
+                b'3' as i8,
+                limit,
+                i32::try_from(remaining)?,
+            )?;
+            if self.wait_order(&reference, true).is_err() {
+                self.cancel(101 + attempt * 2, &reference, None)?;
+            }
+        }
+        let (positions, orders, _) = self.snapshot(180)?;
+        ensure!(
+            today_long(&positions)? == 0 && orders.iter().all(terminal),
+            "Native test remained open after bounded cleanup (prior quantity {remaining})"
+        );
+        scope
+    }
+    fn yesterday_offset_control(&mut self) -> Result<()> {
+        let flag = match env::var("CTP_CONTROL_CLOSE_OFFSET").as_deref() {
+            Ok("4") | Err(env::VarError::NotPresent) => b'4',
+            Ok("1") => b'1',
+            _ => bail!("Expected CTP_CONTROL_CLOSE_OFFSET=4 or 1"),
+        };
+        let quote = self.quote()?;
+        let ask = price(&quote, "AskPrice1")?;
+        let opening =
+            price(&quote, "UpperLimitPrice").map_or(ask + 2.0, |max| (ask + 2.0).min(max));
+        ensure!(opening >= ask, "Invalid opening limit");
+        let open = self.submit(50, b'0' as i8, b'0' as i8, opening)?;
+        if let Err(error) = self.wait_order(&open, true) {
+            let cancellation = self.cancel(51, &open, None);
+            return Err(error.context(format!(
+                "Opening cleanup cancellation completed: {}",
+                cancellation.is_ok()
+            )));
+        }
+        let outcome = self.try_yesterday_offset(flag, &open);
+        let (remaining, orders, _) = self.snapshot(90)?;
+        ensure!(
+            orders.iter().all(terminal),
+            "Unknown order still active during yesterday control cleanup"
+        );
+        if today_long(&remaining)? == 1 {
+            self.flatten()?;
+        }
+        let (flat, orders, _) = self.snapshot(110)?;
+        ensure!(
+            today_long(&flat)? == 0 && orders.iter().all(terminal),
+            "Yesterday offset control cleanup left an open position or active order"
+        );
+        outcome
+    }
+
+    fn try_yesterday_offset(&mut self, flag: u8, open: &str) -> Result<()> {
+        let before = self.complete_snapshot(60, |_| Ok(()))?;
+        ensure!(
+            today_long(&before.positions)? == 1
+                && before
+                    .positions
+                    .iter()
+                    .all(|p| p["YdPosition"] == 0 && p["ShortFrozen"] == 0)
+                && before.orders.iter().all(terminal)
+                && real_fill(&before.trades, open, "0"),
+            "Wrong-bucket control needs one confirmed unfrozen today lot and no yesterday lots"
+        );
+        let live_details: Vec<_> = before.details.iter().filter(|d| d["Volume"] != 0).collect();
+        let [detail] = live_details.as_slice() else {
+            bail!("Expected a single live opening detail");
+        };
+        ensure!(
+            detail["OpenDate"] == self.session["TradingDay"]
+                && detail["Volume"] == 1
+                && before
+                    .trades
+                    .iter()
+                    .any(|t| same_ref(t, open) && t["TradeID"] == detail["TradeID"]),
+            "Opening detail is not the current simulated trade"
+        );
+        let quote = self.quote()?;
+        let bid = price(&quote, "BidPrice1")?;
+        let limit =
+            price(&quote, "LowerLimitPrice").map_or(bid - 2.0, |lower| (bid - 2.0).max(lower));
+        ensure!(limit <= bid, "Invalid closing limit");
+        let reference = self.submit(70, b'1' as i8, flag as i8, limit)?;
+        self.collector.observed_rejection = Some((70, reference.clone()));
+        let mut rejection = None;
+        let mut callback = None;
+        let observed =
+            self.collector
+                .wait_for("wrong-bucket outcome", Duration::from_secs(8), |e| {
+                    if matches!(e["kind"].as_str(), Some("insert_response" | "insert_error"))
+                        && e["request_id"] == 70
+                        && let Some(code) = e["error_id"].as_i64().filter(|code| *code != 0)
+                    {
+                        rejection = Some(code);
+                    }
+                    if e["kind"] == "order_update"
+                        && same_ref(&e["data"], &reference)
+                        && terminal(&e["data"])
+                    {
+                        callback = Some(e["data"]["OrderStatus"].clone());
+                    }
+                    rejection.is_some() || callback.is_some()
+                });
+        match observed {
+            Err(error) if error.to_string() != "Timeout during wrong-bucket outcome" => {
+                return Err(error);
+            }
+            _ => {}
+        }
+        let snapshot = self.complete_snapshot(80, |_| Ok(()))?;
+        let quantity = today_long(&snapshot.positions)?;
+        let orders: Vec<_> = snapshot
+            .orders
+            .iter()
+            .filter(|row| same_ref(row, &reference))
+            .collect();
+        let fills: Vec<_> = snapshot
+            .trades
+            .iter()
+            .filter(|row| same_ref(row, &reference))
+            .collect();
+        ensure!(
+            quantity <= 1
+                && orders.len() <= 1
+                && fills.len() <= 1
+                && snapshot
+                    .orders
+                    .iter()
+                    .all(|row| terminal(row) || same_ref(row, &reference)),
+            "Unexpected order or inventory during wrong-bucket control"
+        );
+        let disposition = if let Some(order) = orders.iter().copied().find(|order| !terminal(order))
+        {
+            self.cancel(71, &reference, Some(order))?;
+            "WORKING_ORDER_CANCELED"
+        } else if matches!(fills.as_slice(), [fill] if fill["Volume"]==1) {
+            ensure!(
+                quantity == 0 && rejection.is_none(),
+                "Unexpected inventory or rejection for a filled wrong-bucket order"
+            );
+            "WRONG_BUCKET_FILLED"
+        } else if rejection.is_some() {
+            ensure!(
+                quantity == 1 && fills.is_empty(),
+                "Rejected order changed position"
+            );
+            "REJECTED"
+        } else {
+            ensure!(
+                quantity == 1 && fills.is_empty(),
+                "Missing actual close execution"
+            );
+            "NO_DEFINITIVE_REJECTION"
+        };
+        self.collector.record(&json!({"kind":"test_yesterday_offset","request_id":70,
+            "received_ns":now_ns().to_string(),
+            "data":{"requested_offset":char::from(flag),"disposition":disposition,"error_id":rejection,
+                "order_callback_status":callback, "queried_order_status":orders.first().map(|o|&o["OrderStatus"]),
+                "queried_trade_offset":fills.first().map(|f|&f["OffsetFlag"]),"today_after_attempt":quantity,
+                "trading_day":self.session["TradingDay"]}}))
+    }
+}
+
+fn same_ref(row: &Value, reference: &str) -> bool {
+    row["InstrumentID"] == SYMBOL
+        && row["OrderRef"]
+            .as_str()
+            .is_some_and(|r| r.trim() == reference)
+}
+
+fn terminal(row: &Value) -> bool {
+    matches!(row["OrderStatus"].as_str(), Some("0" | "2" | "4" | "5"))
+        || row["OrderSubmitStatus"] == "4"
+}
+
+fn today_long(positions: &[Value]) -> Result<u64> {
+    let mut actual = 0;
+    for position in positions {
+        let size = position["Position"]
+            .as_u64()
+            .context("Missing position size")?;
+        if size == 0 {
+            continue;
+        }
+        ensure!(
+            position["InstrumentID"] == SYMBOL
+                && position["ExchangeID"] == EXCHANGE
+                && position["PosiDirection"] == "2"
+                && position["HedgeFlag"] == "1"
+                && position["TodayPosition"].as_u64() == Some(size),
+            "Unexpected position outside the test's long today inventory"
+        );
+        actual += size;
+    }
+    Ok(actual)
+}
+
+fn price(quote: &Value, name: &str) -> Result<f64> {
+    let price = quote[name]
+        .as_str()
+        .context("Missing quote price")?
+        .parse::<f64>()?;
+    ensure!(
+        price.is_finite() && (0.0..100_000_000.0).contains(&price) && price > 0.0,
+        "Invalid quote {name}"
+    );
+    Ok(price)
+}
+
+fn real_fill(trades: &[Value], reference: &str, offset: &str) -> bool {
+    let matched: Vec<_> = trades.iter().filter(|t| same_ref(t, reference)).collect();
+    matches!(matched.as_slice(), [t] if t["OffsetFlag"] == offset && t["Volume"] == 1)
+}
+
+pub(super) fn run(
+    md: &MdApi,
+    trader: TraderConnection,
+    collector: &mut Collector,
+    login: &Login,
+    session: Value,
+    submitted: &mut usize,
+    mut replacement: Option<TraderConnection>,
+    mode: &str,
+    crash_dir: Option<&Path>,
+) -> Result<()> {
+    let next_ref = session["MaxOrderRef"]
+        .as_str()
+        .context("Missing MaxOrderRef")?
+        .trim();
+    let next_ref = if next_ref.is_empty() {
+        0
+    } else {
+        next_ref.parse()?
+    };
+    let bridge_commands = matches!(mode, "--strategy-bridge-test" | "--strategy-bridge-restart")
+        .then(|| {
+            use std::io::BufRead;
+            let (tx, rx) = mpsc::sync_channel(2);
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
+    let mut test = Test {
+        md,
+        trader,
+        collector,
+        login,
+        session,
+        submitted,
+        next_ref,
+        bridge_commands,
+        bridge_failed: false,
+        crash_dir: crash_dir.map(Path::to_path_buf),
+        recovered_client: None,
+    };
+    if mode == "--strategy-bridge-restart" {
+        let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")
+            .map(PathBuf::from)
+            .context("Missing bounded restart directory")?;
+        return test.resume(&dir);
+    }
+    if mode == "--rollover-resume" {
+        return rollover::resume(&mut test, &rollover::directory()?);
+    }
+    let (before, orders, _) = test.snapshot(40)?;
+    ensure!(
+        today_long(&before)? == 0 && orders.iter().all(terminal),
+        "Test requires a flat account with no active orders"
+    );
+    for order in &orders {
+        if let Some(reference) = order["OrderRef"]
+            .as_str()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        {
+            test.next_ref = test.next_ref.max(reference);
+        }
+    }
+    let mut req = CThostFtdcQryInstrumentField::default();
+    put(&mut req.InstrumentID, SYMBOL, "InstrumentID")?;
+    std::thread::sleep(Duration::from_millis(1100));
+    let code = test.trader.api.req_qry_instrument(&mut req, 45);
+    let rows = test.query_rows("instrument", 45, code)?;
+    let selected: Vec<_> = rows
+        .iter()
+        .filter(|r| r["InstrumentID"] == SYMBOL)
+        .collect();
+    ensure!(
+        matches!(selected.as_slice(), [i] if i["ExchangeID"] == EXCHANGE && i["ProductClass"] == "1"
+        && i["PriceTick"] == "1"),
+        "Expected one SHFE futures definition with a 1 yuan tick"
+    );
+    ensure!(
+        test.md.subscribe_market_data(&[SYMBOL]) == 0,
+        "Quote subscription request failed"
+    );
+    if mode == "--rollover-open" {
+        return rollover::open(&mut test, &rollover::directory()?);
+    }
+    if mode == "--yesterday-offset-control" {
+        return test.yesterday_offset_control();
+    }
+    if mode == "--partial-close-test" {
+        return test
+            .partial_close(replacement.context("Missing replacement Trader for partial close")?);
+    }
+
+    let quote = test.quote()?;
+    let ask = price(&quote, "AskPrice1")?;
+    let open_price =
+        price(&quote, "UpperLimitPrice").map_or(ask + 2.0, |limit| (ask + 2.0).min(limit));
+    ensure!(open_price >= ask, "Upper limit below best ask");
+    let open = test.submit(50, b'0' as i8, b'0' as i8, open_price)?;
+    if let Err(error) = test.wait_order(&open, true) {
+        let cleanup = test.cancel(51, &open, None);
+        return Err(error.context(format!(
+            "Opening order cancel attempt completed: {}",
+            cleanup.is_ok()
+        )));
+    }
+    let (opened, _, trades) = test.snapshot(60)?;
+    ensure!(
+        today_long(&opened)? == 1 && real_fill(&trades, &open, "0"),
+        "Opening trade and one-lot today position did not reconcile"
+    );
+
+    let freeze_result = (|| -> Result<()> {
+        let quote = test.quote()?;
+        let close_before_ack =
+            crash_dir.is_some() && env::var("CTP_BRIDGE_CLOSE_BEFORE_ACK").as_deref() == Ok("1");
+        let limit = if close_before_ack {
+            let bid = price(&quote, "BidPrice1")?;
+            let limit =
+                price(&quote, "LowerLimitPrice").map_or(bid - 2.0, |floor| (bid - 2.0).max(floor));
+            ensure!(limit <= bid, "Lower limit above best bid");
+            limit
+        } else {
+            let ask = price(&quote, "AskPrice1")?;
+            let limit = price(&quote, "UpperLimitPrice")
+                .map_or(ask + 30.0, |floor| (ask + 30.0).min(floor));
+            ensure!(limit > ask, "No valid resting sell price above best ask");
+            limit
+        };
+        let revision_before_send = test.collector.execution_epoch();
+        let close = test.submit(70, b'1' as i8, b'3' as i8, limit)?;
+        // After the outbound intent is fsynced, withhold broker ACK from the old Core.
+        if crash_dir.is_some() {
+            test.collector.bridge = false;
+        }
+        if close_before_ack && let Some(dir) = crash_dir {
+            let delta = test.collector.execution_epoch() - revision_before_send;
+            publish_checkpoint(
+                dir,
+                "broker-has-order.json",
+                &json!({
+                    "order_ref":close,"sdk_insert_return_code":0,"execution_callbacks_at_local_return":delta,
+                    "received_ns":now_ns().to_string(),
+                }),
+            )?;
+            test.bridge_commands = None;
+            await_checkpoint(dir, "controller-killed", Duration::from_secs(10));
+        }
+        let observed = test.wait_order(&close, false);
+        let mut canceled_in_query = false;
+        let check = (|| -> Result<()> {
+            ensure!(
+                observed.as_ref().is_ok_and(|r| r["OrderStatus"] == "3"),
+                "No resting close acknowledged"
+            );
+            if let Some(dir) = crash_dir {
+                test.bridge_commands = None;
+                publish_checkpoint(dir, "broker-has-order.json", &json!({"order_ref":close}))?;
+                ensure!(
+                    await_checkpoint(dir, "controller-killed", Duration::from_secs(10)),
+                    "Controller crash handshake timed out; cleaning up natively"
+                );
+            }
+            let (position, orders, _) = test.snapshot(80)?;
+            ensure!(
+                today_long(&position)? == 1
+                    && orders
+                        .iter()
+                        .any(|r| same_ref(r, &close) && r["OrderStatus"] == "3"),
+                "No observed active close with matching inventory"
+            );
+            if mode != "--working-close-fill-retry"
+                && let Some(replacement) = replacement.take()
+            {
+                let original = observed.as_ref().expect("working order verified");
+                test.replace_trader(replacement)?;
+                if mode == "--working-close-query-retry" {
+                    return test.retry_after_cancel(original, &close, &mut canceled_in_query);
+                }
+                let (recovered_positions, recovered_orders, recovered_trades) =
+                    test.snapshot(130)?;
+                let active: Vec<_> = recovered_orders
+                    .iter()
+                    .filter(|row| !terminal(row))
+                    .collect();
+                ensure!(
+                    matches!(active.as_slice(), [row] if *row == original
+                        && row["CombOffsetFlag"] == "3" && row["VolumeTotal"] == 1)
+                        && today_long(&recovered_positions)? == 1
+                        && recovered_positions == position
+                        && recovered_trades.iter().all(|row| !same_ref(row, &close)),
+                    "Replacement query could not reconcile original resting CloseToday"
+                );
+                if let Some(dir) = crash_dir {
+                    publish_checkpoint(
+                        dir,
+                        "fresh-query.json",
+                        &json!({
+                            "old_session":original["SessionID"],"new_login":test.session,
+                            "position":recovered_positions,"orders":recovered_orders,
+                        }),
+                    )?;
+                    ensure!(
+                        await_checkpoint(dir, "recovery-finished", Duration::from_secs(15)),
+                        "Recovery node did not finish before native cleanup deadline"
+                    );
+                }
+            }
+            Ok(())
+        })();
+        if !canceled_in_query && !observed.as_ref().is_ok_and(terminal) {
+            let canceled = test.cancel(71, &close, observed.as_ref().ok())?;
+            ensure!(
+                canceled["OrderStatus"] == "5",
+                "Resting close did not finish as Canceled"
+            );
+        }
+        check
+    })();
+
+    let (after_cancel, orders, _) = test.snapshot(90)?;
+    ensure!(
+        orders.iter().all(terminal),
+        "An order remains active; refusing another submission"
+    );
+    if today_long(&after_cancel)? == 1 {
+        let flatten = if mode == "--working-close-fill-retry" && freeze_result.is_ok() {
+            test.replace_trader(replacement.context("Missing replacement Trader for fill test")?)?;
+            test.retry_after_fill()?
+        } else {
+            test.flatten()?
+        };
+        let (finished, orders, trades) = test.snapshot(110)?;
+        ensure!(
+            today_long(&finished)? == 0
+                && orders.iter().all(terminal)
+                && real_fill(&trades, &flatten, "3"),
+            "Cleanup did not verify a flat account with a CloseToday trade"
+        );
+    }
+    freeze_result?;
+    ensure!(
+        !test.bridge_failed,
+        "Strategy-command chain failed and native bounded cleanup ran"
+    );
+    if crash_dir.is_none() {
+        println!("TTS one-lot open, resting CloseToday, cancel and flat cleanup verified");
+    }
+    Ok(())
+}

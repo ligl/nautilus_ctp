@@ -1,0 +1,88 @@
+{
+  "case": "CTP-REMAINING-041",
+  "date": "2026-11-29",
+  "nautilus_commit": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "online_carry": {
+    "tts": "BLOCKED_NEW_TRADER_DAY",
+    "tts_trading_day": "20261129",
+    "today": 1,
+    "yesterday": 0,
+    "same_opening_trade": true,
+    "tts_events": "target/test-environment-state/tts-7x24/run-1795936301515004708-5/events.jsonl",
+    "tts_sha256": "2dd86c063465fd017da039f8951fb40a80f60202e856c7945f02e0dcc1b5f472",
+    "simnow": "BLOCKED_CONNECTION",
+    "simnow_events": "target/test-environment-state/simnow/run-1795936301722655689-5/events.jsonl",
+    "simnow_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "per_fill_fee": {
+    "localctp": "MATCHED_AFTER_SETTLEMENT",
+    "local_events": "target/validation/final-localctp.ZGGezL/events.jsonl",
+    "local_events_sha256": "13c4bdcbdd18cc8052ce42f26e516a2d1173622f9f24d6fc662e0a5827e20ce5",
+    "settlement_fragments": 15,
+    "settlement_bytes": 7431,
+    "sequence_numbers": [
+      0
+    ],
+    "statement_sha256": "748d30413d6b030ff00f8bb91b6a79d3f58cef5cc446e355626b04b469c5cd29",
+    "trade_id": "1795936379099",
+    "trading_day": "20250408",
+    "exchange": "SHFE",
+    "instrument": "rb2510",
+    "fee_cny": "1.00",
+    "remote": "NO_AUTHORITATIVE_PER_TRADE_SAMPLE",
+    "tts_previous_settlement_content_rows": 0
+  },
+  "market": {
+    "official_hours_source": "https://www.shfe.com.cn/services/calenderandholidays/tradinghours/",
+    "night_business_day_under_shfe_calendar": "20261127",
+    "tts_night": {
+      "path": "target/test-environment-state/tts-7x24/run-1795795818164786935-3/events.jsonl",
+      "sha256": "51706668f6b38e8ef02c89219dfd239b86f9e63fdd085ab2cf88bb683cf5872d",
+      "capture_received_ns": "1795795825321148688",
+      "action_day": "20261126",
+      "market_trading_day": "20261126",
+      "time": "22:40:47",
+      "millis": 500,
+      "cumulative_volume": 253168
+    },
+    "simnow_night": {
+      "path": "target/test-environment-state/simnow/run-1795876318348931767-2/events.jsonl",
+      "sha256": "7e826865710ccb92e4f2af331a44879a52231983d9b5ca0287c19f829ced740a",
+      "capture_received_ns": "1795876327738664893",
+      "action_day": "20261126",
+      "market_trading_day": "20261127",
+      "time": "22:39:57",
+      "millis": 500,
+      "cumulative_volume": 694078
+    },
+    "tts_morning": {
+      "path": "target/test-environment-state/tts-7x24/run-1795936301515004708-5/events.jsonl",
+      "sha256": "2dd86c063465fd017da039f8951fb40a80f60202e856c7945f02e0dcc1b5f472",
+      "capture_received_ns": "1795936309871013526",
+      "action_day": "20261127",
+      "market_trading_day": "20261127",
+      "time": "11:30:00",
+      "millis": 500,
+      "cumulative_volume": 493098
+    },
+    "tts_afternoon": {
+      "path": "target/test-environment-state/tts-7x24/run-1795856971591411919-3/events.jsonl",
+      "sha256": "85ccdaff709caf37b8e96b7ac4b6193b6bf7adda9c388553c61e174c9ca02984",
+      "capture_received_ns": "1795856977673070045",
+      "action_day": "20261127",
+      "market_trading_day": "20261127",
+      "time": "13:47:21",
+      "millis": 0,
+      "cumulative_volume": 624573
+    },
+    "tts_endpoint_difference_across_lunch_and_uncaptured_intervals": 131475,
+    "capture_continuity": "DISJOINT",
+    "actual_reset_and_full_bar": "UNVERIFIED",
+    "bar_synthetic_matrix": {
+      "cases": 6,
+      "native_cases": 10,
+      "result": "target/validation/final-session-matrix.JeBpEA/result.json",
+      "sha256": "e96a60bc57c81ef19ed7fe0a32b35b8ab7fadf5b8120d199653fa6dcca6d436e"
+    }
+  }
+}

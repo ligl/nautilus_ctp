@@ -1,0 +1,117 @@
+{
+  "assertions": "PASS",
+  "canonical_restart": {
+    "final_position_quantity": "0",
+    "matched_fills": 2,
+    "orders": [
+      {
+        "reduce_only": false,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2531"
+      },
+      {
+        "reduce_only": true,
+        "status": "CANCELED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2532"
+      },
+      {
+        "reduce_only": true,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2533"
+      }
+    ],
+    "portfolio_net_position": "0",
+    "realized_pnl_cny": "-16.21"
+  },
+  "cases": [
+    {
+      "committed_journal_fills": 2,
+      "core_after_restart": {
+        "fill_payloads_match_capture": true,
+        "order_closing_fill_count": 1,
+        "position_closing_fill_count": 1,
+        "position_quantity": "0",
+        "structurally_consistent": true
+      },
+      "core_before_restart": {
+        "fill_payloads_match_capture": true,
+        "order_closing_fill_count": 0,
+        "position_closing_fill_count": 0,
+        "position_quantity": "1",
+        "structurally_consistent": true
+      },
+      "kill_point": "before-dispatch",
+      "recovery": "LOAD_PERSISTED_CACHE",
+      "unguarded_copies": []
+    },
+    {
+      "committed_journal_fills": 2,
+      "core_after_restart": {
+        "fill_payloads_match_capture": true,
+        "order_closing_fill_count": 1,
+        "position_closing_fill_count": 1,
+        "position_quantity": "0",
+        "structurally_consistent": true
+      },
+      "core_before_restart": {
+        "fill_payloads_match_capture": true,
+        "order_closing_fill_count": 1,
+        "position_closing_fill_count": 1,
+        "position_quantity": "0",
+        "structurally_consistent": true
+      },
+      "kill_point": "after-dispatch",
+      "recovery": "LOAD_PERSISTED_CACHE",
+      "unguarded_copies": []
+    },
+    {
+      "committed_journal_fills": 2,
+      "core_after_restart": {
+        "fill_payloads_match_capture": true,
+        "order_closing_fill_count": 1,
+        "position_closing_fill_count": 1,
+        "position_quantity": "0",
+        "structurally_consistent": true
+      },
+      "core_before_restart": {
+        "fill_payloads_match_capture": true,
+        "order_closing_fill_count": 1,
+        "position_closing_fill_count": 0,
+        "position_quantity": "1",
+        "structurally_consistent": false
+      },
+      "kill_point": "between-order-position",
+      "recovery": "GUARD_REJECTED_THEN_REBUILT_FRESH_CACHE",
+      "unguarded_copies": [
+        {
+          "core_after_start": {
+            "position_quantity": "1",
+            "realized_pnl_cny": "-3.11",
+            "unknown_orders": 0,
+            "unknown_position_fills": 0
+          },
+          "entered_running": false,
+          "generate_missing_orders": false,
+          "startup_error": "Unresolved positions during startup reconciliation for CTP-PROBE-TRADER: account=SHFE-CTP-A, instrument=rb2701.SHFE, venue_position_id=Some(\"CTP-rb2701.SHFE-LONG-20261128\"), venue_quantity=0: generate_missing_orders is disabled"
+        },
+        {
+          "core_after_start": {
+            "position_quantity": "0",
+            "realized_pnl_cny": "-3.11",
+            "unknown_orders": 1,
+            "unknown_position_fills": 1
+          },
+          "entered_running": true,
+          "generate_missing_orders": true,
+          "startup_error": null
+        }
+      ]
+    }
+  ],
+  "core_load_api": "CACHE_DATABASE_FACTORY",
+  "id": "CTP-TTS-DUAL-STORE-024",
+  "new_orders_sent": 0
+}

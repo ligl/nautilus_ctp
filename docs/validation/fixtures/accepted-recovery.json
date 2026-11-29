@@ -1,0 +1,152 @@
+{
+  "id": "ACCEPTED-RECOVERY-006",
+  "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+  "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "profile": "SYNTHETIC_EXPLICIT_CLOSE_BUCKETS_SINGLE_STRATEGY_SINGLE_ORDER",
+  "base_fixture": {
+    "schema_version": 1,
+    "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+    "requirements": [
+      "R09"
+    ],
+    "related_specifications": [
+      "S06",
+      "S07",
+      "G1-06"
+    ],
+    "profile": "SYNTHETIC_REPORTED_MARGIN_EQUITY_INCLUDES_FLOATING_PNL",
+    "profile_limit": "Explicit assumption for this probe, not a universal CTP Balance or margin formula",
+    "ctp_account": {
+      "CurrencyID": "CNY",
+      "Balance": "1000",
+      "Available": "800",
+      "CurrMargin": "100",
+      "FrozenMargin": "40",
+      "FrozenCash": "0",
+      "FrozenCommission": "10",
+      "PositionProfit": "50",
+      "Commission": "0"
+    },
+    "funds_position": {
+      "direction": "LONG",
+      "quantity": "1",
+      "entry_price": "100",
+      "bid": "150",
+      "ask": "152",
+      "multiplier": "1"
+    },
+    "synthetic_order_margin_rate": "1",
+    "risk_orders": [
+      {
+        "id": "HIGH",
+        "quantity": "9",
+        "price": "100",
+        "expected": "DENIED"
+      },
+      {
+        "id": "LOW",
+        "quantity": "8",
+        "price": "100",
+        "expected": "ACCEPTED"
+      }
+    ],
+    "funds_projections": [],
+    "funds_expected": {
+      "equity": "1000",
+      "free": "800",
+      "initial_margin_raw": "40",
+      "maintenance_margin_raw": "100",
+      "unrealized_pnl": "50"
+    },
+    "fee_cases": [],
+    "fee_position": {
+      "quantity": "1",
+      "entry_price": "100",
+      "bid": "100",
+      "ask": "100",
+      "multiplier": "1"
+    },
+    "fee_account": {
+      "total": "1000",
+      "free": "800",
+      "locked": "200"
+    },
+    "assertions": [
+      "Use real LiveNode.run, public factories and strategy-to-RiskEngine-to-client commands; never write Core Cache directly",
+      "Check Account, Portfolio equity/snapshot and actual strategy risk decisions, not just successful constructors",
+      "Compare unknown, known zero and known positive fees in order events, Position and Portfolio; do not claim unknown fee zero",
+      "Account aggregate fee and balance updates do not authorize attributing fees to arbitrary fills",
+      "MarginBalance initial/maintenance candidate values are transport observations, not verified CTP margin meanings",
+      "Passing the cash-component projection is conditional on the explicit profile; current market/settlement rules need independent evidence"
+    ]
+  },
+  "bucket_initial": {
+    "today": 3,
+    "yesterday": 2
+  },
+  "order": {
+    "id": "BUCKET-CLOSE",
+    "side": "SELL",
+    "quantity": "2",
+    "price": "105",
+    "reduce_only": true,
+    "position_id": "A-I-L",
+    "params": null,
+    "tags": [
+      "ctp.offset=CLOSE_TODAY"
+    ]
+  },
+  "expected_ready_book": {
+    "today": 3,
+    "yesterday": 2,
+    "frozen_today": 2,
+    "frozen_yesterday": 0,
+    "available_today": 1,
+    "available_yesterday": 2
+  },
+  "expected_resume": {
+    "initial": {
+      "book": {
+        "today": 3,
+        "yesterday": 2,
+        "frozen_today": 2,
+        "frozen_yesterday": 0,
+        "available_today": 1,
+        "available_yesterday": 2
+      },
+      "core_quantity": "5",
+      "status": "ACCEPTED",
+      "filled": "0",
+      "leaves": "2"
+    },
+    "filled": {
+      "book": {
+        "today": 2,
+        "yesterday": 2,
+        "frozen_today": 1,
+        "frozen_yesterday": 0,
+        "available_today": 1,
+        "available_yesterday": 2
+      },
+      "core_quantity": "4",
+      "status": "PARTIALLY_FILLED",
+      "filled": "1",
+      "leaves": "1"
+    },
+    "canceled": {
+      "book": {
+        "today": 2,
+        "yesterday": 2,
+        "frozen_today": 0,
+        "frozen_yesterday": 0,
+        "available_today": 2,
+        "available_yesterday": 2
+      },
+      "core_quantity": "4",
+      "status": "CANCELED",
+      "filled": "1",
+      "leaves": "1"
+    }
+  },
+  "scope": "Normal exit after Accepted, Core public cache database loader plus adapter frozen journal; no crash atomicity or real counter evidence"
+}

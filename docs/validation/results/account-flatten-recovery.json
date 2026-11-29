@@ -1,0 +1,130 @@
+{
+  "case": "CTP-ACCOUNT-FLATTEN-035",
+  "date": "2026-11-29",
+  "status": "PASS_BOUNDED_SCOPE",
+  "nautilus_commit": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "localctp": {
+    "commit": "273988397c4c1cbf6b0b9537175df4df1e96f0b8",
+    "sdk": "6.7.2",
+    "library_sha256": "7d6d44400aa96742e672cfd46a64588580ee79b2d636718b4329e49e4d781ffe"
+  },
+  "scope": {
+    "venue": "SHFE",
+    "instruments": [
+      "hc2510",
+      "rb2510"
+    ],
+    "initial_lots": 7,
+    "initial_active_orders": 2,
+    "interruption": "first close, same trading day",
+    "broker_process_survives": true
+  },
+  "cases": {
+    "filled": {
+      "status": "PASS",
+      "old_process_signal": "SIGKILL",
+      "recovery": {
+        "canceled_remainder": false,
+        "fill_ids": [
+          "1795929978220"
+        ],
+        "filled_lots": 2,
+        "new_pid": 40,
+        "new_session": 1,
+        "old_pid": 14,
+        "old_session": 0,
+        "original_ref": 100,
+        "original_resends": 0,
+        "venue_order": "1795929978222"
+      },
+      "old_child_core_state": "RECOVERED_FILLED",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1
+      },
+      "new_close_lots": 5,
+      "confirmed_final": {
+        "positions": 0,
+        "frozen": 0,
+        "active_orders": 0,
+        "core_open_positions": 0
+      },
+      "artifacts": {
+        "target/validation/account-resume-035.v_0ffjr5/filled/broker/events.jsonl": "9b7ed6d1ffa959eed1a0dc0d62892b7f5a4c6b923859e7cbba193179feffddbe",
+        "target/validation/account-resume-035.v_0ffjr5/filled/checkpoint.json": "02d3d7b23de0c672ad8c163bc4955b5c18e4793ce8079628f233b64e83fac51c",
+        "target/validation/account-resume-035.v_0ffjr5/filled/job/job.json": "164cf56bba497e5fe65c7f21f0f802636b23d9a7d5e326ce8188e94cdd904629",
+        "target/validation/account-resume-035.v_0ffjr5/filled/original.log": "ec033360166a16fc786ecfb36173782b38758c33365e26efc661035a42700c68",
+        "target/validation/account-resume-035.v_0ffjr5/filled/resumed.log": "03d1d5b88a2a8b4914f6d51932dab3c097be31307f3db7c3458ec443c03bc1d9",
+        "target/validation/account-resume-035.v_0ffjr5/filled/overlap.log": "77d07017a91b52e5983dc073dc0b3d0f38fc15c1f469598378a819004e64d306",
+        "target/validation/account-resume-035.v_0ffjr5/filled/completed.log": "d45a89ad0b30eed2b68352231a33b211913d0c8de43c73d86e552126fb8faa2d"
+      }
+    },
+    "working": {
+      "status": "PASS",
+      "old_process_signal": "SIGKILL",
+      "recovery": {
+        "canceled_remainder": true,
+        "fill_ids": [],
+        "filled_lots": 0,
+        "new_pid": 37,
+        "new_session": 1,
+        "old_pid": 15,
+        "old_session": 0,
+        "original_ref": 100,
+        "original_resends": 0,
+        "venue_order": "1795929978225"
+      },
+      "old_child_core_state": "RECOVERED_CANCELED",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1,
+        "105": 1
+      },
+      "new_close_lots": 7,
+      "confirmed_final": {
+        "positions": 0,
+        "frozen": 0,
+        "active_orders": 0,
+        "core_open_positions": 0
+      },
+      "artifacts": {
+        "target/validation/account-resume-035.v_0ffjr5/working/broker/events.jsonl": "1dc6070bde81a7ba49b7f90a87066940cda8ac4cdbf066ebfce8dd21f2c1a48c",
+        "target/validation/account-resume-035.v_0ffjr5/working/checkpoint.json": "64e58864215a4768d96c802d24b70e6b4d2e1b94d73e87ac5aa816bf60ed13d2",
+        "target/validation/account-resume-035.v_0ffjr5/working/job/job.json": "a48c0250886b6b29765ee98fd21d350886dede05677be78c4400ac25a2ef9b57",
+        "target/validation/account-resume-035.v_0ffjr5/working/original.log": "d1d9ee1578abc3e9f703048758c65ebc96a3ff6953c4fdee148e0b316ff3533b",
+        "target/validation/account-resume-035.v_0ffjr5/working/resumed.log": "cb2b00792181df7b87992b828de63a2159d32350059432aa950193f857c7617c",
+        "target/validation/account-resume-035.v_0ffjr5/working/overlap.log": "77d07017a91b52e5983dc073dc0b3d0f38fc15c1f469598378a819004e64d306",
+        "target/validation/account-resume-035.v_0ffjr5/working/completed.log": "d45a89ad0b30eed2b68352231a33b211913d0c8de43c73d86e552126fb8faa2d"
+      }
+    }
+  },
+  "partial_fill": {
+    "source": "synthetic CTP order, fill and position query rows",
+    "fixtures": "PASS",
+    "submitted_lots": 2,
+    "filled_lots": 1,
+    "frozen_before_cancel": 1,
+    "unfrozen_remainder_after_cancel": 1,
+    "negative_cases": [
+      "missing trade",
+      "missing freeze",
+      "wrong original session"
+    ],
+    "broker_partial_fill": "UNVERIFIED"
+  },
+  "regression_034": {
+    "job_states": {
+      "success": "COMPLETED",
+      "empty": "COMPLETED",
+      "reject": "BLOCKED",
+      "lost-reply": "RECONCILIATION_REQUIRED"
+    },
+    "duplicates_preserve_sdk_capture": true
+  }
+}

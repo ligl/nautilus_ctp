@@ -7,6 +7,8 @@ Hard boundary: **no modification, fork or patches to NautilusTrader Core**.
 
 This report extends [nautilus-compatibility.md](nautilus-compatibility.md). It does **not** assert that integration or runtime tests passed.
 
+Subsequent runtime evidence: [POS-RECOVERY-001](validation/results/position-recovery.md) covers 52 Core position/recovery variants. Stable L/S identity with sufficient history passes the measured subcases; cold bounded history exposes incomplete close/PnL recovery. This static report is not the final compatibility verdict.
+
 ## Confirmed public mechanisms
 
 | Requirement | Source | Finding | Remaining uncertainty |
@@ -48,6 +50,8 @@ Must test:
 ### CTP-P0-03: Reconciliation correction safety
 
 `requires_authoritative_fills=true` avoids order-status-derived synthetic fills but **does not disable all position-only corrections**. A separate partial-window adjustment path uses a first position report and may synthesize an opening fill when `avg_px_open` is present. Do not assume this is safe for simultaneous long and short in CTP. Verify the whole mass-status preparation and startup flow under HEDGING with two sides.
+
+Runtime qualification: the pinned live manager skips that net adjustment when reports carry venue_position_id. The actual node experiments confirm the stable-identity path and demonstrate order-dependent failures for the tested no-identity mapping. The low-level first-report selection alone is not a general restriction on all hedge-mode startup paths.
 
 Must test:
 - Two reports for same instrument with stable distinct IDs, both have prices; short fill history; ensure no synthetic fill incorrectly nets or changes opposite side.

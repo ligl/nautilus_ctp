@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+  "requirements": ["R09"],
+  "related_specifications": ["S06", "S07", "G1-06"],
+  "profile": "SYNTHETIC_REPORTED_MARGIN_EQUITY_INCLUDES_FLOATING_PNL",
+  "profile_limit": "Explicit assumption for this probe, not a universal CTP Balance or margin formula",
+  "ctp_account": {
+    "CurrencyID": "CNY", "Balance": "1000", "Available": "800",
+    "CurrMargin": "100", "FrozenMargin": "40", "FrozenCash": "0", "FrozenCommission": "10",
+    "PositionProfit": "50", "Commission": "0"
+  },
+  "funds_position": {"direction": "LONG", "quantity": "1", "entry_price": "100", "bid": "150", "ask": "152", "multiplier": "1"},
+  "synthetic_order_margin_rate": "1",
+  "risk_orders": [{"id": "HIGH", "quantity": "9", "price": "100", "expected": "DENIED"}, {"id": "LOW", "quantity": "8", "price": "100", "expected": "ACCEPTED"}],
+  "funds_projections": [
+    {"id": "exact_frozen_with_available", "total": "1000", "locked": "50", "free": "800", "expected_constructor": "REJECT"},
+    {"id": "equity_as_total", "total": "1000", "locked": "200", "free": "800", "expected_constructor": "ACCEPT"},
+    {"id": "cash_component_as_total", "total": "950", "locked": "150", "free": "800", "expected_constructor": "ACCEPT"},
+    {"id": "frozen_sum_derived_free", "total": "1000", "locked": "50", "free": "950", "expected_constructor": "ACCEPT"},
+    {"id": "raw_fields_in_info_only", "total": "1000", "locked": "0", "free": "1000", "expected_constructor": "ACCEPT"}
+  ],
+  "funds_expected": {"equity": "1000", "free": "800", "initial_margin_raw": "40", "maintenance_margin_raw": "100", "unrealized_pnl": "50"},
+  "fee_cases": [
+    {"id": "live_unknown", "route": "live", "fee": null, "knowledge": "UNKNOWN"},
+    {"id": "live_known_zero", "route": "live", "fee": "0", "knowledge": "KNOWN"},
+    {"id": "live_known_2_5", "route": "live", "fee": "2.5", "knowledge": "KNOWN"},
+    {"id": "live_unknown_then_account_fee", "route": "live_then_account", "fee": null, "knowledge": "UNKNOWN", "aggregate_fee": "2.5", "post_total": "997.5", "post_free": "797.5"},
+    {"id": "live_unknown_then_fee_report", "route": "live_then_fee_report", "fee": null, "knowledge": "UNKNOWN", "resolved_per_fill_fee": "2.5", "aggregate_fee": "2.5", "post_total": "997.5", "post_free": "797.5", "authority_note": "New per-fill authority is a synthetic assumption, not supplied by CTP Trade"},
+    {"id": "live_unknown_then_same_fill_known_fee", "route": "live_then_same_fill", "fee": null, "knowledge": "UNKNOWN", "resolved_per_fill_fee": "2.5", "aggregate_fee": "2.5", "post_total": "997.5", "post_free": "797.5", "authority_note": "Immediate duplicate-ID update control; not a documented CTP fee callback"},
+    {"id": "recovery_known_zero", "route": "recovery", "fee": "0", "knowledge": "KNOWN"},
+    {"id": "recovery_known_2_5", "route": "recovery", "fee": "2.5", "knowledge": "KNOWN"},
+    {"id": "recovery_unknown_omit_fill_generate", "route": "recovery_omit_unknown_fill", "fee": null, "knowledge": "UNKNOWN", "generate_missing_orders": true},
+    {"id": "recovery_unknown_omit_fill_no_generate", "route": "recovery_omit_unknown_fill", "fee": null, "knowledge": "UNKNOWN", "generate_missing_orders": false},
+    {"id": "recovery_unknown_null_fillreport", "route": "deserialize_null_fillreport", "fee": null, "knowledge": "UNKNOWN"}
+  ],
+  "fee_position": {"quantity": "1", "entry_price": "100", "bid": "100", "ask": "100", "multiplier": "1"},
+  "fee_account": {"total": "1000", "free": "800", "locked": "200"},
+  "assertions": [
+    "Use real LiveNode.run, public factories and strategy-to-RiskEngine-to-client commands; never write Core Cache directly",
+    "Check Account, Portfolio equity/snapshot and actual strategy risk decisions, not just successful constructors",
+    "Compare unknown, known zero and known positive fees in order events, Position and Portfolio; do not claim unknown fee zero",
+    "Account aggregate fee and balance updates do not authorize attributing fees to arbitrary fills",
+    "MarginBalance initial/maintenance candidate values are transport observations, not verified CTP margin meanings",
+    "Passing the cash-component projection is conditional on the explicit profile; current market/settlement rules need independent evidence"
+  ]
+}

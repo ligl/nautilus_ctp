@@ -1,0 +1,308 @@
+{
+  "id": "CTP-CLOSE-RECONSTRUCTION-014",
+  "origin": "synthetic_shfe_split_long_position_candidate",
+  "scope": {
+    "account_alias": "A",
+    "ExchangeID": "SHFE",
+    "InstrumentID": "rb2701",
+    "TradingDay": "20261126",
+    "InvestUnitID": "U1",
+    "HedgeFlag": "1"
+  },
+  "base": {
+    "coherent_cut": true,
+    "position": [
+      {
+        "domain": "Trader",
+        "kind": "position",
+        "request_id": 11,
+        "is_last": false,
+        "error_id": null,
+        "data": {
+          "account_alias": "A",
+          "ExchangeID": "SHFE",
+          "InstrumentID": "rb2701",
+          "TradingDay": "20261126",
+          "InvestUnitID": "U1",
+          "HedgeFlag": "1",
+          "PosiDirection": "2",
+          "PositionDate": "1",
+          "Position": 3,
+          "TodayPosition": 3,
+          "YdPosition": 0,
+          "LongFrozen": 0,
+          "ShortFrozen": 2
+        }
+      },
+      {
+        "domain": "Trader",
+        "kind": "position",
+        "request_id": 11,
+        "is_last": false,
+        "error_id": null,
+        "data": {
+          "account_alias": "A",
+          "ExchangeID": "SHFE",
+          "InstrumentID": "rb2701",
+          "TradingDay": "20261126",
+          "InvestUnitID": "U1",
+          "HedgeFlag": "1",
+          "PosiDirection": "2",
+          "PositionDate": "2",
+          "Position": 2,
+          "TodayPosition": 0,
+          "YdPosition": 4,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        }
+      },
+      {
+        "domain": "Trader",
+        "kind": "position",
+        "request_id": 11,
+        "is_last": true,
+        "error_id": null,
+        "data": null
+      }
+    ],
+    "position_detail": [
+      {
+        "domain": "Trader",
+        "kind": "position_detail",
+        "request_id": 15,
+        "is_last": false,
+        "error_id": null,
+        "data": {
+          "account_alias": "A",
+          "ExchangeID": "SHFE",
+          "InstrumentID": "rb2701",
+          "TradingDay": "20261126",
+          "InvestUnitID": "U1",
+          "HedgeFlag": "1",
+          "TradeType": "0",
+          "SpecPosiType": "#",
+          "CombInstrumentID": "",
+          "Direction": "0",
+          "OpenDate": "20261126",
+          "TradeID": "T-TODAY",
+          "Volume": 3
+        }
+      },
+      {
+        "domain": "Trader",
+        "kind": "position_detail",
+        "request_id": 15,
+        "is_last": true,
+        "error_id": null,
+        "data": {
+          "account_alias": "A",
+          "ExchangeID": "SHFE",
+          "InstrumentID": "rb2701",
+          "TradingDay": "20261126",
+          "InvestUnitID": "U1",
+          "HedgeFlag": "1",
+          "TradeType": "0",
+          "SpecPosiType": "#",
+          "CombInstrumentID": "",
+          "Direction": "0",
+          "OpenDate": "20261125",
+          "TradeID": "T-HISTORY",
+          "Volume": 2,
+          "CloseVolume": 2
+        }
+      }
+    ],
+    "order": [
+      {
+        "domain": "Trader",
+        "kind": "order",
+        "request_id": 12,
+        "is_last": false,
+        "error_id": null,
+        "data": {
+          "account_alias": "A",
+          "ExchangeID": "SHFE",
+          "InstrumentID": "rb2701",
+          "TradingDay": "20261126",
+          "InvestUnitID": "U1",
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "3",
+          "Direction": "1",
+          "OrderSubmitStatus": "3",
+          "OrderStatus": "1",
+          "OrderSysID": " ACTIVE-1",
+          "VolumeTotalOriginal": 3,
+          "VolumeTraded": 1,
+          "VolumeTotal": 2
+        }
+      },
+      {
+        "domain": "Trader",
+        "kind": "order",
+        "request_id": 12,
+        "is_last": true,
+        "error_id": null,
+        "data": {
+          "account_alias": "A",
+          "ExchangeID": "SHFE",
+          "InstrumentID": "rb2701",
+          "TradingDay": "20261126",
+          "InvestUnitID": "U1",
+          "CombHedgeFlag": "1",
+          "CombOffsetFlag": "4",
+          "Direction": "1",
+          "OrderSubmitStatus": "3",
+          "OrderStatus": "5",
+          "OrderSysID": "CANCEL-1",
+          "VolumeTotalOriginal": 2,
+          "VolumeTraded": 1,
+          "VolumeTotal": 1
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "id": "close_today_retains_two_active_hands",
+      "changes": {},
+      "expected": {
+        "book": {
+          "today": 3,
+          "yesterday": 2,
+          "frozen_today": 2,
+          "frozen_yesterday": 0,
+          "available_today": 1,
+          "available_yesterday": 2
+        },
+        "active_closes": {
+          "ACTIVE-1": {
+            "offset": "3",
+            "remaining": 2
+          }
+        },
+        "core": {
+          "side": "LONG",
+          "quantity": "5"
+        }
+      }
+    },
+    {
+      "id": "same_core_total_with_close_yesterday",
+      "changes": {
+        "/position/0/data/ShortFrozen": 0,
+        "/position/1/data/ShortFrozen": 2,
+        "/order/0/data/CombOffsetFlag": "4"
+      },
+      "expected": {
+        "book": {
+          "today": 3,
+          "yesterday": 2,
+          "frozen_today": 0,
+          "frozen_yesterday": 2,
+          "available_today": 3,
+          "available_yesterday": 0
+        },
+        "active_closes": {
+          "ACTIVE-1": {
+            "offset": "4",
+            "remaining": 2
+          }
+        },
+        "core": {
+          "side": "LONG",
+          "quantity": "5"
+        }
+      }
+    },
+    {
+      "id": "finished_queries_not_proof_of_coherence",
+      "changes": {
+        "/coherent_cut": false
+      },
+      "expected": {
+        "error": "SNAPSHOT_BOUNDARY_UNKNOWN"
+      }
+    },
+    {
+      "id": "missing_detail_terminal",
+      "changes": {
+        "/position_detail/1/is_last": false
+      },
+      "expected": {
+        "error": "INCOMPLETE_QUERY"
+      }
+    },
+    {
+      "id": "order_terminal_with_error",
+      "changes": {
+        "/order/1/error_id": 17
+      },
+      "expected": {
+        "error": "QUERY_ERROR_OR_WRONG_REQUEST"
+      }
+    },
+    {
+      "id": "detail_disagrees_with_current_historical_position",
+      "changes": {
+        "/position_detail/1/data/Volume": 4
+      },
+      "expected": {
+        "error": "POSITION_DETAIL_MISMATCH"
+      }
+    },
+    {
+      "id": "same_total_frozen_but_wrong_bucket",
+      "changes": {
+        "/order/0/data/CombOffsetFlag": "4"
+      },
+      "expected": {
+        "error": "FROZEN_ORDER_MISMATCH"
+      }
+    },
+    {
+      "id": "ambiguous_plain_close",
+      "changes": {
+        "/order/0/data/CombOffsetFlag": "1"
+      },
+      "expected": {
+        "error": "CLOSE_BUCKET_UNRESOLVED"
+      }
+    },
+    {
+      "id": "other_investment_unit",
+      "changes": {
+        "/order/0/data/InvestUnitID": "U2"
+      },
+      "expected": {
+        "error": "SCOPE_MISMATCH: InvestUnitID"
+      }
+    },
+    {
+      "id": "order_remainder_not_original_minus_filled",
+      "changes": {
+        "/order/0/data/VolumeTotal": 1
+      },
+      "expected": {
+        "error": "INCONSISTENT_ORDER_REMAINDER"
+      }
+    },
+    {
+      "id": "absent_exchange_order_id",
+      "changes": {
+        "/order/0/data/OrderSysID": " "
+      },
+      "expected": {
+        "error": "ACTIVE_ORDER_ID_UNKNOWN"
+      }
+    },
+    {
+      "id": "duplicated_position_bucket",
+      "changes": {
+        "/position/1/data/PositionDate": "1"
+      },
+      "expected": {
+        "error": "DUPLICATE_POSITION_BUCKET"
+      }
+    }
+  ]
+}

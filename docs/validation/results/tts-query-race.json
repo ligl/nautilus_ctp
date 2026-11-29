@@ -1,0 +1,133 @@
+{
+  "assertions": "PASS",
+  "fresh_query_after_cancel": {
+    "core": {
+      "final_position_quantity": "1",
+      "matched_fills": 1,
+      "orders": [
+        {
+          "reduce_only": false,
+          "status": "FILLED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2531"
+        },
+        {
+          "reduce_only": true,
+          "status": "CANCELED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2532"
+        }
+      ],
+      "portfolio_net_position": "1",
+      "realized_pnl_cny": "-3.11"
+    },
+    "inventory": {
+      "available_today": 1,
+      "frozen_today": 0,
+      "matched_trade_rows": 1,
+      "today": 1,
+      "working_close_remaining": 0
+    }
+  },
+  "fresh_query_after_fill": {
+    "core": {
+      "final_position_quantity": "0",
+      "matched_fills": 2,
+      "orders": [
+        {
+          "reduce_only": false,
+          "status": "FILLED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2531"
+        },
+        {
+          "reduce_only": true,
+          "status": "CANCELED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2532"
+        },
+        {
+          "reduce_only": true,
+          "status": "FILLED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2533"
+        }
+      ],
+      "portfolio_net_position": "0",
+      "realized_pnl_cny": "-16.21"
+    },
+    "inventory": {
+      "available_today": 0,
+      "frozen_today": 0,
+      "matched_trade_rows": 2,
+      "today": 0,
+      "working_close_remaining": 0
+    }
+  },
+  "id": "CTP-TTS-QUERY-RACE-019",
+  "new_orders_sent": 0,
+  "raw_execution_fields": "CAPTURED_TTS_7X24",
+  "receive_interleavings": "CONSTRUCTED_OFFLINE",
+  "rejected": [
+    {
+      "case": "cancel_during_queries",
+      "core": {
+        "assertions": "PASS",
+        "entered_running": false,
+        "execution_state_materialized": false,
+        "new_orders_sent": 0,
+        "reason": "EXECUTION_ACTIVITY_BEFORE_PUBLICATION",
+        "recovery_required": true,
+        "stopped_cleanly": true
+      }
+    },
+    {
+      "case": "cancel_after_last_query",
+      "core": {
+        "assertions": "PASS",
+        "entered_running": false,
+        "execution_state_materialized": false,
+        "new_orders_sent": 0,
+        "reason": "EXECUTION_ACTIVITY_BEFORE_PUBLICATION",
+        "recovery_required": true,
+        "stopped_cleanly": true
+      }
+    },
+    {
+      "case": "cancel_callback_missing",
+      "core": {
+        "assertions": "PASS",
+        "entered_running": false,
+        "execution_state_materialized": false,
+        "new_orders_sent": 0,
+        "reason": "FROZEN_ORDER_MISMATCH",
+        "recovery_required": true,
+        "stopped_cleanly": true
+      }
+    },
+    {
+      "case": "fill_during_queries",
+      "core": {
+        "assertions": "PASS",
+        "entered_running": false,
+        "execution_state_materialized": false,
+        "new_orders_sent": 0,
+        "reason": "EXECUTION_ACTIVITY_BEFORE_PUBLICATION",
+        "recovery_required": true,
+        "stopped_cleanly": true
+      }
+    },
+    {
+      "case": "fill_callbacks_missing",
+      "core": {
+        "assertions": "PASS",
+        "entered_running": false,
+        "execution_state_materialized": false,
+        "new_orders_sent": 0,
+        "reason": "POSITION_DETAIL_TRADE_MISMATCH",
+        "recovery_required": true,
+        "stopped_cleanly": true
+      }
+    }
+  ]
+}

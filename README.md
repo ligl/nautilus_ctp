@@ -1,2 +1,38 @@
 # nautilus_ctp
-Nautilus-ctp is adapter of CTP
+
+本项目验证：在纯 Rust、独立仓库、不修改 NautilusTrader Core 的约束下，NautilusTrader 能否完整承载 CTP 的行情、交易与恢复语义。
+
+当前工作聚焦[CTP与官方adapter的差异](docs/ctp-official-adapter-differences.md)：今昨/冻结与平今平昨、套保/投资单元、费用与结算资金、多阶段身份/查询，以及快照行情与交易日语义。以官方已有实现为基线，只验证额外差异能否在不修改Core的条件下补齐。已有人工实验保留为限定证据，通用恢复和门禁不再作为验证主线。完整支持CTP尚未证明。
+
+## 文档入口
+
+- [多session与业务交易日验证](docs/validation/results/session-bars.md)：原生聚合边界、两种跨时段策略，以及External Bar和交易日元数据的真实策略消费。
+- [跨夜Bar持久化与恢复](docs/validation/results/session-bar-persistence.md)记录Parquet回读、交易日元数据及半根日线的跨进程恢复。
+- [开平、今昨与持仓属性差异裁定](docs/ctp-position-offset-differences.md)：官方式投影的具体信息损失、候选补齐层和策略消费边界。
+- [CTP与官方adapter差异矩阵](docs/ctp-official-adapter-differences.md)：当前主线、官方源码参照、剩余语义差异及实验准入。
+- [验证总计划](docs/validation-plan.md)：范围、文档待办、能力矩阵、阶段门槛与工作顺序。
+- [双向持仓与有限历史结果](docs/validation/results/position-recovery.md)与[复现工具](tools/semantic-probe/README.md)：直接检查Core承载CTP语义的正向条件及恢复缺口。
+- [恢复期间独立策略新单门禁](docs/validation/results/submit-gate.md)：READY前拒绝、核对成功后接受，以及关闭门禁的暴露对照。
+- [接受后跨进程恢复结果](docs/validation/results/accepted-recovery.md)：公开持久后端装载原活动订单，零重发后继续成交/撤余，另有10项异常保护。
+- [今昨冻结、部分成交与撤余结果](docs/validation/results/close-buckets.md)：五次真实节点，独立今昨账本与Core订单、持仓及策略收敛。
+- [开平意图与订单事件重建结果](docs/validation/results/order-intent.md)：13次真实节点及独立进程事件重建，标签保真与非法意图拒绝。
+- [跨进程历史重建结果](docs/validation/results/fee-history.md)：检查磁盘事实、原身份、策略归属和费用；4次真实节点及4项适配器门禁。
+- [已有成交费用修正结果](docs/validation/results/fee-correction.md)：两类报告收到已知费用后仍未修正原成交费用，两个启动对照正确。
+- [资金／手续费消费者结果](docs/validation/results/funds-fees.md)与[复现说明](tools/semantic-probe/FUNDS-FEES.md)：真实策略、RiskEngine、Account、Position与Portfolio的资金投影、未知费用及补报观察。
+- [测试环境选择](docs/test-environments.md)：TTS主要在线测试、SimNow最终原厂验证、LocalCTP可选回放与环境就绪门槛。
+- [环境准备结果](docs/validation/results/environment-preparation.md)与[配置基线](config/test-environments/README.md)：原始包/库校验值、版本加载结果及未决连接项。
+- [TTS连接结果](docs/validation/results/tts-connect.md)与[运行说明](tools/tts-probe/README.md)：ctp2rs真实双前置连接证据及只读登录/查询入口。
+- [节点生命周期结果](docs/validation/results/node-lifecycle.md)与[运行说明](tools/tts-node/README.md)：真实LiveNode正常启停、初始化失败及TTS原生连接清理的证据。
+- [范围与版本基线](docs/validation-baseline.md)、[能力目录](docs/ctp-capability-catalog.md)：已确认事实及未决范围。
+- [CTP binding 选型](docs/ctp-binding-selection.md)：优先 ctp2rs，与 rn7s2/ctp-rs 的源码对比及待验收项。
+- [CTP 需求依据与映射](docs/ctp-requirements-map.md)：以 CTP 字段和业务要求为起点，逐项检查 Nautilus 的满足性。
+- [业务依据](docs/ctp-business-evidence.md)、[语义映射规格](docs/ctp-semantic-contracts.md)、[独立算例](docs/validation/fixtures/ctp-semantic-probes.json)：版本化业务资料、具体模型缺口和九项未执行探针。
+- [G1 最小契约](docs/g1-contracts.md)、[关键实验](docs/validation/cases/g1-public-api.md)、[用例索引](docs/validation/index.md)：实现前的语义及验收规格。
+- [验证记录模板](docs/validation-record-template.md)：输入、预期、实际结果及证据要求。
+- [独立 Rust 接入约束](docs/official-adapter-integration.md)：架构边界。
+- [当前 smoke 说明](docs/rust-integration-smoke.md)：注册示例的用途及限制。
+- [初次兼容性审查](docs/nautilus-compatibility.md)：历史静态审查及 P01–P20。
+- [执行与持仓专项审查](docs/execution-compatibility-audit.md)：开平、身份、持仓与对账。
+- [交易时段与 K 线专项审查](docs/session-and-bar-compatibility.md)：BAR/SESSION 用例。
+
+所有 Nautilus 依赖当前锁定到 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。范围与验收文档先行，取得运行证据后再更新兼容性结论。

@@ -1,0 +1,398 @@
+{
+  "id": "CTP-FIELD-DIFF-008",
+  "origin": "synthetic_authored_ctp_shaped_counterexamples_not_captured_callbacks",
+  "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "profile": "HISTORICAL_GUIDE_AGGREGATE_PLUS_EXPLICIT_ACTIVE_CLOSE_ORDERS_NOT_CURRENT_MARKET_RULES",
+  "sources": [
+    "H-STRUCT",
+    "H-TYPE",
+    "S-HIST-3.1-section-4.4",
+    "official-OKX-Bybit-IB-pinned-source"
+  ],
+  "cases": [
+    {
+      "id": "today_yesterday",
+      "kind": "position",
+      "a": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "b": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 1,
+          "YdPosition": 4,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "request": {
+        "Direction": "1",
+        "CombOffsetFlag": "3",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2
+      },
+      "expected": {
+        "side_projection_equal": true,
+        "attribute_identity_differs": false,
+        "raw_position_row_equal": false,
+        "available_today": [
+          3,
+          1
+        ],
+        "request_permitted": [
+          true,
+          false
+        ]
+      }
+    },
+    {
+      "id": "freeze_allocation",
+      "kind": "position",
+      "a": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 2
+        },
+        "active_close_orders": [
+          {
+            "fields": {
+              "CombOffsetFlag": "3",
+              "VolumeTotal": 2,
+              "VolumeTraded": 0,
+              "InvestUnitID": "U1",
+              "CombHedgeFlag": "1",
+              "Direction": "1"
+            },
+            "acknowledged_assumption": true
+          }
+        ],
+        "avg_px_assumption": "100"
+      },
+      "b": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 2
+        },
+        "active_close_orders": [
+          {
+            "fields": {
+              "CombOffsetFlag": "4",
+              "VolumeTotal": 2,
+              "VolumeTraded": 0,
+              "InvestUnitID": "U1",
+              "CombHedgeFlag": "1",
+              "Direction": "1"
+            },
+            "acknowledged_assumption": true
+          }
+        ],
+        "avg_px_assumption": "100"
+      },
+      "request": {
+        "Direction": "1",
+        "CombOffsetFlag": "3",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2
+      },
+      "expected": {
+        "side_projection_equal": true,
+        "attribute_identity_differs": false,
+        "raw_position_row_equal": true,
+        "available_today": [
+          1,
+          3
+        ],
+        "request_permitted": [
+          false,
+          true
+        ]
+      }
+    },
+    {
+      "id": "hedge_attribute",
+      "kind": "position",
+      "a": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "b": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "3",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "request": {
+        "Direction": "1",
+        "CombOffsetFlag": "3",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2
+      },
+      "expected": {
+        "side_projection_equal": true,
+        "attribute_identity_differs": true,
+        "raw_position_row_equal": false,
+        "available_today": [
+          3,
+          3
+        ],
+        "request_permitted": [
+          true,
+          false
+        ]
+      }
+    },
+    {
+      "id": "investment_unit",
+      "kind": "position",
+      "a": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "b": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U2",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "request": {
+        "Direction": "1",
+        "CombOffsetFlag": "3",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2
+      },
+      "expected": {
+        "side_projection_equal": true,
+        "attribute_identity_differs": true,
+        "raw_position_row_equal": false,
+        "available_today": [
+          3,
+          3
+        ],
+        "request_permitted": [
+          true,
+          false
+        ]
+      }
+    },
+    {
+      "id": "day_roll",
+      "kind": "position",
+      "a": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "1",
+          "TradingDay": "20261111",
+          "Position": 5,
+          "TodayPosition": 3,
+          "YdPosition": 2,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "b": {
+        "position_row": {
+          "BrokerID": "TEST",
+          "InvestorID": "A",
+          "ExchangeID": "SYNTHETIC",
+          "InstrumentID": "I",
+          "PosiDirection": "2",
+          "HedgeFlag": "1",
+          "InvestUnitID": "U1",
+          "PositionDate": "2",
+          "TradingDay": "20261112",
+          "Position": 5,
+          "TodayPosition": 0,
+          "YdPosition": 5,
+          "LongFrozen": 0,
+          "ShortFrozen": 0
+        },
+        "active_close_orders": [],
+        "avg_px_assumption": "100"
+      },
+      "request": {
+        "Direction": "1",
+        "CombOffsetFlag": "3",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2
+      },
+      "expected": {
+        "side_projection_equal": true,
+        "attribute_identity_differs": false,
+        "raw_position_row_equal": false,
+        "available_today": [
+          3,
+          0
+        ],
+        "request_permitted": [
+          true,
+          false
+        ]
+      }
+    },
+    {
+      "id": "queried_order_offset",
+      "kind": "order",
+      "a": {
+        "BrokerID": "TEST",
+        "InvestorID": "A",
+        "ExchangeID": "SYNTHETIC",
+        "InstrumentID": "I",
+        "Direction": "1",
+        "CombOffsetFlag": "3",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2,
+        "VolumeTraded": 0,
+        "VolumeTotal": 2,
+        "OrderStatus": "3",
+        "LimitPrice": "105",
+        "OrderSysID": "ALTERNATIVE-ORDER"
+      },
+      "b": {
+        "BrokerID": "TEST",
+        "InvestorID": "A",
+        "ExchangeID": "SYNTHETIC",
+        "InstrumentID": "I",
+        "Direction": "1",
+        "CombOffsetFlag": "4",
+        "CombHedgeFlag": "1",
+        "InvestUnitID": "U1",
+        "VolumeTotalOriginal": 2,
+        "VolumeTraded": 0,
+        "VolumeTotal": 2,
+        "OrderStatus": "3",
+        "LimitPrice": "105",
+        "OrderSysID": "ALTERNATIVE-ORDER"
+      },
+      "expected": {
+        "common_order_report_equal": true,
+        "raw_offset_differs": true
+      }
+    }
+  ]
+}

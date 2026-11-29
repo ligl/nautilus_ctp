@@ -1,0 +1,58 @@
+{
+  "assertions": "PASS",
+  "core_new_orders_sent": 0,
+  "core_start_with_mixed_batch": {
+    "assertions": "PASS",
+    "entered_running": false,
+    "execution_state_materialized": false,
+    "new_orders_sent": 0,
+    "reason": "EXECUTION_ACTIVITY_BEFORE_PUBLICATION",
+    "recovery_required": true,
+    "stopped_cleanly": true
+  },
+  "core_start_with_retry_batch": {
+    "final_position_quantity": "1",
+    "matched_fills": 1,
+    "orders": [
+      {
+        "reduce_only": false,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2536"
+      },
+      {
+        "reduce_only": true,
+        "status": "CANCELED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2537"
+      }
+    ],
+    "portfolio_net_position": "1",
+    "realized_pnl_cny": "-3.10"
+  },
+  "earlier_history": {
+    "fills": 2,
+    "orders": 3,
+    "present_in_both_batches": true
+  },
+  "flat_cleanup_verified": true,
+  "id": "CTP-TTS-NATIVE-QUERY-RETRY-020",
+  "native_retry": {
+    "accepted_request_base": 140,
+    "discarded_request_base": 130,
+    "inventory": {
+      "available_today": 1,
+      "frozen_today": 0,
+      "matched_trade_rows": 1,
+      "today": 1,
+      "working_close_remaining": 0
+    },
+    "mixed_frozen": 1,
+    "mixed_order_status": "CANCELED",
+    "no_callback_control": "FROZEN_ORDER_MISMATCH",
+    "old_close_system_id": "2537",
+    "old_order_resubmissions": 0,
+    "same_replacement_session": true
+  },
+  "trading_day": "20261128"
+}

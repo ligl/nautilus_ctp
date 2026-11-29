@@ -1,0 +1,61 @@
+# SDK baseline used by the isolated SimNow probe.
+schema_version = 1
+environment_id = "simnow"
+role = "final_original_ctp_validation"
+readiness = "PASS_SECOND_API_TEST_READ_ONLY"
+account_available_reported_by_user = true
+platform = "linux-x86_64"
+timezone = "Asia/Shanghai"
+
+[binding]
+package = "ctp2rs"
+revision = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9"
+default_features = false
+features = ["v1alpha1", "ctp_v6_7_13"]
+build_status = "PASS_ISOLATED_SIMNOW_PROBE"
+
+[sdk]
+version = "6.7.13"
+origin = "pre_existing_local_download_not_independently_authenticated"
+archive_sha256 = "a15958da251fe8d375fc66f56721ef067b2f300bc7979572e4eaf95d53ca8ae5"
+raw_include_dir = "target/test-environments/simnow/6.7.13/include"
+utf8_build_include_dir = "target/test-environments/simnow/6.7.13/build-include"
+md_library = "target/test-environments/simnow/6.7.13/lib/thostmduserapi_se.so"
+md_sha256 = "204ad48dd082b2282422c5826b3d006d7e865833ae91556d6cf7c6aea8c56a18"
+trader_library = "target/test-environments/simnow/6.7.13/lib/thosttraderapi_se.so"
+trader_sha256 = "8f919d0f75f407b0d7960358acee5f55864744be589f16cb545a91ab8cb80403"
+md_version_observed = "v6.7.13_20260225 14:16:30.12079"
+trader_version_observed = "v6.7.13_20260225 14:16:30.12079"
+
+[connection]
+subenvironment = "UNCONFIRMED"
+md_front = ""
+trader_front = ""
+service_window = "UNCONFIRMED"
+settlement_coverage = "UNCONFIRMED"
+production_mode_status = "PASS_SECOND_API_TEST_TRUE"
+# Online front addresses and production_mode come from the local file.
+
+[credentials]
+broker_id_env = "CTP_SIMNOW_BROKER_ID"
+user_id_env = "CTP_SIMNOW_USER_ID"
+password_env = "CTP_SIMNOW_PASSWORD"
+app_id_env = "CTP_SIMNOW_APP_ID"
+auth_code_env = "CTP_SIMNOW_AUTH_CODE"
+
+[state]
+root = "target/test-environment-state/simnow"
+namespace_rule = "environment/account_alias/run_id; never share flow files across accounts"
+
+[execution]
+scope = "connect_and_read_only_queries"
+login_enabled = true
+orders_enabled = false
+
+[verification]
+native_library_loading = "PASS"
+header_layout_and_full_abi = "NOT_RUN"
+front_connectivity = "PASS_SECOND_API_TEST"
+authentication = "PASS_SECOND_API_TEST"
+read_only_queries = "PASS_SECOND_API_TEST"
+business_semantics = "NOT_RUN"

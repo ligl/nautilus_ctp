@@ -1,0 +1,854 @@
+{
+  "id": "CTP-SESSION-BAR-009",
+  "origin": "synthetic_authored_session_calendar_and_ctp_shaped_snapshots_not_counter_data",
+  "timezone": "Asia/Shanghai",
+  "calendar_policy": "AUTHORED_INTERVALS_NOT_CURRENT_EXCHANGE_RULES",
+  "interval_policy": "RIGHT_OPEN_SESSION_ANCHORED_PARTIAL_AT_RECESS_NO_EMPTY_BARS",
+  "volume_profile": "EXPLICIT_ZERO_SEED_CUMULATIVE_PER_TRADING_DAY",
+  "cases": [
+    {
+      "id": "aligned_minutes",
+      "aggregation": "MINUTE",
+      "step": 1,
+      "sessions": [
+        {
+          "start_local": "2026-11-12T09:00:00",
+          "end_local": "2026-11-12T09:02:00",
+          "start_ns": 1794445200000000000,
+          "end_ns": 1794445320000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T10:30:00",
+          "end_local": "2026-11-12T10:32:00",
+          "start_ns": 1794450600000000000,
+          "end_ns": 1794450720000000000,
+          "trading_day": "20261112"
+        }
+      ],
+      "snapshots": [
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "09:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "100",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "09:01:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "101",
+          "Volume": 2
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:30:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "102",
+          "Volume": 3
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:31:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "103",
+          "Volume": 4
+        }
+      ],
+      "expected": [
+        {
+          "ts_event": 1794445260000000000,
+          "open": "100",
+          "high": "100",
+          "low": "100",
+          "close": "100",
+          "volume": "1",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794445320000000000,
+          "open": "101",
+          "high": "101",
+          "low": "101",
+          "close": "101",
+          "volume": "1",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794450660000000000,
+          "open": "102",
+          "high": "102",
+          "low": "102",
+          "close": "102",
+          "volume": "1",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794450720000000000,
+          "open": "103",
+          "high": "103",
+          "low": "103",
+          "close": "103",
+          "volume": "1",
+          "trading_day": "20261112",
+          "partial": false
+        }
+      ],
+      "native_variants": [
+        {
+          "id": "no_empty",
+          "origin_hours": 0,
+          "empty": false,
+          "expected_match": true
+        },
+        {
+          "id": "with_empty",
+          "origin_hours": 0,
+          "empty": true,
+          "expected_match": false
+        }
+      ],
+      "finish_local": "2026-11-12T10:32:00",
+      "finish_ns": 1794450720000000000,
+      "initial_cumulative_volume": 0,
+      "bar_policy": "SESSION_ANCHORED",
+      "expected_contexts": [
+        {
+          "window_start": 1794445200000000000,
+          "active_duration_ns": 60000000000,
+          "policy": "SESSION_ANCHORED"
+        },
+        {
+          "window_start": 1794445260000000000,
+          "active_duration_ns": 60000000000,
+          "policy": "SESSION_ANCHORED"
+        },
+        {
+          "window_start": 1794450600000000000,
+          "active_duration_ns": 60000000000,
+          "policy": "SESSION_ANCHORED"
+        },
+        {
+          "window_start": 1794450660000000000,
+          "active_duration_ns": 60000000000,
+          "policy": "SESSION_ANCHORED"
+        }
+      ]
+    },
+    {
+      "id": "hour_recess",
+      "aggregation": "HOUR",
+      "step": 1,
+      "sessions": [
+        {
+          "start_local": "2026-11-12T09:00:00",
+          "end_local": "2026-11-12T10:15:00",
+          "start_ns": 1794445200000000000,
+          "end_ns": 1794449700000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T10:30:00",
+          "end_local": "2026-11-12T11:30:00",
+          "start_ns": 1794450600000000000,
+          "end_ns": 1794454200000000000,
+          "trading_day": "20261112"
+        }
+      ],
+      "snapshots": [
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "09:05:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "100",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "101",
+          "Volume": 2
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:14:59",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "102",
+          "Volume": 4
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:30:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "103",
+          "Volume": 5
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "11:29:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "105",
+          "Volume": 7
+        }
+      ],
+      "expected": [
+        {
+          "ts_event": 1794448800000000000,
+          "open": "100",
+          "high": "100",
+          "low": "100",
+          "close": "100",
+          "volume": "1",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794449700000000000,
+          "open": "101",
+          "high": "102",
+          "low": "101",
+          "close": "102",
+          "volume": "3",
+          "trading_day": "20261112",
+          "partial": true
+        },
+        {
+          "ts_event": 1794454200000000000,
+          "open": "103",
+          "high": "105",
+          "low": "103",
+          "close": "105",
+          "volume": "3",
+          "trading_day": "20261112",
+          "partial": false
+        }
+      ],
+      "native_variants": [
+        {
+          "id": "wall_hours",
+          "origin_hours": 0,
+          "empty": false,
+          "expected_match": false
+        }
+      ],
+      "finish_local": "2026-11-12T12:00:00",
+      "finish_ns": 1794456000000000000,
+      "initial_cumulative_volume": 0,
+      "bar_policy": "SESSION_ANCHORED",
+      "expected_contexts": [
+        {
+          "window_start": 1794445200000000000,
+          "active_duration_ns": 3600000000000,
+          "policy": "SESSION_ANCHORED"
+        },
+        {
+          "window_start": 1794448800000000000,
+          "active_duration_ns": 900000000000,
+          "policy": "SESSION_ANCHORED"
+        },
+        {
+          "window_start": 1794450600000000000,
+          "active_duration_ns": 3600000000000,
+          "policy": "SESSION_ANCHORED"
+        }
+      ]
+    },
+    {
+      "id": "trading_time_across_recess",
+      "aggregation": "HOUR",
+      "step": 1,
+      "bar_policy": "TRADING_TIME",
+      "sessions": [
+        {
+          "start_local": "2026-11-12T09:00:00",
+          "end_local": "2026-11-12T10:15:00",
+          "start_ns": 1794445200000000000,
+          "end_ns": 1794449700000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T10:30:00",
+          "end_local": "2026-11-12T11:30:00",
+          "start_ns": 1794450600000000000,
+          "end_ns": 1794454200000000000,
+          "trading_day": "20261112"
+        }
+      ],
+      "snapshots": [
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "09:05:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "100",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "101",
+          "Volume": 2
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:14:59",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "102",
+          "Volume": 4
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:30:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "103",
+          "Volume": 5
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "11:14:59",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "104",
+          "Volume": 6
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "11:15:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "105",
+          "Volume": 7
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "11:29:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "106",
+          "Volume": 9
+        }
+      ],
+      "expected": [
+        {
+          "ts_event": 1794448800000000000,
+          "open": "100",
+          "high": "100",
+          "low": "100",
+          "close": "100",
+          "volume": "1",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794453300000000000,
+          "open": "101",
+          "high": "104",
+          "low": "101",
+          "close": "104",
+          "volume": "5",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794454200000000000,
+          "open": "105",
+          "high": "106",
+          "low": "105",
+          "close": "106",
+          "volume": "3",
+          "trading_day": "20261112",
+          "partial": true
+        }
+      ],
+      "native_variants": [
+        {
+          "id": "wall_hours",
+          "origin_hours": 0,
+          "empty": false,
+          "expected_match": false
+        }
+      ],
+      "finish_local": "2026-11-12T12:00:00",
+      "finish_ns": 1794456000000000000,
+      "initial_cumulative_volume": 0,
+      "expected_contexts": [
+        {
+          "window_start": 1794445200000000000,
+          "active_duration_ns": 3600000000000,
+          "policy": "TRADING_TIME"
+        },
+        {
+          "window_start": 1794448800000000000,
+          "active_duration_ns": 3600000000000,
+          "policy": "TRADING_TIME"
+        },
+        {
+          "window_start": 1794453300000000000,
+          "active_duration_ns": 900000000000,
+          "policy": "TRADING_TIME"
+        }
+      ]
+    },
+    {
+      "id": "weekday_trading_day",
+      "aggregation": "DAY",
+      "step": 1,
+      "sessions": [
+        {
+          "start_local": "2026-11-11T21:00:00",
+          "end_local": "2026-11-12T02:30:00",
+          "start_ns": 1794402000000000000,
+          "end_ns": 1794421800000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T09:00:00",
+          "end_local": "2026-11-12T10:15:00",
+          "start_ns": 1794445200000000000,
+          "end_ns": 1794449700000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T10:30:00",
+          "end_local": "2026-11-12T11:30:00",
+          "start_ns": 1794450600000000000,
+          "end_ns": 1794454200000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T13:30:00",
+          "end_local": "2026-11-12T15:00:00",
+          "start_ns": 1794461400000000000,
+          "end_ns": 1794466800000000000,
+          "trading_day": "20261112"
+        }
+      ],
+      "snapshots": [
+        {
+          "ActionDay": "20261111",
+          "UpdateTime": "21:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "100",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261111",
+          "UpdateTime": "23:59:59",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "101",
+          "Volume": 3
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "00:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "102",
+          "Volume": 4
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "02:29:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "99",
+          "Volume": 5
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "09:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "104",
+          "Volume": 8
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:30:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "103",
+          "Volume": 10
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "14:59:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "106",
+          "Volume": 12
+        }
+      ],
+      "expected": [
+        {
+          "ts_event": 1794466800000000000,
+          "open": "100",
+          "high": "106",
+          "low": "99",
+          "close": "106",
+          "volume": "12",
+          "trading_day": "20261112",
+          "partial": false
+        }
+      ],
+      "native_variants": [
+        {
+          "id": "local_midnight",
+          "origin_hours": 0,
+          "empty": false,
+          "expected_match": false
+        },
+        {
+          "id": "local_15h",
+          "origin_hours": 15,
+          "empty": false,
+          "expected_match": true
+        }
+      ],
+      "finish_local": "2026-11-13T00:00:00",
+      "finish_ns": 1794499200000000000,
+      "initial_cumulative_volume": 0,
+      "bar_policy": "TRADING_DAY",
+      "expected_contexts": [
+        {
+          "window_start": 1794402000000000000,
+          "active_duration_ns": 33300000000000,
+          "policy": "TRADING_DAY"
+        }
+      ]
+    },
+    {
+      "id": "weekend_trading_day",
+      "aggregation": "DAY",
+      "step": 1,
+      "sessions": [
+        {
+          "start_local": "2026-11-13T21:00:00",
+          "end_local": "2026-11-14T02:30:00",
+          "start_ns": 1794574800000000000,
+          "end_ns": 1794594600000000000,
+          "trading_day": "20261116"
+        },
+        {
+          "start_local": "2026-11-16T09:00:00",
+          "end_local": "2026-11-16T11:30:00",
+          "start_ns": 1794790800000000000,
+          "end_ns": 1794799800000000000,
+          "trading_day": "20261116"
+        },
+        {
+          "start_local": "2026-11-16T13:30:00",
+          "end_local": "2026-11-16T15:00:00",
+          "start_ns": 1794807000000000000,
+          "end_ns": 1794812400000000000,
+          "trading_day": "20261116"
+        }
+      ],
+      "snapshots": [
+        {
+          "ActionDay": "20261113",
+          "UpdateTime": "21:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261116",
+          "LastPrice": "110",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261114",
+          "UpdateTime": "00:05:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261116",
+          "LastPrice": "115",
+          "Volume": 3
+        },
+        {
+          "ActionDay": "20261116",
+          "UpdateTime": "09:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261116",
+          "LastPrice": "112",
+          "Volume": 7
+        },
+        {
+          "ActionDay": "20261116",
+          "UpdateTime": "14:59:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261116",
+          "LastPrice": "118",
+          "Volume": 10
+        }
+      ],
+      "expected": [
+        {
+          "ts_event": 1794812400000000000,
+          "open": "110",
+          "high": "118",
+          "low": "110",
+          "close": "118",
+          "volume": "10",
+          "trading_day": "20261116",
+          "partial": false
+        }
+      ],
+      "native_variants": [
+        {
+          "id": "local_midnight",
+          "origin_hours": 0,
+          "empty": false,
+          "expected_match": false
+        },
+        {
+          "id": "local_15h",
+          "origin_hours": 15,
+          "empty": false,
+          "expected_match": false
+        }
+      ],
+      "finish_local": "2026-11-17T00:00:00",
+      "finish_ns": 1794844800000000000,
+      "initial_cumulative_volume": 0,
+      "bar_policy": "TRADING_DAY",
+      "expected_contexts": [
+        {
+          "window_start": 1794574800000000000,
+          "active_duration_ns": 34200000000000,
+          "policy": "TRADING_DAY"
+        }
+      ]
+    },
+    {
+      "id": "two_trading_days",
+      "aggregation": "DAY",
+      "step": 1,
+      "sessions": [
+        {
+          "start_local": "2026-11-11T21:00:00",
+          "end_local": "2026-11-12T02:30:00",
+          "start_ns": 1794402000000000000,
+          "end_ns": 1794421800000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T09:00:00",
+          "end_local": "2026-11-12T10:15:00",
+          "start_ns": 1794445200000000000,
+          "end_ns": 1794449700000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T10:30:00",
+          "end_local": "2026-11-12T11:30:00",
+          "start_ns": 1794450600000000000,
+          "end_ns": 1794454200000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T13:30:00",
+          "end_local": "2026-11-12T15:00:00",
+          "start_ns": 1794461400000000000,
+          "end_ns": 1794466800000000000,
+          "trading_day": "20261112"
+        },
+        {
+          "start_local": "2026-11-12T21:00:00",
+          "end_local": "2026-11-13T02:30:00",
+          "start_ns": 1794488400000000000,
+          "end_ns": 1794508200000000000,
+          "trading_day": "20261113"
+        },
+        {
+          "start_local": "2026-11-13T09:00:00",
+          "end_local": "2026-11-13T10:15:00",
+          "start_ns": 1794531600000000000,
+          "end_ns": 1794536100000000000,
+          "trading_day": "20261113"
+        },
+        {
+          "start_local": "2026-11-13T10:30:00",
+          "end_local": "2026-11-13T11:30:00",
+          "start_ns": 1794537000000000000,
+          "end_ns": 1794540600000000000,
+          "trading_day": "20261113"
+        },
+        {
+          "start_local": "2026-11-13T13:30:00",
+          "end_local": "2026-11-13T15:00:00",
+          "start_ns": 1794547800000000000,
+          "end_ns": 1794553200000000000,
+          "trading_day": "20261113"
+        }
+      ],
+      "snapshots": [
+        {
+          "ActionDay": "20261111",
+          "UpdateTime": "21:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "100",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261111",
+          "UpdateTime": "23:59:59",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "101",
+          "Volume": 3
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "00:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "102",
+          "Volume": 4
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "02:29:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "99",
+          "Volume": 5
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "09:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "104",
+          "Volume": 8
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "10:30:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "103",
+          "Volume": 10
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "14:59:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261112",
+          "LastPrice": "106",
+          "Volume": 12
+        },
+        {
+          "ActionDay": "20261112",
+          "UpdateTime": "21:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261113",
+          "LastPrice": "107",
+          "Volume": 1
+        },
+        {
+          "ActionDay": "20261113",
+          "UpdateTime": "00:00:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261113",
+          "LastPrice": "108",
+          "Volume": 3
+        },
+        {
+          "ActionDay": "20261113",
+          "UpdateTime": "14:59:00",
+          "UpdateMillisec": 0,
+          "TradingDay": "20261113",
+          "LastPrice": "109",
+          "Volume": 5
+        }
+      ],
+      "expected": [
+        {
+          "ts_event": 1794466800000000000,
+          "open": "100",
+          "high": "106",
+          "low": "99",
+          "close": "106",
+          "volume": "12",
+          "trading_day": "20261112",
+          "partial": false
+        },
+        {
+          "ts_event": 1794553200000000000,
+          "open": "107",
+          "high": "109",
+          "low": "107",
+          "close": "109",
+          "volume": "5",
+          "trading_day": "20261113",
+          "partial": false
+        }
+      ],
+      "native_variants": [
+        {
+          "id": "local_midnight",
+          "origin_hours": 0,
+          "empty": false,
+          "expected_match": false
+        },
+        {
+          "id": "local_15h",
+          "origin_hours": 15,
+          "empty": false,
+          "expected_match": true
+        }
+      ],
+      "finish_local": "2026-11-14T00:00:00",
+      "finish_ns": 1794585600000000000,
+      "initial_cumulative_volume": 0,
+      "bar_policy": "TRADING_DAY",
+      "expected_contexts": [
+        {
+          "window_start": 1794402000000000000,
+          "active_duration_ns": 33300000000000,
+          "policy": "TRADING_DAY"
+        },
+        {
+          "window_start": 1794488400000000000,
+          "active_duration_ns": 33300000000000,
+          "policy": "TRADING_DAY"
+        }
+      ]
+    }
+  ],
+  "negative_cases": [
+    {
+      "id": "wrong_trading_day",
+      "base": "weekday_trading_day",
+      "expected_reason": "TRADING_DAY_MISMATCH"
+    },
+    {
+      "id": "off_session",
+      "base": "aligned_minutes",
+      "expected_reason": "OFF_SESSION"
+    },
+    {
+      "id": "midnight_volume_reset",
+      "base": "weekday_trading_day",
+      "expected_reason": "CUMULATIVE_VOLUME_DECREASE"
+    }
+  ]
+}

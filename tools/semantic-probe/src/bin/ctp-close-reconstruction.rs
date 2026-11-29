@@ -1,0 +1,478 @@
+//! Candidate reconstruction for a scoped, synthetic SHFE long position snapshot.
+use anyhow::{Context, Result, bail, ensure};
+use jiff::civil::Date;
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    enums::PositionSide,
+    identifiers::{AccountId, InstrumentId, PositionId},
+    reports::PositionStatusReport,
+    types::Quantity,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
+
+fn text<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
+    row[field]
+        .as_str()
+        .with_context(|| format!("Missing {field}"))
+}
+
+fn count(row: &Value, field: &str) -> Result<u64> {
+    row[field]
+        .as_u64()
+        .with_context(|| format!("Invalid {field}"))
+}
+
+fn stream<'a>(input: &'a Value, kind: &str, request: i32) -> Result<Vec<&'a Value>> {
+    let fragments = input.as_array().context("MISSING_QUERY")?;
+    let (terminal, prior) = fragments.split_last().context("INCOMPLETE_QUERY")?;
+    ensure!(
+        terminal["is_last"] == true && prior.iter().all(|r| r["is_last"] == false),
+        "INCOMPLETE_QUERY"
+    );
+    ensure!(
+        fragments.iter().all(|r| r["domain"] == "Trader"
+            && r["kind"] == kind
+            && r["request_id"] == request
+            && r.get("error_id").is_some_and(|v| v.is_null() || *v == 0)
+            && r.get("data").is_some()),
+        "QUERY_ERROR_OR_WRONG_REQUEST"
+    );
+    Ok(fragments
+        .iter()
+        .filter_map(|r| (!r["data"].is_null()).then_some(&r["data"]))
+        .collect())
+}
+
+fn check_scope(row: &Value, scope: &Value, hedge_field: &str) -> Result<()> {
+    for key in [
+        "account_alias",
+        "ExchangeID",
+        "InstrumentID",
+        "TradingDay",
+        "InvestUnitID",
+    ] {
+        ensure!(
+            text(row, key)? == text(scope, key)?,
+            "SCOPE_MISMATCH: {key}"
+        );
+    }
+    ensure!(
+        text(row, hedge_field)? == text(scope, "HedgeFlag")?,
+        "SCOPE_MISMATCH: {hedge_field}"
+    );
+    Ok(())
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Buckets {
+    today: u64,
+    yesterday: u64,
+}
+
+impl Buckets {
+    fn add(&mut self, today: bool, volume: u64) -> Result<()> {
+        let bucket = if today {
+            &mut self.today
+        } else {
+            &mut self.yesterday
+        };
+        *bucket = bucket
+            .checked_add(volume)
+            .context("POSITION_VOLUME_OVERFLOW")?;
+        Ok(())
+    }
+}
+
+pub(crate) fn reconstruct(input: &Value, scope: &Value) -> Result<Value> {
+    reconstruct_at(input, scope, (11, 15, 12), None)
+}
+
+fn reconstruct_at(
+    input: &Value,
+    scope: &Value,
+    requests: (i32, i32, i32),
+    ordinary_tts_lot: Option<&str>,
+) -> Result<Value> {
+    // Fixtures represent a scoped, quiescent window established independently of query terminators.
+    ensure!(
+        scope["ExchangeID"] == "SHFE" && scope["account_alias"] == "A",
+        "UNSUPPORTED_SCOPE"
+    );
+    ensure!(input["coherent_cut"] == true, "SNAPSHOT_BOUNDARY_UNKNOWN");
+    let trading_day = Date::strptime("%Y%m%d", text(scope, "TradingDay")?)?;
+    let mut gross = Buckets::default();
+    let mut counter_frozen = Buckets::default();
+    let mut position_dates = [false; 2];
+    for row in stream(&input["position"], "position", requests.0)? {
+        check_scope(row, scope, "HedgeFlag")?;
+        ensure!(row["PosiDirection"] == "2", "UNSUPPORTED_POSITION_SIDE");
+        let date = match text(row, "PositionDate")? {
+            "1" => 0,
+            "2" => 1,
+            _ => bail!("UNKNOWN_POSITION_DATE"),
+        };
+        ensure!(!position_dates[date], "DUPLICATE_POSITION_BUCKET");
+        position_dates[date] = true;
+        let position = count(row, "Position")?;
+        let today = count(row, "TodayPosition")?;
+        count(row, "YdPosition")?; // Preserved in the fixture as the start-of-day quantity.
+        ensure!(
+            today == if date == 0 { position } else { 0 },
+            "INCONSISTENT_POSITION_DATE"
+        );
+        gross.add(date == 0, position)?;
+        counter_frozen.add(date == 0, count(row, "ShortFrozen")?)?;
+    }
+
+    let mut detail = Buckets::default();
+    let mut lots = BTreeSet::new();
+    for row in stream(&input["position_detail"], "position_detail", requests.1)? {
+        check_scope(row, scope, "HedgeFlag")?;
+        let trade_id = text(row, "TradeID")?.trim();
+        let ordinary = row["SpecPosiType"] == "#"
+            || (row["SpecPosiType"] == "" && ordinary_tts_lot == Some(trade_id));
+        ensure!(
+            row["Direction"] == "0"
+                && row["TradeType"] == "0"
+                && ordinary
+                && row["CombInstrumentID"] == "",
+            "UNSUPPORTED_POSITION_DETAIL"
+        );
+        let date = Date::strptime("%Y%m%d", text(row, "OpenDate")?)?;
+        ensure!(date <= trading_day, "FUTURE_OPEN_DATE");
+        ensure!(
+            !trade_id.is_empty() && lots.insert((date, trade_id)),
+            "UNCERTAIN_LOT_ID"
+        );
+        detail.add(date == trading_day, count(row, "Volume")?)?;
+    }
+    ensure!(gross == detail, "POSITION_DETAIL_MISMATCH");
+
+    let mut order_frozen = Buckets::default();
+    let mut active_closes = BTreeMap::new();
+    for row in stream(&input["order"], "order", requests.2)? {
+        check_scope(row, scope, "CombHedgeFlag")?;
+        match text(row, "OrderStatus")? {
+            "0" | "2" | "4" | "5" => continue,
+            "1" | "3" => {}
+            _ => bail!("ORDER_ACTIVITY_UNKNOWN"),
+        }
+        ensure!(row["OrderSubmitStatus"] == "3", "ACTIVE_ORDER_UNCONFIRMED");
+        let offset = text(row, "CombOffsetFlag")?;
+        if offset == "0" {
+            continue; // Active opening orders do not reserve the position being closed.
+        }
+        let today = match offset {
+            "3" => true,
+            "4" => false,
+            _ => bail!("CLOSE_BUCKET_UNRESOLVED"),
+        };
+        ensure!(row["Direction"] == "1", "UNSUPPORTED_ORDER_SIDE");
+        let remaining = count(row, "VolumeTotal")?;
+        ensure!(
+            remaining > 0
+                && count(row, "VolumeTotalOriginal")?.checked_sub(count(row, "VolumeTraded")?)
+                    == Some(remaining),
+            "INCONSISTENT_ORDER_REMAINDER"
+        );
+        let order_id = text(row, "OrderSysID")?.trim();
+        ensure!(!order_id.is_empty(), "ACTIVE_ORDER_ID_UNKNOWN");
+        ensure!(
+            active_closes
+                .insert(order_id, json!({"offset":offset,"remaining":remaining}))
+                .is_none(),
+            "DUPLICATE_ACTIVE_ORDER"
+        );
+        order_frozen.add(today, remaining)?;
+    }
+    ensure!(counter_frozen == order_frozen, "FROZEN_ORDER_MISMATCH");
+    let available_today = gross
+        .today
+        .checked_sub(order_frozen.today)
+        .context("FROZEN_EXCEEDS_POSITION")?;
+    let available_yesterday = gross
+        .yesterday
+        .checked_sub(order_frozen.yesterday)
+        .context("FROZEN_EXCEEDS_POSITION")?;
+    let total = gross
+        .today
+        .checked_add(gross.yesterday)
+        .context("POSITION_VOLUME_OVERFLOW")?;
+    ensure!(total > 0, "NO_NONEMPTY_LONG_POSITION");
+    let symbol = text(scope, "InstrumentID")?;
+    let identity = format!(
+        "A-SHFE-{symbol}-LONG-{}-{}",
+        text(scope, "HedgeFlag")?,
+        text(scope, "InvestUnitID")?
+    );
+    let report = PositionStatusReport::new(
+        AccountId::from("SHFE-CTP-A"),
+        InstrumentId::from(format!("{symbol}.SHFE").as_str()),
+        PositionSide::Long,
+        Quantity::from(total.to_string().as_str()),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+        None,
+        Some(PositionId::from(identity.as_str())),
+        None,
+    );
+    Ok(json!({
+        "book":{"today":gross.today,"yesterday":gross.yesterday,"frozen_today":order_frozen.today,
+            "frozen_yesterday":order_frozen.yesterday,"available_today":available_today,"available_yesterday":available_yesterday},
+        "active_closes":active_closes,
+        "core":{"side":report.position_side,"quantity":report.quantity.to_string()},
+    }))
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, directory, output] = args.as_slice()
+        && mode == "--tts-capture"
+    {
+        return verify_tts_capture(directory, output);
+    }
+    ensure!(
+        args.len() == 2,
+        "ctp-close-reconstruction <fixture> <output>"
+    );
+    let fixture: Value = serde_json::from_slice(&fs::read(&args[0])?)?;
+    ensure!(
+        fixture["origin"] == "synthetic_shfe_split_long_position_candidate",
+        "Expected candidate profile fixture"
+    );
+    let mut results = vec![];
+    for case in fixture["cases"].as_array().context("Missing cases")? {
+        let mut input = fixture["base"].clone();
+        for (pointer, replacement) in case["changes"]
+            .as_object()
+            .context("Missing case changes")?
+        {
+            *input
+                .pointer_mut(pointer)
+                .with_context(|| format!("Unknown fixture path {pointer}"))? = replacement.clone();
+        }
+        let observed = match reconstruct(&input, &fixture["scope"]) {
+            Ok(result) => result,
+            Err(error) => json!({"error":error.to_string()}),
+        };
+        results.push(json!({"id":case["id"],"matched":observed==case["expected"],"observed":observed,"expected":case["expected"]}));
+    }
+    let matched = results.iter().all(|case| case["matched"] == true);
+    fs::write(
+        &args[1],
+        serde_json::to_vec_pretty(
+            &json!({"id":"CTP-CLOSE-RECONSTRUCTION-014","origin":fixture["origin"],
+        "expectations_matched":matched,"results":results}),
+        )?,
+    )?;
+    ensure!(matched, "Reconstruction expectations unmet");
+    println!(
+        "All {} candidate reconstruction cases matched",
+        results.len()
+    );
+    Ok(())
+}
+
+fn verify_tts_capture(directory: &str, output: &str) -> Result<()> {
+    let summary: Value = serde_json::from_slice(&fs::read(format!("{directory}/summary.json"))?)?;
+    let recovery = summary["mode"] == "--working-close-recovery";
+    ensure!(
+        summary["environment"] == "tts-7x24"
+            && summary["sdk_version"] == "6.7.11"
+            && (summary["mode"] == "--one-lot-test" || recovery)
+            && summary["status"] == "PASS"
+            && summary["orders_submitted"] == 3,
+        "Expected completed one-lot TTS 6.7.11 capture"
+    );
+    let events = fs::read_to_string(format!("{directory}/events.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(
+        summary["event_count"] == events.len(),
+        "Missing captured events"
+    );
+    let response = |id: i32| -> Value {
+        json!(
+            events
+                .iter()
+                .filter(|event| event["domain"] == "Trader" && event["request_id"] == id)
+                .collect::<Vec<_>>()
+        )
+    };
+    let original_trade = response(63);
+    let opens = stream(&original_trade, "trade", 63)?;
+    let [open] = opens.as_slice() else {
+        bail!("Expected one opening trade")
+    };
+    ensure!(
+        open["InstrumentID"] == "rb2701"
+            && open["ExchangeID"] == "SHFE"
+            && open["Direction"] == "0"
+            && open["OffsetFlag"] == "0"
+            && open["HedgeFlag"] == "1"
+            && open["Volume"] == 1,
+        "Opening trade identity mismatch"
+    );
+    let trade_id = text(open, "TradeID")?.trim();
+    let scope = json!({"account_alias":"A","ExchangeID":"SHFE","InstrumentID":"rb2701",
+        "TradingDay":open["TradingDay"],"InvestUnitID":"","HedgeFlag":"1"});
+    let mut results = vec![];
+    let mut phases = vec![("opened", 60, 1), ("resting_close", 80, 0)];
+    if recovery {
+        phases.push(("replacement_session", 130, 0));
+    }
+    phases.push(("after_cancel", 90, 1));
+    for (phase, base, expected_available) in phases {
+        let first = events
+            .iter()
+            .position(|e| e["kind"] == "position" && e["request_id"] == base)
+            .context("Missing position callback")?;
+        let last = events
+            .iter()
+            .position(|e| {
+                e["kind"] == "order" && e["request_id"] == base + 2 && e["is_last"] == true
+            })
+            .context("Missing order terminal")?;
+        ensure!(
+            first <= last
+                && !events[first..=last].iter().any(|e| matches!(
+                    e["kind"].as_str(),
+                    Some("order_update" | "trade_update" | "front_disconnected")
+                )),
+            "Execution updated during the sampled read window"
+        );
+        let input = json!({"coherent_cut":true,"position":response(base),"position_detail":response(base+1),"order":response(base+2)});
+        let requests = (base, base + 1, base + 2);
+        let strict_error = reconstruct_at(&input, &scope, requests, None)
+            .err()
+            .context("Blank special type must fail strict profile")?;
+        ensure!(
+            strict_error.to_string() == "UNSUPPORTED_POSITION_DETAIL",
+            "Unexpected strict profile failure"
+        );
+        // Only the lot linked to the observed ordinary opening trade may use the vendor's blank flag.
+        let snapshot = reconstruct_at(&input, &scope, requests, Some(trade_id))?;
+        ensure!(
+            snapshot["core"] == json!({"side":"LONG","quantity":"1"})
+                && snapshot["book"]
+                    == json!({"today":1,"yesterday":0,"frozen_today":1-expected_available,
+                "frozen_yesterday":0,"available_today":expected_available,"available_yesterday":0}),
+            "Recorded availability does not match the one-lot scenario"
+        );
+        results.push(
+            json!({"phase":phase,"strict_error":strict_error.to_string(),"snapshot":snapshot}),
+        );
+    }
+    let active = results[1]["snapshot"]["active_closes"]
+        .as_object()
+        .context("Missing active close")?;
+    ensure!(
+        active.len() == 1 && active.values().next() == Some(&json!({"offset":"3","remaining":1})),
+        "Expected one active CloseToday"
+    );
+    let close_id = active
+        .keys()
+        .next()
+        .context("Missing CloseToday system order ID")?;
+    let session_evidence = if recovery {
+        let index = |kind: &str, request: i32| {
+            events
+                .iter()
+                .position(|e| e["kind"] == kind && e["request_id"] == request)
+                .with_context(|| format!("Missing {kind} {request}"))
+        };
+        let start = index("login", 1)?;
+        let connected = index("login", 120)?;
+        let released = events
+            .iter()
+            .position(|e| e["kind"] == "test_trader_released")
+            .context("Original Trader release not recorded")?;
+        let queried = index("position", 130)?;
+        let cancel = index("test_cancel", 71)?;
+        let login = &events[start]["data"];
+        let replacement = &events[connected]["data"];
+        let cancel_request = &events[cancel]["data"];
+        let old_orders = response(82);
+        let new_orders = response(132);
+        let working = |row: &&Value| row["OrderSysID"] == *close_id;
+        let old_rows = stream(&old_orders, "order", 82)?;
+        let new_rows = stream(&new_orders, "order", 132)?;
+        let original_order = old_rows
+            .iter()
+            .copied()
+            .find(working)
+            .context("Missing original order")?;
+        let recovered_order = new_rows
+            .iter()
+            .copied()
+            .find(working)
+            .context("Missing recovered order")?;
+        ensure!(
+            start < connected
+                && connected < released
+                && released < queried
+                && queried < cancel
+                && login["TradingDay"] == scope["TradingDay"]
+                && replacement["TradingDay"] == scope["TradingDay"]
+                && login["SessionID"] != replacement["SessionID"]
+                && original_order == recovered_order
+                && recovered_order["SessionID"] == login["SessionID"]
+                && cancel_request["SessionID"] == login["SessionID"]
+                && cancel_request["FrontID"] == login["FrontID"]
+                && cancel_request["current_session"] == replacement["SessionID"]
+                && cancel_request["OrderSysID"] == *close_id
+                && results[1]["snapshot"] == results[2]["snapshot"]
+                && !events[index("test_insert", 70)? + 1..cancel]
+                    .iter()
+                    .any(|e| e["kind"] == "test_insert"),
+            "Replacement session did not recover the original order with zero resubmissions"
+        );
+        json!({
+            "venue_order_id":close_id,"same_trading_day":true,"distinct_sessions":true,
+            "original_released_before_recovery_queries":true,"cancel_from_replacement_session":true,
+            "old_order_resubmissions":0,
+        })
+    } else {
+        Value::Null
+    };
+    let canceled = response(92);
+    ensure!(
+        stream(&canceled, "order", 92)?
+            .iter()
+            .any(|r| r["OrderSysID"] == *close_id
+                && r["OrderStatus"] == "5"
+                && r["VolumeTotal"] == 1),
+        "Canceled close is not the original resting close"
+    );
+    let positions = response(110);
+    let orders = response(112);
+    let trades = response(113);
+    ensure!(
+        stream(&positions, "position", 110)?
+            .iter()
+            .all(|r| r["Position"] == 0)
+            && stream(&orders, "order", 112)?
+                .iter()
+                .all(|r| matches!(r["OrderStatus"].as_str(), Some("0" | "5")))
+            && stream(&trades, "trade", 113)?
+                .iter()
+                .any(|r| r["OffsetFlag"] == "3" && r["Volume"] == 1),
+        "Final account or CloseToday trade did not reconcile"
+    );
+    fs::write(
+        output,
+        serde_json::to_vec_pretty(&json!({
+            "id":if recovery {"CTP-TTS-WORKING-018"} else {"CTP-TTS-FREEZE-016"},
+            "origin":"captured_tts_7x24_6_7_11","run_directory":directory,
+            "scope":scope,"snapshots":results,"flat_cleanup_verified":true,
+            "working_order_absent_after_cancel":true,"matched":true,"session_recovery":session_evidence,
+        }))?,
+    )?;
+    println!("Captured TTS open, freeze, cancel and flat cleanup matched");
+    Ok(())
+}

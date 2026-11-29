@@ -1,0 +1,37 @@
+[package]
+name = "nautilus-ctp-tts-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Each executable is built with exactly one SDK version.
+[workspace]
+
+[features]
+default = ["tts"]
+tts = ["ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
+simnow = ["ctp2rs/ctp_v6_7_13"]
+localctp = ["ctp2rs/openctp", "ctp2rs/ctp_v6_7_2"]
+
+[[bin]]
+name = "nautilus-ctp-tts-probe"
+path = "src/main.rs"
+required-features = ["tts"]
+
+[[bin]]
+name = "nautilus-ctp-simnow-probe"
+path = "src/bin/simnow.rs"
+required-features = ["simnow"]
+
+[[bin]]
+name = "nautilus-ctp-localctp-probe"
+path = "src/bin/localctp.rs"
+required-features = ["localctp"]
+
+[dependencies]
+anyhow = "1"
+ctp2rs = { git = "https://github.com/pseudocodes/ctp2rs", rev = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9", default-features = false, features = ["v1alpha1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"

@@ -1,0 +1,227 @@
+{
+  "abi": "6.7.2",
+  "binding_revision": "2bad971d48d30ee5923f75e82f39dd58b8fe0af9",
+  "controls": {
+    "carry_detail_open_date": "REJECTED_BEFORE_CORE_INIT",
+    "conflicting_settlement_currency": "REJECTED_BEFORE_CORE_INIT",
+    "missing_yesterday_freeze": "REJECTED_BEFORE_CORE_INIT"
+  },
+  "core_version": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "id": "CTP-LOCALCTP-ROLLOVER-032",
+  "localctp_source": "273988397c4c1cbf6b0b9537175df4df1e96f0b8",
+  "native_and_core": "PASS",
+  "native_library_sha256": "7d6d44400aa96742e672cfd46a64588580ee79b2d636718b4329e49e4d781ffe",
+  "samples": [
+    {
+      "close_offset": "4",
+      "close_trade": "1795878623796",
+      "days": [
+        "20250408",
+        "20250409"
+      ],
+      "directory": "target/validation/localctp-rollover-032.Qay2LC",
+      "elapsed_seconds": "2.51",
+      "events_sha256": "56685df611b94d19ec908231104eac5c9c93964fd3fb0c586cb9a6172ceb76a0",
+      "local_rejections": [
+        -1,
+        -1
+      ],
+      "open_trade": "1795878623795",
+      "raw_account_observations": {
+        "following_day_after_close": {
+          "CloseProfit": "-10",
+          "Commission": "1",
+          "CurrMargin": "0"
+        },
+        "following_day_before_close": {
+          "CloseProfit": "0",
+          "Commission": "0",
+          "CurrMargin": "3000"
+        },
+        "opening_day_after_trade": {
+          "CloseProfit": "0",
+          "Commission": "1",
+          "CurrMargin": "3000"
+        }
+      },
+      "settlement_bytes": 7431,
+      "settlement_fragments": 15,
+      "status": "PASS"
+    },
+    {
+      "close_offset": "4",
+      "close_trade": "1795878779082",
+      "core": {
+        "assertions": "PASS",
+        "capture": "target/validation/localctp-rollover-032.7aCQcd",
+        "id": "CTP-LOCALCTP-ROLLOVER-032",
+        "new_orders_sent": 0,
+        "opening": {
+          "day": "20250408",
+          "inventory": {
+            "available_yesterday": 0,
+            "frozen_yesterday": 0,
+            "position_lots": 1,
+            "today": 1,
+            "yesterday": 0
+          },
+          "pid": 3
+        },
+        "rollover": {
+          "canceled": {
+            "available_yesterday": 1,
+            "frozen_yesterday": 0,
+            "position_lots": 1,
+            "today": 0,
+            "yesterday": 1
+          },
+          "carried": {
+            "available_yesterday": 1,
+            "frozen_yesterday": 0,
+            "position_lots": 1,
+            "today": 0,
+            "yesterday": 1
+          },
+          "closed": {
+            "available_yesterday": 0,
+            "frozen_yesterday": 0,
+            "position_lots": 0,
+            "today": 0,
+            "yesterday": 0
+          },
+          "closing_trade": "1795878779082",
+          "day": "20250409",
+          "opening_trade": "1795878779081",
+          "pid": 13,
+          "working": {
+            "available_yesterday": 0,
+            "frozen_yesterday": 1,
+            "position_lots": 1,
+            "today": 0,
+            "yesterday": 1
+          }
+        }
+      },
+      "days": [
+        "20250408",
+        "20250409"
+      ],
+      "directory": "target/validation/localctp-rollover-032.7aCQcd",
+      "elapsed_seconds": "6.92",
+      "events_sha256": "e228cdc86c770cec30d33afaf3ffb56af5145cd27cfbf2ef1cccc7b11e48ba09",
+      "local_rejections": [
+        -1,
+        -1
+      ],
+      "open_trade": "1795878779081",
+      "raw_account_observations": {
+        "following_day_after_close": {
+          "CloseProfit": "-10",
+          "Commission": "1",
+          "CurrMargin": "0"
+        },
+        "following_day_before_close": {
+          "CloseProfit": "0",
+          "Commission": "0",
+          "CurrMargin": "3000"
+        },
+        "opening_day_after_trade": {
+          "CloseProfit": "0",
+          "Commission": "1",
+          "CurrMargin": "3000"
+        }
+      },
+      "settlement_bytes": 7431,
+      "settlement_fragments": 15,
+      "status": "PASS"
+    },
+    {
+      "close_offset": "4",
+      "close_trade": "1795878892452",
+      "core": {
+        "assertions": "PASS",
+        "capture": "target/validation/localctp-rollover-032.fmNSdk",
+        "id": "CTP-LOCALCTP-ROLLOVER-032",
+        "new_orders_sent": 0,
+        "opening": {
+          "day": "20250408",
+          "inventory": {
+            "available_yesterday": 0,
+            "frozen_yesterday": 0,
+            "position_lots": 1,
+            "today": 1,
+            "yesterday": 0
+          },
+          "pid": 3
+        },
+        "rollover": {
+          "canceled": {
+            "available_yesterday": 1,
+            "frozen_yesterday": 0,
+            "position_lots": 1,
+            "today": 0,
+            "yesterday": 1
+          },
+          "carried": {
+            "available_yesterday": 1,
+            "frozen_yesterday": 0,
+            "position_lots": 1,
+            "today": 0,
+            "yesterday": 1
+          },
+          "closed": {
+            "available_yesterday": 0,
+            "frozen_yesterday": 0,
+            "position_lots": 0,
+            "today": 0,
+            "yesterday": 0
+          },
+          "closing_trade": "1795878892452",
+          "day": "20250409",
+          "opening_trade": "1795878892451",
+          "pid": 13,
+          "working": {
+            "available_yesterday": 0,
+            "frozen_yesterday": 1,
+            "position_lots": 1,
+            "today": 0,
+            "yesterday": 1
+          }
+        }
+      },
+      "days": [
+        "20250408",
+        "20250409"
+      ],
+      "directory": "target/validation/localctp-rollover-032.fmNSdk",
+      "elapsed_seconds": "2.53",
+      "events_sha256": "4899d3e87be97105beee1331bd99a822b34dc11b9f7f7b73df9693274b6e0ef2",
+      "local_rejections": [
+        -1,
+        -1
+      ],
+      "open_trade": "1795878892451",
+      "raw_account_observations": {
+        "following_day_after_close": {
+          "CloseProfit": "-10",
+          "Commission": "1",
+          "CurrMargin": "0"
+        },
+        "following_day_before_close": {
+          "CloseProfit": "0",
+          "Commission": "0",
+          "CurrMargin": "3000"
+        },
+        "opening_day_after_trade": {
+          "CloseProfit": "0",
+          "Commission": "1",
+          "CurrMargin": "3000"
+        }
+      },
+      "settlement_bytes": 7431,
+      "settlement_fragments": 15,
+      "status": "PASS"
+    }
+  ],
+  "source_tarball_sha256": "082020d1ed353dceb4a4078bf5e42204019d68430b8e0554a16d74ac448319d5"
+}

@@ -1,0 +1,231 @@
+{
+  "case": "CTP-MARKET-CONTEXT-040",
+  "status": "PASS_CAPTURE_REPLAY",
+  "nautilus_commit": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "strategy_samples": {
+    "tts": {
+      "result": "target/validation/market-context-040-tts.json",
+      "result_sha256": "33ff1b485e32e98a4464f5e2b2fef6257c4a326680f6fe13b1b6c435e7f9d7c4",
+      "raw_capture": "target/test-environment-state/tts-7x24/run-1795686923879795894-242/events.jsonl",
+      "raw_sha256": "793e713523ab4ae1a00718ca53a56dc7730be766735139e64afd0ab6426e9703",
+      "trader_login_day": "20261126",
+      "snapshots": 20,
+      "opening_baseline": 1077346,
+      "observed_volume_delta": 313,
+      "nonzero_interval_max": 87,
+      "intervals_with_unchanged_volume": 3,
+      "observed": [
+        {
+          "index": 0,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586203000000000,
+          "ts_init": 1795686930280241549,
+          "cumulative_volume": 1077346,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 1,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586203500000000,
+          "ts_init": 1795686931910990292,
+          "cumulative_volume": 1077355,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 2,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586204000000000,
+          "ts_init": 1795686934286837629,
+          "cumulative_volume": 1077368,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 3,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586204500000000,
+          "ts_init": 1795686936378655311,
+          "cumulative_volume": 1077369,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 4,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586205000000000,
+          "ts_init": 1795686938797378896,
+          "cumulative_volume": 1077369,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 5,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586205500000000,
+          "ts_init": 1795686941110080549,
+          "cumulative_volume": 1077374,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 6,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586206000000000,
+          "ts_init": 1795686943384493771,
+          "cumulative_volume": 1077392,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 7,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586206500000000,
+          "ts_init": 1795686945469523088,
+          "cumulative_volume": 1077444,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 8,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586207000000000,
+          "ts_init": 1795686947640622511,
+          "cumulative_volume": 1077446,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 9,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586207500000000,
+          "ts_init": 1795686949586361266,
+          "cumulative_volume": 1077465,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 10,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586208000000000,
+          "ts_init": 1795686951635524404,
+          "cumulative_volume": 1077465,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 11,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586208500000000,
+          "ts_init": 1795686953956002240,
+          "cumulative_volume": 1077468,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 12,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586209000000000,
+          "ts_init": 1795686955328734739,
+          "cumulative_volume": 1077478,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 13,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586209500000000,
+          "ts_init": 1795686957274334343,
+          "cumulative_volume": 1077496,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 14,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586210000000000,
+          "ts_init": 1795686959305304712,
+          "cumulative_volume": 1077583,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 15,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586210500000000,
+          "ts_init": 1795686961383150774,
+          "cumulative_volume": 1077608,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 16,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586211000000000,
+          "ts_init": 1795686963489412491,
+          "cumulative_volume": 1077616,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 17,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586211500000000,
+          "ts_init": 1795686965540463737,
+          "cumulative_volume": 1077619,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 18,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586212000000000,
+          "ts_init": 1795686967515870633,
+          "cumulative_volume": 1077659,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        },
+        {
+          "index": 19,
+          "action_day": "20261125",
+          "trading_day": "20261125",
+          "ts_event": 1795586212500000000,
+          "ts_init": 1795686969653507660,
+          "cumulative_volume": 1077659,
+          "shift_ns_if_trading_day_used_for_ts_event": 0
+        }
+      ]
+    },
+    "simnow": {
+      "result": "target/validation/market-context-040-simnow.json",
+      "result_sha256": "a57e5ffa1b348eb323f814633abfe49e9786d603eb87b303dfdff0f53bbd2ae7",
+      "raw_capture": "target/test-environment-state/simnow/run-1795686252673160384-227/events.jsonl",
+      "raw_sha256": "5168cf98c1c610bf8921666fbcb016960d3a4acb4c7f4aa22a9989bb154a845b",
+      "trader_login_day": "20261125",
+      "snapshots": 1,
+      "opening_baseline": 1058683,
+      "observed_volume_delta": null,
+      "nonzero_interval_max": null,
+      "intervals_with_unchanged_volume": 0,
+      "observed": [
+        {
+          "index": 0,
+          "action_day": "20261124",
+          "trading_day": "20261125",
+          "ts_event": 1795513862000000000,
+          "ts_init": 1795686259380011127,
+          "cumulative_volume": 1058683,
+          "shift_ns_if_trading_day_used_for_ts_event": 86400000000000
+        }
+      ]
+    }
+  },
+  "tts_carry": {
+    "trading_day": "20261129",
+    "today": 1,
+    "yesterday": 0,
+    "capture": "target/test-environment-state/tts-7x24/run-1795935277763246245-157/events.jsonl",
+    "sha256": "8414e5ed5c514be7a06266f685e0ca7d4c5151adc3c088cbd7d9ceac6ed1a18f"
+  }
+}

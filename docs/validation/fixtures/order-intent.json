@@ -1,0 +1,312 @@
+{
+  "id": "ORDER-INTENT-004",
+  "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+  "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "requirements": [
+    "R01",
+    "R02",
+    "G1-04"
+  ],
+  "synthetic_market_rule": "CLOSE requires external disambiguation; this profile rejects it",
+  "position_seed": "One known-zero-fee long1 at100 assigned to Probe-001; no today/yesterday bucket inference",
+  "base_fixture": {
+    "schema_version": 1,
+    "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+    "requirements": [
+      "R09"
+    ],
+    "related_specifications": [
+      "S06",
+      "S07",
+      "G1-06"
+    ],
+    "profile": "SYNTHETIC_REPORTED_MARGIN_EQUITY_INCLUDES_FLOATING_PNL",
+    "profile_limit": "Explicit assumption for this probe, not a universal CTP Balance or margin formula",
+    "ctp_account": {
+      "CurrencyID": "CNY",
+      "Balance": "1000",
+      "Available": "800",
+      "CurrMargin": "100",
+      "FrozenMargin": "40",
+      "FrozenCash": "0",
+      "FrozenCommission": "10",
+      "PositionProfit": "50",
+      "Commission": "0"
+    },
+    "funds_position": {
+      "direction": "LONG",
+      "quantity": "1",
+      "entry_price": "100",
+      "bid": "150",
+      "ask": "152",
+      "multiplier": "1"
+    },
+    "synthetic_order_margin_rate": "1",
+    "risk_orders": [
+      {
+        "id": "HIGH",
+        "quantity": "9",
+        "price": "100",
+        "expected": "DENIED"
+      },
+      {
+        "id": "LOW",
+        "quantity": "8",
+        "price": "100",
+        "expected": "ACCEPTED"
+      }
+    ],
+    "funds_projections": [],
+    "funds_expected": {
+      "equity": "1000",
+      "free": "800",
+      "initial_margin_raw": "40",
+      "maintenance_margin_raw": "100",
+      "unrealized_pnl": "50"
+    },
+    "fee_cases": [],
+    "fee_position": {
+      "quantity": "1",
+      "entry_price": "100",
+      "bid": "100",
+      "ask": "100",
+      "multiplier": "1"
+    },
+    "fee_account": {
+      "total": "1000",
+      "free": "800",
+      "locked": "200"
+    },
+    "assertions": [
+      "Use real LiveNode.run, public factories and strategy-to-RiskEngine-to-client commands; never write Core Cache directly",
+      "Check Account, Portfolio equity/snapshot and actual strategy risk decisions, not just successful constructors",
+      "Compare unknown, known zero and known positive fees in order events, Position and Portfolio; do not claim unknown fee zero",
+      "Account aggregate fee and balance updates do not authorize attributing fees to arbitrary fills",
+      "MarginBalance initial/maintenance candidate values are transport observations, not verified CTP margin meanings",
+      "Passing the cash-component projection is conditional on the explicit profile; current market/settlement rules need independent evidence"
+    ]
+  },
+  "cases": [
+    {
+      "id": "open",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset=OPEN"
+        ]
+      },
+      "expected_offset": "OPEN",
+      "expected_rejection": null
+    },
+    {
+      "id": "close_today",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "SELL",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": true,
+        "position_id": "A-I-L",
+        "params": null,
+        "tags": [
+          "ctp.offset=CLOSE_TODAY"
+        ]
+      },
+      "expected_offset": "CLOSE_TODAY",
+      "expected_rejection": null
+    },
+    {
+      "id": "close_yesterday",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "SELL",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": true,
+        "position_id": "A-I-L",
+        "params": null,
+        "tags": [
+          "ctp.offset=CLOSE_YESTERDAY"
+        ]
+      },
+      "expected_offset": "CLOSE_YESTERDAY",
+      "expected_rejection": null
+    },
+    {
+      "id": "business_tags",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "research=实验",
+          "ctp.offset=OPEN",
+          "desk=A"
+        ]
+      },
+      "expected_offset": "OPEN",
+      "expected_rejection": null
+    },
+    {
+      "id": "missing",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_REQUIRES_EXACTLY_ONE_TAG"
+    },
+    {
+      "id": "conflicting",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset=OPEN",
+          "ctp.offset=CLOSE_TODAY"
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_REQUIRES_EXACTLY_ONE_TAG"
+    },
+    {
+      "id": "duplicate",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset=OPEN",
+          "ctp.offset=OPEN"
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_REQUIRES_EXACTLY_ONE_TAG"
+    },
+    {
+      "id": "unknown",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset=OTHER"
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_INVALID_VALUE"
+    },
+    {
+      "id": "wrong_case",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset=close_today"
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_INVALID_VALUE"
+    },
+    {
+      "id": "empty",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset="
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_INVALID_VALUE"
+    },
+    {
+      "id": "ambiguous_close",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset=CLOSE"
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_CLOSE_AMBIGUOUS_IN_SYNTHETIC_PROFILE"
+    },
+    {
+      "id": "params_only",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "SELL",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": true,
+        "position_id": "A-I-L",
+        "params": {
+          "ctp.offset": "CLOSE_TODAY"
+        }
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_REQUIRES_EXACTLY_ONE_TAG"
+    },
+    {
+      "id": "malformed_key",
+      "order": {
+        "id": "INTENT-ONE",
+        "side": "BUY",
+        "quantity": "1",
+        "price": "100",
+        "reduce_only": false,
+        "position_id": null,
+        "params": null,
+        "tags": [
+          "ctp.offset:CLOSE_TODAY"
+        ]
+      },
+      "expected_offset": null,
+      "expected_rejection": "CTP_OFFSET_REQUIRES_EXACTLY_ONE_TAG"
+    }
+  ]
+}

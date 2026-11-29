@@ -1,0 +1,552 @@
+{
+  "case": "CTP-ACCOUNT-FLATTEN-036",
+  "status": "PASS_SAME_TRADING_DAY",
+  "nautilus_commit": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "localctp_commit": "273988397c4c1cbf6b0b9537175df4df1e96f0b8",
+  "localctp_library_sha256": "7d6d44400aa96742e672cfd46a64588580ee79b2d636718b4329e49e4d781ffe",
+  "cases": [
+    {
+      "mode": "filled",
+      "interrupted_child": 1,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1
+      },
+      "new_close_sends": 4,
+      "recovery": {
+        "canceled_remainder": false,
+        "fill_ids": [
+          "1795930455227"
+        ],
+        "filled_lots": 2,
+        "new_pid": 467,
+        "new_session": 1,
+        "old_pid": 425,
+        "old_session": 0,
+        "original_ref": 100,
+        "original_resends": 0,
+        "restored_prior_orders": [],
+        "venue_order": "1795930455229"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/filled-1/broker/events.jsonl": "ea9664d3976be209fde5eacd522fa0d035327a0cd10f24d4c594d93867dec401",
+        "target/validation/account-resume-036.2wf7fw6m/filled-1/checkpoint.json": "a607867dec8c21699f7cc827ccb29a9853d1ff4cae269cb9272f3473630fe8dd",
+        "target/validation/account-resume-036.2wf7fw6m/filled-1/job/job.json": "4be0a739ab614f09b62127da8a0af290f4468617eee50523ead6ff446701cef0",
+        "target/validation/account-resume-036.2wf7fw6m/filled-1/resumed.log": "7394318002d4b206231ca6e8082531861bd3eb5ee019d49a8dc4676defa2904e"
+      }
+    },
+    {
+      "mode": "working",
+      "interrupted_child": 1,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1,
+        "105": 1
+      },
+      "new_close_sends": 5,
+      "recovery": {
+        "canceled_remainder": true,
+        "fill_ids": [],
+        "filled_lots": 0,
+        "new_pid": 456,
+        "new_session": 1,
+        "old_pid": 421,
+        "old_session": 0,
+        "original_ref": 100,
+        "original_resends": 0,
+        "restored_prior_orders": [],
+        "venue_order": "1795930455228"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/working-1/broker/events.jsonl": "3c1677c7b693e80efe9ca8074ad1d55410377b32fa6dbbebf202967dc9e409ef",
+        "target/validation/account-resume-036.2wf7fw6m/working-1/checkpoint.json": "a8e942fe50f4f5e8d119e466f8d4066e5c07b28bb7c0733d5257e88cfd6712e2",
+        "target/validation/account-resume-036.2wf7fw6m/working-1/job/job.json": "918dd1531bac4550ce6c0ecb5d245294cb320f6e3bdd14f0c7b638a010e1a3b7",
+        "target/validation/account-resume-036.2wf7fw6m/working-1/resumed.log": "d134cccad37d3fbced183bab42e2bb8b36b2a4579994f5d66ddf2c5cb09477f7"
+      }
+    },
+    {
+      "mode": "filled",
+      "interrupted_child": 2,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1
+      },
+      "new_close_sends": 3,
+      "recovery": {
+        "canceled_remainder": false,
+        "fill_ids": [
+          "1795930455368"
+        ],
+        "filled_lots": 1,
+        "new_pid": 478,
+        "new_session": 1,
+        "old_pid": 426,
+        "old_session": 0,
+        "original_ref": 101,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930455367"
+            ],
+            "venue_order": "1795930455369"
+          }
+        ],
+        "venue_order": "1795930455370"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/filled-2/broker/events.jsonl": "47e52b83671bcb9241fbfdbb4f9e5a133c0372d0adfc4cb82db5767522bc8268",
+        "target/validation/account-resume-036.2wf7fw6m/filled-2/checkpoint.json": "3d47f84122d5866711f7b06d6798d56f43361a5c468545644d0864507604bda3",
+        "target/validation/account-resume-036.2wf7fw6m/filled-2/job/job.json": "5d315df95378b5b8b435aeb803d01570bc0e1ed2b486589cb130c5aa0e22ca72",
+        "target/validation/account-resume-036.2wf7fw6m/filled-2/resumed.log": "6818a8c54eac0c887abcb6eb8e6c4d5a15f5c6bdfa3c18584341aeff2ffde8e5"
+      }
+    },
+    {
+      "mode": "working",
+      "interrupted_child": 2,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1,
+        "105": 1
+      },
+      "new_close_sends": 4,
+      "recovery": {
+        "canceled_remainder": true,
+        "fill_ids": [],
+        "filled_lots": 0,
+        "new_pid": 534,
+        "new_session": 1,
+        "old_pid": 499,
+        "old_session": 0,
+        "original_ref": 101,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930475423"
+            ],
+            "venue_order": "1795930475425"
+          }
+        ],
+        "venue_order": "1795930475426"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/working-2/broker/events.jsonl": "f73c7667d3804b5bf61edadad29c6945012e6124ed53eafc508b5195abcfdaa0",
+        "target/validation/account-resume-036.2wf7fw6m/working-2/checkpoint.json": "01dc498b6b0469f33621bbf429c3136ae4492508d1768c886da6a6176f93edd9",
+        "target/validation/account-resume-036.2wf7fw6m/working-2/job/job.json": "206ca42842180a45043bd67800a899e208605f456d4bd47723a0b28f8f850797",
+        "target/validation/account-resume-036.2wf7fw6m/working-2/resumed.log": "12430c34485f9c0af6210f8567ff2d4a1613fbd55170a802f31733c22805c87a"
+      }
+    },
+    {
+      "mode": "filled",
+      "interrupted_child": 3,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1
+      },
+      "new_close_sends": 2,
+      "recovery": {
+        "canceled_remainder": false,
+        "fill_ids": [
+          "1795930475498"
+        ],
+        "filled_lots": 2,
+        "new_pid": 546,
+        "new_session": 1,
+        "old_pid": 505,
+        "old_session": 0,
+        "original_ref": 102,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930475496"
+            ],
+            "venue_order": "1795930475498"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 101,
+            "trade_ids": [
+              "1795930475497"
+            ],
+            "venue_order": "1795930475499"
+          }
+        ],
+        "venue_order": "1795930475500"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/filled-3/broker/events.jsonl": "5d4e9277a32e5f9309930ee9e54c181d43adf712482abc6b238bdbdd15a864c3",
+        "target/validation/account-resume-036.2wf7fw6m/filled-3/checkpoint.json": "7612be24886ad45439a1a6e917ed6e5b38111698dafb461ee11beae3feac09d4",
+        "target/validation/account-resume-036.2wf7fw6m/filled-3/job/job.json": "1601a5cfb2d68ef3b8d4d7ee85bf446cb58cfa92e79899e9f6c5654e7d7cf565",
+        "target/validation/account-resume-036.2wf7fw6m/filled-3/resumed.log": "c11604a7eea674b89c6f06278900b3b545b020fdf45b6628e4b21f1c01e5bd97"
+      }
+    },
+    {
+      "mode": "working",
+      "interrupted_child": 3,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1,
+        "105": 1
+      },
+      "new_close_sends": 3,
+      "recovery": {
+        "canceled_remainder": true,
+        "fill_ids": [],
+        "filled_lots": 0,
+        "new_pid": 545,
+        "new_session": 1,
+        "old_pid": 502,
+        "old_session": 0,
+        "original_ref": 102,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930476507"
+            ],
+            "venue_order": "1795930476509"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 101,
+            "trade_ids": [
+              "1795930476508"
+            ],
+            "venue_order": "1795930476510"
+          }
+        ],
+        "venue_order": "1795930476511"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/working-3/broker/events.jsonl": "9685ec727deec6951020808123dd0a877c2ffa77b618e634fc22297f96817ec6",
+        "target/validation/account-resume-036.2wf7fw6m/working-3/checkpoint.json": "99dfd83b1ed14d886589755cf6b42ff0872101d7f4d285702a7bd55fd539f08f",
+        "target/validation/account-resume-036.2wf7fw6m/working-3/job/job.json": "5ba7e5159c8468500a8de28431b8d4ba56b87e3511f5fdef0f5fd97e2c6e43b6",
+        "target/validation/account-resume-036.2wf7fw6m/working-3/resumed.log": "b0f409a06de74c671f323086bb38bc2f642473363cdd177a44f074c5848d283c"
+      }
+    },
+    {
+      "mode": "filled",
+      "interrupted_child": 4,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1
+      },
+      "new_close_sends": 1,
+      "recovery": {
+        "canceled_remainder": false,
+        "fill_ids": [
+          "1795930482869"
+        ],
+        "filled_lots": 1,
+        "new_pid": 612,
+        "new_session": 1,
+        "old_pid": 577,
+        "old_session": 0,
+        "original_ref": 103,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930482866"
+            ],
+            "venue_order": "1795930482868"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 101,
+            "trade_ids": [
+              "1795930482867"
+            ],
+            "venue_order": "1795930482869"
+          },
+          {
+            "filled_lots": 2,
+            "ref": 102,
+            "trade_ids": [
+              "1795930482868"
+            ],
+            "venue_order": "1795930482870"
+          }
+        ],
+        "venue_order": "1795930482871"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/filled-4/broker/events.jsonl": "cb7f938e38cc44e63e0459f00388821912d4e2c7d34c511b858703e313ae1ab5",
+        "target/validation/account-resume-036.2wf7fw6m/filled-4/checkpoint.json": "3a100833d7ee8d7f49a30b2119126a6a24e589c10b1523d82e3837984d9ee1f9",
+        "target/validation/account-resume-036.2wf7fw6m/filled-4/job/job.json": "e203e16d34d25bb4532a783475f3e59b061f76a8f03f82fe790f708e8e564d45",
+        "target/validation/account-resume-036.2wf7fw6m/filled-4/resumed.log": "ba075e1a3c1e528f01d726f0ace59966373bb6dbaddd9b265a46f3c123024263"
+      }
+    },
+    {
+      "mode": "working",
+      "interrupted_child": 4,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1,
+        "105": 1
+      },
+      "new_close_sends": 2,
+      "recovery": {
+        "canceled_remainder": true,
+        "fill_ids": [],
+        "filled_lots": 0,
+        "new_pid": 623,
+        "new_session": 1,
+        "old_pid": 581,
+        "old_session": 0,
+        "original_ref": 103,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930482983"
+            ],
+            "venue_order": "1795930482985"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 101,
+            "trade_ids": [
+              "1795930482984"
+            ],
+            "venue_order": "1795930482986"
+          },
+          {
+            "filled_lots": 2,
+            "ref": 102,
+            "trade_ids": [
+              "1795930482985"
+            ],
+            "venue_order": "1795930482987"
+          }
+        ],
+        "venue_order": "1795930482988"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/working-4/broker/events.jsonl": "88a3d244172bf8a8c0320a2ca16d6663cd1bed1655dda77ef9b66dc9181c7248",
+        "target/validation/account-resume-036.2wf7fw6m/working-4/checkpoint.json": "1823c55872f5d30b8b12766c3c978a1054b452184bbad0ed302d82b6bf643a3f",
+        "target/validation/account-resume-036.2wf7fw6m/working-4/job/job.json": "f2709171b7c07de9ec11e546fd6322d1be08cb845f453e9ffa4f166e683b4736",
+        "target/validation/account-resume-036.2wf7fw6m/working-4/resumed.log": "00dea4ca99e18e2a75c4e5cf4ee469608f9f96af1ad1ff9eb14be87531cc47d5"
+      }
+    },
+    {
+      "mode": "filled",
+      "interrupted_child": 5,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1
+      },
+      "new_close_sends": 0,
+      "recovery": {
+        "canceled_remainder": false,
+        "fill_ids": [
+          "1795930482997"
+        ],
+        "filled_lots": 1,
+        "new_pid": 634,
+        "new_session": 1,
+        "old_pid": 582,
+        "old_session": 0,
+        "original_ref": 104,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930482993"
+            ],
+            "venue_order": "1795930482995"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 101,
+            "trade_ids": [
+              "1795930482994"
+            ],
+            "venue_order": "1795930482996"
+          },
+          {
+            "filled_lots": 2,
+            "ref": 102,
+            "trade_ids": [
+              "1795930482995"
+            ],
+            "venue_order": "1795930482997"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 103,
+            "trade_ids": [
+              "1795930482996"
+            ],
+            "venue_order": "1795930482998"
+          }
+        ],
+        "venue_order": "1795930482999"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/filled-5/broker/events.jsonl": "cf5d2cd2b258373fd66588598383dc4b3445e1daa22779454606b27e3413f8f8",
+        "target/validation/account-resume-036.2wf7fw6m/filled-5/checkpoint.json": "5b3e93a383d7c224c554869d747c4336ac7f2d3fd838e92a352a52b74bde2564",
+        "target/validation/account-resume-036.2wf7fw6m/filled-5/job/job.json": "2e353de7fae2b9d33e6ddd5bdbef24cd87692956bba6b6c3817c28ae22be991b",
+        "target/validation/account-resume-036.2wf7fw6m/filled-5/resumed.log": "e34b3e06ce6e719b1b7daa7827af05208efd63fe482afecd6aeccd1a727c6d67"
+      }
+    },
+    {
+      "mode": "working",
+      "interrupted_child": 5,
+      "status": "COMPLETED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1,
+        "103": 1,
+        "104": 1,
+        "105": 1
+      },
+      "new_close_sends": 1,
+      "recovery": {
+        "canceled_remainder": true,
+        "fill_ids": [],
+        "filled_lots": 0,
+        "new_pid": 686,
+        "new_session": 1,
+        "old_pid": 652,
+        "old_session": 0,
+        "original_ref": 104,
+        "original_resends": 0,
+        "restored_prior_orders": [
+          {
+            "filled_lots": 2,
+            "ref": 100,
+            "trade_ids": [
+              "1795930488316"
+            ],
+            "venue_order": "1795930488318"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 101,
+            "trade_ids": [
+              "1795930488317"
+            ],
+            "venue_order": "1795930488319"
+          },
+          {
+            "filled_lots": 2,
+            "ref": 102,
+            "trade_ids": [
+              "1795930488318"
+            ],
+            "venue_order": "1795930488320"
+          },
+          {
+            "filled_lots": 1,
+            "ref": 103,
+            "trade_ids": [
+              "1795930488319"
+            ],
+            "venue_order": "1795930488321"
+          }
+        ],
+        "venue_order": "1795930488322"
+      },
+      "reason": null,
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/working-5/broker/events.jsonl": "765c350c9720c96fcdcac273d49249601957dba098c9a50a9f5fb930c499eea7",
+        "target/validation/account-resume-036.2wf7fw6m/working-5/checkpoint.json": "4158cc93d5d129d4d6e7fc4d1fe2b1397ae09cf994c254eedfc690c0c34c65de",
+        "target/validation/account-resume-036.2wf7fw6m/working-5/job/job.json": "998eed7f484b8189344294117aba9ff65d721833f7efe069cd05f1633f7b729d",
+        "target/validation/account-resume-036.2wf7fw6m/working-5/resumed.log": "31a72085648b92681f15388821d85f23bbaf66a33b160b0c492cd5982021c00a"
+      }
+    },
+    {
+      "mode": "bad-prior-trade",
+      "interrupted_child": 3,
+      "status": "RECONCILIATION_REQUIRED",
+      "old_process_signal": "SIGKILL",
+      "native_close_sends": {
+        "100": 1,
+        "101": 1,
+        "102": 1
+      },
+      "new_close_sends": 0,
+      "recovery": null,
+      "reason": "Earlier child no longer matches its durable execution record",
+      "artifacts": {
+        "target/validation/account-resume-036.2wf7fw6m/bad-prior-trade-3/broker/events.jsonl": "5db88b986bd250a0a79a2703cbc3b2ef0ced3f8e43e03421786a50ea26cb25d6",
+        "target/validation/account-resume-036.2wf7fw6m/bad-prior-trade-3/checkpoint.json": "9bfe86c8a19c44f80f1712bbf40a3f266822705c6a851ea2bbcec6e1799c4758",
+        "target/validation/account-resume-036.2wf7fw6m/bad-prior-trade-3/job/job.json": "837257c8cfcf8731a2cbc27d98e16948a4980fa360a71da363e9a213eba5ed7e",
+        "target/validation/account-resume-036.2wf7fw6m/bad-prior-trade-3/resumed.log": "911a11edbb909a8a7c92fa92cf6ea1e11f10d28b3bd6626a7aa035437aa4651b"
+      }
+    }
+  ]
+}

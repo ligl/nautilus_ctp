@@ -11,7 +11,7 @@ Source contract:
 
 ## Instructions
 
-Requires Rust toolchain >= 1.99.1 (upstream documented MSRV) and normal Cargo git/network access:
+Requires Rust toolchain >= 1.99.1 (confirmed in the pinned workspace manifest; see [baseline](validation-baseline.md)) and available Cargo dependencies/network access:
 
 ```bash
 cargo check --bin nautilus-ctp-compat-smoke
@@ -24,9 +24,11 @@ Expected program output after successful compile/run:
 External Rust data/execution factories accepted by LiveNodeBuilder
 ```
 
-**Current evidence:** source-level signature inspection only. **NOT COMPILED / NOT EXECUTED**. This assistant's execution environment has no `cargo` and cannot resolve `github.com`, so compilation cannot be claimed.
+**Current evidence:** `cargo check --locked` and `cargo run --locked --offline` passed on 2026-11-11 with Rust/Cargo 1.99.1. The program printed the output above and exited 0. See [G0-REG-001](validation/results/g0-registration.md) for commands and scope. The root Cargo manifest and lockfile remain at the recorded baseline.
 
 This smoke proves only factory registration; factory `create` intentionally returns an error. Calling `build()` or `run()` is out of scope and expected to fail until functional stub clients are added. Next gate is implementation of complete `DataClient` and `ExecutionClient` mocks with `LiveNode.build`, start/stop, events, cache and reconciliation.
+
+Subsequent work added a separate [node probe](../tools/tts-node/README.md), leaving this registration example intact. Public factories now construct minimal clients in that probe, with real LiveNode start/stop and a real TTS connection failure/cleanup path. See [NODE-LIFECYCLE-001](validation/results/node-lifecycle.md); account, instrument, strategy and business reconciliation remain unverified.
 
 ## Fixed upstream revision
 
@@ -40,10 +42,12 @@ All Nautilus crates use that exact revision. Do not mix git and crates.io Nautil
 |---|---|
 | Public trait and builder signatures inspected | PASS (source review) |
 | Standalone Cargo package prepared | READY |
-| cargo check | NOT RUN |
-| cargo run | NOT RUN |
-| LiveNode build and lifecycle | NOT IMPLEMENTED |
+| cargo check | PASS |
+| cargo run | PASS (registration only) |
+| LiveNode build and lifecycle | PASS for separate probe's basic subcases; full G1-01 pending |
 | Data/execution event propagation | NOT IMPLEMENTED |
 | Session-aware bars and CTP semantics | NOT IMPLEMENTED |
 
 This is validation infrastructure, not a production adapter.
+
+The [validation plan](validation-plan.md) defines the wider goal and stage gates. This registration smoke covers only part of G0; it does not satisfy the full Stage 0 lifecycle/event proof in the integration contract.

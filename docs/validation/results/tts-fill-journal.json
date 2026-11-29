@@ -1,0 +1,61 @@
+{
+  "assertions": "PASS",
+  "concurrent_workers": {
+    "committed_unique_fills": 2,
+    "inserted_once": true,
+    "workers": 2
+  },
+  "conflicting_batch": {
+    "rejected": true,
+    "whole_batch_unchanged": true
+  },
+  "corrupt_committed_state": {
+    "original_bytes_preserved": true,
+    "rejected": true
+  },
+  "id": "CTP-TTS-FILL-JOURNAL-022",
+  "independent_core_restarts": {
+    "core": {
+      "final_position_quantity": "0",
+      "matched_fills": 2,
+      "orders": [
+        {
+          "reduce_only": false,
+          "status": "FILLED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2557"
+        },
+        {
+          "reduce_only": true,
+          "status": "CANCELED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2558"
+        },
+        {
+          "reduce_only": true,
+          "status": "FILLED",
+          "strategy_id": "EXTERNAL",
+          "venue_order_id": "2559"
+        }
+      ],
+      "portfolio_net_position": "0",
+      "realized_pnl_cny": "-16.20"
+    },
+    "identical_projection": true,
+    "journal_unchanged": true,
+    "nodes": 2
+  },
+  "kill_after_commit": {
+    "fill_survived": true,
+    "redelivery": {
+      "committed": 1,
+      "duplicates": 1,
+      "inserted": 0
+    }
+  },
+  "kill_before_rename": {
+    "uncommitted_fill_visible": false
+  },
+  "new_orders_sent": 0,
+  "strict_fee_gate_remains_closed": true
+}

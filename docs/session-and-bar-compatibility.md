@@ -1,6 +1,6 @@
 # CTP trading sessions and bar aggregation — P0 compatibility audit
 
-> Status: source review complete for basic Nautilus aggregation boundaries; runtime integration UNVERIFIED.  
+> Status: original static audit retained; [CTP-SESSION-BAR-009](validation/results/session-bars.md) now provides conditional runtime evidence for authored sessions/trading days and public External Bar/context consumption. Full market and backtest/live acceptance remains UNVERIFIED.
 > Upstream baseline: `nautechsystems/nautilus_trader@4fe0e3c3b60f05b31f8682f24609d5914ddd4267`.  
 > Hard rule: **NautilusTrader Core MUST NOT be modified/forked/patched**.
 
@@ -31,7 +31,7 @@
 9. Contract differences: historical changes of exchange sessions and contract-specific product hours; do not hardcode a single global session calendar.
 10. Backtest/live reproducibility: identical canonical input event sequence and calendar/policy produces equal bar OHLCV, boundaries, and timestamps.
 
-## 4. P0 runtime acceptance matrix (unexecuted)
+## 4. P0 acceptance matrix (full acceptance incomplete; 009 covers specified subcases)
 
 | ID | Scenario | Required assertion |
 |---|---|---|
@@ -67,6 +67,6 @@
 
 ### Decision gate
 
-Do **not** implement custom aggregation merely because the market has sessions. First run the above fixtures against the pinned Nautilus INTERNAL aggregator and determine which intervals/policies it supports. Use built-in aggregation where correct; otherwise use the public external-Bar path. This guarantees maximum reuse while preserving market semantics.
+For each concrete CTP session policy, compare the smallest distinguishing inputs with the pinned INTERNAL aggregator. Reuse matching configurations; use the public external-Bar path where extra session/trading-day semantics are required. Do not expand this into an all-function Core regression suite. [009](validation/results/session-bars.md) has executed this comparison and public consumer path for an explicitly authored profile; it does not approve a current exchange calendar.
 
 Fail any P0 fixture rather than silently treating off-session timestamps as valid. Runtime results, test commands, and input/output fixtures must be committed here before a 'COMPATIBLE' claim.

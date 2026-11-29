@@ -1,0 +1,950 @@
+{
+  "id": "CTP-LIVE-READONLY-011",
+  "nautilus_revision": "4fe0e3c3b60f05b31f8682f24609d5914ddd4267",
+  "results": [
+    {
+      "capture": "target/test-environment-state/simnow/run-1795686252673160384-227",
+      "environment": "simnow",
+      "matched": true,
+      "order_transport_implemented": false,
+      "results": [
+        {
+          "case": "capture",
+          "empty_mass_report_generated": true,
+          "error": null,
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "empty_mass_report_generated"
+            },
+            {
+              "domain": "MD",
+              "kind": "quote_subscribed"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": {
+            "account_balance_matches_capture": true,
+            "instrument": {
+              "activation": 1768492800000000000,
+              "expiration": 1800028799999000000,
+              "id": "rb2701.SHFE",
+              "increment": "1",
+              "multiplier": "10"
+            },
+            "portfolio_matches": true,
+            "quote": {
+              "ask": "3059",
+              "ask_size": "488",
+              "bid": "3058",
+              "bid_size": "1365",
+              "instrument": "rb2701.SHFE",
+              "ts_event": 1795513862000000000,
+              "ts_init": 1795686259380011127
+            }
+          },
+          "quote_context": {
+            "action_day": "20261124",
+            "raw_exchange": "",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 0,
+            "update_time": "17:51:02"
+          },
+          "quote_subscription_reached_client": true,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "missing_terminal",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: incomplete trade query",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261124",
+            "raw_exchange": "",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 0,
+            "update_time": "17:51:02"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "query_error",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: failed trade query",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261124",
+            "raw_exchange": "",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 0,
+            "update_time": "17:51:02"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "nonempty_trade",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: non-empty trade query needs reconciliation",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261124",
+            "raw_exchange": "",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 0,
+            "update_time": "17:51:02"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "disconnect",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: capture contains a disconnect or execution update",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261124",
+            "raw_exchange": "",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 0,
+            "update_time": "17:51:02"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        }
+      ],
+      "sdk_connected_from_node": false,
+      "capture_events_sha256": "5168cf98c1c610bf8921666fbcb016960d3a4acb4c7f4aa22a9989bb154a845b"
+    },
+    {
+      "capture": "target/test-environment-state/tts-7x24/run-1795686252479885028-219",
+      "environment": "tts-7x24",
+      "matched": true,
+      "order_transport_implemented": false,
+      "results": [
+        {
+          "case": "capture",
+          "empty_mass_report_generated": true,
+          "error": null,
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "empty_mass_report_generated"
+            },
+            {
+              "domain": "MD",
+              "kind": "quote_subscribed"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": {
+            "account_balance_matches_capture": true,
+            "instrument": {
+              "activation": 1768492800000000000,
+              "expiration": 1800028799999000000,
+              "id": "rb2701.SHFE",
+              "increment": "1",
+              "multiplier": "10"
+            },
+            "portfolio_matches": true,
+            "quote": {
+              "ask": "3061",
+              "ask_size": "704",
+              "bid": "3060",
+              "bid_size": "1183",
+              "instrument": "rb2701.SHFE",
+              "ts_event": 1795586036500000000,
+              "ts_init": 1795686258485495306
+            }
+          },
+          "quote_context": {
+            "action_day": "20261125",
+            "raw_exchange": "SHFE",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 500,
+            "update_time": "13:53:56"
+          },
+          "quote_subscription_reached_client": true,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "missing_terminal",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: incomplete trade query",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261125",
+            "raw_exchange": "SHFE",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 500,
+            "update_time": "13:53:56"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "query_error",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: failed trade query",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261125",
+            "raw_exchange": "SHFE",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 500,
+            "update_time": "13:53:56"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "nonempty_trade",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: non-empty trade query needs reconciliation",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261125",
+            "raw_exchange": "SHFE",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 500,
+            "update_time": "13:53:56"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        },
+        {
+          "case": "disconnect",
+          "empty_mass_report_generated": false,
+          "error": "Failed to get mass status from CTP-PROBE-TRADER: RECOVERY_REQUIRED: capture contains a disconnect or execution update",
+          "events": [
+            {
+              "domain": "MD",
+              "kind": "created"
+            },
+            {
+              "domain": "Trader",
+              "kind": "created"
+            },
+            {
+              "domain": "MD",
+              "kind": "started"
+            },
+            {
+              "domain": "Trader",
+              "kind": "started"
+            },
+            {
+              "domain": "MD",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "connected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "mass_status_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "MD",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnect_requested"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disconnected"
+            },
+            {
+              "domain": "MD",
+              "kind": "stopped"
+            },
+            {
+              "domain": "Trader",
+              "kind": "stopped"
+            },
+            {
+              "domain": "MD",
+              "kind": "disposed"
+            },
+            {
+              "domain": "Trader",
+              "kind": "disposed"
+            }
+          ],
+          "matched": true,
+          "observed": null,
+          "quote_context": {
+            "action_day": "20261125",
+            "raw_exchange": "SHFE",
+            "resolved_exchange": "SHFE",
+            "trading_day": "20261125",
+            "update_millisec": 500,
+            "update_time": "13:53:56"
+          },
+          "quote_subscription_reached_client": false,
+          "stopped_cleanly": true
+        }
+      ],
+      "sdk_connected_from_node": false,
+      "capture_events_sha256": "315645636b2563952ba53dc724b0c3c0abad5f38956965a4a1a1379be063bd07"
+    }
+  ]
+}

@@ -1,0 +1,222 @@
+{
+  "assertions": "PASS",
+  "complete_startup_queries": {
+    "130": "position",
+    "131": "position_detail",
+    "132": "order",
+    "133": "trade",
+    "134": "account"
+  },
+  "id": "CTP-NATIVE-COLD-FILL-029",
+  "negative_controls": {
+    "conflicting_trade_offset": "REJECTED_BEFORE_LOADING_CORE",
+    "conflicting_trade_volume": "REJECTED_BEFORE_LOADING_CORE",
+    "duplicated_trade_key": "REJECTED_BEFORE_LOADING_CORE",
+    "nonzero_broker_freeze": "REJECTED_BEFORE_LOADING_CORE",
+    "terminal_order_without_real_trade": "REJECTED_BEFORE_LOADING_CORE",
+    "unchanged": "RESTORED"
+  },
+  "samples": [
+    {
+      "assertions": "PASS",
+      "business_values": {
+        "account_net_delta_cny": "-16.23",
+        "cumulative_commission_delta_cny": "6.23",
+        "gross_close_pnl_delta_cny": "-10",
+        "per_fill_commission": "UNKNOWN",
+        "trader_trading_day": "20261128"
+      },
+      "committed_recheck": {
+        "available_today": 0,
+        "client_order_id": "CTP-STRATEGY-70",
+        "closing": {
+          "commission": null,
+          "core_realized_pnl_without_unknown_fees_cny": "-10.00",
+          "order_fill_event_count": 1,
+          "position_trade_count": 2,
+          "quantity": "1",
+          "trade_id": "7953",
+          "trade_price": "3081"
+        },
+        "closing_events_dispatched": 0,
+        "cold_process_pid": 3,
+        "frozen_lots": 0,
+        "new_orders_sent": 0,
+        "online": null,
+        "order_status": "FILLED",
+        "position_lots": 0,
+        "restored_open_trade": "7952",
+        "strategy_id": "CtpTts-001",
+        "venue_order_id": "7977"
+      },
+      "crash_checkpoint": {
+        "client_order_id": "CTP-STRATEGY-70",
+        "controller_pid": 3,
+        "position_quantity": 1,
+        "state": "SUBMITTED",
+        "strategy_id": "CtpTts-001",
+        "venue_order_id": null
+      },
+      "fresh_native_capture": "target/test-environment-state/tts-7x24/run-1795862607913112218-21",
+      "id": "CTP-NATIVE-COLD-FILL-029",
+      "independent_verification": {
+        "directory": "target/test-environment-state/tts-7x24/run-1795862648479726570-2",
+        "same_fills_as_fresh_sdk": true,
+        "same_final_account_as_fresh_sdk": true,
+        "sha256": "19878760daac871c590b5abc2ebd04ced337f79bea0029be5b246d1f5affd4ec",
+        "zero_active_orders": true,
+        "zero_frozen_lots": true,
+        "zero_positions": true
+      },
+      "native_cut_checkpoint": {
+        "execution_callbacks_at_local_return": 0,
+        "order_ref": "30",
+        "received_ns": "1795862607382393788",
+        "sdk_insert_return_code": 0
+      },
+      "native_raw_captures": [
+        {
+          "directory": "target/test-environment-state/tts-7x24/run-1795862591620185022-4",
+          "sha256": "cdf66d6867cb00d8fc023d617d319d215a967a94050f200163792ebd098c677d"
+        },
+        {
+          "directory": "target/test-environment-state/tts-7x24/run-1795862607913112218-21",
+          "sha256": "99733554e68f4efbb49a9901369c0f91b62968f76a7d10660d3617d900a58224"
+        }
+      ],
+      "old_native_capture": "target/test-environment-state/tts-7x24/run-1795862591620185022-4",
+      "old_native_pid": 4,
+      "old_process_group_sigkill": true,
+      "original_order_resubmissions": 0,
+      "recovery": {
+        "available_today": 0,
+        "client_order_id": "CTP-STRATEGY-70",
+        "closing": {
+          "commission": null,
+          "core_realized_pnl_without_unknown_fees_cny": "-10.00",
+          "order_fill_event_count": 1,
+          "position_trade_count": 2,
+          "quantity": "1",
+          "trade_id": "7953",
+          "trade_price": "3081"
+        },
+        "cold_process_pid": 20,
+        "frozen_lots": 0,
+        "new_orders_sent": 0,
+        "online": null,
+        "order_status": "FILLED",
+        "position_lots": 0,
+        "restored_open_trade": "7952",
+        "strategy_id": "CtpTts-001",
+        "venue_order_id": "7977"
+      },
+      "timestamps": {
+        "counter_trade_date": "20261128",
+        "counter_trade_time": "18:43:27",
+        "local_insert_checkpoint_shanghai": "2026-11-28T18:43:27.382394+08:00",
+        "subsecond_causality": "UNRESOLVED"
+      }
+    },
+    {
+      "assertions": "PASS",
+      "business_values": {
+        "account_net_delta_cny": "-16.22",
+        "cumulative_commission_delta_cny": "6.22",
+        "gross_close_pnl_delta_cny": "-10",
+        "per_fill_commission": "UNKNOWN",
+        "trader_trading_day": "20261128"
+      },
+      "committed_recheck": {
+        "available_today": 0,
+        "client_order_id": "CTP-STRATEGY-70",
+        "closing": {
+          "commission": null,
+          "core_realized_pnl_without_unknown_fees_cny": "-10.00",
+          "order_fill_event_count": 1,
+          "position_trade_count": 2,
+          "quantity": "1",
+          "trade_id": "7961",
+          "trade_price": "3081"
+        },
+        "closing_events_dispatched": 0,
+        "cold_process_pid": 36,
+        "frozen_lots": 0,
+        "new_orders_sent": 0,
+        "online": null,
+        "order_status": "FILLED",
+        "position_lots": 0,
+        "restored_open_trade": "7960",
+        "strategy_id": "CtpTts-001",
+        "venue_order_id": "7985"
+      },
+      "crash_checkpoint": {
+        "client_order_id": "CTP-STRATEGY-70",
+        "controller_pid": 3,
+        "position_quantity": 1,
+        "state": "SUBMITTED",
+        "strategy_id": "CtpTts-001",
+        "venue_order_id": null
+      },
+      "fresh_native_capture": "target/test-environment-state/tts-7x24/run-1795862694863805174-21",
+      "id": "CTP-NATIVE-COLD-FILL-029",
+      "independent_verification": {
+        "directory": "target/test-environment-state/tts-7x24/run-1795862764859219777-2",
+        "same_fills_as_fresh_sdk": true,
+        "same_final_account_as_fresh_sdk": true,
+        "sha256": "9ae75c2b9ffcf42af9afa73a651c394d5799b2672eb3a51f620a7a1c2a8903a1",
+        "zero_active_orders": true,
+        "zero_frozen_lots": true,
+        "zero_positions": true
+      },
+      "native_cut_checkpoint": {
+        "execution_callbacks_at_local_return": 0,
+        "order_ref": "32",
+        "received_ns": "1795862694320788942",
+        "sdk_insert_return_code": 0
+      },
+      "native_raw_captures": [
+        {
+          "directory": "target/test-environment-state/tts-7x24/run-1795862679081776319-4",
+          "sha256": "07b2cd3758942793928a7fe7087aa310850bc3fabed8100dfbd6265cf8f7e348"
+        },
+        {
+          "directory": "target/test-environment-state/tts-7x24/run-1795862694863805174-21",
+          "sha256": "b8068087c7ac81578fe628e120d7fe51817637b83fdadadf599b826ce6959116"
+        }
+      ],
+      "old_native_capture": "target/test-environment-state/tts-7x24/run-1795862679081776319-4",
+      "old_native_pid": 4,
+      "old_process_group_sigkill": true,
+      "original_order_resubmissions": 0,
+      "recovery": {
+        "available_today": 0,
+        "client_order_id": "CTP-STRATEGY-70",
+        "closing": {
+          "commission": null,
+          "core_realized_pnl_without_unknown_fees_cny": "-10.00",
+          "order_fill_event_count": 1,
+          "position_trade_count": 2,
+          "quantity": "1",
+          "trade_id": "7961",
+          "trade_price": "3081"
+        },
+        "closing_events_dispatched": 1,
+        "cold_process_pid": 20,
+        "frozen_lots": 0,
+        "new_orders_sent": 0,
+        "online": null,
+        "order_status": "FILLED",
+        "position_lots": 0,
+        "restored_open_trade": "7960",
+        "strategy_id": "CtpTts-001",
+        "venue_order_id": "7985"
+      },
+      "timestamps": {
+        "counter_trade_date": "20261128",
+        "counter_trade_time": "18:44:54",
+        "local_insert_checkpoint_shanghai": "2026-11-28T18:44:54.320789+08:00",
+        "subsecond_causality": "UNRESOLVED"
+      }
+    }
+  ]
+}

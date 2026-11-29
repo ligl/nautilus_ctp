@@ -1,0 +1,101 @@
+{
+  "assertions": "PASS",
+  "client_order_identity_source": "CTP_FRONT_SESSION_REF_SYNTHETIC",
+  "core": {
+    "final_position_quantity": "0",
+    "matched_fills": 2,
+    "orders": [
+      {
+        "reduce_only": false,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "3573"
+      },
+      {
+        "reduce_only": true,
+        "status": "CANCELED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "3574"
+      },
+      {
+        "reduce_only": true,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "3575"
+      }
+    ],
+    "portfolio_net_position": "0",
+    "realized_pnl_cny": "-16.18"
+  },
+  "expected_net_cny": "-16.18",
+  "fee_source": "TTS_RATE_QUERY_CROSS_CHECKED_WITH_ISOLATED_ACCOUNT_DELTAS",
+  "fills": [
+    {
+      "account_commission_increment_cny": "3.09",
+      "calculated_before_rounding": "3.0906",
+      "commission_cny": "3.09",
+      "offset": "0",
+      "price": "3060",
+      "quantity": 1,
+      "side": "BUY",
+      "trade_date": "20261126",
+      "trade_id": "1467",
+      "trade_time": "18:24:58",
+      "venue_order_id": "3573"
+    },
+    {
+      "account_commission_increment_cny": "3.09",
+      "calculated_before_rounding": "3.08959",
+      "commission_cny": "3.09",
+      "offset": "3",
+      "price": "3059",
+      "quantity": 1,
+      "side": "SELL",
+      "trade_date": "20261126",
+      "trade_id": "1468",
+      "trade_time": "18:25:18",
+      "venue_order_id": "3575"
+    }
+  ],
+  "gross_close_profit_cny": "-10",
+  "instrument": "rb2701.SHFE",
+  "limit_and_day_source": "ONE_LOT_PROBE_ORDER_REQUEST",
+  "multiplier": "10",
+  "new_orders_sent": 0,
+  "order_timestamp_source": "CALLBACK_RECEIPT",
+  "orders": [
+    {
+      "filled": 1,
+      "offset": "0",
+      "raw_remaining": 0,
+      "status": "FILLED",
+      "venue_order_id": "3573"
+    },
+    {
+      "filled": 0,
+      "offset": "3",
+      "raw_remaining": 1,
+      "status": "CANCELED",
+      "venue_order_id": "3574"
+    },
+    {
+      "filled": 1,
+      "offset": "3",
+      "raw_remaining": 0,
+      "status": "FILLED",
+      "venue_order_id": "3575"
+    }
+  ],
+  "position_identity_source": "CAPTURE_SCOPED_LONG_POSITION_SYNTHETIC",
+  "rate": {
+    "close_today_by_money": "0.000101",
+    "close_today_by_volume": "0",
+    "open_by_money": "0.000101",
+    "open_by_volume": "0"
+  },
+  "rejects_missing_and_mismatched_fee_rate": true,
+  "second_session_execution_queries_match": true,
+  "stopped_cleanly": true,
+  "trade_callbacks_match_queries": true,
+  "trading_day": "20261126"
+}

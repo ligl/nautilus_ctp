@@ -1,0 +1,135 @@
+{
+  "account_net_from_captured_deltas_cny": "-16.21",
+  "assertions": "PASS",
+  "candidate_minus_account_cny": "0.01",
+  "candidate_position_realized_pnl_cny": "-16.20",
+  "captured_fills": [
+    {
+      "account_commission_increment_cny": "3.11",
+      "calculated_before_rounding": "3.10373",
+      "commission_cny": "3.10",
+      "offset": "0",
+      "price": "3073",
+      "quantity": 1,
+      "side": "BUY",
+      "trade_date": "20261127",
+      "trade_id": "2408",
+      "trade_time": "23:58:06",
+      "venue_order_id": "2557"
+    },
+    {
+      "account_commission_increment_cny": "3.10",
+      "calculated_before_rounding": "3.10272",
+      "commission_cny": "3.10",
+      "offset": "3",
+      "price": "3072",
+      "quantity": 1,
+      "side": "SELL",
+      "trade_date": "20261127",
+      "trade_id": "2409",
+      "trade_time": "23:58:28",
+      "venue_order_id": "2559"
+    }
+  ],
+  "core_new_orders_sent": 0,
+  "core_research_replay_per_fill_rounding": {
+    "final_position_quantity": "0",
+    "matched_fills": 2,
+    "orders": [
+      {
+        "reduce_only": false,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2557"
+      },
+      {
+        "reduce_only": true,
+        "status": "CANCELED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2558"
+      },
+      {
+        "reduce_only": true,
+        "status": "FILLED",
+        "strategy_id": "EXTERNAL",
+        "venue_order_id": "2559"
+      }
+    ],
+    "portfolio_net_position": "0",
+    "realized_pnl_cny": "-16.20"
+  },
+  "core_start_with_mixed_batch": {
+    "assertions": "PASS",
+    "entered_running": false,
+    "execution_state_materialized": false,
+    "new_orders_sent": 0,
+    "reason": "EXECUTION_ACTIVITY_BEFORE_PUBLICATION",
+    "recovery_required": true,
+    "stopped_cleanly": true
+  },
+  "core_strict_fee_gate": {
+    "assertions": "PASS",
+    "entered_running": false,
+    "execution_state_materialized": false,
+    "new_orders_sent": 0,
+    "reason": "Fee rate and isolated account delta disagree",
+    "recovery_required": true,
+    "stopped_cleanly": true
+  },
+  "deduplication": {
+    "conflicting_payload": "REJECTED",
+    "earlier_fills_excluded": 4,
+    "raw_observations": 6,
+    "unique_fills": 2
+  },
+  "fee_checkpoints": [
+    {
+      "account_commission_cny": "3.11",
+      "fill_count": 1,
+      "rate_sum_before_rounding": "3.10575"
+    },
+    {
+      "account_commission_cny": "6.21",
+      "fill_count": 2,
+      "rate_sum_before_rounding": "6.21049"
+    },
+    {
+      "account_commission_cny": "9.31",
+      "fill_count": 3,
+      "rate_sum_before_rounding": "9.3122"
+    },
+    {
+      "account_commission_cny": "12.41",
+      "fill_count": 4,
+      "rate_sum_before_rounding": "12.4129"
+    },
+    {
+      "account_commission_cny": "15.52",
+      "fill_count": 5,
+      "rate_sum_before_rounding": "15.51663"
+    },
+    {
+      "account_commission_cny": "18.62",
+      "fill_count": 6,
+      "rate_sum_before_rounding": "18.61935"
+    }
+  ],
+  "id": "CTP-TTS-NATIVE-FILL-RETRY-021",
+  "independent_flat_cleanup_verified": true,
+  "native_retry": {
+    "accepted_request_base": 140,
+    "closing_order_submissions": 1,
+    "closing_trade_id": "2409",
+    "discarded_request_base": 130,
+    "inventory": {
+      "available_today": 0,
+      "frozen_today": 0,
+      "matched_trade_rows": 2,
+      "today": 0,
+      "working_close_remaining": 0
+    },
+    "no_callback_control": "POSITION_DETAIL_TRADE_MISMATCH",
+    "old_position": 1
+  },
+  "trading_day": "20261128"
+}

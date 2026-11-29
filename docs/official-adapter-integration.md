@@ -3,6 +3,10 @@
 Date: 2026-11-11  
 Status: revised; supersedes all Python/PyO3 proposals.
 
+Execution planning and evidence requirements are tracked in [validation-plan.md](validation-plan.md). The architecture below is proposed, not an implemented directory structure. Static API findings do not substitute for runtime compatibility results.
+
+The current binding preference is [ctp2rs](ctp-binding-selection.md); reuse its SDK bindings before considering a new FFI crate. The proposed `ctp-sys` box below denotes the SDK boundary, not a requirement to implement bindings from scratch. [CTP requirements](ctp-requirements-map.md) drive acceptance; a working Rust interface alone is insufficient evidence.
+
 ## Non-negotiable architecture
 
 1. The entire `nautilus_ctp` implementation is **Rust only**. No Python interface, Python façade, PyO3, or Python runtime.

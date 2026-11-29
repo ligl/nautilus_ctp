@@ -4,6 +4,10 @@
 > 约束：绝不修改、Fork、Patch NautilusTrader Core。所有适配必须在本仓库中通过公开扩展接口完成。  
 > 上游审查基线：`nautechsystems/nautilus_trader` 的 `develop` 分支（审查日 2026-11-11）。**实施前必须锁定 upstream commit 并重新验证**。
 
+本文保留初次审查时的引用，不代表本轮重新核实。当前 Cargo 已锁定 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`；后续需将动态分支引用逐项对应到该版本。统一范围、门槛及证据规则见[验证总计划](validation-plan.md)，原 P01–P20 编号保持不变。
+
+后续资料补充见[业务依据](ctp-business-evidence.md)：当前上期所资料已包含保护市价和组合两腿独立开平，不能将历史“没有原生市价”等假设推广为交易所现状。实际 SDK/前置支持和 Core 表达仍待分别验证。
+
 ## 1. 总结
 
 NautilusTrader 的 Rust `ExecutionClient`、`HEDGING` OMS、订单事件和启动/持续对账，为独立 CTP 适配器提供了足够的基础抽象。但 Nautilus 通用订单、成交及持仓报告均没有 CTP 专用的 `OffsetFlag`（Open/Close/CloseToday/CloseYesterday）与今昨仓明细字段。上述专有语义需要在 adapter 维护，不能假定它们天然存在于 Nautilus Portfolio。现阶段未证明 `nautilus_ctp` 可以完整且无损地承载所有实盘业务情形。
@@ -81,7 +85,7 @@ NautilusTrader 的 Rust `ExecutionClient`、`HEDGING` OMS、订单事件和启�
 | P16 | CTP 委托费用与保证金变化 | 不依赖固定费率伪造真实账户余额 |
 | P17 | 没有今昨仓或 offset 信息的策略平仓 | 明确拒绝或使用显式定义的解析规则，绝不静默误下单 |
 | P18 | 多账户同 venue | 没有账户穿透；若核心不能保证隔离，限制部署拓扑 |
-| P19 | 无原生改单与市价支持 | 能力声明准确、拒绝或独立实现受控替代 |
+| P19 | 改单、市价及实际前置能力 | 按版本声明能力，验证保护价/时效及回报语义；不支持时明确拒绝或验证受控替代 |
 | P20 | 模拟重启后标签与执行引用恢复 | OffsetFlag、CTP 订单身份与去重状态持久保留 |
 
 ## 5. 验收门槛

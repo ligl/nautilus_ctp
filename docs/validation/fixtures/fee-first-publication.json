@@ -1,0 +1,50 @@
+{
+  "origin": "synthetic_authored_business_examples_not_counter_callbacks",
+  "profile": "SYNTHETIC_REPORTED_MARGIN_EQUITY_INCLUDES_FLOATING_PNL",
+  "ctp_account": {
+    "CurrencyID": "CNY",
+    "Balance": "1000",
+    "Available": "800",
+    "CurrMargin": "100",
+    "FrozenMargin": "40",
+    "FrozenCash": "0",
+    "FrozenCommission": "10",
+    "PositionProfit": "50",
+    "Commission": "0"
+  },
+  "synthetic_order_margin_rate": "1",
+  "funds_projections": [],
+  "fee_cases": [
+    {
+      "id": "unknown_then_fee_on_same_fill",
+      "route": "live_then_same_fill",
+      "fee": null,
+      "knowledge": "UNKNOWN",
+      "resolved_per_fill_fee": "2.5",
+      "aggregate_fee": "2.5",
+      "post_total": "997.5",
+      "post_free": "797.5"
+    },
+    {
+      "id": "venue_filled_then_first_fill_with_fee",
+      "route": "live_then_deferred_fee_fill",
+      "fee": "2.5",
+      "knowledge": "KNOWN",
+      "aggregate_fee": "2.5",
+      "post_total": "997.5",
+      "post_free": "797.5"
+    }
+  ],
+  "fee_position": {
+    "quantity": "1",
+    "entry_price": "100",
+    "bid": "100",
+    "ask": "100",
+    "multiplier": "1"
+  },
+  "fee_account": {
+    "total": "1000",
+    "free": "800",
+    "locked": "200"
+  }
+}
