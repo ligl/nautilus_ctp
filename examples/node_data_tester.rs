@@ -23,7 +23,7 @@ mod native {
         common::enums::CtpExchange,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFronts,
+            CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
     };
@@ -35,11 +35,14 @@ mod native {
     use nautilus_model::{
         data::QuoteTick,
         identifiers::{AccountId, ClientId, InstrumentId},
+        reports::ExecutionMassStatus,
     };
     use nautilus_trading::{
         nautilus_strategy,
         strategy::{StrategyConfig, StrategyCore},
     };
+    use rust_decimal::Decimal;
+    use serde_json::Value;
 
     #[derive(Debug)]
     struct QuoteConsumer {
@@ -50,6 +53,7 @@ mod native {
         account_id: Option<AccountId>,
         received: Rc<RefCell<HashSet<InstrumentId>>>,
         observe: bool,
+        expected_recovered_position: Option<Decimal>,
     }
 
     impl DataActor for QuoteConsumer {
@@ -95,6 +99,28 @@ mod native {
                 );
                 println!("CTP account bootstrap visible in Nautilus");
             }
+            if let Some(expected) = self.expected_recovered_position {
+                let cache = self.cache();
+                let positions =
+                    cache.positions_open(None, Some(&id), None, self.account_id.as_ref(), None);
+                ensure!(positions.len() == 1, "Expected one recovered position");
+                let position = &positions[0];
+                ensure!(
+                    position.signed_decimal_qty() == expected && position.trade_ids.len() == 1,
+                    "Recovered positions or trades differ from the expected fixture"
+                );
+                let commission: Decimal = position
+                    .commissions
+                    .values()
+                    .map(|value| value.as_decimal())
+                    .sum();
+                let orders = cache.orders(None, Some(&id), None, self.account_id.as_ref(), None);
+                ensure!(orders.len() == 1, "Expected one recovered external order");
+                println!(
+                    "CTP restored {} lot(s), 1 trade, 1 external order, commission={commission}",
+                    position.quantity
+                );
+            }
             println!(
                 "{} bid={} ask={} event_ns={}",
                 id, quote.bid_price, quote.ask_price, quote.ts_event
@@ -115,7 +141,58 @@ mod native {
         Ok(value)
     }
 
+    fn read_settled_fees() -> Result<Vec<CtpSettledTradeFee>> {
+        let Some(file) = env::var_os("CTP_TEST_SETTLED_FEES") else {
+            return Ok(Vec::new());
+        };
+        let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(file)?)?;
+        rows.iter()
+            .map(|row| {
+                let get = |key| {
+                    row.get(key)
+                        .and_then(Value::as_str)
+                        .with_context(|| format!("Missing settlement field {key}"))
+                };
+                Ok(CtpSettledTradeFee {
+                    instrument_id: get("instrument_id")?.parse()?,
+                    trading_day: get("trading_day")?.into(),
+                    trade_id: get("trade_id")?.into(),
+                    order_system_id: get("order_system_id")?.into(),
+                    quantity: get("quantity")?.parse()?,
+                    price: get("price")?.parse()?,
+                    commission_cny: get("commission_cny")?.parse()?,
+                })
+            })
+            .collect()
+    }
+
+    fn read_settled_history() -> Result<Option<CtpSettledExecutionHistory>> {
+        env::var_os("CTP_TEST_SETTLED_HISTORY")
+            .map(|file| {
+                let evidence: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+                let day = evidence
+                    .get("for_trading_day")
+                    .and_then(Value::as_str)
+                    .context("Missing CTP history trading day")?;
+                let report: ExecutionMassStatus = serde_json::from_value(
+                    evidence
+                        .get("report")
+                        .cloned()
+                        .context("Missing settled CTP execution report")?,
+                )?;
+                Ok(CtpSettledExecutionHistory {
+                    for_trading_day: day.into(),
+                    report,
+                })
+            })
+            .transpose()
+    }
+
     pub(super) async fn run() -> Result<()> {
+        let expected_recovered_position = env::var("CTP_TEST_EXPECT_RECOVERED_POSITION")
+            .ok()
+            .map(|value| value.parse::<Decimal>())
+            .transpose()?;
         let observe = env::var("CTP_TEST_OBSERVE_SECS")
             .ok()
             .map(|value| {
@@ -174,6 +251,9 @@ mod native {
             ..Default::default()
         };
         config.exec_engine.reconciliation = env::var("CTP_TEST_RECONCILE").as_deref() == Ok("1");
+        if expected_recovered_position.is_some() {
+            config.exec_engine.generate_missing_orders = false;
+        }
         let account_id = env::var("CTP_TEST_ACCOUNT_ID")
             .ok()
             .map(AccountId::new_checked)
@@ -189,6 +269,8 @@ mod native {
                     exchange: CtpExchange::try_from(id.venue)?,
                     account_id,
                     connect_timeout: ctp.connect_timeout,
+                    settled_trade_fees: read_settled_fees()?,
+                    settled_execution_history: read_settled_history()?,
                 }),
             )?;
         }
@@ -218,6 +300,7 @@ mod native {
             account_id,
             received: Rc::clone(&received),
             observe: observe.is_some(),
+            expected_recovered_position,
         })?;
         let mut run = std::pin::pin!(node.run_with_mode(NodeRunMode::Hosted));
         tokio::select! {

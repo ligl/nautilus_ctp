@@ -600,6 +600,10 @@ fn order_data(r: &CThostFtdcOrderField) -> Value {
         "FrontID":r.FrontID,"SessionID":r.SessionID,"Direction":flag(r.Direction),
         "CombOffsetFlag":text(&r.CombOffsetFlag),"CombHedgeFlag":text(&r.CombHedgeFlag),"InvestUnitID":text(&r.InvestUnitID),
         "OrderStatus":flag(r.OrderStatus),"OrderSubmitStatus":flag(r.OrderSubmitStatus),
+        "InsertDate":text(&r.InsertDate),"InsertTime":text(&r.InsertTime),"CancelTime":text(&r.CancelTime),
+        "OrderPriceType":flag(r.OrderPriceType),"TimeCondition":flag(r.TimeCondition),"VolumeCondition":flag(r.VolumeCondition),
+        "ContingentCondition":flag(r.ContingentCondition),"ForceCloseReason":flag(r.ForceCloseReason),
+        "IsAutoSuspend":r.IsAutoSuspend,"UserForceClose":r.UserForceClose,
         "VolumeTotalOriginal":r.VolumeTotalOriginal,"VolumeTraded":r.VolumeTraded,"VolumeTotal":r.VolumeTotal,"LimitPrice":r.LimitPrice.to_string()})
 }
 fn trade_data(r: &CThostFtdcTradeField) -> Value {

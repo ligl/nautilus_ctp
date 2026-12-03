@@ -3,7 +3,11 @@
 use std::{any::Any, path::PathBuf, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
-use nautilus_model::identifiers::{AccountId, InstrumentId};
+use nautilus_model::{
+    identifiers::{AccountId, InstrumentId},
+    reports::ExecutionMassStatus,
+};
+use rust_decimal::Decimal;
 
 pub use crate::common::credential::{CtpAuthentication, CtpCredentials};
 use crate::common::enums::CtpExchange;
@@ -42,6 +46,28 @@ pub struct CtpExecutionClientConfig {
     pub exchange: CtpExchange,
     pub account_id: AccountId,
     pub connect_timeout: Duration,
+    /// Settlement rows verified for this account. Each row must match a queried trade.
+    pub settled_trade_fees: Vec<CtpSettledTradeFee>,
+    pub settled_execution_history: Option<CtpSettledExecutionHistory>,
+}
+
+/// A verified archive complete up to the opening of the specified trading day.
+#[derive(Debug, Clone)]
+pub struct CtpSettledExecutionHistory {
+    pub for_trading_day: String,
+    pub report: ExecutionMassStatus,
+}
+
+/// Authoritative per-trade CNY commission from the account's settlement evidence.
+#[derive(Debug, Clone)]
+pub struct CtpSettledTradeFee {
+    pub instrument_id: InstrumentId,
+    pub trading_day: String,
+    pub trade_id: String,
+    pub order_system_id: String,
+    pub quantity: u32,
+    pub price: Decimal,
+    pub commission_cny: Decimal,
 }
 
 impl ClientConfig for CtpExecutionClientConfig {

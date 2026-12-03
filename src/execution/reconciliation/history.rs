@@ -1,0 +1,190 @@
+//! Verifies caller-supplied settled history before using it as an SHFE opening balance.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result, ensure};
+use nautilus_common::cache::Cache;
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    enums::{OrderSide, OrderStatus, PositionSide},
+    identifiers::{AccountId, Venue},
+    reports::{FillReport, OrderStatusReport},
+    types::{Currency, Quantity},
+};
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+
+use super::{Inventory, PositionKey, contract, position_id, trading_date, valid_native_id};
+use crate::{
+    common::enums::CtpExchange,
+    config::CtpSettledExecutionHistory,
+    ctp_api::{CtpPositionSide, PositionBucket},
+};
+
+#[derive(Default)]
+pub(super) struct Archive {
+    pub orders: Vec<OrderStatusReport>,
+    pub fills: Vec<FillReport>,
+    pub carried: Inventory,
+}
+
+pub(super) fn read(
+    history: &CtpSettledExecutionHistory,
+    cache: &Cache,
+    account: AccountId,
+    venue: Venue,
+    day: Option<&str>,
+    observed: UnixNanos,
+) -> Result<Archive> {
+    let report = &history.report;
+    ensure!(
+        venue == Venue::from(CtpExchange::Shfe)
+            && report.venue == venue
+            && report.account_id == account,
+        "Settled history is outside the configured SHFE account"
+    );
+    ensure!(
+        report.reports_complete(),
+        "CTP settled history is incomplete"
+    );
+    let day = day.context("A current trading day is required to import CTP history")?;
+    ensure!(
+        day == history.for_trading_day,
+        "CTP history does not cover the current trading day"
+    );
+    let day = trading_date(day)?;
+    let orders = report.order_reports();
+    let fills = report.fill_reports();
+    let mut seen = HashSet::new();
+    let mut journal = Vec::new();
+    for (id, rows) in &fills {
+        let order = orders
+            .get(id)
+            .context("Historical CTP trade has no order")?;
+        let side = order
+            .order_side
+            .context("Historical CTP order has no side")?;
+        let position = match (side, order.reduce_only) {
+            (OrderSide::Buy, false) | (OrderSide::Sell, true) => CtpPositionSide::Long,
+            _ => CtpPositionSide::Short,
+        };
+        let key = (order.instrument_id, position);
+        let position_id = position_id(account, key)?;
+        let mut filled = 0_i64;
+        for fill in rows {
+            let prefix = id
+                .as_str()
+                .rsplit_once(':')
+                .context("Invalid historical CTP order identity")?
+                .0;
+            let native_id = fill
+                .trade_id
+                .as_str()
+                .strip_prefix(prefix)
+                .and_then(|id| id.strip_prefix(':'))
+                .context("Historical trade and order are from different trading days")?;
+            valid_native_id(native_id, "TradeID")?;
+            ensure!(
+                fill.account_id == account
+                    && fill.instrument_id == order.instrument_id
+                    && fill.venue_order_id == *id
+                    && fill.order_side == side
+                    && fill.venue_position_id == Some(position_id)
+                    && order.venue_position_id == Some(position_id)
+                    && fill.commission.currency == Currency::CNY()
+                    && fill.commission.as_decimal() >= Decimal::ZERO
+                    && fill.ts_event >= order.ts_accepted
+                    && fill.ts_event <= observed,
+                "Historical CTP trade does not match its order, account or position"
+            );
+            ensure!(seen.insert(fill.trade_id), "Duplicate historical CTP trade");
+            let qty = lots(fill.last_qty)?;
+            ensure!(qty > 0, "Historical CTP trade has zero quantity");
+            filled += qty;
+            journal.push((
+                fill.ts_event,
+                fill.trade_id,
+                key,
+                if order.reduce_only { -qty } else { qty },
+            ));
+        }
+        ensure!(
+            filled == lots(order.filled_qty)?,
+            "Historical CTP order and fill quantities disagree"
+        );
+    }
+    for (id, order) in &orders {
+        contract(cache, order.instrument_id)?;
+        let (route, native) = id
+            .as_str()
+            .rsplit_once(':')
+            .context("Invalid historical CTP order identity")?;
+        let (symbol, date) = route
+            .rsplit_once(':')
+            .context("Invalid historical CTP order identity")?;
+        valid_native_id(native, "OrderSysID")?;
+        ensure!(
+            order.account_id == account
+                && order.instrument_id.venue == venue
+                && symbol == order.instrument_id.to_string()
+                && trading_date(date)? < day
+                && order.ts_accepted <= order.ts_last
+                && order.ts_last <= observed
+                && matches!(
+                    order.order_status,
+                    OrderStatus::Filled | OrderStatus::Canceled
+                )
+                && (order.filled_qty.is_zero() || fills.contains_key(id)),
+            "CTP history must contain complete terminal SHFE orders from prior trading days"
+        );
+    }
+
+    journal.sort_by_key(|entry| (entry.0, entry.1));
+    let mut reconstructed: HashMap<PositionKey, i64> = HashMap::new();
+    for (_, _, key, delta) in journal {
+        let quantity = reconstructed.entry(key).or_default();
+        *quantity += delta;
+        ensure!(
+            *quantity >= 0,
+            "CTP archive has a close with no opening history"
+        );
+    }
+    reconstructed.retain(|_, quantity| *quantity > 0);
+    let mut carried = Inventory::new();
+    for row in report.position_reports().into_values().flatten() {
+        if row.quantity.is_zero() {
+            continue;
+        }
+        let side = match row.position_side {
+            PositionSide::Long => CtpPositionSide::Long,
+            PositionSide::Short => CtpPositionSide::Short,
+            PositionSide::Flat => anyhow::bail!("Historical CTP position has no direction"),
+        };
+        let key = (row.instrument_id, side);
+        let qty = lots(row.quantity)?;
+        ensure!(
+            row.account_id == account
+                && row.instrument_id.venue == venue
+                && row.venue_position_id == Some(position_id(account, key)?)
+                && reconstructed.remove(&key) == Some(qty),
+            "Historical CTP position is inconsistent with verified fills"
+        );
+        carried.insert((key, PositionBucket::Yesterday), qty);
+    }
+    ensure!(
+        reconstructed.is_empty(),
+        "Historical CTP report omitted an open position"
+    );
+    Ok(Archive {
+        orders: orders.into_values().collect(),
+        fills: fills.into_values().flatten().collect(),
+        carried,
+    })
+}
+
+fn lots(quantity: Quantity) -> Result<i64> {
+    let value = quantity.as_decimal();
+    ensure!(value.fract().is_zero(), "CTP history has fractional lots");
+    value
+        .to_i64()
+        .context("CTP historical quantity is out of bounds")
+}

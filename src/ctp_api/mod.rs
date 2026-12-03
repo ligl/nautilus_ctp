@@ -5,9 +5,11 @@ mod trader;
 
 pub(crate) use md::{MdEvent, MdSession, QuoteSnapshot};
 pub(crate) use trader::{
-    AccountSnapshot, ExecutionCoverage, OrderSide as CtpOrderSide, OrderSnapshot, TraderSession,
-    query_instrument,
+    AccountSnapshot, ExecutionCoverage, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
+    OrderState, PositionBucket, PositionSide as CtpPositionSide, TraderSession, query_instrument,
 };
+#[cfg(test)]
+pub(crate) use trader::{PositionSnapshot, TradeSnapshot};
 
 use std::sync::{
     Arc,

@@ -1,5 +1,7 @@
 //! Read-only Trader sessions for bootstrap queries.
 
+mod snapshot;
+
 use std::{
     sync::{
         Arc,
@@ -23,6 +25,11 @@ use crate::{
         enums::{CtpExchange, UnknownCtpExchange},
     },
     config::{CtpDataClientConfig, CtpFronts},
+};
+
+pub(crate) use snapshot::{
+    ExecutionCoverage, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
+    PositionSnapshot, TradeSnapshot,
 };
 
 const AUTHENTICATE_ID: i32 = 1;
@@ -53,87 +60,16 @@ enum Event {
     Connected,
     Disconnected(i32),
     Authentication(Response),
-    Login(Response, bool),
+    Login(Response, Option<String>),
     Instrument(
         Response,
         Option<Result<InstrumentDefinition, UnknownCtpExchange>>,
     ),
     Account(Response, Option<AccountSnapshot>),
     Order(Response, Option<OrderSnapshot>),
-    Record(QueryKind, Response, bool),
+    Position(Response, Option<PositionSnapshot>),
+    Trade(Response, Option<TradeSnapshot>),
     Error(Response),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QueryKind {
-    Position,
-    Trade,
-}
-
-pub(crate) struct ExecutionCoverage {
-    pub positions: usize,
-    pub orders: Vec<OrderSnapshot>,
-    pub trades: usize,
-    pub private_update: Arc<AtomicBool>,
-    pub session_valid: Arc<AtomicBool>,
-}
-
-pub(crate) struct OrderSnapshot {
-    pub exchange: Result<CtpExchange, UnknownCtpExchange>,
-    pub instrument: String,
-    pub system_id: String,
-    pub side: Option<OrderSide>,
-    pub is_accepted_and_resting: bool,
-    pub is_speculative_limit_day_open: bool,
-    pub quantity: i32,
-    pub traded: i32,
-    pub remaining: i32,
-    pub price: Option<Decimal>,
-    pub insert_date: String,
-    pub insert_time: String,
-    pub trading_day: String,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum OrderSide {
-    Buy,
-    Sell,
-}
-
-impl From<&CThostFtdcOrderField> for OrderSnapshot {
-    fn from(row: &CThostFtdcOrderField) -> Self {
-        let side = match row.Direction as u8 {
-            code if code == THOST_FTDC_D_Buy => Some(OrderSide::Buy),
-            code if code == THOST_FTDC_D_Sell => Some(OrderSide::Sell),
-            _ => None,
-        };
-        Self {
-            exchange: text(&row.ExchangeID).parse(),
-            instrument: text(&row.InstrumentID),
-            system_id: text(&row.OrderSysID).trim().to_owned(),
-            side,
-            is_accepted_and_resting: row.OrderSubmitStatus as u8 == THOST_FTDC_OSS_Accepted
-                && row.OrderStatus as u8 == THOST_FTDC_OST_NoTradeQueueing,
-            is_speculative_limit_day_open: row.OrderPriceType as u8 == THOST_FTDC_OPT_LimitPrice
-                && row.TimeCondition as u8 == THOST_FTDC_TC_GFD
-                && row.VolumeCondition as u8 == THOST_FTDC_VC_AV
-                && row.ContingentCondition as u8 == THOST_FTDC_CC_Immediately
-                && row.ForceCloseReason as u8 == THOST_FTDC_FCC_NotForceClose
-                && row.IsAutoSuspend == 0
-                && row.UserForceClose == 0
-                && row.CombOffsetFlag[0] as u8 == THOST_FTDC_OF_Open
-                && row.CombHedgeFlag[0] as u8 == THOST_FTDC_HF_Speculation
-                && row.CombOffsetFlag[1..].iter().all(|flag| *flag == 0)
-                && row.CombHedgeFlag[1..].iter().all(|flag| *flag == 0),
-            quantity: row.VolumeTotalOriginal,
-            traded: row.VolumeTraded,
-            remaining: row.VolumeTotal,
-            price: sdk_decimal(row.LimitPrice),
-            insert_date: text(&row.InsertDate),
-            insert_time: text(&row.InsertTime),
-            trading_day: text(&row.TradingDay),
-        }
-    }
 }
 
 struct Callbacks {
@@ -170,8 +106,10 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events
-            .emit(Event::Login(Response::new(info, id, last), login.is_some()));
+        self.events.emit(Event::Login(
+            Response::new(info, id, last),
+            login.map(|row| text(&row.TradingDay)),
+        ));
     }
 
     fn on_rsp_qry_instrument(
@@ -226,15 +164,9 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Record(
-            QueryKind::Position,
+        self.events.emit(Event::Position(
             Response::new(info, id, last),
-            row.is_some_and(|row| {
-                row.Position != 0
-                    || row.TodayPosition != 0
-                    || row.LongFrozen != 0
-                    || row.ShortFrozen != 0
-            }),
+            row.map(PositionSnapshot::from),
         ));
     }
 
@@ -258,10 +190,9 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Record(
-            QueryKind::Trade,
+        self.events.emit(Event::Trade(
             Response::new(info, id, last),
-            row.is_some(),
+            row.map(TradeSnapshot::from),
         ));
     }
 
@@ -286,6 +217,7 @@ pub(crate) struct TraderSession {
     _flow: tempfile::TempDir,
     events: CallbackStream<Event>,
     queries: QueryPacing,
+    login_trading_day: Option<String>,
     private_update: Arc<AtomicBool>,
     session_valid: Arc<AtomicBool>,
     release: Arc<FrontRelease>,
@@ -339,6 +271,7 @@ impl TraderSession {
             _flow: flow,
             events,
             queries: QueryPacing::new(),
+            login_trading_day: None,
             private_update,
             session_valid,
             release,
@@ -394,12 +327,13 @@ impl TraderSession {
         login.Password.fill(0);
         check_send(code, "Trader login")?;
         loop {
-            if let Event::Login(response, has_login) = self.next(LOGIN_ID).await?
+            if let Event::Login(response, trading_day) = self.next(LOGIN_ID).await?
                 && response.request_id == LOGIN_ID
             {
                 response.check("Trader login")?;
                 if response.last {
-                    ensure!(has_login, "CTP Trader login omitted its result");
+                    let day = trading_day.context("CTP Trader login omitted its result")?;
+                    self.login_trading_day = Some(day).filter(|day| !day.is_empty());
                     break;
                 }
             }
@@ -469,10 +403,11 @@ impl TraderSession {
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
         time::timeout(timeout, async {
-            let positions = self.query_count(credentials, QueryKind::Position).await?;
+            let positions = self.query_positions(credentials).await?;
             let orders = self.query_orders(credentials).await?;
-            let trades = self.query_count(credentials, QueryKind::Trade).await?;
+            let trades = self.query_trades(credentials).await?;
             Ok(ExecutionCoverage {
+                login_trading_day: self.login_trading_day.clone(),
                 positions,
                 orders,
                 trades,
@@ -484,47 +419,43 @@ impl TraderSession {
         .context("CTP execution queries timed out")?
     }
 
-    async fn query_count(
+    async fn query_positions(
         &mut self,
         credentials: &CtpCredentials,
-        kind: QueryKind,
-    ) -> Result<usize> {
+    ) -> Result<Vec<PositionSnapshot>> {
+        let mut request = CThostFtdcQryInvestorPositionField::default();
+        put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
         let api = &self.api;
-        let id = match kind {
-            QueryKind::Position => {
-                let mut request = CThostFtdcQryInvestorPositionField::default();
-                put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
-                put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
-                self.queries
-                    .send(&mut self.events, "position query", |id| {
-                        api.req_qry_investor_position(&mut request, id)
-                    })
-                    .await?
-            }
-            QueryKind::Trade => {
-                let mut request = CThostFtdcQryTradeField::default();
-                put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
-                put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
-                self.queries
-                    .send(&mut self.events, "trade query", |id| {
-                        api.req_qry_trade(&mut request, id)
-                    })
-                    .await?
-            }
-        };
-        let mut count = 0;
-        loop {
-            if let Event::Record(source, response, present) = self.next(id).await?
-                && source == kind
-                && response.request_id == id
-            {
-                response.check("execution snapshot query")?;
-                count += usize::from(present);
-                if response.last {
-                    return Ok(count);
-                }
-            }
-        }
+        let id = self
+            .queries
+            .send(&mut self.events, "position query", |id| {
+                api.req_qry_investor_position(&mut request, id)
+            })
+            .await?;
+        self.collect_query(id, "position query", |event| match event {
+            Event::Position(response, row) => Some((response, row)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn query_trades(&mut self, credentials: &CtpCredentials) -> Result<Vec<TradeSnapshot>> {
+        let mut request = CThostFtdcQryTradeField::default();
+        put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
+        let api = &self.api;
+        let id = self
+            .queries
+            .send(&mut self.events, "trade query", |id| {
+                api.req_qry_trade(&mut request, id)
+            })
+            .await?;
+        self.collect_query(id, "trade query", |event| match event {
+            Event::Trade(response, row) => Some((response, row)),
+            _ => None,
+        })
+        .await
     }
 
     async fn query_orders(&mut self, credentials: &CtpCredentials) -> Result<Vec<OrderSnapshot>> {
@@ -538,15 +469,28 @@ impl TraderSession {
                 api.req_qry_order(&mut request, id)
             })
             .await?;
-        let mut orders = Vec::new();
+        self.collect_query(id, "order snapshot query", |event| match event {
+            Event::Order(response, row) => Some((response, row)),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn collect_query<T>(
+        &mut self,
+        id: i32,
+        operation: &str,
+        extract: impl Fn(Event) -> Option<(Response, Option<T>)>,
+    ) -> Result<Vec<T>> {
+        let mut rows = Vec::new();
         loop {
-            if let Event::Order(response, row) = self.next(id).await?
+            if let Some((response, row)) = extract(self.next(id).await?)
                 && response.request_id == id
             {
-                response.check("order snapshot query")?;
-                orders.extend(row);
+                response.check(operation)?;
+                rows.extend(row);
                 if response.last {
-                    return Ok(orders);
+                    return Ok(rows);
                 }
             }
         }
@@ -813,8 +757,9 @@ mod tests {
         assert_eq!(order.exchange.unwrap(), CtpExchange::Dce);
         assert_eq!(order.system_id, "123");
         assert_eq!(order.instrument, "m2701");
-        assert!(order.is_accepted_and_resting);
-        assert!(order.is_speculative_limit_day_open);
+        assert_eq!(order.state, Some(OrderState::Resting));
+        assert!(order.is_speculative_limit_day);
+        assert_eq!(order.offset, Some(Offset::Open));
         assert!(matches!(order.side, Some(OrderSide::Sell)));
         assert!(
             matches!(events.next().await.unwrap(), Event::Order(response, None) if response.last)

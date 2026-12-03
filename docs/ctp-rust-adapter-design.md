@@ -189,9 +189,15 @@ TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策�
 
 广期所样本有一次在已收到报价后、节点断开客户端期间因 SIGSEGV 退出，多次原样复测正常退出，断开稳定性仍待定位。首次异常保留在 `target/validation/ctp-tts-venue-si2701.GFEX.log`。SimNow 第一套的 DCE 复测在启动连接时失败，独立的连接探针也超时，本次未取得 SimNow 非 SHFE 的行情证据。
 
-启动对账从同一 Trader 会话读取持仓、委托和成交，收到各请求的终止回报后构建 `ExecutionMassStatus`。当持仓和成交查询为空、SPI 未观察到私有更新且 Nautilus 无待恢复的活动状态时，支持空报告，也支持已由柜台受理、零成交、仍在排队的投机开仓限价 Day 委托。报告使用合约、交易日和 `OrderSysID` 组成柜台身份。时间来自 `InsertDate` 和上海地区的 `InsertTime`。尚无持久化的策略订单关联，报告保留外部订单语义。有不完整或无法表达的委托、成交、非零持仓、并发私有回报时，整份报告报错，阻止启动。
+启动对账从同一 Trader 会话读取持仓、委托和成交，收到各请求的终止回报后构建 `ExecutionMassStatus`。支持空报告和零成交的受理挂单。SHFE 还支持投机限价 Day 委托的部分成交、全成与撤单，以及能从逐笔成交重建的多空持仓。订单与成交身份包含合约和交易日，并分别使用 `OrderSysID` 和 `TradeID`。事件时间按上海时区和柜台自然日解析。报告以外部订单导入。
 
-启动报告正例已通过确定性测试。TTS 原生反例返回 5 笔委托和 4 笔成交，`LiveNode` 明确拒绝启动，日志为 `target/validation/ctp-tts-reconcile-order-stage.log`。原生 MD 断线及 Trader 恢复通过本机前置中继注入，空账户正例使用 6.7.11 ABI 的受控 Trader 样本。只含受理挂单的柜台实测、终态委托、带成交和持仓的完整对账、在线下撤单、逐笔费用及完整交易日 Bar 验收仍待完成。
+逐笔手续费取自调用方为该账户核验的 CNY 结算明细，并与查询中的合约、交易日、成交号、委托号、数量和价格核对。昨仓需要能验证其来源的结算历史。查询缺项、成交与持仓不一致、断线或收到并发私有更新时，适配器拒绝整份报告。Trader 重连后重新查询并与启动报告核对。断线期间的执行状态变化需要完整对账，当前会使执行连接保持不可用。
+
+对账优先采用 Trader 登录回报中的交易日，并要求委托、成交和非零持仓查询的交易日与之相符。登录回报省略交易日时可从非空查询确定日期。新交易日的查询全部为空时，登录日可用于校验已平仓的历史报告。适配器拒绝标记为不完整的历史报告。
+
+TTS 和 SimNow 构建均使用各自 ABI 的受控 Trader 样本，在 `LiveNode` 中恢复一笔外部委托、一笔成交和净空 1 手，仓位费用为 3.18 元。重连复放保持同一成交和费用。移除逐笔费用后，两套构建均拒绝启动。确定性测试还覆盖了用历史开仓验证平昨。原生柜台的非空账户完整对账仍待验收。
+
+SimNow 第一套的 2026-11-30 原生查询中，SHFE 两笔全成委托的 `OrderStatus` 和 `OrderSubmitStatus` 均为 `0`。适配器接受这一全成组合，并继续核对柜台委托号、全部逐笔成交与累计成交量。12 月 3 日对 TTS、SimNow 第一套和第二套的原生只读复查均完成启动对账，三次查询均为空。历史非空回报保留了成交身份和实收费用，旧采集缺少委托时间与部分委托条件。只读探针现已采集这些字段，供下一次非空查询复放。对应日志为 `target/validation/ctp-nonempty-native-*-readonly.log`。[原始持仓和委托记录说明](validation/results/simnow-multi-reserve.md) · [逐笔结算费用证据](validation/results/ctp-final-followup.md#ctp-followup-054-夜盘跨日与结算续验)
 
 ### 运行只读验收
 
@@ -201,15 +207,18 @@ TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策�
 cargo run --locked --offline --features ctp-tts --example node_data_tester
 ```
 
-原厂 SDK 改用 `ctp-simnow`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。示例只发送读请求和行情订阅。
+原厂 SDK 改用 `ctp-simnow`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
 
-设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。探针只断开本机连接中继或暂停透传。空账户故障注入样本需要 SDK 6.7.11 Linux 头文件目录。
+设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
 
 | 会话验收 | 证据 |
 |---|---|
 | MD 原生断线 | TTS 6.7.11 与 SimNow 6.7.13 均经本机中继断开。策略收到连接状态变化。重新登录、订阅确认、恢复报价依次出现，报价时间戳保持非递减。旧快照、完全重复快照和同时间戳盘口变化由确定性测试分别覆盖。 |
 | Trader 原生断线 | 查询期间断线导致启动对账失败。同一运行中的节点还验证了 Trader 断线时 MD 可继续行情。TTS 带 5 笔委托和 4 笔成交时保持不可用，空状态下 TTS 与 SimNow 均恢复账户并发布连接状态。 |
 | Trader 迟到回报 | 受控 6.7.11 Trader ABI 样本执行重新认证、登录和对账。故障句柄释放时回送旧查询及私有成交，新会话仍能恢复。三个 Trader 句柄均完成释放。 |
+| 非空账户启动与重连 | 受控样本复跑日志见 `target/validation/ctp-nonempty-tts-trader-fills-verified.log` 和 `target/validation/ctp-nonempty-simnow-trader-fills-verified.log`。两套构建的缺费用对照均返回启动错误。 |
+| 非空账户恢复被拒绝 | TTS 和 SimNow 的受控 Trader 分别在重连后返回一笔新增挂单，以及在查询过程中推送一条与快照相同的私有成交回报。两个场景均保持执行连接不可用，Nautilus 未收到新的账户状态或对账报告。行情继续，策略从缓存仍读到原委托、原成交、净空 1 手和 3.18 元费用。日志为 `target/validation/ctp-recovery-*-trader-fills-*.log`。 |
+| 跨交易日对账 | 确定性测试覆盖当日无委托和成交时恢复昨仓、平昨后在空交易日恢复两笔历史成交，以及拒绝标记为不完整的历史。受控 Trader 场景 `trader-fills-stale-day` 验证登录日与查询交易日不一致时拒绝启动。 |
 | 超时与退出 | 持续流控和超时取消使用虚拟时间验证。原生测试覆盖重连登录超时、MD 订阅确认超时、启动查询回报超时及节点停止。SimNow 6.7.13 连续 20 次正常启停。 |
 
 OpenCTP 6.7.11 的原生故障栈曾出现在断线后的 `CServerConnector::AsyncConnect` 和 Trader 的 Boost.Asio `scheduler_operation::destroy`。当前实现先退避，再释放旧句柄。释放前尽量留出 250 毫秒的无回调时间，等待上限为 500 毫秒。该保护只用于 TTS 构建。短周期启停压力测试仍在连续 31 次正常后观察到一次原生 SIGSEGV，发生在 `LiveNode` 记录事件循环停止之后。完整退出稳定性尚未通过，兼容措施不能作为在线执行的放行依据。可用 `tts-front-faults.py shutdown-loop` 重复该场景。

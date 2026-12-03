@@ -84,6 +84,8 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         exchange: CtpExchange::Dce,
         account_id: AccountId::from("DCE-TEST"),
         connect_timeout: data.connect_timeout,
+        settled_trade_fees: Vec::new(),
+        settled_execution_history: None,
     };
     let trader = TraderId::from("CTPROUTE-002");
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));

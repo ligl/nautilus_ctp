@@ -5,7 +5,7 @@ mod session;
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -37,6 +37,7 @@ use crate::{
     common::reconnect::FrontStatus, config::CtpExecutionClientConfig, ctp_api::AccountSnapshot,
 };
 
+use reconciliation::RecoveryBaseline;
 use session::{CoverageRequest, TraderWorker};
 
 pub(crate) struct CtpExecutionClient {
@@ -46,6 +47,7 @@ pub(crate) struct CtpExecutionClient {
     emitter: ExecutionEventEmitter,
     generation: Arc<AtomicU64>,
     empty_recovery_allowed: Arc<AtomicBool>,
+    recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
     tasks: TaskGroup,
     coverage_requests: Option<mpsc::Sender<CoverageRequest>>,
 }
@@ -84,6 +86,7 @@ impl CtpExecutionClient {
             emitter,
             generation: Arc::new(AtomicU64::new(0)),
             empty_recovery_allowed: Arc::new(AtomicBool::new(false)),
+            recovery_baseline: Arc::new(Mutex::new(None)),
             tasks: TaskGroup::new(),
             coverage_requests: None,
         })
@@ -197,12 +200,17 @@ impl ExecutionClient for CtpExecutionClient {
             .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.venue()).is_ok());
         self.empty_recovery_allowed
             .store(may_recover_empty, Ordering::Release);
+        *self
+            .recovery_baseline
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = None;
         let worker = TraderWorker {
             config: config.clone(),
             client_id: self.client_id,
             emitter: self.emitter.clone(),
             generation: Arc::clone(&self.generation),
             empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
+            recovery_baseline: Arc::clone(&self.recovery_baseline),
         };
         let generation = Arc::clone(&self.generation);
         let mut status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
@@ -254,21 +262,29 @@ impl ExecutionClient for CtpExecutionClient {
         let coverage = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
-        let imports_orders = !coverage.orders.is_empty();
+        let cache = self
+            .cache
+            .try_borrow()
+            .context("Nautilus execution cache is unavailable")?;
         let report = reconciliation::build_mass_status(
             coverage,
-            &self.cache,
+            &cache,
             self.client_id,
             self.account_id(),
             self.venue(),
+            &self.config.settled_trade_fees,
+            self.config.settled_execution_history.as_ref(),
         )?;
+        reconciliation::ensure_cache_covered(&cache, &report)?;
         ensure!(
             self.generation.load(Ordering::Acquire) == generation,
             "CTP Trader session changed before reconciliation"
         );
-        if imports_orders {
-            self.empty_recovery_allowed.store(false, Ordering::Release);
-        }
+        let baseline = RecoveryBaseline::new(&report, &cache)?;
+        *self
+            .recovery_baseline
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = Some(baseline);
         Ok(Some(report))
     }
 
@@ -350,7 +366,7 @@ mod tests {
         common::enums::CtpExchange,
         common::parse::{CtpInstrument, parse_future},
         config::{CtpCredentials, CtpFronts},
-        ctp_api::{CtpOrderSide, ExecutionCoverage, OrderSnapshot},
+        ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState},
     };
 
     #[rstest]
@@ -441,6 +457,8 @@ mod tests {
                 exchange: CtpExchange::Dce,
                 account_id,
                 connect_timeout: Duration::from_secs(1),
+                settled_trade_fees: Vec::new(),
+                settled_execution_history: None,
             },
         )
         .unwrap();
@@ -457,14 +475,16 @@ mod tests {
                     instrument: "m2701".into(),
                     system_id: "123".into(),
                     side: Some(CtpOrderSide::Sell),
-                    is_accepted_and_resting: true,
-                    is_speculative_limit_day_open: true,
+                    state: Some(OrderState::Resting),
+                    offset: Some(Offset::Open),
+                    is_speculative_limit_day: true,
                     quantity: 2,
                     traded,
                     remaining: 2 - traded,
                     price: Some(Decimal::from(3238)),
                     insert_date: "20261113".into(),
                     insert_time: "21:00:00".into(),
+                    cancel_time: String::new(),
                     trading_day: "20261116".into(),
                 })
                 .collect();
@@ -472,9 +492,10 @@ mod tests {
                 reply
                     .response
                     .send(Ok(ExecutionCoverage {
-                        positions: 0,
+                        login_trading_day: Some("20261116".into()),
+                        positions: Vec::new(),
                         orders,
-                        trades: 0,
+                        trades: Vec::new(),
                         private_update: Arc::new(AtomicBool::new(false)),
                         session_valid: Arc::new(AtomicBool::new(true)),
                     }))

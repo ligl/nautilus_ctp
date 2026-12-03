@@ -1,0 +1,278 @@
+//! Owned snapshots at the Trader SPI boundary.
+
+use std::sync::{Arc, atomic::AtomicBool};
+
+use ctp2rs::v1alpha1::*;
+use rust_decimal::Decimal;
+
+use crate::common::enums::{CtpExchange, UnknownCtpExchange};
+
+use super::{sdk_decimal, text};
+
+pub(crate) struct ExecutionCoverage {
+    pub login_trading_day: Option<String>,
+    pub positions: Vec<PositionSnapshot>,
+    pub orders: Vec<OrderSnapshot>,
+    pub trades: Vec<TradeSnapshot>,
+    pub private_update: Arc<AtomicBool>,
+    pub session_valid: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderSide {
+    Buy,
+    Sell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderState {
+    Resting,
+    Partial,
+    Filled,
+    Canceled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offset {
+    Open,
+    Close,
+    CloseToday,
+    CloseYesterday,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PositionSide {
+    Long,
+    Short,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PositionBucket {
+    Today,
+    Yesterday,
+}
+
+pub(crate) struct OrderSnapshot {
+    pub exchange: Result<CtpExchange, UnknownCtpExchange>,
+    pub instrument: String,
+    pub system_id: String,
+    pub side: Option<OrderSide>,
+    pub state: Option<OrderState>,
+    pub offset: Option<Offset>,
+    pub is_speculative_limit_day: bool,
+    pub quantity: i32,
+    pub traded: i32,
+    pub remaining: i32,
+    pub price: Option<Decimal>,
+    pub insert_date: String,
+    pub insert_time: String,
+    pub cancel_time: String,
+    pub trading_day: String,
+}
+
+pub(crate) struct TradeSnapshot {
+    pub exchange: Result<CtpExchange, UnknownCtpExchange>,
+    pub instrument: String,
+    pub system_id: String,
+    pub trade_id: String,
+    pub side: Option<OrderSide>,
+    pub offset: Option<Offset>,
+    pub speculative: bool,
+    pub quantity: i32,
+    pub price: Option<Decimal>,
+    pub date: String,
+    pub time: String,
+    pub trading_day: String,
+}
+
+pub(crate) struct PositionSnapshot {
+    pub exchange: Result<CtpExchange, UnknownCtpExchange>,
+    pub instrument: String,
+    pub side: Option<PositionSide>,
+    pub bucket: Option<PositionBucket>,
+    pub speculative: bool,
+    pub quantity: i32,
+    pub today: i32,
+    pub long_frozen: i32,
+    pub short_frozen: i32,
+    pub trading_day: String,
+}
+
+impl PositionSnapshot {
+    pub fn has_exposure(&self) -> bool {
+        self.quantity != 0 || self.today != 0 || self.long_frozen != 0 || self.short_frozen != 0
+    }
+}
+
+fn order_side(code: i8) -> Option<OrderSide> {
+    let code = code as u8;
+    if code == THOST_FTDC_D_Buy {
+        Some(OrderSide::Buy)
+    } else if code == THOST_FTDC_D_Sell {
+        Some(OrderSide::Sell)
+    } else {
+        None
+    }
+}
+
+#[allow(
+    non_upper_case_globals,
+    reason = "The patterns use the vendor's protocol names"
+)]
+fn offset(code: i8) -> Option<Offset> {
+    match code as u8 {
+        THOST_FTDC_OF_Open => Some(Offset::Open),
+        THOST_FTDC_OF_Close => Some(Offset::Close),
+        THOST_FTDC_OF_CloseToday => Some(Offset::CloseToday),
+        THOST_FTDC_OF_CloseYesterday => Some(Offset::CloseYesterday),
+        _ => None,
+    }
+}
+
+#[allow(
+    non_upper_case_globals,
+    reason = "The patterns use the vendor's protocol names"
+)]
+fn order_state(row: &CThostFtdcOrderField, exchange: Option<&CtpExchange>) -> Option<OrderState> {
+    match (row.OrderStatus as u8, row.OrderSubmitStatus as u8) {
+        (THOST_FTDC_OST_NoTradeQueueing, THOST_FTDC_OSS_Accepted) => Some(OrderState::Resting),
+        (THOST_FTDC_OST_PartTradedQueueing, THOST_FTDC_OSS_Accepted) => Some(OrderState::Partial),
+        (THOST_FTDC_OST_AllTraded, THOST_FTDC_OSS_Accepted) => Some(OrderState::Filled),
+        // SimNow can retain InsertSubmitted after a complete SHFE fill. Reconciliation
+        // still requires the venue order ID and every trade covering the full volume.
+        (THOST_FTDC_OST_AllTraded, THOST_FTDC_OSS_InsertSubmitted)
+            if exchange == Some(&CtpExchange::Shfe) =>
+        {
+            Some(OrderState::Filled)
+        }
+        (THOST_FTDC_OST_Canceled, THOST_FTDC_OSS_Accepted) => Some(OrderState::Canceled),
+        _ => None,
+    }
+}
+
+impl From<&CThostFtdcOrderField> for OrderSnapshot {
+    fn from(row: &CThostFtdcOrderField) -> Self {
+        let exchange = text(&row.ExchangeID).parse();
+        let state = order_state(row, exchange.as_ref().ok());
+        Self {
+            exchange,
+            instrument: text(&row.InstrumentID),
+            system_id: text(&row.OrderSysID).trim().to_owned(),
+            side: order_side(row.Direction),
+            state,
+            offset: offset(row.CombOffsetFlag[0]),
+            is_speculative_limit_day: row.OrderPriceType as u8 == THOST_FTDC_OPT_LimitPrice
+                && row.TimeCondition as u8 == THOST_FTDC_TC_GFD
+                && row.VolumeCondition as u8 == THOST_FTDC_VC_AV
+                && row.ContingentCondition as u8 == THOST_FTDC_CC_Immediately
+                && row.ForceCloseReason as u8 == THOST_FTDC_FCC_NotForceClose
+                && row.IsAutoSuspend == 0
+                && row.UserForceClose == 0
+                && row.CombHedgeFlag[0] as u8 == THOST_FTDC_HF_Speculation
+                && row.CombOffsetFlag[1..].iter().all(|flag| *flag == 0)
+                && row.CombHedgeFlag[1..].iter().all(|flag| *flag == 0),
+            quantity: row.VolumeTotalOriginal,
+            traded: row.VolumeTraded,
+            remaining: row.VolumeTotal,
+            price: sdk_decimal(row.LimitPrice),
+            insert_date: text(&row.InsertDate),
+            insert_time: text(&row.InsertTime),
+            cancel_time: text(&row.CancelTime),
+            trading_day: text(&row.TradingDay),
+        }
+    }
+}
+
+impl From<&CThostFtdcTradeField> for TradeSnapshot {
+    fn from(row: &CThostFtdcTradeField) -> Self {
+        Self {
+            exchange: text(&row.ExchangeID).parse(),
+            instrument: text(&row.InstrumentID),
+            system_id: text(&row.OrderSysID).trim().to_owned(),
+            trade_id: text(&row.TradeID).trim().to_owned(),
+            side: order_side(row.Direction),
+            offset: offset(row.OffsetFlag),
+            speculative: row.HedgeFlag as u8 == THOST_FTDC_HF_Speculation,
+            quantity: row.Volume,
+            price: sdk_decimal(row.Price),
+            date: text(&row.TradeDate),
+            time: text(&row.TradeTime),
+            trading_day: text(&row.TradingDay),
+        }
+    }
+}
+
+impl From<&CThostFtdcInvestorPositionField> for PositionSnapshot {
+    #[allow(
+        non_upper_case_globals,
+        reason = "The patterns use the vendor's protocol names"
+    )]
+    fn from(row: &CThostFtdcInvestorPositionField) -> Self {
+        Self {
+            exchange: text(&row.ExchangeID).parse(),
+            instrument: text(&row.InstrumentID),
+            side: match row.PosiDirection as u8 {
+                THOST_FTDC_PD_Long => Some(PositionSide::Long),
+                THOST_FTDC_PD_Short => Some(PositionSide::Short),
+                _ => None,
+            },
+            bucket: match row.PositionDate as u8 {
+                THOST_FTDC_PSD_Today => Some(PositionBucket::Today),
+                THOST_FTDC_PSD_History => Some(PositionBucket::Yesterday),
+                _ => None,
+            },
+            speculative: row.HedgeFlag as u8 == THOST_FTDC_HF_Speculation,
+            quantity: row.Position,
+            today: row.TodayPosition,
+            long_frozen: row.LongFrozen,
+            short_frozen: row.ShortFrozen,
+            trading_day: text(&row.TradingDay),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::simnow_fill(
+        CtpExchange::Shfe,
+        THOST_FTDC_OST_AllTraded,
+        THOST_FTDC_OSS_InsertSubmitted,
+        Some(OrderState::Filled)
+    )]
+    #[case::still_pending(
+        CtpExchange::Shfe,
+        THOST_FTDC_OST_NoTradeQueueing,
+        THOST_FTDC_OSS_InsertSubmitted,
+        None
+    )]
+    #[case::rejected(
+        CtpExchange::Shfe,
+        THOST_FTDC_OST_AllTraded,
+        THOST_FTDC_OSS_InsertRejected,
+        None
+    )]
+    #[case::other_exchange(
+        CtpExchange::Dce,
+        THOST_FTDC_OST_AllTraded,
+        THOST_FTDC_OSS_InsertSubmitted,
+        None
+    )]
+    fn order_state_uses_the_shfe_terminal_status_only_for_the_observed_combination(
+        #[case] exchange: CtpExchange,
+        #[case] status: u8,
+        #[case] submit_status: u8,
+        #[case] expected: Option<OrderState>,
+    ) {
+        let row = CThostFtdcOrderField {
+            OrderStatus: status as i8,
+            OrderSubmitStatus: submit_status as i8,
+            ..Default::default()
+        };
+        assert_eq!(order_state(&row, Some(&exchange)), expected);
+    }
+}

@@ -1,7 +1,7 @@
 //! Trader recovery with a separate SDK handle and callback queue per generation.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -12,7 +12,10 @@ use nautilus_live::execution::emitter::ExecutionEventEmitter;
 use nautilus_model::{identifiers::ClientId, reports::ExecutionMassStatus, types::AccountBalance};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{parse_balance, reconciliation::ensure_order_only};
+use super::{
+    parse_balance,
+    reconciliation::{RecoveryBaseline, ensure_order_only},
+};
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
@@ -30,6 +33,7 @@ pub(super) struct TraderWorker {
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
     pub empty_recovery_allowed: Arc<AtomicBool>,
+    pub recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
 }
 
 pub(super) async fn open_account(
@@ -123,26 +127,45 @@ impl TraderWorker {
         let coverage = session
             .execution_coverage(&self.config.credentials, self.config.connect_timeout)
             .await?;
-        if let Err(error) = ensure_empty_recovery(
-            &coverage,
-            self.empty_recovery_allowed.load(Ordering::Acquire),
-        ) {
-            log::warn!("CTP Trader reconnected but account remains unavailable: {error:#}");
-            return Ok((session, false));
-        }
         let now = get_atomic_clock_realtime().get_time_ns();
+        let recovery = {
+            let baseline = self
+                .recovery_baseline
+                .lock()
+                .map_err(|_| anyhow!("CTP recovery baseline unavailable"))?;
+            if let Some(baseline) = baseline.as_ref() {
+                baseline.verify(
+                    coverage,
+                    &self.config.settled_trade_fees,
+                    self.config.settled_execution_history.as_ref(),
+                )
+            } else {
+                ensure_empty_recovery(
+                    &coverage,
+                    self.empty_recovery_allowed.load(Ordering::Acquire),
+                )
+                .map(|()| {
+                    ExecutionMassStatus::new(
+                        self.client_id,
+                        self.config.account_id,
+                        self.config.exchange.into(),
+                        now,
+                        None,
+                    )
+                })
+            }
+        };
+        let report = match recovery {
+            Ok(report) => report,
+            Err(error) => {
+                log::warn!("CTP Trader reconnected but account remains unavailable: {error:#}");
+                return Ok((session, false));
+            }
+        };
         self.emitter
             .try_emit_account_state(vec![balance], Vec::new(), true, now, None)?;
         self.emitter
-            .try_send_execution_report(ExecutionReport::MassStatus(Box::new(
-                ExecutionMassStatus::new(
-                    self.client_id,
-                    self.config.account_id,
-                    self.config.exchange.into(),
-                    now,
-                    None,
-                ),
-            )))?;
+            .try_send_execution_report(ExecutionReport::MassStatus(Box::new(report)))?;
         Ok((session, true))
     }
 }

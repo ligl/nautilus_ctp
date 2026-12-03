@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,20 @@ import subprocess
 import tempfile
 import tomllib
 from urllib.parse import urlsplit
+
+
+RECOVERY_FAULTS = {
+    "new-order": "CTP execution changed during disconnection",
+    "private-trade": "CTP private execution state changed before reconciliation",
+}
+STARTUP_FAILURES = {
+    "trader-fills-missing-fee": "Missing settled per-trade CTP commission",
+    "trader-fills-stale-day": "CTP reconciliation batch spans trading days",
+}
+TRADER_FIXTURES = (
+    "trader-empty", "trader-fills", *STARTUP_FAILURES,
+    *(f"trader-fills-{fault}" for fault in RECOVERY_FAULTS),
+)
 
 
 class FrontRelay:
@@ -67,7 +82,13 @@ class FrontRelay:
 def config(environment):
     root = Path("config/test-environments")
     env = os.environ.copy()
-    for name in ("CTP_APP_ID", "CTP_AUTH_CODE", "CTP_TEST_RECONCILE", "CTP_TEST_ACCOUNT_ID", "CTP_PEER_INSTRUMENT"):
+    for name in (
+        "CTP_APP_ID", "CTP_AUTH_CODE", "CTP_TEST_RECONCILE", "CTP_TEST_ACCOUNT_ID",
+        "CTP_PEER_INSTRUMENT", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
+        "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_FIXTURE_SETTLED_TRADE",
+        "CTP_FIXTURE_RECOVERY_FAULT", "CTP_FIXTURE_RECOVERY_FAULT_FILE",
+        "CTP_FIXTURE_LOGIN_DAY",
+    ):
         env.pop(name, None)
     if environment == "simnow":
         settings = tomllib.loads((root / "simnow.local.toml").read_text())
@@ -215,7 +236,8 @@ def compile_trader_fixture(headers, directory):
         result, name, arguments = re.fullmatch(r"(.+?)\s*(\w+)\((.*)\)\s*", signature).groups()
         if re.search(rf"\b{name}\(", implemented):
             continue
-        value = {"void": "", "int": "return -1;", "const char*": 'return "";'}.get(result.strip())
+        return_type = re.sub(r"\s*\*\s*", "*", result.strip())
+        value = {"void": "", "int": "return -1;", "const char*": 'return "";'}.get(return_type)
         if value is None:
             raise ValueError(f"Unknown fixture return type for {name}: {result}")
         stubs.append(f"{result} {name}({arguments}) override {{ {value} }}")
@@ -229,11 +251,16 @@ def compile_trader_fixture(headers, directory):
     return library
 
 
-async def run_empty_fixture(args):
+async def run_trader_fixture(args):
     env, front = config(args.environment)
+    with_trade = args.fault.startswith("trader-fills")
+    startup_failure = STARTUP_FAILURES.get(args.fault)
+    fault = args.fault.removeprefix("trader-fills-")
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:
         directory = Path(name)
         trigger = directory / "disconnect"
+        recovery_fault_file = directory / "recovery-fault"
+        instrument = "hc2701.SHFE" if with_trade else "rb2701.SHFE"
         env.update(
             CTP_MD_FRONT=front["md_front"],
             CTP_TRADER_FRONT=front["trader_front"],
@@ -244,7 +271,23 @@ async def run_empty_fixture(args):
             CTP_TEST_RECONCILE="1",
             CTP_TEST_OBSERVE_SECS="11",
             CTP_FIXTURE_DISCONNECT_FILE=str(trigger),
+            CTP_INSTRUMENT=instrument,
         )
+        if fault in RECOVERY_FAULTS:
+            env.update(CTP_FIXTURE_RECOVERY_FAULT=fault,
+                       CTP_FIXTURE_RECOVERY_FAULT_FILE=str(recovery_fault_file))
+        if fault == "stale-day":
+            env["CTP_FIXTURE_LOGIN_DAY"] = "20261202"
+        if with_trade:
+            env.update(CTP_FIXTURE_SETTLED_TRADE="1", CTP_TEST_EXPECT_RECOVERED_POSITION="-1")
+            if fault != "missing-fee":
+                fees = directory / "settled-fees.json"
+                fees.write_text(json.dumps([{
+                    "instrument_id": instrument, "trading_day": "20261201",
+                    "trade_id": "73", "order_system_id": "42", "quantity": "1",
+                    "price": "3179", "commission_cny": "3.18",
+                }]))
+                env["CTP_TEST_SETTLED_FEES"] = str(fees)
         child = await asyncio.create_subprocess_exec(
             args.binary, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
@@ -257,25 +300,56 @@ async def run_empty_fixture(args):
                         line = data.decode(errors="replace")
                         record.write(line)
                         lines.append(line)
-                        if line.startswith("rb2701.SHFE bid=") and trigger_index is None:
+                        if line.startswith(f"{instrument} bid=") and trigger_index is None:
+                            if fault in RECOVERY_FAULTS:
+                                recovery_fault_file.touch()
                             trigger.touch()
                             trigger_index = len(lines)
-                assert await child.wait() == 0, "Read-only fixture node did not stop cleanly"
+                assert await child.wait() == (1 if startup_failure else 0), "Fixture node returned the wrong status"
         finally:
             if child.returncode is None:
                 child.terminate()
                 await child.wait()
+    if startup_failure:
+        assert any(startup_failure in line for line in lines)
+        assert not any("CTP restored" in line for line in lines)
+        print(f"{args.fault}: refused startup")
+        return
     lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)
     auth = next(i for i, line in enumerate(lines) if i > lost and "Fixture Trader authenticated" in line)
-    recovered = next(i for i, line in enumerate(lines) if "CTP Trader account reconciled after reconnect" in line)
     late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
-    assert lost < late < auth < recovered
+    assert lost < late < auth
     assert sum("Fixture Trader released" in line for line in lines) == 3
     assert trigger_index is not None
     disconnected = next(i for i, line in enumerate(lines[trigger_index:], trigger_index) if
                         "CTP socket ctp-trader Disconnected" in line)
+    reconnect_message = "CTP Trader account reconciled after reconnect"
+    mass_status = "Mass status reconciliation complete"
+    marker = "CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18"
+    if fault in RECOVERY_FAULTS:
+        blocked = next((i for i, line in enumerate(lines) if i > auth and
+                        "account remains unavailable" in line and
+                        RECOVERY_FAULTS[fault] in line), None)
+        assert blocked is not None, f"Trader did not report rejection for {fault}"
+        assert not any(reconnect_message in line for line in lines[disconnected + 1:])
+        assert not any("CTP socket ctp-trader Connected" in line for line in lines[disconnected + 1:])
+        assert not any("Updated AccountState" in line for line in lines[auth:])
+        assert not any(mass_status in line for line in lines[auth:])
+        assert any(marker in line for line in lines[:lost])
+        assert any(marker in line for line in lines[blocked + 1:])
+        print(f"{args.fault}: blocked execution recovery and kept the original cache and quotes")
+        return
+    recovered = next(i for i, line in enumerate(lines) if i > auth and reconnect_message in line)
     assert any("CTP socket ctp-trader Connected" in line for line in lines[disconnected + 1:])
     assert any("Updated AccountState" in line for line in lines[auth:])
+    if with_trade:
+        applied = next(i for i, line in enumerate(lines) if i > auth and
+                       f"{mass_status}: 1 orders, 1 fills, 1 positions" in line)
+        assert any(marker in line for line in lines[:lost])
+        assert any(marker in line for line in lines[max(recovered, applied):])
+        assert not any("Recovered positions or trades differ" in line for line in lines)
+        print("trader-fills: restored and replayed one external order, fill and short position")
+        return
     print("trader-empty: reauthenticated, reconciled, released all three Trader handles")
 
 
@@ -307,18 +381,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault", choices=[
         "md", "trader", "md-timeout", "md-subscription-timeout", "trader-timeout",
-        "trader-query-timeout", "trader-query-disconnect", "trader-empty", "shutdown-loop",
+        "trader-query-timeout", "trader-query-disconnect", *TRADER_FIXTURES, "shutdown-loop",
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
     parser.add_argument("--environment", choices=["tts", "simnow"], default="tts")
-    parser.add_argument("--headers", type=Path, help="CTP 6.7.11 Linux header directory for the empty Trader fixture")
+    parser.add_argument("--headers", type=Path, help="Linux CTP header directory matching the Trader fixture ABI")
     parser.add_argument("--repeats", type=int, default=40, help="Number of shutdown-loop runs")
     options = parser.parse_args()
-    if options.fault == "trader-empty":
-        if options.headers is None or options.environment != "tts":
-            parser.error("trader-empty requires the TTS build and --headers")
-        asyncio.run(run_empty_fixture(options))
+    if options.fault in TRADER_FIXTURES:
+        if options.headers is None:
+            parser.error("Trader fixtures require --headers for the selected build")
+        asyncio.run(run_trader_fixture(options))
     elif options.fault == "shutdown-loop":
         if options.repeats <= 0:
             parser.error("--repeats must be positive")

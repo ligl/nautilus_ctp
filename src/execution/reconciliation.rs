@@ -1,59 +1,319 @@
-//! Startup reconciliation from a completed CTP Trader query batch.
+//! Projects complete CTP query batches into Nautilus execution reports.
 
-use std::{collections::HashSet, sync::atomic::Ordering};
+mod history;
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
+};
 
 use anyhow::{Context, Result, ensure};
-use jiff::civil::{Date, DateTime};
-use nautilus_common::cache::{Cache, CacheView};
+use jiff::civil::{Date, DateTime, Time};
+use nautilus_common::cache::Cache;
 use nautilus_core::{
     UnixNanos,
     datetime::{get_timezone, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
-    identifiers::{AccountId, ClientId, InstrumentId, Symbol, Venue, VenueOrderId},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    identifiers::{
+        AccountId, ClientId, InstrumentId, PositionId, Symbol, TradeId, Venue, VenueOrderId,
+    },
     instruments::{Instrument, InstrumentAny},
-    reports::{ExecutionMassStatus, OrderStatusReport},
-    types::{Price, Quantity},
+    orders::Order,
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    types::{Currency, Money, Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+use crate::{
+    common::enums::{CtpExchange, UnknownCtpExchange},
+    config::{CtpSettledExecutionHistory, CtpSettledTradeFee},
+    ctp_api::{
+        CtpOrderSide, CtpPositionSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState,
+        PositionBucket,
+    },
 };
 
-use crate::ctp_api::{CtpOrderSide, ExecutionCoverage, OrderSnapshot};
+type PositionKey = (InstrumentId, CtpPositionSide);
+type Inventory = HashMap<(PositionKey, PositionBucket), i64>;
 
 pub(super) fn build_mass_status(
     coverage: ExecutionCoverage,
-    cache: &CacheView,
+    cache: &Cache,
     client_id: ClientId,
     account: AccountId,
     venue: Venue,
+    settled_fees: &[CtpSettledTradeFee],
+    settled_history: Option<&CtpSettledExecutionHistory>,
 ) -> Result<ExecutionMassStatus> {
-    ensure_order_only(&coverage)?;
-    let cache = cache
-        .try_borrow()
-        .context("Nautilus execution cache is unavailable")?;
-    ensure_cache_flat(&cache, venue)?;
+    ensure_current(&coverage)?;
+    let day = ensure_single_trading_day(&coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
-    let mut system_ids = HashSet::new();
-    let mut reports = Vec::with_capacity(coverage.orders.len());
-    for row in coverage.orders {
-        let report = resting_order_report(row, account, observed, &cache)?;
+    let archive = settled_history
+        .map(|report| history::read(report, cache, account, venue, day, observed))
+        .transpose()?
+        .unwrap_or_default();
+    let mut orders = HashMap::new();
+    let mut order_reports = Vec::with_capacity(coverage.orders.len());
+    for row in &coverage.orders {
+        let report = order_report(row, account, observed, cache)?;
         ensure!(
-            system_ids.insert(report.venue_order_id),
+            orders
+                .insert(report.venue_order_id, (row, order_reports.len()))
+                .is_none(),
             "CTP returned a duplicate order identity"
         );
-        reports.push(report);
+        order_reports.push(report);
     }
-    ensure!(
-        coverage.session_valid.load(Ordering::Acquire),
-        "CTP Trader disconnected before reconciliation"
-    );
-    ensure!(
-        !coverage.private_update.load(Ordering::Acquire),
-        "CTP private execution state changed before reconciliation"
-    );
+    let mut fees = HashMap::new();
+    for fee in settled_fees {
+        ensure!(
+            fees.insert(
+                (
+                    fee.instrument_id,
+                    fee.trading_day.as_str(),
+                    fee.trade_id.as_str()
+                ),
+                fee
+            )
+            .is_none(),
+            "Duplicate CTP settlement trade fee"
+        );
+    }
+
+    let mut filled: HashMap<VenueOrderId, i64> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut changes = archive.carried;
+    let mut fill_reports = Vec::with_capacity(coverage.trades.len());
+    for row in &coverage.trades {
+        ensure!(
+            row.speculative && row.quantity > 0,
+            "Invalid CTP trade volume or hedge flag"
+        );
+        let instrument = instrument_id(&row.instrument, &row.exchange, account)?;
+        ensure!(
+            instrument.venue == Venue::from(CtpExchange::Shfe),
+            "CTP filled-order recovery is currently validated for SHFE"
+        );
+        let order_id = order_id(instrument, &row.trading_day, &row.system_id)?;
+        let (order, index) = orders
+            .get(&order_id)
+            .context("CTP trade has no matched order in the query batch")?;
+        ensure!(
+            order.side == row.side && order.offset == row.offset,
+            "CTP order and trade direction or offset disagree"
+        );
+        let offset = row.offset.context("Unsupported CTP fill offset")?;
+        let bucket = match offset {
+            Offset::Open | Offset::CloseToday => PositionBucket::Today,
+            Offset::CloseYesterday => PositionBucket::Yesterday,
+            Offset::Close => anyhow::bail!("SHFE close requires an explicit position date bucket"),
+        };
+        let side = row.side.context("Unknown CTP fill direction")?;
+        let position = (instrument, position_side(side, offset));
+        let report = &mut order_reports[*index];
+        let price = checked_price(row.price, contract(cache, instrument)?)?;
+        let limit = report.price.context("Missing CTP order limit price")?;
+        ensure!(
+            matches!(side, CtpOrderSide::Buy) && price <= limit
+                || matches!(side, CtpOrderSide::Sell) && price >= limit,
+            "CTP fill violates the order limit"
+        );
+        let fee = fees
+            .get(&(instrument, row.trading_day.as_str(), row.trade_id.as_str()))
+            .with_context(|| {
+                format!(
+                    "Missing settled per-trade CTP commission for {instrument} on {} trade {}",
+                    row.trading_day, row.trade_id
+                )
+            })?;
+        ensure!(
+            fee.order_system_id == row.system_id
+                && fee.quantity == row.quantity as u32
+                && fee.price == price.as_decimal()
+                && fee.commission_cny >= Decimal::ZERO,
+            "CTP settlement row disagrees with the trade"
+        );
+        valid_native_id(&row.trade_id, "TradeID")?;
+        let trade_id =
+            TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+        ensure!(
+            seen.insert(trade_id),
+            "CTP returned a duplicate trade identity"
+        );
+        let event = event_time(&row.date, &row.time)?;
+        ensure!(
+            event >= report.ts_accepted && event <= observed,
+            "CTP trade time is outside the order lifetime"
+        );
+        if report.order_status == OrderStatus::Canceled {
+            ensure!(
+                event <= report.ts_last,
+                "CTP fill time is after cancellation"
+            );
+        } else {
+            report.ts_last = report.ts_last.max(event);
+        }
+        *filled.entry(order_id).or_default() += i64::from(row.quantity);
+        let delta = if offset == Offset::Open {
+            row.quantity
+        } else {
+            -row.quantity
+        };
+        *changes.entry((position, bucket)).or_default() += i64::from(delta);
+        fill_reports.push(FillReport::new(
+            account,
+            instrument,
+            order_id,
+            trade_id,
+            nautilus_side(side),
+            Quantity::from(row.quantity as u64),
+            price,
+            Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?,
+            LiquiditySide::NoLiquiditySide,
+            None,
+            Some(position_id(account, position)?),
+            event,
+            observed,
+            None,
+        ));
+    }
+    for (order_id, (row, _)) in orders {
+        ensure!(
+            filled.get(&order_id).copied().unwrap_or_default() == i64::from(row.traded),
+            "CTP cumulative order quantity disagrees with matched trade rows"
+        );
+    }
+
+    let position_reports = position_reports(&coverage, &changes, cache, account, observed)?;
+    ensure_current(&coverage)?;
+    order_reports.extend(archive.orders);
+    fill_reports.extend(archive.fills);
+    order_reports.sort_by_key(|order| (order.ts_accepted, order.venue_order_id));
+    fill_reports.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
     let mut mass = ExecutionMassStatus::new(client_id, account, venue, observed, None);
-    mass.add_order_reports(reports);
+    mass.add_order_reports(order_reports);
+    mass.add_fill_reports(fill_reports);
+    mass.add_position_reports(position_reports);
     Ok(mass)
+}
+
+pub(super) struct RecoveryBaseline {
+    report: ExecutionMassStatus,
+    instruments: Vec<InstrumentAny>,
+}
+
+impl RecoveryBaseline {
+    pub fn new(report: &ExecutionMassStatus, cache: &Cache) -> Result<Self> {
+        let ids: HashSet<_> = report
+            .order_reports()
+            .values()
+            .map(|row| row.instrument_id)
+            .collect();
+        let instruments = ids
+            .into_iter()
+            .map(|id| contract(cache, id).cloned())
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            report: report.clone(),
+            instruments,
+        })
+    }
+
+    pub fn verify(
+        &self,
+        coverage: ExecutionCoverage,
+        settled_fees: &[CtpSettledTradeFee],
+        settled_history: Option<&CtpSettledExecutionHistory>,
+    ) -> Result<ExecutionMassStatus> {
+        let mut cache = Cache::default();
+        for instrument in &self.instruments {
+            cache.add_instrument(instrument.clone())?;
+        }
+        let old = &self.report;
+        let fresh = build_mass_status(
+            coverage,
+            &cache,
+            old.client_id,
+            old.account_id,
+            old.venue,
+            settled_fees,
+            settled_history,
+        )?;
+        ensure!(
+            reports_match(old, &fresh),
+            "CTP execution changed during disconnection and requires full reconciliation"
+        );
+        Ok(fresh)
+    }
+}
+
+fn reports_match(old: &ExecutionMassStatus, new: &ExecutionMassStatus) -> bool {
+    let mut old_orders = old.order_reports();
+    let mut new_orders = new.order_reports();
+    if old_orders.len() != new_orders.len() {
+        return false;
+    }
+    for (id, left) in &mut old_orders {
+        let Some(right) = new_orders.get_mut(id) else {
+            return false;
+        };
+        left.report_id = right.report_id;
+        left.ts_init = right.ts_init;
+        if left != right {
+            return false;
+        }
+    }
+
+    let mut old_fills = old.fill_reports();
+    let mut new_fills = new.fill_reports();
+    if old_fills.len() != new_fills.len() {
+        return false;
+    }
+    for (id, left) in &mut old_fills {
+        let Some(right) = new_fills.get_mut(id) else {
+            return false;
+        };
+        if left.len() != right.len() {
+            return false;
+        }
+        left.sort_by_key(|fill| fill.trade_id);
+        right.sort_by_key(|fill| fill.trade_id);
+        for (left, right) in left.iter_mut().zip(right) {
+            left.report_id = right.report_id;
+            left.ts_init = right.ts_init;
+            if left != right {
+                return false;
+            }
+        }
+    }
+
+    let mut old_positions = old.position_reports();
+    let mut new_positions = new.position_reports();
+    if old_positions.len() != new_positions.len() {
+        return false;
+    }
+    for (id, left) in &mut old_positions {
+        let Some(right) = new_positions.get_mut(id) else {
+            return false;
+        };
+        if left.len() != right.len() {
+            return false;
+        }
+        left.sort_by_key(|position| position.venue_position_id);
+        right.sort_by_key(|position| position.venue_position_id);
+        for (left, right) in left.iter_mut().zip(right) {
+            left.report_id = right.report_id;
+            left.ts_init = right.ts_init;
+            left.ts_last = right.ts_last;
+            if left != right {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn ensure_cache_flat(cache: &Cache, venue: Venue) -> Result<()> {
@@ -67,101 +327,370 @@ pub(super) fn ensure_cache_flat(cache: &Cache, venue: Venue) -> Result<()> {
             && cache
                 .positions_open(Some(&venue), None, None, None, None)
                 .is_empty(),
-        "CTP read-only reconciliation cannot restore cached open execution state"
+        "CTP recovery cannot restore cached open execution state without matching persisted history"
     );
     Ok(())
 }
 
-pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
+pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
+    let venue = Some(&report.venue);
+    let account = Some(&report.account_id);
+    let orders = report.order_reports();
+    let fills = report.fill_reports();
+    let positions = report.position_reports();
+
+    for order in cache
+        .orders_open_refs(venue, None, None, account, None)
+        .into_iter()
+        .chain(cache.orders_inflight_refs(venue, None, None, account, None))
+    {
+        let venue_id = order
+            .venue_order_id()
+            .context("Cached CTP order has no verified venue identity")?;
+        let row = orders
+            .get(&venue_id)
+            .context("Cached active CTP order is absent from the query batch")?;
+        ensure!(
+            row.instrument_id == order.instrument_id() && row.filled_qty >= order.filled_qty(),
+            "CTP query disagrees with the cached active order"
+        );
+        let order_fills = fills.get(&venue_id);
+        ensure!(
+            order
+                .trade_ids()
+                .iter()
+                .all(|id| order_fills
+                    .is_some_and(|rows| rows.iter().any(|fill| &fill.trade_id == *id))),
+            "CTP query does not cover cached order fills"
+        );
+    }
+
+    for position in cache.positions_open_refs(venue, None, None, account, None) {
+        let row = positions
+            .get(&position.instrument_id)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.venue_position_id == Some(position.id))
+            })
+            .context("Cached CTP position has no matching verified opening history")?;
+        ensure!(
+            row.signed_decimal_qty == position.signed_decimal_qty(),
+            "Cached CTP position changed and requires full history reconciliation"
+        );
+        ensure!(
+            position.trade_ids.iter().all(|id| fills
+                .values()
+                .flatten()
+                .any(|fill| fill.venue_position_id == Some(position.id) && fill.trade_id == *id)),
+            "CTP query does not cover cached position fills"
+        );
+    }
+    Ok(())
+}
+
+fn ensure_current(coverage: &ExecutionCoverage) -> Result<()> {
     ensure!(
         coverage.session_valid.load(Ordering::Acquire),
         "CTP Trader disconnected before reconciliation"
     );
-    let private_update = coverage.private_update.load(Ordering::Acquire);
     ensure!(
-        coverage.positions == 0 && coverage.trades == 0 && !private_update,
-        "CTP execution data requires reconciliation support: positions={}, orders={}, trades={}, private_update={}",
-        coverage.positions,
-        coverage.orders.len(),
-        coverage.trades,
-        private_update
+        !coverage.private_update.load(Ordering::Acquire),
+        "CTP private execution state changed before reconciliation"
     );
     Ok(())
 }
 
-fn resting_order_report(
-    row: OrderSnapshot,
+fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<Option<&str>> {
+    let mut days = coverage
+        .login_trading_day
+        .as_deref()
+        .into_iter()
+        .chain(coverage.orders.iter().map(|row| row.trading_day.as_str()))
+        .chain(coverage.trades.iter().map(|row| row.trading_day.as_str()))
+        .chain(
+            coverage
+                .positions
+                .iter()
+                .filter(|row| row.has_exposure())
+                .map(|row| row.trading_day.as_str()),
+        );
+    let first = days.next();
+    if let Some(first) = first {
+        trading_date(first)?;
+        ensure!(
+            days.all(|day| day == first),
+            "CTP reconciliation batch spans trading days"
+        );
+    }
+    Ok(first)
+}
+
+pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
+    ensure_current(coverage)?;
+    let positions = coverage
+        .positions
+        .iter()
+        .filter(|row| row.has_exposure())
+        .count();
+    ensure!(
+        positions == 0 && coverage.trades.is_empty(),
+        "CTP execution recovery requires an empty position and trade state: positions={positions}, orders={}, trades={}",
+        coverage.orders.len(),
+        coverage.trades.len()
+    );
+    Ok(())
+}
+
+fn instrument_id(
+    symbol: &str,
+    exchange: &Result<CtpExchange, UnknownCtpExchange>,
+    account: AccountId,
+) -> Result<InstrumentId> {
+    let venue = Venue::from(
+        *exchange
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+    );
+    ensure!(
+        venue == account.get_issuer(),
+        "CTP record falls outside the account route"
+    );
+    ensure!(
+        !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        "Invalid CTP futures instrument code"
+    );
+    Ok(InstrumentId::new(Symbol::new_checked(symbol)?, venue))
+}
+
+fn contract(cache: &Cache, id: InstrumentId) -> Result<&InstrumentAny> {
+    let instrument = cache
+        .instrument(&id)
+        .with_context(|| format!("Missing CTP execution instrument {id}"))?;
+    ensure!(
+        matches!(instrument, InstrumentAny::FuturesContract(_)),
+        "CTP reconciliation requires a futures contract"
+    );
+    Ok(instrument)
+}
+
+fn valid_native_id(id: &str, label: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b':'),
+        "Invalid CTP {label}"
+    );
+    Ok(())
+}
+
+fn trading_date(value: &str) -> Result<Date> {
+    ensure!(
+        value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()),
+        "Invalid CTP date"
+    );
+    Ok(Date::strptime("%Y%m%d", value)?)
+}
+
+fn order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<VenueOrderId> {
+    trading_date(day)?;
+    valid_native_id(id, "OrderSysID")?;
+    Ok(VenueOrderId::new_checked(format!(
+        "{instrument}:{day}:{id}"
+    ))?)
+}
+
+fn event_time(date: &str, time: &str) -> Result<UnixNanos> {
+    let time = Time::strptime("%H:%M:%S", time)?;
+    let zoned =
+        DateTime::from_parts(trading_date(date)?, time).to_zoned(get_timezone("Asia/Shanghai")?)?;
+    Ok(try_datetime_to_unix_nanos(zoned.timestamp())?)
+}
+
+fn checked_price(value: Option<Decimal>, instrument: &InstrumentAny) -> Result<Price> {
+    let value = value.context("Invalid CTP price")?;
+    let tick = instrument.price_increment().as_decimal();
+    ensure!(
+        value > Decimal::ZERO && value % tick == Decimal::ZERO,
+        "CTP price does not match the instrument tick"
+    );
+    Ok(Price::from_decimal_dp(value, instrument.price_precision())?)
+}
+
+fn nautilus_side(side: CtpOrderSide) -> OrderSide {
+    match side {
+        CtpOrderSide::Buy => OrderSide::Buy,
+        CtpOrderSide::Sell => OrderSide::Sell,
+    }
+}
+
+fn position_side(side: CtpOrderSide, offset: Offset) -> CtpPositionSide {
+    match (side, offset) {
+        (CtpOrderSide::Buy, Offset::Open)
+        | (CtpOrderSide::Sell, Offset::Close | Offset::CloseToday | Offset::CloseYesterday) => {
+            CtpPositionSide::Long
+        }
+        _ => CtpPositionSide::Short,
+    }
+}
+
+fn position_id(account: AccountId, (id, side): PositionKey) -> Result<PositionId> {
+    let side = match side {
+        CtpPositionSide::Long => "LONG",
+        CtpPositionSide::Short => "SHORT",
+    };
+    Ok(PositionId::new_checked(format!("{account}:{id}:{side}"))?)
+}
+
+fn order_report(
+    row: &OrderSnapshot,
     account: AccountId,
     observed: UnixNanos,
     cache: &Cache,
 ) -> Result<OrderStatusReport> {
-    let venue = Venue::from(row.exchange?);
+    let instrument_id = instrument_id(&row.instrument, &row.exchange, account)?;
+    let offset = row.offset.context("Unsupported CTP order offset")?;
+    let side = row.side.context("Unknown CTP order direction")?;
     ensure!(
-        venue == account.get_issuer(),
-        "CTP order falls outside the account route"
-    );
-    ensure!(
-        row.is_accepted_and_resting
-            && row.is_speculative_limit_day_open
-            && row.traded == 0
+        row.is_speculative_limit_day
             && row.quantity > 0
-            && row.remaining == row.quantity,
-        "CTP can only reconcile accepted, unfilled speculative opening limit Day orders"
+            && row.traded >= 0
+            && row.traded <= row.quantity,
+        "Unsupported CTP order conditions or quantities"
     );
-    ensure!(
-        !row.system_id.is_empty() && !row.system_id.contains(':'),
-        "Invalid CTP OrderSysID"
-    );
-    let instrument_id = InstrumentId::new(Symbol::new_checked(&row.instrument)?, venue);
-    let instrument = cache
-        .instrument(&instrument_id)
-        .context("Missing CTP order instrument")?;
-    ensure!(
-        matches!(instrument, InstrumentAny::FuturesContract(_)),
-        "CTP startup order reconciliation requires a futures contract"
-    );
-    Date::strptime("%Y%m%d", &row.trading_day).context("Invalid CTP order trading day")?;
-    let venue_order_id = VenueOrderId::new_checked(format!(
-        "{instrument_id}:{}:{}",
-        row.trading_day, row.system_id
-    ))?;
-    let accepted = DateTime::strptime(
-        "%Y%m%d %H:%M:%S",
-        format!("{} {}", row.insert_date, row.insert_time),
-    )?
-    .to_zoned(get_timezone("Asia/Shanghai")?)?;
-    let accepted = try_datetime_to_unix_nanos(accepted.timestamp())?;
-    ensure!(
-        accepted <= observed,
-        "CTP order insertion is later than observation"
-    );
-    let side = match row.side.context("Unknown CTP order direction")? {
-        CtpOrderSide::Buy => OrderSide::Buy,
-        CtpOrderSide::Sell => OrderSide::Sell,
+    let leaves = row.quantity - row.traded;
+    let status = match row.state {
+        Some(OrderState::Resting) if row.traded == 0 && row.remaining == leaves => {
+            OrderStatus::Accepted
+        }
+        Some(OrderState::Partial) if row.traded > 0 && leaves > 0 && row.remaining == leaves => {
+            OrderStatus::PartiallyFilled
+        }
+        Some(OrderState::Filled) if leaves == 0 && row.remaining == 0 => OrderStatus::Filled,
+        Some(OrderState::Canceled)
+            if leaves > 0 && (row.remaining == 0 || row.remaining == leaves) =>
+        {
+            OrderStatus::Canceled
+        }
+        _ => anyhow::bail!("Unsupported or inconsistent CTP order status"),
     };
-    let price = row.price.context("Invalid CTP LimitPrice")?;
-    let tick = instrument.price_increment().as_decimal();
+    let shfe = instrument_id.venue == Venue::from(CtpExchange::Shfe);
     ensure!(
-        price > rust_decimal::Decimal::ZERO && price % tick == rust_decimal::Decimal::ZERO,
-        "CTP order price does not match the instrument tick"
+        shfe || (offset == Offset::Open && status == OrderStatus::Accepted),
+        "CTP terminal order and close recovery is currently validated for SHFE"
     );
-    Ok(OrderStatusReport::new(
+    let accepted = event_time(&row.insert_date, &row.insert_time)?;
+    let mut last = accepted;
+    if status == OrderStatus::Canceled {
+        last = event_time(&row.insert_date, &row.cancel_time)?;
+        ensure!(
+            last >= accepted,
+            "CTP cancellation requires its calendar date"
+        );
+    }
+    ensure!(
+        last <= observed,
+        "CTP order timestamp is later than observation"
+    );
+    let mut report = OrderStatusReport::new(
         account,
         instrument_id,
         None,
-        venue_order_id,
-        Some(side),
+        order_id(instrument_id, &row.trading_day, &row.system_id)?,
+        Some(nautilus_side(side)),
         OrderType::Limit,
         TimeInForce::Day,
-        OrderStatus::Accepted,
+        status,
         Quantity::from(row.quantity as u64),
-        Quantity::from(0),
+        Quantity::from(row.traded as u64),
         accepted,
-        accepted,
+        last,
         observed,
         None,
     )
-    .with_price(Price::from_decimal_dp(price, instrument.price_precision())?))
+    .with_price(checked_price(row.price, contract(cache, instrument_id)?)?);
+    if shfe {
+        report.venue_position_id = Some(position_id(
+            account,
+            (instrument_id, position_side(side, offset)),
+        )?);
+        report.reduce_only = offset != Offset::Open;
+    }
+    Ok(report)
+}
+
+fn position_reports(
+    coverage: &ExecutionCoverage,
+    changes: &Inventory,
+    cache: &Cache,
+    account: AccountId,
+    observed: UnixNanos,
+) -> Result<Vec<PositionStatusReport>> {
+    let mut quantities = HashMap::new();
+    let mut buckets = Inventory::new();
+    for row in coverage.positions.iter().filter(|row| row.has_exposure()) {
+        let id = instrument_id(&row.instrument, &row.exchange, account)?;
+        ensure!(
+            id.venue == Venue::from(CtpExchange::Shfe) && row.speculative,
+            "Unsupported CTP position route or hedge flag"
+        );
+        contract(cache, id)?;
+        let side = row.side.context("Unknown CTP position direction")?;
+        let bucket = row.bucket.context("Missing SHFE position date bucket")?;
+        trading_date(&row.trading_day)?;
+        ensure!(
+            row.quantity >= 0
+                && row.long_frozen >= 0
+                && row.short_frozen >= 0
+                && row.today
+                    == if bucket == PositionBucket::Today {
+                        row.quantity
+                    } else {
+                        0
+                    },
+            "Inconsistent SHFE position date bucket"
+        );
+        ensure!(
+            buckets
+                .insert(((id, side), bucket), i64::from(row.quantity))
+                .is_none(),
+            "Duplicate SHFE position bucket in the query"
+        );
+        *quantities.entry((id, side)).or_insert(0_i64) += i64::from(row.quantity);
+    }
+    for (key, change) in changes {
+        ensure!(
+            *change >= 0 && buckets.get(key).copied().unwrap_or_default() == *change,
+            "CTP position bucket is inconsistent with complete matched fill history"
+        );
+    }
+    for (key, quantity) in &buckets {
+        ensure!(
+            changes.get(key).copied().unwrap_or_default() == *quantity,
+            "CTP position has no verified opening history"
+        );
+    }
+    quantities
+        .into_iter()
+        .filter(|(_, quantity)| *quantity > 0)
+        .map(|(key, quantity)| {
+            let side = match key.1 {
+                CtpPositionSide::Long => PositionSide::Long,
+                CtpPositionSide::Short => PositionSide::Short,
+            };
+            Ok(PositionStatusReport::new(
+                account,
+                key.0,
+                side,
+                Quantity::from(quantity as u64),
+                observed,
+                observed,
+                None,
+                Some(position_id(account, key)?),
+                None,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -170,38 +699,300 @@ mod tests {
     use std::sync::{Arc, atomic::AtomicBool};
 
     use super::*;
+    use crate::{
+        common::parse::{CtpInstrument, parse_future},
+        ctp_api::{PositionSnapshot, TradeSnapshot},
+    };
+
+    fn snapshot(
+        day: &str,
+        date: &str,
+        row: &str,
+        side: CtpOrderSide,
+        offset: Offset,
+    ) -> ExecutionCoverage {
+        let price = Decimal::from(3179);
+        ExecutionCoverage {
+            login_trading_day: Some(day.into()),
+            orders: vec![OrderSnapshot {
+                exchange: Ok(CtpExchange::Shfe),
+                instrument: "hc2701".into(),
+                system_id: row.into(),
+                side: Some(side),
+                state: Some(OrderState::Filled),
+                offset: Some(offset),
+                is_speculative_limit_day: true,
+                quantity: 1,
+                traded: 1,
+                remaining: 0,
+                price: Some(price),
+                insert_date: date.into(),
+                insert_time: "21:00:47".into(),
+                cancel_time: String::new(),
+                trading_day: day.into(),
+            }],
+            trades: vec![TradeSnapshot {
+                exchange: Ok(CtpExchange::Shfe),
+                instrument: "hc2701".into(),
+                system_id: row.into(),
+                trade_id: "73".into(),
+                side: Some(side),
+                offset: Some(offset),
+                speculative: true,
+                quantity: 1,
+                price: Some(price),
+                date: date.into(),
+                time: "21:00:48".into(),
+                trading_day: day.into(),
+            }],
+            positions: vec![],
+            private_update: Arc::new(AtomicBool::new(false)),
+            session_valid: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn fixture() -> (Cache, InstrumentId, AccountId, Vec<CtpSettledTradeFee>) {
+        let contract = parse_future(
+            CtpInstrument {
+                instrument_id: "hc2701",
+                exchange_id: "SHFE",
+                product_id: "hc",
+                product_class: "1",
+                open_date: "20260102",
+                expire_date: "20270115",
+                volume_multiple: 10,
+                price_tick: Decimal::ONE,
+            },
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        let id = contract.id;
+        let mut cache = Cache::default();
+        cache.add_instrument(contract.into()).unwrap();
+        let fees = [("20261130", "41"), ("20261201", "42")]
+            .into_iter()
+            .map(|(day, order)| CtpSettledTradeFee {
+                instrument_id: id,
+                trading_day: day.into(),
+                trade_id: "73".into(),
+                order_system_id: order.into(),
+                quantity: 1,
+                price: Decimal::from(3179),
+                commission_cny: Decimal::new(318, 2),
+            })
+            .collect();
+        (cache, id, AccountId::from("SHFE-TEST"), fees)
+    }
+
+    fn carried_open() -> ExecutionCoverage {
+        let mut coverage = snapshot(
+            "20261130",
+            "20261127",
+            "41",
+            CtpOrderSide::Sell,
+            Offset::Open,
+        );
+        coverage.positions.push(PositionSnapshot {
+            exchange: Ok(CtpExchange::Shfe),
+            instrument: "hc2701".into(),
+            side: Some(CtpPositionSide::Short),
+            bucket: Some(PositionBucket::Today),
+            speculative: true,
+            quantity: 1,
+            today: 1,
+            long_frozen: 0,
+            short_frozen: 0,
+            trading_day: "20261130".into(),
+        });
+        coverage
+    }
 
     #[rstest]
-    #[case(0, 0, false, true)]
-    #[case(1, 0, false, false)]
-    #[case(0, 1, false, false)]
-    #[case(0, 0, true, false)]
-    fn positions_trades_and_concurrent_events_block_order_only_reconciliation(
-        #[case] positions: usize,
-        #[case] trades: usize,
-        #[case] private_update: bool,
-        #[case] accepted: bool,
-    ) {
-        assert_eq!(
-            ensure_order_only(&ExecutionCoverage {
-                positions,
-                orders: Vec::new(),
-                trades,
-                private_update: Arc::new(AtomicBool::new(private_update)),
-                session_valid: Arc::new(AtomicBool::new(true)),
-            })
-            .is_ok(),
-            accepted
+    fn archived_open_is_required_to_reconcile_close_yesterday() {
+        let (cache, instrument, account, fees) = fixture();
+        let client = ClientId::from("CTP");
+        let day = "20261201";
+        let archived = build_mass_status(
+            carried_open(),
+            &cache,
+            client,
+            account,
+            instrument.venue,
+            &fees,
+            None,
+        )
+        .unwrap();
+        let current = || {
+            snapshot(
+                day,
+                "20261130",
+                "42",
+                CtpOrderSide::Buy,
+                Offset::CloseYesterday,
+            )
+        };
+        assert!(
+            build_mass_status(
+                current(),
+                &cache,
+                client,
+                account,
+                instrument.venue,
+                &fees,
+                None
+            )
+            .is_err()
         );
+        let mut archive = CtpSettledExecutionHistory {
+            for_trading_day: day.into(),
+            report: archived,
+        };
+        let mut carried = carried_open();
+        carried.login_trading_day = Some(day.into());
+        carried.orders.clear();
+        carried.trades.clear();
+        carried.positions[0].trading_day = day.into();
+        carried.positions[0].bucket = Some(PositionBucket::Yesterday);
+        carried.positions[0].today = 0;
+        let carried_report = build_mass_status(
+            carried,
+            &cache,
+            client,
+            account,
+            instrument.venue,
+            &[],
+            Some(&archive),
+        )
+        .unwrap();
+        assert_eq!(carried_report.fill_reports().values().flatten().count(), 1);
+        assert_eq!(
+            carried_report.position_reports()[&instrument][0].signed_decimal_qty,
+            -Decimal::ONE
+        );
+        let report = build_mass_status(
+            current(),
+            &cache,
+            client,
+            account,
+            instrument.venue,
+            &fees,
+            Some(&archive),
+        )
+        .unwrap();
+        assert_eq!(report.order_reports().len(), 2);
+        assert_eq!(report.fill_reports().values().flatten().count(), 2);
+        assert!(report.position_reports().is_empty());
+        assert!(
+            RecoveryBaseline::new(&report, &cache)
+                .unwrap()
+                .verify(current(), &fees, Some(&archive))
+                .is_ok()
+        );
+        let empty_day = || ExecutionCoverage {
+            login_trading_day: Some("20261202".into()),
+            orders: Vec::new(),
+            trades: Vec::new(),
+            positions: Vec::new(),
+            private_update: Arc::new(AtomicBool::new(false)),
+            session_valid: Arc::new(AtomicBool::new(true)),
+        };
+        let mut flat_archive = CtpSettledExecutionHistory {
+            for_trading_day: "20261202".into(),
+            report,
+        };
+        let restored = build_mass_status(
+            empty_day(),
+            &cache,
+            client,
+            account,
+            instrument.venue,
+            &[],
+            Some(&flat_archive),
+        )
+        .unwrap();
+        assert_eq!(restored.order_reports().len(), 2);
+        assert_eq!(restored.fill_reports().values().flatten().count(), 2);
+        assert!(restored.position_reports().is_empty());
+        flat_archive.report.set_report_window(None, false);
+        let error = build_mass_status(
+            empty_day(),
+            &cache,
+            client,
+            account,
+            instrument.venue,
+            &[],
+            Some(&flat_archive),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("CTP settled history is incomplete")
+        );
+
+        archive.for_trading_day = "20261202".into();
+        assert!(
+            build_mass_status(
+                current(),
+                &cache,
+                client,
+                account,
+                instrument.venue,
+                &fees,
+                Some(&archive)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn older_query_rows_cannot_be_applied_to_a_new_trading_day_session() {
+        let mut coverage = carried_open();
+        coverage.login_trading_day = Some("20261201".into());
+        let error = ensure_single_trading_day(&coverage).unwrap_err();
+        assert!(error.to_string().contains("batch spans trading days"));
+    }
+
+    #[rstest]
+    #[case::missing(0, 3179, 1, "Missing settled per-trade CTP commission")]
+    #[case::wrong_price(1, 3178, 1, "CTP settlement row disagrees")]
+    #[case::wrong_position(1, 3179, 2, "CTP position bucket is inconsistent")]
+    fn incomplete_broker_or_settlement_evidence_rejects_the_whole_report(
+        #[case] fee_count: usize,
+        #[case] fee_price: i64,
+        #[case] held: i32,
+        #[case] failure: &str,
+    ) {
+        let (cache, instrument, account, mut fees) = fixture();
+        fees.truncate(fee_count);
+        for fee in &mut fees {
+            fee.price = fee_price.into();
+        }
+        let mut coverage = carried_open();
+        coverage.positions[0].quantity = held;
+        coverage.positions[0].today = held;
+        let error = build_mass_status(
+            coverage,
+            &cache,
+            ClientId::from("CTP"),
+            account,
+            instrument.venue,
+            &fees,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(failure), "{error:#}");
     }
 
     #[rstest]
     fn a_completed_query_cannot_be_applied_after_its_session_is_invalidated() {
         let session_valid = Arc::new(AtomicBool::new(true));
         let coverage = ExecutionCoverage {
-            positions: 0,
+            login_trading_day: None,
+            positions: Vec::new(),
             orders: Vec::new(),
-            trades: 0,
+            trades: Vec::new(),
             private_update: Arc::new(AtomicBool::new(false)),
             session_valid: Arc::clone(&session_valid),
         };
