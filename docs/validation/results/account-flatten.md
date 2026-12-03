@@ -26,7 +26,7 @@
 
 ## 复现
 
-使用 [LocalCTP 6.7.2 的构建方式](../../../tools/tts-probe/README.md#localctp-672-回放跨日)。从项目根目录运行：
+使用 [LocalCTP 6.7.2 的构建方式](../../../validation-probes/tts-probe/README.md#localctp-672-回放跨日)。从项目根目录运行：
 
 ```bash
 umask 077

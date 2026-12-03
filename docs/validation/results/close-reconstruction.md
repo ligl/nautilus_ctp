@@ -21,12 +21,12 @@
 
 新增可选 `ReqQryInvestorPositionDetail` 采集，并保留委托的 `InvestUnitID`。TTS 6.7.11 北京时间18:11运行退出0，持仓汇总、持仓明细、委托和成交分别以请求11、15、12、13成功空终止。持仓明细可调用，当前账号仍无可用于核对映射的非空数据。没有变更模拟账户状态。
 
-原始采集位于 `target/test-environment-state/tts-7x24/run-1795687908056442576-243`，`events.jsonl` SHA-256 为 `a786f1fe9e4b7a40fc98708385bb12d45360cc9f003aa468f7e223f4775d2b6f`。[采集说明](../../../tools/tts-probe/README.md#只读测试)
+原始采集位于 `target/test-environment-state/tts-7x24/run-1795687908056442576-243`，`events.jsonl` SHA-256 为 `a786f1fe9e4b7a40fc98708385bb12d45360cc9f003aa468f7e223f4775d2b6f`。[采集说明](../../../validation-probes/tts-probe/README.md#只读测试)
 
 ## 复现
 
 ```bash
-CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path tools/semantic-probe/Cargo.toml --bin ctp-close-reconstruction
+CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path validation-probes/semantic-probe/Cargo.toml --bin ctp-close-reconstruction
 mkdir -p target/validation
 target/debug/ctp-close-reconstruction docs/validation/fixtures/close-reconstruction.json target/validation/ctp-close-reconstruction-014.json
 ```

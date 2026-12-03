@@ -6,7 +6,7 @@
 
 ## 规格与实际路径
 
-先记录[验收规格](../../../tools/semantic-probe/CLOSE-BUCKETS.md)及[显式预期表](../fixtures/close-buckets.json)，再实现候选适配器账本。初始Long今日3、昨日2、冻结0；这是人工权威输入，不是从Core聚合持仓或CTP字段名猜测。昨日开2与今日开3的完整人工成交历史通过公开启动对账导入同一Core仓位A-I-L，总量5、均价100、策略Probe-001；两笔费用均明确为0。
+先记录[验收规格](../../../validation-probes/semantic-probe/CLOSE-BUCKETS.md)及[显式预期表](../fixtures/close-buckets.json)，再实现候选适配器账本。初始Long今日3、昨日2、冻结0；这是人工权威输入，不是从Core聚合持仓或CTP字段名猜测。昨日开2与今日开3的完整人工成交历史通过公开启动对账导入同一Core仓位A-I-L，总量5、均价100、策略Probe-001；两笔费用均明确为0。
 
 策略经RiskEngine/ExecutionEngine提交Sell2@105、reduce_only=true、指定同一position_id和ctp.offset。客户端校验实际命令后在模拟发送前预占对应库存，回送Submitted/Accepted；再注入成交1@105。策略收到成交后，通过公开cancel_order发出撤余请求，经过执行客户端取得人工Canceled确认。账本在确认处释放余量，未直接修改Core Cache。
 
@@ -38,10 +38,10 @@
 
 撤单确认在模拟客户端立即返回，不能外推延迟、拒绝、丢失、撤单与成交交错。跨进程冻结/活动订单恢复、多订单并发竞争、不同套保/投资单元、空头场景、拆单编排和未知提交也未覆盖。下一项必须在接受后、成交前保存实际Core事件、命令/位置关联和适配器冻结，重启后验证不重发及后续成交/撤余收敛；普通订单事件重建不能代替这一项。
 
-后续[ACCEPTED-RECOVERY-006](accepted-recovery.md)已按[先行规格](../../../tools/semantic-probe/ACCEPTED-RECOVERY.md)执行正常退出后接受单恢复，实际LiveNode零重发并继续成交/撤余；强杀/原子性及并发仍未验。本页保留原冻结实验的范围与指纹。
+后续[ACCEPTED-RECOVERY-006](accepted-recovery.md)已按[先行规格](../../../validation-probes/semantic-probe/ACCEPTED-RECOVERY.md)执行正常退出后接受单恢复，实际LiveNode零重发并继续成交/撤余；强杀/原子性及并发仍未验。本页保留原冻结实验的范围与指纹。
 
 ## 复现与证据
 
-[工具说明](../../../tools/semantic-probe/CLOSE-BUCKETS.md)给出命令。五次真实LiveNode，全部阶段及计数断言通过；完整原始报告、实际命令、成交/撤单确认、策略回调、阶段观测与文件指纹见[机器记录](close-buckets.json)。本轮最终工作目录为`target/validation/close-buckets-run-003`。
+[工具说明](../../../validation-probes/semantic-probe/CLOSE-BUCKETS.md)给出命令。五次真实LiveNode，全部阶段及计数断言通过；完整原始报告、实际命令、成交/撤单确认、策略回调、阶段观测与文件指纹见[机器记录](close-buckets.json)。本轮最终工作目录为`target/validation/close-buckets-run-003`。
 
 离线构建、格式检查通过。资金/费用、费用修正、历史重建及开平意图实验回归保持原业务裁定。根及探针manifest/lock、原持仓main.rs和上游源码未修改。这里只完成G1-04的正常单订单收敛子项，整体验收继续开放。

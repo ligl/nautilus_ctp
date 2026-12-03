@@ -1,6 +1,6 @@
 # CTP-PERSISTENCE-010 跨夜Bar持久化与恢复
 
-2026-11-26，Asia/Shanghai。**限定子项 PASS。** 对应Δ06、R08、V05和BAR-P0-05。使用锁定的Nautilus `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`、Rust 1.99.1及本地Redis 8.8.0，运行于Linux x86_64。输入沿用009的六个人工场景，交易日由fixture的时段表给定。[先行规格和复现命令](../../../tools/persistence-probe/README.md) · [独立OHLCV预期和行情输入](../fixtures/session-bars.json)
+2026-11-26，Asia/Shanghai。**限定子项 PASS。** 对应Δ06、R08、V05和BAR-P0-05。使用锁定的Nautilus `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`、Rust 1.99.1及本地Redis 8.8.0，运行于Linux x86_64。输入沿用009的六个人工场景，交易日由fixture的时段表给定。[先行规格和复现命令](../../../validation-probes/persistence-probe/README.md) · [独立OHLCV预期和行情输入](../fixtures/session-bars.json)
 
 ## 复验结果
 

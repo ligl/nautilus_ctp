@@ -6,7 +6,7 @@
 
 ## 输入与路径
 
-执行前记录[规格](../../../tools/semantic-probe/ORDER-INTENT.md)及[人工fixture](../fixtures/order-intent.json)。模拟市场不为普通CLOSE选择今昨。每例独立进程及LiveNode，通过启动权威报告导入同策略Long1@100，已知手续费0；平仓指令Sell1、reduce_only=true、position_id=A-I-L，因此不是绕开风控直接调用客户端。Core仅知道聚合Long1，本轮不将其伪称当日/昨日库存。
+执行前记录[规格](../../../validation-probes/semantic-probe/ORDER-INTENT.md)及[人工fixture](../fixtures/order-intent.json)。模拟市场不为普通CLOSE选择今昨。每例独立进程及LiveNode，通过启动权威报告导入同策略Long1@100，已知手续费0；平仓指令Sell1、reduce_only=true、position_id=A-I-L，因此不是绕开风控直接调用客户端。Core仅知道聚合Long1，本轮不将其伪称当日/昨日库存。
 
 策略用公开order factory构造限价单，并经submit_order发送。客户端读取真实SubmitOrder.order_init.tags校验，不从输入fixture直接制造命令结果。验证器要求恰好一个ctp.offset值，接受OPEN/CLOSE_TODAY/CLOSE_YESTERDAY；重复、缺失等拒绝。标签之外的业务tag原样保留。这是候选适配器策略，不是Core内置CTP校验。
 

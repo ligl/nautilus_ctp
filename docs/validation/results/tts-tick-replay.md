@@ -15,7 +15,7 @@
 
 ## 复现与证据
 
-在仓库根目录执行。探针和节点构建方法见各自运行说明。[采集](../../../tools/tts-probe/README.md#只读测试) · [回放](../../../tools/tts-node/README.md#只读回报回放)
+在仓库根目录执行。探针和节点构建方法见各自运行说明。[采集](../../../validation-probes/tts-probe/README.md#只读测试) · [回放](../../../validation-probes/tts-node/README.md#只读回报回放)
 
 ```bash
 (

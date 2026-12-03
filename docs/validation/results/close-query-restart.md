@@ -17,7 +17,7 @@
 ## 复现
 
 ```bash
-CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path tools/semantic-probe/Cargo.toml --bin accepted-recovery
+CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path validation-probes/semantic-probe/Cargo.toml --bin accepted-recovery
 mkdir -p target/validation
 probe_restart_root=$(mktemp -d "$PWD/target/validation/ctp-close-query-restart.XXXXXX")
 timeout 100s target/debug/accepted-recovery --ctp-query \

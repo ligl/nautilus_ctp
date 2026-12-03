@@ -90,6 +90,12 @@ LocalCTP 完成 16 个今昨多空组合和两个已有活动委托场景。通�
 
 Δ06的持久化子项已通过本地复验。六个场景的Bar和交易日元数据经Parquet跨进程回读，跨夜半根日线经原生Redis检查点及LiveNode策略钩子恢复，读回完整状态后再次重启无重复输出。[CTP-PERSISTENCE-010](results/session-bar-persistence.md)
 
+按上期所螺纹钢时段构造的两个完整交易日，以及 SimNow 夜盘首尾的实收分钟线，均已走实际 BacktestEngine 并与 LiveNode 对齐。完整实收交易日及墙钟实时比较正在采集。[CTP-SESSION-BAR-055](results/shfe-daily-backtest.md)
+
+056 用实收回报注入八类恢复故障，验证 LiveNode 启动门槛，另完成跨会话身份碰撞和 SimNow 缺口回放。真实 SDK 运行期断线联动仍待验。[CTP-RECOVERY-056](results/ctp-recovery-faults.md)
+
+057 用三套环境合约样本和真实 LiveNode 报单链路核对 SHFE 合约身份、手数和小数精度、价位网格、涨跌停及订单能力。合法 payload 原样到达模拟发送端。[CTP-INSTRUMENT-ORDER-057](results/ctp-instrument-order-validation.md)
+
 G1 覆盖的是最小模拟切片，不表示原用例全部完成。“待展开”表示尚缺独立规格，不能凭 G1 关联标记通过。
 
 [最小接入验证顺序](../validation-plan.md#7-当前优先级与验收线)以已验证的单策略作为基线，优先执行同账户归属及恢复。有仓资金和部分成交可独立验证，目标柜台切日、逐笔费用和连续行情分别跟踪。
@@ -99,6 +105,16 @@ LocalCTP 实收样本在 LiveNode 中验证两策略与外部手工单归属。�
 同账户有 A 多、B 空及外部多仓时，A 的显式平今保持其原仓位归属，B 与外部的仓位和成交身份保持一致。原生柜台明细也指向本例先开仓的 A。[CTP-OWNED-REDUCTION-044](results/localctp-owned-reduction.md)
 
 反转同侧开仓顺序后，柜台实际扣的是先开的外部明细，Nautilus 仍将 A 的平今归 A。账户多空总量一致，柜台平仓毛盈亏与策略毛盈亏相差 20 元。[CTP-OWNED-REDUCTION-ORDER-045](results/localctp-reduction-order.md)
+
+TTS 留仓转昨，原成交身份保持，显式平昨请求 `4` 被柜台按普通平仓 `1` 回报并实际清仓。LiveNode 保留原平昨意图且策略能读到可平昨。挂单冻结未取得完整在线证据。[CTP-TTS-ROLLOVER-046](results/tts-rollover-normalized.md)
+
+两品种分批跨日实测在 LocalCTP 观察到旧活动单仍可查询、原冻结却已重算；切日后显式平今、平昨逐品种归桶通过。TTS 已建立螺纹钢和热卷的实际留仓及已知挂单。[CTP-MULTI-ROLLOVER-047](results/multi-product-rollover.md)
+
+SimNow 第一套已按 TTS 的同一组设计建立螺纹钢多仓、热卷空仓和两笔 Day 挂单，独立只读会话核对原成交和挂单身份。待新 Trader 日查询昨仓、昨单和冻结，再验证今昨混仓下的实际扣减。[CTP-SIMNOW-MULTI-RESERVE-048](results/simnow-multi-reserve.md)
+
+TTS 验证外部先开时柜台实际扣减外部明细。LocalCTP 与 LiveNode 复验减仓后的独立会话与冷启动。TTS 与 LocalCTP 薄盘口对照均一次全成。[CTP-FOLLOWUP-049](results/ctp-final-followup.md)
+
+TTS 与 SimNow 均完成两品种在线转昨及今昨混仓扣减，SimNow 第一套另完成两策略在线恢复、结算后逐笔费用及夜盘开盘实收 Bar 对照。原生排队部分成交仍缺。[CTP-FOLLOWUP-054](results/ctp-final-followup.md#ctp-followup-054-夜盘跨日与结算续验)
 
 SimNow 实收带仓及冻结快照投影后，可用资金与 Portfolio 权益同时吻合。直接将柜台权益用作现金会重复计入浮亏。[CTP-SIMNOW-POSITION-FUNDS-043](results/simnow-position-funds.md)
 
@@ -139,7 +155,7 @@ SimNow 实收带仓及冻结快照投影后，可用资金与 Portfolio 权益�
 | P16 | V10 | G1-06 仅账户快照；实际费用/保证金待展开 |
 | P17 | V06 | G1-04；实际策略/编排模式待补 |
 | P18 | V11 | 多账户隔离与部署限制待展开 |
-| P19 | V07/V12 | 能力声明、改单/市价及合法参数组合待展开 |
+| P19 | V07/V12 | 限价 Day 的不支持参数拒绝已通过。原生市价、改单与扩展能力待展开。[057](results/ctp-instrument-order-validation.md) |
 | P20 | V09 | G1-04/05；真实恢复后端和强杀待补 |
 | CTP-P0-01 | V06/V08 | G1-02；日切、手工归属及跨重启身份待补 |
 | CTP-P0-02 | V06/V09 | G1-04；各命令路径及交易所规则待补 |
@@ -149,17 +165,17 @@ SimNow 实收带仓及冻结快照投影后，可用资金与 Portfolio 权益�
 | BAR-P0-02 | V05 | 人工日历下的休市无空柱与日收盘已有证据，真实午休和收盘待补。[009](results/session-bars.md) |
 | BAR-P0-03 | V05 | 品种夜盘差异待展开 |
 | BAR-P0-04 | V05 | 人工跨周末交易日归属及目录回读通过，真实周末和节假日日历待补。[009](results/session-bars.md)、[010](results/session-bar-persistence.md) |
-| BAR-P0-05 | V05 | 人工跨夜日线及正常停机后的半根日线恢复通过，真实品种日历及实收快照待补。[009](results/session-bars.md)、[010](results/session-bar-persistence.md) |
+| BAR-P0-05 | V05 | 螺纹钢时段的受控完整交易日、受控跨午夜及半根日线恢复已通过，完整实收全天日线正在采集。[009](results/session-bars.md)、[010](results/session-bar-persistence.md)、[055](results/shfe-daily-backtest.md) |
 | BAR-P0-06 | V05 | 多周期直接/链式聚合等价待展开 |
-| BAR-P0-07 | V04/V05 | 重连、迟到、重复与累计量重置待展开 |
+| BAR-P0-07 | V04/V05 | 实收快照注入断线、迟到、重复和累计量重定基已通过。真实 SDK 重订阅待验。[056](results/ctp-recovery-faults.md) |
 | BAR-P0-08 | V05 | 整段无 tick 的空柱策略待展开 |
-| BAR-P0-09 | V05 | 边界相等的单次包含及无前视待展开 |
-| BAR-P0-10 | V05/V14 | 回测/实时一致性待展开 |
-| SESSION-P0-01 | V04/V09 | MD 与 Trader 独立断连待展开 |
+| BAR-P0-09 | V05 | 受控同刻快照按半开区间包含一次，实收 15:00 边界待验。[055](results/shfe-daily-backtest.md) |
+| BAR-P0-10 | V05/V14 | 确定性 LiveNode 与 BacktestEngine 已对齐，完整实收墙钟子项待收盘。[055](results/shfe-daily-backtest.md) |
+| SESSION-P0-01 | V04/V09 | 受控独立断连状态及启动门槛已通过，运行期 SDK 联动待验。[056](results/ctp-recovery-faults.md) |
 | SESSION-P0-02 | V09 | G1-05 仅 mock 重连；真实前置身份变化待补 |
-| SESSION-P0-03 | V09 | 跨日/跨会话 OrderRef 复用待展开 |
+| SESSION-P0-03 | V09 | 实收字段注入 OrderRef 复用，跨会话归属与迟到成交去重通过，原生复用待验。[056](results/ctp-recovery-faults.md) |
 | SESSION-P0-04 | V09 | G1-05；真实前置切换待补 |
-| SESSION-P0-05 | V09/V13 | 阶段查询、限流及恢复顺序待展开 |
+| SESSION-P0-05 | V09/V13 | 实收查询与受控限流和终止故障对照已通过，原生限值和持续恢复待验。[056](results/ctp-recovery-faults.md) |
 | SESSION-P0-06 | V06/V09/V10 | 跨结算断线恢复待展开 |
 | SESSION-P0-07 | V04 | 多订阅所有权及重订阅去重待展开 |
 | SESSION-P0-08 | V11 | 多账户会话隔离待展开 |
@@ -170,7 +186,7 @@ SimNow 实收带仓及冻结快照投影后，可用资金与 Portfolio 权益�
 
 | 能力 | 文档及后续工作 |
 |---|---|
-| V03 | [能力目录 C02/C13](../ctp-capability-catalog.md)；合约、精度、编码、无效值及动态参数专项待展开 |
+| V03 | [能力目录 C02/C13](../ctp-capability-catalog.md)；SHFE 螺纹钢身份、精度、价格无效值和静态涨跌停已验，编码及动态参数待展开。[057](results/ctp-instrument-order-validation.md) |
 | V10 | C09；[16项Core资金/费用消费实验](results/funds-fees.md)已有条件结果；GAP-FEE/MARGIN及真实CTP资金profile仍OPEN，不能将候选投影扩大为完整支持 |
 | V12 | C10–C18；SDK 接口全清点、产品与特殊指令逐项验证待展开 |
 | V13 | C19；FFI 所有权、回调/背压/限流、持续运行预算和用例待展开 |

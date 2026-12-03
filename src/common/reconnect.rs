@@ -1,0 +1,61 @@
+//! Reconnect pacing shared by CTP MD and Trader.
+
+use std::time::Duration;
+
+use nautilus_common::{
+    live::{runner::try_get_system_event_sender, sender::EventSender},
+    messages::{
+        SystemEvent,
+        system::{SocketState, SocketStateChange},
+    },
+};
+use nautilus_model::identifiers::{ClientId, Venue};
+use nautilus_network::backoff::ExponentialBackoff;
+
+pub(crate) fn front_backoff() -> anyhow::Result<ExponentialBackoff> {
+    ExponentialBackoff::new(
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+        2.0,
+        250,
+        false,
+    )
+}
+
+/// Publishes native front availability through the Nautilus system event path.
+pub(crate) struct FrontStatus {
+    client: ClientId,
+    venue: Venue,
+    endpoint: &'static str,
+    sender: Option<EventSender<SystemEvent>>,
+    connected: bool,
+}
+
+impl FrontStatus {
+    pub(crate) fn new(client: ClientId, venue: Venue, endpoint: &'static str) -> Self {
+        Self {
+            client,
+            venue,
+            endpoint,
+            sender: try_get_system_event_sender(),
+            connected: false,
+        }
+    }
+
+    pub(crate) fn update(&mut self, connected: bool) {
+        if self.connected == connected {
+            return;
+        }
+        self.connected = connected;
+        if let Some(sender) = &self.sender {
+            let state = if connected {
+                SocketState::Connected
+            } else {
+                SocketState::Disconnected
+            };
+            let change =
+                SocketStateChange::new(self.client, Some(self.venue), self.endpoint.into(), state);
+            let _ = sender.send(SystemEvent::SocketState(change));
+        }
+    }
+}

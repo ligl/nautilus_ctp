@@ -29,7 +29,7 @@
 
 ## 复现
 
-使用 [LocalCTP 6.7.2 的构建方式](../../../tools/tts-probe/README.md#localctp-672-回放跨日)。下例选全四桶用例。原生探针的 `--flatten-case` 接受 `0`–`15`、`frozen` 和 `pending-open`。用例数字的四位分别控制昨多、昨空、今多、今空，由最低位起。
+使用 [LocalCTP 6.7.2 的构建方式](../../../validation-probes/tts-probe/README.md#localctp-672-回放跨日)。下例选全四桶用例。原生探针的 `--flatten-case` 接受 `0`–`15`、`frozen` 和 `pending-open`。用例数字的四位分别控制昨多、昨空、今多、今空，由最低位起。
 
 ```bash
 umask 077

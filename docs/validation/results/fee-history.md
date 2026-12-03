@@ -6,7 +6,7 @@
 
 ## 先行规格与输入
 
-执行前记录[规格及复现说明](../../../tools/semantic-probe/FEE-HISTORY.md)、[人工fixture](../fixtures/fee-history.json)。输入仅含一账户、一合约、一笔买入开仓1@100；历史完整且期初为空、合约由Probe-001独占均为明确算例前提。未接实际CTP账号、SDK或结算单；TTS主测、SimNow最终原厂验证的安排不变。
+执行前记录[规格及复现说明](../../../validation-probes/semantic-probe/FEE-HISTORY.md)、[人工fixture](../fixtures/fee-history.json)。输入仅含一账户、一合约、一笔买入开仓1@100；历史完整且期初为空、合约由Probe-001独占均为明确算例前提。未接实际CTP账号、SDK或结算单；TTS主测、SimNow最终原厂验证的安排不变。
 
 第一子进程运行真实策略，经RiskEngine下单，收到费用None的T1并退出。随后保存实际收到的成交及命令为ledger.json，另存费用2.5为fee-authority.json，绑定账户、合约、柜台订单、TradeID、成交时间；原始null不改。新的逐笔费用来自人工独立假设，不是从Core结果或账户汇总反推，也不证明CTP Trade有此字段。
 

@@ -1,6 +1,6 @@
 # D09：G1 公共接口关键实验规格
 
-实验整体验收尚未完成，完整支持结论尚未验证。G1-01已有[节点工具](../../../tools/tts-node/README.md)及[基础子项结果](../results/node-lifecycle.md)。G1-02/03已有[52项Core持仓/恢复实验](../results/position-recovery.md)，不覆盖完整今昨/冻结账本、跨进程恢复和策略消费。G1-04已有[开平标签及订单事件重建子项](../results/order-intent.md)，今昨/冻结等完整输入未完成，执行时按[记录模板](../../validation-record-template.md)登记。
+实验整体验收尚未完成，完整支持结论尚未验证。G1-01已有[节点工具](../../../validation-probes/tts-node/README.md)及[基础子项结果](../results/node-lifecycle.md)。G1-02/03已有[52项Core持仓/恢复实验](../results/position-recovery.md)，不覆盖完整今昨/冻结账本、跨进程恢复和策略消费。G1-04已有[开平标签及订单事件重建子项](../results/order-intent.md)，今昨/冻结等完整输入未完成，执行时按[记录模板](../../validation-record-template.md)登记。
 
 G1-06的资金与费用扩展已有[16项真实消费者实验](../results/funds-fees.md)，包含真实策略到风控/客户端及成交回调，仍不覆盖完整Quote/Bar消费或真实柜台账务。
 

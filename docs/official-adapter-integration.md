@@ -3,9 +3,11 @@
 Date: 2026-11-11  
 Status: revised; supersedes all Python/PyO3 proposals.
 
-Execution planning and evidence requirements are tracked in [validation-plan.md](validation-plan.md). The architecture below is proposed, not an implemented directory structure. Static API findings do not substitute for runtime compatibility results.
+Execution planning and evidence requirements are tracked in [validation-plan.md](validation-plan.md). The component responsibilities below guide the implementation. Static API findings do not substitute for runtime compatibility results.
 
-The current binding preference is [ctp2rs](ctp-binding-selection.md); reuse its SDK bindings before considering a new FFI crate. The proposed `ctp-sys` box below denotes the SDK boundary, not a requirement to implement bindings from scratch. [CTP requirements](ctp-requirements-map.md) drive acceptance; a working Rust interface alone is insufficient evidence.
+The [active CTP Rust adapter design](ctp-rust-adapter-design.md) applies the pinned guide to the current implementation and tracks the delivery sequence.
+
+The adapter uses [ctp2rs](ctp-binding-selection.md) only within its private `src/ctp_api/` boundary. Other modules use adapter-owned Rust interfaces and values. The [CTP API boundary](ctp-rust-adapter-design.md#ctp-api-封装边界) defines ownership and visibility. The [CTP requirements](ctp-requirements-map.md) drive acceptance.
 
 ## Non-negotiable architecture
 
@@ -13,7 +15,7 @@ The current binding preference is [ctp2rs](ctp-binding-selection.md); reuse its 
 2. All source code, documents, binaries and tests live in independent `ligl/nautilus_ctp`.
 3. **Never modify, fork or patch NautilusTrader Core.**
 4. Reuse the upstream Nautilus Rust crates and public client traits. Pin all Nautilus crates to the **same immutable upstream revision or compatible published version**.
-5. Prove compilation and real Rust `LiveNode` registration using a standalone Cargo workspace. Do not claim success from existence of traits alone.
+5. Prove compilation and real Rust `LiveNode` registration using a standalone Cargo package. Do not claim success from existence of traits alone.
 
 ## Official references and correct interpretation
 
@@ -22,15 +24,17 @@ The current binding preference is [ctp2rs](ctp-binding-selection.md); reuse its 
 - [Rust live trading how-to](https://nautilustrader.io/docs/latest/how_to/live_trading_rust/) offers Rust builder patterns (exact location and compatibility must be checked against pinned source).
 - Out-of-tree direct Rust adapter registration is a **compatibility test to perform**: build adapter crate implementing public `DataClient`/`ExecutionClient` and corresponding factory traits, then register via public `LiveNode` builder/factory APIs in a standalone executable. The official Rust docs support independently compiled Rust applications; they do not automatically prove every intended CTP factory signature is public and stable.
 
-## Proposed standalone architecture (subject to compile proof)
+## Standalone package architecture
+
+See the [crate framework and module layout](ctp-rust-adapter-design.md#crate-框架) for proposed module paths and state ownership.
 
 ```text
-ligl/nautilus_ctp (independent Cargo workspace)
-  crates/ctp-sys                 CTP native C++ FFI
-  crates/nautilus-ctp            Rust data/execution adapter, session manager,
-                                 position/offset ledger, trading calendar, bar handling
-  examples/ctp-live-node        Standalone Rust binary owns Nautilus LiveNode
-  tests/                        Pure Rust integration and deterministic fixtures
+ligl/nautilus_ctp (single Cargo package named nautilus-ctp)
+  src/                          Rust data/execution adapter with ctp2rs at the SDK boundary
+  bin/compat_smoke.rs           Existing factory-registration smoke target
+  tests/integration/            Rust integration tests
+  test_data/                    Captured deterministic fixtures
+  validation-probes/            Independent experimental validation packages
                      |
                      v
     nautilus-live + nautilus-data + nautilus-execution

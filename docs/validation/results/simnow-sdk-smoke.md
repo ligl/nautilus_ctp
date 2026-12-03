@@ -1,6 +1,6 @@
 # SIMNOW-SDK-001 原生 API 创建与配置校验
 
-2026-11-26，Linux x86_64。使用本机 6.7.13 候选包和固定 ctp2rs revision `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。两组库的 SHA-256 与环境准备记录一致。绑定使用本机 UTF-8 头文件离线构建。[环境准备](environment-preparation.md) · [构建和运行命令](../../../tools/tts-probe/README.md#simnow-6713-探针)
+2026-11-26，Linux x86_64。使用本机 6.7.13 候选包和固定 ctp2rs revision `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。两组库的 SHA-256 与环境准备记录一致。绑定使用本机 UTF-8 头文件离线构建。[环境准备](environment-preparation.md) · [构建和运行命令](../../../validation-probes/tts-probe/README.md#simnow-6713-探针)
 
 | 验证项 | 实际结果 |
 |---|---|

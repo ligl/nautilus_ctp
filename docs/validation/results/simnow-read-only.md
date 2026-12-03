@@ -1,6 +1,6 @@
 # SIMNOW-READ-ONLY-001 第二套 API 测试环境
 
-2026-11-26 北京时间17:38–17:40。SDK 6.7.13，ctp2rs 锁定 `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。交易前置 `tcp://182.254.243.31:40001`，行情前置 `tcp://182.254.243.31:40011`，`production_mode=true`。使用本机 SimNow 测试账号和公开客户端认证参数。[配置与运行说明](../../../tools/tts-probe/README.md#simnow-6713-探针)
+2026-11-26 北京时间17:38–17:40。SDK 6.7.13，ctp2rs 锁定 `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。交易前置 `tcp://182.254.243.31:40001`，行情前置 `tcp://182.254.243.31:40011`，`production_mode=true`。使用本机 SimNow 测试账号和公开客户端认证参数。[配置与运行说明](../../../validation-probes/tts-probe/README.md#simnow-6713-探针)
 
 ## 登录和查询
 

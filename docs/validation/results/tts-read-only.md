@@ -1,6 +1,6 @@
 # TTS-READ-ONLY-001 登录、查询和行情采集
 
-2026-11-26 北京时间17:17–17:18。OpenCTP TTS 7×24，SDK 6.7.11，ctp2rs 锁定 `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。两次只读运行均退出0。凭据由进程环境注入，记录使用账户代称 A。[配置](../../../config/test-environments/tts-7x24.example.toml) · [探针复现说明](../../../tools/tts-probe/README.md)
+2026-11-26 北京时间17:17–17:18。OpenCTP TTS 7×24，SDK 6.7.11，ctp2rs 锁定 `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。两次只读运行均退出0。凭据由进程环境注入，记录使用账户代称 A。[配置](../../../config/test-environments/tts-7x24.example.toml) · [探针复现说明](../../../validation-probes/tts-probe/README.md)
 
 | 断言 | 两次实际观察 |
 |---|---|
@@ -22,6 +22,6 @@
 | `run-1795684672416602491-3` | 8 | `e620da469ab1f16b930c339cfd6ba2f52966ef55f85a14cab60c976fe5a832c2` | `5d541446c626ae13df659ddbb20e72b0167c29ee78687ee1cf7545f0a8293229` |
 | `run-1795684696687022601-3` | 11 | `32bb9c7fb008de8d452b300f7ded636f403680b0ec9703ba30affb0fad4d8191` | `99a07725afb975ac9d63a3d8b6fe9f83452741e1f38e7faf198bcffac0f455b3` |
 
-17:20 通过[本机配置文件](../../../tools/tts-probe/README.md#只读测试)加载凭据再次运行，退出0。11条回调覆盖双前置登录、四类查询以及 `rb2701` 合约和首条行情。证据目录为 `run-1795684834891139526-3`，`events.jsonl` SHA-256 为 `9b967f61d5ee4584944565c24dba18f85389bb498b98b439b1ee718ccd839fa2`。
+17:20 通过[本机配置文件](../../../validation-probes/tts-probe/README.md#只读测试)加载凭据再次运行，退出0。11条回调覆盖双前置登录、四类查询以及 `rb2701` 合约和首条行情。证据目录为 `run-1795684834891139526-3`，`events.jsonl` SHA-256 为 `9b967f61d5ee4584944565c24dba18f85389bb498b98b439b1ee718ccd839fa2`。
 
 后续用新采集的回报在 LiveNode 中验证了只读账户、合约和策略 Quote 消费。[CTP-LIVE-READONLY-011](live-read-only-replay.md)

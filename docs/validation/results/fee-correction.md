@@ -6,7 +6,7 @@
 
 ## 规格与实际路径
 
-先记录[人工输入及目标](../fixtures/fee-correction.json)和[实验说明](../../../tools/semantic-probe/FEE-CORRECTION.md)，再扩展已有Rust探针。新逐笔费用2.5是人为假定取得的权威信息，不是CTP Trade提供的手续费字段。测试不连接TTS或SimNow，不修改Core，也不直接写Cache。
+先记录[人工输入及目标](../fixtures/fee-correction.json)和[实验说明](../../../validation-probes/semantic-probe/FEE-CORRECTION.md)，再扩展已有Rust探针。新逐笔费用2.5是人为假定取得的权威信息，不是CTP Trade提供的手续费字段。测试不连接TTS或SimNow，不修改Core，也不直接写Cache。
 
 真实策略经RiskEngine提交一笔买1@100，客户端通过正常执行队列返回成交T1。首次手续费分别为未知None或明确0，然后以相同订单、TradeID、数量、价格、成交时间提供已知费用2.5。两种报告分别为：
 

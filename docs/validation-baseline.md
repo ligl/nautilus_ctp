@@ -2,14 +2,14 @@
 
 记录日期：2026-11-11。状态：本地基线已核对；根工程编译和工厂注册运行已通过，见[G0-REG-001](validation/results/g0-registration.md)。另一个独立crate已通过节点基础生命周期与TTS连接失败清理子项，见[NODE-LIFECYCLE-001](validation/results/node-lifecycle.md)，未通过CTP业务初始化。独立SDK版本工具构建及库加载见[ENV-PREP-001](validation/results/environment-preparation.md)，与Nautilus接入验证分开记录。
 
-后续调查补充：优先选择 ctp2rs，锁定 `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`（manifest 0.1.11-alpha1）；已用于独立的[TTS采集工具](../tools/tts-probe/README.md)，根工程依赖不变。该仓库内 Linux 6.7.13 头文件作为结构研究样本，不能替代目标官方 SDK 包基线。选型比较见 [binding 审查](ctp-binding-selection.md)，来源及满足性要求见 [CTP 需求映射](ctp-requirements-map.md)。
+后续调查补充：优先选择 ctp2rs，锁定 `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`（manifest 0.1.11-alpha1）；已用于独立的[TTS采集工具](../validation-probes/tts-probe/README.md)，根工程依赖不变。该仓库内 Linux 6.7.13 头文件作为结构研究样本，不能替代目标官方 SDK 包基线。选型比较见 [binding 审查](ctp-binding-selection.md)，来源及满足性要求见 [CTP 需求映射](ctp-requirements-map.md)。
 
 ## 已确认的本地事实
 
 | 项目 | 值及证据 |
 |---|---|
 | 本仓库 HEAD | `b013e9e25bfe20ed326ad8b32d56be2ba469ad7f`；文档及其他未提交变更另行保留，HEAD 不代表完整工作区 |
-| 当前包 | `nautilus-ctp-compat-smoke 0.1.0`，edition 2024；见 [Cargo.toml](../Cargo.toml) |
+| 当前包 | `nautilus-ctp 0.1.0`，edition 2024，保留 `nautilus-ctp-compat-smoke` 二进制目标。[Cargo.toml](../Cargo.toml) |
 | Nautilus revision | `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`；四个直接依赖相同 |
 | 锁文件 | 工作区已有 `Cargo.lock`，尚未跟踪；其中 14 个上游 Nautilus 包均为 0.69.0、同一 git revision；不证明已编译 |
 | 工具链 | `rustc 1.99.1 (58cf8f9c3 2026-10-13)`；`cargo 1.99.1 (5f94df478 2026-08-27)` |

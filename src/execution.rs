@@ -1,0 +1,505 @@
+//! Nautilus execution client and Trader session lifecycle.
+
+mod reconciliation;
+mod session;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
+use nautilus_common::{
+    cache::CacheView,
+    clients::ExecutionClient,
+    live::runner::{get_exec_event_sender, try_get_exec_event_sender},
+    messages::execution::{
+        BatchCancelOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder,
+        SubmitOrder, SubmitOrderList,
+    },
+};
+use nautilus_core::{Params, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_live::{execution::emitter::ExecutionEventEmitter, task::TaskGroup};
+use nautilus_model::{
+    accounts::AccountAny,
+    enums::{AccountType, OmsType},
+    identifiers::{AccountId, ClientId, TraderId, Venue},
+    reports::ExecutionMassStatus,
+    types::{AccountBalance, Currency, MarginBalance, Money},
+};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    common::reconnect::FrontStatus, config::CtpExecutionClientConfig, ctp_api::AccountSnapshot,
+};
+
+use session::{CoverageRequest, TraderWorker};
+
+pub(crate) struct CtpExecutionClient {
+    client_id: ClientId,
+    config: CtpExecutionClientConfig,
+    cache: CacheView,
+    emitter: ExecutionEventEmitter,
+    generation: Arc<AtomicU64>,
+    empty_recovery_allowed: Arc<AtomicBool>,
+    tasks: TaskGroup,
+    coverage_requests: Option<mpsc::Sender<CoverageRequest>>,
+}
+
+impl CtpExecutionClient {
+    pub(crate) fn new(
+        trader_id: TraderId,
+        client_id: ClientId,
+        cache: CacheView,
+        config: CtpExecutionClientConfig,
+    ) -> Result<Self> {
+        ensure!(
+            config.fronts.trader_address.starts_with("tcp://")
+                && !config.fronts.trader_address.as_bytes().contains(&0)
+                && !config.connect_timeout.is_zero(),
+            "Invalid CTP execution connection settings"
+        );
+        ensure!(
+            config.account_id.get_issuer() == Venue::from(config.exchange),
+            "The Nautilus account issuer must match the configured CTP exchange"
+        );
+        let mut emitter = ExecutionEventEmitter::new(
+            get_atomic_clock_realtime(),
+            trader_id,
+            config.account_id,
+            AccountType::Margin,
+            Some(Currency::CNY()),
+        );
+        if let Some(sender) = try_get_exec_event_sender() {
+            emitter.set_sender(sender);
+        }
+        Ok(Self {
+            client_id,
+            config,
+            cache,
+            emitter,
+            generation: Arc::new(AtomicU64::new(0)),
+            empty_recovery_allowed: Arc::new(AtomicBool::new(false)),
+            tasks: TaskGroup::new(),
+            coverage_requests: None,
+        })
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.generation.store(0, Ordering::Release);
+        self.coverage_requests = None;
+        self.tasks.begin_shutdown();
+    }
+
+    async fn drain(&self) -> Result<()> {
+        self.tasks
+            .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait(?Send)]
+impl ExecutionClient for CtpExecutionClient {
+    fn is_connected(&self) -> bool {
+        self.generation.load(Ordering::Acquire) != 0
+    }
+
+    fn client_id(&self) -> ClientId {
+        self.client_id
+    }
+
+    fn account_id(&self) -> AccountId {
+        self.config.account_id
+    }
+
+    fn venue(&self) -> Venue {
+        self.config.exchange.into()
+    }
+
+    fn oms_type(&self) -> OmsType {
+        OmsType::Hedging
+    }
+
+    fn get_account(&self) -> Option<AccountAny> {
+        self.cache
+            .try_borrow()
+            .ok()?
+            .account_owned(&self.config.account_id)
+    }
+
+    fn generate_account_state(
+        &self,
+        balances: Vec<AccountBalance>,
+        margins: Vec<MarginBalance>,
+        reported: bool,
+        ts_event: UnixNanos,
+        info: Option<Params>,
+    ) -> Result<()> {
+        self.emitter
+            .try_emit_account_state(balances, margins, reported, ts_event, info)
+    }
+
+    fn requires_authoritative_fills(&self) -> bool {
+        true
+    }
+
+    fn retain_unresolved_submissions(&self) -> bool {
+        true
+    }
+
+    fn start(&mut self) -> Result<()> {
+        self.emitter.set_sender(get_exec_event_sender());
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.begin_shutdown();
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.begin_shutdown();
+        Ok(())
+    }
+
+    fn dispose(&mut self) -> Result<()> {
+        self.begin_shutdown();
+        Ok(())
+    }
+
+    async fn connect(&mut self) -> Result<()> {
+        if self
+            .coverage_requests
+            .as_ref()
+            .is_some_and(|requests| !requests.is_closed())
+        {
+            return Ok(());
+        }
+        if !self.tasks.is_open() || !self.tasks.is_empty() {
+            self.begin_shutdown();
+            self.drain().await?;
+            self.tasks.start_generation()?;
+        }
+        let config = &self.config;
+        let (session, balance) = session::open_account(config).await?;
+        let ts_event = get_atomic_clock_realtime().get_time_ns();
+        self.generate_account_state(vec![balance], Vec::new(), true, ts_event, None)?;
+
+        let (coverage_requests, requests) = mpsc::channel(1);
+        let may_recover_empty = self
+            .cache
+            .try_borrow()
+            .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.venue()).is_ok());
+        self.empty_recovery_allowed
+            .store(may_recover_empty, Ordering::Release);
+        let worker = TraderWorker {
+            config: config.clone(),
+            client_id: self.client_id,
+            emitter: self.emitter.clone(),
+            generation: Arc::clone(&self.generation),
+            empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
+        };
+        let generation = Arc::clone(&self.generation);
+        let mut status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
+        let cancellation = self.tasks.cancellation_token();
+        self.generation.store(1, Ordering::Release);
+        let result = self.tasks.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Ok(()),
+                result = worker.run(session, requests, &mut status) => result,
+            };
+            generation.store(0, Ordering::Release);
+            status.update(false);
+            if let Err(error) = result {
+                log::warn!("CTP Trader worker ended: {error:#}");
+            }
+        });
+        if result.is_err() {
+            self.generation.store(0, Ordering::Release);
+        }
+        result?;
+        self.coverage_requests = Some(coverage_requests);
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> Result<()> {
+        self.begin_shutdown();
+        self.drain().await
+    }
+
+    async fn generate_mass_status(
+        &self,
+        lookback: Option<u64>,
+    ) -> Result<Option<ExecutionMassStatus>> {
+        ensure!(
+            lookback.is_none(),
+            "CTP does not yet support bounded execution history"
+        );
+        let generation = self.generation.load(Ordering::Acquire);
+        ensure!(generation != 0, "CTP Trader is disconnected or recovering");
+        let (sender, receiver) = oneshot::channel();
+        self.coverage_requests
+            .as_ref()
+            .context("CTP Trader is not connected")?
+            .try_send(CoverageRequest {
+                generation,
+                response: sender,
+            })?;
+        let coverage = receiver
+            .await
+            .context("CTP Trader stopped during execution queries")??;
+        let imports_orders = !coverage.orders.is_empty();
+        let report = reconciliation::build_mass_status(
+            coverage,
+            &self.cache,
+            self.client_id,
+            self.account_id(),
+            self.venue(),
+        )?;
+        ensure!(
+            self.generation.load(Ordering::Acquire) == generation,
+            "CTP Trader session changed before reconciliation"
+        );
+        if imports_orders {
+            self.empty_recovery_allowed.store(false, Ordering::Release);
+        }
+        Ok(Some(report))
+    }
+
+    fn submit_order(&self, _: SubmitOrder) -> Result<()> {
+        bail!("CTP execution is read-only")
+    }
+
+    fn submit_order_list(&self, _: SubmitOrderList) -> Result<()> {
+        bail!("CTP execution is read-only")
+    }
+
+    fn modify_order(&self, _: ModifyOrder) -> Result<()> {
+        bail!("CTP execution is read-only")
+    }
+
+    fn cancel_order(&self, _: CancelOrder) -> Result<()> {
+        bail!("CTP execution is read-only")
+    }
+
+    fn cancel_all_orders(&self, _: CancelAllOrders) -> Result<()> {
+        bail!("CTP execution is read-only")
+    }
+
+    fn batch_cancel_orders(&self, _: BatchCancelOrders) -> Result<()> {
+        bail!("CTP execution is read-only")
+    }
+
+    fn query_account(&self, _: QueryAccount) -> Result<()> {
+        bail!("CTP account queries are currently limited to startup")
+    }
+
+    fn query_order(&self, _: QueryOrder) -> Result<()> {
+        bail!("CTP order queries are not available in the read-only bootstrap")
+    }
+}
+
+fn parse_balance(snapshot: AccountSnapshot) -> Result<AccountBalance> {
+    ensure!(
+        snapshot.currency_id == "CNY",
+        "CTP reported an unsupported currency"
+    );
+    let currency = Currency::CNY();
+    let total = snapshot
+        .balance
+        .context("invalid CTP Balance")?
+        .checked_sub(
+            snapshot
+                .position_profit
+                .context("invalid CTP PositionProfit")?,
+        )
+        .context("CTP cash total is outside Decimal bounds")?;
+    let free = snapshot.available.context("invalid CTP Available")?;
+    ensure!(
+        !free.is_sign_negative() && total >= free,
+        "CTP cash and available funds cannot form a consistent account balance"
+    );
+    let locked = total - free;
+    Ok(AccountBalance::new_checked(
+        Money::from_decimal_exact(total, currency)?,
+        Money::from_decimal_exact(locked, currency)?,
+        Money::from_decimal_exact(free, currency)?,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nautilus_common::cache::Cache;
+    use nautilus_model::{
+        enums::{OrderSide, OrderStatus},
+        types::Quantity,
+    };
+    use rstest::rstest;
+    use rust_decimal::Decimal;
+
+    use super::*;
+    use crate::{
+        common::enums::CtpExchange,
+        common::parse::{CtpInstrument, parse_future},
+        config::{CtpCredentials, CtpFronts},
+        ctp_api::{CtpOrderSide, ExecutionCoverage, OrderSnapshot},
+    };
+
+    #[rstest]
+    fn projects_cny_available_and_excludes_floating_pnl() {
+        let balance = parse_balance(AccountSnapshot {
+            currency_id: "CNY".to_owned(),
+            balance: "21999970.747".parse().ok(),
+            available: "21995041.233000003".parse().ok(),
+            position_profit: "-10".parse().ok(),
+        })
+        .unwrap();
+        assert_eq!(
+            balance.total.as_decimal(),
+            "21999980.747".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            balance.free.as_decimal(),
+            "21995041.233000003".parse::<Decimal>().unwrap()
+        );
+        assert_eq!(
+            balance.locked.as_decimal(),
+            "4939.513999997".parse::<Decimal>().unwrap()
+        );
+    }
+
+    #[rstest]
+    fn rejects_inconsistent_cash() {
+        assert!(
+            parse_balance(AccountSnapshot {
+                currency_id: "CNY".to_owned(),
+                balance: "100".parse().ok(),
+                available: "99".parse().ok(),
+                position_profit: "10".parse().ok(),
+            })
+            .is_err()
+        );
+    }
+
+    #[rstest]
+    #[case::empty(0, 0, CtpExchange::Dce, true)]
+    #[case::one_unfilled_order(1, 0, CtpExchange::Dce, true)]
+    #[case::duplicate(2, 0, CtpExchange::Dce, false)]
+    #[case::partial_fill(1, 1, CtpExchange::Dce, false)]
+    #[case::other_exchange(1, 0, CtpExchange::Shfe, false)]
+    #[tokio::test]
+    async fn startup_report_requires_complete_consistent_queries(
+        #[case] rows: usize,
+        #[case] traded: i32,
+        #[case] exchange: CtpExchange,
+        #[case] succeeds: bool,
+    ) {
+        let account_id = AccountId::from("DCE-TEST");
+        let mut cache = Cache::default();
+        let instrument = parse_future(
+            CtpInstrument {
+                instrument_id: "m2701",
+                exchange_id: "DCE",
+                product_id: "m",
+                product_class: "1",
+                open_date: "20260102",
+                expire_date: "20270115",
+                volume_multiple: 10,
+                price_tick: Decimal::ONE,
+            },
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap();
+        cache.add_instrument(instrument.into()).unwrap();
+        let mut client = CtpExecutionClient::new(
+            TraderId::from("TEST-001"),
+            ClientId::from("CTP"),
+            CacheView::new(Rc::new(RefCell::new(cache))),
+            CtpExecutionClientConfig {
+                fronts: CtpFronts {
+                    md_library: "unused".into(),
+                    trader_library: "unused".into(),
+                    md_address: "tcp://127.0.0.1:1".to_owned(),
+                    trader_address: "tcp://127.0.0.1:1".to_owned(),
+                    production_mode: false,
+                },
+                credentials: CtpCredentials {
+                    broker_id: "test".to_owned(),
+                    user_id: "test".to_owned(),
+                    password: "test".into(),
+                    authentication: None,
+                },
+                exchange: CtpExchange::Dce,
+                account_id,
+                connect_timeout: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+        assert!(client.generate_mass_status(None).await.is_err());
+
+        let (queries, mut requests) = mpsc::channel(1);
+        client.coverage_requests = Some(queries);
+        client.generation.store(1, Ordering::Release);
+        let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
+            let reply = requests.recv().await.unwrap();
+            let orders = (0..rows)
+                .map(|_| OrderSnapshot {
+                    exchange: Ok(exchange),
+                    instrument: "m2701".into(),
+                    system_id: "123".into(),
+                    side: Some(CtpOrderSide::Sell),
+                    is_accepted_and_resting: true,
+                    is_speculative_limit_day_open: true,
+                    quantity: 2,
+                    traded,
+                    remaining: 2 - traded,
+                    price: Some(Decimal::from(3238)),
+                    insert_date: "20261113".into(),
+                    insert_time: "21:00:00".into(),
+                    trading_day: "20261116".into(),
+                })
+                .collect();
+            assert!(
+                reply
+                    .response
+                    .send(Ok(ExecutionCoverage {
+                        positions: 0,
+                        orders,
+                        trades: 0,
+                        private_update: Arc::new(AtomicBool::new(false)),
+                        session_valid: Arc::new(AtomicBool::new(true)),
+                    }))
+                    .is_ok()
+            );
+        });
+        if !succeeds {
+            assert!(report.is_err());
+            return;
+        }
+        let report = report.unwrap().unwrap();
+        assert_eq!(report.account_id, account_id);
+        assert_eq!(report.client_id, ClientId::from("CTP"));
+        assert_eq!(report.venue, Venue::from("DCE"));
+        let orders = report.order_reports();
+        assert_eq!(orders.len(), rows);
+        if let Some(order) = orders.values().next() {
+            assert_eq!(order.venue_order_id.as_str(), "m2701.DCE:20261116:123");
+            assert_eq!(order.ts_accepted.as_u64(), 1_794_574_800_000_000_000);
+            assert_eq!(order.order_status, OrderStatus::Accepted);
+            assert_eq!(order.order_side, Some(OrderSide::Sell));
+            assert_eq!(order.filled_qty, Quantity::from(0));
+            assert!(order.client_order_id.is_none());
+        }
+        assert!(report.fill_reports().is_empty());
+        assert!(report.position_reports().is_empty());
+    }
+}

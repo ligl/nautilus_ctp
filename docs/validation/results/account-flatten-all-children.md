@@ -18,4 +18,4 @@
 
 ## 复现
 
-按 [LocalCTP 6.7.2 构建方式](../../../tools/tts-probe/README.md#localctp-672-回放跨日) 构建探针和 Nautilus 节点。在仓库根目录执行 `python3 tools/tts-node/verify_account_recovery.py`。脚本在 `target/validation/account-resume-036.*` 保留 SDK 采集、进程日志、恢复前后的作业账本及 `summary.json`。
+按 [LocalCTP 6.7.2 构建方式](../../../validation-probes/tts-probe/README.md#localctp-672-回放跨日) 构建探针和 Nautilus 节点。在仓库根目录执行 `python3 validation-probes/tts-node/verify_account_recovery.py`。脚本在 `target/validation/account-resume-036.*` 保留 SDK 采集、进程日志、恢复前后的作业账本及 `summary.json`。

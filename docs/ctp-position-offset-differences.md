@@ -27,7 +27,7 @@ CTP结构字段和常量均从本机6.7.13头文件核对。这里只说明表�
 
 ## 最小差异反例：CTP-FIELD-DIFF-008
 
-[先行规格](../tools/semantic-probe/CTP-FIELD-DIFFERENCES.md)及[独立输入/预期](validation/fixtures/ctp-field-differences.json)给出六对可替代状态。本轮构造真实公开PositionStatusReport/OrderStatusReport并比较业务字段；未启动LiveNode、未执行官方adapter，也未发送SDK命令。
+[先行规格](../validation-probes/semantic-probe/CTP-FIELD-DIFFERENCES.md)及[独立输入/预期](validation/fixtures/ctp-field-differences.json)给出六对可替代状态。本轮构造真实公开PositionStatusReport/OrderStatusReport并比较业务字段；未启动LiveNode、未执行官方adapter，也未发送SDK命令。
 
 | 反例 | 直接使用通用投影的结果 | CTP侧必须区分的结果 |
 |---|---|---|

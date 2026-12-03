@@ -22,7 +22,7 @@ TTS 实际普通开仓明细的 `SpecPosiType` 为空，严格重建模式下会
 模拟交易的64条回调及请求标记位于 `target/test-environment-state/tts-7x24/run-1795688690083900114-236`，`events.jsonl` SHA-256 为 `8a6abcd11f4e5eeea0f191f3820ce74c7e4d738f151d06062691f819cb5ebcb4`。清仓后的独立只读结果位于 `run-1795688743210704467-3`，同文件 SHA-256 为 `2b07922a2c7337b4dd4d443d2a92e1ba29426e588f59e1dde3e09f7add5f8006`。原始记录仅保存在本机。两种 SDK 探针的默认只读路径独立构建，014的12项人工基线复验通过。[机器记录](tts-close-freeze.json)
 
 ```bash
-CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path tools/semantic-probe/Cargo.toml --bin ctp-close-reconstruction
+CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path validation-probes/semantic-probe/Cargo.toml --bin ctp-close-reconstruction
 target/debug/ctp-close-reconstruction --tts-capture \
   target/test-environment-state/tts-7x24/run-1795688690083900114-236 target/validation/tts-freeze-016.json
 ```

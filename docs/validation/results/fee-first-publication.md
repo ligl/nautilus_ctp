@@ -17,7 +17,7 @@
 
 ```bash
 CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 cargo build --locked --offline \
-  --manifest-path tools/semantic-probe/Cargo.toml --bin funds-fees
+  --manifest-path validation-probes/semantic-probe/Cargo.toml --bin funds-fees
 target/debug/funds-fees docs/validation/fixtures/fee-first-publication.json \
   target/validation/fee-first-publication-037.json
 ```

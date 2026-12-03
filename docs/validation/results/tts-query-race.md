@@ -18,7 +18,7 @@
 
 ## 复现
 
-使用 [018 的原始文件及校验值](tts-working-close-recovery.md)，在仓库根目录运行。探针构建见 [节点工具 README](../../../tools/tts-node/README.md)。[机器记录](tts-query-race.json)
+使用 [018 的原始文件及校验值](tts-working-close-recovery.md)，在仓库根目录运行。探针构建见 [节点工具 README](../../../validation-probes/tts-node/README.md)。[机器记录](tts-query-race.json)
 
 ```bash
 umask 077

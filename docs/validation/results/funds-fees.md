@@ -55,6 +55,6 @@
 
 ## 复现及证据
 
-[工具说明](../../../tools/semantic-probe/FUNDS-FEES.md)给出命令及最小复现case-id。16例完成：14次真实节点运行、两个结构负例，无HARNESS_ERROR；退出0只代表实验完成。逐项输入/输出、断言、策略事件、后补费用消息和文件指纹见[机器记录](funds-fees.json)。完整本地输出在 `target/validation/funds-fees.json` 与同名log。
+[工具说明](../../../validation-probes/semantic-probe/FUNDS-FEES.md)给出命令及最小复现case-id。16例完成：14次真实节点运行、两个结构负例，无HARNESS_ERROR；退出0只代表实验完成。逐项输入/输出、断言、策略事件、后补费用消息和文件指纹见[机器记录](funds-fees.json)。完整本地输出在 `target/validation/funds-fees.json` 与同名log。
 
 构建、检查和格式检查通过。一次实验观察层解析带币种金额的格式错误已修正并重新运行，失败日志不计为Core缺陷。新增直接nautilus-trading依赖用于实际策略，所有上游仍为同一revision；根Cargo.toml/Cargo.lock及上游源码未改动。G1-06、R09、完整CTP资金/费用满足性仍未验收通过。

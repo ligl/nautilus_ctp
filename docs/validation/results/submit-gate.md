@@ -8,7 +8,7 @@
 
 沿用[ACCEPTED-RECOVERY-006](accepted-recovery.md)正常退出后的Accepted快照：Probe-001持有Long5（今日3、昨日2），原BUCKET-CLOSE平今2未成交、冻结2。完整历史、权威Accepted查询、已知零费用及独占归属均为人工前提。
 
-[先行规格](../../../tools/semantic-probe/SUBMIT-GATE.md)及[独立预期表](../fixtures/submit-gate.json)明确两次新单尝试：独立策略Gate-002经公开策略、RiskEngine及ExecutionEngine提交买开1@100。该策略不认领原合约历史，不直接调用客户端，不直接修改Cache。候选适配器在新单模拟发送之前检查共享账户会话READY；拒绝通过正常订单事件返回原提交策略。门禁条件不依赖策略或订单ID。
+[先行规格](../../../validation-probes/semantic-probe/SUBMIT-GATE.md)及[独立预期表](../fixtures/submit-gate.json)明确两次新单尝试：独立策略Gate-002经公开策略、RiskEngine及ExecutionEngine提交买开1@100。该策略不认领原合约历史，不直接调用客户端，不直接修改Cache。候选适配器在新单模拟发送之前检查共享账户会话READY；拒绝通过正常订单事件返回原提交策略。门禁条件不依赖策略或订单ID。
 
 源进程退出后，六个恢复进程各从源缓存/冻结副本加载。恢复策略等待第一次拒绝回调后核对原订单标签、原身份、持仓、索引及完整查询；第二策略等待检查完成后发第二单。后续原平仓成交/撤余等待第二单接受回调。定时器只轮询真实回调设置的标记，不把经过一段时间解释为准备完成。
 

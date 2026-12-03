@@ -11,7 +11,7 @@
 - 成功通过 HTTP 取得 OpenCTP 当前 Trading.html/TTS-CTPAPI.html，下载其直接链接的6.7.11包；确认当前域名前置和下载目录。HTTPS尝试失败，不把此来源描述成经过HTTPS或签名认证的包。
 - 在本地 Downloads 发现预先存在的 `v6.7.13_20260225_trader.zip`，检查嵌套MD/Trader包的Linux内容。该文件的原始下载来源尚未独立确认，不能称为已与官方发布哈希核验。
 - 两组库均为 ELF64 x86_64；检查创建及版本导出函数，原始头文件与 UTF-8 构建副本分别记录。
-- 编译独立纯 Rust [版本工具](../../../tools/ctp-sdk-version.rs)，分别加载两个环境的MD/Trader库；没有创建 API 或连接前置。无 Cargo 依赖变化，没有运行当前 Nautilus smoke。
+- 编译独立纯 Rust [版本工具](../../../validation-probes/ctp-sdk-version.rs)，分别加载两个环境的MD/Trader库；没有创建 API 或连接前置。无 Cargo 依赖变化，没有运行当前 Nautilus smoke。
 
 ## 实际输出
 
@@ -34,7 +34,7 @@ Version probe passed; API construction, ABI layouts, connectivity and authentica
 版本匹配单元测试通过1项，覆盖供方前缀及6.7.11/6.7.110等相近版本不误匹配。测试命令：
 
 ```bash
-rustc --edition=2024 --test tools/ctp-sdk-version.rs -o target/ctp-sdk-version-tests
+rustc --edition=2024 --test validation-probes/ctp-sdk-version.rs -o target/ctp-sdk-version-tests
 target/ctp-sdk-version-tests
 ```
 

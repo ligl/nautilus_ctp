@@ -14,7 +14,7 @@
 
 ## 复现
 
-按 [LocalCTP 构建说明](../../../tools/tts-probe/README.md#localctp-672-回放跨日) 构建，使用隔离目录。
+按 [LocalCTP 构建说明](../../../validation-probes/tts-probe/README.md#localctp-672-回放跨日) 构建，使用隔离目录。
 
 ```bash
 umask 077

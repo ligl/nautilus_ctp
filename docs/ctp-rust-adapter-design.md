@@ -1,0 +1,217 @@
+# CTP Rust adapter 设计与验收
+
+实现基线是 NautilusTrader `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。遵循该提交的 Rust adapter 指南。CTP 以独立 Cargo 包用公开 Rust 客户端、工厂和 `LiveNode` 接入。项目使用既有的 ctp2rs SDK 绑定。上游仓库和 Python 投影的接线属于不同交付范围。[锁定版指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md) · [独立 Rust 集成约束](official-adapter-integration.md)
+
+目录、客户端实现和测试均以锁定版 OKX 为首选参考。只有 OKX 缺少适用实现时，才参考 Binance 或其他官方 adapter。通用工程约束见 [crate 开发原则](ctp-adapter-development.md)。
+
+## Crate 框架
+
+`nautilus-ctp` 是仓库根部的单一 Cargo 包。宿主 Rust 程序通过 Nautilus 的工厂接口将行情和执行客户端注册到 `LiveNode`。数据、执行、风控、Portfolio 和核心缓存由宿主的 Nautilus 引擎管理。Adapter 提供 CTP 会话、数据转换及柜台状态解释，复用 ctp2rs 接入 MD 和 Trader SDK。
+
+```mermaid
+flowchart LR
+    Host["Rust 宿主 / LiveNode"] --> Factories["配置与工厂"]
+    Factories --> Data["CtpDataClient"]
+    Factories --> Exec["CtpExecutionClient"]
+    Data --> MD["CTP MD 会话"]
+    Exec --> Trader["CTP Trader 会话"]
+    MD <--> FrontMD["行情前置"]
+    Trader <--> FrontTD["交易前置"]
+    Data -->|DataEvent| Engines["Nautilus 引擎"]
+    Exec -->|ExecutionEvent / 对账报告| Engines
+```
+
+客户端层对接 Nautilus 的命令与事件。协议层负责 SDK 请求、回调和查询批次，回调中的借用数据在这一层转为可交接的 Rust 值。合约转换层接收明确的字段和时间上下文，生成标准 `FuturesContract`。行情和执行分别消费各自的协议事件，使用宿主提供的时钟、任务管理及事件入口。
+
+## 模块职责与依赖方向
+
+| 模块 | 职责 | 状态与可见性 |
+|---|---|---|
+| `lib.rs` | 库入口，导出宿主注册所需的配置、工厂和共享类型。 | 原有 `exchange`、`instruments` 导入路径继续可用。SDK 类型、内部队列和运行状态保持私有。 |
+| `config.rs` | 行情和执行各自的类型化配置，绑定环境、前置、账户和合约选择。 | 实现 Nautilus 的 `ClientConfig`，引用共享的凭据类型。 |
+| `factories.rs` | 实现 Nautilus 的两个工厂，校验对应配置并构造客户端。 | 公开工厂，使用宿主注入的时钟与只读缓存视图。连接和恢复由客户端生命周期驱动。 |
+| `data.rs` | 实现 `DataClient`，管理合约发布、行情订阅及数据输出。 | 持有订阅意图和行情新鲜度。通过标准 `DataEvent` 交付合约、报价及已验收的数据类型。 |
+| `execution.rs` | 实现 `ExecutionClient`，管理 Trader 会话、账户初始化及对账入口。 | 策略委托、仓位和账户的标准状态由 Nautilus 引擎维护。 |
+| `execution/reconciliation.rs` | 验证 Trader 查询批次与缓存状态，构建 Nautilus 启动对账报告。 | 仅执行客户端使用。当前覆盖空状态和符合条件的零成交开仓挂单。 |
+| `execution/session.rs` | 管理 Trader 会话代次、重连认证和只读账户恢复。 | 连接可在后台恢复。只有当前支持的空状态通过完整对账后，才重新发布可用状态。 |
+| `common/credential.rs` | 行情与执行共用的登录及认证类型。 | 使用 Nautilus 的 `SecretString`。 |
+| `common/enums.rs` | 将 CTP 交易所代码与 Nautilus `Venue` 双向转换。 | 公开 `CtpExchange`，统一行情和执行的交易所身份。 |
+| `common/parse.rs` | CTP 合约字段、精度和日期到标准合约的转换。 | 行情与执行使用统一的合约定义。原有回放可继续使用 `nautilus_ctp::instruments`。 |
+| `common/reconnect.rs` | 复用 Nautilus 指数退避，向引擎发布标准连接状态。 | MD 与 Trader 使用各自的退避状态和连接端点。 |
+| `ctp_api/` | 集中封装 ctp2rs 的 MD 和 Trader 请求及 SPI 回调。 | 生产 crate 内唯一可直接访问原始 SDK 的目录。分别拥有原生句柄、命令与回调交接和会话代次。Trader 路径额外关联查询请求及结束标记。 |
+
+工厂依赖配置与客户端，客户端依赖 SDK 封装和合约转换，SDK 层只处理 CTP 协议及资源生命周期。MD 和 Trader 客户端各自管理连接，由订阅就绪和交易就绪分别表达状态。同节点的行情和执行通过统一的 `InstrumentId` 与 Nautilus 的标准合约数据协作。首条链路以 Trader 查询取得的合约定义为权威来源，合约在消费首条报价或报单前必须可见。独立 MD 部署的合约加载方式留待单独设计。
+
+### CTP API 封装边界
+
+生产库的依赖方向是 `data / execution → crate::ctp_api → ctp2rs → CTP SDK`。`ctp2rs` 的导入、原生 API 和 SPI、`CThostFtdc*` 结构、原始句柄、SDK 版本差异以及 SDK 相关 FFI 操作都集中在 `src/ctp_api/`。目录内按 MD 和 Trader 的原生资源生命周期分工，通过 `ctp_api/mod.rs` 提供 crate 内可用的封装接口。
+
+- **请求入口**。行情客户端调用封装后的连接、订阅及取消订阅操作，执行客户端调用封装后的登录、查询、报单和撤单操作。调用方传入自有 Rust 请求类型，由封装层构造原始 SDK 请求。
+- **回报出口**。SDK 回调将借用字段复制为自有 Rust 值，再交给客户端或共享解析层。回报保留原始错误码、请求号、会话代次和查询结束标记等对账所需证据。封装接口、事件和返回值均使用自有 Rust 类型，原生类型、指针和句柄的生命周期止于目录内部。
+- **业务与就绪**。封装层报告协议连接状态和请求结果。行情客户端判断订阅及行情新鲜度，执行客户端判断对账完成和交易就绪。标准 Nautilus 事件与报告由客户端发布。
+
+封装接口可在测试中注入自有请求和回报。生产代码审查核对 `src/ctp_api/` 以外的模块通过 `crate::ctp_api` 交互，库入口仅导出 Nautilus 接入所需的公共 API。独立 SDK 探针属于 `validation-probes/` 下的验证程序。
+
+## 目录组织
+
+锁定版指南将共享解析与标识放在 `common/`，按实际传输组织协议层，使用 `data.rs`、`execution.rs` 承载标准客户端。**CTP 的目录以锁定版 OKX 为主要参考**。OKX 用根级行情与执行客户端承载多类合约，通过配置选择合约类型，并把 HTTP 与 WebSocket 分别放在协议模块。期货版 CTP 首版也适合由一组客户端统一承载，通过内部 SDK 模块隔离 MD 和 Trader。具体实现的查阅顺序见开发原则。[官方目录指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md#structure-of-an-adapter) · [锁定版 OKX 源码目录](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src) · [OKX 产品支持](https://nautilustrader.io/docs/latest/integrations/okx/#product-support)
+
+| OKX 实际位置 | CTP 对应位置 | 依据 |
+|---|---|---|
+| `src/lib.rs`、`src/config.rs`、`src/factories.rs` | 同名文件 | 沿用库入口、配置与客户端工厂的分层。 |
+| `src/common/credential.rs`、`src/common/enums.rs`、`src/common/parse.rs` | 同名文件 | 认证和交易所标识跨客户端复用，合约转换使用共享解析层。 |
+| `src/data.rs`、`src/execution.rs` | 同名文件 | 保留一组行情与执行客户端。以后同一前置上的期权、组合可按能力扩展客户端。 |
+| `src/http/`、`src/websocket/` | 私有 `src/ctp_api/`，下分 `md.rs`、`trader.rs` | 沿用协议与客户端分层，CTP 按 MD/Trader 的 SDK 与回调边界组织。 |
+| `src/execution/stream.rs` | `src/execution/reconciliation.rs` | 沿用保留标准客户端入口、按职责拆分执行子模块的方式。CTP 首个子模块处理启动对账。 |
+| `tests/integration/`、`test_data/`、`examples/`、`bin/` | 同名目录 | 公共接口测试、已采集样本、原生节点示例和工厂注册检查各有固定入口。 |
+
+`（拟）` 表示随对应能力引入的目标文件，不代表已经实现。
+
+```text
+nautilus_ctp/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs
+│   ├── common/
+│   │   ├── mod.rs
+│   │   ├── credential.rs
+│   │   ├── enums.rs
+│   │   ├── parse.rs
+│   │   └── reconnect.rs
+│   ├── config.rs
+│   ├── factories.rs
+│   ├── data.rs
+│   ├── execution.rs
+│   ├── execution/
+│   │   ├── reconciliation.rs
+│   │   └── session.rs
+│   └── ctp_api/
+│       ├── mod.rs
+│       ├── md.rs
+│       └── trader.rs
+├── tests/integration/
+│   ├── main.rs
+│   ├── instruments.rs
+│   └── venue_routing.rs
+├── test_data/
+├── examples/
+│   ├── node_data_tester.rs
+│   └── node_exec_tester.rs      （拟）在线执行验收
+├── bin/
+│   └── compat_smoke.rs         公共工厂接口注册检查
+├── validation-probes/           独立构建的临时验证程序
+└── docs/                        设计、开发约束和验证记录
+```
+
+账户初始化归执行客户端，启动报告归执行对账模块，行情窗口归行情客户端。SDK 会话状态放在各自协议模块。新增持久化、费用对账、Bar 聚合或日历时，按独立职责拆分。当前的 `node_data_tester` 同时提供可选的只读账户和启动对账验收。验证工具通过库的公共入口运行，实收样本和故障注入放在测试侧。
+
+### 产品范围与目录拆分
+
+首版沿用根级 `data.rs`、`execution.rs` 和共享 `ctp_api/`。期货版 CTP 通过一套 MD/Trader 协议访问多家交易所。目录按实际的客户端、协议和恢复边界拆分。[OKX 源码目录](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src) · [官方目录指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md#structure-of-an-adapter)
+
+- **期货版 CTP 也包含期权及组合相关接口。** 已使用的 6.7.13 SDK 在同一 Trader API 定义普通报单、期权执行宣告、期权费率查询和组合申请。已有 SimNow 合约查询识别出 SHFE 期权代码。普通期权买卖、行权或放弃、套利组合报单、已有持仓的组合保证金申请，需要各自验证语义。[上期所期权合约](https://www.shfe.com.cn/services/indexopt/contractrules/) · [上期所交易指令](https://www.shfe.cn/specialtopic/investor/trade/) · [已有验证](validation-plan.md#060-五项架构放行复验)
+- **CTP 个股期权属于另外的产品接入。** 上期技术把个股期权系统作为独立产品列出。期货版 SDK 的产品枚举或合约查询结果只证明对应字段可表达，实际可交易范围还取决于前置、账户权限和验收结果。[上期技术产品清单](https://www.shfe.com.cn/sfit/memberbusiness/productandservice/202503/t20250305_824692.html)
+
+扩展同一前置下的期权和组合时，先复用 SDK 会话、普通委托路由和恢复。差异集中在合约模型、资金及持仓规则、专用命令和回报时，在相应模块增补该部分。出现独立 SDK、前置、认证或恢复生命周期时，再评估建立独立产品模块。
+
+### 交易所身份与规则
+
+`CtpExchange` 枚举识别期货版 CTP 的六个交易所代码 `SHFE`、`INE`、`DCE`、`CZCE`、`CFFEX` 和 `GFEX`。交易所代码与 Nautilus `Venue` 一一对应，合约标识保留柜台原始大小写。合约查询要求合约和交易所均匹配。有明确交易所的行情必须与已加载定义一致。行情缺交易所时，只有该代码在合约查询里唯一对应配置市场才用已加载定义。期货合约按品种映射为商品、指数或债券，未知中金所期货品种需明确分类后接入。[中国证券业协会交易所代码表](https://www.csisc.cn/zbscbzw/c100468/202509/aeb0c6015e0a4ec1a7e77300e49f6288/files/%E3%80%8A%E6%9C%9F%E8%B4%A7%E5%85%AC%E5%8F%B8%E6%9F%9C%E5%8F%B0%E7%B3%BB%E7%BB%9F%E7%AE%A1%E7%90%86%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%20%E7%AC%AC1%E9%83%A8%E5%88%86%EF%BC%9A%E5%87%BA%E5%85%A5%E9%87%91%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%E3%80%8B%E5%8F%91%E5%B8%83%E7%A8%BF.pdf#page=23) · [上期能源集运指数期货合约](https://www.shfe.com.cn/products/futures/index_f/ec_f/standard_ec_f/202601/t20260121_830168.html)
+
+每个行情客户端目前订阅一个显式配置的 `InstrumentId`，宿主可用不同客户端名在同一 `LiveNode` 注册不同交易所。只读执行客户端的交易所由配置指定，并与 Nautilus 账户发行方一致。柜台资金是投资者账户汇总，多个交易所共享同一资金账户时需验证统一路由，避免把同一资金余额投影为多个独立账户。下撤单、开平今昨、冻结、交易日历和恢复规则按交易所分别设计和验收。SHFE 的已验证执行规则只适用于其证据范围。
+
+## 首版能力
+
+| 能力 | 范围与验收 |
+|---|---|
+| 合约与行情 | 六所期货，以实际 Trader 合约定义为准。每个行情客户端加载一个合约并消费标准 `QuoteTick`。市场阶段、交易日上下文和 External Bar 分别验收。快照有累计量与最新价，逐笔成交流需有独立证据。 |
+| 执行 | 账户初始化可配置目标交易所。交易纵向链路先验 SHFE 的限价 Day、开仓、显式平今和平昨、单笔撤单及双策略与手工单归属。其他交易所的交易规则逐所验收。部分成交、排队余量和撤余需要真实柜台样本。 |
+| 环境 | LocalCTP 用于受控 SDK 测试，TTS 与 SimNow 用于分别验收模拟前置。SDK 版本延续分构建的约束。各前置的平昨回报码、交易日、回放和结算资料可查性单独记录。 |
+| 对账与费用 | 启动及恢复覆盖委托、成交、持仓、账户。实收费用按交易身份匹配。晚到费用的 Nautilus 原生汇总修正保持开放。其他交易所、多账户、期权、组合及附加订单类型继续按能力目录追踪。 |
+
+## 接口与状态归属
+
+1. **SDK 边界**。MD SPI 和 Trader SPI 分别拥有各自的生命周期。回调复制借用数据后进入有界队列，由运行时任务处理映射与发布。执行队列无法可靠交付时撤销交易就绪并重新对账。行情丢失传播新鲜度或缺口状态。任务按会话代次取消及排空，旧回报不能改变新查询批次。
+2. **合约与行情**。SDK 边界把价格转成精确十进制。合约发布先于该合约行情。行情连接只在命令通道可用后恢复订阅，MD 的连接恢复与 Trader 的交易资格分别维护。合约日期用上海本地日历边界表示，实际收盘和报单资格由交易时段控制。
+3. **执行与恢复**。工厂构造对应客户端，执行端使用只读 `CacheView`。先提供初始 `AccountState` 和完整对账报告，再开放新单。已跟踪策略单走订单状态机，外部单保留柜台身份并交由引擎报告路径处理。适配器持有原请求关联、柜台委托和成交身份、累计成交及今昨可平信息。断线立即关闭新单入口。未确认发送沿用原关联查询。复用 Nautilus 的命令结果分类、订单上下文、去重与任务生命周期机制，并测试适用边界。
+4. **费用**。用十进制计算，并区分估算、未知和实收。只有可逐笔归属的费用可以用于实收对账。核心状态经引擎事件和报告更新。直接写缓存的仓位调整探针仅记录账务效果。没有支持的引擎修正入口时，保留对账记录，并将完整原生费用闭环留在验收项。
+
+## Nautilus 机制与 CTP 实现边界
+
+公共功能优先使用锁定版本的 Nautilus API。以下为开发和代码审查的基线。新增本地实现前，先定位现成 API，核对它的行为与 CTP 输入是否匹配。若只能覆盖一部分，复用公共部分，在 CTP 边界补足差异，并用最小对照说明缺口。需改变核心状态的能力以公开引擎入口和原生消费者结果为验收条件。[官方共享机制](https://nautilustrader.io/docs/latest/developer_guide/adapters/#shared-baseline) · [核心缓存归属](https://nautilustrader.io/docs/latest/developer_guide/adapters/#factory-inputs-and-cache-ownership)
+
+| 功能 | 优先复用的 Nautilus 机制 | CTP adapter 负责的部分 |
+|---|---|---|
+| 节点、客户端、路由 | `LiveNode`、`DataClient`、`ExecutionClient`、`ClientConfig`、对应工厂、`CacheView`、标准事件发送入口。 | 构建两个客户端，解析前置和柜台账户配置，实现各项标准命令到 SDK 的映射。 |
+| 时钟、时间、数值与凭据 | 工厂注入的 `Clock`、`nautilus_common::live::dst` 的时间和任务入口、`UnixNanos`、`get_timezone`、`try_datetime_to_unix_nanos`、`Price`、`Quantity`、`Money`、`SecretString`。 | 解码 CTP 日期、时间及哨兵值，按合约和前置解释 `TradingDay`、`ActionDay`。SDK 凭据和浮点字段在协议边界转换。 |
+| 任务、连接、重试 | `TaskGroup` 管理后台任务的取消与排空，`TaskHandles` 可用于仅需保管句柄的场景。`RetryManager` 用于可安全重试操作的超时、退避和预算。 | 用 ctp2rs 做 MD/Trader 生命周期、SPI 回调队列、登录与结算确认、订阅确认和恢复。CTP 负责判断前置返回码、查询流控及哪些请求可安全重试。未知结果的报单转查询和对账。HTTP/WebSocket 客户端及其握手工具适用于相应协议。 |
+| 委托与成交 | `ExecutionEngine` 的订单状态机、`ExecutionEventEmitter`、`OrderIdentity`、`OrderContext`、`CommandFailure` 和 `OrderDeniedReason`。`FifoCache`/`FifoCacheMap` 用于有界近期回报去重。 | 维护 `FrontID/SessionID/OrderRef`、交易所系统委托号和原成交号的关联，选择跟踪单与外部单交付路径。处理 CTP 回报乱序、身份作用域和跨进程恢复。跨重启去重依赖可恢复的原始身份，近期 FIFO 仅覆盖在线窗口。 |
+| 对账、风控与持久化 | LiveNode 的对账流程，标准 `OrderStatusReport`、`FillReport`、`PositionStatusReport`、`ExecutionMassStatus`。风险检查、核心缓存、账户和仓位由原生引擎维护。核心持久化沿现有 Nautilus 接口和经验证的后端。 | 发起 CTP 查询，核对 Query RequestID、结束标记、错误和会话代次；管理恢复期新单门槛。按实际需要保存核心报告无法表达的 CTP 原委托关联、结算依据及场所状态。 |
+| 持仓、开平和清仓 | Nautilus `Order`、`Position`、HEDGING OMS、`RiskEngine` 和标准委托入口承载策略命令及策略仓位。 | 维护多空 × 今昨 × 冻结的柜台可平量，映射显式开平、检查价位网格及涨跌停。账户级清仓需要按 CTP 可平量拆为标准子单；通用 `close_all_positions()` 无法给出平今/平昨桶。 |
+| 资金与费用 | `AccountState`、`AccountBalance`、`MarginBalance`、`Portfolio` 和 `OrderFilled.commission`。按公开对账契约评估 `requires_authoritative_fills` 和 `calculate_commission`，分别控制推断成交与费用计算。 | 解释资金、浮盈亏及冻结字段，处理费率套用、估算与实收、结算明细匹配。晚到修正须有引擎消费入口或已验证的重建路径。 |
+| 行情、竞价与 K 线 | `FuturesContract`、`QuoteTick`、`InstrumentStatus`、`Bar`、`DataEngine`、标准订阅和请求。输入语义满足条件时优先用原生 aggregator。定时使用 Nautilus 时钟和对齐机制，`CalendarSchedule` 提供通用日历间隔。 | 维护交易所业务日、夜盘、节假日、休市和集合竞价规则。快照累计量的重定基、缺口及成交口径窗口由 CTP 边界处理。严格成交 K 线继续用标准 External Bar 验收，逐笔成交只在有真实逐笔证据时发布。 |
+| 测试与回放 | `DataTester`、`ExecTester`、`LiveNode`、`BacktestEngine` 和确定性时钟、任务入口。 | 提供脱敏原始回报、CTP 故障注入、柜台状态断言及业务日独立预期。 |
+
+## 开发顺序与证据
+
+在线委托前先验收会话基础能力。OKX 的限频、重连和订阅恢复可作为组织参考。CTP 前置连接由原生 MD 和 Trader SDK 管理，适配器通过 SPI 接收连接状态，复用 Nautilus 的单调时钟、超时和任务管理。[锁定版 OKX WebSocket 实现](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src/websocket)
+
+| 基础能力 | 当前实现与验收 |
+|---|---|
+| Trader 查询限频 | 每个会话的合约、资金、持仓、委托和成交查询走同一入口，相邻发送尝试至少间隔 1.1 秒。收到即时流控返回 `-2` 或 `-3` 时，按同一间隔最多重试一次，并分配新请求号。异步报错、超时和断线使查询失败，交易命令的限额另行验收。1.1 秒沿用已有前置实测配置，各柜台及跨会话总限额仍需分别确认。 |
+| MD 重连 | 断线发布 Nautilus `SocketStateChanged`，保留最新订阅意图。使用新 SDK 句柄登录，重订阅确认后才发布报价。保留断线前最后一条报价用于拦截旧快照和完全重复快照。同一时间戳的盘口变化仍可发布。行情缺口保留。 |
+| Trader 重连 | 断线撤销连接状态，作废在途查询及已完成但未应用的查询批次。使用新句柄、新回调队列重新认证、登录并查询账户、持仓、委托和成交。支持的空状态经 Nautilus 账户事件和标准执行报告恢复。存在未支持的成交、持仓、委托或本地未恢复状态时，保持不可用。 |
+| 超时和退出 | 登录、MD 订阅确认、Trader 查询均有超时。主动关闭 MD 时最多等一秒确认退订，然后取消工作任务。取消会结束连接、重试和在途查询。TTS 6.7.11 在 SDK 断线回调后仍会发起内部重连。接管重连前先退避，再释放旧句柄，释放时保留 SPI 到 SDK 调用返回。 |
+
+| 阶段 | 实现内容 | 阶段验收 |
+|---|---|---|
+| 1. 只读纵向链路 | 在 `ctp_api/` 封装 Trader 登录及合约查询、MD 登录及订阅。复用已验证的 SHFE 合约转换。用类型化配置和工厂将 `CtpDataClient` 接入 `LiveNode`。 | 用一个真实 SHFE 合约走同一入口。策略先看到标准 `FuturesContract`，再收到 `QuoteTick`。确定性测试覆盖查询分片、缺失合约、订阅取消、重连、关闭及旧会话回报。LocalCTP 再验证真实 SDK 边界。 |
+| 2. 执行初始化与对账 | 加入 `CtpExecutionClient` 和工厂。先接账户、持仓、委托及成交查询与私有回报，走 Nautilus 标准 `AccountState` 和执行报告。等待完整同会话查询与私有流衔接，以引擎可见的状态决定新单是否就绪。 | 锁定的查询结果、柜台快照和引擎所见一致。缺字段、查询失败、会话过期、历史不全和对账期间收到新回报都有确定的处理结果。受影响的执行链路保持关闭，直到取得可用报告。 |
+| 3. 最小可交易链路 | 执行账户可用后实现限价 Day、单笔撤单与显式开仓、平今、平昨。发送前保留客户端委托与 CTP 请求身份的可恢复关联。标准订单状态机接策略单，外部报告接手工单。Nautilus 和 CTP 各自维护本层负责的持仓事实。 | 策略经标准入口完成开仓、撤单和显式平仓。逐笔核对原成交号、成交量、余量、冻结、今昨库存和账户。用两个策略及独立手工会话核对成交归属。普通正反例先走确定性环境，再在目标前置取真实部分成交与撤余样本。 |
+| 4. 运行中恢复 | 在同一个 `LiveNode` 验证真实 Trader 断线。新会话对账期间保留可关联的私有回报，按会话代次隔离旧查询。可能已送达的原单沿原身份查询。MD 独立恢复订阅并处理行情缺口。 | 断线到重新对账成功期间，新单均不送达柜台。查询期间新增成交、再次断线及进程重启都要核对原身份、零重发、零重复计量，以及柜台和引擎最后状态一致。 |
+| 5. 专项验收与交付 | 用 `DataTester`、`ExecTester` 和 CTP 专项测试补齐首版能力表。并行验证结算费用、完整交易日 K 线和恢复反例。完成配置及限制说明，并按指南验证适用的性能和解析健壮性。 | 真实部分成交、费用与 K 线各自核对独立预期。用 LocalCTP 做受控边界测试，TTS 与 SimNow 分别验证兼容场景和原厂语义。每项结论记录实际环境、范围及证据。 |
+
+### 正式下单前的费用与归属契约
+
+首次成交按原身份发布，逐笔费用记录区分估算、未知和结算实收。锁定版 `FillReport` 要求费用值，因此第 2 阶段必须用真实柜台回报验证费用缺失时的恢复行为。对已取得的逐笔实收和有明确依据的费用估算分别验收。无法取得报告所需金额时，明确暴露缺口，禁止用零填补或从账户合计反推单笔。需要晚到费用对齐原生汇总时，以引擎支持的修正或权威历史重建作为独立放行条件。归属无法核实的外部平仓保留柜台事实，并将策略归属标记为待核对。[费用与历史验证](validation-plan.md#061-同等事实下的原生费用基线)
+
+新实现按 OKX 的配置、工厂、数据及执行入口组织，复用 Nautilus 的任务、事件、状态机和对账机制。CTP 原生调用只进入 `ctp_api/`。OKX 缺少适用参考的环节再查其他官方实现。每阶段加的测试通过正式入口运行，已有探针和实收日志用作对照。
+
+普通测试使用可追溯的脱敏实收 fixture，负例明确标记为故障注入。适用的官方测试项以可重复结果验收。模拟柜台联测同时检查策略事件及实际柜台订单和持仓，结果关联 [验证总计划](validation-plan.md)。[行情测试规范](https://nautilustrader.io/docs/latest/developer_guide/spec_data_testing/) · [执行测试规范](https://nautilustrader.io/docs/latest/developer_guide/spec_exec_testing/)
+
+确定性测试从首个 SDK 入口开始。Nautilus 任务和时钟沿用其模拟接缝，回调顺序与会话故障由 CTP 测试输入驱动，真实 SDK 边界另用 LocalCTP 验证。同一输入应重现同一领域事件序列。官方维护级 DST 还包括静态及模拟运行检查，完整覆盖状态须另行记录。[官方确定性模拟要求](https://nautilustrader.io/docs/latest/developer_guide/adapters/#deterministic-simulation)
+
+## 当前实现
+
+根包已经实现只读 SDK 会话、合约查询、行情订阅、标准客户端工厂，以及执行客户端的 CNY 账户初始化。适配器在 `ctp_api/` 内访问绑定。行情与执行通过 `LiveNode` 交付标准事件。TTS 和 SimNow 第一套实测均验证策略收到 `rb2701.SHFE` 报价前已看到合约，且 Nautilus 缓存可读取已初始化的账户。
+
+TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
+
+广期所样本有一次在已收到报价后、节点断开客户端期间因 SIGSEGV 退出，多次原样复测正常退出，断开稳定性仍待定位。首次异常保留在 `target/validation/ctp-tts-venue-si2701.GFEX.log`。SimNow 第一套的 DCE 复测在启动连接时失败，独立的连接探针也超时，本次未取得 SimNow 非 SHFE 的行情证据。
+
+启动对账从同一 Trader 会话读取持仓、委托和成交，收到各请求的终止回报后构建 `ExecutionMassStatus`。当持仓和成交查询为空、SPI 未观察到私有更新且 Nautilus 无待恢复的活动状态时，支持空报告，也支持已由柜台受理、零成交、仍在排队的投机开仓限价 Day 委托。报告使用合约、交易日和 `OrderSysID` 组成柜台身份。时间来自 `InsertDate` 和上海地区的 `InsertTime`。尚无持久化的策略订单关联，报告保留外部订单语义。有不完整或无法表达的委托、成交、非零持仓、并发私有回报时，整份报告报错，阻止启动。
+
+启动报告正例已通过确定性测试。TTS 原生反例返回 5 笔委托和 4 笔成交，`LiveNode` 明确拒绝启动，日志为 `target/validation/ctp-tts-reconcile-order-stage.log`。原生 MD 断线及 Trader 恢复通过本机前置中继注入，空账户正例使用 6.7.11 ABI 的受控 Trader 样本。只含受理挂单的柜台实测、终态委托、带成交和持仓的完整对账、在线下撤单、逐笔费用及完整交易日 Bar 验收仍待完成。
+
+### 运行只读验收
+
+`cargo test --locked --offline --features ctp-tts` 和 `--features ctp-simnow` 分别构建对应的 SDK ABI。已有三环境实收合约回放复用同一解析函数，见 [CTP-INSTRUMENT-ORDER-057](validation/results/ctp-instrument-order-validation.md)。
+
+```sh
+cargo run --locked --offline --features ctp-tts --example node_data_tester
+```
+
+原厂 SDK 改用 `ctp-simnow`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。示例只发送读请求和行情订阅。
+
+设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。探针只断开本机连接中继或暂停透传。空账户故障注入样本需要 SDK 6.7.11 Linux 头文件目录。
+
+| 会话验收 | 证据 |
+|---|---|
+| MD 原生断线 | TTS 6.7.11 与 SimNow 6.7.13 均经本机中继断开。策略收到连接状态变化。重新登录、订阅确认、恢复报价依次出现，报价时间戳保持非递减。旧快照、完全重复快照和同时间戳盘口变化由确定性测试分别覆盖。 |
+| Trader 原生断线 | 查询期间断线导致启动对账失败。同一运行中的节点还验证了 Trader 断线时 MD 可继续行情。TTS 带 5 笔委托和 4 笔成交时保持不可用，空状态下 TTS 与 SimNow 均恢复账户并发布连接状态。 |
+| Trader 迟到回报 | 受控 6.7.11 Trader ABI 样本执行重新认证、登录和对账。故障句柄释放时回送旧查询及私有成交，新会话仍能恢复。三个 Trader 句柄均完成释放。 |
+| 超时与退出 | 持续流控和超时取消使用虚拟时间验证。原生测试覆盖重连登录超时、MD 订阅确认超时、启动查询回报超时及节点停止。SimNow 6.7.13 连续 20 次正常启停。 |
+
+OpenCTP 6.7.11 的原生故障栈曾出现在断线后的 `CServerConnector::AsyncConnect` 和 Trader 的 Boost.Asio `scheduler_operation::destroy`。当前实现先退避，再释放旧句柄。释放前尽量留出 250 毫秒的无回调时间，等待上限为 500 毫秒。该保护只用于 TTS 构建。短周期启停压力测试仍在连续 31 次正常后观察到一次原生 SIGSEGV，发生在 `LiveNode` 记录事件循环停止之后。完整退出稳定性尚未通过，兼容措施不能作为在线执行的放行依据。可用 `tts-front-faults.py shutdown-loop` 重复该场景。
+
+本机原生证据为 `target/validation/ctp-adapter-tts-account.log`、`ctp-adapter-simnow-first-account.log` 和 `ctp-adapter-tts-reconcile.log`。

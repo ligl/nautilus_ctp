@@ -6,7 +6,7 @@
 
 ## 实际路径
 
-[先行规格与复现](../../../tools/semantic-probe/ACCEPTED-RECOVERY.md)、[独立预期表](../fixtures/accepted-recovery.json)沿用今日3、昨日2、平今2已接受但未成交的基线。源进程由真实策略经风控/执行引擎提交一次，在Accepted回调记录原SubmitOrder与冻结2、发送阶段ACKNOWLEDGED，正常停止后退出。父进程保存回调记录，恢复进程开始前已完成落盘。
+[先行规格与复现](../../../validation-probes/semantic-probe/ACCEPTED-RECOVERY.md)、[独立预期表](../fixtures/accepted-recovery.json)沿用今日3、昨日2、平今2已接受但未成交的基线。源进程由真实策略经风控/执行引擎提交一次，在Accepted回调记录原SubmitOrder与冻结2、发送阶段ACKNOWLEDGED，正常停止后退出。父进程保存回调记录，恢复进程开始前已完成落盘。
 
 Core公开的LiveNodeBuilder::with_cache_database_factory及exec_engine.load_cache接入实验文件后端。后端仅实现CacheDatabaseAdapter，保存Core实际提供的订单事件、账户、合约、持仓及索引，再返回CacheMap/索引；Core自身执行load_cache/cache_all。后端不持有Cache，不直接写其状态，也未修改上游。离线OrderAny::from_events只负责后端订单解码；恢复后仍运行真实客户端连接、启动对账、Portfolio和策略，未使用跳过连接的只读replay模式。
 

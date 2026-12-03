@@ -12,7 +12,7 @@
 
 ## 先行预期与运行方法
 
-[规格与复现](../../../tools/semantic-probe/SESSION-BARS.md)、[独立fixture](../fixtures/session-bars.json)明确：人工Asia/Shanghai时段，交易日由显式session表定义，输入字段TradingDay须与之匹配。ActionDay/UpdateTime在本profile中表示真实自然时间，保持原事件日期，不将夜盘时间改写为业务日期。
+[规格与复现](../../../validation-probes/semantic-probe/SESSION-BARS.md)、[独立fixture](../fixtures/session-bars.json)明确：人工Asia/Shanghai时段，交易日由显式session表定义，输入字段TradingDay须与之匹配。ActionDay/UpdateTime在本profile中表示真实自然时间，保持原事件日期，不将夜盘时间改写为业务日期。
 
 每个case先实际执行原生TimeBarAggregator/VirtualClock，再运行独立聚合候选及新的LiveNode子进程。Native只共用输入规范化，Bar构造由Core完成；两种路径都对照先写入fixture的黄金OHLCV/收线点。没有给原生聚合器注入虚假tick触发flush。
 

@@ -4,7 +4,7 @@
 
 ## 输入与执行
 
-使用[独立工具](../../../tools/tts-probe/README.md)，ctp2rs revision `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`；显式关闭默认 features，只启用 `v1alpha1`、`openctp`、`ctp_v6_7_11`。解析图同时包含该 SDK feature 引入的 `union`、`dynlib`，没有第二个 SDK 版本。独立 Cargo.lock 固定依赖，根工程 manifest/lockfile 不变。
+使用[独立工具](../../../validation-probes/tts-probe/README.md)，ctp2rs revision `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`；显式关闭默认 features，只启用 `v1alpha1`、`openctp`、`ctp_v6_7_11`。解析图同时包含该 SDK feature 引入的 `union`、`dynlib`，没有第二个 SDK 版本。独立 Cargo.lock 固定依赖，根工程 manifest/lockfile 不变。
 
 原始 TTS 包及库沿用[环境准备指纹](environment-preparation.json)，构建使用其 UTF-8 头文件副本。配置见[TTS TOML](../../../config/test-environments/tts-7x24.example.toml)，显式 `production_mode=false`。前置 MD `tcp://trading.openctp.cn:30011`、Trader `tcp://trading.openctp.cn:30001`。
 

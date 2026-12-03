@@ -33,3 +33,5 @@ CTP_CONTROL_CLOSE_OFFSET=1 CTP_SIMNOW_INSTRUMENT=rb2701 \
 ```
 
 跨日试验用同一个 `CTP_CARRY_DIR` 运行一次 `--rollover-open`，以后用 `--rollover-resume` 核对或完成试验。不要在原目录另开第一腿。本轮私有状态位于 `target/validation/tts-rollover-031`。
+
+2026-11-30，原测试仓已真实转昨并平掉。TTS 在原生委托和成交中把显式平昨归一化为普通平仓，实收回放已验证如何保留原意图。[正向平昨实测](tts-rollover-normalized.md)

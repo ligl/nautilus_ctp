@@ -2,13 +2,13 @@
 
 日期：2026-11-11。结果：下列基础子项断言 PASS；完整 G1-01 及 CTP 业务满足性仍未通过验收。
 
-新增[独立节点工具](../../../tools/tts-node/README.md)，Nautilus revision `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，ctp2rs revision `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。使用公开工厂构造客户端并实际调用 LiveNode build/start/stop/dispose，未写入 Core Cache、修改上游或引入 Python。根工程 manifest/lockfile 不变，新工具有自己的锁文件。
+新增[独立节点工具](../../../validation-probes/tts-node/README.md)，Nautilus revision `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，ctp2rs revision `2bad971d48d30ee5923f75e82f39dd58b8fe0af9`。使用公开工厂构造客户端并实际调用 LiveNode build/start/stop/dispose，未写入 Core Cache、修改上游或引入 Python。根工程 manifest/lockfile 不变，新工具有自己的锁文件。
 
 ## 执行及结果
 
 工具通过 `cargo check --offline`、`cargo build --locked --offline`。原采集工具的原生代码抽取为共享库后，两项保真/输入校验测试通过，CLI重新构建并验证缺少凭据时仍在API创建前拒绝只读登录。格式检查通过。
 
-按[运行说明](../../../tools/tts-node/README.md)设置头文件、libclang及target目录后，执行：
+按[运行说明](../../../validation-probes/tts-node/README.md)设置头文件、libclang及target目录后，执行：
 
 ```bash
 timeout 40s target/debug/nautilus-ctp-tts-node --lifecycle target/validation/node-lifecycle.json

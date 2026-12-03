@@ -1,0 +1,14 @@
+{
+  "received_ns": "1796101567868528435",
+  "data": {
+    "ExchangeID": "SHFE",
+    "ExpireDate": "20270115",
+    "InstrumentID": "rb2701",
+    "OpenDate": "20260116",
+    "PositionDateType": "1",
+    "PriceTick": "1",
+    "ProductClass": "1",
+    "ProductID": "rb",
+    "VolumeMultiple": 10
+  }
+}

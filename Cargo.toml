@@ -1,14 +1,42 @@
 [package]
-name = "nautilus-ctp-compat-smoke"
+name = "nautilus-ctp"
 version = "0.1.0"
 edition = "2024"
+readme = "README.md"
 publish = false
 
-# Integration proof only: no CTP SDK and no Python.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[features]
+ctp-tts = ["dep:async-trait", "dep:ctp2rs", "dep:log", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
+ctp-simnow = ["dep:async-trait", "dep:ctp2rs", "dep:log", "dep:nautilus-network", "dep:tempfile", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
+
 # All Nautilus dependencies use the exact same immutable revision.
 [dependencies]
-anyhow = "1"
 nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
 nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
 nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
 nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267", default-features = false, optional = true }
+
+anyhow = "1"
+async-trait = { version = "0.1", optional = true }
+ctp2rs = { git = "https://github.com/pseudocodes/ctp2rs", rev = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9", default-features = false, features = ["v1alpha1"], optional = true }
+jiff = { version = "0.2.42", default-features = false, features = ["std"] }
+log = { version = "0.4", optional = true }
+rust_decimal = "1"
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", features = ["macros", "sync"], optional = true }
+
+[dev-dependencies]
+nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+
+rstest = { version = "0.29", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["test-util"] }
+
+# Existing registration smoke target.
+[[bin]]
+name = "nautilus-ctp-compat-smoke"
+path = "bin/compat_smoke.rs"

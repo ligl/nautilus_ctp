@@ -1,0 +1,14 @@
+{
+  "received_ns": "1796101567902968851",
+  "data": {
+    "InstrumentID": "rb2701",
+    "ExchangeID": "",
+    "ActionDay": "20261201",
+    "UpdateTime": "11:30:00",
+    "UpdateMillisec": 0,
+    "BidPrice1": "3073",
+    "AskPrice1": "3074",
+    "BidVolume1": 110,
+    "AskVolume1": 66
+  }
+}
