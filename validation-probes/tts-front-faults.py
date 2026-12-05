@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import tomllib
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 
 RECOVERY_FAULTS = {
@@ -19,12 +21,26 @@ RECOVERY_FAULTS = {
 }
 STARTUP_FAILURES = {
     "trader-fills-missing-fee": "Missing settled per-trade CTP commission",
+    "trader-fills-overnight-no-history": "CTP position has no verified opening history",
+    "trader-fills-overnight-no-fee": "missing field `commission`",
+    "trader-fills-multi-no-fee": "Missing settled per-trade CTP commission for bu2701.SHFE on 20261201 trade 74",
     "trader-fills-stale-day": "CTP reconciliation batch spans trading days",
 }
 TRADER_FIXTURES = (
-    "trader-empty", "trader-fills", *STARTUP_FAILURES,
+    "trader-empty", "trader-fills", "trader-fills-overnight", "trader-fills-multi", *STARTUP_FAILURES,
     *(f"trader-fills-{fault}" for fault in RECOVERY_FAULTS),
 )
+MULTI_FILLS = (
+    ("rb2701.SHFE", "40", "70", "3098", "3.01"),
+    ("rb2701.SHFE", "41", "71", "3100", "3.02"),
+    ("hc2701.SHFE", "42", "73", "3179", "3.18"),
+    ("bu2701.SHFE", "43", "74", "4399", "4.40"),
+)
+MULTI_POSITIONS = {
+    "rb2701.SHFE": ("2", 2, "6.03"),
+    "hc2701.SHFE": ("-1", 1, "3.18"),
+    "bu2701.SHFE": ("1", 1, "4.40"),
+}
 
 
 class FrontRelay:
@@ -79,17 +95,25 @@ class FrontRelay:
             writer.close()
 
 
-def config(environment):
-    root = Path("config/test-environments")
+def clean_environment():
     env = os.environ.copy()
     for name in (
         "CTP_APP_ID", "CTP_AUTH_CODE", "CTP_TEST_RECONCILE", "CTP_TEST_ACCOUNT_ID",
-        "CTP_PEER_INSTRUMENT", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
+        "CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
         "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_FIXTURE_SETTLED_TRADE",
         "CTP_FIXTURE_RECOVERY_FAULT", "CTP_FIXTURE_RECOVERY_FAULT_FILE",
         "CTP_FIXTURE_LOGIN_DAY",
+        "CTP_FIXTURE_OVERNIGHT",
+        "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
+        "CTP_TEST_BAR_PERIODS",
     ):
         env.pop(name, None)
+    return env
+
+
+def config(environment):
+    root = Path("config/test-environments")
+    env = clean_environment()
     if environment == "simnow":
         settings = tomllib.loads((root / "simnow.local.toml").read_text())
         sdk = tomllib.loads((root / "simnow.example.toml").read_text())["sdk"]
@@ -230,7 +254,7 @@ async def run(args):
 def compile_trader_fixture(headers, directory):
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
     source = Path(__file__).with_name("ctp-session-fixture.cpp")
-    implemented = source.read_text()
+    implemented = source.read_text().split("class FixtureTrader", 1)[1]
     stubs = []
     for signature in re.findall(r"^\s*virtual ([^;{}]+)\s*=\s*0\s*;", header, re.MULTILINE):
         result, name, arguments = re.fullmatch(r"(.+?)\s*(\w+)\((.*)\)\s*", signature).groups()
@@ -251,20 +275,86 @@ def compile_trader_fixture(headers, directory):
     return library
 
 
+def overnight_history(instrument, account, with_fee):
+    accepted = int(datetime.fromisoformat("2026-11-30T21:00:47+08:00").timestamp()) * 10**9
+    filled = accepted + 10**9
+    order_id = f"{instrument}:20261201:42"
+    position_id = f"{account}:{instrument}:SHORT"
+    common = {
+        "instrument_id": instrument, "account_id": account,
+        "venue_position_id": position_id, "ts_init": filled,
+    }
+    order = dict(common, report_id=str(uuid4()), venue_order_id=order_id,
+                 order_side="SELL", order_type="LIMIT", time_in_force="DAY",
+                 order_status="FILLED", quantity="1", filled_qty="1",
+                 ts_accepted=accepted, ts_last=filled, price="3177",
+                 post_only=False, reduce_only=False)
+    fill = dict(common, report_id=str(uuid4()), venue_order_id=order_id,
+                trade_id=f"{instrument}:20261201:73", order_side="SELL",
+                last_qty="1", last_px="3179", liquidity_side="NO_LIQUIDITY_SIDE", ts_event=filled)
+    if with_fee:
+        fill["commission"] = "3.18 CNY"
+    position = dict(common, report_id=str(uuid4()), position_side="SHORT",
+                    quantity="1", signed_decimal_qty="-1", ts_last=filled)
+    return {
+        "for_trading_day": "20261202",
+        "report": {
+            "client_id": "CTP", "account_id": account, "venue": "SHFE",
+            "report_id": str(uuid4()), "ts_init": filled,
+            "order_reports": {order_id: order},
+            "fill_reports": {order_id: [fill]},
+            "position_reports": {instrument: [position]},
+        },
+    }
+
+
+def verify_multi_recovery(lines):
+    seen = set()
+    for line in lines:
+        if not line.startswith("CTP recovery "):
+            continue
+        row = json.loads(line.removeprefix("CTP recovery "))
+        instrument = row["instrument"]
+        quantity, count, commission = MULTI_POSITIONS[instrument]
+        assert row["positions"] == [{
+            "quantity": quantity, "trade_count": count, "commission": commission,
+        }], row
+        assert row["order_count"] == count, row
+        expected_fills = [
+            (f"{instrument}:20261201:{order}", f"{instrument}:20261201:{trade}", "1", price, f"{fee} CNY")
+            for symbol, order, trade, price, fee in MULTI_FILLS if symbol == instrument
+        ]
+        actual_fills = [
+            (fill["order_id"], fill["trade_id"], fill["quantity"], fill["price"], fill["commission"])
+            for fill in row["fills"]
+        ]
+        assert sorted(actual_fills) == sorted(expected_fills), row
+        seen.add(instrument)
+    assert seen == MULTI_POSITIONS.keys(), seen
+
+
 async def run_trader_fixture(args):
-    env, front = config(args.environment)
+    env = clean_environment()
     with_trade = args.fault.startswith("trader-fills")
     startup_failure = STARTUP_FAILURES.get(args.fault)
     fault = args.fault.removeprefix("trader-fills-")
+    overnight = fault.startswith("overnight")
+    multi = fault.startswith("multi")
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:
         directory = Path(name)
         trigger = directory / "disconnect"
         recovery_fault_file = directory / "recovery-fault"
         instrument = "hc2701.SHFE" if with_trade else "rb2701.SHFE"
+        library = str(compile_trader_fixture(args.headers, directory))
         env.update(
-            CTP_MD_FRONT=front["md_front"],
-            CTP_TRADER_FRONT=front["trader_front"],
-            CTP_TRADER_LIBRARY=str(compile_trader_fixture(args.headers, directory)),
+            CTP_MD_FRONT="tcp://127.0.0.1:1",
+            CTP_TRADER_FRONT="tcp://127.0.0.1:1",
+            CTP_MD_LIBRARY=library,
+            CTP_TRADER_LIBRARY=library,
+            CTP_PRODUCTION_MODE="false",
+            CTP_BROKER_ID="0000",
+            CTP_USER_ID="fixture",
+            CTP_PASSWORD="fixture",
             CTP_APP_ID="fixture",
             CTP_AUTH_CODE="fixture",
             CTP_TEST_ACCOUNT_ID="SHFE-RECOVERY",
@@ -276,22 +366,42 @@ async def run_trader_fixture(args):
         if fault in RECOVERY_FAULTS:
             env.update(CTP_FIXTURE_RECOVERY_FAULT=fault,
                        CTP_FIXTURE_RECOVERY_FAULT_FILE=str(recovery_fault_file))
-        if fault == "stale-day":
+        if overnight or fault == "stale-day":
             env["CTP_FIXTURE_LOGIN_DAY"] = "20261202"
-        if with_trade:
+        if multi:
+            env.update(CTP_FIXTURE_SETTLED_TRADE="1", CTP_FIXTURE_MULTIPLE_TRADES="1",
+                       CTP_TEST_RECOVERY_DETAILS="1", CTP_EXTRA_INSTRUMENTS="rb2701.SHFE,bu2701.SHFE")
+            fees = directory / "settled-fees.json"
+            rows = MULTI_FILLS[:-1] if fault == "multi-no-fee" else MULTI_FILLS
+            fees.write_text(json.dumps([
+                {"instrument_id": symbol, "trading_day": "20261201", "trade_id": trade,
+                 "order_system_id": order, "quantity": "1", "price": price, "commission_cny": fee}
+                for symbol, order, trade, price, fee in rows
+            ]))
+            env["CTP_TEST_SETTLED_FEES"] = str(fees)
+        elif with_trade:
             env.update(CTP_FIXTURE_SETTLED_TRADE="1", CTP_TEST_EXPECT_RECOVERED_POSITION="-1")
-            if fault != "missing-fee":
-                fees = directory / "settled-fees.json"
-                fees.write_text(json.dumps([{
-                    "instrument_id": instrument, "trading_day": "20261201",
-                    "trade_id": "73", "order_system_id": "42", "quantity": "1",
-                    "price": "3179", "commission_cny": "3.18",
-                }]))
-                env["CTP_TEST_SETTLED_FEES"] = str(fees)
+        if overnight:
+            env["CTP_FIXTURE_OVERNIGHT"] = "1"
+            if fault != "overnight-no-history":
+                history = directory / "settled-history.json"
+                history.write_text(json.dumps(overnight_history(
+                    instrument, env["CTP_TEST_ACCOUNT_ID"], fault != "overnight-no-fee",
+                )))
+                env["CTP_TEST_SETTLED_HISTORY"] = str(history)
+        elif with_trade and not multi and fault != "missing-fee":
+            fees = directory / "settled-fees.json"
+            fees.write_text(json.dumps([{
+                "instrument_id": instrument, "trading_day": "20261201",
+                "trade_id": "73", "order_system_id": "42", "quantity": "1",
+                "price": "3179", "commission_cny": "3.18",
+            }]))
+            env["CTP_TEST_SETTLED_FEES"] = str(fees)
         child = await asyncio.create_subprocess_exec(
             args.binary, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
         lines = []
+        quotes = set()
         trigger_index = None
         try:
             async with asyncio.timeout(24):
@@ -300,7 +410,10 @@ async def run_trader_fixture(args):
                         line = data.decode(errors="replace")
                         record.write(line)
                         lines.append(line)
-                        if line.startswith(f"{instrument} bid=") and trigger_index is None:
+                        if " bid=" in line:
+                            quotes.add(line.partition(" bid=")[0])
+                        required_quotes = MULTI_POSITIONS.keys() if multi else {instrument}
+                        if trigger_index is None and required_quotes <= quotes:
                             if fault in RECOVERY_FAULTS:
                                 recovery_fault_file.touch()
                             trigger.touch()
@@ -312,20 +425,23 @@ async def run_trader_fixture(args):
                 await child.wait()
     if startup_failure:
         assert any(startup_failure in line for line in lines)
-        assert not any("CTP restored" in line for line in lines)
+        assert not any(line.startswith(("CTP restored", "CTP recovery ")) for line in lines)
         print(f"{args.fault}: refused startup")
         return
     lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)
     auth = next(i for i, line in enumerate(lines) if i > lost and "Fixture Trader authenticated" in line)
     late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
     assert lost < late < auth
-    assert sum("Fixture Trader released" in line for line in lines) == 3
+    assert sum("Fixture Trader released" in line for line in lines) == (5 if multi else 3)
     assert trigger_index is not None
     disconnected = next(i for i, line in enumerate(lines[trigger_index:], trigger_index) if
                         "CTP socket ctp-trader Disconnected" in line)
     reconnect_message = "CTP Trader account reconciled after reconnect"
     mass_status = "Mass status reconciliation complete"
-    marker = "CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18"
+    marker = (
+        f"CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18, "
+        f"order={instrument}:20261201:42, trade={instrument}:20261201:73, fill_price=3179"
+    )
     if fault in RECOVERY_FAULTS:
         blocked = next((i for i, line in enumerate(lines) if i > auth and
                         "account remains unavailable" in line and
@@ -342,13 +458,20 @@ async def run_trader_fixture(args):
     recovered = next(i for i, line in enumerate(lines) if i > auth and reconnect_message in line)
     assert any("CTP socket ctp-trader Connected" in line for line in lines[disconnected + 1:])
     assert any("Updated AccountState" in line for line in lines[auth:])
+    if multi:
+        applied = next(i for i, line in enumerate(lines) if i > auth and
+                       f"{mass_status}: 4 orders, 4 fills, 3 positions" in line)
+        verify_multi_recovery(lines[:lost])
+        verify_multi_recovery(lines[max(recovered, applied):])
+        print(f"{args.fault}: restored and replayed four original fills on three SHFE contracts")
+        return
     if with_trade:
         applied = next(i for i, line in enumerate(lines) if i > auth and
                        f"{mass_status}: 1 orders, 1 fills, 1 positions" in line)
         assert any(marker in line for line in lines[:lost])
         assert any(marker in line for line in lines[max(recovered, applied):])
         assert not any("Recovered positions or trades differ" in line for line in lines)
-        print("trader-fills: restored and replayed one external order, fill and short position")
+        print(f"{args.fault}: restored and replayed one external order, fill and short position")
         return
     print("trader-empty: reauthenticated, reconciled, released all three Trader handles")
 

@@ -1,15 +1,106 @@
 // Controlled Trader SDK fixture for read-only reconnect and execution history.
 #include "ThostFtdcTraderApi.h"
+#include "ThostFtdcMdApi.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <span>
+#include <string>
 #include <thread>
 
 namespace {
 enum class RecoveryFault { None, NewOrder, PrivateTrade };
+
+struct OpeningTrade {
+    const char* instrument;
+    const char* order_id;
+    const char* trade_id;
+    char direction;
+    double limit;
+    double price;
+};
+
+constexpr OpeningTrade single_trade[] = {
+    {"hc2701", "42", "73", THOST_FTDC_D_Sell, 3177, 3179},
+};
+constexpr OpeningTrade multiple_trades[] = {
+    {"rb2701", "40", "70", THOST_FTDC_D_Buy, 3100, 3098},
+    {"rb2701", "41", "71", THOST_FTDC_D_Buy, 3102, 3100},
+    {"hc2701", "42", "73", THOST_FTDC_D_Sell, 3177, 3179},
+    {"bu2701", "43", "74", THOST_FTDC_D_Buy, 4400, 4399},
+};
+
+class FixtureMd final : public CThostFtdcMdApi {
+public:
+    void RegisterSpi(CThostFtdcMdSpi* spi) override { spi_ = spi; }
+    void RegisterFront(char*) override {}
+    void RegisterNameServer(char*) override {}
+    void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
+    const char* GetTradingDay() override { return "20261201"; }
+    int Join() override { return 0; }
+    void Init() override {
+        spi_->OnFrontConnected();
+        worker_ = std::jthread([this](std::stop_token stop) {
+            int updates = 0;
+            while (!stop.stop_requested()) {
+                {
+                    std::lock_guard lock(subscription_);
+                    if (!instrument_.empty()) {
+                        CThostFtdcDepthMarketDataField quote{};
+                        std::strcpy(quote.InstrumentID, instrument_.c_str());
+                        std::strcpy(quote.ExchangeID, "SHFE");
+                        std::strcpy(quote.ActionDay, "20261130");
+                        std::strcpy(quote.UpdateTime, "21:01:00");
+                        quote.UpdateMillisec = updates++ % 1000;
+                        quote.BidPrice1 = 3100;
+                        quote.AskPrice1 = 3101;
+                        quote.BidVolume1 = 2;
+                        quote.AskVolume1 = 3;
+                        spi_->OnRtnDepthMarketData(&quote);
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+    }
+    void Release() override {
+        worker_.request_stop();
+        worker_.join();
+        delete this;
+    }
+    int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
+        CThostFtdcRspUserLoginField login{};
+        spi_->OnRspUserLogin(&login, nullptr, id, true);
+        return 0;
+    }
+    int SubscribeMarketData(char* instruments[], int count) override {
+        if (count != 1) return -1;
+        std::lock_guard lock(subscription_);
+        instrument_ = instruments[0];
+        spi_->OnRspSubMarketData(nullptr, nullptr, 0, true);
+        return 0;
+    }
+    int UnSubscribeMarketData(char*[], int) override {
+        std::lock_guard lock(subscription_);
+        instrument_.clear();
+        spi_->OnRspUnSubMarketData(nullptr, nullptr, 0, true);
+        return 0;
+    }
+    int SubscribeForQuoteRsp(char*[], int) override { return -1; }
+    int UnSubscribeForQuoteRsp(char*[], int) override { return -1; }
+    int ReqUserLogout(CThostFtdcUserLogoutField*, int) override { return -1; }
+    int ReqQryMulticastInstrument(CThostFtdcQryMulticastInstrumentField*, int) override { return -1; }
+
+private:
+    CThostFtdcMdSpi* spi_ = nullptr;
+    std::mutex subscription_;
+    std::string instrument_;
+    std::jthread worker_;
+};
 
 class FixtureTrader final : public CThostFtdcTraderApi {
 public:
@@ -70,7 +161,7 @@ public:
         CThostFtdcInstrumentField instrument{};
         std::strcpy(instrument.InstrumentID, request->InstrumentID);
         std::strcpy(instrument.ExchangeID, "SHFE");
-        std::strcpy(instrument.ProductID, with_settled_trade() ? "hc" : "rb");
+        std::memcpy(instrument.ProductID, request->InstrumentID, 2);
         std::strcpy(instrument.OpenDate, "20260102");
         std::strcpy(instrument.ExpireDate, "20270115");
         instrument.ProductClass = THOST_FTDC_PC_Futures;
@@ -88,31 +179,38 @@ public:
         return 0;
     }
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField*, int id) override {
-        if (with_settled_trade()) {
+        const auto emit = [&](const char* instrument, char direction, int quantity) {
             CThostFtdcInvestorPositionField row{};
-            std::strcpy(row.InstrumentID, "hc2701");
+            std::strcpy(row.InstrumentID, instrument);
             std::strcpy(row.ExchangeID, "SHFE");
-            std::strcpy(row.TradingDay, "20261201");
+            std::strcpy(row.TradingDay, overnight() ? "20261202" : "20261201");
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
-            row.PosiDirection = THOST_FTDC_PD_Short;
-            row.PositionDate = THOST_FTDC_PSD_Today;
-            row.Position = 1;
-            row.TodayPosition = 1;
+            row.PosiDirection = direction;
+            row.PositionDate = overnight() ? THOST_FTDC_PSD_History : THOST_FTDC_PSD_Today;
+            row.Position = quantity;
+            row.TodayPosition = overnight() ? 0 : quantity;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
+        };
+        if (with_settled_trade()) {
+            emit("hc2701", THOST_FTDC_PD_Short, 1);
+            if (multiple()) {
+                emit("rb2701", THOST_FTDC_PD_Long, 2);
+                emit("bu2701", THOST_FTDC_PD_Long, 1);
+            }
         }
         spi_->OnRspQryInvestorPosition(nullptr, nullptr, id, true);
         return 0;
     }
     int ReqQryOrder(CThostFtdcQryOrderField*, int id) override {
-        if (with_settled_trade()) {
+        for (const auto& trade : trades()) {
             CThostFtdcOrderField row{};
             std::strcpy(row.ExchangeID, "SHFE");
-            std::strcpy(row.InstrumentID, "hc2701");
-            std::strcpy(row.OrderSysID, "42");
+            std::strcpy(row.InstrumentID, trade.instrument);
+            std::strcpy(row.OrderSysID, trade.order_id);
             std::strcpy(row.TradingDay, "20261201");
             std::strcpy(row.InsertDate, "20261130");
             std::strcpy(row.InsertTime, "21:00:47");
-            row.Direction = THOST_FTDC_D_Sell;
+            row.Direction = trade.direction;
             row.OrderStatus = THOST_FTDC_OST_AllTraded;
             row.OrderSubmitStatus = THOST_FTDC_OSS_InsertSubmitted;
             row.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
@@ -122,7 +220,7 @@ public:
             row.ForceCloseReason = THOST_FTDC_FCC_NotForceClose;
             row.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
             row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation;
-            row.LimitPrice = 3177.0;
+            row.LimitPrice = trade.limit;
             row.VolumeTotalOriginal = 1;
             row.VolumeTraded = 1;
             spi_->OnRspQryOrder(&row, nullptr, id, false);
@@ -140,19 +238,19 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField*, int id) override {
-        if (with_settled_trade()) {
+        for (const auto& trade : trades()) {
             CThostFtdcTradeField row{};
             std::strcpy(row.ExchangeID, "SHFE");
-            std::strcpy(row.InstrumentID, "hc2701");
-            std::strcpy(row.OrderSysID, "42");
-            std::strcpy(row.TradeID, "73");
+            std::strcpy(row.InstrumentID, trade.instrument);
+            std::strcpy(row.OrderSysID, trade.order_id);
+            std::strcpy(row.TradeID, trade.trade_id);
             std::strcpy(row.TradingDay, "20261201");
             std::strcpy(row.TradeDate, "20261130");
             std::strcpy(row.TradeTime, "21:00:48");
-            row.Direction = THOST_FTDC_D_Sell;
+            row.Direction = trade.direction;
             row.OffsetFlag = THOST_FTDC_OF_Open;
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
-            row.Price = 3179.0;
+            row.Price = trade.price;
             row.Volume = 1;
             spi_->OnRspQryTrade(&row, nullptr, id, false);
             if (recovery_fault_ == RecoveryFault::PrivateTrade) {
@@ -166,6 +264,13 @@ public:
 
 private:
     static bool with_settled_trade() { return std::getenv("CTP_FIXTURE_SETTLED_TRADE") != nullptr; }
+    static bool overnight() { return std::getenv("CTP_FIXTURE_OVERNIGHT") != nullptr; }
+    static bool multiple() { return std::getenv("CTP_FIXTURE_MULTIPLE_TRADES") != nullptr; }
+    static std::span<const OpeningTrade> trades() {
+        if (!with_settled_trade() || overnight()) return {};
+        if (multiple()) return multiple_trades;
+        return single_trade;
+    }
 
     CThostFtdcTraderSpi* spi_ = nullptr;
     bool authenticated_ = false;
@@ -177,4 +282,8 @@ private:
 
 CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
     return new FixtureTrader;
+}
+
+CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool) {
+    return new FixtureMd;
 }

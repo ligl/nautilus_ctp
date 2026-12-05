@@ -1,4 +1,4 @@
-//! Verifies quotes through the standard Rust LiveNode, without order access.
+//! Verifies CTP market data through the standard Rust LiveNode, without order access.
 
 #[cfg(not(any(feature = "ctp-tts", feature = "ctp-simnow")))]
 fn main() {
@@ -13,18 +13,20 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(any(feature = "ctp-tts", feature = "ctp-simnow"))]
 mod native {
-    use std::{cell::RefCell, collections::HashSet, env, rc::Rc, time::Duration};
+    use std::{
+        cell::RefCell, collections::HashSet, env, path::Path, rc::Rc, sync::Arc, time::Duration,
+    };
 
     use anyhow::{Context, Result, ensure};
     use nautilus_common::{
         actor::DataActor, enums::Environment, live::dst::time, messages::system::SocketStateChanged,
     };
     use nautilus_ctp::{
-        calendar::Environment as CalendarEnvironment,
+        calendar::TradingCalendar,
         common::enums::CtpExchange,
         config::{
-            CtpAuthentication, CtpCalendarConfig, CtpCredentials, CtpDataClientConfig,
-            CtpExecutionClientConfig, CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
+            CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
+            CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
     };
@@ -34,9 +36,11 @@ mod native {
         node::{LiveNodeHandle, NodeRunMode},
     };
     use nautilus_model::{
-        data::{Bar, BarType, QuoteTick},
+        data::{Bar, BarType, QuoteTick, TradeTick},
         enums::BarAggregation,
+        events::OrderEventAny,
         identifiers::{AccountId, ClientId, InstrumentId},
+        orders::Order,
         reports::ExecutionMassStatus,
     };
     use nautilus_trading::{
@@ -55,8 +59,60 @@ mod native {
         received: Rc<RefCell<HashSet<InstrumentId>>>,
         observe: bool,
         expected_recovered_position: Option<Decimal>,
+        inspect_recovery: bool,
         bar_subscriptions: Vec<(BarType, Option<ClientId>)>,
         bar_received: Rc<RefCell<HashSet<BarType>>>,
+        trade_route: Option<(InstrumentId, Option<ClientId>)>,
+        trade_received: Rc<RefCell<bool>>,
+    }
+
+    impl QuoteConsumer {
+        fn stop_after_expected_data(&self) {
+            if !self.observe
+                && self.received.borrow().len() == self.routes.len()
+                && self.bar_received.borrow().len() == self.bar_subscriptions.len()
+                && (self.trade_route.is_none() || *self.trade_received.borrow())
+            {
+                self.handle.stop();
+            }
+        }
+
+        fn print_recovery(&self, id: InstrumentId) -> Result<()> {
+            let cache = self.cache();
+            let positions =
+                cache.positions_open(None, Some(&id), None, self.account_id.as_ref(), None);
+            let orders = cache.orders(None, Some(&id), None, self.account_id.as_ref(), None);
+            let mut fills = Vec::new();
+            for order in &orders {
+                for event in order.events() {
+                    if let OrderEventAny::Filled(fill) = event {
+                        fills.push(serde_json::json!({
+                            "order_id": fill.venue_order_id.as_str(),
+                            "trade_id": fill.trade_id.as_str(),
+                            "quantity": fill.last_qty.to_string(),
+                            "price": fill.last_px.to_string(),
+                            "commission": fill.commission.context("Recovered fill omitted commission")?.to_string(),
+                        }));
+                    }
+                }
+            }
+            let positions: Vec<_> = positions
+                .iter()
+                .map(|position| serde_json::json!({
+                    "quantity": position.signed_decimal_qty().to_string(),
+                    "trade_count": position.trade_ids.len(),
+                    "commission": position.commissions.values().map(|fee| fee.as_decimal()).sum::<Decimal>().to_string(),
+                }))
+                .collect();
+            println!(
+                "CTP recovery {}",
+                serde_json::json!({
+                    "instrument": id.to_string(), "positions": positions,
+                    "order_count": orders.len(), "fills": fills,
+                })
+            );
+            Ok(())
+        }
     }
 
     impl DataActor for QuoteConsumer {
@@ -69,6 +125,9 @@ mod native {
             }
             for (bar_type, client_id) in self.bar_subscriptions.clone() {
                 self.subscribe_bars(bar_type, client_id, None);
+            }
+            if let Some((id, client_id)) = self.trade_route {
+                self.subscribe_trades(id, client_id, None);
             }
             Ok(())
         }
@@ -85,6 +144,24 @@ mod native {
             for (id, client_id) in self.routes.clone() {
                 self.unsubscribe_quotes(id, client_id, None);
             }
+            if let Some((id, client_id)) = self.trade_route {
+                self.unsubscribe_trades(id, client_id, None);
+            }
+            Ok(())
+        }
+
+        fn on_trade(&mut self, trade: &TradeTick) -> Result<()> {
+            ensure!(
+                self.trade_route
+                    .is_some_and(|(id, _)| id == trade.instrument_id),
+                "Received an unexpected CTP trade tick"
+            );
+            println!(
+                "CTP trade {} trade_id={} price={} size={} event_ns={}",
+                trade.instrument_id, trade.trade_id, trade.price, trade.size, trade.ts_event,
+            );
+            *self.trade_received.borrow_mut() = true;
+            self.stop_after_expected_data();
             Ok(())
         }
 
@@ -105,14 +182,8 @@ mod native {
                 bar.close,
                 bar.volume
             );
-            let mut received = self.bar_received.borrow_mut();
-            received.insert(bar.bar_type);
-            if !self.observe
-                && self.received.borrow().len() == self.routes.len()
-                && received.len() == self.bar_subscriptions.len()
-            {
-                self.handle.stop();
-            }
+            self.bar_received.borrow_mut().insert(bar.bar_type);
+            self.stop_after_expected_data();
             Ok(())
         }
 
@@ -153,23 +224,32 @@ mod native {
                     .sum();
                 let orders = cache.orders(None, Some(&id), None, self.account_id.as_ref(), None);
                 ensure!(orders.len() == 1, "Expected one recovered external order");
+                let venue_order_id = orders[0]
+                    .venue_order_id()
+                    .context("Recovered order has no venue identity")?;
+                let trade_id = position
+                    .trade_ids
+                    .iter()
+                    .next()
+                    .context("Recovered position has no trade identity")?;
+                let fill_price = orders[0]
+                    .avg_px()
+                    .context("Recovered order has no execution price")?;
                 println!(
-                    "CTP restored {} lot(s), 1 trade, 1 external order, commission={commission}",
-                    position.quantity
+                    "CTP restored {} lot(s), 1 trade, 1 external order, commission={commission}, order={venue_order_id}, trade={trade_id}, fill_price={}",
+                    position.quantity,
+                    fill_price.normalize()
                 );
+            }
+            if self.inspect_recovery {
+                self.print_recovery(id)?;
             }
             println!(
                 "{} bid={} ask={} event_ns={}",
                 id, quote.bid_price, quote.ask_price, quote.ts_event
             );
-            let mut received = self.received.borrow_mut();
-            received.insert(id);
-            if !self.observe
-                && received.len() == self.routes.len()
-                && self.bar_received.borrow().len() == self.bar_subscriptions.len()
-            {
-                self.handle.stop();
-            }
+            self.received.borrow_mut().insert(id);
+            self.stop_after_expected_data();
             Ok(())
         }
     }
@@ -229,7 +309,9 @@ mod native {
     }
 
     pub(super) async fn run() -> Result<()> {
+        let inspect_recovery = env::var("CTP_TEST_RECOVERY_DETAILS").as_deref() == Ok("1");
         let test_bar = env::var("CTP_TEST_BAR").unwrap_or_default();
+        let test_trade = env::var("CTP_TEST_TRADE").as_deref() == Ok("1");
         let expected_recovered_position = env::var("CTP_TEST_EXPECT_RECOVERED_POSITION")
             .ok()
             .map(|value| value.parse::<Decimal>())
@@ -282,19 +364,9 @@ mod native {
             (None, None) => None,
             _ => anyhow::bail!("Set both CTP_APP_ID and CTP_AUTH_CODE"),
         };
-        let calendar = if let Some(directory) = env::var_os("CTP_CALENDAR_DIR") {
-            let environment = match setting("CTP_CALENDAR_ENVIRONMENT")?.as_str() {
-                "production" => CalendarEnvironment::Production,
-                "simulation" => CalendarEnvironment::Simulation,
-                _ => anyhow::bail!("CTP_CALENDAR_ENVIRONMENT must be production or simulation"),
-            };
-            Some(CtpCalendarConfig {
-                directory: directory.into(),
-                environment,
-            })
-        } else {
-            None
-        };
+        let calendar = env::var_os("CTP_CALENDAR_DIR")
+            .map(|directory| TradingCalendar::load(Path::new(&directory)).map(Arc::new))
+            .transpose()?;
         let ctp = CtpDataClientConfig {
             fronts: CtpFronts {
                 md_library: setting("CTP_MD_LIBRARY")?.into(),
@@ -321,7 +393,7 @@ mod native {
             ..Default::default()
         };
         config.exec_engine.reconciliation = env::var("CTP_TEST_RECONCILE").as_deref() == Ok("1");
-        if expected_recovered_position.is_some() {
+        if expected_recovered_position.is_some() || inspect_recovery {
             config.exec_engine.generate_missing_orders = false;
         }
         let account_id = env::var("CTP_TEST_ACCOUNT_ID")
@@ -377,9 +449,12 @@ mod native {
                         ensure!(
                             matches!(
                                 bar_type.spec().aggregation,
-                                BarAggregation::Minute | BarAggregation::Hour
+                                BarAggregation::Minute
+                                    | BarAggregation::Hour
+                                    | BarAggregation::Day
+                                    | BarAggregation::Week
                             ),
-                            "CTP_TEST_BAR_PERIODS requires MINUTE or HOUR periods"
+                            "CTP_TEST_BAR_PERIODS requires MINUTE, HOUR, DAY or WEEK periods"
                         );
                         ensure!(
                             !bar_subscriptions
@@ -393,12 +468,23 @@ mod native {
             }
         }
         let expected_bars = bar_subscriptions.len();
+        let trade_route = if test_trade {
+            Some(
+                *routes
+                    .iter()
+                    .find(|(instrument, _)| *instrument == id)
+                    .context("Missing CTP trade route")?,
+            )
+        } else {
+            None
+        };
         let default_observation = bar_subscriptions
             .iter()
             .map(|(bar, _)| bar.spec().timedelta().as_secs() as u64)
             .max()
             .map_or(45, |seconds| (2 * seconds + 10).max(180));
         let bar_received = Rc::new(RefCell::new(HashSet::new()));
+        let trade_received = Rc::new(RefCell::new(false));
         let received = Rc::new(RefCell::new(HashSet::new()));
         let handle = node.handle();
         node.add_strategy(QuoteConsumer {
@@ -412,8 +498,11 @@ mod native {
             received: Rc::clone(&received),
             observe: observe.is_some(),
             expected_recovered_position,
+            inspect_recovery,
             bar_subscriptions,
             bar_received: Rc::clone(&bar_received),
+            trade_route,
+            trade_received: Rc::clone(&trade_received),
         })?;
         let mut run = std::pin::pin!(node.run_with_mode(NodeRunMode::Hosted));
         tokio::select! {
@@ -434,6 +523,10 @@ mod native {
             bar_received.borrow().len() == expected_bars,
             "Expected {expected_bars} CTP minute bar series, received {:?}",
             bar_received.borrow()
+        );
+        ensure!(
+            !test_trade || *trade_received.borrow(),
+            "No CTP trade tick for {id} reached the strategy"
         );
         Ok(())
     }

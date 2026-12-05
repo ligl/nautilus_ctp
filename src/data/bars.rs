@@ -13,9 +13,10 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 
-use crate::common::enums::CtpExchange;
+use crate::{calendar::ExchangeCalendar, common::enums::CtpExchange};
 
 use super::{
+    periods::{CalendarPeriod, CalendarWindow},
     sessions::{SECOND, TradingDay, Window},
     trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
 };
@@ -30,7 +31,13 @@ pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
             .any(|supported| product.eq_ignore_ascii_case(supported))
 }
 
-pub(super) fn width(bar_type: BarType, instrument: InstrumentId) -> Result<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BarPeriod {
+    Intraday(u64),
+    Calendar(CalendarPeriod),
+}
+
+pub(super) fn period(bar_type: BarType, instrument: InstrumentId) -> Result<BarPeriod> {
     ensure!(
         bar_type.instrument_id() == instrument
             && supports_instrument(instrument)
@@ -43,22 +50,33 @@ pub(super) fn width(bar_type: BarType, instrument: InstrumentId) -> Result<u64> 
         spec.price_type == PriceType::Last
             && matches!(
                 spec.aggregation,
-                BarAggregation::Minute | BarAggregation::Hour
+                BarAggregation::Minute
+                    | BarAggregation::Hour
+                    | BarAggregation::Day
+                    | BarAggregation::Week
             ),
-        "CTP currently supports MINUTE or HOUR LAST bars"
+        "CTP requires a MINUTE, HOUR, DAY or WEEK LAST bar"
     );
     let checked =
         BarSpecification::new_checked(spec.step.get(), spec.aggregation, spec.price_type)?;
-    u64::try_from(checked.timedelta().as_nanos()).context("CTP bar duration overflows")
+    Ok(match checked.aggregation {
+        BarAggregation::Day => BarPeriod::Calendar(CalendarPeriod::Days(checked.step.get())),
+        BarAggregation::Week => BarPeriod::Calendar(CalendarPeriod::Weeks(checked.step.get())),
+        _ => BarPeriod::Intraday(
+            u64::try_from(checked.timedelta().as_nanos()).context("CTP bar duration overflows")?,
+        ),
+    })
 }
 
 pub(super) struct BarSeries {
     bar_type: BarType,
-    width: u64,
+    period: BarPeriod,
+    calendar_window: Option<CalendarWindow>,
+    unchecked_day: Option<Date>,
+    calendar_progress: Option<(u64, u64)>,
     started: bool,
     incomplete: Option<u64>,
     closed_through: u64,
-    replay_after: u64,
     reference: Option<(Date, Price)>,
     windows: BTreeMap<u64, Ohlcv>,
 }
@@ -71,29 +89,22 @@ struct Ohlcv {
     volume: u64,
     last_observation: u64,
     last_elapsed: u64,
+    day_extrema: Option<(Date, Price, Price)>,
 }
 
 impl BarSeries {
-    pub(super) fn new(bar_type: BarType, width: u64) -> Self {
+    pub(super) fn new(bar_type: BarType, period: BarPeriod) -> Self {
         Self {
             bar_type,
-            width,
+            period,
+            calendar_window: None,
+            unchecked_day: None,
+            calendar_progress: None,
             started: false,
             incomplete: None,
             closed_through: 0,
-            replay_after: 0,
             reference: None,
             windows: BTreeMap::new(),
-        }
-    }
-
-    pub(super) fn set_replay_start(&mut self, last_received: u64) {
-        self.replay_after = last_received;
-    }
-
-    pub(super) fn replay(&mut self, observation: Observation, plan: &TradingDay, received: u64) {
-        if received > self.replay_after {
-            self.ingest_on_day(observation, plan);
         }
     }
 
@@ -103,11 +114,11 @@ impl BarSeries {
             .map(|(end, _)| *end + CLOSE_DELAY)
     }
 
-    pub(super) fn reset_unpublished(&mut self) {
-        self.started = false;
-        self.incomplete = None;
-        self.reference = None;
-        self.windows.clear();
+    pub(super) fn invalidate_calendar_window(&mut self) {
+        if let Some((end, _)) = self.calendar_progress {
+            self.incomplete = Some(end);
+            self.windows.remove(&end);
+        }
     }
 
     #[cfg(test)]
@@ -115,8 +126,11 @@ impl BarSeries {
         let Observation {
             session, timestamp, ..
         } = observation;
-        let start = session.start + (timestamp - session.start) / self.width * self.width;
-        let end = start + self.width;
+        let BarPeriod::Intraday(width) = self.period else {
+            unreachable!("legacy aggregation only supports intraday bars")
+        };
+        let start = session.start + (timestamp - session.start) / width * width;
+        let end = start + width;
         if end <= session.end {
             self.ingest_window(
                 observation,
@@ -131,9 +145,59 @@ impl BarSeries {
     }
 
     pub(super) fn ingest_on_day(&mut self, observation: Observation, plan: &TradingDay) {
-        if let Some(window) = plan.window(observation.session, observation.timestamp, self.width) {
+        let BarPeriod::Intraday(width) = self.period else {
+            unreachable!("intraday aggregation requires an intraday period")
+        };
+        if let Some(window) = plan.window(observation.session, observation.timestamp, width) {
             self.ingest_window(observation, window, true);
         }
+    }
+
+    pub(super) fn ingest_planned(
+        &mut self,
+        observation: Observation,
+        plan: &TradingDay,
+        calendar: &ExchangeCalendar,
+        product: &str,
+        instrument: &FuturesContract,
+    ) -> Result<()> {
+        let BarPeriod::Calendar(period) = self.period else {
+            self.ingest_on_day(observation, plan);
+            return Ok(());
+        };
+        let day = observation.session.trading_day;
+        if self
+            .calendar_window
+            .as_ref()
+            .is_none_or(|window| !window.contains(day))
+        {
+            if self.unchecked_day == Some(day) {
+                return Ok(());
+            }
+            self.unchecked_day = Some(day);
+            self.calendar_window = Some(CalendarWindow::new(
+                period, day, calendar, product, instrument,
+            )?);
+        }
+        let window = self
+            .calendar_window
+            .as_ref()
+            .unwrap()
+            .window(observation.session, observation.timestamp)?;
+        let previous = self
+            .calendar_progress
+            .replace((window.end, window.elapsed))
+            .filter(|&(end, _)| end == window.end);
+        let lost_coverage = match previous {
+            Some((_, elapsed)) => window.elapsed.saturating_sub(elapsed) > MAX_SNAPSHOT_GAP,
+            None => window.elapsed >= SECOND,
+        };
+        if lost_coverage {
+            self.incomplete = Some(window.end);
+            self.windows.remove(&window.end);
+        }
+        self.ingest_window(observation, window, true);
+        Ok(())
     }
 
     fn ingest_window(&mut self, observation: Observation, window: Window, calendar_window: bool) {
@@ -141,6 +205,8 @@ impl BarSeries {
             session,
             timestamp,
             activity,
+            opening_auction,
+            day_extrema,
         } = observation;
         let Window {
             start,
@@ -153,7 +219,11 @@ impl BarSeries {
                     self.reference = Some((session.trading_day, price))
                 }
                 Activity::Rebase => self.reference = None,
-                Activity::NoTrade => {}
+                Activity::NoTrade => {
+                    if let Some(trade) = opening_auction {
+                        self.reference = Some((session.trading_day, trade.price));
+                    }
+                }
             }
         }
         if end <= self.closed_through {
@@ -178,6 +248,13 @@ impl BarSeries {
         }
         if self.incomplete == Some(end) {
             return;
+        }
+        if let Some(trade) = opening_auction {
+            self.windows.entry(end).or_insert_with(|| {
+                let mut opening = Ohlcv::new(trade.price, timestamp, elapsed);
+                opening.volume = trade.quantity;
+                opening
+            });
         }
         if let Some(window) = self.windows.get_mut(&end) {
             window.last_observation = timestamp;
@@ -209,6 +286,21 @@ impl BarSeries {
             }
             Activity::Rebase => {}
         }
+        if matches!(self.period, BarPeriod::Calendar(_))
+            && let Some((low, high)) = day_extrema
+            && let Some(window) = self.windows.get_mut(&end)
+            && window.volume > 0
+        {
+            let previous = window.day_extrema.replace((session.trading_day, low, high));
+            // Commit each business day's latest valid range once. A later
+            // snapshot may correct an earlier range within the same day.
+            if let Some((previous_day, previous_low, previous_high)) = previous
+                && previous_day != session.trading_day
+            {
+                window.low = window.low.min(previous_low);
+                window.high = window.high.max(previous_high);
+            }
+        }
     }
 
     pub(super) fn close(
@@ -231,11 +323,16 @@ impl BarSeries {
             );
             return Ok(None);
         }
+        let (low, high) = window
+            .day_extrema
+            .map_or((window.low, window.high), |(_, low, high)| {
+                (window.low.min(low), window.high.max(high))
+            });
         Ok(Some(Bar::new_checked(
             self.bar_type,
             window.open,
-            window.high,
-            window.low,
+            high,
+            low,
             window.close,
             Quantity::from_decimal_dp(window.volume.into(), instrument.size_precision)?,
             end.into(),
@@ -254,6 +351,7 @@ impl Ohlcv {
             volume: 0,
             last_observation: timestamp,
             last_elapsed: elapsed,
+            day_extrema: None,
         }
     }
 }

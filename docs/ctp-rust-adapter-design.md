@@ -128,7 +128,7 @@ nautilus_ctp/
 
 | 能力 | 范围与验收 |
 |---|---|
-| 合约与行情 | 六所期货，以实际 Trader 合约定义为准。每个行情客户端加载一个合约并消费标准 `QuoteTick`。市场阶段、交易日上下文和 External Bar 分别验收。快照有累计量与最新价，逐笔成交流需有独立证据。 |
+| 合约与行情 | 六所期货，以实际 Trader 合约定义为准。每个行情客户端加载一个合约，支持标准 `QuoteTick` 和基于快照成交增量的 `TradeTick`。市场阶段、交易日上下文和 External Bar 分别验收。 |
 | 执行 | 账户初始化可配置目标交易所。交易纵向链路先验 SHFE 的限价 Day、开仓、显式平今和平昨、单笔撤单及双策略与手工单归属。其他交易所的交易规则逐所验收。部分成交、排队余量和撤余需要真实柜台样本。 |
 | 环境 | LocalCTP 用于受控 SDK 测试，TTS 与 SimNow 用于分别验收模拟前置。SDK 版本延续分构建的约束。各前置的平昨回报码、交易日、回放和结算资料可查性单独记录。 |
 | 对账与费用 | 启动及恢复覆盖委托、成交、持仓、账户。实收费用按交易身份匹配。晚到费用的 Nautilus 原生汇总修正保持开放。其他交易所、多账户、期权、组合及附加订单类型继续按能力目录追踪。 |
@@ -153,7 +153,7 @@ nautilus_ctp/
 | 对账、风控与持久化 | LiveNode 的对账流程，标准 `OrderStatusReport`、`FillReport`、`PositionStatusReport`、`ExecutionMassStatus`。风险检查、核心缓存、账户和仓位由原生引擎维护。核心持久化沿现有 Nautilus 接口和经验证的后端。 | 发起 CTP 查询，核对 Query RequestID、结束标记、错误和会话代次；管理恢复期新单门槛。按实际需要保存核心报告无法表达的 CTP 原委托关联、结算依据及场所状态。 |
 | 持仓、开平和清仓 | Nautilus `Order`、`Position`、HEDGING OMS、`RiskEngine` 和标准委托入口承载策略命令及策略仓位。 | 维护多空 × 今昨 × 冻结的柜台可平量，映射显式开平、检查价位网格及涨跌停。账户级清仓需要按 CTP 可平量拆为标准子单；通用 `close_all_positions()` 无法给出平今/平昨桶。 |
 | 资金与费用 | `AccountState`、`AccountBalance`、`MarginBalance`、`Portfolio` 和 `OrderFilled.commission`。按公开对账契约评估 `requires_authoritative_fills` 和 `calculate_commission`，分别控制推断成交与费用计算。 | 解释资金、浮盈亏及冻结字段，处理费率套用、估算与实收、结算明细匹配。晚到修正须有引擎消费入口或已验证的重建路径。 |
-| 行情、竞价与 K 线 | `FuturesContract`、`QuoteTick`、`InstrumentStatus`、`Bar`、`DataEngine`、标准订阅和请求。输入语义满足条件时优先用原生 aggregator。定时使用 Nautilus 时钟和对齐机制，`CalendarSchedule` 提供通用日历间隔。 | 维护交易所业务日、夜盘、节假日、休市和集合竞价规则。快照累计量的重定基、缺口及成交口径窗口由 CTP 边界处理。严格成交 K 线继续用标准 External Bar 验收，逐笔成交只在有真实逐笔证据时发布。 |
+| 行情、竞价与 K 线 | `FuturesContract`、`QuoteTick`、`TradeTick`、`InstrumentStatus`、`Bar`、`DataEngine`、标准订阅和请求。输入语义满足条件时优先用原生 aggregator。定时使用 Nautilus 时钟和对齐机制，`CalendarSchedule` 提供通用日历间隔。 | 维护交易所业务日、夜盘、节假日、休市和集合竞价规则。快照累计量的重定基、缺口及成交口径窗口由 CTP 边界处理。成交增量通过标准 `TradeTick` 发布，严格成交 K 线继续使用标准 External Bar。 |
 | 测试与回放 | `DataTester`、`ExecTester`、`LiveNode`、`BacktestEngine` 和确定性时钟、任务入口。 | 提供脱敏原始回报、CTP 故障注入、柜台状态断言及业务日独立预期。 |
 
 ## 开发顺序与证据
@@ -189,9 +189,13 @@ nautilus_ctp/
 
 根包已经实现只读 SDK 会话、合约查询、行情订阅、标准客户端工厂，以及执行客户端的 CNY 账户初始化。适配器在 `ctp_api/` 内访问绑定。行情与执行通过 `LiveNode` 交付标准事件。TTS 和 SimNow 第一套实测均验证策略收到 `rb2701.SHFE` 报价前已看到合约，且 Nautilus 缓存可读取已初始化的账户。
 
-SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅。周期由 Nautilus `BarSpecification` 的单位与步长计算。当前接受 `BarSpecification` 支持的 `MINUTE` 与 `HOUR` 周期。三者的常规夜盘均为 21:00–23:00，日盘采用同一组连续交易时段。交易时段、累计量增量和窗口聚合分别维护。原生 MD 快照只做一次时间校验与成交增量计算，所有已订阅周期消费同一份结果。各周期独立订阅和退订，与报价共用原生 MD 订阅。[上期所交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/)
+`subscribe_trades` 和 `unsubscribe_trades` 与报价、K 线独立控制，三者共用该合约的一个原生 CTP 行情订阅。`TradeTick` 需要交易日历覆盖该合约对应的品种和时段。时间、价格和累计量校验通过后，每个可确认的正增量发布一次，价格取当前快照的 `LastPrice`，数量取两次快照的累计量差，`ts_event` 保留 CTP 快照时间，`ts_init` 取接收时间。一个增量可能包含多笔交易，`AggressorSide` 为 `NoAggressor`，`TradeId` 由快照时间和累计量生成，在合约内使用。首帧、重定基、缺口和已处理的成交量跳过。现有开盘竞价基线仅用于 Bar 计算。
 
-K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际交易时间，休市后接着累计，实际收盘时保留不足一个周期的最后一根。窗口结束后预留 2 秒收线缓冲，Bar 事件时间为窗口结束时刻。普通边界增量归下一根，交易段结束时刻的已归属快照计入前一段的最后窗口。竞价成交暂留在连续交易序列之外，合格的竞价快照可提供开盘累计量基线。覆盖不完整的窗口暂不发布。旧的逐连续段聚合仅用于历史样本回归。日历加载、分钟和小时聚合的当前规格见 [CTP K 线聚合规则](ctp-bar-aggregation.md)。秒级及交易日级周期和单独的竞价柱仍待实现。
+`node_data_tester` 在已有只读行情设置上增加 `CTP_TEST_TRADE=1` 和 `CTP_CALENDAR_DIR=config/calendar`，可通过策略的 `on_trade` 回调观察主合约的 `TradeTick`。
+
+SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅。周期由 Nautilus `BarSpecification` 的单位与步长计算。当前接受 `MINUTE`、`HOUR`、`DAY` 和 `WEEK` 周期。三者的常规夜盘均为 21:00–23:00，日盘采用同一组连续交易时段。交易时段、累计量增量和窗口聚合分别维护。原生 MD 快照只做一次时间校验与成交增量计算，所有已订阅周期消费同一份结果。各周期独立订阅和退订，与报价和成交增量共用原生 MD 订阅。[上期所交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/)
+
+K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际交易时间，休市后接着累计，实际收盘时保留不足一个周期的最后一根。窗口结束后预留 2 秒收线缓冲，Bar 事件时间为窗口结束时刻。普通边界增量归下一根，交易段结束时刻的已归属快照计入前一段的最后窗口。竞价成交暂留在连续交易序列之外，合格的竞价快照可提供开盘累计量基线。覆盖不完整的窗口暂不发布。旧的逐连续段聚合仅用于历史样本回归。秒级周期和独立竞价柱仍待实现。[CTP K 线聚合规则](ctp-bar-aggregation.md)
 
 TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
 
@@ -219,7 +223,7 @@ cargo run --locked --offline --features ctp-tts --example node_data_tester
 
 同一 SHFE 执行账户涉及多个合约时，可用逗号分隔的 `CTP_EXTRA_INSTRUMENTS` 为示例加载额外的同交易所合约。示例按合约指定行情客户端，所有合约共用该交易所的执行账户。设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
 
-在连续交易时段设置 `CTP_TEST_BAR=1`、`CTP_CALENDAR_DIR` 和 `CTP_CALENDAR_ENVIRONMENT` 后运行示例，策略经标准订阅打印主合约的收线时间和 OHLCV。测试前置使用发布到独立目录的仿真日历。设置 `CTP_TEST_BAR=all` 可观察配置中的全部受支持合约，例如主合约为 `rb2701.SHFE`，额外合约为 `hc2701.SHFE,bu2701.SHFE`。可用 `CTP_TEST_BAR_PERIODS=1-MINUTE,3-MINUTE,15-MINUTE,1-HOUR` 同时订阅多个周期，默认只订阅 1 分钟。下列命令重放旧口径的 SimNow 实收样本。
+在连续交易时段设置 `CTP_TEST_BAR=1` 和 `CTP_CALENDAR_DIR` 后运行示例，策略经标准订阅打印主合约的收线时间和 OHLCV。测试前置使用独立目录下的仿真日历 TOML。设置 `CTP_TEST_BAR=all` 可观察配置中的全部受支持合约，例如主合约为 `rb2701.SHFE`，额外合约为 `hc2701.SHFE,bu2701.SHFE`。可用 `CTP_TEST_BAR_PERIODS=1-MINUTE,3-MINUTE,15-MINUTE,1-HOUR,2-DAY,1-WEEK` 同时订阅多个周期，默认只订阅 1 分钟。下列命令重放旧口径的 SimNow 实收样本。
 
 ```sh
 CTP_BAR_REPLAY=target/validation/ctp-060-strict-full-tail-spec.json \
@@ -239,6 +243,8 @@ SimNow 螺纹钢夜盘开盘实收回放从 20:59 原始竞价快照取得 7,207
 | 非空账户启动与重连 | 受控样本复跑日志见 `target/validation/ctp-nonempty-tts-trader-fills-verified.log` 和 `target/validation/ctp-nonempty-simnow-trader-fills-verified.log`。两套构建的缺费用对照均返回启动错误。 |
 | 非空账户恢复被拒绝 | TTS 和 SimNow 的受控 Trader 分别在重连后返回一笔新增挂单，以及在查询过程中推送一条与快照相同的私有成交回报。两个场景均保持执行连接不可用，Nautilus 未收到新的账户状态或对账报告。行情继续，策略从缓存仍读到原委托、原成交、净空 1 手和 3.18 元费用。日志为 `target/validation/ctp-recovery-*-trader-fills-*.log`。 |
 | 跨交易日对账 | 确定性测试覆盖当日无委托和成交时恢复昨仓、平昨后在空交易日恢复两笔历史成交，以及拒绝标记为不完整的历史。受控 Trader 场景 `trader-fills-stale-day` 验证登录日与查询交易日不一致时拒绝启动。 |
+| 昨仓启动与重连 | `trader-fills-overnight` 使用合成的前日结算历史，受控 Trader 在翌日只返回昨空 1 手。TTS 和 SimNow 的策略在启动及重连后核对同一委托号和成交号、成交价 3179 元与手续费 3.18 元。移除历史或历史成交的费用字段均导致启动失败。日志为 `target/validation/ctp-*-trader-fills-overnight*.log`。SimNow 第一套的原生只读复查仍为空账户。 |
+| 多合约执行恢复 | `trader-fills-multi` 使用本地受控 MD 与 Trader，通过 TTS 和 SimNow 各自的 SDK ABI 回放三个 SHFE 合约、四笔成交。启动及重连后逐笔核对柜台委托号、成交号、价格、数量和费用。螺纹钢的两笔成交均保留，多 2 手、费用合计 6.03 元。移除沥青成交的单笔手续费后，`trader-fills-multi-no-fee` 验证整份启动对账被拒绝。日志为 `target/validation/ctp-*-trader-fills-multi*-offline.log`。 |
 | 超时与退出 | 持续流控和超时取消使用虚拟时间验证。原生测试覆盖重连登录超时、MD 订阅确认超时、启动查询回报超时及节点停止。SimNow 6.7.13 连续 20 次正常启停。 |
 
 OpenCTP 6.7.11 的原生故障栈曾出现在断线后的 `CServerConnector::AsyncConnect` 和 Trader 的 Boost.Asio `scheduler_operation::destroy`。当前实现先退避，再释放旧句柄。释放前尽量留出 250 毫秒的无回调时间，等待上限为 500 毫秒。该保护只用于 TTS 构建。短周期启停压力测试仍在连续 31 次正常后观察到一次原生 SIGSEGV，发生在 `LiveNode` 记录事件循环停止之后。完整退出稳定性尚未通过，兼容措施不能作为在线执行的放行依据。可用 `tts-front-faults.py shutdown-loop` 重复该场景。

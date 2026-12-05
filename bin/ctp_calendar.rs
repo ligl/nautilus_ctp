@@ -1,142 +1,131 @@
-//! Calendar publication service and offline maintenance commands.
+//! Validate and inspect local CTP trading calendar files.
 
-use std::{
-    path::{Path, PathBuf},
-    thread,
-    time::Duration,
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use jiff::{Timestamp, civil::Date};
+use nautilus_core::UnixNanos;
+use nautilus_ctp::{
+    calendar::{TradingCalendar, TradingSession},
+    exchange::CtpExchange,
 };
 
-use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
-use jiff::{Span, Timestamp, civil::Date};
-use nautilus_core::datetime::get_timezone;
-use nautilus_ctp::calendar;
-
-/// Publish and inspect CTP trading calendars.
+/// Validate and query compiled plans from a local trading calendar directory.
 #[derive(Parser)]
-struct Cli {
+struct Args {
+    /// Root directory containing exchange subdirectories.
+    #[arg(long)]
+    root: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Validate the calendar input files.
-    Check(InputFiles),
-    /// Compare the input calendar with the active version.
-    Diff(Publication),
-    /// Publish a calendar version from the input files.
-    Publish(Publication),
-    /// Watch the input files and publish valid changes.
-    Serve(Publication),
-    /// Activate an existing calendar version.
-    Activate { directory: PathBuf, version: String },
-    /// Show the active trading segments for a contract and trading day.
-    Show {
-        directory: PathBuf,
-        exchange: String,
-        symbol: String,
-        #[arg(value_name = "YYYY-MM-DD")]
+    /// Validate all calendar files and optionally check natural-date coverage for a product.
+    Check {
+        /// Product coverage to validate, given as EXCHANGE PRODUCT START END.
+        #[arg(long, value_names = ["EXCHANGE", "PRODUCT", "START", "END"], num_args = 4)]
+        coverage: Option<Vec<String>>,
+    },
+    /// List exchange trading dates in a closed date range.
+    Days {
+        exchange: CtpExchange,
+        start: Date,
+        end: Date,
+    },
+    /// Show the full planned phases for one product and trading date.
+    Sessions {
+        exchange: CtpExchange,
+        product: String,
         day: Date,
+    },
+    /// Find the planned phase at an absolute timestamp, or its nearest neighbor.
+    At {
+        exchange: CtpExchange,
+        product: String,
+        /// Absolute timestamp with an explicit UTC offset, for example 2026-12-04T21:30:00+08:00.
+        timestamp: Timestamp,
+        /// Search backward for a phase ending at or before the timestamp.
+        #[arg(long, conflicts_with = "next")]
+        previous: bool,
+        /// Search forward for a phase starting strictly after the timestamp.
+        #[arg(long)]
+        next: bool,
     },
 }
 
-#[derive(Args)]
-struct InputFiles {
-    /// Base calendar TOML file.
-    #[arg(value_name = "BASE_TOML")]
-    base: PathBuf,
-    /// Manual overrides TOML file.
-    #[arg(value_name = "OVERRIDES_TOML")]
-    overrides: PathBuf,
-}
-
-#[derive(Args)]
-struct Publication {
-    #[command(flatten)]
-    input: InputFiles,
-    /// Directory containing published calendar versions.
-    directory: PathBuf,
-}
-
-fn main() -> Result<()> {
-    match Cli::parse().command {
-        Command::Check(InputFiles { base, overrides }) => {
-            calendar::compile(&base, &overrides)?;
-            println!("calendar inputs are valid");
-        }
-        Command::Publish(Publication { input, directory }) => {
-            let calendar = calendar::compile(&input.base, &input.overrides)?;
-            println!("{}", calendar::publish(&directory, &calendar)?);
-        }
-        Command::Serve(Publication { input, directory }) => {
-            serve(&input.base, &input.overrides, &directory);
-        }
-        Command::Diff(Publication { input, directory }) => {
-            let candidate = calendar::compile(&input.base, &input.overrides)?;
-            let active = calendar::load_active(&directory)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "before_coverage": [active.calendar.covered_from(), active.calendar.covered_through()],
-                    "after_coverage": [candidate.covered_from(), candidate.covered_through()],
-                    "schedules": candidate.changes_since(&active.calendar)?,
-                }))?
-            );
-        }
-        Command::Activate { directory, version } => {
-            calendar::activate(&directory, &version)?;
-            println!("{version}");
-        }
-        Command::Show {
-            directory,
-            exchange,
-            symbol,
-            day,
-        } => {
-            let active = calendar::load_active(&directory)?;
-            let segments = active.calendar.segments(&exchange, &symbol, day)?;
-            println!("{} {}", active.version, serde_json::to_string(segments)?);
-        }
-    }
+fn print_session(session: &TradingSession) -> Result<()> {
+    let start = Timestamp::from_nanosecond(i128::from(session.start.as_u64()))?;
+    let end = Timestamp::from_nanosecond(i128::from(session.end.as_u64()))?;
+    println!(
+        "{}\t{start}\t{end}\t{:?}",
+        session.trading_day, session.phase
+    );
     Ok(())
 }
 
-fn serve(base: &Path, overrides: &Path, directory: &Path) {
-    let mut reported = None;
-    let mut warned_coverage = None;
-    loop {
-        let result = (|| -> Result<_> {
-            let candidate = calendar::compile(base, overrides)?;
-            let version = calendar::publish_if_changed(directory, &candidate)?;
-            let coverage = calendar::load_active(directory)?.calendar.covered_through();
-            let today = Timestamp::now()
-                .to_zoned(get_timezone("Asia/Shanghai")?)
-                .date();
-            if coverage <= today.checked_add(Span::new().days(30))? {
-                if warned_coverage != Some((today, coverage)) {
-                    eprintln!("active CTP calendar coverage ends {coverage} (local date {today})");
-                    warned_coverage = Some((today, coverage));
-                }
-            } else {
-                warned_coverage = None;
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let calendar = TradingCalendar::load(&args.root)?;
+    let exchange = |exchange| {
+        calendar
+            .exchange(exchange)
+            .with_context(|| format!("no calendar files for {exchange}"))
+    };
+
+    match args.command {
+        Command::Check { coverage } => {
+            if let Some(values) = coverage {
+                exchange(values[0].parse()?)?.validate_coverage(
+                    &values[1],
+                    values[2].parse()?,
+                    values[3].parse()?,
+                )?;
             }
-            Ok(version)
-        })();
-        match result {
-            Ok(Some(version)) => {
-                println!("published calendar {version}");
-                reported = None;
-            }
-            Ok(None) => reported = None,
-            Err(error) => {
-                let message = format!("{error:#}");
-                if reported.as_ref() != Some(&message) {
-                    eprintln!("calendar publication failed: {message}");
-                    reported = Some(message);
-                }
+            println!("calendar files are valid");
+        }
+        Command::Days {
+            exchange: venue,
+            start,
+            end,
+        } => {
+            for day in exchange(venue)?.trading_days(start, end)? {
+                println!("{day}");
             }
         }
-        thread::sleep(Duration::from_secs(5));
+        Command::Sessions {
+            exchange: venue,
+            product,
+            day,
+        } => {
+            for session in exchange(venue)?.sessions(&product, day)? {
+                print_session(session)?;
+            }
+        }
+        Command::At {
+            exchange: venue,
+            product,
+            timestamp,
+            previous,
+            next,
+        } => {
+            let calendar = exchange(venue)?;
+            let timestamp = UnixNanos::from(u64::try_from(timestamp.as_nanosecond())?);
+            let phase = if previous {
+                Some(calendar.previous_session(&product, timestamp)?)
+            } else if next {
+                Some(calendar.next_session(&product, timestamp)?)
+            } else {
+                calendar.session_at(&product, timestamp)?
+            };
+            if let Some(phase) = phase {
+                print_session(phase)?;
+            } else {
+                println!("closed");
+            }
+        }
     }
+    Ok(())
 }

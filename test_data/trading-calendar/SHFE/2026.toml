@@ -1,0 +1,13 @@
+# Synthetic fixture for adapter and CLI tests.
+schema_version = 1
+exchange = "SHFE"
+coverage_start = 2026-09-30
+coverage_end = 2026-10-13
+
+days = [
+    { date = 2026-09-30 },
+    { date = 2026-10-08 },
+    { date = 2026-10-09, night = 2026-10-08 },
+    { date = 2026-10-12, night = 2026-10-09 },
+    { date = 2026-10-13, night = 2026-10-12 },
+]

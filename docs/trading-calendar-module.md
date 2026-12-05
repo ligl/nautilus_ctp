@@ -1,6 +1,6 @@
 # Trading Calendar 模块设计
 
-状态：已确认设计，待编码及实测。从零实现，不以旧 Calendar 的接口、格式、发布机制或兼容性为约束。文件契约见 [Trading Calendar 文件格式](trading-calendar-format.md)。
+状态：核心查询及 Adapter 接入已实现，生产数据和性能仍待验收。从零实现，不以旧 Calendar 的接口、格式、发布机制或兼容性为约束。文件契约见 [Trading Calendar 文件格式](trading-calendar-format.md)。
 
 ## 定位与工程原则
 
@@ -118,6 +118,8 @@ TradingPhase 保留独立枚举，不复用 Nautilus MarketStatusAction。固定
 
 基准规模：1年20品种、5年50品种、10年100品种、30年100品种。比较自然日直接索引与共享时段有序二分索引；线性参考仅作正确性基准。测量连续、随机、多品种交替、长假前后搜索、名称查找、零分配、常驻及峰值内存、初始化耗时、查询吞吐及延迟、Adapter 整体影响。优先复用现有基准工具，不增加生产依赖。内存估算不是实测。
 
+合成性能对比可用 `cargo test --test calendar_performance -- --ignored --nocapture` 重跑。它比较三个查询负载，在已验证覆盖范围内使用二分索引，并在计时前逐条核对两种方案的结果。生产延迟、内存、并发和 Adapter 整体吞吐另行验收。
+
 ## 实施范围及剩余核验
 
-候选组织 calendar/{mod.rs,format.rs,compile.rs,calendar.rs,error.rs,tests/}，不新增 Manager/Provider/Resolver 等抽象。当前仅设计，不代表代码或生产日历已完成。六所完整历史规则、合约限制、与 Nautilus 公共类型及新 Adapter 消费者的衔接、最终 Rust API、性能仍需核验。不审查旧 Calendar 迁移兼容性。动态热更新、累计交易时间双向转换及完整品种索引去重推迟至明确需求或实测收益出现。
+实现位于 `src/calendar/`，集成测试位于 `tests/calendar.rs`。上层启动时加载 TOML 文件，通过 `CtpDataClientConfig.calendar` 向跨线程的行情任务共享实例。六所完整历史规则、合约限制、与 Nautilus 公共类型及新 Adapter 消费者的衔接、最终 Rust API、性能仍需核验。不审查旧 Calendar 迁移兼容性。动态热更新、累计交易时间双向转换及完整品种索引去重推迟至明确需求或实测收益出现。

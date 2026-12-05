@@ -1,0 +1,24 @@
+# SHFE RB, HC and BU product schedules. Source and maintenance notes in sources.md.
+schema_version = 1
+exchange = "SHFE"
+timezone = "Asia/Shanghai"
+
+[schedules.COMMODITY_2300]
+day = [
+    { start = 08:55:00, end = 08:59:00, phase = "auction_ordering" },
+    { start = 08:59:00, end = 09:00:00, phase = "auction_matching" },
+    { start = 09:00:00, end = 10:15:00, phase = "continuous" },
+    { start = 10:30:00, end = 11:30:00, phase = "continuous" },
+    { start = 13:30:00, end = 15:00:00, phase = "continuous" },
+]
+night = [
+    { start = 20:55:00, end = 20:59:00, phase = "auction_ordering" },
+    { start = 20:59:00, end = 21:00:00, phase = "auction_matching" },
+    { start = 21:00:00, end = 23:00:00, phase = "continuous" },
+]
+
+[[assignments]]
+schedule = "COMMODITY_2300"
+products = ["RB", "HC", "BU"]
+valid_from = 2026-01-01
+valid_until = 2027-01-01

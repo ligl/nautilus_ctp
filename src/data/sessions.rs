@@ -1,13 +1,12 @@
-//! Convert published calendar segments into runtime session boundaries and trading-time windows.
+//! Apply CTP bar aggregation policy to compiled planned trading phases.
 
-use anyhow::Result;
 #[cfg(test)]
-use anyhow::{Context, ensure};
-use jiff::civil::{Date, DateTime};
-use nautilus_core::datetime::{get_timezone, try_datetime_to_unix_nanos};
-use nautilus_model::identifiers::InstrumentId;
+use anyhow::{Context, Result, ensure};
+use jiff::civil::Date;
+#[cfg(test)]
+use jiff::civil::DateTime;
 
-use crate::calendar::Calendar;
+use crate::calendar::{TradingPhase, TradingSession};
 
 pub(super) const SECOND: u64 = 1_000_000_000;
 pub(super) const MINUTE: u64 = 60 * SECOND;
@@ -73,7 +72,6 @@ pub(super) struct TradingDay {
 
 struct TradingSegment {
     session: Session,
-    auction_start: u64,
     offset: u64,
 }
 
@@ -85,41 +83,39 @@ pub(super) struct Window {
 }
 
 impl TradingDay {
-    pub fn new(calendar: &Calendar, instrument: InstrumentId, day: Date) -> Result<Self> {
-        let segments =
-            calendar.segments(instrument.venue.as_str(), instrument.symbol.as_str(), day)?;
-        let timezone = get_timezone("Asia/Shanghai")?;
-        let timestamp = |local: DateTime| -> Result<u64> {
-            Ok(try_datetime_to_unix_nanos(local.to_zoned(timezone.clone())?.timestamp())?.as_u64())
-        };
+    pub fn new(sessions: &[TradingSession]) -> Self {
         let mut duration = 0;
-        let mut plan = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let start = timestamp(segment.start)?;
-            let end = timestamp(segment.end)?;
-            plan.push(TradingSegment {
-                session: Session {
-                    start,
-                    end,
-                    trading_day: day,
-                },
-                auction_start: timestamp(segment.opens_at())?,
-                offset: duration,
-            });
-            duration += end - start;
-        }
-        Ok(Self {
-            segments: plan,
-            duration,
-        })
+        let segments = sessions
+            .iter()
+            .filter(|phase| phase.is_continuous())
+            .map(|phase| {
+                let session = Session {
+                    start: phase.start.as_u64(),
+                    end: phase.end.as_u64(),
+                    trading_day: phase.trading_day,
+                };
+                let segment = TradingSegment {
+                    session,
+                    offset: duration,
+                };
+                duration += session.end - session.start;
+                segment
+            })
+            .collect();
+        Self { segments, duration }
     }
 
-    /// Translate the segment index returned by the published calendar.
-    pub fn segment(&self, index: usize, timestamp: u64) -> Option<(Session, bool)> {
+    pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(Session, bool)> {
+        let (start, auction) = match phase.phase {
+            TradingPhase::Continuous => (phase.start, false),
+            TradingPhase::AuctionMatching => (phase.end, true),
+            _ => return None,
+        };
         self.segments
-            .get(index)
-            .filter(|segment| (segment.auction_start..=segment.session.end).contains(&timestamp))
-            .map(|segment| (segment.session, timestamp < segment.session.start))
+            .iter()
+            .map(|segment| segment.session)
+            .find(|session| session.start == start.as_u64())
+            .map(|session| (session, auction))
     }
 
     pub fn adjacent(&self, previous: Session, current: Session) -> bool {
@@ -128,14 +124,28 @@ impl TradingDay {
             .any(|pair| pair[0].session == previous && pair[1].session == current)
     }
 
+    pub fn is_first(&self, session: Session) -> bool {
+        self.segments
+            .first()
+            .is_some_and(|first| first.session == session)
+    }
+
     pub fn window(&self, session: Session, timestamp: u64, width: u64) -> Option<Window> {
         let segment = self
             .segments
             .iter()
             .find(|segment| segment.session == session)?;
         let elapsed = segment.offset + (timestamp - session.start);
+        // SHFE half-second snapshots at ordinary minute boundaries carry the
+        // increment assigned to the following minute by the WH6 bar feed.
+        // Keep the snapshot time for continuity and the actual session close.
+        let half_second = SECOND / 2;
         let position = if timestamp == session.end {
             elapsed - 1
+        } else if timestamp % MINUTE == MINUTE - half_second
+            && session.end - timestamp > half_second
+        {
+            elapsed + half_second
         } else {
             elapsed
         };
@@ -158,24 +168,4 @@ impl TradingDay {
             elapsed,
         })
     }
-}
-
-#[cfg(test)]
-pub(super) fn locate_in_calendar(
-    calendar: &Calendar,
-    instrument: InstrumentId,
-    local: DateTime,
-    trading_day: &str,
-) -> Result<Option<(Session, bool)>> {
-    let reported = Date::strptime("%Y%m%d", trading_day)?;
-    let Some((day, index)) =
-        calendar.segment_at(instrument.venue.as_str(), instrument.symbol.as_str(), local)?
-    else {
-        return Ok(None);
-    };
-    if day != reported {
-        return Ok(None);
-    }
-    let day = TradingDay::new(calendar, instrument, day)?;
-    Ok(day.segment(index, super::snapshot_timestamp(local)?.as_u64()))
 }

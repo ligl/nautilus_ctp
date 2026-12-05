@@ -1040,6 +1040,7 @@ fn order_experiment(mode: &str) -> bool {
             | "--rollover-resume"
             | "--multi-rollover-open"
             | "--multi-rollover-resume"
+            | "--multi-reserve-open"
     )
 }
 

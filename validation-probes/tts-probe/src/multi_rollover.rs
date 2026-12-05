@@ -90,8 +90,8 @@ fn bump_ref(test: &mut Test<'_>, snapshot: &Snapshot) {
     }
 }
 
-fn prepare(test: &mut Test<'_>) -> Result<()> {
-    for (idx, symbol) in PRODUCTS.into_iter().enumerate() {
+fn prepare(test: &mut Test<'_>, products: &[&str]) -> Result<()> {
+    for (idx, &symbol) in products.iter().enumerate() {
         let mut req = CThostFtdcQryInstrumentField::default();
         put(&mut req.InstrumentID, symbol, "test instrument")?;
         let id = 200 + i32::try_from(idx)?;
@@ -144,12 +144,12 @@ fn submit(
     test: &mut Test<'_>,
     dir: &Path,
     id: i32,
-    index: usize,
+    symbol: &'static str,
     side: u8,
     offset: u8,
     passive: bool,
 ) -> Result<Value> {
-    test.symbol = PRODUCTS[index];
+    test.symbol = symbol;
     let quote = current_quote(test)?;
     let (bid, ask) = (price(&quote, "BidPrice1")?, price(&quote, "AskPrice1")?);
     let (lower, upper) = (
@@ -225,6 +225,103 @@ fn unique_fill(snapshot: &Snapshot, order: &Value) -> Result<Value> {
     Ok((*fill).clone())
 }
 
+pub(super) fn open_reserves(test: &mut Test<'_>, dir: &Path) -> Result<()> {
+    ensure!(
+        ENVIRONMENT == "simnow-first",
+        "Reserves require SimNow first"
+    );
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("run.lock"))?;
+    lock.try_lock().context("Reserve opening already running")?;
+    ensure!(
+        !dir.join("start.json").exists(),
+        "Reserve opening already attempted; reconcile its original orders before proceeding"
+    );
+    let before = test.complete_snapshot(40, |_| Ok(()))?;
+    ensure!(
+        before
+            .positions
+            .iter()
+            .all(|row| row["Position"] == 0 && row["LongFrozen"] == 0 && row["ShortFrozen"] == 0)
+            && before.details.iter().all(|row| row["Volume"] == 0)
+            && before.orders.is_empty()
+            && before.trades.is_empty(),
+        "Reserve opening requires a clean SimNow account and trading day"
+    );
+    let products = [SYMBOL, HOT, "bu2701"];
+    let legs = [
+        (SYMBOL, b'0'),
+        (HOT, b'1'),
+        ("bu2701", b'0'),
+        (SYMBOL, b'0'),
+    ];
+    prepare(test, &products)?;
+    for symbol in products {
+        test.symbol = symbol;
+        current_quote(test)?;
+    }
+    let day = test.session["TradingDay"].clone();
+    publish_checkpoint(
+        dir,
+        "start.json",
+        &json!({"environment":ENVIRONMENT,"day":day,"products":products,"lots":legs.len()}),
+    )?;
+    let mut orders = Vec::new();
+    for (index, (symbol, side)) in legs.into_iter().enumerate() {
+        let id = 50 + i32::try_from(index)?;
+        let order = submit(test, dir, id, symbol, side, b'0', false)?;
+        publish_checkpoint(dir, &format!("order-{id}.json"), &order)?;
+        orders.push(order);
+    }
+    let after = test.complete_snapshot(60, |_| Ok(()))?;
+    ensure!(
+        after.orders.len() == legs.len() && no_active(&after) && after.trades.len() == legs.len(),
+        "Reserve account has unexpected orders or trades"
+    );
+    let fills = orders
+        .iter()
+        .map(|order| unique_fill(&after, order))
+        .collect::<Result<Vec<_>>>()?;
+    for (symbol, direction, quantity) in [(SYMBOL, "2", 2), (HOT, "3", 1), ("bu2701", "2", 1)] {
+        let rows: Vec<_> = after
+            .positions
+            .iter()
+            .filter(|row| row["InstrumentID"] == symbol && row["Position"] != 0)
+            .collect();
+        ensure!(
+            matches!(rows.as_slice(), [row] if row["ExchangeID"] == EXCHANGE
+                && row["TradingDay"] == day && row["PosiDirection"] == direction
+                && row["HedgeFlag"] == "1" && row["PositionDate"] == "1"
+                && row["Position"] == quantity && row["TodayPosition"] == quantity
+                && row["LongFrozen"] == 0 && row["ShortFrozen"] == 0),
+            "Unexpected reserve inventory for {symbol}"
+        );
+    }
+    for fill in &fills {
+        ensure!(
+            after.details.iter().any(|row| {
+                row["InstrumentID"] == fill["InstrumentID"]
+                    && row["TradeID"] == fill["TradeID"]
+                    && row["Direction"] == fill["Direction"]
+                    && row["Volume"] == 1
+            }),
+            "Reserve fill is missing its one-lot position detail"
+        );
+    }
+    publish_checkpoint(
+        dir,
+        "carry.json",
+        &json!({"environment":ENVIRONMENT,"day":day,"opening_orders":orders,
+            "opening_fills":fills,"positions":after.positions,"details":after.details}),
+    )?;
+    println!("CTP_MULTI_RESERVE SEEDED");
+    Ok(())
+}
+
 fn open(test: &mut Test<'_>, dir: &Path) -> Result<()> {
     if dir.join("carry.json").exists() {
         verify_environment(&serde_json::from_slice(&fs::read(dir.join("carry.json"))?)?)?;
@@ -241,7 +338,7 @@ fn open(test: &mut Test<'_>, dir: &Path) -> Result<()> {
         "Opening requires a flat test account without active orders"
     );
     bump_ref(test, &before);
-    prepare(test)?;
+    prepare(test, &PRODUCTS)?;
     if ENVIRONMENT == "simnow-first" {
         for symbol in PRODUCTS {
             test.symbol = symbol;
@@ -253,10 +350,10 @@ fn open(test: &mut Test<'_>, dir: &Path) -> Result<()> {
         "start.json",
         &json!({"environment":ENVIRONMENT,"day":test.session["TradingDay"],"products":PRODUCTS}),
     )?;
-    let rb = submit(test, dir, 50, 0, b'0', b'0', false)?;
-    let hc = submit(test, dir, 51, 1, b'1', b'0', false)?;
-    let rb_pending = submit(test, dir, 52, 0, b'0', b'0', true)?;
-    let hc_pending = submit(test, dir, 53, 1, b'0', b'3', true)?;
+    let rb = submit(test, dir, 50, SYMBOL, b'0', b'0', false)?;
+    let hc = submit(test, dir, 51, HOT, b'1', b'0', false)?;
+    let rb_pending = submit(test, dir, 52, SYMBOL, b'0', b'0', true)?;
+    let hc_pending = submit(test, dir, 53, HOT, b'0', b'3', true)?;
     let after = test.complete_snapshot(60, |_| Ok(()))?;
     finish_open(test, dir, &after, [rb, hc, rb_pending, hc_pending])
 }
@@ -415,7 +512,7 @@ fn resume(test: &mut Test<'_>, dir: &Path) -> Result<()> {
             json!({"original":known,"next_day":returned})
         })
         .collect();
-    prepare(test)?;
+    prepare(test, &PRODUCTS)?;
     bump_ref(test, &first);
     publish_checkpoint(
         dir,
@@ -445,8 +542,8 @@ fn resume(test: &mut Test<'_>, dir: &Path) -> Result<()> {
         no_active(&released) && inventory(&released, false)? == [[[0, 0], [1, 0]]; 2],
         "Old order cleanup did not leave the original unfrozen yesterday positions"
     );
-    let rb_today = submit(test, dir, 201, 0, b'0', b'0', false)?;
-    let hc_today = submit(test, dir, 202, 1, b'1', b'0', false)?;
+    let rb_today = submit(test, dir, 201, SYMBOL, b'0', b'0', false)?;
+    let hc_today = submit(test, dir, 202, HOT, b'1', b'0', false)?;
     let both = test.complete_snapshot(150, |_| Ok(()))?;
     ensure!(
         inventory(&both, false)? == [[[1, 0], [1, 0]]; 2] && no_active(&both),
@@ -468,7 +565,7 @@ fn resume(test: &mut Test<'_>, dir: &Path) -> Result<()> {
                 b'4'
             };
             let id = 210 + i32::try_from(trials.len())?;
-            let order = submit(test, dir, id, product, side, flag, false)?;
+            let order = submit(test, dir, id, PRODUCTS[product], side, flag, false)?;
             let batch =
                 test.complete_snapshot(160 + 10 * i32::try_from(trials.len())?, |_| Ok(()))?;
             let got = inventory(&batch, false)?;

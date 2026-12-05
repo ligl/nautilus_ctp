@@ -1,6 +1,6 @@
 # Trading Calendar 文件格式
 
-状态：已确认设计，待编码及验证，尚未完成六所历史规则核验；示例不是生产数据。与 [模块设计](trading-calendar-module.md) 配套。
+状态：Adapter 已实现格式加载与校验，尚未完成六所历史规则核验；示例不是生产数据。与 [模块设计](trading-calendar-module.md) 配套。
 
 ## 职责与组织
 
@@ -69,7 +69,7 @@ valid_until = 2027-01-01
 
 day 必填且非空，night 可选；day_without_night 可选，仅在品种当日没有计划夜盘且日盘安排不同于 day 时替代 day。没有该字段则使用 day。纯日盘类别不得定义 day_without_night。不保留 day_with_night。是否有夜盘由日期映射和类别共同决定。day 锚定交易日期，night 锚定夜盘自然日期。start_day_offset 和 end_day_offset 均默认 0；日盘仅允许 0，夜盘允许 0 或 1，独立凌晨时段两个端点均为 1。时段左闭右开，实际绝对时段必须有序且不重叠。phase 候选值 auction_ordering、auction_matching、continuous、cancel_only，表示计划阶段而非实时权限。
 
-assignments 按类别批量列出品种，valid_from 包含、valid_until 不包含，均为交易日期。每品种每已知交易日最多一个有效归属；缺失归属为未知。类别引用必须存在。历史规则变化新增类别并调整有效区间，不以新规则覆盖旧类别。常规类别包括商品纯日盘、夜盘至23:00/01:00/02:30、股指及国债期货等，完整历史清单待核实。
+assignments 按类别批量列出品种。使用大写 CTP ProductID（ASCII 字母及数字）。valid_from 包含、valid_until 不包含，均为交易日期。每品种每已知交易日最多一个有效归属；缺失归属为未知。类别引用必须存在。历史规则变化新增类别并调整有效区间，不以新规则覆盖旧类别。常规类别包括商品纯日盘、夜盘至23:00/01:00/02:30、股指及国债期货等，完整历史清单待核实。
 
 ## 完整性与跨文件合并
 
@@ -83,7 +83,7 @@ assignments 按类别批量列出品种，valid_from 包含、valid_until 不包
 
 ## 严格文件校验
 
-所有文件 DTO（年度、交易日、类别、时段、归属等）拒绝未知字段，避免拼写错误被解释为缺省事实；Serde 候选 deny_unknown_fields，实际 jiff/TOML 日期反序列化待验证。schema_version 必须受支持，exchange 与目录一致，覆盖起止均属于文件年度且有序，days 唯一递增且位于覆盖内。night 严格早于 date；同品种有效归属区间不得重叠，即使重叠处没有已知交易日。拒绝非法引用及索引溢出，不静默修复或默认补齐必要事实。
+所有文件 DTO（年度、交易日、类别、时段、归属等）拒绝未知字段，避免拼写错误被解释为缺省事实；实现使用 Serde 拒绝未知字段，并使用 TOML 原生本地日期和时间值。schema_version 必须受支持，exchange 与目录一致，覆盖起止均属于文件年度且有序，days 唯一递增且位于覆盖内。night 严格早于 date；同品种有效归属区间不得重叠，即使重叠处没有已知交易日。拒绝非法引用及索引溢出，不静默修复或默认补齐必要事实。
 
 ## 特殊安排及覆盖
 

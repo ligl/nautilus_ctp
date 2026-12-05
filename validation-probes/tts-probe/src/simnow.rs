@@ -112,12 +112,13 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     | "--yesterday-offset-control"
                     | "--multi-rollover-open"
                     | "--multi-rollover-resume"
+                    | "--multi-reserve-open"
             ) =>
         {
             (sdk, Some(local), mode)
         }
         _ => bail!(
-            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume>"
+            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
     let sdk_profile: SdkProfile = read_profile(sdk_path, "SimNow SDK 配置")?;
@@ -152,7 +153,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let ownership = mode == "--ownership-ordering-test";
             let multi = matches!(
                 mode.as_str(),
-                "--multi-rollover-open" | "--multi-rollover-resume"
+                "--multi-rollover-open" | "--multi-rollover-resume" | "--multi-reserve-open"
             );
             let (trader, md) = if multi || thin_night || ownership {
                 ("tcp://182.254.243.31:30001", "tcp://182.254.243.31:30011")

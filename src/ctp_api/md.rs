@@ -28,7 +28,10 @@ pub(crate) struct QuoteSnapshot {
     pub bid_volume: i32,
     pub ask_volume: i32,
     pub last_price: Option<Decimal>,
+    pub day_high: Option<Decimal>,
+    pub day_low: Option<Decimal>,
     pub volume: i32,
+    pub turnover: Option<Decimal>,
     pub received: UnixNanos,
 }
 
@@ -114,7 +117,10 @@ impl MdSpi for Callbacks {
                 bid_volume: quote.BidVolume1,
                 ask_volume: quote.AskVolume1,
                 last_price: sdk_decimal(quote.LastPrice),
+                day_high: sdk_decimal(quote.HighestPrice),
+                day_low: sdk_decimal(quote.LowestPrice),
                 volume: quote.Volume,
+                turnover: sdk_decimal(quote.Turnover),
             })));
         }
     }

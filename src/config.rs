@@ -1,6 +1,6 @@
 //! Configuration for the CTP data and execution clients.
 
-use std::{any::Any, path::PathBuf, time::Duration};
+use std::{any::Any, path::PathBuf, sync::Arc, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
 use nautilus_model::{
@@ -8,6 +8,8 @@ use nautilus_model::{
     reports::ExecutionMassStatus,
 };
 use rust_decimal::Decimal;
+
+use crate::calendar::TradingCalendar;
 
 pub use crate::common::credential::{CtpAuthentication, CtpCredentials};
 use crate::common::enums::CtpExchange;
@@ -29,15 +31,8 @@ pub struct CtpDataClientConfig {
     pub credentials: CtpCredentials,
     pub instrument_id: InstrumentId,
     pub connect_timeout: Duration,
-    /// Required for bar subscriptions. Quote subscriptions can run without a calendar.
-    pub calendar: Option<CtpCalendarConfig>,
-}
-
-/// Selects a calendar independently of the CTP SDK's production-mode flag.
-#[derive(Debug, Clone)]
-pub struct CtpCalendarConfig {
-    pub directory: PathBuf,
-    pub environment: crate::calendar::Environment,
+    /// Shared immutable calendar for MD workers. Required for trade and bar subscriptions.
+    pub calendar: Option<Arc<TradingCalendar>>,
 }
 
 impl ClientConfig for CtpDataClientConfig {

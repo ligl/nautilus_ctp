@@ -1116,6 +1116,9 @@ pub(super) fn run(
             mode == "--multi-rollover-open",
         );
     }
+    if mode == "--multi-reserve-open" {
+        return multi_rollover::open_reserves(&mut test, &rollover::directory()?);
+    }
     if mode == "--rollover-resume" {
         return rollover::resume(&mut test, &rollover::directory()?);
     }
