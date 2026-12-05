@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V1d（多账户、启动元数据与报告应用边界验证候选）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V2a（行情原生消费者反例及独立验证候选）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -853,6 +853,33 @@ done
 
 上述三个新用例、V1c 三场景及 V1b 修正统一待本地验证。当前 binary 共11种场景，不连接柜台。执行命令为 §10.1.4 的 build，将 for case 列表扩展为 route inflight accepted-stale accepted-reflected equity two-accounts two-accounts-low ambiguous-accounts metadata-ready late-definition mass-none。所有 JSON/退出状态及 git rev-parse HEAD 保留。前置 V0 SDK、V2 市场实收、V3 原生资金/订单、V4 耐久与恢复仍未完成；不开放生产重构。
 
+### 10.1.6 V2a 原生行情消费者反例（候选，未编译运行）
+
+复用 semantic-probe，新增 [market-consumers.rs](../validation-probes/semantic-probe/src/bin/market-consumers.rs)，直接调用锁定 Nautilus Cache 与公开 BarAggregator（不修改 live Core Cache，不依赖 SDK、无需新依赖）。验证的是标准类型及消费者行为，不是 DataEngine 事件交付、Adapter 的实现正确性或真实 CTP 字段口径。
+
+| 独立场景 | 输入与预期 |
+|---|---|
+| quote-last | 双边3100/3102先建立MID3101、LAST缺失；增加外部LAST Bar不产生Cache LAST；停止发布Quote保留旧报价；单边3100/0，20/0，Cache ASK=0、MID=1550且MID tick bar受污染；真实形状TradeTick LAST3100之后新报价3200/3202不刷新LAST |
+| trade-bars，等额反例 | 三个独立成交3099×1、3101×1、3100×1与折叠3100×3均量3、价量积9300、末价3100；3-TICK真实输入形成1根、折叠0根；3-VOLUME及9300-VALUE两者都形成1根，但真实OHLC=3099/3101/3099/3100、折叠全3100 |
+| trade-bars，不等额反例 | 3101×4、3100×1与3100×5，量5相同、价量积15504与15500；15504-VALUE仅前者触发Bar；价量积为Core算法的price×size，不宣称为CTP实际Turnover（还需乘数及原生口径实证） |
+| aggressor | NoAggressor 5手本身不触发1-TICK_IMBALANCE，随后真实形状Buy 1手触发且聚合量包含之前未知方向5手；未知方向不能解释为零成交，也不是有效主动成交方向 |
+
+源码：[QuoteTick](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/data/quote.rs#L70-L100)、[Cache::price](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L6907-L6974)、[BarAggregator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L65-L111)、[TickImbalance](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L565-L605)、[ValueBar](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L990-L1050)。[Portfolio::get_price](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L3238-L3292) 有零价/size及合约价格域保护与LAST/Bar fallback，而 [OrderEmulator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/order_emulator/emulator.rs#L1023-L1054) 直接写入报价和LAST。不能将某消费者保护推广到全部消费者。
+
+**可直接裁定的领域约束**：Snapshot-derived TradeTick 不是逐笔成交；即使量、末价、累计成交额一致，仍不证明区间成交路径、逐笔次数、主动方向或可成交流动性一致。普通 TradeTick 兼容投影只能在明确订阅、经证实的计量与归属契约下提供；不作为精确 tick/value/imbalance bars 或真实成交驱动撮合的保证。首版保守候选为默认不主动启用该投影，提供显式选择及能力说明；不因 LAST 消费需求虚构首帧、零量或跨缺口成交。实际默认订阅行为与 Core 自动订阅/回测配置仍需端到端核验后冻结。单边 book/raw 优先；双边 Quote 的空侧用零不满足 MID 语义，停止 Quote 更新也不是清除 Cache。禁止以假价格、假 MarkPrice 或直接改 Cache 解决。真实 stop/emulator、Portfolio fallback、L1 撮合与新旧订阅状态仍需独立探针。原 [ctp_trade_matching.rs](../tests/ctp_trade_matching.rs) 已有1/5/0手撮合反例，复用，不重写测试引擎。
+
+本地与 V1 一起执行（从根目录、设置 CARGO_TARGET_DIR）：
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin market-consumers
+mkdir -p target/validation/market-consumers
+target/debug/market-consumers target/validation/market-consumers/result.json
+cargo test --locked --no-default-features --test ctp_trade_matching
+```
+
+成功 verdict 表示消费反例得到确认，不等于行情安全通过。若 API/断言不符先诊断探针或更新有证据的设计。此轮未编译/运行；V1b/d 尚待本地复验。后续 V2b 聚焦单边盘口在实际 matching/emulator、DataEngine/Egress 的消费与失效，以及原始样本、日历/Bar 证据矩阵；不把合成反例当实收 WH6 证明。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -882,7 +909,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a 新增原生 Cache/Bar 消费反例（§10.1.6），未编译运行；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

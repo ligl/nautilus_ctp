@@ -1,0 +1,159 @@
+//! Independent locked-Core consumer counterexamples; synthetic input, no SDK.
+//! These tests establish consumer behavior, not CTP source fidelity.
+use anyhow::{Context, Result, ensure};
+use nautilus_common::cache::Cache;
+use nautilus_core::UnixNanos;
+use nautilus_data::aggregation::{
+    BarAggregator, TickBarAggregator, TickImbalanceBarAggregator, ValueBarAggregator,
+    VolumeBarAggregator,
+};
+use nautilus_model::{
+    data::{Bar, BarSpecification, BarType, QuoteTick, TradeTick},
+    enums::{AggressorSide, AggregationSource, BarAggregation, PriceType},
+    identifiers::{InstrumentId, TradeId},
+    types::{Price, Quantity},
+};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use std::{cell::RefCell, rc::Rc};
+
+const BASE: u64 = 1_796_000_000_000_000_000;
+fn id() -> InstrumentId { InstrumentId::from("I1.SHFE") }
+fn ts(n: u64) -> UnixNanos { (BASE+n).into() }
+fn quote(bid: &str, ask: &str, bid_size: u32, ask_size: u32, n: u64) -> QuoteTick {
+    QuoteTick::new(id(), Price::from(bid), Price::from(ask),
+        Quantity::from(bid_size), Quantity::from(ask_size), ts(n), ts(n))
+}
+fn trade(price: &str, size: u32, side: AggressorSide, n: u64) -> TradeTick {
+    TradeTick::new(id(), Price::from(price), Quantity::from(size), side,
+        TradeId::new(format!("T-{n}")), ts(n), ts(n))
+}
+fn bar_type(step: usize, aggregation: BarAggregation, price: PriceType) -> BarType {
+    BarType::new(id(), BarSpecification::new(step,aggregation,price),AggregationSource::Internal)
+}
+fn record() -> (Rc<RefCell<Vec<Bar>>>, impl FnMut(Bar)+'static) {
+    let bars=Rc::new(RefCell::new(Vec::new()));
+    let captured=bars.clone();
+    (bars,move |bar|captured.borrow_mut().push(bar))
+}
+fn prices(cache: &Cache) -> Value {
+    let price=|kind| cache.price(&id(),kind).map(|p|p.as_decimal().to_string());
+    json!({"bid":price(PriceType::Bid),"ask":price(PriceType::Ask),
+        "mid":price(PriceType::Mid),"last":price(PriceType::Last),"mark":price(PriceType::Mark),
+        "quote_ts":cache.quote(&id()).map(|q|q.ts_event.to_string())})
+}
+fn quote_last() -> Result<Value> {
+    let mut cache=Cache::default();
+    let two_sided=quote("3100","3102",20,20,1);
+    cache.add_quote(two_sided)?;
+    let initial=prices(&cache);
+    let initial_ok=cache.price(&id(),PriceType::Last).is_none()
+        && cache.price(&id(),PriceType::Mid).map(|p|p.as_decimal())==Some(3101.into());
+    let external=Bar::new(BarType::new(id(),BarSpecification::new(1,BarAggregation::Minute,
+        PriceType::Last),AggregationSource::External),Price::from("3100"),Price::from("3102"),
+        Price::from("3099"),Price::from("3102"),Quantity::from(5),ts(2),ts(2));
+    cache.add_bar(external)?;
+    let after_bar=prices(&cache);
+    let bar_not_last=cache.price(&id(),PriceType::Last).is_none();
+    let (mid_bars,mid_handler)=record();
+    let mut mid=TickBarAggregator::new(bar_type(1,BarAggregation::Tick,PriceType::Mid),1,1,mid_handler);
+    // Model the suppression path: no new QuoteTick is sent when the source loses its ask.
+    let suppressed=prices(&cache);
+    let suppression_keeps_old=cache.quote(&id())==Some(&two_sided);
+    let one_sided=quote("3100","0",20,0,3);
+    let direct_mid=one_sided.extract_price(PriceType::Mid)?.as_decimal();
+    cache.add_quote(one_sided)?;
+    mid.handle_quote(one_sided);
+    let one_side=prices(&cache);
+    let one_side_ok=cache.price(&id(),PriceType::Ask).map(|p|p.as_decimal())==Some(Decimal::ZERO)
+        && cache.price(&id(),PriceType::Mid).map(|p|p.as_decimal())==Some(1550.into())
+        && direct_mid==Decimal::from(1550)
+        && mid_bars.borrow().len()==1
+        && mid_bars.borrow()[0].close.as_decimal()==Decimal::from(1550);
+    cache.add_trade(trade("3100",1,AggressorSide::NoAggressor,4))?;
+    cache.add_quote(quote("3200","3202",20,20,5))?;
+    let after_new_quote=prices(&cache);
+    let stale_last=cache.price(&id(),PriceType::Last).map(|p|p.as_decimal())==Some(3100.into())
+        && cache.price(&id(),PriceType::Mid).map(|p|p.as_decimal())==Some(3201.into());
+    Ok(json!({"case":"quote-last","matched":initial_ok && bar_not_last && suppression_keeps_old && one_side_ok && stale_last,
+        "initial":initial,"after_external_last_bar":after_bar,"suppressed_quote":suppressed,
+        "one_sided_quote":one_side,"direct_mid":direct_mid.to_string(),"mid_tick_bars":*mid_bars.borrow(),
+        "after_trade_and_new_quote":after_new_quote,
+        "checks":{"initial":initial_ok,"bar_not_last":bar_not_last,"suppression_keeps_old":suppression_keeps_old,
+        "one_side":one_side_ok,"stale_last":stale_last}}))
+}
+fn aggregate(trades: &[TradeTick], tick_step: usize, volume_step: usize, value_step: usize)
+    -> (Vec<Bar>,Vec<Bar>,Vec<Bar>) {
+    let (ticks,tick_handler)=record();
+    let (volumes,volume_handler)=record();
+    let (values,value_handler)=record();
+    let mut tick=TickBarAggregator::new(bar_type(tick_step,BarAggregation::Tick,PriceType::Last),0,0,tick_handler);
+    let mut volume=VolumeBarAggregator::new(bar_type(volume_step,BarAggregation::Volume,PriceType::Last),0,0,volume_handler);
+    let mut value=ValueBarAggregator::new(bar_type(value_step,BarAggregation::Value,PriceType::Last),0,0,value_handler);
+    for &t in trades {
+        tick.handle_trade(t);
+        volume.handle_trade(t);
+        value.handle_trade(t);
+    }
+    let result=(ticks.borrow().clone(),volumes.borrow().clone(),values.borrow().clone());
+    result
+}
+fn shape(bars:&[Bar], expected:[i64;5])->bool {
+    bars.len()==1 && [
+        bars[0].open.as_decimal(),bars[0].high.as_decimal(),bars[0].low.as_decimal(),
+        bars[0].close.as_decimal(),bars[0].volume.as_decimal()
+    ]==expected.map(Decimal::from)
+}
+fn totals(trades:&[TradeTick])->(Decimal,Decimal) {
+    trades.iter().fold((Decimal::ZERO,Decimal::ZERO),|(qty,value),t|
+        (qty+t.size.as_decimal(),value+t.size.as_decimal()*t.price.as_decimal()))
+}
+fn trade_bars() -> Result<Value> {
+    // Equal observed volume, last price AND turnover, different true price path.
+    let original=[trade("3099",1,AggressorSide::NoAggressor,1),
+        trade("3101",1,AggressorSide::NoAggressor,2),trade("3100",1,AggressorSide::NoAggressor,3)];
+    let collapsed=[trade("3100",3,AggressorSide::NoAggressor,3)];
+    let (ot,ov,ow)=aggregate(&original,3,3,9300);
+    let (ct,cv,cw)=aggregate(&collapsed,3,3,9300);
+    let eq_totals=totals(&original)==(3.into(),9300.into()) && totals(&original)==totals(&collapsed);
+    let reference=[3099,3101,3099,3100,3];
+    let flat=[3100,3100,3100,3100,3];
+    let equal_turnover_case=eq_totals && shape(&ot,reference) && ct.is_empty()
+        && shape(&ov,reference) && shape(&cv,flat)
+        && shape(&ow,reference) && shape(&cw,flat);
+    // With unequal notional even the emission decision of value bars changes.
+    let unequal=[trade("3101",4,AggressorSide::NoAggressor,1),trade("3100",1,AggressorSide::NoAggressor,2)];
+    let unequal_collapsed=[trade("3100",5,AggressorSide::NoAggressor,2)];
+    let (ut,uv,uw)=aggregate(&unequal,2,5,15504);
+    let (dt,dv,dw)=aggregate(&unequal_collapsed,2,5,15504);
+    let unequal_turnover_case=totals(&unequal)==(5.into(),15504.into())
+        && totals(&unequal_collapsed)==(5.into(),15500.into())
+        && shape(&uw,[3101,3101,3100,3100,5]) && dw.is_empty();
+    Ok(json!({"case":"trade-bars","matched":equal_turnover_case && unequal_turnover_case,
+        "equal_turnover":{"matched":equal_turnover_case,
+            "reference":{"tick":ot,"volume":ov,"value":ow},"collapsed":{"tick":ct,"volume":cv,"value":cw}},
+        "unequal_turnover":{"matched":unequal_turnover_case,
+            "reference":{"tick":ut,"volume":uv,"value":uw},"collapsed":{"tick":dt,"volume":dv,"value":dw}}}))
+}
+fn aggressor() -> Result<Value> {
+    let (bars,handler)=record();
+    let mut tick=TickImbalanceBarAggregator::new(bar_type(1,BarAggregation::TickImbalance,PriceType::Last),0,0,handler);
+    tick.handle_trade(trade("3100",5,AggressorSide::NoAggressor,1));
+    let unknown_did_not_trigger=bars.borrow().is_empty();
+    tick.handle_trade(trade("3101",1,AggressorSide::Buy,2));
+    let includes_unknown=shape(&bars.borrow(),[3100,3101,3100,3101,6]);
+    Ok(json!({"case":"aggressor","matched":unknown_did_not_trigger && includes_unknown,
+        "unknown_did_not_trigger":unknown_did_not_trigger,"includes_unknown":includes_unknown,"bars":*bars.borrow()}))
+}
+fn main()->Result<()> {
+    let mut args=std::env::args().skip(1);
+    let output=args.next().context("usage: market-consumers <result.json>")?;
+    ensure!(args.next().is_none(),"unexpected argument");
+    let results=[quote_last()?,trade_bars()?,aggressor()?];
+    let passed=results.iter().all(|r|r["matched"]==true);
+    let verdict=if passed {"CORE_CONSUMER_COUNTEREXAMPLES_CONFIRMED"} else {"CORE_CONSUMER_EXPECTATIONS_NOT_PROVED"};
+    std::fs::write(output,serde_json::to_vec_pretty(&json!({"synthetic":true,"verdict":verdict,"results":results}))?)?;
+    println!("{verdict}");
+    ensure!(passed,"inspect consumer observations; do not alter oracle to fit implementation");
+    Ok(())
+}
