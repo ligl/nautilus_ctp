@@ -50,6 +50,20 @@ fn inventory_evidence(rows: &[Value]) -> Vec<String> {
     result
 }
 
+#[cfg(test)]
+#[test]
+fn inventory_evidence_excludes_mark_dependent_fields() {
+    let original = json!({"InstrumentID":"rb2701","Position":1,"ShortFrozen":1,
+        "PositionCost":"31000","OpenCost":"30000","PositionProfit":"100"});
+    let mut changed = original.clone();
+    changed["PositionProfit"] = json!("200");
+    assert_eq!(inventory_evidence(&[original.clone()]), inventory_evidence(&[changed.clone()]));
+    changed["ShortFrozen"] = json!(0);
+    assert_ne!(inventory_evidence(&[original.clone()]), inventory_evidence(&[changed.clone()]));
+    assert_eq!(inventory_evidence(&[original.clone(),changed.clone()]),
+        inventory_evidence(&[changed,original]));
+}
+
 fn publish_checkpoint(dir: &Path, name: &str, body: &Value) -> Result<()> {
     let pending = dir.join(format!("{name}.pending"));
     let mut file = fs::OpenOptions::new()
