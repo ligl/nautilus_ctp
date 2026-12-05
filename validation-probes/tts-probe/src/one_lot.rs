@@ -128,9 +128,11 @@ impl Test<'_> {
         let start_epoch = self.collector.execution_epoch();
         let start_day = self.session["TradingDay"].clone();
         let start_connection = self.connection;
+        let start_front = self.session["FrontID"].clone();
+        let start_session = self.session["SessionID"].clone();
         self.collector.record(&json!({"kind":"test_query_cut_begin","request_id":base,
             "received_ns":now_ns().to_string(),"data":{"connection":start_connection,
-                "trading_day":start_day,"execution_epoch":start_epoch}}))?;
+                "trading_day":start_day,"front_id":start_front,"session_id":start_session,"execution_epoch":start_epoch}}))?;
         macro_rules! query {
             ($kind:literal, $id:expr, $ty:ident, $method:ident) => {{
                 std::thread::sleep(Duration::from_millis(1100));
@@ -163,10 +165,12 @@ impl Test<'_> {
             req_qry_trading_account
         );
         let end_epoch = self.collector.execution_epoch();
-        let same_session = self.connection == start_connection && self.session["TradingDay"] == start_day;
+        let same_session = self.connection == start_connection && self.session["TradingDay"] == start_day
+            && self.session["FrontID"] == start_front && self.session["SessionID"] == start_session;
         self.collector.record(&json!({"kind":"test_query_cut_end","request_id":base,
             "received_ns":now_ns().to_string(),"data":{"connection":self.connection,
-                "trading_day":self.session["TradingDay"],"execution_epoch":end_epoch,
+                "trading_day":self.session["TradingDay"],"front_id":self.session["FrontID"],
+                "session_id":self.session["SessionID"],"execution_epoch":end_epoch,
                 "same_session":same_session,"epoch_unchanged":start_epoch==end_epoch,
                 "queue_and_epoch_valid":self.collector.can_publish_execution(start_epoch),
                 "row_counts":{"position":positions.len(),"position_detail":details.len(),
