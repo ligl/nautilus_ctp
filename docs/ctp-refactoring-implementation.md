@@ -784,17 +784,17 @@ SDK 构建分别使用各自 CTP_API_INCLUDE_DIR 与独立 CARGO_TARGET_DIR，�
 
 ### 10.1.2 V1a 无 SDK 多市场资金探针（候选，未编译/未运行）
 
-新增独立 semantic-probe binary [provider-account.rs](../validation-probes/semantic-probe/src/bin/provider-account.rs)，不改生产代码或依赖。合成 I1.SHFE/I2.DCE，DataClient venue=None，ExecutionClient venue=CTP，AccountId=CTP-PROBE，两个显式真实 venue 路由；完整空 mass startup、reported CNY 100000、合约 multiplier=1、初始保证金率=1、限价1000、A=60手，B=60手（route control=30）。原生 Core 负责路由/风险，synthetic client 仅记录抵达 transport 的命令及发合法模拟回报，不额外实现资金 gate。策略从 A 的 Submitted/Accepted 事件触发 B，不靠 sleep。四个独立进程分别运行：
+新增独立 semantic-probe binary [provider-account.rs](../validation-probes/semantic-probe/src/bin/provider-account.rs)，不改生产代码或依赖。合成 I1.SHFE/I2.DCE，DataClient venue=None，ExecutionClient venue=CTP，AccountId=CTP-PROBE，两个显式真实 venue 路由；完整空 mass startup、reported CNY 100000、合约 multiplier=1、初始保证金率=1、限价1000、A=60手，B=60手（route control=30）。原生 Core 负责路由/风险，synthetic client 仅记录抵达 transport 的命令及发合法模拟回报，不额外实现资金 gate。策略从 A 的 Submitted/Accepted 事件触发 B，不靠 sleep。五个独立进程分别运行（equity 使用非空双市场权威订单/成交/持仓报告，不发策略订单）：
 
 ```bash
 cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin provider-account
 mkdir -p target/validation/provider-account
-for case in route inflight accepted-stale accepted-reflected; do
+for case in route inflight accepted-stale accepted-reflected equity; do
   validation-probes/semantic-probe/target/debug/provider-account "$case" "target/validation/provider-account/$case.json"
 done
 ```
 
-如设置 CARGO_TARGET_DIR，调整二进制路径。使用 trace 核对真实 venue 路由、account 绑定、Core 看到的 free、A 的状态触发点、B 到达 transport 与否、实际 denied reason。route 是可到达正对照；inflight 与 accepted-reflected 预期 B 被拒绝，且拒绝原因需独立核对为资金而非错误路由；accepted-stale 若放行则记录原生资金缺口（不是系统安全 PASS），若拒绝须核对真实原因，不能由预期倒推结果。此 probe 只覆盖 C01/C02、A02/A08/A09 的一部分，空账户 snapshot 不验证有仓位的跨市场 PnL；尚需非空 mixed mass、两个账户、取消/查询、额外 instrument 覆盖、原生任务及启动应用核验。当前再次确认容器没有 Cargo/Rustc 且 GitHub git DNS 不通，故新增源码尚未编译、运行或完成独立 oracle 审核。其输出断言是候选，不是已经通过的证据。待构建环境先运行并修复 probe 本身，再按结果更新设计。
+如设置 CARGO_TARGET_DIR，调整二进制路径。使用 trace 核对真实 venue 路由、account 绑定、Core 看到的 free、A 的状态触发点、B 到达 transport 与否、实际 denied reason。route 是可到达正对照；inflight 与 accepted-reflected 预期 B 被拒绝，且拒绝原因需独立核对为资金而非错误路由；accepted-stale 若放行则记录原生资金缺口（不是系统安全 PASS），若拒绝须核对真实原因，不能由预期倒推结果。equity 独立正对照：两个市场各100手，开仓950/1020、标记1000，账户底数100000；全账户未实现盈亏3000、snapshot equity=103000，provider/SHFE/DCE equity 分别100000/105000/98000；要求实际 Core 应用恰好 TRADE-A/B、方向及数量正确、无 synthetic 多余成交、无未定价或陈旧估值。generate_missing_orders=false，用完整真实形状的合成订单/成交报告验证正常外部恢复路径。若无法恢复或值不同，记录失败及原因，不改期望迎合实现。此 probe 只覆盖 C01/C02/C03、A02/A04/A08/A09 的一部分；尚需两个账户、取消/查询、额外 instrument 覆盖、原生任务及全面启动应用核验。当前再次确认容器没有 Cargo/Rustc 且 GitHub git DNS 不通，故新增源码尚未编译、运行或完成独立 oracle 审核。其输出断言是候选，不是已经通过的证据。待构建环境先运行并修复 probe 本身，再按结果更新设计。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
@@ -825,7 +825,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-本版完成 D1.5a 整体静态设计审查，未运行编译、独立探针或柜台验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。可先准备 V1 独立探针，待可运行环境完成 V0/V1–V4 关键可行性验证再开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+本版完成 D1.5a 整体静态设计审查，未运行编译、独立探针或柜台验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 已新增五个独立合成用例（§10.1.2，未编译/未运行）；待可运行环境完成 V0/V1–V4 关键可行性验证再开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

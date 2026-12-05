@@ -14,12 +14,12 @@ use nautilus_live::{builder::LiveNodeBuilder, config::{LiveNodeConfig, RoutingCo
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::QuoteTick,
-    enums::{AccountType, AssetClass, OmsType, OrderSide, TimeInForce},
+    enums::{AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Symbol, TraderId, Venue, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Symbol, TradeId, TraderId, Venue, VenueOrderId},
     instruments::{FuturesContract, InstrumentAny},
     orders::Order,
-    reports::ExecutionMassStatus,
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
@@ -46,6 +46,39 @@ fn account_event(free: i64, ts: UnixNanos) -> Result<AccountState> {
         vec![], true, UUID4::new(), ts, ts, Some(Currency::CNY()),
     ))
 }
+fn mass(case: Case, ts: UnixNanos) -> ExecutionMassStatus {
+    let mut mass = ExecutionMassStatus::new(client(), account(), provider(), ts, None);
+    if case != Case::Equity { return mass; }
+    // Independent arithmetic oracle: 100 * (1000 - 950) = 5000,
+    // 100 * (1000 - 1020) = -2000; both quotes are exactly 1000.
+    for second in [false, true] {
+        let id = instrument(second);
+        let venue_order_id = VenueOrderId::from(if second { "NATIVE-B" } else { "NATIVE-A" });
+        let trade_id = TradeId::from(if second { "TRADE-B" } else { "TRADE-A" });
+        let position_id = PositionId::from(if second { "POS-B" } else { "POS-A" });
+        let entry = if second { "1020" } else { "950" };
+        let price = Price::from(entry);
+        let average = entry.parse::<Decimal>().unwrap();
+        let quantity = Quantity::from("100");
+        let mut order = OrderStatusReport::new(
+            account(), id, None, venue_order_id, Some(OrderSide::Buy), OrderType::Limit,
+            TimeInForce::Day, OrderStatus::Filled, quantity, quantity, ts, ts, ts, None,
+        );
+        order.price = Some(price);
+        order.avg_px = Some(average);
+        order.venue_position_id = Some(position_id);
+        mass.add_order_reports(vec![order]);
+        mass.add_fill_reports(vec![FillReport::new(
+            account(), id, venue_order_id, trade_id, OrderSide::Buy, quantity, price,
+            money(0), LiquiditySide::NoLiquiditySide, None, Some(position_id), ts, ts, None,
+        )]);
+        mass.add_position_reports(vec![PositionStatusReport::new(
+            account(), id, PositionSide::Long, quantity, ts, ts, None,
+            Some(position_id), Some(average),
+        )]);
+    }
+    mass
+}
 fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
     let symbol = if second { "I2" } else { "I1" };
     Ok(FuturesContract::builder()
@@ -58,13 +91,13 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity }
 impl Case {
     fn parse(s: &str) -> Result<Self> {
         match s {
             "route" => Ok(Self::Route), "inflight" => Ok(Self::Inflight),
             "accepted-stale" => Ok(Self::AcceptedStale),
-            "accepted-reflected" => Ok(Self::AcceptedReflected),
+            "accepted-reflected" => Ok(Self::AcceptedReflected), "equity" => Ok(Self::Equity),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -174,9 +207,10 @@ impl ExecutionClient for Exec {
     async fn disconnect(&mut self) -> Result<()> { self.connected=false; Ok(()) }
     async fn generate_mass_status(&self, _: Option<u64>) -> Result<Option<ExecutionMassStatus>> {
         self.shared.mass_calls.set(self.shared.mass_calls.get()+1);
-        Ok(Some(ExecutionMassStatus::new(client(),account(),provider(),self.clock.borrow().timestamp_ns(),None)))
+        Ok(Some(mass(self.shared.case, self.clock.borrow().timestamp_ns())))
     }
     fn submit_order(&self, cmd: SubmitOrder) -> Result<()> {
+        ensure!(self.shared.case != Case::Equity, "equity case must not submit any order");
         let second=cmd.client_order_id==order_id(true);
         ensure!(cmd.client_order_id==order_id(second) && cmd.instrument_id==instrument(second),"unexpected command identity");
         self.shared.log("transport",json!({"id":cmd.client_order_id,"instrument":cmd.instrument_id,"client":client(),"account":account()}));
@@ -213,7 +247,15 @@ impl Probe {
     }
 }
 impl DataActor for Probe {
-    fn on_start(&mut self) -> Result<()> { self.submit(false) }
+    fn on_start(&mut self) -> Result<()> {
+        if self.shared.case == Case::Equity {
+            self.shared.log("equity_started", json!(true));
+            self.shared.stop();
+            Ok(())
+        } else {
+            self.submit(false)
+        }
+    }
 }
 nautilus_strategy!(Probe, {
     fn on_order_submitted(&mut self, event: OrderSubmitted) {
@@ -238,7 +280,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -269,6 +311,54 @@ async fn main() -> Result<()> {
     let routes=[Venue::from("SHFE"),Venue::from("DCE")].map(|v|cached.client_id_for_venue(&v).copied());
     let orders:Vec<_>=cached.orders(None,None,None,Some(&account()),None).iter().map(|o|json!({"id":o.client_order_id(),"status":o.status(),"account":o.account_id(),"instrument":o.instrument_id()})).collect();
     drop(cached);
+    if case == Case::Equity {
+        let cache = cache.borrow();
+        let positions = cache.positions_open(None,None,None,Some(&account()),None);
+        let positions_json: Vec<_> = positions.iter().map(|p| json!({
+            "instrument":p.instrument_id,"side":p.side,"quantity":p.quantity.to_string(),"events":p.events,
+        })).collect();
+        let valid_positions = positions.len() == 2 && [false,true].into_iter().all(|second|
+            positions.iter().any(|p| p.instrument_id == instrument(second)
+                && p.side == PositionSide::Long && p.quantity == Quantity::from("100")));
+        let cached_orders = cache.orders(None,None,None,Some(&account()),None);
+        let mut applied_trades = Vec::new();
+        for order in &cached_orders {
+            for event in order.events() {
+                if let OrderEventAny::Filled(fill) = event {
+                    applied_trades.push(fill.trade_id.to_string());
+                }
+            }
+        }
+        applied_trades.sort();
+        let exact_fills = cached_orders.len() == 2 && applied_trades == ["TRADE-A".to_owned(),"TRADE-B".to_owned()];
+        drop(cached_orders);
+        drop(positions);
+        drop(cache);
+        let mut portfolio = node.kernel().portfolio.borrow_mut();
+        let snapshot = portfolio.build_snapshot(&account());
+        let equities = [provider(),Venue::from("SHFE"),Venue::from("DCE")].map(|venue|
+            portfolio.equity(&venue,Some(&account())).get(&Currency::CNY()).copied());
+        drop(portfolio);
+        let expected_equity = snapshot.as_ref().is_some_and(|s| s.account_id==account()
+            && !s.is_stale && s.unpriced_instruments.is_empty()
+            && s.total_equity.iter().find(|m|m.currency==Currency::CNY()).map(|m|m.as_decimal())==Some(Decimal::from(103000))
+            && s.unrealized_pnls.iter().find(|m|m.currency==Currency::CNY()).map(|m|m.as_decimal())==Some(Decimal::from(3000)));
+        let trace=shared.trace.borrow().clone();
+        let passed = matches!(&run,Ok(Ok(()))) && shared.mass_calls.get()==1
+            && trace.iter().any(|entry|entry["kind"]=="equity_started")
+            && !trace.iter().any(|entry|entry["kind"]=="transport")
+            && a.as_ref().is_some_and(|a|!a.calculated_account_state())
+            && binding==Some(account()) && routes==[Some(client()),Some(client())]
+            && valid_positions && exact_fills && expected_equity
+            && equities.map(|m|m.map(|m|m.as_decimal())) == [Some(Decimal::from(100000)),Some(Decimal::from(105000)),Some(Decimal::from(98000))];
+        let result=json!({"synthetic":true,"case":label,"verdict":if passed {"PASS_MIXED_MASS_EQUITY"} else {"MIXED_MASS_EQUITY_NOT_PROVED"},
+            "run":format!("{run:?}"),"routes":routes,"account_binding":binding,"positions":positions_json,
+            "orders":orders,"applied_trade_ids":applied_trades,"snapshot":snapshot,"venue_equities":equities,"trace":trace});
+        node.dispose();
+        std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        ensure!(passed,"mixed mass/equity not proved; inspect result");
+        return Ok(());
+    }
     let snapshot=node.kernel().portfolio.borrow_mut().build_snapshot(&account());
     let trace=shared.trace.borrow().clone();
     let reached:Vec<_>=trace.iter().filter(|x|x["kind"]=="transport").map(|x|x["value"]["id"].clone()).collect();
