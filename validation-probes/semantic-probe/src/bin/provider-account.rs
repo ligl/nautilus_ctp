@@ -69,7 +69,6 @@ impl Case {
         }
     }
 }
-#[derive(Debug)]
 struct Shared {
     case: Case,
     handle: RefCell<Option<LiveNodeHandle>>,
@@ -79,6 +78,11 @@ struct Shared {
     mass_calls: Cell<usize>,
     trigger_free: RefCell<Option<String>>,
     failure: RefCell<Option<String>>,
+}
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderAccountProbe").field("case", &self.case).finish_non_exhaustive()
+    }
 }
 impl Shared {
     fn log(&self, kind: &str, value: Value) {
@@ -261,8 +265,8 @@ async fn main() -> Result<()> {
     let cache=node.kernel().cache();
     let cached=cache.borrow();
     let a=cached.account_owned(&account());
-    let binding=cached.account_id_for_client(client());
-    let routes=[Venue::from("SHFE"),Venue::from("DCE")].map(|v|cached.client_id_for_venue(&v));
+    let binding=cached.account_id_for_client(&client()).copied();
+    let routes=[Venue::from("SHFE"),Venue::from("DCE")].map(|v|cached.client_id_for_venue(&v).copied());
     let orders:Vec<_>=cached.orders(None,None,None,Some(&account()),None).iter().map(|o|json!({"id":o.client_order_id(),"status":o.status(),"account":o.account_id(),"instrument":o.instrument_id()})).collect();
     drop(cached);
     let snapshot=node.kernel().portfolio.borrow_mut().build_snapshot(&account());
@@ -280,14 +284,17 @@ async fn main() -> Result<()> {
         && snapshot.is_some() && reached.first()==Some(&first);
     let admitted=reached==vec![first.clone(),second] && second_outcome==Some("accepted");
     let denied=reached==vec![first] && second_outcome==Some("denied");
+    // Confirm the actual denial category; a route or unrelated failure cannot pass risk.
+    let margin_denied=denied && trace.iter().any(|entry| entry["kind"]=="denied"
+        && entry["value"]["reason"].as_str().is_some_and(|reason| reason.starts_with("INITIAL_MARGIN_EXCEEDS_FREE_BALANCE:") || reason.starts_with("CUMULATIVE_INITIAL_MARGIN_EXCEEDS_FREE_BALANCE:")));
     let verdict=if !preconditions { "HARNESS_FAILURE" } else { match case {
         Case::Route if admitted => "PASS_ROUTE",
-        Case::Inflight | Case::AcceptedReflected if denied => "PASS_RISK_CONTROL",
+        Case::Inflight | Case::AcceptedReflected if margin_denied => "PASS_RISK_CONTROL",
         Case::AcceptedStale if admitted => "STALE_BALANCE_GAP_OBSERVED",
-        Case::AcceptedStale if denied => "STALE_BALANCE_DENIED_INSPECT_REASON",
+        Case::AcceptedStale if margin_denied => "STALE_BALANCE_MARGIN_DENIED_INSPECT_REASON",
         _ => "UNEXPECTED_OUTCOME",
     }};
-    let result=json!({"synthetic":true,"case":label,"verdict":verdict,"run":format!("{run:?}"),"failure":shared.failure.borrow().clone(),"routes":routes,"account_binding":binding,"trigger_free":observed_free,"second_outcome":second_outcome,"account":a.as_ref().map(|a|a.balances()),"portfolio_snapshot":snapshot,"orders":orders,"trace":trace});
+    let result=json!({"synthetic":true,"case":label,"verdict":verdict,"run":format!("{run:?}"),"failure":shared.failure.borrow().clone(),"routes":routes,"account_binding":binding,"trigger_free":observed_free,"second_outcome":second_outcome,"margin_denied":margin_denied,"account":a.as_ref().map(|a|a.balances()),"portfolio_snapshot":snapshot,"orders":orders,"trace":trace});
     node.dispose();
     std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
     println!("{verdict}");
