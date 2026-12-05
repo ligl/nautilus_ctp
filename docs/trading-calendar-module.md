@@ -61,7 +61,7 @@ session_at 的候选仅为当日日盘、当晚夜盘、前一自然日夜盘延
 
 ## 初始化完整性与查询覆盖
 
-调用者指定所需品种集合及自然日期闭区间 [D0,D1]。构建前必须验证日盘日期事实完整覆盖 [D0,D1]，夜盘起始日期事实完整覆盖 [D0-1,D1]，以及所有相关日盘和夜盘映射引用的交易日及其所需品种类别归属完整（包括自然日期范围之外的所属交易日）。所有相关时段均须成功展开并通过全局非重叠验证。交易日期查询范围独立验证；若 sessions 查询某交易日，必须具备该日完整事实及所需品种归属，并保留其全部时段。不得将自然时间查询范围外的时段误认为可查询。
+调用者指定所需品种集合及自然日期闭区间 [D0,D1]。构建前必须验证日盘日期事实完整覆盖 [D0,D1]，夜盘起始日期事实完整覆盖 [D0-1,D1]，以及所有相关日盘和夜盘映射引用的交易日及其所需品种类别归属完整（包括自然日期范围之外的所属交易日）。所有相关时段均须成功展开并通过全局非重叠验证。公开日期查询范围与要求自然日期范围相同；sessions 仅接受该范围内交易日，返回完整时段。额外编译的所属交易日不扩大公开范围。不得将自然时间查询范围外的时段误认为可查询。
 
 缺失必要事实或冲突导致所要求范围构建失败。加载文件可以包含额外数据，但不自动扩大已验证查询范围。自然时间范围以 D0 本地零点至 D1 次日本地零点的半开绝对区间表示。范围内查询确定，唯一匹配返回 Some，无匹配返回 None；范围外返回 OutOfCoverage。未知品种或交易所返回相应错误。不引入类别全集覆盖字段、可能时段并集或运行时 Unknown 合并算法。
 
@@ -87,7 +87,7 @@ N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳�
 
 ## Rust 公共接口候选
 
-TradingCalendar::load 构建实例；exchange(Exchange) -> Option<&ExchangeCalendar> 定位交易所，优先复用 Adapter 交易所类型。日期查询归 ExchangeCalendar，品种查询采用集中访问，不新增 View。TradingSession 提供 contains(UnixNanos)（左闭右开）和 is_continuous()。previous/next 日期返回 Result<Date, CalendarQueryError>，日期范围返回 Result<&[Date], CalendarQueryError>，previous/next session 返回 Result<&TradingSession, CalendarQueryError>。品种参数采用规范化 &str（若已有合适领域标识则优先复用），通过 HashMap<String, usize> 借用查找，无分配、无大小写转换或合约解析。不公开 ProductIndex，不引入绑定身份机制。具体 load 参数待闭合。CalendarQueryError 候选为 UnknownProduct、OutOfCoverage、InvalidDateRange；初始化错误单独提供文件路径及冲突上下文。索引失效或缺少已验证归属属于构建不变量破坏，不作为正常查询错误。
+TradingCalendar::load 构建实例；exchange(Exchange) -> Option<&ExchangeCalendar> 定位交易所，优先复用 Adapter 交易所类型。日期查询归 ExchangeCalendar，品种查询采用集中访问，不新增 View。TradingSession 提供 contains(UnixNanos)（左闭右开）和 is_continuous()。previous/next 日期返回 Result<Date, CalendarQueryError>，日期范围返回 Result<&[Date], CalendarQueryError>，previous/next session 返回 Result<&TradingSession, CalendarQueryError>。品种参数采用规范化 &str（若已有合适领域标识则优先复用），通过 HashMap<String, usize> 借用查找，无分配、无大小写转换或合约解析。不公开 ProductIndex，不引入绑定身份机制。加载接口为 load(root: &Path, requirements: &[CalendarRequirement]) -> Result<Self, CalendarLoadError>，CalendarRequirement 包含 exchange: Exchange、products: Vec<String>、start/end: Date（自然日期闭区间）。每交易所统一要求范围；重复交易所要求拒绝，空品种集合可用于仅日期查询。不同上市时间品种的联合回测覆盖仍待整体审查，不将缺失归属解释为未上市。CalendarQueryError 候选为 UnknownProduct、OutOfCoverage、InvalidDateRange；初始化错误单独提供文件路径及冲突上下文。索引失效或缺少已验证归属属于构建不变量破坏，不作为正常查询错误。
 
 ## 查询算法细化
 
@@ -95,7 +95,7 @@ is_trading_day 先检查日期覆盖，再按自然日期直接索引 day，CLOS
 
 session_at 先检查绝对时间半开覆盖，再定位品种及自然日 D，读取 D-1.night、D.day、D.night，去重交易日候选，检查完整时段集合的 start <= t < end。无需来源字段。
 
-previous/next session 不假设交易日集合按绝对时间整体有序；沿自然日方向搜索，分别选择最大 end <= t 或最小 start > t。候选端点按自然日分桶，不能跳过覆盖缺口。特别注意午夜结束端点：前向搜索的结束端点归桶须包含前一日延续至午夜的时段；可使用 (日初, 次日日初] 的结束端点桶并额外检查查询时刻恰为日初的情形。开始端点使用 [日初, 次日日初)。搜索仅返回已验证覆盖内可证明最近的结果；边界不足返回 OutOfCoverage。具体端点算法及覆盖边界测试待最终闭合，不提前增加第二套生产索引。
+previous/next session 不假设交易日集合按绝对时间整体有序；沿自然日方向搜索，分别选择最大 end <= t 或最小 start > t。候选端点按自然日分桶，不能跳过覆盖缺口。结束端点按 end - 1ns 所属自然日分桶，开始端点按 start 所属自然日分桶。输入 t 必须在 [time_start,time_end)；previous 仅接受 time_start < end <= t，next 仅接受 t < start < time_end。逐日搜索首次存在有效端点的桶，选择最大 end 或最小 start；返回完整时段，不裁剪。无结果返回 OutOfCoverage。不提前增加第二套生产索引。
 
 ## Adapter 集成
 
@@ -106,6 +106,12 @@ previous/next session 不假设交易日集合按绝对时间整体有序；沿�
 构建时验证 schema、覆盖、日期及夜盘唯一归属、类别引用、历史归属唯一、端点偏移、绝对时段有序非重叠（含跨交易日）、夜盘早于所属日盘、索引有效性。运行时不可变，结果确定；同一品种交易日的任意时段 s 内、处于已验证自然时间查询范围的时间戳查询必须返回 s 及所属交易日。
 
 测试包括周五夜盘、周六凌晨、节前取消、节后首日、跨年、缺失年度、历史规则切换、阶段端点、历史时区、覆盖边界、初始化缺失及非法文件。独立线性参考算法直接从文件事实推导，不能共享优化候选筛选逻辑；属性测试比较匹配、确定休市、超出覆盖错误及跨文件划分一致性。基准比较紧凑共享模板与共享绝对预展开：连续 Tick、随机历史、多品种、1/10/30年、多线程、零分配、初始化峰值内存及 Adapter 整体吞吐和延迟。不得预设未经测量的性能结论。
+
+## 测试与性能验收细化
+
+独立参考实现从原始文件事实展开绝对时段，不复用生产编译结果或候选筛选。线性匹配 start <= t < end；前后查询分别取满足覆盖条件的最大 end、最小 start。测试每个时段 s-1ns、s、s+1ns、e-1ns、e、e+1ns（检查算术及覆盖边界，允许相邻阶段命中）；测试文件顺序、查询顺序、实例隔离、跨年、午夜及历史规则切换。属性测试验证参考等价、确定性、非重叠、覆盖安全及反查一致性。
+
+基准规模：1年20品种、5年50品种、10年100品种、30年100品种。比较自然日直接索引与共享时段有序二分索引；线性参考仅作正确性基准。测量连续、随机、多品种交替、长假前后搜索、名称查找、零分配、常驻及峰值内存、初始化耗时、查询吞吐及延迟、Adapter 整体影响。优先复用现有基准工具，不增加生产依赖。内存估算不是实测。
 
 ## 实施范围及剩余核验
 
