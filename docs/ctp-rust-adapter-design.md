@@ -189,11 +189,37 @@ nautilus_ctp/
 
 根包已经实现只读 SDK 会话、合约查询、行情订阅、标准客户端工厂，以及执行客户端的 CNY 账户初始化。适配器在 `ctp_api/` 内访问绑定。行情与执行通过 `LiveNode` 交付标准事件。TTS 和 SimNow 第一套实测均验证策略收到 `rb2701.SHFE` 报价前已看到合约，且 Nautilus 缓存可读取已初始化的账户。
 
-`subscribe_trades` 和 `unsubscribe_trades` 与报价、K 线独立控制，三者共用该合约的一个原生 CTP 行情订阅。`TradeTick` 需要交易日历覆盖该合约对应的品种和时段。时间、价格和累计量校验通过后，每个可确认的正增量发布一次，价格取当前快照的 `LastPrice`，数量取两次快照的累计量差，`ts_event` 保留 CTP 快照时间，`ts_init` 取接收时间。一个增量可能包含多笔交易，`AggressorSide` 为 `NoAggressor`，`TradeId` 由快照时间和累计量生成，在合约内使用。首帧、重定基、缺口和已处理的成交量跳过。现有开盘竞价基线仅用于 Bar 计算。
+### TradeTick
 
-`node_data_tester` 在已有只读行情设置上增加 `CTP_TEST_TRADE=1` 和 `CTP_CALENDAR_DIR=config/calendar`，可通过策略的 `on_trade` 回调观察主合约的 `TradeTick`。
+`subscribe_trades` 和 `unsubscribe_trades` 独立控制。成交、报价、盘口、原始快照和 K 线共用该合约的一个原生 CTP 行情订阅。常规 `TradeTick` 依靠 CTP `TradingDay`、快照时间、`LastPrice` 和累计 `Volume`，可在无日历或日历覆盖不足时工作。`ts_event` 为快照时间，`ts_init` 为接收时间。成交量取相邻快照的累计量差，价格取本帧经合约最小变动价位校验的 `LastPrice`，数量按合约精度构造。一个增量可能汇总多个价位、多笔成交，其方向为 `NoAggressor`，`TradeId` 由快照时间和累计量生成，在合约内使用。Bar 的收线缓冲和窗口完整性只作用于 Bar。
 
-SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅。周期由 Nautilus `BarSpecification` 的单位与步长计算。当前接受 `MINUTE`、`HOUR`、`DAY` 和 `WEEK` 周期。三者的常规夜盘均为 21:00–23:00，日盘采用同一组连续交易时段。交易时段、累计量增量和窗口聚合分别维护。原生 MD 快照只做一次时间校验与成交增量计算，所有已订阅周期消费同一份结果。各周期独立订阅和退订，与报价和成交增量共用原生 MD 订阅。[上期所交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/)
+- 首次订阅、重新订阅和断线恢复后的首个有效计数建立基线，即使已提供有效的 `LastPrice`。前后快照相隔超过 60 秒，或者 `TradingDay` 前进时，常规路径也重新建立基线。旧交易日及倒序时间戳忽略。同一时间戳上的不同正增量可分别发布。
+- 同一交易日累计量回退时保留已接受的最高计数。首次达到或跨过该计数的帧重新建立基线，之后的正增量恢复发布。若正增量所在帧缺少有效 `LastPrice`，仍推进累计量基线，该增量不由后续价格补发。这个处理可能少计成交量，避免重发历史成交或将缺口成交归到恢复时的单个价格。
+- 日历覆盖当前时段时，可区分集合竞价撮合、委托和仅撤单阶段。委托和仅撤单阶段只更新基线。撮合阶段须有可用的前置计数，并且 `Turnover` 增量等于 `LastPrice × Volume 增量 × 合约乘数`，通过才以撮合快照时间发布。首场撮合可用已观察的零计数或连接持续时的上一交易日作为起点。跨休市识别后续竞价须见到休市前最后一秒内的连续交易快照。撮合首帧只有累计值且缺少前置观察时只建立基线。日历缺失时按常规增量处理，不跨长缺口推断竞价成交。
+
+`node_data_tester` 可用 `CTP_TEST_TRADE=1` 在标准 `on_trade` 回调观察主合约。可选的 `CTP_CALENDAR_DIR=config/calendar` 启用竞价阶段识别。SimNow `rb2701.SHFE` 的一个实收夜盘样本中，盘前首帧 `LastPrice` 为 3073，累计量为零，20:59 撮合帧可核对为 3071 元、7,207 手，21:00 随后发布 60 手。实收盘中样本也有首帧价格有效而累计量非零的情况。
+
+TTS 7×24 模拟前置的 `rb2701.SHFE` 只读断线试验中，首次订阅和重新订阅的首帧均返回 `LastPrice=3088`、累计量 33,659 手，重连首帧重复了原快照。观察期间累计量保持不变，策略未收到 `TradeTick`。另一次原始快照联测的重连首帧时间前进了 500 毫秒，价格 3087 和累计量 33,663 手均与首次订阅相同。受控回放另覆盖重连首帧价格有效及无效后，新增成交恢复发布的情况。其他前置和品种的首帧价格可用性仍需取样。
+
+通过同一 `OrderMatchingEngine` 做 L1 回归时，挂在 3100 的买单面对 `3101 × 4` 和 `3100 × 1` 只成交 1 手，把总量作为 `3100 × 5` 输入会成交 5 手。两种输入都用 `NoAggressor`。`trade_execution=false` 时该用例不会成交，但它并不关闭全部 `LastPrice` 相关行为。需要评估逐笔成交驱动的成交量和成交次序时，使用具有逐笔语义的数据验证。见 [`tests/ctp_trade_matching.rs`](../tests/ctp_trade_matching.rs)。
+
+### 原始 CTP 快照
+
+通过 Nautilus `subscribe_data` 订阅 `nautilus_ctp::market_data::CtpTick::data_type(instrument_id)`，从 `on_data` 读取同名 `CustomData`。每条 `CtpTick` 对应一帧 CTP 深度行情回调，包含 SDK 的日期与时间字段、交易日累计成交量和成交额、持仓、价格统计及五档盘口。数据类型元数据包含合约 ID，订阅按配置的合约校验身份。有限浮点值保留 SDK 精度，包括 `f64::MAX` 等占位值，非有限值转为 JSON `null`。无法解析交易所时间时 `exchange_timestamp` 为空，Nautilus 事件时间回退为接收时间。
+
+`node_data_tester` 可用 `CTP_TEST_RAW=1` 检查交付。受控 `LiveNode` 在不配置日历时收到 17 条原始快照和 16 条标准 `TradeTick`，首帧的 `DBL_MAX` 保留在原始数据中，后续成交增量各为 3 手。
+
+### 盘口与 K 线
+
+`subscribe_book_depth` 和 `unsubscribe_book_depth` 对应标准 `OrderBookDepth`，与报价、成交增量和 K 线共用同一个原生行情订阅。盘口订阅独立于交易日历。`L1_MBP` 最多返回一档，`L2_MBP` 最多返回 CTP 推送的五档，实际深度由前置提供的有效档位和请求深度共同决定。空档省略，单边和全空快照可用于清空托管盘口。CTP 快照未提供逐委托 ID、订单数或交易所序号，相应字段使用零值。`managed=true` 由 Nautilus 更新缓存中的订单簿。重连后首份有效快照重新发布，同一时间戳上的档位变化继续发布。
+
+`subscribe_book_deltas` 将相邻 CTP 快照之间观察到的价档变化发布为 `OrderBookDeltas`。首次订阅或重连后的首帧以 `Clear` 开始，再加入当前有效档位。后续只发送新增、消失及数量变化的价档。Nautilus 的 `subscribe_book_at_interval` 使用这条流维护盘口，再通过 `on_book` 发布定时快照。对于同一合约，托管订单簿可由深度流或增量流其中之一更新。
+
+同一 CTP 帧按原生双边报价、盘口、成交增量的顺序投递。若节点启用从盘口派生报价，Nautilus 可按缓存中已收到的同价同量报价去重。策略同时订阅报价和托管盘口时，成交回调可以读取该帧已通过校验并更新的盘口与报价。
+
+`node_data_tester` 可设置 `CTP_TEST_BOOK_DEPTH=5` 观察主合约盘口。`CTP_TEST_BOOK_MANAGED=1` 核对深度回调和托管缓存，`CTP_TEST_BOOK_INTERVAL_MS=250` 改用周期盘口。`CTP_TEST_BOOK_ONCE=1` 在首帧后退订。`CTP_TEST_DERIVED_QUOTES=1` 可同时开启引擎派生报价来检查去重。
+
+SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅。周期由 Nautilus `BarSpecification` 的单位与步长计算。当前接受 `MINUTE`、`HOUR`、`DAY` 和 `WEEK` 周期。三者的常规夜盘均为 21:00–23:00，日盘采用同一组连续交易时段。交易时段、累计量增量和窗口聚合分别维护。所有已订阅 Bar 周期消费同一份经交易日历校验的成交增量。各周期独立订阅和退订，与报价和成交增量共用原生 MD 订阅。[上期所交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/)
 
 K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际交易时间，休市后接着累计，实际收盘时保留不足一个周期的最后一根。窗口结束后预留 2 秒收线缓冲，Bar 事件时间为窗口结束时刻。普通边界增量归下一根，交易段结束时刻的已归属快照计入前一段的最后窗口。竞价成交暂留在连续交易序列之外，合格的竞价快照可提供开盘累计量基线。覆盖不完整的窗口暂不发布。旧的逐连续段聚合仅用于历史样本回归。秒级周期和独立竞价柱仍待实现。[CTP K 线聚合规则](ctp-bar-aggregation.md)
 

@@ -64,6 +64,7 @@ Adapter 支持 Nautilus 外部标准 `x-DAY-LAST-EXTERNAL` 与 `x-WEEK-LAST-EXTE
 - `xD` 每组包含 x 个交易日，从合约上市日开始计数，跳过周末和休市日。合约到期前的最后一组可以不足 x 个交易日。对 `x > 1`，上市日至当前业务日须有连续已知的交易日期事实，才能确定分组位置。
 - `xW` 每组包含 x 个自周一开始的自然周，以 1970-01-05（周一）为固定对齐点。用组内的业务日选择时段，周五夜盘若归属下周一，就计入下一业务周。整组休市时没有柱。
 - 两类周期都在该组最后一个已确认的连续交易时段结束时收线。行情在周期中途开始、已知连续交易中断或缺少计划时段覆盖时，受影响的柱不发布。日线、周线的 WH6 实收逐根验收待完成。
+- 多日窗口里的每个业务日都计入其中可核验的首场竞价量。该业务日的竞价价可以更新区间极值，整根柱的开盘价仍取窗口内最早的成交。
 - 日线和周线的最高、最低价同时考虑采样成交价及组内各业务日最新有效的 CTP `HighestPrice` 和 `LowestPrice`。两个日内极值必须为正数、符合合约最小变动价位，并包含该快照的最新价。若一个业务日没有有效的极值，使用该业务日的采样成交价。分钟和小时线只使用可定位到本窗口的成交价。开收盘价和成交量继续按现有成交归属规则计算。
 
 上期所 2026 年国庆提供一组可复核的反例。`09-30` 白天开市、当晚停夜盘，`10-01` 至 `10-07` 休市，`10-08 08:55–09:00` 集合竞价并恢复日盘，当晚恢复夜盘。`10-10` 即使为调休补班日，上期所仍休市。以常规 `15:00` 收盘的上期所合约为例，节前一周在 `09-30 15:00` 收周线，节后一周由 `10-08` 和 `10-09` 两个业务日组成。`10-08` 晚上的夜盘归入 `10-09`，并进入 `10-09` 的日线。 [国庆交易安排](https://www.shfe.com.cn/publicnotice/notice/202609/t20260921_833503.html) · [年度休市安排](https://www.shfe.com.cn/services/calenderandholidays/holiday/)
@@ -183,6 +184,30 @@ WH6 6.8.964 的实拍样本显示，`rb2701.SHFE` 分钟线查价框以起点标
 CTP_WH6_CAPTURE=target/validation/simnow-058-rb2701-20261203/events.jsonl \
 CTP_WH6_TRADING_DAY=20261203 CTP_WH6_CSV=/tmp/ctp-rb2701-20261203.csv \
 cargo test --locked --features ctp-tts --lib export_rb2701_wh6_replay -- --ignored
+```
+
+#### 日周线实盘采集和对账
+
+以 `RB2701` 为首个验收合约。每个交易日独立采集，从该业务日首场竞价前开始，至少覆盖 `15:00` 收盘后两秒。正常夜盘可在北京时间 `20:58` 开始并采集 65,400 秒。整周按交易日排序合并不重叠的 `events.jsonl`，周五夜盘由原始 `TradingDay` 归属后续业务日。同步从 WH6 导出同范围的原始日线和原始周线。
+
+```bash
+CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_QUOTE_SECONDS=65400 \
+cargo run --locked --manifest-path validation-probes/tts-probe/Cargo.toml \
+  --no-default-features --features simnow --bin nautilus-ctp-simnow-probe -- \
+  "$SIMNOW_SDK_PROFILE" "$SIMNOW_LOCAL_CONFIG" --market-data-only
+```
+
+以下日期以 2026 年 11 月 30 日至 12 月 4 日这一业务周为例。`CTP_WH6_CAPTURE` 指向按接收时间合并的快照文件。回放调用 Adapter 的生产聚合路径，输出日线和周线。成交量对账额外使用收盘前最后一秒内或收盘时的有效 CTP 累计量，周线将日历中该周全部交易日的收盘累计量相加。缺少回放柱、WH6 柱或收盘快照时，脚本在 CSV 中记录缺项并返回非零状态。
+
+```bash
+CTP_WH6_CAPTURE=/tmp/rb2701-week-events.jsonl CTP_WH6_CSV=/tmp/rb2701-calendar-bars.csv \
+CTP_WH6_TRADING_DAY=20261130 CTP_WH6_LAST_TRADING_DAY=20261204 CTP_WH6_CALENDAR_BARS=1 \
+cargo test --locked --features ctp-tts --lib export_rb2701_wh6_replay -- --ignored
+
+python3 validation-probes/compare-rb2701-calendar-bars.py \
+  /tmp/rb2701-week-events.jsonl /tmp/rb2701-calendar-bars.csv \
+  test_data/wh6/2026-12-05/SHFE/rb2701 /tmp/rb2701-calendar-comparison.csv \
+  --from 2026-11-30 --through 2026-12-04
 ```
 
 | 场景 | adapter 的可验证结果 |

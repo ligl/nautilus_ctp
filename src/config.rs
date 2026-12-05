@@ -31,7 +31,7 @@ pub struct CtpDataClientConfig {
     pub credentials: CtpCredentials,
     pub instrument_id: InstrumentId,
     pub connect_timeout: Duration,
-    /// Shared immutable calendar for MD workers. Required for trade and bar subscriptions.
+    /// Required for bars. Trade ticks use it to identify verified auction phases when available.
     pub calendar: Option<Arc<TradingCalendar>>,
 }
 

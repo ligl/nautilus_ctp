@@ -1,0 +1,147 @@
+use std::{cell::RefCell, rc::Rc};
+
+use nautilus_common::{cache::Cache, clock::VirtualClock};
+use nautilus_core::UUID4;
+use nautilus_ctp::instruments::{CtpInstrument, parse_future};
+use nautilus_execution::{
+    matching_engine::{OrderMatchingEngine, config::OrderMatchingEngineConfig},
+    models::{
+        fee::{FeeModelAny, MakerTakerFeeModel},
+        fill::FillModelHandle,
+    },
+};
+use nautilus_model::{
+    data::{QuoteTick, TradeTick},
+    enums::{AccountType, AggressorSide, BookType, OmsType, OrderSide, OrderStatus, TimeInForce},
+    events::OrderEventAny,
+    identifiers::{AccountId, ClientOrderId, StrategyId, TradeId, TraderId},
+    orders::{LimitOrder, Order, OrderAny},
+    types::{Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+const START: u64 = 1_796_000_000_000_000_000;
+
+fn filled(trade_execution: bool, snapshots: &[(i32, u32)]) -> Decimal {
+    let contract = parse_future(
+        CtpInstrument {
+            instrument_id: "rb2701",
+            exchange_id: "SHFE",
+            product_id: "rb",
+            product_class: "1",
+            open_date: "20260116",
+            expire_date: "20270115",
+            volume_multiple: 10,
+            price_tick: Decimal::ONE,
+        },
+        0.into(),
+        0.into(),
+    )
+    .unwrap();
+    let id = contract.id;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut clock = VirtualClock::new();
+    clock.advance_time(START.into(), true);
+    let clock = Rc::new(RefCell::new(clock));
+    let mut engine = OrderMatchingEngine::new(
+        contract.into(),
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        clock.clone(),
+        cache.clone(),
+        OrderMatchingEngineConfig {
+            trade_execution,
+            liquidity_consumption: true,
+            ..Default::default()
+        },
+    );
+    let filled = Rc::new(RefCell::new(Decimal::ZERO));
+    let observed = Rc::clone(&filled);
+    let writer = Rc::clone(&cache);
+    engine.set_event_handler(Rc::new(move |event| {
+        if let OrderEventAny::Filled(fill) = &event {
+            *observed.borrow_mut() += fill.last_qty.as_decimal();
+        }
+        writer.borrow_mut().update_order(&event).unwrap();
+    }));
+    engine.process_quote_tick(&QuoteTick::new(
+        id,
+        Price::from("3100"),
+        Price::from("3102"),
+        Quantity::from(20),
+        Quantity::from(20),
+        START.into(),
+        START.into(),
+    ));
+    let mut order = OrderAny::Limit(LimitOrder::new(
+        TraderId::from("TESTER-001"),
+        StrategyId::from("CTP-001"),
+        id,
+        ClientOrderId::from("BUY"),
+        OrderSide::Buy,
+        Quantity::from(10),
+        Price::from("3100"),
+        TimeInForce::Gtc,
+        None,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        START.into(),
+    ));
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    engine.process_order(&mut order, AccountId::from("SHFE-001"));
+    assert_eq!(
+        cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status(),
+        OrderStatus::Accepted
+    );
+    for (index, &(price, size)) in snapshots.iter().enumerate() {
+        let timestamp = (START + index as u64 + 1).into();
+        clock.borrow_mut().advance_time(timestamp, true);
+        engine.process_trade_tick(&TradeTick::new(
+            id,
+            Price::from_decimal_dp(price.into(), 0).unwrap(),
+            Quantity::from(size),
+            AggressorSide::NoAggressor,
+            TradeId::new(format!("CTP-PROBE-{index}")),
+            timestamp,
+            timestamp,
+        ));
+    }
+    *filled.borrow()
+}
+
+#[test]
+fn approximate_snapshot_volume_can_change_l1_backtest_fills() {
+    let individually_priced = [(3101, 4), (3100, 1)];
+    let collapsed_to_last = [(3100, 5)];
+    let reference = filled(true, &individually_priced);
+    let approximation = filled(true, &collapsed_to_last);
+    let quote_driven = filled(false, &collapsed_to_last);
+    assert_eq!(
+        (reference, approximation, quote_driven),
+        (1.into(), 5.into(), 0.into())
+    );
+}

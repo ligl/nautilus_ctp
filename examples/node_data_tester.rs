@@ -14,7 +14,8 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(any(feature = "ctp-tts", feature = "ctp-simnow"))]
 mod native {
     use std::{
-        cell::RefCell, collections::HashSet, env, path::Path, rc::Rc, sync::Arc, time::Duration,
+        cell::RefCell, collections::HashSet, env, num::NonZeroUsize, path::Path, rc::Rc, sync::Arc,
+        time::Duration,
     };
 
     use anyhow::{Context, Result, ensure};
@@ -29,6 +30,7 @@ mod native {
             CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
+        market_data::CtpTick,
     };
     use nautilus_live::{
         builder::LiveNodeBuilder,
@@ -36,10 +38,11 @@ mod native {
         node::{LiveNodeHandle, NodeRunMode},
     };
     use nautilus_model::{
-        data::{Bar, BarType, QuoteTick, TradeTick},
-        enums::BarAggregation,
+        data::{Bar, BarType, CustomData, OrderBookDepth, QuoteTick, TradeTick},
+        enums::{BarAggregation, BookType},
         events::OrderEventAny,
         identifiers::{AccountId, ClientId, InstrumentId},
+        orderbook::OrderBook,
         orders::Order,
         reports::ExecutionMassStatus,
     };
@@ -64,14 +67,41 @@ mod native {
         bar_received: Rc<RefCell<HashSet<BarType>>>,
         trade_route: Option<(InstrumentId, Option<ClientId>)>,
         trade_received: Rc<RefCell<bool>>,
+        raw_route: Option<(InstrumentId, Option<ClientId>)>,
+        raw_received: Rc<RefCell<bool>>,
+        book_route: Option<(InstrumentId, Option<ClientId>, NonZeroUsize)>,
+        book_received: Rc<RefCell<bool>>,
+        book_once: bool,
+        book_managed: bool,
+        book_interval: Option<NonZeroUsize>,
     }
 
     impl QuoteConsumer {
+        fn unsubscribe_book(&mut self) {
+            if let Some((id, client_id, _)) = self.book_route.take() {
+                if let Some(interval) = self.book_interval {
+                    self.unsubscribe_book_at_interval(id, interval, client_id, None);
+                } else {
+                    self.unsubscribe_book_depth(id, client_id, None);
+                }
+            }
+        }
+
+        fn record_book(&mut self) {
+            *self.book_received.borrow_mut() = true;
+            if self.book_once {
+                self.unsubscribe_book();
+            }
+            self.stop_after_expected_data();
+        }
+
         fn stop_after_expected_data(&self) {
             if !self.observe
                 && self.received.borrow().len() == self.routes.len()
                 && self.bar_received.borrow().len() == self.bar_subscriptions.len()
                 && (self.trade_route.is_none() || *self.trade_received.borrow())
+                && (self.raw_route.is_none() || *self.raw_received.borrow())
+                && (self.book_route.is_none() || *self.book_received.borrow())
             {
                 self.handle.stop();
             }
@@ -129,6 +159,30 @@ mod native {
             if let Some((id, client_id)) = self.trade_route {
                 self.subscribe_trades(id, client_id, None);
             }
+            if let Some((id, client_id)) = self.raw_route {
+                self.subscribe_data(CtpTick::data_type(id), client_id, None);
+            }
+            if let Some((id, client_id, depth)) = self.book_route {
+                if let Some(interval) = self.book_interval {
+                    self.subscribe_book_at_interval(
+                        id,
+                        BookType::L2_MBP,
+                        Some(depth),
+                        interval,
+                        client_id,
+                        None,
+                    );
+                } else {
+                    self.subscribe_book_depth(
+                        id,
+                        BookType::L2_MBP,
+                        Some(depth),
+                        client_id,
+                        self.book_managed,
+                        None,
+                    );
+                }
+            }
             Ok(())
         }
 
@@ -147,6 +201,68 @@ mod native {
             if let Some((id, client_id)) = self.trade_route {
                 self.unsubscribe_trades(id, client_id, None);
             }
+            if let Some((id, client_id)) = self.raw_route {
+                self.unsubscribe_data(CtpTick::data_type(id), client_id, None);
+            }
+            self.unsubscribe_book();
+            Ok(())
+        }
+
+        fn on_book_depth(&mut self, book: &OrderBookDepth) -> Result<()> {
+            ensure!(
+                self.book_route
+                    .is_some_and(|(id, _, _)| id == book.instrument_id),
+                "Received an unexpected CTP book snapshot"
+            );
+            let levels = |orders: &[nautilus_model::data::BookOrder]| {
+                orders
+                    .iter()
+                    .map(|order| format!("{}@{}", order.price, order.size))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            println!(
+                "CTP book {} bids=[{}] asks=[{}] event_ns={}",
+                book.instrument_id,
+                levels(&book.bids),
+                levels(&book.asks),
+                book.ts_event
+            );
+            if self.book_managed {
+                let cache = self.cache();
+                let cached = cache
+                    .order_book(&book.instrument_id)
+                    .context("Missing managed CTP book")?;
+                ensure!(
+                    cached.best_bid_price() == book.bids.first().map(|order| order.price)
+                        && cached.best_ask_price() == book.asks.first().map(|order| order.price)
+                        && cached.best_bid_size() == book.bids.first().map(|order| order.size)
+                        && cached.best_ask_size() == book.asks.first().map(|order| order.size),
+                    "Managed CTP book and depth snapshot differ"
+                );
+                println!(
+                    "CTP managed book {} event_ns={}",
+                    book.instrument_id, cached.ts_last
+                );
+            }
+            self.record_book();
+            Ok(())
+        }
+
+        fn on_book(&mut self, book: &OrderBook) -> Result<()> {
+            ensure!(
+                self.book_route
+                    .is_some_and(|(id, _, _)| id == book.instrument_id),
+                "Received an unexpected periodic CTP book"
+            );
+            println!(
+                "CTP periodic book {} bid={:?} ask={:?} event_ns={}",
+                book.instrument_id,
+                book.best_bid_price(),
+                book.best_ask_price(),
+                book.ts_last
+            );
+            self.record_book();
             Ok(())
         }
 
@@ -161,6 +277,29 @@ mod native {
                 trade.instrument_id, trade.trade_id, trade.price, trade.size, trade.ts_event,
             );
             *self.trade_received.borrow_mut() = true;
+            self.stop_after_expected_data();
+            Ok(())
+        }
+
+        fn on_data(&mut self, custom: &CustomData) -> Result<()> {
+            let raw = custom
+                .data
+                .as_any()
+                .downcast_ref::<CtpTick>()
+                .context("Unexpected CTP custom data type")?;
+            ensure!(
+                self.raw_route
+                    .is_some_and(|(id, _)| id == raw.instrument_id),
+                "Unexpected CTP raw instrument"
+            );
+            println!(
+                "CTP raw {} volume={} last={:?} event_ns={:?}",
+                raw.instrument_id,
+                raw.volume,
+                raw.last_price,
+                raw.exchange_timestamp.map(|ts| ts.as_u64())
+            );
+            *self.raw_received.borrow_mut() = true;
             self.stop_after_expected_data();
             Ok(())
         }
@@ -312,6 +451,23 @@ mod native {
         let inspect_recovery = env::var("CTP_TEST_RECOVERY_DETAILS").as_deref() == Ok("1");
         let test_bar = env::var("CTP_TEST_BAR").unwrap_or_default();
         let test_trade = env::var("CTP_TEST_TRADE").as_deref() == Ok("1");
+        let test_raw = env::var("CTP_TEST_RAW").as_deref() == Ok("1");
+        let test_book = env::var("CTP_TEST_BOOK_DEPTH")
+            .ok()
+            .map(|value| {
+                value
+                    .parse::<NonZeroUsize>()
+                    .context("Invalid CTP_TEST_BOOK_DEPTH")
+            })
+            .transpose()?;
+        let book_interval = env::var("CTP_TEST_BOOK_INTERVAL_MS")
+            .ok()
+            .map(|value| {
+                value
+                    .parse::<NonZeroUsize>()
+                    .context("Invalid CTP_TEST_BOOK_INTERVAL_MS")
+            })
+            .transpose()?;
         let expected_recovered_position = env::var("CTP_TEST_EXPECT_RECOVERED_POSITION")
             .ok()
             .map(|value| value.parse::<Decimal>())
@@ -393,6 +549,10 @@ mod native {
             ..Default::default()
         };
         config.exec_engine.reconciliation = env::var("CTP_TEST_RECONCILE").as_deref() == Ok("1");
+        if env::var("CTP_TEST_DERIVED_QUOTES").as_deref() == Ok("1") {
+            config.data_engine.emit_quotes_from_book = true;
+            config.data_engine.emit_quotes_from_book_depths = true;
+        }
         if expected_recovered_position.is_some() || inspect_recovery {
             config.exec_engine.generate_missing_orders = false;
         }
@@ -478,6 +638,25 @@ mod native {
         } else {
             None
         };
+        let raw_route = if test_raw {
+            Some(
+                *routes
+                    .iter()
+                    .find(|(instrument, _)| *instrument == id)
+                    .context("Missing CTP raw route")?,
+            )
+        } else {
+            None
+        };
+        let book_route = test_book
+            .map(|depth| {
+                let &(id, route) = routes
+                    .iter()
+                    .find(|(instrument, _)| *instrument == id)
+                    .context("Missing CTP book route")?;
+                Ok::<_, anyhow::Error>((id, route, depth))
+            })
+            .transpose()?;
         let default_observation = bar_subscriptions
             .iter()
             .map(|(bar, _)| bar.spec().timedelta().as_secs() as u64)
@@ -485,6 +664,8 @@ mod native {
             .map_or(45, |seconds| (2 * seconds + 10).max(180));
         let bar_received = Rc::new(RefCell::new(HashSet::new()));
         let trade_received = Rc::new(RefCell::new(false));
+        let raw_received = Rc::new(RefCell::new(false));
+        let book_received = Rc::new(RefCell::new(false));
         let received = Rc::new(RefCell::new(HashSet::new()));
         let handle = node.handle();
         node.add_strategy(QuoteConsumer {
@@ -503,6 +684,13 @@ mod native {
             bar_received: Rc::clone(&bar_received),
             trade_route,
             trade_received: Rc::clone(&trade_received),
+            raw_route,
+            raw_received: Rc::clone(&raw_received),
+            book_route,
+            book_received: Rc::clone(&book_received),
+            book_once: env::var("CTP_TEST_BOOK_ONCE").as_deref() == Ok("1"),
+            book_managed: env::var("CTP_TEST_BOOK_MANAGED").as_deref() == Ok("1"),
+            book_interval,
         })?;
         let mut run = std::pin::pin!(node.run_with_mode(NodeRunMode::Hosted));
         tokio::select! {
@@ -527,6 +715,14 @@ mod native {
         ensure!(
             !test_trade || *trade_received.borrow(),
             "No CTP trade tick for {id} reached the strategy"
+        );
+        ensure!(
+            !test_raw || *raw_received.borrow(),
+            "No CTP raw snapshot for {id} reached the strategy"
+        );
+        ensure!(
+            test_book.is_none() || *book_received.borrow(),
+            "No CTP book snapshot for {id} reached the strategy"
         );
         Ok(())
     }

@@ -3,7 +3,7 @@
 mod md;
 mod trader;
 
-pub(crate) use md::{MdEvent, MdSession, QuoteSnapshot};
+pub(crate) use md::{BookLevel, CTP_BOOK_LEVELS, MdEvent, MdSession, QuoteSnapshot};
 pub(crate) use trader::{
     AccountSnapshot, ExecutionCoverage, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
     OrderState, PositionBucket, PositionSide as CtpPositionSide, TraderSession, query_instrument,

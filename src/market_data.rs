@@ -1,0 +1,117 @@
+//! Public CTP market-data snapshot for Nautilus custom-data subscriptions.
+
+use std::{any::Any, sync::Arc};
+
+use nautilus_core::{Params, UnixNanos};
+use nautilus_model::{
+    data::{DataType, HasTsInit, custom::CustomDataTrait},
+    identifiers::InstrumentId,
+};
+use serde::{Deserialize, Serialize};
+
+/// Number of price levels carried in the SDK's depth market data structure.
+pub const CTP_BOOK_LEVELS: usize = 5;
+
+/// SDK price and displayed size at one depth level.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CtpMarketDataLevel {
+    pub price: Option<f64>,
+    pub volume: i32,
+}
+
+/// One CTP depth market-data callback with the original SDK floating-point values.
+/// Volume and turnover are cumulative across the trading day.
+///
+/// Finite SDK sentinels (such as `f64::MAX`) are preserved. Non-finite values are
+/// represented as missing to allow JSON serialization.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CtpTick {
+    pub instrument_id: InstrumentId,
+    pub sdk_instrument_id: String,
+    pub exchange_id: String,
+    pub exchange_instrument_id: String,
+    pub trading_day: String,
+    pub action_day: String,
+    pub update_time: String,
+    pub update_millis: i32,
+    pub last_price: Option<f64>,
+    pub prev_settlement_price: Option<f64>,
+    pub prev_close_price: Option<f64>,
+    pub prev_open_interest: Option<f64>,
+    pub open_price: Option<f64>,
+    pub highest_price: Option<f64>,
+    pub lowest_price: Option<f64>,
+    pub volume: i32,
+    pub turnover: Option<f64>,
+    pub open_interest: Option<f64>,
+    pub close_price: Option<f64>,
+    pub settlement_price: Option<f64>,
+    pub upper_limit_price: Option<f64>,
+    pub lower_limit_price: Option<f64>,
+    pub prev_delta: Option<f64>,
+    pub curr_delta: Option<f64>,
+    pub bids: [CtpMarketDataLevel; CTP_BOOK_LEVELS],
+    pub asks: [CtpMarketDataLevel; CTP_BOOK_LEVELS],
+    pub average_price: Option<f64>,
+    pub banding_upper_price: Option<f64>,
+    pub banding_lower_price: Option<f64>,
+    /// Parsed exchange time, when the SDK's day and clock fields form a valid timestamp.
+    pub exchange_timestamp: Option<UnixNanos>,
+    pub ts_init: UnixNanos,
+}
+
+impl CtpTick {
+    /// Returns the subscription key for one configured CTP instrument.
+    #[must_use]
+    pub fn data_type(instrument_id: InstrumentId) -> DataType {
+        DataType::new(
+            Self::type_name_static(),
+            Some(Params::new(
+                [("instrument_id".to_owned(), instrument_id.to_string().into())]
+                    .into_iter()
+                    .collect(),
+            )),
+            None,
+        )
+    }
+}
+
+impl HasTsInit for CtpTick {
+    fn ts_init(&self) -> UnixNanos {
+        self.ts_init
+    }
+}
+
+impl CustomDataTrait for CtpTick {
+    fn type_name_static() -> &'static str {
+        "CtpTick"
+    }
+
+    fn type_name(&self) -> &'static str {
+        Self::type_name_static()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn ts_event(&self) -> UnixNanos {
+        self.exchange_timestamp.unwrap_or(self.ts_init)
+    }
+
+    fn to_json(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    fn from_json(value: serde_json::Value) -> anyhow::Result<Arc<dyn CustomDataTrait>> {
+        Ok(Arc::new(serde_json::from_value::<Self>(value)?))
+    }
+
+    fn clone_arc(&self) -> Arc<dyn CustomDataTrait> {
+        Arc::new(self.clone())
+    }
+
+    fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+}

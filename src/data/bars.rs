@@ -250,11 +250,11 @@ impl BarSeries {
             return;
         }
         if let Some(trade) = opening_auction {
-            self.windows.entry(end).or_insert_with(|| {
-                let mut opening = Ohlcv::new(trade.price, timestamp, elapsed);
-                opening.volume = trade.quantity;
-                opening
-            });
+            let window = self
+                .windows
+                .entry(end)
+                .or_insert_with(|| Ohlcv::new(trade.price, timestamp, elapsed));
+            window.add_trade(trade.price, trade.quantity, timestamp, elapsed);
         }
         if let Some(window) = self.windows.get_mut(&end) {
             window.last_observation = timestamp;
@@ -266,14 +266,7 @@ impl BarSeries {
                     .windows
                     .entry(end)
                     .or_insert_with(|| Ohlcv::new(price, timestamp, elapsed));
-                // If a seeded zero-volume window trades, its first real trade sets OHLC.
-                if window.volume == 0 {
-                    *window = Ohlcv::new(price, timestamp, elapsed);
-                }
-                window.high = window.high.max(price);
-                window.low = window.low.min(price);
-                window.close = price;
-                window.volume += quantity;
+                window.add_trade(price, quantity, timestamp, elapsed);
             }
             Activity::NoTrade => {
                 if let Some((day, price)) = self.reference
@@ -342,6 +335,17 @@ impl BarSeries {
 }
 
 impl Ohlcv {
+    fn add_trade(&mut self, price: Price, quantity: u64, timestamp: u64, elapsed: u64) {
+        // A seeded zero-volume window takes its opening price from the first trade.
+        if self.volume == 0 {
+            *self = Self::new(price, timestamp, elapsed);
+        }
+        self.high = self.high.max(price);
+        self.low = self.low.min(price);
+        self.close = price;
+        self.volume += quantity;
+    }
+
     fn new(price: Price, timestamp: u64, elapsed: u64) -> Self {
         Self {
             open: price,

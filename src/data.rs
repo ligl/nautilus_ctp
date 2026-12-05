@@ -1,6 +1,7 @@
 //! Nautilus market data client for CTP.
 
 mod bars;
+mod book;
 mod periods;
 mod sessions;
 mod trade_snapshots;
@@ -28,8 +29,9 @@ use nautilus_common::{
     messages::{
         DataEvent,
         data::{
-            SubscribeBars, SubscribeQuotes, SubscribeTrades, UnsubscribeBars, UnsubscribeQuotes,
-            UnsubscribeTrades,
+            SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData,
+            SubscribeQuotes, SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas,
+            UnsubscribeBookDepth, UnsubscribeCustomData, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -40,7 +42,10 @@ use nautilus_core::{
 };
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
-    data::{BarType, QuoteTick},
+    data::{
+        BarType, CustomData, Data, DataType, QuoteTick, custom::ensure_custom_data_json_registered,
+    },
+    enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{FuturesContract, InstrumentAny},
     types::{Price, Quantity},
@@ -55,11 +60,13 @@ use crate::{
     common::parse::{CtpInstrument, parse_future},
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpDataClientConfig,
-    ctp_api::{MdEvent, MdSession, QuoteSnapshot, query_instrument},
+    ctp_api::{CTP_BOOK_LEVELS, MdEvent, MdSession, QuoteSnapshot, query_instrument},
+    market_data::CtpTick,
 };
 
 use self::{
     bars::{BarPeriod, BarSeries},
+    book::BookSnapshots,
     trade_snapshots::{TradeSnapshots, TradeTicks},
 };
 
@@ -76,7 +83,11 @@ pub(crate) struct CtpDataClient {
 #[derive(Clone, Default)]
 struct Subscriptions {
     quotes: bool,
-    trade_ticks: bool,
+    book_depth: Option<usize>,
+    book_deltas: Option<usize>,
+    trade_ticks: Option<u64>,
+    next_trade_instance: u64,
+    raw_market_data: bool,
     bars: BTreeMap<BarType, BarSubscription>,
     next_bar_instance: u64,
 }
@@ -92,12 +103,26 @@ struct MarketStreams {
     bars: BTreeMap<BarType, (BarSubscription, BarSeries)>,
     trades: TradeSnapshots,
     trade_ticks: TradeTicks,
+    books: BookSnapshots,
+    book_deltas: BookSnapshots,
 }
 
-impl Subscriptions {
-    fn needs_trade_snapshots(&self) -> bool {
-        self.trade_ticks || !self.bars.is_empty()
-    }
+#[derive(Clone, Copy)]
+enum BookChannel {
+    Depth,
+    Deltas,
+}
+
+fn supported_book_depth(
+    book_type: BookType,
+    depth: Option<std::num::NonZeroUsize>,
+) -> Result<usize> {
+    let maximum = match book_type {
+        BookType::L1_MBP => 1,
+        BookType::L2_MBP => CTP_BOOK_LEVELS,
+        BookType::L3_MBO => anyhow::bail!("CTP book subscriptions require market by price"),
+    };
+    Ok(depth.map_or(maximum, |depth| depth.get().min(maximum)))
 }
 
 impl CtpDataClient {
@@ -122,6 +147,7 @@ impl CtpDataClient {
             !config.connect_timeout.is_zero(),
             "CTP connect timeout must be positive"
         );
+        ensure_custom_data_json_registered::<CtpTick>()?;
         Ok(Self {
             client_id,
             config,
@@ -164,12 +190,46 @@ impl CtpDataClient {
             ids == [self.config.instrument_id],
             "CTP data client only supports its configured trade instrument"
         );
-        if subscribe {
-            self.require_exchange_calendar("trade")?;
-        }
         let commands = self.commands.as_ref().context("CTP MD is not started")?;
         let mut requests = commands.borrow().clone();
-        requests.trade_ticks = subscribe;
+        if subscribe && requests.trade_ticks.is_none() {
+            requests.next_trade_instance = requests.next_trade_instance.wrapping_add(1);
+            requests.trade_ticks = Some(requests.next_trade_instance);
+        } else if !subscribe {
+            requests.trade_ticks = None;
+        }
+        commands.send(requests)?;
+        Ok(())
+    }
+
+    fn set_raw_subscription(&self, data_type: &DataType, subscribe: bool) -> Result<()> {
+        ensure!(
+            *data_type == CtpTick::data_type(self.config.instrument_id),
+            "Expected CtpTick for the configured CTP instrument"
+        );
+        let commands = self.commands.as_ref().context("CTP MD is not started")?;
+        let mut requests = commands.borrow().clone();
+        requests.raw_market_data = subscribe;
+        commands.send(requests)?;
+        Ok(())
+    }
+
+    fn set_book_subscription(
+        &self,
+        ids: &[InstrumentId],
+        channel: BookChannel,
+        depth: Option<usize>,
+    ) -> Result<()> {
+        ensure!(
+            ids == [self.config.instrument_id],
+            "CTP data client only supports its configured book instrument"
+        );
+        let commands = self.commands.as_ref().context("CTP MD is not started")?;
+        let mut requests = commands.borrow().clone();
+        match channel {
+            BookChannel::Depth => requests.book_depth = depth,
+            BookChannel::Deltas => requests.book_deltas = depth,
+        }
         commands.send(requests)?;
         Ok(())
     }
@@ -348,8 +408,34 @@ impl DataClient for CtpDataClient {
         self.set_subscription(&cmd.instrument_ids, true)
     }
 
+    fn subscribe(&mut self, cmd: SubscribeCustomData) -> Result<()> {
+        self.set_raw_subscription(&cmd.data_type, true)
+    }
+
+    fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> Result<()> {
+        self.set_raw_subscription(&cmd.data_type, false)
+    }
+
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> Result<()> {
         self.set_subscription(&cmd.instrument_ids, false)
+    }
+
+    fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> Result<()> {
+        let depth = supported_book_depth(cmd.book_type, cmd.depth)?;
+        self.set_book_subscription(&cmd.instrument_ids, BookChannel::Depth, Some(depth))
+    }
+
+    fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> Result<()> {
+        self.set_book_subscription(&cmd.instrument_ids, BookChannel::Depth, None)
+    }
+
+    fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> Result<()> {
+        let depth = supported_book_depth(cmd.book_type, cmd.depth)?;
+        self.set_book_subscription(&cmd.instrument_ids, BookChannel::Deltas, Some(depth))
+    }
+
+    fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> Result<()> {
+        self.set_book_subscription(&cmd.instrument_ids, BookChannel::Deltas, None)
     }
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> Result<()> {
@@ -409,6 +495,7 @@ async fn run_md(
         status.update(false);
         busy.send_replace(false);
         let Err(error) = result else { return Ok(()) };
+        streams.trade_ticks.request_rebase();
         streams
             .bars
             .retain(|_, (subscription, _)| matches!(subscription.period, BarPeriod::Calendar(_)));
@@ -462,17 +549,41 @@ async fn run_md_session(
         bars,
         trades,
         trade_ticks,
+        books,
+        book_deltas,
     } = streams;
     let mut quotes = false;
-    let mut publish_trades = false;
+    let mut trade_instance = None;
+    let mut publish_raw = false;
+    let raw_data_type = CtpTick::data_type(instrument.id);
+    let mut book_depth = None;
+    let mut delta_depth = None;
     let mut configure = true;
     let mut calendar_error = None;
     loop {
         if configure {
             let desired = requests.borrow_and_update();
             quotes = desired.quotes;
-            publish_trades = desired.trade_ticks;
-            subscription.desired = quotes || desired.needs_trade_snapshots();
+            publish_raw = desired.raw_market_data;
+            session.set_capture_raw(publish_raw);
+            if trade_instance != desired.trade_ticks {
+                trade_instance = desired.trade_ticks;
+                trade_ticks.request_rebase();
+            }
+            if book_depth != desired.book_depth {
+                book_depth = desired.book_depth;
+                books.request_snapshot();
+            }
+            if delta_depth != desired.book_deltas {
+                delta_depth = desired.book_deltas;
+                book_deltas.request_snapshot();
+            }
+            subscription.desired = quotes
+                || book_depth.is_some()
+                || delta_depth.is_some()
+                || trade_instance.is_some()
+                || publish_raw
+                || !desired.bars.is_empty();
             bars.retain(|bar_type, (subscription, _)| {
                 desired.bars.get(bar_type) == Some(subscription)
             });
@@ -481,7 +592,7 @@ async fn run_md_session(
                     (subscription, BarSeries::new(bar_type, subscription.period))
                 });
             }
-            if !desired.needs_trade_snapshots() {
+            if bars.is_empty() {
                 *trades = TradeSnapshots::default();
             }
             configure = false;
@@ -542,28 +653,75 @@ async fn run_md_session(
                     }
                 }
                 MdEvent::UnknownQuoteExchange(error) => log::debug!("Skipped CTP quote: {error}"),
-                MdEvent::Quote(snapshot) if subscription.desired && subscription.active => {
-                    let snapshot = match TimedSnapshot::new(&snapshot, instrument.id) {
+                MdEvent::Quote(mut raw) if subscription.desired && subscription.active => {
+                    let custom = raw.raw.take().filter(|_| publish_raw);
+                    let timed = TimedSnapshot::new(&raw, instrument.id);
+                    if let Some(mut custom) = custom
+                        && check_instrument(&raw, instrument.id).is_ok()
+                    {
+                        custom.exchange_timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
+                        let event = CustomData::new(Arc::new(*custom), raw_data_type.clone());
+                        if sender.send(DataEvent::Data(Data::Custom(event))).is_err() {
+                            return Ok(());
+                        }
+                    }
+                    let snapshot = match timed {
                         Ok(snapshot) => snapshot,
                         Err(error) => {
                             log::debug!("Skipped invalid CTP snapshot: {error:#}");
                             continue;
                         }
                     };
-                    if publish_trades || !bars.is_empty() {
+                    // Publish the native quote first so the engine can de-duplicate a
+                    // quote derived from the same snapshot. Trade handlers then see the book.
+                    if quotes {
+                        match snapshot.quote(instrument) {
+                            Ok(quote) if subscription.accept_quote(&quote) => {
+                                if sender.send(DataEvent::Data(quote.into())).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => log::debug!("Skipped invalid CTP quote: {error:#}"),
+                        }
+                    }
+                    if let Some(depth) = book_depth {
+                        match snapshot.book_depth(instrument, depth) {
+                            Ok(book) if books.accept(&book) => {
+                                if sender.send(DataEvent::Data(book.into())).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => log::debug!("Skipped invalid CTP book depth: {error:#}"),
+                        }
+                    }
+                    if let Some(depth) = delta_depth {
+                        match snapshot.book_depth(instrument, depth) {
+                            Ok(book) => {
+                                if let Some(deltas) = book_deltas.deltas(&book)
+                                    && sender.send(DataEvent::Data(deltas.into())).is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Err(error) => log::debug!("Skipped invalid CTP book snapshot for deltas: {error:#}"),
+                        }
+                    }
+                    if trade_instance.is_some() {
+                        match trade_ticks.ingest(&snapshot, instrument, calendar) {
+                            Ok(Some(tick)) => if sender.send(DataEvent::Data(tick.into())).is_err() {
+                                return Ok(());
+                            },
+                            Ok(None) => {}
+                            Err(error) => log::debug!("Skipped invalid CTP trade tick: {error:#}"),
+                        }
+                    }
+                    if !bars.is_empty() {
                         if let Some((calendar, product)) = calendar {
                             match trades.ingest_with_calendar(&snapshot, instrument, calendar, product) {
                                 Ok(Some(observation)) => {
                                     calendar_error = None;
-                                    if publish_trades {
-                                        match trade_ticks.ingest(&snapshot, observation, instrument) {
-                                            Ok(Some(tick)) => if sender.send(DataEvent::Data(tick.into())).is_err() {
-                                                return Ok(());
-                                            },
-                                            Ok(None) => {}
-                                            Err(error) => log::warn!("Skipped invalid CTP trade tick: {error:#}"),
-                                        }
-                                    }
                                     if let Some(plan) = trades.plan() {
                                         for (_, bars) in bars.values_mut() {
                                             if let Err(error) = bars.ingest_planned(observation, plan, calendar, product, instrument) {
@@ -582,19 +740,6 @@ async fn run_md_session(
                                 }
                             }
                         }
-                    }
-                    if !quotes {
-                        continue;
-                    }
-                    // Invalid or one-sided book snapshots cannot form a standard two-sided quote.
-                    match snapshot.quote(instrument) {
-                        Ok(quote) if subscription.accept_quote(&quote) => {
-                            if sender.send(DataEvent::Data(quote.into())).is_err() {
-                                return Ok(());
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(error) => log::debug!("Skipped invalid CTP quote: {error:#}"),
                     }
                 }
                 MdEvent::Quote(_) => {}
@@ -684,8 +829,10 @@ impl<'a> TimedSnapshot<'a> {
 
     fn quote(&self, instrument: &FuturesContract) -> Result<QuoteTick> {
         let row = self.raw;
-        let bid = row.bid.context("missing CTP bid")?;
-        let ask = row.ask.context("missing CTP ask")?;
+        let [best_bid, ..] = row.bids;
+        let [best_ask, ..] = row.asks;
+        let bid = best_bid.price.context("missing CTP bid")?;
+        let ask = best_ask.price.context("missing CTP ask")?;
         let tick = instrument.price_increment.as_decimal();
         ensure!(
             bid.is_sign_positive()
@@ -696,18 +843,27 @@ impl<'a> TimedSnapshot<'a> {
             "Invalid CTP top-of-book prices"
         );
         ensure!(
-            row.bid_volume > 0 && row.ask_volume > 0,
+            best_bid.volume > 0 && best_ask.volume > 0,
             "Invalid CTP top-of-book sizes"
         );
         QuoteTick::new_checked(
             instrument.id,
             Price::from_decimal_dp(bid, instrument.price_precision)?,
             Price::from_decimal_dp(ask, instrument.price_precision)?,
-            Quantity::from_decimal_dp(row.bid_volume.into(), instrument.size_precision)?,
-            Quantity::from_decimal_dp(row.ask_volume.into(), instrument.size_precision)?,
+            Quantity::from_decimal_dp(best_bid.volume.into(), instrument.size_precision)?,
+            Quantity::from_decimal_dp(best_ask.volume.into(), instrument.size_precision)?,
             self.timestamp,
             row.received,
         )
+    }
+
+    fn trade_price(&self, instrument: &FuturesContract) -> Option<Price> {
+        let price = self.raw.last_price?;
+        let tick = instrument.price_increment.as_decimal();
+        if price <= Decimal::ZERO || price % tick != Decimal::ZERO {
+            return None;
+        }
+        Price::from_decimal_dp(price, instrument.price_precision).ok()
     }
 }
 
@@ -743,6 +899,7 @@ mod tests {
 
     use super::*;
     use crate::calendar::TradingCalendar;
+    use crate::ctp_api::BookLevel;
 
     fn test_calendar() -> TradingCalendar {
         TradingCalendar::load(std::path::Path::new("test_data/trading-calendar")).unwrap()
@@ -776,6 +933,16 @@ mod tests {
         let data = &capture["data"];
         let text = |field: &str| data[field].as_str().unwrap().to_owned();
         let int = |field: &str| i32::try_from(data[field].as_i64().unwrap()).unwrap();
+        let mut bids = [BookLevel::default(); CTP_BOOK_LEVELS];
+        let mut asks = bids;
+        bids[0] = BookLevel {
+            price: text("BidPrice1").parse().ok(),
+            volume: int("BidVolume1"),
+        };
+        asks[0] = BookLevel {
+            price: text("AskPrice1").parse().ok(),
+            volume: int("AskVolume1"),
+        };
         QuoteSnapshot {
             instrument_id: text("InstrumentID"),
             exchange: data["ExchangeID"]
@@ -788,11 +955,10 @@ mod tests {
             trading_day: String::new(),
             update_time: text("UpdateTime"),
             update_millis: int("UpdateMillisec"),
-            bid: text("BidPrice1").parse().ok(),
-            ask: text("AskPrice1").parse().ok(),
-            bid_volume: int("BidVolume1"),
-            ask_volume: int("AskVolume1"),
+            bids,
+            asks,
             last_price: None,
+            raw: None,
             day_high: None,
             day_low: None,
             volume: 0,
@@ -833,10 +999,7 @@ mod tests {
     fn trade_ticks_publish_only_observed_forward_volume_with_snapshot_time() {
         use nautilus_model::enums::AggressorSide;
 
-        let calendar = test_calendar();
-        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
-        let mut snapshots = TradeSnapshots::default();
         let mut stream = TradeTicks::default();
         let mut ingest = |clock, millis, volume, price, reconnect| {
             let mut row = trade_snapshot("20261008", "20261008", clock, volume, price);
@@ -844,13 +1007,10 @@ mod tests {
             let ts_event = snapshot_timestamp(snapshot_datetime(&row).unwrap()).unwrap();
             row.received = UnixNanos::new(ts_event.as_u64() + 10_000_000);
             if reconnect {
-                snapshots.disconnected(row.received);
+                stream.request_rebase();
             }
             let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
-            let observation = snapshots
-                .ingest_with_calendar(&snapshot, &instrument, exchange, "RB")
-                .unwrap()?;
-            stream.ingest(&snapshot, observation, &instrument).unwrap()
+            stream.ingest(&snapshot, &instrument, None).unwrap()
         };
 
         assert!(ingest("09:00:58", 500, 100, 3079, false).is_none());
@@ -876,6 +1036,126 @@ mod tests {
         let recovered = ingest("09:01:04", 0, 123, 3082, false).unwrap();
         assert_eq!(recovered.size.as_decimal(), Decimal::from(2));
         assert!(ingest("09:02:05", 0, 140, 3083, false).is_none());
+    }
+
+    #[test]
+    fn trade_ticks_use_first_and_post_reconnect_rows_as_baselines_without_bar_deadlines() {
+        let instrument = instrument();
+        let mut stream = TradeTicks::default();
+        let mut ingest = |clock, volume, price_valid: bool, reconnect| {
+            let mut row = trade_snapshot("20261008", "20261008", clock, volume, 3079);
+            if !price_valid {
+                row.last_price = None;
+            }
+            row.received = UnixNanos::new(row.received.as_u64() + 10 * sessions::SECOND);
+            if reconnect {
+                stream.request_rebase();
+            }
+            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            stream.ingest(&snapshot, &instrument, None).unwrap()
+        };
+        assert!(ingest("09:00:58", 100, false, false).is_none());
+        assert_eq!(
+            ingest("09:00:59", 101, true, false).unwrap().size,
+            Quantity::from(1)
+        );
+        assert!(ingest("09:01:00", 102, false, false).is_none());
+        assert_eq!(
+            ingest("09:01:01", 104, true, false).unwrap().size,
+            Quantity::from(2)
+        );
+        assert!(ingest("09:01:02", 130, true, true).is_none());
+        assert_eq!(
+            ingest("09:01:03", 133, true, false).unwrap().size,
+            Quantity::from(3)
+        );
+        assert!(ingest("09:01:04", 150, false, true).is_none());
+        assert_eq!(
+            ingest("09:01:05", 154, true, false).unwrap().size,
+            Quantity::from(4)
+        );
+    }
+
+    #[test]
+    fn trade_ticks_publish_verified_simnow_auction_once_at_the_matching_time() {
+        let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let calendar = Some((exchange, "RB"));
+        let mut stream = TradeTicks::default();
+        // The first three reference rows from the 2026-12-01 SimNow night open.
+        let make = |time, volume, price, turnover| {
+            let mut row = trade_snapshot("20261130", "20261201", time, volume, price);
+            row.turnover = Some(Decimal::from(turnover));
+            row
+        };
+        let before = make("19:53:17", 0, 3073, 0);
+        let auction = make("20:59:00", 7_207, 3071, 221_326_970);
+        let continuous = make("21:00:00", 7_267, 3072, 223_169_670);
+        let ingest = |stream: &mut TradeTicks, row: &QuoteSnapshot, calendar| {
+            stream
+                .ingest(
+                    &TimedSnapshot::new(row, instrument.id).unwrap(),
+                    &instrument,
+                    calendar,
+                )
+                .unwrap()
+        };
+        assert!(ingest(&mut stream, &before, calendar).is_none());
+        let matched = ingest(&mut stream, &auction, calendar).unwrap();
+        assert_eq!(
+            (matched.price, matched.size, matched.ts_event),
+            (Price::from("3071"), Quantity::from(7_207), auction.received)
+        );
+        assert!(ingest(&mut stream, &auction, calendar).is_none());
+        assert_eq!(
+            ingest(&mut stream, &continuous, calendar).unwrap().size,
+            Quantity::from(60)
+        );
+        let mut reconnect = TradeTicks::default();
+        assert!(ingest(&mut reconnect, &auction, calendar).is_none());
+        assert_eq!(
+            ingest(&mut reconnect, &continuous, calendar).unwrap().size,
+            Quantity::from(60)
+        );
+        let mut no_calendar = TradeTicks::default();
+        assert!(ingest(&mut no_calendar, &before, None).is_none());
+        assert!(ingest(&mut no_calendar, &auction, None).is_none());
+    }
+
+    #[rstest]
+    #[case("22:59:59", 51_500, true)]
+    #[case("22:59:58", 51_500, false)]
+    #[case("22:59:59", 51_499, false)]
+    fn trade_ticks_bridge_a_later_auction_only_with_a_confirmed_prior_close(
+        #[case] close: &str,
+        #[case] auction_turnover: i32,
+        #[case] publishes: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut stream = TradeTicks::default();
+        let mut ingest = |action_day, clock, volume, price, turnover: i32| {
+            let mut row = trade_snapshot(action_day, "20261009", clock, volume, price);
+            row.turnover = Some(turnover.into());
+            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            stream
+                .ingest(&snapshot, &instrument, Some((exchange, "RB")))
+                .unwrap()
+        };
+        assert!(ingest("20261008", close, 50, 100, 50_000).is_none());
+        let matched = ingest("20261009", "08:59:00", 51, 150, auction_turnover);
+        assert_eq!(
+            matched.map(|tick| tick.size),
+            publishes.then_some(Quantity::from(1))
+        );
+        assert_eq!(
+            ingest("20261009", "09:00:00", 53, 151, auction_turnover + 3_020)
+                .unwrap()
+                .size,
+            Quantity::from(2),
+        );
     }
 
     #[test]
@@ -1270,7 +1550,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         exchange: &ExchangeCalendar,
         days: &[&str],
     ) -> (UnixNanos, u64) {
-        use trade_snapshots::{Activity, Observation};
+        use trade_snapshots::{Activity, AuctionTrade, Observation};
 
         let mut last_close = 0;
         let mut quantity = 0;
@@ -1284,12 +1564,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             for phase in phases.iter().filter(|phase| phase.is_continuous()) {
                 let (session, _) = plan.session_for_phase(phase).unwrap();
                 for timestamp in (session.start..session.end).step_by(sessions::MINUTE as usize) {
+                    let auction = plan.is_first(session) && timestamp == session.start;
                     bars.ingest_planned(
                         Observation {
                             session,
                             timestamp,
                             activity: Activity::Trade { price, quantity: 1 },
-                            opening_auction: None,
+                            opening_auction: auction.then(|| AuctionTrade {
+                                price: Price::from("101"),
+                                quantity: 1,
+                            }),
                             day_extrema: Some((low, high)),
                         },
                         &plan,
@@ -1298,7 +1582,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         instrument,
                     )
                     .unwrap();
-                    quantity += 1;
+                    quantity += 1 + u64::from(auction);
                 }
                 last_close = session.end;
             }
@@ -1307,10 +1591,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case("1-DAY", &["2026-10-09"], 345)]
-    #[case("2-DAY", &["2026-10-08", "2026-10-09"], 570)]
-    #[case("1-WEEK", &["2026-10-08", "2026-10-09"], 570)]
-    #[case("2-WEEK", &["2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09"], 1485)]
+    #[case("1-DAY", &["2026-10-09"], 346)]
+    #[case("2-DAY", &["2026-10-08", "2026-10-09"], 572)]
+    #[case("1-WEEK", &["2026-10-08", "2026-10-09"], 572)]
+    #[case("2-WEEK", &["2026-09-28", "2026-09-29", "2026-09-30", "2026-10-08", "2026-10-09"], 1490)]
     fn calendar_bars_close_at_the_last_trading_session(
         #[case] period: &str,
         #[case] days: &[&str],
@@ -1337,7 +1621,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(
             [bar.open, bar.high, bar.low, bar.close].map(|price| price.as_decimal()),
             [
-                Decimal::from(100),
+                Decimal::from(101),
                 Decimal::from(120),
                 Decimal::from(90),
                 last_price
@@ -1595,7 +1879,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             .unwrap()
             .unwrap();
         assert_eq!(bar.ts_event, close);
-        assert_eq!(bar.volume.as_decimal(), Decimal::from(225));
+        assert_eq!(bar.volume.as_decimal(), Decimal::from(226));
     }
 
     struct ReplayBars {
@@ -1938,6 +2222,38 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 .contains("require a configured trading calendar")
         );
         assert!(reader.borrow().bars.is_empty());
+        let book = |book_type| {
+            SubscribeBookDepth::new(
+                id,
+                book_type,
+                Some(client_id),
+                None,
+                Default::default(),
+                0.into(),
+                std::num::NonZeroUsize::new(10),
+                false,
+                None,
+                None,
+            )
+        };
+        assert!(client.subscribe_book_depth(book(BookType::L3_MBO)).is_err());
+        client.subscribe_book_depth(book(BookType::L2_MBP)).unwrap();
+        assert_eq!(reader.borrow().book_depth, Some(CTP_BOOK_LEVELS));
+        client
+            .subscribe_book_deltas(SubscribeBookDeltas::new(
+                id,
+                BookType::L1_MBP,
+                Some(client_id),
+                None,
+                Default::default(),
+                0.into(),
+                None,
+                true,
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(reader.borrow().book_deltas, Some(1));
         let subscribe_trades = || {
             SubscribeTrades::new(
                 id,
@@ -1949,12 +2265,38 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 None,
             )
         };
-        assert!(client.subscribe_trades(subscribe_trades()).is_err());
-        client.config.calendar = Some(Arc::new(test_calendar()));
         client.subscribe_trades(subscribe_trades()).unwrap();
-        assert!(reader.borrow().trade_ticks);
-        assert!(reader.borrow().needs_trade_snapshots());
+        client.config.calendar = Some(Arc::new(test_calendar()));
+        let trade_instance = reader.borrow().trade_ticks.unwrap();
+        client.subscribe_trades(subscribe_trades()).unwrap();
+        assert_eq!(reader.borrow().trade_ticks, Some(trade_instance));
         assert!(reader.borrow().bars.is_empty());
+        client
+            .unsubscribe_book_depth(&UnsubscribeBookDepth::new(
+                id,
+                Some(client_id),
+                None,
+                Default::default(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(reader.borrow().book_depth, None);
+        assert_eq!(reader.borrow().book_deltas, Some(1));
+        client
+            .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+                id,
+                Some(client_id),
+                None,
+                Default::default(),
+                0.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(reader.borrow().book_deltas, None);
+        assert_eq!(reader.borrow().trade_ticks, Some(trade_instance));
         client
             .subscribe_bars(subscribe(vec![short, long, daily, weekly]))
             .unwrap();
@@ -1969,8 +2311,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 None,
             ))
             .unwrap();
-        assert!(!reader.borrow().trade_ticks);
-        assert!(reader.borrow().needs_trade_snapshots());
+        assert_eq!(reader.borrow().trade_ticks, None);
+        client.subscribe_trades(subscribe_trades()).unwrap();
+        assert_ne!(reader.borrow().trade_ticks.unwrap(), trade_instance);
         assert_eq!(
             reader.borrow().bars[&daily].period,
             BarPeriod::Calendar(periods::CalendarPeriod::Days(2))
@@ -2206,6 +2549,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let output = env::var_os("CTP_WH6_CSV").context("set CTP_WH6_CSV")?;
         let day = env::var("CTP_WH6_TRADING_DAY").context("set CTP_WH6_TRADING_DAY")?;
         let trading_day = Date::strptime("%Y%m%d", &day)?;
+        let calendar_bars = env::var("CTP_WH6_CALENDAR_BARS").as_deref() == Ok("1");
+        let last_day = env::var("CTP_WH6_LAST_TRADING_DAY").unwrap_or_else(|_| day.clone());
+        let end_day = Date::strptime("%Y%m%d", &last_day)?;
+        ensure!(
+            end_day >= trading_day,
+            "reversed CTP replay trading-day range"
+        );
+        ensure!(
+            calendar_bars || end_day == trading_day,
+            "intraday export requires one trading day"
+        );
         let calendar = TradingCalendar::load(Path::new("config/calendar"))?;
         let exchange = calendar
             .exchange(CtpExchange::Shfe)
@@ -2213,29 +2567,38 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         exchange.sessions("RB", trading_day)?;
         let mut snapshots = TradeSnapshots::default();
-        let mut series =
-            [(1, "1-MINUTE"), (30, "30-MINUTE"), (60, "1-HOUR")].map(|(minutes, period)| {
+        let periods: &[(&str, &str)] = if calendar_bars {
+            &[("1-DAY", "1-DAY"), ("1-WEEK", "1-WEEK")]
+        } else {
+            &[("1", "1-MINUTE"), ("30", "30-MINUTE"), ("60", "1-HOUR")]
+        };
+        let mut series = periods
+            .iter()
+            .map(|&(label, period)| {
                 let bar_type = test_bar_type(instrument.id, period);
                 (
-                    minutes,
+                    label,
                     BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap()),
                 )
-            });
+            })
+            .collect::<Vec<_>>();
         let mut rows = Vec::new();
-        let drain =
-            |series: &mut [(u8, BarSeries)], now: UnixNanos, rows: &mut Vec<_>| -> Result<()> {
-                for (minutes, series) in series {
-                    while series
-                        .deadline()
-                        .is_some_and(|deadline| deadline <= now.as_u64())
-                    {
-                        if let Some(bar) = series.close(now, &instrument)? {
-                            rows.push((*minutes, bar));
-                        }
+        let drain = |series: &mut [(&'static str, BarSeries)],
+                     now: UnixNanos,
+                     rows: &mut Vec<_>|
+         -> Result<()> {
+            for (label, series) in series {
+                while series
+                    .deadline()
+                    .is_some_and(|deadline| deadline <= now.as_u64())
+                {
+                    if let Some(bar) = series.close(now, &instrument)? {
+                        rows.push((*label, bar));
                     }
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
         let mut previous = UnixNanos::default();
         let mut count = 0;
         for line in BufReader::new(fs::File::open(capture)?).lines() {
@@ -2243,13 +2606,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             let raw = &event["data"];
             if event["kind"] != "quote_snapshot"
                 || raw["InstrumentID"] != instrument.id.symbol.as_str()
-                || raw["TradingDay"] != day.as_str()
             {
+                continue;
+            }
+            let source_day = raw["TradingDay"].as_str().context("missing TradingDay")?;
+            if source_day < day.as_str() || source_day > last_day.as_str() {
                 continue;
             }
             let mut row = trade_snapshot(
                 raw["ActionDay"].as_str().context("missing ActionDay")?,
-                &day,
+                source_day,
                 raw["UpdateTime"].as_str().context("missing UpdateTime")?,
                 raw["Volume"]
                     .as_i64()
@@ -2291,7 +2657,13 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 snapshots.ingest_with_calendar(&snapshot, &instrument, exchange, "RB")?
             {
                 for (_, bars) in &mut series {
-                    bars.ingest_on_day(observation, snapshots.plan().unwrap());
+                    bars.ingest_planned(
+                        observation,
+                        snapshots.plan().unwrap(),
+                        exchange,
+                        "RB",
+                        &instrument,
+                    )?;
                 }
             }
         }
@@ -2304,15 +2676,26 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         )?;
         rows.sort_unstable_by_key(|(period, bar)| (*period, bar.ts_event));
         let mut csv = BufWriter::new(fs::File::create_new(output)?);
+        let column = if calendar_bars {
+            "period"
+        } else {
+            "period_minutes"
+        };
         writeln!(
             csv,
-            "instrument,trading_day,period_minutes,end,open,high,low,close,volume"
+            "instrument,trading_day,{column},end,open,high,low,close,volume"
         )?;
+        let timezone = get_timezone("Asia/Shanghai")?;
         for (period, bar) in rows {
             let timestamp = jiff::Timestamp::from_nanosecond(i128::from(bar.ts_event.as_u64()))?;
+            let close_day = if calendar_bars {
+                timezone.to_datetime(timestamp).date()
+            } else {
+                trading_day
+            };
             writeln!(
                 csv,
-                "{},{trading_day},{period},{timestamp},{},{},{},{},{}",
+                "{},{close_day},{period},{timestamp},{},{},{},{},{}",
                 instrument.id, bar.open, bar.high, bar.low, bar.close, bar.volume,
             )?;
         }
@@ -2340,8 +2723,135 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         quote.exchange = Some(CtpExchange::Dce);
         assert!(parse_quote(&quote, &instrument).is_err());
         quote.exchange = None;
-        quote.ask = None;
+        quote.asks[0].price = None;
         assert!(parse_quote(&quote, &instrument).is_err());
+    }
+
+    #[test]
+    fn book_depth_keeps_valid_levels_and_can_clear_either_side() {
+        use nautilus_model::orderbook::OrderBook;
+
+        let instrument = instrument();
+        let mut raw = captured_quote();
+        raw.bids[2] = BookLevel {
+            price: Some(3071.into()),
+            volume: 8,
+        };
+        raw.asks[0].volume = 0;
+        let read = |raw: &QuoteSnapshot| {
+            TimedSnapshot::new(raw, instrument.id)
+                .unwrap()
+                .book_depth(&instrument, CTP_BOOK_LEVELS)
+                .unwrap()
+        };
+        let depth = read(&raw);
+        assert_eq!(
+            depth
+                .bids
+                .iter()
+                .map(|order| order.price)
+                .collect::<Vec<_>>(),
+            [Price::from("3073"), Price::from("3071")]
+        );
+        assert!(depth.asks.is_empty());
+        assert_eq!(depth.bid_counts.as_slice(), &[0, 0]);
+        let mut book = OrderBook::new(instrument.id, BookType::L2_MBP);
+        book.apply_depth(&depth).unwrap();
+        assert_eq!(book.best_bid_price(), Some(Price::from("3073")));
+        raw.bids.fill(BookLevel::default());
+        book.apply_depth(&read(&raw)).unwrap();
+        assert!(book.best_bid_price().is_none());
+        assert!(book.best_ask_price().is_none());
+    }
+
+    #[test]
+    fn book_depth_detects_same_time_size_changes_and_resends_after_reconnect() {
+        let instrument = instrument();
+        let mut raw = captured_quote();
+        let read = |raw: &QuoteSnapshot| {
+            TimedSnapshot::new(raw, instrument.id)
+                .unwrap()
+                .book_depth(&instrument, CTP_BOOK_LEVELS)
+        };
+        let mut snapshots = BookSnapshots::default();
+        let first = read(&raw).unwrap();
+        assert!(snapshots.accept(&first));
+        assert!(!snapshots.accept(&first));
+        raw.bids[0].volume += 1;
+        let changed = read(&raw).unwrap();
+        assert!(snapshots.accept(&changed));
+        snapshots.request_snapshot();
+        let mut old = changed.clone();
+        old.ts_event = UnixNanos::new(changed.ts_event.as_u64() - 1);
+        assert!(!snapshots.accept(&old));
+        assert!(snapshots.accept(&changed));
+        assert!(!snapshots.accept(&changed));
+        raw.asks[0].price = Some(3072.into());
+        assert!(read(&raw).is_err());
+    }
+
+    #[test]
+    fn book_deltas_reconcile_new_prices_and_reset_on_reconnect() {
+        use nautilus_model::{
+            enums::{BookAction, RecordFlag},
+            orderbook::OrderBook,
+        };
+
+        let instrument = instrument();
+        let mut raw = captured_quote();
+        let read = |raw: &QuoteSnapshot| {
+            TimedSnapshot::new(raw, instrument.id)
+                .unwrap()
+                .book_depth(&instrument, CTP_BOOK_LEVELS)
+                .unwrap()
+        };
+        let mut snapshots = BookSnapshots::default();
+        let mut book = OrderBook::new(instrument.id, BookType::L2_MBP);
+        let initial = read(&raw);
+        let first = snapshots.deltas(&initial).unwrap();
+        assert_eq!(first.deltas[0].action, BookAction::Clear);
+        assert!(RecordFlag::F_SNAPSHOT.matches(first.flags));
+        assert!(RecordFlag::F_LAST.matches(first.flags));
+        book.apply_deltas(&first).unwrap();
+        assert!(snapshots.deltas(&initial).is_none());
+
+        raw.bids[0].volume += 5;
+        raw.bids[2] = BookLevel {
+            price: Some(3071.into()),
+            volume: 8,
+        };
+        raw.asks[0].volume = 0;
+        let newer = read(&raw);
+        let update = snapshots.deltas(&newer).unwrap();
+        assert_eq!(
+            update
+                .deltas
+                .iter()
+                .map(|delta| delta.action)
+                .collect::<Vec<_>>(),
+            [BookAction::Delete, BookAction::Update, BookAction::Add]
+        );
+        assert!(!RecordFlag::F_SNAPSHOT.matches(update.flags));
+        book.apply_deltas(&update).unwrap();
+        assert_eq!(book.best_bid_size(), Some(Quantity::from(115)));
+        assert!(book.best_ask_price().is_none());
+
+        snapshots.request_snapshot();
+        let mut stale = newer.clone();
+        stale.ts_event = UnixNanos::new(newer.ts_event.as_u64() - 1);
+        assert!(snapshots.deltas(&stale).is_none());
+        let repeated = snapshots.deltas(&newer).unwrap();
+        assert_eq!(repeated.deltas[0].action, BookAction::Clear);
+        book.apply_deltas(&repeated).unwrap();
+        assert_eq!(book.best_bid_size(), Some(Quantity::from(115)));
+
+        snapshots.request_snapshot();
+        raw.bids.fill(BookLevel::default());
+        let empty = snapshots.deltas(&read(&raw)).unwrap();
+        assert_eq!(empty.deltas.len(), 1);
+        assert!(RecordFlag::F_LAST.matches(empty.flags));
+        book.apply_deltas(&empty).unwrap();
+        assert!(book.best_bid_price().is_none());
     }
 
     #[rstest]

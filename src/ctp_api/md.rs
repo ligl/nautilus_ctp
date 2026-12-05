@@ -1,9 +1,15 @@
 //! Native MD requests and owned callbacks.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
 use nautilus_common::live::dst::time;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
@@ -13,7 +19,29 @@ use super::{
 use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange},
     config::CtpDataClientConfig,
+    market_data::{CtpMarketDataLevel, CtpTick},
 };
+
+pub(crate) use crate::market_data::CTP_BOOK_LEVELS;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BookLevel {
+    pub price: Option<Decimal>,
+    pub volume: i32,
+}
+
+impl BookLevel {
+    fn from_sdk(price: f64, volume: i32) -> Self {
+        Self {
+            price: if volume == 0 || price == f64::MAX {
+                None
+            } else {
+                sdk_decimal(price)
+            },
+            volume,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct QuoteSnapshot {
@@ -23,16 +51,15 @@ pub(crate) struct QuoteSnapshot {
     pub trading_day: String,
     pub update_time: String,
     pub update_millis: i32,
-    pub bid: Option<Decimal>,
-    pub ask: Option<Decimal>,
-    pub bid_volume: i32,
-    pub ask_volume: i32,
+    pub bids: [BookLevel; CTP_BOOK_LEVELS],
+    pub asks: [BookLevel; CTP_BOOK_LEVELS],
     pub last_price: Option<Decimal>,
     pub day_high: Option<Decimal>,
     pub day_low: Option<Decimal>,
     pub volume: i32,
     pub turnover: Option<Decimal>,
     pub received: UnixNanos,
+    pub raw: Option<Box<CtpTick>>,
 }
 
 pub(crate) enum MdEvent {
@@ -51,7 +78,7 @@ enum Event {
     Error(Response),
 }
 
-struct Callbacks(CallbackSink<Event>);
+struct Callbacks(CallbackSink<Event>, Arc<AtomicBool>, InstrumentId);
 
 impl MdSpi for Callbacks {
     fn on_front_connected(&mut self) {
@@ -104,18 +131,34 @@ impl MdSpi for Callbacks {
                     return;
                 }
             };
+            let received = get_atomic_clock_realtime().get_time_ns();
+            let raw = self
+                .1
+                .load(Ordering::Acquire)
+                .then(|| Box::new(raw_snapshot(quote, self.2, received)));
             self.0.emit(Event::Md(MdEvent::Quote(QuoteSnapshot {
-                received: get_atomic_clock_realtime().get_time_ns(),
+                received,
+                raw,
                 instrument_id: text(&quote.InstrumentID),
                 exchange,
                 action_day: text(&quote.ActionDay),
                 trading_day: text(&quote.TradingDay),
                 update_time: text(&quote.UpdateTime),
                 update_millis: quote.UpdateMillisec,
-                bid: sdk_decimal(quote.BidPrice1),
-                ask: sdk_decimal(quote.AskPrice1),
-                bid_volume: quote.BidVolume1,
-                ask_volume: quote.AskVolume1,
+                bids: [
+                    BookLevel::from_sdk(quote.BidPrice1, quote.BidVolume1),
+                    BookLevel::from_sdk(quote.BidPrice2, quote.BidVolume2),
+                    BookLevel::from_sdk(quote.BidPrice3, quote.BidVolume3),
+                    BookLevel::from_sdk(quote.BidPrice4, quote.BidVolume4),
+                    BookLevel::from_sdk(quote.BidPrice5, quote.BidVolume5),
+                ],
+                asks: [
+                    BookLevel::from_sdk(quote.AskPrice1, quote.AskVolume1),
+                    BookLevel::from_sdk(quote.AskPrice2, quote.AskVolume2),
+                    BookLevel::from_sdk(quote.AskPrice3, quote.AskVolume3),
+                    BookLevel::from_sdk(quote.AskPrice4, quote.AskVolume4),
+                    BookLevel::from_sdk(quote.AskPrice5, quote.AskVolume5),
+                ],
                 last_price: sdk_decimal(quote.LastPrice),
                 day_high: sdk_decimal(quote.HighestPrice),
                 day_low: sdk_decimal(quote.LowestPrice),
@@ -127,6 +170,63 @@ impl MdSpi for Callbacks {
 
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
         self.0.emit(Event::Error(Response::new(info, id, last)));
+    }
+}
+
+fn raw_snapshot(
+    quote: &CThostFtdcDepthMarketDataField,
+    instrument_id: InstrumentId,
+    ts_init: UnixNanos,
+) -> CtpTick {
+    let finite = |value: f64| value.is_finite().then_some(value);
+    let level = |price, volume| CtpMarketDataLevel {
+        price: finite(price),
+        volume,
+    };
+    CtpTick {
+        instrument_id,
+        sdk_instrument_id: text(&quote.InstrumentID),
+        exchange_id: text(&quote.ExchangeID),
+        exchange_instrument_id: text(&quote.ExchangeInstID),
+        trading_day: text(&quote.TradingDay),
+        action_day: text(&quote.ActionDay),
+        update_time: text(&quote.UpdateTime),
+        update_millis: quote.UpdateMillisec,
+        volume: quote.Volume,
+        last_price: finite(quote.LastPrice),
+        prev_settlement_price: finite(quote.PreSettlementPrice),
+        prev_close_price: finite(quote.PreClosePrice),
+        prev_open_interest: finite(quote.PreOpenInterest),
+        open_price: finite(quote.OpenPrice),
+        highest_price: finite(quote.HighestPrice),
+        lowest_price: finite(quote.LowestPrice),
+        turnover: finite(quote.Turnover),
+        open_interest: finite(quote.OpenInterest),
+        close_price: finite(quote.ClosePrice),
+        settlement_price: finite(quote.SettlementPrice),
+        upper_limit_price: finite(quote.UpperLimitPrice),
+        lower_limit_price: finite(quote.LowerLimitPrice),
+        prev_delta: finite(quote.PreDelta),
+        curr_delta: finite(quote.CurrDelta),
+        average_price: finite(quote.AveragePrice),
+        banding_upper_price: finite(quote.BandingUpperPrice),
+        banding_lower_price: finite(quote.BandingLowerPrice),
+        bids: [
+            level(quote.BidPrice1, quote.BidVolume1),
+            level(quote.BidPrice2, quote.BidVolume2),
+            level(quote.BidPrice3, quote.BidVolume3),
+            level(quote.BidPrice4, quote.BidVolume4),
+            level(quote.BidPrice5, quote.BidVolume5),
+        ],
+        asks: [
+            level(quote.AskPrice1, quote.AskVolume1),
+            level(quote.AskPrice2, quote.AskVolume2),
+            level(quote.AskPrice3, quote.AskVolume3),
+            level(quote.AskPrice4, quote.AskVolume4),
+            level(quote.AskPrice5, quote.AskVolume5),
+        ],
+        exchange_timestamp: None,
+        ts_init,
     }
 }
 
@@ -144,6 +244,7 @@ pub(crate) struct MdSession {
     _callbacks: Box<dyn MdSpi>,
     _flow: tempfile::TempDir,
     events: CallbackStream<Event>,
+    capture_raw: Arc<AtomicBool>,
     next_request_id: i32,
     login_pending: Option<i32>,
     release: std::sync::Arc<FrontRelease>,
@@ -174,7 +275,12 @@ impl MdSession {
         );
         let (sender, events) = callback_queue(1024);
         let release = sender.release.clone();
-        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks(sender));
+        let capture_raw = Arc::new(AtomicBool::new(false));
+        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks(
+            sender,
+            Arc::clone(&capture_raw),
+            config.instrument_id,
+        ));
         api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
         api.register_front(&config.fronts.md_address);
         api.init();
@@ -183,6 +289,7 @@ impl MdSession {
             _callbacks: callbacks,
             _flow: flow,
             events,
+            capture_raw,
             next_request_id: 1,
             login_pending: None,
             release,
@@ -217,6 +324,10 @@ impl MdSession {
         check_send(code, "MD login")?;
         self.login_pending = Some(request_id);
         Ok(())
+    }
+
+    pub(crate) fn set_capture_raw(&self, enabled: bool) {
+        self.capture_raw.store(enabled, Ordering::Release);
     }
 
     pub(crate) fn subscribe(&self, symbol: &str) -> Result<()> {
@@ -282,5 +393,29 @@ mod tests {
             Some(CtpExchange::Dce)
         );
         assert!(quote_exchange(&[88, 0]).is_err());
+    }
+
+    #[test]
+    fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
+        let sdk = CThostFtdcDepthMarketDataField {
+            LastPrice: f64::MAX,
+            PreClosePrice: f64::NAN,
+            BidPrice4: 1.234_567_890_123_456_7,
+            BidVolume4: 7,
+            ..Default::default()
+        };
+        let id = "rb2701.SHFE".parse().unwrap();
+        let raw = raw_snapshot(&sdk, id, 100.into());
+        assert_eq!(raw.last_price, Some(f64::MAX));
+        assert_eq!(raw.prev_close_price, None);
+        assert_eq!(raw.bids[3].price, Some(sdk.BidPrice4));
+        assert_eq!(raw.bids[3].volume, 7);
+        assert_eq!(raw.exchange_timestamp, None);
+        let json = serde_json::to_string(&raw).unwrap();
+        assert_eq!(serde_json::from_str::<CtpTick>(&json).unwrap(), raw);
+        assert_ne!(
+            CtpTick::data_type(id),
+            CtpTick::data_type("bu2701.SHFE".parse().unwrap()),
+        );
     }
 }

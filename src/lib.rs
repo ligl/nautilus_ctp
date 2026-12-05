@@ -19,3 +19,4 @@ mod data;
 mod execution;
 #[cfg(any(feature = "ctp-tts", feature = "ctp-simnow"))]
 pub mod factories;
+pub mod market_data;
