@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V2c（行情有效性、原生状态通知及失效边界）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V2d（原生行情交付屏障与恢复约束）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -911,6 +911,18 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 
 新增 market-consumers 的 book-status-retention 独立场景（原生 BookUpdater 与 DataEngine，不是 live 节点）：先双边 book 派生 Quote 与正常 TradeTick，删除 ask，CLEAR，真实形状市场 Close，再重建双边 book。预期 book 一侧/空本身正确，旧 Quote/LAST 仍在 Cache，InstrumentStatus 已应用但不清价，重新双边时仅 Quote 恢复、LAST 仍旧。复用此前 market-consumers 命令，输出独立 checks/JSON。此为上游消费边界反例，不是实际断线或端到端安全测试。尚未编译运行。M04/M05/M07/M08/M13/M14、T02/T03、S05 保持原验收要求；实际 runner egress ACK、重订阅与源端 sample/WH6 验证留在 V2 后续，不扩充新架构。当前无生产代码变更。
 
+### 10.1.9 V2d 原生行情交付屏障与重订阅收敛（静态裁定，探针未运行）
+
+现有 Egress 每256个 Data 事件插入同队列 terminal ResponseEnvelope，以 awaiting_ack 和一个复用 correlation 限制队列积压；实际上允许两批共512个 Data 加1个 marker。应保留有界交付目标，不再额外建立第二个 dispatcher。锁定 [AsyncRunner::flush_pending_data](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/runner.rs#L379-L409) 对 data_evt_rx 顺序 dispatch；[handle_data_event](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/runner.rs#L545-L558) 将 marker 交 DataEngine；[process_response_envelope](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/engine/mod.rs#L1977-L2059) 空 terminal 最终通过 msgbus 发送。[send_response_envelope](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/msgbus/api.rs#L1360-L1380) 先取走 terminal handler 再执行回调；[take_response_handler](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/msgbus/core.rs#L785-L790) 可显式移除。
+
+**屏障语义仅为 dispatcher 进度，不是业务应用 ACK。** DataEngine 的 [Bar sequence validation](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/engine/dispatch.rs#L451-L502) 可在先前一根 Bar 之后拒绝乱序 Bar；Quote/Trade cache 插入失败亦可能仅记录错误后继续发布（dispatch.rs 124–151）。后续空 marker 仍可正常完成。不得据此认定前序每条行情已应用、已持久化、策略已成功处理，亦不证明其他队列事件完成。已排队的旧代数据不会因为 Adapter generation 改变而被撤回。必须在 owner 投影入口保证正确时间顺序；Cache::add_quote/add_trade 使用 push_front（cache/mod.rs 2694–2710、2754–2770），不可依赖 Core 自动丢弃旧行情。Bar timestamp 验证也不是交易时间/完整性验证。
+
+现有复用同 correlation 并在回调内立即重新注册的方式，仅在当前严格单 marker、无重复且关闭清理成功时能区分 outstanding；重复旧 marker 或 teardown 的 handler 生命周期缺口不应被扩展为已验证的真实故障。重构候选：保留单 owner 的有界批次机制；每次需要独立恢复屏障时使用唯一 correlation，host 线程注册/清理 handler，worker 只持有 owned receipt；普通稳态批次继续使用经证明的最小机制，不强制每帧注册新 handler。若必须跨线程发起 marker 注册，先证明公开宿主入口，不从 worker 操作 thread-local msgbus。禁止用 sleep 等待 Cache 可见；等待仅限真实完成凭证或明确超时。现有 CtpDataClient begin_shutdown 已尝试 take_response_handler，但 try_borrow_mut 失败即跳过，且弱引用与 owner 关闭不能单独证明 handler 回收。所有关闭路径须可复验地清理或明确隔离，不能无界积累。
+
+恢复顺序：停止旧代产生新投影，记录明确 gap；等待旧代已排队数据的必要分发边界（未证明则不把新代宣称为已应用），恢复实际订阅意图并核验当前 SDK ACK；当前代可信快照重新建立量基线、完整 book 和必要 Quote；Bar 未完成窗口按覆盖契约处理。旧代最后行情允许作为历史留存但不认证当前可用；正常退订只撤销对应投影意图，最后一个原生订阅引用释放时才解除 SDK subscription；实际 ACK 不能等同首份有效数据。单合约正常无成交不能靠伪造 TradeTick 恢复 LAST。首版在无公开端到端应用 ACK 时限制依赖新鲜 Core 价格的命令能力，不以全局交易禁止替代独立账户/订单语义。真实 Node live loop、停止/重连、队列溢出、数据与 system 通知跨队列竞争为后续实现验收；不新建通用协议或修改 Core。
+
+新增 market-consumers 的 dispatcher-boundary 场景，使用真实 standalone AsyncRunner、DataEngine、Cache 与注册的 terminal handler，经公开 flush_pending_data 排空同一队列。先发有效 Bar(ts=10)、乱序 Bar(ts=9)、marker A，再发有效 Bar(ts=11)、重复 A、已移除 handler 的 marker、marker B。独立预期 A 回调观察1根而非2根、B观察2根、重复/已移除 marker 无额外回调、全部 handler 回收；该实验只验证原生单次 handler 及启动 drain，不是现有 Egress 实现或持续 live loop 的通过证明。无需 SDK/依赖变更。执行沿用 §10.1.6 的 market-consumers 命令，输出 dispatcher-boundary 独立 JSON；尚未编译运行。后续 V2 只剩真实样本/WH6 和涉及现有实现的故障验收，不能再用人工反例替代源事实；转入 V3 权威资金、冻结和查询切面证据准备。原验收矩阵不增加重复项。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -940,7 +952,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a/b/c 已准备原生 Cache/Bar、OrderEmulator、盘口及市场状态消费反例（§10.1.6–10.1.8），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a–d 已准备原生 Cache/Bar、OrderEmulator、盘口、市场状态及分发屏障消费反例（§10.1.6–10.1.9），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

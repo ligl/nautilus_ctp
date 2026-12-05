@@ -207,11 +207,72 @@ fn book_status_retention() -> Result<Value> {
             "empty_book":empty_book,"clear_retained":clear_retained,"status_applied":status_applied,
             "status_retained":status_retained,"replaced":replaced}}))
 }
+fn dispatcher_boundary() -> Result<Value> {
+    // A real standalone AsyncRunner -> DataEngine -> Cache path. The test drives
+    // the public startup drain, not a manually invoked response callback.
+    use nautilus_common::{messages::{DataEvent, data::DataResponseEnvelope}, msgbus::{self, TypedHandler}};
+    use nautilus_core::UUID4;
+    use nautilus_data::engine::config::DataEngineConfig;
+    use nautilus_live::runner::{AsyncRunner, get_data_event_sender};
+    let cache=Rc::new(RefCell::new(Cache::default()));
+    let clock=Rc::new(RefCell::new(VirtualClock::new()));
+    let config=DataEngineConfig { validate_data_sequence:true, ..Default::default() };
+    let engine=Rc::new(RefCell::new(DataEngine::new(clock,cache.clone(),Some(config))));
+    DataEngine::register_msgbus_handlers(&engine);
+    let mut runner=AsyncRunner::new();
+    runner.bind_senders();
+    let sender=get_data_event_sender();
+    let ty=BarType::new(id(),BarSpecification::new(1,BarAggregation::Minute,PriceType::Last),AggregationSource::External);
+    let make_bar=|n,price:&str| Bar::new(ty,Price::from(price),Price::from(price),
+        Price::from(price),Price::from(price),Quantity::from(1),ts(n),ts(n));
+    let first=make_bar(10,"3100");
+    let rejected=make_bar(9,"2999");
+    let latest=make_bar(11,"3200");
+    let observed=Rc::new(RefCell::new(Vec::<Value>::new()));
+    let one=UUID4::new();
+    let two=UUID4::new();
+    let abandoned=UUID4::new();
+    for (marker,label) in [(one,"first"),(two,"second"),(abandoned,"abandoned")] {
+        let captured=observed.clone();
+        let cache=cache.clone();
+        msgbus::get_message_bus().borrow_mut().register_response_handler(&marker,
+            TypedHandler::from(move |envelope:&DataResponseEnvelope| {
+                let c=cache.borrow();
+                captured.borrow_mut().push(json!({"marker":label,"completed":envelope.completed(),
+                    "failure":envelope.failure_reason(),"count":c.bar_count(&ty),
+                    "close":c.bar(&ty).map(|b|b.close.as_decimal().to_string())}));
+            }))?;
+    }
+    let removed=msgbus::get_message_bus().borrow_mut().take_response_handler(&abandoned).is_some();
+    let send=|event|sender.send(event).map_err(|_|anyhow::anyhow!("data receiver closed"));
+    send(DataEvent::Data(first.into()))?;
+    send(DataEvent::Data(rejected.into()))?;
+    send(DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(one,None)))?;
+    send(DataEvent::Data(latest.into()))?;
+    send(DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(one,None)))?;
+    send(DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(abandoned,None)))?;
+    send(DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(two,None)))?;
+    let before_drain=observed.borrow().is_empty() && cache.borrow().bar_count(&ty)==0;
+    runner.flush_pending_data();
+    let rows=observed.borrow().clone();
+    let expected=rows.len()==2 && rows[0]["marker"]=="first" && rows[0]["count"]==1
+        && rows[0]["close"].as_str().and_then(|s|s.parse::<Decimal>().ok())==Some(3100.into())
+        && rows[1]["marker"]=="second" && rows[1]["count"]==2
+        && rows[1]["close"].as_str().and_then(|s|s.parse::<Decimal>().ok())==Some(3200.into())
+        && rows.iter().all(|r|r["completed"]==true && r["failure"].is_null());
+    let consumed=[one,two,abandoned].into_iter().all(|id|
+        msgbus::get_message_bus().borrow_mut().take_response_handler(&id).is_none());
+    let final_cache=cache.borrow().bar(&ty)==Some(&latest) && cache.borrow().bar_count(&ty)==2;
+    Ok(json!({"case":"dispatcher-boundary","matched":removed && before_drain && expected && consumed && final_cache,
+        "before_drain":before_drain,"removed_abandoned":removed,"observed":rows,
+        "handlers_consumed":consumed,"final_cache":final_cache,
+        "meaning":"terminal marker completed despite preceding out-of-sequence bar rejection"}))
+}
 fn main()->Result<()> {
     let mut args=std::env::args().skip(1);
     let output=args.next().context("usage: market-consumers <result.json>")?;
     ensure!(args.next().is_none(),"unexpected argument");
-    let results=[quote_last()?,trade_bars()?,aggressor()?,book_status_retention()?];
+    let results=[quote_last()?,trade_bars()?,aggressor()?,book_status_retention()?,dispatcher_boundary()?];
     let passed=results.iter().all(|r|r["matched"]==true);
     let verdict=if passed {"CORE_CONSUMER_COUNTEREXAMPLES_CONFIRMED"} else {"CORE_CONSUMER_EXPECTATIONS_NOT_PROVED"};
     std::fs::write(output,serde_json::to_vec_pretty(&json!({"synthetic":true,"verdict":verdict,"results":results}))?)?;
