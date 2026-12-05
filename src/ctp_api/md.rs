@@ -15,16 +15,20 @@ use crate::{
     config::CtpDataClientConfig,
 };
 
+#[derive(Clone)]
 pub(crate) struct QuoteSnapshot {
     pub instrument_id: String,
     pub exchange: Option<CtpExchange>,
     pub action_day: String,
+    pub trading_day: String,
     pub update_time: String,
     pub update_millis: i32,
     pub bid: Option<Decimal>,
     pub ask: Option<Decimal>,
     pub bid_volume: i32,
     pub ask_volume: i32,
+    pub last_price: Option<Decimal>,
+    pub volume: i32,
     pub received: UnixNanos,
 }
 
@@ -102,12 +106,15 @@ impl MdSpi for Callbacks {
                 instrument_id: text(&quote.InstrumentID),
                 exchange,
                 action_day: text(&quote.ActionDay),
+                trading_day: text(&quote.TradingDay),
                 update_time: text(&quote.UpdateTime),
                 update_millis: quote.UpdateMillisec,
                 bid: sdk_decimal(quote.BidPrice1),
                 ask: sdk_decimal(quote.AskPrice1),
                 bid_volume: quote.BidVolume1,
                 ask_volume: quote.AskVolume1,
+                last_price: sdk_decimal(quote.LastPrice),
+                volume: quote.Volume,
             })));
         }
     }

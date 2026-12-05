@@ -29,6 +29,15 @@ pub struct CtpDataClientConfig {
     pub credentials: CtpCredentials,
     pub instrument_id: InstrumentId,
     pub connect_timeout: Duration,
+    /// Required for bar subscriptions. Quote subscriptions can run without a calendar.
+    pub calendar: Option<CtpCalendarConfig>,
+}
+
+/// Selects a calendar independently of the CTP SDK's production-mode flag.
+#[derive(Debug, Clone)]
+pub struct CtpCalendarConfig {
+    pub directory: PathBuf,
+    pub environment: crate::calendar::Environment,
 }
 
 impl ClientConfig for CtpDataClientConfig {

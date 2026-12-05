@@ -20,10 +20,11 @@ mod native {
         actor::DataActor, enums::Environment, live::dst::time, messages::system::SocketStateChanged,
     };
     use nautilus_ctp::{
+        calendar::Environment as CalendarEnvironment,
         common::enums::CtpExchange,
         config::{
-            CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
+            CtpAuthentication, CtpCalendarConfig, CtpCredentials, CtpDataClientConfig,
+            CtpExecutionClientConfig, CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
     };
@@ -33,7 +34,8 @@ mod native {
         node::{LiveNodeHandle, NodeRunMode},
     };
     use nautilus_model::{
-        data::QuoteTick,
+        data::{Bar, BarType, QuoteTick},
+        enums::BarAggregation,
         identifiers::{AccountId, ClientId, InstrumentId},
         reports::ExecutionMassStatus,
     };
@@ -48,12 +50,13 @@ mod native {
     struct QuoteConsumer {
         core: StrategyCore,
         handle: LiveNodeHandle,
-        instruments: Vec<InstrumentId>,
-        client_id: Option<ClientId>,
+        routes: Vec<(InstrumentId, Option<ClientId>)>,
         account_id: Option<AccountId>,
         received: Rc<RefCell<HashSet<InstrumentId>>>,
         observe: bool,
         expected_recovered_position: Option<Decimal>,
+        bar_subscriptions: Vec<(BarType, Option<ClientId>)>,
+        bar_received: Rc<RefCell<HashSet<BarType>>>,
     }
 
     impl DataActor for QuoteConsumer {
@@ -61,8 +64,11 @@ mod native {
             if self.observe {
                 self.subscribe_socket_state(None, None, None);
             }
-            for id in self.instruments.clone() {
-                self.subscribe_quotes(id, self.client_id, None);
+            for (id, client_id) in self.routes.clone() {
+                self.subscribe_quotes(id, client_id, None);
+            }
+            for (bar_type, client_id) in self.bar_subscriptions.clone() {
+                self.subscribe_bars(bar_type, client_id, None);
             }
             Ok(())
         }
@@ -73,8 +79,39 @@ mod native {
         }
 
         fn on_stop(&mut self) -> Result<()> {
-            for id in self.instruments.clone() {
-                self.unsubscribe_quotes(id, self.client_id, None);
+            for (bar_type, client_id) in self.bar_subscriptions.clone() {
+                self.unsubscribe_bars(bar_type, client_id, None);
+            }
+            for (id, client_id) in self.routes.clone() {
+                self.unsubscribe_quotes(id, client_id, None);
+            }
+            Ok(())
+        }
+
+        fn on_bar(&mut self, bar: &Bar) -> Result<()> {
+            ensure!(
+                self.bar_subscriptions
+                    .iter()
+                    .any(|(bar_type, _)| *bar_type == bar.bar_type),
+                "Received an unexpected CTP bar"
+            );
+            println!(
+                "CTP bar {} event_ns={} open={} high={} low={} close={} volume={}",
+                bar.bar_type,
+                bar.ts_event.as_u64(),
+                bar.open,
+                bar.high,
+                bar.low,
+                bar.close,
+                bar.volume
+            );
+            let mut received = self.bar_received.borrow_mut();
+            received.insert(bar.bar_type);
+            if !self.observe
+                && self.received.borrow().len() == self.routes.len()
+                && received.len() == self.bar_subscriptions.len()
+            {
+                self.handle.stop();
             }
             Ok(())
         }
@@ -82,7 +119,7 @@ mod native {
         fn on_quote(&mut self, quote: &QuoteTick) -> Result<()> {
             let id = quote.instrument_id;
             ensure!(
-                self.instruments.contains(&id),
+                self.routes.iter().any(|(instrument, _)| *instrument == id),
                 "Unexpected quote instrument {id}"
             );
             if !self.observe && self.received.borrow().contains(&id) {
@@ -127,7 +164,10 @@ mod native {
             );
             let mut received = self.received.borrow_mut();
             received.insert(id);
-            if !self.observe && received.len() == self.instruments.len() {
+            if !self.observe
+                && received.len() == self.routes.len()
+                && self.bar_received.borrow().len() == self.bar_subscriptions.len()
+            {
                 self.handle.stop();
             }
             Ok(())
@@ -189,6 +229,7 @@ mod native {
     }
 
     pub(super) async fn run() -> Result<()> {
+        let test_bar = env::var("CTP_TEST_BAR").unwrap_or_default();
         let expected_recovered_position = env::var("CTP_TEST_EXPECT_RECOVERED_POSITION")
             .ok()
             .map(|value| value.parse::<Decimal>())
@@ -203,7 +244,7 @@ mod native {
             .transpose()?;
         ensure!(observe != Some(0), "CTP_TEST_OBSERVE_SECS must be positive");
         let id: InstrumentId = setting("CTP_INSTRUMENT")?.parse()?;
-        let instruments = match env::var("CTP_PEER_INSTRUMENT") {
+        let mut instruments = match env::var("CTP_PEER_INSTRUMENT") {
             Ok(value) => {
                 let peer: InstrumentId = value.parse()?;
                 ensure!(
@@ -215,6 +256,21 @@ mod native {
             Err(env::VarError::NotPresent) => vec![id],
             Err(error) => return Err(error).context("Read CTP_PEER_INSTRUMENT"),
         };
+        let named_routes = match env::var("CTP_EXTRA_INSTRUMENTS") {
+            Ok(value) => {
+                for entry in value.split(',') {
+                    let extra: InstrumentId = entry.trim().parse()?;
+                    ensure!(
+                        extra.venue == id.venue && !instruments.contains(&extra),
+                        "Extra CTP instruments must be unique and use the primary exchange"
+                    );
+                    instruments.push(extra);
+                }
+                true
+            }
+            Err(env::VarError::NotPresent) => false,
+            Err(error) => return Err(error).context("Read CTP_EXTRA_INSTRUMENTS"),
+        };
         let authentication = match (
             env::var("CTP_APP_ID").ok().filter(|s| !s.is_empty()),
             env::var("CTP_AUTH_CODE").ok().filter(|s| !s.is_empty()),
@@ -225,6 +281,19 @@ mod native {
             }),
             (None, None) => None,
             _ => anyhow::bail!("Set both CTP_APP_ID and CTP_AUTH_CODE"),
+        };
+        let calendar = if let Some(directory) = env::var_os("CTP_CALENDAR_DIR") {
+            let environment = match setting("CTP_CALENDAR_ENVIRONMENT")?.as_str() {
+                "production" => CalendarEnvironment::Production,
+                "simulation" => CalendarEnvironment::Simulation,
+                _ => anyhow::bail!("CTP_CALENDAR_ENVIRONMENT must be production or simulation"),
+            };
+            Some(CtpCalendarConfig {
+                directory: directory.into(),
+                environment,
+            })
+        } else {
+            None
         };
         let ctp = CtpDataClientConfig {
             fronts: CtpFronts {
@@ -241,6 +310,7 @@ mod native {
                 authentication,
             },
             instrument_id: id,
+            calendar,
             connect_timeout: Duration::from_secs(12),
         };
         let mut config = LiveNodeConfig {
@@ -274,9 +344,17 @@ mod native {
                 }),
             )?;
         }
-        let multi_venue = instruments.len() > 1;
+        let mut routes = Vec::with_capacity(instruments.len());
         for &instrument_id in &instruments {
-            let name = multi_venue.then(|| format!("CTP-{}", instrument_id.venue));
+            let (name, route) = if named_routes {
+                let name = format!("CTP-{instrument_id}");
+                let route = ClientId::new_checked(&name)?;
+                (Some(name), Some(route))
+            } else if instruments.len() > 1 {
+                (Some(format!("CTP-{}", instrument_id.venue)), None)
+            } else {
+                (None, Some(ClientId::from("CTP")))
+            };
             builder = builder.add_data_client(
                 name,
                 Box::new(CtpDataClientFactory),
@@ -285,8 +363,42 @@ mod native {
                     ..ctp.clone()
                 }),
             )?;
+            routes.push((instrument_id, route));
         }
         let mut node = builder.build()?;
+        let mut bar_subscriptions: Vec<(BarType, Option<ClientId>)> = Vec::new();
+        if test_bar == "all" || test_bar == "1" {
+            let requested = env::var("CTP_TEST_BAR_PERIODS").unwrap_or_else(|_| "1-MINUTE".into());
+            for (instrument_id, route) in &routes {
+                if test_bar == "all" || *instrument_id == id {
+                    for period in requested.split(',').map(str::trim) {
+                        let bar_type: BarType =
+                            format!("{instrument_id}-{period}-LAST-EXTERNAL").parse()?;
+                        ensure!(
+                            matches!(
+                                bar_type.spec().aggregation,
+                                BarAggregation::Minute | BarAggregation::Hour
+                            ),
+                            "CTP_TEST_BAR_PERIODS requires MINUTE or HOUR periods"
+                        );
+                        ensure!(
+                            !bar_subscriptions
+                                .iter()
+                                .any(|(subscribed, _)| *subscribed == bar_type),
+                            "Duplicate CTP bar subscription {bar_type}"
+                        );
+                        bar_subscriptions.push((bar_type, *route));
+                    }
+                }
+            }
+        }
+        let expected_bars = bar_subscriptions.len();
+        let default_observation = bar_subscriptions
+            .iter()
+            .map(|(bar, _)| bar.spec().timedelta().as_secs() as u64)
+            .max()
+            .map_or(45, |seconds| (2 * seconds + 10).max(180));
+        let bar_received = Rc::new(RefCell::new(HashSet::new()));
         let received = Rc::new(RefCell::new(HashSet::new()));
         let handle = node.handle();
         node.add_strategy(QuoteConsumer {
@@ -295,17 +407,18 @@ mod native {
                 ..Default::default()
             }),
             handle: handle.clone(),
-            instruments: instruments.clone(),
-            client_id: (!multi_venue).then(|| ClientId::from("CTP")),
+            routes,
             account_id,
             received: Rc::clone(&received),
             observe: observe.is_some(),
             expected_recovered_position,
+            bar_subscriptions,
+            bar_received: Rc::clone(&bar_received),
         })?;
         let mut run = std::pin::pin!(node.run_with_mode(NodeRunMode::Hosted));
         tokio::select! {
             result = &mut run => result?,
-            () = time::sleep(Duration::from_secs(observe.unwrap_or(45))) => {
+            () = time::sleep(Duration::from_secs(observe.unwrap_or(default_observation))) => {
                 handle.stop();
                 time::timeout(Duration::from_secs(8), &mut run).await.context("CTP node shutdown timed out")??;
             }
@@ -317,6 +430,11 @@ mod native {
                 "No valid quote for {id} reached the strategy"
             );
         }
+        ensure!(
+            bar_received.borrow().len() == expected_bars,
+            "Expected {expected_bars} CTP minute bar series, received {:?}",
+            bar_received.borrow()
+        );
         Ok(())
     }
 }

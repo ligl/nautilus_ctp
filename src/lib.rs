@@ -1,5 +1,6 @@
 //! CTP venue-to-Nautilus integration for the native Rust runtime.
 
+pub mod calendar;
 pub mod common;
 
 // Preserve the original import paths used by existing Rust callers and probes.

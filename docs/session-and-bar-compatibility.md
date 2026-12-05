@@ -4,6 +4,8 @@
 > Upstream baseline: `nautechsystems/nautilus_trader@4fe0e3c3b60f05b31f8682f24609d5914ddd4267`.  
 > Hard rule: **NautilusTrader Core MUST NOT be modified/forked/patched**.
 
+The [CTP bar aggregation proposal](ctp-bar-aggregation.md) specifies target rules and vendor comparisons. This audit records the earlier compatibility work.
+
 ## 1. Terminology: two different session domains
 
 - **TradingSession**: time windows in which a contract can trade; several disjoint day sessions plus optional evening/night session; contract-specific, exchange-specific, timezone Asia/Shanghai, holiday and special-calendar aware.

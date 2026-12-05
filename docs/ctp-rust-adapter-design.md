@@ -81,6 +81,10 @@ nautilus_ctp/
 │   ├── config.rs
 │   ├── factories.rs
 │   ├── data.rs
+│   ├── data/
+│   │   ├── sessions.rs
+│   │   ├── trade_snapshots.rs
+│   │   └── bars.rs
 │   ├── execution.rs
 │   ├── execution/
 │   │   ├── reconciliation.rs
@@ -185,6 +189,10 @@ nautilus_ctp/
 
 根包已经实现只读 SDK 会话、合约查询、行情订阅、标准客户端工厂，以及执行客户端的 CNY 账户初始化。适配器在 `ctp_api/` 内访问绑定。行情与执行通过 `LiveNode` 交付标准事件。TTS 和 SimNow 第一套实测均验证策略收到 `rb2701.SHFE` 报价前已看到合约，且 Nautilus 缓存可读取已初始化的账户。
 
+SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅。周期由 Nautilus `BarSpecification` 的单位与步长计算。当前接受 `BarSpecification` 支持的 `MINUTE` 与 `HOUR` 周期。三者的常规夜盘均为 21:00–23:00，日盘采用同一组连续交易时段。交易时段、累计量增量和窗口聚合分别维护。原生 MD 快照只做一次时间校验与成交增量计算，所有已订阅周期消费同一份结果。各周期独立订阅和退订，与报价共用原生 MD 订阅。[上期所交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/)
+
+K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际交易时间，休市后接着累计，实际收盘时保留不足一个周期的最后一根。窗口结束后预留 2 秒收线缓冲，Bar 事件时间为窗口结束时刻。普通边界增量归下一根，交易段结束时刻的已归属快照计入前一段的最后窗口。竞价成交暂留在连续交易序列之外，合格的竞价快照可提供开盘累计量基线。覆盖不完整的窗口暂不发布。旧的逐连续段聚合仅用于历史样本回归。日历加载、分钟和小时聚合的当前规格见 [CTP K 线聚合规则](ctp-bar-aggregation.md)。秒级及交易日级周期和单独的竞价柱仍待实现。
+
 TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
 
 广期所样本有一次在已收到报价后、节点断开客户端期间因 SIGSEGV 退出，多次原样复测正常退出，断开稳定性仍待定位。首次异常保留在 `target/validation/ctp-tts-venue-si2701.GFEX.log`。SimNow 第一套的 DCE 复测在启动连接时失败，独立的连接探针也超时，本次未取得 SimNow 非 SHFE 的行情证据。
@@ -209,7 +217,19 @@ cargo run --locked --offline --features ctp-tts --example node_data_tester
 
 原厂 SDK 改用 `ctp-simnow`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
 
-设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
+同一 SHFE 执行账户涉及多个合约时，可用逗号分隔的 `CTP_EXTRA_INSTRUMENTS` 为示例加载额外的同交易所合约。示例按合约指定行情客户端，所有合约共用该交易所的执行账户。设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
+
+在连续交易时段设置 `CTP_TEST_BAR=1`、`CTP_CALENDAR_DIR` 和 `CTP_CALENDAR_ENVIRONMENT` 后运行示例，策略经标准订阅打印主合约的收线时间和 OHLCV。测试前置使用发布到独立目录的仿真日历。设置 `CTP_TEST_BAR=all` 可观察配置中的全部受支持合约，例如主合约为 `rb2701.SHFE`，额外合约为 `hc2701.SHFE,bu2701.SHFE`。可用 `CTP_TEST_BAR_PERIODS=1-MINUTE,3-MINUTE,15-MINUTE,1-HOUR` 同时订阅多个周期，默认只订阅 1 分钟。下列命令重放旧口径的 SimNow 实收样本。
+
+```sh
+CTP_BAR_REPLAY=target/validation/ctp-060-strict-full-tail-spec.json \
+  CTP_BAR_OPEN_REPLAY=target/validation/simnow-054-night-bars.AVhWWD/spec.json \
+  cargo test --locked --offline --features ctp-simnow data::tests -- --include-ignored
+```
+
+实收夜盘回放核对了 43 根完整分钟线，跳过接入时尚无独立累计量基线的第一根。SimNow 第一套原生行情链路下，策略收到 11:03 和 11:04 收线的两根分钟线，分别为 `3089/3089/3087/3088/272` 和 `3088/3089/3088/3089/119`，与同一时段另一会话独立采集计算的 OHLCV 一致。本机证据为 `target/validation/shfe-minute-adapter-comparison.json`。
+
+SimNow 螺纹钢夜盘开盘实收回放从 20:59 原始竞价快照取得 7,207 手基线。21:00 首根连续交易分钟线的量为 14,505 手，后续三根连同首根的 OHLCV 均与独立预期一致。08:59 开盘边界以及热卷、沥青的合约隔离用受控样本验证。热卷、沥青各自的完整实收分钟验收仍待进行。
 
 | 会话验收 | 证据 |
 |---|---|

@@ -34,6 +34,7 @@ fn data_config(instrument: &str) -> CtpDataClientConfig {
         },
         instrument_id: instrument.parse::<InstrumentId>().unwrap(),
         connect_timeout: Duration::from_secs(1),
+        calendar: None,
     }
 }
 
