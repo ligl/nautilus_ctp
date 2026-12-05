@@ -193,6 +193,7 @@ fn verify_file(path: &Path, expected: &str) -> Result<()> {
 #[derive(Clone)]
 struct Sink {
     domain: &'static str,
+    connection: &'static str,
     tx: SyncSender<Value>,
     failed: Arc<AtomicBool>,
     execution_ingress: Option<Arc<AtomicU64>>,
@@ -238,7 +239,7 @@ impl Sink {
         {
             ingress.fetch_add(1, Ordering::AcqRel);
         }
-        let event = json!({"domain":self.domain,"kind":kind,"received_ns":now_ns().to_string(),
+        let event = json!({"domain":self.domain,"connection":self.connection,"kind":kind,"received_ns":now_ns().to_string(),
             "request_id":request,"is_last":last,"error_id":info.map(|i| i.ErrorID),"data":data});
         if self.tx.try_send(event).is_err() {
             self.failed.store(true, Ordering::Release);
@@ -843,6 +844,7 @@ fn make_connections(
 ) -> Result<(MdConnection, TraderConnection)> {
     let sink = |domain| Sink {
         domain,
+        connection: "primary",
         tx: tx.clone(),
         failed: failed.clone(),
         execution_ingress: execution_ingress.clone(),
@@ -1162,6 +1164,7 @@ fn run_collector(
         ))
     .then(|| Sink {
         domain: "Trader",
+        connection: "replacement",
         tx: tx.clone(),
         failed: failed.clone(),
         execution_ingress: Some(execution_ingress.clone()),
@@ -1515,6 +1518,7 @@ mod tests {
         let failed = Arc::new(AtomicBool::new(false));
         let sink = Sink {
             domain: "Trader",
+            connection: "primary",
             tx,
             failed: failed.clone(),
             execution_ingress: None,
@@ -1526,6 +1530,7 @@ mod tests {
         let event = rx.recv().unwrap();
         assert!(event["data"].is_null() && event["error_id"].is_null());
         assert_eq!(event["request_id"], 7);
+        assert_eq!(event["connection"], "primary");
         assert_eq!(event["is_last"], true);
     }
 
@@ -1537,6 +1542,7 @@ mod tests {
         let failed = Arc::new(AtomicBool::new(false));
         let trader = Sink {
             domain: "Trader",
+            connection: "primary",
             tx,
             failed: failed.clone(),
             execution_ingress: Some(epoch.clone()),
