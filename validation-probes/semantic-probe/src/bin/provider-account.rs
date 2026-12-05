@@ -6,16 +6,16 @@ use nautilus_common::{
     actor::DataActor, cache::CacheView, clients::{DataClient, ExecutionClient},
     clock::Clock, enums::Environment, factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{get_data_event_sender, get_exec_event_sender},
-    messages::{DataEvent, ExecutionEvent, execution::{QueryAccount, SubmitOrder}},
-    msgbus::{self, MessagingSwitchboard, TypedHandler},
+    messages::{DataEvent, ExecutionEvent, execution::{QueryAccount, QueryOrder, SubmitOrder}},
+    msgbus::{self, MessagingSwitchboard, TypedHandler, switchboard::get_order_fill_declined_topic},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
-use nautilus_live::{builder::LiveNodeBuilder, config::{LiveNodeConfig, RoutingConfig}, node::{LiveNodeHandle, NodeRunMode}};
+use nautilus_live::{execution::submission::SubmissionRecoveryExhausted, builder::LiveNodeBuilder, config::{LiveNodeConfig, RoutingConfig}, node::{LiveNodeHandle, NodeRunMode}};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::QuoteTick,
     enums::{AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
-    events::{AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderRejected, OrderSubmitted},
+    events::{AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderRejected, OrderSubmitted, OrderFilled},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol, TradeId, TraderId, Venue, VenueOrderId},
     instruments::{FuturesContract, InstrumentAny},
     orders::Order,
@@ -96,10 +96,11 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission }
 impl Case {
     fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone | Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
     fn application(self) -> bool { matches!(self, Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
+    fn runtime(self) -> bool { matches!(self, Self::RuntimeDeclined | Self::RetainedSubmission) }
     fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
     fn parse(s: &str) -> Result<Self> {
         match s {
@@ -113,6 +114,8 @@ impl Case {
             "application-complete" => Ok(Self::ApplicationComplete),
             "application-filtered" => Ok(Self::ApplicationFiltered),
             "application-disabled" => Ok(Self::ApplicationDisabled),
+            "runtime-declined" => Ok(Self::RuntimeDeclined),
+            "retained-submission" => Ok(Self::RetainedSubmission),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -267,6 +270,13 @@ impl ExecutionClient for Exec {
         ensure!(valid,"wrong-account query refused before native transport");
         Ok(())
     }
+    fn query_order(&self, cmd: QueryOrder) -> Result<()> {
+        if self.shared.case==Case::RetainedSubmission {
+            self.shared.log("unknown_query",json!({"client_order_id":cmd.client_order_id}));
+            // No definitive venue evidence. A query attempt is not a rejection.
+        }
+        Ok(())
+    }
     fn submit_order(&self, cmd: SubmitOrder) -> Result<()> {
         ensure!(!self.shared.case.read_only(), "read-only case must not submit any order");
         let second=cmd.client_order_id==order_id(true);
@@ -279,11 +289,32 @@ impl ExecutionClient for Exec {
         let ts=self.clock.borrow().timestamp_ns();
         let send=|event| get_exec_event_sender().send(ExecutionEvent::Order(event)).map_err(|_| anyhow::anyhow!("execution receiver closed"));
         send(OrderEventAny::Submitted(OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,self.account_id(),UUID4::new(),ts,ts)))?;
+        if self.shared.case==Case::RetainedSubmission {
+            self.shared.log("submitted_without_outcome",json!({"id":cmd.client_order_id,
+                "trader":cmd.trader_id,"strategy":cmd.strategy_id,"instrument":cmd.instrument_id}));
+            return Ok(());
+        }
         if !second && self.shared.case==Case::Inflight { return Ok(()); }
         if !second && (self.shared.case==Case::AcceptedReflected || self.shared.case.two_accounts()) {
             get_exec_event_sender().send(ExecutionEvent::Account(account_event(40000,ts)?)).map_err(|_| anyhow::anyhow!("account receiver closed"))?;
         }
-        send(OrderEventAny::Accepted(OrderAccepted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,VenueOrderId::from(cmd.client_order_id.as_str()),self.account_id(),UUID4::new(),ts,ts,false)))
+        send(OrderEventAny::Accepted(OrderAccepted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,VenueOrderId::from(cmd.client_order_id.as_str()),self.account_id(),UUID4::new(),ts,ts,false)))?;
+        if self.shared.case==Case::RuntimeDeclined {
+            // Same queue: a fill for an unknown order, then a real fill for A.
+            // The later fill's strategy callback is the progress witness.
+            for valid in [false,true] {
+                let fill=OrderFilled::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
+                    if valid {cmd.client_order_id}else{ClientOrderId::from("MISSING-ORDER")},
+                    if valid {VenueOrderId::from(cmd.client_order_id.as_str())}else{VenueOrderId::from("MISSING-VENUE")},
+                    self.account_id(),TradeId::from(if valid {"RUNTIME-VALID"}else{"RUNTIME-DECLINED"}),
+                    OrderSide::Buy,OrderType::Limit,Quantity::from("1"),Price::from("1000"),
+                    Currency::CNY(),LiquiditySide::Taker,UUID4::new(),ts,ts,false,None,Some(money(0)),None);
+                let id=fill.trade_id;
+                send(OrderEventAny::Filled(fill))?;
+                self.shared.log("fill_enqueued",json!({"trade_id":id,"valid":valid}));
+            }
+        }
+        Ok(())
     }
 }
 #[derive(Debug)]
@@ -369,8 +400,16 @@ nautilus_strategy!(Probe, {
     }
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         self.shared.log("accepted",json!(event));
+        if self.shared.case==Case::RuntimeDeclined { return; }
+        if self.shared.case==Case::RetainedSubmission { self.shared.finish("late_accepted"); return; }
         if event.client_order_id==order_id(false) && self.shared.case!=Case::Inflight { self.next(); }
         else if event.client_order_id==order_id(true) { self.shared.finish("accepted"); }
+    }
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        if self.shared.case==Case::RuntimeDeclined {
+            self.shared.log("strategy_fill",json!(event));
+            self.shared.finish("valid_fill_applied");
+        }
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
         self.shared.log("denied",json!(event));
@@ -385,7 +424,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|retained-submission> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -402,6 +441,11 @@ async fn main() -> Result<()> {
     config.exec_engine.generate_missing_orders=false;
     config.exec_engine.load_cache=false;
     config.exec_engine.reconciliation_startup_delay_secs=0.0;
+    if case==Case::RetainedSubmission {
+        config.exec_engine.inflight_check_interval_ms=20;
+        config.exec_engine.inflight_check_threshold_ms=20;
+        config.exec_engine.inflight_check_retries=2;
+    }
     let routing=RoutingConfig{venues:Some(vec!["SHFE".into(),"DCE".into()]),..Default::default()};
     let exec_routing=RoutingConfig{
         default:case.two_accounts() && case!=Case::AmbiguousAccounts,
@@ -442,6 +486,34 @@ async fn main() -> Result<()> {
         let h=TypedHandler::from_typed::<PositionStatusReport,_>(move |r|state.log("raw_position",json!(r)));
         msgbus::subscribe_any(MessagingSwitchboard::reconciliation_raw_position_status_report_topic().into(),h,None);
     }
+    if case==Case::RuntimeDeclined {
+        let state=shared.clone();
+        let h=TypedHandler::from(move |event:&OrderEventAny| {
+            if let OrderEventAny::Filled(fill)=event {
+                state.log("fill_declined",json!({"trade_id":fill.trade_id,"order_id":fill.client_order_id}));
+            }
+        });
+        msgbus::subscribe_order_events(get_order_fill_declined_topic(instrument(false)).into(),h,None);
+    }
+    if case==Case::RetainedSubmission {
+        let state=shared.clone();
+        let h=TypedHandler::from_typed::<SubmissionRecoveryExhausted,_>(move |d| {
+            if d.client_order_id!=order_id(false) {state.fail("unexpected exhaustion identity");return;}
+            // Native exhaustion is a real trigger, not a wall-clock guess.
+            let submission=state.trace.borrow().iter().find(|e|e["kind"]=="submitted_without_outcome").map(|e|e["value"].clone());
+            let Some(s)=submission else {state.fail("missing original submission");return;};
+            state.log("submission_exhausted",json!({"id":d.client_order_id,"retry_count":d.retry_count,"source":format!("{:?}",d.source)}));
+            let Ok(trader)=serde_json::from_value::<TraderId>(s["trader"].clone()) else {state.fail("trader identity");return;};
+            let Ok(strategy)=serde_json::from_value::<StrategyId>(s["strategy"].clone()) else {state.fail("strategy identity");return;};
+            let ts=UnixNanos::from(1);
+            let event=OrderAccepted::new(trader,strategy,instrument(false),order_id(false),
+                VenueOrderId::from("LATE-ORIGINAL"),account(),UUID4::new(),ts,ts,false);
+            if get_exec_event_sender().send(ExecutionEvent::Order(OrderEventAny::Accepted(event))).is_err() {
+                state.fail("late evidence queue closed");
+            }
+        });
+        msgbus::subscribe_any(MessagingSwitchboard::submission_recovery_exhausted_topic().into(),h,None);
+    }
     let run=tokio::time::timeout(Duration::from_secs(20),node.run_with_mode(NodeRunMode::Hosted)).await;
     let cache=node.kernel().cache();
     let cached=cache.borrow();
@@ -458,6 +530,39 @@ async fn main() -> Result<()> {
     let order_b_account=cached.order(&order_id(true)).and_then(|o|o.account_id());
     let order_b_client=cached.client_id(&order_id(true)).copied();
     drop(cached);
+    if case.runtime() {
+        let trace=shared.trace.borrow().clone();
+        let common=matches!(&run,Ok(Ok(()))) && shared.failure.borrow().is_none()
+            && trace.iter().filter(|e|e["kind"]=="transport").count()==1
+            && !trace.iter().any(|e|matches!(e["kind"].as_str(),Some("rejected"|"denied")));
+        let cached=cache.borrow();
+        let order=cached.order(&order_id(false));
+        let fills:Vec<_>=order.as_ref().map(|o|o.events().into_iter().filter_map(|e|if let OrderEventAny::Filled(f)=e{Some(f.trade_id)}else{None}).collect()).unwrap_or_default();
+        let position_qty:Decimal=cached.positions_open(None,None,None,Some(&account()),None).iter().map(|p|p.quantity.as_decimal()).sum();
+        let status=order.as_ref().map(|o|o.status());
+        let venue_id=order.as_ref().and_then(|o|o.venue_order_id());
+        let passed=common && match case {
+            Case::RuntimeDeclined=>trace.iter().filter(|e|e["kind"]=="fill_enqueued").count()==2
+                && trace.iter().filter(|e|e["kind"]=="fill_declined").count()==1
+                && trace.iter().any(|e|e["kind"]=="fill_declined" && e["value"]["trade_id"]=="RUNTIME-DECLINED")
+                && trace.iter().filter(|e|e["kind"]=="strategy_fill").count()==1
+                && fills==vec![TradeId::from("RUNTIME-VALID")] && position_qty==Decimal::ONE
+                && cached.order(&ClientOrderId::from("MISSING-ORDER")).is_none(),
+            Case::RetainedSubmission=>trace.iter().filter(|e|e["kind"]=="submission_exhausted").count()==1
+                && trace.iter().any(|e|e["kind"]=="unknown_query")
+                && status==Some(OrderStatus::Accepted) && venue_id==Some(VenueOrderId::from("LATE-ORIGINAL"))
+                && fills.is_empty() && position_qty==Decimal::ZERO,
+            _=>false,
+        };
+        drop(order);drop(cached);
+        let result=json!({"synthetic":true,"case":label,"matched":passed,"run":format!("{run:?}"),
+            "status":status,"venue_order_id":venue_id,"fills":fills,"position_quantity":position_qty.to_string(),
+            "production_ready":false,"trace":trace});
+        node.dispose();
+        std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        ensure!(passed,"runtime execution expectations not proved");
+        return Ok(());
+    }
     if case.application() {
         let trace=shared.trace.borrow().clone();
         let raw_counts=["raw_order","raw_fill","raw_position"].map(|kind|trace.iter().filter(|e|e["kind"]==kind).count());
