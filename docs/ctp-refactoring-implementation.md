@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V3d-Rust（账户与资金专项验证统一 Rust）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V3e（原生查询切面、同桶库存及订单双键验证准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -960,6 +960,27 @@ cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml -
 ```
 
 退出非零表示证据结构拒绝/缺口或算术输入不支持；输出结构 MATCHED 及退出零均不是生产投影证明。真实跨日、逐笔结算、出入金、同桶冻结与原生 Core 消费仍待验证。A05–A12 未关闭；生产门禁关闭。下一步 V3e 原生库存、冻结及订单键验证。
+
+### 10.1.14 V3e 原生库存冻结与订单键（未运行）
+
+复用已存在的 ctp-close-reconstruction Rust 探针及 014/016/018 历史证据，不新建库存账本。提交 16a95d08cfccf2d7b06027d1e1198cca3928ba5a、fd38f0e56c303eabba48a2df6afc7aacd2c607ef、d52aacff6059b9046d25cc75b094070761a965f0。V3c 原生五流切面记录补充登录 FrontID/SessionID，新增 --v3-cut <run_dir> <base> <result.json> 读取唯一成对 marker、登录身份、连接、交易日、执行版本及队列有效性，核验请求号、顺序、终止回报、行数、账户身份及人民币资金行。已观察到执行变化的切面输出 DIRTY_CUT_REJECTED；没有变化并不证明柜台原子快照。结构断言错误由命令失败报告。
+
+在同一账户、交易日记录中，检查本地 (day,front,session,ref) 与交易所 (day,exchange,instrument,system_id) 两个候选键的唯一性及成交关联；保留两者区别，系统号缺失不自动创建新订单。检测重复键、成交重复、累计成交量超出、方向/套保冲突；未匹配成交、历史不全或 order/trade offset 不同保留 INCOMPLETE，不以固定规则覆盖实收原值。原生键 trim 只用于本探针候选比较，未证明所有柜台字符规范、全局唯一范围、跨账户 Core 编码或持久绑定。新增合成测试覆盖跨会话 OrderRef 复用、系统号空白/冲突、重复成交、超量、缺关联和 offset 差异。未运行。
+
+库存仍复用旧 reconstruct_at 的 SHFE 单腿多头/同属性候选：按 PositionDate 分今昨，明细与当前量核对，按活动单余量与同桶冻结核对，终态未成交余量不计冻结。TTS 6.7.11 空 SpecPosiType 仅在已有普通投机开仓成交关联且空投资单元的窄范围尝试；其他 profile/多合约/空头/属性不符合则记录缺口，未扩大生产支持。V3 模式只输出 inventory_candidate 的数量和可平量，不输出可供交易的权威状态，publishable_inventory=false、production_acceptance=false 固定；旧候选内部 coherent_cut 参数仅用于启用诊断计算，不是新的原子切面证明。空仓不作为非空冻结证据。
+
+本地先执行无 SDK 测试及原 fixture，再使用新 V3c/V3e 原生记录（既有模拟实验必须满足安全门禁，不自动报单）：
+
+```bash
+cargo test --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin ctp-close-reconstruction
+mkdir -p target/validation
+cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin ctp-close-reconstruction -- docs/validation/fixtures/close-reconstruction.json target/validation/close-reconstruction.json
+sha256sum "$run_dir/events.jsonl" "$run_dir/summary.json"
+cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin ctp-close-reconstruction -- --v3-cut "$run_dir" 130 target/validation/v3-cut-130.json
+cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin ctp-close-reconstruction -- --v3-cut "$run_dir" 140 target/validation/v3-cut-140.json
+```
+
+130/140 仅对应既有 cancel/fill retry 场景，其他模式按实际唯一 marker base；DIRTY_CUT_REJECTED 为预期负例，不代表运行失败或整个 V3 通过。第二批若已清仓则库存非空证据缺失，须独立补充非空样本。实际部分成交、空头、多属性、多市场、外部单、跨账户及真实 SDK 复验仍待证。V3 的代码准备暂告一段落，前置可行性未通过；继续 V4 耐久意图及 Core 应用边界准备。E/R/A/S 原验收项不关闭；无生产代码或依赖变更。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
