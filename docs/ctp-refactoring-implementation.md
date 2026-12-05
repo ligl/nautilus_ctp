@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V4a（耐久意图发布与进程崩溃切面验证准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V4b（Core 实际应用与启动报告过滤对照准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -1005,6 +1005,30 @@ timeout 60s cargo run --locked --manifest-path validation-probes/semantic-probe/
 ```
 
 Rust 尚未编译运行，所有新增断言 NOT_RUN。无生产代码或依赖变更，不自动连接柜台或报单。
+
+### 10.1.16 V4b Core 实际应用与启动报告过滤对照（未运行）
+
+锁定 [LiveNode startup reconciliation](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs#L964-L1018) 在 generate_mass_status 返回后调用 manager，检查 client 存在、unresolved_positions 为空等；不等价于 Adapter 已知完整权威事实均已应用。[LiveExecutionManager::reconcile_execution_mass_status](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L751-L855) 在状态修改前发布 raw order/fill/position reports；[should_reconcile_instrument](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L3570-L3607) 按配置过滤，不能以 raw 回报数量或 startup 正常结束代替业务应用确认。配置类型来自 crates/live/src/node/config.rs 的 reconciliation_instrument_ids: Option<Vec<String>>，只在探针宿主显式配置，不更改生产 Adapter 或宿主默认值。
+
+提交 f90ee4bc5dbb4068615c0c3fc5bcfb99c50f734b、8c3ed1cff720682cec571c07c655ca850ef4e7a0 复用 provider-account 真实 LiveNode、既有两市场完整人工 mass report 和 reported account。增加三独立进程模式。使用既有公开 TypedHandler/msgbus 原始报告观测接口，策略 on_start 通过只读 CacheApi 获取实际 account/order/fill/position；独立核对两个市场各一 Filled 订单、venue order id、真实形状的唯一成交 ID/量价、账户归属、多头100手，以及 reported free=100000；只有完整覆盖才得到 ready_candidate=true。该 observation 不是真实生产 receipt，不向 owner 发送许可，不进行实际 SDK 调用；production_ready=false 固定，且三模式都禁止模拟发送。费用为人工已知零，本轮不宣称真实费用已验证。
+
+| 模式 | 原始 order/fill/position 报告数 | 预期宿主观察 |
+|---|---|---|
+| application-complete | 2/2/2 | 两市场完整应用；候选匹配 |
+| application-filtered | 2/2/2 | 宿主配置只核对 SHFE，DCE 缺订单/成交/持仓；候选不 Ready，即使启动成功 |
+| application-disabled | 0/0/0 | 启动配置不执行 mass status 查询；候选不 Ready，即使账户已加载、节点启动 |
+
+三种结果是预先声明的验证假设，未运行；实际结果偏离须保留 JSON/日志、研究原因，不降低判据。V1 的 mass-none/late-definition/metadata-ready 仍独立保留。V4b 仅验证启动收敛观察和配置过滤边界；未验证运行期事件交付成功但 apply 拒绝、generation/revision receipt 过期、worker task 取消或 SDK 发送前二次检查。R05/R06/R07/R08、X05/X06/X07 不关闭。下一步扩展运行期执行事件应用反例及恢复门禁，不将 raw report 或 register_external_order 当通用 ACK。
+
+```bash
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin provider-account
+mkdir -p target/validation
+for case in application-complete application-filtered application-disabled; do
+  timeout 40s target/debug/provider-account "$case" "target/validation/$case.json"
+done
+```
+
+Rust 编译、真实 LiveNode 及 SDK 均 NOT_RUN；无新依赖、生产代码变更或报单。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
