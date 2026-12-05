@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1.5a（配置、SDK 生命周期及整体静态审查与验证顺序）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V0a（依赖基线核验、验证资产复用及环境阻断记录）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -741,6 +741,47 @@ D0.1/0.2 领域与整体架构、D1.1 行情、D1.2 Calendar/Bar、D1.3 Account/
 
 表中用例为相关需求映射，不声称全部用例可在 D1 原样运行；先通过最小探针证明上游机制、源字段和关键不变量，明确限制后冻结设计；D2 再执行真实新生产实现的完整验收。人工 fixture 不能替代柜台事实，历史研究记录不能冒充当前测试。无实收证据的能力保持禁用。涉及真实账户、外部交易动作的验证不得因设计授权自动执行；首选模拟环境/已记录数据。
 
+### 10.1.1 V0 基线核验记录（2026-12-06）
+
+基线 main@75ee2c2f00f6a719fb3bab384b88aafb58c51d3e。本次通过 GitHub 读取真实 Git tree 和文件，逐一检查根工程与四个独立探针的全部 5 份 Cargo.toml、5 份 Cargo.lock 中 Nautilus 与 ctp2rs Git source/revision，10 份均无版本混用（静态 PASS，仅限此断言）。Nautilus=4fe0e3c3b60f05b31f8682f24609d5914ddd4267，ctp2rs=2bad971d48d30ee5923f75e82f39dd58b8fe0af9。tts-node 间接依赖 tts-probe 的默认 tts feature；根工程的 SDK feature 与独立探针 feature 不是同一命名。未修改 Cargo 或升级任何依赖。
+
+| 工程 | 锁定版本检查 | 实际验证用途 |
+|---|---|---|
+| 根工程 | 两种依赖一致 | 公共注册、Calendar、撮合反例、实际 Adapter 两套 feature |
+| semantic-probe | Nautilus 一致，无 ctp2rs | 无 SDK/账号的真实 LiveNode 人工语义算例；session-backtest feature 另验回放 |
+| persistence-probe | Nautilus 一致，无 ctp2rs | Core 事件与 Bar 持久化/恢复；按独立 README 核验服务依赖 |
+| tts-node | Nautilus/间接 ctp2rs 一致 | 真实节点生命周期、原生回报离线恢复、模拟交易探针（有单独安全门禁） |
+| tts-probe | ctp2rs 一致，无 Nautilus | SDK 版本、加载、连接、只读字段、模拟协议实验；tts/simnow/localctp 分别构建 |
+
+当前工具环境：Git 可用，cargo/rustc 不在 PATH，GitHub git ls-remote 失败（DNS），已检查的 /mnt/data、/opt 范围内未发现项目或 thost SDK 动态库，既有实收样本 target/test-environment-state 与 target/validation 未挂载。GitHub API 可读取源码，不等同本地可构建环境。V0 Rust 构建、ABI/Release/故障注入均 BLOCKED/NOT_RUN；V0 不通过，不开放生产编码。没有读取凭据、连接柜台或发送订单。本轮只同步基线与复用计划。
+
+**复用现有验证资产，不重建通用 probe 框架。**
+
+| 后续批次 | 现有资产 | 新增重点 |
+|---|---|---|
+| V0 | [环境准备](validation/results/environment-preparation.md)、[SDK version probe](../validation-probes/ctp-sdk-version.rs)、[tts-node](../validation-probes/tts-node/README.md) lifecycle、[tts-probe](../validation-probes/tts-probe/README.md) SDK smoke | 真实两版本构建、Release 完成/超时/Drop/spawn fail 的独立故障证据；旧 smoke 正常退出不证明异常安全 |
+| V1 | [semantic-probe](../validation-probes/semantic-probe/README.md)、tests/integration/venue_routing.rs、funds-fees、order-intent、submit-gate、close-buckets | 一个 provider account 跨真实 venue 路由、共享资金、原生报告与 Core 核验；原单交易所 probe 不等价 |
+| V2 | tests/calendar.rs、tests/ctp_trade_matching.rs、session-bars、compare-rb2701-calendar-bars.py、[已有恢复故障](validation/results/ctp-recovery-faults.md) | 观察连续性、单边 Quote/LAST 消费、缺口与独立 WH6 对照、截止竞争 |
+| V3 | tts-probe 只读字段与保证金/手续费率采集、[最终跟进记录](validation/results/ctp-final-followup.md)、[字段差异](ctp-position-offset-differences.md) | 多市场资金/身份、实际费率与结算、同桶冻结及流模式/查询边界，按证据限定能力 |
+| V4 | persistence-probe、accepted-recovery、close-reconstruction、tts-node native cold recovery / query race、verify_account_recovery.py | durable intent 崩溃切面、真实应用 receipt、未知提交保护与原生关联；既有局部成功不能替代新架构验证 |
+
+现有人工 fixture 与 results JSON/Markdown 属于可追溯的历史证据；多数原始 SDK 记录仅保存在本地 target，未在本轮重新取得。不能将合成 fixture 当实收记录、旧探针 PASS 当新架构 PASS。补充真实样本时记录来源、SHA-256、实际 SDK/profile、业务日、采样/请求范围、原始数据访问边界及脱敏规则。
+
+本地验证起始命令（在仓库根目录；先恢复依赖缓存或允许网络，SDK 头文件和库按各自环境准备；命令尚未执行）：
+
+```bash
+git rev-parse HEAD
+rustc -Vv
+cargo -V
+cargo test --locked --no-default-features
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --features session-backtest
+```
+
+SDK 构建分别使用各自 CTP_API_INCLUDE_DIR 与独立 CARGO_TARGET_DIR，依 [环境准备](validation/results/environment-preparation.md) 和 [tts-probe README](../validation-probes/tts-probe/README.md) 选择匹配 LIBCLANG_PATH、SDK 文件和哈希。根工程分别运行 cargo test --locked --no-default-features --features ctp-tts 与 ctp-simnow；不使用 --all-features，不执行 ignored 在线测试，不从设计授权推导模拟/实盘报单授权。tts-node 构建用 TTS 6.7.11 头文件；tts-probe 的 simnow/localctp 需 --no-default-features 和各自 feature，不与默认 tts 混合。persistence-probe 按其 README 的独立目标目录和服务准备。已存在缓存时可加 --offline，但不能以 --offline 失败直接判定代码错误。下一次记录实际命令、Git SHA、rustc/cargo、SDK/头文件版本、日志和退出码；没有实际执行的项目保持 NOT_RUN。
+
+在 V0 环境阻断解除前可继续准备 V1 的无 SDK 原生公开接口探针和独立预期，但不宣称 V1 运行通过；优先复用 semantic-probe，避免增添生产代码或重复验证工程。V0 原生资源异常安全仍需独立证据。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -770,7 +811,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-本版完成 D1.5a 整体静态设计审查，未运行编译、独立探针或柜台验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。下一阶段执行 D1-V0：可复现基线、现有验证资产与 SDK 生命周期独立验证准备；V1–V4 按依赖推进，先关闭关键可行性阻断再开放对应生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+本版完成 D1.5a 整体静态设计审查，未运行编译、独立探针或柜台验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。可先准备 V1 独立探针，待可运行环境完成 V0/V1–V4 关键可行性验证再开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
