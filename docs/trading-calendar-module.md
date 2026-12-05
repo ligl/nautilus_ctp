@@ -26,9 +26,14 @@ pub struct TradingCalendar {
 }
 pub struct ExchangeCalendar {
     exchange: Exchange,
+    date_start: Date,
+    date_end: Date,
+    time_start: UnixNanos,
+    time_end: UnixNanos,
     civil_start: Date,
     civil_days: Box<[CivilDayEntry]>,
     trading_days: Box<[Date]>,
+    product_lookup: HashMap<String, usize>,
     products: Box<[ProductCalendar]>,
     session_ranges: Box<[SessionRange]>,
     sessions: Box<[TradingSession]>,
@@ -50,7 +55,7 @@ pub struct TradingSession {
 
 固定 UTC 偏移必须经初始化验证，覆盖相关自然日及夜盘边界；使用防溢出的整数自然日定位。存在历史偏移变化时预编译自然日绝对边界并二分定位，拒绝未解决的歧义时间。不得无条件假定 Asia/Shanghai 恒为 UTC+8。
 
-session_at 的候选仅为当日日盘、当晚夜盘、前一自然日夜盘延续。按所属交易日查品种 SessionSet，比较对应来源的绝对区间；不得将同一集合的其他来源重复计入匹配。夜盘最多跨一个自然日，日盘仅在交易日期当天。固定偏移路径 O(1+K)，K 为候选时段数；变偏移路径另有 O(log D) 定位成本。
+session_at 的候选仅为当日日盘、当晚夜盘、前一自然日夜盘延续。按所属交易日查品种 SessionSet，比较集合内绝对区间；相同交易日候选去重后检查完整绝对时段集合，无需 SessionSource 字段。全局非重叠保证唯一匹配。夜盘最多跨一个自然日，日盘仅在交易日期当天。固定偏移路径 O(1+K)，K 为候选时段数；变偏移路径另有 O(log D) 定位成本。
 
 热路径无文件/网络 I/O、字符串解析、动态分配、查询锁、历史规则遍历或重复时区解析；无状态、支持乱序查询。仅在业务需要时调用，不要求每 Tick 查询。
 
@@ -72,7 +77,7 @@ session_at 的候选仅为当日日盘、当晚夜盘、前一自然日夜盘延
 |---|---|---|
 | is_trading_day | 指定交易日期是否开市 | O(1) |
 | previous_trading_day / next_trading_day | 严格早于/晚于输入日期 | O(log N)，另需覆盖检查 |
-| trading_days | 闭日期范围内交易日 | O(log N + M)，另需覆盖检查 |
+| trading_days | 闭日期范围内交易日 | O(log N) 返回切片，遍历 O(M)，另需覆盖检查 |
 | sessions | 品种指定交易日全部计划时段 | O(1) 定位，O(K) 遍历 |
 | session_at | 时间戳所属计划阶段 | O(1+K)，固定偏移路径 |
 | previous_session | 最近 end <= timestamp 的时段 | 取决于搜索范围 |
@@ -82,11 +87,19 @@ N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳�
 
 ## Rust 公共接口候选
 
-TradingCalendar::load 构建实例；exchange(Exchange) -> Option<&ExchangeCalendar> 定位交易所，优先复用 Adapter 交易所类型。日期查询归 ExchangeCalendar，品种查询采用集中访问，不新增 View。TradingSession 提供 contains(UnixNanos)（左闭右开）和 is_continuous()。previous/next 日期返回 Result<Date, CalendarQueryError>，日期范围返回 Result<&[Date], CalendarQueryError>，previous/next session 返回 Result<&TradingSession, CalendarQueryError>。公开品种参数尚待确定：不得直接暴露无法验证所属实例的裸 ProductIndex；紧凑索引优先限制在内部。具体 load 参数及错误类型待编码设计闭合。
+TradingCalendar::load 构建实例；exchange(Exchange) -> Option<&ExchangeCalendar> 定位交易所，优先复用 Adapter 交易所类型。日期查询归 ExchangeCalendar，品种查询采用集中访问，不新增 View。TradingSession 提供 contains(UnixNanos)（左闭右开）和 is_continuous()。previous/next 日期返回 Result<Date, CalendarQueryError>，日期范围返回 Result<&[Date], CalendarQueryError>，previous/next session 返回 Result<&TradingSession, CalendarQueryError>。品种参数采用规范化 &str（若已有合适领域标识则优先复用），通过 HashMap<String, usize> 借用查找，无分配、无大小写转换或合约解析。不公开 ProductIndex，不引入绑定身份机制。具体 load 参数待闭合。CalendarQueryError 候选为 UnknownProduct、OutOfCoverage、InvalidDateRange；初始化错误单独提供文件路径及冲突上下文。索引失效或缺少已验证归属属于构建不变量破坏，不作为正常查询错误。
+
+## 查询算法细化
+
+is_trading_day 先检查日期覆盖，再按自然日期直接索引 day，CLOSED 表示休市。previous/next trading_day 使用有序交易日期 partition_point（分别以 d < date、d <= date 为谓词），检查输入及结果均在已验证连续范围。trading_days 检查 start <= end 和覆盖后使用两次 partition_point 返回切片。sessions 通过品种名称查找、交易日索引、session_sets 和 SessionRange 返回共享切片。
+
+session_at 先检查绝对时间半开覆盖，再定位品种及自然日 D，读取 D-1.night、D.day、D.night，去重交易日候选，检查完整时段集合的 start <= t < end。无需来源字段。
+
+previous/next session 不假设交易日集合按绝对时间整体有序；沿自然日方向搜索，分别选择最大 end <= t 或最小 start > t。候选端点按自然日分桶，不能跳过覆盖缺口。特别注意午夜结束端点：前向搜索的结束端点归桶须包含前一日延续至午夜的时段；可使用 (日初, 次日日初] 的结束端点桶并额外检查查询时刻恰为日初的情形。开始端点使用 [日初, 次日日初)。搜索仅返回已验证覆盖内可证明最近的结果；边界不足返回 OutOfCoverage。具体端点算法及覆盖边界测试待最终闭合，不提前增加第二套生产索引。
 
 ## Adapter 集成
 
-品种识别归现有 CTP Instrument 转换，不由日历解析 InstrumentId。初始化或订阅时绑定交易所及品种，内部紧凑索引仅对当前实例有效，不持久化或跨实例复用。公开绑定形式需审查实际 Adapter 源码后确定，不提前引入包装层。合约级最后交易日限制由品种时段与合约允许范围求交；不得假定 expiration_ns 等于最后可交易时间。实际 CTP 状态与计划日历分离。
+品种识别归现有 CTP Instrument 转换，不由日历解析 InstrumentId。初始化或订阅时确定交易所及规范品种标识；内部数组索引不对外暴露，不持久化或跨实例复用。不提前引入包装层。合约级最后交易日限制由品种时段与合约允许范围求交；不得假定 expiration_ns 等于最后可交易时间。实际 CTP 状态与计划日历分离。
 
 ## 不变量与验证
 
