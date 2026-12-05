@@ -7,7 +7,7 @@ use nautilus_common::{
     clock::Clock, enums::Environment, factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{get_data_event_sender, get_exec_event_sender},
     messages::{DataEvent, ExecutionEvent, execution::{QueryAccount, SubmitOrder}},
-    msgbus::{self, MessagingSwitchboard},
+    msgbus::{self, MessagingSwitchboard, TypedHandler},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::{builder::LiveNodeBuilder, config::{LiveNodeConfig, RoutingConfig}, node::{LiveNodeHandle, NodeRunMode}};
@@ -53,7 +53,7 @@ fn balance_event(id: AccountId, total: i64, free: i64, ts: UnixNanos) -> Result<
 }
 fn mass(case: Case, ts: UnixNanos) -> ExecutionMassStatus {
     let mut mass = ExecutionMassStatus::new(client(), account(), provider(), ts, None);
-    if !matches!(case, Case::Equity | Case::MetadataReady) { return mass; }
+    if !matches!(case, Case::Equity | Case::MetadataReady | Case::ApplicationComplete | Case::ApplicationFiltered | Case::ApplicationDisabled) { return mass; }
     // Independent arithmetic oracle: 100 * (1000 - 950) = 5000,
     // 100 * (1000 - 1020) = -2000; both quotes are exactly 1000.
     for second in [false, true] {
@@ -96,9 +96,10 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled }
 impl Case {
-    fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone) }
+    fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone | Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
+    fn application(self) -> bool { matches!(self, Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
     fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
     fn parse(s: &str) -> Result<Self> {
         match s {
@@ -109,6 +110,9 @@ impl Case {
             "ambiguous-accounts" => Ok(Self::AmbiguousAccounts),
             "metadata-ready" => Ok(Self::MetadataReady), "late-definition" => Ok(Self::LateDefinition),
             "mass-none" => Ok(Self::MassNone),
+            "application-complete" => Ok(Self::ApplicationComplete),
+            "application-filtered" => Ok(Self::ApplicationFiltered),
+            "application-disabled" => Ok(Self::ApplicationDisabled),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -308,6 +312,43 @@ impl Probe {
 }
 impl DataActor for Probe {
     fn on_start(&mut self) -> Result<()> {
+        if self.shared.case.application() {
+            // Host-thread, read-only observation after startup reconciliation,
+            // before a strategy could send a command. Raw reports alone are not
+            // an application receipt. This is a bounded probe, not a general gate.
+            let cache=self.cache();
+            let orders=cache.orders(None,None,None,Some(&account()),None);
+            let positions=cache.positions_open(None,None,None,Some(&account()),None);
+            let mut checks=Vec::new();
+            for second in [false,true] {
+                let id=instrument(second);
+                let expected_trade=TradeId::from(if second {"TRADE-B"}else{"TRADE-A"});
+                let expected_venue=VenueOrderId::from(if second {"NATIVE-B"}else{"NATIVE-A"});
+                let expected_price=Price::from(if second {"1020"}else{"950"});
+                let matching_orders:Vec<_>=orders.iter().filter(|o|o.instrument_id()==id).collect();
+                let matching_positions:Vec<_>=positions.iter().filter(|p|p.instrument_id==id).collect();
+                let fills:Vec<_>=matching_orders.iter().flat_map(|o|o.events().iter())
+                    .filter_map(|e|if let OrderEventAny::Filled(f)=e {Some(f)}else{None}).collect();
+                let order_ok=matching_orders.len()==1 && matching_orders.iter().all(|o|
+                    o.account_id()==Some(account()) && o.venue_order_id()==Some(expected_venue)
+                    && o.status()==OrderStatus::Filled);
+                let fill_ok=fills.len()==1 && fills.iter().all(|f|f.trade_id==expected_trade
+                    && f.last_qty==Quantity::from("100") && f.last_px==expected_price);
+                let position_ok=matching_positions.len()==1 && matching_positions.iter().all(|p|
+                    p.account_id==account() && p.side==PositionSide::Long && p.quantity==Quantity::from("100"));
+                checks.push(json!({"instrument":id,"order":order_ok,"fill":fill_ok,"position":position_ok,
+                    "order_count":matching_orders.len(),"fill_count":fills.len(),"position_count":matching_positions.len()}));
+            }
+            let account_ok=cache.account(&account()).is_some_and(|a|!a.calculated_account_state()
+                && a.balance_free(Some(Currency::CNY())).map(|m|m.as_decimal())==Some(Decimal::from(100000)));
+            let applied=account_ok && orders.len()==2 && positions.len()==2 &&
+                checks.iter().all(|r|r["order"]==true && r["fill"]==true && r["position"]==true);
+            self.shared.log("host_application_observation",json!({"account":account_ok,"checks":checks,
+                "observed_all_expected":applied,"order_count":orders.len(),"position_count":positions.len(),
+                "ready_candidate":applied,"production_ready":false}));
+            self.shared.stop();
+            return Ok(());
+        }
         if self.shared.case.read_only() {
             self.shared.log("equity_started", json!(true));
             self.shared.stop();
@@ -344,7 +385,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -355,7 +396,8 @@ async fn main() -> Result<()> {
         timeout_reconciliation:Duration::from_secs(2),timeout_portfolio:Duration::from_secs(2),
         timeout_disconnection:Duration::from_secs(2),..Default::default()
     };
-    config.exec_engine.reconciliation=true;
+    config.exec_engine.reconciliation=case!=Case::ApplicationDisabled;
+    if case==Case::ApplicationFiltered { config.exec_engine.reconciliation_instrument_ids=Some(vec![instrument(false).to_string()]); }
     config.exec_engine.reconciliation_lookback_mins=None;
     config.exec_engine.generate_missing_orders=false;
     config.exec_engine.load_cache=false;
@@ -389,6 +431,17 @@ async fn main() -> Result<()> {
     let mut node=built?;
     *shared.handle.borrow_mut()=Some(node.handle());
     node.add_strategy(Probe {core:StrategyCore::new(StrategyConfig {strategy_id:Some("Probe-001".into()),oms_type:Some(OmsType::Hedging),..Default::default()}),shared:shared.clone()})?;
+    if case.application() {
+        let state=shared.clone();
+        let h=TypedHandler::from_typed::<OrderStatusReport,_>(move |r|state.log("raw_order",json!(r)));
+        msgbus::subscribe_any(MessagingSwitchboard::reconciliation_raw_order_status_report_topic().into(),h,None);
+        let state=shared.clone();
+        let h=TypedHandler::from_typed::<FillReport,_>(move |r|state.log("raw_fill",json!(r)));
+        msgbus::subscribe_any(MessagingSwitchboard::reconciliation_raw_fill_report_topic().into(),h,None);
+        let state=shared.clone();
+        let h=TypedHandler::from_typed::<PositionStatusReport,_>(move |r|state.log("raw_position",json!(r)));
+        msgbus::subscribe_any(MessagingSwitchboard::reconciliation_raw_position_status_report_topic().into(),h,None);
+    }
     let run=tokio::time::timeout(Duration::from_secs(20),node.run_with_mode(NodeRunMode::Hosted)).await;
     let cache=node.kernel().cache();
     let cached=cache.borrow();
@@ -405,6 +458,32 @@ async fn main() -> Result<()> {
     let order_b_account=cached.order(&order_id(true)).and_then(|o|o.account_id());
     let order_b_client=cached.client_id(&order_id(true)).copied();
     drop(cached);
+    if case.application() {
+        let trace=shared.trace.borrow().clone();
+        let raw_counts=["raw_order","raw_fill","raw_position"].map(|kind|trace.iter().filter(|e|e["kind"]==kind).count());
+        let observations:Vec<_>=trace.iter().filter(|e|e["kind"]=="host_application_observation").collect();
+        let receipt=observations.first().map(|e|e["value"].clone()).unwrap_or(Value::Null);
+        let actual=|i:usize|receipt["checks"][i]["order"]==true && receipt["checks"][i]["fill"]==true && receipt["checks"][i]["position"]==true;
+        let absent=|i:usize|receipt["checks"][i]["order_count"]==0 && receipt["checks"][i]["fill_count"]==0 && receipt["checks"][i]["position_count"]==0;
+        let common=matches!(&run,Ok(Ok(()))) && observations.len()==1 && receipt["account"]==true
+            && !trace.iter().any(|e|e["kind"]=="transport");
+        let passed=common && match case {
+            Case::ApplicationComplete=>shared.mass_calls.get()==1 && raw_counts==[2,2,2]
+                && actual(0) && actual(1) && receipt["ready_candidate"]==true,
+            Case::ApplicationFiltered=>shared.mass_calls.get()==1 && raw_counts==[2,2,2]
+                && actual(0) && absent(1) && receipt["ready_candidate"]==false,
+            Case::ApplicationDisabled=>shared.mass_calls.get()==0 && raw_counts==[0,0,0]
+                && absent(0) && absent(1) && receipt["ready_candidate"]==false,
+            _=>false,
+        };
+        let result=json!({"synthetic":true,"case":label,"matched":passed,"run":format!("{run:?}"),
+            "mass_calls":shared.mass_calls.get(),"raw_counts":raw_counts,"host_observation":receipt,
+            "production_ready":false,"trace":trace});
+        node.dispose();
+        std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        ensure!(passed,"application observation expectations not proved");
+        return Ok(());
+    }
     if case.two_accounts() {
         let trace=shared.trace.borrow().clone();
         let transports:Vec<_>=trace.iter().filter(|x|x["kind"]=="transport").map(|x|x["value"].clone()).collect();
