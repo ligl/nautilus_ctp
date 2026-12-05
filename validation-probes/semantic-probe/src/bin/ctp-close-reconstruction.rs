@@ -230,6 +230,11 @@ fn reconstruct_at(
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, directory, base, output] = args.as_slice()
+        && mode == "--v3-cut"
+    {
+        return verify_v3_cut(directory, base.parse()?, output);
+    }
     if let [mode, directory, output] = args.as_slice()
         && mode == "--tts-capture"
     {
@@ -474,5 +479,164 @@ fn verify_tts_capture(directory: &str, output: &str) -> Result<()> {
         }))?,
     )?;
     println!("Captured TTS open, freeze, cancel and flat cleanup matched");
+    Ok(())
+}
+
+
+/// Check the two native order keys inside one account/day capture. This does
+/// not establish the broker's global uniqueness range or the Core ID encoding.
+fn native_links(orders: &[&Value], trades: &[&Value]) -> Result<Value> {
+    let mut local = BTreeMap::new();
+    let mut exchange = BTreeMap::new();
+    for row in orders {
+        let day = text(row, "TradingDay")?;
+        let market = text(row, "ExchangeID")?;
+        let symbol = text(row, "InstrumentID")?;
+        let front = row["FrontID"].as_i64().context("MISSING_FRONT_ID")?;
+        let session = row["SessionID"].as_i64().context("MISSING_SESSION_ID")?;
+        let reference = text(row, "OrderRef")?.trim();
+        ensure!(!day.is_empty() && !market.is_empty() && !symbol.is_empty()
+            && !reference.is_empty(), "INCOMPLETE_LOCAL_ORDER_KEY");
+        let key = (day, front, session, reference);
+        ensure!(local.insert(key, *row).is_none(), "DUPLICATE_LOCAL_ORDER_KEY");
+        let sys = text(row, "OrderSysID")?.trim();
+        if !sys.is_empty() {
+            ensure!(exchange.insert((day, market, symbol, sys), key).is_none(),
+                "DUPLICATE_EXCHANGE_ORDER_KEY");
+        } else {
+            ensure!(!matches!(row["OrderStatus"].as_str(), Some("0" | "1" | "3")),
+                "ACCEPTED_ORDER_EXCHANGE_KEY_MISSING");
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut linked_volume = BTreeMap::new();
+    let mut unmatched = 0usize;
+    for row in trades {
+        let day = text(row, "TradingDay")?;
+        let market = text(row, "ExchangeID")?;
+        let symbol = text(row, "InstrumentID")?;
+        let trade = text(row, "TradeID")?.trim();
+        let sys = text(row, "OrderSysID")?.trim();
+        ensure!(!day.is_empty() && !market.is_empty() && !symbol.is_empty()
+            && !trade.is_empty() && !sys.is_empty(), "INCOMPLETE_TRADE_KEY");
+        ensure!(seen.insert((day, market, symbol, trade)), "DUPLICATE_TRADE_KEY");
+        let qty = count(row, "Volume")?;
+        ensure!(qty > 0, "ZERO_TRADE_VOLUME");
+        if let Some(key) = exchange.get(&(day, market, symbol, sys)) {
+            let order = local.get(key).context("MISSING_ORDER_LINK")?;
+            ensure!(row["Direction"] == order["Direction"]
+                && row["OffsetFlag"] == order["CombOffsetFlag"]
+                && row["HedgeFlag"] == order["CombHedgeFlag"],
+                "TRADE_ORDER_ATTRIBUTE_MISMATCH");
+            let total = linked_volume.entry(*key).or_insert(0u64);
+            *total = total.checked_add(qty).context("LINKED_VOLUME_OVERFLOW")?;
+            ensure!(*total <= count(order, "VolumeTraded")?, "TRADE_VOLUME_EXCEEDS_ORDER");
+        } else {
+            unmatched += 1;
+        }
+    }
+    let incomplete_orders = local.iter().filter(|(key, row)| {
+        row["VolumeTraded"].as_u64() != Some(linked_volume.get(*key).copied().unwrap_or(0))
+    }).count();
+    Ok(json!({"local_order_count":local.len(),"exchange_order_count":exchange.len(),
+        "trade_count":seen.len(),"unmatched_trades":unmatched,
+        "orders_with_unmatched_cumulative_volume":incomplete_orders,
+        "observed_link_coverage":if unmatched==0 && incomplete_orders==0 {"MATCHED"}else{"INCOMPLETE"},
+        "global_key_uniqueness":"UNPROVEN","core_id_encoding":"UNPROVEN"}))
+}
+
+fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
+    ensure!(base > 0 && base <= i32::MAX - 4, "INVALID_QUERY_BASE");
+    let summary: Value = serde_json::from_slice(&fs::read(format!("{directory}/summary.json"))?)?;
+    let events = fs::read_to_string(format!("{directory}/events.jsonl"))?
+        .lines().map(serde_json::from_str::<Value>).collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(summary["status"] == "PASS" && summary["event_count"] == events.len(),
+        "INCOMPLETE_CAPTURE");
+    let markers = |kind: &str| -> Vec<usize> {
+        events.iter().enumerate().filter(|(_,e)| e["kind"] == kind && e["request_id"] == base)
+            .map(|(i,_)|i).collect()
+    };
+    let starts = markers("test_query_cut_begin");
+    let ends = markers("test_query_cut_end");
+    let ([start], [end]) = (starts.as_slice(), ends.as_slice()) else {
+        bail!("QUERY_CUT_NOT_UNIQUE");
+    };
+    ensure!(start < end, "INVALID_QUERY_CUT");
+    let begin = &events[*start]["data"];
+    let finish = &events[*end]["data"];
+    let connection = text(begin, "connection")?;
+    let day = text(begin, "trading_day")?;
+    let epoch = begin["execution_epoch"].as_u64().context("MISSING_EXECUTION_EPOCH")?;
+    let window = &events[*start+1..*end];
+    let clean = matches!(connection, "primary" | "replacement")
+        && !day.is_empty()
+        && finish["connection"] == begin["connection"]
+        && finish["trading_day"] == begin["trading_day"]
+        && finish["execution_epoch"].as_u64() == Some(epoch)
+        && finish["same_session"] == true
+        && finish["epoch_unchanged"] == true
+        && finish["queue_and_epoch_valid"] == true
+        && !window.iter().any(|e|e["domain"]=="Trader" &&
+            matches!(e["kind"].as_str(),Some("order_update"|"trade_update"|"front_disconnected")));
+    let mut result = json!({"query_base":base,"connection":connection,"trading_day":day,
+        "observed_cut_clean":clean,"server_atomic_snapshot":"UNPROVEN",
+        "publishable_inventory":false,"production_acceptance":false});
+    if !clean {
+        result["status"] = json!("DIRTY_CUT_REJECTED");
+        fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        return Ok(());
+    }
+    let mut fragments = BTreeMap::new();
+    let mut previous_end = None;
+    for (offset, kind) in ["position","position_detail","order","trade","account"].into_iter().enumerate() {
+        let id = base + offset as i32;
+        let matching: Vec<_> = window.iter().enumerate().filter(|(_,e)|
+            e["domain"]=="Trader" && e["kind"]==kind && e["request_id"]==id).collect();
+        let first = matching.first().context("MISSING_QUERY_STREAM")?.0;
+        ensure!(previous_end.is_none_or(|last|first>last), "QUERY_STREAM_ORDER_MISMATCH");
+        previous_end = matching.last().map(|(i,_)|*i);
+        ensure!(matching.iter().all(|(_,e)|e["connection"]==connection), "WRONG_QUERY_CONNECTION");
+        let response = json!(matching.iter().map(|(_,e)|*e).collect::<Vec<_>>());
+        let payloads = stream(&response,kind,id)?;
+        ensure!(finish["row_counts"][kind].as_u64()==Some(payloads.len() as u64),
+            "QUERY_ROW_COUNT_MISMATCH");
+        for row in payloads {
+            ensure!(row["TradingDay"]==day && row["identity_evidence"]["broker"]=="MATCH"
+                && row["identity_evidence"]["subject_vs_login_user"]=="MATCH",
+                "QUERY_IDENTITY_OR_DAY_UNVERIFIED");
+        }
+        fragments.insert(kind,response);
+    }
+    let accounts=stream(&fragments["account"],"account",base+4)?;
+    ensure!(accounts.len()==1 && accounts[0]["CurrencyID"]=="CNY", "ACCOUNT_SCOPE_UNVERIFIED");
+    let positions=stream(&fragments["position"],"position",base)?;
+    let orders=stream(&fragments["order"],"order",base+2)?;
+    let trades=stream(&fragments["trade"],"trade",base+3)?;
+    result["native_links"]=native_links(&orders,&trades)?;
+    if let Some(pos)=positions.iter().find(|p|p["Position"].as_u64().is_some_and(|q|q>0)) {
+        let scope=json!({"account_alias":"A","ExchangeID":pos["ExchangeID"],"InstrumentID":pos["InstrumentID"],
+            "TradingDay":day,"InvestUnitID":pos["InvestUnitID"],"HedgeFlag":pos["HedgeFlag"]});
+        // The legacy candidate expects an independently established coherent cut.
+        // Here this flag only enables diagnostic reconstruction after the observed
+        // ingress checks. It never certifies an atomic server snapshot.
+        let input=json!({"coherent_cut":true,"position":fragments["position"],
+            "position_detail":fragments["position_detail"],"order":fragments["order"]});
+        let open:Vec<_>=trades.iter().filter(|t|t["ExchangeID"]==scope["ExchangeID"]
+            && t["InstrumentID"]==scope["InstrumentID"] && t["TradingDay"]==day
+            && t["Direction"]=="0" && t["OffsetFlag"]=="0" && t["HedgeFlag"]==scope["HedgeFlag"]).collect();
+        let ordinary=if summary["environment"]=="tts-7x24" && open.len()==1 {
+            open[0]["TradeID"].as_str().map(str::trim)
+        }else{None};
+        match reconstruct_at(&input,&scope,(base,base+1,base+2),ordinary) {
+            Ok(snapshot)=>{result["inventory_candidate"]=snapshot["book"].clone();
+                result["status"]=json!("CANDIDATE_ONLY");}
+            Err(error)=>{result["status"]=json!("INCOMPLETE");
+                result["inventory_reconstruction_error"]=json!(error.to_string());}
+        }
+    } else {
+        result["status"]=json!("INCOMPLETE");
+        result["inventory_reconstruction_error"]=json!("NO_NONEMPTY_POSITION");
+    }
+    fs::write(output,serde_json::to_vec_pretty(&result)?)?;
     Ok(())
 }
