@@ -446,6 +446,9 @@ impl DataActor for Probe {
     }
 }
 nautilus_strategy!(Probe, {
+    fn external_order_instrument_ids(&self) -> Option<Vec<InstrumentId>> {
+        (self.shared.case==Case::ApplicationClaim).then(||vec![instrument(false)])
+    }
     fn on_order_submitted(&mut self, event: OrderSubmitted) {
         self.shared.log("submitted",json!(event));
         if event.client_order_id==order_id(false) && self.shared.case==Case::Inflight { self.next(); }
