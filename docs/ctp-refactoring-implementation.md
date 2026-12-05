@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1.2a（行情观察与 Calendar/Bar 职责、分窗和完整性联合设计）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1.2b（行情/Bar 最小接口静态终审及时间、事件驱动契约）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -167,35 +167,45 @@ CTP DepthMarketData 是合约市场状态快照，不是逐笔成交。累计 Vo
 
 以 InstrumentId 为作用域，以原生连续订阅为生命周期；只要原生订阅保持有效且输入连续，新增或撤销 Quote/Book/Trade/Bar/Raw 消费者不重置公共基线。原生退订确认、连接断开、callback 队列丢失、身份/计数冲突等按实际影响使连续性失效。无新的原生订阅消费需求时允许释放状态，下一次建立新基线。不能仅凭订阅意图变化就推断 SDK 已经停订，亦不能把 coalesced watch 值当全部生命周期事实。
 
-候选 Rust 语义骨架（字段是最小必要信息，不预设额外 Manager、完整历史或多套基线；§6.2 联合审查建议合并 counter/continuity 的合法状态组合，以终审最小表达为准）：
+经 §6.2 联合审查，统一为以下最小内部 Rust 语义结构（不是对外公共 API，字段名可在最终编码评审中精简；计量口径尚待实证）：
 
 ```rust
 struct MarketObservationState {
-    // Last accepted source event time (within the same identity/source epoch).
     watermark: Option<UnixNanos>,
-    // The only cumulative trade measurement anchor for this instrument.
-    counter: Option<CounterSample>,
-    continuity: Continuity,
+    counter: CounterState,
 }
+#[derive(Clone, Copy)]
 struct CounterSample {
     trading_day: Date,
     ts_event: UnixNanos,
     volume: u64,
     turnover: Option<Decimal>,
 }
-enum Continuity {
-    Unanchored,
-    Tracking,
-    Broken,
+enum CounterState {
+    Empty,
+    Anchored(CounterSample),
+    Interrupted {
+        last_trusted: CounterSample,
+        reason: CounterIssue,
+    },
+}
+struct CounterDelta {
+    previous: CounterSample,
+    quantity: u64,
+    turnover: Option<Decimal>,
 }
 enum CounterChange {
     Baseline,
-    Delta { previous: CounterSample, quantity: u64, turnover: Option<Decimal> },
+    Delta(CounterDelta),
     Unavailable(CounterIssue),
+    Discontinuous {
+        known_delta: Option<CounterDelta>,
+        reason: CounterIssue,
+    },
 }
 ```
 
-CounterIssue 是待设计的有限错误类别；状态与结果的等价编码可在 D1 终审精简。CounterChange::Delta 的当前端点由同一次观察输入提供，不在结果重复复制整帧。quantity=0 是合法累计差值；它与 Unavailable 不同。Delta 表示两个累计观察端点之间的差，不直接表示成交事件、连续成交、有效 Bar 或全部价格相同。连续性 Broken 后可在同一已验证业务日、同一计数口径且未回退时记录可证明的累计差作为诊断（包括跨断线、休市）；该差必须带有不连续/归属不明语义，不能进入普通 TradeTick/Bar 投影。实现可用同一 CounterChange::Delta 附带观察上下文或独立 Gap 结果，不能两套计量状态。若计数器作用域本身不可证明则不计算差。当前 LastPrice、日极值、盘口、时间及阶段信息通过本次借用/owned 观察传递；只有有明确后续消费者需求的字段才进入持久状态。
+CounterState::Interrupted 必须有可信旧端点；无端点时保持 Empty，当前错误由本次结果或连接诊断表达，不创造 Interrupted(None)。CounterIssue 至少能区分非法计数、同日回退、输入连续性中断、日标签/计量作用域不可信；不为所有日志内容建立额外持久状态。Delta 含零且表示两个连续可信计量端点的差，不自动证明可归属、市场活跃或窗口完整；当前端点从本次观察取得，不重复保存整帧。Discontinuous 是跨失效边界的结果，不是另一条计量管线。只有两端可证明同计量作用域且计数有效、未发生不可解释回退时，才给出 known_delta；否则 None。未知实际计数重置时不计算差。恢复首帧仅重定基，不发普通 TradeTick；已知缺口差可交给 Bar 做范围归属及覆盖评估，不直接转为普通 TradeTick。异常回退保持原高水位，直到可信恢复；不能凭高水位重新达到就证明未重置，回退段差默认未知。Turnover 只与相邻可用端点比较，缺失或回退不得跨过非法金额端点拼出伪差。初次绑定、会话切换及日标签冲突的作用域判断由合约处理路径提供，CounterState 不再持有会话代次。长采样间隔是否打断观测覆盖按外部 profile 判断，不必重置仍可信的累计量；当前结果携带观察区间供各消费者使用。
 
 公共时间水位与成交计数基线职责不同：接受合法时间但成交字段坏的快照时，报价/时间水位可推进；成交计量须失效或重定基，不能把坏 Volume 写入基线。报价字段坏不应阻止可信累计量推进。水位保存已接受源事件时间，计数基线保存已知同作用域端点；不要将同一时间戳的不同快照当作乱序，也不要为每个投影再保存一套成交水位。必要的投影去重/差分状态由消费者拥有。
 
@@ -289,12 +299,12 @@ Calendar 通用编译允许不重叠的合法阶段排列；Bar 支持契约另�
 关键语义拆分：
 - CounterSample 是可信累计计量端点，不是每次收到的完整快照；事件时间水位在时间有效、计量字段非法时也可能前进。必须独立。
 - 计量连续性与观测覆盖不能混同。一次断线、计数回退、非法量或超长采样间隔都可能打断观察覆盖，但并不都意味着业务日计数作用域已经变化。区分计数差可知与连续性未知；正差不可归属不等于丢弃该数量事实。
-- 最小状态候选可将 §5.2 的 counter 与 continuity 合为一个带语义的状态，避免 Option+枚举不合法组合。Empty/Anchored/Interrupted(last_trusted, reason) 仅作为 Rust 设计示意；Interrupted 的 last_trusted 可缺失，只有可信高水位存在才隔离回退。断线可证明同作用域的端点差时保留未归属数量，回退隔离段不得重新从低值认领。首次有效端点重新建立基线，不发缺口差；是否允许回到已知同日作用域依证据决定。不预设为每一异常增加持久布尔值或 epoch 字段；session generation 已由 worker 拥有。
-- 当前 CounterChange::Delta 必须与连续性/作用域证据共同使用。基线、可信差值（含零）、未知量是三类计量结果；连续性丢失且数量已知需表达为未归属差值，不包装成普通可发布成交。可借用本次已规范化的市场输入及 Copy 的前端点，不复制原始快照或构造新的持久 Observation 集合。
+- §5.2 已合并 counter/continuity 的结构。Interrupted 仅保留实际存在的可信端点，Empty 表达没有计量基线；会话失效、订阅代次由 worker 所有。Discontinuous 的已知差值可供 Bar 检查范围与覆盖，不认作连续成交。
+- CounterChange::Delta 与 Discontinuous 语义不同，两者均必须结合阶段及 profile 才可判定归属；已知数量不自动证明覆盖。借用当前规范化输入及 Copy 的计量端点，不复制原始快照、不存持久 Observation 集合。
 - Calendar 上下文在合约处理路径提供已知阶段/休市/未知/未配置，以及必要边界证据；只有 Bar 聚合层建立按交易日的连续交易坐标。Raw/Quote/Book 不应因未配置 Calendar 而被迫查日历；若 TradeTick/Bar 需要阶段判断，可共享当前查询结果。不得为性能提前建立第二套 Calendar 索引；按实际 profile 测量是否需要缓存上一次阶段。
 - 成交增量可归属性由通用 CTP 观察/阶段证据及消费者政策共同判断。通用层保留原始观察区间，Bar 层决定可归属窗口；TradeTick 不受任意 Bar 的截止、周期或订阅状态影响。竞价量价事实若在多个消费者间共享，只解释一次，不让各 BarType 重复从原始累计值计算；具体入窗是 Bar 自己的规则。
 
-候选消费签名（表示数据流而非最终类型，名称可随终审精简）：
+内部消费接口（职责与输入输出确定，精确 Rust 签名及 profile 类型待实际编码验收；以下为调用关系而非新增公共层）：
 
 ```rust
 // One accepted normalized input; no BarType or publication deadline.
@@ -375,6 +385,16 @@ for series in active_bars.values_mut() {
 
 迁移：删除观察层 TradingDay 聚合 plan 与重复计数路径，替换旧 Activity::Trade 语义为可信累计差加上下文；BarSeries 使用同一观察输入与共享计划派生值，保留已独立验证的分窗及尾窗算法，重新设计覆盖/关闭；清理 legacy fixture 的冲突分窗与弱尾部测试，保留原始样本和独立回归。Calendar 仅修改实际违反集成契约或已证缺陷的部分，避免对合理主体做无意义重写。§5/6 下一轮联合终审：最小 Rust 输入/状态/调用签名、计数与采样 profile、竞价及边界归属、关闭规则、Quote/Trade 兼容门禁；不得预先冻结未经实证的参数或生产能力。
 
+### 6.8 最小实现边界与事件入口
+
+不新增 MarketObservationManager、BarManager、TimerManager、跨模块独立事件总线或每合约任务。保留现有 MD worker 单一串行处理循环。内部结构以 ActiveMarket 为合约处理入口，观察基线、盘口投影及 BarSeries 各自持有必要状态；Calendar 只读借用，按有 Bar 消费需求派生当前业务日 plan；不持有完整快照历史。建议按已有 data 模块自然拆分，trade_snapshots.rs 重构为 observation.rs（候选文件名），删除 TradeTicks/TradeSnapshots 两份计量实现，book.rs 负责盘口解析/投影，bars.rs 负责聚合与结算，sessions.rs/periods.rs 仅保留有独立职责的时间坐标/周期窗口算法；无必要不扩展公开 API。Raw CtpTick 由规范化入口按原始流契约交付，不必须经过计量结果。TradeTick 投影只持有认领起点/必要去重信息，不持有第二累计量基线。
+
+内部处理入口分为 observe(input)、invalidate(reason)、finalize_due(now, boundary) 三类语义；它们不必是同一个对象的方法。输入事件、连接/订阅失效事件与定时事件按单一所有者顺序处理。观察函数不得 async sleep、读取任意当前墙钟或自行创建 timer；时间、日历及会话上下文由调用者提供。BarSeries 在 ingest 时维护窗口及证据，next_deadline 返回需要结算的最早窗口截止；finalize_due 只根据已接受观察、覆盖和截止判断，产出可发布或不可用的终结结果，不通过等待补齐 OHLCV。若到达截止前已有可信终结证据，允许按最终 profile 的发布政策提早完成；无终结证据时下一帧本身也不必然证明完整。若无需求不引入公开 BarResult 类型或新自定义行情消息；不可用窗至少有诊断及关闭水位，后续历史修复为独立能力。生产入口复用同一领域转换，测试直接提供已记录事件及显式时间推进，无实际 sleep。
+
+调度使用 §9.1 的绝对窗口截止、可取消的单调等待与有界输入切面。不能持有 CacheView borrow 或同步锁跨等待，不依赖任务被唤醒的相对顺序来保证时间边界。Bar 结算不得阻塞其他合约和正常 Quote/Trade 处理；到期处理有限批次，持续来流不能无限推迟结算。断线/溢出与截止同刻时，按已明确的输入切面及同代有效性评估，不靠 select 分支偶然优先级。已失效或尚未排空的必要输入不得视为完整，故障可导致不发布而非强行按时发。
+
+静态终审裁定：结构职责及最小状态表达足以进入下一专项设计；暂不冻结实际采样阈值、交易日/累计额口径、竞价及收盘边界、TradeTick 默认政策、单边 Quote、订阅代次/ACK 实际交付。它们是生产编码放行前需运行或实收证明的门禁，而非继续添加抽象的理由。
+
 ## 7. 账户与执行（D1 待展开）
 
 以账户级权威事实为起点，Nautilus 维护通用订单、成交、策略仓位和账户投影；Adapter 仅补充 CTP 原始身份、市场规则、库存、冻结、请求关联及权威结算信息。不额外实现通用资金管理器或独立策略仓位系统。对账和风险范围覆盖该账户全部市场，交易能力门禁按市场/指令验证。不能通过交易所虚拟资金池规避 Core 能力不足。
@@ -401,9 +421,49 @@ TradingReady 蕴含当前代权威事实有效、风险范围完整、Core 收�
 
 待冻结：准确的 session 资源状态与故障转移、时钟/时间阈值、退出顺序、队列与 egress ACK 契约、限额与特性矩阵、诊断与脱敏。复用现有正确机制，独立 fault injection 验收；锁定依赖升级单独验证。
 
+### 9.1 时间与事件驱动契约
+
+用户确认（2026-12-06）：时间经过不能代替事实成立；禁止用任意固定延迟解决数据顺序、状态同步及正确性。Timer 触发业务、Timeout 确认超时、Rate Limit/Backoff 控制频率，协议事件与可核验证据决定事实和成功。全 crate 约束以[开发原则](ctp-adapter-development.md)为准。
+
+锁定及 develop 源码证据：
+- [Nautilus TimeBarAggregator（锁定）](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L1610-L1695) 通过 Clock 的 set_time_alert_ns/set_timer_ns 与 bar_build_delay 注册边界；不是收到行情后暂停处理。其聚合输入/完整性契约不等于 CTP。
+- [IB HistoricalBarCompletion（锁定）](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/data/streams.rs#L679-L752) 结合服务端 Bar 的下一更新或2秒宽限终结，重连丢弃未完成 Bar 并请求历史。不能把服务端已聚合 Bar 的完成启发式作为 CTP 快照完整性证明。
+- [OKX SnapshotGate（develop）](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/crates/adapters/okx/src/data.rs#L490-L536) 等待有效快照、超时恢复；[Betfair 数据处理（develop）](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/crates/adapters/betfair/src/data.rs#L348-L590) 使用明确消息边界与发布顺序，而非等待时间保证顺序。
+- [Nautilus DST（锁定）](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/live/dst.rs#L20-L74) 的 time 提供 Instant/sleep/sleep_until/timeout；simulation feature 加 cfg(madsim) 才切换确定性调度，Unix epoch/wall time 是单独 seam。原生 SDK 不因启用 DST 自动可确定性模拟。宿主 Clock 是 Rc<RefCell>；不跨线程传给 Send worker。宿主时间事件或 worker DST 定时均可使用，优先以 owner 的生命周期和测试 seam 决定，不要求所有 Bar 在 Core Clock 上运行。
+
+| 参数语义 | 时钟/事实 | 作用 |
+|---|---|---|
+| Connect / Request / Ack timeout | 单调时间 | 等待真实登录、请求完成或确认的上限 |
+| Query pacing / Retry backoff | 单调时间 | 限流、仅在明确可重试的失败上重新请求 |
+| Callback queue latency | 接收时点至处理时点（单调时钟可用时优先） | 检测积压，不改变市场事件归属 |
+| Source age / Future skew | 可信绝对接收与源事件时间 | 分别识别陈旧和异常未来数据 |
+| Stream liveness | 单调时间、有效输入及计划阶段 | 发现不活跃，不证明零成交 |
+| Sampling / coverage profile | 源观察端点及真实阶段、异常信号 | 判定采样区间的证据质量与量价归属 |
+| Bar arrival cutoff / publication grace | 绝对窗口或归属截止 + 已验收宽限 | 决定何时结算与接纳哪些迟到输入，不证明完整 |
+| SDK release limit / version-specific quiet period | 单调时间及实际释放结果 | 限定退出等待与特殊兼容行为，不能代替真实资源终止 |
+
+各语义独立命名；不要求每项均成为外部可配置字段，固定协议参数保留适当私有常量。旧 CLOSE_DELAY 同时控制 future skew、raw-minute late cutoff 与 Bar grace，应拆除共享语义；MAX_SNAPSHOT_GAP / MAX_TRADE_SNAPSHOT_GAP 不能因同为60秒而视作覆盖正确性证明。值的最终选择基于实际前置/profile 与独立测试，不能直接移植 IB 2s。连接超时不再隐式决定 stale_after。
+
+**截止与回调队列切面**：当前 data.rs::run_md_session 在定时分支读取 session.queued_callbacks()（receiver.len()），再处理这一数量的回调后结算；它限制 drain 工作量，但只说明读取时队列长度，不证明所有在截止前进入 SDK callback 的事件都已成功入队。received 在 on_rtn_depth_market_data 中先取时，随后的字段转换、raw map 读取和 try_send 仍可能跨越截止。当前 CallbackStream 检查 overflow 前后也是局部失效检查，不能将长度快照或时间宽限称为 upstream watermark。
+
+重构采用明确的本地交付切面：记录并约定可接纳事件的接收/入队事实及截止比较（精确相等政策），在结算时捕获有限 FIFO 已接受输入边界，保证该边界内事件完成处理且会话/队列有效后再评估覆盖；切面外的迟到输入按已关闭窗口政策处理，不能冒充实时完整。若需要证明 callback 开始时刻之前的所有帧已入队，必须有相应 SDK 或同步协议支持，不能用 len()、sleep 或软件序号伪造上游保证。首选在现有队列和单一 worker 内设计，不默认新增全局序列、额外 ACK 往返或每个事件锁；如 len/FIFO 切面可证明满足明确的本地 admission 契约即可复用，实际竞争条件未通过则重设队列边界。截止不等待无限流入；溢出、断开、延迟或边界未能证明时失效/拒绝相关窗口。Egress 的 terminal envelope 是本地下游 dispatcher 确认，不是源端 watermark；仅在实际 FIFO/handler 及失败路径验证后作为交付证据。既不证明策略已处理全部数据，也不证明行情完整。
+
+**时间行为**：领域计算不自行 sleep；事件循环调度 next_deadline，定时唤醒只触发状态评估。超时、取消、重连使用 DST time/TaskGroup 等锁定公共机制，墙钟跳变不能改变已接受事件的源时间或放宽覆盖；绝对截止到单调 timer 的转换与再次校验必须确定。真实 wall-time 产生 ts_init，测试/历史重放使用显式注入的时间及原始记录，按同一接纳/结算顺序运行。TTS 250ms quiet period 仅是特定版本的经验性兼容措施，等待无回调不证明原生线程结束；继续独立研究 Release 结果、资源所有权和关闭失败，不能开放新旧句柄错误重叠。连接/订单/对账绝不可用固定 sleep 替代真实回报或 Core 应用核验。
+
+| ID | 测试场景 | 预期 |
+|---|---|---|
+| T01 | 无收盘证据，仅 grace 到期；与具有真实尾部证据的对照 | 前者不发布完整 Bar，后者按政策结算，时间不产生覆盖 |
+| T02 | 截止时回调正在转换、入队竞争、持续新帧、恰好截止 | 明确本地 admission 切面和有限 drain，迟到不跨窗认领；不把本地 cut 当上游完整证明 |
+| T03 | 截止同刻断线/溢出、旧代消息、Egress ACK 失败 | 对应连续性失效，窗口/盘口不假完整或假就绪 |
+| T04 | 宿主虚拟 Clock 与 worker DST 时钟推进、历史回放、墙钟跳变 | 领域转换一致、单调超时独立、无真实等待或随机调度依赖 |
+| T05 | 登录/订阅/查询/对账 ACK 缺失、迟到、重复；重试和限流 | 只有合法确认推进成功，timeout 仅失败/恢复，未知发送不盲重发 |
+| T06 | TTS 原生 quiet period 到期但 Release 未结束 | 不视为释放成功、不复用未安全终止的资源 |
+
+T01–T06 为新增独立验收，未运行。现有等待按语义保留或重构，而非机械删除 sleep。准确截止切面及实收参数为生产编码前验证项。
+
 ## 10. 编码阶段与文档维护
 
-D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（本版第一轮，待门禁与接口终审）；D1.2：Calendar/Bar（本版第一轮联合设计，待接口和采样/覆盖门禁终审）；D1.3：账户/路由及资金；D1.4：订单/库存与恢复联合设计；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
+D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金；D1.4：订单/库存与恢复联合设计；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
 
 每次更新本文件的设计章节及状态、独立验收项、关联源码及问题编号；只保留当前有效目标契约，历史设计用 Git 追溯，原始实验记录不改写。生产代码、Cargo、测试和运行环境未在本文同步时修改。
 
@@ -415,14 +475,14 @@ D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使
 | §2 接入映射 | 静态证据支持候选 | C01–C06 实际节点（含 §3） |
 | §3 架构 | 职责及交互约束确定 | C05/C06、实际跨线程接口及 D1 专项终审 |
 | §4 Config/Factory | 待冻结 | 使用流程、路由、账户绑定 |
-| §5 Market Data | 观察语义、转换及投影边界已设计；类型候选 | M01–M14、时间/计数口径、投影政策及与 §6 联合终审 |
-| §6 Calendar/Bar | 职责、分窗与完整性契约已设计；类型候选 | B01–B15、采样/竞价/收盘证据、与 §5 联合终审 |
+| §5 Market Data | 静态职责与最小状态设计完成 | M01–M14、时间/计数口径、投影政策及具体接口验收 |
+| §6 Calendar/Bar | 静态接口、分窗与结算契约完成 | B01–B15、T01–T04、采样/竞价/收盘与 cutoff 切面实证 |
 | §7 账户/执行 | 待冻结 | 权威资金、库存、身份、命令 |
 | §8 Recovery | 待冻结 | Core 应用核验及收敛 |
-| §9 SDK/工程 | 待冻结 | 资源/会话/异常与交付 |
+| §9 SDK/工程 | 时间/事件原则已确认，其余待冻结 | T01–T06、资源/会话/异常与交付 |
 | §10 实施顺序 | 候选 | D0/D1 终审后确认 |
 
-本版完成 D1.1/D1.2 的观察接口、日历与 Bar 职责及窗口完整性联合设计，保留 D0.2 架构约束。尚未进行 Rust 编译、运行测试或真实柜台验证；C01–C06、M01–M14、B01–B15 等运行门禁未关闭。下一步完成行情/Bar 编码接口的最小化终审，确认可独立验证的参数及不支持能力，随后推进统一账户/执行专项。
+本版完成 D1.1/D1.2 静态最小接口终审，落实用户确认的时间/事件原则，明确本地截止切面与上游证据区别。实际采样参数、投影兼容、接口运行门禁仍未关闭；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06 保留为生产编码放行门禁，未宣称任何原问题已关闭。下一专项 D1.3：统一资金账户、执行路由、风险及账户投影。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

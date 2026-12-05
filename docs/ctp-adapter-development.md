@@ -27,6 +27,10 @@
 | **SDK 和 FFI** | 生产 crate 仅在 `src/ctp_api/` 直接使用 ctp2rs 和原始 CTP SDK。其他模块通过 `crate::ctp_api` 的自有 Rust 请求、回报和错误类型交互。SDK 版本差异、原生句柄、SPI 和借用生命周期归封装层，目录内管理资源释放与回调注销。SDK 相关 FFI 按上游 Rust 规范审查。[CTP API 封装边界](ctp-rust-adapter-design.md#ctp-api-封装边界) |
 | **验证和交付** | 普通测试离线运行，实收样本放在 `test_data/` 并注明来源。使用 `rstest`、公开客户端集成测试和 Nautilus 确定性入口。按能力补 `DataTester`、`ExecTester` 和受控柜台验收。公开 API、配置、例子和能力说明随实现更新。 |
 
+## 时间、事件与正确性（已确认）
+
+禁止通过任意固定延迟解决事件顺序、状态同步或数据正确性。优先采用协议回调、请求关联、ACK、序列/批次边界、明确状态转换及领域证据。Timer 仅触发时间相关业务；Timeout 只能确定超时，不能产生成功事实；Rate limit/Backoff 仅控制请求或重试频率。允许有独立语义、实际证据及明确截止政策的 Bar 发布宽限，但时间经过不证明数据完整。不同语义的时间参数独立命名与校验，不因数值相同而共享常量。优先复用 Nautilus Clock、Timer、DST 与 TaskGroup，遵守宿主/worker 所有权边界，不机械要求所有定时任务移入 Core 或消除 sleep。实时与确定性回放使用同一业务转换规则；原生 SDK 特殊等待仅作为有证据、限定版本的兼容措施，不能冒充生命周期安全证明。详细执行契约见[编码设计规范 §9.1](ctp-refactoring-implementation.md#91-时间与事件驱动契约)。
+
 ## 审查与本地验证
 
 新增通用能力时，在改动说明里指出采用的 Nautilus API。采用 crate 内实现时，说明现有 API 的具体差距、CTP 边界以及验证该差异的测试。对新增依赖、公共类型和异步任务也采用这条原则。
