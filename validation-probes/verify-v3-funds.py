@@ -173,6 +173,20 @@ def main():
         events = [json.loads(line) for line in raw.splitlines()]
         check = runpy.run_path(str(Path(__file__).with_name("verify-v3-read-only.py")))["check"]
         structure = check(events, json.loads(summary))
+        # Optional rate queries are outside the V3b core request list.
+        # Validate their actual terminal streams before doing arithmetic.
+        for kind, request in {"instrument": 14, "commission_rate": 16,
+                              "margin_rate": 18, "broker_trading_params": 20}.items():
+            stream = [e for e in events if e.get("domain") == "Trader" and e.get("kind") == kind]
+            if stream and (any(e.get("request_id") != request or e.get("connection") != "primary"
+                               or e.get("error_id") not in (None, 0) for e in stream)
+                           or [e.get("is_last") for e in stream] != [False]*(len(stream)-1)+[True]
+                           or any(e.get("data") is None for e in stream[:-1])):
+                structure["errors"].append(kind + ":invalid_optional_query_stream")
+                structure["status"] = "REJECTED"
+        if any(e.get("domain") == "Trader" and e.get("connection") != "primary" for e in events):
+            structure["errors"].append("trader_connection_not_primary")
+            structure["status"] = "REJECTED"
         output = {"structure": structure, "events_sha256": hashlib.sha256(raw).hexdigest(),
                   "summary_sha256": hashlib.sha256(summary).hexdigest(), "projection_proven": False}
         if structure["status"] != "REJECTED":
