@@ -53,7 +53,7 @@ fn balance_event(id: AccountId, total: i64, free: i64, ts: UnixNanos) -> Result<
 }
 fn mass(case: Case, ts: UnixNanos) -> ExecutionMassStatus {
     let mut mass = ExecutionMassStatus::new(client(), account(), provider(), ts, None);
-    if !matches!(case, Case::Equity | Case::MetadataReady | Case::ApplicationComplete | Case::ApplicationFiltered | Case::ApplicationDisabled) && !case.gate() { return mass; }
+    if !matches!(case, Case::Equity | Case::MetadataReady | Case::ApplicationComplete | Case::ApplicationFiltered | Case::ApplicationDisabled | Case::ApplicationClaim) && !case.gate() { return mass; }
     // Independent arithmetic oracle: 100 * (1000 - 950) = 5000,
     // 100 * (1000 - 1020) = -2000; both quotes are exactly 1000.
     for second in [false, true] {
@@ -96,10 +96,10 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission, GateCurrent, GateOldGeneration, GateOldRevision }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission, GateCurrent, GateOldGeneration, GateOldRevision, ApplicationClaim }
 impl Case {
-    fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone | Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
-    fn application(self) -> bool { matches!(self, Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
+    fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone | Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled | Self::ApplicationClaim) }
+    fn application(self) -> bool { matches!(self, Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled | Self::ApplicationClaim) }
     fn gate(self) -> bool { matches!(self,Self::GateCurrent|Self::GateOldGeneration|Self::GateOldRevision) }
     fn runtime(self) -> bool { matches!(self, Self::RuntimeDeclined | Self::RetainedSubmission) }
     fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
@@ -120,6 +120,7 @@ impl Case {
             "gate-current" => Ok(Self::GateCurrent),
             "gate-old-generation" => Ok(Self::GateOldGeneration),
             "gate-old-revision" => Ok(Self::GateOldRevision),
+            "application-claim" => Ok(Self::ApplicationClaim),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -382,15 +383,20 @@ impl DataActor for Probe {
                 let matching_positions:Vec<_>=positions.iter().filter(|p|p.instrument_id==id).collect();
                 let fills:Vec<_>=matching_orders.iter().flat_map(|o|o.events())
                     .filter_map(|e|if let OrderEventAny::Filled(f)=e {Some(f)}else{None}).collect();
+                let expected_strategy=if self.shared.case==Case::ApplicationClaim && !second {
+                    *self.strategy_id().as_ref().context("missing claim strategy identity")?
+                }else{StrategyId::from("EXTERNAL")};
                 let order_ok=matching_orders.len()==1 && matching_orders.iter().all(|o|
-                    o.account_id()==Some(account()) && o.venue_order_id()==Some(expected_venue)
+                    o.strategy_id()==expected_strategy && o.account_id()==Some(account()) && o.venue_order_id()==Some(expected_venue)
                     && o.status()==OrderStatus::Filled);
                 let fill_ok=fills.len()==1 && fills.iter().all(|f|f.trade_id==expected_trade
                     && f.last_qty==Quantity::from("100") && f.last_px==expected_price);
                 let position_ok=matching_positions.len()==1 && matching_positions.iter().all(|p|
-                    p.account_id==account() && p.side==PositionSide::Long && p.quantity==Quantity::from("100"));
+                    p.account_id==account() && p.strategy_id==expected_strategy && p.side==PositionSide::Long && p.quantity==Quantity::from("100"));
                 checks.push(json!({"instrument":id,"order":order_ok,"fill":fill_ok,"position":position_ok,
-                    "order_count":matching_orders.len(),"fill_count":fills.len(),"position_count":matching_positions.len()}));
+                    "order_count":matching_orders.len(),"fill_count":fills.len(),"position_count":matching_positions.len(),
+                    "expected_strategy":expected_strategy,"actual_order_strategies":matching_orders.iter().map(|o|o.strategy_id()).collect::<Vec<_>>(),
+                    "actual_position_strategies":matching_positions.iter().map(|p|p.strategy_id).collect::<Vec<_>>()}));
             }
             let account_ok=cache.account(&account()).is_some_and(|a|!a.calculated_account_state()
                 && a.balance_free(Some(Currency::CNY())).map(|m|m.as_decimal())==Some(Decimal::from(100000)));
@@ -460,7 +466,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|retained-submission|gate-current|gate-old-generation|gate-old-revision> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|retained-submission|gate-current|gate-old-generation|gate-old-revision|application-claim> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -510,7 +516,7 @@ async fn main() -> Result<()> {
     }
     let mut node=built?;
     *shared.handle.borrow_mut()=Some(node.handle());
-    node.add_strategy(Probe {core:StrategyCore::new(StrategyConfig {strategy_id:Some("Probe-001".into()),oms_type:Some(OmsType::Hedging),..Default::default()}),shared:shared.clone()})?;
+    node.add_strategy(Probe {core:StrategyCore::new(StrategyConfig {strategy_id:Some("Probe-001".into()),oms_type:Some(OmsType::Hedging),external_order_instrument_ids:(case==Case::ApplicationClaim).then(||vec![instrument(false)]),..Default::default()}),shared:shared.clone()})?;
     if case.application() {
         let state=shared.clone();
         let h=TypedHandler::from_typed::<OrderStatusReport,_>(move |r|state.log("raw_order",json!(r)));
@@ -605,6 +611,7 @@ async fn main() -> Result<()> {
                 && trace.iter().any(|e|e["kind"]=="fill_declined" && e["value"]["trade_id"]=="RUNTIME-DECLINED")
                 && trace.iter().filter(|e|e["kind"]=="strategy_fill").count()==1
                 && fills==vec![TradeId::from("RUNTIME-VALID")] && position_qty==Decimal::ONE
+                && status==Some(OrderStatus::PartiallyFilled)
                 && cached.order(&ClientOrderId::from("MISSING-ORDER")).is_none(),
             Case::RetainedSubmission=>trace.iter().filter(|e|e["kind"]=="submission_exhausted").count()==1
                 && trace.iter().any(|e|e["kind"]=="unknown_query")
@@ -632,7 +639,7 @@ async fn main() -> Result<()> {
         let common=matches!(&run,Ok(Ok(()))) && observations.len()==1 && receipt["account"]==true
             && !trace.iter().any(|e|e["kind"]=="transport");
         let passed=common && match case {
-            Case::ApplicationComplete=>shared.mass_calls.get()==1 && raw_counts==[2,2,2]
+            Case::ApplicationComplete | Case::ApplicationClaim=>shared.mass_calls.get()==1 && raw_counts==[2,2,2]
                 && actual(0) && actual(1) && receipt["ready_candidate"]==true,
             Case::ApplicationFiltered=>shared.mass_calls.get()==1 && raw_counts==[2,2,2]
                 && actual(0) && absent(1) && receipt["ready_candidate"]==false,
