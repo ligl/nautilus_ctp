@@ -19,6 +19,7 @@ struct Test<'a> {
     collector: &'a mut Collector,
     login: &'a Login,
     session: Value,
+    connection: &'static str,
     submitted: &'a mut usize,
     next_ref: u64,
     bridge_commands: Option<Receiver<String>>,
@@ -33,6 +34,20 @@ struct Snapshot {
     orders: Vec<Value>,
     trades: Vec<Value>,
     accounts: Vec<Value>,
+}
+
+// Compare inventory, not mark-dependent PnL or margin observation fields.
+// Preserve multiplicity and ignore query row ordering.
+fn inventory_evidence(rows: &[Value]) -> Vec<String> {
+    const FIELDS: &[&str] = &["InstrumentID", "ExchangeID", "TradingDay", "PosiDirection",
+        "HedgeFlag", "PositionDate", "Position", "YdPosition", "TodayPosition",
+        "LongFrozen", "ShortFrozen", "PositionCost", "OpenCost", "InvestUnitID"];
+    let mut result: Vec<_> = rows.iter().map(|row| {
+        let values: Vec<_> = FIELDS.iter().map(|field| &row[*field]).collect();
+        serde_json::to_string(&values).expect("JSON values are serializable")
+    }).collect();
+    result.sort_unstable();
+    result
 }
 
 fn publish_checkpoint(dir: &Path, name: &str, body: &Value) -> Result<()> {
@@ -63,8 +78,10 @@ impl Test<'_> {
     fn query_rows(&mut self, kind: &str, id: i32, code: i32) -> Result<Vec<Value>> {
         ensure!(code == 0, "{kind} request {id} returned {code}");
         let mut rows = Vec::new();
+        let connection = self.connection;
         self.collector.wait(kind, |event| {
-            if event["domain"] == "Trader" && event["request_id"] == id && event["kind"] == kind {
+            if event["domain"] == "Trader" && event["connection"] == connection
+                && event["request_id"] == id && event["kind"] == kind {
                 if !event["data"].is_null() {
                     rows.push(event["data"].clone());
                 }
@@ -94,6 +111,12 @@ impl Test<'_> {
         base: i32,
         after_position: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Snapshot> {
+        let start_epoch = self.collector.execution_epoch();
+        let start_day = self.session["TradingDay"].clone();
+        let start_connection = self.connection;
+        self.collector.record(&json!({"kind":"test_query_cut_begin","request_id":base,
+            "received_ns":now_ns().to_string(),"data":{"connection":start_connection,
+                "trading_day":start_day,"execution_epoch":start_epoch}}))?;
         macro_rules! query {
             ($kind:literal, $id:expr, $ty:ident, $method:ident) => {{
                 std::thread::sleep(Duration::from_millis(1100));
@@ -125,6 +148,17 @@ impl Test<'_> {
             CThostFtdcQryTradingAccountField,
             req_qry_trading_account
         );
+        let end_epoch = self.collector.execution_epoch();
+        let same_session = self.connection == start_connection && self.session["TradingDay"] == start_day;
+        self.collector.record(&json!({"kind":"test_query_cut_end","request_id":base,
+            "received_ns":now_ns().to_string(),"data":{"connection":self.connection,
+                "trading_day":self.session["TradingDay"],"execution_epoch":end_epoch,
+                "same_session":same_session,"epoch_unchanged":start_epoch==end_epoch,
+                "queue_and_epoch_valid":self.collector.can_publish_execution(start_epoch),
+                "row_counts":{"position":positions.len(),"position_detail":details.len(),
+                    "order":orders.len(),"trade":trades.len(),"account":accounts.len()}}}))?;
+        // Deliberately dirty batches are returned to the caller's counterexample
+        // assertions. This marker is evidence, not permission to publish.
         Ok(Snapshot {
             positions,
             details,
@@ -448,7 +482,8 @@ impl Test<'_> {
     fn replace_trader(&mut self, next: TraderConnection) -> Result<()> {
         next.api.init();
         self.collector.wait("replacement Trader connect", |event| {
-            event["domain"] == "Trader" && event["kind"] == "front_connected"
+            event["domain"] == "Trader" && event["connection"] == "replacement"
+                && event["kind"] == "front_connected"
         })?;
         #[cfg(feature = "simnow")]
         authenticate(&next.api, self.collector, self.login, 119)?;
@@ -461,7 +496,7 @@ impl Test<'_> {
         ensure!(accepted == 0, "Replacement Trader login request failed");
         let mut session = Value::Null;
         self.collector.wait("replacement Trader login", |event| {
-            let done = login_completed(event, "Trader", 120);
+            let done = event["connection"] == "replacement" && login_completed(event, "Trader", 120);
             if done {
                 session = event["data"].clone();
             }
@@ -475,6 +510,7 @@ impl Test<'_> {
             .and_then(|raw| raw.trim().parse::<u64>().ok());
         let original_session = std::mem::replace(&mut self.session, session);
         drop(std::mem::replace(&mut self.trader, next));
+        self.connection = "replacement";
         if let Some(next_ref) = next_ref {
             self.next_ref = self.next_ref.max(next_ref);
         }
@@ -1096,6 +1132,7 @@ pub(super) fn run(
         collector,
         login,
         session,
+        connection: "primary",
         submitted,
         next_ref,
         bridge_commands,
@@ -1286,7 +1323,7 @@ pub(super) fn run(
                     matches!(active.as_slice(), [row] if *row == original
                         && row["CombOffsetFlag"] == "3" && row["VolumeTotal"] == 1)
                         && today_long(&recovered_positions)? == 1
-                        && recovered_positions == position
+                        && inventory_evidence(&recovered_positions) == inventory_evidence(&position)
                         && recovered_trades.iter().all(|row| !same_ref(row, &close)),
                     "Replacement query could not reconcile original resting CloseToday"
                 );
