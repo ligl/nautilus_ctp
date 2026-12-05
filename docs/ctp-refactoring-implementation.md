@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V4b（Core 实际应用与启动报告过滤对照准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V4 收敛（运行期应用、未决提交、私有流、恢复门禁与任务边界准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -1029,6 +1029,65 @@ done
 ```
 
 Rust 编译、真实 LiveNode 及 SDK 均 NOT_RUN；无新依赖、生产代码变更或报单。
+
+### 10.1.17 V4c 运行期执行事件交付、拒绝应用与成交重试（未运行）
+
+锁定 [ExecutionEngine](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3180-L3250) 在 apply_position 且 Filled/FillVoided 未实际应用时，经 get_order_fill_declined_topic 发布负向确认。不是所有 OrderEvent、AccountState 或报告的通用 ACK。LiveNode 的 dispatch_exec_event_and_commit_fill 在实际 dispatch 后才调用 commit_recent_fill_if_applied，未应用成交不应占用 recent fill 去重键。优先复用上述原生机制，不发明第二套通用执行确认协议。
+
+复用 provider-account 的真实公开执行命令和事件队列，新增 runtime-declined、runtime-fill-retry。先建立实际策略订单 A（60 手人工输入），在同一执行队列发送无法关联订单的 1 手成交，再发送合法成交或相同成交 ID 的权威 FillReport（后者具有正确 venue order 关联）。两种对照预期：第一次 send 成功但收到一次 fill_declined；第二次才应用 1 手、订单 PartiallyFilled、策略只收到一次成交，未知订单不出现。第二次策略回调为进度观察，最终只读核验实际订单事件与持仓，不用延时作为应用凭证。提交 32edd1bed722c1f92f6f0c8940632975405a4ef2、d7b774f9d5b63422f3204fb4cb5499e13071198a。费用已知零仅为人工输入；不将 probe 的 FillReport 路径推广为真实 CTP 未知手续费。R05/X04/R10 原验收未关闭。
+
+### 10.1.18 V4d 未决提交及私有流观察（未运行）
+
+锁定 [check_inflight_orders / retention](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L1920-L2075) 允许 client.retain_unresolved_submissions 保留未确认提交，耗尽诊断不是柜台拒单。新增 retained-submission：真实 LiveNode 原生 inflight check 预算设2（20ms 仅为测试检查配置，不是业务先后/拒单推断），模拟一次 SubmitOrder 的 Submitted，无接受证据，query_order 不伪造终态；订阅原生 SubmissionRecoveryExhausted，核对 Cache 仍为 Submitted、原身份、retry_count=2，才注入迟到的原单 Accepted。预期仅一次模拟发送、无拒单、无成交或仓位变化，原单被接受且无重发。提交 32edd1b、b59d8fad8d261d64fd1dcfd66645c3127339ba8d。原生预算含义仍按上游定义，不把 retry_count 当 wire request 次数。
+
+历史 027/028/029 真实模拟柜台强杀后挂单/全成恢复及 021 查询/通知重复成交证据继续保留；尚不能推导所有持久回报切面及生产去重正确。提交 efea3244bc36d58f2761342016633505640e101d 在 tts-probe 原有只读 CTP_PRIVATE_REPLAY=1 (RESTART) 与默认 QUICK 路径记录实际选择、public QUICK、SimNow sequence 参数及独立新建 flow 目录，不改变订阅调用。提交 b66414c38aee01794a295c9d21f349ee06b9cb3f、e314451a625139470f0b7c69609d2ac3ca8a46a6 为现有 Rust v3-evidence 增加 --private-flow。仅比较同一单连接只读 run、已核验登录及成交身份、同交易日的 trade 查询与 trade_update，以候选 (day,exchange,instrument,trade_id) 键和原系统号/方向/offset/hedge/量价进行比较；区分同键重复、冲突、仅单侧出现和非空两侧匹配。不删除原始事件；匹配只是 SAMPLE_MATCHED，不证明历史完整性、原子切面、回报顺序或已证明 RESUME。重复/冲突/缺覆盖/身份错误合成反例待运行。无 RESUME 持久 flow 实测，不改变生产 QUICK，S06/S07/R02/R03/R08/X01/X04 未关闭。实际 RESUME、断线中外部事件及独立 SDK Release/队列故障仍依赖真实本地环境；不得为了探针自行共享生产 flow 或报单。
+
+### 10.1.19 V4e 外部归属、过期恢复凭证与报告任务（未运行）
+
+在同一 provider-account 的两市场完整人工报告上新增 application-claim：通过公开 StrategyConfig 和策略 trait 显式认领 SHFE，DCE 不认领；核对真实订单与持仓的 strategy_id（本策略与 EXTERNAL），不由合约相同推导真实所有权。其他 application/gate 用例无认领；仍检查两市场实际订单、成交及账户。依据上游 [handle_external_order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L4759-L4807)。提交 cedc047b5847eb4babc6ab1dbd5cb434fc9124cd、1afe616f16012ee7818c28e5fde49f0004474dd8。真实多策略/外部归属的 050/054 和 FEE-HISTORY-003 既有有限证据不重复实现；没有真实归属事实不得自动认领共享合约。
+
+提交 b59d8fad8d261d64fd1dcfd66645c3127339ba8d 增加 gate-current / gate-old-generation / gate-old-revision：宿主 on_start 先通过真实 Cache 只读核验两市场，捕获候选 generation/revision，再注入人工代次或执行版本变化；正常策略命令穿过真实 RiskEngine/ExecutionEngine，探针执行客户端在模拟发送边界再次比较凭证。当前版本预期 Accepted、一次模拟发送；旧代/旧版本预期合法 Rejected、发送零。使用人工版本事实及同线程 Cell 仅用于反例，不是生产并发 owner/receipt 实现；无跨线程传输证明，也不声称单 SubmitOrder 覆盖批量/改单/算法、真实风险反映与外部活动。既有 submit-gate 独立策略对照继续作为回归证据。
+
+提交 a5f186a59386c2d9cc55ae9c99fae78366d1bc36 增加 5 项 Rust 单元测试，直接调用原生 [ExecutionReportTask::new](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L49-L92)，核对异线程 owned collection / 宿主 finish、collection 错误、未完成、取消、丢弃已完成 continuation 及旧代/版本 finish 拒绝。不在 worker 访问 Cache，不应用事件；人工版本核验不等于原生 facade 已验证全部并发。锁定 LiveExecutionClient 的 reserve_report_task/cancel_report_task 为 crate-private（crates/live/src/execution/client.rs），本轮没有绕开可见性、没有修改 Core；实际宿主 facade 并发/取消/instrument flush 需真实节点后续实测。X05/X07/R07/R08/S04/S05 仍待验。
+
+### 10.1.20 V4 收敛与统一本地复验（准备已提交，验收未通过）
+
+V4a–V4e 新增代码全部按 Rust 现有探针路径组织。本轮可追溯工具环境检查无 rustc/cargo；新 Rust 二进制及单元测试均 NOT_RUN。所有预期必须由本地真实执行核对，不允许从静态源码推导 PASS。V4 继续受 V0/V1/V3 前置约束，未开放生产编码。下列是分批复验入口，不自动执行原生交易实验。
+
+| 追踪 | 已有/本轮候选证据 | 尚待验收 |
+|---|---|---|
+| R03 / X01 | 历史027/028/029；retained-submission | 新 probe 运行、实际未知发送/外部竞态及查询缺失保护 |
+| R04 / R09 | 旧跨日、重建、历史反例；V3e | 真实多市场/多属性、历史顺序和结算完整性 |
+| R05 / X04 | V4b/c；原生 fill_declined 和同键重试 | 新 LiveNode 对照、真实回报持久化与应用前后中断 |
+| R06 / R10 / X08 | 既有 funds-fees、fee-history、fee-correction、029 | 权威逐笔费用与实际 Core 兼容，未知不得当零 |
+| R07 / X07 | 历史050/054；application-claim；V1多账户 | 真实全账户覆盖、过滤/外部归属/OMS 多策略回归 |
+| R08 / X05 | V4e 人工代次/版本 gate 及原生 task 单测 | 宿主 facade 并发/取消、真实 owner 异步交付和当前代二次检查 |
+| X02 / X06 | V1 mass-none、late-definition；V4b 对照 | 成功空/错误/缺失和过滤配置完整真实回归 |
+| X03 | V4a 七崩溃切面及三个异常；历史真实027/028 | 新 probe 执行，真实 SDK 前后故障、存储断电/写入失败 |
+| T05 / S04–S05 | V0资源约束、V2分发边界、V4c/e | SDK Release 及线程启动失败、队列溢出/关闭/发送失败实测 |
+| S06–S07 | V3c/e、021；QUICK/RESTART 样本比较 | 实际 SDK 各 profile 流控、回放覆盖、RESUME 与持久 flow 验证 |
+
+本地统一运行（仓库根，固定 HEAD、保存 stderr/JSON；所有新增用例独立进程）：
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target"
+mkdir -p target/validation
+git rev-parse HEAD
+cargo test --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin provider-account --bin v3-evidence
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin provider-account --bin durable-intent --bin v3-evidence
+probe_root=$(mktemp -d "$PWD/target/validation/v4.XXXXXX")
+timeout 60s target/debug/durable-intent "$probe_root/intent" "$probe_root/intent.json"
+for case in application-complete application-filtered application-disabled runtime-declined runtime-fill-retry retained-submission application-claim gate-current gate-old-generation gate-old-revision; do
+  timeout 40s target/debug/provider-account "$case" "$probe_root/$case.json" > "$probe_root/$case.log" 2>&1
+  printf '%s exit=%s\n' "$case" "$?" >> "$probe_root/exit-status.txt"
+done
+# 新只读 SDK capture，分别默认 QUICK 与 CTP_PRIVATE_REPLAY=1
+# 按 tts-probe README 保持相同已知账户范围及交易日；不自动报单
+sha256sum "$run_dir/events.jsonl" "$run_dir/summary.json"
+target/debug/v3-evidence --private-flow "$run_dir" "$probe_root/private-flow.json"
+```
+
+既有 accepted-recovery、submit-gate、fee-history、funds-fees/fee-correction 及原生 027/028/029/050/054 回归仍按原 README 和安全约束运行；不能用新合成探针替代。所有新增结果须保留原始失败和证据限制。V4 准备收敛并不表示 R/X/S 等验收完成；D1 最终门禁等待本地证据，当前所有 37 原审查问题及 87+6 验收追踪保持原状态，不新增生产切片。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
