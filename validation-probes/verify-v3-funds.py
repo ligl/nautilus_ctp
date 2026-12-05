@@ -91,7 +91,7 @@ def observe(events):
         if (tuple(t.get(k) for k in ("ExchangeID", "InstrumentID")) != key
                 or t.get("TradingDay") != a.get("TradingDay")
                 or t.get("OffsetFlag") not in offsets
-                or not trade_id or not trade_id.strip() or trade_id.strip() in ids):
+                or not isinstance(trade_id, str) or not trade_id.strip() or trade_id.strip() in ids):
             return out
         ids.add(trade_id.strip())
         prefix = offsets[t["OffsetFlag"]]
@@ -134,6 +134,25 @@ def self_test():
     assert result["fee_estimate"]["per_trade_round_half_up"] == Decimal("0.02")
     events[-1]["data"]["OffsetFlag"] = "1"
     assert observe(events)["fee_estimate"]["status"] == "INCOMPLETE"
+    events[-1]["data"]["OffsetFlag"] = "0"
+    events[-1]["data"]["TradeID"] = "0"
+    assert observe(events)["fee_estimate"]["status"] == "INCOMPLETE"
+    events.extend([
+        event("position", dict(key, OpenCost="100", Position=1, UseMargin="4",
+                               HedgeFlag="1", PosiDirection="2", InvestUnitID="")),
+        event("broker_trading_params", dict(CurrencyID="CNY", MarginPriceType="4")),
+        event("margin_rate", dict(key, IsRelative=0, HedgeFlag="1", InvestUnitID="",
+                                  LongMarginRatioByMoney="0.04", LongMarginRatioByVolume="0")),
+    ])
+    assert observe(events)["margin"]["rate_estimate"]["minus_account_curr_margin"] == 0
+    events[-1]["data"]["IsRelative"] = 1
+    assert observe(events)["margin"]["rate_estimate"]["status"] == "INCOMPLETE"
+    try:
+        amount({"x": "NaN"}, "x")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-finite amount accepted")
     print("synthetic arithmetic assertions passed; no native evidence verified")
 
 
