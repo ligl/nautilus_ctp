@@ -64,18 +64,9 @@ fn inventory_evidence_excludes_mark_dependent_fields() {
         inventory_evidence(&[changed,original]));
 }
 
-fn publish_checkpoint(dir: &Path, name: &str, body: &Value) -> Result<()> {
-    let pending = dir.join(format!("{name}.pending"));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&pending)?;
-    serde_json::to_writer(&mut file, body)?;
-    file.sync_all()?;
-    fs::rename(pending, dir.join(name))?;
-    fs::File::open(dir)?.sync_all()?;
-    Ok(())
-}
+#[path = "../../checkpoint.rs"]
+mod checkpoint;
+use checkpoint::publish_checkpoint;
 
 fn await_checkpoint(dir: &Path, name: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
