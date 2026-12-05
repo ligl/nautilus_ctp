@@ -1215,7 +1215,13 @@ fn run_collector(
         let td = trader.as_ref().context("Missing original Trader API")?;
         md.api.register_front(&profile.connection.md_front);
         td.api.register_front(&profile.connection.trader_front);
-        if mode == "--read-only" && env::var("CTP_PRIVATE_REPLAY").as_deref() == Ok("1") {
+        let restart_private = mode == "--read-only" && env::var("CTP_PRIVATE_REPLAY").as_deref() == Ok("1");
+        collector.record(&json!({"kind":"test_private_flow_configuration",
+            "received_ns":now_ns().to_string(),
+            "data":{"connection":"primary","private_mode":if restart_private {"RESTART"}else{"QUICK"},
+                "public_mode":"QUICK","flow_directory":"FRESH_PER_RUN",
+                "private_sequence_argument":if cfg!(feature="simnow"){Some(1)}else{None::<i32>}}}))?;
+        if restart_private {
             let replay = THOST_TE_RESUME_TYPE::THOST_TERT_RESTART;
             #[cfg(feature = "tts")]
             td.api.subscribe_private_topic(replay);
