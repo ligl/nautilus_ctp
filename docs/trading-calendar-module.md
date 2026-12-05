@@ -8,6 +8,10 @@
 
 vn.py 提供时间戳及聚合业务场景参考；WonderTrader 的有限共享时段类别、本地文件、初始化编译、整数比较值得采用。保留显式交易日和夜盘映射、历史归属、覆盖契约，不采用节假日排除法、静态品种归属、循环时间 offset 或通用基础数据管理器。
 
+## 所有权与生命周期
+
+TradingCalendar 是普通不可变领域对象，不是全局单例，不持有 Rc、Arc、RefCell 或全局静态状态。上层运行环境创建并管理实例；Nautilus 核心线程内需要共享所有权时优先 Rc<TradingCalendar>，临时访问使用借用。只有实际跨线程消费者需要共享时才由上层采用 Arc；不预设 CTP 回调线程必须查询日历。不引入查询锁。
+
 ## 领域事实
 
 TradingDay（交易日期及可选夜盘自然日期）、ScheduleCategory（共享类别）、ProductAssignment（历史归属）为输入事实。TradingSession 是派生结果，包含 trading_day: jiff::civil::Date、start/end: UnixNanos、phase: TradingPhase。阶段候选 AuctionOrdering、AuctionMatching、Continuous、CancelOnly；休市不是阶段。区间左闭右开，不直接据此丢弃收盘 Tick/Bar。
@@ -17,25 +21,30 @@ TradingDay（交易日期及可选夜盘自然日期）、ScheduleCategory（共
 Load → Validate → Resolve → Expand → Index → Publish。合并年度文件，校验覆盖和归属，选择日盘模板，解析时区，按实际使用的 (交易日, 类别) 共享预展开绝对时段。运行时不必保留原始类别及归属规则。优先候选布局：
 
 ```rust
-struct ExchangeCalendar {
+pub struct TradingCalendar {
+    exchanges: Box<[ExchangeCalendar]>,
+}
+pub struct ExchangeCalendar {
+    exchange: Exchange,
     civil_start: Date,
     civil_days: Box<[CivilDayEntry]>,
     trading_days: Box<[Date]>,
     products: Box<[ProductCalendar]>,
     session_ranges: Box<[SessionRange]>,
-    sessions: Box<[SessionPeriod]>,
+    sessions: Box<[TradingSession]>,
 }
 struct CivilDayEntry { day: u32, night: u32 }
 struct ProductCalendar { session_sets: Box<[u32]> }
 struct SessionRange { start: u32, len: u16 }
-struct SessionPeriod {
-    start: UnixNanos,
-    end: UnixNanos,
-    phase: TradingPhase,
+pub struct TradingSession {
+    pub trading_day: Date,
+    pub start: UnixNanos,
+    pub end: UnixNanos,
+    pub phase: TradingPhase,
 }
 ```
 
-布局为核心数组示意，另需名称映射、已验证查询范围及时区定位信息。自然日索引有效值指向交易日，已验证范围内无映射使用 CLOSED；前夜延续从前一自然日 night 取得。所需品种归属在初始化时必须完整，运行时不传播未知候选。检查所有整数索引及长度转换，不允许溢出。品种独立索引、绝对时段共享；不提前去重完整品种索引序列。30年、每年245交易日、100品种、每日6类别、每类别8时段，按24字节时段及4字节归属估算核心数组约11.3 MiB，非实际布局测量。
+布局为核心数组示意，另需名称映射、已验证查询范围及时区定位信息。自然日索引有效值指向交易日，已验证范围内无映射使用 CLOSED；前夜延续从前一自然日 night 取得。所需品种归属在初始化时必须完整，运行时不传播未知候选。检查所有整数索引及长度转换，不允许溢出。品种独立索引、绝对时段共享；不提前去重完整品种索引序列。30年、每年245交易日、100品种、每日6类别、每类别8时段，时段直接存储完整 TradingSession，避免查询时转换；原24字节时段估算不再适用，实际布局及内存由 size_of 和 benchmark 验证。
 
 ## 时间定位与查询
 
@@ -69,7 +78,11 @@ session_at 的候选仅为当日日盘、当晚夜盘、前一自然日夜盘延
 | previous_session | 最近 end <= timestamp 的时段 | 取决于搜索范围 |
 | next_session | 最近 start > timestamp 的时段 | 取决于搜索范围 |
 
-N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳过未知缺口；覆盖边界不足以证明不存在时返回错误。sessions 对已验证范围内确定非交易日返回空，超出已验证范围返回错误；优先借用切片或无分配迭代。session_at 返回 Result<Option<TradingSession>, CalendarQueryError>。trading_day_at 由 session_at 派生，不推断非交易时段 CTP 业务日期。连续交易判断由 phase 派生。累计交易时长、有效交易时间坐标可由连续交易区间派生，按消费者需求后续实现，不新增持久化事实。
+N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳过未知缺口；覆盖边界不足以证明不存在时返回错误。sessions 对已验证范围内确定非交易日返回空，超出已验证范围返回错误；直接返回 Result<&[TradingSession], CalendarQueryError>。session_at 返回 Result<Option<&TradingSession>, CalendarQueryError>。trading_day_at 由 session_at 派生，不推断非交易时段 CTP 业务日期。连续交易判断由 phase 派生。累计交易时长、有效交易时间坐标可由连续交易区间派生，按消费者需求后续实现，不新增持久化事实。
+
+## Rust 公共接口候选
+
+TradingCalendar::load 构建实例；exchange(Exchange) -> Option<&ExchangeCalendar> 定位交易所，优先复用 Adapter 交易所类型。日期查询归 ExchangeCalendar，品种查询采用集中访问，不新增 View。TradingSession 提供 contains(UnixNanos)（左闭右开）和 is_continuous()。previous/next 日期返回 Result<Date, CalendarQueryError>，日期范围返回 Result<&[Date], CalendarQueryError>，previous/next session 返回 Result<&TradingSession, CalendarQueryError>。公开品种参数尚待确定：不得直接暴露无法验证所属实例的裸 ProductIndex；紧凑索引优先限制在内部。具体 load 参数及错误类型待编码设计闭合。
 
 ## Adapter 集成
 
@@ -83,4 +96,4 @@ N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳�
 
 ## 实施范围及剩余核验
 
-候选组织 calendar/{mod.rs,format.rs,compile.rs,calendar.rs,tests/}，不新增 Manager/Provider/Resolver 等抽象。当前仅设计，不代表代码或生产日历已完成。六所完整历史规则、合约限制、与 Nautilus 公共类型及新 Adapter 消费者的衔接、最终 Rust API、性能仍需核验。不审查旧 Calendar 迁移兼容性。动态热更新、累计交易时间双向转换及完整品种索引去重推迟至明确需求或实测收益出现。
+候选组织 calendar/{mod.rs,format.rs,compile.rs,calendar.rs,error.rs,tests/}，不新增 Manager/Provider/Resolver 等抽象。当前仅设计，不代表代码或生产日历已完成。六所完整历史规则、合约限制、与 Nautilus 公共类型及新 Adapter 消费者的衔接、最终 Rust API、性能仍需核验。不审查旧 Calendar 迁移兼容性。动态热更新、累计交易时间双向转换及完整品种索引去重推迟至明确需求或实测收益出现。
