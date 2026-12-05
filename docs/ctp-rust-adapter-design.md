@@ -2,7 +2,7 @@
 
 实现基线是 NautilusTrader `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。遵循该提交的 Rust adapter 指南。CTP 以独立 Cargo 包用公开 Rust 客户端、工厂和 `LiveNode` 接入。项目使用既有的 ctp2rs SDK 绑定。上游仓库和 Python 投影的接线属于不同交付范围。[锁定版指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md) · [独立 Rust 集成约束](official-adapter-integration.md)
 
-目录、客户端实现和测试均以锁定版 OKX 为首选参考。只有 OKX 缺少适用实现时，才参考 Binance 或其他官方 adapter。通用工程约束见 [crate 开发原则](ctp-adapter-development.md)。
+本页记录当前实现及既有设计证据；后续重构以 [领域重构设计与验收](ctp-domain-refactoring.md) 和 [crate 开发原则](ctp-adapter-development.md) 为准。上游参考按业务语义选择，账户与路由优先研究 IB；客户端通用机制可参考 OKX；成交增量可对照 Betfair。当前代码及旧配置不代表目标架构。
 
 ## Crate 框架
 
@@ -120,16 +120,18 @@ nautilus_ctp/
 
 ### 交易所身份与规则
 
+**已确认领域契约（2026-12-05）**：Nautilus 通过 Adapter 与 CTP 柜台交互，不直接连接柜台所接入的交易所。CTP 是接入边界，Account 是资金边界，Exchange 是市场规则边界，Instrument 是交易对象边界。同一真实资金账户在获准交易的多个交易所间共享资金、保证金及风险；禁止按交易所复制、虚构或人为拆分账户。交易所身份保留在 InstrumentId.venue、市场规则及原始订单/成交身份中。账户查询、恢复与风险事实覆盖真实账户全范围，不能因某市场尚未实现而忽略其风险敞口。具体 Nautilus provider account、多 venue 路由及报告映射尚待公开接口实证。
+
 `CtpExchange` 枚举识别期货版 CTP 的六个交易所代码 `SHFE`、`INE`、`DCE`、`CZCE`、`CFFEX` 和 `GFEX`。交易所代码与 Nautilus `Venue` 一一对应，合约标识保留柜台原始大小写。合约查询要求合约和交易所均匹配。有明确交易所的行情必须与已加载定义一致。行情缺交易所时，只有该代码在合约查询里唯一对应配置市场才用已加载定义。期货合约按品种映射为商品、指数或债券，未知中金所期货品种需明确分类后接入。[中国证券业协会交易所代码表](https://www.csisc.cn/zbscbzw/c100468/202509/aeb0c6015e0a4ec1a7e77300e49f6288/files/%E3%80%8A%E6%9C%9F%E8%B4%A7%E5%85%AC%E5%8F%B8%E6%9F%9C%E5%8F%B0%E7%B3%BB%E7%BB%9F%E7%AE%A1%E7%90%86%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%20%E7%AC%AC1%E9%83%A8%E5%88%86%EF%BC%9A%E5%87%BA%E5%85%A5%E9%87%91%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%E3%80%8B%E5%8F%91%E5%B8%83%E7%A8%BF.pdf#page=23) · [上期能源集运指数期货合约](https://www.shfe.com.cn/products/futures/index_f/ec_f/standard_ec_f/202601/t20260121_830168.html)
 
-同一行情前置、SDK 环境和登录配置下，`CtpMultiDataClientConfig::instrument_ids` 可以跨交易所配置，全部合约共用一个原生 MD 会话。用 `config.routing()` 生成 Nautilus 路由，并通过 `LiveNodeBuilder::add_data_client_with_routing` 注册，策略即可按交易所订阅。单合约可继续使用 `CtpDataClientConfig`。只读执行客户端的交易所由配置指定，并与 Nautilus 账户发行方一致。柜台资金是投资者账户汇总，多个交易所共享同一资金账户时需验证统一路由，避免把同一资金余额投影为多个独立账户。下撤单、开平今昨、冻结、交易日历和恢复规则按交易所分别设计和验收。SHFE 的已验证执行规则只适用于其证据范围。
+同一行情前置、SDK 环境和登录配置下，`CtpMultiDataClientConfig::instrument_ids` 可以跨交易所配置，全部合约共用一个原生 MD 会话。用 `config.routing()` 生成 Nautilus 路由，并通过 `LiveNodeBuilder::add_data_client_with_routing` 注册，策略即可按交易所订阅。单合约可继续使用 `CtpDataClientConfig`。**现有实现限制（非目标契约）**：当前只读执行客户端的交易所由配置指定，并要求 Nautilus 账户发行方一致。该映射与统一资金账户的领域边界冲突，禁止扩展为每交易所独立资金账户，必须在重构中替换。目标按真实资金账户组织执行和恢复，交易所仅用于市场身份、路由选择与规则验收；一个 provider account 和执行客户端承载多 venue 是优先验证候选。下撤单、开平今昨、冻结、交易日历和结算的市场特有规则逐所验收，统一账户对账不得按市场拆散。SHFE 的已验证执行规则只适用于其证据范围。
 
 ## 首版能力
 
 | 能力 | 范围与验收 |
 |---|---|
 | 合约与行情 | 六所期货，以实际 Trader 合约定义为准。同一行情前置的跨交易所合约共享 MD 会话，支持标准 `QuoteTick` 和基于快照成交增量的 `TradeTick`。市场阶段、交易日上下文和 External Bar 分别验收。 |
-| 执行 | 账户初始化可配置目标交易所。交易纵向链路先验 SHFE 的限价 Day、开仓、显式平今和平昨、单笔撤单及双策略与手工单归属。其他交易所的交易规则逐所验收。部分成交、排队余量和撤余需要真实柜台样本。 |
+| 执行 | 以统一真实资金账户初始化，先验证 provider account、多市场路由和全账户风控/恢复。交易纵向链路先验 SHFE 的限价 Day、开仓、显式平今和平昨、单笔撤单及双策略与手工单归属。其他交易所的交易规则逐所验收。部分成交、排队余量和撤余需要真实柜台样本。 |
 | 环境 | LocalCTP 用于受控 SDK 测试，TTS 与 SimNow 用于分别验收模拟前置。SDK 版本延续分构建的约束。各前置的平昨回报码、交易日、回放和结算资料可查性单独记录。 |
 | 对账与费用 | 启动及恢复覆盖委托、成交、持仓、账户。实收费用按交易身份匹配。晚到费用的 Nautilus 原生汇总修正保持开放。其他交易所、多账户、期权、组合及附加订单类型继续按能力目录追踪。 |
 
@@ -137,7 +139,7 @@ nautilus_ctp/
 
 1. **SDK 边界**。MD SPI 和 Trader SPI 分别拥有各自的生命周期。回调复制借用数据后进入有界队列，由运行时任务处理映射与发布。执行队列无法可靠交付时撤销交易就绪并重新对账。行情丢失传播新鲜度或缺口状态。任务按会话代次取消及排空，旧回报不能改变新查询批次。
 2. **合约与行情**。SDK 边界把价格转成精确十进制。合约发布先于该合约行情。行情连接只在命令通道可用后恢复订阅，MD 的连接恢复与 Trader 的交易资格分别维护。合约日期用上海本地日历边界表示，实际收盘和报单资格由交易时段控制。
-3. **执行与恢复**。工厂构造对应客户端，执行端使用只读 `CacheView`。先提供初始 `AccountState` 和完整对账报告，再开放新单。已跟踪策略单走订单状态机，外部单保留柜台身份并交由引擎报告路径处理。适配器持有原请求关联、柜台委托和成交身份、累计成交及今昨可平信息。断线立即关闭新单入口。未确认发送沿用原关联查询。复用 Nautilus 的命令结果分类、订单上下文、去重与任务生命周期机制，并测试适用边界。
+3. **执行与恢复**。工厂构造对应客户端，执行端使用只读 `CacheView`。先提供统一账户的初始 `AccountState` 和完整对账报告，核验 Core 已应用且与权威事实收敛，再开放已验收的新单能力。已跟踪策略单走订单状态机，外部单保留柜台身份并交由引擎报告路径处理。适配器持有原请求关联、柜台委托和成交身份、累计成交及今昨可平信息。断线立即关闭新单入口。未确认发送沿用原关联查询。复用 Nautilus 的命令结果分类、订单上下文、去重与任务生命周期机制，并测试适用边界。
 4. **费用**。用十进制计算，并区分估算、未知和实收。只有可逐笔归属的费用可以用于实收对账。核心状态经引擎事件和报告更新。直接写缓存的仓位调整探针仅记录账务效果。没有支持的引擎修正入口时，保留对账记录，并将完整原生费用闭环留在验收项。
 
 ## Nautilus 机制与 CTP 实现边界
@@ -157,6 +159,8 @@ nautilus_ctp/
 | 测试与回放 | `DataTester`、`ExecTester`、`LiveNode`、`BacktestEngine` 和确定性时钟、任务入口。 | 提供脱敏原始回报、CTP 故障注入、柜台状态断言及业务日独立预期。 |
 
 ## 开发顺序与证据
+
+以下阶段及既有证据作为历史纵向链路参考，后续实施次序、模块重构和放行以 [领域重构设计与验收](ctp-domain-refactoring.md) 为准。不得为了兼容旧阶段实现而保留错误账户边界或重复行情状态。
 
 在线委托前先验收会话基础能力。OKX 的限频、重连和订阅恢复可作为组织参考。CTP 前置连接由原生 MD 和 Trader SDK 管理，适配器通过 SPI 接收连接状态，复用 Nautilus 的单调时钟、超时和任务管理。[锁定版 OKX WebSocket 实现](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src/websocket)
 

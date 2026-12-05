@@ -4,6 +4,12 @@
 
 后续[Δ01/Δ02差异裁定](ctp-position-offset-differences.md)对照官方adapter完成六对最小字段反例；明确普通报告的损失边界、属性身份候选及尚未验证的公开策略消费路径，不将历史/人工profile用于当前市场。
 
+## 基础领域边界
+
+**已确认领域契约（2026-12-05）**：Nautilus 通过 Adapter 与 CTP 柜台交互，不直接连接柜台所接入的交易所。CTP 是接入边界，Account 是资金边界，Exchange 是市场规则边界，Instrument 是交易对象边界。同一真实资金账户在获准交易的多个交易所间共享资金、保证金及风险；禁止按交易所复制、虚构或人为拆分账户。交易所身份保留在 InstrumentId.venue、市场规则及原始订单/成交身份中。账户查询、恢复与风险事实覆盖真实账户全范围，不能因某市场尚未实现而忽略其风险敞口。具体 Nautilus provider account、多 venue 路由及报告映射尚待公开接口实证。
+
+具体重构与验收遵循 [领域重构设计与验收](ctp-domain-refactoring.md)。以下字段规格和历史验证证据继续按其原有适用范围使用；不能将单市场试验的账户标签解释为真实资金账户边界。
+
 ## 持仓投影
 
 原始查询行必须完整保留账户、ExchangeID、InstrumentID、PosiDirection、HedgeFlag、InvestUnitID、PositionDate、TradingDay，以及 Position/YdPosition/TodayPosition 和各冻结字段。先按规则 profile 解释每行，再聚合同一个账户/合约/方向/属性的暴露，不能跨账户、方向、套保或投资单元直接合并。

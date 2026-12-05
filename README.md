@@ -2,7 +2,7 @@
 
 本项目验证：在纯 Rust、独立仓库、不修改 NautilusTrader Core 的约束下，NautilusTrader 能否完整承载 CTP 的行情、交易与恢复语义。
 
-当前工作聚焦[CTP与官方adapter的差异](docs/ctp-official-adapter-differences.md)：今昨/冻结与平今平昨、套保/投资单元、费用与结算资金、多阶段身份/查询，以及快照行情与交易日语义。以官方已有实现为基线，只验证额外差异能否在不修改Core的条件下补齐。已有人工实验保留为限定证据，通用恢复和门禁不再作为验证主线。完整支持CTP尚未证明。
+当前工作进入基于全项目审查的领域驱动重构阶段。以真实 CTP 领域事实为设计起点，研究 NautilusTrader 公开 Rust 机制，重新确定职责、状态所有权、接口和不变量，而非逐项补丁。CTP 柜台是接入边界，真实资金账户跨交易所统一，实际交易所仍是合约与市场规则的身份。见[领域重构设计与验收](docs/ctp-domain-refactoring.md)及[CTP与官方adapter的差异](docs/ctp-official-adapter-differences.md)。历史实验保留为限定证据，完整支持 CTP 尚未证明。
 
 根包已实现标准 Rust `LiveNode` 的六所期货只读行情、CNY 账户初始化和部分启动对账。启动报告支持空状态和符合条件的零成交开仓挂单。六所行情已在 TTS 取样验证，SimNow 第一套已验证 SHFE 报价和账户初始化。成交、持仓及完整委托恢复仍待实现，执行客户端当前仅提供只读能力。[实现状态与运行方式](docs/ctp-rust-adapter-design.md#当前实现)
 
@@ -10,7 +10,8 @@
 
 ## 文档入口
 
-- [CTP adapter crate 开发原则](docs/ctp-adapter-development.md)记录单 Cargo 包结构、目录和实现均优先参考 OKX 的规则，以及整个 crate 的工程约束。
+- [CTP adapter crate 开发原则](docs/ctp-adapter-development.md)记录领域驱动重构、按业务语义选择上游参照、单 Cargo 包结构与整个 crate 的工程约束。
+- [领域重构设计与验收](docs/ctp-domain-refactoring.md)：已确认领域边界、重构方法、六个工作包、设计和验收门禁。
 - [多session与业务交易日验证](docs/validation/results/session-bars.md)：原生聚合边界、两种跨时段策略，以及External Bar和交易日元数据的真实策略消费。
 - [跨夜Bar持久化与恢复](docs/validation/results/session-bar-persistence.md)记录Parquet回读、交易日元数据及半根日线的跨进程恢复。
 - [开平、今昨与持仓属性差异裁定](docs/ctp-position-offset-differences.md)：官方式投影的具体信息损失、候选补齐层和策略消费边界。

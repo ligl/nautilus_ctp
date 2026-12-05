@@ -9,6 +9,10 @@ The [active CTP Rust adapter design](ctp-rust-adapter-design.md) applies the pin
 
 The adapter uses [ctp2rs](ctp-binding-selection.md) only within its private `src/ctp_api/` boundary. Other modules use adapter-owned Rust interfaces and values. The [CTP API boundary](ctp-rust-adapter-design.md#ctp-api-封装边界) defines ownership and visibility. The [CTP requirements](ctp-requirements-map.md) drive acceptance.
 
+## Confirmed domain boundary and refactoring policy (2026-12-05)
+
+Nautilus connects to the CTP gateway, not directly to the underlying exchanges. The real CTP funding account is the shared capital, margin and risk boundary across authorized exchanges. Exchange remains the market identity and rules boundary; instrument retains its actual exchange venue. Never duplicate or invent per-exchange capital accounts, or exclude unimplemented markets from account-wide risk and recovery evidence. Provider account / multi-venue routing is an integration candidate pending runtime verification, not a change to the underlying domain fact. The implementation follows domain-driven refactoring, not incremental patches to an incorrect model; preserve valid mechanisms and evidence, not obsolete interfaces. See [domain refactoring design and acceptance](ctp-domain-refactoring.md). Core remains unmodified.
+
 ## Non-negotiable architecture
 
 1. The entire `nautilus_ctp` implementation is **Rust only**. No Python interface, Python façade, PyO3, or Python runtime.

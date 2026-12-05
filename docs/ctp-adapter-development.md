@@ -2,19 +2,25 @@
 
 仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。框架、模块划分和目标目录见 [CTP Rust adapter 设计与验收](ctp-rust-adapter-design.md#crate-框架)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/rust.md)
 
+## 领域模型与重构原则
+
+**已确认领域契约（2026-12-05）**：Nautilus 通过 Adapter 与 CTP 柜台交互，不直接连接柜台所接入的交易所。CTP 是接入边界，Account 是资金边界，Exchange 是市场规则边界，Instrument 是交易对象边界。同一真实资金账户在获准交易的多个交易所间共享资金、保证金及风险；禁止按交易所复制、虚构或人为拆分账户。交易所身份保留在 InstrumentId.venue、市场规则及原始订单/成交身份中。账户查询、恢复与风险事实覆盖真实账户全范围，不能因某市场尚未实现而忽略其风险敞口。具体 Nautilus provider account、多 venue 路由及报告映射尚待公开接口实证。
+
+以 [领域重构设计与验收](ctp-domain-refactoring.md) 为后续重构基线。审查报告用于发现根因和追踪验收，不作为逐项补丁清单。先确定领域模型、不变量、所有权及生命周期，再设计接口、状态转换、错误处理和编码。现有实现、目录、类型、字段、接口和测试不构成新设计必须保持的约束；正确实现和有效证据继续复用，不合理实现直接替换并清理失效逻辑。不以减少 diff、维持旧接口或既有测试通过为目标，也不为重构引入无需求的框架、单例、重复缓存及过渡兼容层。仅通过公开 Rust 接口接入，禁止修改 Nautilus Core 或直接写 Core Cache 绕开引擎。
+
 ## 实现参考顺序
 
-公共机制以 Nautilus 的共享 API 和开发指南为准。**目录和具体实现都首先参考同一锁定提交的 OKX adapter**。配置与工厂看 `config.rs` 和 `factories.rs`，行情与执行看 `data.rs` 和 `execution.rs`，合约解析看 `common/parse.rs`，回报流看 `execution/stream.rs`。协议边界和恢复测试也先查 OKX，再结合 CTP SDK、SPI 和柜台语义确定实现。[锁定版 OKX adapter](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx) · [OKX 与 CTP 的目录映射](ctp-rust-adapter-design.md#目录组织)
+公共机制以 Nautilus 的共享 API、真实源码和开发指南为准。按领域相似性选择官方 adapter，不再要求所有设计首先模仿 OKX。目录、工厂、任务、限频及回报流可参考 OKX；接入服务与交易所分离、统一资金账户和多市场路由优先研究 Interactive Brokers；快照成交增量可对照 Betfair，标准逐笔成交对照 OKX/Binance。首先核对锁定版本行为，同时主动研究 develop 的工程实践；只有经过版本兼容性与验收后才采用。[锁定版 OKX adapter](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx) · [OKX 与 CTP 的目录映射](ctp-rust-adapter-design.md#目录组织)
 
-只有 OKX 缺少对应能力，或语义与 CTP 的场景差异使其做法无法借鉴时，才查 Binance 或其他官方 adapter。采用补充参考时，在设计或改动说明中记录 OKX 的具体缺口及选用的上游实现。
+选择参照时记录真实领域相似点、差异、锁定源码位置和独立验收预期。官方实现提供机制与工程参考，不决定 CTP 的领域模型。
 
 ## 实现约束
 
 | 范围 | 开发原则 |
 |---|---|
-| **依赖与公共设施** | 先查锁定版本的 Nautilus API，再选择 Rust 标准库或仓库已有依赖。应用到整个 crate，包括校验、配置、日志、时间、任务、重试、消息、测试和持久化接口。存在语义缺口时，在调用处补足 CTP 差异。只有重复且稳定的 CTP 需求才提取 crate 内共享代码。Cargo 依赖由根包管理，Nautilus 统一锁定同一提交，功能按实际用到的 feature 启用。 |
+| **依赖与公共设施** | 先查锁定版本的 Nautilus API，再选择 Rust 标准库或仓库已有依赖。应用到整个 crate，包括校验、配置、日志、时间、任务、重试、消息、测试和持久化接口。存在语义缺口时，按正确的领域边界重新设计 CTP 职责，不通过分散的调用处补丁维持错误模型。只有重复且稳定的 CTP 需求才提取 crate 内共享代码。Cargo 依赖由根包管理，Nautilus 统一锁定同一提交，功能按实际用到的 feature 启用。 |
 | **模块和公共 API** | 用官方客户端、工厂和配置命名，按需落在 `data.rs`、`execution.rs`、`factories.rs`、`config.rs`。CTP SDK、SPI、查询和连接状态放在内部协议模块。公共 API 只暴露构建、接入和外部调用所需的类型，优先采用 Nautilus 模型。模块按生命周期和状态所有权拆分，验证工具调用生产接口。 |
-| **运行时和状态** | 由宿主 `LiveNode` 管理应用生命周期。Adapter 复用 Nautilus 的时钟、DST、任务组、事件发送和只读缓存视图。同步 trait 方法将异步工作交给共享运行时，原生回调只复制字段并交接控制权。关闭和重连按会话代次取消与排空。Nautilus 引擎维护领域状态，adapter 维护 SDK 与协议状态。 |
+| **运行时和状态** | 由宿主 `LiveNode` 管理应用生命周期。Adapter 复用 Nautilus 的时钟、DST、任务组、事件发送和只读缓存视图。同步 trait 方法将异步工作交给共享运行时，原生回调只复制字段并交接控制权。关闭和重连按会话代次取消与排空。Nautilus 引擎维护其标准领域状态；Adapter 维护 SDK、协议以及 Nautilus 无法完整表达的 CTP 权威事实和领域状态，避免重复拥有同一事实。 |
 | **配置、错误和日志** | 使用类型化客户端配置和 Nautilus `SecretString`。可恢复或需分类的协议失败用类型化错误，编排入口可用 `anyhow::Result` 补充上下文。外部数据使用可失败的解析和校验。日志复用宿主的 `log`，连接、恢复和对账摘要用 INFO，逐消息细节用 DEBUG。凭据及柜台敏感字段在诊断边界脱敏，错误由所属边界报告。 |
 | **SDK 和 FFI** | 生产 crate 仅在 `src/ctp_api/` 直接使用 ctp2rs 和原始 CTP SDK。其他模块通过 `crate::ctp_api` 的自有 Rust 请求、回报和错误类型交互。SDK 版本差异、原生句柄、SPI 和借用生命周期归封装层，目录内管理资源释放与回调注销。SDK 相关 FFI 按上游 Rust 规范审查。[CTP API 封装边界](ctp-rust-adapter-design.md#ctp-api-封装边界) |
 | **验证和交付** | 普通测试离线运行，实收样本放在 `test_data/` 并注明来源。使用 `rstest`、公开客户端集成测试和 Nautilus 确定性入口。按能力补 `DataTester`、`ExecTester` 和受控柜台验收。公开 API、配置、例子和能力说明随实现更新。 |
