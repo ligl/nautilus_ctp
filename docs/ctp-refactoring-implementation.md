@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1.3a（统一资金账户、执行路由、资金及原生风险消费专项设计）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1.4a（订单身份、实时执行、今昨库存与恢复收敛专项设计）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -471,21 +471,127 @@ Balance−PositionProfit < Available、Available<0、权益负值、金额精度
 
 A01–A12 尚未运行；与 §2 C01–C06、§8 恢复及 §9 时间门禁共同验收。首版具体账户 ID、实收公式、margin model、可用资金反映和公开接口适用性未冻结。源数据不足不得替换为猜测，也不在本轮实现生产代码。
 
-### 7.7 订单、成交、库存与恢复接口（D1.4 待展开）
+### 7.7 订单命令与原生执行事实（D1.4a）
 
-最小交易范围先验 SHFE 限价 Day、开仓、显式平今平昨、撤单及原始成交；其他市场分别验收但风险事实保留。原始命令意图到 CTP 的映射、订单本地/交易所身份关联及请求不确定状态要可恢复；可能已发送的命令不得盲目重发。成交身份稳定、幂等；同键不同内容必须拒绝或按权威修正路径处理。历史成交需检验账户、合约、时间、订单、价格、数量、费用及逐时库存路径，不能仅凭最终仓位净量相等。跨自然日撤单不得假定 InsertDate=CancelDate。
+首版候选能力：SHFE 普通投机单腿 Futures、限价 Day、开仓、显式平今/平昨、撤单、查询与权威原始成交。其他市场、指令、套保/投资单元、组合单分别验证；不支持发送不等于允许忽略已有风险。优先明确合法能力而不是用通用默认值映射未知。整个账户恢复、资金与库存门禁按 §7.1–7.6，不因首版只支持 SHFE 而创建 SHFE 独立账户。上轮 Portfolio 裁定：Provider Venue=CTP（客户端身份），Instrument Venue=真实交易所，AccountId=真实资金所有权；全账户权益使用 build_snapshot(account_id)，equity(venue, account_id) 仍按 venue 过滤持仓，不能用 provider venue 代替市场集合。锁定及 develop 的该行为一致。
 
-柜台可平库存按实际已验收的方向/今昨/套保/投资单元及冻结规则维护；本地在途预留只扣除尚未反映于权威冻结的部分。数量守恒、不得负库存、不得错桶或双重预留。今昨不是 Nautilus Position 的生命周期身份。真实资金与策略仓位归属分别核对，保留外部/手工成交的真实归属；缺证据则不得伪造策略归属。费用区分未知、估算、实收与晚到修正；通用报告无法表达时保持明确缺口及门禁。
+**输入与意图。** Core 标准 SubmitOrder 等命令是通用订单来源；CTP 的 Offset/HedgeFlag/InvestUnit 等专用字段在 Adapter 解析且保留明确意图。参考锁定 [IB 专用 tags](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/transform/tags.rs#L30-L53)，以及已有 [CTP 策略可平量探针](validation/results/close-availability.md)，候选继续使用公开订单 tags 表达 ctp.offset 等明确属性；缺省/冲突/重复属性须有唯一规则。reduce_only 不能推导平今、平昨或自动开平；Sell 不等于平多，Buy 不等于平空。首版不自动拆单、切换桶、反手或根据 Core 净仓猜测 offset。订单明确平仓时同时核验标准策略 PositionId/归属与柜台实际库存；禁止用另一策略或套保属性的可用数量掩盖归属冲突。外部平仓对策略持仓的影响按 §8 证据处理。
 
-待冻结：交易能力矩阵、Rust 类型与命令入口、身份编码及持久化、发送/回报状态机、库存状态转换、报单原子预留与失败回收、资金公式、费用消费者。未通过对应验收继续只读。
+| 原生方向 | Offset | 柜台库存变化 |
+|---|---|---|
+| Buy | Open | 多头今仓增加 |
+| Sell | Open | 空头今仓增加 |
+| Sell | CloseToday / CloseYesterday | 多头对应桶减少 |
+| Buy | CloseToday / CloseYesterday | 空头对应桶减少 |
 
-## 8. 恢复与对账（D1 待展开）
+Close 通用标志如何分配今昨依交易所已验收规则；不能将 SHFE 候选规则推广六所。价格、手数、有效期、订单类型、方向、开平、属性、资金和库存必须在实际发送边界验证。校验失败采用标准合法拒绝事件/返回契约；不创建不存在的柜台委托。
 
-恢复是全账户事实和 Core 状态的收敛，不是恢复网络连接。概念顺序：传输建立 → 身份认证 → 当前会话权威查询及私有流衔接 → 批次验证 → 标准报告/事件应用 → Core 实际结果核对 → 已支持命令可用。状态不要求机械逐个映射为枚举；明确传输在线、查询可用、报告完成、应用完成、交易就绪各自职责。对账覆盖完整实际账户，包括未知/未实现市场的风险；查询批次的收集切面、窗口、请求号、结束标志、会话有效性及并发私有变化必须可核验。不完整证据不得被发布为完整状态；新私有回报不能跨会话代次误应用。
+**身份不是单一 OrderSysID。** 当前 OrderSnapshot/TradeSnapshot 缺 FrontID/SessionID/OrderRef 等必要关联字段，订单状态仅支持少数查询终态；实时 on_rtn_order/on_rtn_trade 只置 PrivateUpdate。新 ABI 边界须完整保留发送所需原始关联、OrderStatus/OrderSubmitStatus、原生错误及真实事件；查询与私有流复用 owned row 解析，不把有业务含义的回报压缩为布尔脏标记。原生回调只交付，不进行 Core 状态转换。
 
-TradingReady 蕴含当前代权威事实有效、风险范围完整、Core 收敛和对应能力已验收。按 §3.1，启动 generate_mass_status 与 Connected 不得依赖 TradingReady；启动对账、在线恢复和最终放行分别验证，不产生宿主等待循环。启动 LiveNode 对账和在线 report 消费路径分别验证；消息发送、原始报告 topic 与 Cache 数据存在都不自动证明应用成功。优先采用公开接口与只读观察确认，禁止伪 ACK 或直接写 Cache。无法确认则保持交易门禁。断线、跨日、进程重启、恢复期间新成交和原请求未知结果采用同一领域验证规则；允许已验证状态变化后的收敛，不限于与旧报告完全相同。旧快照可能保留为历史但不得作为当前可交易证据。
+| 身份 | 用途 |
+|---|---|
+| ClientOrderId | Nautilus 策略订单身份，持久稳定 |
+| 本地原生键（FrontID, SessionID, OrderRef 加真实作用域） | 提交前后的关联、未获交易所号时查询/撤单 |
+| 交易所原生键（ExchangeID, OrderSysID 加已证业务日/账户/合约作用域） | 交易所确认后查询、撤单与成交关联 |
+| TradeID 加真实作用域 | 真实成交幂等与历史恢复 |
+| RequestID + 当前会话代次 | 一次协议请求/回报关联，不能作为长期订单身份 |
 
-待冻结：查询版本/快照边界、恢复状态机和应用核验入口、持久化提交及幂等协议、失败重试条件与跨日归属、晚到费用。与 §7 联合设计和验收，不后置到正式下单之后。
+本地键与交易所键绑定到同一逻辑订单，不能收到 OrderSysID 就创建第二个订单，也不能用随机临时 venue ID 后任意替换。原生 OrderRef 递增/登录 MaxOrderRef、键实际唯一范围、空白规范、跨日/跨前置复用及撤单字段需以实际 SDK/回报证明。现有 instrument:day:system_id 与 instrument:day:trade_id 编码是候选，不自动满足 Core 全局 VenueOrderId 索引及多真实账户隔离；需验证 AccountId/环境命名空间及字符串长度上限。若需要更宽编码必须确定性可恢复、无碰撞，并保留原始字段用于柜台请求；不可把恢复代次写入真实历史身份导致重复。相同成交键、相同权威内容仅应用一次；同键不同量价/方向/offset/账户为冲突，不按新 UUID 重发。Core [FillKey](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L5279-L5355) 使用 account/instrument/trade_id 进行恢复去重，Adapter 仍需验证原生内容及真实作用域。
+
+### 7.8 实时执行与状态所有权
+
+一个实际账户的串行执行 owner 处理命令、请求提交结果、私有订单/成交回报、查询、会话失效和对账结果。宿主 Core 保持标准订单状态机；Adapter 仅持有原生关联、尚未确定的命令意图、库存/冻结与未反映风险的必要状态。不能重复存储一套可独立变更的 Core 订单及仓位。候选内部类型 NativeOrderKey / VenueOrderKey / NativeOrderLink / CloseIntent 按职责收敛，不规定必须全部独立类型；持久化格式、落盘原子性与源序列在联合终审确定。
+
+正常链路：标准命令 → 校验账户/合约/能力/库存及风险 → 记录持久可恢复的原生身份与意图、必要预留 → 原生请求发送 → 合法 Submitted/Accepted 等标准事件 → 真实 OnRtnTrade → OrderFilled → 真实订单余量/终态 → 权威资金及冻结更新。提交前记录是为了进程在发送边界崩溃后能查明是否已送达，并非提前声称柜台接受。参考 [IB submit](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/commands.rs#L38-L104) 的 preparation/Submitted/SDK submit 流程；具体事件语义按 CTP 返回码及 Core FSM 验证，不机械复制 IB。同步 SDK 成功返回只证明请求已被接受提交处理，不代表交易所已接受；明确未发送的失败与可能已发送但结果未知必须分开。后者不得生成无证 Rejected、释放全部风险或重新发送同一意图。撤单请求成功不代表已撤；成交与撤单交叉时按真实成交及终态核对。OrderStatus 与 OrderSubmitStatus 联合解释，保留未知/非排队/拒单/部分成交等原生状态，当前只读四态 enum 不作为新生产状态标准。
+
+事件边界：
+- 正式成交只从已验证真实 Trade 回报/查询生成，不从 VolumeTraded 增量、平均价、持仓差额虚构真实 TradeID、时间或费用。订单累计量是交叉验证及发现漏回报的事实。
+- 锁定 [ExecutionClient::requires_authoritative_fills](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L158-L163) 明确允许禁止 order status 推断成交；CTP 目标覆盖为 true，验证 startup、在线及 targeted reconciliation 都遵循。该钩子**不限制 position-only synthetic corrections**，§8 必须单独设置和验证生成缺失订单及持仓校正边界，不能因 hook=true 就宣称无合成成交。
+- 回报可能乱序、重复、缺少先前订单回报；按原生关联和合法 Core 事件顺序处理。成交已到而订单关联尚缺，保存真实成交证据并请求关联；不得丢弃、任意创建策略或等待固定时间就认作完成。无需为正常路径引入无界缓存；未解析事件达到边界时失效并恢复。原生时间只有秒精度且相同时间合法，不能按 TradeID 字符串人为定义成交先后。
+- 订单量、真实成交量与合法状态相容。限价成交不得违反限价；总成交不能超委托，原生明确更改需独立支持；撤单后仍可能迟到已发生的成交，判断基于实际成交时序而非本地接收时序。终结订单之后不自动忽略权威新成交冲突。跨自然日 CancelTime 使用真实日期或唯一可证的日历/时序约束，不能默认 InsertDate 或任意加一天。
+- Core OrderFilled 的 commission 是 Option<Money>（[源码](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/events/order/filled.rs#L74-L91)），FillReport.commission 却是必填 Money（[源码](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/fill.rs#L39-L69)）。必须区分未知、估计、实收及晚到修正。IB 以 execution_id 关联分离的佣金回报（[源码](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/updates.rs#L1238-L1320)），不能直接照搬其缺失费用策略。CTP 不因结算费用未到而否认真实成交或库存已变；实时 None 是否安全、估计费用及迟到实收是否可通过公开机制更正、必填 FillReport 如何处理尚待验收。无证零不能宣称实际费用；若无法安全完成恢复，保留真实成交并关闭相应恢复/交易能力，不伪造费用。
+- 发送前及发送后故障：验证 durable intent 的提交顺序、事件交付失败、Core 拒绝应用与进程恢复；发送回报成功不等于 Core 应用成功。直接发送 CTP 命令前必须检查当前代、账户门禁及 Core 命令对应性。禁止 sleep 实现订单先后或资金反映。
+
+### 7.9 柜台库存、冻结及策略持仓
+
+CTP 库存是实际账户内的可平权利与市场规则事实；Nautilus Position 是订单/成交归属及策略生命周期，两者不等价。柜台库存候选键 = 账户(隐含在 owner)×InstrumentId×Long/Short×HedgeFlag×InvestUnitID（按已验证真实维度）；Today/Yesterday 是该键下数量桶，而非新 Core PositionId。首版只开放已验收普通投机/投资单元范围，但保留其它属性的风险事实。不可将不同属性的仓位自动合并为同一可平库存。当前 position_reports 按 side 聚合、只检查冻结非负、与净成交量相等；不足以证明同桶冻结及历史路径可行。
+
+候选最小类型语义（字段与 exact integer 选型随实际量域冻结）：
+```rust
+struct BucketBalance {
+    quantity: u64,
+    frozen: u64,
+}
+struct InventoryBalance {
+    today: BucketBalance,
+    yesterday: BucketBalance,
+}
+```
+这里 frozen 是经权威持仓/活动委托核验后同桶冻结，不是直接把 LongFrozen/ShortFrozen 字段无条件抄入。必要的本地未反映预留由实际订单关联记录表达；不额外复制一份 available 字段。可平量 = quantity − authoritative_frozen − unreflected_close_reservation，所有项同账户/合约/方向/属性/桶，均须证明非负且和不超库存（异常时标记不一致，不靠 saturating_sub 抹掉证据）。新平仓命令在同一串行 owner 内检查并预留，再实际发送，防止同桶并发超用；已反映冻结的委托不重复扣。释放依据已证拒绝、真实成交/撤单终态与实际反映关系，不能按固定延迟或累计净量猜测。无法判断冻结归属时阻断对应平仓能力，而不是借用另一桶库存。
+
+开仓成交增加今仓；平仓成交减少明确桶及对应未成交冻结/在途；撤单只释放经证实取消的剩余占用，不改变已有仓位；日切由柜台明确业务日与结算事实触发，在旧日活动单、冻结、成交、权威 carry 得到一致证据后将合法今仓迁移为昨仓。不得按自然日午夜机械结转，不改变策略 PositionId 来假装库存迁移。市场支持的普通 Close、历史仓成本及其他特殊属性需独立 profile。对账中的持仓明细、活动单余量、冻结及成交应相互印证；不能仅凭最终净量相等认可曾出现负库存的历史路径。同秒顺序无权威证据时，只能证明该批次在所有允许/已证因果约束下可行；若不同合法顺序导致不同归属或不能排除不合法路径，不声称精确恢复。
+
+已有 [CTP-FIELD-DIFF](ctp-position-offset-differences.md)、[close availability](validation/results/close-availability.md) 与 [TTS close freeze](validation/results/tts-close-freeze.md) 是现有证据：人工探针真实 LiveNode 公开收到 CtpCloseAvailability，使用 ctp.offset 和原 PositionId 提交；TTS 单手多头平今挂单使 ShortFrozen 增1，撤单减1。该结果只证明对应 profile，不能推广空 SpecPosiType/昨仓/平昨/全部市场。优先复用已验证 CustomData 策略读取方式：账户、合约、方向/属性、今昨、冻结、可平、版本及有效性可核验；只在真实使用需求处定义公开类型，变化时发布、不为每次查询创建通用库存总线。无可信库存或状态失效不得发布为可用；消费者可能保留旧值，实际报单仍由 owner 再校验。
+
+OMS 选择不等于库存桶选择。CTP 同一合约可以同时有多空实际库存，Netting 可能丢失方向权利；Hedging 是优先研究候选，但 [ExecutionEngine::determine_position_id](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3691-L3725) 优先已有订单 PositionId，Hedging 可接受 fill.position_id，Netting 走自身规则；[cached_hedging_position_id](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3935-L3973) 在 reduce_only 条件下查找该策略相反方向的唯一仓位。故不能把 account×instrument×side 柜台聚合键直接作为所有策略成交的 Core PositionId，否则可能错误合并策略。真实策略/订单归属优先；权威外部成交只能在已验证外部订单/持仓恢复路径表达，不凭相同方向把它划给某策略。账户聚合库存与 Core 所有相关持仓之和必须按方向及已证属性对齐，而非逐一等同 ID。原生聚合 position report 到多策略仓位的适用路径需 CTP 专项探针；不得靠虚构 PositionId 解决匹配。
+
+### 7.10 执行验收矩阵
+
+| ID | 场景 | 预期 |
+|---|---|---|
+| E01 | Buy/Sell × Open/CloseToday/CloseYesterday；冲突 reduce_only/offset | 方向与桶明确，错误组合不发 SDK |
+| E02 | 本地键存在、交易所系统号晚到、重连/重启与账户同号 | 同一订单稳定关联，真实不同身份不碰撞 |
+| E03 | 未发送、发送可能成功但断线、响应迟到 | 明确未知，保留意图与风险，查询不盲重发 |
+| E04 | 订单确认、真实成交、部分成交、撤余、重复及乱序 | Core 合法状态机；真实成交一次；余量/终态一致 |
+| E05 | 订单状态累计成交领先真实 Trade、同键冲突 | requires_authoritative_fills 生效；不造成交，冲突阻断 |
+| E06 | 同秒成交、跨午夜撤单、交易日变更、限价反例 | 不猜时间/排序；合法路径及量价证据 |
+| E07 | 今3昨2，平今2成交1撤余；平昨对照 | 同桶冻结/数量/可平准确；另一桶不受影响 |
+| E08 | 并发平今、权威冻结延迟、外部活动单、跨桶与属性 | 不超用或双扣，不借其它属性/策略库存 |
+| E09 | 同合约两策略、双向持仓、外部订单/成交 | Core PositionId/策略独立且合计匹配实际柜台 |
+| E10 | 夜盘日切、旧日挂单冻结、今昨迁移 | 依业务日结算证据；不制造新 Core 仓位 |
+| E11 | 费用未知、实际晚到、历史结算行冲突 | 真实成交不丢，费用语义不伪造，公开更正路径或门禁 |
+| E12 | 策略公开读取 CtpCloseAvailability 后库存变化/失效 | 版本及实际状态可区分；发送时复核 |
+| E13 | 账户增险与在途资金反映、撤单失败/不确定 | §7.5 风险门禁生效，不依赖 sleep 或第二套通用资金引擎 |
+| E14 | 仅已支持 SHFE 报单，其他真实市场有持仓/未结委托 | 全账户风险覆盖；不支持命令拒绝、不隐匿风险 |
+
+E01–E14 是新设计验收，未运行。已有探针不替代重构后的真实 Core+SDK 运行验收；实收昨仓、跨日、活动委托重连、部分成交及多属性均为待证。
+
+## 8. 恢复与对账（D1.4a：收敛边界第一轮）
+
+恢复是当前实际账户事实、Adapter 原生关联/库存及 Core 标准状态的收敛，不是连接建立或旧报告与新报告完全相等。Connected 与 TradingReady 按 §3.1 分离；查询在交易门禁关闭时可运行。现有 RecoveryBaseline 比较旧/新报告相等只适合无变化快路径；发生合法新成交、撤单、外部委托、结算等不得长期停留在“连接但不可恢复”的死状态。旧事实可用作历史证据，但不能替代本代权威事实。
+
+### 8.1 恢复输入与切面
+
+账户执行 owner 单一管理当前 session generation、未决命令、私有流与查询收集。恢复先关闭增险门禁，验证账户、登录业务日及会话，收集全账户资金、合约定义、订单、成交、持仓与必要明细/结算证据。每个查询必须关联请求号、合法结束标志、有效身份和业务日；成功空集与无响应/错误不同。顺序调用多次查询不是原子账户快照；记录收集开始/结束、期间私有变化及各查询作用域，不能用最后时间统一伪造同一时点。私有更新应保存真实回报而非只置 PrivateUpdate 再丢弃。若期间发生相关变化，候选重新收集受影响的切面，或按已验证原生回放/查询边界重建；没有足够排序/版本证据时阻断。即使期间未见回报也不证明柜台无变化，需确认私有流订阅/回放的完整性及外部活动影响。禁止 sleep 静默等待作为快照原子性。历史档案必须含原始身份、开平属性、成交费用及所宣称的完整窗口；通用 MassStatus 不是可重建今昨与原意图的唯一存储格式。
+
+跨会话/进程恢复：对可能已发命令按持久意图和原生键查询，不因新会话换 OrderRef 即重发。日切对账以旧日 carry、真实结算、当日历史及当前权威库存核验，不从旧 baseline 相等推导。历史校验包含每笔时间、限价、网格、数量、订单关联及费用、合法逐时库存路径；拒绝把终态数量相等作为唯一依据。无法恢复全量历史时不能伪造 opening trade 及策略归属，原始未解析敞口仍需保留并阻断相应能力。§7.9 的库存重建和 §7.3 权威资金映射使用同一恢复批次，未决事件不能被“重查”覆盖掉。
+
+### 8.2 发布与 Core 核验
+
+验证完毕后从已收集事实生成标准 AccountState、ExecutionMassStatus/必要独立报告及合法实时事件，使用 provider venue + account 作为报告范围，行的 InstrumentId 保留真实交易所。报告 ts_init/覆盖窗口按实际收集起点与上游契约，不把未取得历史称作完整。合约须在 Core 消费前可见。通过标准 emitter/ExecutionEvent 和公开 LiveNode 对账机制交付，禁止直接写 Core Cache 或自行执行通用订单 FSM。requires_authoritative_fills=true 不保护 position-only synthetic corrections；核查 startup/online/targeted 的 generate_missing_orders、外部订单及差异恢复行为，已证真实外部订单创建与无证据合成成交必须分别对待。若同一公开选项无法兼顾，选择保守支持范围或部署约束，禁止通过假报告使 Core 误认为已收敛。不能假定 Core 接受某 synthetic 修正就是实际 CTP 真实成交。缺少费用/归属等证据时保留失败及原始风险，不把空 MassStatus 当成功。
+
+Core 应用结果通过宿主已有公开回调/只读 CacheView 核对，不能由 worker 跨线程读 Rc<RefCell<Cache>>。消息入队、报告 topic 或日志完成不是应用成功；初始 LiveNode 在启动对账时可能尚未正常消费全部事件，必须验证无等待循环。核对当前账户与 report 版本、订单原生映射、合法订单状态及累计成交、真实 TradeID 已应用与内容、持仓方向/归属/量价、风险范围及资金版本；对未成交、未知费用、未定价、未解析外部风险与 unresolved_positions 明确限制。不能仅比较 report_id、净量或是否存在记录。已确认输入切面之后的新私有事实需依序应用；当前代或权威版本变化使过时核验结果失效。Core 可以按标准机制恢复订单/持仓，不由 Adapter 任意修改它来匹配柜台。
+
+### 8.3 最小恢复状态与门禁
+
+语义状态顺序（非强制七个 enum variant）：Disconnected → Connected → collecting/validating → applying → reconciled → ready。连接成功允许查询；只有当前代权威事实有效、Core 确认应用、未决发送已处理、库存与资金风险范围完整且命令能力已验收才允许交易。对账或核验失败保留可观察原因，按真实恢复条件推进，不忙循环或固定延时宣称成功。若缺失的是某市场/命令能力，可只开放已证明不受影响的能力；全账户风险未知时增险不得开放。撤单/风险降低的例外需要真实身份及专项验收。旧代回调、旧 query 或旧核验结果不可开启新代；真实历史成交若经权威查询再次出现按稳定身份幂等处理，不因旧代过滤永久丢失。
+
+最小状态候选由 owner 的 session validity、query batch/未决命令、validated account revision 与 Core applied revision 构成，不新增 RecoveryManager、跨域全量 Cache 副本或另一套仓位引擎。是否需持久化 command journal / 原始事实档案的边界取决于可恢复性，不要求永久保存全部正常回调。精确 Rust 类型、durable storage 机制、Core 核验入口、私有流回放切面及恢复触发方式为 D1.4b 待证/终审项。保留正确的旧回归证据，替换 RecoveryBaseline 唯一恢复条件与只读 PrivateUpdate 丢失内容的做法。
+
+| ID | 场景 | 预期 |
+|---|---|---|
+| R01 | 完整空账户、非空历史、查询缺终止/错误身份 | 空集与失败区分；真实全账户覆盖 |
+| R02 | 查询间成交/撤单、外部委托、私有流重放交叉 | 不构造伪原子切面；真实事件不丢；有证据收敛或阻断 |
+| R03 | 断线前未知提交，重新登录收到原委托/成交 | 原意图稳定关联、查明状态、不重发 |
+| R04 | 合法变化导致新旧报告不同，跨结算日/历史缺口 | 不局限旧报告相等；合法重建，缺证据明确失败 |
+| R05 | Core 接受报告入队但订单/成交/持仓应用失败 | 不进入 Ready；核验真实应用而非 ACK/日志 |
+| R06 | requires_authoritative_fills 与 position-only 修正、外部订单 | 真实成交与合成修正明确；禁止无证据修正掩盖缺失 |
+| R07 | 同账户不同市场、未订阅合约、两策略/外部仓位 | 全范围定义、身份/归属与风险一致；不复制资金 |
+| R08 | 旧代查询/核验迟到、恢复后真实新成交 | 旧状态不放行；真实成交经新权威证据幂等应用 |
+| R09 | 原始历史最终净量相同但中途库存负值/量价冲突 | 独立路径及生命周期校验拒绝，不按 TradeID 伪造顺序 |
+| R10 | 重启恢复身份、缺实收费用、Core 已存在同键不同内容 | 不重复应用、不编造费用，冲突及能力门禁明确 |
+
+R01–R10 未运行。D1.4a 完成身份、命令、实时事实、库存及恢复职责第一轮设计；D1.4b 须对最小状态、持久化、事件应用和恢复切面进行联合终审，特别验证原生 OMS/position report、费用补齐、资金反映、公开 Core 核验能力。未通过验证维持当前只读执行能力。
 
 ## 9. SDK、任务及故障边界（D1 待展开）
 
@@ -535,7 +641,7 @@ T01–T06 为新增独立验收，未运行。现有等待按语义保留或重�
 
 ## 10. 编码阶段与文档维护
 
-D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金（本版第一轮，待权威资金及 Core 风险运行实证）；D1.4：订单/库存与恢复联合设计；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
+D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金（本版第一轮，待权威资金及 Core 风险运行实证）；D1.4：订单/库存与恢复联合设计（本版第一轮，待状态与公开接口终审）；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
 
 每次更新本文件的设计章节及状态、独立验收项、关联源码及问题编号；只保留当前有效目标契约，历史设计用 Git 追溯，原始实验记录不改写。生产代码、Cargo、测试和运行环境未在本文同步时修改。
 
@@ -549,12 +655,12 @@ D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使
 | §4 Config/Factory | 待冻结 | 使用流程、路由、账户绑定 |
 | §5 Market Data | 静态职责与最小状态设计完成 | M01–M14、时间/计数口径、投影政策及具体接口验收 |
 | §6 Calendar/Bar | 静态接口、分窗与结算契约完成 | B01–B15、T01–T04、采样/竞价/收盘与 cutoff 切面实证 |
-| §7 账户/执行 | 统一账户/路由及资金投影约束已设计 | A01–A12、资金与保证金实收口径、反映时序及 D1.4 库存/命令 |
-| §8 Recovery | 待冻结 | Core 应用核验及收敛 |
+| §7 账户/执行 | 账户/路由、命令、身份与库存第一轮设计 | A01–A12、E01–E14、资金/费用/冻结及 OMS 实证 |
+| §8 Recovery | 收敛边界及门禁第一轮设计 | R01–R10、查询切面、持久化及 Core 应用核验 |
 | §9 SDK/工程 | 时间/事件原则已确认，其余待冻结 | T01–T06、资源/会话/异常与交付 |
 | §10 实施顺序 | 候选 | D0/D1 终审后确认 |
 
-本版完成 D1.3a 统一资金账户、路由、资金投影及原生风险消费第一轮设计。保留 D1.1/D1.2 静态设计和时间/事件原则。实际资金、保证金口径、Core 运行和冻结反映时序未冻结；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06、A01–A12 为生产编码放行门禁，未宣称原问题已关闭。下一专项 D1.4：订单、成交、库存与恢复联合设计。
+本版完成 D1.4a 订单身份、实时执行、库存与恢复第一轮设计，并记录 provider/market venue 使用裁定。实际资金、保证金、OMS、费用、查询切面、持久化及 Core 核验仍未冻结；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06、A01–A12、E01–E14、R01–R10 为生产编码放行门禁，未宣称原问题已关闭。下一轮 D1.4b：执行/恢复最小状态及接口联合终审。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
