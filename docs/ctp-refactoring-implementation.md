@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V3e（原生查询切面、同桶库存及订单双键验证准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V4a（耐久意图发布与进程崩溃切面验证准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -981,6 +981,30 @@ cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml -
 ```
 
 130/140 仅对应既有 cancel/fill retry 场景，其他模式按实际唯一 marker base；DIRTY_CUT_REJECTED 为预期负例，不代表运行失败或整个 V3 通过。第二批若已清仓则库存非空证据缺失，须独立补充非空样本。实际部分成交、空头、多属性、多市场、外部单、跨账户及真实 SDK 复验仍待证。V3 的代码准备暂告一段落，前置可行性未通过；继续 V4 耐久意图及 Core 应用边界准备。E/R/A/S 原验收项不关闭；无生产代码或依赖变更。
+
+### 10.1.15 V4a 耐久意图发布及进程崩溃切面（未运行）
+
+历史 [027](validation/results/tts-native-unknown-submit.md) 已验证 Core SUBMITTED 后强杀并用原生键查回原挂单；[028](validation/results/tts-native-cold-takeover.md) 已验证 Core/SDK 同时强杀后的新策略接管、零旧单重发；029 覆盖原单在恢复时已全成。既有结果仅在当时实测范围有效，不再重造相同测试；未覆盖落盘动作之间的中断、存储故障及实际生产 durable intent。
+
+提交 d7b1365b51bba38205d3e6c4159cf4ad3fb6b846、afe6afedaf98b70b900e8f0f98129708cc08136a、dd932b4713e77de32f86017c883ba3d4ffe59554 将 tts-probe/one_lot 的原文件发布步骤提取至验证专用 checkpoint.rs，保留 create_new pending → serialize → file sync_all → rename → directory sync_all；增加单写者新目录的已发布文件拒绝，非多写者锁/生产日志。原 SDK 调用仍在 checkpoint 成功返回后。新增 semantic-probe 的 durable-intent，无 SDK/账号/新依赖，父进程经 stdout 精确边界凭证后终止子进程并 wait；不以 sleep 推断持久化完成。子进程使用同一发布函数，模拟发送事实是明确 synthetic 文件，不是 SDK 应用或 Core receipt。
+
+| 中断位置 | pending | committed intent | 模拟外部发送 | 恢复预期 |
+|---|---|---|---|---|
+| before_intent | 否 | 否 | 否 | 无已提交意图 |
+| written / file_synced | 是 | 否 | 否 | 未提交 checkpoint，不重发 |
+| renamed / directory_synced | 否 | 是 | 否 | 查询核验 required，不猜未发 |
+| after_send | 否 | 是 | 是 | 查询核验 required，不重发 |
+| after_result | 否 | 是 | 是 | 本地返回不是柜台确认/Core 应用 |
+
+父进程只读恢复分类，不从模拟外部文件推导真实 SDK 状态，所有场景自动重发均禁止。另验证已有 committed 文件不覆盖、残留 pending 阻断重新发布、损坏 committed 记录拒绝读取。过程只覆盖当前运行 OS 上的进程终止，不证明 rename 前后断电或存储设备写入耐久性；合成传输不能证明真实柜台接受、应用确认、实际生产日志或恢复后执行门禁。后续 V4b 聚焦真实 Core 的应用观察与失败边界，V4c 继续未决提交及私有回报恢复。X03/X04/R03 等验收不关闭。
+
+```bash
+mkdir -p target/validation
+probe_root=$(mktemp -d target/validation/durable-intent.XXXXXX)
+timeout 60s cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin durable-intent -- "$probe_root/run" "$probe_root/result.json"
+```
+
+Rust 尚未编译运行，所有新增断言 NOT_RUN。无生产代码或依赖变更，不自动连接柜台或报单。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
