@@ -412,8 +412,12 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit("order", Some(id), Some(last), info, row.map(order_data));
+        self.0.emit("order", Some(id), Some(last), info, row.map(|r| {
+            let mut data = order_data(r);
+            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+            data["identity_subject"] = json!("InvestorID");
+            data
+        }));
     }
     fn on_rsp_qry_investor_position_detail(
         &mut self,
@@ -438,16 +442,28 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit("trade", Some(id), Some(last), info, row.map(trade_data));
+        self.0.emit("trade", Some(id), Some(last), info, row.map(|r| {
+            let mut data = trade_data(r);
+            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+            data["identity_subject"] = json!("InvestorID");
+            data
+        }));
     }
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
-        self.0
-            .emit("order_update", None, None, None, row.map(order_data));
+        self.0.emit("order_update", None, None, None, row.map(|r| {
+            let mut data = order_data(r);
+            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+            data["identity_subject"] = json!("InvestorID");
+            data
+        }));
     }
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
-        self.0
-            .emit("trade_update", None, None, None, row.map(trade_data));
+        self.0.emit("trade_update", None, None, None, row.map(|r| {
+            let mut data = trade_data(r);
+            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.InvestorID);
+            data["identity_subject"] = json!("InvestorID");
+            data
+        }));
     }
     fn on_rsp_order_insert(
         &mut self,
