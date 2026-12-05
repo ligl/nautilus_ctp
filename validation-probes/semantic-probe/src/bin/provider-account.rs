@@ -875,6 +875,31 @@ mod report_task_boundary_tests {
     use std::thread;
     use tokio::sync::oneshot;
 
+    #[test]
+    fn native_emitter_reports_missing_and_closed_sender() {
+        use nautilus_core::time::get_atomic_clock_static;
+        use nautilus_live::ExecutionEventEmitter;
+        use tokio::sync::mpsc;
+        let mut emitter=ExecutionEventEmitter::new(get_atomic_clock_static(),
+            TraderId::from("PROVIDER-001"),account(),AccountType::Margin,Some(Currency::CNY()));
+        let cloned=emitter.clone();
+        let event=||account_event(100000,UnixNanos::from(1)).unwrap();
+        assert!(cloned.try_send_account_state(event()).unwrap_err().to_string().contains("sender not initialized"));
+        let (tx,rx)=mpsc::unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        drop(rx);
+        assert!(cloned.try_send_account_state(event()).is_err());
+        let (tx,mut rx)=mpsc::unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        assert!(cloned.try_send_account_state(event()).is_ok());
+        match rx.try_recv().unwrap() {
+            ExecutionEvent::Account(state)=>assert_eq!(state.account_id,account()),
+            _=>panic!("Unexpected native egress event"),
+        }
+        // Receiver observed the event. No Core state application was executed.
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test(flavor="current_thread")]
     async fn worker_collection_is_not_host_application() {
         let host=thread::current().id();
