@@ -14,7 +14,7 @@ TradingCalendar 是普通不可变领域对象，不是全局单例，不持有 
 
 ## 领域事实
 
-TradingDay（交易日期及可选夜盘自然日期）、ScheduleCategory（共享类别）、ProductAssignment（历史归属）为输入事实。TradingSession 是派生结果，包含 trading_day: jiff::civil::Date、start/end: UnixNanos、phase: TradingPhase。阶段候选 AuctionOrdering、AuctionMatching、Continuous、CancelOnly；休市不是阶段。区间左闭右开，不直接据此丢弃收盘 Tick/Bar。
+TradingDay（交易日期及可选夜盘自然日期）、ScheduleCategory（共享类别）、ProductAssignment（历史归属）为输入事实。TradingSession 是单一计划交易阶段的连续非空时间区间，不是完整日盘、夜盘或连接 Session；不新增 Segment/Period 层。TradingSession 是派生结果，包含 trading_day: jiff::civil::Date、start/end: UnixNanos、phase: TradingPhase。阶段候选 AuctionOrdering、AuctionMatching、Continuous、CancelOnly；休市不是阶段。区间左闭右开，不直接据此丢弃收盘 Tick/Bar。
 
 ## 初始化编译与运行时布局
 
@@ -82,7 +82,7 @@ load(root) 加载所有合法事实，不绑定业务品种或日期范围。非
 | previous_session | 最近 end <= timestamp 的时段 | 取决于搜索范围 |
 | next_session | 最近 start > timestamp 的时段 | 取决于搜索范围 |
 
-N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳过未知缺口；覆盖边界不足以证明不存在时返回错误。sessions 对已验证范围内确定非交易日返回空，超出已验证范围返回错误；直接返回 Result<&[TradingSession], CalendarQueryError>。session_at 返回 Result<Option<&TradingSession>, CalendarQueryError>。trading_day_at 由 session_at 派生，不推断非交易时段 CTP 业务日期。连续交易判断由 phase 派生。累计交易时长、有效交易时间坐标可由连续交易区间派生，按消费者需求后续实现，不新增持久化事实。
+N 为交易日数，M 为返回日期数。日期范围及前后搜索不得跳过未知缺口；覆盖边界不足以证明不存在时返回错误。sessions 对已验证范围内确定非交易日返回空，超出已验证范围返回错误；直接返回 Result<&[TradingSession], CalendarQueryError>。session_at 返回 Result<Option<&TradingSession>, CalendarQueryError>。不公开 trading_day_at 或语义模糊的 is_trading_at；调用者直接读取 session_at 的 trading_day 或 phase。不推断非交易时段 CTP 业务日期。连续交易判断由 phase 派生。累计交易时长、有效交易时间坐标可由连续交易区间派生，按消费者需求后续实现，不新增持久化事实。
 
 ## Rust 公共接口候选
 
@@ -95,6 +95,12 @@ is_trading_day 先检查日期覆盖，再按自然日期直接索引 day，CLOS
 私有 session_ranges_for_date(&self, product: &ProductCalendar, date: Date) -> Result<[Option<SessionRange>; 3], CalendarQueryError> 集中读取 D-1.night、D.day、D.night，检查未知及越界、去重交易日候选、验证品种范围；固定数组，无堆分配。session_at、previous_session、next_session、validate_coverage 共用该方法。session_at 定位品种及自然日后检查返回的完整时段集合 start <= t < end。validate_coverage 遍历所需自然日期闭区间，不修改实例。无需来源字段。
 
 previous/next session 不假设交易日集合按绝对时间整体有序；沿自然日方向搜索，分别选择最大 end <= t 或最小 start > t。候选端点按自然日分桶，不能跳过覆盖缺口。结束端点按 end - 1ns 所属自然日分桶，开始端点按 start 所属自然日分桶。输入 t 所属自然日必须完整覆盖；逐日搜索遇到未知覆盖即停止。previous 仅接受 end <= t 且 end-1ns 所属日已覆盖，next 仅接受 start > t 且 start 所属日已覆盖。逐日搜索首次存在有效端点的桶，选择最大 end 或最小 start；返回完整时段，不裁剪。无结果返回 OutOfCoverage。不提前增加第二套生产索引。
+
+## 领域职责边界
+
+TradingPhase 保留独立枚举，不复用 Nautilus MarketStatusAction。固定依赖版本 4fe0e3c3 的 InstrumentStatus 是实际市场状态变化事件，而 Calendar 是品种计划时间区间；不自动转换或发布 InstrumentStatus。Calendar 不判断订单提交、撤销、修改、撮合权限。CTP 业务交易日、行情时间戳校正和结算日期由 Adapter 负责。合约级有效时段为品种计划时段与合约允许范围的交集，不增加合约级日历文件或索引。Bar 聚合边界、休市跨越及累计交易时间策略归聚合模块，不提前增加相关 API。
+
+公共接口收敛为 TradingCalendar::load、exchange；ExchangeCalendar 的 is_trading_day、previous_trading_day、next_trading_day、trading_days、sessions、session_at、previous_session、next_session、validate_coverage；TradingSession 的 contains、is_continuous。TradingSession 候选派生 Debug、Clone、Copy、PartialEq、Eq，字段公开；内部索引不公开。
 
 ## Adapter 集成
 
