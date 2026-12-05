@@ -327,7 +327,7 @@ impl DataActor for Probe {
                 let expected_price=Price::from(if second {"1020"}else{"950"});
                 let matching_orders:Vec<_>=orders.iter().filter(|o|o.instrument_id()==id).collect();
                 let matching_positions:Vec<_>=positions.iter().filter(|p|p.instrument_id==id).collect();
-                let fills:Vec<_>=matching_orders.iter().flat_map(|o|o.events().iter())
+                let fills:Vec<_>=matching_orders.iter().flat_map(|o|o.events())
                     .filter_map(|e|if let OrderEventAny::Filled(f)=e {Some(f)}else{None}).collect();
                 let order_ok=matching_orders.len()==1 && matching_orders.iter().all(|o|
                     o.account_id()==Some(account()) && o.venue_order_id()==Some(expected_venue)
