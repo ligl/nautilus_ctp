@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V3a（原生资金与结算证据采集准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V3b（原生账户身份与只读证据核验准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -928,6 +928,21 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 复用 tts-probe 原生回调采集器，提交 62cbafae1c2b0c78a06fcda08c1b71a46e526cb7。资金行新增 PreBalance、PreMargin、Deposit、Withdraw、CashIn、SettlementID；持仓行新增 PreSettlementPrice、SettlementPrice、PositionProfit、CloseProfit、UseMargin、SettlementID。保留原始字符串及原有脱敏方式，不修改生产映射、不新增依赖。账户身份仍需单独核验，固定 account_alias 不构成身份凭证。
 
 本地按 tts-probe README 分别构建 TTS/SimNow/LocalCTP，先执行只读采集；保留原始 events.jsonl、summary.json、SDK/profile 与哈希。空仓只能验证字段采集，不能证明成本公式。复用已有跨日实验及非空样本，核对结算前后同账户、币种、交易日、结算编号、持仓方向及日期桶；比较资金、成本、保证金、手续费与实际成交。缺字段、无效值、混合批次或无法确认估值基准不得标记公式通过。不得自动报单。A01/A05–A12、E/R/S 原验收项保持未关闭；后续补充身份及查询切面断言。当前无 Rust/SDK/原始记录，NOT_RUN。
+
+### 10.1.11 V3b 原生账户身份与只读证据核验（未运行）
+
+提交 88e58167b7093b82744d1b70fb12e284cc5ad34d、3744a0602d587c4af184f86f2736e13db52a0623 将固定 account_alias 与实际身份观测分离。回调在内存中对照本次登录配置的 BrokerID/UserID，仅输出 MATCH/DIFFERENT/EMPTY/UNVERIFIED，不输出原始账号，不持久化凭据。Trader 登录比对 UserID，资金行比对 AccountID，持仓/明细/订单/成交及私有执行回报比对 InvestorID；AccountID/InvestorID 与 UserID 相同仅是待验证的常见 profile，不能将不同身份一律视为柜台错误。旧记录及未配置身份的路径不能提供此项证明。LocalCTP 独立入口未扩大身份覆盖。
+
+新增 [verify-v3-read-only.py](../validation-probes/verify-v3-read-only.py)（18c07493cdfd0690771300246e547a5401d55d51），独立核验单次新建只读会话的 summary、请求 ID、结束序列、错误、人民币单行、交易日及身份关系，空数据不证明该类身份，收到执行变更则保留切面缺口。输出仅计数、分类及文件 SHA-256，不输出原始行。MATCHED 仅是该 profile 的已捕获身份/查询结构证据，不证明真实全账户一致性、其他身份绑定或原子快照；INCOMPLETE 保留无法证明的条件，REJECTED 为结构断言失败。该脚本只覆盖单会话，不能用于多会话请求 ID 复用的恢复记录。
+
+本地执行（先按 tts-probe README 构建并使用 CTP_CAPTURE_POSITION_DETAIL=1 采集新只读 run；不报单）：
+
+```bash
+python3 validation-probes/verify-v3-read-only.py --self-test
+python3 validation-probes/verify-v3-read-only.py "$run_dir"
+```
+
+Rust 回调修改、Python 合成断言及真实 SDK 采集均尚未运行；不改变 A01/A05–A12、R01/R02/R03/R04/R09、E/S 的验收状态。下一步 V3c 继续检查现有查询版本、会话区分和发布边界，优先扩展已有原生竞态探针。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
