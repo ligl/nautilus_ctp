@@ -1,0 +1,218 @@
+//! Offline V3 native evidence probe. No SDK, orders, network or credentials.
+use anyhow::{Context, Result, ensure};
+use nautilus_model::types::{AccountBalance, Currency, Money};
+use rust_decimal::{Decimal, RoundingStrategy};
+use serde_json::{Value, json};
+use std::{collections::HashSet, fs, path::Path, str::FromStr};
+
+const QUERIES: [(&str, i64); 5] = [("account",10),("position",11),("order",12),("trade",13),("position_detail",15)];
+const OPTIONAL: [(&str,i64);4] = [("instrument",14),("commission_rate",16),("margin_rate",18),("broker_trading_params",20)];
+
+fn trader(e: &Value) -> bool { e["domain"] == "Trader" }
+fn rows<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    events.iter().filter(|e| trader(e) && e["kind"] == kind && e["data"].is_object())
+        .map(|e| &e["data"]).collect()
+}
+fn error_free(e: &Value) -> bool { e.get("error_id").is_some_and(|v| v.is_null() || v == 0) }
+fn identity(v: &Value, label: &str, gaps: &mut Vec<String>) {
+    for field in ["broker","subject_vs_login_user"] {
+        let s = v["identity_evidence"][field].as_str().unwrap_or("MISSING");
+        if s != "MATCH" {
+            let classification = match s {"DIFFERENT"|"EMPTY"|"UNVERIFIED"=>s,_=>"MISSING"};
+            gaps.push(format!("{label}:{field}:{classification}"));
+        }
+    }
+}
+
+fn structure(events: &[Value], summary: &Value) -> Value {
+    let mut errors = Vec::new();
+    let mut gaps = Vec::new();
+    let mut counts = serde_json::Map::new();
+    let mut require = |ok: bool, label: &str| { if !ok { errors.push(label.to_owned()); } };
+    require(summary["mode"]=="--read-only", "not_read_only");
+    require(summary["status"]=="PASS", "collector_not_pass");
+    require(summary["orders_submitted"]==0, "orders_submitted_not_zero");
+    require(summary["event_count"].as_u64()==Some(events.len() as u64), "event_count_mismatch");
+    require(events.iter().filter(|e| trader(e)).all(|e| e["connection"]=="primary"), "trader_connection_not_primary");
+    let logins: Vec<_> = events.iter().enumerate().filter(|(_,e)| trader(e) && e["kind"]=="login").collect();
+    require(logins.len()==1,"login_not_unique");
+    let mut end = None;
+    let mut day = None;
+    if let [(i,e)] = logins.as_slice() {
+        end=Some(*i);
+        day=e["data"]["TradingDay"].as_str();
+        require(day.is_some_and(|s| s.len()==8 && s.bytes().all(|b| b.is_ascii_digit())), "invalid_login_day");
+        require(e["request_id"]==1 && e["is_last"]==true && error_free(e),"login_not_complete");
+        identity(&e["data"],"login",&mut gaps);
+    }
+    for (kind, id) in QUERIES.into_iter().chain(OPTIONAL) {
+        let stream: Vec<_> = events.iter().enumerate().filter(|(_,e)| trader(e)&&e["kind"]==kind).collect();
+        if stream.is_empty() {
+            if id <= 13 { require(false,&format!("{kind}:missing_response")); }
+            else { gaps.push(format!("{kind}:not_observed")); }
+            continue;
+        }
+        require(end.is_some_and(|i|stream[0].0>i) || id>=14 && id!=15, &format!("{kind}:query_order"));
+        // Optional rates have their own terminal streams, not the same order as the core queries.
+        if id<=13 || id==15 { end=stream.last().map(|(i,_)|*i); }
+        let mut count=0;
+        for (j,(_,e)) in stream.iter().enumerate() {
+            let terminal=j+1==stream.len();
+            require(e["request_id"]==id && e["is_last"]==terminal && error_free(e),&format!("{kind}:response_sequence"));
+            let data=&e["data"];
+            require(data.is_object() || terminal && data.is_null(),&format!("{kind}:invalid_payload"));
+            if data.is_object() {
+                count+=1;
+                if id<=13 || id==15 {
+                    identity(data,kind,&mut gaps);
+                    require(data["TradingDay"].as_str()==day,&format!("{kind}:trading_day_mismatch"));
+                    let subject=if kind=="account" {"AccountID"} else {"InvestorID"};
+                    require(data["identity_subject"]==subject,&format!("{kind}:identity_subject"));
+                    if kind=="account" { require(data["CurrencyID"]=="CNY","account:currency_not_cny"); }
+                }
+            }
+        }
+        if kind=="account" { require(count==1,"account:row_count_not_one"); }
+        else if count==0 { gaps.push(format!("{kind}:empty_no_coverage")); }
+        counts.insert(kind.to_owned(),json!(count));
+    }
+    if events.iter().any(|e| trader(e) && matches!(e["kind"].as_str(),Some("order_update"|"trade_update"|"front_disconnected"))) {
+        gaps.push("execution_or_disconnect_observed".into());
+    }
+    errors.sort();errors.dedup();gaps.sort();gaps.dedup();
+    json!({"status":if !errors.is_empty() {"REJECTED"} else if !gaps.is_empty() {"INCOMPLETE"} else {"MATCHED"},
+        "errors":errors,"gaps":gaps,"row_counts":counts,"server_atomic_snapshot":"UNPROVEN","private_stream_coverage":"UNPROVEN"})
+}
+
+fn amount(row: &Value, key: &str) -> Result<Decimal> {
+    let v=&row[key];
+    let s=v.as_str().map(str::to_owned).or_else(||v.as_number().map(ToString::to_string))
+        .with_context(||format!("missing numeric field {key}"))?;
+    Decimal::from_str_exact(&s).or_else(|_| {
+        // SDK f64 string may use exponent notation; reject inexact values rather than round silently.
+        if s.contains('e') || s.contains('E') { Decimal::from_scientific(&s) }
+        else { Decimal::from_str_exact(&s) }
+    }).with_context(||format!("unsupported numeric field {key}"))
+}
+fn add(a: Decimal,b: Decimal)->Result<Decimal>{a.checked_add(b).context("decimal add overflow")}
+fn sub(a: Decimal,b: Decimal)->Result<Decimal>{a.checked_sub(b).context("decimal sub overflow")}
+fn mul(a: Decimal,b: Decimal)->Result<Decimal>{a.checked_mul(b).context("decimal mul overflow")}
+fn sum(values: impl IntoIterator<Item=Decimal>)->Result<Decimal>{values.into_iter().try_fold(Decimal::ZERO,add)}
+fn round(v:Decimal)->Decimal{v.round_dp_with_strategy(2,RoundingStrategy::MidpointAwayFromZero)}
+fn native_balance(total:Decimal,free:Decimal)->Result<Value>{
+    let c=Currency::CNY();
+    let t=Money::from_decimal(total,c)?;
+    let f=Money::from_decimal(free,c)?;
+    let l=t.checked_sub(f).context("native locked overflow")?;
+    let strict=AccountBalance::new_checked(t,l,f)?;
+    let helper=AccountBalance::from_total_and_free(total,free,c)?;
+    Ok(json!({"strict":{"total":strict.total.as_decimal().to_string(),"free":strict.free.as_decimal().to_string(),
+        "locked":strict.locked.as_decimal().to_string()},"helper_free":helper.free.as_decimal().to_string(),
+        "helper_changes_free":helper.free!=strict.free,
+        "currency_conversion_changes_free":strict.free.as_decimal()!=free,
+        "currency_conversion_changes_total":strict.total.as_decimal()!=total}))
+}
+fn same_contract(a:&Value,b:&Value)->bool {
+    ["ExchangeID","InstrumentID"].iter().all(|k|a[*k].as_str().is_some_and(|s|!s.is_empty()) && a[*k]==b[*k])
+}
+fn fee_observation(events:&[Value],a:&Value)->Result<Value>{
+    let instruments=rows(events,"instrument");let rates=rows(events,"commission_rate");let trades=rows(events,"trade");
+    let ([i],[r])=(instruments.as_slice(),rates.as_slice()) else {return Ok(json!({"status":"INCOMPLETE"}));};
+    if !same_contract(i,r)||trades.is_empty(){return Ok(json!({"status":"INCOMPLETE"}));}
+    let mut ids=HashSet::new();let mut estimates=Vec::new();
+    let mult=amount(i,"VolumeMultiple")?;
+    for t in trades {
+        let Some(id)=t["TradeID"].as_str().map(str::trim).filter(|s|!s.is_empty()) else {return Ok(json!({"status":"INCOMPLETE"}));};
+        let prefix=match t["OffsetFlag"].as_str(){Some("0")=>"Open",Some("3")=>"CloseToday",Some("4")=>"Close",_=>return Ok(json!({"status":"INCOMPLETE"}))};
+        if !same_contract(t,i)||t["TradingDay"]!=a["TradingDay"]||!ids.insert(id){return Ok(json!({"status":"INCOMPLETE"}));}
+        let q=amount(t,"Volume")?;let p=amount(t,"Price")?;
+        let m=amount(r,&format!("{prefix}RatioByMoney"))?;let v=amount(r,&format!("{prefix}RatioByVolume"))?;
+        if q<=Decimal::ZERO||p<=Decimal::ZERO||mult<=Decimal::ZERO||m<Decimal::ZERO||v<Decimal::ZERO{return Ok(json!({"status":"INCOMPLETE"}));}
+        estimates.push(mul(q,add(mul(mul(p,mult)?,m)?,v)?)?);
+    }
+    let raw=sum(estimates.iter().copied())?;let aggregate=round(raw);let each=sum(estimates.iter().copied().map(round))?;
+    let reported=amount(a,"Commission")?;
+    Ok(json!({"status":"CANDIDATE_ONLY","trade_count":estimates.len(),"unrounded":raw.to_string(),
+        "aggregate_round_half_up":aggregate.to_string(),"per_trade_round_half_up":each.to_string(),
+        "aggregate_minus_account":sub(aggregate,reported)?.to_string(),"per_trade_minus_account":sub(each,reported)?.to_string(),
+        "rate_scope_and_effective_time":"UNPROVEN","authoritative_per_trade_fee":"UNPROVEN"}))
+}
+fn margin_observation(events:&[Value],a:&Value)->Result<Value>{
+    let positions=rows(events,"position");let instruments=rows(events,"instrument");
+    let rates=rows(events,"margin_rate");let params=rows(events,"broker_trading_params");
+    let margin=amount(a,"CurrMargin")?;
+    let use_margin=sum(positions.iter().map(|p|amount(p,"UseMargin")).collect::<Result<Vec<_>>>()?)?;
+    let mut result=json!({"account_curr_margin":margin.to_string(),"position_use_margin_sum":use_margin.to_string(),
+        "position_row_count":positions.len(),"rate_estimate":{"status":"INCOMPLETE"}});
+    let ([i],[r],[p])=(instruments.as_slice(),rates.as_slice(),params.as_slice()) else{return Ok(result);};
+    if positions.is_empty()||!same_contract(i,r)||!matches!(p["CurrencyID"].as_str(),Some("CNY"|"RMB"))||
+        p["MarginPriceType"]!="4"||r["IsRelative"]!=0||r["HedgeFlag"]!="1" {return Ok(result);}
+    let mut estimates=Vec::new();
+    for pos in positions {
+        if !same_contract(pos,i)||pos["HedgeFlag"]!="1"||pos["InvestUnitID"]!=r["InvestUnitID"] {return Ok(result);}
+        let side=match pos["PosiDirection"].as_str(){Some("2")=>"Long",Some("3")=>"Short",_=>return Ok(result)};
+        let cost=amount(pos,"OpenCost")?;let q=amount(pos,"Position")?;
+        let m=amount(r,&format!("{side}MarginRatioByMoney"))?;let v=amount(r,&format!("{side}MarginRatioByVolume"))?;
+        if [cost,q,m,v].iter().any(|x|*x<Decimal::ZERO){return Ok(result);}
+        estimates.push(add(mul(cost,m)?,mul(q,v)?)?);
+    }
+    let estimate=sum(estimates)?;
+    result["rate_estimate"]=json!({"status":"CANDIDATE_ONLY","unrounded":estimate.to_string(),
+        "minus_account_curr_margin":sub(estimate,margin)?.to_string(),"rate_scope_and_effective_time":"UNPROVEN"});
+    Ok(result)
+}
+fn funds(events:&[Value])->Result<Value>{
+    let accounts=rows(events,"account");
+    let [a]=accounts.as_slice() else{anyhow::bail!("expected one account row");};
+    let b=amount(a,"Balance")?;let f=amount(a,"Available")?;let u=amount(a,"PositionProfit")?;
+    let total=sub(b,u)?;let locked=sub(total,f)?;
+    let frozen=sum(["FrozenMargin","FrozenCash","FrozenCommission"].iter().map(|k|amount(a,k)).collect::<Result<Vec<_>>>()?)?;
+    let fee=amount(a,"Commission")?;
+    let mut out=json!({"balance_candidate":{"total":total.to_string(),"free":f.to_string(),"locked":locked.to_string(),
+        "legacy_parse_rejects":f<Decimal::ZERO||locked<Decimal::ZERO},
+        "native_balance":native_balance(total,f)?,
+        "available_residual":sub(sub(sub(b,amount(a,"CurrMargin")?)?,frozen)?,f)?.to_string(),
+        "margin":margin_observation(events,a)?,"account_commission":fee.to_string(),
+        "fee_estimate":fee_observation(events,a)?,"valuation_basis":"UNPROVEN","projection_proven":false});
+    if ["PreBalance","Deposit","Withdraw","CloseProfit","CashIn"].iter().all(|k|a.get(*k).is_some()){
+        let rhs=add(sub(add(add(sub(add(amount(a,"PreBalance")?,amount(a,"Deposit")?)?,amount(a,"Withdraw")?)?,
+            amount(a,"CloseProfit")?)?,u)?,fee)?,amount(a,"CashIn")?)?;
+        out["simple_equity_residual"]=json!(sub(b,rhs)?.to_string());
+    }
+    Ok(out)
+}
+fn main()->Result<()>{
+    let args:Vec<_>=std::env::args().skip(1).collect();
+    ensure!(args.len()==2,"usage: v3-evidence <run_dir> <result.json>");
+    let dir=Path::new(&args[0]);
+    let raw=fs::read_to_string(dir.join("events.jsonl"))?;
+    let events=raw.lines().map(serde_json::from_str).collect::<serde_json::Result<Vec<Value>>>()?;
+    let summary:Value=serde_json::from_slice(&fs::read(dir.join("summary.json"))?)?;
+    let structure=structure(&events,&summary);
+    let mut result=json!({"structure":structure,"projection_proven":false,"synthetic":false});
+    if result["structure"]["status"]!="REJECTED" {
+        match funds(&events) {
+            Ok(v)=>result["observations"]=v,
+            Err(_)=>{result["observations"]=json!({"status":"INCOMPLETE","reason":"unsupported_or_missing_numeric_fields"});}
+        }
+    }
+    fs::write(&args[1],serde_json::to_vec_pretty(&result)?)?;
+    ensure!(result["structure"]["status"]!="REJECTED","native evidence structure rejected; see result");
+    Ok(())
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn d(s:&str)->Decimal{Decimal::from_str(s).unwrap()}
+    #[test] fn native_signed_balance_and_clamp(){
+        let v=native_balance(d("100"),d("105")).unwrap();
+        assert_eq!(v["strict"]["locked"],"-5.00");
+        assert_eq!(v["helper_changes_free"],true);
+        assert_eq!(native_balance(d("100"),d("-5")).unwrap()["helper_changes_free"],true);
+    }
+    #[test] fn rounding_difference(){
+        assert_eq!(round(d("0.005")+d("0.005")),d("0.01"));
+        assert_eq!(round(d("0.005"))+round(d("0.005")),d("0.02"));
+        assert!(amount(&json!({"x":"NaN"}),"x").is_err());
+    }
+}
