@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V2d（原生行情交付屏障与恢复约束）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V3a（原生资金与结算证据采集准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -922,6 +922,12 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 恢复顺序：停止旧代产生新投影，记录明确 gap；等待旧代已排队数据的必要分发边界（未证明则不把新代宣称为已应用），恢复实际订阅意图并核验当前 SDK ACK；当前代可信快照重新建立量基线、完整 book 和必要 Quote；Bar 未完成窗口按覆盖契约处理。旧代最后行情允许作为历史留存但不认证当前可用；正常退订只撤销对应投影意图，最后一个原生订阅引用释放时才解除 SDK subscription；实际 ACK 不能等同首份有效数据。单合约正常无成交不能靠伪造 TradeTick 恢复 LAST。首版在无公开端到端应用 ACK 时限制依赖新鲜 Core 价格的命令能力，不以全局交易禁止替代独立账户/订单语义。真实 Node live loop、停止/重连、队列溢出、数据与 system 通知跨队列竞争为后续实现验收；不新建通用协议或修改 Core。
 
 新增 market-consumers 的 dispatcher-boundary 场景，使用真实 standalone AsyncRunner、DataEngine、Cache 与注册的 terminal handler，经公开 flush_pending_data 排空同一队列。先发有效 Bar(ts=10)、乱序 Bar(ts=9)、marker A，再发有效 Bar(ts=11)、重复 A、已移除 handler 的 marker、marker B。独立预期 A 回调观察1根而非2根、B观察2根、重复/已移除 marker 无额外回调、全部 handler 回收；该实验只验证原生单次 handler 及启动 drain，不是现有 Egress 实现或持续 live loop 的通过证明。无需 SDK/依赖变更。执行沿用 §10.1.6 的 market-consumers 命令，输出 dispatcher-boundary 独立 JSON；尚未编译运行。后续 V2 只剩真实样本/WH6 和涉及现有实现的故障验收，不能再用人工反例替代源事实；转入 V3 权威资金、冻结和查询切面证据准备。原验收矩阵不增加重复项。
+
+### 10.1.10 V3a 原生资金与结算证据采集（未编译运行）
+
+复用 tts-probe 原生回调采集器，提交 62cbafae1c2b0c78a06fcda08c1b71a46e526cb7。资金行新增 PreBalance、PreMargin、Deposit、Withdraw、CashIn、SettlementID；持仓行新增 PreSettlementPrice、SettlementPrice、PositionProfit、CloseProfit、UseMargin、SettlementID。保留原始字符串及原有脱敏方式，不修改生产映射、不新增依赖。账户身份仍需单独核验，固定 account_alias 不构成身份凭证。
+
+本地按 tts-probe README 分别构建 TTS/SimNow/LocalCTP，先执行只读采集；保留原始 events.jsonl、summary.json、SDK/profile 与哈希。空仓只能验证字段采集，不能证明成本公式。复用已有跨日实验及非空样本，核对结算前后同账户、币种、交易日、结算编号、持仓方向及日期桶；比较资金、成本、保证金、手续费与实际成交。缺字段、无效值、混合批次或无法确认估值基准不得标记公式通过。不得自动报单。A01/A05–A12、E/R/S 原验收项保持未关闭；后续补充身份及查询切面断言。当前无 Rust/SDK/原始记录，NOT_RUN。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
