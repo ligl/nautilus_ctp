@@ -4,6 +4,8 @@
 
 本页记录当前实现及既有设计证据；后续重构以 [领域重构设计与验收](ctp-domain-refactoring.md) 和 [crate 开发原则](ctp-adapter-development.md) 为准。上游参考按业务语义选择，账户与路由优先研究 IB；客户端通用机制可参考 OKX；成交增量可对照 Betfair。当前代码及旧配置不代表目标架构。
 
+新实现以[重构编码设计规范](ctp-refactoring-implementation.md)为统一编码入口。下文当前代码及历史验证不因目标方案更新而视为已实现。
+
 ## Crate 框架
 
 `nautilus-ctp` 是仓库根部的单一 Cargo 包。宿主 Rust 程序通过 Nautilus 的工厂接口将行情和执行客户端注册到 `LiveNode`。数据、执行、风控、Portfolio 和核心缓存由宿主的 Nautilus 引擎管理。Adapter 提供 CTP 会话、数据转换及柜台状态解释，复用 ctp2rs 接入 MD 和 Trader SDK。

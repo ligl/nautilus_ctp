@@ -12,6 +12,7 @@
 
 - [CTP adapter crate 开发原则](docs/ctp-adapter-development.md)记录领域驱动重构、按业务语义选择上游参照、单 Cargo 包结构与整个 crate 的工程约束。
 - [领域重构设计与验收](docs/ctp-domain-refactoring.md)：已确认领域边界、重构方法、六个工作包、设计和验收门禁。
+- [重构编码设计规范](docs/ctp-refactoring-implementation.md)：持续维护的唯一编码设计入口；按章节记录已冻结契约、候选方案、验收和未决项，全部设计门禁关闭后进入生产编码。
 - [多session与业务交易日验证](docs/validation/results/session-bars.md)：原生聚合边界、两种跨时段策略，以及External Bar和交易日元数据的真实策略消费。
 - [跨夜Bar持久化与恢复](docs/validation/results/session-bar-persistence.md)记录Parquet回读、交易日元数据及半根日线的跨进程恢复。
 - [开平、今昨与持仓属性差异裁定](docs/ctp-position-offset-differences.md)：官方式投影的具体信息损失、候选补齐层和策略消费边界。

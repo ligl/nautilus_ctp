@@ -8,6 +8,8 @@
 
 以 [领域重构设计与验收](ctp-domain-refactoring.md) 为后续重构基线。审查报告用于发现根因和追踪验收，不作为逐项补丁清单。先确定领域模型、不变量、所有权及生命周期，再设计接口、状态转换、错误处理和编码。现有实现、目录、类型、字段、接口和测试不构成新设计必须保持的约束；正确实现和有效证据继续复用，不合理实现直接替换并清理失效逻辑。不以减少 diff、维持旧接口或既有测试通过为目标，也不为重构引入无需求的框架、单例、重复缓存及过渡兼容层。仅通过公开 Rust 接口接入，禁止修改 Nautilus Core 或直接写 Core Cache 绕开引擎。
 
+最终编码以[重构编码设计规范](ctp-refactoring-implementation.md)的已冻结章节及其规范性引用为准。未决事项保留在同一文件，不能通过临时兼容分支、任意默认值或直接修改生产代码规避设计门禁。
+
 ## 实现参考顺序
 
 公共机制以 Nautilus 的共享 API、真实源码和开发指南为准。按领域相似性选择官方 adapter，不再要求所有设计首先模仿 OKX。目录、工厂、任务、限频及回报流可参考 OKX；接入服务与交易所分离、统一资金账户和多市场路由优先研究 Interactive Brokers；快照成交增量可对照 Betfair，标准逐笔成交对照 OKX/Binance。首先核对锁定版本行为，同时主动研究 develop 的工程实践；只有经过版本兼容性与验收后才采用。[锁定版 OKX adapter](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx) · [OKX 与 CTP 的目录映射](ctp-rust-adapter-design.md#目录组织)
