@@ -6,7 +6,7 @@ use nautilus_common::{
     actor::DataActor, cache::CacheView, clients::{DataClient, ExecutionClient},
     clock::Clock, enums::Environment, factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{get_data_event_sender, get_exec_event_sender},
-    messages::{DataEvent, ExecutionEvent, execution::{QueryAccount, QueryOrder, SubmitOrder}},
+    messages::{DataEvent, ExecutionEvent, execution::{ExecutionReport, QueryAccount, QueryOrder, SubmitOrder}},
     msgbus::{self, MessagingSwitchboard, TypedHandler, switchboard::get_order_fill_declined_topic},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -96,12 +96,13 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission, GateCurrent, GateOldGeneration, GateOldRevision, ApplicationClaim }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission, GateCurrent, GateOldGeneration, GateOldRevision, ApplicationClaim, RuntimeFillRetry }
 impl Case {
     fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone | Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled | Self::ApplicationClaim) }
     fn application(self) -> bool { matches!(self, Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled | Self::ApplicationClaim) }
     fn gate(self) -> bool { matches!(self,Self::GateCurrent|Self::GateOldGeneration|Self::GateOldRevision) }
-    fn runtime(self) -> bool { matches!(self, Self::RuntimeDeclined | Self::RetainedSubmission) }
+    fn runtime_fill(self) -> bool { matches!(self, Self::RuntimeDeclined | Self::RuntimeFillRetry) }
+    fn runtime(self) -> bool { self.runtime_fill() || self==Self::RetainedSubmission }
     fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
     fn parse(s: &str) -> Result<Self> {
         match s {
@@ -116,6 +117,7 @@ impl Case {
             "application-filtered" => Ok(Self::ApplicationFiltered),
             "application-disabled" => Ok(Self::ApplicationDisabled),
             "runtime-declined" => Ok(Self::RuntimeDeclined),
+            "runtime-fill-retry" => Ok(Self::RuntimeFillRetry),
             "retained-submission" => Ok(Self::RetainedSubmission),
             "gate-current" => Ok(Self::GateCurrent),
             "gate-old-generation" => Ok(Self::GateOldGeneration),
@@ -322,10 +324,20 @@ impl ExecutionClient for Exec {
             get_exec_event_sender().send(ExecutionEvent::Account(account_event(40000,ts)?)).map_err(|_| anyhow::anyhow!("account receiver closed"))?;
         }
         send(OrderEventAny::Accepted(OrderAccepted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,VenueOrderId::from(cmd.client_order_id.as_str()),self.account_id(),UUID4::new(),ts,ts,false)))?;
-        if self.shared.case==Case::RuntimeDeclined {
+        if self.shared.case.runtime_fill() {
             // Same queue: a fill for an unknown order, then a real fill for A.
             // The later fill's strategy callback is the progress witness.
             for valid in [false,true] {
+                if valid && self.shared.case==Case::RuntimeFillRetry {
+                    let report=FillReport::new(self.account_id(),cmd.instrument_id,
+                        VenueOrderId::from(cmd.client_order_id.as_str()),TradeId::from("RUNTIME-DECLINED"),
+                        OrderSide::Buy,Quantity::from("1"),Price::from("1000"),money(0),
+                        LiquiditySide::Taker,None,None,ts,ts,None);
+                    get_exec_event_sender().send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(report))))
+                        .map_err(|_|anyhow::anyhow!("fill report receiver closed"))?;
+                    self.shared.log("fill_report_enqueued",json!({"trade_id":"RUNTIME-DECLINED"}));
+                    continue;
+                }
                 let fill=OrderFilled::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
                     if valid {cmd.client_order_id}else{ClientOrderId::from("MISSING-ORDER")},
                     if valid {VenueOrderId::from(cmd.client_order_id.as_str())}else{VenueOrderId::from("MISSING-VENUE")},
@@ -441,13 +453,13 @@ nautilus_strategy!(Probe, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         self.shared.log("accepted",json!(event));
         if self.shared.case.gate() { self.shared.finish("gate_accepted");return; }
-        if self.shared.case==Case::RuntimeDeclined { return; }
+        if self.shared.case.runtime_fill() { return; }
         if self.shared.case==Case::RetainedSubmission { self.shared.finish("late_accepted"); return; }
         if event.client_order_id==order_id(false) && self.shared.case!=Case::Inflight { self.next(); }
         else if event.client_order_id==order_id(true) { self.shared.finish("accepted"); }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        if self.shared.case==Case::RuntimeDeclined {
+        if self.shared.case.runtime_fill() {
             self.shared.log("strategy_fill",json!(event));
             self.shared.finish("valid_fill_applied");
         }
@@ -466,7 +478,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|retained-submission|gate-current|gate-old-generation|gate-old-revision|application-claim> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|runtime-fill-retry|retained-submission|gate-current|gate-old-generation|gate-old-revision|application-claim> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -528,7 +540,7 @@ async fn main() -> Result<()> {
         let h=TypedHandler::from_typed::<PositionStatusReport,_>(move |r|state.log("raw_position",json!(r)));
         msgbus::subscribe_any(MessagingSwitchboard::reconciliation_raw_position_status_report_topic().into(),h,None);
     }
-    if case==Case::RuntimeDeclined {
+    if case.runtime_fill() {
         let state=shared.clone();
         let h=TypedHandler::from(move |event:&OrderEventAny| {
             if let OrderEventAny::Filled(fill)=event {
@@ -611,6 +623,14 @@ async fn main() -> Result<()> {
                 && trace.iter().any(|e|e["kind"]=="fill_declined" && e["value"]["trade_id"]=="RUNTIME-DECLINED")
                 && trace.iter().filter(|e|e["kind"]=="strategy_fill").count()==1
                 && fills==vec![TradeId::from("RUNTIME-VALID")] && position_qty==Decimal::ONE
+                && status==Some(OrderStatus::PartiallyFilled)
+                && cached.order(&ClientOrderId::from("MISSING-ORDER")).is_none(),
+            Case::RuntimeFillRetry=>trace.iter().filter(|e|e["kind"]=="fill_enqueued").count()==1
+                && trace.iter().filter(|e|e["kind"]=="fill_report_enqueued").count()==1
+                && trace.iter().filter(|e|e["kind"]=="fill_declined").count()==1
+                && trace.iter().any(|e|e["kind"]=="fill_declined" && e["value"]["trade_id"]=="RUNTIME-DECLINED")
+                && trace.iter().filter(|e|e["kind"]=="strategy_fill").count()==1
+                && fills==vec![TradeId::from("RUNTIME-DECLINED")] && position_qty==Decimal::ONE
                 && status==Some(OrderStatus::PartiallyFilled)
                 && cached.order(&ClientOrderId::from("MISSING-ORDER")).is_none(),
             Case::RetainedSubmission=>trace.iter().filter(|e|e["kind"]=="submission_exhausted").count()==1
