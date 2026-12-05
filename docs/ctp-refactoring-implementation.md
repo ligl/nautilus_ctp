@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1.4a（订单身份、实时执行、今昨库存与恢复收敛专项设计）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1.4b（执行与恢复最小状态、原生接口及持久化静态终审）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -593,6 +593,49 @@ Core 应用结果通过宿主已有公开回调/只读 CacheView 核对，不能
 
 R01–R10 未运行。D1.4a 完成身份、命令、实时事实、库存及恢复职责第一轮设计；D1.4b 须对最小状态、持久化、事件应用和恢复切面进行联合终审，特别验证原生 OMS/position report、费用补齐、资金反映、公开 Core 核验能力。未通过验证维持当前只读执行能力。
 
+### 8.4 原生机制复用及最小持久化边界（D1.4b）
+
+本节静态终审确定以下接口与职责方向；不把尚未通过实收、编译或 Core 运行验证的候选称为冻结接口。与 §7/§8.1–8.3 冲突处以本节明确裁定为准。
+
+**未决提交。** 锁定 [ExecutionClient::retain_unresolved_submissions](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L121-L163) 目标覆盖为 true，与 requires_authoritative_fills=true 一起使用。前者让 LiveNode 自动登记该客户端的未确认提交保留要求；[SubmissionRecoveryPolicy](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/submission.rs#L20-L86) 说明查询预算耗尽后停止自动逐单查询、保留未决状态，后续真实报告仍可解决。不能假设 Core 永远重试或替 Adapter 恢复未知原生关联。已 Accepted/PartiallyFilled 的订单不等于未确认提交；[resolve_missing_order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L3656-L3730) 仍可能在缺失查询预算后推断拒单/撤单。对缺覆盖、错误或不可判定的查询返回错误，不以成功空集暗示确证不存在；但也不能认为返回错误一定抑制所有上游缺失处理，需探针验证。首版对自动 open/position consistency check 优先使用经过证明的配置；未证明安全则限制该轮询能力（公开 open_check_interval_secs/position_check_interval_secs 可选项，见 [LiveExecEngineConfig](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/config.rs#L433-L499)），保留 Adapter 权威查询与恢复，不靠关闭检查假装一致。真实订单闭合仍须权威证据。
+
+**Core 持久化优先。** 标准 Account、Order、Position、事件、订单到客户端/仓位索引由 Nautilus 持有及按宿主配置持久化。使用已有 ClientOrderId、VenueOrderId、TradeId、OrderInitialized.tags 和公开 CacheView 查阅，不能在 Adapter 再维护全量 Core 状态或持久化其镜像。CacheDatabaseAdapter 具备相关 load/add/update 接口，但存在可选数据库与实现差异；[Cache::add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L2475-L2500) 明确一般持久化失败可能仅记录日志。Cache 通用 bytes 存取不是可证明的交易发送前耐久提交，且 Adapter 禁止直接写 Core Cache。因此不能用该接口成功返回充当 durable ACK。先验宿主 Core 持久化/恢复能力；不因 Core 有数据库就假定所有 CTP 原生字段和发送意图都可恢复。
+
+仅对不能从权威查询和已持久化 Core 事实无歧义恢复、且跨进程仍有业务价值的 CTP 数据持久化：
+1. 发送前原生订单/撤单意图、稳定 ClientOrderId 与本地原生键、账户/合约/开平属性及必要命令证据。
+2. 后续确认的原生交易所键关联、真实成交身份及尚未由已验收历史存储覆盖的原生属性/费用证据。
+3. 尚不能由实际完整历史重建的结算/carry 与未决结果所需证据（不预设全量保存每次账户查询和回报）。
+候选为单账户小型 durable journal/store，逻辑接口只需 load/recover、commit_intent、commit_evidence、checkpoint/compact（仅确证不再需要的记录可清理）；不引入通用事件溯源框架。具体存储后端不冻结，优先现有依赖、可证明事务和 durable flush；不能将 SDK flow 目录或 OS buffered write 等同耐久性。持久化失败阻断对应新发送，真实已发生回报不能丢弃；恢复需核对 Core 已应用状态。实际账户稳定 namespace 隔离环境、真实资金账户，禁止两个 writer 同时向同一命令空间分配原生键。若跨进程独占无法证明则首版单实例部署约束。
+
+崩溃切面：提交意图 durable 之前绝不发 SDK；durable 后到原生确定响应之前的进程崩溃一律保守视为可能发送，恢复通过真实键/完整查询证明结果，不能重发。即便记录尚未标记 Sent 也可能在 SDK 返回前崩溃；本地已记录意图不证明报单成功。真实成交回报与 Core 应用分别核验；若先持久化回报后未应用，重放必须能补应用；若 Core 已应用后 Adapter checkpoint 未完成，必须识别已应用内容并不得重复成交。禁止把任意跨系统写入称为原子事务或 exactly-once 传输，目标为可恢复、幂等的业务效果。无可靠负证据时保持未知状态及风险门禁，不靠超时清理。
+
+**最小内存状态。** 保留一个账户 owner；命令关联/未决状态、权威账户/库存观察、未反映的风险以及恢复切面是四类必要事实，而非四个 manager。候选 NativeOrderLink 持有稳定原生键、可选交易所键与 ClientOrderId、不可从 Core/查询恢复的 offset/属性、发送结果证据；不持有通用 FSM、完整 OrderAny、重复 filled_qty/position/available。原生累计量若用于核对可作为原生证据，不能替代 Core 成交量。库存继续用 §7.9 的同桶 quantity/frozen，预留关联实际未决订单，按需派生可平；已证明 Core 资金保护足够时不增加第二套资金预留。恢复状态集中表达当前代及经核验权威切面、正在收集/待应用/已验证的事实；拒绝用多个可互相冲突的 ready bool。revision 只标识可验证事实批次及变更，不是柜台全局序列，不得以本地递增号冒充源端原子性。日切与重连状态变化继续使用真实回报和证据驱动。内部类型与模块按所有权拆分，候选 execution/{session,orders,inventory,reconciliation,history}，持久化放原生关联实际 owner 邻近模块，不建独立全局 services；文件名非冻结要求。
+
+**外部委托与 OMS。** [ExecutionClient::register_external_order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L464-L483) 是官方已提供的外部订单身份回填入口；优先在真实 Core 创建外部订单后以该入口建立 native link，而非 Adapter 自造 EXTERNAL 策略订单。其参数不含 offset/原生本地键，须关联已有权威原始行；并非所有事件应用的 ACK。[LiveExecutionManager::handle_external_order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L4759-L4807) 可按 instrument claim 归属策略，未认领用 EXTERNAL，配置还可过滤。CTP 不按同合约猜测策略；外部 claim 必须显式符合部署意图，不能过滤真实风险。Hedging 优先候选保留多空权利与策略仓位独立，实际聚合 position report 对多策略的收敛仍待证。Core 的 venue_order_ids 历史扩展针对经证明的逻辑订单旧/新 venue IDs，不应将未分配的本地 OrderRef 伪装成真实 VenueOrderId 以使用该钩子。
+
+**费用。** OrderFilled commission=None 仅表达暂缺，不能证明所有 PnL 消费者均正确显示未知；FillReport 仍须明确 Money。锁定 [OrderFillVoided](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/events/order/fill_voided.rs#L33-L79) 表达原成交数量经济效力撤销及相应费用冲回，不是普通手续费补录接口。未发现足以直接用于 CTP 纯手续费修正的公开接口证据，不宣称不存在；不得 void 真成交再重发或复用 TradeId 作为费用更新。首版研究可证明账户/品种/offset/价格量计费规则，区分估算与实收；若费用未知时实时事件可合法交付，保留真实成交及库存并标识费用未决，账户权威余额可独立更新但不冒充每笔交易 PnL 已校正。恢复所需实收费用缺失则保持相关门禁。费用修正消费和历史证据须专项测试，不能以数值零或永久拖延成交替代。
+
+### 8.5 报告收集、Core 应用及放行
+
+锁定 [ExecutionReportTask](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L49-L92) 是原生 owned worker collection + core-thread continuation；公开 generate_*_report_task 适用于单订单、批量订单、成交及持仓报告。其 finish 只有在 worker 正常结束后调用，不能在 collection 访问 live cache，两个阶段均不能应用执行事件。优先使用该入口传递自有查询结果并在宿主只读 CacheView 完成身份/报告核验。实际 native query 仍由单账户 Trader owner 处理，不为每个报告任务开新柜台会话；报告任务等待 request receipt，不持有 cache borrow 跨 await。[ExecutionClientAdapter](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/client.rs#L219-L265) 管理任务占用、结束和取消；finish 不是 Core 对账完成。锁定 generate_mass_status 仍单独 inline lifecycle 路径（[源码](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/client.rs#L568-L584)），不得宣称存在通用 mass report task hook；startup 由客户端异步等待 owner 收集后宿主完成，不等待只有后续 startup 步骤才能完成的事件应用。
+
+[LiveNode startup](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs#L914-L1058) 对 Some(mass) 调用 manager、检查 unresolved_positions 并登记 external orders；Ok(None) 只警告，Err 才返回失败。CTP 需要完整报告的启动失败必须返回 Err，不以 Ok(None) 代表对账成功或真实空账户；确证空账户返回实际完整空 mass。注意 startup reconciliation 可由宿主关闭，TradingReady 不能因此自动成立。在线 Core [position fill reconciliation](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/reconciliation.rs#L430-L485) 已核对 position activity revision 与真实 fill 是否应用，优先权威成交，再考虑 synthetic fallback；利用原生路径，不在 Adapter 复制内部 manager。该检查是 Core 内部机制，不是公开 Adapter completion callback。
+
+原生 ExecutionEventEmitter 优先使用标准事件构造及 try_send/try_emit 返回失败接口，不能用仅 log warning 的发送结果作为交付成功。真正 Core 核验候选：宿主在正常可执行的公开回调/命令入口，通过只读 CacheView 对比当前代的预期证据与已应用标准状态；将核验 receipt 附事实批次传回账户 owner，在实际 SDK 发送前再次校验当前代、原生新增事件和账户风险版本。不能在 worker await 宿主 CacheView，也不能在 startup generate_mass_status 等待 Core 尚未执行的对账。不预设新增 Core callback；若无公开安全的自动 readiness 入口，首版在真实命令入口进行惰性核验并在证明前关闭交易，必要时由部署明确验证/启动限制。惰性核验能否完整涵盖外部归属、Core report filters、缺失订单自动处理、资金事件与仓位应用仍须真实节点探针；不能只检查最后 event_id、数量或 queue ACK。持续一致性检查配置必须保证不产生未经权威证据的补单或终态推断；若 generate_missing_orders=false 同时影响真实外部恢复，则先验证合法恢复路径而非一刀切。配置为宿主公开契约，Adapter 不私自改全局参数影响其他客户端。
+
+| ID | 专项验证 | 预期 |
+|---|---|---|
+| X01 | retain_unresolved_submissions=true；提交查询预算耗尽、迟到真实回报 | 保留未知提交并由真实回报解决；已确认挂单缺失另行验证 |
+| X02 | query error/不完整、成功空、open/position consistency check 与 generate_missing_orders | 不生成无权威证据的终态/成交；真实外部恢复仍可行或明确限制 |
+| X03 | 意图落盘前/后、SDK 调用前/后崩溃；Core 持久化关闭/失败 | 未证意图不发；未知不重发；不以 Cache::add 或 SDK flow 当 durable ACK |
+| X04 | 回报持久化前后、Core 应用前后崩溃，重复真实成交 | 恢复缺失应用且不重复扣库存/成交；冲突可见 |
+| X05 | ExecutionReportTask collection/finish 失败、取消、旧代、并发请求 | owner 唯一，宿主只读核验，无跨线程 Cache 或假 ACK |
+| X06 | startup Some(empty)/None/Err、reconciliation disabled、Core 应用滞后 | 完整空与失败区别；无等待循环，未收敛不交易 |
+| X07 | register_external_order、显式 claim、多策略双向持仓、过滤选项 | 原生身份关联正确、归属可追溯、不漏真实风险 |
+| X08 | None/估算/实收费用，迟到费用与真实 fill void 对照 | 不虚构零手续费、不撤销真实成交冒充费用修正，门禁明确 |
+
+X01–X08 是补充独立验收，未运行。D1.4 静态职责、原生接口选择和最小状态边界审查完成；具体持久化后端、ID 编码、OMS、费用/保证金、柜台查询切面、Core 核验入口及安全配置仍需实证。不得把本节作为生产编码授权。下一阶段 D1.5 聚焦 config/factory、SDK 生命周期与任务、集成验收及全部门禁分层；后续须完成可运行的独立探针与必要实收，再冻结生产实现。
+
 ## 9. SDK、任务及故障边界（D1 待展开）
 
 保留 ctp_api 私有 ABI 封装，验证资源、SPI、flow 目录直到原生 Release 完成的生命周期；原生回调只复制借用字段并交接，禁止外部直接使用 SDK 指针。回调队列有界且溢出可见；丢失数据时按行情连续性或执行就绪语义处理，不静默忽略。查询节流按真实柜台约束确定作用域，未知发送结果转查询而非无条件重试。任务使用 Nautilus 的运行时和时钟，采用可取消、可排空的关闭与重连；异常 Drop、Release 超时、线程创建失败、旧回调迟到等不得导致新旧句柄错误重叠。仅在必要处使用并发同步，避免对每条行情增加阻塞或重复解析。
@@ -641,7 +684,7 @@ T01–T06 为新增独立验收，未运行。现有等待按语义保留或重�
 
 ## 10. 编码阶段与文档维护
 
-D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金（本版第一轮，待权威资金及 Core 风险运行实证）；D1.4：订单/库存与恢复联合设计（本版第一轮，待状态与公开接口终审）；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
+D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金（本版第一轮，待权威资金及 Core 风险运行实证）；D1.4：订单/库存与恢复联合设计（静态最小状态与公开接口审查完成，运行门禁未关闭）；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
 
 每次更新本文件的设计章节及状态、独立验收项、关联源码及问题编号；只保留当前有效目标契约，历史设计用 Git 追溯，原始实验记录不改写。生产代码、Cargo、测试和运行环境未在本文同步时修改。
 
@@ -655,12 +698,12 @@ D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使
 | §4 Config/Factory | 待冻结 | 使用流程、路由、账户绑定 |
 | §5 Market Data | 静态职责与最小状态设计完成 | M01–M14、时间/计数口径、投影政策及具体接口验收 |
 | §6 Calendar/Bar | 静态接口、分窗与结算契约完成 | B01–B15、T01–T04、采样/竞价/收盘与 cutoff 切面实证 |
-| §7 账户/执行 | 账户/路由、命令、身份与库存第一轮设计 | A01–A12、E01–E14、资金/费用/冻结及 OMS 实证 |
-| §8 Recovery | 收敛边界及门禁第一轮设计 | R01–R10、查询切面、持久化及 Core 应用核验 |
+| §7 账户/执行 | 静态职责、命令、身份与库存设计完成 | A01–A12、E01–E14、X01–X08、资金/费用/冻结及 OMS 实证 |
+| §8 Recovery | 静态最小状态、原生接口及收敛边界完成 | R01–R10、X01–X08、查询切面、持久化及 Core 应用核验 |
 | §9 SDK/工程 | 时间/事件原则已确认，其余待冻结 | T01–T06、资源/会话/异常与交付 |
 | §10 实施顺序 | 候选 | D0/D1 终审后确认 |
 
-本版完成 D1.4a 订单身份、实时执行、库存与恢复第一轮设计，并记录 provider/market venue 使用裁定。实际资金、保证金、OMS、费用、查询切面、持久化及 Core 核验仍未冻结；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06、A01–A12、E01–E14、R01–R10 为生产编码放行门禁，未宣称原问题已关闭。下一轮 D1.4b：执行/恢复最小状态及接口联合终审。
+本版完成 D1.4b 执行与恢复静态最小状态和原生接口终审，明确耐久意图、未决提交、报告任务与 Core 应用边界。实际资金、保证金、OMS、费用、查询切面、持久化后端及 Core 核验仍未冻结；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06、A01–A12、E01–E14、R01–R10、X01–X08 为生产编码放行门禁，未宣称原问题已关闭。下一阶段 D1.5：配置、SDK 生命周期、集成验收和最终编码前审查。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
