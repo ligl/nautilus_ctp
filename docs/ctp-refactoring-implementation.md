@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V1b（本地多市场资金验证结果、探针修正与资金放行约束）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V1c（多账户隔离、查询路由及账户归属验证候选）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -814,6 +814,32 @@ inferred fill 日志复核：[handle_external_order](https://github.com/nautechs
 
 **资金裁定（依据实际 Core 反例）**：统一账户路由无需修改 Core；继续复用 reported account 及原生 reservation，但不能依赖其单独保证 CTP 的实际发送安全。首次支持增险执行时，必须具有真实资金反映证据，或在唯一账户 owner 的 SDK 发送边界保持保守的未反映风险门禁。优先采用一个尚未证实资金影响的增险意图时不允许下一增险请求实际发出；若拒绝后续命令，使用合法标准拒绝事件；不能通过延迟 Accepted、虚构 AccountState/free 或固定 sleep 将 Core 状态假装同步。权威资金查询时序/因果边界以及拒绝、撤单、部分成交、外部活动仍需 V3/V4 验证；不能只比较余额或本地 revision。未证明时保持门禁，不预设全量通用资金管理器。A09 风险事实已确认，不等于修复完成；AC-01 等原审查问题未关闭。
 
+### 10.1.4 V1c 多账户路由与隔离（候选，未复编译）
+
+锁定 [LiveNodeBuilder](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/builder.rs#L720-L783) 对多个同 provider venue 客户端要求显式 provider route 或 default；[register_venue_routing](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L618-L640) 不允许同 venue 重复指向不同客户端。[find_client_for_command](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L2431-L2498) 优先已注册的显式 ClientId，其次账户 issuer 对应 client/route，再 instrument venue，最后 default；同 issuer 多账户不能靠 account_id 单独路由。RiskEngine 对已有 order.account_id 优先，对未绑定订单按显式 client/venue route/default 选资金，[Cache::account_for_venue](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L7794-L7823) 在 issuer 多账户时返回 None。不得为使 issuer 单值而制造虚拟资金账户。
+
+据此裁定多账户部署：保留统一 CTP provider 及不同真实 AccountId/ClientId；明确默认路线唯一或显式 provider route，其他真实账户使用明确 ClientId。对所有 SDK 命令，尤其 QueryAccount、QueryOrder、CancelOrder、批量命令，核验账户、原生关联、命令目标与客户端一致，错配拒绝、不改投；查询错误不能伪装空结果。不要假设 Core 已完成所有归属校验（handle_query_account/cancel_order 只是调用选定 client，见 engine/mod.rs 2846–2863、3039–3062）。MassStatus 源验证亦有兼容性 warning 路径，Adapter 必须先验证实际账户与原生身份（§8）。明确 ClientId 是多账户调用方契约，不新增通用 Router。
+
+在已本地编译成功的 provider-account binary 基础上新增三场景。两个不同账户均为 CTP issuer，支持相同 SHFE/DCE；A 有显式 market routes 及 default，B 不重复注册 venue。A 60手、账户权威 free 更新为40000，B 对同一 I1.SHFE 显式选择其 ClientId 再提交60手。每场景真实 Core 路由、账户资金与状态以 Cache/trace 观测；人工执行端只记录命令和注入事实，非实际柜台。
+
+| 用例 | 独立预期 |
+|---|---|
+| two-accounts | B 有独立100000可用，A 的60000占用不影响 B；两单分别绑定真实账户与 client；仅指定 B AccountId 的查询落到 A 时被拒绝，显式 B ClientId 的查询进入正确人工 transport |
+| two-accounts-low | B 独立40000资金，同样60手订单被真实 RiskEngine 资金不足拒绝，不到 transport；A 的余额不能借给 B；查询同上 |
+| ambiguous-accounts | 同 provider 多客户端、无 provider route/default，builder 因明确 CTP 歧义错误拒绝，不启动 |
+
+C04、A02/A03 部分验收，拒绝错误查询的 guard 仅是独立探针示范，不是生产实现。实际 cancel/list/query_order 路由、同 native ID 跨账户恢复冲突、其他 Adapter 共存、C05/C06 额外合约与应用核验仍待验证。新代码未编译/运行；此前 V1b 修正未复验，V0 SDK 门禁未关闭。为减少本地往返，统一执行本 binary 的八场景并保留每个 JSON、实际 exit status（不能只看末项），在具备本地环境时再执行：
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin provider-account
+mkdir -p target/validation/provider-account
+for case in route inflight accepted-stale accepted-reflected equity two-accounts two-accounts-low ambiguous-accounts; do
+  target/debug/provider-account "$case" "target/validation/provider-account/$case.json"
+  printf '%s exit=%s\n' "$case" "$?"
+done
+```
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -843,7 +869,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c 已增加三个多账户/路由用例，未编译运行（§10.1.4）；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

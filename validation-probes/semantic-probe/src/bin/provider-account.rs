@@ -6,7 +6,7 @@ use nautilus_common::{
     actor::DataActor, cache::CacheView, clients::{DataClient, ExecutionClient},
     clock::Clock, enums::Environment, factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{get_data_event_sender, get_exec_event_sender},
-    messages::{DataEvent, ExecutionEvent, execution::SubmitOrder},
+    messages::{DataEvent, ExecutionEvent, execution::{QueryAccount, SubmitOrder}},
     msgbus::{self, MessagingSwitchboard},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -29,6 +29,8 @@ use std::{any::Any, cell::{Cell, RefCell}, rc::Rc, time::Duration};
 
 fn account() -> AccountId { AccountId::from("CTP-PROBE") }
 fn client() -> ClientId { ClientId::from("CTP-PROBE-EXEC") }
+fn other_account() -> AccountId { AccountId::from("CTP-OTHER") }
+fn other_client() -> ClientId { ClientId::from("CTP-OTHER-EXEC") }
 fn provider() -> Venue { Venue::from("CTP") }
 fn instrument(second: bool) -> InstrumentId {
     InstrumentId::from(if second { "I2.DCE" } else { "I1.SHFE" })
@@ -40,9 +42,12 @@ fn money(value: i64) -> Money {
     Money::from_decimal(Decimal::from(value), Currency::CNY()).unwrap()
 }
 fn account_event(free: i64, ts: UnixNanos) -> Result<AccountState> {
+    balance_event(account(), 100000, free, ts)
+}
+fn balance_event(id: AccountId, total: i64, free: i64, ts: UnixNanos) -> Result<AccountState> {
     Ok(AccountState::new(
-        account(), AccountType::Margin,
-        vec![AccountBalance::new_checked(money(100000), money(100000-free), money(free))?],
+        id, AccountType::Margin,
+        vec![AccountBalance::new_checked(money(total), money(total-free), money(free))?],
         vec![], true, UUID4::new(), ts, ts, Some(Currency::CNY()),
     ))
 }
@@ -91,13 +96,16 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts }
 impl Case {
+    fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
     fn parse(s: &str) -> Result<Self> {
         match s {
             "route" => Ok(Self::Route), "inflight" => Ok(Self::Inflight),
             "accepted-stale" => Ok(Self::AcceptedStale),
             "accepted-reflected" => Ok(Self::AcceptedReflected), "equity" => Ok(Self::Equity),
+            "two-accounts" => Ok(Self::TwoAccounts), "two-accounts-low" => Ok(Self::TwoAccountsLow),
+            "ambiguous-accounts" => Ok(Self::AmbiguousAccounts),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -139,9 +147,9 @@ impl ClientConfig for Config {
     fn as_any(&self) -> &dyn Any { self }
 }
 #[derive(Debug)]
-struct Factory(Rc<Shared>);
+struct Factory(Rc<Shared>, bool);
 struct Md { connected: bool, clock: Rc<RefCell<dyn Clock>> }
-struct Exec { connected: bool, shared: Rc<Shared>, cache: CacheView, clock: Rc<RefCell<dyn Clock>> }
+struct Exec { connected: bool, shared: Rc<Shared>, cache: CacheView, clock: Rc<RefCell<dyn Clock>>, other: bool }
 impl DataClientFactory for Factory {
     fn create(&self, _: &str, _: &dyn ClientConfig, _: CacheView, clock: Rc<RefCell<dyn Clock>>) -> Result<Box<dyn DataClient>> {
         Ok(Box::new(Md { connected:false, clock }))
@@ -151,9 +159,9 @@ impl DataClientFactory for Factory {
 }
 impl ExecutionClientFactory for Factory {
     fn create(&self, _: TraderId, _: &str, _: &dyn ClientConfig, cache: CacheView, clock: Rc<RefCell<dyn Clock>>) -> Result<Box<dyn ExecutionClient>> {
-        Ok(Box::new(Exec { connected:false, shared:self.0.clone(), cache, clock }))
+        Ok(Box::new(Exec { connected:false, shared:self.0.clone(), cache, clock, other:self.1 }))
     }
-    fn name(&self) -> &str { "CTP-PROBE-EXEC" }
+    fn name(&self) -> &str { if self.1 { "CTP-OTHER-EXEC" } else { "CTP-PROBE-EXEC" } }
     fn config_type(&self) -> &str { "Config" }
 }
 #[async_trait(?Send)]
@@ -183,14 +191,14 @@ impl DataClient for Md {
 }
 #[async_trait(?Send)]
 impl ExecutionClient for Exec {
-    fn client_id(&self) -> ClientId { client() }
-    fn account_id(&self) -> AccountId { account() }
+    fn client_id(&self) -> ClientId { if self.other { other_client() } else { client() } }
+    fn account_id(&self) -> AccountId { if self.other { other_account() } else { account() } }
     fn venue(&self) -> Venue { provider() }
     fn oms_type(&self) -> OmsType { OmsType::Hedging }
     fn handles_order_venue(&self, venue: Venue) -> bool {
         venue == Venue::from("SHFE") || venue == Venue::from("DCE")
     }
-    fn get_account(&self) -> Option<AccountAny> { self.cache.borrow().account_owned(&account()) }
+    fn get_account(&self) -> Option<AccountAny> { self.cache.borrow().account_owned(&self.account_id()) }
     fn is_connected(&self) -> bool { self.connected }
     fn requires_authoritative_fills(&self) -> bool { true }
     fn retain_unresolved_submissions(&self) -> bool { true }
@@ -200,28 +208,42 @@ impl ExecutionClient for Exec {
     fn start(&mut self) -> Result<()> { Ok(()) }
     fn stop(&mut self) -> Result<()> { Ok(()) }
     async fn connect(&mut self) -> Result<()> {
-        let e=account_event(100000,self.clock.borrow().timestamp_ns())?;
+        let total=if self.other && self.shared.case==Case::TwoAccountsLow {40000} else {100000};
+        let e=balance_event(self.account_id(),total,total,self.clock.borrow().timestamp_ns())?;
         msgbus::send_account_state(MessagingSwitchboard::portfolio_update_account(), &e);
         self.connected=true; Ok(())
     }
     async fn disconnect(&mut self) -> Result<()> { self.connected=false; Ok(()) }
     async fn generate_mass_status(&self, _: Option<u64>) -> Result<Option<ExecutionMassStatus>> {
         self.shared.mass_calls.set(self.shared.mass_calls.get()+1);
-        Ok(Some(mass(self.shared.case, self.clock.borrow().timestamp_ns())))
+        let ts=self.clock.borrow().timestamp_ns();
+        Ok(Some(if self.other { ExecutionMassStatus::new(self.client_id(),self.account_id(),provider(),ts,None) } else { mass(self.shared.case,ts) }))
+    }
+    fn query_account(&self, cmd: QueryAccount) -> Result<()> {
+        let valid=cmd.account_id==self.account_id();
+        self.shared.log("query_route",json!({"requested":cmd.account_id,"client":self.client_id(),"account":self.account_id(),"admitted":valid}));
+        // The probe records the Core route, then refuses wrong-account transport.
+        // It does not simulate a successful query for an unrelated account.
+        ensure!(valid,"wrong-account query refused before native transport");
+        Ok(())
     }
     fn submit_order(&self, cmd: SubmitOrder) -> Result<()> {
         ensure!(self.shared.case != Case::Equity, "equity case must not submit any order");
         let second=cmd.client_order_id==order_id(true);
-        ensure!(cmd.client_order_id==order_id(second) && cmd.instrument_id==instrument(second),"unexpected command identity");
-        self.shared.log("transport",json!({"id":cmd.client_order_id,"instrument":cmd.instrument_id,"client":client(),"account":account()}));
+        ensure!(cmd.client_order_id==order_id(second) && cmd.instrument_id==instrument(second && !self.shared.case.two_accounts()),"unexpected command identity");
+        if self.shared.case.two_accounts() && self.other!=second {
+            self.shared.fail("submit routed to wrong account");
+            bail!("submit routed to wrong account");
+        }
+        self.shared.log("transport",json!({"id":cmd.client_order_id,"instrument":cmd.instrument_id,"client":self.client_id(),"account":self.account_id()}));
         let ts=self.clock.borrow().timestamp_ns();
         let send=|event| get_exec_event_sender().send(ExecutionEvent::Order(event)).map_err(|_| anyhow::anyhow!("execution receiver closed"));
-        send(OrderEventAny::Submitted(OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,account(),UUID4::new(),ts,ts)))?;
+        send(OrderEventAny::Submitted(OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,self.account_id(),UUID4::new(),ts,ts)))?;
         if !second && self.shared.case==Case::Inflight { return Ok(()); }
-        if !second && self.shared.case==Case::AcceptedReflected {
+        if !second && (self.shared.case==Case::AcceptedReflected || self.shared.case.two_accounts()) {
             get_exec_event_sender().send(ExecutionEvent::Account(account_event(40000,ts)?)).map_err(|_| anyhow::anyhow!("account receiver closed"))?;
         }
-        send(OrderEventAny::Accepted(OrderAccepted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,VenueOrderId::from(cmd.client_order_id.as_str()),account(),UUID4::new(),ts,ts,false)))
+        send(OrderEventAny::Accepted(OrderAccepted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,VenueOrderId::from(cmd.client_order_id.as_str()),self.account_id(),UUID4::new(),ts,ts,false)))
     }
 }
 #[derive(Debug)]
@@ -230,16 +252,18 @@ impl Probe {
     fn submit(&mut self, second: bool) -> Result<()> {
         let qty=if second && self.shared.case==Case::Route { "30" } else { "60" };
         let order=self.order().limit(
-            instrument(second),OrderSide::Buy,Quantity::from(qty),Price::from("1000"),
+            instrument(second && !self.shared.case.two_accounts()),OrderSide::Buy,Quantity::from(qty),Price::from("1000"),
             Some(TimeInForce::Day),None,None,Some(false),None,None,None,None,None,None,None,Some(order_id(second)),
         );
-        // Deliberately omit client_id: venue routing must resolve the provider.
-        self.submit_order(order,None,None,None)
+        // In two-account cases, A uses the default route; B explicitly selects its own account client.
+        let selected=if second && self.shared.case.two_accounts() {Some(other_client())} else {None};
+        self.submit_order(order,None,selected,None)
     }
     fn next(&mut self) {
         if self.shared.second_started.replace(true) { return; }
         // Snapshot actually visible to Core at the trigger; do not infer it from elapsed time.
-        let free=self.cache().account(&account())
+        let target=if self.shared.case.two_accounts() {other_account()} else {account()};
+        let free=self.cache().account(&target)
             .and_then(|a| a.balance_free(Some(Currency::CNY())))
             .map(|m|m.as_decimal().to_string());
         *self.shared.trigger_free.borrow_mut()=free;
@@ -253,6 +277,10 @@ impl DataActor for Probe {
             self.shared.stop();
             Ok(())
         } else {
+            if self.shared.case.two_accounts() {
+                self.query_account(other_account(),None,None)?;
+                self.query_account(other_account(),Some(other_client()),None)?;
+            }
             self.submit(false)
         }
     }
@@ -280,7 +308,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -297,10 +325,32 @@ async fn main() -> Result<()> {
     config.exec_engine.load_cache=false;
     config.exec_engine.reconciliation_startup_delay_secs=0.0;
     let routing=RoutingConfig{venues:Some(vec!["SHFE".into(),"DCE".into()]),..Default::default()};
-    let mut node=LiveNodeBuilder::from_config(config)?.with_name(&label)
-        .add_data_client_with_routing(None,Box::new(Factory(shared.clone())),Box::new(Config),routing.clone())?
-        .add_exec_client_with_routing(None,Box::new(Factory(shared.clone())),Box::new(Config),routing)?
-        .build()?;
+    let exec_routing=RoutingConfig{
+        default:case.two_accounts() && case!=Case::AmbiguousAccounts,
+        ..routing.clone()
+    };
+    let mut builder=LiveNodeBuilder::from_config(config)?.with_name(&label)
+        .add_data_client_with_routing(None,Box::new(Factory(shared.clone(),false)),Box::new(Config),routing)?
+        .add_exec_client_with_routing(None,Box::new(Factory(shared.clone(),false)),Box::new(Config),exec_routing)?;
+    if case.two_accounts() {
+        builder=builder.add_exec_client_with_routing(
+            None,Box::new(Factory(shared.clone(),true)),Box::new(Config),RoutingConfig::default(),
+        )?;
+    }
+    let built=builder.build();
+    if case==Case::AmbiguousAccounts {
+        let error=match built {
+            Ok(mut node) => {node.dispose(); None},
+            Err(e)=>Some(e.to_string()),
+        };
+        let passed=error.as_deref().is_some_and(|e|e.contains("Multiple execution clients for venue CTP"));
+        let verdict=if passed {"PASS_AMBIGUOUS_PROVIDER_REJECTED"} else {"AMBIGUOUS_PROVIDER_NOT_PROVED"};
+        std::fs::write(output,serde_json::to_vec_pretty(&json!({"synthetic":true,"case":label,"verdict":verdict,"error":error}))?)?;
+        println!("{verdict}");
+        ensure!(passed,"ambiguous provider route not rejected for expected reason");
+        return Ok(());
+    }
+    let mut node=built?;
     *shared.handle.borrow_mut()=Some(node.handle());
     node.add_strategy(Probe {core:StrategyCore::new(StrategyConfig {strategy_id:Some("Probe-001".into()),oms_type:Some(OmsType::Hedging),..Default::default()}),shared:shared.clone()})?;
     let run=tokio::time::timeout(Duration::from_secs(20),node.run_with_mode(NodeRunMode::Hosted)).await;
@@ -312,7 +362,56 @@ async fn main() -> Result<()> {
     let first_status=cached.order(&order_id(false)).map(|o|o.status());
     let second_status=cached.order(&order_id(true)).map(|o|o.status());
     let orders:Vec<_>=cached.orders(None,None,None,Some(&account()),None).iter().map(|o|json!({"id":o.client_order_id(),"status":o.status(),"account":o.account_id(),"instrument":o.instrument_id()})).collect();
+    let other_a=cached.account_owned(&other_account());
+    let other_binding=cached.account_id_for_client(&other_client()).copied();
+    let issuer_ambiguous=cached.account_for_venue(&provider()).is_none();
+    let order_a_account=cached.order(&order_id(false)).and_then(|o|o.account_id());
+    let order_b_account=cached.order(&order_id(true)).and_then(|o|o.account_id());
+    let order_b_client=cached.client_id(&order_id(true)).copied();
     drop(cached);
+    if case.two_accounts() {
+        let trace=shared.trace.borrow().clone();
+        let transports:Vec<_>=trace.iter().filter(|x|x["kind"]=="transport").map(|x|x["value"].clone()).collect();
+        let queries:Vec<_>=trace.iter().filter(|x|x["kind"]=="query_route").map(|x|x["value"].clone()).collect();
+        let expected_a=json!({"id":order_id(false),"instrument":instrument(false),"client":client(),"account":account()});
+        let expected_b=json!({"id":order_id(true),"instrument":instrument(false),"client":other_client(),"account":other_account()});
+        let expected_queries=vec![
+            json!({"requested":other_account(),"client":client(),"account":account(),"admitted":false}),
+            json!({"requested":other_account(),"client":other_client(),"account":other_account(),"admitted":true}),
+        ];
+        let free=|a:&Option<AccountAny>|a.as_ref().and_then(|a|a.balance_free(Some(Currency::CNY()))).map(|m|m.as_decimal());
+        let expected_b_free=if case==Case::TwoAccountsLow {40000} else {100000};
+        let observed_free=shared.trigger_free.borrow().clone();
+        let common=matches!(&run,Ok(Ok(()))) && shared.failure.borrow().is_none()
+            && shared.mass_calls.get()==2 && binding==Some(account()) && other_binding==Some(other_account())
+            && routes==[Some(client()),Some(client())] && issuer_ambiguous
+            && first_status==Some(OrderStatus::Accepted) && order_a_account==Some(account())
+            && a.as_ref().is_some_and(|a|!a.calculated_account_state())
+            && other_a.as_ref().is_some_and(|a|!a.calculated_account_state())
+            && free(&a)==Some(Decimal::from(40000)) && free(&other_a)==Some(Decimal::from(expected_b_free))
+            && observed_free.as_ref().and_then(|s|s.parse::<Decimal>().ok())==Some(Decimal::from(expected_b_free))
+            && queries==expected_queries;
+        let expected_denial=trace.iter().any(|entry|entry["kind"]=="denied"
+            && entry["value"]["client_order_id"]==json!(order_id(true))
+            && entry["value"]["reason"].as_str().is_some_and(|r|r.starts_with("INITIAL_MARGIN_EXCEEDS_FREE_BALANCE:") || r.starts_with("CUMULATIVE_INITIAL_MARGIN_EXCEEDS_FREE_BALANCE:")));
+        let passed=common && if case==Case::TwoAccountsLow {
+            transports==vec![expected_a] && second_status==Some(OrderStatus::Denied) && expected_denial
+        } else {
+            transports==vec![expected_a,expected_b] && second_status==Some(OrderStatus::Accepted)
+                && order_b_account==Some(other_account()) && order_b_client==Some(other_client())
+        };
+        let verdict=if passed {"PASS_ACCOUNT_ISOLATION_AND_QUERY_ROUTING"} else {"ACCOUNT_ISOLATION_NOT_PROVED"};
+        let result=json!({"synthetic":true,"case":label,"verdict":verdict,"run":format!("{run:?}"),"failure":shared.failure.borrow().clone(),
+            "common":common,"routes":routes,"account_binding":binding,"other_binding":other_binding,"issuer_ambiguous":issuer_ambiguous,
+            "first_status":first_status,"second_status":second_status,"order_a_account":order_a_account,"order_b_account":order_b_account,
+            "order_b_client":order_b_client,"a_free":free(&a),"b_free":free(&other_a),"trigger_free":observed_free,
+            "queries":queries,"transports":transports,"trace":trace});
+        node.dispose();
+        std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        println!("{verdict}");
+        ensure!(passed,"account isolation or routing not proved; inspect result");
+        return Ok(());
+    }
     if case == Case::Equity {
         let cache = cache.borrow();
         let positions = cache.positions_open(None,None,None,Some(&account()),None);
