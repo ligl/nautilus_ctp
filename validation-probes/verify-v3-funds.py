@@ -43,7 +43,39 @@ def observe(events):
         "fee_estimate": {"status": "INCOMPLETE"},
         "valuation_basis": "UNPROVEN", "atomic_snapshot": "UNPROVEN",
     }
+    settlement_keys = ("PreBalance", "Deposit", "Withdraw", "CloseProfit", "CashIn")
+    if all(k in a for k in settlement_keys):
+        pre, dep, wd, close, cash = (amount(a, k) for k in settlement_keys)
+        out["simple_equity_residual"] = b - (pre + dep - wd + close + u - observed_fee + cash)
     instruments, rates, trades = rows("instrument"), rows("commission_rate"), rows("trade")
+    params, margin_rates = rows("broker_trading_params"), rows("margin_rate")
+    out["margin"]["rate_estimate"] = {"status": "INCOMPLETE"}
+    if len(instruments) == len(params) == len(margin_rates) == 1 and positions:
+        instrument, param, rate = instruments[0], params[0], margin_rates[0]
+        key = tuple(instrument.get(k) for k in ("ExchangeID", "InstrumentID"))
+        # Open-price, absolute speculative rate only. Not an exchange margin model.
+        if (all(key) and tuple(rate.get(k) for k in ("ExchangeID", "InstrumentID")) == key
+                and param.get("CurrencyID") in ("CNY", "RMB")
+                and param.get("MarginPriceType") == "4" and rate.get("IsRelative") == 0
+                and rate.get("HedgeFlag") == "1"
+                and all(tuple(p.get(k) for k in ("ExchangeID", "InstrumentID")) == key
+                        and p.get("HedgeFlag") == "1" and p.get("PosiDirection") in ("2", "3")
+                        and p.get("InvestUnitID") == rate.get("InvestUnitID") for p in positions)):
+            estimates = []
+            for p in positions:
+                side = "Long" if p["PosiDirection"] == "2" else "Short"
+                cost, qty = amount(p, "OpenCost"), amount(p, "Position")
+                money, volume = amount(rate, side + "MarginRatioByMoney"), amount(rate, side + "MarginRatioByVolume")
+                if min(cost, qty, money, volume) < 0:
+                    break
+                estimates.append(cost * money + qty * volume)
+            else:
+                estimate = sum(estimates, Decimal(0))
+                out["margin"]["rate_estimate"] = {
+                    "status": "CANDIDATE_ONLY", "unrounded": estimate,
+                    "minus_account_curr_margin": estimate - margin,
+                    "rate_scope_and_effective_time": "UNPROVEN",
+                }
     # A deliberately narrow, single-contract estimate. No inference of rate
     # validity, investor scope, ambiguous close offsets or missing trades.
     if len(instruments) != 1 or len(rates) != 1 or not trades:
@@ -127,7 +159,7 @@ def main():
         if structure["status"] != "REJECTED":
             output["observations"] = observe(events)
         print(json.dumps(output, indent=2, default=str))
-        return 1 if structure["status"] == "REJECTED" else 0
+        return {"REJECTED": 1, "INCOMPLETE": 2, "MATCHED": 0}[structure["status"]]
 
 
 if __name__ == "__main__":
