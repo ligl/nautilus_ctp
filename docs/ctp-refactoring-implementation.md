@@ -952,13 +952,13 @@ Rust 回调修改、Python 合成断言及真实 SDK 采集均尚未运行；不
 
 本地沿用 tts-probe README 的既有 --working-close-query-retry / --working-close-fill-retry 验证路径与安全门禁（仅明确允许的模拟订单）；预期第一批 base=130 的原生竞态被拒绝、第二批 base=140 满足既有库存/订单/成交与 execution revision 断言，并保留新切面记录。若新旧连接回报混杂，按实际 source 核验，不用 sleep 证明应用完成。既有查询节流与 checkpoint 等待机制本轮未改。Rust/SDK/合成测试均未运行；R01/R02/R03/R04/R09 等验收未关闭。后续准备 V3d 资金及费率证据断言。
 
-### 10.1.13 V3d 资金、保证金与手续费复算（合成自检通过，实收未运行）
+### 10.1.13 V3d 资金、保证金与手续费复算（自检及实收未核验）
 
 复用既有 funds-fees Core 消费探针、tts-probe 原生采集和 V3b 只读核验；新增 [verify-v3-funds.py](../validation-probes/verify-v3-funds.py)（f725a4d90e98fa9a4ca6b42f5017e9cbdd02ab93、2d658cea96d29f65c4c9cdb66b3c7c0b3d112974、40b918c4be34ccb7214548cfec6a5635df6e0cb2、0034cbba2136a6e98d83850f7af629c188fa25eb）。只处理新采集单 primary Trader 只读会话，复查可选 instrument/fee/margin/params 查询请求与终止序列；Decimal 保留原始数值（128 位计算精度，非有限值及绝对值达到 1e30 的观测不接受，此为探针输入范围而非生产资金限额）。输出原始文件 SHA-256，不输出账号或原始行。
 
 独立输出 (1) 旧 Balance−PositionProfit 候选 total/free/locked 与旧 parse 拒绝条件；(2) 简化权益、Available 相对保证金及冻结残差，不假定字段穷尽或可用口径已证；(3) CurrMargin 与 UseMargin 合计、仅限单合约投机、绝对费率、开仓价保证金口径的候选复算，不推导组合优惠；(4) 单合约当日成交按额/按手费率的未取分累计、累计后取分、逐笔取分后累计与账户手续费差额。重复成交号、模糊 Close=1、非支持 offset、缺费率或多合约不进行该手续费复算，不能用估算替代逐笔权威金额。费率生效时点、投资者范围、原始查询切面、结算与 Portfolio 估值基准仍 UNPROVEN；即使残差为零也不认定公式通过。脚本退出码沿用结构核验（0/1/2），不代表资金公式通过，projection_proven 固定 false。
 
-本轮容器 Python 可用，GitHub raw DNS 不可用；将通过 GitHub API 读取的源码复制至 /tmp 后以 git hash-object 核对与 0034cbb 的 blob 1090b6c0bf72c2c372a5a00282564fbaf745dd5a 完全一致，实际执行 --self-test 通过（负 locked、两种取分差、模糊 offset、重复成交、开仓价保证金、相对费率不支持及 NaN 拒绝）。这是合成算术自检，未执行 SDK、Rust 或真实文件联合验证。
+前次记录声称 Python 合成自检已通过，但当前可追溯的执行记录仅能确认 GitHub 源码读取和提交，无法确认容器复制、blob 核验或自检实际执行。撤销该 PASS，合成自检及实收均记为 NOT_RUN/未核验。Python 脚本为临时离线算术候选，不满足项目以 Rust 及 Nautilus 原生领域类型进行专项验证的目标，待迁移后再确定正式验收入口。
 
 本地按 README 的只读采集方式设置 CTP_CAPTURE_POSITION_DETAIL=1、CTP_CAPTURE_MARGIN_RATE=1、CTP_CAPTURE_TRADING_PARAMS=1、CTP_CAPTURE_FEE_RATE=1 及实际合约（TTS 使用 CTP_TTS_INSTRUMENT，SimNow 按 README），使用新 run，不触发报单：
 
