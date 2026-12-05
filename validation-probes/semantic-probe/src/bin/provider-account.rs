@@ -843,3 +843,99 @@ async fn main() -> Result<()> {
     ensure!(!matches!(verdict,"HARNESS_FAILURE"|"UNEXPECTED_OUTCOME"),"{verdict}");
     Ok(())
 }
+
+
+#[cfg(test)]
+mod report_task_boundary_tests {
+    use super::*;
+    use nautilus_common::clients::ExecutionReportTask;
+    use std::thread;
+    use tokio::sync::oneshot;
+
+    #[tokio::test(flavor="current_thread")]
+    async fn worker_collection_is_not_host_application() {
+        let host=thread::current().id();
+        let observed=Rc::new(Cell::new(false));
+        let receipt=observed.clone();
+        let task=ExecutionReportTask::new(async {Ok(thread::current().id())},move |worker| {
+            ensure!(thread::current().id()==host && worker!=host,"worker/host boundary not preserved");
+            receipt.set(true);
+            Ok(17u64)
+        });
+        let ExecutionReportTask {collection,finish}=task;
+        thread::spawn(move || tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(collection))
+            .join().unwrap();
+        assert!(!observed.get(),"collection completion is not continuation");
+        assert_eq!(finish().unwrap(),17);
+        assert!(observed.get());
+    }
+
+    #[tokio::test(flavor="current_thread")]
+    async fn failed_or_unfinished_collection_never_finalizes() {
+        let observed=Rc::new(Cell::new(false));
+        let called=observed.clone();
+        let task=ExecutionReportTask::new(async {anyhow::bail!("COLLECTION_FAILED")},move |_:u64| {
+            called.set(true);Ok(())
+        });
+        let ExecutionReportTask {collection,finish}=task;
+        collection.await;
+        assert!(finish().unwrap_err().to_string().contains("COLLECTION_FAILED"));
+        assert!(!observed.get());
+
+        let called=observed.clone();
+        let task=ExecutionReportTask::new(async {Ok(1u64)},move |_|{called.set(true);Ok(())});
+        let ExecutionReportTask {collection,finish}=task;
+        assert!(finish().is_err());
+        drop(collection);
+        assert!(!observed.get());
+    }
+
+    #[tokio::test(flavor="current_thread")]
+    async fn canceled_collection_never_finalizes() {
+        let observed=Rc::new(Cell::new(false));
+        let called=observed.clone();
+        let (entered,entry)=oneshot::channel();
+        let task=ExecutionReportTask::new(async move {
+            let _=entered.send(());
+            std::future::pending::<anyhow::Result<u64>>().await
+        },move |_|{called.set(true);Ok(())});
+        let ExecutionReportTask {collection,finish}=task;
+        let worker=tokio::spawn(collection);
+        entry.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        // Deliberately attempt native finish after cancellation to test protection.
+        // The LiveNode facade does not invoke it on canceled collection.
+        assert!(finish().is_err());
+        assert!(!observed.get());
+    }
+
+    #[tokio::test(flavor="current_thread")]
+    async fn old_generation_or_revision_rejected_by_host_continuation() {
+        for now in [(2,1),(1,2),(1,1)] {
+            let current=Rc::new(Cell::new((1u64,1u64)));
+            let version=current.clone();
+            let task=ExecutionReportTask::new(async {Ok(((1u64,1u64),42u64))},move |(captured,data)| {
+                ensure!(version.get()==captured,"STALE_REPORT_COLLECTION");
+                Ok(data)
+            });
+            let ExecutionReportTask {collection,finish}=task;
+            collection.await;
+            current.set(now);
+            let outcome=finish();
+            if now==(1,1) {assert_eq!(outcome.unwrap(),42);}
+            else {assert!(outcome.unwrap_err().to_string().contains("STALE_REPORT_COLLECTION"));}
+        }
+    }
+
+    #[tokio::test(flavor="current_thread")]
+    async fn dropping_completed_task_does_not_run_continuation() {
+        let observed=Rc::new(Cell::new(false));
+        let called=observed.clone();
+        let task=ExecutionReportTask::new(async {Ok(1u64)},move |_|{called.set(true);Ok(())});
+        let ExecutionReportTask {collection,finish}=task;
+        collection.await;
+        drop(finish);
+        assert!(!observed.get());
+    }
+}
