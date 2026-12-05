@@ -1050,6 +1050,8 @@ Rust 编译、真实 LiveNode 及 SDK 均 NOT_RUN；无新依赖、生产代码�
 
 提交 a5f186a59386c2d9cc55ae9c99fae78366d1bc36 增加 5 项 Rust 单元测试，直接调用原生 [ExecutionReportTask::new](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L49-L92)，核对异线程 owned collection / 宿主 finish、collection 错误、未完成、取消、丢弃已完成 continuation 及旧代/版本 finish 拒绝。不在 worker 访问 Cache，不应用事件；人工版本核验不等于原生 facade 已验证全部并发。锁定 LiveExecutionClient 的 reserve_report_task/cancel_report_task 为 crate-private（crates/live/src/execution/client.rs），本轮没有绕开可见性、没有修改 Core；实际宿主 facade 并发/取消/instrument flush 需真实节点后续实测。X05/X07/R07/R08/S04/S05 仍待验。
 
+额外提交 e293f2e147f974f30ba77849fd1ddeb0d085a5a6 直接验证公开 ExecutionEventEmitter::try_send_account_state：未初始化 sender、receiver 已关闭均须返回错误；替换 sender 后旧 emitter clone 应可将事件交付新队列，核验账户身份与单次接收。仅使用原生公开 emitter 与 Tokio channel，不访问 Core，成功接收不是应用 ACK；未执行真实 SDK 回调拥塞/丢失/关闭竞争。S05 仍待验。
+
 ### 10.1.20 V4 收敛与统一本地复验（准备已提交，验收未通过）
 
 V4a–V4e 新增代码全部按 Rust 现有探针路径组织。本轮可追溯工具环境检查无 rustc/cargo；新 Rust 二进制及单元测试均 NOT_RUN。所有预期必须由本地真实执行核对，不允许从静态源码推导 PASS。V4 继续受 V0/V1/V3 前置约束，未开放生产编码。下列是分批复验入口，不自动执行原生交易实验。
@@ -1064,7 +1066,7 @@ V4a–V4e 新增代码全部按 Rust 现有探针路径组织。本轮可追溯�
 | R08 / X05 | V4e 人工代次/版本 gate 及原生 task 单测 | 宿主 facade 并发/取消、真实 owner 异步交付和当前代二次检查 |
 | X02 / X06 | V1 mass-none、late-definition；V4b 对照 | 成功空/错误/缺失和过滤配置完整真实回归 |
 | X03 | V4a 七崩溃切面及三个异常；历史真实027/028 | 新 probe 执行，真实 SDK 前后故障、存储断电/写入失败 |
-| T05 / S04–S05 | V0资源约束、V2分发边界、V4c/e | SDK Release 及线程启动失败、队列溢出/关闭/发送失败实测 |
+| T05 / S04–S05 | V0资源约束、V2分发边界、V4c/e、原生 emitter 失败单测 | SDK Release 及线程启动失败、实际队列溢出/关闭竞争/发送失败传播实测 |
 | S06–S07 | V3c/e、021；QUICK/RESTART 样本比较 | 实际 SDK 各 profile 流控、回放覆盖、RESUME 与持久 flow 验证 |
 
 本地统一运行（仓库根，固定 HEAD、保存 stderr/JSON；所有新增用例独立进程）：
@@ -1118,7 +1120,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a–d 已准备原生 Cache/Bar、OrderEmulator、盘口、市场状态及分发屏障消费反例（§10.1.6–10.1.9），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a–d 已准备原生 Cache/Bar、OrderEmulator、盘口、市场状态及分发屏障消费反例（§10.1.6–10.1.9），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。 V3a–e 与 V4a–e 的 Rust 验证准备及新增证据边界见 §10.1.10–10.1.20；新探针未编译运行，前置可行性尚未通过，保持生产编码门禁关闭。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
