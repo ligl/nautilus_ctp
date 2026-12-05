@@ -152,6 +152,10 @@ def config(environment):
 
 async def run(args):
     env, front = config(args.environment)
+    peer = getattr(args, "peer_instrument", None)
+    symbols = ("rb2701.SHFE", peer) if peer else ("rb2701.SHFE",)
+    if peer:
+        env["CTP_EXTRA_INSTRUMENTS"] = peer
     relay = FrontRelay(front["md_front" if args.fault.startswith("md") else "trader_front"])
     server = await asyncio.start_server(relay.serve, "127.0.0.1", 0)
     env["CTP_MD_FRONT"] = front["md_front"]
@@ -160,7 +164,7 @@ async def run(args):
     env[address_key] = f"tcp://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     holding = args.fault.endswith("timeout")
     subscription_timeout = args.fault == "md-subscription-timeout"
-    env["CTP_TEST_OBSERVE_SECS"] = "18" if holding else "12"
+    env["CTP_TEST_OBSERVE_SECS"] = "24" if peer else "18" if holding else "12"
     if not args.fault.startswith("md"):
         env["CTP_TEST_ACCOUNT_ID"] = "SHFE-RECOVERY"
     during_query = args.fault.startswith("trader-query")
@@ -169,6 +173,7 @@ async def run(args):
     lines = []
     fault_task = None
     cut_index = None
+    seen_quotes = set()
 
     async def interrupt():
         if args.fault == "trader-query-timeout" or subscription_timeout:
@@ -186,7 +191,7 @@ async def run(args):
             args.binary, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(42 if peer else 30):
                 with args.log.open("w") as record:
                     async for data in child.stdout:
                         line = data.decode(errors="replace")
@@ -198,7 +203,10 @@ async def run(args):
                             marker = "Subscribed rb2701.SHFE quotes"
                         else:
                             marker = "rb2701.SHFE bid="
-                        if fault_task is None and marker in line:
+                        if peer:
+                            seen_quotes.update(symbol for symbol in symbols if line.startswith(f"{symbol} bid="))
+                        trigger = len(seen_quotes) == len(symbols) if peer else marker in line
+                        if fault_task is None and trigger:
                             cut_index = len(lines)
                             fault_task = asyncio.create_task(interrupt())
                         if subscription_timeout and "CTP MD subscription acknowledgement timed out" in line:
@@ -219,13 +227,17 @@ async def run(args):
     if args.fault == "md":
         lost = next(i for i, line in enumerate(following) if "CTP MD session lost" in line)
         login = next(i for i, line in enumerate(following) if "CTP MD login recovered" in line)
-        ack = next(i for i, line in enumerate(following) if "CTP MD subscription confirmed" in line and "true" in line)
-        after = next(i for i, line in enumerate(following) if i > lost and line.startswith("rb2701.SHFE bid="))
-        assert lost < login < ack < after, "Quotes resumed before the new subscription was confirmed"
+        if peer:
+            assert sum("Registered DataClient-" in line for line in lines) == 1, "Expected one shared MD client"
+        for symbol in symbols:
+            ack = next(i for i, line in enumerate(following) if f"CTP MD subscription confirmed for {symbol}: true" in line)
+            after = next(i for i, line in enumerate(following) if i > lost and line.startswith(f"{symbol} bid="))
+            assert lost < login < ack < after, f"{symbol} quotes resumed before subscription confirmation"
+            pattern = re.compile(rf"{re.escape(symbol)} .*event_ns=(\d+)")
+            quote_times = [int(m.group(1)) for line in lines if (m := pattern.match(line))]
+            assert quote_times == sorted(quote_times), f"{symbol} quote timestamps regressed"
         assert any("CTP socket ctp-md Disconnected" in line for line in following[:after])
         assert any("CTP socket ctp-md Connected" in line for line in following[:after])
-        quote_times = [int(m.group(1)) for line in lines if (m := re.match(r"rb2701.SHFE .*event_ns=(\d+)", line))]
-        assert quote_times == sorted(quote_times), "Quote timestamps regressed after reconnect"
     elif args.fault == "trader":
         lost = next(i for i, line in enumerate(following) if "CTP Trader session lost" in line)
         recovered = next(i for i, line in enumerate(following) if
@@ -432,7 +444,7 @@ async def run_trader_fixture(args):
     auth = next(i for i, line in enumerate(lines) if i > lost and "Fixture Trader authenticated" in line)
     late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
     assert lost < late < auth
-    assert sum("Fixture Trader released" in line for line in lines) == (5 if multi else 3)
+    assert sum("Fixture Trader released" in line for line in lines) == 3
     assert trigger_index is not None
     disconnected = next(i for i, line in enumerate(lines[trigger_index:], trigger_index) if
                         "CTP socket ctp-trader Disconnected" in line)
@@ -511,7 +523,10 @@ if __name__ == "__main__":
     parser.add_argument("--environment", choices=["tts", "simnow"], default="tts")
     parser.add_argument("--headers", type=Path, help="Linux CTP header directory matching the Trader fixture ABI")
     parser.add_argument("--repeats", type=int, default=40, help="Number of shutdown-loop runs")
+    parser.add_argument("--peer-instrument", "--same-venue-peer", help="Also subscribe and recover another CTP instrument on the same MD front")
     options = parser.parse_args()
+    if options.peer_instrument and options.fault != "md":
+        parser.error("--peer-instrument requires the md fault test")
     if options.fault in TRADER_FIXTURES:
         if options.headers is None:
             parser.error("Trader fixtures require --headers for the selected build")

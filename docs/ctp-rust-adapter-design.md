@@ -122,13 +122,13 @@ nautilus_ctp/
 
 `CtpExchange` 枚举识别期货版 CTP 的六个交易所代码 `SHFE`、`INE`、`DCE`、`CZCE`、`CFFEX` 和 `GFEX`。交易所代码与 Nautilus `Venue` 一一对应，合约标识保留柜台原始大小写。合约查询要求合约和交易所均匹配。有明确交易所的行情必须与已加载定义一致。行情缺交易所时，只有该代码在合约查询里唯一对应配置市场才用已加载定义。期货合约按品种映射为商品、指数或债券，未知中金所期货品种需明确分类后接入。[中国证券业协会交易所代码表](https://www.csisc.cn/zbscbzw/c100468/202509/aeb0c6015e0a4ec1a7e77300e49f6288/files/%E3%80%8A%E6%9C%9F%E8%B4%A7%E5%85%AC%E5%8F%B8%E6%9F%9C%E5%8F%B0%E7%B3%BB%E7%BB%9F%E7%AE%A1%E7%90%86%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%20%E7%AC%AC1%E9%83%A8%E5%88%86%EF%BC%9A%E5%87%BA%E5%85%A5%E9%87%91%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%E3%80%8B%E5%8F%91%E5%B8%83%E7%A8%BF.pdf#page=23) · [上期能源集运指数期货合约](https://www.shfe.com.cn/products/futures/index_f/ec_f/standard_ec_f/202601/t20260121_830168.html)
 
-每个行情客户端目前订阅一个显式配置的 `InstrumentId`，宿主可用不同客户端名在同一 `LiveNode` 注册不同交易所。只读执行客户端的交易所由配置指定，并与 Nautilus 账户发行方一致。柜台资金是投资者账户汇总，多个交易所共享同一资金账户时需验证统一路由，避免把同一资金余额投影为多个独立账户。下撤单、开平今昨、冻结、交易日历和恢复规则按交易所分别设计和验收。SHFE 的已验证执行规则只适用于其证据范围。
+同一行情前置、SDK 环境和登录配置下，`CtpMultiDataClientConfig::instrument_ids` 可以跨交易所配置，全部合约共用一个原生 MD 会话。用 `config.routing()` 生成 Nautilus 路由，并通过 `LiveNodeBuilder::add_data_client_with_routing` 注册，策略即可按交易所订阅。单合约可继续使用 `CtpDataClientConfig`。只读执行客户端的交易所由配置指定，并与 Nautilus 账户发行方一致。柜台资金是投资者账户汇总，多个交易所共享同一资金账户时需验证统一路由，避免把同一资金余额投影为多个独立账户。下撤单、开平今昨、冻结、交易日历和恢复规则按交易所分别设计和验收。SHFE 的已验证执行规则只适用于其证据范围。
 
 ## 首版能力
 
 | 能力 | 范围与验收 |
 |---|---|
-| 合约与行情 | 六所期货，以实际 Trader 合约定义为准。每个行情客户端加载一个合约，支持标准 `QuoteTick` 和基于快照成交增量的 `TradeTick`。市场阶段、交易日上下文和 External Bar 分别验收。 |
+| 合约与行情 | 六所期货，以实际 Trader 合约定义为准。同一行情前置的跨交易所合约共享 MD 会话，支持标准 `QuoteTick` 和基于快照成交增量的 `TradeTick`。市场阶段、交易日上下文和 External Bar 分别验收。 |
 | 执行 | 账户初始化可配置目标交易所。交易纵向链路先验 SHFE 的限价 Day、开仓、显式平今和平昨、单笔撤单及双策略与手工单归属。其他交易所的交易规则逐所验收。部分成交、排队余量和撤余需要真实柜台样本。 |
 | 环境 | LocalCTP 用于受控 SDK 测试，TTS 与 SimNow 用于分别验收模拟前置。SDK 版本延续分构建的约束。各前置的平昨回报码、交易日、回放和结算资料可查性单独记录。 |
 | 对账与费用 | 启动及恢复覆盖委托、成交、持仓、账户。实收费用按交易身份匹配。晚到费用的 Nautilus 原生汇总修正保持开放。其他交易所、多账户、期权、组合及附加订单类型继续按能力目录追踪。 |
@@ -189,6 +189,14 @@ nautilus_ctp/
 
 根包已经实现只读 SDK 会话、合约查询、行情订阅、标准客户端工厂，以及执行客户端的 CNY 账户初始化。适配器在 `ctp_api/` 内访问绑定。行情与执行通过 `LiveNode` 交付标准事件。TTS 和 SimNow 第一套实测均验证策略收到 `rb2701.SHFE` 报价前已看到合约，且 Nautilus 缓存可读取已初始化的账户。
 
+策略可从 `ctp-md` 观察前置状态，从 `ctp-md-data/<合约代码>` 观察订阅确认后的首个及时快照及后续陈旧状态。及时性同时检查交易所时间与接收时间的偏差，以及本地连续收帧间隔，阈值为连接超时与 5 秒的较大值。每个行情客户端在 Nautilus 数据分发队列中最多保留两批合计 512 条实时事件及一条内部确认。确认在前一批处理后返回。积压越过上限时，适配器将其视为行情缺口并使会话重建，等分发确认后再尝试重新订阅。策略应结合状态和事件时间判断缓存新鲜度。
+
+MD 订阅请求使用合约代码。客户端要求同一会话内每个代码唯一，并通过 Trader 合约查询校验其交易所。收到行情后，若快照携带交易所则再次核对。行情、交易日历、成交基线和盘口分别使用合约自身所属交易所。前置通过订阅回报拒绝个别合约时，已有订阅继续提供行情。被拒合约可在退订后重新订阅，也会在会话重连时重新尝试。
+
+TTS 原生断线探针验证了 `rb2701.SHFE` 和 `m2701.DCE` 通过同一个客户端按交易所订阅。两路报价在切断前均到达，重新登录后分别收到订阅确认并恢复，合约内的报价时间保持非递减。
+
+`ctp-trader-front` 表示原生会话在线，`ctp-trader-account` 表示账户快照已完成适配器侧核验。外部委托、成交或断线会使旧快照失效。重连仍须通过账户及执行报告校验。若执行状态已变化且缺少完整对账证据，账户保持不可用。SDK 释放在独立线程执行，正常关闭和重连等待释放结果，超过两秒会停止该会话的恢复流程。原生共享库内部崩溃仍属于进程级故障。
+
 ### TradeTick
 
 `subscribe_trades` 和 `unsubscribe_trades` 独立控制。成交、报价、盘口、原始快照和 K 线共用该合约的一个原生 CTP 行情订阅。常规 `TradeTick` 依靠 CTP `TradingDay`、快照时间、`LastPrice` 和累计 `Volume`，可在无日历或日历覆盖不足时工作。`ts_event` 为快照时间，`ts_init` 为接收时间。成交量取相邻快照的累计量差，价格取本帧经合约最小变动价位校验的 `LastPrice`，数量按合约精度构造。一个增量可能汇总多个价位、多笔成交，其方向为 `NoAggressor`，`TradeId` 由快照时间和累计量生成，在合约内使用。Bar 的收线缓冲和窗口完整性只作用于 Bar。
@@ -223,6 +231,8 @@ SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅�
 
 K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际交易时间，休市后接着累计，实际收盘时保留不足一个周期的最后一根。窗口结束后预留 2 秒收线缓冲，Bar 事件时间为窗口结束时刻。普通边界增量归下一根，交易段结束时刻的已归属快照计入前一段的最后窗口。竞价成交暂留在连续交易序列之外，合格的竞价快照可提供开盘累计量基线。覆盖不完整的窗口暂不发布。旧的逐连续段聚合仅用于历史样本回归。秒级周期和独立竞价柱仍待实现。[CTP K 线聚合规则](ctp-bar-aggregation.md)
 
+Bar 订阅检查品种的当前自然日覆盖，日线及周线还检查当前计划窗口。运行时的日历状态通过 `ctp-md-calendar/<合约代码>` 单独报告。收线先处理当时已在 SDK 回调队列中的帧。迟到快照可以推进累计量基线，其量不会补进下一根柱。计数回退保留同交易日高水位，回到高水位的首个间隔标记为不完整。发布新日历文件后按发布流程重启节点，并用 `status` 检查覆盖到期时间。[日历维护](../tools/calendar/README.md)
+
 TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
 
 广期所样本有一次在已收到报价后、节点断开客户端期间因 SIGSEGV 退出，多次原样复测正常退出，断开稳定性仍待定位。首次异常保留在 `target/validation/ctp-tts-venue-si2701.GFEX.log`。SimNow 第一套的 DCE 复测在启动连接时失败，独立的连接探针也超时，本次未取得 SimNow 非 SHFE 的行情证据。
@@ -247,7 +257,7 @@ cargo run --locked --offline --features ctp-tts --example node_data_tester
 
 原厂 SDK 改用 `ctp-simnow`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
 
-同一 SHFE 执行账户涉及多个合约时，可用逗号分隔的 `CTP_EXTRA_INSTRUMENTS` 为示例加载额外的同交易所合约。示例按合约指定行情客户端，所有合约共用该交易所的执行账户。设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
+可用逗号分隔的 `CTP_EXTRA_INSTRUMENTS` 为 `node_data_tester` 加载共享行情前置的额外合约。设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。`md` 场景可用 `--peer-instrument m2701.DCE` 让大商所合约与上期所合约共用一条行情会话，并核对断线后两路订阅都恢复。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
 
 在连续交易时段设置 `CTP_TEST_BAR=1` 和 `CTP_CALENDAR_DIR` 后运行示例，策略经标准订阅打印主合约的收线时间和 OHLCV。测试前置使用独立目录下的仿真日历 TOML。设置 `CTP_TEST_BAR=all` 可观察配置中的全部受支持合约，例如主合约为 `rb2701.SHFE`，额外合约为 `hc2701.SHFE,bu2701.SHFE`。可用 `CTP_TEST_BAR_PERIODS=1-MINUTE,3-MINUTE,15-MINUTE,1-HOUR,2-DAY,1-WEEK` 同时订阅多个周期，默认只订阅 1 分钟。下列命令重放旧口径的 SimNow 实收样本。
 

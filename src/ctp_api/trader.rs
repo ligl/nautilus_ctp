@@ -13,18 +13,19 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
 use nautilus_common::live::dst::time;
+use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
-    CallbackSink, CallbackStream, FrontRelease, Response, callback_queue, check_send, put,
-    sdk_decimal, text, user_login,
+    CallbackSink, CallbackStream, NativeFront, Response, callback_queue, check_send,
+    keep_sdk_loaded, put, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
     common::{
         credential::CtpCredentials,
         enums::{CtpExchange, UnknownCtpExchange},
     },
-    config::{CtpDataClientConfig, CtpFronts},
+    config::{CtpFronts, CtpMultiDataClientConfig},
 };
 
 pub(crate) use snapshot::{
@@ -59,6 +60,7 @@ pub(crate) struct InstrumentDefinition {
 enum Event {
     Connected,
     Disconnected(i32),
+    PrivateUpdate,
     Authentication(Response),
     Login(Response, Option<String>),
     Instrument(
@@ -199,54 +201,86 @@ impl TraderSpi for Callbacks {
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
         if row.is_some() {
             self.events.release.mark_callback();
-            self.private_update.store(true, Ordering::Release);
+            if !self.private_update.swap(true, Ordering::AcqRel) {
+                self.events.emit(Event::PrivateUpdate);
+            }
         }
     }
 
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
         if row.is_some() {
             self.events.release.mark_callback();
-            self.private_update.store(true, Ordering::Release);
+            if !self.private_update.swap(true, Ordering::AcqRel) {
+                self.events.emit(Event::PrivateUpdate);
+            }
         }
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TraderHealth {
+    pub(crate) private_update: Arc<AtomicBool>,
+    pub(crate) session_valid: Arc<AtomicBool>,
+}
+
+impl TraderHealth {
+    pub(crate) fn is_current(&self) -> bool {
+        self.session_valid.load(Ordering::Acquire) && !self.private_update.load(Ordering::Acquire)
+    }
+}
+
 pub(crate) struct TraderSession {
-    api: TraderApi,
-    _callbacks: Box<dyn TraderSpi>,
-    _flow: tempfile::TempDir,
+    api: NativeFront<TraderApi, dyn TraderSpi>,
     events: CallbackStream<Event>,
     queries: QueryPacing,
     login_trading_day: Option<String>,
     private_update: Arc<AtomicBool>,
     session_valid: Arc<AtomicBool>,
-    release: Arc<FrontRelease>,
 }
 
 impl Drop for TraderSession {
     fn drop(&mut self) {
         self.session_valid.store(false, Ordering::Release);
-        self.release.wait_for_callbacks();
-        // Keep the SPI registered and its storage alive through native Release.
-        self.api.release();
     }
 }
 
 impl TraderSession {
+    pub(crate) fn health(&self) -> TraderHealth {
+        TraderHealth {
+            private_update: Arc::clone(&self.private_update),
+            session_valid: Arc::clone(&self.session_valid),
+        }
+    }
+
+    pub(crate) async fn close(mut self) -> Result<()> {
+        self.session_valid.store(false, Ordering::Release);
+        self.api.close().await
+    }
+
     fn open(fronts: &CtpFronts) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
-        let api = TraderApiBuilder::new()
-            .with_dynlib(&fronts.trader_library)
-            .flow_path(format!("{}/", flow.path().display()))
-            .production_mode(fronts.production_mode)
-            .build()
-            .map_err(anyhow::Error::msg)?;
+        let path = sdk_path(&fronts.trader_library)?;
+        let mut api = std::panic::catch_unwind(|| {
+            TraderApiBuilder::new()
+                .with_dynlib(&path)
+                .flow_path(format!("{}/", flow.path().display()))
+                .production_mode(fronts.production_mode)
+                .build()
+        })
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Could not initialize CTP Trader SDK from {}",
+                path.display()
+            )
+        })?
+        .map_err(anyhow::Error::msg)?;
         ensure!(
             !api.api_ptr.is_null(),
             "CTP Trader API constructor returned null"
         );
+        keep_sdk_loaded(path, api.dynlib.take());
         let (sender, events) = callback_queue(128);
         let private_update = Arc::new(AtomicBool::new(false));
         let session_valid = Arc::new(AtomicBool::new(true));
@@ -266,15 +300,12 @@ impl TraderSession {
         api.subscribe_public_topic(quick);
         api.init();
         Ok(Self {
-            api,
-            _callbacks: callbacks,
-            _flow: flow,
+            api: NativeFront::new(api, callbacks, flow, release, TraderApi::release),
             events,
             queries: QueryPacing::new(),
             login_trading_day: None,
             private_update,
             session_valid,
-            release,
         })
     }
 
@@ -284,9 +315,17 @@ impl TraderSession {
         timeout: Duration,
     ) -> Result<Self> {
         let mut session = Self::open(fronts)?;
-        time::timeout(timeout, session.login(credentials))
+        let result = time::timeout(timeout, session.login(credentials))
             .await
-            .context("CTP Trader login timed out")??;
+            .context("CTP Trader login timed out")
+            .and_then(|login| login);
+        if let Err(error) = result {
+            session
+                .close()
+                .await
+                .with_context(|| format!("CTP Trader bootstrap failed: {error:#}"))?;
+            return Err(error);
+        }
         Ok(session)
     }
 
@@ -341,12 +380,12 @@ impl TraderSession {
         Ok(())
     }
 
-    async fn lookup(&mut self, config: &CtpDataClientConfig) -> Result<InstrumentDefinition> {
+    async fn lookup(&mut self, instrument_id: InstrumentId) -> Result<InstrumentDefinition> {
         let mut request = CThostFtdcQryInstrumentField::default();
-        let symbol = config.instrument_id.symbol.as_str();
+        let symbol = instrument_id.symbol.as_str();
         put(&mut request.InstrumentID, symbol, "InstrumentID")?;
-        let exchange = config.instrument_id.venue.try_into()?;
-        let api = &self.api;
+        let exchange = instrument_id.venue.try_into()?;
+        let api: &TraderApi = &self.api;
         let id = self
             .queries
             .send(&mut self.events, "instrument query", |id| {
@@ -371,7 +410,7 @@ impl TraderSession {
         put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
         put(&mut request.CurrencyID, "CNY", "CurrencyID")?;
-        let api = &self.api;
+        let api: &TraderApi = &self.api;
         let request_id = self
             .queries
             .send(&mut self.events, "account query", |id| {
@@ -426,7 +465,7 @@ impl TraderSession {
         let mut request = CThostFtdcQryInvestorPositionField::default();
         put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
-        let api = &self.api;
+        let api: &TraderApi = &self.api;
         let id = self
             .queries
             .send(&mut self.events, "position query", |id| {
@@ -444,7 +483,7 @@ impl TraderSession {
         let mut request = CThostFtdcQryTradeField::default();
         put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
-        let api = &self.api;
+        let api: &TraderApi = &self.api;
         let id = self
             .queries
             .send(&mut self.events, "trade query", |id| {
@@ -462,7 +501,7 @@ impl TraderSession {
         let mut request = CThostFtdcQryOrderField::default();
         put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
-        let api = &self.api;
+        let api: &TraderApi = &self.api;
         let id = self
             .queries
             .send(&mut self.events, "order snapshot query", |id| {
@@ -496,10 +535,18 @@ impl TraderSession {
         }
     }
 
-    pub(crate) async fn wait_for_disconnect(&mut self) -> Result<()> {
+    pub(crate) async fn wait_for_disconnect(&mut self, watch_private_updates: bool) -> Result<()> {
+        ensure!(
+            !watch_private_updates || self.health().is_current(),
+            "CTP Trader account snapshot is stale"
+        );
         loop {
-            if let Event::Connected = self.next(0).await? {
-                bail!("CTP Trader reconnected without an account bootstrap");
+            match self.next(0).await? {
+                Event::Connected => bail!("CTP Trader reconnected without an account bootstrap"),
+                Event::PrivateUpdate if watch_private_updates => {
+                    bail!("CTP Trader account snapshot is stale")
+                }
+                _ => {}
             }
         }
     }
@@ -604,14 +651,25 @@ async fn collect_definition(
     }
 }
 
-pub(crate) async fn query_instrument(config: &CtpDataClientConfig) -> Result<InstrumentDefinition> {
-    time::timeout(config.connect_timeout, async {
-        let mut session = TraderSession::open(&config.fronts)?;
-        session.login(&config.credentials).await?;
-        session.lookup(config).await
-    })
-    .await
-    .context("CTP Trader instrument bootstrap timed out")?
+pub(crate) async fn query_instruments(
+    config: &CtpMultiDataClientConfig,
+) -> Result<Vec<InstrumentDefinition>> {
+    let mut session =
+        TraderSession::connect(&config.fronts, &config.credentials, config.connect_timeout).await?;
+    let result = async {
+        let mut definitions = Vec::with_capacity(config.instrument_ids.len());
+        for &id in &config.instrument_ids {
+            definitions.push(
+                time::timeout(config.connect_timeout, session.lookup(id))
+                    .await
+                    .with_context(|| format!("CTP instrument query timed out for {id}"))??,
+            );
+        }
+        Ok(definitions)
+    }
+    .await;
+    session.close().await?;
+    result
 }
 
 #[cfg(test)]
@@ -717,7 +775,7 @@ mod tests {
 
     #[tokio::test]
     async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates() {
-        let (sink, mut events) = callback_queue(2);
+        let (sink, mut events) = callback_queue(3);
         let private_update = Arc::new(AtomicBool::new(false));
         let mut callbacks = Callbacks {
             events: sink,
@@ -764,5 +822,6 @@ mod tests {
         assert!(
             matches!(events.next().await.unwrap(), Event::Order(response, None) if response.last)
         );
+        assert!(matches!(events.next().await.unwrap(), Event::PrivateUpdate));
     }
 }

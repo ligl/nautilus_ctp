@@ -19,7 +19,7 @@ use super::{
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeReleaseTimeout, TraderHealth, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -32,6 +32,8 @@ pub(super) struct TraderWorker {
     pub client_id: ClientId,
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
+    pub health: Arc<Mutex<Option<TraderHealth>>>,
+    pub account_status: Arc<Mutex<Option<FrontStatus>>>,
     pub empty_recovery_allowed: Arc<AtomicBool>,
     pub recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
 }
@@ -41,12 +43,20 @@ pub(super) async fn open_account(
 ) -> Result<(TraderSession, AccountBalance)> {
     let mut session =
         TraderSession::connect(&config.fronts, &config.credentials, config.connect_timeout).await?;
-    let balance = parse_balance(
-        session
-            .account(&config.credentials, config.connect_timeout)
-            .await?,
-    )?;
-    Ok((session, balance))
+    match session
+        .account(&config.credentials, config.connect_timeout)
+        .await
+        .and_then(parse_balance)
+    {
+        Ok(balance) => Ok((session, balance)),
+        Err(error) => {
+            session
+                .close()
+                .await
+                .with_context(|| format!("CTP account bootstrap failed: {error:#}"))?;
+            Err(error)
+        }
+    }
 }
 
 impl TraderWorker {
@@ -55,28 +65,57 @@ impl TraderWorker {
         mut session: TraderSession,
         mut requests: mpsc::Receiver<CoverageRequest>,
         status: &mut FrontStatus,
+        shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
         let mut epoch = 1_u64;
+        let mut account_current = true;
         let mut backoff = front_backoff()?;
+        let mut transport = status.child("ctp-trader-front".into());
+        transport.update(true);
         status.update(true);
+        tokio::pin!(shutdown);
         loop {
-            let result = self.serve(&mut session, &mut requests, epoch).await;
+            let result = tokio::select! {
+                biased;
+                _ = &mut shutdown => Ok(()),
+                result = self.serve(&mut session, &mut requests, epoch, account_current) => result,
+            };
             self.generation.store(0, Ordering::Release);
+            self.mark_account(false);
             status.update(false);
-            let Err(error) = result else { return Ok(()) };
+            transport.update(false);
+            let Err(error) = result else {
+                return session.close().await;
+            };
             log::warn!("CTP Trader session lost: {error:#}");
-            time::sleep(backoff.next_duration()).await;
-            drop(session);
-
+            session.close().await?;
             loop {
-                match self.reopen().await {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Ok(()),
+                    _ = time::sleep(backoff.next_duration()) => {}
+                }
+                let attempt = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return Ok(()),
+                    result = self.reopen() => result,
+                };
+                match attempt {
                     Ok((new_session, reconciled)) => {
                         session = new_session;
+                        account_current = reconciled;
+                        transport.update(true);
                         epoch = epoch
                             .checked_add(1)
                             .context("CTP Trader session generations exhausted")?;
                         if reconciled {
+                            *self
+                                .health
+                                .lock()
+                                .map_err(|_| anyhow!("CTP Trader health unavailable"))? =
+                                Some(session.health());
                             self.generation.store(epoch, Ordering::Release);
+                            self.mark_account(session.health().is_current());
                             status.update(true);
                             backoff.reset();
                             log::info!("CTP Trader account reconciled after reconnect");
@@ -84,11 +123,21 @@ impl TraderWorker {
                         break;
                     }
                     Err(error) => {
+                        if error.downcast_ref::<NativeReleaseTimeout>().is_some() {
+                            return Err(error);
+                        }
                         log::warn!("CTP Trader reconnect failed: {error:#}");
-                        time::sleep(backoff.next_duration()).await;
                     }
                 }
             }
+        }
+    }
+
+    fn mark_account(&self, current: bool) {
+        if let Ok(mut status) = self.account_status.lock()
+            && let Some(status) = status.as_mut()
+        {
+            status.update(current);
         }
     }
 
@@ -97,11 +146,12 @@ impl TraderWorker {
         session: &mut TraderSession,
         requests: &mut mpsc::Receiver<CoverageRequest>,
         epoch: u64,
+        account_current: bool,
     ) -> Result<()> {
         loop {
             tokio::select! {
                 biased;
-                result = session.wait_for_disconnect() => return result,
+                result = session.wait_for_disconnect(account_current) => return result,
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     if request.generation != epoch {
@@ -162,6 +212,10 @@ impl TraderWorker {
                 return Ok((session, false));
             }
         };
+        ensure!(
+            session.health().is_current(),
+            "CTP Trader account changed during recovery"
+        );
         self.emitter
             .try_emit_account_state(vec![balance], Vec::new(), true, now, None)?;
         self.emitter

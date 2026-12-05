@@ -10,7 +10,10 @@ use nautilus_common::{
 };
 use nautilus_ctp::{
     common::enums::CtpExchange,
-    config::{CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFronts},
+    config::{
+        CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFronts,
+        CtpMultiDataClientConfig,
+    },
     factories::{CtpDataClientFactory, CtpExecutionClientFactory},
 };
 use nautilus_live::node::LiveNode;
@@ -74,6 +77,53 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
         .build()
         .unwrap();
     node.dispose();
+}
+
+#[tokio::test]
+async fn one_ctp_market_data_client_routes_multiple_venues() {
+    let shfe = data_config("rb2701.SHFE");
+    let mut config = CtpMultiDataClientConfig {
+        fronts: shfe.fronts,
+        credentials: shfe.credentials,
+        instrument_ids: vec![
+            shfe.instrument_id,
+            "m2701.DCE".parse().unwrap(),
+            "hc2701.SHFE".parse().unwrap(),
+        ],
+        connect_timeout: shfe.connect_timeout,
+        calendar: None,
+    };
+    let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let client = CtpDataClientFactory
+        .create("CTP", &config, cache.clone(), clock.clone())
+        .unwrap();
+    assert_eq!(client.venue(), None);
+    let routing = config.routing();
+    assert_eq!(routing.venues.as_deref().unwrap(), ["DCE", "SHFE"]);
+    let mut node = LiveNode::builder(TraderId::from("CTPROUTE-003"), Environment::Sandbox)
+        .unwrap()
+        .add_data_client_with_routing(
+            None,
+            Box::new(CtpDataClientFactory),
+            Box::new(config.clone()),
+            routing,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.dispose();
+
+    config.instrument_ids.push("rb2701.DCE".parse().unwrap());
+    let error = CtpDataClientFactory
+        .create("CTP", &config, cache, clock)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("Duplicate CTP wire symbol rb2701")
+    );
 }
 
 #[rstest]

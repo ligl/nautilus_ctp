@@ -25,21 +25,49 @@ pub(crate) fn front_backoff() -> anyhow::Result<ExponentialBackoff> {
 /// Publishes native front availability through the Nautilus system event path.
 pub(crate) struct FrontStatus {
     client: ClientId,
-    venue: Venue,
-    endpoint: &'static str,
+    venue: Option<Venue>,
+    endpoint: String,
     sender: Option<EventSender<SystemEvent>>,
     connected: bool,
 }
 
 impl FrontStatus {
-    pub(crate) fn new(client: ClientId, venue: Venue, endpoint: &'static str) -> Self {
+    pub(crate) fn new(
+        client: ClientId,
+        venue: impl Into<Option<Venue>>,
+        endpoint: impl Into<String>,
+    ) -> Self {
         Self {
             client,
-            venue,
-            endpoint,
+            venue: venue.into(),
+            endpoint: endpoint.into(),
             sender: try_get_system_event_sender(),
             connected: false,
         }
+    }
+
+    pub(crate) fn child(&self, endpoint: String) -> Self {
+        Self {
+            client: self.client,
+            venue: self.venue,
+            sender: self.sender.clone(),
+            endpoint,
+            connected: false,
+        }
+    }
+
+    pub(crate) fn child_for_venue(&self, venue: Venue, endpoint: String) -> Self {
+        let mut status = self.child(endpoint);
+        status.venue = Some(venue);
+        status
+    }
+
+    pub(crate) fn client_id(&self) -> ClientId {
+        self.client
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.connected
     }
 
     pub(crate) fn update(&mut self, connected: bool) {
@@ -53,9 +81,19 @@ impl FrontStatus {
             } else {
                 SocketState::Disconnected
             };
-            let change =
-                SocketStateChange::new(self.client, Some(self.venue), self.endpoint.into(), state);
+            let change = SocketStateChange::new(
+                self.client,
+                self.venue,
+                self.endpoint.as_str().into(),
+                state,
+            );
             let _ = sender.send(SystemEvent::SocketState(change));
         }
+    }
+}
+
+impl Drop for FrontStatus {
+    fn drop(&mut self) {
+        self.update(false);
     }
 }

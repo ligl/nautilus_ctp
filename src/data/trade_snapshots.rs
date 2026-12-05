@@ -210,6 +210,8 @@ impl TradeTicks {
 #[derive(Default)]
 pub(super) struct TradeSnapshots {
     last: Option<Sample>,
+    last_seen: u64,
+    counter_rebase: bool,
     source_day: String,
     plan: Option<(Date, TradingDay)>,
     disconnected: bool,
@@ -239,13 +241,10 @@ impl TradeSnapshots {
         self.plan.as_ref().map(|(_, plan)| plan)
     }
 
-    fn is_timely(&self, snapshot: &TimedSnapshot<'_>) -> bool {
+    fn is_ordered(&self, snapshot: &TimedSnapshot<'_>) -> bool {
         let timestamp = snapshot.timestamp.as_u64();
         let received = snapshot.raw.received.as_u64();
-        let minute_end = (timestamp / MINUTE + 1) * MINUTE;
-        received < minute_end + CLOSE_DELAY
-            && timestamp <= received.saturating_add(CLOSE_DELAY)
-            && self.last.is_none_or(|last| timestamp >= last.timestamp)
+        timestamp <= received.saturating_add(CLOSE_DELAY) && timestamp >= self.last_seen
     }
 
     #[cfg(test)]
@@ -254,7 +253,7 @@ impl TradeSnapshots {
         snapshot: &TimedSnapshot<'_>,
         instrument: &FuturesContract,
     ) -> Result<Option<Observation>> {
-        if !self.is_timely(snapshot) {
+        if !self.is_ordered(snapshot) {
             return Ok(None);
         }
         let located = super::sessions::locate_legacy_fixture(
@@ -274,7 +273,7 @@ impl TradeSnapshots {
         calendar: &ExchangeCalendar,
         product: &str,
     ) -> Result<Option<Observation>> {
-        if !self.is_timely(snapshot)
+        if !self.is_ordered(snapshot)
             || snapshot.timestamp < instrument.activation_ns
             || snapshot.timestamp > instrument.expiration_ns
         {
@@ -349,9 +348,12 @@ impl TradeSnapshots {
     ) -> Option<Observation> {
         let timestamp = snapshot.timestamp.as_u64();
         let row = snapshot.raw;
-        if timestamp == session.end && row.received.as_u64() >= session.end + CLOSE_DELAY {
-            return None;
-        }
+        let cutoff = if timestamp == session.end {
+            session.end
+        } else {
+            (timestamp / MINUTE + 1) * MINUTE
+        } + CLOSE_DELAY;
+        let late = row.received.as_u64() >= cutoff;
         // The current SHFE bar path uses only the last auction minute as a baseline.
         if auction && timestamp < session.start.saturating_sub(MINUTE) {
             return None;
@@ -377,7 +379,34 @@ impl TradeSnapshots {
         if self.source_day != row.trading_day {
             self.source_day.clone_from(&row.trading_day);
         }
-        let opening_auction = if auction && self.plan().is_some_and(|plan| plan.is_first(session)) {
+        self.last_seen = timestamp;
+        let same_day = self
+            .last
+            .is_some_and(|last| last.session.trading_day == session.trading_day);
+        if !same_day {
+            self.counter_rebase = false;
+        }
+        let regressed = same_day
+            && self
+                .last
+                .and_then(|last| last.volume)
+                .is_some_and(|prior| volume.is_none_or(|current| current < prior));
+        if regressed {
+            self.counter_rebase = true;
+            return (!auction).then_some(Observation {
+                session,
+                timestamp,
+                activity: Activity::Rebase,
+                day_extrema: None,
+                opening_auction: None,
+            });
+        }
+        let rebase = std::mem::take(&mut self.counter_rebase);
+        let opening_auction = if !late
+            && !rebase
+            && auction
+            && self.plan().is_some_and(|plan| plan.is_first(session))
+        {
             volume.zip(trade_price()).and_then(|(quantity, price)| {
                 let amount = price
                     .as_decimal()
@@ -426,7 +455,10 @@ impl TradeSnapshots {
                 .then_some(())
                 .and_then(|()| volume?.checked_sub(last.volume?))
         });
-        let activity = match delta {
+        if late && delta == Some(0) {
+            return None;
+        }
+        let activity = match delta.filter(|_| !late && !rebase) {
             Some(0) => Activity::NoTrade,
             Some(quantity) => trade_price().map_or(Activity::Rebase, |price| Activity::Trade {
                 price,

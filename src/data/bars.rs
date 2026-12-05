@@ -114,6 +114,14 @@ impl BarSeries {
             .map(|(end, _)| *end + CLOSE_DELAY)
     }
 
+    pub(super) fn has_planned_window(&self, day: Date) -> bool {
+        matches!(self.period, BarPeriod::Intraday(_))
+            || self
+                .calendar_window
+                .as_ref()
+                .is_some_and(|window| window.contains(day))
+    }
+
     pub(super) fn invalidate_calendar_window(&mut self) {
         if let Some((end, _)) = self.calendar_progress {
             self.incomplete = Some(end);

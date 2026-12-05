@@ -3,6 +3,7 @@
 use std::{any::Any, path::PathBuf, sync::Arc, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
+use nautilus_live::config::RoutingConfig;
 use nautilus_model::{
     identifiers::{AccountId, InstrumentId},
     reports::ExecutionMassStatus,
@@ -38,6 +39,40 @@ pub struct CtpDataClientConfig {
 impl ClientConfig for CtpDataClientConfig {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// One CTP market-data client for instruments served by the same MD front.
+#[derive(Debug, Clone)]
+pub struct CtpMultiDataClientConfig {
+    pub fronts: CtpFronts,
+    pub credentials: CtpCredentials,
+    pub instrument_ids: Vec<InstrumentId>,
+    pub connect_timeout: Duration,
+    pub calendar: Option<Arc<TradingCalendar>>,
+}
+
+impl ClientConfig for CtpMultiDataClientConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl CtpMultiDataClientConfig {
+    /// Registers standard Nautilus subscriptions for each configured venue.
+    #[must_use]
+    pub fn routing(&self) -> RoutingConfig {
+        let mut venues: Vec<_> = self
+            .instrument_ids
+            .iter()
+            .map(|id| id.venue.to_string())
+            .collect();
+        venues.sort_unstable();
+        venues.dedup();
+        RoutingConfig {
+            venues: Some(venues),
+            ..Default::default()
+        }
     }
 }
 

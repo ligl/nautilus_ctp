@@ -34,7 +34,9 @@ use nautilus_model::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    common::reconnect::FrontStatus, config::CtpExecutionClientConfig, ctp_api::AccountSnapshot,
+    common::reconnect::FrontStatus,
+    config::CtpExecutionClientConfig,
+    ctp_api::{AccountSnapshot, TraderHealth},
 };
 
 use reconciliation::RecoveryBaseline;
@@ -46,6 +48,8 @@ pub(crate) struct CtpExecutionClient {
     cache: CacheView,
     emitter: ExecutionEventEmitter,
     generation: Arc<AtomicU64>,
+    health: Arc<Mutex<Option<TraderHealth>>>,
+    account_status: Arc<Mutex<Option<FrontStatus>>>,
     empty_recovery_allowed: Arc<AtomicBool>,
     recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
     tasks: TaskGroup,
@@ -85,6 +89,8 @@ impl CtpExecutionClient {
             cache,
             emitter,
             generation: Arc::new(AtomicU64::new(0)),
+            health: Arc::new(Mutex::new(None)),
+            account_status: Arc::new(Mutex::new(None)),
             empty_recovery_allowed: Arc::new(AtomicBool::new(false)),
             recovery_baseline: Arc::new(Mutex::new(None)),
             tasks: TaskGroup::new(),
@@ -94,13 +100,16 @@ impl CtpExecutionClient {
 
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
+        if let Ok(mut status) = self.account_status.lock() {
+            status.take();
+        }
         self.coverage_requests = None;
         self.tasks.begin_shutdown();
     }
 
     async fn drain(&self) -> Result<()> {
         self.tasks
-            .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))
+            .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
             .await?;
         Ok(())
     }
@@ -110,6 +119,10 @@ impl CtpExecutionClient {
 impl ExecutionClient for CtpExecutionClient {
     fn is_connected(&self) -> bool {
         self.generation.load(Ordering::Acquire) != 0
+            && self
+                .health
+                .lock()
+                .is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
     }
 
     fn client_id(&self) -> ClientId {
@@ -129,6 +142,9 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn get_account(&self) -> Option<AccountAny> {
+        if !self.is_connected() {
+            return None;
+        }
         self.cache
             .try_borrow()
             .ok()?
@@ -190,6 +206,15 @@ impl ExecutionClient for CtpExecutionClient {
         }
         let config = &self.config;
         let (session, balance) = session::open_account(config).await?;
+        let health = session.health();
+        ensure!(
+            health.is_current(),
+            "CTP Trader account changed during bootstrap"
+        );
+        *self
+            .health
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = Some(health);
         let ts_event = get_atomic_clock_realtime().get_time_ns();
         self.generate_account_state(vec![balance], Vec::new(), true, ts_event, None)?;
 
@@ -209,19 +234,24 @@ impl ExecutionClient for CtpExecutionClient {
             client_id: self.client_id,
             emitter: self.emitter.clone(),
             generation: Arc::clone(&self.generation),
+            health: Arc::clone(&self.health),
+            account_status: Arc::clone(&self.account_status),
             empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
             recovery_baseline: Arc::clone(&self.recovery_baseline),
         };
         let generation = Arc::clone(&self.generation);
         let mut status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
+        *self
+            .account_status
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CTP account status unavailable"))? =
+            Some(status.child("ctp-trader-account".into()));
         let cancellation = self.tasks.cancellation_token();
         self.generation.store(1, Ordering::Release);
         let result = self.tasks.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Ok(()),
-                result = worker.run(session, requests, &mut status) => result,
-            };
+            let result = worker
+                .run(session, requests, &mut status, cancellation.cancelled())
+                .await;
             generation.store(0, Ordering::Release);
             status.update(false);
             if let Err(error) = result {
@@ -250,7 +280,10 @@ impl ExecutionClient for CtpExecutionClient {
             "CTP does not yet support bounded execution history"
         );
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation != 0, "CTP Trader is disconnected or recovering");
+        ensure!(
+            generation != 0 && self.is_connected(),
+            "CTP Trader is disconnected or recovering"
+        );
         let (sender, receiver) = oneshot::channel();
         self.coverage_requests
             .as_ref()
@@ -277,7 +310,7 @@ impl ExecutionClient for CtpExecutionClient {
         )?;
         reconciliation::ensure_cache_covered(&cache, &report)?;
         ensure!(
-            self.generation.load(Ordering::Acquire) == generation,
+            self.generation.load(Ordering::Acquire) == generation && self.is_connected(),
             "CTP Trader session changed before reconciliation"
         );
         let baseline = RecoveryBaseline::new(&report, &cache)?;
@@ -285,6 +318,12 @@ impl ExecutionClient for CtpExecutionClient {
             .recovery_baseline
             .lock()
             .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = Some(baseline);
+        if let Ok(mut status) = self.account_status.lock()
+            && self.is_connected()
+            && let Some(status) = status.as_mut()
+        {
+            status.update(true);
+        }
         Ok(Some(report))
     }
 
@@ -467,6 +506,10 @@ mod tests {
         let (queries, mut requests) = mpsc::channel(1);
         client.coverage_requests = Some(queries);
         client.generation.store(1, Ordering::Release);
+        *client.health.lock().unwrap() = Some(TraderHealth {
+            private_update: Arc::new(AtomicBool::new(false)),
+            session_valid: Arc::new(AtomicBool::new(true)),
+        });
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
             let reply = requests.recv().await.unwrap();
             let orders = (0..rows)
@@ -522,5 +565,13 @@ mod tests {
         }
         assert!(report.fill_reports().is_empty());
         assert!(report.position_reports().is_empty());
+        let callback_health = client.health.lock().unwrap().clone().unwrap();
+        assert!(client.is_connected());
+        callback_health
+            .private_update
+            .store(true, Ordering::Release);
+        assert!(!client.is_connected());
+        assert!(client.get_account().is_none());
+        assert!(client.generate_mass_status(None).await.is_err());
     }
 }

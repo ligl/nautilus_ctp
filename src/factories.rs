@@ -12,7 +12,7 @@ use nautilus_common::{
 use nautilus_model::identifiers::{ClientId, TraderId};
 
 use crate::{
-    config::{CtpDataClientConfig, CtpExecutionClientConfig},
+    config::{CtpDataClientConfig, CtpExecutionClientConfig, CtpMultiDataClientConfig},
     data::CtpDataClient,
     execution::CtpExecutionClient,
 };
@@ -29,12 +29,20 @@ impl DataClientFactory for CtpDataClientFactory {
         _: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<Box<dyn DataClient>> {
+        let client_id = ClientId::new_checked(name)?;
+        if let Some(config) = config.as_any().downcast_ref::<CtpDataClientConfig>() {
+            return Ok(Box::new(CtpDataClient::new(
+                client_id,
+                config.clone(),
+                clock,
+            )?));
+        }
         let config = config
             .as_any()
-            .downcast_ref::<CtpDataClientConfig>()
-            .context("expected CtpDataClientConfig")?;
-        Ok(Box::new(CtpDataClient::new(
-            ClientId::new_checked(name)?,
+            .downcast_ref::<CtpMultiDataClientConfig>()
+            .context("expected CtpDataClientConfig or CtpMultiDataClientConfig")?;
+        Ok(Box::new(CtpDataClient::new_multi(
+            client_id,
             config.clone(),
             clock,
         )?))

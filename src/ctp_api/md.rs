@@ -1,8 +1,8 @@
 //! Native MD requests and owned callbacks.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -13,12 +13,12 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
-    CallbackSink, CallbackStream, FrontRelease, Response, callback_queue, check_send, sdk_decimal,
-    text, user_login,
+    CallbackSink, CallbackStream, NativeFront, Response, callback_queue, check_send,
+    keep_sdk_loaded, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange},
-    config::CtpDataClientConfig,
+    config::CtpMultiDataClientConfig,
     market_data::{CtpMarketDataLevel, CtpTick},
 };
 
@@ -66,7 +66,11 @@ pub(crate) enum MdEvent {
     Connected,
     Disconnected(i32),
     LoggedIn,
-    SubscriptionAck { subscribe: bool, error_id: i32 },
+    SubscriptionAck {
+        subscribe: bool,
+        error_id: i32,
+        symbol: Option<String>,
+    },
     UnknownQuoteExchange(UnknownCtpExchange),
     Quote(QuoteSnapshot),
 }
@@ -74,11 +78,13 @@ pub(crate) enum MdEvent {
 enum Event {
     Md(MdEvent),
     Login(Response, bool),
-    Subscription(bool, Response),
+    Subscription(bool, Response, Option<String>),
     Error(Response),
 }
 
-struct Callbacks(CallbackSink<Event>, Arc<AtomicBool>, InstrumentId);
+type RawSubscriptions = BTreeMap<String, InstrumentId>;
+
+struct Callbacks(CallbackSink<Event>, Arc<RwLock<RawSubscriptions>>);
 
 impl MdSpi for Callbacks {
     fn on_front_connected(&mut self) {
@@ -102,24 +108,32 @@ impl MdSpi for Callbacks {
 
     fn on_rsp_sub_market_data(
         &mut self,
-        _: Option<&CThostFtdcSpecificInstrumentField>,
+        row: Option<&CThostFtdcSpecificInstrumentField>,
         info: Option<&CThostFtdcRspInfoField>,
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit(Event::Subscription(true, Response::new(info, id, last)));
+        self.0.emit(Event::Subscription(
+            true,
+            Response::new(info, id, last),
+            row.map(|row| text(&row.InstrumentID))
+                .filter(|symbol| !symbol.is_empty()),
+        ));
     }
 
     fn on_rsp_unsub_market_data(
         &mut self,
-        _: Option<&CThostFtdcSpecificInstrumentField>,
+        row: Option<&CThostFtdcSpecificInstrumentField>,
         info: Option<&CThostFtdcRspInfoField>,
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit(Event::Subscription(false, Response::new(info, id, last)));
+        self.0.emit(Event::Subscription(
+            false,
+            Response::new(info, id, last),
+            row.map(|row| text(&row.InstrumentID))
+                .filter(|symbol| !symbol.is_empty()),
+        ));
     }
 
     fn on_rtn_depth_market_data(&mut self, quote: Option<&CThostFtdcDepthMarketDataField>) {
@@ -132,14 +146,17 @@ impl MdSpi for Callbacks {
                 }
             };
             let received = get_atomic_clock_realtime().get_time_ns();
+            let instrument_id = text(&quote.InstrumentID);
             let raw = self
                 .1
-                .load(Ordering::Acquire)
-                .then(|| Box::new(raw_snapshot(quote, self.2, received)));
+                .read()
+                .ok()
+                .and_then(|ids| ids.get(instrument_id.as_str()).copied())
+                .map(|id| Box::new(raw_snapshot(quote, id, received)));
             self.0.emit(Event::Md(MdEvent::Quote(QuoteSnapshot {
                 received,
                 raw,
-                instrument_id: text(&quote.InstrumentID),
+                instrument_id,
                 exchange,
                 action_day: text(&quote.ActionDay),
                 trading_day: text(&quote.TradingDay),
@@ -240,61 +257,52 @@ fn quote_exchange(raw: &[i8]) -> Result<Option<CtpExchange>, UnknownCtpExchange>
 }
 
 pub(crate) struct MdSession {
-    api: MdApi,
-    _callbacks: Box<dyn MdSpi>,
-    _flow: tempfile::TempDir,
+    api: NativeFront<MdApi, dyn MdSpi>,
     events: CallbackStream<Event>,
-    capture_raw: Arc<AtomicBool>,
+    capture_raw: Arc<RwLock<RawSubscriptions>>,
     next_request_id: i32,
     login_pending: Option<i32>,
-    release: std::sync::Arc<FrontRelease>,
-}
-
-impl Drop for MdSession {
-    fn drop(&mut self) {
-        self.release.wait_for_callbacks();
-        // Keep the SPI registered and its storage alive through native Release.
-        self.api.release();
-    }
 }
 
 impl MdSession {
-    pub(crate) async fn connect(config: &CtpDataClientConfig) -> Result<Self> {
+    pub(crate) async fn close(mut self) -> Result<()> {
+        self.api.close().await
+    }
+
+    pub(crate) async fn connect(config: &CtpMultiDataClientConfig) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-md-")
             .tempdir()?;
-        let api = MdApiBuilder::new()
-            .with_dynlib(&config.fronts.md_library)
-            .flow_path(format!("{}/", flow.path().display()))
-            .production_mode(config.fronts.production_mode)
-            .build()
-            .map_err(anyhow::Error::msg)?;
+        let path = sdk_path(&config.fronts.md_library)?;
+        let mut api = std::panic::catch_unwind(|| {
+            MdApiBuilder::new()
+                .with_dynlib(&path)
+                .flow_path(format!("{}/", flow.path().display()))
+                .production_mode(config.fronts.production_mode)
+                .build()
+        })
+        .map_err(|_| anyhow::anyhow!("Could not initialize CTP Md SDK from {}", path.display()))?
+        .map_err(anyhow::Error::msg)?;
         ensure!(
             !api.api_ptr.is_null(),
-            "CTP MD API constructor returned null"
+            "CTP Md API constructor returned null"
         );
+        keep_sdk_loaded(path, api.dynlib.take());
         let (sender, events) = callback_queue(1024);
         let release = sender.release.clone();
-        let capture_raw = Arc::new(AtomicBool::new(false));
-        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks(
-            sender,
-            Arc::clone(&capture_raw),
-            config.instrument_id,
-        ));
+        let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
+        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks(sender, Arc::clone(&capture_raw)));
         api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
         api.register_front(&config.fronts.md_address);
         api.init();
         let mut session = Self {
-            api,
-            _callbacks: callbacks,
-            _flow: flow,
+            api: NativeFront::new(api, callbacks, flow, release, MdApi::release),
             events,
             capture_raw,
             next_request_id: 1,
             login_pending: None,
-            release,
         };
-        time::timeout(config.connect_timeout, async {
+        let result = time::timeout(config.connect_timeout, async {
             loop {
                 match session.next().await? {
                     MdEvent::Connected => session.login(config)?,
@@ -309,11 +317,19 @@ impl MdSession {
             }
         })
         .await
-        .context("CTP MD bootstrap timed out")??;
+        .context("CTP MD bootstrap timed out")
+        .and_then(|login| login);
+        if let Err(error) = result {
+            session
+                .close()
+                .await
+                .with_context(|| format!("CTP MD bootstrap failed: {error:#}"))?;
+            return Err(error);
+        }
         Ok(session)
     }
 
-    pub(crate) fn login(&mut self, config: &CtpDataClientConfig) -> Result<()> {
+    pub(crate) fn login(&mut self, config: &CtpMultiDataClientConfig) -> Result<()> {
         let request_id = self.next_request_id;
         self.next_request_id = request_id
             .checked_add(1)
@@ -326,8 +342,17 @@ impl MdSession {
         Ok(())
     }
 
-    pub(crate) fn set_capture_raw(&self, enabled: bool) {
-        self.capture_raw.store(enabled, Ordering::Release);
+    pub(crate) fn set_capture_raw(&self, subscriptions: RawSubscriptions) -> Result<()> {
+        *self
+            .capture_raw
+            .write()
+            .map_err(|_| anyhow::anyhow!("CTP raw subscription state is unavailable"))? =
+            subscriptions;
+        Ok(())
+    }
+
+    pub(crate) fn queued_callbacks(&self) -> usize {
+        self.events.queued()
     }
 
     pub(crate) fn subscribe(&self, symbol: &str) -> Result<()> {
@@ -343,41 +368,49 @@ impl MdSession {
 
     pub(crate) async fn next(&mut self) -> Result<MdEvent> {
         loop {
-            match self.events.next().await? {
-                Event::Md(MdEvent::Connected) => {
-                    self.login_pending = None;
-                    return Ok(MdEvent::Connected);
-                }
-                Event::Md(MdEvent::Disconnected(reason)) => {
-                    self.login_pending = None;
-                    return Ok(MdEvent::Disconnected(reason));
-                }
-                Event::Md(event) => return Ok(event),
-                Event::Login(response, has_login)
-                    if self.login_pending.is_some_and(|id| {
-                        response.request_id == id
-                            || (cfg!(feature = "ctp-simnow") && response.request_id == 0)
-                    }) =>
-                {
-                    response.check("MD login")?;
-                    if response.last {
-                        ensure!(has_login, "CTP MD login omitted its result");
-                        self.login_pending = None;
-                        return Ok(MdEvent::LoggedIn);
-                    }
-                }
-                Event::Subscription(subscribe, response)
-                    if response.last || response.error_id != 0 =>
-                {
-                    return Ok(MdEvent::SubscriptionAck {
-                        subscribe,
-                        error_id: response.error_id,
-                    });
-                }
-                Event::Error(response) => response.check("MD")?,
-                Event::Subscription(..) | Event::Login(..) => {}
+            if let Some(event) = self.next_callback().await? {
+                return Ok(event);
             }
         }
+    }
+
+    pub(crate) async fn next_callback(&mut self) -> Result<Option<MdEvent>> {
+        Ok(match self.events.next().await? {
+            Event::Md(event @ (MdEvent::Connected | MdEvent::Disconnected(_))) => {
+                self.login_pending = None;
+                Some(event)
+            }
+            Event::Md(event) => Some(event),
+            Event::Login(response, has_login)
+                if self.login_pending.is_some_and(|id| {
+                    response.request_id == id
+                        || (cfg!(feature = "ctp-simnow") && response.request_id == 0)
+                }) =>
+            {
+                response.check("MD login")?;
+                if response.last {
+                    ensure!(has_login, "CTP MD login omitted its result");
+                    self.login_pending = None;
+                    Some(MdEvent::LoggedIn)
+                } else {
+                    None
+                }
+            }
+            Event::Subscription(subscribe, response, symbol)
+                if response.last || response.error_id != 0 =>
+            {
+                Some(MdEvent::SubscriptionAck {
+                    subscribe,
+                    error_id: response.error_id,
+                    symbol,
+                })
+            }
+            Event::Error(response) => {
+                response.check("MD")?;
+                None
+            }
+            Event::Subscription(..) | Event::Login(..) => None,
+        })
     }
 }
 

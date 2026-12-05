@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -49,9 +50,9 @@ public:
             while (!stop.stop_requested()) {
                 {
                     std::lock_guard lock(subscription_);
-                    if (!instrument_.empty()) {
+                    for (const auto& instrument : instruments_) {
                         CThostFtdcDepthMarketDataField quote{};
-                        std::strcpy(quote.InstrumentID, instrument_.c_str());
+                        std::strcpy(quote.InstrumentID, instrument.c_str());
                         std::strcpy(quote.ExchangeID, "SHFE");
                         std::strcpy(quote.ActionDay, "20261130");
                         std::strcpy(quote.UpdateTime, "21:01:00");
@@ -80,14 +81,19 @@ public:
     int SubscribeMarketData(char* instruments[], int count) override {
         if (count != 1) return -1;
         std::lock_guard lock(subscription_);
-        instrument_ = instruments[0];
-        spi_->OnRspSubMarketData(nullptr, nullptr, 0, true);
+        instruments_.insert(instruments[0]);
+        CThostFtdcSpecificInstrumentField response{};
+        std::strcpy(response.InstrumentID, instruments[0]);
+        spi_->OnRspSubMarketData(&response, nullptr, 0, true);
         return 0;
     }
-    int UnSubscribeMarketData(char*[], int) override {
+    int UnSubscribeMarketData(char* instruments[], int count) override {
+        if (count != 1) return -1;
         std::lock_guard lock(subscription_);
-        instrument_.clear();
-        spi_->OnRspUnSubMarketData(nullptr, nullptr, 0, true);
+        instruments_.erase(instruments[0]);
+        CThostFtdcSpecificInstrumentField response{};
+        std::strcpy(response.InstrumentID, instruments[0]);
+        spi_->OnRspUnSubMarketData(&response, nullptr, 0, true);
         return 0;
     }
     int SubscribeForQuoteRsp(char*[], int) override { return -1; }
@@ -98,7 +104,7 @@ public:
 private:
     CThostFtdcMdSpi* spi_ = nullptr;
     std::mutex subscription_;
-    std::string instrument_;
+    std::set<std::string> instruments_;
     std::jthread worker_;
 };
 

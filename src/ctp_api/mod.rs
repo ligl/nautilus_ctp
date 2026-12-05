@@ -6,7 +6,8 @@ mod trader;
 pub(crate) use md::{BookLevel, CTP_BOOK_LEVELS, MdEvent, MdSession, QuoteSnapshot};
 pub(crate) use trader::{
     AccountSnapshot, ExecutionCoverage, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
-    OrderState, PositionBucket, PositionSide as CtpPositionSide, TraderSession, query_instrument,
+    OrderState, PositionBucket, PositionSide as CtpPositionSide, TraderHealth, TraderSession,
+    query_instruments,
 };
 #[cfg(test)]
 pub(crate) use trader::{PositionSnapshot, TradeSnapshot};
@@ -15,13 +16,16 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::{
+    collections::BTreeMap,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 #[cfg(feature = "ctp-tts")]
-use std::{
-    sync::Mutex,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{thread, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use ctp2rs::v1alpha1::{CThostFtdcReqUserLoginField, CThostFtdcRspInfoField};
@@ -29,6 +33,132 @@ use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 
 use crate::common::credential::CtpCredentials;
+
+fn sdk_path(path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("Cannot resolve CTP SDK library {}", path.display()))?;
+    ensure!(
+        path.is_file() && path.to_str().is_some(),
+        "Invalid CTP SDK library path"
+    );
+    Ok(path)
+}
+
+fn keep_sdk_loaded(path: PathBuf, library: Option<libloading::Library>) {
+    static LIBRARIES: OnceLock<Mutex<BTreeMap<PathBuf, libloading::Library>>> = OnceLock::new();
+    if let Some(library) = library {
+        // Keep native code mapped across handle generations, including when SDK
+        // worker cleanup outlives Release.
+        LIBRARIES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(path)
+            .or_insert(library);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct NativeReleaseTimeout;
+
+impl std::fmt::Display for NativeReleaseTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CTP native Release timed out")
+    }
+}
+
+impl std::error::Error for NativeReleaseTimeout {}
+
+struct NativeFront<A: Send + 'static, S: Send + ?Sized + 'static> {
+    resources: Option<(A, Box<S>, tempfile::TempDir, Arc<FrontRelease>)>,
+    release: fn(&A),
+}
+
+impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
+    fn new(
+        api: A,
+        spi: Box<S>,
+        flow: tempfile::TempDir,
+        quiet: Arc<FrontRelease>,
+        release: fn(&A),
+    ) -> Self {
+        Self {
+            resources: Some((api, spi, flow, quiet)),
+            release,
+        }
+    }
+
+    async fn close(&mut self) -> Result<()> {
+        if let Some(close) = self.take_release() {
+            let done = Self::release_in_background(close);
+            nautilus_common::live::dst::time::timeout(Duration::from_secs(2), done)
+                .await
+                .map_err(|_| NativeReleaseTimeout)?
+                .context("CTP native Release failed")?;
+        }
+        Ok(())
+    }
+
+    fn take_release(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+        let (api, spi, flow, quiet) = self.resources.take()?;
+        let release = self.release;
+        Some(move || {
+            quiet.wait_for_callbacks();
+            release(&api);
+            // The SDK can still use the SPI and flow directory during Release.
+            drop((api, spi, flow));
+        })
+    }
+
+    fn release_in_background(
+        close: impl FnOnce() + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, receiver) = tokio::sync::oneshot::channel();
+        let release = move || {
+            close();
+            let _ = done.send(());
+        };
+        // A stuck native Release must not keep the Tokio runtime alive on shutdown.
+        let release = Arc::new(std::sync::Mutex::new(Some(release)));
+        let background = Arc::clone(&release);
+        if let Err(error) = std::thread::Builder::new()
+            .name("ctp-sdk-release".into())
+            .spawn(move || {
+                if let Some(release) = background
+                    .lock()
+                    .ok()
+                    .and_then(|mut release| release.take())
+                {
+                    release();
+                }
+            })
+        {
+            log::error!("Could not spawn CTP SDK release thread: {error}");
+            // Preserve the SDK/SPI lifetime if thread creation fails.
+            if let Some(release) = release.lock().ok().and_then(|mut release| release.take()) {
+                release();
+            }
+        }
+        receiver
+    }
+}
+
+impl<A: Send + 'static, S: Send + ?Sized + 'static> Deref for NativeFront<A, S> {
+    type Target = A;
+
+    fn deref(&self) -> &A {
+        &self.resources.as_ref().expect("CTP front is open").0
+    }
+}
+
+impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
+    fn drop(&mut self) {
+        if let Some(close) = self.take_release() {
+            drop(Self::release_in_background(close));
+        }
+    }
+}
 
 #[derive(Default)]
 struct FrontRelease {
@@ -100,6 +230,10 @@ impl<T> CallbackSink<T> {
 }
 
 impl<T> CallbackStream<T> {
+    fn queued(&self) -> usize {
+        self.receiver.len()
+    }
+
     async fn next(&mut self) -> Result<T> {
         ensure!(
             !self.overflow.load(Ordering::Acquire),

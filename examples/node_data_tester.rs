@@ -27,7 +27,7 @@ mod native {
         common::enums::CtpExchange,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
+            CtpFronts, CtpMultiDataClientConfig, CtpSettledExecutionHistory, CtpSettledTradeFee,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
         market_data::CtpTick,
@@ -494,21 +494,20 @@ mod native {
             Err(env::VarError::NotPresent) => vec![id],
             Err(error) => return Err(error).context("Read CTP_PEER_INSTRUMENT"),
         };
-        let named_routes = match env::var("CTP_EXTRA_INSTRUMENTS") {
+        match env::var("CTP_EXTRA_INSTRUMENTS") {
             Ok(value) => {
                 for entry in value.split(',') {
                     let extra: InstrumentId = entry.trim().parse()?;
                     ensure!(
-                        extra.venue == id.venue && !instruments.contains(&extra),
-                        "Extra CTP instruments must be unique and use the primary exchange"
+                        !instruments.contains(&extra),
+                        "Extra CTP instruments must be unique"
                     );
                     instruments.push(extra);
                 }
-                true
             }
-            Err(env::VarError::NotPresent) => false,
+            Err(env::VarError::NotPresent) => {}
             Err(error) => return Err(error).context("Read CTP_EXTRA_INSTRUMENTS"),
-        };
+        }
         let authentication = match (
             env::var("CTP_APP_ID").ok().filter(|s| !s.is_empty()),
             env::var("CTP_AUTH_CODE").ok().filter(|s| !s.is_empty()),
@@ -576,27 +575,26 @@ mod native {
                 }),
             )?;
         }
-        let mut routes = Vec::with_capacity(instruments.len());
-        for &instrument_id in &instruments {
-            let (name, route) = if named_routes {
-                let name = format!("CTP-{instrument_id}");
-                let route = ClientId::new_checked(&name)?;
-                (Some(name), Some(route))
-            } else if instruments.len() > 1 {
-                (Some(format!("CTP-{}", instrument_id.venue)), None)
-            } else {
-                (None, Some(ClientId::from("CTP")))
+        if instruments.len() == 1 {
+            builder =
+                builder.add_data_client(None, Box::new(CtpDataClientFactory), Box::new(ctp))?;
+        } else {
+            let config = CtpMultiDataClientConfig {
+                fronts: ctp.fronts,
+                credentials: ctp.credentials,
+                instrument_ids: instruments.clone(),
+                connect_timeout: ctp.connect_timeout,
+                calendar: ctp.calendar,
             };
-            builder = builder.add_data_client(
-                name,
+            let routing = config.routing();
+            builder = builder.add_data_client_with_routing(
+                None,
                 Box::new(CtpDataClientFactory),
-                Box::new(CtpDataClientConfig {
-                    instrument_id,
-                    ..ctp.clone()
-                }),
+                Box::new(config),
+                routing,
             )?;
-            routes.push((instrument_id, route));
         }
+        let routes: Vec<_> = instruments.iter().copied().map(|id| (id, None)).collect();
         let mut node = builder.build()?;
         let mut bar_subscriptions: Vec<(BarType, Option<ClientId>)> = Vec::new();
         if test_bar == "all" || test_bar == "1" {
@@ -638,16 +636,7 @@ mod native {
         } else {
             None
         };
-        let raw_route = if test_raw {
-            Some(
-                *routes
-                    .iter()
-                    .find(|(instrument, _)| *instrument == id)
-                    .context("Missing CTP raw route")?,
-            )
-        } else {
-            None
-        };
+        let raw_route = test_raw.then(|| (id, Some(ClientId::from("CTP"))));
         let book_route = test_book
             .map(|depth| {
                 let &(id, route) = routes
