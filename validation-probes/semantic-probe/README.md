@@ -20,6 +20,16 @@
 
 同crate另有[R09资金／手续费实验](FUNDS-FEES.md)，运行真实策略、风控及Portfolio，独立使用funds-fees二进制，不改变本页持仓实验输入和判据。
 
+同 crate 的 `v3-evidence` 是原生 CTP 只读记录的离线 Rust 验证入口，复用 Nautilus Money/AccountBalance，检查 V3b 身份与查询结构、V3d 资金和费率候选。输入必须是新 tts-probe 单 primary Trader 的 --read-only run；见 [实施规范 §10.1.13](../../docs/ctp-refactoring-implementation.md#10113-v3d-rust-账户资金保证金与手续费证据未运行)。不需要 SDK、账号或网络（构建依赖须已缓存），不证明服务器原子快照或资金公式正确。
+
+```bash
+cargo test --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin v3-evidence
+sha256sum "$run_dir/events.jsonl" "$run_dir/summary.json"
+cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin v3-evidence -- "$run_dir" target/validation/v3-evidence.json
+```
+
+以上 Rust 入口目前未编译运行。退出零只表示结构及计算输入满足当前判据，不是实际柜台或生产映射通过；查看 JSON 的候选与缺口。原有 LiveNode 的 funds-fees 仍负责实际 Core 消费验证。
+
 在仓库根目录执行：
 
 ```bash
