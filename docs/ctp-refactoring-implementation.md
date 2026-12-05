@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V1c（多账户隔离、查询路由及账户归属验证候选）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V1d（多账户、启动元数据与报告应用边界验证候选）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -840,6 +840,19 @@ for case in route inflight accepted-stale accepted-reflected equity two-accounts
 done
 ```
 
+### 10.1.5 V1d 启动元数据与报告应用边界（候选，未复编译）
+
+锁定 LiveNode [startup reconciliation](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs#L914-L1058) await generate_mass_status 后直接对账；普通 DataEvent 入队到该方法返回之间没有 Core 数据消费步骤。不能在该方法内等待只能由后续宿主事件循环完成的 instrument ACK。已确定首版安全路径为预先加载真实全账户所需定义（包括未订阅/未开放报单市场），在构造 mass 前用宿主只读 CacheView 检查齐全；新增合约仅通过经证明的公开入口及明确应用阶段补齐，不直接写 Cache。若仅支持静态定义装载则按实际账户暴露建立部署约束，缺定义返回 Err 阻止启动，而非过滤报告或等待固定延迟。未证实时加载机制不作为 D2 首版必要条件。实际动态账户变化仍须恢复，不能假设初始范围永远完整。
+
+新增独立用例（同 provider-account，无 SDK）：
+- metadata-ready：定义 I2.DCE 已随启动 bootstrap 加载，但没有 QuoteTick 或策略订阅；完整非空 mixed mass 仍须恢复两市场订单/真实成交/持仓，不能依赖行情订阅；无价格时不强制得到与 equity 用例相同估值。
+- late-definition：I2 定义直到 generate_mass_status 才由普通 DataEvent sender 入队；记录发送前及一次 scheduler yield 后 CacheView 观察。若仍缺定义则主动返回明确 Err，要求策略未启动。该 probe 验证普通队列边界与安全拒绝，不证明所有公开加载方式均不可能。
+- mass-none：人工客户端返回 Ok(None)，观察策略仍启动（不得将该结果当账户恢复通过），与其他用例的完整空 mass 和 late-definition 的 Err 对照。
+
+真实外部订单回填 hook 在 equity/metadata-ready 记录实际 Cache 中订单状态、账户、venue ID、instrument 和来源 client；要求两个 Filled 订单关联均已应用、最终成交身份和量价精确、无额外成交。该 hook 只证明特定外部订单应用观察，不能作为所有资金/持仓/报告应用的通用 ACK。对整体收敛的 receipt 仍须 V4 实证。保留原 equity 数学断言；新增元数据用例不放宽旧用例标准。
+
+上述三个新用例、V1c 三场景及 V1b 修正统一待本地验证。当前 binary 共11种场景，不连接柜台。执行命令为 §10.1.4 的 build，将 for case 列表扩展为 route inflight accepted-stale accepted-reflected equity two-accounts two-accounts-low ambiguous-accounts metadata-ready late-definition mass-none。所有 JSON/退出状态及 git rev-parse HEAD 保留。前置 V0 SDK、V2 市场实收、V3 原生资金/订单、V4 耐久与恢复仍未完成；不开放生产重构。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -869,7 +882,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c 已增加三个多账户/路由用例，未编译运行（§10.1.4）；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

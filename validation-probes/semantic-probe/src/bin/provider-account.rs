@@ -16,7 +16,7 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{AccountType, AssetClass, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Symbol, TradeId, TraderId, Venue, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol, TradeId, TraderId, Venue, VenueOrderId},
     instruments::{FuturesContract, InstrumentAny},
     orders::Order,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
@@ -53,7 +53,7 @@ fn balance_event(id: AccountId, total: i64, free: i64, ts: UnixNanos) -> Result<
 }
 fn mass(case: Case, ts: UnixNanos) -> ExecutionMassStatus {
     let mut mass = ExecutionMassStatus::new(client(), account(), provider(), ts, None);
-    if case != Case::Equity { return mass; }
+    if !matches!(case, Case::Equity | Case::MetadataReady) { return mass; }
     // Independent arithmetic oracle: 100 * (1000 - 950) = 5000,
     // 100 * (1000 - 1020) = -2000; both quotes are exactly 1000.
     for second in [false, true] {
@@ -96,8 +96,9 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone }
 impl Case {
+    fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone) }
     fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
     fn parse(s: &str) -> Result<Self> {
         match s {
@@ -106,6 +107,8 @@ impl Case {
             "accepted-reflected" => Ok(Self::AcceptedReflected), "equity" => Ok(Self::Equity),
             "two-accounts" => Ok(Self::TwoAccounts), "two-accounts-low" => Ok(Self::TwoAccountsLow),
             "ambiguous-accounts" => Ok(Self::AmbiguousAccounts),
+            "metadata-ready" => Ok(Self::MetadataReady), "late-definition" => Ok(Self::LateDefinition),
+            "mass-none" => Ok(Self::MassNone),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -148,11 +151,11 @@ impl ClientConfig for Config {
 }
 #[derive(Debug)]
 struct Factory(Rc<Shared>, bool);
-struct Md { connected: bool, clock: Rc<RefCell<dyn Clock>> }
+struct Md { connected: bool, clock: Rc<RefCell<dyn Clock>>, case: Case }
 struct Exec { connected: bool, shared: Rc<Shared>, cache: CacheView, clock: Rc<RefCell<dyn Clock>>, other: bool }
 impl DataClientFactory for Factory {
     fn create(&self, _: &str, _: &dyn ClientConfig, _: CacheView, clock: Rc<RefCell<dyn Clock>>) -> Result<Box<dyn DataClient>> {
-        Ok(Box::new(Md { connected:false, clock }))
+        Ok(Box::new(Md { connected:false, clock, case:self.0.case }))
     }
     fn name(&self) -> &str { "CTP-PROBE-MD" }
     fn config_type(&self) -> &str { "Config" }
@@ -178,7 +181,9 @@ impl DataClient for Md {
         let ts = self.clock.borrow().timestamp_ns();
         let sender = get_data_event_sender();
         for second in [false,true] {
+            if second && self.case==Case::LateDefinition { continue; }
             sender.send(DataEvent::Data(contract(second,ts)?.into())).map_err(|_| anyhow::anyhow!("instrument receiver closed"))?;
+            if second && self.case==Case::MetadataReady { continue; }
             sender.send(DataEvent::Data(QuoteTick::new(
                 instrument(second),Price::from("1000"),Price::from("1000"),
                 Quantity::from("100"),Quantity::from("100"),ts,ts,
@@ -217,7 +222,38 @@ impl ExecutionClient for Exec {
     async fn generate_mass_status(&self, _: Option<u64>) -> Result<Option<ExecutionMassStatus>> {
         self.shared.mass_calls.set(self.shared.mass_calls.get()+1);
         let ts=self.clock.borrow().timestamp_ns();
+        if self.shared.case==Case::MassNone {
+            self.shared.log("mass_none",json!(true));
+            return Ok(None);
+        }
+        if self.shared.case==Case::LateDefinition {
+            let before=self.cache.borrow().instrument(&instrument(true)).is_some();
+            get_data_event_sender().send(DataEvent::Data(contract(true,ts)?.into()))
+                .map_err(|_| anyhow::anyhow!("late instrument receiver closed"))?;
+            // Yield to the scheduler, not a fixed delay. The ordinary data queue
+            // has no application receipt while startup awaits this report.
+            tokio::task::yield_now().await;
+            let after=self.cache.borrow().instrument(&instrument(true)).is_some();
+            self.shared.log("late_definition",json!({"before":before,"after":after}));
+            ensure!(after,"PROBE_REQUIRED_INSTRUMENT_NOT_APPLIED");
+            bail!("PROBE_UNEXPECTED_LATE_DEFINITION_VISIBLE");
+        }
+        if self.shared.case==Case::MetadataReady {
+            let cached=self.cache.borrow();
+            ensure!(cached.instrument(&instrument(true)).is_some(),"required instrument not preloaded");
+            self.shared.log("metadata_ready",json!({"definition":true,"quote":cached.quote(&instrument(true)).is_some()}));
+        }
         Ok(Some(if self.other { ExecutionMassStatus::new(self.client_id(),self.account_id(),provider(),ts,None) } else { mass(self.shared.case,ts) }))
+    }
+    fn register_external_order(&self, client_order_id:ClientOrderId, venue_order_id:VenueOrderId,
+        instrument_id:InstrumentId, strategy_id:StrategyId, _ts_init:UnixNanos) {
+        // Read-only observation of what Core has already applied at the hook.
+        let cached=self.cache.borrow();
+        let status=cached.order(&client_order_id).map(|o|o.status());
+        let actual_account=cached.order(&client_order_id).and_then(|o|o.account_id());
+        self.shared.log("external_registered",json!({"id":client_order_id,"venue_order_id":venue_order_id,
+            "instrument":instrument_id,"strategy":strategy_id,"client":self.client_id(),
+            "status":status,"account":actual_account}));
     }
     fn query_account(&self, cmd: QueryAccount) -> Result<()> {
         let valid=cmd.account_id==self.account_id();
@@ -228,7 +264,7 @@ impl ExecutionClient for Exec {
         Ok(())
     }
     fn submit_order(&self, cmd: SubmitOrder) -> Result<()> {
-        ensure!(self.shared.case != Case::Equity, "equity case must not submit any order");
+        ensure!(!self.shared.case.read_only(), "read-only case must not submit any order");
         let second=cmd.client_order_id==order_id(true);
         ensure!(cmd.client_order_id==order_id(second) && cmd.instrument_id==instrument(second && !self.shared.case.two_accounts()),"unexpected command identity");
         if self.shared.case.two_accounts() && self.other!=second {
@@ -272,7 +308,7 @@ impl Probe {
 }
 impl DataActor for Probe {
     fn on_start(&mut self) -> Result<()> {
-        if self.shared.case == Case::Equity {
+        if self.shared.case.read_only() {
             self.shared.log("equity_started", json!(true));
             self.shared.stop();
             Ok(())
@@ -308,7 +344,7 @@ nautilus_strategy!(Probe, {
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
@@ -412,7 +448,29 @@ async fn main() -> Result<()> {
         ensure!(passed,"account isolation or routing not proved; inspect result");
         return Ok(());
     }
-    if case == Case::Equity {
+    if matches!(case,Case::LateDefinition | Case::MassNone) {
+        let trace=shared.trace.borrow().clone();
+        let started=trace.iter().any(|entry|entry["kind"]=="equity_started");
+        let no_orders=!trace.iter().any(|entry|entry["kind"]=="transport");
+        let passed=shared.mass_calls.get()==1 && no_orders && match case {
+            Case::LateDefinition => !started
+                && matches!(&run,Ok(Err(e)) if format!("{e:#}").contains("PROBE_REQUIRED_INSTRUMENT_NOT_APPLIED"))
+                && trace.iter().any(|e|e["kind"]=="late_definition" && e["value"]["before"]==false && e["value"]["after"]==false),
+            Case::MassNone => started && matches!(&run,Ok(Ok(()))) && trace.iter().any(|e|e["kind"]=="mass_none"),
+            _ => false,
+        };
+        let verdict=if passed {
+            if case==Case::LateDefinition {"PASS_LATE_DEFINITION_BOUNDARY"} else {"MASS_NONE_STARTUP_CONTINUES_OBSERVED"}
+        } else {"STARTUP_BOUNDARY_NOT_PROVED"};
+        let result=json!({"synthetic":true,"case":label,"verdict":verdict,"run":format!("{run:?}"),
+            "strategy_started":started,"trace":trace});
+        node.dispose();
+        std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        println!("{verdict}");
+        ensure!(passed,"startup boundary not proved");
+        return Ok(());
+    }
+    if matches!(case,Case::Equity | Case::MetadataReady) {
         let cache = cache.borrow();
         let positions = cache.positions_open(None,None,None,Some(&account()),None);
         let positions_json: Vec<_> = positions.iter().map(|p| json!({
@@ -431,7 +489,19 @@ async fn main() -> Result<()> {
             }
         }
         applied_trades.sort();
-        let exact_fills = cached_orders.len() == 2 && applied_trades == ["TRADE-A".to_owned(),"TRADE-B".to_owned()];
+        let exact_fills = cached_orders.len() == 2 && applied_trades == ["TRADE-A".to_owned(),"TRADE-B".to_owned()]
+            && [false,true].into_iter().all(|second| cached_orders.iter().any(|order| {
+                order.instrument_id()==instrument(second) && order.account_id()==Some(account())
+                    && order.status()==OrderStatus::Filled
+                    && order.events().iter().any(|event| match event {
+                        OrderEventAny::Filled(fill) => fill.trade_id==TradeId::from(if second {"TRADE-B"} else {"TRADE-A"})
+                            && fill.last_qty==Quantity::from("100")
+                            && fill.last_px==Price::from(if second {"1020"} else {"950"}),
+                        _=>false,
+                    })
+            }));
+        let extra_definition=cache.instrument(&instrument(true)).is_some();
+        let extra_quote=cache.quote(&instrument(true)).is_some();
         drop(cached_orders);
         drop(positions);
         drop(cache);
@@ -445,19 +515,32 @@ async fn main() -> Result<()> {
             && s.total_equity.iter().find(|m|m.currency==Currency::CNY()).map(|m|m.as_decimal())==Some(Decimal::from(103000))
             && s.unrealized_pnls.iter().find(|m|m.currency==Currency::CNY()).map(|m|m.as_decimal())==Some(Decimal::from(3000)));
         let trace=shared.trace.borrow().clone();
+        let external_hooks:Vec<_>=trace.iter().filter(|entry|entry["kind"]=="external_registered").map(|e|e["value"].clone()).collect();
+        let external_applied=external_hooks.len()==2 && [false,true].into_iter().all(|second|
+            external_hooks.iter().any(|e|e["instrument"]==json!(instrument(second))
+                && e["venue_order_id"]==json!(VenueOrderId::from(if second {"NATIVE-B"} else {"NATIVE-A"}))
+                && e["account"]==json!(account()) && e["client"]==json!(client())
+                && e["status"]==json!(OrderStatus::Filled)));
         let passed = matches!(&run,Ok(Ok(()))) && shared.mass_calls.get()==1
             && trace.iter().any(|entry|entry["kind"]=="equity_started")
             && !trace.iter().any(|entry|entry["kind"]=="transport")
             && a.as_ref().is_some_and(|a|!a.calculated_account_state())
             && binding==Some(account()) && routes==[Some(client()),Some(client())]
-            && valid_positions && exact_fills && expected_equity
-            && equities.map(|m|m.map(|m|m.as_decimal())) == [Some(Decimal::from(100000)),Some(Decimal::from(105000)),Some(Decimal::from(98000))];
-        let result=json!({"synthetic":true,"case":label,"verdict":if passed {"PASS_MIXED_MASS_EQUITY"} else {"MIXED_MASS_EQUITY_NOT_PROVED"},
+            && valid_positions && exact_fills && external_applied
+            && if case==Case::MetadataReady {
+                extra_definition && !extra_quote && trace.iter().any(|e|e["kind"]=="metadata_ready" && e["value"]["quote"]==false)
+            } else {
+                expected_equity && equities.map(|m|m.map(|m|m.as_decimal())) == [Some(Decimal::from(100000)),Some(Decimal::from(105000)),Some(Decimal::from(98000))]
+            };
+        let verdict=if passed {
+            if case==Case::MetadataReady {"PASS_UNSUBSCRIBED_INSTRUMENT_RECOVERY"} else {"PASS_MIXED_MASS_EQUITY"}
+        } else {"MIXED_MASS_EVIDENCE_NOT_PROVED"};
+        let result=json!({"synthetic":true,"case":label,"verdict":verdict,
             "run":format!("{run:?}"),"routes":routes,"account_binding":binding,"positions":positions_json,
-            "orders":orders,"applied_trade_ids":applied_trades,"snapshot":snapshot,"venue_equities":equities,"trace":trace});
+            "orders":orders,"applied_trade_ids":applied_trades,"exact_fills":exact_fills,"external_applied":external_applied,"extra_definition":extra_definition,"extra_quote":extra_quote,"snapshot":snapshot,"venue_equities":equities,"trace":trace});
         node.dispose();
         std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
-        println!("{}", if passed { "PASS_MIXED_MASS_EQUITY" } else { "MIXED_MASS_EQUITY_NOT_PROVED" });
+        println!("{verdict}");
         ensure!(passed,"mixed mass/equity not proved; inspect result");
         return Ok(());
     }
