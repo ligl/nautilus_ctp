@@ -350,7 +350,10 @@ impl TraderSpi for TraderCallbacks {
             "account_alias":"A","CurrencyID":text(&r.CurrencyID),"TradingDay":text(&r.TradingDay),
             "Balance":r.Balance.to_string(),"Available":r.Available.to_string(),"CurrMargin":r.CurrMargin.to_string(),
             "FrozenMargin":r.FrozenMargin.to_string(),"FrozenCash":r.FrozenCash.to_string(),"FrozenCommission":r.FrozenCommission.to_string(),
-            "Commission":r.Commission.to_string(),"CloseProfit":r.CloseProfit.to_string(),"PositionProfit":r.PositionProfit.to_string()
+            "Commission":r.Commission.to_string(),"CloseProfit":r.CloseProfit.to_string(),"PositionProfit":r.PositionProfit.to_string(),
+            "PreBalance":r.PreBalance.to_string(),"PreMargin":r.PreMargin.to_string(),
+            "Deposit":r.Deposit.to_string(),"Withdraw":r.Withdraw.to_string(),
+            "CashIn":r.CashIn.to_string(),"SettlementID":r.SettlementID
         })));
     }
     fn on_rsp_qry_investor_position(
@@ -366,6 +369,9 @@ impl TraderSpi for TraderCallbacks {
             "Position":r.Position,"YdPosition":r.YdPosition,"TodayPosition":r.TodayPosition,
             "LongFrozen":r.LongFrozen,"ShortFrozen":r.ShortFrozen,
             "PositionCost":r.PositionCost.to_string(),"OpenCost":r.OpenCost.to_string(),
+            "PreSettlementPrice":r.PreSettlementPrice.to_string(),"SettlementPrice":r.SettlementPrice.to_string(),
+            "PositionProfit":r.PositionProfit.to_string(),"CloseProfit":r.CloseProfit.to_string(),
+            "UseMargin":r.UseMargin.to_string(),"SettlementID":r.SettlementID,
             "Commission":r.Commission.to_string(),"FrozenCommission":r.FrozenCommission.to_string(),
             "InvestUnitID":text(&r.InvestUnitID)
         })));
