@@ -194,6 +194,8 @@ fn private_trade_observation(events:&[Value])->Result<Value>{
     let logins=rows(events,"login");
     let [login]=logins.as_slice() else {anyhow::bail!("LOGIN_NOT_UNIQUE");};
     let day=login["TradingDay"].as_str().context("MISSING_TRADING_DAY")?;
+    ensure!(login["identity_evidence"]["broker"]=="MATCH"
+        && login["identity_evidence"]["subject_vs_login_user"]=="MATCH","LOGIN_IDENTITY_UNVERIFIED");
     let mut maps:[BTreeMap<Vec<String>,Value>;2]=Default::default();
     let mut duplicates=[0usize;2];
     let mut conflicts=[0usize;2];
@@ -341,7 +343,11 @@ mod tests{
             "identity_evidence":{"broker":"MATCH","subject_vs_login_user":"MATCH"}});
         let mut events=vec![json!({"kind":"test_private_flow_configuration","data":{
             "connection":"primary","private_mode":"RESTART","public_mode":"QUICK","flow_directory":"FRESH_PER_RUN"}}),
-            event("login",json!({"TradingDay":"20261201"})),event("trade",row.clone())];
+            event("login",json!({"TradingDay":"20261201","identity_evidence":{
+                "broker":"MATCH","subject_vs_login_user":"MATCH"}})),event("trade",row.clone())];
+        events[1]["data"]["identity_evidence"]["broker"]=json!("DIFFERENT");
+        assert!(private_trade_observation(&events).is_err());
+        events[1]["data"]["identity_evidence"]["broker"]=json!("MATCH");
         assert_eq!(private_trade_observation(&events).unwrap()["status"],"INCOMPLETE");
         row["Price"]=json!("10");
         events.push(event("trade_update",row.clone()));
