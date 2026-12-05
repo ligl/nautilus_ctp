@@ -511,6 +511,7 @@ fn native_links(orders: &[&Value], trades: &[&Value]) -> Result<Value> {
     let mut seen = BTreeSet::new();
     let mut linked_volume = BTreeMap::new();
     let mut unmatched = 0usize;
+    let mut offset_differences = 0usize;
     for row in trades {
         let day = text(row, "TradingDay")?;
         let market = text(row, "ExchangeID")?;
@@ -524,10 +525,11 @@ fn native_links(orders: &[&Value], trades: &[&Value]) -> Result<Value> {
         ensure!(qty > 0, "ZERO_TRADE_VOLUME");
         if let Some(key) = exchange.get(&(day, market, symbol, sys)) {
             let order = local.get(key).context("MISSING_ORDER_LINK")?;
-            ensure!(row["Direction"] == order["Direction"]
-                && row["OffsetFlag"] == order["CombOffsetFlag"]
-                && row["HedgeFlag"] == order["CombHedgeFlag"],
+            ensure!(row["Direction"] == order["Direction"] && row["HedgeFlag"] == order["CombHedgeFlag"],
                 "TRADE_ORDER_ATTRIBUTE_MISMATCH");
+            // Offset normalization is a provider-specific question. Preserve a
+            // difference as an unresolved relationship, not a rewritten fact.
+            if row["OffsetFlag"] != order["CombOffsetFlag"] { offset_differences += 1; }
             let total = linked_volume.entry(*key).or_insert(0u64);
             *total = total.checked_add(qty).context("LINKED_VOLUME_OVERFLOW")?;
             ensure!(*total <= count(order, "VolumeTraded")?, "TRADE_VOLUME_EXCEEDS_ORDER");
@@ -541,7 +543,8 @@ fn native_links(orders: &[&Value], trades: &[&Value]) -> Result<Value> {
     Ok(json!({"local_order_count":local.len(),"exchange_order_count":exchange.len(),
         "trade_count":seen.len(),"unmatched_trades":unmatched,
         "orders_with_unmatched_cumulative_volume":incomplete_orders,
-        "observed_link_coverage":if unmatched==0 && incomplete_orders==0 {"MATCHED"}else{"INCOMPLETE"},
+        "order_trade_offset_differences":offset_differences,
+        "observed_link_coverage":if unmatched==0 && incomplete_orders==0 && offset_differences==0 {"MATCHED"}else{"INCOMPLETE"},
         "global_key_uniqueness":"UNPROVEN","core_id_encoding":"UNPROVEN"}))
 }
 
@@ -569,7 +572,11 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
     let epoch = begin["execution_epoch"].as_u64().context("MISSING_EXECUTION_EPOCH")?;
     let window = &events[*start+1..*end];
     let clean = matches!(connection, "primary" | "replacement")
-        && !day.is_empty()
+        && Date::strptime("%Y%m%d",day).is_ok()
+        && begin["front_id"].as_i64().is_some()
+        && begin["session_id"].as_i64().is_some()
+        && finish["front_id"]==begin["front_id"]
+        && finish["session_id"]==begin["session_id"]
         && finish["connection"] == begin["connection"]
         && finish["trading_day"] == begin["trading_day"]
         && finish["execution_epoch"].as_u64() == Some(epoch)
@@ -586,6 +593,15 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
         fs::write(output,serde_json::to_vec_pretty(&result)?)?;
         return Ok(());
     }
+    let login = events[..*start].iter().rev().find(|e| e["domain"]=="Trader"
+        && e["connection"]==connection && e["kind"]=="login" && e["is_last"]==true)
+        .context("QUERY_LOGIN_EVIDENCE_MISSING")?;
+    ensure!(login["data"]["TradingDay"]==day && login["data"]["FrontID"]==begin["front_id"]
+        && login["data"]["SessionID"]==begin["session_id"]
+        && login["data"]["identity_evidence"]["broker"]=="MATCH"
+        && login["data"]["identity_evidence"]["subject_vs_login_user"]=="MATCH"
+        && login.get("error_id").is_some_and(|v|v.is_null()||*v==0),
+        "QUERY_LOGIN_EVIDENCE_MISMATCH");
     let mut fragments = BTreeMap::new();
     let mut previous_end = None;
     for (offset, kind) in ["position","position_detail","order","trade","account"].into_iter().enumerate() {
@@ -596,12 +612,16 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
         ensure!(previous_end.is_none_or(|last|first>last), "QUERY_STREAM_ORDER_MISMATCH");
         previous_end = matching.last().map(|(i,_)|*i);
         ensure!(matching.iter().all(|(_,e)|e["connection"]==connection), "WRONG_QUERY_CONNECTION");
+        ensure!(matching.iter().all(|(_,e)| e["data"].is_object() ||
+            e["data"].is_null() && e["is_last"]==true), "INVALID_QUERY_PAYLOAD");
         let response = json!(matching.iter().map(|(_,e)|*e).collect::<Vec<_>>());
         let payloads = stream(&response,kind,id)?;
         ensure!(finish["row_counts"][kind].as_u64()==Some(payloads.len() as u64),
             "QUERY_ROW_COUNT_MISMATCH");
         for row in payloads {
-            ensure!(row["TradingDay"]==day && row["identity_evidence"]["broker"]=="MATCH"
+            let subject=if kind=="account" {"AccountID"}else{"InvestorID"};
+            ensure!(row["account_alias"]=="A" && row["identity_subject"]==subject
+                && row["TradingDay"]==day && row["identity_evidence"]["broker"]=="MATCH"
                 && row["identity_evidence"]["subject_vs_login_user"]=="MATCH",
                 "QUERY_IDENTITY_OR_DAY_UNVERIFIED");
         }
@@ -624,7 +644,8 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
         let open:Vec<_>=trades.iter().filter(|t|t["ExchangeID"]==scope["ExchangeID"]
             && t["InstrumentID"]==scope["InstrumentID"] && t["TradingDay"]==day
             && t["Direction"]=="0" && t["OffsetFlag"]=="0" && t["HedgeFlag"]==scope["HedgeFlag"]).collect();
-        let ordinary=if summary["environment"]=="tts-7x24" && open.len()==1 {
+        let ordinary=if summary["environment"]=="tts-7x24" && summary["sdk_version"]=="6.7.11"
+            && scope["InvestUnitID"]=="" && scope["HedgeFlag"]=="1" && open.len()==1 {
             open[0]["TradeID"].as_str().map(str::trim)
         }else{None};
         match reconstruct_at(&input,&scope,(base,base+1,base+2),ordinary) {
@@ -639,4 +660,34 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
     }
     fs::write(output,serde_json::to_vec_pretty(&result)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+    fn order(session:i64, sys:&str)->Value {
+        json!({"TradingDay":"20261201","ExchangeID":"SHFE","InstrumentID":"rb2701",
+            "FrontID":1,"SessionID":session,"OrderRef":"1","OrderSysID":sys,
+            "OrderStatus":"0","Direction":"0","CombOffsetFlag":"0","CombHedgeFlag":"1","VolumeTraded":1})
+    }
+    fn trade(id:&str,sys:&str)->Value {
+        json!({"TradingDay":"20261201","ExchangeID":"SHFE","InstrumentID":"rb2701",
+            "TradeID":id,"OrderSysID":sys,"Direction":"0","OffsetFlag":"0","HedgeFlag":"1","Volume":1})
+    }
+    #[test]
+    fn local_reference_reuse_is_not_exchange_identity() {
+        let a=order(1," 101");let b=order(2,"102");let t=trade("T1","101 ");let u=trade("T2","102");
+        let v=native_links(&[&a,&b],&[&t,&u]).unwrap();
+        assert_eq!(v["observed_link_coverage"],"MATCHED");
+        assert_eq!(v["local_order_count"],2);
+        assert!(native_links(&[&a,&a],&[]).is_err());
+        let collision=order(2,"101");
+        assert!(native_links(&[&a,&collision],&[]).is_err());
+        assert!(native_links(&[&a],&[&t,&t]).is_err());
+        let overfill=trade("T3","101");
+        assert!(native_links(&[&a],&[&t,&overfill]).is_err());
+        assert_eq!(native_links(&[&a],&[&u]).unwrap()["observed_link_coverage"],"INCOMPLETE");
+        let mut changed=t.clone();changed["OffsetFlag"]=json!("1");
+        assert_eq!(native_links(&[&a],&[&changed]).unwrap()["observed_link_coverage"],"INCOMPLETE");
+    }
 }
