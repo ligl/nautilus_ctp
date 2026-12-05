@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_model::types::{AccountBalance, Currency, Money};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::{BTreeMap, HashSet}, fs, path::Path};
 
 const QUERIES: [(&str, i64); 5] = [("account",10),("position",11),("order",12),("trade",13),("position_detail",15)];
 const OPTIONAL: [(&str,i64);4] = [("instrument",14),("commission_rate",16),("margin_rate",18),("broker_trading_params",20)];
@@ -182,9 +182,68 @@ fn funds(events:&[Value])->Result<Value>{
     }
     Ok(out)
 }
+// Compare only the captured economic trade facts, never treat QUICK/RESTART
+// or a matching sample as proof of a complete private stream.
+fn private_trade_observation(events:&[Value])->Result<Value>{
+    let markers:Vec<_>=events.iter().filter(|e|e["kind"]=="test_private_flow_configuration").collect();
+    let [marker]=markers.as_slice() else {anyhow::bail!("PRIVATE_FLOW_MARKER_NOT_UNIQUE");};
+    let config=&marker["data"];
+    ensure!(matches!(config["private_mode"].as_str(),Some("QUICK"|"RESTART"))
+        && config["public_mode"]=="QUICK" && config["flow_directory"]=="FRESH_PER_RUN"
+        && config["connection"]=="primary","UNVERIFIED_PRIVATE_FLOW_CONFIGURATION");
+    let logins=rows(events,"login");
+    let [login]=logins.as_slice() else {anyhow::bail!("LOGIN_NOT_UNIQUE");};
+    let day=login["TradingDay"].as_str().context("MISSING_TRADING_DAY")?;
+    let mut maps:[BTreeMap<Vec<String>,Value>;2]=Default::default();
+    let mut duplicates=[0usize;2];
+    let mut conflicts=[0usize;2];
+    for (index,kind) in ["trade","trade_update"].into_iter().enumerate(){
+        for event in events.iter().filter(|e|trader(e)&&e["kind"]==kind){
+            let row=&event["data"];
+            if row.is_null() && index==0 && event["is_last"]==true {continue;}
+            ensure!(row.is_object() && event["connection"]=="primary" && row["TradingDay"]==day
+                && row["identity_subject"]=="InvestorID"
+                && row["identity_evidence"]["broker"]=="MATCH"
+                && row["identity_evidence"]["subject_vs_login_user"]=="MATCH",
+                "PRIVATE_TRADE_SCOPE_UNVERIFIED");
+            let required=|field:&str|->Result<String>{
+                Ok(row[field].as_str().map(str::trim).filter(|s|!s.is_empty())
+                    .with_context(||format!("MISSING_TRADE_FIELD:{field}"))?.to_owned())
+            };
+            let key=["TradingDay","ExchangeID","InstrumentID","TradeID"].iter()
+                .map(|k|required(k)).collect::<Result<Vec<_>>>()?;
+            let payload=json!({"system_id":required("OrderSysID")?,
+                "direction":required("Direction")?,"offset":required("OffsetFlag")?,
+                "hedge":required("HedgeFlag")?,"quantity":amount(row,"Volume")?.normalize().to_string(),
+                "price":amount(row,"Price")?.normalize().to_string()});
+            ensure!(amount(row,"Volume")?>Decimal::ZERO && amount(row,"Price")?>Decimal::ZERO,
+                "INVALID_TRADE_QUANTITY_OR_PRICE");
+            if let Some(prior)=maps[index].get(&key){
+                if prior==&payload {duplicates[index]+=1;} else {conflicts[index]+=1;}
+            }else{maps[index].insert(key,payload);}
+        }
+    }
+    let mut matched=0usize;let mut different=0usize;let mut query_only=0usize;
+    for (key,value) in &maps[0] {
+        match maps[1].get(key) {Some(other) if other==value=>matched+=1,Some(_)=>different+=1,None=>query_only+=1}
+    }
+    let private_only=maps[1].keys().filter(|key|!maps[0].contains_key(*key)).count();
+    let conflict=conflicts.iter().any(|n|*n!=0)||different!=0;
+    Ok(json!({"status":if conflict {"CONFLICT"}else if matched==0 || query_only!=0 || private_only!=0 {"INCOMPLETE"}else{"SAMPLE_MATCHED"},
+        "private_mode":config["private_mode"],"flow_directory":config["flow_directory"],
+        "query_keys":maps[0].len(),"private_keys":maps[1].len(),
+        "query_duplicates":duplicates[0],"private_duplicates":duplicates[1],
+        "within_source_conflicts":conflicts,"cross_source_conflicts":different,
+        "matched":matched,"query_only":query_only,"private_only":private_only,
+        "complete_private_stream":"UNPROVEN","source_ordering":"UNPROVEN",
+        "durable_flow_resume":"NOT_RUN","production_ready":false}))
+}
+
 fn main()->Result<()>{
-    let args:Vec<_>=std::env::args().skip(1).collect();
-    ensure!(args.len()==2,"usage: v3-evidence <run_dir> <result.json>");
+    let mut args:Vec<_>=std::env::args().skip(1).collect();
+    let private_mode=args.first().is_some_and(|v|v=="--private-flow");
+    if private_mode {args.remove(0);}
+    ensure!(args.len()==2,"usage: v3-evidence [--private-flow] <run_dir> <result.json>");
     let dir=Path::new(&args[0]);
     let raw=fs::read_to_string(dir.join("events.jsonl"))?;
     let events=raw.lines().map(serde_json::from_str).collect::<serde_json::Result<Vec<Value>>>()?;
@@ -192,6 +251,17 @@ fn main()->Result<()>{
     let structure=structure(&events,&summary);
     let mut result=json!({"structure":structure,"projection_proven":false,"synthetic":false,
         "input":{"event_bytes":raw.len(),"event_count":events.len()}});
+    if private_mode {
+        if result["structure"]["status"]!="REJECTED" {
+            result["private_flow"]=match private_trade_observation(&events) {
+                Ok(v)=>v,Err(e)=>json!({"status":"INCOMPLETE","reason":e.to_string()})
+            };
+        }
+        fs::write(&args[1],serde_json::to_vec_pretty(&result)?)?;
+        ensure!(result["structure"]["status"]!="REJECTED" && result["private_flow"]["status"]=="SAMPLE_MATCHED",
+            "private flow sample incomplete or conflicted; see result");
+        return Ok(());
+    }
     if result["structure"]["status"]!="REJECTED" {
         match funds(&events) {
             Ok(v)=>result["observations"]=v,
@@ -262,6 +332,26 @@ mod tests{
         assert_eq!(amount(&margin["rate_estimate"],"minus_account_curr_margin").unwrap(),Decimal::ZERO);
         events[6]["data"]["IsRelative"]=json!(1);
         assert_eq!(margin_observation(&events,&a).unwrap()["rate_estimate"]["status"],"INCOMPLETE");
+    }
+    #[test] fn replay_duplicate_and_conflict_observations(){
+        let event=|kind:&str,data:Value|json!({"domain":"Trader","connection":"primary","kind":kind,"data":data});
+        let mut row=json!({"TradingDay":"20261201","ExchangeID":"SHFE","InstrumentID":"I",
+            "TradeID":"T","OrderSysID":" 123","Direction":"0","OffsetFlag":"0","HedgeFlag":"1",
+            "Volume":1,"Price":"10.00","identity_subject":"InvestorID",
+            "identity_evidence":{"broker":"MATCH","subject_vs_login_user":"MATCH"}});
+        let mut events=vec![json!({"kind":"test_private_flow_configuration","data":{
+            "connection":"primary","private_mode":"RESTART","public_mode":"QUICK","flow_directory":"FRESH_PER_RUN"}}),
+            event("login",json!({"TradingDay":"20261201"})),event("trade",row.clone())];
+        assert_eq!(private_trade_observation(&events).unwrap()["status"],"INCOMPLETE");
+        row["Price"]=json!("10");
+        events.push(event("trade_update",row.clone()));
+        events.push(event("trade_update",row.clone()));
+        let observation=private_trade_observation(&events).unwrap();
+        assert_eq!(observation["status"],"SAMPLE_MATCHED");
+        assert_eq!(observation["private_duplicates"],1);
+        row["Volume"]=json!(2);
+        events.push(event("trade_update",row));
+        assert_eq!(private_trade_observation(&events).unwrap()["status"],"CONFLICT");
     }
     #[test] fn rounding_difference(){
         assert_eq!(round(d("0.005")+d("0.005")),d("0.01"));
