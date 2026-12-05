@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V0a（依赖基线核验、验证资产复用及环境阻断记录）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V1a（多市场原生资金探针候选；运行环境阻断）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -781,6 +781,20 @@ cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml
 SDK 构建分别使用各自 CTP_API_INCLUDE_DIR 与独立 CARGO_TARGET_DIR，依 [环境准备](validation/results/environment-preparation.md) 和 [tts-probe README](../validation-probes/tts-probe/README.md) 选择匹配 LIBCLANG_PATH、SDK 文件和哈希。根工程分别运行 cargo test --locked --no-default-features --features ctp-tts 与 ctp-simnow；不使用 --all-features，不执行 ignored 在线测试，不从设计授权推导模拟/实盘报单授权。tts-node 构建用 TTS 6.7.11 头文件；tts-probe 的 simnow/localctp 需 --no-default-features 和各自 feature，不与默认 tts 混合。persistence-probe 按其 README 的独立目标目录和服务准备。已存在缓存时可加 --offline，但不能以 --offline 失败直接判定代码错误。下一次记录实际命令、Git SHA、rustc/cargo、SDK/头文件版本、日志和退出码；没有实际执行的项目保持 NOT_RUN。
 
 在 V0 环境阻断解除前可继续准备 V1 的无 SDK 原生公开接口探针和独立预期，但不宣称 V1 运行通过；优先复用 semantic-probe，避免增添生产代码或重复验证工程。V0 原生资源异常安全仍需独立证据。
+
+### 10.1.2 V1a 无 SDK 多市场资金探针（候选，未编译/未运行）
+
+新增独立 semantic-probe binary [provider-account.rs](../validation-probes/semantic-probe/src/bin/provider-account.rs)，不改生产代码或依赖。合成 I1.SHFE/I2.DCE，DataClient venue=None，ExecutionClient venue=CTP，AccountId=CTP-PROBE，两个显式真实 venue 路由；完整空 mass startup、reported CNY 100000、合约 multiplier=1、初始保证金率=1、限价1000、A=60手，B=60手（route control=30）。原生 Core 负责路由/风险，synthetic client 仅记录抵达 transport 的命令及发合法模拟回报，不额外实现资金 gate。策略从 A 的 Submitted/Accepted 事件触发 B，不靠 sleep。四个独立进程分别运行：
+
+```bash
+cargo build --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin provider-account
+mkdir -p target/validation/provider-account
+for case in route inflight accepted-stale accepted-reflected; do
+  validation-probes/semantic-probe/target/debug/provider-account "$case" "target/validation/provider-account/$case.json"
+done
+```
+
+如设置 CARGO_TARGET_DIR，调整二进制路径。使用 trace 核对真实 venue 路由、account 绑定、Core 看到的 free、A 的状态触发点、B 到达 transport 与否、实际 denied reason。route 是可到达正对照；inflight 与 accepted-reflected 预期 B 被拒绝，且拒绝原因需独立核对为资金而非错误路由；accepted-stale 若放行则记录原生资金缺口（不是系统安全 PASS），若拒绝须核对真实原因，不能由预期倒推结果。此 probe 只覆盖 C01/C02、A02/A08/A09 的一部分，空账户 snapshot 不验证有仓位的跨市场 PnL；尚需非空 mixed mass、两个账户、取消/查询、额外 instrument 覆盖、原生任务及启动应用核验。当前再次确认容器没有 Cargo/Rustc 且 GitHub git DNS 不通，故新增源码尚未编译、运行或完成独立 oracle 审核。其输出断言是候选，不是已经通过的证据。待构建环境先运行并修复 probe 本身，再按结果更新设计。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
