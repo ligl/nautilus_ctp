@@ -53,7 +53,7 @@ fn balance_event(id: AccountId, total: i64, free: i64, ts: UnixNanos) -> Result<
 }
 fn mass(case: Case, ts: UnixNanos) -> ExecutionMassStatus {
     let mut mass = ExecutionMassStatus::new(client(), account(), provider(), ts, None);
-    if !matches!(case, Case::Equity | Case::MetadataReady | Case::ApplicationComplete | Case::ApplicationFiltered | Case::ApplicationDisabled) { return mass; }
+    if !matches!(case, Case::Equity | Case::MetadataReady | Case::ApplicationComplete | Case::ApplicationFiltered | Case::ApplicationDisabled) && !case.gate() { return mass; }
     // Independent arithmetic oracle: 100 * (1000 - 950) = 5000,
     // 100 * (1000 - 1020) = -2000; both quotes are exactly 1000.
     for second in [false, true] {
@@ -96,10 +96,11 @@ fn contract(second: bool, ts: UnixNanos) -> Result<InstrumentAny> {
         .ts_event(ts).ts_init(ts).build()?.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission }
+enum Case { Route, Inflight, AcceptedStale, AcceptedReflected, Equity, TwoAccounts, TwoAccountsLow, AmbiguousAccounts, MetadataReady, LateDefinition, MassNone, ApplicationComplete, ApplicationFiltered, ApplicationDisabled, RuntimeDeclined, RetainedSubmission, GateCurrent, GateOldGeneration, GateOldRevision }
 impl Case {
     fn read_only(self) -> bool { matches!(self, Self::Equity | Self::MetadataReady | Self::LateDefinition | Self::MassNone | Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
     fn application(self) -> bool { matches!(self, Self::ApplicationComplete | Self::ApplicationFiltered | Self::ApplicationDisabled) }
+    fn gate(self) -> bool { matches!(self,Self::GateCurrent|Self::GateOldGeneration|Self::GateOldRevision) }
     fn runtime(self) -> bool { matches!(self, Self::RuntimeDeclined | Self::RetainedSubmission) }
     fn two_accounts(self) -> bool { matches!(self, Self::TwoAccounts | Self::TwoAccountsLow | Self::AmbiguousAccounts) }
     fn parse(s: &str) -> Result<Self> {
@@ -116,6 +117,9 @@ impl Case {
             "application-disabled" => Ok(Self::ApplicationDisabled),
             "runtime-declined" => Ok(Self::RuntimeDeclined),
             "retained-submission" => Ok(Self::RetainedSubmission),
+            "gate-current" => Ok(Self::GateCurrent),
+            "gate-old-generation" => Ok(Self::GateOldGeneration),
+            "gate-old-revision" => Ok(Self::GateOldRevision),
             _ => bail!("unknown case {s}"),
         }
     }
@@ -129,6 +133,9 @@ struct Shared {
     mass_calls: Cell<usize>,
     trigger_free: RefCell<Option<String>>,
     failure: RefCell<Option<String>>,
+    submitted_identity: Cell<Option<(TraderId,StrategyId,UnixNanos)>>,
+    version: Cell<(u64,u64)>,
+    receipt: Cell<Option<(u64,u64)>>,
 }
 impl std::fmt::Debug for Shared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -285,11 +292,26 @@ impl ExecutionClient for Exec {
             self.shared.fail("submit routed to wrong account");
             bail!("submit routed to wrong account");
         }
+        if self.shared.case.gate() {
+            let current=self.shared.version.get();
+            let receipt=self.shared.receipt.get();
+            let admitted=receipt==Some(current) && cmd.client_order_id==order_id(false);
+            self.shared.log("owner_receipt_check",json!({"current":current,"receipt":receipt,"admitted":admitted}));
+            if !admitted {
+                let ts=self.clock.borrow().timestamp_ns();
+                let event=OrderRejected::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,
+                    self.account_id(),"RECOVERY_RECEIPT_STALE".into(),UUID4::new(),ts,ts,false,false);
+                get_exec_event_sender().send(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
+                    .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
+                return Ok(());
+            }
+        }
         self.shared.log("transport",json!({"id":cmd.client_order_id,"instrument":cmd.instrument_id,"client":self.client_id(),"account":self.account_id()}));
         let ts=self.clock.borrow().timestamp_ns();
         let send=|event| get_exec_event_sender().send(ExecutionEvent::Order(event)).map_err(|_| anyhow::anyhow!("execution receiver closed"));
         send(OrderEventAny::Submitted(OrderSubmitted::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,cmd.client_order_id,self.account_id(),UUID4::new(),ts,ts)))?;
         if self.shared.case==Case::RetainedSubmission {
+            self.shared.submitted_identity.set(Some((cmd.trader_id,cmd.strategy_id,ts)));
             self.shared.log("submitted_without_outcome",json!({"id":cmd.client_order_id,
                 "trader":cmd.trader_id,"strategy":cmd.strategy_id,"instrument":cmd.instrument_id}));
             return Ok(());
@@ -343,7 +365,7 @@ impl Probe {
 }
 impl DataActor for Probe {
     fn on_start(&mut self) -> Result<()> {
-        if self.shared.case.application() {
+        if self.shared.case.application() || self.shared.case.gate() {
             // Host-thread, read-only observation after startup reconciliation,
             // before a strategy could send a command. Raw reports alone are not
             // an application receipt. This is a bounded probe, not a general gate.
@@ -377,6 +399,18 @@ impl DataActor for Probe {
             self.shared.log("host_application_observation",json!({"account":account_ok,"checks":checks,
                 "observed_all_expected":applied,"order_count":orders.len(),"position_count":positions.len(),
                 "ready_candidate":applied,"production_ready":false}));
+            if self.shared.case.gate() {
+                if !applied {self.shared.fail("expected complete host observation");return Ok(());}
+                self.shared.receipt.set(Some(self.shared.version.get()));
+                // Artificial ingress/version changes after the host observation.
+                // They are not real broker changes; the command traverses real Core.
+                match self.shared.case {
+                    Case::GateOldGeneration=>self.shared.version.set((2,1)),
+                    Case::GateOldRevision=>self.shared.version.set((1,2)),
+                    _=>{}
+                }
+                return self.submit(false);
+            }
             self.shared.stop();
             return Ok(());
         }
@@ -400,6 +434,7 @@ nautilus_strategy!(Probe, {
     }
     fn on_order_accepted(&mut self, event: OrderAccepted) {
         self.shared.log("accepted",json!(event));
+        if self.shared.case.gate() { self.shared.finish("gate_accepted");return; }
         if self.shared.case==Case::RuntimeDeclined { return; }
         if self.shared.case==Case::RetainedSubmission { self.shared.finish("late_accepted"); return; }
         if event.client_order_id==order_id(false) && self.shared.case!=Case::Inflight { self.next(); }
@@ -418,17 +453,18 @@ nautilus_strategy!(Probe, {
     }
     fn on_order_rejected(&mut self, event: OrderRejected) {
         self.shared.log("rejected",json!(event));
+        if self.shared.case.gate() {self.shared.finish("gate_rejected");return;}
         self.shared.fail("unexpected rejection from synthetic transport");
     }
 });
 #[tokio::main(flavor="current_thread")]
 async fn main() -> Result<()> {
     let mut args=std::env::args().skip(1);
-    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|retained-submission> <result.json>")?;
+    let label=args.next().context("usage: provider-account <route|inflight|accepted-stale|accepted-reflected|equity|two-accounts|two-accounts-low|ambiguous-accounts|metadata-ready|late-definition|mass-none|application-complete|application-filtered|application-disabled|runtime-declined|retained-submission|gate-current|gate-old-generation|gate-old-revision> <result.json>")?;
     let case=Case::parse(&label)?;
     let output=args.next().context("missing result path")?;
     ensure!(args.next().is_none(),"unexpected argument");
-    let shared=Rc::new(Shared {case,handle:RefCell::new(None),trace:RefCell::new(vec![]),second_started:Cell::new(false),second_outcome:RefCell::new(None),mass_calls:Cell::new(0),trigger_free:RefCell::new(None),failure:RefCell::new(None)});
+    let shared=Rc::new(Shared {case,handle:RefCell::new(None),trace:RefCell::new(vec![]),second_started:Cell::new(false),second_outcome:RefCell::new(None),mass_calls:Cell::new(0),trigger_free:RefCell::new(None),failure:RefCell::new(None),submitted_identity:Cell::new(None),version:Cell::new((1,1)),receipt:Cell::new(None)});
     let mut config=LiveNodeConfig {
         trader_id:TraderId::from("PROVIDER-001"),environment:Environment::Sandbox,
         delay_post_stop:Duration::ZERO,timeout_connection:Duration::from_secs(2),
@@ -497,15 +533,17 @@ async fn main() -> Result<()> {
     }
     if case==Case::RetainedSubmission {
         let state=shared.clone();
+        let host_cache=node.kernel().cache();
         let h=TypedHandler::from_typed::<SubmissionRecoveryExhausted,_>(move |d| {
             if d.client_order_id!=order_id(false) {state.fail("unexpected exhaustion identity");return;}
             // Native exhaustion is a real trigger, not a wall-clock guess.
-            let submission=state.trace.borrow().iter().find(|e|e["kind"]=="submitted_without_outcome").map(|e|e["value"].clone());
-            let Some(s)=submission else {state.fail("missing original submission");return;};
-            state.log("submission_exhausted",json!({"id":d.client_order_id,"retry_count":d.retry_count,"source":format!("{:?}",d.source)}));
-            let Ok(trader)=serde_json::from_value::<TraderId>(s["trader"].clone()) else {state.fail("trader identity");return;};
-            let Ok(strategy)=serde_json::from_value::<StrategyId>(s["strategy"].clone()) else {state.fail("strategy identity");return;};
-            let ts=UnixNanos::from(1);
+            let Some((trader,strategy,ts))=state.submitted_identity.get() else {state.fail("missing original submission");return;};
+            let status=host_cache.borrow().order(&d.client_order_id).map(|o|o.status());
+            state.log("submission_exhausted",json!({"id":d.client_order_id,"retry_count":d.retry_count,
+                "source":format!("{:?}",d.source),"status_before_late_evidence":status}));
+            if status!=Some(OrderStatus::Submitted) || d.retry_count!=2 {
+                state.fail("submission was not retained at expected exhaustion");return;
+            }
             let event=OrderAccepted::new(trader,strategy,instrument(false),order_id(false),
                 VenueOrderId::from("LATE-ORIGINAL"),account(),UUID4::new(),ts,ts,false);
             if get_exec_event_sender().send(ExecutionEvent::Order(OrderEventAny::Accepted(event))).is_err() {
@@ -530,6 +568,26 @@ async fn main() -> Result<()> {
     let order_b_account=cached.order(&order_id(true)).and_then(|o|o.account_id());
     let order_b_client=cached.client_id(&order_id(true)).copied();
     drop(cached);
+    if case.gate() {
+        let trace=shared.trace.borrow().clone();
+        let checks:Vec<_>=trace.iter().filter(|e|e["kind"]=="owner_receipt_check").collect();
+        let transports=trace.iter().filter(|e|e["kind"]=="transport").count();
+        let host=trace.iter().filter(|e|e["kind"]=="host_application_observation" && e["value"]["ready_candidate"]==true).count();
+        let common=matches!(&run,Ok(Ok(()))) && shared.failure.borrow().is_none() && host==1 && checks.len()==1
+            && shared.mass_calls.get()==1;
+        let passed=common && if case==Case::GateCurrent {
+            checks[0]["value"]["admitted"]==true && transports==1 && first_status==Some(OrderStatus::Accepted)
+        }else{
+            checks[0]["value"]["admitted"]==false && transports==0 && first_status==Some(OrderStatus::Rejected)
+                && trace.iter().any(|e|e["kind"]=="rejected" && e["value"]["reason"]=="RECOVERY_RECEIPT_STALE")
+        };
+        let result=json!({"synthetic":true,"case":label,"matched":passed,"run":format!("{run:?}"),
+            "transport_count":transports,"status":first_status,"production_ready":false,"trace":trace});
+        node.dispose();
+        std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        ensure!(passed,"receipt gate expectations not proved");
+        return Ok(());
+    }
     if case.runtime() {
         let trace=shared.trace.borrow().clone();
         let common=matches!(&run,Ok(Ok(()))) && shared.failure.borrow().is_none()
@@ -550,6 +608,7 @@ async fn main() -> Result<()> {
                 && cached.order(&ClientOrderId::from("MISSING-ORDER")).is_none(),
             Case::RetainedSubmission=>trace.iter().filter(|e|e["kind"]=="submission_exhausted").count()==1
                 && trace.iter().any(|e|e["kind"]=="unknown_query")
+                && trace.iter().any(|e|e["kind"]=="submission_exhausted" && e["value"]["status_before_late_evidence"]=="SUBMITTED")
                 && status==Some(OrderStatus::Accepted) && venue_id==Some(VenueOrderId::from("LATE-ORIGINAL"))
                 && fills.is_empty() && position_qty==Decimal::ZERO,
             _=>false,
