@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V3b（原生账户身份与只读证据核验准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V3c（原生查询切面与连接来源证据准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -943,6 +943,14 @@ python3 validation-probes/verify-v3-read-only.py "$run_dir"
 ```
 
 Rust 回调修改、Python 合成断言及真实 SDK 采集均尚未运行；不改变 A01/A05–A12、R01/R02/R03/R04/R09、E/S 的验收状态。下一步 V3c 继续检查现有查询版本、会话区分和发布边界，优先扩展已有原生竞态探针。
+
+### 10.1.12 V3c 原生查询切面与连接来源证据（未运行）
+
+提交 4978c378f1cf7e89dbb1ef9af82670b571a0be87、4fc12f404d9fa6cf07f5ad461d20e635d1b13f53、f2e860ee60d9451954f7317a183c3aebb6168d6b 复用 tts-probe/one_lot 的既有 cancel/fill retry 竞态验证。共享队列的回调增加 connection=primary/replacement（进程内连接标签，不是柜台订单 SessionID 或持久身份）；replacement connect/login 与 query_rows 关联活动连接，避免将旧连接同请求号回报当新查询响应。现有全局 execution ingress revision 保持保守语义，旧连接执行变更仍可使切面不可信；不声称已隔离所有私有回报或完成重连代次协议。
+
+五流 complete_snapshot 增加 test_query_cut_begin/end 记录：连接标签、登录交易日、执行版本、是否保持同连接同日、队列与版本检查、各流行数。刻意制造的脏切面仍交原反例断言，marker 不表示可发布或原子快照。版本未变只约束已接收回调，不能证明服务器端未发生变化。原取消/成交竞态的拒绝/重试断言保留；将 replacement 库存比较限制为库存键、数量、冻结、原始及持仓成本，避免 V3a 新增估值字段随行情变化导致误报；保持行多重性且不依赖行排序，新增合成测试。
+
+本地沿用 tts-probe README 的既有 --working-close-query-retry / --working-close-fill-retry 验证路径与安全门禁（仅明确允许的模拟订单）；预期第一批 base=130 的原生竞态被拒绝、第二批 base=140 满足既有库存/订单/成交与 execution revision 断言，并保留新切面记录。若新旧连接回报混杂，按实际 source 核验，不用 sleep 证明应用完成。既有查询节流与 checkpoint 等待机制本轮未改。Rust/SDK/合成测试均未运行；R01/R02/R03/R04/R09 等验收未关闭。后续准备 V3d 资金及费率证据断言。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
