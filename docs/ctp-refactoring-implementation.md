@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V3d（资金、保证金与手续费复算证据准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V3d-Rust（账户与资金专项验证统一 Rust）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -933,16 +933,7 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 
 提交 88e58167b7093b82744d1b70fb12e284cc5ad34d、3744a0602d587c4af184f86f2736e13db52a0623 将固定 account_alias 与实际身份观测分离。回调在内存中对照本次登录配置的 BrokerID/UserID，仅输出 MATCH/DIFFERENT/EMPTY/UNVERIFIED，不输出原始账号，不持久化凭据。Trader 登录比对 UserID，资金行比对 AccountID，持仓/明细/订单/成交及私有执行回报比对 InvestorID；AccountID/InvestorID 与 UserID 相同仅是待验证的常见 profile，不能将不同身份一律视为柜台错误。旧记录及未配置身份的路径不能提供此项证明。LocalCTP 独立入口未扩大身份覆盖。
 
-新增 [verify-v3-read-only.py](../validation-probes/verify-v3-read-only.py)（18c07493cdfd0690771300246e547a5401d55d51），独立核验单次新建只读会话的 summary、请求 ID、结束序列、错误、人民币单行、交易日及身份关系，空数据不证明该类身份，收到执行变更则保留切面缺口。输出仅计数、分类及文件 SHA-256，不输出原始行。MATCHED 仅是该 profile 的已捕获身份/查询结构证据，不证明真实全账户一致性、其他身份绑定或原子快照；INCOMPLETE 保留无法证明的条件，REJECTED 为结构断言失败。该脚本只覆盖单会话，不能用于多会话请求 ID 复用的恢复记录。
-
-本地执行（先按 tts-probe README 构建并使用 CTP_CAPTURE_POSITION_DETAIL=1 采集新只读 run；不报单）：
-
-```bash
-python3 validation-probes/verify-v3-read-only.py --self-test
-python3 validation-probes/verify-v3-read-only.py "$run_dir"
-```
-
-Rust 回调修改、Python 合成断言及真实 SDK 采集均尚未运行；不改变 A01/A05–A12、R01/R02/R03/R04/R09、E/S 的验收状态。下一步 V3c 继续检查现有查询版本、会话区分和发布边界，优先扩展已有原生竞态探针。
+身份及查询证据核验统一迁移至 semantic-probe 的 Rust 二进制 v3-evidence（§10.1.13）。检查单次只读会话的 summary、连接标签、请求 ID、结束序列、人民币资金单行、交易日及身份关系；空行和未观察字段保留覆盖缺口。MATCHED 仅为采集结构满足断言，不证明服务器原子快照或私有流完整性。原临时 Python 核验入口由 Rust 替代，不作为正式验收工具。Rust 回调、单元测试及 SDK 实收均 NOT_RUN；原验收项不关闭。
 
 ### 10.1.12 V3c 原生查询切面与连接来源证据（未运行）
 
@@ -952,22 +943,23 @@ Rust 回调修改、Python 合成断言及真实 SDK 采集均尚未运行；不
 
 本地沿用 tts-probe README 的既有 --working-close-query-retry / --working-close-fill-retry 验证路径与安全门禁（仅明确允许的模拟订单）；预期第一批 base=130 的原生竞态被拒绝、第二批 base=140 满足既有库存/订单/成交与 execution revision 断言，并保留新切面记录。若新旧连接回报混杂，按实际 source 核验，不用 sleep 证明应用完成。既有查询节流与 checkpoint 等待机制本轮未改。Rust/SDK/合成测试均未运行；R01/R02/R03/R04/R09 等验收未关闭。后续准备 V3d 资金及费率证据断言。
 
-### 10.1.13 V3d 资金、保证金与手续费复算（自检及实收未核验）
+### 10.1.13 V3d-Rust 账户、资金、保证金与手续费证据（未运行）
 
-复用既有 funds-fees Core 消费探针、tts-probe 原生采集和 V3b 只读核验；新增 [verify-v3-funds.py](../validation-probes/verify-v3-funds.py)（f725a4d90e98fa9a4ca6b42f5017e9cbdd02ab93、2d658cea96d29f65c4c9cdb66b3c7c0b3d112974、40b918c4be34ccb7214548cfec6a5635df6e0cb2、0034cbba2136a6e98d83850f7af629c188fa25eb）。只处理新采集单 primary Trader 只读会话，复查可选 instrument/fee/margin/params 查询请求与终止序列；Decimal 保留原始数值（128 位计算精度，非有限值及绝对值达到 1e30 的观测不接受，此为探针输入范围而非生产资金限额）。输出原始文件 SHA-256，不输出账号或原始行。
+按项目 Rust 技术约束，统一使用现有 [semantic-probe/src/bin/v3-evidence.rs](../validation-probes/semantic-probe/src/bin/v3-evidence.rs)，提交 94e4cadde70f3b53cda0feb560d3c6ded8f52558、6de576601ff6ec84b00bc657d4295fdee706e0cc。复用 serde_json、rust_decimal 和锁定 Nautilus model，不新增工程或依赖。原生 SDK 采集仍由 tts-probe 负责；真实 Portfolio/RiskEngine 消费继续使用 funds-fees，不把离线算术当成真实节点验收。
 
-独立输出 (1) 旧 Balance−PositionProfit 候选 total/free/locked 与旧 parse 拒绝条件；(2) 简化权益、Available 相对保证金及冻结残差，不假定字段穷尽或可用口径已证；(3) CurrMargin 与 UseMargin 合计、仅限单合约投机、绝对费率、开仓价保证金口径的候选复算，不推导组合优惠；(4) 单合约当日成交按额/按手费率的未取分累计、累计后取分、逐笔取分后累计与账户手续费差额。重复成交号、模糊 Close=1、非支持 offset、缺费率或多合约不进行该手续费复算，不能用估算替代逐笔权威金额。费率生效时点、投资者范围、原始查询切面、结算与 Portfolio 估值基准仍 UNPROVEN；即使残差为零也不认定公式通过。脚本退出码沿用结构核验（0/1/2），不代表资金公式通过，projection_proven 固定 false。
+同一 Rust 入口验证 V3b 账户/查询结构、可选费率流，并使用 Decimal checked arithmetic 和 Nautilus Money/AccountBalance::new_checked、from_total_and_free 对比严格投影、原生辅助构造 clamp 及币种转换差异。数值超界或不支持的原始格式记录为覆盖缺口；不采用 Python 128 位额外精度替代实际 Rust 表达。旧 Balance−PositionProfit、简化权益、Available 冻结残差、CurrMargin/UseMargin、单合约投机绝对开仓价保证金费率及两种手续费取分均只作候选观察，不等于资金公式证明。保证金和手续费费率时效/范围仍未证；重复成交、模糊 Close 等不复算。脚本不输出账号或原始回报，原始文件 SHA-256 通过外部只读命令保存证据，不新增哈希 crate。
 
-前次记录声称 Python 合成自检已通过，但当前可追溯的执行记录仅能确认 GitHub 源码读取和提交，无法确认容器复制、blob 核验或自检实际执行。撤销该 PASS，合成自检及实收均记为 NOT_RUN/未核验。Python 脚本为临时离线算术候选，不满足项目以 Rust 及 Nautilus 原生领域类型进行专项验证的目标，待迁移后再确定正式验收入口。
+前次 Python 自检 PASS 已因缺乏可追溯执行证据撤销（9a28110）。本次 Rust 测试未编译、未运行，不宣称 PASS。现有历史 Python 研究工具不属于本次迁移范围；仅替换本轮新增两个临时入口。合成单元测试覆盖身份不一致、非人民币、空行/错误终止、负 locked/负 free 的原生 clamp、手续费取整、重复成交、模糊 offset、保证金候选及不支持相对费率等。
 
-本地按 README 的只读采集方式设置 CTP_CAPTURE_POSITION_DETAIL=1、CTP_CAPTURE_MARGIN_RATE=1、CTP_CAPTURE_TRADING_PARAMS=1、CTP_CAPTURE_FEE_RATE=1 及实际合约（TTS 使用 CTP_TTS_INSTRUMENT，SimNow 按 README），使用新 run，不触发报单：
+本地先按 tts-probe README 采集新只读会话（包含 position detail、fee rate、margin rate、trading params），在仓库根目录：
 
 ```bash
-python3 validation-probes/verify-v3-funds.py --self-test
-python3 validation-probes/verify-v3-funds.py "$run_dir"
+cargo test --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin v3-evidence
+sha256sum "$run_dir/events.jsonl" "$run_dir/summary.json"
+cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin v3-evidence -- "$run_dir" target/validation/v3-evidence.json
 ```
 
-继续保留同账户非空样本、跨日对账、平今/平昨、部分成交、出入金、逐笔结算单及真实 Core 估值的证据缺口。A05–A12 未关闭；不修改生产映射或依赖。下一步 V3e 同桶冻结与原生订单键证据准备。
+退出非零表示证据结构拒绝/缺口或算术输入不支持；输出结构 MATCHED 及退出零均不是生产投影证明。真实跨日、逐笔结算、出入金、同桶冻结与原生 Core 消费仍待验证。A05–A12 未关闭；生产门禁关闭。下一步 V3e 原生库存、冻结及订单键验证。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
