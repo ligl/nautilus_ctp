@@ -196,11 +196,34 @@ struct Sink {
     tx: SyncSender<Value>,
     failed: Arc<AtomicBool>,
     execution_ingress: Option<Arc<AtomicU64>>,
+    expected_identity: Option<Arc<(String, String)>>,
+}
+
+// Compare inside the callback; never emit raw account or investor identifiers.
+fn identity_relation(raw: &[i8], expected: Option<&str>) -> &'static str {
+    let actual = text(raw);
+    if actual.is_empty() {
+        "EMPTY"
+    } else {
+        match expected {
+            Some(value) if actual == value => "MATCH",
+            Some(_) => "DIFFERENT",
+            None => "UNVERIFIED",
+        }
+    }
 }
 
 static SETTLEMENT_BODY: std::sync::OnceLock<std::sync::Mutex<fs::File>> =
     std::sync::OnceLock::new();
 impl Sink {
+    fn identity(&self, broker: &[i8], subject: &[i8]) -> Value {
+        let expected = self.expected_identity.as_deref();
+        json!({
+            "broker": identity_relation(broker, expected.map(|e| e.0.as_str())),
+            "subject_vs_login_user": identity_relation(subject, expected.map(|e| e.1.as_str()))
+        })
+    }
+
     fn emit(
         &self,
         kind: &str,
@@ -317,8 +340,11 @@ impl TraderSpi for TraderCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit("login", Some(id), Some(last), info, login.map(login_data));
+        self.0.emit("login", Some(id), Some(last), info, login.map(|r| {
+            let mut data = login_data(r);
+            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.UserID);
+            data
+        }));
     }
     #[cfg(any(feature = "simnow", feature = "localctp"))]
     fn on_rsp_authenticate(
@@ -348,6 +374,8 @@ impl TraderSpi for TraderCallbacks {
     ) {
         self.0.emit("account", Some(id), Some(last), info, row.map(|r| json!({
             "account_alias":"A","CurrencyID":text(&r.CurrencyID),"TradingDay":text(&r.TradingDay),
+            "identity_evidence":self.0.identity(&r.BrokerID,&r.AccountID),
+            "identity_subject":"AccountID",
             "Balance":r.Balance.to_string(),"Available":r.Available.to_string(),"CurrMargin":r.CurrMargin.to_string(),
             "FrozenMargin":r.FrozenMargin.to_string(),"FrozenCash":r.FrozenCash.to_string(),"FrozenCommission":r.FrozenCommission.to_string(),
             "Commission":r.Commission.to_string(),"CloseProfit":r.CloseProfit.to_string(),"PositionProfit":r.PositionProfit.to_string(),
@@ -365,6 +393,7 @@ impl TraderSpi for TraderCallbacks {
     ) {
         self.0.emit("position", Some(id), Some(last), info, row.map(|r| json!({
             "account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
+            "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),"identity_subject":"InvestorID",
             "TradingDay":text(&r.TradingDay),"PosiDirection":flag(r.PosiDirection),"HedgeFlag":flag(r.HedgeFlag),"PositionDate":flag(r.PositionDate),
             "Position":r.Position,"YdPosition":r.YdPosition,"TodayPosition":r.TodayPosition,
             "LongFrozen":r.LongFrozen,"ShortFrozen":r.ShortFrozen,
@@ -395,6 +424,7 @@ impl TraderSpi for TraderCallbacks {
     ) {
         self.0.emit("position_detail", Some(id), Some(last), info, row.map(|r| json!({
             "account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
+            "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),"identity_subject":"InvestorID",
             "TradingDay":text(&r.TradingDay),"OpenDate":text(&r.OpenDate),"TradeID":text(&r.TradeID),
             "Direction":flag(r.Direction),"HedgeFlag":flag(r.HedgeFlag),"InvestUnitID":text(&r.InvestUnitID),
             "TradeType":flag(r.TradeType),"SpecPosiType":flag(r.SpecPosiType),"CombInstrumentID":text(&r.CombInstrumentID),
@@ -793,12 +823,14 @@ fn make_connections(
     tx: SyncSender<Value>,
     failed: Arc<AtomicBool>,
     execution_ingress: Option<Arc<AtomicU64>>,
+    expected_identity: Option<Arc<(String, String)>>,
 ) -> Result<(MdConnection, TraderConnection)> {
     let sink = |domain| Sink {
         domain,
         tx: tx.clone(),
         failed: failed.clone(),
         execution_ingress: execution_ingress.clone(),
+        expected_identity: expected_identity.clone(),
     };
     let md = make_md(profile, &run_dir.join("md-flow"), sink("MD"))?;
     let trader = make_trader(profile, &run_dir.join("trader-flow"), sink("Trader"))?;
@@ -887,7 +919,7 @@ impl FrontSession {
         fs::create_dir_all(run_dir.join("trader-flow"))?;
         let (tx, rx) = mpsc::sync_channel(4096);
         let failed = Arc::new(AtomicBool::new(false));
-        let (md, trader) = make_connections(&profile, &run_dir, tx, failed.clone(), None)?;
+        let (md, trader) = make_connections(&profile, &run_dir, tx, failed.clone(), None, None)?;
         Ok(Self {
             md: Some(md),
             trader: Some(trader),
@@ -1102,6 +1134,7 @@ fn run_collector(
     let (tx, rx) = mpsc::sync_channel(4096);
     let failed = Arc::new(AtomicBool::new(false));
     let execution_ingress = Arc::new(AtomicU64::new(0));
+    let expected_identity = credentials.as_ref().map(|c| Arc::new((c.broker.clone(), c.user.clone())));
     let recovery_sink = (crash_dir.is_some()
         || matches!(
             mode,
@@ -1116,6 +1149,7 @@ fn run_collector(
         tx: tx.clone(),
         failed: failed.clone(),
         execution_ingress: Some(execution_ingress.clone()),
+        expected_identity: expected_identity.clone(),
     });
     let (md, trader) = make_connections(
         &profile,
@@ -1123,6 +1157,7 @@ fn run_collector(
         tx,
         failed.clone(),
         Some(execution_ingress.clone()),
+        expected_identity,
     )?;
     let mut trader = Some(trader);
     let recovered = if let Some(sink) = recovery_sink {
@@ -1441,6 +1476,16 @@ mod tests {
     }
 
     #[test]
+    fn identity_evidence_distinguishes_absence_and_mismatch() {
+        let mut raw = [0; 16];
+        assert_eq!(identity_relation(&raw, Some("expected")), "EMPTY");
+        put(&mut raw, "expected", "test").unwrap();
+        assert_eq!(identity_relation(&raw, Some("expected")), "MATCH");
+        assert_eq!(identity_relation(&raw, Some("other")), "DIFFERENT");
+        assert_eq!(identity_relation(&raw, None), "UNVERIFIED");
+    }
+
+    #[test]
     fn fixed_fields_reject_truncation_and_nul() {
         let mut field = [0; 4];
         assert!(put(&mut field, "abcd", "test").is_err());
@@ -1457,6 +1502,7 @@ mod tests {
             tx,
             failed: failed.clone(),
             execution_ingress: None,
+            expected_identity: None,
         };
         sink.emit("position", Some(7), Some(true), None, None);
         sink.emit("position", Some(8), Some(true), None, None);
@@ -1478,6 +1524,7 @@ mod tests {
             tx,
             failed: failed.clone(),
             execution_ingress: Some(epoch.clone()),
+            expected_identity: None,
         };
         let md = Sink {
             domain: "MD",
