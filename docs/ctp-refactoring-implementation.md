@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V2b（TradeTick 正常订阅投影与实盘触发边界）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V2c（行情有效性、原生状态通知及失效边界）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -893,6 +893,24 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 
 在已有 [ctp_trade_matching.rs](../tests/ctp_trade_matching.rs) 新增真实 OrderEmulator 独立反例，复用根工程依赖及 FuturesContract；人工 Risk endpoint 仅记录释放命令（不模拟通过风控或成交）。调用原生 handle/execute 与 tick 接口，不修改 live Core。四个用例分别核验：LAST_PRICE 自动订阅、quote 跨阈值不触发、正量 NoAggressor 的实际价格跨阈值触发；旧 cached LAST 可能立即释放新条件单；缺侧 bid=0 可能误释放 Sell stop；抑制单边 Quote 后旧 bid 仍可能释放新条件单。记录精确预期 Released 状态及真实 SubmitOrder 命令；若锁定版实际不同则分析真实原因，不降低标准。上述预期是待运行的源码推导；其中风险反例成立不代表安全通过。后续只在实际数据交付/失效和回测消费机制上补充必要探针，不重写已存在的原生 Bar 试验。V2b 未编译、运行；本地统一使用 cargo test --locked --no-default-features --test ctp_trade_matching（包括原有 1/5/0 撮合对照）。当前不开放生产编码。
 
+### 10.1.8 V2c 行情有效性与失效边界（静态裁定，独立验证候选）
+
+锁定版公开接口核查：
+- [DataEngine::disconnect](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/engine/mod.rs#L717-L743) 断开客户端，不清空对应 Cache 价格；普通退订不撤销历史价格。CacheView 只读，Cache::purge_instrument 会同时移除定义、盘口、行情、Bar 等，且受非终态订单/仓位约束（cache/mod.rs 2255–2310），不是行情失效 API。禁止 purge/reset 或直接修改 Cache 来解决断流。
+- [InstrumentStatus](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/data/status.rs#L25-L88) 表达实际市场状态；[DataEngine](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/engine/dispatch.rs#L194-L219) 缓存/发布状态、特定情况移除 option chain 成员，不使 Quote/Trade 或 OrderEmulator 价格失效。不能把本地接入断开伪装成交易所休市/停牌。
+- [BookUpdater](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/engine/book.rs#L934-L1030) 清空/删除盘口并在双边均存在且 size 非零时派生 Quote；一侧消失不发布新 Quote，也不撤销旧 Quote。派生 Quote 对相同价量去重，不保证每次源端重新观察都更新时间。OrderEmulator 的 on_order_book_deltas（emulator.rs 991–1021）只更新 Some 的一侧，缺侧保留旧值。清空盘口不是所有价格消费者的失效事件。
+- 官方 [OKX reconnect](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src/data.rs#L1163-L1182) 清理 Adapter 内部 quote/funding cache、重置 book sequence 并等待 snapshot；相应测试防止跨代拼 BBO。IB depth 流在原生 reset 后清除盘口（streams.rs 1945–1953）。复用其分代/快照原则；不把内部清理解释为 Core Quote/LAST 已清除。当前查阅的锁定公开路径未见通用逐合约行情失效事件，未声称未来所有版本不存在。
+
+**裁定：历史观察与当前可用性分离，而不是修改历史。** Core Cache 的最后价格是最近已交付的历史观察；Adapter 对自己原生输入及投影负责，不重新实现 Core cache。正常市场空侧是可信盘口事实，可用 Book DELETE 或完整 snapshot 表达；断流/未订阅/非法字段是未知，不发布伪造零价、伪造空市场或伪造 TradeTick。断流后不继续增量拼旧盘口；新会话/重新生效订阅的第一份可信完整 book 用已有 CLEAR+ADD/F_SNAPSHOT/F_LAST 机制替换旧状态（可合法全空/单边，区别于未知）。首次可信 Quote 即使价量等于旧代亦须重新交付当前观察；若原生 DataEngine 派生报价去重，则不能将该路径视为 fresh proof。TradeTick 首帧仍只建基线，下一可信正差方可更新 LAST，不因刷新需求违反成交契约。已收线历史 Bar 不因断线改写；未闭合窗口按 §6 覆盖处理。
+
+**复用已有 FrontStatus 和 SystemEvent。** 当前 [FrontStatus](../src/common/reconnect.rs) 已向 Nautilus 发送 SocketStateChange；ActiveMarket 已有每合约 ctp-md-data/{symbol} 与 ctp-md-calendar/{symbol} 子端点。保留原生通知机制；[DataActor::subscribe_socket_state / on_socket_state](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/actor/data_actor.rs#L1635-L1668) 可供宿主明确订阅。真实 front connected、订阅 active、可信当前观察、投影有效、Bar 覆盖是不同事实，不把子端点 connected 当原生连接或全部数据 ready。当前 src/data.rs 932–1100 仅凭时间 fresh 就置 ready，非法/陈旧投影可能已经发送，stale 定时只 mark_unready；重构将时间验证前移到统一观察入口，按消费者所需证据处理，不以 fresh bool 一次性恢复全部消费者。静默不等于无成交或断线，按实际 session/期望活跃与独立阈值判断，交易休息不自动伪造故障；无可信市场观测时不认证新的交易价格。只保存现有 owner 内必要的代次、观察水位及投影初始化事实；不建全局 HealthManager，不重复保存完整价格历史，不预先增加一套状态事件协议。FrontStatus 忽略 sender 失败且 system/data 分属 runner 不同队列，通知可能先于/晚于数据、不是应用 ACK 或原子交易门禁；现有诊断仅作可观察性。实际需要的跨 MD/执行风险依赖和同步方式按对应命令能力证明后最小化建立，不能宣称策略订阅 SocketStateChanged 已使 Core 自动安全。
+
+**实际交易边界**：首版已限定显式限价/开平/撤单等已验收能力，独立区分账户/执行可用性和所需行情有效性。风险增加命令须满足 §7 的真实账户、资金、库存和命令所需价格证据；不因为行情断开无条件禁止已知真实订单撤单、也不把所有合法显式限价单都定义为依赖 LAST/双边 Quote。依赖即时有效市场价格的市价/trailing/本地 emulated stop 在未证明完整触发/失效契约时不得宣称支持；已存在本地条件单需由宿主使用公开取消/停止及明确部署政策处理，不能仅靠最后 SDK gate 阻止发送就宣称保护了订单状态。禁止以新通用 RiskEngine、OrderEmulator 或跨 crate 全局缓存弥补上游语义；不修改 Core。Backtest/Sandbox 按 §10.1.7 验证真实盘口/撮合模型，不自动复用实盘价格有效性结论。
+
+**Egress**：复用现有有界批次设计方向；[Egress](../src/data/egress.rs) 目前通过同数据队列 ResponseEnvelope marker 与 msgbus response handler 观察 dispatcher 进度。已有测试人工取出 marker 后直接调用 send_response_envelope，只能证明本地计数；不能证明真实 runner/Cache/策略消费。对 generation、唯一 marker、回收 handler、实际 dispatcher FIFO/停止/错误及已排队旧事件建立独立验证，未过门禁不宣称可应用确认。旧代停止产生新事件不等于已发事件被撤回；同队列恢复屏障可证明前序 dispatch 结束的范围，不能证明所有消费者都成功应用，更不能给跨队列 system status 排序。不能把健康通知、订阅 ACK、队列 ACK、价格有效性混成一个 bool。
+
+新增 market-consumers 的 book-status-retention 独立场景（原生 BookUpdater 与 DataEngine，不是 live 节点）：先双边 book 派生 Quote 与正常 TradeTick，删除 ask，CLEAR，真实形状市场 Close，再重建双边 book。预期 book 一侧/空本身正确，旧 Quote/LAST 仍在 Cache，InstrumentStatus 已应用但不清价，重新双边时仅 Quote 恢复、LAST 仍旧。复用此前 market-consumers 命令，输出独立 checks/JSON。此为上游消费边界反例，不是实际断线或端到端安全测试。尚未编译运行。M04/M05/M07/M08/M13/M14、T02/T03、S05 保持原验收要求；实际 runner egress ACK、重订阅与源端 sample/WH6 验证留在 V2 后续，不扩充新架构。当前无生产代码变更。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -922,7 +940,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a/b 已准备原生 Cache/Bar 及实盘 OrderEmulator 消费反例（§10.1.6–10.1.7），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a/b/c 已准备原生 Cache/Bar、OrderEmulator、盘口及市场状态消费反例（§10.1.6–10.1.8），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

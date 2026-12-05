@@ -1,15 +1,17 @@
 //! Independent locked-Core consumer counterexamples; synthetic input, no SDK.
 //! These tests establish consumer behavior, not CTP source fidelity.
 use anyhow::{Context, Result, ensure};
-use nautilus_common::cache::Cache;
+use nautilus_common::{cache::Cache, clock::VirtualClock, msgbus::Handler};
 use nautilus_core::UnixNanos;
 use nautilus_data::aggregation::{
     BarAggregator, TickBarAggregator, TickImbalanceBarAggregator, ValueBarAggregator,
     VolumeBarAggregator,
 };
+use nautilus_data::engine::{DataEngine, book::BookUpdater};
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType, QuoteTick, TradeTick},
-    enums::{AggressorSide, AggregationSource, BarAggregation, PriceType},
+    data::{Bar, BarSpecification, BarType, BookOrder, InstrumentStatus, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick},
+    enums::{AggressorSide, AggregationSource, BarAggregation, BookAction, BookType, MarketStatusAction, OrderSide, PriceType, RecordFlag},
+    orderbook::OrderBook,
     identifiers::{InstrumentId, TradeId},
     types::{Price, Quantity},
 };
@@ -145,11 +147,71 @@ fn aggressor() -> Result<Value> {
     Ok(json!({"case":"aggressor","matched":unknown_did_not_trigger && includes_unknown,
         "unknown_did_not_trigger":unknown_did_not_trigger,"includes_unknown":includes_unknown,"bars":*bars.borrow()}))
 }
+fn book_status_retention() -> Result<Value> {
+    // Standalone native BookUpdater and DataEngine, never a live Cache mutation.
+    let cache=Rc::new(RefCell::new(Cache::default()));
+    let clock=Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine=DataEngine::new(clock,cache.clone(),None);
+    cache.borrow_mut().add_order_book(OrderBook::new(id(),BookType::L2_MBP))?;
+    let updater=BookUpdater::new(&id(),cache.clone(),true);
+    let bid=BookOrder::new(OrderSide::Buy,Price::from("3100"),Quantity::from(20),1);
+    let ask=BookOrder::new(OrderSide::Sell,Price::from("3102"),Quantity::from(20),2);
+    let last=RecordFlag::F_LAST as u8;
+    let add=|order,flags,seq,n| OrderBookDelta::new(id(),BookAction::Add,order,flags,seq,ts(n),ts(n));
+    Handler::<OrderBookDeltas>::handle(&updater,&OrderBookDeltas::new(id(),vec![
+        add(bid,0,1,1),add(ask,last,2,1),
+    ]));
+    engine.process_data(trade("3101",1,AggressorSide::NoAggressor,2).into());
+    let original_quote=cache.borrow().quote(&id()).copied().context("derived initial quote missing")?;
+    let original_trade=cache.borrow().trade(&id()).copied().context("initial trade missing")?;
+    let initial=prices(&cache.borrow());
+    let initial_ok=original_quote.bid_price==bid.price && original_quote.ask_price==ask.price;
+    let delete=OrderBookDelta::new(id(),BookAction::Delete,ask,last,3,ts(3),ts(3));
+    Handler::<OrderBookDeltas>::handle(&updater,&OrderBookDeltas::new(id(),vec![delete]));
+    let (one_sided,quote_retained)={
+        let c=cache.borrow();
+        let b=c.order_book(&id()).context("missing maintained book")?;
+        (b.best_bid_price()==Some(bid.price) && b.best_ask_price().is_none(),
+            c.quote(&id())==Some(&original_quote))
+    };
+    let mut clear=OrderBookDelta::clear(id(),4,ts(4),ts(4));
+    clear.flags|=last;
+    Handler::<OrderBookDeltas>::handle(&updater,&OrderBookDeltas::new(id(),vec![clear]));
+    let (empty_book,clear_retained)={
+        let c=cache.borrow();
+        let b=c.order_book(&id()).context("missing cleared book")?;
+        (b.best_bid_price().is_none() && b.best_ask_price().is_none(),
+            c.quote(&id())==Some(&original_quote) && c.trade(&id())==Some(&original_trade))
+    };
+    // A genuine market-close event is not an adapter connectivity notification.
+    let status=InstrumentStatus::new(id(),MarketStatusAction::Close,ts(5),ts(5),
+        None,None,Some(false),Some(false),None);
+    engine.process_data(status.into());
+    let (status_applied,status_retained,after_close)={
+        let c=cache.borrow();
+        (c.instrument_status(&id())==Some(&status),
+         c.quote(&id())==Some(&original_quote) && c.trade(&id())==Some(&original_trade),
+         prices(&c))
+    };
+    Handler::<OrderBookDeltas>::handle(&updater,&OrderBookDeltas::new(id(),vec![
+        add(BookOrder::new(OrderSide::Buy,Price::from("3200"),Quantity::from(20),3),0,5,6),
+        add(BookOrder::new(OrderSide::Sell,Price::from("3202"),Quantity::from(20),4),last,6,6),
+    ]));
+    let c=cache.borrow();
+    let replaced=c.quote(&id()).is_some_and(|q|q.bid_price==Price::from("3200") && q.ask_price==Price::from("3202"))
+        && c.trade(&id())==Some(&original_trade);
+    Ok(json!({"case":"book-status-retention","matched":initial_ok && one_sided && quote_retained
+        && empty_book && clear_retained && status_applied && status_retained && replaced,
+        "initial":initial,"after_close":after_close,"after_new_book":prices(&c),
+        "checks":{"initial":initial_ok,"one_sided":one_sided,"quote_retained":quote_retained,
+            "empty_book":empty_book,"clear_retained":clear_retained,"status_applied":status_applied,
+            "status_retained":status_retained,"replaced":replaced}}))
+}
 fn main()->Result<()> {
     let mut args=std::env::args().skip(1);
     let output=args.next().context("usage: market-consumers <result.json>")?;
     ensure!(args.next().is_none(),"unexpected argument");
-    let results=[quote_last()?,trade_bars()?,aggressor()?];
+    let results=[quote_last()?,trade_bars()?,aggressor()?,book_status_retention()?];
     let passed=results.iter().all(|r|r["matched"]==true);
     let verdict=if passed {"CORE_CONSUMER_COUNTEREXAMPLES_CONFIRMED"} else {"CORE_CONSUMER_EXPECTATIONS_NOT_PROVED"};
     std::fs::write(output,serde_json::to_vec_pretty(&json!({"synthetic":true,"verdict":verdict,"results":results}))?)?;
