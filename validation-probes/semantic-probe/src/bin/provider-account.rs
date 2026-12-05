@@ -10,7 +10,7 @@ use nautilus_common::{
     msgbus::{self, MessagingSwitchboard},
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
-use nautilus_live::{builder::LiveNodeBuilder, config::{LiveNodeConfig, RoutingConfig}, node::{LiveNode, LiveNodeHandle, NodeRunMode}};
+use nautilus_live::{builder::LiveNodeBuilder, config::{LiveNodeConfig, RoutingConfig}, node::{LiveNodeHandle, NodeRunMode}};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::QuoteTick,
@@ -309,6 +309,8 @@ async fn main() -> Result<()> {
     let a=cached.account_owned(&account());
     let binding=cached.account_id_for_client(&client()).copied();
     let routes=[Venue::from("SHFE"),Venue::from("DCE")].map(|v|cached.client_id_for_venue(&v).copied());
+    let first_status=cached.order(&order_id(false)).map(|o|o.status());
+    let second_status=cached.order(&order_id(true)).map(|o|o.status());
     let orders:Vec<_>=cached.orders(None,None,None,Some(&account()),None).iter().map(|o|json!({"id":o.client_order_id(),"status":o.status(),"account":o.account_id(),"instrument":o.instrument_id()})).collect();
     drop(cached);
     if case == Case::Equity {
@@ -356,6 +358,7 @@ async fn main() -> Result<()> {
             "orders":orders,"applied_trade_ids":applied_trades,"snapshot":snapshot,"venue_equities":equities,"trace":trace});
         node.dispose();
         std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        println!("{}", if passed { "PASS_MIXED_MASS_EQUITY" } else { "MIXED_MASS_EQUITY_NOT_PROVED" });
         ensure!(passed,"mixed mass/equity not proved; inspect result");
         return Ok(());
     }
@@ -367,7 +370,23 @@ async fn main() -> Result<()> {
     let second_outcome=*shared.second_outcome.borrow();
     let observed_free=shared.trigger_free.borrow().clone();
     let expected_free=if case==Case::AcceptedReflected {Decimal::from(40000)} else {Decimal::from(100000)};
-    let preconditions=matches!(&run,Ok(Ok(()))) && shared.failure.borrow().is_none() && shared.mass_calls.get()==1
+    // The inflight case intentionally leaves A unresolved. The locked LiveNode
+    // reports this as an error at shutdown when retain_unresolved_submissions=true.
+    // Accept ONLY that exact error with A still Submitted and B Denied; never
+    // treat a timeout, disconnect/report failure or arbitrary run error as success.
+    let expected_shutdown_error = format!(
+        "Submission recovery incomplete at shutdown: unresolved client order IDs {:?}",
+        vec![order_id(false)],
+    );
+    let unresolved_shutdown_observed = matches!(&run, Ok(Err(e)) if e.to_string() == expected_shutdown_error)
+        && first_status == Some(OrderStatus::Submitted)
+        && second_status == Some(OrderStatus::Denied);
+    let run_ok = if case == Case::Inflight {
+        unresolved_shutdown_observed
+    } else {
+        matches!(&run,Ok(Ok(())))
+    };
+    let preconditions=run_ok && shared.failure.borrow().is_none() && shared.mass_calls.get()==1
         && a.as_ref().is_some_and(|a|!a.calculated_account_state()) && binding==Some(account())
         && routes==[Some(client()),Some(client())]
         && observed_free.as_ref().and_then(|s|s.parse::<Decimal>().ok())==Some(expected_free)
@@ -379,12 +398,13 @@ async fn main() -> Result<()> {
         && entry["value"]["reason"].as_str().is_some_and(|reason| reason.starts_with("INITIAL_MARGIN_EXCEEDS_FREE_BALANCE:") || reason.starts_with("CUMULATIVE_INITIAL_MARGIN_EXCEEDS_FREE_BALANCE:")));
     let verdict=if !preconditions { "HARNESS_FAILURE" } else { match case {
         Case::Route if admitted => "PASS_ROUTE",
-        Case::Inflight | Case::AcceptedReflected if margin_denied => "PASS_RISK_CONTROL",
+        Case::Inflight if margin_denied => "PASS_RISK_CONTROL_AND_UNRESOLVED_SHUTDOWN",
+        Case::AcceptedReflected if margin_denied => "PASS_RISK_CONTROL",
         Case::AcceptedStale if admitted => "STALE_BALANCE_GAP_OBSERVED",
         Case::AcceptedStale if margin_denied => "STALE_BALANCE_MARGIN_DENIED_INSPECT_REASON",
         _ => "UNEXPECTED_OUTCOME",
     }};
-    let result=json!({"synthetic":true,"case":label,"verdict":verdict,"run":format!("{run:?}"),"failure":shared.failure.borrow().clone(),"routes":routes,"account_binding":binding,"trigger_free":observed_free,"second_outcome":second_outcome,"margin_denied":margin_denied,"account":a.as_ref().map(|a|a.balances()),"portfolio_snapshot":snapshot,"orders":orders,"trace":trace});
+    let result=json!({"synthetic":true,"case":label,"verdict":verdict,"run":format!("{run:?}"),"failure":shared.failure.borrow().clone(),"routes":routes,"account_binding":binding,"trigger_free":observed_free,"second_outcome":second_outcome,"margin_denied":margin_denied,"first_status":first_status,"second_status":second_status,"unresolved_shutdown_observed":unresolved_shutdown_observed,"preconditions":preconditions,"account":a.as_ref().map(|a|a.balances()),"portfolio_snapshot":snapshot,"orders":orders,"trace":trace});
     node.dispose();
     std::fs::write(output,serde_json::to_vec_pretty(&result)?)?;
     println!("{verdict}");

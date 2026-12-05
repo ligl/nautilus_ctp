@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V1a（多市场原生资金探针候选；运行环境阻断）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V1b（本地多市场资金验证结果、探针修正与资金放行约束）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -460,7 +460,7 @@ Balance−PositionProfit < Available、Available<0、权益负值、金额精度
 
 例：Available=100000，A 市场订单需要60000，B 市场订单需要60000。若 A 尚 in-flight，RiskEngine 应扣60000，B 不应通过；若 A Accepted 已进入 open 而柜台新余额尚未应用，原生 reservation 可能释放，B 再通过旧100000 检查。Core risk deny 与柜台最终拒单是不同层；即使柜台拒绝也不证明 Adapter 本地风险正确。完整测试覆盖回报领先/滞后、直接成交、部分成交、撤单、拒单、未确定提交、外部订单及多策略；确认底层保证金率不是零造成测试假通过。
 
-设计优先级：①证明标准 Core 账户与原生 reservation 在实际事件/资金更新顺序下足够安全，则不增加额外业务状态；②若存在缺口，先利用公开机制及真实账户更新、已确认资金反映证据限定发送能力，不能无证重排订单回报；③仍不足时，才在单一账户执行 owner 的实际发送边界使用最小 CTP 特定未反映风险约束。首版可采用同账户增险命令串行放行、前一命令影响未知时阻断后续增险的保守门禁，直到权威账户事实已更新且该影响可证已反映；不是每个订单固定等待，也不是保证金引擎。若需更高并行度，必须先证明在途金额、反映版本/请求切面与释放条件，再选择最小 reservation 数据。无明确反映证据时不能仅用“收到一个更晚 AccountState”或余额差猜测已冻结，亦不能同时扣除已被权威 Available 扣除的金额。订单取消/终结不自动证明可用资金已经恢复。未知发送不重试。真实外部会话可能竞争资金，Adapter 无法证明全球排他性；柜台仍是最终权威，风险范围必须披露。
+设计优先级：V1b 已实际复现原生 reservation 在 reported account 资金滞后情况下的缺口（§10.1.3）。继续使用原生 reservation，必须利用真实账户更新和可确认资金反映的证据限定发送能力，不能无证重排订单回报；若该证据不能保证在每次实际发送前成立，必须在单一账户执行 owner 的 SDK 发送边界使用最小 CTP 特定未反映风险约束。首版可采用同账户增险命令串行放行、前一命令影响未知时阻断后续增险的保守门禁，直到权威账户事实已更新且该影响可证已反映；不是每个订单固定等待，也不是保证金引擎。若需更高并行度，必须先证明在途金额、反映版本/请求切面与释放条件，再选择最小 reservation 数据。无明确反映证据时不能仅用“收到一个更晚 AccountState”或余额差猜测已冻结，亦不能同时扣除已被权威 Available 扣除的金额。订单取消/终结不自动证明可用资金已经恢复。未知发送不重试。真实外部会话可能竞争资金，Adapter 无法证明全球排他性；柜台仍是最终权威，风险范围必须披露。
 
 以上方案不要求等待时间、增加全局资金管理器或复制 Core Account；账户状态版本、命令预留/反映关系与恢复将在 D1.4 按同一状态 owner 联合设计。未证明资金口径或时序前保持只读/对应风险能力门禁。
 
@@ -782,7 +782,7 @@ SDK 构建分别使用各自 CTP_API_INCLUDE_DIR 与独立 CARGO_TARGET_DIR，�
 
 在 V0 环境阻断解除前可继续准备 V1 的无 SDK 原生公开接口探针和独立预期，但不宣称 V1 运行通过；优先复用 semantic-probe，避免增添生产代码或重复验证工程。V0 原生资源异常安全仍需独立证据。
 
-### 10.1.2 V1a 无 SDK 多市场资金探针（候选，未编译/未运行）
+### 10.1.2 V1 无 SDK 多市场资金探针
 
 新增独立 semantic-probe binary [provider-account.rs](../validation-probes/semantic-probe/src/bin/provider-account.rs)，不改生产代码或依赖。合成 I1.SHFE/I2.DCE，DataClient venue=None，ExecutionClient venue=CTP，AccountId=CTP-PROBE，两个显式真实 venue 路由；完整空 mass startup、reported CNY 100000、合约 multiplier=1、初始保证金率=1、限价1000、A=60手，B=60手（route control=30）。原生 Core 负责路由/风险，synthetic client 仅记录抵达 transport 的命令及发合法模拟回报，不额外实现资金 gate。策略从 A 的 Submitted/Accepted 事件触发 B，不靠 sleep。五个独立进程分别运行（equity 使用非空双市场权威订单/成交/持仓报告，不发策略订单）：
 
@@ -794,7 +794,25 @@ for case in route inflight accepted-stale accepted-reflected equity; do
 done
 ```
 
-如设置 CARGO_TARGET_DIR，调整二进制路径。使用 trace 核对真实 venue 路由、account 绑定、Core 看到的 free、A 的状态触发点、B 到达 transport 与否、实际 denied reason。route 是可到达正对照；inflight 与 accepted-reflected 预期 B 被拒绝，且拒绝原因需独立核对为资金而非错误路由；accepted-stale 若放行则记录原生资金缺口（不是系统安全 PASS），若拒绝须核对真实原因，不能由预期倒推结果。equity 独立正对照：两个市场各100手，开仓950/1020、标记1000，账户底数100000；全账户未实现盈亏3000、snapshot equity=103000，provider/SHFE/DCE equity 分别100000/105000/98000；要求实际 Core 应用恰好 TRADE-A/B、方向及数量正确、无 synthetic 多余成交、无未定价或陈旧估值。generate_missing_orders=false，用完整真实形状的合成订单/成交报告验证正常外部恢复路径。若无法恢复或值不同，记录失败及原因，不改期望迎合实现。此 probe 只覆盖 C01/C02/C03、A02/A04/A08/A09 的一部分；尚需两个账户、取消/查询、额外 instrument 覆盖、原生任务及全面启动应用核验。当前再次确认容器没有 Cargo/Rustc 且 GitHub git DNS 不通，故新增源码尚未编译、运行或完成独立 oracle 审核。其输出断言是候选，不是已经通过的证据。待构建环境先运行并修复 probe 本身，再按结果更新设计。
+如设置 CARGO_TARGET_DIR，调整二进制路径。使用 trace 核对真实 venue 路由、account 绑定、Core 看到的 free、A 的状态触发点、B 到达 transport 与否、实际 denied reason。route 是可到达正对照；inflight 与 accepted-reflected 预期 B 被拒绝，且拒绝原因需独立核对为资金而非错误路由；accepted-stale 若放行则记录原生资金缺口（不是系统安全 PASS），若拒绝须核对真实原因，不能由预期倒推结果。equity 独立正对照：两个市场各100手，开仓950/1020、标记1000，账户底数100000；全账户未实现盈亏3000、snapshot equity=103000，provider/SHFE/DCE equity 分别100000/105000/98000；要求实际 Core 应用恰好 TRADE-A/B、方向及数量正确、无 synthetic 多余成交、无未定价或陈旧估值。generate_missing_orders=false，用完整真实形状的合成订单/成交报告验证正常外部恢复路径。若无法恢复或值不同，记录失败及原因，不改期望迎合实现。此 probe 只覆盖 C01/C02/C03、A02/A04/A08/A09 的一部分；尚需两个账户、取消/查询、额外 instrument 覆盖、原生任务及全面启动应用核验。V1a 首次编译与运行由用户本地完成，结果见 §10.1.3；在线环境仍不运行 Rust，更新后的探针待本地复验。
+
+### 10.1.3 V1b 本地运行证据与裁定（2026-12-06 记录）
+
+用户提交本地终端日志，UTC 2026-12-05 17:26:51（Asia/Taipei 2026-12-06 01:26:51）；原始 UTF-8 文件 SHA-256=62d894ea9fb6f4576eb70e79e18551c9f74df284681e50ab116e1a1775692fcb。日志对应 V1a 五用例的命令及代码行为，预期基线 c1a85f1；用户未附 git rev-parse HEAD 或 JSON 结果，本次仅记录日志可证明内容，不声称已独立核验本地完整 SHA/输出文件。Nautilus 0.69.0，rustc 1.100.1，Ubuntu 24.04，standard precision，build --locked 成功（11.49s，unused LiveNode import）。真实 LiveNode + 合成数据；未接真实 CTP 柜台。原日志含环境标识，不复制完整日志到仓库。
+
+| 用例 | 本地日志观察 | 裁定 |
+|---|---|---|
+| route | PASS_ROUTE；SHFE/DCE 共用 CTP-PROBE；60+30手均 Accepted | C01/A02 的该正对照通过；其他命令/账户/市场组合未证 |
+| inflight | A Submitted；B 被 RiskEngine 以 INITIAL_MARGIN_EXCEEDS_FREE_BALANCE free=40000 margin=60000 拒绝；HARNESS_FAILURE | A08 所测原生资金拒绝行为已观察；探针整体未通过。推导最可能原因是保留未决提交引发 shutdown Err，待 JSON 或修正后复验 |
+| accepted-stale | A Accepted 后 reported free=100000；B 60手仍获 Accepted；STALE_BALANCE_GAP_OBSERVED | A09/C02 条件风险已复现，原生 reservation 不足以覆盖 reported account 资金滞后；不是安全通过 |
+| accepted-reflected | AccountState locked=60000/free=40000 先于 A Accepted；B margin=60000 被拒；PASS_RISK_CONTROL | A09 对照通过；不证明实际柜台总能按此时序更新 |
+| equity | 收到2 order/2 fill/2 position；生成外部订单、两市场净仓各100、初始化2 open positions；有 Generated inferred fill 日志；无最终 verdict | C03 非空报告启动路径已观察，A04 完整 equity/真实 TradeID/无额外合成事件断言须核对 JSON；不因日志认定已应用推断成交，也不直接计通过 |
+
+探针修正：锁定 LiveNode [finalize_stop](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs#L2557-L2613) 在关闭边界仍有未决提交时返回错误，保留所有其他错误。inflight 原断言要求 Ok(Ok(()))，与故意保留 A 未决且 retain_unresolved_submissions=true 的用例冲突。修正后该场景仅接受精确的 A 单未决关闭错误且 A Submitted/B Denied，其他 timeout、报告、断线错误仍失败；保留资金拒绝原因与路由等断言，并输出状态及 shutdown 结果。未降低业务断言。equity 原实现成功分支写 JSON 但没有 println，补充明确 verdict，不改变数学预期及真实 TradeID 断言。删除 unused import。未复编译/复运行。
+
+inferred fill 日志复核：[handle_external_order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L4886-L5106) 先准备真实 FillReport，计算 residual inferred_qty，再调用通用状态事件构造函数（该函数可能输出 Generated inferred fill 日志）；当 replace_inferred_fill=true 时，弹出暂存的 Filled 事件，再 push 已准备的真实 fills。requires_authoritative_fills=true 时有未覆盖量则 defer_terminal，不补推断残量。故该日志不是已应用推断成交证据；必须核验最终事件 TradeID、数量、费用及持仓。position-only synthetic 路径仍独立受限。equity 用例 on_start 请求 stop 触发 abort_started_trader 正常关闭路径，不能仅从该日志判定失败，也不是持续在线运行证明。
+
+**资金裁定（依据实际 Core 反例）**：统一账户路由无需修改 Core；继续复用 reported account 及原生 reservation，但不能依赖其单独保证 CTP 的实际发送安全。首次支持增险执行时，必须具有真实资金反映证据，或在唯一账户 owner 的 SDK 发送边界保持保守的未反映风险门禁。优先采用一个尚未证实资金影响的增险意图时不允许下一增险请求实际发出；若拒绝后续命令，使用合法标准拒绝事件；不能通过延迟 Accepted、虚构 AccountState/free 或固定 sleep 将 Core 状态假装同步。权威资金查询时序/因果边界以及拒绝、撤单、部分成交、外部活动仍需 V3/V4 验证；不能只比较余额或本地 revision。未证明时保持门禁，不预设全量通用资金管理器。A09 风险事实已确认，不等于修复完成；AC-01 等原审查问题未关闭。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
@@ -825,7 +843,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-本版完成 D1.5a 整体静态设计审查，未运行编译、独立探针或柜台验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 已新增五个独立合成用例（§10.1.2，未编译/未运行）；待可运行环境完成 V0/V1–V4 关键可行性验证再开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
