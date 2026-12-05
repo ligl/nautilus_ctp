@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V3c（原生查询切面与连接来源证据准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V3d（资金、保证金与手续费复算证据准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -951,6 +951,23 @@ Rust 回调修改、Python 合成断言及真实 SDK 采集均尚未运行；不
 五流 complete_snapshot 增加 test_query_cut_begin/end 记录：连接标签、登录交易日、执行版本、是否保持同连接同日、队列与版本检查、各流行数。刻意制造的脏切面仍交原反例断言，marker 不表示可发布或原子快照。版本未变只约束已接收回调，不能证明服务器端未发生变化。原取消/成交竞态的拒绝/重试断言保留；将 replacement 库存比较限制为库存键、数量、冻结、原始及持仓成本，避免 V3a 新增估值字段随行情变化导致误报；保持行多重性且不依赖行排序，新增合成测试。
 
 本地沿用 tts-probe README 的既有 --working-close-query-retry / --working-close-fill-retry 验证路径与安全门禁（仅明确允许的模拟订单）；预期第一批 base=130 的原生竞态被拒绝、第二批 base=140 满足既有库存/订单/成交与 execution revision 断言，并保留新切面记录。若新旧连接回报混杂，按实际 source 核验，不用 sleep 证明应用完成。既有查询节流与 checkpoint 等待机制本轮未改。Rust/SDK/合成测试均未运行；R01/R02/R03/R04/R09 等验收未关闭。后续准备 V3d 资金及费率证据断言。
+
+### 10.1.13 V3d 资金、保证金与手续费复算（合成自检通过，实收未运行）
+
+复用既有 funds-fees Core 消费探针、tts-probe 原生采集和 V3b 只读核验；新增 [verify-v3-funds.py](../validation-probes/verify-v3-funds.py)（f725a4d90e98fa9a4ca6b42f5017e9cbdd02ab93、2d658cea96d29f65c4c9cdb66b3c7c0b3d112974、40b918c4be34ccb7214548cfec6a5635df6e0cb2、0034cbba2136a6e98d83850f7af629c188fa25eb）。只处理新采集单 primary Trader 只读会话，复查可选 instrument/fee/margin/params 查询请求与终止序列；Decimal 保留原始数值（128 位计算精度，非有限值及绝对值达到 1e30 的观测不接受，此为探针输入范围而非生产资金限额）。输出原始文件 SHA-256，不输出账号或原始行。
+
+独立输出 (1) 旧 Balance−PositionProfit 候选 total/free/locked 与旧 parse 拒绝条件；(2) 简化权益、Available 相对保证金及冻结残差，不假定字段穷尽或可用口径已证；(3) CurrMargin 与 UseMargin 合计、仅限单合约投机、绝对费率、开仓价保证金口径的候选复算，不推导组合优惠；(4) 单合约当日成交按额/按手费率的未取分累计、累计后取分、逐笔取分后累计与账户手续费差额。重复成交号、模糊 Close=1、非支持 offset、缺费率或多合约不进行该手续费复算，不能用估算替代逐笔权威金额。费率生效时点、投资者范围、原始查询切面、结算与 Portfolio 估值基准仍 UNPROVEN；即使残差为零也不认定公式通过。脚本退出码沿用结构核验（0/1/2），不代表资金公式通过，projection_proven 固定 false。
+
+本轮容器 Python 可用，GitHub raw DNS 不可用；将通过 GitHub API 读取的源码复制至 /tmp 后以 git hash-object 核对与 0034cbb 的 blob 1090b6c0bf72c2c372a5a00282564fbaf745dd5a 完全一致，实际执行 --self-test 通过（负 locked、两种取分差、模糊 offset、重复成交、开仓价保证金、相对费率不支持及 NaN 拒绝）。这是合成算术自检，未执行 SDK、Rust 或真实文件联合验证。
+
+本地按 README 的只读采集方式设置 CTP_CAPTURE_POSITION_DETAIL=1、CTP_CAPTURE_MARGIN_RATE=1、CTP_CAPTURE_TRADING_PARAMS=1、CTP_CAPTURE_FEE_RATE=1 及实际合约（TTS 使用 CTP_TTS_INSTRUMENT，SimNow 按 README），使用新 run，不触发报单：
+
+```bash
+python3 validation-probes/verify-v3-funds.py --self-test
+python3 validation-probes/verify-v3-funds.py "$run_dir"
+```
+
+继续保留同账户非空样本、跨日对账、平今/平昨、部分成交、出入金、逐笔结算单及真实 Core 估值的证据缺口。A05–A12 未关闭；不修改生产映射或依赖。下一步 V3e 同桶冻结与原生订单键证据准备。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
