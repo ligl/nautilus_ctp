@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1.2b（行情/Bar 最小接口静态终审及时间、事件驱动契约）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1.3a（统一资金账户、执行路由、资金及原生风险消费专项设计）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -395,11 +395,83 @@ for series in active_bars.values_mut() {
 
 静态终审裁定：结构职责及最小状态表达足以进入下一专项设计；暂不冻结实际采样阈值、交易日/累计额口径、竞价及收盘边界、TradeTick 默认政策、单边 Quote、订阅代次/ACK 实际交付。它们是生产编码放行前需运行或实收证明的门禁，而非继续添加抽象的理由。
 
-## 7. 账户与执行（D1 待展开）
+## 7. 账户与执行（D1.3a：统一资金账户、路由及资金投影）
 
-以账户级权威事实为起点，Nautilus 维护通用订单、成交、策略仓位和账户投影；Adapter 仅补充 CTP 原始身份、市场规则、库存、冻结、请求关联及权威结算信息。不额外实现通用资金管理器或独立策略仓位系统。对账和风险范围覆盖该账户全部市场，交易能力门禁按市场/指令验证。不能通过交易所虚拟资金池规避 Core 能力不足。
+状态：领域账户边界已确定；锁定上游具备 provider account、多市场路由、账户级 margin 及资金预留机制。具体账户字段、保证金口径、资金时序与 Core 运行兼容仍须独立验收。本版不授权生产报单。
 
-待冻结：账户查询完整身份校验，Balance/Available/PositionProfit/CurrMargin/冻结等实收字段的公式、浮盈亏与保证金投影及异步变化。必须与 RiskEngine、Portfolio、账户状态的实际消费验证；不同字段口径不能机械用差值填补。资金不等于策略风险预算；多策略共享物理账户，策略预算是风险控制规则而非实际资金拆分。
+### 7.1 账户身份与所有权
+
+一个实际资金账户在同一宿主只由一个 ExecutionClient 权威发布标准 AccountState，交易所不是资金账户边界。候选 provider venue=CTP；AccountType::Margin、base_currency=CNY 为当前国内期货范围的映射；AccountId issuer 与 provider 对应，稳定 identifier 由真实资金账户的身份映射决定，不用会话号、Exchange、登录前置地址或每次随机 ID 派生。实际 BrokerID、InvestorID、AccountID、CurrencyID、业务类型/环境等是否构成唯一账户标识按柜台证据核验。不同前置若访问同一实际资金账户，不能据此复制资金；不同真实账户不能因 InvestorID 文本相同合并。登录 user_id 与 InvestorID 不预设等价。
+
+现状 src/ctp_api/trader.rs::AccountSnapshot 仅保存 CurrencyID/Balance/Available/PositionProfit，query_account 以 credentials.user_id 填 InvestorID，并只判断同一 CNY 行不重复；不足以证明返回资金账户身份。重构 ABI 输入保留实际身份、日期及必要资金/保证金字段，先验证请求与权威回报，再绑定配置的稳定 AccountId。错误身份、未证账户归属、重复/冲突、缺失必需字段及不支持的其他账户类型不得作为有效资金。真实多币种/其他业务类型若存在，明确首版范围并核验其风险是否影响该资金池，不静默丢弃后声明账户完整。凭据不是账户状态字段，敏感标识按日志边界脱敏。无需新增账户注册中心。
+
+Nautilus 是标准 Account、订单、策略仓位及通用风险所有者。Adapter 账户执行域只持有当代权威 CTP 观察及标准投影所需状态；不得建立第二套通用账户余额/策略仓位模型。Reported margin account 优先：柜台报告余额和保证金，Core 不从成交、订单或持仓自行改写这些权威余额；采用上游公开构造/注册机制，实际 calculate_account_state=false 与更新路径须验证。Portfolio 的 PnL/风险估值依然由 Core 执行，和柜台资金估值分别标识。账户查询响应按完整请求号/终止回报/会话验证，超时不是成功。初始/在线/重连使用同一字段映射及一致性检查。
+
+### 7.2 Provider 路由与消费边界
+
+依据 §2，删除当前 CtpExecutionClientConfig.exchange 作为账户身份及 issuer==真实交易所的限制，真实 venue 仍保留在 InstrumentId、原生报单、交易规则与原生身份中。ClientId 标识实例；AccountId 标识真实资金账户；支持交易所列表是实际路由/命令能力，不是账户资金分区。优先使用 LiveNodeBuilder 的公开 RoutingConfig 显式注册真实交易所；配置与 Core 路由的能力源一致，不再维护两份可能冲突的交易所身份。具体 factory 接口、命名与 route 构建在 §4 终审。账户级查询与恢复覆盖实际全部市场，即便首版只开放 SHFE 命令，也不能过滤其他市场的已有委托、成交或持仓。
+
+锁定 [RiskEngine::order_account_id](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L1311-L1342) 优先 order.account_id，其次显式注册 client 对应账户或 venue route/default，再按 venue 查唯一账户；并不要求 AccountId issuer 等于 InstrumentId.venue。ExecutionEngine 还独立解析命令路由和 handles_order_venue。必须验证两边选择一致；已绑定账户与显式 client 不一致、未注册 client、外部 client 或无默认路由不能在 Adapter 静默改投其他账户。多账户同 venue 应显式 client/account 选择；同一 venue 的默认路由只有确定唯一的默认接收者才可配置，禁止轮询或复制账户。所有实际发送再次校验账户归属、市场及能力。DataClient 可独立多市场，不因执行账户个数复制行情连接。
+
+Portfolio 的消费有不同作用域，不能直接把 venue 当账户：[resolve_account_for_instrument](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L3485-L3502) 有 IB 式 position-owner fallback；[aggregate_unrealized_pnl_by_account](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L2378-L2418) 在无持仓、未指定 account 时仍依赖 venue account，可能返回 Invalid。不得制造 per-venue 资金解决无持仓查询。
+
+重要区别：[Portfolio::equity(venue, account_id)](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L840-L902) 取该账户全额 balance，再调用 [accumulate_margin_equity](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L1347-L1416) 按 venue 筛持仓。故指定 provider venue=CTP 并不必然汇总 SHFE/DCE 持仓，逐 exchange equity 又可能每次含完整资金底数，禁止求和充当总权益。优先使用 [Portfolio::build_snapshot(account_id)](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L909-L966) 按 account 全范围收集实际持仓及相关 venue 的原生账户级路径；需验证其余额仅计一次、已平市场 realized PnL 及未定价诊断，并与同一口径的柜台实收对账。策略使用显式账户参数和合适查询接口；不承诺所有 venue-only API 在 provider account 下语义等价。
+
+### 7.3 资金字段及投影
+
+现有 parse_balance 计算 total=Balance−PositionProfit、free=Available、locked=total−free，并拒绝 free<0 或 total<free。锁定 [AccountBalance::new_checked](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/types/balance.rs#L46-L98) 主要约束 currency 一致及 total=locked+free，并不证明字段经济语义。from_total_and_free 辅助构造在 total 非负时会 clamp free 到 [0,total]；不能未经审查用于 CTP，避免掩盖负可用资金、盈利可用及口径冲突。
+
+| CTP 原始字段候选 | 含义需核验 | 目标使用 |
+|---|---|---|
+| Balance | 柜台权益/余额计量口径 | 保留权威值，不能直接当 Core cash total |
+| Available | 柜台可用资金，含柜台冻结/信用/盈利可用规则 | 风控可用资金的权威输入，禁止以零/假值代替未知 |
+| PositionProfit | 柜台持仓盈亏，结算价/逐日盯市口径待核实 | 分离权益与 Core PnL 计量 |
+| PreBalance、Deposit、Withdraw、CloseProfit、Commission 等 | 结算、出入金、平仓盈亏、费用口径 | 资金恒等式与结算转换核验，非全部强制新字段 |
+| CurrMargin、FrozenMargin、FrozenCash、FrozenCommission | 权威已占用/冻结，注意冻结与持仓保证金不是同义 | 解释资金变化及在途反映，不凭差值虚构项目 |
+| TradingDay、账户身份、币种 | 权威作用域与版本 | 阻断错误账户、跨日及旧代更新 |
+
+资金投影必须分别满足：柜台原始事实可追溯、Nautilus 余额恒等式、RiskEngine 使用的可用金额不高估、Portfolio 权益/PnL 不重复加减。当前 total=Balance−PositionProfit 是待证候选，不直接废弃也不直接冻结。Core 对 reported margin account 的 equity 会在 balances_total 上加自身未实现 PnL；如果 Balance 已含同一 PnL，直接 total=Balance 可能重复计算。反之，柜台 PositionProfit 若采用昨结基准而 Core 持仓使用原始开仓成本，两者不等价，机械扣除仍产生误差。必须以跨结算、隔夜仓、平今/平昨、部分成交、当日出入金与费用为独立 oracle 核验；同一时点价格基准、币种精度、费用、结算后的仓位成本及历史归属明确。没有统一公式证据时保留原始字段并明确不可支持的估值/交易，不能猜测参数。
+
+Balance−PositionProfit < Available、Available<0、权益负值、金额精度超界等可能是合法风险事实或字段错误。分开识别；不得截为零后声称真实可用。可以在公开 AccountBalance 契约支持的情况下保留签名金额，但负 locked 的经济含义及 Core 消费必须验收；若无法同时忠实表达资金与安全性则报告缺口并阻断增险，不能因旧 parse_balance 拒绝负值就丢弃真实亏损。以确定的舍入政策一次转换到 Money，并在固定精度推导余额恒等式；不以截断/默认零处理未知。
+
+[MarginBalance](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/types/balance.rs#L458-L515) 支持 instrument_id=None 的账户级 initial/maintenance；IB 已使用该机制合并 account summary（[IB account.rs](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/account.rs#L437-L476)）。CTP CurrMargin 不自动等于 initial 或 maintenance，更不等于 FrozenMargin；先验证经济语义及消费者，再决定映射。禁止把同一总保证金复制到每个合约、同时重复汇总账户级与合约级金额或填无证零值。AccountState.info 可参考 IB 保留未能映射的柜台原始数值/版本；它仅是补充事实，不代替标准可用资金、保证金字段或风控。MarginAccount::apply 会用完整新 margins 替换旧集合（[源码](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/accounts/margin.rs#L603-L615)），不可将局部未知更新当完整清零。
+
+### 7.4 保证金需求是独立前置条件
+
+当前 common/parse.rs::parse_future 构造 FuturesContract 未设置 margin_init/margin_maint；锁定 [FuturesContract](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/instruments/futures_contract.rs#L123-L163) 缺省为零，风险引擎计算 initial margin 使用 instrument 的保证金模型（[RiskEngine](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L2632-L2729)；[StandardMarginModel](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/accounts/margin_model.rs#L258-L293)）。故即使 AccountState.free 正确，也不能推导订单保证金检查正确。当前只读状态未实际发生报单事故；这是开放执行之前的门禁。
+
+国内期货保证金按真实 broker/account、产品/合约、方向、套保/投机、按金额/按手及动态调整等实际口径核验。先研究 CTP 可获得的合约定义和账户级保证金率查询字段，明确适用范围、时效和来源；不能将交易所公开最低率当实际账户率。优先用 Nautilus 原生 instrument margin 及公开 margin model 表达真实或已证明保守的开仓资金要求。一个合约的公共元数据不能为不同账户反复写入互相覆盖的 account-specific margin rate；若方向/固定额/账户差异不能准确映射，研究锁定公开账户级模型或最小 CTP 发送边界约束，不改 Core，不先发明通用保证金引擎。零值只在真实规则允许且经证据验证时有效；未知保证金要求阻断增险。仓位减少、组合优惠、净额与今昨逻辑不得以通用 position reduction 自动替代 CTP offset/库存校验。实际强平、追保与期权复杂保证金不在首版自动交易能力。
+
+### 7.5 在途资金与柜台状态反映
+
+锁定 RiskEngine 已有 [record_reservations / unreflected_reservations](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L1227-L1310)，按 AccountId 聚合，且 [balance_free](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L2133-L2176) 扣除其他在途预留（修改订单有单独规则）。优先复用，不实现第二套通用资金预留。关键假设：[Reservation::is_released](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L2034-L2058) 在 order.is_open 或 is_closed 时释放（wallet 另含 inflight），注释假设账户已反映 open orders。Reported CTP 余额不由 Portfolio 自动按 open order 更新；真实资金查询与订单回报可不同步，因此可能出现订单已 open、Core reservation 已释放、最新 AccountState 仍是冻结前的窗口。这是静态条件风险，需真实节点/柜台时序证明；不得延迟真实 Accepted/Filled 来伪造状态同步，不以 sleep 后当资金已冻结。
+
+例：Available=100000，A 市场订单需要60000，B 市场订单需要60000。若 A 尚 in-flight，RiskEngine 应扣60000，B 不应通过；若 A Accepted 已进入 open 而柜台新余额尚未应用，原生 reservation 可能释放，B 再通过旧100000 检查。Core risk deny 与柜台最终拒单是不同层；即使柜台拒绝也不证明 Adapter 本地风险正确。完整测试覆盖回报领先/滞后、直接成交、部分成交、撤单、拒单、未确定提交、外部订单及多策略；确认底层保证金率不是零造成测试假通过。
+
+设计优先级：①证明标准 Core 账户与原生 reservation 在实际事件/资金更新顺序下足够安全，则不增加额外业务状态；②若存在缺口，先利用公开机制及真实账户更新、已确认资金反映证据限定发送能力，不能无证重排订单回报；③仍不足时，才在单一账户执行 owner 的实际发送边界使用最小 CTP 特定未反映风险约束。首版可采用同账户增险命令串行放行、前一命令影响未知时阻断后续增险的保守门禁，直到权威账户事实已更新且该影响可证已反映；不是每个订单固定等待，也不是保证金引擎。若需更高并行度，必须先证明在途金额、反映版本/请求切面与释放条件，再选择最小 reservation 数据。无明确反映证据时不能仅用“收到一个更晚 AccountState”或余额差猜测已冻结，亦不能同时扣除已被权威 Available 扣除的金额。订单取消/终结不自动证明可用资金已经恢复。未知发送不重试。真实外部会话可能竞争资金，Adapter 无法证明全球排他性；柜台仍是最终权威，风险范围必须披露。
+
+以上方案不要求等待时间、增加全局资金管理器或复制 Core Account；账户状态版本、命令预留/反映关系与恢复将在 D1.4 按同一状态 owner 联合设计。未证明资金口径或时序前保持只读/对应风险能力门禁。
+
+### 7.6 独立账户与路由验收
+
+| ID | 输入/对照 | 独立预期 |
+|---|---|---|
+| A01 | 同一真实账户的不同交易所、不同前置；不同真实账户同文本 ID | 单权威资金映射；不同真实账户隔离；身份未证拒绝 |
+| A02 | A/B 真实 venue 显式/default route、显式 client/account 冲突 | RiskEngine 和 ExecutionEngine 选择一致；实际发送不误路由 |
+| A03 | 无持仓与已有跨 venue 持仓，显式/隐式 account 查询 | 识别 venue-only 缺口；不虚构账户；按 account 查询正确 |
+| A04 | 同账户两市场持仓与已平市场，账户级 snapshot/venue equity | 资金只计一次；全账户 PnL 聚合及未定价诊断；不得求和 venue equity |
+| A05 | 柜台完整资金样本含浮盈亏、出入金、费用、负 Available、跨结算 | 字段与 Money 精度/余额恒等式、实际权益与 Core PnL 口径一致；未知不归零 |
+| A06 | CurrMargin、FrozenMargin/Commission、部分字段缺失、账户级及合约级报告 | 不双计，不将未知 initial/maintenance 伪造为零；完整/局部更新正确 |
+| A07 | 保证金率未设置、按金额/按手、不同方向/账户及动态调整 | 未知阻断增险；已知模型安全，公共 Instrument 不被账户率相互覆盖 |
+| A08 | 同账户可用100000、两个市场各需60000，第一单 inflight | 原生跨市场 reservation 生效；后者不能超用 |
+| A09 | 第一单 open/fill 领先资金冻结/AccountState 应用，随后第二单 | 不以过时 free 放行超额；证明原生机制或最小保守门禁有效 |
+| A10 | 冻结已反映、部分成交、撤单/拒绝、未知提交、资金恢复 | 不重复扣除已冻结或提前释放；不以延迟作为证据 |
+| A11 | 外部委托/持仓或账户包含未开放市场与未订阅合约 | 权威全账户范围保留；无法表达则阻断，不声称完整 |
+| A12 | 启动/在线资金更新/跨日/重连、错误身份与旧代响应 | 同一资金投影规则；Core 应用核验与就绪一致；不重复报账 |
+
+A01–A12 尚未运行；与 §2 C01–C06、§8 恢复及 §9 时间门禁共同验收。首版具体账户 ID、实收公式、margin model、可用资金反映和公开接口适用性未冻结。源数据不足不得替换为猜测，也不在本轮实现生产代码。
+
+### 7.7 订单、成交、库存与恢复接口（D1.4 待展开）
 
 最小交易范围先验 SHFE 限价 Day、开仓、显式平今平昨、撤单及原始成交；其他市场分别验收但风险事实保留。原始命令意图到 CTP 的映射、订单本地/交易所身份关联及请求不确定状态要可恢复；可能已发送的命令不得盲目重发。成交身份稳定、幂等；同键不同内容必须拒绝或按权威修正路径处理。历史成交需检验账户、合约、时间、订单、价格、数量、费用及逐时库存路径，不能仅凭最终仓位净量相等。跨自然日撤单不得假定 InsertDate=CancelDate。
 
@@ -463,7 +535,7 @@ T01–T06 为新增独立验收，未运行。现有等待按语义保留或重�
 
 ## 10. 编码阶段与文档维护
 
-D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金；D1.4：订单/库存与恢复联合设计；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
+D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使用流程、状态归属、连接/交易门禁及合约覆盖静态审查（本版完成）；provider account 运行兼容性 C01–C06 仍为 D1 必须关闭的门禁；D1.1：按合约市场观察最小模型与行情投影（静态职责/状态终审完成，运行门禁未关闭）；D1.2：Calendar/Bar（静态接口及时间/结算契约终审完成，采样/覆盖门禁未关闭）；D1.3：账户/路由及资金（本版第一轮，待权威资金及 Core 风险运行实证）；D1.4：订单/库存与恢复联合设计；D1.5：配置、SDK、生命周期、集成验收及最终编码前审查。顺序为候选，账户兼容性研究可与行情设计并行。D1 不得把设计缺口交给编码时临时处理。生产编码开放后按完整职责切片实施，各切片清理旧代码/文档，先通过独立验证，不留不合理的过渡兼容层。不得借重构修改 Nautilus Core。
 
 每次更新本文件的设计章节及状态、独立验收项、关联源码及问题编号；只保留当前有效目标契约，历史设计用 Git 追溯，原始实验记录不改写。生产代码、Cargo、测试和运行环境未在本文同步时修改。
 
@@ -477,12 +549,12 @@ D0.1：整体领域、职责与接入架构（已记录）；D0.2：跨模块使
 | §4 Config/Factory | 待冻结 | 使用流程、路由、账户绑定 |
 | §5 Market Data | 静态职责与最小状态设计完成 | M01–M14、时间/计数口径、投影政策及具体接口验收 |
 | §6 Calendar/Bar | 静态接口、分窗与结算契约完成 | B01–B15、T01–T04、采样/竞价/收盘与 cutoff 切面实证 |
-| §7 账户/执行 | 待冻结 | 权威资金、库存、身份、命令 |
+| §7 账户/执行 | 统一账户/路由及资金投影约束已设计 | A01–A12、资金与保证金实收口径、反映时序及 D1.4 库存/命令 |
 | §8 Recovery | 待冻结 | Core 应用核验及收敛 |
 | §9 SDK/工程 | 时间/事件原则已确认，其余待冻结 | T01–T06、资源/会话/异常与交付 |
 | §10 实施顺序 | 候选 | D0/D1 终审后确认 |
 
-本版完成 D1.1/D1.2 静态最小接口终审，落实用户确认的时间/事件原则，明确本地截止切面与上游证据区别。实际采样参数、投影兼容、接口运行门禁仍未关闭；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06 保留为生产编码放行门禁，未宣称任何原问题已关闭。下一专项 D1.3：统一资金账户、执行路由、风险及账户投影。
+本版完成 D1.3a 统一资金账户、路由、资金投影及原生风险消费第一轮设计。保留 D1.1/D1.2 静态设计和时间/事件原则。实际资金、保证金口径、Core 运行和冻结反映时序未冻结；未进行 Rust 编译、运行测试或真实柜台验证。C01–C06、M01–M14、B01–B15、T01–T06、A01–A12 为生产编码放行门禁，未宣称原问题已关闭。下一专项 D1.4：订单、成交、库存与恢复联合设计。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
