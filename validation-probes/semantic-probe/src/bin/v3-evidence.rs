@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_model::types::{AccountBalance, Currency, Money};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, path::Path, str::FromStr};
+use std::{collections::HashSet, fs, path::Path};
 
 const QUERIES: [(&str, i64); 5] = [("account",10),("position",11),("order",12),("trade",13),("position_detail",15)];
 const OPTIONAL: [(&str,i64);4] = [("instrument",14),("commission_rate",16),("margin_rate",18),("broker_trading_params",20)];
@@ -88,11 +88,9 @@ fn amount(row: &Value, key: &str) -> Result<Decimal> {
     let v=&row[key];
     let s=v.as_str().map(str::to_owned).or_else(||v.as_number().map(ToString::to_string))
         .with_context(||format!("missing numeric field {key}"))?;
-    Decimal::from_str_exact(&s).or_else(|_| {
-        // SDK f64 string may use exponent notation; reject inexact values rather than round silently.
-        if s.contains('e') || s.contains('E') { Decimal::from_scientific(&s) }
-        else { Decimal::from_str_exact(&s) }
-    }).with_context(||format!("unsupported numeric field {key}"))
+    // The SDK collector emits plain decimal strings. Unsupported syntax or
+    // precision is a coverage gap, not permission to round a raw observation.
+    Decimal::from_str_exact(&s).with_context(||format!("unsupported numeric field {key}"))
 }
 fn add(a: Decimal,b: Decimal)->Result<Decimal>{a.checked_add(b).context("decimal add overflow")}
 fn sub(a: Decimal,b: Decimal)->Result<Decimal>{a.checked_sub(b).context("decimal sub overflow")}
@@ -168,9 +166,12 @@ fn funds(events:&[Value])->Result<Value>{
     let total=sub(b,u)?;let locked=sub(total,f)?;
     let frozen=sum(["FrozenMargin","FrozenCash","FrozenCommission"].iter().map(|k|amount(a,k)).collect::<Result<Vec<_>>>()?)?;
     let fee=amount(a,"Commission")?;
+    let native=match native_balance(total,f) {
+        Ok(v)=>v, Err(_)=>json!({"status":"UNREPRESENTABLE_IN_NATIVE_TYPES"})
+    };
     let mut out=json!({"balance_candidate":{"total":total.to_string(),"free":f.to_string(),"locked":locked.to_string(),
         "legacy_parse_rejects":f<Decimal::ZERO||locked<Decimal::ZERO},
-        "native_balance":native_balance(total,f)?,
+        "native_balance":native,
         "available_residual":sub(sub(sub(b,amount(a,"CurrMargin")?)?,frozen)?,f)?.to_string(),
         "margin":margin_observation(events,a)?,"account_commission":fee.to_string(),
         "fee_estimate":fee_observation(events,a)?,"valuation_basis":"UNPROVEN","projection_proven":false});
@@ -189,7 +190,8 @@ fn main()->Result<()>{
     let events=raw.lines().map(serde_json::from_str).collect::<serde_json::Result<Vec<Value>>>()?;
     let summary:Value=serde_json::from_slice(&fs::read(dir.join("summary.json"))?)?;
     let structure=structure(&events,&summary);
-    let mut result=json!({"structure":structure,"projection_proven":false,"synthetic":false});
+    let mut result=json!({"structure":structure,"projection_proven":false,"synthetic":false,
+        "input":{"event_bytes":raw.len(),"event_count":events.len()}});
     if result["structure"]["status"]!="REJECTED" {
         match funds(&events) {
             Ok(v)=>result["observations"]=v,
@@ -197,18 +199,69 @@ fn main()->Result<()>{
         }
     }
     fs::write(&args[1],serde_json::to_vec_pretty(&result)?)?;
-    ensure!(result["structure"]["status"]!="REJECTED","native evidence structure rejected; see result");
+    ensure!(result["structure"]["status"]=="MATCHED" && result["observations"]["status"]!="INCOMPLETE",
+        "native evidence incomplete or rejected; see result (arithmetic is never a projection proof)");
     Ok(())
 }
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn d(s:&str)->Decimal{Decimal::from_str(s).unwrap()}
+    fn d(s:&str)->Decimal{Decimal::from_str_exact(s).unwrap()}
     #[test] fn native_signed_balance_and_clamp(){
         let v=native_balance(d("100"),d("105")).unwrap();
-        assert_eq!(v["strict"]["locked"],"-5.00");
+        assert_eq!(amount(&v["strict"],"locked").unwrap(),d("-5"));
         assert_eq!(v["helper_changes_free"],true);
         assert_eq!(native_balance(d("100"),d("-5")).unwrap()["helper_changes_free"],true);
+    }
+    #[test] fn structural_identity_and_terminal_checks(){
+        let match_identity=json!({"broker":"MATCH","subject_vs_login_user":"MATCH"});
+        let mut events=vec![json!({"domain":"Trader","connection":"primary","kind":"login",
+            "request_id":1,"is_last":true,"error_id":0,
+            "data":{"TradingDay":"20261201","identity_evidence":match_identity}})];
+        for (kind,id) in QUERIES.into_iter().chain(OPTIONAL) {
+            events.push(json!({"domain":"Trader","connection":"primary","kind":kind,
+                "request_id":id,"is_last":true,"error_id":0,"data":{
+                    "TradingDay":"20261201","CurrencyID":"CNY",
+                    "identity_subject":if kind=="account"{"AccountID"}else{"InvestorID"},
+                    "identity_evidence":match_identity}}));
+        }
+        let summary=json!({"mode":"--read-only","status":"PASS","orders_submitted":0,"event_count":events.len()});
+        assert_eq!(structure(&events,&summary)["status"],"MATCHED");
+        events[1]["data"]["identity_evidence"]["subject_vs_login_user"]=json!("DIFFERENT");
+        assert_eq!(structure(&events,&summary)["status"],"INCOMPLETE");
+        events[1]["data"]["identity_evidence"]["subject_vs_login_user"]=json!("MATCH");
+        events[1]["data"]["CurrencyID"]=json!("USD");
+        assert_eq!(structure(&events,&summary)["status"],"REJECTED");
+        events[1]["data"]["CurrencyID"]=json!("CNY");
+        events[2]["data"]=Value::Null;
+        assert_eq!(structure(&events,&summary)["status"],"INCOMPLETE");
+        events[2]["is_last"]=json!(false);
+        assert_eq!(structure(&events,&summary)["status"],"REJECTED");
+    }
+    #[test] fn fee_margin_observations_are_candidates(){
+        let event=|kind:&str,data:Value|json!({"domain":"Trader","kind":kind,"data":data});
+        let a=json!({"TradingDay":"20261201","Commission":"0.01","CurrMargin":"4"});
+        let mut events=vec![
+            event("instrument",json!({"ExchangeID":"SHFE","InstrumentID":"I","VolumeMultiple":1})),
+            event("commission_rate",json!({"ExchangeID":"SHFE","InstrumentID":"I","OpenRatioByMoney":"0","OpenRatioByVolume":"0.005"})),
+            event("trade",json!({"ExchangeID":"SHFE","InstrumentID":"I","TradeID":"1","TradingDay":"20261201","OffsetFlag":"0","Volume":1,"Price":"1"})),
+            event("trade",json!({"ExchangeID":"SHFE","InstrumentID":"I","TradeID":"2","TradingDay":"20261201","OffsetFlag":"0","Volume":1,"Price":"1"})),
+            event("position",json!({"ExchangeID":"SHFE","InstrumentID":"I","OpenCost":"100","Position":1,"UseMargin":"4","HedgeFlag":"1","PosiDirection":"2","InvestUnitID":""})),
+            event("broker_trading_params",json!({"CurrencyID":"CNY","MarginPriceType":"4"})),
+            event("margin_rate",json!({"ExchangeID":"SHFE","InstrumentID":"I","IsRelative":0,"HedgeFlag":"1","InvestUnitID":"","LongMarginRatioByMoney":"0.04","LongMarginRatioByVolume":"0"}))];
+        let fee=fee_observation(&events,&a).unwrap();
+        assert_eq!(fee["status"],"CANDIDATE_ONLY");
+        assert_eq!(amount(&fee,"aggregate_round_half_up").unwrap(),d("0.01"));
+        assert_eq!(amount(&fee,"per_trade_round_half_up").unwrap(),d("0.02"));
+        events[3]["data"]["OffsetFlag"]=json!("1");
+        assert_eq!(fee_observation(&events,&a).unwrap()["status"],"INCOMPLETE");
+        events[3]["data"]["OffsetFlag"]=json!("0");
+        events[3]["data"]["TradeID"]=json!("1");
+        assert_eq!(fee_observation(&events,&a).unwrap()["status"],"INCOMPLETE");
+        let margin=margin_observation(&events,&a).unwrap();
+        assert_eq!(amount(&margin["rate_estimate"],"minus_account_curr_margin").unwrap(),Decimal::ZERO);
+        events[6]["data"]["IsRelative"]=json!(1);
+        assert_eq!(margin_observation(&events,&a).unwrap()["rate_estimate"]["status"],"INCOMPLETE");
     }
     #[test] fn rounding_difference(){
         assert_eq!(round(d("0.005")+d("0.005")),d("0.01"));
