@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V2a（行情原生消费者反例及独立验证候选）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1-V2b（TradeTick 正常订阅投影与实盘触发边界）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -251,7 +251,7 @@ CounterState::Interrupted 必须有可信旧端点；无端点时保持 Empty，
 
 synthetic TradeId 应确定性区分同时间不同正增量，且同一已认领端点重放不产生新 ID；候选身份为已验证交易日+累计量终点，在 InstrumentId 作用域内唯一；若 Core 或存储要求更宽作用域、字段长度限制、重置例外，验证后再冻结编码。禁止依赖每次新 UUID、接收时刻或重连代次冒充原始成交身份。订阅中途开始时不发布开始之前累计变化；公共基线保留，投影可在新订阅首个观察之后认领，不得重置其他消费者。合法兼容投影不得补发负量、零量、基线累计量或无价格的量。观察结果失效或输出队列不可确认时不得继续声称连续投影。
 
-[Cache::price(Last)](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L6963-L6970) 只读最新 TradeTick；[OrderEmulator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/order_emulator/emulator.rs#L1023-L1055) 分别更新 bid/ask 和 last。首次或重连无可信增量时，CtpTick.LastPrice 可存在而 Core LAST 仍空/旧；不通过虚构成交填充，也不把 LastPrice 改名 MarkPrice。须验证缓存陈旧识别、LAST 触发及策略/Risk/Portfolio 行为；未证明可安全使用的依赖 LAST 能力保持限制。使用兼容 tick 的回测撮合、逐笔方向、成交笔数和逐价量分析不能宣称原生逐笔准确；明确启用范围及配置，默认/opt-in 尚待用户需求与兼容性终审。现有 tests/ctp_trade_matching.rs 的逐笔与合并反例作为起点，重新独立验证填量差异及 trade_execution=false 的实际适用范围。
+[Cache::price(Last)](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L6963-L6970) 只读最新 TradeTick；[OrderEmulator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/order_emulator/emulator.rs#L1023-L1055) 分别更新 bid/ask 和 last。首次或重连无可信增量时，CtpTick.LastPrice 可存在而 Core LAST 仍空/旧；不通过虚构成交填充，也不把 LastPrice 改名 MarkPrice。须验证缓存陈旧识别、LAST 触发及策略/Risk/Portfolio 行为；未证明可安全使用的依赖 LAST 能力保持限制。使用兼容 tick 的回测撮合、逐笔方向、成交笔数和逐价量分析不能宣称原生逐笔准确；明确启用范围及配置。V2b 裁定正常支持标准 SubscribeTrades（包括 Core 自动订阅），默认不要求额外 opt-in；无订阅不无条件广播，实际有效订阅和计量条件仍需证明，见 §10.1.7。现有 tests/ctp_trade_matching.rs 的逐笔与合并反例作为起点，重新独立验证填量差异及 trade_execution=false 的实际适用范围。
 
 ### 5.5 QuoteTick 与 OrderBook：同一盘口事实
 
@@ -866,7 +866,7 @@ done
 
 源码：[QuoteTick](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/data/quote.rs#L70-L100)、[Cache::price](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L6907-L6974)、[BarAggregator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L65-L111)、[TickImbalance](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L565-L605)、[ValueBar](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/data/src/aggregation.rs#L990-L1050)。[Portfolio::get_price](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L3238-L3292) 有零价/size及合约价格域保护与LAST/Bar fallback，而 [OrderEmulator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/order_emulator/emulator.rs#L1023-L1054) 直接写入报价和LAST。不能将某消费者保护推广到全部消费者。
 
-**可直接裁定的领域约束**：Snapshot-derived TradeTick 不是逐笔成交；即使量、末价、累计成交额一致，仍不证明区间成交路径、逐笔次数、主动方向或可成交流动性一致。普通 TradeTick 兼容投影只能在明确订阅、经证实的计量与归属契约下提供；不作为精确 tick/value/imbalance bars 或真实成交驱动撮合的保证。首版保守候选为默认不主动启用该投影，提供显式选择及能力说明；不因 LAST 消费需求虚构首帧、零量或跨缺口成交。实际默认订阅行为与 Core 自动订阅/回测配置仍需端到端核验后冻结。单边 book/raw 优先；双边 Quote 的空侧用零不满足 MID 语义，停止 Quote 更新也不是清除 Cache。禁止以假价格、假 MarkPrice 或直接改 Cache 解决。真实 stop/emulator、Portfolio fallback、L1 撮合与新旧订阅状态仍需独立探针。原 [ctp_trade_matching.rs](../tests/ctp_trade_matching.rs) 已有1/5/0手撮合反例，复用，不重写测试引擎。
+**可直接裁定的领域约束**：Snapshot-derived TradeTick 不是逐笔成交；即使量、末价、累计成交额一致，仍不证明区间成交路径、逐笔次数、主动方向或可成交流动性一致。普通 TradeTick 兼容投影只能在明确订阅、经证实的计量与归属契约下提供；不作为精确 tick/value/imbalance bars 或真实成交驱动撮合的保证。V2b 修订：默认正常响应标准 TradeTick 订阅，不额外设置默认关闭开关；不因 LAST 消费需求虚构首帧、零量或跨缺口成交。实际默认订阅行为与 Core 自动订阅/回测配置仍需端到端核验后冻结。单边 book/raw 优先；双边 Quote 的空侧用零不满足 MID 语义，停止 Quote 更新也不是清除 Cache。禁止以假价格、假 MarkPrice 或直接改 Cache 解决。真实 stop/emulator、Portfolio fallback、L1 撮合与新旧订阅状态仍需独立探针。原 [ctp_trade_matching.rs](../tests/ctp_trade_matching.rs) 已有1/5/0手撮合反例，复用，不重写测试引擎。
 
 本地与 V1 一起执行（从根目录、设置 CARGO_TARGET_DIR）：
 
@@ -879,6 +879,19 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 ```
 
 成功 verdict 表示消费反例得到确认，不等于行情安全通过。若 API/断言不符先诊断探针或更新有证据的设计。此轮未编译/运行；V1b/d 尚待本地复验。后续 V2b 聚焦单边盘口在实际 matching/emulator、DataEngine/Egress 的消费与失效，以及原始样本、日历/Bar 证据矩阵；不把合成反例当实收 WH6 证明。
+
+### 10.1.7 V2b TradeTick 发布方向及执行消费者（候选验证）
+
+上一轮研究范围收敛：CTP 时间 Bar 由 Adapter 按业务日/交易时间、统一观察与覆盖证据独立聚合，使用标准 LAST-EXTERNAL Bar；不使用原生 TimeBarAggregator 或 BarBuilder 构造生产 Bar（BarBuilder::new 要求 INTERNAL 且持有自身空棒及时间状态）。[已有 session-bars 实验](validation/results/session-bars.md) 的10组原生配置3组匹配人工黄金预期，7组差异；不是聚合器一般正确率。[WH6 同源验证](ctp-bar-aggregation.md) 跨六所15个合约的30m 3030/3030、1h 1547/1547，支持既定分窗而非真实逐笔还原。原生 tick/value/imbalance Bar 反例仅保留为数据语义/非承诺能力证据，不作为正常发布 TradeTick 的阻断，也不扩展为 CTP 当前功能验收。
+
+**发布契约裁定**：正常支持 Nautilus SubscribeTrades，包括 OrderEmulator 的自动订阅；无需另行 opt-in 才让标准消费者工作。不无条件广播，遵守有效订阅实例、当前代、已验证正累计增量、有效 LastPrice、计量作用域及连续性；NoAggressor、synthetic ID、真实观察时间。首帧、恢复重定基、无可信正差、缺口不得伪造成交。Bar 不依赖 TradeTick。未订阅期间旧 Cache LAST 不自动更新；首帧真实 LastPrice 可用不代表存在合法 TradeTick。不能为 LAST 伪造零量/1手，不以 MarkPrice 冒充。正常提供与保证任意消费者安全是两件事。
+
+锁定源码的消费语义：
+- [RiskEngine::market_order_price](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L1622-L1661) 先选对应方向 Cache price，再 LAST，再外部 Bar；报价优先，且此函数未检查 zero/size/freshness。不能把 Portfolio 的零价保护推广到 RiskEngine，不能依赖 LAST 自动覆盖陈旧 Quote。首版已限定限价 Day 等指令；市价单、依赖市场价格的 trailing 等能力独立验收。
+- [OrderEmulator](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/order_emulator/emulator.rs#L606-L638) LAST_PRICE 自动订阅 TradeTick；on_trade_tick 只更新 last 后迭代，不消费 size/aggressor。初次提交/恢复会 seed cached trigger price（1878–1892），不检查报价或成交年龄；on_quote_tick 写入原始 bid/ask 并迭代（1023–1053）。[OrderMatchingCore](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/matching.rs#L421-L439) 对已存在价格直接比较，缺侧零可错误满足 Sell stop。静默不发不撤销旧 cached/core price。实盘触发是生成本地释放命令，不是市场成交；有效 sampled LastPrice 对应触发点，不保证快照间遗漏的触发机会。仅在当前市场数据有效性、触发及释放路径得到证明时开放原生 emulated stop/trailing。不能通过 SDK 报单 gate 反向宣称阻止了已发生的本地 Released；即使 gate 拒绝，条件单状态仍可能已改变。故首版未验收 emulated order 能力以部署/策略使用契约限制，不修改 Core，不重造通用 emulator。
+- [MatchingEngine::process_trade_tick](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/matching_engine/mod.rs#L2458-L2486) 在 trade_execution=false 时仍 set_last_raw，然后调用 [process_non_executable_trade_tick](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/matching_engine/mod.rs#L2543-L2558)：L1_MBP 更新 book 对应价格但该分支不 iterate；非L1执行 LAST stop triggers mode。不能承诺仅关闭 trade_execution 就保留全部 LAST stop 行为。trade_execution=true 时 NoAggressor 将两侧临时设为 trade.price（2561–2607），使用 trade.size 驱动匹配，因此量价折叠影响回测成交。实际 CTP live 柜台成交是独立 execution callback，与行情 TradeTick 无关。模拟使用真实单边 book/quote 驱动的优先方向仍需核验 L1/L2、bar_execution、queue、stop、缺侧和断流，不把关闭 trade_execution 当成全套回测真实性保证。
+
+在已有 [ctp_trade_matching.rs](../tests/ctp_trade_matching.rs) 新增真实 OrderEmulator 独立反例，复用根工程依赖及 FuturesContract；人工 Risk endpoint 仅记录释放命令（不模拟通过风控或成交）。调用原生 handle/execute 与 tick 接口，不修改 live Core。四个用例分别核验：LAST_PRICE 自动订阅、quote 跨阈值不触发、正量 NoAggressor 的实际价格跨阈值触发；旧 cached LAST 可能立即释放新条件单；缺侧 bid=0 可能误释放 Sell stop；抑制单边 Quote 后旧 bid 仍可能释放新条件单。记录精确预期 Released 状态及真实 SubmitOrder 命令；若锁定版实际不同则分析真实原因，不降低标准。上述预期是待运行的源码推导；其中风险反例成立不代表安全通过。后续只在实际数据交付/失效和回测消费机制上补充必要探针，不重写已存在的原生 Bar 试验。V2b 未编译、运行；本地统一使用 cargo test --locked --no-default-features --test ctp_trade_matching（包括原有 1/5/0 撮合对照）。当前不开放生产编码。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
@@ -909,7 +922,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a 新增原生 Cache/Bar 消费反例（§10.1.6），未编译运行；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成；本版新增 V1b 本地运行证据，尚未完成全部前置可行性验证，不开放生产编码。新增 S01–S08；现有 M14+B15+T6+A12+E14+R10+X8+S8=87 项专项验收及 C01–C06 六项兼容性验证，均为设计追踪而非通过数。实际 SDK 终止、私有流覆盖、provider route、账户公式/保证金/费用、市场时间与 Bar 口径、durable intent、Core 应用核验等未冻结。D1-V0a 已核验全部 10 份依赖清单/锁文件的 Git 版本一致性，并复用现有探针资产（§10.1.1）；当前无本地 Rust/SDK/原始记录，构建及原生验证阻断，V0 未通过。V1a 五个独立合成用例已由用户本地编译运行（§10.1.3）；路由与资金已反映对照通过，资金滞后风险复现；inflight 探针与 equity 结果待复验/JSON，修正源码未复编译。V1c/d 已增加六个多账户/路由及启动边界用例，未编译运行（§10.1.4–10.1.5）；V2a/b 已准备原生 Cache/Bar 及实盘 OrderEmulator 消费反例（§10.1.6–10.1.7），未编译运行；TradeTick 正常订阅投影裁定已修订；V0 的 SDK/根工程基线、V1 其余场景及 V2–V4 仍待证，不开放生产切片。原37项均未因静态文档设计关闭。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
