@@ -417,16 +417,13 @@ impl BarSeries {
         if incomplete {
             return;
         }
-        // Only append when there is a price to seed the current window.
-        // A zero-volume prefix without a reference still has coverage
-        // progress, but does not create a price or pending Bar.
+        // WH6's sparse series has no Bar for a zero-trade window.
+        // Keep its coverage progress, but allocate OHLCV only for a trade
+        // (including an admitted opening auction). No carried-price seed.
         if self.windows.back().is_none_or(|(last_end, _)| *last_end != end) {
             let seed = opening_auction.map(|trade| trade.price).or_else(|| match activity {
                 Activity::Trade { price, .. } => Some(price),
-                Activity::NoTrade => self.reference
-                    .filter(|(day, _)| *day == session.trading_day)
-                    .map(|(_, price)| price),
-                Activity::Rebase | Activity::Unallocated { .. } => None,
+                Activity::NoTrade | Activity::Rebase | Activity::Unallocated { .. } => None,
             });
             let Some(price) = seed else { return };
             debug_assert!(self.windows.back().is_none_or(|(last_end, _)| *last_end < end));
@@ -528,6 +525,9 @@ impl BarSeries {
             .pop_front()
             .expect("the deadline belongs to a window");
         self.closed_through = self.closed_through.max(end);
+        if window.volume == 0 {
+            return Ok(None);
+        }
         if window.covered_through < end.saturating_sub(tail_budget) {
             log::trace!(
                 "CTP bar {} lacks observations near its close at {end}",
@@ -558,7 +558,7 @@ impl Ohlcv {
         let Some(volume) = self.volume.checked_add(quantity) else {
             return false;
         };
-        // A seeded zero-volume window takes its opening price from the first trade.
+        // The first admitted trade determines the opening price.
         if self.volume == 0 {
             *self = Self::new(price, timestamp);
         }

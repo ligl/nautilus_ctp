@@ -3057,17 +3057,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let first_bar = bars.close(row("09:01:02", 0, 0).received, &instrument).unwrap();
         assert_eq!(first_bar.map(|bar| (bar.ts_event, bar.volume, bar.close)),
             publish_previous.then_some((first_end, Quantity::from(1), Price::from("100"))));
-        let second_bar = bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap();
-        // A positive interval from 09:00:30 is ambiguous across these
-        // windows; neither can claim its full quantity.
-        if increment > 0 {
-            assert!(second_bar.is_none());
-        } else {
-            let second_bar = second_bar.unwrap();
-            assert_eq!(second_bar.ts_event, row("09:02:00", 0, 0).received);
-            assert_eq!(second_bar.volume, Quantity::from(0));
-            assert_eq!(second_bar.close, Price::from("100"));
-        }
+        // A positive interval from 09:00:30 is ambiguous; the zero
+        // interval has no trades. Neither produces a second sparse Bar.
+        assert!(bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap().is_none());
         assert!(bars.deadline().is_none());
     }
 
@@ -3273,7 +3265,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             day_extrema: None,
         };
         let trade = |price| Activity::Trade { price, quantity: 2 };
-        // Establish the carried reference in the preceding complete 5m.
+        // Establish the preceding complete 5m at a different price.
         for offset in [0, 60, 120, 180, 240] {
             for bars in &mut series {
                 bars.ingest_on_day(observe(offset, trade(Price::from("100"))), &plan);
@@ -3287,8 +3279,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             }
         }
 
-        // The first child is a zero-volume Bar at the preceding price.
-        // That price does not belong to the new window's trade OHLC.
+        // Empty child windows are absent, not carried-price Bars.
+        // Their time still belongs to the fixed five-minute parent.
         for offset in [300, 360, 420, 480, 540] {
             let activity = if traded && offset == 360 {
                 trade(Price::from("110"))
@@ -3308,26 +3300,24 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         while one.deadline().is_some() {
             children.push(one.close(now, &instrument).unwrap().unwrap());
         }
-        let parent = five.close(now, &instrument).unwrap().unwrap();
-        assert_eq!(children.len(), 5);
-        assert_eq!(children[0].volume, Quantity::from(0));
-        assert_eq!(children[0].open, Price::from("100"));
-        assert_eq!(parent.volume.as_decimal(), children.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>());
-        assert_eq!(parent.ts_event, children.last().unwrap().ts_event);
-        let positive: Vec<_> = children.iter().filter(|bar| bar.volume.as_decimal() > Decimal::ZERO).collect();
+        let parent = five.close(now, &instrument).unwrap();
         if traded {
-            assert_eq!(positive.len(), 2);
+            let parent = parent.unwrap();
+            assert_eq!(children.len(), 2);
+            assert_eq!(children[0].ts_event.as_u64(), session.start + 420 * second);
+            assert_eq!(children[1].ts_event.as_u64(), session.start + 540 * second);
+            assert_eq!(parent.ts_event.as_u64(), session.start + 600 * second);
             assert_eq!(parent.volume, Quantity::from(4));
-            assert_ne!(parent.open, children[0].open);
-            assert_ne!(parent.low, children.iter().map(|bar| bar.low).min().unwrap());
-            assert_eq!(parent.open, positive[0].open);
-            assert_eq!(parent.high, positive.iter().map(|bar| bar.high).max().unwrap());
-            assert_eq!(parent.low, positive.iter().map(|bar| bar.low).min().unwrap());
-            assert_eq!(parent.close, positive.last().unwrap().close);
+            assert_eq!(parent.volume.as_decimal(), children.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>());
+            assert_eq!([parent.open, parent.high, parent.low, parent.close],
+                [Price::from("110"), Price::from("112"), Price::from("110"), Price::from("112")]);
+            assert_eq!(parent.open, children[0].open);
+            assert_eq!(parent.high, children.iter().map(|bar| bar.high).max().unwrap());
+            assert_eq!(parent.low, children.iter().map(|bar| bar.low).min().unwrap());
+            assert_eq!(parent.close, children.last().unwrap().close);
         } else {
-            assert!(positive.is_empty());
-            assert_eq!(parent.volume, Quantity::from(0));
-            assert_eq!([parent.open, parent.high, parent.low, parent.close], [Price::from("100"); 4]);
+            assert!(children.is_empty());
+            assert!(parent.is_none());
         }
         assert!(five.deadline().is_none());
     }
@@ -3464,7 +3454,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn zero_volume_does_not_create_a_reference_or_reprice_a_zero_bar() {
+    fn zero_volume_windows_do_not_publish_before_or_after_a_trade() {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -3493,12 +3483,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         let now = row("09:03:02", 1, 150).received;
         let traded = bars.close(now, &instrument).unwrap().unwrap();
-        let empty = bars.close(now, &instrument).unwrap().unwrap();
         assert_eq!(traded.ts_event, row("09:02:00", 0, 0).received);
         assert_eq!(traded.volume, Quantity::from(1));
-        assert_eq!(empty.ts_event, row("09:03:00", 0, 0).received);
-        assert_eq!(empty.volume.as_decimal(), Decimal::ZERO);
-        assert_eq!([empty.open, empty.high, empty.low, empty.close], [Price::from("100"); 4]);
+        assert_eq!([traded.open, traded.high, traded.low, traded.close], [Price::from("100"); 4]);
+        assert!(bars.close(now, &instrument).unwrap().is_none());
         assert!(bars.deadline().is_none());
     }
 
@@ -3539,15 +3527,11 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         let now = row("09:06:02", 7, 98).received;
         let first = series.close(now, &instrument).unwrap().unwrap();
-        let empty = series.close(now, &instrument).unwrap().unwrap();
         let recovered = series.close(now, &instrument).unwrap().unwrap();
+        assert_eq!(first.ts_event, row("09:01:00", 0, 0).received);
         assert_eq!(first.volume.as_decimal(), Decimal::ONE);
-        assert_eq!(empty.ts_event, row("09:02:00", 0, 0).received);
-        assert_eq!(
-            [empty.open, empty.high, empty.low, empty.close],
-            [Price::from("100"); 4]
-        );
-        assert_eq!(empty.volume.as_decimal(), Decimal::ZERO);
+        // A confirmed empty minute is absent; the subsequent unknown
+        // windows must still not leak their unallocated positive quantity.
         assert_eq!(recovered.ts_event, row("09:06:00", 0, 0).received);
         assert_eq!(recovered.volume.as_decimal(), Decimal::from(2));
         assert!(series.close(now, &instrument).unwrap().is_none());
