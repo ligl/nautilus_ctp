@@ -103,6 +103,17 @@ struct Subscriptions {
     next_bar_instance: u64,
 }
 
+impl Subscriptions {
+    fn requires_market_data(&self) -> bool {
+        self.quotes
+            || self.book_depth.is_some()
+            || self.book_deltas.is_some()
+            || self.trade_ticks.is_some()
+            || self.raw_market_data
+            || !self.bars.is_empty()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BarSubscription {
     period: BarPeriod,
@@ -691,7 +702,7 @@ struct ActiveMarket<'a> {
     product: String,
     raw_type: DataType,
     desired: Subscriptions,
-    native: QuoteSubscription,
+    last_quote: Option<QuoteTick>,
     streams: MarketStreams,
     calendar_error: Option<String>,
     last_frame: Option<time::Instant>,
@@ -721,7 +732,7 @@ impl<'a> ActiveMarket<'a> {
             product,
             raw_type,
             desired: Subscriptions::default(),
-            native: QuoteSubscription::default(),
+            last_quote: None,
             streams: MarketStreams::default(),
             calendar_error: None,
             last_frame: None,
@@ -740,14 +751,6 @@ impl<'a> ActiveMarket<'a> {
         if self.desired.book_deltas != desired.book_deltas {
             self.streams.book_deltas.request_snapshot();
         }
-        self.native.set_desired(
-            desired.quotes
-                || desired.book_depth.is_some()
-                || desired.book_deltas.is_some()
-                || desired.trade_ticks.is_some()
-                || desired.raw_market_data
-                || !desired.bars.is_empty(),
-        );
         self.streams
             .bars
             .retain(|bar_type, (subscription, _)| desired.bars.get(bar_type) == Some(subscription));
@@ -762,7 +765,7 @@ impl<'a> ActiveMarket<'a> {
             self.calendar_error = None;
             self.calendar_ready.update(false);
         }
-        if !self.native.desired {
+        if !desired.requires_market_data() {
             self.mark_unready();
         }
         self.desired = desired;
@@ -776,7 +779,6 @@ impl<'a> ActiveMarket<'a> {
     fn disconnected(&mut self, now: UnixNanos) {
         self.mark_unready();
         self.calendar_ready.update(false);
-        self.native.reset_front();
         self.streams.trade_ticks.request_rebase();
         self.streams.books.request_snapshot();
         self.streams.book_deltas.request_snapshot();
@@ -897,13 +899,18 @@ async fn run_md_session(
         session.ensure_valid()?;
         if configure {
             let desired = requests.borrow_and_update();
-            for market in markets.values_mut() {
+            for (symbol, market) in markets.iter_mut() {
                 market.configure(
                     desired
                         .get(&market.instrument.id)
                         .cloned()
                         .unwrap_or_default(),
                 );
+                if market.desired.requires_market_data() {
+                    session.subscribe(symbol)?;
+                } else {
+                    session.unsubscribe(symbol)?;
+                }
             }
             session.set_capture_raw(
                 markets
@@ -914,22 +921,14 @@ async fn run_md_session(
             )?;
             configure = false;
         }
-        if !session.is_subscription_pending()
-            && let Some((symbol, subscribe)) =
-                markets.iter().find_map(|(symbol, market)| {
-                    market.native.next_change().map(|subscribe| (symbol, subscribe))
-                })
-        {
-            busy.send_replace(true);
-            if subscribe {
-                session.subscribe(symbol)?;
-            } else {
-                session.unsubscribe(symbol)?;
+        let subscriptions_outstanding = !session.is_unsubscribed();
+        busy.send_if_modified(|busy| {
+            if *busy == subscriptions_outstanding {
+                return false;
             }
-        }
-        if !session.is_subscription_pending() && !markets.values().any(|market| market.native.active) {
-            busy.send_replace(false);
-        }
+            *busy = subscriptions_outstanding;
+            true
+        });
 
         let bar_at = markets
             .values()
@@ -1003,7 +1002,6 @@ async fn run_md_session(
                     Some(MdEvent::Disconnected(reason)) => anyhow::bail!("CTP MD front disconnected ({reason})"),
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
                         let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
-                        market.native.acknowledge(subscribe, error_id)?;
                         if !subscribe || error_id != 0 {
                             market.mark_unready();
                         }
@@ -1017,7 +1015,7 @@ async fn run_md_session(
                     Some(MdEvent::UnknownQuoteExchange(error)) => log::debug!("Skipped CTP quote: {error}"),
                     Some(MdEvent::Quote(raw)) => {
                         if let Some(market) = markets.get_mut(&raw.instrument_id)
-                            && market.native.desired && market.native.active
+                            && market.desired.requires_market_data()
                         {
                             if !market.process(raw, egress, stale_after)? {
                                 return Ok(());
@@ -1086,7 +1084,7 @@ impl ActiveMarket<'_> {
         // quote derived from the same snapshot. Trade handlers then see the book.
         if self.desired.quotes {
             match snapshot.quote(instrument) {
-                Ok(quote) if self.native.accept_quote(&quote) => {
+                Ok(quote) if accept_quote(&mut self.last_quote, &quote) => {
                     if !egress.publish(quote.into())? {
                         return Ok(false);
                     }
@@ -1185,59 +1183,20 @@ impl ActiveMarket<'_> {
     }
 }
 
-/// Desired and confirmed subscription state for one configured instrument.
-#[derive(Default)]
-struct QuoteSubscription {
-    desired: bool,
-    active: bool,
-    rejected: bool,
-    last_quote: Option<QuoteTick>,
-}
-
-impl QuoteSubscription {
-    fn set_desired(&mut self, desired: bool) {
-        if self.desired != desired {
-            self.rejected = false;
-        }
-        self.desired = desired;
+/// Quote publication watermark, independent of native subscription state.
+fn accept_quote(last_quote: &mut Option<QuoteTick>, quote: &QuoteTick) -> bool {
+    if last_quote.as_ref().is_some_and(|last| {
+        quote.ts_event < last.ts_event
+            || (quote.ts_event == last.ts_event
+                && quote.bid_price == last.bid_price
+                && quote.ask_price == last.ask_price
+                && quote.bid_size == last.bid_size
+                && quote.ask_size == last.ask_size)
+    }) {
+        return false;
     }
-
-    fn accept_quote(&mut self, quote: &QuoteTick) -> bool {
-        if self.last_quote.is_some_and(|last| {
-            quote.ts_event < last.ts_event
-                || (quote.ts_event == last.ts_event
-                    && quote.bid_price == last.bid_price
-                    && quote.ask_price == last.ask_price
-                    && quote.bid_size == last.bid_size
-                    && quote.ask_size == last.ask_size)
-        }) {
-            return false;
-        }
-        self.last_quote = Some(*quote);
-        true
-    }
-
-    fn reset_front(&mut self) {
-        self.active = false;
-        self.rejected = false;
-    }
-
-    fn next_change(&self) -> Option<bool> {
-        (!self.rejected && self.desired != self.active).then_some(self.desired)
-    }
-
-    fn acknowledge(&mut self, subscribe: bool, error_id: i32) -> Result<()> {
-        if subscribe && error_id != 0 {
-            self.rejected = self.desired;
-            return Ok(());
-        }
-        ensure!(
-            error_id == 0,
-            "CTP MD subscription change rejected ({error_id})"
-        );
-        self.active = subscribe;
-        Ok(())
-    }
+    *last_quote = Some(*quote);
+    true
 }
 
 fn check_instrument(row: &QuoteSnapshot, id: InstrumentId) -> Result<()> {
@@ -3427,62 +3386,25 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    fn replays_subscription_intent_after_reconnect() {
-        let mut subscription = QuoteSubscription {
-            desired: true,
-            ..Default::default()
-        };
-        assert_eq!(subscription.next_change(), Some(true));
-        subscription.acknowledge(true, 0).unwrap();
-        assert_eq!(subscription.next_change(), None);
-        subscription.reset_front();
-        assert_eq!(subscription.next_change(), Some(true));
-        // The session may finish a subscribe after the desired state changed.
-        subscription.set_desired(false);
-        subscription.acknowledge(true, 0).unwrap();
-        assert_eq!(subscription.next_change(), Some(false));
-    }
-
-    #[test]
-    fn subscribe_rejection_keeps_other_market_subscriptions_available() {
-        let mut rejected = QuoteSubscription {
-            desired: true,
-            ..Default::default()
-        };
-        let mut other = QuoteSubscription {
-            desired: true,
-            ..Default::default()
-        };
-        rejected.acknowledge(true, 6000).unwrap();
-        other.acknowledge(true, 0).unwrap();
-        assert!(!rejected.active);
-        assert!(other.active);
-        assert_eq!(rejected.next_change(), None);
-        rejected.set_desired(false);
-        rejected.set_desired(true);
-        assert_eq!(rejected.next_change(), Some(true));
-    }
-
-    #[rstest]
     fn reconnect_retains_the_quote_watermark_without_losing_same_time_book_changes() {
-        let mut subscription = QuoteSubscription::default();
+        let mut last_quote = None;
         let first = parse_quote(&captured_quote(), &instrument()).unwrap();
-        assert!(subscription.accept_quote(&first));
-        subscription.reset_front();
+        assert!(accept_quote(&mut last_quote, &first));
+        // A new native generation does not reset this publication watermark.
 
         let mut duplicate = first;
         duplicate.ts_init = (first.ts_init.as_u64() + 1).into();
-        assert!(!subscription.accept_quote(&duplicate));
+        assert!(!accept_quote(&mut last_quote, &duplicate));
 
         let mut stale = first;
         stale.ts_event = (first.ts_event.as_u64() - 1).into();
-        assert!(!subscription.accept_quote(&stale));
+        assert!(!accept_quote(&mut last_quote, &stale));
 
         let mut changed_book = first;
         changed_book.bid_size = Quantity::from(2);
         if first.bid_size == changed_book.bid_size {
             changed_book.bid_size = Quantity::from(3);
         }
-        assert!(subscription.accept_quote(&changed_book));
+        assert!(accept_quote(&mut last_quote, &changed_book));
     }
 }

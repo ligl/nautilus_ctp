@@ -3,7 +3,7 @@
 mod callback;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -165,6 +165,72 @@ impl PendingSubscription {
     }
 }
 
+/// Native subscription state for one MD generation. Desired changes are
+/// coalesced; only the difference from confirmed subscriptions is submitted.
+#[derive(Default)]
+struct MdSubscriptions {
+    desired: BTreeSet<String>,
+    active: BTreeSet<String>,
+    rejected: BTreeSet<String>,
+    pending: Option<PendingSubscription>,
+}
+
+impl MdSubscriptions {
+    fn set_desired(&mut self, symbol: &str, subscribe: bool) {
+        if subscribe {
+            self.desired.insert(symbol.to_owned());
+        } else {
+            self.desired.remove(symbol);
+            self.rejected.remove(symbol);
+        }
+    }
+
+    fn next_change(&self) -> Option<(&str, bool)> {
+        if self.pending.is_some() {
+            return None;
+        }
+        // Remove obsolete subscriptions before adding new ones.
+        self.active.difference(&self.desired).next()
+            .map(|symbol| (symbol.as_str(), false))
+            .or_else(|| self.desired.difference(&self.active)
+                .find(|symbol| !self.rejected.contains(*symbol))
+                .map(|symbol| (symbol.as_str(), true)))
+    }
+
+    fn is_unsubscribed(&self) -> bool {
+        self.desired.is_empty() && self.active.is_empty() && self.pending.is_none()
+    }
+
+    fn accepts(&self, symbol: &str) -> bool {
+        self.desired.contains(symbol) && self.active.contains(symbol)
+    }
+
+    fn acknowledge(
+        &mut self,
+        subscribe: bool,
+        response: Response,
+        symbol: Option<&str>,
+    ) -> Result<Option<MdEvent>> {
+        let event = PendingSubscription::acknowledge(&mut self.pending, subscribe, response, symbol)?;
+        if let Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) = &event {
+            if *error_id == 0 {
+                if *subscribe {
+                    self.active.insert(symbol.clone());
+                } else {
+                    self.active.remove(symbol);
+                }
+            } else if *subscribe {
+                if self.desired.contains(symbol) {
+                    self.rejected.insert(symbol.clone());
+                }
+            } else {
+                bail!("CTP MD subscription change rejected ({error_id})");
+            }
+        }
+        Ok(event)
+    }
+}
+
 struct MdLogin {
     broker_id: String,
     user_id: String,
@@ -222,7 +288,7 @@ pub(crate) struct MdSession {
     next_request_id: i32,
     login_pending: Option<PendingLogin>,
     login: Option<MdLogin>,
-    pending_subscription: Option<PendingSubscription>,
+    subscriptions: MdSubscriptions,
     subscription_timeout: Duration,
     validity: Arc<NativeSessionValidity>,
 }
@@ -286,7 +352,7 @@ impl MdSession {
             next_request_id: 1,
             login_pending: None,
             login: None,
-            pending_subscription: None,
+            subscriptions: MdSubscriptions::default(),
             subscription_timeout: timeout,
             validity,
         };
@@ -352,30 +418,38 @@ impl MdSession {
         self.events.queued()
     }
 
-    /// Submit one native subscribe request; completion is delivered by next_callback.
+    /// Express a desired subscription; next_callback drives native changes.
+    /// Repeated requests are idempotent. Confirmation is asynchronous.
     pub(crate) fn subscribe(&mut self, symbol: &str) -> Result<()> {
-        self.request_subscription(symbol, true)
+        self.set_subscription(symbol, true)
     }
 
-    /// Submit one native unsubscribe request; completion is delivered by next_callback.
+    /// Withdraw a desired subscription; next_callback drives native changes.
     pub(crate) fn unsubscribe(&mut self, symbol: &str) -> Result<()> {
-        self.request_subscription(symbol, false)
+        self.set_subscription(symbol, false)
     }
 
-    /// Whether the session is waiting for a native subscription acknowledgement.
-    pub(crate) fn is_subscription_pending(&self) -> bool {
-        self.pending_subscription.is_some()
+    /// All subscription intent has been withdrawn and the venue has no
+    /// confirmed or potentially outstanding subscriptions on this session.
+    pub(crate) fn is_unsubscribed(&self) -> bool {
+        self.subscriptions.is_unsubscribed()
     }
 
-    // The session owns native request serialization and reply correlation;
-    // desired/active market subscriptions belong to the data client.
-    fn request_subscription(&mut self, symbol: &str, subscribe: bool) -> Result<()> {
+    fn set_subscription(&mut self, symbol: &str, subscribe: bool) -> Result<()> {
         self.ensure_valid()?;
-        ensure!(self.pending_subscription.is_none(), "CTP MD subscription already in flight");
         ensure!(
             !symbol.is_empty() && symbol.is_ascii() && !symbol.as_bytes().contains(&0),
             "Invalid CTP MD subscription symbol"
         );
+        self.subscriptions.set_desired(symbol, subscribe);
+        Ok(())
+    }
+
+    fn submit_next_subscription(&mut self) -> Result<()> {
+        let Some((symbol, subscribe)) = self.subscriptions.next_change() else {
+            return Ok(());
+        };
+        self.ensure_valid()?;
         let pending = PendingSubscription::new(symbol, subscribe, self.subscription_timeout);
         let (code, operation) = if subscribe {
             (self.api.subscribe_market_data(&[symbol]), "MD subscribe")
@@ -386,14 +460,14 @@ impl MdSession {
             self.validity.invalidate();
             return Err(error);
         }
-        self.pending_subscription = Some(pending);
+        self.subscriptions.pending = Some(pending);
         Ok(())
     }
 
     pub(crate) fn ensure_valid(&self) -> Result<()> {
         // The client may be servicing another select branch. Check expiry
         // before any further session work, including a bar cutoff.
-        if let Some(pending) = &self.pending_subscription
+        if let Some(pending) = &self.subscriptions.pending
             && let Err(error) = pending.ensure_not_expired()
         {
             self.validity.invalidate();
@@ -414,10 +488,12 @@ impl MdSession {
         }
     }
 
-    /// Consume exactly one native callback, including replies that produce no
-    /// client event. The caller uses this boundary for its queue watermark.
+    /// Drive at most one new native subscription request, then consume exactly
+    /// one callback, including replies that produce no client event.
+    /// Cancellation of the receive does not discard an accepted request.
     pub(crate) async fn next_callback(&mut self) -> Result<Option<MdEvent>> {
-        let event = match &self.pending_subscription {
+        self.submit_next_subscription()?;
+        let event = match &self.subscriptions.pending {
             Some(pending) => pending.next_callback(&mut self.events).await,
             None => self.events.next().await,
         };
@@ -436,8 +512,17 @@ impl MdSession {
             Event::Md(event @ (MdEvent::Connected | MdEvent::Disconnected(_))) => {
                 self.login_pending = None;
                 self.login = None;
-                self.pending_subscription = None;
+                self.subscriptions = MdSubscriptions::default();
                 Some(event)
+            }
+            Event::Md(MdEvent::Quote(quote)) => {
+                if self.login.is_some() {
+                    self.ensure_valid()?;
+                    self.subscriptions.accepts(&quote.instrument_id)
+                        .then_some(MdEvent::Quote(quote))
+                } else {
+                    None
+                }
             }
             Event::Md(event) => {
                 if self.login.is_some() {
@@ -465,12 +550,7 @@ impl MdSession {
             }
             Event::Subscription(subscribe, response, symbol) => {
                 self.ensure_valid()?;
-                PendingSubscription::acknowledge(
-                    &mut self.pending_subscription,
-                    subscribe,
-                    response,
-                    symbol.as_deref(),
-                )?
+                self.subscriptions.acknowledge(subscribe, response, symbol.as_deref())?
             }
             Event::Error(response) => {
                 response.check("MD")?;

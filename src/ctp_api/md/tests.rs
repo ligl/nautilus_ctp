@@ -163,3 +163,77 @@ async fn expired_subscription_does_not_consume_a_buffered_acknowledgement() {
     assert!(pending.next_callback(&mut events).await.is_err());
     assert_eq!(events.queued(), 1);
 }
+
+fn terminal_subscription_response(error_id: i32) -> Response {
+    Response { request_id: 0, error_id, last: true }
+}
+
+fn begin_subscription(state: &mut MdSubscriptions) {
+    let (symbol, subscribe) = state.next_change().expect("subscription change");
+    state.pending = Some(PendingSubscription::new(symbol, subscribe, Duration::from_secs(1)));
+}
+
+#[test]
+fn native_subscription_intents_coalesce_without_a_request_queue() {
+    let mut state = MdSubscriptions::default();
+    state.set_desired("rb2701", true);
+    state.set_desired("rb2701", true);
+    state.set_desired("rb2701", false);
+    assert!(state.is_unsubscribed());
+    assert_eq!(state.next_change(), None);
+    state.set_desired("rb2701", true);
+    begin_subscription(&mut state);
+    state.set_desired("m2701", true);
+    assert_eq!(state.next_change(), None);
+    state.set_desired("rb2701", false);
+    assert!(!state.is_unsubscribed());
+    state.acknowledge(true, terminal_subscription_response(0), None).unwrap();
+    assert!(!state.accepts("rb2701"));
+    assert_eq!(state.next_change(), Some(("rb2701", false)));
+    begin_subscription(&mut state);
+    state.acknowledge(false, terminal_subscription_response(0), None).unwrap();
+    assert_eq!(state.next_change(), Some(("m2701", true)));
+    begin_subscription(&mut state);
+    state.acknowledge(true, terminal_subscription_response(0), None).unwrap();
+    assert!(state.accepts("m2701"));
+    state.set_desired("m2701", false);
+    begin_subscription(&mut state);
+    assert!(!state.is_unsubscribed());
+    state.acknowledge(false, terminal_subscription_response(0), None).unwrap();
+    assert!(state.is_unsubscribed());
+}
+
+#[test]
+fn subscription_rejection_is_local_and_duplicate_intent_does_not_retry() {
+    let mut state = MdSubscriptions::default();
+    state.set_desired("rb2701", true);
+    begin_subscription(&mut state);
+    state.acknowledge(true, terminal_subscription_response(6000), None).unwrap();
+    state.set_desired("rb2701", true);
+    assert!(!state.accepts("rb2701"));
+    assert_eq!(state.next_change(), None);
+    state.set_desired("m2701", true);
+    begin_subscription(&mut state);
+    state.acknowledge(true, terminal_subscription_response(0), None).unwrap();
+    assert!(state.accepts("m2701"));
+    state.set_desired("rb2701", false);
+    state.set_desired("rb2701", true);
+    assert_eq!(state.next_change(), Some(("rb2701", true)));
+    // Reconnect uses a fresh native generation; replay current caller intent.
+    let mut next = MdSubscriptions::default();
+    next.set_desired("m2701", true);
+    assert_eq!(next.next_change(), Some(("m2701", true)));
+}
+
+#[test]
+fn rejected_unsubscribe_does_not_claim_venue_subscription_is_gone() {
+    let mut state = MdSubscriptions::default();
+    state.set_desired("rb2701", true);
+    begin_subscription(&mut state);
+    state.acknowledge(true, terminal_subscription_response(0), None).unwrap();
+    state.set_desired("rb2701", false);
+    begin_subscription(&mut state);
+    assert!(state.acknowledge(false, terminal_subscription_response(6000), None).is_err());
+    assert!(!state.is_unsubscribed());
+    assert!(!state.accepts("rb2701"));
+}
