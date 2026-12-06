@@ -97,7 +97,6 @@ type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 // subscription request deadlines. Final source profiles need native evidence.
 const MAX_CALLBACK_QUEUE_AGE: Duration = Duration::from_secs(5);
 const SOURCE_FRESHNESS_BUDGET: Duration = Duration::from_secs(5);
-const STREAM_IDLE_BUDGET: Duration = Duration::from_secs(5);
 const EGRESS_RECOVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
@@ -788,7 +787,8 @@ struct ActiveMarket<'a> {
     observation: MarketObservationState,
     streams: MarketStreams,
     calendar_error: Option<String>,
-    last_frame: Option<time::Instant>,
+    // A timely live frame has been accepted in this stream generation.
+    // This is not a continuously updated cache-freshness indicator.
     ready: FrontStatus,
     calendar_ready: FrontStatus,
 }
@@ -822,7 +822,6 @@ impl<'a> ActiveMarket<'a> {
             observation: MarketObservationState::default(),
             streams: MarketStreams::default(),
             calendar_error: None,
-            last_frame: None,
             ready,
             calendar_ready,
         }
@@ -862,18 +861,13 @@ impl<'a> ActiveMarket<'a> {
         }
         if !desired.requires_market_data() {
             self.observation.interrupt(CounterIssue::ContinuityLost);
-            self.mark_unready();
+            self.ready.update(false);
         }
         self.desired = desired;
     }
 
-    fn mark_unready(&mut self) {
-        self.last_frame = None;
-        self.ready.update(false);
-    }
-
     fn interrupt_streams(&mut self) {
-        self.mark_unready();
+        self.ready.update(false);
         self.calendar_ready.update(false);
         self.observation.interrupt(CounterIssue::ContinuityLost);
         self.last_quote = None;
@@ -1033,11 +1027,6 @@ async fn run_md_session(
             .values()
             .filter_map(ActiveMarket::next_deadline)
             .min();
-        let stale_at = markets
-            .values()
-            .filter_map(|market| market.last_frame)
-            .map(|at| at + STREAM_IDLE_BUDGET)
-            .min();
         tokio::select! {
             biased;
             changed = requests.changed() => {
@@ -1045,20 +1034,6 @@ async fn run_md_session(
                     return Ok(());
                 }
                 configure = true;
-            }
-            () = async {
-                match stale_at {
-                    Some(at) => time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let now = time::Instant::now();
-                for market in markets.values_mut() {
-                    if market.last_frame.is_some_and(|at| now >= at + STREAM_IDLE_BUDGET) {
-                        market.mark_unready();
-                        log::warn!("CTP MD has no fresh snapshots for {}", market.instrument.id);
-                    }
-                }
             }
             () = async {
                 if bar_barrier.is_some() {
@@ -1236,12 +1211,8 @@ impl ActiveMarket<'_> {
         };
         let fresh = self.market_data_mode == CtpMarketDataMode::Live
             && source_is_fresh(snapshot.timestamp, raw.received);
-        if fresh {
-            self.last_frame = Some(time::Instant::now());
-        } else {
-            // Source-time freshness and callback latency are distinct.
-            // Do not certify a historical TTS observation as live readiness.
-            self.last_frame = None;
+        if !fresh {
+            // Historical test frames must not certify a live stream.
             self.ready.update(false);
         }
         // Normalize the complete source book once, then project the requested
@@ -1368,7 +1339,7 @@ impl ActiveMarket<'_> {
             }
         }
         if fresh && !self.ready.is_connected() {
-            log::info!("CTP MD data ready for {}", instrument.id);
+            log::info!("CTP MD accepted a timely live snapshot for {}", instrument.id);
             self.ready.update(true);
         }
         Ok(true)
@@ -4453,9 +4424,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case::stale_only(false)]
+    #[case::silent(false)]
     #[case::interrupted(true)]
-    fn worker_freshness_expiry_is_not_a_counter_or_bar_interruption(#[case] interrupt: bool) {
+    fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(#[case] interrupt: bool) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
@@ -4475,16 +4446,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         assert!(market.ready.is_connected());
         let deadline = market.next_deadline().unwrap();
-        // Exercise the exact freshness-expiry transition of the worker,
-        // without sleeping or pretending a live callback gap is a disconnect.
+        // No observation is not an interruption. The next source timestamp
+        // advances by three minutes without any synthetic state transition.
         if interrupt {
             market.interrupt_streams();
             assert!(market.next_deadline().is_none());
+            assert!(!market.ready.is_connected());
         } else {
-            market.mark_unready();
             assert_eq!(market.next_deadline(), Some(deadline));
+            assert!(market.ready.is_connected());
         }
-        assert!(!market.ready.is_connected());
 
         for (clock, volume) in [("09:03:00", 1), ("09:03:30", 2), ("09:04:59", 2)] {
             assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
