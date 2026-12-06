@@ -61,7 +61,7 @@ provider-runtime-declined / runtime-fill-retry：各一次模拟发送，先收�
 
 gate-current 实际 transport_count=1、Accepted；gate-old-generation/old-revision 均0、Rejected、owner receipt check false。版本为人工同线程状态；不是生产多线程原子门禁。6项 provider-account 单测覆盖实际原生 ExecutionReportTask/ExecutionEventEmitter，包括 worker/host、取消、失败、未完成/丢弃、旧版本及 sender 缺失/关闭/替换；不证明完整 LiveNode facade 并发、SDK 队列与 Release。
 
-accepted-recovery.json：13个结果 expectations_matched=true、source unchanged；正常源一次 Accepted 带今仓冻结2，两个独立 resume 以及另一个持久状态正对照的实际判据见各 assessment；恢复正例原订单不重发、成交1撤余1，仓5→4、冻2→1→0、realized5。标签/索引丢失、冻文件缺失/损坏/冲突、未知 stage、查询失败/不完整/缺原单等保护结果均按各自断言。submit-gate.json：6/6 matched，7个独立子进程，unguarded 场景确认另一策略在Ready前可实际抵达模拟发送，ready 正例前拒后发一次，四个异常对照两次都拒绝、保持冻结。该门禁是候选 Adapter 机制，不是 Core 自动提供。
+accepted-recovery.json：13个结果 expectations_matched=true、source unchanged；正常源一次 Accepted 带今仓冻结2，两个独立 resume 正对照、10个保护反例的实际判据见各 assessment；恢复正例原订单不重发、成交1撤余1，仓5→4、冻2→1→0、realized5。标签/索引丢失、冻文件缺失/损坏/冲突、未知 stage、查询失败/不完整/缺原单等保护结果均按各自断言。submit-gate.json：6/6 matched，7个独立子进程，unguarded 场景确认另一策略在Ready前可实际抵达模拟发送，ready 正例前拒后发一次，四个异常对照两次都拒绝、保持冻结。该门禁是候选 Adapter 机制，不是 Core 自动提供。
 
 ## 6. 正式追踪状态更新（非生产关闭矩阵）
 
