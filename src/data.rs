@@ -5167,7 +5167,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[case::known_zero(Some(1000), 1, false, true)]
     #[case::unknown_amount(None, 1, false, false)]
     #[case::contradictory_amount(Some(1100), 1, false, false)]
-    #[case::positive_gap(Some(2000), 2, false, false)]
+    #[case::multi_lot_gap(Some(3000), 3, false, false)]
+    #[case::single_lot_wrong_amount(Some(2001), 2, false, false)]
     #[case::interrupted(Some(1000), 1, true, false)]
     fn sparse_parent_keeps_long_direct_zero_intervals_but_not_unknown_gaps(
         #[case] amount: Option<i32>,
@@ -5196,8 +5197,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         for frame in [
             row("09:03:00", volume, 100, amount),
-            row("09:03:30", volume + 1, 105, Some(3000)),
-            row("09:04:59", volume + 1, 105, Some(3000)),
+            row("09:03:30", volume + 1, 105, Some(amount.unwrap_or(1000) + 1050)),
+            row("09:04:59", volume + 1, 105, Some(amount.unwrap_or(1000) + 1050)),
         ] {
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
@@ -5205,6 +5206,50 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(bar.map(|bar| (bar.volume, bar.open, bar.close)),
             publish.then_some((Quantity::from(2), Price::from("100"), Price::from("105"))));
         assert!(series[0].1.deadline().is_none());
+    }
+
+    #[rstest]
+    #[case::exact_amount(Some(2050), true)]
+    #[case::wrong_amount(Some(2051), false)]
+    #[case::unknown_amount(None, false)]
+    fn sparse_long_single_lot_interval_is_only_allocated_inside_its_own_window(
+        #[case] amount: Option<i32>,
+        #[case] publish_parent: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("5", "5-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume, price, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+            frame.turnover = amount.map(Decimal::from);
+            frame
+        };
+        for frame in [
+            row("08:59:00", 0, 100, Some(0)),
+            row("09:00:00", 1, 100, Some(1000)),
+            row("09:03:15", 2, 105, amount),
+            row("09:03:59", 2, 105, amount),
+            row("09:04:59", 2, 105, amount),
+        ] {
+            for (_, bars) in &mut series {
+                while bars.deadline().is_some_and(|at| at <= frame.received.as_u64()) {
+                    assert!(bars.close(frame.received, &instrument).unwrap().is_none());
+                }
+            }
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let cutoff = row("09:05:02", 0, 0, None).received;
+        assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
+        let parent = series[1].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(parent.map(|bar| (bar.volume, bar.open, bar.high, bar.low, bar.close)),
+            publish_parent.then_some((Quantity::from(2), Price::from("100"), Price::from("105"),
+                                     Price::from("100"), Price::from("105"))));
+        assert!(series.iter().all(|(_, bars)| bars.deadline().is_none()));
     }
 
     #[rstest]

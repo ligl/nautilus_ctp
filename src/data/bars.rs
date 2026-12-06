@@ -356,8 +356,7 @@ impl BarSeries {
         // establish a no-trade interval independently of its duration.
         // The producer excludes auction, discontinuity and unknown amount;
         // require this subscription's own matching admitted endpoint too.
-        let zero_bridge = planned
-            && matches!(activity, Activity::NoTrade)
+        let direct_bridge = planned
             && opening_auction.is_none()
             && previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
                 prior.session == session
@@ -365,6 +364,12 @@ impl BarSeries {
                     && timestamp >= prior.timestamp
                     && elapsed >= prior.elapsed
             });
+        let zero_bridge = direct_bridge && matches!(activity, Activity::NoTrade);
+        // A long positive interval reaches this point only when the
+        // projection proved an exact single lot. It can extend an existing
+        // same-window interval, never establish a zero-trade prefix or
+        // bridge a prior window's tail.
+        let single_lot_bridge = direct_bridge && matches!(activity, Activity::Trade { quantity: 1, .. });
         // A direct zero interval or a positive interval admitted under
         // the ordinary-boundary sampling profile may complete the preceding
         // pending tail. The positive quantity belongs solely to the new
@@ -402,7 +407,9 @@ impl BarSeries {
             previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
         };
         let lost_coverage = planned && same_window.is_some_and(|prior| {
-            if elapsed < prior.elapsed || (elapsed - prior.elapsed > MAX_SNAPSHOT_GAP && !zero_bridge) {
+            if elapsed < prior.elapsed
+                || (elapsed - prior.elapsed > MAX_SNAPSHOT_GAP && !(zero_bridge || single_lot_bridge))
+            {
                 return true;
             }
             if prior.session == session {

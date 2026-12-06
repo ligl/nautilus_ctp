@@ -36,6 +36,8 @@ pub(super) struct Observation {
 /// Direct same-phase counter interval. A NoTrade interval is included only
 /// if its turnover difference is also known zero. A positive Trade interval
 /// retains its origin so each consumer can check its own window attribution.
+/// Beyond MAX_SNAPSHOT_GAP a planned positive interval is emitted only
+/// for a single lot whose amount equals LastPrice times the multiplier.
 #[derive(Clone, Copy)]
 pub(super) struct ContinuousDeltaEvidence {
     pub previous_timestamp: u64,
@@ -354,8 +356,16 @@ impl BarObservations {
                     } else {
                         timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
                             || (plan.is_some()
-                                && delta.quantity == 0
-                                && delta.turnover == Some(Decimal::ZERO))
+                                && match delta.quantity {
+                                    0 => delta.turnover == Some(Decimal::ZERO),
+                                    // Exactly one lot has one price. Confirm
+                                    // its amount before relaxing the sampled
+                                    // interval budget; allocation is per Bar.
+                                    1 => snapshot.trade_price()
+                                        .and_then(|price| price.as_decimal().checked_mul(instrument.multiplier.as_decimal()))
+                                        .is_some_and(|amount| delta.turnover == Some(amount)),
+                                    _ => false,
+                                })
                     }
                 } else {
                     plan.is_some_and(|plan| {
