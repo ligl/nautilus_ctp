@@ -1321,6 +1321,21 @@ MdSession::connect 只接收 MD front、登录凭据与 timeout（以及实际�
 
 切片是实施顺序，不是四套临时接口；涉及构造者与调用者的变更在可编译事务内一起迁移。P1.1 之后不得使用历史 --features ctp-tts 命令混入默认原厂；旧 SHA 的实测证据保持有效，不重跑无影响实验。准确的 P1 代码尚未提交，生产 gate 仍关闭；SDK 源/头文件的来源与实际本地构建，以及正式接入资料仍缺。下一步以现有候选原厂 SDK 完成 V0 独立构建与预检证据（当前旧 feature 名），并确认是否需调整上述草案；不要无限增加设计章节或提前实现交易。
 
+### 10.1.28 V0 原厂 SDK 候选本地复验入口（未运行）
+
+新增 [run-v0-sdk-local.sh](../validation-probes/run-v0-sdk-local.sh)，提交 16847f48b7357d7787725ce87957dafcb103d8a7、622a9e14ed1c720871dcab2c10b6463069d0bc8e。基线仍为 P1 前现有 root feature，official 使用 ctp-simnow（历史名称，仅本次迁移前基线）且 unset CTP_API_INCLUDE_DIR，以实际验证锁定 ctp2rs 自带原厂头文件；openctp 使用 ctp-tts 与已记录 TTS UTF-8 头文件摘要。每次独立 fresh target，记录实际 feature 图并检查预期集合、构建日志、实际 include 选择，root 与对应 native probe build/test --no-run，OpenCTP 另构建 tts-node。原厂记录锁定 checkout 的四个头文件哈希和与本地候选 build-include 的字节比较，差异仅触发后续 ABI 审查，不宣称等价。复用已有纯 Rust 版本工具，仅对 ENV-PREP-001 已知哈希的历史候选库进行原生加载/版本检查；来源信任限制不变。无任何 API 创建、Init、连接、账号读取或报单；test --no-run 仅编译测试。LocalCTP、实际 SDK 生命周期与正式柜台资料仍独立待验。不重复 D1-LOCAL-001 的无 SDK 42 条命令。
+
+仓库根执行：
+```bash
+git pull --ff-only
+bash validation-probes/run-v0-sdk-local.sh official
+# 原厂结果复核后独立执行兼容 profile：
+bash validation-probes/run-v0-sdk-local.sh openctp
+```
+已完整缓存依赖时可设置 D1_OFFLINE=1。使用既有 target/test-environments SDK 路径与 ENV-PREP-001 指纹，不重新下载或自动认可新库。若缺失/不匹配，保留失败记录，不将来源未知的库替换为匹配。证据位于 target/validation/v0-official.XXXXXX 或 v0-openctp.XXXXXX；独立编译目录不在证据目录内，不需上传编译产物。完整证据目录用 tar -czf /tmp/v0-official-evidence.tar.gz -C <实际证据目录> . 打包；不以 exit=0 宣称正式 ABI 已通过。
+
+本轮实际在线容器无 cargo/rustc，脚本未执行，亦未在本地核验 Bash/Cargo 输出格式与路径。待用户回传证据后裁定编译输入及剩余缺口；若脚本自身出错先修复调度器，不计为 SDK 不兼容。不修改生产代码、依赖、Nautilus Core，不提前开放 P1 编码或真实交易。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
