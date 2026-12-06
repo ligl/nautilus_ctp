@@ -2548,7 +2548,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let snapshot = TimedSnapshot::new(&baseline, instrument.id).unwrap();
         source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
         for minute in 0..14 {
-            let frame = row(&format!("10:{minute:02}:00"), 981 + minute);
+            let time = format!("10:{minute:02}:00");
+            let frame = trade_snapshot("20261008", "20261008", &time, 981 + minute, 100);
             let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
             let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
             for bar in &mut series {
