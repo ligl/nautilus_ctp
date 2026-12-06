@@ -190,7 +190,10 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
 #[case(-3)]
 #[tokio::test(start_paused = true)]
 async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_control: i32) {
-    let (_sink, mut events) = callback_queue(2);
+    let (sink, mut events) = callback_queue(2);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
     let mut pacing = QueryPacing::new();
     let started = time::Instant::now();
 
@@ -230,7 +233,10 @@ async fn query_retry_is_bounded_and_excludes_other_errors(
     #[case] code: i32,
     #[case] expected: u32,
 ) {
-    let (_sink, mut events) = callback_queue(2);
+    let (sink, mut events) = callback_queue(2);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = pacing
@@ -249,6 +255,9 @@ async fn query_retry_is_bounded_and_excludes_other_errors(
 #[tokio::test(start_paused = true)]
 async fn a_disconnect_during_flow_control_wait_prevents_resend() {
     let (sink, mut events) = callback_queue(2);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = pacing
@@ -267,7 +276,10 @@ async fn a_disconnect_during_flow_control_wait_prevents_resend() {
 
 #[tokio::test(start_paused = true)]
 async fn query_timeout_cancels_the_scheduled_resend() {
-    let (_sink, mut events) = callback_queue(2);
+    let (sink, mut events) = callback_queue(2);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = time::timeout(
@@ -280,6 +292,46 @@ async fn query_timeout_cancels_the_scheduled_resend() {
     .await;
     assert!(result.is_err());
     assert_eq!(sent, 1);
+}
+
+#[test]
+fn unsuccessful_query_scope_retires_generation_but_success_preserves_it() {
+    let validity = Arc::new(NativeSessionValidity::valid_for_test());
+    QueryGuard::new(&validity).complete().unwrap();
+    assert!(validity.is_valid());
+    drop(QueryGuard::new(&validity));
+    assert!(!validity.is_valid());
+    assert!(QueryGuard::new(&validity).complete().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_query_scope_invalidates_previously_issued_health() {
+    let health = TraderHealth::for_test();
+    let validity = Arc::clone(&health.session_valid);
+    let result = time::timeout(Duration::from_secs(1), async {
+        let _guard = QueryGuard::new(&validity);
+        std::future::pending::<()>().await;
+    }).await;
+    assert!(result.is_err());
+    assert!(!health.is_current());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pacing_does_not_submit_after_generation_is_invalidated() {
+    let (sink, mut events) = callback_queue(2);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let mut pacing = QueryPacing::new();
+    pacing.send(&mut events, "initial query", |_| 0).await.unwrap();
+    let (result, ()) = tokio::join!(
+        pacing.send(&mut events, "next query", |_| panic!("invalid generation submitted")),
+        async {
+            time::sleep(QUERY_INTERVAL / 2).await;
+            validity.invalidate();
+        },
+    );
+    assert!(result.is_err());
 }
 
 #[tokio::test]

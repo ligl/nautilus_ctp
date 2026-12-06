@@ -75,6 +75,11 @@ impl<T> Drop for CallbackSink<T> {
 }
 
 impl<T> CallbackStream<T> {
+    pub(super) fn ensure_session_valid(&self) -> Result<()> {
+        ensure!(self.validity.is_valid(), "CTP native session is not valid");
+        Ok(())
+    }
+
     pub(super) fn queued(&self) -> usize {
         self.receiver.len()
     }

@@ -21,7 +21,7 @@ use rust_decimal::Decimal;
 
 use self::{
     callback::Callbacks,
-    query::{QueryPacing, next_event},
+    query::{QueryGuard, QueryPacing, next_event},
 };
 use super::{
     callback::{CallbackStream, callback_queue},
@@ -413,6 +413,7 @@ impl TraderSession {
         let symbol = instrument_id.symbol.as_str();
         put(&mut request.InstrumentID, symbol, "InstrumentID")?;
         let exchange = instrument_id.venue.try_into()?;
+        let guard = QueryGuard::new(&self.session_valid);
         let api: &TraderApi = &self.api;
         let id = self
             .queries
@@ -421,7 +422,7 @@ impl TraderSession {
             })
             .await?;
         let definition = collect_definition(self, id, symbol, exchange).await?;
-        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        guard.complete()?;
         Ok(definition)
     }
 
@@ -435,10 +436,11 @@ impl TraderSession {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         ensure!(self.account_binding.is_none(), "CTP Trader account is already bound");
         ensure!(!investor_id.is_empty() && !native_account_id.is_empty(), "Missing CTP account identity");
+        let guard = QueryGuard::new(&self.session_valid);
         let account = time::timeout(timeout, self.query_account(investor_id, native_account_id))
             .await
             .context("CTP account query timed out")??;
-        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        guard.complete()?;
         self.account_binding = Some(AccountBinding {
             investor_id: investor_id.to_owned(),
             account_id: native_account_id.to_owned(),
@@ -496,12 +498,13 @@ impl TraderSession {
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
         self.query_identity()?;
-        time::timeout(timeout, async {
+        let guard = QueryGuard::new(&self.session_valid);
+        let coverage = time::timeout(timeout, async {
             let positions = self.query_positions().await?;
             let orders = self.query_orders().await?;
             let trades = self.query_trades().await?;
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
-            Ok(ExecutionCoverage {
+            Ok::<_, anyhow::Error>(ExecutionCoverage {
                 login_trading_day: self.login.as_ref().map(|login| login.trading_day.clone()),
                 positions,
                 orders,
@@ -510,7 +513,9 @@ impl TraderSession {
             })
         })
         .await
-        .context("CTP execution queries timed out")?
+        .context("CTP execution queries timed out")??;
+        guard.complete()?;
+        Ok(coverage)
     }
 
     async fn query_positions(&mut self) -> Result<Vec<PositionSnapshot>> {
@@ -596,6 +601,7 @@ impl TraderSession {
 
     /// Fail when the transport changes, or when monitored private state changes.
     pub(crate) async fn wait_for_invalidation(&mut self, watch_private_updates: bool) -> Result<()> {
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         ensure!(
             !watch_private_updates || self.health().is_current(),
             "CTP Trader account snapshot is stale"

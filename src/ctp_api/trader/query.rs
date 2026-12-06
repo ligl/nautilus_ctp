@@ -1,12 +1,12 @@
 //! Serialized request IDs, flow-control pacing and callback routing.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nautilus_common::live::dst::time;
 
 use super::Event;
-use super::super::{callback::CallbackStream, protocol::check_send};
+use super::super::{callback::CallbackStream, native::NativeSessionValidity, protocol::check_send};
 
 pub(super) const FIRST_QUERY_ID: i32 = 3;
 pub(super) const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
@@ -33,6 +33,33 @@ pub(super) async fn next_event(
     }
 }
 
+/// A logical query must either finish successfully or retire its generation.
+/// Dropping the future does not cancel an SDK request already accepted.
+pub(super) struct QueryGuard {
+    validity: Arc<NativeSessionValidity>,
+    completed: bool,
+}
+
+impl QueryGuard {
+    pub(super) fn new(validity: &Arc<NativeSessionValidity>) -> Self {
+        Self { validity: Arc::clone(validity), completed: false }
+    }
+
+    pub(super) fn complete(mut self) -> Result<()> {
+        ensure!(self.validity.is_valid(), "CTP Trader session is not valid");
+        self.completed = true;
+        Ok(())
+    }
+}
+
+impl Drop for QueryGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.validity.invalidate();
+        }
+    }
+}
+
 /// Minimum spacing between SDK query attempts on one serialized Trader session.
 pub(super) struct QueryPacing {
     next_id: i32,
@@ -55,6 +82,7 @@ impl QueryPacing {
     ) -> Result<i32> {
         let mut retries = QUERY_FLOW_CONTROL_RETRIES;
         loop {
+            events.ensure_session_valid()?;
             let id = self.next_id;
             loop {
                 tokio::select! {
@@ -63,6 +91,7 @@ impl QueryPacing {
                     () = time::sleep_until(self.next_at) => break,
                 }
             }
+            events.ensure_session_valid()?;
             self.next_id = id
                 .checked_add(1)
                 .context("CTP Trader request IDs exhausted")?;
