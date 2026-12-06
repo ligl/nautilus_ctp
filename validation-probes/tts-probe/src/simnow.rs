@@ -235,6 +235,16 @@ fn capture_market_data(
     credentials: Login,
     instrument: String,
 ) -> Result<()> {
+    // Only the MD-only probe accepts a comma-separated list. All other
+    // modes retain their single-instrument contract.
+    let instruments: Vec<String> = instrument.split(',').map(str::trim).map(str::to_owned).collect();
+    let requested: std::collections::BTreeSet<String> = instruments.iter().cloned().collect();
+    ensure!(
+        !instruments.is_empty()
+            && instruments.iter().all(|symbol| !symbol.is_empty() && symbol.bytes().all(|b| b.is_ascii_alphanumeric()))
+            && requested.len() == instruments.len(),
+        "Specify distinct, nonempty instrument IDs"
+    );
     let seconds =
         env::var("CTP_CAPTURE_QUOTE_SECONDS").map_or(Ok(25), |value| value.parse::<u64>())?;
     ensure!(
@@ -281,18 +291,31 @@ fn capture_market_data(
     ensure!(rc == 0, "MD login request failed ({rc})");
     collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
     ensure!(
-        md.api
-            .subscribe_market_data(std::slice::from_ref(&instrument))
-            == 0,
+        md.api.subscribe_market_data(&instruments) == 0,
         "MD subscribe request failed"
     );
+    let mut confirmed = std::collections::BTreeSet::new();
+    let mut invalid_reply = false;
     collector.wait("MD subscribe", |e| {
-        e["kind"] == "subscribe" && e["is_last"] == true && e["data"]["InstrumentID"] == instrument
+        if e["kind"] != "subscribe" {
+            return false;
+        }
+        if let Some(symbol) = e["data"]["InstrumentID"].as_str() {
+            if !requested.contains(symbol) || !confirmed.insert(symbol.to_owned()) {
+                invalid_reply = true;
+            }
+        } else if !e["data"].is_null() || e["is_last"] != true {
+            invalid_reply = true;
+        }
+        e["is_last"] == true
     })?;
-    println!("MD subscription confirmed");
+    ensure!(!invalid_reply && confirmed == requested, "MD subscription replies do not cover the requested instruments");
+    println!("MD subscriptions confirmed: {}", instruments.join(","));
     let start = Instant::now();
     let duration = Duration::from_secs(seconds);
     let mut quotes = 0;
+    let mut counts: std::collections::BTreeMap<String, usize> =
+        instruments.into_iter().map(|symbol| (symbol, 0)).collect();
     while let Some(remaining) = duration.checked_sub(start.elapsed()) {
         ensure!(
             !collector.failed.load(Ordering::Acquire),
@@ -312,9 +335,12 @@ fn capture_market_data(
                     row["error_id"].as_i64().unwrap_or_default() == 0,
                     "MD returned a capture error"
                 );
-                quotes += usize::from(
-                    row["kind"] == "quote_snapshot" && row["data"]["InstrumentID"] == instrument,
-                );
+                if row["kind"] == "quote_snapshot" {
+                    let symbol = row["data"]["InstrumentID"].as_str().context("Missing quote instrument")?;
+                    let count = counts.get_mut(symbol).context("Unexpected quote instrument")?;
+                    *count += 1;
+                    quotes += 1;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(error) => return Err(error.into()),
@@ -325,5 +351,8 @@ fn capture_market_data(
         "MD callback queue failed"
     );
     println!("MD-only capture finished with {quotes} snapshots");
+    for (symbol, count) in counts {
+        println!("  {symbol}: {count} snapshots after all subscriptions confirmed");
+    }
     Ok(())
 }

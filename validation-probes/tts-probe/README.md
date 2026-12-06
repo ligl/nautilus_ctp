@@ -129,3 +129,14 @@ LIBCLANG_PATH=/usr/lib/llvm-18/lib CARGO_TARGET_DIR="$PWD/target/localctp-probe"
 使用全新的运行目录。探针仅使用本地模拟账户，不需要 TTS 或 SimNow 凭据。[实际过程及复现](../../docs/validation/results/localctp-rollover.md)
 
 `--flatten-case <0..15|frozen|pending-open>` 用独立 LocalCTP 回放数据库验证 SHFE 今昨、多空分桶清仓。[矩阵与复现](../../docs/validation/results/shfe-flatten.md)
+
+### P3.8 同连接静默采样
+
+`--market-data-only` 模式的 `CTP_SIMNOW_INSTRUMENT` 可为逗号分隔的不同实际合约ID；其他模式保持单合约语义。一次订阅、逐合约确认及终止回报后开始固定时长观察，所有回调写入同一个 events.jsonl。采集计数不包括确认前已写入日志的快照。零快照并不等于零成交，需同合约 WH6 及累计量额端点交叉确认。选择真实存在的远月合约，rb2709仅示例候选，先确认可订阅；活跃对照 rb2701。
+
+```bash
+CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
+  cargo run --locked --manifest-path validation-probes/tts-probe/Cargo.toml \\
+  --no-default-features --features simnow --bin nautilus-ctp-simnow-probe -- \\
+  "$SIMNOW_SDK_PROFILE" "$SIMNOW_LOCAL_CONFIG" --market-data-only
+```
