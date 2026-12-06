@@ -17,6 +17,23 @@ use std::{
 use std::{thread, time::Instant};
 
 use anyhow::{Context, Result, ensure};
+use ctp2rs::v1alpha1::get_api_version;
+
+// Keep this prefix aligned with the SDK family and ABI selected in Cargo.toml.
+// A version string is a compatibility guard, not proof of the full native ABI.
+const SDK_VERSION_PREFIX: &str = if cfg!(feature = "openctp") {
+    "openctp-tts v6.7.11"
+} else {
+    "v6.7.13"
+};
+
+fn sdk_version_matches(version: &str) -> bool {
+    version
+        .strip_prefix(SDK_VERSION_PREFIX)
+        .is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with('_') || suffix.starts_with(' ')
+        })
+}
 
 pub(super) fn sdk_path(path: &Path) -> Result<PathBuf> {
     let path = path
@@ -25,6 +42,18 @@ pub(super) fn sdk_path(path: &Path) -> Result<PathBuf> {
     ensure!(
         path.is_file() && path.to_str().is_some(),
         "Invalid CTP SDK library path"
+    );
+    // Inspect the trusted SDK distribution before creating a native API object
+    // or acquiring a native front lease. This loads native code and does not
+    // establish ABI safety for arbitrary or untrusted libraries.
+    let version = get_api_version(&path)
+        .with_context(|| format!("Cannot read CTP SDK version from {}", path.display()))?;
+    ensure!(
+        sdk_version_matches(&version),
+        "Incompatible CTP SDK library {}: expected {}, got {:?}",
+        path.display(),
+        SDK_VERSION_PREFIX,
+        version
     );
     Ok(path)
 }
@@ -326,6 +355,53 @@ impl NativeSessionValidity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_version_requires_the_selected_family_and_exact_abi_version() {
+        for version in [
+            "v6.7.13",
+            "v6.7.13_20260225 14:16:30.12079",
+            "v6.7.13 vendor build",
+        ] {
+            assert_eq!(
+                sdk_version_matches(version),
+                cfg!(feature = "ctp"),
+                "{version}"
+            );
+        }
+        for version in ["openctp-tts v6.7.11", "openctp-tts v6.7.11_20261111"] {
+            assert_eq!(
+                sdk_version_matches(version),
+                cfg!(feature = "openctp"),
+                "{version}"
+            );
+        }
+        for version in [
+            "",
+            "v6.7.11",
+            "v6.7.12",
+            "v6.7.130",
+            "v6.7.13.1",
+            "v6.7.13unexpected",
+            "openctp-tts v6.7.110",
+            "openctp-tts v6.7.13",
+            "unknown v6.7.13",
+            "unknown openctp-tts v6.7.11",
+        ] {
+            assert!(!sdk_version_matches(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn sdk_path_rejects_missing_or_non_sdk_files() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(sdk_path(directory.path()).is_err());
+        let path = directory.path().join("missing-sdk.so");
+        assert!(sdk_path(&path).is_err());
+        std::fs::write(&path, b"not a native SDK").unwrap();
+        let error = sdk_path(&path).unwrap_err();
+        assert!(error.to_string().contains("Cannot read CTP SDK version"));
+    }
 
     #[tokio::test]
     async fn release_completion_failure_is_distinct_from_connection_failure() {
