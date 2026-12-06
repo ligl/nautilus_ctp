@@ -3,7 +3,7 @@
 mod callback;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
 };
@@ -50,6 +50,7 @@ const LOGIN_ID: i32 = 1;
 struct PendingSubscription {
     symbol: String,
     subscribe: bool,
+    instance: Option<u64>,
     deadline: time::Instant,
     error_id: i32,
 }
@@ -59,6 +60,7 @@ impl PendingSubscription {
         Self {
             symbol: symbol.to_owned(),
             subscribe,
+            instance: None,
             deadline: time::Instant::now() + timeout,
             error_id: 0,
         }
@@ -97,16 +99,19 @@ impl PendingSubscription {
 /// coalesced; only the difference from confirmed subscriptions is submitted.
 #[derive(Default)]
 struct MdSubscriptions {
-    desired: BTreeSet<String>,
+    desired: BTreeMap<String, u64>,
     active: BTreeSet<String>,
-    rejected: BTreeSet<String>,
+    rejected: BTreeMap<String, u64>,
     pending: Option<PendingSubscription>,
 }
 
 impl MdSubscriptions {
-    fn set_desired(&mut self, symbol: &str, subscribe: bool) {
-        if subscribe {
-            self.desired.insert(symbol.to_owned());
+    fn set_desired(&mut self, symbol: &str, instance: Option<u64>) {
+        if let Some(instance) = instance {
+            self.desired.insert(symbol.to_owned(), instance);
+            if self.rejected.get(symbol).is_some_and(|rejected| *rejected != instance) {
+                self.rejected.remove(symbol);
+            }
         } else {
             self.desired.remove(symbol);
             self.rejected.remove(symbol);
@@ -118,11 +123,12 @@ impl MdSubscriptions {
             return None;
         }
         // Remove obsolete subscriptions before adding new ones.
-        self.active.difference(&self.desired).next()
+        self.active.iter().find(|symbol| !self.desired.contains_key(*symbol))
             .map(|symbol| (symbol.as_str(), false))
-            .or_else(|| self.desired.difference(&self.active)
-                .find(|symbol| !self.rejected.contains(*symbol))
-                .map(|symbol| (symbol.as_str(), true)))
+            .or_else(|| self.desired.iter()
+                .find(|(symbol, instance)| !self.active.contains(*symbol)
+                    && self.rejected.get(*symbol) != Some(*instance))
+                .map(|(symbol, _)| (symbol.as_str(), true)))
     }
 
     fn is_unsubscribed(&self) -> bool {
@@ -130,7 +136,8 @@ impl MdSubscriptions {
     }
 
     fn accepts(&self, symbol: &str) -> bool {
-        self.desired.contains(symbol) && self.active.contains(symbol)
+        self.desired.contains_key(symbol) && self.active.contains(symbol)
+            && !self.pending.as_ref().is_some_and(|pending| !pending.subscribe && pending.symbol == symbol)
     }
 
     fn acknowledge(
@@ -146,7 +153,7 @@ impl MdSubscriptions {
             return Ok(None);
         }
         let request = self.pending.take().expect("matched pending subscription");
-        let PendingSubscription { symbol, subscribe, error_id, .. } = request;
+        let PendingSubscription { symbol, subscribe, instance, error_id, .. } = request;
         if error_id == 0 {
             if subscribe {
                 self.active.insert(symbol.clone());
@@ -154,8 +161,10 @@ impl MdSubscriptions {
                 self.active.remove(&symbol);
             }
         } else if subscribe {
-            if self.desired.contains(&symbol) {
-                self.rejected.insert(symbol.clone());
+            if let Some(instance) = instance
+                && self.desired.get(&symbol) == Some(&instance)
+            {
+                self.rejected.insert(symbol.clone(), instance);
             }
         } else {
             bail!("CTP MD subscription change rejected ({error_id})");
@@ -329,13 +338,13 @@ impl MdSession {
 
     /// Express a desired subscription; next_callback drives native changes.
     /// Repeated requests are idempotent. Confirmation is asynchronous.
-    pub(crate) fn subscribe(&mut self, symbol: &str) -> Result<()> {
-        self.set_subscription(symbol, true)
+    pub(crate) fn subscribe(&mut self, symbol: &str, instance: u64) -> Result<()> {
+        self.set_subscription(symbol, Some(instance))
     }
 
     /// Withdraw a desired subscription; next_callback drives native changes.
     pub(crate) fn unsubscribe(&mut self, symbol: &str) -> Result<()> {
-        self.set_subscription(symbol, false)
+        self.set_subscription(symbol, None)
     }
 
     /// All subscription intent has been withdrawn and the venue has no
@@ -344,13 +353,13 @@ impl MdSession {
         self.subscriptions.is_unsubscribed()
     }
 
-    fn set_subscription(&mut self, symbol: &str, subscribe: bool) -> Result<()> {
+    fn set_subscription(&mut self, symbol: &str, instance: Option<u64>) -> Result<()> {
         self.ensure_valid()?;
         ensure!(
             !symbol.is_empty() && symbol.is_ascii() && !symbol.as_bytes().contains(&0),
             "Invalid CTP MD subscription symbol"
         );
-        self.subscriptions.set_desired(symbol, subscribe);
+        self.subscriptions.set_desired(symbol, instance);
         Ok(())
     }
 
@@ -359,7 +368,10 @@ impl MdSession {
             return Ok(());
         };
         self.ensure_valid()?;
-        let pending = PendingSubscription::new(symbol, subscribe, self.subscription_timeout);
+        let mut pending = PendingSubscription::new(symbol, subscribe, self.subscription_timeout);
+        if subscribe {
+            pending.instance = self.subscriptions.desired.get(symbol).copied();
+        }
         let (code, operation) = if subscribe {
             (self.api.subscribe_market_data(&[symbol]), "MD subscribe")
         } else {

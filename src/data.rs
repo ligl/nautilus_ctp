@@ -95,25 +95,93 @@ type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 
 #[derive(Clone, Default)]
 struct Subscriptions {
-    quotes: bool,
-    book_depth: Option<usize>,
-    book_deltas: Option<usize>,
+    quotes: Option<u64>,
+    book_depth: Option<BookSubscription>,
+    book_deltas: Option<BookSubscription>,
     trade_ticks: Option<u64>,
-    next_trade_instance: u64,
-    raw_market_data: bool,
+    raw_market_data: Option<u64>,
     bars: BTreeMap<BarType, BarSubscription>,
-    next_bar_instance: u64,
+    next_instance: u64,
+    native_instance: Option<u64>,
 }
 
 impl Subscriptions {
     fn requires_market_data(&self) -> bool {
-        self.quotes
+        self.quotes.is_some()
             || self.book_depth.is_some()
             || self.book_deltas.is_some()
             || self.trade_ticks.is_some()
-            || self.raw_market_data
+            || self.raw_market_data.is_some()
             || !self.bars.is_empty()
     }
+
+    fn allocate_instance(&mut self) -> Result<u64> {
+        self.next_instance = self.next_instance.checked_add(1)
+            .context("CTP subscription instances exhausted")?;
+        Ok(self.next_instance)
+    }
+
+    fn update_native_intent(&mut self) -> Result<()> {
+        if self.requires_market_data() {
+            if self.native_instance.is_none() {
+                self.native_instance = Some(self.allocate_instance()?);
+            }
+        } else {
+            self.native_instance = None;
+        }
+        Ok(())
+    }
+
+    fn set_quotes(&mut self, subscribe: bool) -> Result<()> {
+        if !subscribe {
+            self.quotes = None;
+        } else if self.quotes.is_none() {
+            self.quotes = Some(self.allocate_instance()?);
+        }
+        self.update_native_intent()
+    }
+
+    fn set_trades(&mut self, subscribe: bool) -> Result<()> {
+        if !subscribe {
+            self.trade_ticks = None;
+        } else if self.trade_ticks.is_none() {
+            self.trade_ticks = Some(self.allocate_instance()?);
+        }
+        self.update_native_intent()
+    }
+
+    fn set_raw(&mut self, subscribe: bool) -> Result<()> {
+        if !subscribe {
+            self.raw_market_data = None;
+        } else if self.raw_market_data.is_none() {
+            self.raw_market_data = Some(self.allocate_instance()?);
+        }
+        self.update_native_intent()
+    }
+
+    fn set_book(&mut self, channel: BookChannel, depth: Option<usize>) -> Result<()> {
+        let previous = match channel {
+            BookChannel::Depth => self.book_depth,
+            BookChannel::Deltas => self.book_deltas,
+        };
+        if previous.map(|book| book.depth) != depth {
+            let next = match depth {
+                Some(depth) => Some(BookSubscription { depth, instance: self.allocate_instance()? }),
+                None => None,
+            };
+            match channel {
+                BookChannel::Depth => self.book_depth = next,
+                BookChannel::Deltas => self.book_deltas = next,
+            }
+        }
+        self.update_native_intent()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BookSubscription {
+    depth: usize,
+    instance: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -387,25 +455,11 @@ impl CtpDataClient {
     }
 
     fn set_subscription(&self, ids: &[InstrumentId], subscribe: bool) -> Result<()> {
-        self.change_subscriptions(ids, |requests| {
-            requests.quotes = subscribe;
-            Ok(())
-        })
+        self.change_subscriptions(ids, |requests| requests.set_quotes(subscribe))
     }
 
     fn set_trade_subscription(&self, ids: &[InstrumentId], subscribe: bool) -> Result<()> {
-        self.change_subscriptions(ids, |requests| {
-            if subscribe && requests.trade_ticks.is_none() {
-                requests.next_trade_instance = requests
-                    .next_trade_instance
-                    .checked_add(1)
-                    .context("CTP trade subscription instances exhausted")?;
-                requests.trade_ticks = Some(requests.next_trade_instance);
-            } else if !subscribe {
-                requests.trade_ticks = None;
-            }
-            Ok(())
-        })
+        self.change_subscriptions(ids, |requests| requests.set_trades(subscribe))
     }
 
     fn set_raw_subscription(&self, data_type: &DataType, subscribe: bool) -> Result<()> {
@@ -416,10 +470,7 @@ impl CtpDataClient {
             .copied()
             .find(|&id| *data_type == CtpTick::data_type(id))
             .context("Expected CtpTick for a configured CTP instrument")?;
-        self.change_subscriptions(&[id], |requests| {
-            requests.raw_market_data = subscribe;
-            Ok(())
-        })
+        self.change_subscriptions(&[id], |requests| requests.set_raw(subscribe))
     }
 
     fn set_book_subscription(
@@ -428,13 +479,7 @@ impl CtpDataClient {
         channel: BookChannel,
         depth: Option<usize>,
     ) -> Result<()> {
-        self.change_subscriptions(ids, |requests| {
-            match channel {
-                BookChannel::Depth => requests.book_depth = depth,
-                BookChannel::Deltas => requests.book_deltas = depth,
-            }
-            Ok(())
-        })
+        self.change_subscriptions(ids, |requests| requests.set_book(channel, depth))
     }
 
     fn require_exchange_calendar(&self, id: InstrumentId, period: BarPeriod) -> Result<()> {
@@ -483,21 +528,14 @@ impl CtpDataClient {
             let requests = requests.entry(id).or_default();
             if subscribe {
                 self.require_exchange_calendar(id, period)?;
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    requests.bars.entry(bar_type)
-                {
-                    requests.next_bar_instance = requests
-                        .next_bar_instance
-                        .checked_add(1)
-                        .context("CTP bar subscription instances exhausted")?;
-                    entry.insert(BarSubscription {
-                        period,
-                        instance: requests.next_bar_instance,
-                    });
+                if !requests.bars.contains_key(&bar_type) {
+                    let instance = requests.allocate_instance()?;
+                    requests.bars.insert(bar_type, BarSubscription { period, instance });
                 }
             } else {
                 requests.bars.remove(&bar_type);
             }
+            requests.update_native_intent()?;
         }
         commands.send(requests)?;
         Ok(())
@@ -748,6 +786,9 @@ impl<'a> ActiveMarket<'a> {
     }
 
     fn configure(&mut self, desired: Subscriptions) {
+        if self.desired.quotes != desired.quotes {
+            self.last_quote = None;
+        }
         if self.desired.trade_ticks != desired.trade_ticks {
             self.streams.trade_ticks.request_rebase();
         }
@@ -787,6 +828,7 @@ impl<'a> ActiveMarket<'a> {
         self.mark_unready();
         self.calendar_ready.update(false);
         self.observation.interrupt(CounterIssue::ContinuityLost);
+        self.last_quote = None;
         self.streams.trade_ticks.request_rebase();
         self.streams.books.request_snapshot();
         self.streams.book_deltas.request_snapshot();
@@ -914,8 +956,8 @@ async fn run_md_session(
                         .cloned()
                         .unwrap_or_default(),
                 );
-                if market.desired.requires_market_data() {
-                    session.subscribe(symbol)?;
+                if let Some(instance) = market.desired.native_instance {
+                    session.subscribe(symbol, instance)?;
                 } else {
                     session.unsubscribe(symbol)?;
                 }
@@ -1057,7 +1099,7 @@ impl ActiveMarket<'_> {
             }
         };
         let timed = TimedSnapshot::new(&raw, instrument.id);
-        if self.desired.raw_market_data {
+        if self.desired.raw_market_data.is_some() {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
             let custom = input.into_tick(instrument.id, timestamp);
             let event = CustomData::new(Arc::new(custom), self.raw_type.clone());
@@ -1111,11 +1153,11 @@ impl ActiveMarket<'_> {
         }
         // Normalize the complete source book once, then project the requested
         // views. A malformed deeper level cannot silently become a new best.
-        if self.desired.quotes || self.desired.book_depth.is_some() || self.desired.book_deltas.is_some() {
+        if self.desired.quotes.is_some() || self.desired.book_depth.is_some() || self.desired.book_deltas.is_some() {
             match ValidatedBook::new(&snapshot, instrument) {
                 Ok(book) => {
                     // Quote precedes TradeTick, preserving existing publication order.
-                    if self.desired.quotes {
+                    if self.desired.quotes.is_some() {
                         match book.quote(&snapshot, instrument) {
                             Ok(Some(quote)) if accept_quote(&mut self.last_quote, &quote) => {
                                 if !egress.publish(quote.into())? {
@@ -1127,8 +1169,8 @@ impl ActiveMarket<'_> {
                             Err(error) => log::debug!("Skipped invalid CTP quote: {error:#}"),
                         }
                     }
-                    if let Some(depth) = self.desired.book_depth {
-                        match book.depth(&snapshot, instrument, depth) {
+                    if let Some(subscription) = self.desired.book_depth {
+                        match book.depth(&snapshot, instrument, subscription.depth) {
                             Ok(book) if books.accept(&book) => {
                                 if !egress.publish(book.into())? {
                                     return Ok(false);
@@ -1141,8 +1183,8 @@ impl ActiveMarket<'_> {
                             }
                         }
                     }
-                    if let Some(depth) = self.desired.book_deltas {
-                        match book.depth(&snapshot, instrument, depth) {
+                    if let Some(subscription) = self.desired.book_deltas {
+                        match book.depth(&snapshot, instrument, subscription.depth) {
                             Ok(book) => {
                                 if let Some(deltas) = book_deltas.deltas(&book)
                                     && !egress.publish(deltas.into())?
@@ -3103,6 +3145,48 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn coalesced_consumer_changes_keep_instances_and_native_demand_distinct() {
+        let mut requests = Subscriptions::default();
+        requests.set_quotes(true).unwrap();
+        let quote = requests.quotes;
+        let native = requests.native_instance;
+        requests.set_quotes(true).unwrap();
+        assert_eq!(requests.quotes, quote);
+        requests.set_book(BookChannel::Deltas, Some(5)).unwrap();
+        requests.set_book(BookChannel::Depth, Some(1)).unwrap();
+        requests.set_raw(true).unwrap();
+        requests.set_trades(true).unwrap();
+        let old_delta = requests.book_deltas;
+        let old_depth = requests.book_depth;
+        let old_raw = requests.raw_market_data;
+        let old_trade = requests.trade_ticks;
+        requests.set_book(BookChannel::Deltas, None).unwrap();
+        requests.set_book(BookChannel::Deltas, Some(5)).unwrap();
+        requests.set_book(BookChannel::Depth, Some(2)).unwrap();
+        requests.set_raw(false).unwrap();
+        requests.set_raw(true).unwrap();
+        requests.set_quotes(false).unwrap();
+        requests.set_quotes(true).unwrap();
+        assert_ne!(requests.book_deltas, old_delta);
+        assert_ne!(requests.book_depth, old_depth);
+        assert_ne!(requests.raw_market_data, old_raw);
+        assert_ne!(requests.quotes, quote);
+        assert_eq!(requests.trade_ticks, old_trade);
+        assert_eq!(requests.native_instance, native);
+        let delta = requests.book_deltas;
+        requests.set_book(BookChannel::Deltas, Some(5)).unwrap();
+        assert_eq!(requests.book_deltas, delta);
+        requests.set_book(BookChannel::Deltas, None).unwrap();
+        requests.set_book(BookChannel::Depth, None).unwrap();
+        requests.set_raw(false).unwrap();
+        requests.set_trades(false).unwrap();
+        requests.set_quotes(false).unwrap();
+        assert_eq!(requests.native_instance, None);
+        requests.set_quotes(true).unwrap();
+        assert_ne!(requests.native_instance, native);
+    }
+
+    #[test]
     fn standard_bar_commands_track_each_subscription_independently() {
         use nautilus_common::clock::VirtualClock;
 
@@ -3178,7 +3262,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(client.subscribe_book_depth(book(BookType::L2_MBP, 10)).is_err());
         assert!(client.subscribe_book_depth(book(BookType::L1_MBP, 2)).is_err());
         client.subscribe_book_depth(book(BookType::L2_MBP, 5)).unwrap();
-        assert_eq!(reader()[&id].book_depth, Some(CTP_BOOK_LEVELS));
+        assert_eq!(reader()[&id].book_depth.map(|book| book.depth), Some(CTP_BOOK_LEVELS));
         client
             .subscribe_book_deltas(SubscribeBookDeltas::new(
                 id,
@@ -3193,7 +3277,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 None,
             ))
             .unwrap();
-        assert_eq!(reader()[&id].book_deltas, Some(1));
+        assert_eq!(reader()[&id].book_deltas.map(|book| book.depth), Some(1));
         let subscribe_trades = || {
             SubscribeTrades::new(
                 id,
@@ -3225,7 +3309,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             ))
             .unwrap();
         assert_eq!(reader()[&id].book_depth, None);
-        assert_eq!(reader()[&id].book_deltas, Some(1));
+        assert_eq!(reader()[&id].book_deltas.map(|book| book.depth), Some(1));
         client
             .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
                 id,
