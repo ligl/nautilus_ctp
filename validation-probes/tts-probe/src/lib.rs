@@ -1455,6 +1455,24 @@ fn run_collector(
     drop(md);
     drop(trader);
     let result = result.and_then(|()| {
+        if mode == "--read-only" {
+            // The last query/quote predicate does not imply the callback queue
+            // is empty. Preserve already queued tail evidence after API drop.
+            // This is a local capture cutoff, not a broker replay-complete marker.
+            let mut tail = 0usize;
+            loop {
+                match collector.rx.try_recv() {
+                    Ok(event) => {
+                        collector.record(&event)?;
+                        tail += 1;
+                    }
+                    Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            collector.record(&json!({"kind":"test_private_flow_capture_end",
+                "received_ns":now_ns().to_string(),"data":{"tail_events":tail,
+                    "boundary":"AFTER_API_DROP_QUEUE_DRAIN","server_replay_complete":false}}))?;
+        }
         ensure!(
             !collector.failed.load(Ordering::Acquire),
             "Callback queue failed; run is incomplete"
