@@ -13,7 +13,7 @@ use super::TraderHealth;
 use super::super::protocol::{sdk_decimal, text};
 
 pub(crate) struct ExecutionCoverage {
-    pub login_trading_day: Option<String>,
+    pub login_trading_day: String,
     pub positions: Vec<PositionSnapshot>,
     pub orders: Vec<OrderSnapshot>,
     pub trades: Vec<TradeSnapshot>,
@@ -37,7 +37,7 @@ impl ExecutionCoverage {
 
     #[cfg(test)]
     pub(crate) fn for_test(
-        login_trading_day: Option<String>,
+        login_trading_day: String,
         positions: Vec<PositionSnapshot>,
         orders: Vec<OrderSnapshot>,
         trades: Vec<TradeSnapshot>,

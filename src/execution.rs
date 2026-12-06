@@ -579,7 +579,7 @@ mod tests {
                 reply
                     .response
                     .send(Ok(ExecutionCoverage::for_test(
-                        Some("20261116".into()),
+                        "20261116".into(),
                         Vec::new(),
                         orders,
                         Vec::new(),

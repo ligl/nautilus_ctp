@@ -411,12 +411,11 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
     Ok(())
 }
 
-fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<Option<&str>> {
-    let mut days = coverage
-        .login_trading_day
-        .as_deref()
-        .into_iter()
-        .chain(coverage.orders.iter().map(|row| row.trading_day.as_str()))
+fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
+    let day = coverage.login_trading_day.as_str();
+    trading_date(day)?;
+    let rows = coverage
+        .orders.iter().map(|row| row.trading_day.as_str())
         .chain(coverage.trades.iter().map(|row| row.trading_day.as_str()))
         .chain(
             coverage
@@ -425,15 +424,11 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<Option<&str
                 .filter(|row| row.has_exposure())
                 .map(|row| row.trading_day.as_str()),
         );
-    let first = days.next();
-    if let Some(first) = first {
-        trading_date(first)?;
-        ensure!(
-            days.all(|day| day == first),
-            "CTP reconciliation batch spans trading days"
-        );
-    }
-    Ok(first)
+    ensure!(
+        rows.into_iter().all(|row_day| row_day == day),
+        "CTP reconciliation batch spans trading days"
+    );
+    Ok(day)
 }
 
 pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
@@ -718,7 +713,7 @@ mod tests {
     ) -> ExecutionCoverage {
         let price = Decimal::from(3179);
         ExecutionCoverage::for_test(
-            Some(day.into()),
+            day.into(),
             vec![],
             vec![OrderSnapshot {
                 exchange: Ok(CtpExchange::Shfe),
@@ -853,7 +848,7 @@ mod tests {
             report: archived,
         };
         let mut carried = carried_open();
-        carried.login_trading_day = Some(day.into());
+        carried.login_trading_day = day.into();
         carried.orders.clear();
         carried.trades.clear();
         carried.positions[0].trading_day = day.into();
@@ -894,7 +889,7 @@ mod tests {
                 .is_ok()
         );
         let empty_day = || ExecutionCoverage::for_test(
-            Some("20261202".into()),
+            "20261202".into(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -995,9 +990,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_query_batch_retains_the_login_trading_day() {
+        let mut coverage = ExecutionCoverage::for_test(
+            "20261201".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            TraderHealth::for_test(),
+        );
+        assert_eq!(ensure_single_trading_day(&coverage).unwrap(), "20261201");
+        coverage.login_trading_day = "20260230".into();
+        assert!(ensure_single_trading_day(&coverage).is_err());
+    }
+
+    #[test]
     fn older_query_rows_cannot_be_applied_to_a_new_trading_day_session() {
         let mut coverage = carried_open();
-        coverage.login_trading_day = Some("20261201".into());
+        coverage.login_trading_day = "20261201".into();
         let error = ensure_single_trading_day(&coverage).unwrap_err();
         assert!(error.to_string().contains("batch spans trading days"));
     }
@@ -1037,7 +1046,7 @@ mod tests {
     fn a_completed_query_cannot_be_applied_after_its_session_is_invalidated() {
         let health = TraderHealth::for_test();
         let coverage = ExecutionCoverage::for_test(
-            None,
+            "20261201".into(),
             Vec::new(),
             Vec::new(),
             Vec::new(),

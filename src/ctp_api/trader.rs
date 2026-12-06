@@ -496,7 +496,8 @@ impl TraderSession {
         &mut self,
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
-        self.query_identity()?;
+        let (login, _) = self.query_identity()?;
+        let login_trading_day = login.trading_day.clone();
         let guard = QueryGuard::new(&self.session_valid);
         let coverage = time::timeout(timeout, async {
             let positions = self.query_positions().await?;
@@ -504,7 +505,7 @@ impl TraderSession {
             let trades = self.query_trades().await?;
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok::<_, anyhow::Error>(ExecutionCoverage {
-                login_trading_day: self.login.as_ref().map(|login| login.trading_day.clone()),
+                login_trading_day,
                 positions,
                 orders,
                 trades,

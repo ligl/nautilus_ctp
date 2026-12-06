@@ -32,7 +32,7 @@ pub(super) fn read(
     cache: &Cache,
     account: AccountId,
     venue: Venue,
-    day: Option<&str>,
+    day: &str,
     observed: UnixNanos,
 ) -> Result<Archive> {
     let report = &history.report;
@@ -46,7 +46,6 @@ pub(super) fn read(
         report.reports_complete(),
         "CTP settled history is incomplete"
     );
-    let day = day.context("A current trading day is required to import CTP history")?;
     ensure!(
         day == history.for_trading_day,
         "CTP history does not cover the current trading day"
