@@ -4356,6 +4356,60 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::new(instrument.clone(), &status, Some(exchange), CtpMarketDataMode::HistoricalTest);
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let mut egress = Egress::new(sender.into()).unwrap();
+        let now = std::time::Instant::now();
+        let mut desired = Subscriptions::default();
+        desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+        market.configure(desired, now - Duration::from_millis(1));
+        let mut source = TestBarObservations::default();
+        let mut replay = [("1", BarSeries::new(kind, period))];
+        for (clock, volume) in [
+            ("09:00:00", 100),
+            ("09:00:59", 101),
+            ("09:01:00", 102),
+            ("09:01:30", 103),
+            ("09:01:59", -1),
+            ("09:02:00", 104),
+            ("09:02:59", 105),
+            ("09:03:00", 106),
+            ("09:03:59", 107),
+        ] {
+            let mut raw = worker_test_frame("20261008", clock, volume, now);
+            let normalized = QuoteSnapshot::from_raw(&mut raw, instrument.id, true, false, true, false).unwrap();
+            assert!(market.process(raw, &mut egress).unwrap());
+            ingest_recorded_bar_frame(&mut source, &mut replay, &normalized, &instrument, exchange, "RB").unwrap();
+            assert_eq!(market.next_deadline(), replay[0].1.deadline());
+            if matches!(clock, "09:00:59" | "09:01:59" | "09:02:59") {
+                assert!(market.next_deadline().is_none());
+            }
+            if clock == "09:01:30" {
+                assert!(market.next_deadline().is_some());
+            }
+        }
+        let cutoff = trade_snapshot("20261008", "20261008", "09:04:02", 107, 3100).received;
+        let worker = market.streams.bars.get_mut(&kind).unwrap().1.close_at(cutoff, cutoff, &instrument).unwrap().unwrap();
+        let recorded = replay[0].1.close(cutoff, &instrument).unwrap().unwrap();
+        assert_eq!(worker.ts_event, recorded.ts_event);
+        assert_eq!(worker.ts_event, trade_snapshot("20261008", "20261008", "09:04:00", 0, 3100).received);
+        assert_eq!([worker.open, worker.high, worker.low, worker.close], [recorded.open, recorded.high, recorded.low, recorded.close]);
+        assert_eq!(worker.volume, recorded.volume);
+        assert_eq!(worker.volume, Quantity::from(2));
+        assert!(market.next_deadline().is_none());
+        assert!(replay[0].1.deadline().is_none());
+        assert!(events.is_empty());
+        egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
+    #[test]
     fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery() {
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
         let mut market = ActiveMarket::new(instrument(), &status, None, CtpMarketDataMode::Live);

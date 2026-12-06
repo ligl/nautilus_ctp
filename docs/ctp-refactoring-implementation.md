@@ -410,7 +410,7 @@ for series in active_bars.values_mut() {
 | B14 | 规划失败、后续同日输入、未知 coverage 与明确失败 | 不写入伪成功计划；可恢复条件明确，诊断可见 |
 | B15 | 全日/全周原始 CTP 与 WH6 同一合约实收记录；RB/HC/BU 后其他市场 | 独立对账开高低收量、未归属量、竞价、首尾、跨段、零量和缺口；未通过的范围不开放 |
 
-上列 B01–B15 是设计用例，未运行。原始数据同源 WH6 分窗、RB2701 50 根夜盘回放以及日极值反例是已有文档证据，不等于新算法测试通过；需完整日盘/二次竞价、全日周、各支持前置/品种及边界采样。以同一合约和交易日、原始快照、接收时间及 WH6 版本/标签/分窗设置作为对照，独立 oracle 不复用生产归属代码。源数据不足时保持门禁，不借补丁让旧断言通过。
+上列 B01–B15 是原设计验收用例；截至 P3.6c 的本地回归映射及尚未闭合范围见 §10.1.88，不将局部测试覆盖标记为完整验收通过。原始数据同源 WH6 分窗、RB2701 50 根夜盘回放以及日极值反例是已有文档证据，不等于新算法测试通过；需完整日盘/二次竞价、全日周、各支持前置/品种及边界采样。以同一合约和交易日、原始快照、接收时间及 WH6 版本/标签/分窗设置作为对照，独立 oracle 不复用生产归属代码。源数据不足时保持门禁，不借补丁让旧断言通过。
 
 迁移：删除观察层 TradingDay 聚合 plan 与重复计数路径，替换旧 Activity::Trade 语义为可信累计差加上下文；BarSeries 使用同一观察输入与共享计划派生值，保留已独立验证的分窗及尾窗算法，重新设计覆盖/关闭；清理 legacy fixture 的冲突分窗与弱尾部测试，保留原始样本和独立回归。Calendar 仅修改实际违反集成契约或已证缺陷的部分，避免对合理主体做无意义重写。§5/6 下一轮联合终审：最小 Rust 输入/状态/调用签名、计数与采样 profile、竞价及边界归属、关闭规则、Quote/Trade 兼容门禁；不得预先冻结未经实证的参数或生产能力。
 
@@ -1632,6 +1632,34 @@ TradingDay::window 拒绝零宽度、阶段范围外 timestamp，累计坐标/�
 ### 10.1.87 P3.6b 多周期守恒与零量价格语义（终审切片）
 
 用户报告 b0a33e5 本地测试通过（无原始日志）。复核公共 CounterState 的同日高水位/业务日重置/断续差分、竞价候选的单次认领、BarSeries 当前窗失效粘性/关闭水位/独立周期归属；既有反例覆盖这些局部契约，不将静态审查或合成测试称为真实市场证明。发现 B12 的跨周期 OHLC 等价必须额外区分零量参考棒：同一目标父窗的 1m 子窗均有效且量价归属一致时，V 求和仍成立；若父窗含正量，直接聚合 OHLC 只来自正量子窗的成交价（首个正量 open、正量 high/low、末个正量 close），零量子窗的同日参考价不能参与该价格域。全零量父窗只能在有效同日参考价和覆盖条件下输出平价零棒；无参考不能补造子棒。此关系仅适用日内同口径完整嵌套窗口，不对采用累计日极值的日周、缺失子窗、独立失效的窗口或未验证的真实逐笔价格作承诺。新增生产计划下两个合成回归（完整前5m建立100参考；后一5m含零量前缀与110/112正量，或全零量），对照普通 OHLC 再聚合的反例与正量感知再聚合；不修改生产算法或历史 oracle。剩余真实 SDK/WH6、回放截止边界及全日周验收仍开放；本切片未在线编译。
+
+### 10.1.88 P3.6c 本地覆盖矩阵与 P3 实收退出条件
+
+用户报告 e4b8b45 本地测试通过（无原始日志）。下表为实际源码测试名映射，不是测试结果清单；本次新增 worker/recorded replay 对照尚待本地测试。以 src/data.rs 的 tests 为默认位置，其他模块注明。历史 legacy fixture 不作为生产验收证据。
+
+| ID | 代表性现有回归（精确函数名） | 仍须验证 |
+|---|---|---|
+| B01 | closing_tick_at_uncovered_midnight_uses_the_covered_phase_on_its_left; partial_calendar_does_not_silently_enable_unverified_trade_subscriptions | 实际前置精确收盘/未知右侧 |
+| B02 | calendar_resolves_the_night_session_before_accepting_the_ctp_trading_day; closing_tick_at_uncovered_midnight_uses_the_covered_phase_on_its_left | 实收跨夜/节假日及交易日字段；timezone 负例完整性 |
+| B03 | bar_day_plan_rejects_unmatched_auction_without_rewriting_calendar_semantics | 不同真实阶段排列 |
+| B04 | calendar_bars_keep_volume_across_recesses_and_on_the_closing_tail; located_segment_window_keeps_exact_recess_and_half_second_boundaries | 全日实际 WH6 时间标签和尾窗 |
+| B05 | shfe_bar_attribution_moves_the_last_half_second_at_an_interior_minute; late_bar_frame_advances_counter_without_attributing_its_trades_to_next_window | 半秒/迟到实收，尤其回调竞争 |
+| B06 | recess_increment_without_close_endpoint_is_not_allocated_to_the_reopen; positive_cross_window_increment_is_assessed_per_period | 真实休市/普通跨窗归属 |
+| B07 | planned_bar_deadline_requires_independent_tail_evidence; every_planned_window_requires_its_own_start_evidence; bar_spanning_a_recess_requires_independent_phase_edges | 首尾1s/中间60s候选采样预算 |
+| B08 | zero_volume_does_not_create_a_reference_or_reprice_a_zero_bar; calendar_bars_distinguish_confirmed_empty_minutes_from_snapshot_gaps; only_direct_timely_zero_delta_can_complete_the_previous_window | 无成交与源静默的实收区分 |
+| B09 | bar_and_trade_tick_share_auction_and_continuous_counter_facts; conflicting_auction_observations_cannot_publish_a_partial_opening_bar; later_auction_zero_or_positive_quantity_respects_unverified_bar_profile; missing_later_matching_snapshot_does_not_allocate_positive_volume_to_continuous_open | 首场/二次竞价、跨断线及 WH6 归属 |
+| B10 | calendar_bar_uses_captured_day_extrema_without_repricing_the_minute; a_front_gap_during_continuous_trading_discards_the_open_calendar_bar | 全日真实最终日极值及迟到修正 |
+| B11 | calendar_bars_close_at_the_last_trading_session; calendar_bars_reject_missing_market_days_and_unverified_calendar_ranges; calendar_week_starts_with_the_friday_night_of_the_following_business_week; calendar_day_groups_end_at_the_last_session_before_contract_expiry | 完整实收周、多日/多周跨年与缺日 |
+| B12 | positive_cross_window_increment_is_assessed_per_period; direct_bar_ohlc_excludes_carried_prices_when_the_window_has_trades | 全周期同口径对账，日周累计极值区别 |
+| B13 | recorded_bar_replay_does_not_claim_an_unobserved_subscription_prefix; worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption（本次新增）; incomplete_progress_is_sticky_until_a_new_window | 原生代次/动态订阅/队列及 Core 消费，不能以领域回放替代 |
+| B14 | failed_calendar_plan_remains_a_failure_on_the_same_day; calendar_bars_reject_missing_market_days_and_unverified_calendar_ranges | 真实配置覆盖及诊断 |
+| B15 | export_rb2701_wh6_replay（ignored，实收工具非独立 oracle） | 当前版本全日/周同源原始证据，RB/HC/BU 逐一验证；未支持市场不外推 |
+| T01 | planned_bar_deadline_requires_independent_tail_evidence | 实收尾证据 |
+| T02 | ctp_api/callback.rs: cutoff_counts_reserved_callbacks_before_payload_copy_finishes; draining_a_cutoff_cannot_close_a_window_that_became_due_later | 原生回调并发、截止同刻 |
+| T03 | ctp_api/callback.rs: callback_overflow_invalidates_buffered_events; data/egress.rs: dispatcher_stall_limits_queued_events_and_ack_allows_progress; a_gap_retires_pending_intraday_windows_without_reopening_closed_bars | 同刻故障联动及真实宿主 ACK |
+| T04 | source_age_requires_explicit_historical_test_mode; source_freshness_is_independent_of_connection_and_queue_time; draining_a_cutoff_cannot_close_a_window_that_became_due_later | 完整虚拟时钟/原生调度与墙钟跳变 |
+
+新增同一帧序列进入 ActiveMarket::process 和 recorded replay 的无 SDK 对照：首窗无订阅前缀、第二窗正常建立后负累计失效、第三窗重定基拒绝、第四窗独立恢复；比较截止、OHLCV、时间标签，不把测试直接调用 close_at 视为真实调度或 Core 发布验证。未改生产代码。下一阶段只准备/执行 P3.7 独立实收验收，不继续无证据微调候选阈值。最小顺序：固定提交及三 feature 构建/测试；以已存原始 RB2701 同源记录及 WH6 导出复验当前算法；保留缺失/额外/差异行与采样证据，不改变 oracle；补完整交易日、第二次竞价、周及 HC/BU 后再决定支持范围。若本地记录不足须明确缺口，P3 生产退出仍未满足。P4 可按 §10.2 独立前置条件推进，不能因 P3 代码审查结束自动开放生产报单。未在线编译。
 
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
