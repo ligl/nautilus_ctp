@@ -15,7 +15,7 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
-    CallbackSink, CallbackStream, NativeFront, NativeSessionValidity, Response, callback_queue, check_send,
+    CallbackSink, CallbackStream, NativeFront, NativeFrontSlot, NativeSessionValidity, Response, callback_queue, check_send,
     keep_sdk_loaded, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
@@ -333,6 +333,12 @@ pub(crate) struct MdSession {
     validity: Arc<NativeSessionValidity>,
 }
 
+impl Drop for MdSession {
+    fn drop(&mut self) {
+        self.validity.invalidate();
+    }
+}
+
 impl MdSession {
     pub(crate) async fn close(mut self) -> Result<()> {
         self.validity.invalidate();
@@ -343,11 +349,13 @@ impl MdSession {
         front: &CtpFrontConfig,
         credentials: &CtpCredentials,
         timeout: Duration,
+        slot: &NativeFrontSlot,
     ) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-md-")
             .tempdir()?;
         let path = sdk_path(&front.library)?;
+        let lease = slot.acquire()?;
         let mut api = std::panic::catch_unwind(|| {
             MdApiBuilder::new()
                 .with_dynlib(&path)
@@ -375,7 +383,7 @@ impl MdSession {
         api.register_front(&front.address);
         api.init();
         let mut session = Self {
-            api: NativeFront::new(api, callbacks, flow, release, MdApi::release),
+            api: NativeFront::new(api, callbacks, flow, release, MdApi::release, lease),
             events,
             capture_raw,
             next_request_id: 1,

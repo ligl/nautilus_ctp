@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     common::reconnect::FrontStatus,
     config::CtpExecutionClientConfig,
-    ctp_api::{AccountSnapshot, TraderHealth},
+    ctp_api::{AccountSnapshot, NativeFrontSlot, TraderHealth},
 };
 
 use reconciliation::RecoveryBaseline;
@@ -53,6 +53,7 @@ pub(crate) struct CtpExecutionClient {
     empty_recovery_allowed: Arc<AtomicBool>,
     recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
     tasks: TaskGroup,
+    native_slot: NativeFrontSlot,
     coverage_requests: Option<mpsc::Sender<CoverageRequest>>,
 }
 
@@ -105,6 +106,7 @@ impl CtpExecutionClient {
             empty_recovery_allowed: Arc::new(AtomicBool::new(false)),
             recovery_baseline: Arc::new(Mutex::new(None)),
             tasks: TaskGroup::new(),
+            native_slot: NativeFrontSlot::default(),
             coverage_requests: None,
         })
     }
@@ -122,7 +124,7 @@ impl CtpExecutionClient {
         self.tasks
             .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
             .await?;
-        Ok(())
+        self.native_slot.ensure_idle()
     }
 }
 
@@ -215,48 +217,61 @@ impl ExecutionClient for CtpExecutionClient {
             self.drain().await?;
             self.tasks.start_generation()?;
         }
+        self.native_slot.ensure_idle()?;
         let config = &self.config;
-        let (session, balance) = session::open_account(config).await?;
-        let health = session.health();
-        ensure!(
-            health.is_current(),
-            "CTP Trader account changed during bootstrap"
-        );
-        *self
-            .health
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = Some(health);
-        let ts_event = get_atomic_clock_realtime().get_time_ns();
-        self.generate_account_state(vec![balance], Vec::new(), true, ts_event, None)?;
+        let (session, balance) = session::open_account(config, &self.native_slot).await?;
+        let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
+            let health = session.health();
+            ensure!(
+                health.is_current(),
+                "CTP Trader account changed during bootstrap"
+            );
+            *self
+                .health
+                .lock()
+                .map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = Some(health);
+            let ts_event = get_atomic_clock_realtime().get_time_ns();
+            self.generate_account_state(vec![balance], Vec::new(), true, ts_event, None)?;
 
-        let (coverage_requests, requests) = mpsc::channel(1);
-        let may_recover_empty = self
-            .cache
-            .try_borrow()
-            .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.account_id(), self.client_id).is_ok());
-        self.empty_recovery_allowed
-            .store(may_recover_empty, Ordering::Release);
-        *self
-            .recovery_baseline
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = None;
-        let worker = TraderWorker {
-            config: config.clone(),
-            client_id: self.client_id,
-            emitter: self.emitter.clone(),
-            generation: Arc::clone(&self.generation),
-            health: Arc::clone(&self.health),
-            account_status: Arc::clone(&self.account_status),
-            empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
-            recovery_baseline: Arc::clone(&self.recovery_baseline),
+            let may_recover_empty = self
+                .cache
+                .try_borrow()
+                .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.account_id(), self.client_id).is_ok());
+            self.empty_recovery_allowed
+                .store(may_recover_empty, Ordering::Release);
+            *self
+                .recovery_baseline
+                .lock()
+                .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = None;
+            let worker = TraderWorker {
+                config: config.clone(),
+                native_slot: self.native_slot.clone(),
+                client_id: self.client_id,
+                emitter: self.emitter.clone(),
+                generation: Arc::clone(&self.generation),
+                health: Arc::clone(&self.health),
+                account_status: Arc::clone(&self.account_status),
+                empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
+                recovery_baseline: Arc::clone(&self.recovery_baseline),
+            };
+            let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
+            *self
+                .account_status
+                .lock()
+                .map_err(|_| anyhow::anyhow!("CTP account status unavailable"))? =
+                Some(status.child("ctp-trader-account".into()));
+            Ok((worker, status))
+        })();
+        let (worker, mut status) = match bootstrap {
+            Ok(bootstrap) => bootstrap,
+            Err(error) => {
+                session.close().await
+                    .with_context(|| format!("CTP Trader bootstrap failed: {error:#}"))?;
+                return Err(error);
+            }
         };
+        let (coverage_requests, requests) = mpsc::channel(1);
         let generation = Arc::clone(&self.generation);
-        let mut status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
-        *self
-            .account_status
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CTP account status unavailable"))? =
-            Some(status.child("ctp-trader-account".into()));
         let cancellation = self.tasks.cancellation_token();
         self.generation.store(1, Ordering::Release);
         let result = self.tasks.spawn(async move {

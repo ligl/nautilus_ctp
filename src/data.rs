@@ -63,7 +63,7 @@ use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpDataClientConfig,
     ctp_api::{
-        CTP_BOOK_LEVELS, MdEvent, MdSession, NativeReleaseError, QuoteSnapshot, query_instruments,
+        CTP_BOOK_LEVELS, MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, QuoteSnapshot, query_instruments,
     },
     market_data::CtpTick,
 };
@@ -83,6 +83,7 @@ pub(crate) struct CtpDataClient {
     clock: Rc<RefCell<dyn Clock>>,
     connected: Arc<AtomicBool>,
     tasks: TaskGroup,
+    native_slot: NativeFrontSlot,
     commands: Option<watch::Sender<SubscriptionSet>>,
     subscription_busy: Option<watch::Receiver<bool>>,
     egress_correlation: Option<nautilus_core::UUID4>,
@@ -227,6 +228,7 @@ impl CtpDataClient {
             clock,
             connected: Arc::new(AtomicBool::new(false)),
             tasks: TaskGroup::new(),
+            native_slot: NativeFrontSlot::default(),
             commands: None,
             subscription_busy: None,
             egress_correlation: None,
@@ -263,7 +265,7 @@ impl CtpDataClient {
             .instrument_query
             .as_ref()
             .context("CTP instrument definitions require a Trader query connection")?;
-        let rows = query_instruments(trader, &missing, self.config.connect_timeout)
+        let rows = query_instruments(trader, &missing, self.config.connect_timeout, &self.native_slot)
             .await
             .inspect_err(|error| {
                 log::error!(
@@ -347,7 +349,7 @@ impl CtpDataClient {
         self.tasks
             .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
             .await?;
-        Ok(())
+        self.native_slot.ensure_idle()
     }
 
     fn change_subscriptions(
@@ -542,12 +544,14 @@ impl DataClient for CtpDataClient {
             self.tasks.start_generation()?;
         }
 
+        self.native_slot.ensure_idle()?;
         let (mut definitions, missing) = self.load_definitions().await?;
         let sender = get_data_event_sender();
         let session = MdSession::connect(
             &self.config.front,
             &self.config.credentials,
             self.config.connect_timeout,
+            &self.native_slot,
         )
         .await
         .inspect_err(|error| {
@@ -583,6 +587,7 @@ impl DataClient for CtpDataClient {
         let connected = Arc::clone(&self.connected);
         let cancellation = self.tasks.cancellation_token();
         let config = self.config.clone();
+        let native_slot = self.native_slot.clone();
         let mut status = FrontStatus::new(self.client_id, None::<Venue>, "ctp-md");
         self.connected.store(true, Ordering::Release);
         let result = self.tasks.spawn(async move {
@@ -591,6 +596,7 @@ impl DataClient for CtpDataClient {
                 requests,
                 definitions,
                 &config,
+                &native_slot,
                 &connected,
                 egress,
                 &mut status,
@@ -801,6 +807,7 @@ async fn run_md(
     mut requests: watch::Receiver<SubscriptionSet>,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
     config: &CtpDataClientConfig,
+    native_slot: &NativeFrontSlot,
     connected: &AtomicBool,
     mut egress: Egress,
     status: &mut FrontStatus,
@@ -852,7 +859,7 @@ async fn run_md(
             let attempt = tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
-                result = MdSession::connect(&config.front, &config.credentials, config.connect_timeout) => result,
+                result = MdSession::connect(&config.front, &config.credentials, config.connect_timeout, native_slot) => result,
             };
             match attempt {
                 Ok(new_session) => {

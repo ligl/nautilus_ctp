@@ -19,7 +19,7 @@ use super::{
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeReleaseError, TraderHealth, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, TraderHealth, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -29,6 +29,7 @@ pub(super) struct CoverageRequest {
 
 pub(super) struct TraderWorker {
     pub config: CtpExecutionClientConfig,
+    pub native_slot: NativeFrontSlot,
     pub client_id: ClientId,
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
@@ -40,9 +41,10 @@ pub(super) struct TraderWorker {
 
 pub(super) async fn open_account(
     config: &CtpExecutionClientConfig,
+    native_slot: &NativeFrontSlot,
 ) -> Result<(TraderSession, AccountBalance)> {
     let mut session =
-        TraderSession::connect(&config.trader, config.connect_timeout).await?;
+        TraderSession::connect(&config.trader, config.connect_timeout, native_slot).await?;
     match session
         .account(
             &config.investor_id,
@@ -177,7 +179,7 @@ impl TraderWorker {
     }
 
     async fn reopen(&self) -> Result<(TraderSession, bool)> {
-        let (mut session, balance) = open_account(&self.config).await?;
+        let (mut session, balance) = open_account(&self.config, &self.native_slot).await?;
         let result: Result<bool> = async {
             let coverage = session
                 .execution_coverage(self.config.connect_timeout)

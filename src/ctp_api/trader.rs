@@ -18,7 +18,7 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
-    CallbackSink, CallbackStream, NativeFront, NativeSessionValidity, Response, callback_queue, check_send,
+    CallbackSink, CallbackStream, NativeFront, NativeFrontSlot, NativeSessionValidity, Response, callback_queue, check_send,
     keep_sdk_loaded, put, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
@@ -423,11 +423,12 @@ impl TraderSession {
         self.api.close().await
     }
 
-    fn open(front: &CtpFrontConfig) -> Result<Self> {
+    fn open(front: &CtpFrontConfig, slot: &NativeFrontSlot) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
         let path = sdk_path(&front.library)?;
+        let lease = slot.acquire()?;
         let mut api = std::panic::catch_unwind(|| {
             TraderApiBuilder::new()
                 .with_dynlib(&path)
@@ -466,7 +467,7 @@ impl TraderSession {
         api.subscribe_public_topic(quick);
         api.init();
         Ok(Self {
-            api: NativeFront::new(api, callbacks, flow, release, TraderApi::release),
+            api: NativeFront::new(api, callbacks, flow, release, TraderApi::release, lease),
             events,
             queries: QueryPacing::new(),
             login: None,
@@ -479,8 +480,9 @@ impl TraderSession {
     pub(crate) async fn connect(
         config: &CtpTraderConfig,
         timeout: Duration,
+        slot: &NativeFrontSlot,
     ) -> Result<Self> {
-        let mut session = Self::open(&config.front)?;
+        let mut session = Self::open(&config.front, slot)?;
         let result = time::timeout(timeout, session.login(config))
             .await
             .context("CTP Trader login timed out")
@@ -870,8 +872,9 @@ pub(crate) async fn query_instruments(
     config: &CtpTraderConfig,
     instrument_ids: &[InstrumentId],
     timeout: Duration,
+    slot: &NativeFrontSlot,
 ) -> Result<Vec<InstrumentDefinition>> {
-    let mut session = TraderSession::connect(config, timeout).await?;
+    let mut session = TraderSession::connect(config, timeout, slot).await?;
     let result = async {
         let mut definitions = Vec::with_capacity(instrument_ids.len());
         for &id in instrument_ids {
