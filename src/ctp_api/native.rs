@@ -93,8 +93,16 @@ impl NativeFrontLease {
     }
 }
 
+struct NativeResources<A, S: ?Sized> {
+    api: A,
+    spi: Box<S>,
+    flow: tempfile::TempDir,
+    quiet: OpenCtpCallbackQuiet,
+    lease: NativeFrontLease,
+}
+
 pub(super) struct NativeFront<A: Send + 'static, S: Send + ?Sized + 'static> {
-    resources: Option<(A, Box<S>, tempfile::TempDir, Arc<FrontRelease>, NativeFrontLease)>,
+    resources: Option<NativeResources<A, S>>,
     release: fn(&A),
 }
 
@@ -103,12 +111,12 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
         api: A,
         spi: Box<S>,
         flow: tempfile::TempDir,
-        quiet: Arc<FrontRelease>,
+        quiet: OpenCtpCallbackQuiet,
         release: fn(&A),
         lease: NativeFrontLease,
     ) -> Self {
         Self {
-            resources: Some((api, spi, flow, quiet, lease)),
+            resources: Some(NativeResources { api, spi, flow, quiet, lease }),
             release,
         }
     }
@@ -121,8 +129,8 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
         setup: impl FnOnce(&mut A, &mut S),
     ) -> Result<()> {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let (api, spi, _, _, _) = self.resources.as_mut().expect("CTP front is open");
-            setup(api, spi.as_mut());
+            let resources = self.resources.as_mut().expect("CTP front is open");
+            setup(&mut resources.api, resources.spi.as_mut());
         }));
         if result.is_err() {
             mem::forget(self.resources.take());
@@ -144,15 +152,15 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
     }
 
     fn take_release(&mut self) -> Option<impl FnOnce() + Send + 'static> {
-        let (api, spi, flow, quiet, lease) = self.resources.take()?;
+        let resources = ManuallyDrop::new(self.resources.take()?);
         let release = self.release;
         // Retain resources even if Release unwinds or the release worker
         // cannot be started. Only a normal return permits destruction.
-        let resources = ManuallyDrop::new((api, spi, flow, quiet, lease));
         Some(move || {
-            resources.3.wait_for_callbacks();
-            release(&resources.0);
-            let (api, spi, flow, quiet, lease) = ManuallyDrop::into_inner(resources);
+            resources.quiet.wait_before_release();
+            release(&resources.api);
+            let NativeResources { api, spi, flow, quiet, lease } =
+                ManuallyDrop::into_inner(resources);
             drop((api, spi, flow, quiet));
             lease.complete();
         })
@@ -162,29 +170,17 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
         close: impl FnOnce() + Send + 'static,
     ) -> Result<tokio::sync::oneshot::Receiver<()>> {
         let (done, receiver) = tokio::sync::oneshot::channel();
-        let release = move || {
-            close();
-            let _ = done.send(());
-        };
-        // A stuck native Release must not keep the Tokio runtime alive on shutdown.
-        let release = Arc::new(std::sync::Mutex::new(Some(release)));
-        let background = Arc::clone(&release);
+        // Transfer ownership directly to the worker. If spawn fails, dropping
+        // the closure retains the ManuallyDrop-protected native resources.
+        // Never fall back to blocking the asynchronous caller.
         if let Err(error) = std::thread::Builder::new()
             .name("ctp-sdk-release".into())
             .spawn(move || {
-                if let Some(release) = background
-                    .lock()
-                    .ok()
-                    .and_then(|mut release| release.take())
-                {
-                    release();
-                }
+                close();
+                let _ = done.send(());
             })
         {
             log::error!("Could not spawn CTP SDK release thread: {error}");
-            // No synchronous fallback: native Release may block indefinitely
-            // on the caller's event loop. The closure owns retained resources.
-            drop(release.lock().ok().and_then(|mut release| release.take()));
             return Err(NativeReleaseError::Failed.into());
         }
         Ok(receiver)
@@ -195,7 +191,7 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Deref for NativeFront<A, S> 
     type Target = A;
 
     fn deref(&self) -> &A {
-        &self.resources.as_ref().expect("CTP front is open").0
+        &self.resources.as_ref().expect("CTP front is open").api
     }
 }
 
@@ -209,13 +205,15 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct FrontRelease {
+/// Compatibility heuristic for OpenCTP 6.7.11 only. In the official SDK
+/// build this is a zero-sized value with no shared allocation.
+#[derive(Clone, Default)]
+pub(super) struct OpenCtpCallbackQuiet {
     #[cfg(feature = "openctp-v6_7_11")]
-    last_callback: Mutex<Option<Instant>>,
+    last_callback: Arc<Mutex<Option<Instant>>>,
 }
 
-impl FrontRelease {
+impl OpenCtpCallbackQuiet {
     pub(super) fn mark_callback(&self) {
         #[cfg(feature = "openctp-v6_7_11")]
         if let Ok(mut timestamp) = self.last_callback.lock() {
@@ -223,7 +221,7 @@ impl FrontRelease {
         }
     }
 
-    fn wait_for_callbacks(&self) {
+    fn wait_before_release(&self) {
         // OpenCTP 6.7.11 runs more native work after returning from SPI callbacks.
         // Leave a quiet interval before Release can destroy its ASIO context.
         #[cfg(feature = "openctp-v6_7_11")]
@@ -339,7 +337,7 @@ mod tests {
             (),
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            Arc::new(FrontRelease::default()),
+            OpenCtpCallbackQuiet::default(),
             |_| panic!("test release failure"),
             slot.acquire().unwrap(),
         );
@@ -375,7 +373,7 @@ mod tests {
             (),
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            Arc::new(FrontRelease::default()),
+            OpenCtpCallbackQuiet::default(),
             |_| panic!("partial initialization must not attempt native Release"),
             slot.acquire().unwrap(),
         );
@@ -401,7 +399,7 @@ mod tests {
             (),
             Box::new(DropProbe(Arc::clone(&destroyed))),
             flow,
-            Arc::new(FrontRelease::default()),
+            OpenCtpCallbackQuiet::default(),
             |_| panic!("release worker was never started"),
             slot.acquire().unwrap(),
         );
@@ -429,7 +427,7 @@ mod tests {
             },
             Box::new(()),
             tempfile::tempdir().unwrap(),
-            Arc::new(FrontRelease::default()),
+            OpenCtpCallbackQuiet::default(),
             |control| {
                 control.started.lock().unwrap().take().unwrap().send(()).unwrap();
                 control.finish.recv().unwrap();
@@ -462,7 +460,7 @@ mod tests {
             (),
             Box::new(()),
             tempfile::tempdir().unwrap(),
-            Arc::new(FrontRelease::default()),
+            OpenCtpCallbackQuiet::default(),
             |_| {},
             lease,
         );

@@ -5,13 +5,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use tokio::sync::{Notify, mpsc};
 
-use super::native::{FrontRelease, NativeSessionValidity};
+use super::native::{NativeSessionValidity, OpenCtpCallbackQuiet};
 
 pub(super) struct CallbackSink<T> {
     sender: mpsc::Sender<T>,
     validity: Arc<NativeSessionValidity>,
     overflow_notify: Arc<Notify>,
-    release: Arc<FrontRelease>,
+    openctp_quiet: OpenCtpCallbackQuiet,
 }
 
 pub(super) struct CallbackStream<T> {
@@ -29,7 +29,7 @@ pub(super) fn callback_queue<T>(capacity: usize) -> (CallbackSink<T>, CallbackSt
             sender,
             validity: Arc::clone(&validity),
             overflow_notify: Arc::clone(&overflow_notify),
-            release: Arc::new(FrontRelease::default()),
+            openctp_quiet: OpenCtpCallbackQuiet::default(),
         },
         CallbackStream { receiver, validity, overflow_notify },
     )
@@ -49,12 +49,12 @@ impl<T> CallbackSink<T> {
         self.validity.invalidate();
     }
 
-    pub(super) fn release_guard(&self) -> Arc<FrontRelease> {
-        Arc::clone(&self.release)
+    pub(super) fn openctp_quiet(&self) -> OpenCtpCallbackQuiet {
+        self.openctp_quiet.clone()
     }
 
     pub(super) fn mark_callback(&self) {
-        self.release.mark_callback();
+        self.openctp_quiet.mark_callback();
     }
 
     fn fail_overflow(&self) {

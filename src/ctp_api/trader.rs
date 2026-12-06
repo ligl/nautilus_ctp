@@ -270,7 +270,7 @@ impl TraderSession {
         let (sender, events) = callback_queue(128);
         let private_update = Arc::new(AtomicBool::new(false));
         let session_valid = sender.validity();
-        let release = sender.release_guard();
+        let quiet = sender.openctp_quiet();
         let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
             private_update: Arc::clone(&private_update),
@@ -294,7 +294,7 @@ impl TraderSession {
             !api.api_ptr.is_null(),
             "CTP Trader API constructor returned null"
         );
-        let mut api = NativeFront::new(api, callbacks, flow, release, TraderApi::release, lease);
+        let mut api = NativeFront::new(api, callbacks, flow, quiet, TraderApi::release, lease);
         api.initialize(|api, spi| {
             keep_sdk_loaded(path, api.dynlib.take());
             api.register_spi(std::ptr::from_mut(spi));

@@ -316,7 +316,7 @@ impl MdSession {
             .tempdir()?;
         let path = sdk_path(&front.library)?;
         let (sender, events) = callback_queue(1024);
-        let release = sender.release_guard();
+        let quiet = sender.openctp_quiet();
         let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
         let validity = sender.validity();
         let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
@@ -337,7 +337,7 @@ impl MdSession {
             !api.api_ptr.is_null(),
             "CTP Md API constructor returned null"
         );
-        let mut api = NativeFront::new(api, callbacks, flow, release, MdApi::release, lease);
+        let mut api = NativeFront::new(api, callbacks, flow, quiet, MdApi::release, lease);
         api.initialize(|api, spi| {
             keep_sdk_loaded(path, api.dynlib.take());
             api.register_spi(std::ptr::from_mut(spi));
