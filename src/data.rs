@@ -2698,6 +2698,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observe = |offset, quantity| Observation {
             session, timestamp: session.start + offset,
             activity: Activity::Trade { price: Price::from("100"), quantity },
+            zero_delta: None,
             opening_auction: None, day_extrema: None,
         };
         // Synthetic internal range test, not a claim about native i32 Volume.
@@ -2801,6 +2802,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             session,
             timestamp: session.start,
             activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
+            zero_delta: None,
             opening_auction: None,
             day_extrema: None,
         };
@@ -2846,7 +2848,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "30-MINUTE");
         let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let observe = |session, timestamp, activity| Observation {
-            session, timestamp, activity, opening_auction: None, day_extrema: None,
+            session, timestamp, activity, zero_delta: None, opening_auction: None, day_extrema: None,
         };
         let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
         let minute = sessions::MINUTE;
@@ -2868,6 +2870,61 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(bars.deadline().is_none());
     }
 
+    #[rstest]
+    #[case(0, true, 0, 0, true)]
+    #[case(0, true, 500, 0, true)]
+    #[case(1, true, 0, 0, false)]
+    #[case(0, false, 0, 0, false)]
+    #[case(0, true, 0, 2, false)]
+    fn only_direct_timely_zero_delta_can_complete_the_previous_window(
+        #[case] increment: i32,
+        #[case] known_turnover: bool,
+        #[case] millis: i32,
+        #[case] receive_delay: u64,
+        #[case] publish_previous: bool,
+    ) {
+        use trade_snapshots::Activity;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let mut source = TestBarObservations::default();
+        let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
+        let mut baseline = row("08:59:00", 0, 100);
+        baseline.turnover = Some(Decimal::ZERO);
+        let mut first = row("09:00:00", 1, 100);
+        first.turnover = Some(Decimal::from(1000));
+        let mut middle = row("09:00:30", 1, 100);
+        middle.turnover = first.turnover;
+        let mut boundary = row(if millis == 500 { "09:00:59" } else { "09:01:00" }, 1 + increment, 101);
+        boundary.update_millis = millis;
+        boundary.received = snapshot_timestamp(snapshot_datetime(&boundary).unwrap()).unwrap();
+        boundary.received = UnixNanos::new(boundary.received.as_u64() + receive_delay * sessions::SECOND);
+        boundary.turnover = known_turnover.then_some(Decimal::from(1000 + 1010 * increment));
+        let mut tail = row("09:01:59", 1 + increment, 101);
+        tail.turnover = boundary.turnover;
+        for (index, frame) in [baseline, first, middle, boundary, tail].into_iter().enumerate() {
+            let input = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            if let Some(observation) = source.ingest_with_calendar(&input, &instrument, exchange, "RB").unwrap() {
+                if index == 3 {
+                    assert_eq!(observation.zero_delta.is_some(), increment == 0 && known_turnover);
+                    assert_eq!(matches!(observation.activity, Activity::NoTrade), increment == 0);
+                }
+                bars.ingest_on_day(observation, source.plan().unwrap());
+            }
+        }
+        let first_end = row("09:01:00", 0, 0).received;
+        let first_bar = bars.close(row("09:01:02", 0, 0).received, &instrument).unwrap();
+        assert_eq!(first_bar.map(|bar| (bar.ts_event, bar.volume, bar.close)),
+            publish_previous.then_some((first_end, Quantity::from(1), Price::from("100"))));
+        let second_bar = bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap().unwrap();
+        assert_eq!(second_bar.ts_event, row("09:02:00", 0, 0).received);
+        assert_eq!(second_bar.volume, Quantity::from(increment as u64));
+        assert_eq!(second_bar.close, Price::from(if increment == 0 { "100" } else { "101" }));
+        assert!(bars.deadline().is_none());
+    }
+
     #[test]
     fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
         use trade_snapshots::{Activity, Observation};
@@ -2885,6 +2942,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 session,
                 timestamp: session.start + second * sessions::SECOND,
                 activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
+                zero_delta: None,
                 opening_auction: None,
                 day_extrema: None,
             }, &plan);
@@ -2919,6 +2977,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             session,
             timestamp: session.start + second * sessions::SECOND,
             activity,
+            zero_delta: None,
             opening_auction: None,
             day_extrema: None,
         };
@@ -3196,6 +3255,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                             session,
                             timestamp,
                             activity: Activity::Trade { price, quantity: 1 },
+                            zero_delta: None,
                             opening_auction: auction.then(|| AuctionTrade {
                                 price: Price::from("101"),
                                 quantity: 1,
@@ -3215,6 +3275,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         session,
                         timestamp: session.end,
                         activity: Activity::NoTrade,
+                        zero_delta: None,
                         opening_auction: None,
                         day_extrema: Some((low, high)),
                     },
@@ -3350,6 +3411,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                                 price: trade_price,
                                 quantity: 1,
                             },
+                            zero_delta: None,
                             opening_auction: None,
                             day_extrema: (timestamp == captured_minute)
                                 .then(|| (price(low - 3), price(high + 3))),
@@ -3383,6 +3445,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     session,
                     timestamp: session.end,
                     activity: Activity::NoTrade,
+                    zero_delta: None,
                     opening_auction: None,
                     day_extrema: None,
                 },
@@ -3486,6 +3549,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             timestamp,
             activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
             day_extrema: None,
+            zero_delta: None,
             opening_auction: None,
         };
         let first_end = start + sessions::MINUTE;
@@ -4124,6 +4188,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut series = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
         let observation = Observation {
             session, timestamp: session.start, activity: Activity::NoTrade,
+            zero_delta: None,
             opening_auction: None, day_extrema: None,
         };
         for _ in 0..2 {
@@ -4410,6 +4475,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     price: Price::from("100"),
                     quantity: 2,
                 },
+                zero_delta: None,
                 opening_auction: None,
                 day_extrema: None,
             });

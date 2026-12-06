@@ -28,8 +28,17 @@ pub(super) struct Observation {
     pub session: Session,
     pub timestamp: u64,
     pub activity: Activity,
+    pub zero_delta: Option<ZeroDeltaEvidence>,
     pub opening_auction: Option<AuctionTrade>,
     pub day_extrema: Option<(Price, Price)>,
+}
+
+/// Direct, same-phase zero quantity and turnover difference between
+/// trusted counter endpoints. Reception time limits its use at a cutoff.
+#[derive(Clone, Copy)]
+pub(super) struct ZeroDeltaEvidence {
+    pub previous_timestamp: u64,
+    pub received: UnixNanos,
 }
 
 #[derive(Clone, Copy)]
@@ -379,8 +388,26 @@ impl BarObservations {
         let opening_auction = last
             .filter(|last| last.session == session && last.auction && timestamp < session.start + SECOND)
             .and_then(|last| last.opening_auction);
+        let zero_delta = match (last, observed.change) {
+            (Some(last), CounterChange::Delta(delta))
+                if matches!(activity, Activity::NoTrade)
+                    && opening_auction.is_none()
+                    && !last.auction
+                    && last.session == session
+                    && last.timestamp == delta.previous.ts_event
+                    && delta.previous.trading_day == session.trading_day
+                    && delta.quantity == 0
+                    && delta.turnover == Some(Decimal::ZERO) =>
+            {
+                Some(ZeroDeltaEvidence {
+                    previous_timestamp: last.timestamp.as_u64(),
+                    received: row.received,
+                })
+            }
+            _ => None,
+        };
         Some(Observation {
-            session, timestamp, activity, day_extrema, opening_auction,
+            session, timestamp, activity, zero_delta, day_extrema, opening_auction,
         })
     }
 }

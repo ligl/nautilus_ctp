@@ -102,7 +102,7 @@ struct Ohlcv {
     low: Price,
     close: Price,
     volume: u64,
-    last_observation: u64,
+    covered_through: u64,
     day_extrema: Option<(Date, Price, Price)>,
 }
 
@@ -139,6 +139,7 @@ impl BarSeries {
         let mut observation = observation?;
         if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
             observation.activity = Activity::Rebase;
+            observation.zero_delta = None;
             observation.opening_auction = None;
             observation.day_extrema = None;
         }
@@ -283,6 +284,7 @@ impl BarSeries {
             session,
             timestamp,
             activity,
+            zero_delta,
             opening_auction,
             day_extrema,
         } = observation;
@@ -310,6 +312,28 @@ impl BarSeries {
             }
         }
         let previous = self.progress.replace(CoverageProgress { end, elapsed, session, timestamp });
+        // A directly proven zero interval may finish the previous pending
+        // window without transferring any price or volume. Do not infer it
+        // from a carried reference, a rebase, or a skipped counter endpoint.
+        if calendar_window
+            && matches!(activity, Activity::NoTrade)
+            && opening_auction.is_none()
+            && let (Some(prior), Some(evidence)) = (previous.as_ref(), zero_delta)
+            && prior.end == start
+            && prior.end < end
+            && prior.session == session
+            && prior.timestamp == evidence.previous_timestamp
+            && timestamp >= prior.timestamp
+            && timestamp >= start.saturating_sub(SECOND)
+            && timestamp < start.saturating_add(SECOND)
+            && elapsed >= prior.elapsed
+            && elapsed - prior.elapsed <= MAX_SNAPSHOT_GAP
+            && evidence.received.as_u64() < prior.end.saturating_add(CLOSE_DELAY)
+            && let Some(pending) = self.windows.get_mut(&prior.end)
+            && pending.covered_through == prior.timestamp
+        {
+            pending.covered_through = timestamp.min(prior.end);
+        }
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
         let missing_start = if calendar_window {
             same_window.is_none() && timestamp >= start.saturating_add(SECOND)
@@ -360,7 +384,7 @@ impl BarSeries {
             }
         }
         if let Some(window) = self.windows.get_mut(&end) {
-            window.last_observation = timestamp;
+            window.covered_through = timestamp;
         }
         match activity {
             Activity::Trade { price, quantity } => {
@@ -460,7 +484,7 @@ impl BarSeries {
             .pop_first()
             .expect("the deadline belongs to a window");
         self.closed_through = self.closed_through.max(end);
-        if window.last_observation < end.saturating_sub(tail_budget) {
+        if window.covered_through < end.saturating_sub(tail_budget) {
             log::trace!(
                 "CTP bar {} lacks observations near its close at {end}",
                 self.bar_type
@@ -508,7 +532,7 @@ impl Ohlcv {
             low: price,
             close: price,
             volume: 0,
-            last_observation: timestamp,
+            covered_through: timestamp,
             day_extrema: None,
         }
     }
