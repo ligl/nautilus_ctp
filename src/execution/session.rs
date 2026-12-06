@@ -19,7 +19,7 @@ use super::{
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeReleaseTimeout, TraderHealth, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeReleaseError, TraderHealth, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -127,7 +127,7 @@ impl TraderWorker {
                         break;
                     }
                     Err(error) => {
-                        if error.downcast_ref::<NativeReleaseTimeout>().is_some() {
+                        if error.downcast_ref::<NativeReleaseError>().is_some() {
                             return Err(error);
                         }
                         log::warn!("CTP Trader reconnect failed: {error:#}");
@@ -178,53 +178,66 @@ impl TraderWorker {
 
     async fn reopen(&self) -> Result<(TraderSession, bool)> {
         let (mut session, balance) = open_account(&self.config).await?;
-        let coverage = session
-            .execution_coverage(self.config.connect_timeout)
-            .await?;
-        let now = get_atomic_clock_realtime().get_time_ns();
-        let recovery = {
-            let baseline = self
-                .recovery_baseline
-                .lock()
-                .map_err(|_| anyhow!("CTP recovery baseline unavailable"))?;
-            if let Some(baseline) = baseline.as_ref() {
-                baseline.verify(
-                    coverage,
-                    &self.config.settled_trade_fees,
-                    self.config.settled_execution_history.as_ref(),
-                )
-            } else {
-                ensure_empty_recovery(
-                    &coverage,
-                    self.empty_recovery_allowed.load(Ordering::Acquire),
-                )
-                .map(|()| {
-                    ExecutionMassStatus::new(
-                        self.client_id,
-                        self.config.account_id,
-                        self.config.account_id.get_issuer(),
-                        now,
-                        None,
+        let result: Result<bool> = async {
+            let coverage = session
+                .execution_coverage(self.config.connect_timeout)
+                .await?;
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let recovery = {
+                let baseline = self
+                    .recovery_baseline
+                    .lock()
+                    .map_err(|_| anyhow!("CTP recovery baseline unavailable"))?;
+                if let Some(baseline) = baseline.as_ref() {
+                    baseline.verify(
+                        coverage,
+                        &self.config.settled_trade_fees,
+                        self.config.settled_execution_history.as_ref(),
                     )
-                })
-            }
-        };
-        let report = match recovery {
-            Ok(report) => report,
+                } else {
+                    ensure_empty_recovery(
+                        &coverage,
+                        self.empty_recovery_allowed.load(Ordering::Acquire),
+                    )
+                    .map(|()| {
+                        ExecutionMassStatus::new(
+                            self.client_id,
+                            self.config.account_id,
+                            self.config.account_id.get_issuer(),
+                            now,
+                            None,
+                        )
+                    })
+                }
+            };
+            let report = match recovery {
+                Ok(report) => report,
+                Err(error) => {
+                    log::warn!("CTP Trader reconnected but account remains unavailable: {error:#}");
+                    return Ok(false);
+                }
+            };
+            ensure!(
+                session.health().is_current(),
+                "CTP Trader account changed during recovery"
+            );
+            self.emitter
+                .try_emit_account_state(vec![balance], Vec::new(), true, now, None)?;
+            self.emitter
+                .try_send_execution_report(ExecutionReport::MassStatus(Box::new(report)))?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(reconciled) => Ok((session, reconciled)),
             Err(error) => {
-                log::warn!("CTP Trader reconnected but account remains unavailable: {error:#}");
-                return Ok((session, false));
+                session
+                    .close()
+                    .await
+                    .with_context(|| format!("CTP Trader recovery failed: {error:#}"))?;
+                Err(error)
             }
-        };
-        ensure!(
-            session.health().is_current(),
-            "CTP Trader account changed during recovery"
-        );
-        self.emitter
-            .try_emit_account_state(vec![balance], Vec::new(), true, now, None)?;
-        self.emitter
-            .try_send_execution_report(ExecutionReport::MassStatus(Box::new(report)))?;
-        Ok((session, true))
+        }
     }
 }
 

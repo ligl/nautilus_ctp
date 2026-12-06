@@ -63,7 +63,7 @@ use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpDataClientConfig,
     ctp_api::{
-        CTP_BOOK_LEVELS, MdEvent, MdSession, NativeReleaseTimeout, QuoteSnapshot, query_instruments,
+        CTP_BOOK_LEVELS, MdEvent, MdSession, NativeReleaseError, QuoteSnapshot, query_instruments,
     },
     market_data::CtpTick,
 };
@@ -553,23 +553,29 @@ impl DataClient for CtpDataClient {
         .inspect_err(|error| {
             log::error!("CTP MD bootstrap failed for {}: {error:#}", self.client_id);
         })?;
-        let pending = match self.pending_definitions(&mut definitions, &missing) {
-            Ok(pending) => pending,
+        let bootstrap = (|| -> Result<Egress> {
+            let pending = self.pending_definitions(&mut definitions, &missing)?;
+            session.ensure_valid()?;
+            for id in pending {
+                let instrument = &definitions[&id];
+                sender
+                    .send(DataEvent::Data(
+                        InstrumentAny::from(instrument.clone()).into(),
+                    ))
+                    .map_err(|_| anyhow::anyhow!("Nautilus instrument receiver closed"))?;
+            }
+            Egress::new(sender)
+        })();
+        let egress = match bootstrap {
+            Ok(egress) => egress,
             Err(error) => {
-                session.close().await
-                    .with_context(|| format!("CTP instrument validation failed: {error:#}"))?;
+                session
+                    .close()
+                    .await
+                    .with_context(|| format!("CTP MD bootstrap failed: {error:#}"))?;
                 return Err(error);
             }
         };
-        for id in pending {
-            let instrument = &definitions[&id];
-            sender
-                .send(DataEvent::Data(
-                    InstrumentAny::from(instrument.clone()).into(),
-                ))
-                .map_err(|_| anyhow::anyhow!("Nautilus instrument receiver closed"))?;
-        }
-        let egress = Egress::new(sender)?;
         self.egress_correlation = Some(egress.correlation());
         self.definitions = definitions.clone();
         let (commands, requests) = watch::channel(SubscriptionSet::new());
@@ -856,7 +862,7 @@ async fn run_md(
                     break;
                 }
                 Err(error) => {
-                    if error.downcast_ref::<NativeReleaseTimeout>().is_some() {
+                    if error.downcast_ref::<NativeReleaseError>().is_some() {
                         return Err(error);
                     }
                     log::warn!("CTP MD reconnect failed for {client_id}: {error:#}");

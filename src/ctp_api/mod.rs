@@ -60,15 +60,21 @@ fn keep_sdk_loaded(path: PathBuf, library: Option<libloading::Library>) {
 }
 
 #[derive(Debug)]
-pub(crate) struct NativeReleaseTimeout;
+pub(crate) enum NativeReleaseError {
+    Timeout,
+    Failed,
+}
 
-impl std::fmt::Display for NativeReleaseTimeout {
+impl std::fmt::Display for NativeReleaseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CTP native Release timed out")
+        f.write_str(match self {
+            Self::Timeout => "CTP native Release timed out",
+            Self::Failed => "CTP native Release completion was not confirmed",
+        })
     }
 }
 
-impl std::error::Error for NativeReleaseTimeout {}
+impl std::error::Error for NativeReleaseError {}
 
 struct NativeFront<A: Send + 'static, S: Send + ?Sized + 'static> {
     resources: Option<(A, Box<S>, tempfile::TempDir, Arc<FrontRelease>)>,
@@ -94,8 +100,8 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
             let done = Self::release_in_background(close);
             nautilus_common::live::dst::time::timeout(Duration::from_secs(2), done)
                 .await
-                .map_err(|_| NativeReleaseTimeout)?
-                .context("CTP native Release failed")?;
+                .map_err(|_| NativeReleaseError::Timeout)?
+                .map_err(|_| NativeReleaseError::Failed)?;
         }
         Ok(())
     }
@@ -401,6 +407,22 @@ fn user_login(credentials: &CtpCredentials) -> Result<CThostFtdcReqUserLoginFiel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn release_completion_failure_is_distinct_from_connection_failure() {
+        let mut front = NativeFront::new(
+            (),
+            Box::new(()),
+            tempfile::tempdir().unwrap(),
+            Arc::new(FrontRelease::default()),
+            |_| panic!("test release failure"),
+        );
+        let error = front.close().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<NativeReleaseError>(),
+            Some(NativeReleaseError::Failed)
+        ));
+    }
 
     #[tokio::test]
     async fn callback_overflow_invalidates_buffered_events() {
