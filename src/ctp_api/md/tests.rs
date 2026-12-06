@@ -62,7 +62,7 @@ fn distinguishes_a_missing_exchange_from_an_unknown_code() {
 }
 
 #[tokio::test]
-async fn depth_callback_transfers_one_owned_raw_event() {
+async fn depth_callback_transfers_one_owned_raw_event_per_callback() {
     let (sink, mut events) = callback_queue(4);
     let mut callbacks = Callbacks { events: sink };
     let mut sdk = CThostFtdcDepthMarketDataField {
@@ -75,9 +75,13 @@ async fn depth_callback_transfers_one_owned_raw_event() {
     put(&mut sdk.InstrumentID, "rb2701", "InstrumentID").unwrap();
     put(&mut sdk.ExchangeID, "X", "ExchangeID").unwrap();
     callbacks.on_rtn_depth_market_data(Some(&sdk));
-    sdk.LastPrice = 0.0;
-    sdk.Volume = 0;
     assert_eq!(events.queued(), 1);
+
+    // The native SDK may reuse the same row for the next callback.
+    sdk.LastPrice = 3101.0;
+    sdk.Volume = 43;
+    callbacks.on_rtn_depth_market_data(Some(&sdk));
+    assert_eq!(events.queued(), 2);
     let Event::Md(MdEvent::Quote(raw)) = events.next().await.unwrap() else {
         panic!("Expected one owned MD callback");
     };
@@ -88,6 +92,14 @@ async fn depth_callback_transfers_one_owned_raw_event() {
     assert_eq!(raw.volume, 42);
     assert_eq!(raw.bids[0].price, Some(f64::MAX));
     assert_eq!(raw.bids[0].volume, 5);
+    assert_eq!(events.queued(), 1);
+
+    let Event::Md(MdEvent::Quote(next)) = events.next().await.unwrap() else {
+        panic!("Expected second owned MD callback");
+    };
+    assert_eq!(next.sdk_instrument_id, raw.sdk_instrument_id);
+    assert_eq!(next.last_price, Some(3101.0));
+    assert_eq!(next.volume, 43);
     assert_eq!(events.queued(), 0);
 }
 
