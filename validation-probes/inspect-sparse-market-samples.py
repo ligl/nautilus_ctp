@@ -35,10 +35,10 @@ def wh6(path):
         else:
             run = 0
         previous = stamp
-    return len(rows), zeros, best, best_start, best_end, gaps
+    return len(rows), zeros, best, best_start, best_end, gaps, rows[0][0] if rows else None, rows[-1][0] if rows else None
 
 
-def capture(path):
+def capture(path, selected):
     previous = {}
     gaps = {}
     with path.open(encoding="utf-8") as stream:
@@ -48,7 +48,7 @@ def capture(path):
                 continue
             r = event["data"]
             symbol = r["InstrumentID"].lower()
-            if not SUPPORTED.fullmatch(symbol):
+            if not selected(symbol):
                 continue
             day = r["TradingDay"]
             stamp = datetime.strptime(r["ActionDay"] + " " + r["UpdateTime"], "%Y%m%d %H:%M:%S")
@@ -72,15 +72,36 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wh6_root", type=Path)
     parser.add_argument("capture_root", type=Path)
+    parser.add_argument("--symbols", nargs="+", help="Explicit research symbols, independent of production support")
     args = parser.parse_args()
+    symbols = {symbol.lower() for symbol in args.symbols or []}
+    if symbols and any(not re.fullmatch(r"[a-z]+\d+", symbol) for symbol in symbols):
+        parser.error("--symbols requires actual contract IDs")
+    if not args.wh6_root.is_dir():
+        parser.error("WH6 export root is not a directory")
+    def selected(symbol):
+        return symbol.lower() in symbols if symbols else bool(SUPPORTED.fullmatch(symbol))
+
     print("WH6 candidates (start labels; gaps include recesses and other non-trading time):")
-    for path in sorted(args.wh6_root.glob("SHFE/*/*_min1.csv")):
-        if SUPPORTED.fullmatch(path.parent.name):
-            count, zeros, best, start, end, gaps = wh6(path)
-            print(path.parent.name, f"rows={count} zero={zeros} longest_zero_run={best} from={start} through={end} label_gaps={gaps}")
+    found = set()
+    paths = args.wh6_root.rglob("*_min1.csv") if symbols else args.wh6_root.glob("SHFE/*/*_min1.csv")
+    for path in sorted(paths):
+        symbol = path.name.removesuffix("_min1.csv").lower()
+        if selected(symbol):
+            found.add(symbol)
+            count, zeros, best, start, end, gaps, first, last = wh6(path)
+            print(path, f"rows={count} zero={zeros} longest_zero_run={best} from={start} through={end} label_gaps={gaps} first={first} last={last}")
+    for symbol in sorted(symbols - found):
+        print(f"Missing WH6 minute CSV: {symbol}")
     print("\nRecorded CTP candidate gaps (may span recesses; not evidence of loss):")
-    for path in sorted(args.capture_root.glob("simnow-*/**/events.jsonl")):
-        capture(path)
+    if args.capture_root.is_file():
+        captures = [args.capture_root]
+    elif (args.capture_root / "events.jsonl").is_file():
+        captures = [args.capture_root / "events.jsonl"]
+    else:
+        captures = sorted(args.capture_root.glob("simnow-*/**/events.jsonl"))
+    for path in captures:
+        capture(path, selected)
 
 
 if __name__ == "__main__":
