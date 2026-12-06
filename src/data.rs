@@ -2766,8 +2766,11 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             if frame.volume == 1020 {
                 assert!(matches!(observation.activity, Activity::Unallocated { quantity: 20, .. }));
             }
-            if frame.volume == 1023 {
+            if frame.update_time == "10:30:30" {
                 assert!(matches!(observation.activity, Activity::Trade { quantity: 3, .. }));
+            }
+            if frame.update_time == "10:30:59" {
+                assert!(matches!(observation.activity, Activity::NoTrade));
             }
             for bar in &mut series {
                 bar.ingest_on_day(observation, source.plan().unwrap());
