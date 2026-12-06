@@ -258,3 +258,13 @@ python3 validation-probes/inspect-sparse-market-samples.py \
 ```
 
 零量连续段只是采样候选（不保证 Tick 静默），缓存缺标签及快照间隔可能含正常休市，不作为缺失或零量验收依据。仅筛首版 SHFE rb/hc/bu 实际数字月份合约；采集记录限 simnow-* 目录。
+
+### P3.8c WH6 稀疏输出实证
+
+固定原始数据 commit 87ea207：RB2709/Y2709/JD2709 原始 DAT 的6392根分钟记录与CSV时间/OHLCV逐条一致、均无零量。独立同阶段对照2566个稀疏有量窗口全部匹配，1846个全空窗口均无高周期记录，351个完整窗口匹配。进一步 SHFE 日历范围79个RB2709业务日，4493个有量日内窗全部匹配、4121个全空日内窗均缺席；1m重算日线存在4个差异、1个全空且缺席，周线15/17匹配；原始日线合成周线17/17。两种日内口径样本重叠，不累加。详见重构规范 §10.1.98。历史 WH6 输出目标修订为稀疏序列：不生成零成交横线，不压缩时间窗口。此前“默认保留已确认无成交窗口”作为当前生产行为记录，不能再作为 WH6 兼容目标。CTP 低活跃实时交付与覆盖证据尚未取得，不据此放宽所有覆盖规则或声称可实盘。复现入口：
+
+```bash
+python3 validation-probes/compare-wh6-sparse-windows.py \\
+  test_data/wh6/2026-12-06 /tmp/wh6-sparse-calendar.csv \\
+  --symbols rb2709 y2709 jd2709 --shfe-calendar config/calendar/SHFE/2026.toml
+```

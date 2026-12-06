@@ -2,6 +2,7 @@
 """Research sparse WH6 intraday windows, not CTP delivery or cache completeness."""
 import argparse
 import csv
+import tomllib
 from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
 from decimal import Decimal
@@ -114,12 +115,101 @@ def inspect(symbol, folder, writer):
         print(f"  {period}: {dict(sorted(counts.items()))}")
 
 
+def inspect_shfe_calendar(folder, calendar, writer):
+    """Calendar-aligned RB2709 windows, including recesses and short closes.
+
+    Only business days wholly within minute-cache first/last labels.
+    This is a range check, not a claim that the underlying cache is complete.
+    """
+    symbol = "rb2709"
+    minute = load(folder / f"{symbol}_min1.csv")
+    if not minute:
+        raise ValueError("empty minute cache")
+    native = {period: load(folder / f"{symbol}_{period}.csv")
+              for period in (*PERIODS, "day", "week")}
+    with calendar.open("rb") as stream:
+        cal = tomllib.load(stream)
+    if cal["exchange"] != "SHFE":
+        raise ValueError("expected SHFE calendar")
+    totals = defaultdict(Counter)
+    examples = {}
+    accepted = defaultdict(list)
+    all_weeks = defaultdict(list)
+    low, high = min(minute), max(minute)
+    if not cal["coverage_start"] <= low.date() <= high.date() <= cal["coverage_end"]:
+        raise ValueError("minute cache outside calendar coverage")
+
+    def compare(period, labels, anchor, source):
+        parents = native["week" if period == "day_to_week" else period]
+        counts = totals[period]
+        if not parents or not min(parents) <= anchor <= max(parents):
+            counts["outside_parent_cache"] += 1
+            return
+        observed = [source[t] for t in labels if t in source]
+        expected = aggregate(observed)
+        actual = parents.get(anchor)
+        absent = len(labels) - len(observed)
+        kind = "sparse" if absent else "dense"
+        if expected is None:
+            status = "empty_absent" if actual is None else ("empty_zero_parent" if actual[4] == 0 else "empty_positive_parent")
+        elif actual is None:
+            status = "positive_children_parent_absent"
+        else:
+            status = "match" if actual == expected else ("volume_match_price_diff" if actual[4] == expected[4] else "volume_diff")
+        counts[f"{kind}:{status}"] += 1
+        writer.writerow((symbol, f"calendar:{period}", labels[0].isoformat(sep=" "),
+                         anchor.isoformat(sep=" ") if period in ("day", "week", "day_to_week")
+                         else (labels[-1] + MINUTE).isoformat(sep=" "),
+                         len(observed), absent, status,
+                         "" if expected is None else expected[4], "" if actual is None else actual[4],
+                         "" if expected is None else "/".join(map(str, expected[:4])),
+                         "" if actual is None else "/".join(map(str, actual[:4]))))
+        if status not in ("match", "empty_absent"):
+            examples.setdefault(period, []).append((str(anchor), expected, actual))
+
+    for row in cal["days"]:
+        day = row["date"]
+        monday = day - timedelta(days=day.weekday())
+        all_weeks[monday].append(day)
+        labels = []
+        if "night" in row:
+            labels.extend(minutes(datetime.combine(row["night"], time(21)),
+                                  datetime.combine(row["night"], time(23))))
+        for a, b in DAY:
+            labels.extend(minutes(datetime.combine(day, a), datetime.combine(day, b)))
+        if labels[0] < low or labels[-1] > high:
+            continue
+        accepted[monday].append((day, labels))
+        for period, width in PERIODS.items():
+            for i in range(0, len(labels), width):
+                group = labels[i:i+width]
+                compare(period, group, group[0], minute)
+        compare("day", labels, datetime.combine(day, time(15)), minute)
+    for monday, group in accepted.items():
+        if [d for d, _ in group] != all_weeks[monday]:
+            continue
+        if monday < cal["coverage_start"] or monday + timedelta(days=6) > cal["coverage_end"]:
+            continue
+        end = datetime.combine(group[-1][0], time(15))
+        compare("week", [t for _, labels in group for t in labels], end, minute)
+        compare("day_to_week", [datetime.combine(d, time(15)) for d, _ in group], end, native["day"])
+    print(f"\n{symbol} SHFE calendar: {sum(map(len, accepted.values()))} business days within cache bounds")
+    for period, counts in totals.items():
+        print(f"  {period}: {dict(sorted(counts.items()))}")
+    for period, differences in examples.items():
+        for stamp, expected, actual in differences[:10]:
+            print(f"  {period} {stamp}: expected={expected}; native={actual}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="WH6 CSV export root")
     parser.add_argument("output", type=Path)
     parser.add_argument("--symbols", nargs="+", choices=sorted(PROFILES), default=sorted(PROFILES))
+    parser.add_argument("--shfe-calendar", type=Path, help="Also compare RB2709 complete calendar-range windows, day and week")
     args = parser.parse_args()
+    if args.shfe_calendar and "rb2709" not in args.symbols:
+        parser.error("--shfe-calendar requires rb2709")
     folders = {}
     for symbol in args.symbols:
         paths = sorted(args.root.rglob(f"{symbol}_min1.csv"))
@@ -132,6 +222,8 @@ def main():
                          "status", "sum_minute_volume", "native_volume", "minute_ohlc", "native_ohlc"))
         for symbol, folder in folders.items():
             inspect(symbol, folder, writer)
+        if args.shfe_calendar:
+            inspect_shfe_calendar(folders["rb2709"], args.shfe_calendar, writer)
     print(f"Research observations: {args.output}; gaps alone do not prove zero trades.")
 
 
