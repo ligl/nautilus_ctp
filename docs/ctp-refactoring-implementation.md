@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1 正式柜台 SDK、配置、Factory 与认证契约复审。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1 原厂 SDK 构建与部署 ABI 一致性设计。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -751,6 +751,27 @@ SDK SPI 只做有界 owned 复制与交付，单一 owner 处理领域语义。�
 
 **ABI 先验约束**：编译记录实际使用的头文件及来源/哈希、SDK profile、架构、绑定 SHA，部署记录对应 MD/Trader 库来源、哈希和版本；若显式 CTP_API_INCLUDE_DIR 无效或与选定 profile 不符则构建失败，不能接受上游 fallback 后宣称已匹配。P1 设计中落实构建和部署检查的最小实现，避免只凭动态库路径、GetApiVersion 或符号存在就调用未知 C++ 虚表。加载后创建 API 之前检查可用的版本/导出符号与已验收 profile，无法证明匹配则拒绝；版本字符串不证明完整 ABI，依据同包头文件/库的独立验证。禁止盲试 ABI 或捕获 panic 冒充 native 安全。依赖升级、SDK替换均重新验证。诊断区分生命周期、原生错误、queue loss、账户/数据失效、报告应用失败；敏感凭据/账户数据脱敏。
 
+#### 9.4.1 编译 ABI 与部署库的最小一致性方案（设计裁定）
+
+锁定 ctp2rs build.rs 从 wrapper.hpp 引入 ThostFtdcMdApi.h / ThostFtdcTraderApi.h（及其传递 include），分别用 clang codegen 与 bindgen 生成 API/SPI、结构体和 C++ 虚表。6.7.11 原厂头文件的 SubscribePrivateTopic 只有一个参数，6.7.13 有第二个序号参数；两版本 union Create 函数的参数形状可以相同，不能据此判定虚表兼容。openctp feature 在锁定 Linux 6.7.11 的 get_sdk_path 分支并不自动选择 TTS 包头文件；历史 TTS 实测使用了实际 TTS 包的 UTF-8 头文件副本，不得将该结果外推到任意同版本库。
+
+**构建端唯一事实来源**：首版 Linux x86_64 默认原厂 6.7.13 使用锁定 ctp2rs 自带的原厂头文件目录作为固定绑定输入，正常 cargo build 不要求用户设置 CTP_API_INCLUDE_DIR。原厂默认构建不接受该变量（包括空值）改变头文件来源；经纪商提供同版本 SDK 也先与该固定输入比较，不能因包名相同自动接受。若经纪商头文件或 ABI 不同，则单独核实并纳入正式支持 profile，不能依赖任意环境变量覆盖默认构建。OpenCTP 6.7.11 显式兼容构建使用已经核验的供方头文件（必要时保留原始字节和可追溯 UTF-8 副本），不得悄悄 fallback 到原厂6.7.11。首次仅支持上述两套 profile；其他平台/版本不宣称已支持。
+
+**发布前校验，不建立另一套编译器**：
+1. 使用独立干净 target、锁定 Cargo.lock 与 source revision；检查实际 Cargo 解析/编译的 ctp2rs feature 集（包括传递合并），只有 v1alpha1、对应唯一 SDK 版本、dynlib/union 及仅 OpenCTP 路径的 openctp；拒绝其他 SDK 版本或 API family。依据当前编译命令的 cargo tree/实际 compiler-artifact.features 记录验证结果，不能仅核对根 Cargo.toml。根 lib.rs 的 feature 互斥检查仍保留，它不证明传递依赖未被其他调用者合并。
+2. 发布构建在 cargo 之前验证环境、头文件来源/完整依赖集合及实际路径；默认原厂使用固定包，不接受 override；OpenCTP 路径先核验指定目录和所需头文件。锁定上游仅在变量存在时 emit rerun-if-env-changed，且未对整个 SDK include tree 声明 rerun-if-changed；更换环境、头文件或 profile 不复用旧的已生成绑定。记录上游 include 日志、实际编译 artifact features、target triple、工具链及头文件哈希。若需要轻量根 build.rs 用于常规本地误配置拒绝，它只作为辅助 guard，不能宣称能在依赖 build.rs 之前执行，不能替代发布前校验。复用 Cargo 与现有 SDK 准备/验证入口，不引入常驻 SDKManager 或二次 FFI 生成器。
+3. 来自期货公司认可渠道的原厂 SDK 包，核对对应 MD/Trader 头文件与绑定输入；原始字节不等时，仅允许明确记录的无 ABI 影响转码/差异经审查确认，不能自动忽略声明差异。独立核对平台、动态库和依赖、结构体关键 size/align/offset、API/SPI 方法顺序及签名；使用已存在的构建、版本工具及必要的独立 native smoke。没有匹配包或完整兼容证据则不标记可部署。编译输入与实际库的来源、摘要和测试证据为交付基线，不把版本字符串当 ABI fingerprint。
+
+**运行端最小检查**：每个实际需要的 MD 或 Trader 接入配置指定其动态库；发布/部署时给出已经审核批准的对应库身份（精确版本、SHA-256 及与上述构建 profile 的关联），不得在运行时对任意库自动计算摘要并自我批准。生产连接前验证实际文件与批准值、角色和当前编译 profile，库位于受控不可原地替换的部署路径；若不匹配，不执行 dlopen。只做实际接入库的检查，MD-only 不因 Trader 库缺失失败，反之亦然。哈希检查仅在加载边界，不进入行情热路径；优先复用已有 Rust 能力，确需 SHA-256 实现依赖时另行论证，不自行实现密码学。编译入的 profile 事实不作为用户可任意覆盖的 runtime SDK version 字段。
+
+通过受信文件校验后，复用 libloading 和 ctp2rs 公开 MDAPI_GET_API_VERSION_SYMBOL / TDAPI_GET_API_VERSION_SYMBOL、对应 CREATE_API_SYMBOL 常量。按角色解析确切的静态 GetApiVersion 及 Create 导出符号，拒绝缺符号、错误版本、空返回指针；复制版本字符串后再进入 ctp2rs 原生 Builder。禁止通用“先试 MD 再试 Trader”作为角色证明；不采用 get_api_version_symbol 一次加载即卸载的实现作为生产预检，因为该函数直接 CStr::from_ptr 且不保留库句柄。libloading::Library::new 本身会执行原生初始化代码，所以只能在来源/文件批准后加载，不称为纯静态或对恶意库安全；GetApiVersion 也不能证明完整 ABI。使用原有 ctp2rs Builder，不复制 Create/vtable FFI。文件校验与 Builder 的二次按路径加载不能构成对任意并发文件替换的原子防护，首版部署要求库路径/文件由受控发布方管理且整个进程存续期间不可替换，明确这一威胁模型，不支持热替换。
+
+预检取得的库句柄在 Builder 调用前即固定生命周期，沿用现有进程级 native code pin 安全边界；Builder 持有的 API 资源与 SPI/flow 直到确认 Release 完成，原生版本检查不能依赖已从 API 取走的 dynlib 字段。优先保留 API 自身 handle 并独立 pin 已预检库，具体实现需核验 ctp2rs Drop/released 行为及资源引用数量；不让每次重连无限增加固定句柄，不因创建失败随意卸载可能已启动原生工作的库。未知 Release 仍阻断新会话，不能由 version check 放行。
+
+**明确的最小边界**：SDK profile 不是运行时多版本选择器；不新增动态 SDK registry、通用 ABI adapter 工厂、进程间代理、重复 native wrapper 或每帧检查。复用一个私有 ctp_api 加载边界、一份已验证部署输入及当前 NativeFront 资源所有权；MD/Trader 单独检查。构建和运行检查均只降低已知误配风险，C++ ABI 的安全最终依赖受信 SDK、匹配的绑定输入和实际 native 验收，不作数学意义的完全证明。
+
+**S08 子项验收**：默认原厂无 override 独立构建、无 SDK、显式 TTS 正例、根/传递 feature 冲突、无效/错误/空 include 及旧 target 的错误复用；实际 SDK 包的四类头文件和库身份记录；正确/错误版本、同版本错误来源或摘要、交换 MD/Trader、缺符号/空版本、单侧配置、正常 API 创建/释放；原厂同一构建在已批准的模拟/测评/正式接入环境中的行为区别。旧 ENV-PREP-001 有原生版本加载和混版拒绝的限定实测，但本地6.7.13包下载来源未独立确认，不能作正式部署信任基线。实际 SDK 构建及上述新验收未运行。
+
 **交付与验收顺序**：首先原厂默认构建（原厂头文件及生产/测评库匹配）、无 SDK 回归、OpenCTP显式兼容构建及冲突编译反例；其次在同一原厂构建产物上完成SimNow/经纪商测评与正式只读接入的配置/认证/真实账号范围验证；正式交易按后续完整能力及期货公司接入要求另验。正式生产基线未取得之前，不把模拟环境验收当成交付完成。历史 V0–V4 证据在原版本适用范围继续有效，新增原厂生产准入是缺失的独立证据，不需要重跑不受影响的无 SDK 验证。
 
 | ID | 输入/对照 | 独立预期 |
@@ -1188,6 +1209,12 @@ D1_OFFLINE=1 bash validation-probes/run-d1-local.sh
 基线 e393d5ff2bb4dabffd3553b81f71f4ac4c30e3b7。已读取实际 config/factories/data/execution/ctp_api/credential 及锁定原厂6.7.13头文件，确定 §4.1.1、§9.3.1 的职责修正。另发现原生构造当前只 canonicalize 并校验文件存在，随后以 catch_unwind 包裹 Builder，再取出 dynlib 进程保留；这既不检查构建 ABI，也不能拦截 native crash。版本与库匹配须在创建虚表 API 之前进行，不能在 keep_sdk_loaded 取走 api.dynlib 后再调用依赖其 handle 的 get_api_version。不得为此卸载仍可能运行的 native code；保持单一 ABI 选择、经证实的库生命周期和 §9.2 关闭契约。§9.4 仍要求明确头文件来源、编译与运行一致性。
 
 下一步只在设计冻结前补齐实际原厂构建/认证资料与最小 SDK 预检方案：优先复用 ctp2rs 公开符号和现有 libloading，核验默认头文件、实际编译输入及运行库，不新增 SDK manager；若依赖 build.rs 的环境变量覆盖/fallback 或 feature 合并使严格约束不可由根 crate 单独保证，必须明确支持的可复现构建入口与剩余边界，不宣称普通 build.rs 能替依赖先行校验。原有 D1 无 SDK 实测不重复；尚未取得真实期货公司提供的 SDK/接入说明，认证/结算/正式账户验证均未执行。没有修改生产代码、依赖或访问柜台。P1 编码继续受 D1 门禁约束。
+
+### 10.1.26 SDK 编译 ABI、部署预检及资源边界收敛（静态设计）
+
+基线 19914bf1a8914f49c3b83f2625e5773ffde6e734。直接审查锁定 ctp2rs 的 Cargo.toml、build.rs、wrapper.hpp、codegen/mod.rs、v1alpha1/builder.rs、v1alpha1/mod.rs 和两个原厂 TraderApi 版本头文件；对照本仓库 ENV-PREP-001、ctp-sdk-version.rs 和历史 TTS 构建记录。确定 §9.4.1 生产最小一致性方案，明确上游多版本 feature 只告警/优先匹配、include override 失败 fallback、生成缓存边界，以及 GetApiVersion 不能证明 ABI。裁定默认采用锁定原厂头文件、TTS 显式受控供方头文件、经核验部署库及角色特定预检，原生 Builder 与资源 pin 继续复用。首版限定 Linux x86_64 已研究 profile；不修改 ctp2rs 或 Nautilus Core，不增加多 SDK runtime，也不建立 SDKManager。
+
+接下来的验证依赖实际本地构建环境和经纪商认可 SDK 包：先复用已有版本工具/SDK smoke 与实际 cargo 编译输出，完成原厂候选头文件与库的来源、ABI 及构建输入复核；再冻结 P1 精确代码接口及执行顺序。此前 D1-LOCAL-001 的无 SDK 证据不受本次设计裁定影响。当前未修改 Cargo、lib.rs、任何生产代码或依赖；没有新增 SDK 探针或真实连接，S08 生产准入未通过。无实际经纪商 SDK 时只能继续验证现有候选包，正式生产门禁仍关闭。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
