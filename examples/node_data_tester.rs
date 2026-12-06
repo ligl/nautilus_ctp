@@ -27,7 +27,7 @@ mod native {
         common::enums::CtpExchange,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFrontConfig, CtpSettledExecutionHistory, CtpSettledTradeFee, CtpTraderConfig,
+            CtpFrontConfig, CtpMarketDataMode, CtpSettledExecutionHistory, CtpSettledTradeFee, CtpTraderConfig,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
         market_data::CtpTick,
@@ -537,6 +537,13 @@ mod native {
             credentials: credentials.clone(),
             authentication,
         };
+        let market_data_mode = match env::var("CTP_TEST_MARKET_DATA_MODE").as_deref() {
+            Ok("historical-test") => CtpMarketDataMode::HistoricalTest,
+            Ok("live") | Err(env::VarError::NotPresent) => CtpMarketDataMode::Live,
+            _ => anyhow::bail!("CTP_TEST_MARKET_DATA_MODE must be live or historical-test"),
+        };
+        ensure!(market_data_mode == CtpMarketDataMode::Live || test_bar.is_empty(),
+            "Historical test fronts do not support live Bar deadlines");
         let ctp = CtpDataClientConfig {
             front: CtpFrontConfig {
                 library: setting("CTP_MD_LIBRARY")?.into(),
@@ -548,6 +555,7 @@ mod native {
             instrument_ids: instruments.clone(),
             calendar,
             connect_timeout: Duration::from_secs(12),
+            market_data_mode,
         };
         let mut config = LiveNodeConfig {
             trader_id: "CTP-001".into(),

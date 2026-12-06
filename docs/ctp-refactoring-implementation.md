@@ -1508,6 +1508,10 @@ P2.5b FIFO 可见数量切面无法覆盖正在 SPI 内复制、尚未入队的�
 
 §10.1.9 的既有锁定源码证据维持：marker 只证明同 FIFO dispatcher 进度，不保证每条数据进入 Cache/策略/持久化；system 与 data 队列非原子。旧 Egress::ready 仅等待前一批 marker（或尾批未满直接允许恢复），不能证明未标记的尾批通过 dispatcher。保持原单 owner、有界256/512批次和复用 correlation（单 outstanding，未声称抗重复 marker）；在恢复前停止生产，等待已有 marker，若存在尾批则发送其 terminal marker，再等待 ACK。receipt 持有 AtomicBool + Notify，host handler 重新注册成功后释放并唤醒，检查 predicate 防丢失唤醒；不在 worker 注册 thread-local handler，不用 sleep 推断进度。恢复等待独立5s候选超时、可由 shutdown 取消；失败停止 worker 而不宣布已恢复。下一次 connect 的显式清理、handler 借用失败以及实际 live-loop/M12 应用级门禁仍待验证。新增真实 msgbus handler + FIFO 尾批反例（不是完整 LiveNode 实验）。此切片可独立于未决的源时间 live/replay 契约，不意味着 P2.6 已关闭。未本地编译，不修改 Core/SDK/依赖。
 
+### 10.1.62 P2.6b 显式行情源时间契约（实现候选）
+
+用户报告 5d79775 本地测试通过（未提供原始日志，不据此关闭实收门禁）。实时标准投影不得继续接受任意历史时间；引入独立 CtpMarketDataMode::Live / HistoricalTest 配置（枚举默认 Live，直接 struct literal 须显式设置，属于公开配置迁移）。它表达实际源时间契约，不表达 SDK family/柜台权限。Live 在公共时间水位和累计端点之前拒绝超过独立 source age 候选预算的旧帧；Raw 仍可诊断，未来/乱序沿原独立检查。HistoricalTest 是显式测试兼容路径，保留源时间与顺序检查，不宣称实时就绪、不接受 live Bar 订阅（其收线依赖实时墙钟），不等于支持循环重放或历史回测撮合正确性。示例默认 Live、TTS 历史测试探针明确设置历史模式；SimNow 不按 feature 推断。旧测试脚本仍需实际复验。源年龄预算暂5s、待证，不作为最终市场覆盖标准。当前旧帧引发明确计量中断及投影重建；未完成 Bar 的统一中断处理将随后收敛。未本地编译，不改 Core/SDK/依赖。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

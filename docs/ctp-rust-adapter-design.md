@@ -263,6 +263,8 @@ SimNow 第一套的 2026-11-30 原生查询中，SHFE 两笔全成委托的 `Ord
 cargo run --locked --offline --no-default-features --features openctp --example node_data_tester
 ```
 
+**行情源时间契约：** `CtpDataClientConfig.market_data_mode` 采用 `CtpMarketDataMode::Live`（默认枚举值）或显式 `HistoricalTest`。实时模式拒绝陈旧标准投影但保留订阅的原始诊断；TTS 7×24 历史兼容验证可显式设置 `CTP_TEST_MARKET_DATA_MODE=historical-test`，不认证实时就绪、不支持实时 Bar 截止，也不是完整的历史循环回放引擎。SDK family 和原生 production_mode 不决定该配置。直接构造配置的调用者须补充字段。以下为既有使用说明。
+
 原厂 SDK 使用默认 feature `ctp`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用统一 CTP 只读账户验收，取 issuer=CTP 的 Nautilus 内部账号标签（例如 CTP-RECOVERY）；示例将配置合约的实际交易所作为显式 execution routes，账户对账不按该集合过滤；启用时必须明确设置实际 `CTP_INVESTOR_ID` 与 `CTP_NATIVE_ACCOUNT_ID`，不从 `CTP_USER_ID` 推导。两者仅用于账户/查询主体核验，不作为正式交易权限。使用现有真实前置故障/关闭探针时也须提供这两个实际环境变量；受控夹具使用独立固定测试值。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
 
 可用逗号分隔的 `CTP_EXTRA_INSTRUMENTS` 为 `node_data_tester` 加载共享行情前置的额外合约。设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。`md` 场景可用 `--peer-instrument m2701.DCE` 让大商所合约与上期所合约共用一条行情会话，并核对断线后两路订阅都恢复。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。

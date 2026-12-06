@@ -21,6 +21,7 @@ use rstest::rstest;
 
 fn data_config(instrument: &str) -> CtpDataClientConfig {
     CtpDataClientConfig {
+        market_data_mode: Default::default(),
         front: CtpFrontConfig {
             library: "unused".into(),
             address: "tcp://127.0.0.1:1".to_owned(),

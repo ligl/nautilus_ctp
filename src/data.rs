@@ -62,7 +62,7 @@ use crate::{
     common::enums::CtpExchange,
     common::parse::{CtpInstrument, parse_future, sdk_decimal},
     common::reconnect::{FrontStatus, front_backoff},
-    config::CtpDataClientConfig,
+    config::{CtpDataClientConfig, CtpMarketDataMode},
     ctp_api::{
         MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, query_instruments,
     },
@@ -498,6 +498,8 @@ impl CtpDataClient {
     }
 
     fn require_exchange_calendar(&self, id: InstrumentId, period: BarPeriod) -> Result<()> {
+        ensure!(self.config.market_data_mode == CtpMarketDataMode::Live,
+            "CTP live bar subscriptions require live market data mode");
         let calendar = self
             .config
             .calendar
@@ -753,6 +755,7 @@ impl DataClient for CtpDataClient {
 
 struct ActiveMarket<'a> {
     calendar: Option<&'a ExchangeCalendar>,
+    market_data_mode: CtpMarketDataMode,
     instrument: FuturesContract,
     product: String,
     raw_type: DataType,
@@ -772,6 +775,7 @@ impl<'a> ActiveMarket<'a> {
         instrument: FuturesContract,
         front_status: &FrontStatus,
         calendar: Option<&'a ExchangeCalendar>,
+        market_data_mode: CtpMarketDataMode,
     ) -> Self {
         let product = instrument.underlying.as_str().to_ascii_uppercase();
         let raw_type = CtpTick::data_type(instrument.id);
@@ -785,6 +789,7 @@ impl<'a> ActiveMarket<'a> {
         );
         Self {
             calendar,
+            market_data_mode,
             instrument,
             product,
             raw_type,
@@ -896,7 +901,7 @@ async fn run_md(
         let exchange_calendar = calendar.and_then(|calendar| calendar.exchange(exchange));
         markets.insert(
             instrument.id.symbol.to_string(),
-            ActiveMarket::new(instrument, status, exchange_calendar),
+            ActiveMarket::new(instrument, status, exchange_calendar, config.market_data_mode),
         );
     }
     tokio::pin!(shutdown);
@@ -1150,6 +1155,22 @@ impl ActiveMarket<'_> {
                 return Ok(true);
             }
         };
+        if !allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received) {
+            // Raw diagnostics were published above. An old live-source frame
+            // cannot advance standard time watermarks or counter endpoints.
+            self.observation.interrupt(CounterIssue::ContinuityLost);
+            self.last_quote = None;
+            books.request_snapshot();
+            book_deltas.request_snapshot();
+            trade_ticks.request_rebase();
+            self.last_frame = None;
+            self.ready.update(false);
+            self.calendar_ready.update(false);
+            for (_, series) in bars.values_mut() {
+                series.invalidate_calendar_window();
+            }
+            return Ok(true);
+        }
         if !self.observation.accept_time(snapshot.timestamp, raw.received) {
             log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
             return Ok(true);
@@ -1173,7 +1194,8 @@ impl ActiveMarket<'_> {
         let auction = observed.and_then(|observed| {
             auction_trade(&snapshot, observed, instrument, calendar_context)
         });
-        let fresh = source_is_fresh(snapshot.timestamp, raw.received);
+        let fresh = self.market_data_mode == CtpMarketDataMode::Live
+            && source_is_fresh(snapshot.timestamp, raw.received);
         if fresh {
             self.last_frame = Some(time::Instant::now());
         } else {
@@ -1301,6 +1323,11 @@ impl ActiveMarket<'_> {
         }
         Ok(true)
     }
+}
+
+fn allows_source_age(mode: CtpMarketDataMode, event: UnixNanos, received: UnixNanos) -> bool {
+    mode == CtpMarketDataMode::HistoricalTest
+        || Duration::from_nanos(received.as_u64().saturating_sub(event.as_u64())) <= SOURCE_FRESHNESS_BUDGET
 }
 
 fn source_is_fresh(event: UnixNanos, received: UnixNanos) -> bool {
@@ -1517,6 +1544,7 @@ mod tests {
             instrument_query: None,
             instrument_ids: vec![id],
             connect_timeout: Duration::from_secs(1),
+            market_data_mode: CtpMarketDataMode::Live,
             calendar: None,
         };
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -3188,7 +3216,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     fn monotonic_admission_boundary_applies_only_to_new_consumer_instances() {
         let instrument = instrument();
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
-        let mut market = ActiveMarket::new(instrument, &status, None);
+        let mut market = ActiveMarket::new(instrument, &status, None, CtpMarketDataMode::Live);
         let mut desired = Subscriptions::default();
         let start = std::time::Instant::now();
         let second = start + Duration::from_secs(1);
@@ -3210,6 +3238,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         market.configure(desired.clone(), third);
         assert!(!market.admitted_after.contains_key(&trade));
         assert_eq!(market.admitted_after.get(&desired.trade_ticks.unwrap()), Some(&third));
+    }
+
+    #[test]
+    fn source_age_requires_explicit_historical_test_mode() {
+        let received = 10_000_000_000_u64;
+        let old = (received - 5_000_000_001).into();
+        assert!(!allows_source_age(CtpMarketDataMode::default(), old, received.into()));
+        assert!(allows_source_age(CtpMarketDataMode::HistoricalTest, old, received.into()));
+        assert!(allows_source_age(CtpMarketDataMode::Live, received.into(), received.into()));
+        // Future tolerance and ordering remain the observation's responsibility.
+        assert!(allows_source_age(CtpMarketDataMode::Live, (received + 1).into(), received.into()));
     }
 
     #[test]
@@ -3294,6 +3333,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             instrument_query: None,
             instrument_ids: vec![id],
             connect_timeout: Duration::from_secs(1),
+            market_data_mode: CtpMarketDataMode::Live,
             calendar: None,
         };
         let client_id = ClientId::from("CTP");

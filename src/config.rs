@@ -41,6 +41,18 @@ pub struct CtpTraderConfig {
     pub authentication: Option<CtpAuthentication>,
 }
 
+/// Source-time contract, independent of SDK family and native production mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CtpMarketDataMode {
+    /// A live source must not publish historical snapshots as live data.
+    #[default]
+    Live,
+    /// Explicit diagnostic compatibility mode for historical test fronts.
+    /// Not a replay engine: retains source ordering and original timestamps,
+    /// never claims live readiness, and does not support live bar deadlines.
+    HistoricalTest,
+}
+
 /// One CTP market-data client for instruments served by the same MD front.
 #[derive(Debug, Clone)]
 pub struct CtpDataClientConfig {
@@ -51,6 +63,7 @@ pub struct CtpDataClientConfig {
     pub instrument_query: Option<CtpTraderConfig>,
     pub instrument_ids: Vec<InstrumentId>,
     pub connect_timeout: Duration,
+    pub market_data_mode: CtpMarketDataMode,
     /// Required for bars. Trade ticks use it for verified auction phases when available.
     pub calendar: Option<Arc<TradingCalendar>>,
 }

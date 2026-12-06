@@ -105,7 +105,7 @@ def clean_environment():
         "CTP_FIXTURE_LOGIN_DAY",
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
-        "CTP_TEST_BAR_PERIODS",
+        "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE",
     ):
         env.pop(name, None)
     return env
@@ -141,6 +141,7 @@ def config(environment):
     env.update(
         CTP_MD_LIBRARY=sdk["md_library"],
         CTP_TRADER_LIBRARY=sdk["trader_library"],
+        CTP_TEST_MARKET_DATA_MODE="historical-test",
         CTP_PRODUCTION_MODE=str(front["production_mode"]).lower(),
         CTP_BROKER_ID=front["broker_id_published"],
         CTP_USER_ID=env[credentials["user_id_env"]],
@@ -364,6 +365,7 @@ async def run_trader_fixture(args):
             CTP_MD_LIBRARY=library,
             CTP_TRADER_LIBRARY=library,
             CTP_PRODUCTION_MODE="false",
+            CTP_TEST_MARKET_DATA_MODE="historical-test",
             CTP_BROKER_ID="0000",
             CTP_USER_ID="fixture",
             CTP_INVESTOR_ID="investor",
