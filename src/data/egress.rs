@@ -13,8 +13,15 @@ use nautilus_common::{
 };
 use nautilus_core::UUID4;
 use nautilus_model::data::Data;
+use tokio::sync::Notify;
 
 const BATCH_SIZE: usize = 256;
+
+#[derive(Default)]
+struct DispatcherReceipt {
+    awaiting_ack: AtomicBool,
+    acknowledged: Notify,
+}
 
 /// A private dispatcher acknowledgement travels on the same FIFO as the data.
 /// Waiting for it before issuing a second marker bounds two batches in flight.
@@ -22,19 +29,19 @@ const BATCH_SIZE: usize = 256;
 pub(super) struct Egress {
     sender: EventSender<DataEvent>,
     correlation: UUID4,
-    awaiting_ack: Arc<AtomicBool>,
+    receipt: Arc<DispatcherReceipt>,
     batch_size: usize,
 }
 
 impl Egress {
     pub(super) fn new(sender: EventSender<DataEvent>) -> Result<Self> {
         let correlation = UUID4::new();
-        let awaiting_ack = Arc::new(AtomicBool::new(false));
-        arm_ack(correlation, Arc::downgrade(&awaiting_ack))?;
+        let receipt = Arc::new(DispatcherReceipt::default());
+        arm_ack(correlation, Arc::downgrade(&receipt))?;
         Ok(Self {
             sender,
             correlation,
-            awaiting_ack,
+            receipt,
             batch_size: 0,
         })
     }
@@ -44,17 +51,8 @@ impl Egress {
     }
 
     pub(super) fn publish(&mut self, data: Data) -> Result<bool> {
-        if self.batch_size == BATCH_SIZE {
-            ensure!(
-                !self.awaiting_ack.swap(true, Ordering::AcqRel),
-                "Nautilus CTP data dispatcher is behind by more than {BATCH_SIZE} events",
-            );
-            let marker =
-                DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(self.correlation, None));
-            if self.sender.send(marker).is_err() {
-                return Ok(false);
-            }
-            self.batch_size = 0;
+        if self.batch_size == BATCH_SIZE && !self.send_marker()? {
+            return Ok(false);
         }
         if self.sender.send(DataEvent::Data(data)).is_err() {
             return Ok(false);
@@ -63,17 +61,53 @@ impl Egress {
         Ok(true)
     }
 
-    pub(super) fn ready(&self) -> bool {
-        self.batch_size < BATCH_SIZE || !self.awaiting_ack.load(Ordering::Acquire)
+    fn send_marker(&mut self) -> Result<bool> {
+        ensure!(
+            !self.receipt.awaiting_ack.swap(true, Ordering::AcqRel),
+            "Nautilus CTP data dispatcher is behind by more than {BATCH_SIZE} events",
+        );
+        let marker = DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(self.correlation, None));
+        if self.sender.send(marker).is_err() {
+            return Ok(false);
+        }
+        self.batch_size = 0;
+        Ok(true)
+    }
+
+    async fn wait_for_ack(&self) {
+        // notify_one retains a permit if the acknowledgement arrives before
+        // this future waits. Always recheck the actual predicate.
+        while self.receipt.awaiting_ack.load(Ordering::Acquire) {
+            self.receipt.acknowledged.notified().await;
+        }
+    }
+
+    /// Stop producing events while draining both the outstanding marker and
+    /// any unmarked tail. This is dispatcher progress, not application success.
+    pub(super) async fn drain(&mut self) -> Result<()> {
+        self.wait_for_ack().await;
+        if self.batch_size != 0 {
+            ensure!(self.send_marker()?, "Nautilus CTP data dispatcher closed");
+            self.wait_for_ack().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn ready(&self) -> bool {
+        self.batch_size < BATCH_SIZE || !self.receipt.awaiting_ack.load(Ordering::Acquire)
     }
 }
 
-fn arm_ack(correlation: UUID4, awaiting_ack: Weak<AtomicBool>) -> Result<()> {
+fn arm_ack(correlation: UUID4, receipt: Weak<DispatcherReceipt>) -> Result<()> {
     let handler = TypedHandler::from(move |_: &DataResponseEnvelope| {
-        if let Some(ack) = awaiting_ack.upgrade() {
+        if let Some(ack) = receipt.upgrade() {
             // A terminal envelope removes its handler before invoking it.
-            match arm_ack(correlation, awaiting_ack.clone()) {
-                Ok(()) => ack.store(false, Ordering::Release),
+            match arm_ack(correlation, receipt.clone()) {
+                Ok(()) => {
+                    ack.awaiting_ack.store(false, Ordering::Release);
+                    ack.acknowledged.notify_one();
+                }
                 Err(error) => {
                     log::error!("Could not arm CTP data dispatcher acknowledgement: {error:#}")
                 }
@@ -93,6 +127,47 @@ mod tests {
         data::QuoteTick,
         types::{Price, Quantity},
     };
+
+    #[tokio::test]
+    async fn recovery_drains_unmarked_tail_after_the_outstanding_ack() {
+        use std::{future::{Future, poll_fn}, task::Poll};
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut egress = Egress::new(sender.into()).unwrap();
+        let quote = QuoteTick::new(
+            "rb2701.SHFE".parse().unwrap(),
+            Price::from("3100"), Price::from("3101"),
+            Quantity::from(1), Quantity::from(1), 1.into(), 1.into(),
+        );
+        for _ in 0..BATCH_SIZE + 2 {
+            assert!(egress.publish(quote.into()).unwrap());
+        }
+        let mut drain = Box::pin(egress.drain());
+        poll_fn(|cx| {
+            assert!(drain.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        for _ in 0..BATCH_SIZE {
+            assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(_)));
+        }
+        let DataEvent::ResponseEnvelope(first) = events.try_recv().unwrap() else {
+            panic!("expected first marker");
+        };
+        msgbus::send_response_envelope(&first);
+        poll_fn(|cx| {
+            assert!(drain.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        for _ in 0..2 {
+            assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(_)));
+        }
+        let DataEvent::ResponseEnvelope(tail) = events.try_recv().unwrap() else {
+            panic!("expected tail marker");
+        };
+        assert!(events.is_empty());
+        msgbus::send_response_envelope(&tail);
+        drain.await.unwrap();
+        assert!(egress.publish(quote.into()).unwrap());
+    }
 
     #[test]
     fn dispatcher_stall_limits_queued_events_and_ack_allows_progress() {

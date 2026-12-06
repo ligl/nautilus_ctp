@@ -98,6 +98,7 @@ type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 const MAX_CALLBACK_QUEUE_AGE: Duration = Duration::from_secs(5);
 const SOURCE_FRESHNESS_BUDGET: Duration = Duration::from_secs(5);
 const STREAM_IDLE_BUDGET: Duration = Duration::from_secs(5);
+const EGRESS_RECOVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
 struct Subscriptions {
@@ -921,6 +922,16 @@ async fn run_md(
         }
         let Err(error) = result else { return Ok(()) };
         log::warn!("CTP MD session lost for {client_id}: {error:#}");
+        // A new native generation must not overtake an unmarked tail from
+        // the previous one. A stalled dispatcher is not a recoverable feed
+        // until the FIFO boundary has actually been observed.
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            result = time::timeout(EGRESS_RECOVERY_DRAIN_TIMEOUT, egress.drain()) => {
+                result.context("CTP dispatcher recovery drain timed out")??;
+            }
+        }
         loop {
             tokio::select! {
                 biased;
@@ -929,9 +940,6 @@ async fn run_md(
             }
             if requests.borrow().is_none() {
                 return Ok(());
-            }
-            if !egress.ready() {
-                continue;
             }
             let attempt = tokio::select! {
                 biased;

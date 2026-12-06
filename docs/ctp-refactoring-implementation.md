@@ -1504,6 +1504,10 @@ P2.2 下一编码目标为单一观察入口、统一计量结果及独立消费
 
 P2.5b FIFO 可见数量切面无法覆盖正在 SPI 内复制、尚未入队的帧；P2.6a 利用本就需要的内部单调接收时间替换而非叠加 cursor/fence。RawMarketData 在复制原始字段前记录 std::time::Instant，CtpTick 公开结构、ts_init 与 JSON 不变。worker 采用意图时记录 adopted_at，按当前消费实例保留一个边界，严格 received_at > adopted_at 方可消费；旧帧即使延迟进入 FIFO 也不误认，连续消费者不移动边界。重连重建边界。不声称交易所/宿主命令全序。队列年龄使用单调 elapsed，不受墙钟跳变影响；队列年龄、源时间 freshness、活性等待三个私有常量分别暂取5s，不再由 connect_timeout 派生；未来偏差、60s 归属及 Bar grace 另保留原有候选值。源时间不新鲜立即撤销 ctp-md-data 当前观察信号；该信号只代表时间观察，不是所有消费者有效，更不是 Core Cache 失效。TTS 7x24 循环历史行情与实时源不能由 SDK family 或 production_mode 推断，当前历史兼容投影仍保留，尚未关闭生产 stale-source 标准输出门禁；必须先冻结显式实时/测试回放契约，不能仅凭历史时钟差断言源行情错误，也不能宣称旧价格已安全。补充独立时间预算与单调消费边界测试，未本地编译。
 
+### 10.1.61 P2.7a 恢复前 Egress 尾批屏障（实现候选，可独立推进）
+
+§10.1.9 的既有锁定源码证据维持：marker 只证明同 FIFO dispatcher 进度，不保证每条数据进入 Cache/策略/持久化；system 与 data 队列非原子。旧 Egress::ready 仅等待前一批 marker（或尾批未满直接允许恢复），不能证明未标记的尾批通过 dispatcher。保持原单 owner、有界256/512批次和复用 correlation（单 outstanding，未声称抗重复 marker）；在恢复前停止生产，等待已有 marker，若存在尾批则发送其 terminal marker，再等待 ACK。receipt 持有 AtomicBool + Notify，host handler 重新注册成功后释放并唤醒，检查 predicate 防丢失唤醒；不在 worker 注册 thread-local handler，不用 sleep 推断进度。恢复等待独立5s候选超时、可由 shutdown 取消；失败停止 worker 而不宣布已恢复。下一次 connect 的显式清理、handler 借用失败以及实际 live-loop/M12 应用级门禁仍待验证。新增真实 msgbus handler + FIFO 尾批反例（不是完整 LiveNode 实验）。此切片可独立于未决的源时间 live/replay 契约，不意味着 P2.6 已关闭。未本地编译，不修改 Core/SDK/依赖。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
