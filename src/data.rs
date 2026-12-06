@@ -1142,6 +1142,12 @@ impl ActiveMarket<'_> {
                 return Ok(true);
             }
         };
+        // Instrument lifetime is a common standard-data contract, not only
+        // a trade-counter check. Raw diagnostics retain the source facts.
+        if snapshot.timestamp < instrument.activation_ns || snapshot.timestamp > instrument.expiration_ns {
+            log::debug!("Skipped CTP snapshot outside instrument lifetime for {}", instrument.id);
+            return Ok(true);
+        }
         if !allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received) {
             // Raw diagnostics were published above. An old live-source frame
             // cannot advance standard time watermarks or counter endpoints.
@@ -1381,8 +1387,9 @@ struct QuoteSnapshot {
     pub received: UnixNanos,
 }
 
-// Temporary normalized input for the existing projections; P2.2 replaces
-// their independent counter states. The callback queue owns only RawMarketData.
+// Short-lived normalized input for the instrument worker. The callback
+// queue owns only RawMarketData; the counter has one independent owner.
+// The normalized fields are not retained as another raw market cache.
 impl QuoteSnapshot {
     fn from_raw(raw: &RawMarketData, id: InstrumentId) -> Result<Self> {
         let exchange = raw.exchange()?;
@@ -3240,6 +3247,115 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             bars::period(test_bar_type(id, period), id).ok(),
             expected_seconds.map(|seconds| BarPeriod::Intraday(seconds * sessions::SECOND))
         );
+    }
+
+    // Exercise the production projection entry, not a test-only counter
+    // adapter. Source wall time is explicit; monotonic timestamps are
+    // controlled relative to adoption, without sleeping or a native SDK.
+    fn worker_test_frame(day: &str, time: &str, volume: i32, at: std::time::Instant) -> RawMarketData {
+        let mut raw = raw_input();
+        raw.action_day = day.into();
+        raw.trading_day = day.into();
+        raw.update_time = time.into();
+        raw.update_millis = 0;
+        raw.volume = volume;
+        raw.turnover = Some(f64::from(volume) * 31_000.0);
+        raw.bids = [CtpMarketDataLevel { price: None, volume: 0 }; CTP_BOOK_LEVELS];
+        raw.asks = raw.bids;
+        raw.bids[0] = CtpMarketDataLevel { price: Some(3100.0), volume: 10 };
+        raw.asks[0] = CtpMarketDataLevel { price: Some(3101.0), volume: 10 };
+        raw.ts_init = trade_snapshot(day, day, time, volume, 3100).received;
+        raw.received_at = at;
+        raw
+    }
+
+    #[test]
+    fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery() {
+        let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
+        let mut market = ActiveMarket::new(instrument(), &status, None, CtpMarketDataMode::Live);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut egress = Egress::new(sender.into()).unwrap();
+        let now = std::time::Instant::now();
+        let original = now - Duration::from_millis(20);
+        let boundary = now - Duration::from_millis(10);
+        let before = now - Duration::from_millis(15);
+        let mut desired = Subscriptions::default();
+        desired.set_raw(true).unwrap();
+        desired.set_quotes(true).unwrap();
+        desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
+        market.configure(desired.clone(), original);
+
+        let mut frame = |market: &mut ActiveMarket<'_>, raw: RawMarketData| {
+            assert!(market.process(raw, &mut egress).unwrap());
+            let mut data = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                let DataEvent::Data(event) = event else { panic!("unexpected dispatcher marker") };
+                data.push(event);
+            }
+            data
+        };
+        let raw = |time, volume, at| worker_test_frame("20261130", time, volume, at);
+        let trades = |data: &[Data]| data.iter().filter_map(|event| {
+            if let Data::Trade(tick) = event { Some(tick.size) } else { None }
+        }).collect::<Vec<_>>();
+        let first = frame(&mut market, raw("09:00:01", 100, before));
+        assert!(matches!(first.as_slice(), [Data::Custom(_), Data::Quote(_), Data::BookDeltas(_)]));
+        assert!(trades(&frame(&mut market, raw("09:00:02", 105, before))).is_empty());
+
+        desired.set_trades(true).unwrap();
+        market.configure(desired, boundary);
+        let buffered = frame(&mut market, raw("09:00:03", 108, before));
+        assert!(buffered.iter().any(|event| matches!(event, Data::Quote(_))));
+        assert!(trades(&buffered).is_empty());
+        assert!(trades(&frame(&mut market, raw("09:00:04", 110, now))).is_empty());
+        assert_eq!(trades(&frame(&mut market, raw("09:00:05", 112, now))), vec![Quantity::from(2)]);
+
+        let mut missing_price = raw("09:00:06", 115, now);
+        missing_price.last_price = None;
+        assert!(trades(&frame(&mut market, missing_price)).is_empty());
+        assert_eq!(trades(&frame(&mut market, raw("09:00:07", 118, now))), vec![Quantity::from(3)]);
+
+        let mut bad_book = raw("09:00:08", 120, now);
+        bad_book.bids[0].price = Some(f64::MAX);
+        let projected = frame(&mut market, bad_book);
+        assert!(!projected.iter().any(|event| matches!(event, Data::Quote(_) | Data::BookDeltas(_))));
+        assert_eq!(trades(&projected), vec![Quantity::from(2)]);
+
+        market.interrupt_streams();
+        let recovery = frame(&mut market, raw("09:00:09", 130, now));
+        assert!(matches!(recovery.as_slice(), [Data::Custom(_), Data::Quote(_), Data::BookDeltas(_)]));
+        assert_eq!(trades(&frame(&mut market, raw("09:00:10", 132, now))), vec![Quantity::from(2)]);
+        drop(frame);
+        egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
+    #[test]
+    fn worker_rejects_out_of_lifetime_frames_before_advancing_standard_watermark() {
+        let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
+        let mut market = ActiveMarket::new(instrument(), &status, None, CtpMarketDataMode::Live);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut egress = Egress::new(sender.into()).unwrap();
+        let now = std::time::Instant::now();
+        let mut desired = Subscriptions::default();
+        desired.set_raw(true).unwrap();
+        desired.set_quotes(true).unwrap();
+        desired.set_trades(true).unwrap();
+        desired.set_book(BookChannel::Depth, Some(1)).unwrap();
+        market.configure(desired, now - Duration::from_millis(1));
+        let expired = worker_test_frame("20270116", "09:00:00", 500, now);
+        assert!(expired.ts_init > market.instrument.expiration_ns);
+        assert!(market.process(expired, &mut egress).unwrap());
+        assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Custom(_))));
+        assert!(events.is_empty());
+        assert!(!market.ready.is_connected());
+        let valid = worker_test_frame("20261130", "09:00:00", 100, now);
+        assert!(market.process(valid, &mut egress).unwrap());
+        assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Custom(_))));
+        assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Quote(_))));
+        assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::BookDepth(_))));
+        assert!(events.is_empty());
+        assert!(market.ready.is_connected());
+        egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
     #[test]

@@ -1520,6 +1520,31 @@ P2.5b FIFO 可见数量切面无法覆盖正在 SPI 内复制、尚未入队的�
 
 旧 begin_shutdown 在 try_borrow_mut 之前 take correlation，借用失败即丢失唯一清理凭据。现将宿主线程清理收敛为 egress::remove_handler，成功取走 handler（或已不存在）才释放本地 ID；借用冲突/总线不存在返回错误并保留 ID。async drain 等 TaskGroup 停止后清理；stop/reset/dispose 先发取消再尝试清理并传播失败；新 connect 若前代 ID 残留必须先完成 drain/清理，不覆盖旧凭据。spawn 失败仍尝试清理并保留失败凭据。新增真实 msgbus 借用冲突测试，证明可重试与幂等。弱 receipt 仍不等于绝对回收证明（宿主若在清理失败后直接丢弃对象，handler 生命周期仍需宿主验证），不声称解决跨 dispatcher 的应用确认或重复 marker；P2.7/M12 继续保留实际 live-loop 验收。未本地编译，不改 Core/SDK/依赖。
 
+### 10.1.65 P2.8a 组合入口审查与合约生命周期边界（实现候选）
+
+用户报告 04fc239 本地测试通过（无原始日志，不据此关闭实收、性能及完整 M 矩阵）。审查当前 ActiveMarket::process，发现 instrument activation/expiration 原先只在 CounterObservation 内判断，已过期或未上市输入仍可能推进标准时间水位、发布 Quote/Book。将有效期检查提前到 Raw 诊断之后、任何标准水位/计量/盘口之前；异常未来合约时间不污染后续有效源事件。保持计量独立防御检查与公开 CtpTick 原字段。修正旧 QuoteSnapshot 注释，不把保留的短生命周期 Decimal 值误称另一份持久市场缓存。新增两个直接驱动生产 worker 入口与 Egress 的组合测试（不是原生 SDK/真实 Core 消费验收）：Raw/Quote/Deltas 持续、Trade 新实例与积压帧隔离、无效 Last/盘口分别不抹去有效数量事实、缺口重新定基/盘口重建；合约外时间仅 Raw，后续合法时间未被污染。未在线编译。
+
+P2.8 静态对照 §9 验收矩阵：以下是代码与已有测试覆盖定位，不是新执行的 PASS 或完整验收。
+
+| 矩阵 | 当前实现/回归定位 | 剩余门禁 |
+|---|---|---|
+| M01 | observation.rs counter_recovery、trade_ticks_publish_only_observed_forward_volume | 实收累计量单位与作用域 |
+| M02 | 同时戳状态机、snapshot_trade_identity、book 同时戳变化 | 多前置重复/时间精度 |
+| M03 | counter_recovery_preserves_high_water | 实收回退/重置口径 |
+| M04 | missing_or_regressed_amount、worker_preserves_counter_facts | 原生非法字段与真实单位 |
+| M05 | source_time_rejects_future、worker_rejects_out_of_lifetime | 旧代实收、日期与时钟跳变 |
+| M06 | disconnect_preserves_known_difference、worker 恢复 | 实际 SDK 断线、Bar 缺口归属 |
+| M07 | coalesced_consumer、native retry、monotonic boundary、worker 组合 | LiveNode/原生 ACK 交错、退订后 Core 已排队事件 |
+| M08 | ValidatedBook、book_deltas_reconcile、既有 Core 反例 | 真正空档口径、Core 旧 Quote/MID/stop/估值门禁 |
+| M09 | snapshot_trade_identity、tests/ctp_trade_matching.rs | 真实逐价分布、Core 模拟撮合适用域 |
+| M10 | 交易阶段、闭市增量、首场竞价测试 | 无日历 vs 未知覆盖配置边界、每场竞价及 P3 |
+| M11 | raw callback ownership、worker mixed、native callback overflow | 各订阅组合真实节点和溢出后交付 |
+| M12 | Egress 尾批、handler 清理、§10.1.9 探针 | 实际 live loop、派生 quote、dispatcher 非应用 ACK |
+| M13 | Trade 首帧/重连不造量、既有 Core LAST 探针 | Core Cache/Risk/Portfolio/触发限制 |
+| M14 | 时间解析、单调接收、显式 live/historical mode | 各交易所实收、跨节、虚拟时钟、WH6 回放 |
+
+P2 不新增重复计量管线、管理器或历史缓存。尚需收口共同价格网格契约、配置日历缺少交易所时不得静默退化、按订阅实际消费减少规范化开销。完整 raw 队列大小、Decimal 转换及 Egress 批次的性能不能从静态结构推断，保留基线对照实测。P3 的截止、窗口首尾、竞价及 WH6 仍独立；Core 的陈旧价格、应用交付门禁不因 P2 本地测试通过而关闭。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
