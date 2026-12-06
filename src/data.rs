@@ -4452,6 +4452,54 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
+    #[rstest]
+    #[case::stale_only(false)]
+    #[case::interrupted(true)]
+    fn worker_freshness_expiry_is_not_a_counter_or_bar_interruption(#[case] interrupt: bool) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "5-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::new(instrument.clone(), &status, Some(exchange), CtpMarketDataMode::Live);
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let mut egress = Egress::new(sender.into()).unwrap();
+        let now = std::time::Instant::now();
+        let mut desired = Subscriptions::default();
+        desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+        market.configure(desired, now - Duration::from_millis(1));
+
+        for (clock, volume) in [("08:59:00", 0), ("09:00:00", 1)] {
+            assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
+        }
+        assert!(market.ready.is_connected());
+        let deadline = market.next_deadline().unwrap();
+        // Exercise the exact freshness-expiry transition of the worker,
+        // without sleeping or pretending a live callback gap is a disconnect.
+        if interrupt {
+            market.interrupt_streams();
+            assert!(market.next_deadline().is_none());
+        } else {
+            market.mark_unready();
+            assert_eq!(market.next_deadline(), Some(deadline));
+        }
+        assert!(!market.ready.is_connected());
+
+        for (clock, volume) in [("09:03:00", 1), ("09:03:30", 2), ("09:04:59", 2)] {
+            assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
+        }
+        assert!(market.ready.is_connected());
+        let cutoff = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
+        let bar = market.streams.bars.get_mut(&kind).unwrap().1.close_at(cutoff, cutoff, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.ts_event.as_u64(), bar.volume, bar.open, bar.close)),
+            (!interrupt).then_some((deadline - trade_snapshots::CLOSE_DELAY, Quantity::from(2),
+                                    Price::from("3100"), Price::from("3100"))));
+        assert!(market.next_deadline().is_none());
+        assert!(events.is_empty());
+        egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
     #[test]
     fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery() {
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
