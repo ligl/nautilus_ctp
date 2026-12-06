@@ -86,8 +86,8 @@ pub(crate) struct CtpDataClient {
     connected: Arc<AtomicBool>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
-    commands: Option<watch::Sender<SubscriptionSet>>,
-    subscription_busy: Option<watch::Receiver<bool>>,
+    commands: Option<watch::Sender<Option<SubscriptionSet>>>,
+    shutdown_ack: Option<watch::Receiver<bool>>,
     egress_correlation: Option<nautilus_core::UUID4>,
 }
 
@@ -113,6 +113,14 @@ impl Subscriptions {
             || self.trade_ticks.is_some()
             || self.raw_market_data.is_some()
             || !self.bars.is_empty()
+    }
+
+    fn consumer_instances(&self) -> impl Iterator<Item = u64> + '_ {
+        [self.quotes, self.trade_ticks, self.raw_market_data,
+            self.book_depth.map(|book| book.instance),
+            self.book_deltas.map(|book| book.instance)]
+            .into_iter().flatten()
+            .chain(self.bars.values().map(|bar| bar.instance))
     }
 
     fn allocate_instance(&mut self) -> Result<u64> {
@@ -313,7 +321,7 @@ impl CtpDataClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             commands: None,
-            subscription_busy: None,
+            shutdown_ack: None,
             egress_correlation: None,
         })
     }
@@ -418,7 +426,7 @@ impl CtpDataClient {
     fn begin_shutdown(&mut self) {
         self.connected.store(false, Ordering::Release);
         self.commands = None;
-        self.subscription_busy = None;
+        self.shutdown_ack = None;
         if let Some(correlation) = self.egress_correlation.take()
             && let Some(bus) = nautilus_common::msgbus::try_get_message_bus()
             && let Ok(mut bus) = bus.try_borrow_mut()
@@ -442,7 +450,7 @@ impl CtpDataClient {
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "CTP subscription has no instruments");
         let commands = self.commands.as_ref().context("CTP MD is not started")?;
-        let mut requests = commands.borrow().clone();
+        let mut requests = commands.borrow().as_ref().context("CTP MD is shutting down")?.clone();
         for id in ids {
             ensure!(
                 self.config.instrument_ids.binary_search(id).is_ok(),
@@ -450,7 +458,7 @@ impl CtpDataClient {
             );
             change(requests.entry(*id).or_default())?;
         }
-        commands.send(requests)?;
+        commands.send(Some(requests))?;
         Ok(())
     }
 
@@ -517,7 +525,7 @@ impl CtpDataClient {
     fn set_bar_subscription(&self, types: &[BarType], subscribe: bool) -> Result<()> {
         ensure!(!types.is_empty(), "CTP bar subscription has no bar types");
         let commands = self.commands.as_ref().context("CTP MD is not started")?;
-        let mut requests = commands.borrow().clone();
+        let mut requests = commands.borrow().as_ref().context("CTP MD is shutting down")?.clone();
         for &bar_type in types {
             let id = bar_type.instrument_id();
             ensure!(
@@ -537,7 +545,7 @@ impl CtpDataClient {
             }
             requests.update_native_intent()?;
         }
-        commands.send(requests)?;
+        commands.send(Some(requests))?;
         Ok(())
     }
 }
@@ -635,8 +643,8 @@ impl DataClient for CtpDataClient {
         };
         self.egress_correlation = Some(egress.correlation());
         self.definitions = definitions.clone();
-        let (commands, requests) = watch::channel(SubscriptionSet::new());
-        let (busy, subscription_busy) = watch::channel(false);
+        let (commands, requests) = watch::channel(Some(SubscriptionSet::new()));
+        let (ack, shutdown_ack) = watch::channel(false);
         let connected = Arc::clone(&self.connected);
         let cancellation = self.tasks.cancellation_token();
         let config = self.config.clone();
@@ -653,7 +661,7 @@ impl DataClient for CtpDataClient {
                 &connected,
                 egress,
                 &mut status,
-                busy,
+                ack,
                 cancellation.cancelled(),
             )
             .await;
@@ -668,19 +676,17 @@ impl DataClient for CtpDataClient {
         }
         result?;
         self.commands = Some(commands);
-        self.subscription_busy = Some(subscription_busy);
+        self.shutdown_ack = Some(shutdown_ack);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> Result<()> {
         // Give a live subscription a chance to acknowledge cancellation before SDK Release.
-        if let (Some(commands), Some(busy)) = (&self.commands, &mut self.subscription_busy)
-            && commands.send(SubscriptionSet::new()).is_ok()
-            && time::timeout(Duration::from_secs(1), busy.wait_for(|active| !*active))
-                .await
-                .is_err()
+        if let (Some(commands), Some(ack)) = (&self.commands, &mut self.shutdown_ack)
+            && commands.send(None).is_ok()
+            && !matches!(time::timeout(Duration::from_secs(1), ack.wait_for(|confirmed| *confirmed)).await, Ok(Ok(_)))
         {
-            log::warn!("CTP MD shutdown unsubscribe acknowledgement timed out");
+            log::warn!("CTP MD shutdown unsubscribe was not confirmed");
         }
         self.begin_shutdown();
         self.drain().await
@@ -744,6 +750,7 @@ struct ActiveMarket<'a> {
     product: String,
     raw_type: DataType,
     desired: Subscriptions,
+    pending_admission: BTreeMap<u64, u64>,
     last_quote: Option<QuoteTick>,
     observation: MarketObservationState,
     streams: MarketStreams,
@@ -775,6 +782,7 @@ impl<'a> ActiveMarket<'a> {
             product,
             raw_type,
             desired: Subscriptions::default(),
+            pending_admission: BTreeMap::new(),
             last_quote: None,
             observation: MarketObservationState::default(),
             streams: MarketStreams::default(),
@@ -785,7 +793,13 @@ impl<'a> ActiveMarket<'a> {
         }
     }
 
-    fn configure(&mut self, desired: Subscriptions) {
+    fn configure(&mut self, desired: Subscriptions, queued_through: u64) {
+        let previous: std::collections::BTreeSet<_> = self.desired.consumer_instances().collect();
+        let current: std::collections::BTreeSet<_> = desired.consumer_instances().collect();
+        self.pending_admission.retain(|instance, _| current.contains(instance));
+        for instance in current.difference(&previous) {
+            self.pending_admission.insert(*instance, queued_through);
+        }
         if self.desired.quotes != desired.quotes {
             self.last_quote = None;
         }
@@ -825,6 +839,7 @@ impl<'a> ActiveMarket<'a> {
     }
 
     fn disconnected(&mut self, now: UnixNanos) {
+        self.pending_admission.clear();
         self.mark_unready();
         self.calendar_ready.update(false);
         self.observation.interrupt(CounterIssue::ContinuityLost);
@@ -856,14 +871,14 @@ impl<'a> ActiveMarket<'a> {
 #[expect(clippy::too_many_arguments)]
 async fn run_md(
     mut session: MdSession,
-    mut requests: watch::Receiver<SubscriptionSet>,
+    mut requests: watch::Receiver<Option<SubscriptionSet>>,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
     config: &CtpDataClientConfig,
     native_slot: &NativeFrontSlot,
     connected: &AtomicBool,
     mut egress: Egress,
     status: &mut FrontStatus,
-    busy: watch::Sender<bool>,
+    shutdown_ack: watch::Sender<bool>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let mut backoff = front_backoff()?;
@@ -886,17 +901,19 @@ async fn run_md(
             _ = &mut shutdown => Ok(()),
             result = run_md_session(
                 &mut session, &mut requests, &mut markets, config.connect_timeout,
-                &mut egress, &mut backoff, &busy,
+                &mut egress, &mut backoff, &shutdown_ack,
             ) => result,
         };
         connected.store(false, Ordering::Release);
         status.update(false);
-        busy.send_replace(false);
         let now = get_atomic_clock_realtime().get_time_ns();
         for market in markets.values_mut() {
             market.disconnected(now);
         }
         session.close().await?;
+        if requests.borrow().is_none() {
+            return Ok(());
+        }
         let Err(error) = result else { return Ok(()) };
         log::warn!("CTP MD session lost for {client_id}: {error:#}");
         loop {
@@ -904,6 +921,9 @@ async fn run_md(
                 biased;
                 _ = &mut shutdown => return Ok(()),
                 _ = time::sleep(backoff.next_duration()) => {}
+            }
+            if requests.borrow().is_none() {
+                return Ok(());
             }
             if !egress.ready() {
                 continue;
@@ -934,27 +954,33 @@ async fn run_md(
 #[expect(clippy::too_many_arguments)]
 async fn run_md_session(
     session: &mut MdSession,
-    requests: &mut watch::Receiver<SubscriptionSet>,
+    requests: &mut watch::Receiver<Option<SubscriptionSet>>,
     markets: &mut BTreeMap<String, ActiveMarket<'_>>,
     timeout: Duration,
     egress: &mut Egress,
     backoff: &mut ExponentialBackoff,
-    busy: &watch::Sender<bool>,
+    shutdown_ack: &watch::Sender<bool>,
 ) -> Result<()> {
     // MdSession owns the one in-flight native subscription and its reply.
     let mut configure = true;
+    let mut closing = false;
+    let mut callback_cursor = 0_u64;
     let mut bar_barrier = None;
     let stale_after = timeout.max(Duration::from_secs(5));
     loop {
         session.ensure_valid()?;
         if configure {
             let desired = requests.borrow_and_update();
+            closing = desired.is_none();
+            let queued_through = callback_cursor.checked_add(session.queued_callbacks() as u64)
+                .context("CTP callback cursor exhausted")?;
             for (symbol, market) in markets.iter_mut() {
                 market.configure(
-                    desired
-                        .get(&market.instrument.id)
+                    desired.as_ref()
+                        .and_then(|desired| desired.get(&market.instrument.id))
                         .cloned()
                         .unwrap_or_default(),
+                    queued_through,
                 );
                 if let Some(instance) = market.desired.native_instance {
                     session.subscribe(symbol, instance)?;
@@ -964,14 +990,10 @@ async fn run_md_session(
             }
             configure = false;
         }
-        let subscriptions_outstanding = !session.is_unsubscribed();
-        busy.send_if_modified(|busy| {
-            if *busy == subscriptions_outstanding {
-                return false;
-            }
-            *busy = subscriptions_outstanding;
-            true
-        });
+        if closing && session.is_unsubscribed() {
+            shutdown_ack.send_replace(true);
+            return Ok(());
+        }
 
         let bar_at = markets
             .values()
@@ -1037,10 +1059,12 @@ async fn run_md_session(
                 bar_barrier = None;
             }
             event = session.next_callback() => {
+                let event = event?;
+                callback_cursor = callback_cursor.checked_add(1).context("CTP callback cursor exhausted")?;
                 if let Some(remaining) = bar_barrier.as_mut() {
                     *remaining = remaining.saturating_sub(1);
                 }
-                match event? {
+                match event {
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
                         let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
                         if !subscribe || error_id != 0 {
@@ -1058,7 +1082,7 @@ async fn run_md_session(
                         if let Some(market) = markets.get_mut(&raw.sdk_instrument_id)
                             && market.desired.requires_market_data()
                         {
-                            if !market.process(raw, egress, stale_after)? {
+                            if !market.process(raw, egress, stale_after, callback_cursor)? {
                                 return Ok(());
                             }
                         }
@@ -1076,7 +1100,12 @@ impl ActiveMarket<'_> {
         input: RawMarketData,
         egress: &mut Egress,
         stale_after: Duration,
+        callback_cursor: u64,
     ) -> Result<bool> {
+        // A newly adopted consumer cannot claim callbacks already visible in
+        // the native FIFO. Continuous consumers still observe those callbacks.
+        self.pending_admission.retain(|_, boundary| callback_cursor <= *boundary);
+        let admitted = |instance: Option<u64>| instance.is_some_and(|id| !self.pending_admission.contains_key(&id));
         let instrument = &self.instrument;
         let wall = get_atomic_clock_realtime().get_time_ns();
         let queue_age = Duration::from_nanos(wall.as_u64().saturating_sub(input.ts_init.as_u64()));
@@ -1099,7 +1128,7 @@ impl ActiveMarket<'_> {
             }
         };
         let timed = TimedSnapshot::new(&raw, instrument.id);
-        if self.desired.raw_market_data.is_some() {
+        if admitted(self.desired.raw_market_data) {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
             let custom = input.into_tick(instrument.id, timestamp);
             let event = CustomData::new(Arc::new(custom), self.raw_type.clone());
@@ -1153,11 +1182,11 @@ impl ActiveMarket<'_> {
         }
         // Normalize the complete source book once, then project the requested
         // views. A malformed deeper level cannot silently become a new best.
-        if self.desired.quotes.is_some() || self.desired.book_depth.is_some() || self.desired.book_deltas.is_some() {
+        if admitted(self.desired.quotes) || admitted(self.desired.book_depth.map(|book| book.instance)) || admitted(self.desired.book_deltas.map(|book| book.instance)) {
             match ValidatedBook::new(&snapshot, instrument) {
                 Ok(book) => {
                     // Quote precedes TradeTick, preserving existing publication order.
-                    if self.desired.quotes.is_some() {
+                    if admitted(self.desired.quotes) {
                         match book.quote(&snapshot, instrument) {
                             Ok(Some(quote)) if accept_quote(&mut self.last_quote, &quote) => {
                                 if !egress.publish(quote.into())? {
@@ -1169,7 +1198,7 @@ impl ActiveMarket<'_> {
                             Err(error) => log::debug!("Skipped invalid CTP quote: {error:#}"),
                         }
                     }
-                    if let Some(subscription) = self.desired.book_depth {
+                    if let Some(subscription) = self.desired.book_depth.filter(|book| admitted(Some(book.instance))) {
                         match book.depth(&snapshot, instrument, subscription.depth) {
                             Ok(book) if books.accept(&book) => {
                                 if !egress.publish(book.into())? {
@@ -1183,7 +1212,7 @@ impl ActiveMarket<'_> {
                             }
                         }
                     }
-                    if let Some(subscription) = self.desired.book_deltas {
+                    if let Some(subscription) = self.desired.book_deltas.filter(|book| admitted(Some(book.instance))) {
                         match book.depth(&snapshot, instrument, subscription.depth) {
                             Ok(book) => {
                                 if let Some(deltas) = book_deltas.deltas(&book)
@@ -1209,7 +1238,7 @@ impl ActiveMarket<'_> {
                 }
             }
         }
-        if self.desired.trade_ticks.is_some() {
+        if admitted(self.desired.trade_ticks) {
             let tick = match observed {
                 Some(observed) => trade_ticks.consume(
                     &snapshot, observed, auction, instrument, self.calendar.is_some(),
@@ -1231,9 +1260,13 @@ impl ActiveMarket<'_> {
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
                     let mut covered = observation.is_some();
-                    for (_, series) in bars.values_mut() {
-                        let admitted = series.admit_source(observed, observation);
-                        if let Some(observation) = admitted
+                    for (subscription, series) in bars.values_mut() {
+                        if !admitted(Some(subscription.instance)) {
+                            covered = false;
+                            continue;
+                        }
+                        let accepted = series.admit_source(observed, observation);
+                        if let Some(observation) = accepted
                             && let Some(plan) = bar_observations.plan()
                         {
                             if let Err(error) = series.ingest_planned(
@@ -3145,6 +3178,47 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn queued_callback_boundary_applies_only_to_new_consumer_instances() {
+        let instrument = instrument();
+        let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
+        let mut market = ActiveMarket::new(instrument, &status, None);
+        let mut desired = Subscriptions::default();
+        desired.set_quotes(true).unwrap();
+        let quote = desired.quotes.unwrap();
+        market.configure(desired.clone(), 10);
+        assert_eq!(market.pending_admission.get(&quote), Some(&10));
+        market.pending_admission.retain(|_, boundary| 11 <= *boundary);
+        assert!(!market.pending_admission.contains_key(&quote));
+
+        desired.set_trades(true).unwrap();
+        let trade = desired.trade_ticks.unwrap();
+        market.configure(desired.clone(), 20);
+        assert_eq!(market.pending_admission.get(&trade), Some(&20));
+        assert!(!market.pending_admission.contains_key(&quote));
+        market.pending_admission.retain(|_, boundary| 20 <= *boundary);
+        assert!(market.pending_admission.contains_key(&trade));
+        market.pending_admission.retain(|_, boundary| 21 <= *boundary);
+        assert!(!market.pending_admission.contains_key(&trade));
+        desired.set_trades(false).unwrap();
+        desired.set_trades(true).unwrap();
+        market.configure(desired.clone(), 25);
+        assert!(!market.pending_admission.contains_key(&trade));
+        assert_eq!(market.pending_admission.get(&desired.trade_ticks.unwrap()), Some(&25));
+    }
+
+    #[tokio::test]
+    async fn shutdown_confirmation_cannot_be_satisfied_by_the_initial_state() {
+        let (commands, mut requests) = watch::channel(Some(SubscriptionSet::new()));
+        let (ack, mut confirmed) = watch::channel(false);
+        commands.send(None).unwrap();
+        assert!(!*confirmed.borrow());
+        requests.changed().await.unwrap();
+        assert!(requests.borrow_and_update().is_none());
+        ack.send_replace(true);
+        assert!(*confirmed.wait_for(|done| *done).await.unwrap());
+    }
+
+    #[test]
     fn coalesced_consumer_changes_keep_instances_and_native_demand_distinct() {
         let mut requests = Subscriptions::default();
         requests.set_quotes(true).unwrap();
@@ -3217,10 +3291,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let cache = CacheView::new(Rc::new(RefCell::new(nautilus_common::cache::Cache::default())));
         let mut client = CtpDataClient::new(client_id, cache, config, clock.clone()).unwrap();
         let (commands, receiver) =
-            watch::channel(SubscriptionSet::from([(id, Subscriptions::default())]));
+            watch::channel(Some(SubscriptionSet::from([(id, Subscriptions::default())])));
         client.commands = Some(commands);
         client.definitions.insert(id, instrument());
-        let reader = || receiver.borrow();
+        let reader = || receiver.borrow().as_ref().unwrap().clone();
 
         let short = test_bar_type(id, "3-MINUTE");
         let long = test_bar_type(id, "1-HOUR");
