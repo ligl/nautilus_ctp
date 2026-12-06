@@ -2,10 +2,7 @@
 
 mod history;
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::atomic::Ordering,
-};
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime, Time};
@@ -52,7 +49,7 @@ pub(super) fn build_mass_status(
         venue == Venue::from("CTP") && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity"
     );
-    ensure_current(&coverage)?;
+    coverage.ensure_current()?;
     let day = ensure_single_trading_day(&coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
     let archive = settled_history
@@ -192,7 +189,7 @@ pub(super) fn build_mass_status(
     }
 
     let position_reports = position_reports(&coverage, &changes, cache, account, observed)?;
-    ensure_current(&coverage)?;
+    coverage.ensure_current()?;
     order_reports.extend(archive.orders);
     fill_reports.extend(archive.fills);
     order_reports.sort_by_key(|order| (order.ts_accepted, order.venue_order_id));
@@ -414,18 +411,6 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
     Ok(())
 }
 
-fn ensure_current(coverage: &ExecutionCoverage) -> Result<()> {
-    ensure!(
-        coverage.session_valid.is_valid(),
-        "CTP Trader disconnected before reconciliation"
-    );
-    ensure!(
-        !coverage.private_update.load(Ordering::Acquire),
-        "CTP private execution state changed before reconciliation"
-    );
-    Ok(())
-}
-
 fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<Option<&str>> {
     let mut days = coverage
         .login_trading_day
@@ -452,7 +437,7 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<Option<&str
 }
 
 pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
-    ensure_current(coverage)?;
+    coverage.ensure_current()?;
     let positions = coverage
         .positions
         .iter()
@@ -717,12 +702,11 @@ fn position_reports(
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use std::sync::{Arc, atomic::AtomicBool};
 
     use super::*;
     use crate::{
         common::parse::{CtpInstrument, parse_future},
-        ctp_api::{PositionSnapshot, TradeSnapshot, NativeSessionValidity},
+        ctp_api::{PositionSnapshot, TradeSnapshot, TraderHealth},
     };
 
     fn snapshot(
@@ -733,9 +717,10 @@ mod tests {
         offset: Offset,
     ) -> ExecutionCoverage {
         let price = Decimal::from(3179);
-        ExecutionCoverage {
-            login_trading_day: Some(day.into()),
-            orders: vec![OrderSnapshot {
+        ExecutionCoverage::for_test(
+            Some(day.into()),
+            vec![],
+            vec![OrderSnapshot {
                 exchange: Ok(CtpExchange::Shfe),
                 instrument: "hc2701".into(),
                 system_id: row.into(),
@@ -752,7 +737,7 @@ mod tests {
                 cancel_time: String::new(),
                 trading_day: day.into(),
             }],
-            trades: vec![TradeSnapshot {
+            vec![TradeSnapshot {
                 exchange: Ok(CtpExchange::Shfe),
                 instrument: "hc2701".into(),
                 system_id: row.into(),
@@ -766,10 +751,8 @@ mod tests {
                 time: "21:00:48".into(),
                 trading_day: day.into(),
             }],
-            positions: vec![],
-            private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
-        }
+            TraderHealth::for_test(),
+        )
     }
 
     fn fixture() -> (Cache, InstrumentId, AccountId, Vec<CtpSettledTradeFee>) {
@@ -910,14 +893,13 @@ mod tests {
                 .verify(current(), &fees, Some(&archive))
                 .is_ok()
         );
-        let empty_day = || ExecutionCoverage {
-            login_trading_day: Some("20261202".into()),
-            orders: Vec::new(),
-            trades: Vec::new(),
-            positions: Vec::new(),
-            private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
-        };
+        let empty_day = || ExecutionCoverage::for_test(
+            Some("20261202".into()),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            TraderHealth::for_test(),
+        );
         let mut flat_archive = CtpSettledExecutionHistory {
             for_trading_day: "20261202".into(),
             report,
@@ -1053,17 +1035,16 @@ mod tests {
 
     #[rstest]
     fn a_completed_query_cannot_be_applied_after_its_session_is_invalidated() {
-        let session_valid = Arc::new(NativeSessionValidity::valid_for_test());
-        let coverage = ExecutionCoverage {
-            login_trading_day: None,
-            positions: Vec::new(),
-            orders: Vec::new(),
-            trades: Vec::new(),
-            private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::clone(&session_valid),
-        };
+        let health = TraderHealth::for_test();
+        let coverage = ExecutionCoverage::for_test(
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            health.clone(),
+        );
         assert!(ensure_order_only(&coverage).is_ok());
-        session_valid.invalidate();
+        health.invalidate_for_test();
         assert!(ensure_order_only(&coverage).is_err());
     }
 }

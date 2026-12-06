@@ -431,7 +431,7 @@ mod tests {
         common::enums::CtpExchange,
         common::parse::{CtpInstrument, parse_future},
         config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig},
-        ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState, NativeSessionValidity},
+        ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState},
     };
 
     #[rstest]
@@ -553,10 +553,7 @@ mod tests {
         let (queries, mut requests) = mpsc::channel(1);
         client.coverage_requests = Some(queries);
         client.generation.store(1, Ordering::Release);
-        *client.health.lock().unwrap() = Some(TraderHealth {
-            private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
-        });
+        *client.health.lock().unwrap() = Some(TraderHealth::for_test());
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
             let reply = requests.recv().await.unwrap();
             let orders = (0..rows)
@@ -581,14 +578,13 @@ mod tests {
             assert!(
                 reply
                     .response
-                    .send(Ok(ExecutionCoverage {
-                        login_trading_day: Some("20261116".into()),
-                        positions: Vec::new(),
+                    .send(Ok(ExecutionCoverage::for_test(
+                        Some("20261116".into()),
+                        Vec::new(),
                         orders,
-                        trades: Vec::new(),
-                        private_update: Arc::new(AtomicBool::new(false)),
-                        session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
-                    }))
+                        Vec::new(),
+                        TraderHealth::for_test(),
+                    )))
                     .is_ok()
             );
         });
@@ -620,9 +616,7 @@ mod tests {
         assert!(report.position_reports().is_empty());
         let callback_health = client.health.lock().unwrap().clone().unwrap();
         assert!(client.is_connected());
-        callback_health
-            .private_update
-            .store(true, Ordering::Release);
+        callback_health.mark_private_update_for_test();
         assert!(!client.is_connected());
         assert!(client.get_account().is_none());
         assert!(client.generate_mass_status(None).await.is_err());

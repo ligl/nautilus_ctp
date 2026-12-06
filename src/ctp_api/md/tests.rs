@@ -1,0 +1,85 @@
+use super::*;
+use super::callback::{quote_exchange, raw_snapshot};
+use super::super::protocol::put;
+
+#[tokio::test]
+async fn md_login_requires_matching_identity_and_current_native_session() {
+    let (sink, mut events) = callback_queue(4);
+    let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sink.overflow)));
+    let mut callbacks = Callbacks {
+        events: sink,
+        capture_raw: Arc::new(RwLock::new(BTreeMap::new())),
+        validity: Arc::clone(&validity),
+    };
+    let pending = PendingLogin {
+        request_id: 1,
+        broker_id: "9999".into(),
+        user_id: "test".into(),
+    };
+    callbacks.on_front_connected();
+    assert!(matches!(events.next().await.unwrap(), Event::Md(MdEvent::Connected)));
+    let mut row = CThostFtdcRspUserLoginField::default();
+    put(&mut row.BrokerID, "9999", "BrokerID").unwrap();
+    put(&mut row.UserID, "test", "UserID").unwrap();
+    put(&mut row.TradingDay, "20261207", "TradingDay").unwrap();
+    callbacks.on_rsp_user_login(Some(&row), None, 1, true);
+    let Event::Login(response, login) = events.next().await.unwrap() else {
+        panic!("Expected owned MD login reply");
+    };
+    assert!(pending.matches(response));
+    assert!(!pending.matches(Response { request_id: 2, ..response }));
+    assert_eq!(
+        pending.matches(Response { request_id: 0, ..response }),
+        cfg!(feature = "ctp-v6_7_13")
+    );
+    let mut login = pending.complete(response, login).unwrap().unwrap();
+    assert_eq!(login.trading_day, "20261207");
+    assert!(!validity.is_valid());
+    login.trading_day.clear();
+    pending.validate(&login).unwrap();
+    login.trading_day = "20260230".into();
+    assert!(pending.validate(&login).is_err());
+    login.trading_day.clear();
+    login.broker_id = "wrong".into();
+    assert!(pending.validate(&login).is_err());
+    assert!(pending.complete(response, None).is_err());
+    assert!(pending.complete(Response { error_id: 7, ..response }, None).is_err());
+
+    callbacks.on_front_disconnected(4097);
+    assert!(validity.confirm_login().is_err());
+    assert!(!validity.is_valid());
+}
+
+#[rstest::rstest]
+fn distinguishes_a_missing_exchange_from_an_unknown_code() {
+    assert_eq!(quote_exchange(&[0; 5]).unwrap(), None);
+    assert_eq!(
+        quote_exchange(&[68, 67, 69, 0]).unwrap(),
+        Some(CtpExchange::Dce)
+    );
+    assert!(quote_exchange(&[88, 0]).is_err());
+}
+
+#[test]
+fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
+    let sdk = CThostFtdcDepthMarketDataField {
+        LastPrice: f64::MAX,
+        PreClosePrice: f64::NAN,
+        BidPrice4: 1.234_567_890_123_456_7,
+        BidVolume4: 7,
+        ..Default::default()
+    };
+    let id = "rb2701.SHFE".parse().unwrap();
+    let raw = raw_snapshot(&sdk, id, 100.into());
+    assert_eq!(raw.last_price, Some(f64::MAX));
+    assert_eq!(raw.prev_close_price, None);
+    assert_eq!(raw.bids[3].price, Some(sdk.BidPrice4));
+    assert_eq!(raw.bids[3].volume, 7);
+    assert_eq!(raw.exchange_timestamp, None);
+    let json = serde_json::to_string(&raw).unwrap();
+    assert_eq!(serde_json::from_str::<CtpTick>(&json).unwrap(), raw);
+    assert_ne!(
+        CtpTick::data_type(id),
+        CtpTick::data_type("bu2701.SHFE".parse().unwrap()),
+    );
+}

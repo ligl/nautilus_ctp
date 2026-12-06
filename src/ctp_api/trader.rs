@@ -1,5 +1,7 @@
-//! Read-only Trader sessions for bootstrap queries.
+//! Native Trader session, authentication, account binding and read-only queries.
 
+mod callback;
+mod query;
 mod snapshot;
 
 use std::{
@@ -17,9 +19,14 @@ use nautilus_common::live::dst::time;
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
+use self::{
+    callback::Callbacks,
+    query::{QueryPacing, next_event},
+};
 use super::{
-    CallbackSink, CallbackStream, NativeFront, NativeFrontSlot, NativeSessionValidity, Response, callback_queue, check_send,
-    keep_sdk_loaded, put, sdk_decimal, sdk_path, text, user_login,
+    callback::{CallbackStream, callback_queue},
+    native::{NativeFront, NativeFrontSlot, NativeSessionValidity, keep_sdk_loaded, sdk_path},
+    protocol::{Response, check_send, put, text, user_login},
 };
 use crate::{
     common::{
@@ -36,10 +43,6 @@ pub(crate) use snapshot::{
 
 const AUTHENTICATE_ID: i32 = 1;
 const LOGIN_ID: i32 = 2;
-const FIRST_QUERY_ID: i32 = 3;
-const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
-const QUERY_FLOW_CONTROL_RETRIES: usize = 1;
-
 pub(crate) struct AccountSnapshot {
     pub currency_id: String,
     pub balance: Option<Decimal>,
@@ -200,197 +203,33 @@ enum Event {
     Error(Response),
 }
 
-struct Callbacks {
-    events: CallbackSink<Event>,
-    private_update: Arc<AtomicBool>,
-    session_valid: Arc<NativeSessionValidity>,
-}
-
-impl TraderSpi for Callbacks {
-    fn on_front_connected(&mut self) {
-        self.session_valid.front_connected();
-        self.events.emit(Event::Connected);
-    }
-
-    fn on_front_disconnected(&mut self, reason: i32) {
-        self.session_valid.invalidate();
-        self.events.emit(Event::Disconnected(reason));
-    }
-
-    fn on_rsp_authenticate(
-        &mut self,
-        row: Option<&CThostFtdcRspAuthenticateField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        self.events.emit(Event::Authentication(
-            Response::new(info, id, last),
-            row.map(|row| AuthenticationReply {
-                broker_id: text(&row.BrokerID),
-                user_id: text(&row.UserID),
-                app_id: text(&row.AppID),
-            }),
-        ));
-    }
-
-    fn on_rsp_user_login(
-        &mut self,
-        login: Option<&CThostFtdcRspUserLoginField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        self.events.emit(Event::Login(
-            Response::new(info, id, last),
-            login.map(|row| TraderLogin {
-                broker_id: text(&row.BrokerID),
-                user_id: text(&row.UserID),
-                trading_day: text(&row.TradingDay),
-                front_id: row.FrontID,
-                session_id: row.SessionID,
-                max_order_ref: text(&row.MaxOrderRef),
-            }),
-        ));
-    }
-
-    fn on_rsp_qry_instrument(
-        &mut self,
-        row: Option<&CThostFtdcInstrumentField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        let definition = row.map(|row| {
-            Ok(InstrumentDefinition {
-                instrument_id: text(&row.InstrumentID),
-                exchange: text(&row.ExchangeID).parse()?,
-                product_id: text(&row.ProductID),
-                product_class: row.ProductClass,
-                open_date: text(&row.OpenDate),
-                expire_date: text(&row.ExpireDate),
-                volume_multiple: row.VolumeMultiple,
-                price_tick: sdk_decimal(row.PriceTick),
-            })
-        });
-        self.events
-            .emit(Event::Instrument(Response::new(info, id, last), definition));
-    }
-
-    fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
-        self.events
-            .emit(Event::Error(Response::new(info, id, last)));
-    }
-
-    fn on_rsp_qry_trading_account(
-        &mut self,
-        row: Option<&CThostFtdcTradingAccountField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        let account = row.map(|row| AccountReply {
-            broker_id: text(&row.BrokerID),
-            account_id: text(&row.AccountID),
-            trading_day: text(&row.TradingDay),
-            snapshot: AccountSnapshot {
-                currency_id: text(&row.CurrencyID),
-                balance: sdk_decimal(row.Balance),
-                available: sdk_decimal(row.Available),
-                position_profit: sdk_decimal(row.PositionProfit),
-            },
-        });
-        self.events
-            .emit(Event::Account(Response::new(info, id, last), account));
-    }
-
-    fn on_rsp_qry_investor_position(
-        &mut self,
-        row: Option<&CThostFtdcInvestorPositionField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        self.events.emit(Event::Position(
-            Response::new(info, id, last),
-            row.map(|row| InvestorRow::new(
-                &row.BrokerID,
-                &row.InvestorID,
-                &row.InvestUnitID,
-                PositionSnapshot::from(row),
-            )),
-        ));
-    }
-
-    fn on_rsp_qry_order(
-        &mut self,
-        row: Option<&CThostFtdcOrderField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        self.events.emit(Event::Order(
-            Response::new(info, id, last),
-            row.map(|row| {
-                let mut scoped = InvestorRow::new(
-                    &row.BrokerID,
-                    &row.InvestorID,
-                    &row.InvestUnitID,
-                    OrderSnapshot::from(row),
-                );
-                scoped.account_id = Some(text(&row.AccountID));
-                scoped.currency_id = Some(text(&row.CurrencyID));
-                scoped
-            }),
-        ));
-    }
-
-    fn on_rsp_qry_trade(
-        &mut self,
-        row: Option<&CThostFtdcTradeField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        self.events.emit(Event::Trade(
-            Response::new(info, id, last),
-            row.map(|row| InvestorRow::new(
-                &row.BrokerID,
-                &row.InvestorID,
-                &row.InvestUnitID,
-                TradeSnapshot::from(row),
-            )),
-        ));
-    }
-
-    fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
-        if row.is_some() {
-            self.events.release.mark_callback();
-            if !self.private_update.swap(true, Ordering::AcqRel) {
-                self.events.emit(Event::PrivateUpdate);
-            }
-        }
-    }
-
-    fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
-        if row.is_some() {
-            self.events.release.mark_callback();
-            if !self.private_update.swap(true, Ordering::AcqRel) {
-                self.events.emit(Event::PrivateUpdate);
-            }
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
-    pub(crate) private_update: Arc<AtomicBool>,
-    pub(crate) session_valid: Arc<NativeSessionValidity>,
+    private_update: Arc<AtomicBool>,
+    session_valid: Arc<NativeSessionValidity>,
 }
 
 impl TraderHealth {
     pub(crate) fn is_current(&self) -> bool {
         self.session_valid.is_valid() && !self.private_update.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            private_update: Arc::new(AtomicBool::new(false)),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_for_test(&self) {
+        self.session_valid.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_private_update_for_test(&self) {
+        self.private_update.store(true, Ordering::Release);
     }
 }
 
@@ -583,7 +422,8 @@ impl TraderSession {
         Ok(definition)
     }
 
-    pub(crate) async fn account(
+    /// Query the funds account and bind subsequent investor-scoped requests.
+    pub(crate) async fn bind_account(
         &mut self,
         investor_id: &str,
         native_account_id: &str,
@@ -663,8 +503,7 @@ impl TraderSession {
                 positions,
                 orders,
                 trades,
-                private_update: Arc::clone(&self.private_update),
-                session_valid: Arc::clone(&self.session_valid),
+                health: self.health(),
             })
         })
         .await
@@ -752,7 +591,8 @@ impl TraderSession {
         }
     }
 
-    pub(crate) async fn wait_for_disconnect(&mut self, watch_private_updates: bool) -> Result<()> {
+    /// Fail when the transport changes, or when monitored private state changes.
+    pub(crate) async fn wait_for_invalidation(&mut self, watch_private_updates: bool) -> Result<()> {
         ensure!(
             !watch_private_updates || self.health().is_current(),
             "CTP Trader account snapshot is stale"
@@ -765,71 +605,6 @@ impl TraderSession {
                 }
                 _ => {}
             }
-        }
-    }
-}
-
-async fn next_event(events: &mut CallbackStream<Event>, request_id: i32) -> Result<Event> {
-    loop {
-        match events.next().await? {
-            Event::Disconnected(reason) => bail!("CTP Trader disconnected ({reason})"),
-            Event::Connected if request_id != 0 => {
-                bail!("CTP Trader connection changed during a request");
-            }
-            Event::Error(response)
-                if response.request_id == request_id || response.request_id == 0 =>
-            {
-                response.check("Trader")?;
-            }
-            Event::Error(_) => {}
-            event => return Ok(event),
-        }
-    }
-}
-
-/// Minimum spacing between SDK query attempts on one serialized Trader session.
-struct QueryPacing {
-    next_id: i32,
-    next_at: time::Instant,
-}
-
-impl QueryPacing {
-    fn new() -> Self {
-        Self {
-            next_id: FIRST_QUERY_ID,
-            next_at: time::Instant::now(),
-        }
-    }
-
-    async fn send(
-        &mut self,
-        events: &mut CallbackStream<Event>,
-        operation: &str,
-        mut submit: impl FnMut(i32) -> i32,
-    ) -> Result<i32> {
-        let mut retries = QUERY_FLOW_CONTROL_RETRIES;
-        loop {
-            let id = self.next_id;
-            loop {
-                tokio::select! {
-                    biased;
-                    event = next_event(events, id) => { event?; }
-                    () = time::sleep_until(self.next_at) => break,
-                }
-            }
-            self.next_id = id
-                .checked_add(1)
-                .context("CTP Trader request IDs exhausted")?;
-            self.next_at = time::Instant::now() + QUERY_INTERVAL;
-            let code = submit(id);
-            log::debug!("CTP Trader {operation} request {id} returned {code}");
-            // Only immediate flow-control responses indicate an attempt was not queued.
-            if matches!(code, -2 | -3) && retries > 0 {
-                retries -= 1;
-                continue;
-            }
-            check_send(code, operation)?;
-            return Ok(id);
         }
     }
 }
@@ -892,341 +667,4 @@ pub(crate) async fn query_instruments(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn funds_and_investor_rows_require_the_explicit_native_binding() {
-        let (sink, mut events) = callback_queue(4);
-        let mut callbacks = Callbacks {
-            events: sink,
-            private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
-        };
-        let login = TraderLogin {
-            broker_id: "9999".into(),
-            user_id: "login".into(),
-            trading_day: "20261207".into(),
-            front_id: 1,
-            session_id: 2,
-            max_order_ref: "3".into(),
-        };
-        let binding = AccountBinding {
-            investor_id: "investor".into(),
-            account_id: "funds".into(),
-        };
-        let mut raw = CThostFtdcTradingAccountField::default();
-        put(&mut raw.BrokerID, "9999", "BrokerID").unwrap();
-        put(&mut raw.AccountID, "funds", "AccountID").unwrap();
-        put(&mut raw.TradingDay, "20261207", "TradingDay").unwrap();
-        put(&mut raw.CurrencyID, "CNY", "CurrencyID").unwrap();
-        callbacks.on_rsp_qry_trading_account(Some(&raw), None, 3, true);
-        let Event::Account(response, Some(mut account)) = events.next().await.unwrap() else {
-            panic!("Expected owned account reply");
-        };
-        assert!(response.last);
-        account.validate(&login, &binding.account_id).unwrap();
-        assert!(account.validate(&login, &login.user_id).is_err());
-        account.trading_day = "20261208".into();
-        assert!(account.validate(&login, &binding.account_id).is_err());
-        account.trading_day = login.trading_day.clone();
-        account.broker_id = "other".into();
-        assert!(account.validate(&login, &binding.account_id).is_err());
-        account.broker_id = login.broker_id.clone();
-        account.snapshot.currency_id = "USD".into();
-        assert!(account.validate(&login, &binding.account_id).is_err());
-
-        let mut raw_order = CThostFtdcOrderField::default();
-        put(&mut raw_order.BrokerID, "9999", "BrokerID").unwrap();
-        put(&mut raw_order.InvestorID, "investor", "InvestorID").unwrap();
-        put(&mut raw_order.AccountID, "funds", "AccountID").unwrap();
-        put(&mut raw_order.CurrencyID, "CNY", "CurrencyID").unwrap();
-        callbacks.on_rsp_qry_order(Some(&raw_order), None, 4, true);
-        let Event::Order(_, Some(mut order)) = events.next().await.unwrap() else {
-            panic!("Expected scoped order reply");
-        };
-        order.validate(&login, &binding).unwrap();
-        order.investor_id = login.user_id.clone();
-        assert!(order.validate(&login, &binding).is_err());
-        order.investor_id = binding.investor_id.clone();
-        order.account_id = Some("wrong".into());
-        assert!(order.validate(&login, &binding).is_err());
-        order.account_id = Some(binding.account_id.clone());
-        order.invest_unit_id = "unit".into();
-        assert!(order.validate(&login, &binding).is_err());
-
-        let mut raw_position = CThostFtdcInvestorPositionField::default();
-        put(&mut raw_position.BrokerID, "9999", "BrokerID").unwrap();
-        put(&mut raw_position.InvestorID, "investor", "InvestorID").unwrap();
-        callbacks.on_rsp_qry_investor_position(Some(&raw_position), None, 5, true);
-        let Event::Position(_, Some(position)) = events.next().await.unwrap() else {
-            panic!("Expected scoped position reply");
-        };
-        position.validate(&login, &binding).unwrap();
-
-        let mut raw_trade = CThostFtdcTradeField::default();
-        put(&mut raw_trade.BrokerID, "9999", "BrokerID").unwrap();
-        put(&mut raw_trade.InvestorID, "other", "InvestorID").unwrap();
-        callbacks.on_rsp_qry_trade(Some(&raw_trade), None, 6, true);
-        let Event::Trade(_, Some(trade)) = events.next().await.unwrap() else {
-            panic!("Expected scoped trade reply");
-        };
-        assert!(trade.validate(&login, &binding).is_err());
-    }
-
-    #[test]
-    fn trader_handle_is_valid_only_after_login_and_cannot_be_revived() {
-        let overflow = Arc::new(AtomicBool::new(false));
-        let state = NativeSessionValidity::new(Arc::clone(&overflow));
-        assert!(!state.is_valid());
-        assert!(state.confirm_login().is_err());
-        state.front_connected();
-        assert!(!state.is_valid());
-        state.confirm_login().unwrap();
-        assert!(state.is_valid());
-        state.invalidate();
-        state.front_connected();
-        assert!(state.confirm_login().is_err());
-        assert!(!state.is_valid());
-
-        let state = NativeSessionValidity::new(Arc::clone(&overflow));
-        state.front_connected();
-        state.invalidate();
-        assert!(state.confirm_login().is_err());
-        assert!(!state.is_valid());
-
-        let state = NativeSessionValidity::new(Arc::clone(&overflow));
-        state.front_connected();
-        state.front_connected();
-        assert!(state.confirm_login().is_err());
-
-        let state = NativeSessionValidity::new(Arc::clone(&overflow));
-        state.front_connected();
-        state.confirm_login().unwrap();
-        overflow.store(true, Ordering::Release);
-        assert!(!state.is_valid());
-    }
-
-    #[tokio::test]
-    async fn trader_callbacks_preserve_authentication_and_login_facts() {
-        use crate::config::CtpAuthentication;
-
-        let (sink, mut events) = callback_queue(4);
-        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sink.overflow)));
-        let mut callbacks = Callbacks {
-            events: sink,
-            private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::clone(&validity),
-        };
-        let config = CtpTraderConfig {
-            front: CtpFrontConfig {
-                library: "unused".into(),
-                address: "tcp://127.0.0.1:1".into(),
-                production_mode: false,
-            },
-            credentials: CtpCredentials {
-                broker_id: "9999".into(),
-                user_id: "test".into(),
-                password: "test".into(),
-            },
-            authentication: Some(CtpAuthentication {
-                app_id: "test_app".into(),
-                auth_code: "test".into(),
-            }),
-        };
-        callbacks.on_front_connected();
-        assert!(matches!(events.next().await.unwrap(), Event::Connected));
-
-        let mut raw_auth = CThostFtdcRspAuthenticateField::default();
-        put(&mut raw_auth.BrokerID, "9999", "BrokerID").unwrap();
-        put(&mut raw_auth.UserID, "test", "UserID").unwrap();
-        put(&mut raw_auth.AppID, "test_app", "AppID").unwrap();
-        callbacks.on_rsp_authenticate(Some(&raw_auth), None, AUTHENTICATE_ID, true);
-        let Event::Authentication(response, Some(mut auth)) = events.next().await.unwrap() else {
-            panic!("Expected owned authentication reply");
-        };
-        assert_eq!(response.request_id, AUTHENTICATE_ID);
-        assert!(response.last);
-        auth.validate(&config).unwrap();
-        auth.app_id = "other".into();
-        assert!(auth.validate(&config).is_err());
-
-        let mut raw_login = CThostFtdcRspUserLoginField::default();
-        put(&mut raw_login.BrokerID, "9999", "BrokerID").unwrap();
-        put(&mut raw_login.UserID, "test", "UserID").unwrap();
-        put(&mut raw_login.TradingDay, "20261207", "TradingDay").unwrap();
-        put(&mut raw_login.MaxOrderRef, "123", "MaxOrderRef").unwrap();
-        raw_login.FrontID = 7;
-        raw_login.SessionID = 42;
-        callbacks.on_rsp_user_login(Some(&raw_login), None, LOGIN_ID, true);
-        let Event::Login(response, Some(mut login)) = events.next().await.unwrap() else {
-            panic!("Expected owned login reply");
-        };
-        assert_eq!(response.request_id, LOGIN_ID);
-        assert!(response.last);
-        login.validate(&config.credentials).unwrap();
-        assert_eq!((login.front_id, login.session_id), (7, 42));
-        assert_eq!(login.max_order_ref, "123");
-        assert!(!validity.is_valid());
-
-        login.trading_day = "20260230".into();
-        assert!(login.validate(&config.credentials).is_err());
-        login.trading_day = "20261207".into();
-        login.user_id = "other".into();
-        assert!(login.validate(&config.credentials).is_err());
-
-        callbacks.on_front_disconnected(4097);
-        assert!(validity.confirm_login().is_err());
-        assert!(!validity.is_valid());
-    }
-
-    #[rstest::rstest]
-    #[case(-2)]
-    #[case(-3)]
-    #[tokio::test(start_paused = true)]
-    async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_control: i32) {
-        let (_sink, mut events) = callback_queue(2);
-        let mut pacing = QueryPacing::new();
-        let started = time::Instant::now();
-
-        let initial = pacing
-            .send(&mut events, "account query", |id| {
-                assert_eq!(id, FIRST_QUERY_ID);
-                assert_eq!(time::Instant::now(), started);
-                0
-            })
-            .await
-            .unwrap();
-        assert_eq!(initial, FIRST_QUERY_ID);
-
-        let mut attempts = Vec::new();
-        let accepted = pacing
-            .send(&mut events, "position query", |id| {
-                attempts.push((id, started.elapsed()));
-                if attempts.len() == 1 { flow_control } else { 0 }
-            })
-            .await
-            .unwrap();
-        assert_eq!(accepted, FIRST_QUERY_ID + 2);
-        assert_eq!(
-            attempts,
-            [
-                (FIRST_QUERY_ID + 1, QUERY_INTERVAL),
-                (FIRST_QUERY_ID + 2, QUERY_INTERVAL * 2),
-            ]
-        );
-    }
-
-    #[rstest::rstest]
-    #[case(-3, 2)]
-    #[case(-1, 1)]
-    #[tokio::test(start_paused = true)]
-    async fn query_retry_is_bounded_and_excludes_other_errors(
-        #[case] code: i32,
-        #[case] expected: u32,
-    ) {
-        let (_sink, mut events) = callback_queue(2);
-        let mut pacing = QueryPacing::new();
-        let mut sent = 0;
-        let result = pacing
-            .send(&mut events, "trade query", |_| {
-                sent += 1;
-                code
-            })
-            .await;
-        assert_eq!(sent, expected);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!("CTP trade query returned {code}")
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_disconnect_during_flow_control_wait_prevents_resend() {
-        let (sink, mut events) = callback_queue(2);
-        let mut pacing = QueryPacing::new();
-        let mut sent = 0;
-        let result = pacing
-            .send(&mut events, "order query", |_| {
-                sent += 1;
-                sink.emit(Event::Disconnected(4097));
-                -3
-            })
-            .await;
-        assert_eq!(sent, 1);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "CTP Trader disconnected (4097)"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn query_timeout_cancels_the_scheduled_resend() {
-        let (_sink, mut events) = callback_queue(2);
-        let mut pacing = QueryPacing::new();
-        let mut sent = 0;
-        let result = time::timeout(
-            QUERY_INTERVAL / 2,
-            pacing.send(&mut events, "order query", |_| {
-                sent += 1;
-                -3
-            }),
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(sent, 1);
-    }
-
-    #[tokio::test]
-    async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates() {
-        let (sink, mut events) = callback_queue(3);
-        let private_update = Arc::new(AtomicBool::new(false));
-        let mut callbacks = Callbacks {
-            events: sink,
-            private_update: Arc::clone(&private_update),
-            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
-        };
-        let mut raw = CThostFtdcOrderField {
-            OrderSubmitStatus: THOST_FTDC_OSS_Accepted as i8,
-            OrderStatus: THOST_FTDC_OST_NoTradeQueueing as i8,
-            OrderPriceType: THOST_FTDC_OPT_LimitPrice as i8,
-            TimeCondition: THOST_FTDC_TC_GFD as i8,
-            VolumeCondition: THOST_FTDC_VC_AV as i8,
-            ContingentCondition: THOST_FTDC_CC_Immediately as i8,
-            ForceCloseReason: THOST_FTDC_FCC_NotForceClose as i8,
-            Direction: THOST_FTDC_D_Sell as i8,
-            LimitPrice: 3238.0,
-            VolumeTotalOriginal: 2,
-            VolumeTotal: 2,
-            ..Default::default()
-        };
-        put(&mut raw.InstrumentID, "m2701", "InstrumentID").unwrap();
-        put(&mut raw.ExchangeID, "DCE", "ExchangeID").unwrap();
-        put(&mut raw.OrderSysID, "     123", "OrderSysID").unwrap();
-        put(&mut raw.CombOffsetFlag, "0", "CombOffsetFlag").unwrap();
-        put(&mut raw.CombHedgeFlag, "1", "CombHedgeFlag").unwrap();
-        callbacks.on_rsp_qry_order(Some(&raw), None, 8, false);
-        callbacks.on_rsp_qry_order(None, None, 8, true);
-        assert!(!private_update.load(Ordering::Acquire));
-        callbacks.on_rtn_order(Some(&raw));
-        assert!(private_update.load(Ordering::Acquire));
-
-        let Event::Order(response, Some(scoped)) = events.next().await.unwrap() else {
-            panic!("Expected an owned order snapshot");
-        };
-        assert_eq!(response.request_id, 8);
-        assert!(!response.last);
-        let order = scoped.row;
-        assert_eq!(order.exchange.unwrap(), CtpExchange::Dce);
-        assert_eq!(order.system_id, "123");
-        assert_eq!(order.instrument, "m2701");
-        assert_eq!(order.state, Some(OrderState::Resting));
-        assert!(order.is_speculative_limit_day);
-        assert_eq!(order.offset, Some(Offset::Open));
-        assert!(matches!(order.side, Some(OrderSide::Sell)));
-        assert!(
-            matches!(events.next().await.unwrap(), Event::Order(response, None) if response.last)
-        );
-        assert!(matches!(events.next().await.unwrap(), Event::PrivateUpdate));
-    }
-}
+mod tests;

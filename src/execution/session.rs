@@ -46,7 +46,7 @@ pub(super) async fn open_account(
     let mut session =
         TraderSession::connect(&config.trader, config.connect_timeout, native_slot).await?;
     match session
-        .account(
+        .bind_account(
             &config.investor_id,
             &config.native_account_id,
             config.connect_timeout,
@@ -157,7 +157,7 @@ impl TraderWorker {
         loop {
             tokio::select! {
                 biased;
-                result = session.wait_for_disconnect(account_current) => return result,
+                result = session.wait_for_invalidation(account_current) => return result,
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     if request.generation != epoch {

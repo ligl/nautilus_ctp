@@ -1,21 +1,56 @@
 //! Owned snapshots at the Trader SPI boundary.
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::atomic::Ordering;
+
+use anyhow::{Result, ensure};
 
 use ctp2rs::v1alpha1::*;
 use rust_decimal::Decimal;
 
 use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 
-use super::{NativeSessionValidity, sdk_decimal, text};
+use super::TraderHealth;
+use super::super::protocol::{sdk_decimal, text};
 
 pub(crate) struct ExecutionCoverage {
     pub login_trading_day: Option<String>,
     pub positions: Vec<PositionSnapshot>,
     pub orders: Vec<OrderSnapshot>,
     pub trades: Vec<TradeSnapshot>,
-    pub private_update: Arc<AtomicBool>,
-    pub session_valid: Arc<NativeSessionValidity>,
+    pub(super) health: TraderHealth,
+}
+
+impl ExecutionCoverage {
+    /// A query batch is usable only while its native generation and private
+    /// execution facts are still current.
+    pub(crate) fn ensure_current(&self) -> Result<()> {
+        ensure!(
+            self.health.session_valid.is_valid(),
+            "CTP Trader disconnected before reconciliation"
+        );
+        ensure!(
+            !self.health.private_update.load(Ordering::Acquire),
+            "CTP private execution state changed before reconciliation"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        login_trading_day: Option<String>,
+        positions: Vec<PositionSnapshot>,
+        orders: Vec<OrderSnapshot>,
+        trades: Vec<TradeSnapshot>,
+        health: TraderHealth,
+    ) -> Self {
+        Self {
+            login_trading_day,
+            positions,
+            orders,
+            trades,
+            health,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

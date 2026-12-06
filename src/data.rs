@@ -63,9 +63,9 @@ use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpDataClientConfig,
     ctp_api::{
-        CTP_BOOK_LEVELS, MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, QuoteSnapshot, query_instruments,
+        MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, QuoteSnapshot, query_instruments,
     },
-    market_data::CtpTick,
+    market_data::{CTP_BOOK_LEVELS, CtpTick},
 };
 
 use self::{

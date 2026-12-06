@@ -9,7 +9,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::ctp_api::{BookLevel, CTP_BOOK_LEVELS};
+use crate::{ctp_api::BookLevel, market_data::CTP_BOOK_LEVELS};
 
 use super::TimedSnapshot;
 
