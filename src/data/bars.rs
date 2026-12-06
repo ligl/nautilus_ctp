@@ -22,6 +22,10 @@ use super::{
     trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
 };
 
+// Candidate tail-evidence budget for the SHFE sampled-price profile.
+// This is not the inter-snapshot gap or the publication grace period.
+const MAX_TAIL_DISTANCE: u64 = SECOND;
+
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let symbol = instrument.symbol.as_str();
     let product = symbol.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -400,6 +404,26 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
+        self.close_with_tail_budget(now, instrument, MAX_TAIL_DISTANCE)
+    }
+
+    // The old non-calendar fixture tests are not evidence for the live
+    // profile. Keep their historical behavior isolated during migration.
+    #[cfg(test)]
+    pub(super) fn close_legacy_fixture(
+        &mut self,
+        now: UnixNanos,
+        instrument: &FuturesContract,
+    ) -> Result<Option<Bar>> {
+        self.close_with_tail_budget(now, instrument, MAX_SNAPSHOT_GAP)
+    }
+
+    fn close_with_tail_budget(
+        &mut self,
+        now: UnixNanos,
+        instrument: &FuturesContract,
+        tail_budget: u64,
+    ) -> Result<Option<Bar>> {
         if self.deadline().is_none_or(|at| now.as_u64() < at) {
             return Ok(None);
         }
@@ -407,8 +431,8 @@ impl BarSeries {
             .windows
             .pop_first()
             .expect("the deadline belongs to a window");
-        self.closed_through = end;
-        if window.last_observation < end.saturating_sub(MAX_SNAPSHOT_GAP) {
+        self.closed_through = self.closed_through.max(end);
+        if window.last_observation < end.saturating_sub(tail_budget) {
             log::trace!(
                 "CTP bar {} lacks observations near its close at {end}",
                 self.bar_type

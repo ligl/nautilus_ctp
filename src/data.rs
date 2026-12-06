@@ -2233,6 +2233,7 @@ mod tests {
             ("20:59:00", 20, 20_000),
             ("21:00:00", 22, 22_000),
             ("21:00:30", 23, 23_000),
+            ("21:00:59", 23, 23_000),
         ].into_iter().enumerate() {
             let mut row = trade_snapshot("20261008", "20261009", time, volume, 100);
             row.turnover = Some(Decimal::from(amount));
@@ -2403,6 +2404,7 @@ mod tests {
             late,
             row("21:01:03", 18, 103),
             row("21:01:55", 18, 103),
+            row("21:01:59", 18, 103),
         ] {
             if let Some(observation) = snapshots
                 .ingest_with_calendar(
@@ -2607,6 +2609,18 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     }
                     series.ingest_on_day(observation, normalized.plan().unwrap());
                 }
+                if minute < end {
+                    let tail_time = format!("{:02}:{:02}:59", minute / 60, minute % 60);
+                    let tail = row(&tail_time, volume, price);
+                    let input = TimedSnapshot::new(&tail, instrument.id).unwrap();
+                    let observation = normalized
+                        .ingest_with_calendar(&input, &instrument, calendar, "RB")
+                        .unwrap().unwrap();
+                    assert!(matches!(observation.activity, trade_snapshots::Activity::NoTrade));
+                    for series in &mut series {
+                        series.ingest_on_day(observation, normalized.plan().unwrap());
+                    }
+                }
             }
         }
         for (series, published) in series.iter_mut().zip(&mut published) {
@@ -2752,6 +2766,50 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[1].deadline().is_none());
     }
 
+    #[rstest]
+    #[case(0, false)]
+    #[case(30, false)]
+    #[case(58, false)]
+    #[case(59, true)]
+    fn planned_bar_deadline_requires_independent_tail_evidence(
+        #[case] last_second: u64,
+        #[case] publish: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let first = Observation {
+            session,
+            timestamp: session.start,
+            activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
+            opening_auction: None,
+            day_extrema: None,
+        };
+        bars.ingest_on_day(first, &plan);
+        let tail = Observation {
+            timestamp: session.start + last_second * sessions::SECOND,
+            activity: Activity::NoTrade,
+            ..first
+        };
+        if last_second != 0 {
+            bars.ingest_on_day(tail, &plan);
+        }
+        let end = session.start + sessions::MINUTE;
+        assert!(bars.close(end.into(), &instrument).unwrap().is_none());
+        let bar = bars.close((end + trade_snapshots::CLOSE_DELAY).into(), &instrument).unwrap();
+        assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(2)));
+        // Neither a published nor a retired incomplete window can reopen.
+        bars.ingest_on_day(Observation { timestamp: end - sessions::SECOND, ..first }, &plan);
+        assert!(bars.deadline().is_none());
+    }
+
     #[test]
     fn zero_volume_does_not_create_a_reference_or_reprice_a_zero_bar() {
         let calendar = test_calendar();
@@ -2804,14 +2862,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             ("08:59:00", 0, 80),
             ("09:00:00", 1, 100),
             ("09:00:30", 1, 100),
+            ("09:00:59", 1, 100),
             ("09:01:00", 1, 100),
             ("09:01:30", 1, 100),
+            ("09:01:59", 1, 100),
             ("09:03:10", 5, 120),
             ("09:03:50", 5, 120),
             ("09:04:00", 5, 120),
             ("09:04:50", 5, 120),
             ("09:05:00", 6, 99),
             ("09:05:50", 7, 98),
+            ("09:05:59", 7, 98),
         ] {
             let snapshot = row(time, volume, price);
             let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
@@ -2948,6 +3009,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             matching,
             row(start, 22, 101),
             row(later, 23, 103),
+            row(if start == "21:00:00" { "21:00:59" } else { "09:00:59" }, 23, 103),
         ] {
             let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
             if let Some(observation) = trades
@@ -3014,6 +3076,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     .unwrap();
                     quantity += 1 + u64::from(auction);
                 }
+                bars.ingest_planned(
+                    Observation {
+                        session,
+                        timestamp: session.end,
+                        activity: Activity::NoTrade,
+                        opening_auction: None,
+                        day_extrema: Some((low, high)),
+                    },
+                    &plan, exchange, "RB", instrument,
+                ).unwrap();
                 last_close = session.end;
             }
         }
@@ -3128,6 +3200,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             &plan,
         );
         series[1].ingest_on_day(captured, &plan);
+        series[1].ingest_on_day(
+            Observation { timestamp: captured_minute + 59 * sessions::SECOND, ..captured },
+            &plan,
+        );
         for phase in phases.iter().filter(|phase| phase.is_continuous()) {
             let (session, _) = plan.session_for_phase(phase).unwrap();
             for timestamp in (session.start..session.end).step_by(sessions::MINUTE as usize) {
@@ -3168,6 +3244,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         .unwrap();
                 }
             }
+            series[0].ingest_planned(
+                Observation {
+                    session,
+                    timestamp: session.end,
+                    activity: Activity::NoTrade,
+                    opening_auction: None,
+                    day_extrema: None,
+                },
+                &plan, exchange, &product, &instrument,
+            ).unwrap();
         }
         let [daily, minute] = series.map(|mut bars| {
             let deadline = bars.deadline().unwrap();
@@ -3392,7 +3478,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             now: UnixNanos,
             instrument: &FuturesContract,
         ) -> Result<Option<nautilus_model::data::Bar>> {
-            self.series.close(now, instrument)
+            self.series.close_legacy_fixture(now, instrument)
         }
     }
 
@@ -3604,10 +3690,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         let now = row("21:05:02", 82, 100).received;
         let mut minute_total = Decimal::ZERO;
-        while let Some(bar) = one.close(now, &instrument).unwrap() {
+        while let Some(bar) = one.close_legacy_fixture(now, &instrument).unwrap() {
             minute_total += bar.volume.as_decimal();
         }
-        let bar = five.close(now, &instrument).unwrap().unwrap();
+        let bar = five.close_legacy_fixture(now, &instrument).unwrap().unwrap();
         assert_eq!(bar.bar_type, test_bar_type(instrument.id, "5-MINUTE"));
         assert_eq!(bar.ts_event, row("21:05:00", 0, 0).received);
         assert_eq!(
@@ -4195,7 +4281,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             });
         }
         let bar = bars
-            .close(snapshot(publish).received, &instrument)
+            .close_legacy_fixture(snapshot(publish).received, &instrument)
             .unwrap()
             .unwrap();
         assert_eq!(bar.bar_type, bar_type);
