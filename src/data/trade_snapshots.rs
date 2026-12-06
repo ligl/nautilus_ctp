@@ -136,8 +136,15 @@ pub(super) fn auction_trade(
         CounterChange::Baseline { previous_day: Some(previous) } => (previous, None),
         _ => return None,
     };
+    let same_matching_or_ordering = previous.phase.is_some_and(|phase| {
+        phase == matching
+            || (phase.trading_day == matching.trading_day
+                && matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
+                && phase.end == matching.start)
+    });
     let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|delta| {
-        current.ts_event.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) <= MAX_TRADE_SNAPSHOT_GAP
+        same_matching_or_ordering
+            && current.ts_event.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) <= MAX_TRADE_SNAPSHOT_GAP
     }) {
         (delta.quantity, delta.turnover)
     } else {
@@ -156,8 +163,9 @@ pub(super) fn auction_trade(
             (current.volume, current.turnover)
         } else if let Some(delta) = ordinary.filter(|_| {
             prior_continuous.is_some_and(|prior| {
-                (prior.end.as_u64().saturating_sub(SECOND)..=prior.end.as_u64())
-                    .contains(&previous.ts_event.as_u64())
+                previous.phase == Some(*prior)
+                    && (prior.end.as_u64().saturating_sub(SECOND)..=prior.end.as_u64())
+                        .contains(&previous.ts_event.as_u64())
             })
         }) {
             (delta.quantity, delta.turnover)
@@ -185,6 +193,7 @@ struct LocatedSample {
     auction: bool,
     opening_auction: Option<AuctionTrade>,
     auction_incomplete: bool,
+    auction_conflict: bool,
 }
 
 impl BarObservations {
@@ -247,8 +256,12 @@ impl BarObservations {
                 CounterChange::Baseline { .. } => observed.current.is_none_or(|sample| sample.volume > 0),
                 _ => true,
             };
+            let inconsistent_zero = matches!(observed.change, CounterChange::Delta(delta)
+                if delta.quantity == 0 && delta.turnover.is_none());
             let incomplete = prior.is_some_and(|sample| sample.auction_incomplete)
-                || (positive_or_unknown && (late || matched.is_none()));
+                || (positive_or_unknown && (late || matched.is_none()))
+                || (prior.and_then(|sample| sample.opening_auction).is_some()
+                    && inconsistent_zero);
             let opening_auction = if !incomplete && self.plan().is_some_and(|plan| plan.is_first(session)) {
                 match (prior.and_then(|sample| sample.opening_auction), matched) {
                     (Some(left), Some(right)) if left.price == right.price => {
@@ -265,14 +278,20 @@ impl BarObservations {
             };
             let incomplete = incomplete || (prior.and_then(|sample| sample.opening_auction).is_some()
                 && opening_auction.is_none());
-            // Preserve the failed-auction attribution state even when the
-            // current cumulative counter is unavailable.
+            // Once recognized auction volume has been contradicted, do
+            // not publish a complete opening Bar containing only the later
+            // continuous increment. This differs from an initially unknown
+            // auction, whose existing profile policy is reviewed separately.
+            let auction_conflict = prior.is_some_and(|sample| sample.auction_conflict)
+                || (prior.and_then(|sample| sample.opening_auction).is_some()
+                    && opening_auction.is_none());
             self.last = Some(LocatedSample {
                 session,
                 timestamp: snapshot.timestamp,
                 auction: true,
                 opening_auction,
                 auction_incomplete: incomplete,
+                auction_conflict,
             });
             return None;
         }
@@ -283,6 +302,7 @@ impl BarObservations {
             auction: false,
             opening_auction: None,
             auction_incomplete: false,
+            auction_conflict: false,
         });
         let unallocated = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
@@ -327,14 +347,21 @@ impl BarObservations {
             }
             _ => None,
         };
-        if late && delta == Some(0) {
+        let auction_conflict = last.is_some_and(|last| {
+            last.session == session && last.auction && last.auction_conflict
+        });
+        if late && delta == Some(0) && !auction_conflict {
             return None;
         }
-        let activity = unallocated.unwrap_or_else(|| match delta.filter(|_| !late) {
+        let activity = if auction_conflict {
+            Activity::Rebase
+        } else {
+            unallocated.unwrap_or_else(|| match delta.filter(|_| !late) {
             Some(0) => Activity::NoTrade,
             Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
-            None => Activity::Rebase,
-        });
+                None => Activity::Rebase,
+            })
+        };
         let day_extrema = (|| {
             if observed.current?.volume == 0 || matches!(activity, Activity::Rebase | Activity::Unallocated { .. }) {
                 return None;

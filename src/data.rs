@@ -2133,6 +2133,89 @@ mod tests {
     }
 
     #[test]
+    fn short_gap_to_matching_does_not_prove_the_auction_increment() {
+        use super::observation::{CounterChange, CounterDelta, CounterObservation, CounterSample};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut row = trade_snapshot("20261009", "20261009", "08:59:00", 51, 150);
+        row.turnover = Some(51_500.into());
+        let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+        let matching = *exchange.session_at("RB", snapshot.timestamp).unwrap().unwrap();
+        let previous_time = trade_snapshot("20261009", "20261009", "08:58:59", 50, 100).received;
+        let ordering = *exchange.session_at("RB", previous_time).unwrap().unwrap();
+        let previous = CounterSample {
+            trading_day: matching.trading_day,
+            ts_event: previous_time,
+            volume: 50,
+            turnover: Some(50_000.into()),
+            phase: Some(ordering),
+        };
+        let current = CounterSample {
+            trading_day: matching.trading_day,
+            ts_event: snapshot.timestamp,
+            volume: 51,
+            turnover: Some(51_500.into()),
+            phase: Some(matching),
+        };
+        // Synthetic observations isolate the attribution contract: a short
+        // wall-time gap with no known preceding phase is not an auction proof.
+        let observed = |previous| CounterObservation {
+            current: Some(current),
+            change: CounterChange::Delta(CounterDelta {
+                previous, quantity: 1, turnover: Some(1_500.into()),
+            }),
+            phase: Some(matching),
+        };
+        let context = Some((exchange, "RB"));
+        assert_eq!(auction_trade(&snapshot, observed(previous), &instrument, context).unwrap().quantity, 1);
+        assert!(auction_trade(
+            &snapshot, observed(CounterSample { phase: None, ..previous }), &instrument, context
+        ).is_none());
+    }
+
+    #[test]
+    fn conflicting_auction_observations_cannot_publish_a_partial_opening_bar() {
+        use trade_snapshots::Activity;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        for (volume, price, turnover) in [(21, 111, 23_110), (20, 110, 22_001)] {
+            let mut source = TestBarObservations::default();
+            let bar_type = test_bar_type(instrument.id, "1-MINUTE");
+            let mut bars = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
+            let row = |time, volume, price, turnover: i32| {
+                let mut raw = trade_snapshot("20261008", "20261009", time, volume, price);
+                raw.turnover = Some(turnover.into());
+                raw
+            };
+            for frame in [
+                row("20:58:59", 0, 110, 0),
+                row("20:59:00", 20, 110, 22_000),
+                row("20:59:01", volume, price, turnover),
+                row("21:00:00", volume + 2, 101, turnover + 2_020),
+                row("21:00:30", volume + 3, 103, turnover + 3_050),
+                row("21:01:00", volume + 4, 104, turnover + 4_090),
+                row("21:01:59", volume + 5, 105, turnover + 5_140),
+            ] {
+                let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+                if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
+                    if frame.update_time == "21:00:00" {
+                        assert!(matches!(observation.activity, Activity::Rebase));
+                        assert!(observation.opening_auction.is_none());
+                    }
+                    bars.ingest_on_day(observation, source.plan().unwrap());
+                }
+            }
+            let now = row("21:02:02", volume + 5, 105, turnover + 5_140).received;
+            let recovered = bars.close(now, &instrument).unwrap().unwrap();
+            assert_eq!(recovered.ts_event, row("21:02:00", 0, 0, 0).received);
+            assert_eq!(recovered.volume, Quantity::from(2));
+            assert!(bars.deadline().is_none());
+        }
+    }
+
+    #[test]
     fn bar_and_trade_tick_share_auction_and_continuous_counter_facts() {
         use trade_snapshots::Activity;
         let calendar = test_calendar();
