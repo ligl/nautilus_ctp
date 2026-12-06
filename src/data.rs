@@ -2199,6 +2199,7 @@ mod tests {
                 row("20:59:01", volume, price, turnover),
                 row("21:00:00", volume + 2, 101, turnover + 2_020),
                 row("21:00:30", volume + 3, 103, turnover + 3_050),
+                row("21:00:59", volume + 3, 103, turnover + 3_050),
                 row("21:01:00", volume + 4, 104, turnover + 4_090),
                 row("21:01:59", volume + 5, 105, turnover + 5_140),
             ] {
@@ -2698,7 +2699,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observe = |offset, quantity| Observation {
             session, timestamp: session.start + offset,
             activity: Activity::Trade { price: Price::from("100"), quantity },
-            zero_delta: None,
+            continuous_delta: None,
             opening_auction: None, day_extrema: None,
         };
         // Synthetic internal range test, not a claim about native i32 Volume.
@@ -2749,6 +2750,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row("10:14:05", 1000),
             reopen,
             row("10:30:30", 1023),
+            row("10:30:59", 1023),
             row("10:31:00", 1024),
             row("10:31:59", 1025),
         ] {
@@ -2802,7 +2804,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             session,
             timestamp: session.start,
             activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
-            zero_delta: None,
+            continuous_delta: None,
             opening_auction: None,
             day_extrema: None,
         };
@@ -2848,7 +2850,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "30-MINUTE");
         let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let observe = |session, timestamp, activity| Observation {
-            session, timestamp, activity, zero_delta: None, opening_auction: None, day_extrema: None,
+            session, timestamp, activity, continuous_delta: None, opening_auction: None, day_extrema: None,
         };
         let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
         let minute = sessions::MINUTE;
@@ -2908,7 +2910,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             let input = TimedSnapshot::new(&frame, instrument.id).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&input, &instrument, exchange, "RB").unwrap() {
                 if index == 3 {
-                    assert_eq!(observation.zero_delta.is_some(), increment == 0 && known_turnover);
+                    assert_eq!(observation.continuous_delta.is_some(), increment > 0 || known_turnover);
                     assert_eq!(matches!(observation.activity, Activity::NoTrade), increment == 0);
                 }
                 bars.ingest_on_day(observation, source.plan().unwrap());
@@ -2918,11 +2920,101 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let first_bar = bars.close(row("09:01:02", 0, 0).received, &instrument).unwrap();
         assert_eq!(first_bar.map(|bar| (bar.ts_event, bar.volume, bar.close)),
             publish_previous.then_some((first_end, Quantity::from(1), Price::from("100"))));
-        let second_bar = bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap().unwrap();
-        assert_eq!(second_bar.ts_event, row("09:02:00", 0, 0).received);
-        assert_eq!(second_bar.volume, Quantity::from(increment as u64));
-        assert_eq!(second_bar.close, Price::from(if increment == 0 { "100" } else { "101" }));
+        let second_bar = bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap();
+        // A positive interval from 09:00:30 is ambiguous across these
+        // windows; neither can claim its full quantity.
+        if increment > 0 {
+            assert!(second_bar.is_none());
+        } else {
+            let second_bar = second_bar.unwrap();
+            assert_eq!(second_bar.ts_event, row("09:02:00", 0, 0).received);
+            assert_eq!(second_bar.volume, Quantity::from(0));
+            assert_eq!(second_bar.close, Price::from("100"));
+        }
         assert!(bars.deadline().is_none());
+    }
+
+    #[rstest]
+    #[case("09:00:30", false)]
+    #[case("09:00:59", true)]
+    fn positive_cross_window_increment_is_assessed_per_period(
+        #[case] previous: &str,
+        #[case] complete_minutes: bool,
+    ) {
+        use trade_snapshots::Activity;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut source = TestBarObservations::default();
+        let mut series = ["1-MINUTE", "5-MINUTE"].map(|period| {
+            let kind = test_bar_type(instrument.id, period);
+            BarSeries::new(kind, bars::period(kind, instrument.id).unwrap())
+        });
+        let mut published: [Vec<nautilus_model::data::Bar>; 2] = Default::default();
+        let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
+        let mut baseline = row("08:59:00", 0, 100);
+        baseline.turnover = Some(Decimal::ZERO);
+        for frame in [
+            baseline,
+            row("09:00:00", 1, 100),
+            row(previous, 1, 100),
+            row("09:01:00", 4, 105),
+            row("09:01:59", 4, 105),
+            row("09:02:00", 5, 98),
+            row("09:02:59", 5, 98),
+            row("09:03:00", 6, 110),
+            row("09:03:59", 6, 110),
+            row("09:04:00", 7, 103),
+            row("09:04:59", 7, 103),
+        ] {
+            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
+                if frame.update_time == "09:01:00" {
+                    // The shared observation retains the known increment;
+                    // only the finer series may find its allocation ambiguous.
+                    assert!(matches!(observation.activity, Activity::Trade { quantity: 3, .. }));
+                    assert_eq!(observation.continuous_delta.unwrap().previous_timestamp,
+                        row(previous, 0, 0).received.as_u64());
+                }
+                for bars in &mut series {
+                    bars.ingest_on_day(observation, source.plan().unwrap());
+                }
+            }
+            for (bars, output) in series.iter_mut().zip(&mut published) {
+                while bars.deadline().is_some_and(|deadline| deadline <= frame.received.as_u64()) {
+                    if let Some(bar) = bars.close(frame.received, &instrument).unwrap() {
+                        output.push(bar);
+                    }
+                }
+            }
+        }
+        let now = row("09:05:02", 0, 0).received;
+        for (bars, output) in series.iter_mut().zip(&mut published) {
+            while bars.deadline().is_some_and(|deadline| deadline <= now.as_u64()) {
+                if let Some(bar) = bars.close(now, &instrument).unwrap() {
+                    output.push(bar);
+                }
+            }
+        }
+        let [minutes, five] = published;
+        assert_eq!(five.len(), 1);
+        let five = &five[0];
+        assert_eq!(five.ts_event, row("09:05:00", 0, 0).received);
+        assert_eq!(five.volume, Quantity::from(7));
+        assert_eq!([five.open, five.high, five.low, five.close],
+            [100, 110, 98, 103].map(|value| Price::from_decimal_dp(Decimal::from(value), 0).unwrap()));
+        if complete_minutes {
+            assert_eq!(minutes.len(), 5);
+            assert_eq!(minutes[0].open, five.open);
+            assert_eq!(minutes.last().unwrap().close, five.close);
+            assert_eq!(minutes.iter().map(|bar| bar.high).max().unwrap(), five.high);
+            assert_eq!(minutes.iter().map(|bar| bar.low).min().unwrap(), five.low);
+            assert_eq!(minutes.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>(), five.volume.as_decimal());
+        } else {
+            assert_eq!(minutes.len(), 3);
+            assert_eq!(minutes[0].ts_event, row("09:03:00", 0, 0).received);
+            assert_eq!(minutes.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>(), Decimal::from(3));
+        }
     }
 
     #[test]
@@ -2942,7 +3034,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 session,
                 timestamp: session.start + second * sessions::SECOND,
                 activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
-                zero_delta: None,
+                continuous_delta: None,
                 opening_auction: None,
                 day_extrema: None,
             }, &plan);
@@ -2977,7 +3069,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             session,
             timestamp: session.start + second * sessions::SECOND,
             activity,
-            zero_delta: None,
+            continuous_delta: None,
             opening_auction: None,
             day_extrema: None,
         };
@@ -3063,6 +3155,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             ("09:03:50", 5, 120),
             ("09:04:00", 5, 120),
             ("09:04:50", 5, 120),
+            ("09:04:59", 5, 120),
             ("09:05:00", 6, 99),
             ("09:05:50", 7, 98),
             ("09:05:59", 7, 98),
@@ -3255,7 +3348,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                             session,
                             timestamp,
                             activity: Activity::Trade { price, quantity: 1 },
-                            zero_delta: None,
+                            continuous_delta: None,
                             opening_auction: auction.then(|| AuctionTrade {
                                 price: Price::from("101"),
                                 quantity: 1,
@@ -3275,7 +3368,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         session,
                         timestamp: session.end,
                         activity: Activity::NoTrade,
-                        zero_delta: None,
+                        continuous_delta: None,
                         opening_auction: None,
                         day_extrema: Some((low, high)),
                     },
@@ -3411,7 +3504,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                                 price: trade_price,
                                 quantity: 1,
                             },
-                            zero_delta: None,
+                            continuous_delta: None,
                             opening_auction: None,
                             day_extrema: (timestamp == captured_minute)
                                 .then(|| (price(low - 3), price(high + 3))),
@@ -3445,7 +3538,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     session,
                     timestamp: session.end,
                     activity: Activity::NoTrade,
-                    zero_delta: None,
+                    continuous_delta: None,
                     opening_auction: None,
                     day_extrema: None,
                 },
@@ -3549,7 +3642,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             timestamp,
             activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
             day_extrema: None,
-            zero_delta: None,
+            continuous_delta: None,
             opening_auction: None,
         };
         let first_end = start + sessions::MINUTE;
@@ -4188,7 +4281,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut series = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
         let observation = Observation {
             session, timestamp: session.start, activity: Activity::NoTrade,
-            zero_delta: None,
+            continuous_delta: None,
             opening_auction: None, day_extrema: None,
         };
         for _ in 0..2 {
@@ -4475,7 +4568,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     price: Price::from("100"),
                     quantity: 2,
                 },
-                zero_delta: None,
+                continuous_delta: None,
                 opening_auction: None,
                 day_extrema: None,
             });

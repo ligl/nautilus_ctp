@@ -28,15 +28,16 @@ pub(super) struct Observation {
     pub session: Session,
     pub timestamp: u64,
     pub activity: Activity,
-    pub zero_delta: Option<ZeroDeltaEvidence>,
+    pub continuous_delta: Option<ContinuousDeltaEvidence>,
     pub opening_auction: Option<AuctionTrade>,
     pub day_extrema: Option<(Price, Price)>,
 }
 
-/// Direct, same-phase zero quantity and turnover difference between
-/// trusted counter endpoints. Reception time limits its use at a cutoff.
+/// Direct same-phase counter interval. A NoTrade interval is included only
+/// if its turnover difference is also known zero. A positive Trade interval
+/// retains its origin so each consumer can check its own window attribution.
 #[derive(Clone, Copy)]
-pub(super) struct ZeroDeltaEvidence {
+pub(super) struct ContinuousDeltaEvidence {
     pub previous_timestamp: u64,
     pub received: UnixNanos,
 }
@@ -388,18 +389,19 @@ impl BarObservations {
         let opening_auction = last
             .filter(|last| last.session == session && last.auction && timestamp < session.start + SECOND)
             .and_then(|last| last.opening_auction);
-        let zero_delta = match (last, observed.change) {
+        let continuous_delta = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
-                if matches!(activity, Activity::NoTrade)
+                if (matches!(activity, Activity::Trade { .. })
+                    || (matches!(activity, Activity::NoTrade)
+                        && delta.quantity == 0
+                        && delta.turnover == Some(Decimal::ZERO)))
                     && opening_auction.is_none()
                     && !last.auction
                     && last.session == session
                     && last.timestamp == delta.previous.ts_event
-                    && delta.previous.trading_day == session.trading_day
-                    && delta.quantity == 0
-                    && delta.turnover == Some(Decimal::ZERO) =>
+                    && delta.previous.trading_day == session.trading_day =>
             {
-                Some(ZeroDeltaEvidence {
+                Some(ContinuousDeltaEvidence {
                     previous_timestamp: last.timestamp.as_u64(),
                     received: row.received,
                 })
@@ -407,7 +409,7 @@ impl BarObservations {
             _ => None,
         };
         Some(Observation {
-            session, timestamp, activity, zero_delta, day_extrema, opening_auction,
+            session, timestamp, activity, continuous_delta, day_extrema, opening_auction,
         })
     }
 }

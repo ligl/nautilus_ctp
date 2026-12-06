@@ -139,7 +139,7 @@ impl BarSeries {
         let mut observation = observation?;
         if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
             observation.activity = Activity::Rebase;
-            observation.zero_delta = None;
+            observation.continuous_delta = None;
             observation.opening_auction = None;
             observation.day_extrema = None;
         }
@@ -203,11 +203,31 @@ impl BarSeries {
         }
     }
 
-    pub(super) fn ingest_on_day(&mut self, observation: Observation, plan: &TradingDay) {
+    pub(super) fn ingest_on_day(&mut self, mut observation: Observation, plan: &TradingDay) {
         let BarPeriod::Intraday(width) = self.period else {
             unreachable!("intraday aggregation requires an intraday period")
         };
         if let Some(window) = plan.window(observation.session, observation.timestamp, width) {
+            // A positive sampled increment is not proof of its allocation
+            // across an arbitrary gap at a Bar boundary. Keep the existing
+            // SHFE near-boundary candidate, but reject a wider interval that
+            // straddles this particular series' windows. Larger windows may
+            // contain both endpoints and remain eligible independently.
+            if let Activity::Trade { quantity, .. } = observation.activity
+                && let Some(evidence) = observation.continuous_delta
+                && let Some(prior) = plan.window(observation.session, evidence.previous_timestamp, width)
+                && prior.end < window.end
+                && (prior.end != window.start
+                    || evidence.previous_timestamp < prior.end.saturating_sub(MAX_TAIL_DISTANCE)
+                    || observation.timestamp >= window.start.saturating_add(SECOND))
+            {
+                observation.activity = Activity::Unallocated {
+                    quantity,
+                    previous_session: observation.session,
+                    previous_timestamp: evidence.previous_timestamp,
+                };
+                observation.continuous_delta = None;
+            }
             if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
                 let previous = plan.window(previous_session, previous_timestamp, width);
                 let first_end = previous.map_or(window.end, |previous| previous.end);
@@ -284,7 +304,7 @@ impl BarSeries {
             session,
             timestamp,
             activity,
-            zero_delta,
+            continuous_delta,
             opening_auction,
             day_extrema,
         } = observation;
@@ -318,7 +338,7 @@ impl BarSeries {
         if calendar_window
             && matches!(activity, Activity::NoTrade)
             && opening_auction.is_none()
-            && let (Some(prior), Some(evidence)) = (previous.as_ref(), zero_delta)
+            && let (Some(prior), Some(evidence)) = (previous.as_ref(), continuous_delta)
             && prior.end == start
             && prior.end < end
             && prior.session == session
