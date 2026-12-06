@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use std::{collections::{BTreeMap, HashSet}, fs, path::Path};
 
 const QUERIES: [(&str, i64); 5] = [("account",10),("position",11),("order",12),("trade",13),("position_detail",15)];
-const OPTIONAL: [(&str,i64);4] = [("instrument",14),("commission_rate",16),("margin_rate",18),("broker_trading_params",20)];
+// Actual request order of the read-only collector, not numerical request ID order.
+const OPTIONAL: [(&str,i64);4] = [("broker_trading_params",20),("instrument",14),("margin_rate",18),("commission_rate",16)];
 
 fn trader(e: &Value) -> bool { e["domain"] == "Trader" }
 fn rows<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
@@ -52,9 +53,8 @@ fn structure(events: &[Value], summary: &Value) -> Value {
             else { gaps.push(format!("{kind}:not_observed")); }
             continue;
         }
-        require(end.is_some_and(|i|stream[0].0>i) || id>=14 && id!=15, &format!("{kind}:query_order"));
-        // Optional rates have their own terminal streams, not the same order as the core queries.
-        if id<=13 || id==15 { end=stream.last().map(|(i,_)|*i); }
+        require(end.is_some_and(|i|stream[0].0>i), &format!("{kind}:query_order"));
+        end=stream.last().map(|(i,_)|*i);
         let mut count=0;
         for (j,(_,e)) in stream.iter().enumerate() {
             let terminal=j+1==stream.len();
@@ -188,6 +188,13 @@ fn private_trade_observation(events:&[Value])->Result<Value>{
     let markers:Vec<_>=events.iter().filter(|e|e["kind"]=="test_private_flow_configuration").collect();
     let [marker]=markers.as_slice() else {anyhow::bail!("PRIVATE_FLOW_MARKER_NOT_UNIQUE");};
     let config=&marker["data"];
+    let cutoff=events.last().context("CAPTURE_END_MISSING")?;
+    ensure!(cutoff["kind"]=="test_private_flow_capture_end"
+        && cutoff["data"]["boundary"]=="AFTER_API_DROP_QUEUE_DRAIN"
+        && cutoff["data"]["server_replay_complete"]==false
+        && cutoff["data"]["tail_events"].as_u64().is_some()
+        && events.iter().filter(|e|e["kind"]=="test_private_flow_capture_end").count()==1,
+        "CAPTURE_END_UNVERIFIED");
     ensure!(matches!(config["private_mode"].as_str(),Some("QUICK"|"RESTART"))
         && config["public_mode"]=="QUICK" && config["flow_directory"]=="FRESH_PER_RUN"
         && config["connection"]=="primary","UNVERIFIED_PRIVATE_FLOW_CONFIGURATION");
@@ -233,6 +240,7 @@ fn private_trade_observation(events:&[Value])->Result<Value>{
     let conflict=conflicts.iter().any(|n|*n!=0)||different!=0;
     Ok(json!({"status":if conflict {"CONFLICT"}else if matched==0 || query_only!=0 || private_only!=0 {"INCOMPLETE"}else{"SAMPLE_MATCHED"},
         "private_mode":config["private_mode"],"flow_directory":config["flow_directory"],
+        "capture_cutoff":cutoff["data"],
         "query_keys":maps[0].len(),"private_keys":maps[1].len(),
         "query_duplicates":duplicates[0],"private_duplicates":duplicates[1],
         "within_source_conflicts":conflicts,"cross_source_conflicts":different,
@@ -299,6 +307,10 @@ mod tests{
         }
         let summary=json!({"mode":"--read-only","status":"PASS","orders_submitted":0,"event_count":events.len()});
         assert_eq!(structure(&events,&summary)["status"],"MATCHED");
+        let mut wrong_order=events.clone();
+        let n=wrong_order.len();
+        wrong_order.swap(n-1,n-2);
+        assert_eq!(structure(&wrong_order,&summary)["status"],"REJECTED");
         events[1]["data"]["identity_evidence"]["subject_vs_login_user"]=json!("DIFFERENT");
         assert_eq!(structure(&events,&summary)["status"],"INCOMPLETE");
         events[1]["data"]["identity_evidence"]["subject_vs_login_user"]=json!("MATCH");
@@ -345,18 +357,21 @@ mod tests{
             "connection":"primary","private_mode":"RESTART","public_mode":"QUICK","flow_directory":"FRESH_PER_RUN"}}),
             event("login",json!({"TradingDay":"20261201","identity_evidence":{
                 "broker":"MATCH","subject_vs_login_user":"MATCH"}})),event("trade",row.clone())];
+        assert!(private_trade_observation(&events).is_err());
+        events.push(json!({"kind":"test_private_flow_capture_end","data":{
+            "boundary":"AFTER_API_DROP_QUEUE_DRAIN","server_replay_complete":false,"tail_events":0}}));
         events[1]["data"]["identity_evidence"]["broker"]=json!("DIFFERENT");
         assert!(private_trade_observation(&events).is_err());
         events[1]["data"]["identity_evidence"]["broker"]=json!("MATCH");
         assert_eq!(private_trade_observation(&events).unwrap()["status"],"INCOMPLETE");
         row["Price"]=json!("10");
-        events.push(event("trade_update",row.clone()));
-        events.push(event("trade_update",row.clone()));
+        events.insert(events.len()-1,event("trade_update",row.clone()));
+        events.insert(events.len()-1,event("trade_update",row.clone()));
         let observation=private_trade_observation(&events).unwrap();
         assert_eq!(observation["status"],"SAMPLE_MATCHED");
         assert_eq!(observation["private_duplicates"],1);
         row["Volume"]=json!(2);
-        events.push(event("trade_update",row));
+        events.insert(events.len()-1,event("trade_update",row));
         assert_eq!(private_trade_observation(&events).unwrap()["status"],"CONFLICT");
     }
     #[test] fn rounding_difference(){
