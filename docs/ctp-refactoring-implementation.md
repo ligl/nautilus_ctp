@@ -1420,6 +1420,14 @@ Protocol 保留立即提交返回码与异步回报的区分、request_id/last �
 
 DataClient 不再持有 QuoteSubscription 或任何原生在途/确认/拒绝状态；保留业务 Subscriptions 及独立 last_quote 发布水位（跨重连保留），每次 watch 意图变化将各品种需求汇总成原生订阅意图传递；新代重放当前需求。唯一额外领域查询 is_unsubscribed 用于原有 best-effort 断开前退订完成判断（目标空、确认空、无潜在在途），而非 pending getter；原有 shutdown 的一秒等待及跨任务通知机制不变，不保证断开前全部退订已被 SDK 确认。三个新增状态测试覆盖意图合并、在途反转及完整退订、拒绝局部性与重放、退订失败不误判；移除 DataClient 原生状态测试并保留行情水位测试。未改 P2 行情映射、依赖或 SDK/Core。59efa41、231eeea 尚无明确用户测试报告，本候选包含其修改并待本地编译测试与真实 SDK 验收。
 
+### 10.1.46 ctp_api 整体静态收敛审查（实现候选）
+
+用户报告 327abcb 本地测试通过（test ok，无原始日志），包含 §10.1.43–45 的 MD 订阅协议、领域接口与意图驱动。整体按实际 DataClient / ExecutionClient / SDK 调用边界复核：保留 private facade、native（原生资源与跨代隔离）、callback（有界跨线程传输）、protocol（协议转换）、md（行情会话与原生订阅）、trader（认证、身份、串行查询及快照）；内部 callback/query/snapshot/test 分离以职责为界，不按行数继续拆分，不引入统一 Session trait、Manager 或请求注册表。NativeFrontSlot 及 NativeReleaseError 仅用于客户端任务生命周期与隔离；MD 不再暴露 pending/deadline，is_unsubscribed 仅用于尽力退订；TraderHealth 与 ExecutionCoverage 保留独立快照时效契约，非全局状态。
+
+发现 MD/Trader Callbacks 与各自 CallbackSink 冗余持有 NativeSessionValidity Arc，生产路径虽传同一实例，部分测试实际构造不同实例；删除 SPI 冗余字段，连接/断开经 sink 的领域操作更新队列唯一代状态，session/health 仍读取同一 Arc。新增连接、溢出、断开与重连不可复活的共享代测试。没有新增依赖、不改 SDK/Core，不改变行情投影、请求或执行算法。
+
+收敛边界：P1 ctp_api 静态审查及实施切片完成候选，不等于生产门禁通过。原厂/兼容 SDK 实证仍需确认构造失败可释放性（当前未知失败保守占槽）、Release 与 SPI/flow 生命周期、OpenCTP 静默等待仅兼容启发式、订阅 terminal/重复回报（缺 caller-assigned ID）、Trader 流控与真实回报完整性；取消/有效性检查不使 SDK 原子化，shutdown 退订仅尽力，不证明已退订。P2 继续处理 QuoteSnapshot/CtpTick 重复事实和 capture_raw 锁、未知交易所原始事实保留、投影一致性及队列/egress 端到端契约；P4/P5 处理账户与真实交易私有回报、交易门禁。此轮候选待本地 cargo test --locked，测试通过后可进入 P2，不以无 SDK 单元测试宣称原生生产验收。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -1449,7 +1457,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、公开 SDK 接入/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。最新 P1 实施及组合审查状态以 §10.1.45 为准；P1 默认原厂切片、ctp_api 组织、NativeFront、Callback/Protocol 及 Trader 查询事务已有用户报告测试通过，MD 订阅协议与意图驱动接口候选待测试，正式接入与交易门禁仍未开放。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。最新 P1 实施及组合审查状态以 §10.1.46 为准；P1 默认原厂切片、NativeFront、Callback/Protocol、Trader 查询事务及 MD 意图驱动接口已有用户报告测试通过，ctp_api 整体收敛候选待测试，正式接入与交易门禁仍未开放。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

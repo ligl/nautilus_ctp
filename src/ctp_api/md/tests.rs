@@ -9,7 +9,6 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     let mut callbacks = Callbacks {
         events: sink,
         capture_raw: Arc::new(RwLock::new(BTreeMap::new())),
-        validity: Arc::clone(&validity),
     };
     let pending = PendingLogin {
         request_id: 1,

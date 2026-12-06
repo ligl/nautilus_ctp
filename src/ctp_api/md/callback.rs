@@ -14,24 +14,22 @@ use crate::{
 use super::{BookLevel, Event, MdEvent, MdLogin, QuoteSnapshot, RawSubscriptions};
 use super::super::{
     callback::CallbackSink,
-    native::NativeSessionValidity,
     protocol::{Response, sdk_decimal, text},
 };
 
 pub(super) struct Callbacks {
     pub(super) events: CallbackSink<Event>,
     pub(super) capture_raw: Arc<RwLock<RawSubscriptions>>,
-    pub(super) validity: Arc<NativeSessionValidity>,
 }
 
 impl MdSpi for Callbacks {
     fn on_front_connected(&mut self) {
-        self.validity.front_connected();
+        self.events.front_connected();
         self.events.emit(Event::Md(MdEvent::Connected));
     }
 
     fn on_front_disconnected(&mut self, reason: i32) {
-        self.validity.invalidate();
+        self.events.front_disconnected();
         self.events.emit(Event::Md(MdEvent::Disconnected(reason)));
     }
 

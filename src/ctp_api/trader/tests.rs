@@ -7,7 +7,6 @@ async fn funds_and_investor_rows_require_the_explicit_native_binding() {
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::new(AtomicBool::new(false)),
-        session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
     };
     let login = TraderLogin {
         broker_id: "9999".into(),
@@ -121,7 +120,6 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::new(AtomicBool::new(false)),
-        session_valid: Arc::clone(&validity),
     };
     let config = CtpTraderConfig {
         front: CtpFrontConfig {
@@ -341,7 +339,6 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::clone(&private_update),
-        session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
     };
     let mut raw = CThostFtdcOrderField {
         OrderSubmitStatus: THOST_FTDC_OSS_Accepted as i8,

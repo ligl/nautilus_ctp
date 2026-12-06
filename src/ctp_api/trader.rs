@@ -274,7 +274,6 @@ impl TraderSession {
         let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
             private_update: Arc::clone(&private_update),
-            session_valid: Arc::clone(&session_valid),
         });
         let lease = slot.acquire()?;
         let api = std::panic::catch_unwind(|| {

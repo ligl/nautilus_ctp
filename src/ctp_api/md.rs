@@ -322,7 +322,6 @@ impl MdSession {
         let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
             events: sender,
             capture_raw: Arc::clone(&capture_raw),
-            validity: Arc::clone(&validity),
         });
         let lease = slot.acquire()?;
         let api = std::panic::catch_unwind(|| {

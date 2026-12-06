@@ -10,24 +10,22 @@ use super::{
 };
 use super::super::{
     callback::CallbackSink,
-    native::NativeSessionValidity,
     protocol::{Response, sdk_decimal, text},
 };
 
 pub(super) struct Callbacks {
     pub(super) events: CallbackSink<Event>,
     pub(super) private_update: Arc<AtomicBool>,
-    pub(super) session_valid: Arc<NativeSessionValidity>,
 }
 
 impl TraderSpi for Callbacks {
     fn on_front_connected(&mut self) {
-        self.session_valid.front_connected();
+        self.events.front_connected();
         self.events.emit(Event::Connected);
     }
 
     fn on_front_disconnected(&mut self, reason: i32) {
-        self.session_valid.invalidate();
+        self.events.front_disconnected();
         self.events.emit(Event::Disconnected(reason));
     }
 

@@ -36,8 +36,17 @@ pub(super) fn callback_queue<T>(capacity: usize) -> (CallbackSink<T>, CallbackSt
 }
 
 impl<T> CallbackSink<T> {
+    /// The queue and its SPI callbacks must share this exact generation.
     pub(super) fn validity(&self) -> Arc<NativeSessionValidity> {
         Arc::clone(&self.validity)
+    }
+
+    pub(super) fn front_connected(&self) {
+        self.validity.front_connected();
+    }
+
+    pub(super) fn front_disconnected(&self) {
+        self.validity.invalidate();
     }
 
     pub(super) fn release_guard(&self) -> Arc<FrontRelease> {
@@ -105,6 +114,23 @@ impl<T> Drop for CallbackStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn front_callbacks_and_overflow_share_one_generation() {
+        let (sink, mut stream) = callback_queue(1);
+        let validity = sink.validity();
+        sink.front_connected();
+        validity.confirm_login().unwrap();
+        assert!(stream.ensure_session_valid().is_ok());
+        sink.emit(1);
+        sink.emit(2);
+        assert!(!validity.is_valid());
+        sink.front_disconnected();
+        assert!(validity.is_overflowed());
+        assert!(stream.next().await.is_err());
+        sink.front_connected();
+        assert!(validity.confirm_login().is_err());
+    }
 
     #[tokio::test]
     async fn callback_overflow_invalidates_buffered_events() {
