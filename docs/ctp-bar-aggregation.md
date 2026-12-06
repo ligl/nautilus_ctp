@@ -183,8 +183,29 @@ WH6 6.8.964 的实拍样本显示，`rb2701.SHFE` 分钟线查价框以起点标
 ```bash
 CTP_WH6_CAPTURE=target/validation/simnow-058-rb2701-20261203/events.jsonl \
 CTP_WH6_TRADING_DAY=20261203 CTP_WH6_CSV=/tmp/ctp-rb2701-20261203.csv \
-cargo test --locked --features ctp-tts --lib export_rb2701_wh6_replay -- --ignored
+cargo test --locked --lib export_rb2701_wh6_replay -- --ignored
 ```
+
+#### P3.7 当前实现的夜盘复验
+
+历史 50/50 是旧实现证据，不能自动继承为 P3.6c 之后的验收结果。先复验已记录的 2026-12-03 业务日（12 月 2 日晚）44 根 1m，范围按历史独立样本固定为北京时间收线 22:15 至 22:58（含两端），不按本次 Adapter 实际输出缩小范围。使用原 WH6 1m 起点标签 CSV，必须确认其实际合约与文件列名（datetime, open, high, low, close, volume）；不使用自行重算的 WH6。新工具 compare-rb2701-minute-bars.py 逐项比较 Decimal OHLCV、缺任一侧或两侧均记失败，拒绝重复标签，不把范围之外的部分采集当完整样本。输出文件禁止覆盖。
+
+```bash
+capture=target/validation/simnow-058-rb2701-20261203/events.jsonl
+# 设为实际本地 WH6 原始 1m CSV 路径
+wh6=/path/to/rb2701-minute.csv
+out=$(mktemp -d /tmp/ctp-p3-replay.XXXXXX)
+CTP_WH6_CAPTURE="$capture" CTP_WH6_TRADING_DAY=20261203 \
+CTP_WH6_CSV="$out/adapter.csv" \
+cargo test --locked --lib export_rb2701_wh6_replay -- --ignored
+
+python3 validation-probes/compare-rb2701-minute-bars.py \
+  "$out/adapter.csv" "$wh6" "$out/comparison.csv" \
+  --from-end 2026-12-02T22:15:00+08:00 \
+  --through-end 2026-12-02T22:58:00+08:00
+```
+
+保留完整比较 CSV、输入 SHA256、HEAD、Rust 版本及回放日志。仅 44/44 才满足该限定片段对账；不足 44 根不能以减少样本或放宽证据规则制造通过。该工具不验证原生 SDK 调度、完整交易日、二次竞价或全周。命令使用当前默认 ctp feature；不要求连接柜台或执行报单。
 
 #### 日周线实盘采集和对账
 
@@ -202,7 +223,7 @@ cargo run --locked --manifest-path validation-probes/tts-probe/Cargo.toml \
 ```bash
 CTP_WH6_CAPTURE=/tmp/rb2701-week-events.jsonl CTP_WH6_CSV=/tmp/rb2701-calendar-bars.csv \
 CTP_WH6_TRADING_DAY=20261130 CTP_WH6_LAST_TRADING_DAY=20261204 CTP_WH6_CALENDAR_BARS=1 \
-cargo test --locked --features ctp-tts --lib export_rb2701_wh6_replay -- --ignored
+cargo test --locked --lib export_rb2701_wh6_replay -- --ignored
 
 python3 validation-probes/compare-rb2701-calendar-bars.py \
   /tmp/rb2701-week-events.jsonl /tmp/rb2701-calendar-bars.csv \
