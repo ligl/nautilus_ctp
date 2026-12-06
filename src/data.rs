@@ -1114,7 +1114,7 @@ async fn run_md_session(
 impl ActiveMarket<'_> {
     fn process(
         &mut self,
-        input: RawMarketData,
+        mut input: RawMarketData,
         egress: &mut Egress,
     ) -> Result<bool> {
         let received_at = input.received_at;
@@ -1128,7 +1128,15 @@ impl ActiveMarket<'_> {
         if queue_age > MAX_CALLBACK_QUEUE_AGE {
             anyhow::bail!("CTP callback processing fell behind for {}", instrument.id);
         }
-        let raw = match QuoteSnapshot::from_raw(&input, instrument.id) {
+        let publish_raw = admitted(self.desired.raw_market_data);
+        let needs_book = admitted(self.desired.quotes)
+            || admitted(self.desired.book_depth.map(|book| book.instance))
+            || admitted(self.desired.book_deltas.map(|book| book.instance));
+        let needs_bar = !self.streams.bars.is_empty();
+        let needs_trade = admitted(self.desired.trade_ticks) || needs_bar;
+        let raw = match QuoteSnapshot::from_raw(
+            &mut input, instrument.id, publish_raw, needs_book, needs_trade, needs_bar,
+        ) {
             Ok(raw) => raw,
             Err(error) => {
                 self.interrupt_streams();
@@ -1137,7 +1145,7 @@ impl ActiveMarket<'_> {
             }
         };
         let timed = TimedSnapshot::new(&raw, instrument.id);
-        if admitted(self.desired.raw_market_data) {
+        if publish_raw {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
             let custom = input.into_tick(instrument.id, timestamp);
             let event = CustomData::new(Arc::new(custom), self.raw_type.clone());
@@ -1202,9 +1210,11 @@ impl ActiveMarket<'_> {
             }
             self.calendar_ready.update(false);
         }
-        let auction = observed.and_then(|observed| {
-            auction_trade(&snapshot, observed, instrument, calendar_context)
-        });
+        let auction = if needs_trade {
+            observed.and_then(|observed| auction_trade(&snapshot, observed, instrument, calendar_context))
+        } else {
+            None
+        };
         let fresh = self.market_data_mode == CtpMarketDataMode::Live
             && source_is_fresh(snapshot.timestamp, raw.received);
         if fresh {
@@ -1217,7 +1227,7 @@ impl ActiveMarket<'_> {
         }
         // Normalize the complete source book once, then project the requested
         // views. A malformed deeper level cannot silently become a new best.
-        if admitted(self.desired.quotes) || admitted(self.desired.book_depth.map(|book| book.instance)) || admitted(self.desired.book_deltas.map(|book| book.instance)) {
+        if needs_book {
             match ValidatedBook::new(&snapshot, instrument) {
                 Ok(book) => {
                     // Quote precedes TradeTick, preserving existing publication order.
@@ -1402,7 +1412,14 @@ struct QuoteSnapshot {
 // queue owns only RawMarketData; the counter has one independent owner.
 // The normalized fields are not retained as another raw market cache.
 impl QuoteSnapshot {
-    fn from_raw(raw: &RawMarketData, id: InstrumentId) -> Result<Self> {
+    fn from_raw(
+        raw: &mut RawMarketData,
+        id: InstrumentId,
+        preserve_raw: bool,
+        needs_book: bool,
+        needs_trade: bool,
+        needs_bar: bool,
+    ) -> Result<Self> {
         let exchange = raw.exchange()?;
         ensure!(
             raw.sdk_instrument_id == id.symbol.as_str(),
@@ -1412,18 +1429,23 @@ impl QuoteSnapshot {
             exchange.is_none_or(|exchange| Venue::from(exchange) == id.venue),
             "CTP quote exchange mismatch"
         );
+        // Raw delivery needs the original strings. Otherwise move their
+        // allocations from the owned callback input instead of copying them.
+        let text = |field: &mut String| {
+            if preserve_raw { field.clone() } else { std::mem::take(field) }
+        };
         Ok(Self {
-            instrument_id: raw.sdk_instrument_id.clone(),
+            instrument_id: text(&mut raw.sdk_instrument_id),
             exchange,
-            action_day: raw.action_day.clone(),
-            trading_day: raw.trading_day.clone(),
-            update_time: raw.update_time.clone(),
+            action_day: text(&mut raw.action_day),
+            trading_day: text(&mut raw.trading_day),
+            update_time: text(&mut raw.update_time),
             update_millis: raw.update_millis,
-            bids: raw.bids.map(BookLevel::from_raw),
-            asks: raw.asks.map(BookLevel::from_raw),
-            last_price: raw.last_price.and_then(sdk_decimal),
-            day_high: raw.highest_price.and_then(sdk_decimal),
-            day_low: raw.lowest_price.and_then(sdk_decimal),
+            bids: if needs_book { raw.bids.map(BookLevel::from_raw) } else { [BookLevel::default(); CTP_BOOK_LEVELS] },
+            asks: if needs_book { raw.asks.map(BookLevel::from_raw) } else { [BookLevel::default(); CTP_BOOK_LEVELS] },
+            last_price: if needs_trade { raw.last_price.and_then(sdk_decimal) } else { None },
+            day_high: if needs_bar { raw.highest_price.and_then(sdk_decimal) } else { None },
+            day_low: if needs_bar { raw.lowest_price.and_then(sdk_decimal) } else { None },
             volume: raw.volume,
             turnover: raw.turnover.and_then(sdk_decimal),
             received: raw.ts_init,
@@ -1646,23 +1668,44 @@ mod tests {
     fn raw_input_resolves_identity_before_projection() {
         let id = instrument().id;
         let mut raw = raw_input();
-        assert!(QuoteSnapshot::from_raw(&raw, id).is_ok());
+        assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_ok());
         raw.exchange_id.clear();
-        assert!(QuoteSnapshot::from_raw(&raw, id).is_ok());
+        assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_ok());
         raw.exchange_id = "DCE".into();
-        assert!(QuoteSnapshot::from_raw(&raw, id).is_err());
+        assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_err());
         raw.exchange_id = "X".into();
-        assert!(QuoteSnapshot::from_raw(&raw, id).is_err());
+        assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_err());
         raw.exchange_id = "SHFE".into();
         raw.sdk_instrument_id = "cu2701".into();
-        assert!(QuoteSnapshot::from_raw(&raw, id).is_err());
+        assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_err());
+    }
+
+    #[test]
+    fn normalization_moves_owned_labels_and_skips_unused_price_fields() {
+        let id = instrument().id;
+        let mut raw = raw_input();
+        let label = raw.trading_day.as_ptr();
+        let normalized = QuoteSnapshot::from_raw(&mut raw, id, false, false, false, false).unwrap();
+        assert_eq!(normalized.trading_day.as_ptr(), label);
+        assert!(raw.trading_day.is_empty());
+        assert_eq!(normalized.volume, 42);
+        assert_eq!(normalized.turnover, Some(Decimal::from(1_302_000)));
+        assert!(normalized.last_price.is_none());
+        assert!(normalized.bids.iter().all(|level| level.volume == 0));
+
+        let mut raw = raw_input();
+        let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, false, true, false).unwrap();
+        assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
+        assert_eq!(raw.trading_day, "20261130");
+        assert_eq!(raw.bids[0].price, Some(f64::MAX));
+        assert_eq!(raw.bids[0].volume, 5);
     }
 
     #[test]
     fn raw_input_preserves_public_fields_and_independent_time_validity() {
         let id = instrument().id;
         let mut raw = raw_input();
-        let normalized = QuoteSnapshot::from_raw(&raw, id).unwrap();
+        let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).unwrap();
         assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
         assert_eq!(normalized.volume, 42);
         assert_eq!(normalized.bids[0].price, None);
@@ -1670,7 +1713,7 @@ mod tests {
         let timestamp = TimedSnapshot::new(&normalized, id).unwrap().timestamp;
         assert_eq!(raw.ts_init, UnixNanos::from(100));
         raw.update_millis = 1000;
-        let invalid = QuoteSnapshot::from_raw(&raw, id).unwrap();
+        let invalid = QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).unwrap();
         assert!(TimedSnapshot::new(&invalid, id).is_err());
         let tick = raw.into_tick(id, None);
         assert_eq!(tick.instrument_id, id);
