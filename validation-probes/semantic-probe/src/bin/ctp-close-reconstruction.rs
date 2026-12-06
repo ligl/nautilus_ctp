@@ -571,10 +571,26 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
     let day = text(begin, "trading_day")?;
     let epoch = begin["execution_epoch"].as_u64().context("MISSING_EXECUTION_EPOCH")?;
     let window = &events[*start+1..*end];
-    let clean = matches!(connection, "primary" | "replacement")
+    // Malformed evidence must not count as an observed dirty-cut counterexample.
+    ensure!(matches!(connection, "primary" | "replacement")
         && Date::strptime("%Y%m%d",day).is_ok()
+        && matches!(finish["connection"].as_str(),Some("primary"|"replacement"))
+        && finish["trading_day"].as_str().is_some_and(|s|Date::strptime("%Y%m%d",s).is_ok())
         && begin["front_id"].as_i64().is_some()
         && begin["session_id"].as_i64().is_some()
+        && finish["front_id"].as_i64().is_some()
+        && finish["session_id"].as_i64().is_some()
+        && finish["execution_epoch"].as_u64().is_some()
+        && ["same_session","epoch_unchanged","queue_and_epoch_valid"].iter().all(|k|finish[*k].is_boolean()),
+        "MALFORMED_CUT_MARKER");
+    let same_session=finish["front_id"]==begin["front_id"]
+        && finish["session_id"]==begin["session_id"]
+        && finish["connection"]==begin["connection"]
+        && finish["trading_day"]==begin["trading_day"];
+    let same_epoch=finish["execution_epoch"].as_u64()==Some(epoch);
+    ensure!(finish["same_session"]==same_session && finish["epoch_unchanged"]==same_epoch,
+        "INCONSISTENT_CUT_MARKER");
+    let clean = same_session && same_epoch
         && finish["front_id"]==begin["front_id"]
         && finish["session_id"]==begin["session_id"]
         && finish["connection"] == begin["connection"]
@@ -588,11 +604,6 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
     let mut result = json!({"query_base":base,"connection":connection,"trading_day":day,
         "observed_cut_clean":clean,"server_atomic_snapshot":"UNPROVEN",
         "publishable_inventory":false,"production_acceptance":false});
-    if !clean {
-        result["status"] = json!("DIRTY_CUT_REJECTED");
-        fs::write(output,serde_json::to_vec_pretty(&result)?)?;
-        return Ok(());
-    }
     let login = events[..*start].iter().rev().find(|e| e["domain"]=="Trader"
         && e["connection"]==connection && e["kind"]=="login" && e["is_last"]==true)
         .context("QUERY_LOGIN_EVIDENCE_MISSING")?;
@@ -629,6 +640,11 @@ fn verify_v3_cut(directory: &str, base: i32, output: &str) -> Result<()> {
     }
     let accounts=stream(&fragments["account"],"account",base+4)?;
     ensure!(accounts.len()==1 && accounts[0]["CurrencyID"]=="CNY", "ACCOUNT_SCOPE_UNVERIFIED");
+    if !clean {
+        result["status"]=json!("DIRTY_CUT_REJECTED");
+        fs::write(output,serde_json::to_vec_pretty(&result)?)?;
+        return Ok(());
+    }
     let positions=stream(&fragments["position"],"position",base)?;
     let orders=stream(&fragments["order"],"order",base+2)?;
     let trades=stream(&fragments["trade"],"trade",base+3)?;
