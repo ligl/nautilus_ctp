@@ -3133,7 +3133,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let make_frame = |offset: u64, volume, price, delay: u64| {
             let seconds = offset / 1000;
             let clock = format!("09:{:02}:{:02}", seconds / 60, seconds % 60);
-            let mut frame = row(&clock, volume, price);
+            let mut frame = trade_snapshot("20261008", "20261008", &clock, volume, price);
             frame.update_millis = (offset % 1000) as i32;
             frame.received = UnixNanos::new(snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap().as_u64()
                 + delay * 1_000_000);
