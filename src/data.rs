@@ -93,6 +93,12 @@ pub(crate) struct CtpDataClient {
 
 type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 
+// Independent, provisional live-feed budgets; not derived from connection or
+// subscription request deadlines. Final source profiles need native evidence.
+const MAX_CALLBACK_QUEUE_AGE: Duration = Duration::from_secs(5);
+const SOURCE_FRESHNESS_BUDGET: Duration = Duration::from_secs(5);
+const STREAM_IDLE_BUDGET: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Default)]
 struct Subscriptions {
     quotes: Option<u64>,
@@ -750,7 +756,7 @@ struct ActiveMarket<'a> {
     product: String,
     raw_type: DataType,
     desired: Subscriptions,
-    pending_admission: BTreeMap<u64, u64>,
+    admitted_after: BTreeMap<u64, std::time::Instant>,
     last_quote: Option<QuoteTick>,
     observation: MarketObservationState,
     streams: MarketStreams,
@@ -782,7 +788,7 @@ impl<'a> ActiveMarket<'a> {
             product,
             raw_type,
             desired: Subscriptions::default(),
-            pending_admission: BTreeMap::new(),
+            admitted_after: BTreeMap::new(),
             last_quote: None,
             observation: MarketObservationState::default(),
             streams: MarketStreams::default(),
@@ -793,12 +799,11 @@ impl<'a> ActiveMarket<'a> {
         }
     }
 
-    fn configure(&mut self, desired: Subscriptions, queued_through: u64) {
-        let previous: std::collections::BTreeSet<_> = self.desired.consumer_instances().collect();
+    fn configure(&mut self, desired: Subscriptions, adopted_at: std::time::Instant) {
         let current: std::collections::BTreeSet<_> = desired.consumer_instances().collect();
-        self.pending_admission.retain(|instance, _| current.contains(instance));
-        for instance in current.difference(&previous) {
-            self.pending_admission.insert(*instance, queued_through);
+        self.admitted_after.retain(|instance, _| current.contains(instance));
+        for instance in current {
+            self.admitted_after.entry(instance).or_insert(adopted_at);
         }
         if self.desired.quotes != desired.quotes {
             self.last_quote = None;
@@ -839,7 +844,7 @@ impl<'a> ActiveMarket<'a> {
     }
 
     fn disconnected(&mut self, now: UnixNanos) {
-        self.pending_admission.clear();
+        self.admitted_after.clear();
         self.mark_unready();
         self.calendar_ready.update(false);
         self.observation.interrupt(CounterIssue::ContinuityLost);
@@ -900,7 +905,7 @@ async fn run_md(
             biased;
             _ = &mut shutdown => Ok(()),
             result = run_md_session(
-                &mut session, &mut requests, &mut markets, config.connect_timeout,
+                &mut session, &mut requests, &mut markets,
                 &mut egress, &mut backoff, &shutdown_ack,
             ) => result,
         };
@@ -951,12 +956,10 @@ async fn run_md(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 async fn run_md_session(
     session: &mut MdSession,
     requests: &mut watch::Receiver<Option<SubscriptionSet>>,
     markets: &mut BTreeMap<String, ActiveMarket<'_>>,
-    timeout: Duration,
     egress: &mut Egress,
     backoff: &mut ExponentialBackoff,
     shutdown_ack: &watch::Sender<bool>,
@@ -964,23 +967,20 @@ async fn run_md_session(
     // MdSession owns the one in-flight native subscription and its reply.
     let mut configure = true;
     let mut closing = false;
-    let mut callback_cursor = 0_u64;
     let mut bar_barrier = None;
-    let stale_after = timeout.max(Duration::from_secs(5));
     loop {
         session.ensure_valid()?;
         if configure {
             let desired = requests.borrow_and_update();
             closing = desired.is_none();
-            let queued_through = callback_cursor.checked_add(session.queued_callbacks() as u64)
-                .context("CTP callback cursor exhausted")?;
+            let adopted_at = std::time::Instant::now();
             for (symbol, market) in markets.iter_mut() {
                 market.configure(
                     desired.as_ref()
                         .and_then(|desired| desired.get(&market.instrument.id))
                         .cloned()
                         .unwrap_or_default(),
-                    queued_through,
+                    adopted_at,
                 );
                 if let Some(instance) = market.desired.native_instance {
                     session.subscribe(symbol, instance)?;
@@ -1002,7 +1002,7 @@ async fn run_md_session(
         let stale_at = markets
             .values()
             .filter_map(|market| market.last_frame)
-            .map(|at| at + stale_after)
+            .map(|at| at + STREAM_IDLE_BUDGET)
             .min();
         tokio::select! {
             biased;
@@ -1020,7 +1020,7 @@ async fn run_md_session(
             } => {
                 let now = time::Instant::now();
                 for market in markets.values_mut() {
-                    if market.last_frame.is_some_and(|at| now >= at + stale_after) {
+                    if market.last_frame.is_some_and(|at| now >= at + STREAM_IDLE_BUDGET) {
                         market.mark_unready();
                         log::warn!("CTP MD has no fresh snapshots for {}", market.instrument.id);
                     }
@@ -1060,7 +1060,6 @@ async fn run_md_session(
             }
             event = session.next_callback() => {
                 let event = event?;
-                callback_cursor = callback_cursor.checked_add(1).context("CTP callback cursor exhausted")?;
                 if let Some(remaining) = bar_barrier.as_mut() {
                     *remaining = remaining.saturating_sub(1);
                 }
@@ -1082,7 +1081,7 @@ async fn run_md_session(
                         if let Some(market) = markets.get_mut(&raw.sdk_instrument_id)
                             && market.desired.requires_market_data()
                         {
-                            if !market.process(raw, egress, stale_after, callback_cursor)? {
+                            if !market.process(raw, egress)? {
                                 return Ok(());
                             }
                         }
@@ -1099,17 +1098,16 @@ impl ActiveMarket<'_> {
         &mut self,
         input: RawMarketData,
         egress: &mut Egress,
-        stale_after: Duration,
-        callback_cursor: u64,
     ) -> Result<bool> {
-        // A newly adopted consumer cannot claim callbacks already visible in
-        // the native FIFO. Continuous consumers still observe those callbacks.
-        self.pending_admission.retain(|_, boundary| callback_cursor <= *boundary);
-        let admitted = |instance: Option<u64>| instance.is_some_and(|id| !self.pending_admission.contains_key(&id));
+        let received_at = input.received_at;
+        // A callback already being copied at adoption must not become a new
+        // consumer's first frame merely because it enters the FIFO later.
+        let admitted = |instance: Option<u64>| instance.is_some_and(|id| {
+            self.admitted_after.get(&id).is_some_and(|boundary| received_at > *boundary)
+        });
         let instrument = &self.instrument;
-        let wall = get_atomic_clock_realtime().get_time_ns();
-        let queue_age = Duration::from_nanos(wall.as_u64().saturating_sub(input.ts_init.as_u64()));
-        if queue_age > stale_after {
+        let queue_age = received_at.elapsed();
+        if queue_age > MAX_CALLBACK_QUEUE_AGE {
             anyhow::bail!("CTP callback processing fell behind for {}", instrument.id);
         }
         let MarketStreams {
@@ -1167,18 +1165,14 @@ impl ActiveMarket<'_> {
         let auction = observed.and_then(|observed| {
             auction_trade(&snapshot, observed, instrument, calendar_context)
         });
-        let fresh = Duration::from_nanos(
-            raw.received
-                .as_u64()
-                .saturating_sub(snapshot.timestamp.as_u64()),
-        ) <= stale_after
-            && snapshot
-                .timestamp
-                .as_u64()
-                .saturating_sub(raw.received.as_u64())
-                <= stale_after.as_nanos() as u64;
+        let fresh = source_is_fresh(snapshot.timestamp, raw.received);
         if fresh {
             self.last_frame = Some(time::Instant::now());
+        } else {
+            // Source-time freshness and callback latency are distinct.
+            // Do not certify a historical TTS observation as live readiness.
+            self.last_frame = None;
+            self.ready.update(false);
         }
         // Normalize the complete source book once, then project the requested
         // views. A malformed deeper level cannot silently become a new best.
@@ -1299,6 +1293,10 @@ impl ActiveMarket<'_> {
         }
         Ok(true)
     }
+}
+
+fn source_is_fresh(event: UnixNanos, received: UnixNanos) -> bool {
+    Duration::from_nanos(event.as_u64().abs_diff(received.as_u64())) <= SOURCE_FRESHNESS_BUDGET
 }
 
 /// Quote publication watermark, independent of native subscription state.
@@ -1586,6 +1584,7 @@ mod tests {
             banding_upper_price: None,
             banding_lower_price: None,
             ts_init: 100.into(),
+            received_at: std::time::Instant::now(),
         }
     }
 
@@ -3178,32 +3177,40 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn queued_callback_boundary_applies_only_to_new_consumer_instances() {
+    fn monotonic_admission_boundary_applies_only_to_new_consumer_instances() {
         let instrument = instrument();
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
         let mut market = ActiveMarket::new(instrument, &status, None);
         let mut desired = Subscriptions::default();
+        let start = std::time::Instant::now();
+        let second = start + Duration::from_secs(1);
+        let third = second + Duration::from_secs(1);
         desired.set_quotes(true).unwrap();
         let quote = desired.quotes.unwrap();
-        market.configure(desired.clone(), 10);
-        assert_eq!(market.pending_admission.get(&quote), Some(&10));
-        market.pending_admission.retain(|_, boundary| 11 <= *boundary);
-        assert!(!market.pending_admission.contains_key(&quote));
+        market.configure(desired.clone(), start);
+        assert_eq!(market.admitted_after.get(&quote), Some(&start));
 
         desired.set_trades(true).unwrap();
         let trade = desired.trade_ticks.unwrap();
-        market.configure(desired.clone(), 20);
-        assert_eq!(market.pending_admission.get(&trade), Some(&20));
-        assert!(!market.pending_admission.contains_key(&quote));
-        market.pending_admission.retain(|_, boundary| 20 <= *boundary);
-        assert!(market.pending_admission.contains_key(&trade));
-        market.pending_admission.retain(|_, boundary| 21 <= *boundary);
-        assert!(!market.pending_admission.contains_key(&trade));
+        market.configure(desired.clone(), second);
+        assert_eq!(market.admitted_after.get(&trade), Some(&second));
+        assert_eq!(market.admitted_after.get(&quote), Some(&start));
+        market.configure(desired.clone(), third);
+        assert_eq!(market.admitted_after.get(&trade), Some(&second));
         desired.set_trades(false).unwrap();
         desired.set_trades(true).unwrap();
-        market.configure(desired.clone(), 25);
-        assert!(!market.pending_admission.contains_key(&trade));
-        assert_eq!(market.pending_admission.get(&desired.trade_ticks.unwrap()), Some(&25));
+        market.configure(desired.clone(), third);
+        assert!(!market.admitted_after.contains_key(&trade));
+        assert_eq!(market.admitted_after.get(&desired.trade_ticks.unwrap()), Some(&third));
+    }
+
+    #[test]
+    fn source_freshness_is_independent_of_connection_and_queue_time() {
+        let received = 10_000_000_000_u64;
+        assert!(source_is_fresh(received.into(), received.into()));
+        assert!(source_is_fresh((received - 5_000_000_000).into(), received.into()));
+        assert!(!source_is_fresh((received - 5_000_000_001).into(), received.into()));
+        assert!(!source_is_fresh((received + 5_000_000_001).into(), received.into()));
     }
 
     #[tokio::test]

@@ -91,6 +91,7 @@ pub(super) fn raw_snapshot(
     quote: &CThostFtdcDepthMarketDataField,
     ts_init: UnixNanos,
 ) -> RawMarketData {
+    let received_at = std::time::Instant::now();
     let finite = |value: f64| value.is_finite().then_some(value);
     let level = |price, volume| CtpMarketDataLevel {
         price: finite(price),
@@ -138,5 +139,6 @@ pub(super) fn raw_snapshot(
             level(quote.AskPrice5, quote.AskVolume5),
         ],
         ts_init,
+        received_at,
     }
 }

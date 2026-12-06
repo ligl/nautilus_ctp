@@ -94,6 +94,7 @@ pub(crate) struct RawMarketData {
     pub banding_upper_price: Option<f64>,
     pub banding_lower_price: Option<f64>,
     pub ts_init: UnixNanos,
+    pub received_at: std::time::Instant,
 }
 
 #[cfg(any(feature = "openctp", feature = "ctp"))]
