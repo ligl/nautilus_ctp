@@ -193,7 +193,6 @@ struct LocatedSample {
     auction: bool,
     opening_auction: Option<AuctionTrade>,
     auction_incomplete: bool,
-    auction_conflict: bool,
 }
 
 impl BarObservations {
@@ -258,11 +257,20 @@ impl BarObservations {
             };
             let inconsistent_zero = matches!(observed.change, CounterChange::Delta(delta)
                 if delta.quantity == 0 && delta.turnover.is_none());
+            let first = self.plan().is_some_and(|plan| plan.is_first(session));
+            // A matching increment is not proof of the preceding cumulative
+            // amount at the first auction of a business day. For later
+            // auctions the WH6 positive-volume allocation remains unverified.
+            let missing_first_prefix = first && prior.is_none()
+                && matches!(observed.change, CounterChange::Delta(delta) if delta.previous.volume != 0);
+            let unsupported_later_quantity = self.plan().is_some() && !first && matched.is_some();
             let incomplete = prior.is_some_and(|sample| sample.auction_incomplete)
+                || missing_first_prefix
+                || unsupported_later_quantity
                 || (positive_or_unknown && (late || matched.is_none()))
                 || (prior.and_then(|sample| sample.opening_auction).is_some()
                     && inconsistent_zero);
-            let opening_auction = if !incomplete && self.plan().is_some_and(|plan| plan.is_first(session)) {
+            let opening_auction = if !incomplete && first {
                 match (prior.and_then(|sample| sample.opening_auction), matched) {
                     (Some(left), Some(right)) if left.price == right.price => {
                         left.quantity.checked_add(right.quantity)
@@ -278,20 +286,14 @@ impl BarObservations {
             };
             let incomplete = incomplete || (prior.and_then(|sample| sample.opening_auction).is_some()
                 && opening_auction.is_none());
-            // Once recognized auction volume has been contradicted, do
-            // not publish a complete opening Bar containing only the later
-            // continuous increment. This differs from an initially unknown
-            // auction, whose existing profile policy is reviewed separately.
-            let auction_conflict = prior.is_some_and(|sample| sample.auction_conflict)
-                || (prior.and_then(|sample| sample.opening_auction).is_some()
-                    && opening_auction.is_none());
+            // Unknown or contradicted auction quantity must not become
+            // a complete opening bar merely because continuous trades follow.
             self.last = Some(LocatedSample {
                 session,
                 timestamp: snapshot.timestamp,
                 auction: true,
                 opening_auction,
                 auction_incomplete: incomplete,
-                auction_conflict,
             });
             return None;
         }
@@ -302,7 +304,6 @@ impl BarObservations {
             auction: false,
             opening_auction: None,
             auction_incomplete: false,
-            auction_conflict: false,
         });
         let unallocated = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
@@ -347,18 +348,18 @@ impl BarObservations {
             }
             _ => None,
         };
-        let auction_conflict = last.is_some_and(|last| {
-            last.session == session && last.auction && last.auction_conflict
+        let incomplete_auction = self.plan().is_some() && last.is_some_and(|last| {
+            last.session == session && last.auction && last.auction_incomplete
         });
-        if late && delta == Some(0) && !auction_conflict {
+        if late && delta == Some(0) && !incomplete_auction {
             return None;
         }
-        let activity = if auction_conflict {
+        let activity = if incomplete_auction {
             Activity::Rebase
         } else {
             unallocated.unwrap_or_else(|| match delta.filter(|_| !late) {
-            Some(0) => Activity::NoTrade,
-            Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
+                Some(0) => Activity::NoTrade,
+                Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
                 None => Activity::Rebase,
             })
         };

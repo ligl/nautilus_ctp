@@ -2267,6 +2267,42 @@ mod tests {
         assert!(late.close(end, &instrument).unwrap().is_none());
     }
 
+    #[rstest]
+    #[case(0, true)]
+    #[case(5, false)]
+    fn later_auction_zero_or_positive_quantity_respects_unverified_bar_profile(
+        #[case] quantity: i32,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut source = TestBarObservations::default();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let mut before = trade_snapshot("20261008", "20261009", "23:00:00", 100, 100);
+        before.turnover = Some(100_000.into());
+        let snapshot = TimedSnapshot::new(&before, instrument.id).unwrap();
+        source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
+        let row = |time: &str, volume: i32, price: i32, amount: i32| {
+            let mut row = trade_snapshot("20261009", "20261009", time, volume, price);
+            row.turnover = Some(amount.into());
+            row
+        };
+        for frame in [
+            row("08:59:00", 100 + quantity, 100, 100_000 + quantity * 1000),
+            row("09:00:00", 102 + quantity, 101, 102_020 + quantity * 1000),
+            row("09:00:59", 103 + quantity, 102, 103_040 + quantity * 1000),
+        ] {
+            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
+                bars.ingest_on_day(observation, source.plan().unwrap());
+            }
+        }
+        let bar = bars.close(row("09:01:02", 103 + quantity, 102, 103_040 + quantity * 1000).received, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(3)));
+    }
+
     #[test]
     fn first_auction_frame_alone_is_not_a_verified_trade() {
         let calendar = test_calendar();
@@ -2289,7 +2325,11 @@ mod tests {
         let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
         let bar = bars.consume(&snapshot, observed, None, &instrument, exchange, "RB").unwrap().unwrap();
         assert!(bar.opening_auction.is_none());
-        assert!(matches!(bar.activity, trade_snapshots::Activity::Trade { quantity: 2, .. }));
+        assert!(matches!(bar.activity, trade_snapshots::Activity::Rebase));
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        series.ingest_on_day(bar, bars.plan().unwrap());
+        assert!(series.deadline().is_none());
     }
 
     #[test]
@@ -2501,7 +2541,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut normalized = TestBarObservations::default();
         let row =
             |time: &str, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
-        let baseline = row("08:59:00", 100, 100);
+        let mut baseline = row("08:59:00", 0, 100);
+        baseline.turnover = Some(Decimal::ZERO);
         let date = |time: &str| row(time, 0, 0).received;
         normalized
             .ingest_with_calendar(
@@ -2511,7 +2552,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 "RB",
             )
             .unwrap();
-        let mut volume = 100;
+        let mut volume = 0;
         for (start, end) in [(540, 615), (630, 690), (810, 900)] {
             // Include each exact segment-close snapshot once as well as the opening snapshot.
             for minute in start..=end {
@@ -2692,17 +2733,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut trades = TestBarObservations::default();
         let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
         for (time, volume, price) in [
-            ("08:59:00", 100, 80),
-            ("09:00:00", 101, 100),
-            ("09:00:30", 101, 100),
-            ("09:01:00", 101, 100),
-            ("09:01:30", 101, 100),
-            ("09:03:10", 105, 120),
-            ("09:03:50", 105, 120),
-            ("09:04:00", 105, 120),
-            ("09:04:50", 105, 120),
-            ("09:05:00", 106, 99),
-            ("09:05:50", 107, 98),
+            ("08:59:00", 0, 80),
+            ("09:00:00", 1, 100),
+            ("09:00:30", 1, 100),
+            ("09:01:00", 1, 100),
+            ("09:01:30", 1, 100),
+            ("09:03:10", 5, 120),
+            ("09:03:50", 5, 120),
+            ("09:04:00", 5, 120),
+            ("09:04:50", 5, 120),
+            ("09:05:00", 6, 99),
+            ("09:05:50", 7, 98),
         ] {
             let snapshot = row(time, volume, price);
             let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
@@ -2713,7 +2754,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 series.ingest_on_day(observation, trades.plan().unwrap());
             }
         }
-        let now = row("09:06:02", 107, 98).received;
+        let now = row("09:06:02", 7, 98).received;
         let first = series.close(now, &instrument).unwrap().unwrap();
         let empty = series.close(now, &instrument).unwrap().unwrap();
         let recovered = series.close(now, &instrument).unwrap().unwrap();
@@ -2739,12 +2780,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut trades = TestBarObservations::default();
         let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
         for (time, millis, volume, price) in [
-            ("08:59:00", 0, 100, 99),
-            ("09:00:00", 0, 101, 100),
-            ("09:00:59", 0, 103, 101),
-            ("09:00:59", 500, 108, 102),
-            ("09:01:00", 0, 111, 103),
-            ("09:01:59", 0, 113, 104),
+            ("08:59:00", 0, 0, 99),
+            ("09:00:00", 0, 1, 100),
+            ("09:00:59", 0, 3, 101),
+            ("09:00:59", 500, 8, 102),
+            ("09:01:00", 0, 11, 103),
+            ("09:01:59", 0, 13, 104),
         ] {
             let mut snapshot = row(time, volume, price);
             snapshot.update_millis = millis;
@@ -2812,7 +2853,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         Some(22_000),
         0
     )]
-    fn opening_auction_requires_verified_turnover_and_the_first_trading_phase(
+    fn opening_bar_requires_verified_auction_and_supported_attribution(
         #[case] civil_day: &str,
         #[case] auction: &str,
         #[case] start: &str,
@@ -2850,8 +2891,13 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         let bar = bars
             .close(row(publish_at, 23, 103).received, &instrument)
-            .unwrap()
             .unwrap();
+        if expected_auction == 0 {
+            assert!(bar.is_none(), "unknown or unsupported auction cannot publish a complete opening bar");
+            assert!(bars.deadline().is_none());
+            return;
+        }
+        let bar = bar.unwrap();
         assert_eq!(bar.volume.as_decimal(), Decimal::from(3 + expected_auction));
         let expected_open = if expected_auction > 0 { 110 } else { 101 };
         assert_eq!(
@@ -3169,7 +3215,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut bars = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
         let mut trades = TestBarObservations::default();
         let row = |time, volume| trade_snapshot("20261008", "20261008", time, volume, 100);
-        for snapshot in [row("08:59:00", 100), row("09:00:00", 101)] {
+        for snapshot in [row("08:59:00", 0), row("09:00:00", 1)] {
             let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
             if let Some(observation) = trades
                 .ingest_with_calendar(&input, &instrument, exchange, "RB")
@@ -3188,7 +3234,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(bars.deadline().is_some());
         trades.disconnected();
         bars.interrupt();
-        let raw = row("09:00:02", 104);
+        let raw = row("09:00:02", 4);
         let observation = trades
             .ingest_with_calendar(
                 &TimedSnapshot::new(&raw, instrument.id).unwrap(),
