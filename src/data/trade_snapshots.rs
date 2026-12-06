@@ -181,10 +181,8 @@ struct LocatedSample {
 }
 
 impl BarObservations {
-    pub(super) fn disconnected(&mut self, now: UnixNanos) -> bool {
-        self.last.take().is_some_and(|last| {
-            (last.session.start..last.session.end).contains(&now.as_u64())
-        })
+    pub(super) fn interrupt(&mut self) {
+        self.last = None;
     }
 
     pub(super) fn plan(&self) -> Option<&TradingDay> {

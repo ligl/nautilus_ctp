@@ -150,11 +150,23 @@ impl BarSeries {
                 .is_some_and(|window| window.contains(day))
     }
 
-    pub(super) fn invalidate_calendar_window(&mut self) {
-        if let Some((end, _)) = self.calendar_progress {
-            self.incomplete = Some(end);
-            self.windows.remove(&end);
+    /// Retire all windows that were open or known incomplete when coverage
+    /// was lost. Retain the publication boundary across native generations.
+    pub(super) fn interrupt(&mut self) {
+        let through = self.windows.last_key_value().map(|(end, _)| *end)
+            .into_iter()
+            .chain(self.calendar_progress.map(|(end, _)| end))
+            .chain(self.incomplete)
+            .max();
+        if let Some(end) = through {
+            self.closed_through = self.closed_through.max(end);
         }
+        self.windows.clear();
+        self.incomplete = None;
+        self.calendar_progress = None;
+        self.reference = None;
+        self.source_primed = false;
+        self.skip_opening_auction = false;
     }
 
     #[cfg(test)]

@@ -75,10 +75,14 @@ pub(super) struct MarketObservationState {
 }
 
 impl MarketObservationState {
+    pub(super) fn is_out_of_order(&self, timestamp: UnixNanos) -> bool {
+        self.watermark.is_some_and(|previous| timestamp < previous)
+    }
+
     /// Source-time validity is independent of any price or counter field.
     pub(super) fn accept_time(&mut self, timestamp: UnixNanos, received: UnixNanos) -> bool {
         if timestamp.as_u64() > received.as_u64().saturating_add(MAX_FUTURE_SKEW)
-            || self.watermark.is_some_and(|previous| timestamp < previous)
+            || self.is_out_of_order(timestamp)
         {
             return false;
         }

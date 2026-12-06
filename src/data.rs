@@ -849,8 +849,7 @@ impl<'a> ActiveMarket<'a> {
         self.ready.update(false);
     }
 
-    fn disconnected(&mut self, now: UnixNanos) {
-        self.admitted_after.clear();
+    fn interrupt_streams(&mut self) {
         self.mark_unready();
         self.calendar_ready.update(false);
         self.observation.interrupt(CounterIssue::ContinuityLost);
@@ -858,16 +857,15 @@ impl<'a> ActiveMarket<'a> {
         self.streams.trade_ticks.request_rebase();
         self.streams.books.request_snapshot();
         self.streams.book_deltas.request_snapshot();
-        self.streams
-            .bars
-            .retain(|_, (subscription, _)| matches!(subscription.period, BarPeriod::Calendar(_)));
-        if self.streams.bars.is_empty() {
-            self.streams.bar_observations = BarObservations::default();
-        } else if self.streams.bar_observations.disconnected(now) {
-            for (_, series) in self.streams.bars.values_mut() {
-                series.invalidate_calendar_window();
-            }
+        self.streams.bar_observations.interrupt();
+        for (_, series) in self.streams.bars.values_mut() {
+            series.interrupt();
         }
+    }
+
+    fn disconnected(&mut self) {
+        self.admitted_after.clear();
+        self.interrupt_streams();
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -917,9 +915,8 @@ async fn run_md(
         };
         connected.store(false, Ordering::Release);
         status.update(false);
-        let now = get_atomic_clock_realtime().get_time_ns();
         for market in markets.values_mut() {
-            market.disconnected(now);
+            market.disconnected();
         }
         session.close().await?;
         if requests.borrow().is_none() {
@@ -1080,8 +1077,7 @@ async fn run_md_session(
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
                         let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
                         if !subscribe || error_id != 0 {
-                            market.observation.interrupt(CounterIssue::ContinuityLost);
-                            market.mark_unready();
+                            market.interrupt_streams();
                         }
                         if error_id == 0 {
                             backoff.reset();
@@ -1123,17 +1119,10 @@ impl ActiveMarket<'_> {
         if queue_age > MAX_CALLBACK_QUEUE_AGE {
             anyhow::bail!("CTP callback processing fell behind for {}", instrument.id);
         }
-        let MarketStreams {
-            bars,
-            bar_observations,
-            trade_ticks,
-            books,
-            book_deltas,
-        } = &mut self.streams;
         let raw = match QuoteSnapshot::from_raw(&input, instrument.id) {
             Ok(raw) => raw,
             Err(error) => {
-                self.observation.interrupt(CounterIssue::ContinuityLost);
+                self.interrupt_streams();
                 log::debug!("Skipped invalid CTP snapshot identity: {error:#}");
                 return Ok(true);
             }
@@ -1150,7 +1139,7 @@ impl ActiveMarket<'_> {
         let snapshot = match timed {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                self.observation.interrupt(CounterIssue::ContinuityLost);
+                self.interrupt_streams();
                 log::debug!("Skipped invalid CTP snapshot: {error:#}");
                 return Ok(true);
             }
@@ -1158,16 +1147,9 @@ impl ActiveMarket<'_> {
         if !allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received) {
             // Raw diagnostics were published above. An old live-source frame
             // cannot advance standard time watermarks or counter endpoints.
-            self.observation.interrupt(CounterIssue::ContinuityLost);
-            self.last_quote = None;
-            books.request_snapshot();
-            book_deltas.request_snapshot();
-            trade_ticks.request_rebase();
-            self.last_frame = None;
-            self.ready.update(false);
-            self.calendar_ready.update(false);
-            for (_, series) in bars.values_mut() {
-                series.invalidate_calendar_window();
+            // A delayed duplicate/old frame cannot break newer observations.
+            if !self.observation.is_out_of_order(snapshot.timestamp) {
+                self.interrupt_streams();
             }
             return Ok(true);
         }
@@ -1175,12 +1157,25 @@ impl ActiveMarket<'_> {
             log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
             return Ok(true);
         }
+        let MarketStreams {
+            bars,
+            bar_observations,
+            trade_ticks,
+            books,
+            book_deltas,
+        } = &mut self.streams;
         // Maintain the counter even when the only consumer is Raw or Quote.
         let calendar_context = self.calendar.map(|calendar| (calendar, self.product.as_str()));
         let observed = match self.observation.observe(&snapshot, instrument, calendar_context) {
             Ok(observed) => observed,
             Err(error) => {
                 let message = format!("{error:#}");
+                // Unknown coverage or invalid trading-day facts cannot be
+                // used to finish any already open Bar window.
+                bar_observations.interrupt();
+                for (_, series) in bars.values_mut() {
+                    series.interrupt();
+                }
                 if !bars.is_empty() && self.calendar_error.as_ref() != Some(&message) {
                     log::warn!("Skipped CTP counter for {}: {message}", instrument.id);
                     self.calendar_error = Some(message);
@@ -1191,6 +1186,13 @@ impl ActiveMarket<'_> {
                 None
             }
         };
+        if observed.is_none_or(|value| value.current.is_none()) {
+            bar_observations.interrupt();
+            for (_, series) in bars.values_mut() {
+                series.interrupt();
+            }
+            self.calendar_ready.update(false);
+        }
         let auction = observed.and_then(|observed| {
             auction_trade(&snapshot, observed, instrument, calendar_context)
         });
@@ -1743,9 +1745,9 @@ mod tests {
             self.projection.plan()
         }
 
-        fn disconnected(&mut self, now: UnixNanos) -> bool {
+        fn disconnected(&mut self) {
             self.observation.interrupt(CounterIssue::ContinuityLost);
-            self.projection.disconnected(now)
+            self.projection.interrupt();
         }
 
         fn ingest_with_calendar(
@@ -2849,6 +2851,42 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
+        use trade_snapshots::{Activity, Observation};
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let start = trade_snapshot("20261008", "20261008", "09:00:00", 0, 100).received.as_u64();
+        let session = sessions::Session {
+            start,
+            end: start + 10 * sessions::MINUTE,
+            trading_day: "2026-10-08".parse().unwrap(),
+        };
+        let trade = |timestamp| Observation {
+            session,
+            timestamp,
+            activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
+            day_extrema: None,
+            opening_auction: None,
+        };
+        let first_end = start + sessions::MINUTE;
+        let second_end = first_end + sessions::MINUTE;
+        series.ingest(trade(start));
+        series.ingest(trade(first_end - sessions::SECOND));
+        assert!(series.close((first_end + 2 * sessions::SECOND).into(), &instrument).unwrap().is_some());
+        series.ingest(trade(first_end + 3 * sessions::SECOND));
+        assert!(series.deadline().is_some());
+        series.interrupt();
+        assert!(series.deadline().is_none());
+        series.ingest(trade(start));
+        series.ingest(trade(first_end + 5 * sessions::SECOND));
+        assert!(series.deadline().is_none());
+        series.ingest(trade(second_end));
+        series.ingest(trade(second_end + 59 * sessions::SECOND));
+        assert!(series.close((second_end + sessions::MINUTE + 2 * sessions::SECOND).into(), &instrument).unwrap().is_some());
+    }
+
+    #[test]
     fn a_front_gap_during_continuous_trading_discards_the_open_calendar_bar() {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -2874,8 +2912,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             }
         }
         assert!(bars.deadline().is_some());
-        assert!(trades.disconnected(row("09:00:01", 101).received));
-        bars.invalidate_calendar_window();
+        trades.disconnected();
+        bars.interrupt();
         let raw = row("09:00:02", 104);
         let observation = trades
             .ingest_with_calendar(
