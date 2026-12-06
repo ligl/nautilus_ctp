@@ -1675,6 +1675,16 @@ TradingDay::window 拒绝零宽度、阶段范围外 timestamp，累计坐标/�
 
 用户提供本地实际命令输出：修正测试生命周期后的 154a10b 候选，默认 feature 的 ignored export_rb2701_wh6_replay 1 passed、210 filtered out，0.47s；独立 compare-rb2701-minute-bars.py 固定 2026-12-02 22:15 至 22:58（北京时间收线，业务日20261203），44/44 checks passed，比较文件 /tmp/ctp-p3-replay.5RY3U5/comparison.csv。旧候选 36/44 的四对缺失已在相同范围消除，无 OHLCV 差异；接受该片段的逐根对账结论。仅有用户粘贴的命令日志，未独立复核 HEAD、输入哈希、完整CSV 或全量 cargo test；不将 ignored 单项通过当作全量测试通过，不宣称已经完成 B15/V2。剩余旧记录：2026-11-30 夜盘开盘4根（业务日20261201、候选收线21:01–21:04）、收盘2根（候选22:59–23:00）；先核对原始捕获路径、前置竞价/累计量基线与实际时间范围，固定历史 oracle 后按当前规则分别回放，不为通过而补造前置快照。完整日盘、二次竞价、日周及 HC/BU 实收仍待验证。该记录仅更新文档，生产算法保持不变。
 
+### 10.1.92 P3.7d 已有实收样本复验闭合，冻结候选算法
+
+用户报告 7060366 全量本地测试通过，并提供 2026-11-30 夜盘、业务日20261201 的原始首尾摘要和当前 ignored replay/独立 WH6 比较输出。开盘文件 target/validation/simnow-054-night-bars.AVhWWD/events.jsonl：505帧，19:53:17.500 V=0/Turnover=0，20:59:00 V=7207/Last=3071/Turnover=221326970，至21:04:11；固定收线21:01–21:04，4/4通过。收盘文件 target/validation/simnow-054-close-bars.PM0HYP/events.jsonl：324帧，22:57:15.500至23:00:00 V=162186；固定收线22:59–23:00，2/2通过。另一份 Pr4NLJ 首尾/数量一致，未混合或重复计入。原始对照 WH6 rb2701_min1.csv；开盘、收盘比较差异输出仅表头。结合 §10.1.91 当前版本44/44，历史三段50/50 OHLCV全部一致，保留原始时间范围，未调整 oracle。证据为用户粘贴的命令结果和摘要，未独立复核完整CSV、哈希、精确HEAD或各feature独立日志。P3算法候选冻结：仅新反例或实收证据驱动修正；B15/V2/T02–T04的未验收范围仍开放，包括整日、日盘二次竞价、周、HC/BU、原生实时调度与故障，不宣称P3生产放行。按§10.2启动独立P4，不修改行情生产代码。
+
+### 10.1.93 P4.0 账户现状复核与实施顺序
+
+基于 7060366 真实源码（src/execution.rs、execution/session.rs、ctp_api/trader.rs、ctp_api/trader/callback.rs）复核 §7，而非重复 P1 已实现工作。已具备 CTP issuer、显式 investor_id/native_account_id、多个真实 exchange route、Margin/CNY emitter；bind_account 按 BrokerID/InvestorID/AccountID/CurrencyID 请求，回复检查 broker/account/trading_day/CNY、拒绝重复、等待终止响应，成功后绑定。仍需柜台证实实际身份及业务类型口径，不重造注册中心。现有资金链：on_rsp_qry_trading_account -> AccountReply（身份/交易日）+ AccountSnapshot（currency_id/Balance/Available/PositionProfit）-> bind_account -> open_account -> parse_balance -> 初始 connect 或 reopen 的 reported AccountState。当前身份及交易日已验证但随后不进入资金观察；保证金/冻结/费用字段未保留。parse_balance 的 total=Balance-PositionProfit、free=Available、locked=total-free，Money::from_decimal_exact；负free、total<free直接拒绝。两次发布均空 margins、info=None。此处仍是只读候选映射，不能据以放开增险。query_account 标准命令及在线更新机制需继续审查；原生 order/trade callback 现仅 PrivateUpdate 标志，不以此声称资金已反映。上游公开契约保持锁定4fe0e3c，不修改Core/ctp2rs。
+
+P4实施切片：P4.1先保留权威账户事实（已验证身份/业务日、实际资金/保证金/冻结字段，未知不归零），检查现有原始账户探针/实收字段及锁定SDK ABI；P4.2核验 Money/AccountBalance 与 Core reported account 的资金和PnL消费，形成明确投影及不可表达的负可用/跨结算反例，不先猜公式；P4.3统一初始、在线、重连的同一账户更新路径与代次、完整性及应用确认；P4.4核验实际账户保证金率的可获得性、Core margin model 及未知增险门禁；P4.5独立多市场账户消费及资金反映测试，与P5发送边界明确依赖。优先重用 Nautilus AccountState/AccountBalance/MarginBalance，避免额外通用账户模型。未获得资金实收与Core消费证据前，不将 CurrMargin 强填为两类保证金或用默认零/负值截断掩盖事实。此次仅完成现状审查和计划，无账户生产代码变更或在线编译。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
