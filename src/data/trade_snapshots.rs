@@ -1,6 +1,6 @@
 //! Normalize one CTP cumulative market-data stream into observed trade increments.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
@@ -63,222 +63,146 @@ impl TradeTicks {
         &mut self,
         snapshot: &TimedSnapshot<'_>,
         observed: CounterObservation,
+        auction: Option<AuctionTrade>,
         instrument: &FuturesContract,
-        calendar: Option<(&ExchangeCalendar, &str)>,
+        calendar_configured: bool,
     ) -> Result<Option<TradeTick>> {
-        // A new consumer cannot claim the interval preceding its first observation.
         let Some(current) = observed.current else {
             return Ok(None);
         };
         if !std::mem::replace(&mut self.primed, true) {
             return Ok(None);
         }
-        let phase = observed.phase;
-        if calendar.is_some() && phase.is_none() {
-            return Ok(None);
-        }
-        if phase.is_some_and(|phase| {
-            matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
-        }) {
-            return Ok(None);
-        }
-        let in_auction = phase.is_some_and(|phase| phase.phase == TradingPhase::AuctionMatching);
-        let (previous, ordinary) = match observed.change {
-            CounterChange::Delta(delta) => (delta.previous, Some(delta)),
-            CounterChange::Baseline { previous_day: Some(previous) } => (previous, None),
-            CounterChange::Baseline { previous_day: None } |
-            CounterChange::Unavailable(_) | CounterChange::Discontinuous { .. } => return Ok(None),
-        };
-        let day = current.trading_day;
-        let timestamp = current.ts_event;
-        let volume = current.volume;
-        let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|delta| {
-            timestamp.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) <= MAX_TRADE_SNAPSHOT_GAP
-        }) {
-            (delta.quantity, delta.turnover)
-        } else if let Some(matching) = phase.filter(|_| in_auction) {
-            let phases = calendar
-                .and_then(|(calendar, product)| calendar.sessions(product, day).ok())
-                .unwrap_or_default();
-            let first_trading_phase = phases.iter().find(|phase| {
-                matches!(phase.phase, TradingPhase::AuctionMatching | TradingPhase::Continuous)
-            });
-            let prior_continuous = phases.iter().rev()
-                .find(|phase| phase.is_continuous() && phase.end <= matching.start);
-            if (day > previous.trading_day || (previous.volume == 0 && previous.turnover == Some(Decimal::ZERO)))
-                && previous.ts_event < matching.start
-                && first_trading_phase == Some(&matching)
+        let ordinary = || {
+            let CounterChange::Delta(delta) = observed.change else { return None };
+            if delta.quantity == 0
+                || current.ts_event.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) > MAX_TRADE_SNAPSHOT_GAP
             {
-                // Preserve the existing first-auction candidate policy. P3
-                // must still independently establish the source zero-origin.
-                (volume, current.turnover)
-            } else if let Some(delta) = ordinary.filter(|_| {
-                prior_continuous.is_some_and(|prior| {
-                    (prior.end.as_u64().saturating_sub(SECOND)..=prior.end.as_u64())
-                        .contains(&previous.ts_event.as_u64())
-                })
-            }) {
-                (delta.quantity, delta.turnover)
-            } else {
-                return Ok(None);
+                return None;
             }
-        } else {
-            return Ok(None);
+            Some((snapshot.trade_price(instrument)?, delta.quantity))
         };
-        let Some(price) = snapshot.trade_price(instrument).filter(|_| quantity > 0) else {
-            return Ok(None);
+        let trade = match observed.phase.map(|phase| phase.phase) {
+            Some(TradingPhase::AuctionMatching) => auction.map(|trade| (trade.price, trade.quantity)),
+            Some(TradingPhase::Continuous) => ordinary(),
+            None if !calendar_configured => ordinary(),
+            _ => None,
         };
-        if in_auction {
-            let amount = price.as_decimal().checked_mul(Decimal::from(quantity))
-                .and_then(|amount| amount.checked_mul(instrument.multiplier.as_decimal()));
-            if amount.is_none() || turnover_delta != amount {
-                return Ok(None);
-            }
-        }
+        let Some((price, quantity)) = trade else { return Ok(None) };
         let size = Quantity::from_decimal_dp(quantity.into(), instrument.size_precision)?;
-        let id = TradeId::new_checked(format!("CTP-{:x}-{volume:x}", timestamp.as_u64()))?;
+        let id = TradeId::new_checked(format!("CTP-{:x}-{:x}", current.ts_event.as_u64(), current.volume))?;
         Ok(Some(TradeTick::new_checked(
             instrument.id, price, size, AggressorSide::NoAggressor,
-            id, timestamp, snapshot.raw.received,
+            id, current.ts_event, snapshot.raw.received,
         )?))
     }
 }
 
+/// Shared auction attribution candidate. Coverage and allocation to a Bar
+/// remain distinct consumer policies.
+pub(super) fn auction_trade(
+    snapshot: &TimedSnapshot<'_>,
+    observed: CounterObservation,
+    instrument: &FuturesContract,
+    calendar: Option<(&ExchangeCalendar, &str)>,
+) -> Option<AuctionTrade> {
+    let current = observed.current?;
+    let matching = observed.phase.filter(|phase| phase.phase == TradingPhase::AuctionMatching)?;
+    let (previous, ordinary) = match observed.change {
+        CounterChange::Delta(delta) => (delta.previous, Some(delta)),
+        CounterChange::Baseline { previous_day: Some(previous) } => (previous, None),
+        _ => return None,
+    };
+    let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|delta| {
+        current.ts_event.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) <= MAX_TRADE_SNAPSHOT_GAP
+    }) {
+        (delta.quantity, delta.turnover)
+    } else {
+        let (calendar, product) = calendar?;
+        let phases = calendar.sessions(product, current.trading_day).ok()?;
+        let first_trading_phase = phases.iter().find(|phase| {
+            matches!(phase.phase, TradingPhase::AuctionMatching | TradingPhase::Continuous)
+        });
+        let prior_continuous = phases.iter().rev()
+            .find(|phase| phase.is_continuous() && phase.end <= matching.start);
+        if (current.trading_day > previous.trading_day
+            || (previous.volume == 0 && previous.turnover == Some(Decimal::ZERO)))
+            && previous.ts_event < matching.start
+            && first_trading_phase == Some(&matching)
+        {
+            (current.volume, current.turnover)
+        } else if let Some(delta) = ordinary.filter(|_| {
+            prior_continuous.is_some_and(|prior| {
+                (prior.end.as_u64().saturating_sub(SECOND)..=prior.end.as_u64())
+                    .contains(&previous.ts_event.as_u64())
+            })
+        }) {
+            (delta.quantity, delta.turnover)
+        } else {
+            return None;
+        }
+    };
+    let price = snapshot.trade_price(instrument).filter(|_| quantity > 0)?;
+    let amount = price.as_decimal().checked_mul(Decimal::from(quantity))?
+        .checked_mul(instrument.multiplier.as_decimal())?;
+    (turnover_delta == Some(amount)).then_some(AuctionTrade { price, quantity })
+}
+
+/// Bar-specific phase and attribution state. Does not own cumulative counters.
 #[derive(Default)]
-pub(super) struct TradeSnapshots {
-    last: Option<Sample>,
-    last_seen: u64,
-    counter_rebase: bool,
-    source_day: String,
+pub(super) struct BarObservations {
+    last: Option<LocatedSample>,
     plan: Option<(Date, TradingDay)>,
-    disconnected: bool,
 }
 
 #[derive(Clone, Copy)]
-struct Sample {
+struct LocatedSample {
     session: Session,
-    timestamp: u64,
-    volume: Option<u64>,
+    timestamp: UnixNanos,
     auction: bool,
     opening_auction: Option<AuctionTrade>,
+    auction_incomplete: bool,
 }
 
-impl TradeSnapshots {
+impl BarObservations {
     pub(super) fn disconnected(&mut self, now: UnixNanos) -> bool {
-        self.disconnected = true;
-        self.last
-            .is_some_and(|last| (last.session.start..last.session.end).contains(&now.as_u64()))
-    }
-
-    pub(super) fn trading_day(&self) -> Option<Date> {
-        self.last.map(|sample| sample.session.trading_day)
+        self.last.take().is_some_and(|last| {
+            (last.session.start..last.session.end).contains(&now.as_u64())
+        })
     }
 
     pub(super) fn plan(&self) -> Option<&TradingDay> {
         self.plan.as_ref().map(|(_, plan)| plan)
     }
 
-    fn is_ordered(&self, snapshot: &TimedSnapshot<'_>) -> bool {
-        let timestamp = snapshot.timestamp.as_u64();
-        let received = snapshot.raw.received.as_u64();
-        timestamp <= received.saturating_add(CLOSE_DELAY) && timestamp >= self.last_seen
-    }
-
-    #[cfg(test)]
-    pub(super) fn ingest(
+    pub(super) fn consume(
         &mut self,
         snapshot: &TimedSnapshot<'_>,
-        instrument: &FuturesContract,
-    ) -> Result<Option<Observation>> {
-        if !self.is_ordered(snapshot) {
-            return Ok(None);
-        }
-        let located = super::sessions::locate_legacy_fixture(
-            snapshot.local,
-            snapshot.timestamp.as_u64(),
-            &snapshot.raw.trading_day,
-        )?;
-        Ok(located.and_then(|(session, auction)| {
-            self.ingest_located(snapshot, instrument, session, auction)
-        }))
-    }
-
-    pub(super) fn ingest_with_calendar(
-        &mut self,
-        snapshot: &TimedSnapshot<'_>,
+        observed: CounterObservation,
+        auction_trade: Option<AuctionTrade>,
         instrument: &FuturesContract,
         calendar: &ExchangeCalendar,
         product: &str,
     ) -> Result<Option<Observation>> {
-        if !self.is_ordered(snapshot)
-            || snapshot.timestamp < instrument.activation_ns
-            || snapshot.timestamp > instrument.expiration_ns
-        {
+        let Some(phase) = observed.phase else { return Ok(None) };
+        if !phase.is_continuous() && phase.phase != TradingPhase::AuctionMatching {
             return Ok(None);
         }
-        let current = calendar.session_at(product, snapshot.timestamp);
-        let phase = match current {
-            Ok(Some(phase))
-                if phase.is_continuous() || phase.phase == TradingPhase::AuctionMatching =>
-            {
-                Some(phase)
-            }
-            // A close belongs to the covered interval on its left, even when
-            // the instant itself starts an uncovered natural day.
-            _ => snapshot
-                .timestamp
-                .as_u64()
-                .checked_sub(1)
-                .and_then(|before| {
-                    calendar
-                        .session_at(product, UnixNanos::new(before))
-                        .ok()
-                        .flatten()
-                        .filter(|phase| phase.is_continuous() && phase.end == snapshot.timestamp)
-                }),
-        };
-        let Some(phase) = phase else {
-            current.with_context(|| format!("calendar for {product} at {}", snapshot.local))?;
-            return Ok(None);
-        };
-        let source_day = &snapshot.raw.trading_day;
-        // The last observed CTP label already passed validation on this trading day.
-        let reported = if let Some(last) = self.last.filter(|_| self.source_day == *source_day) {
-            last.session.trading_day
-        } else {
-            ensure!(
-                source_day.len() == 8 && source_day.bytes().all(|byte| byte.is_ascii_digit()),
-                "invalid CTP TradingDay {source_day:?}"
-            );
-            Date::strptime("%Y%m%d", source_day).context("invalid CTP TradingDay")?
-        };
-
-        ensure!(
-            phase.trading_day == reported,
-            "CTP TradingDay {reported} conflicts with calendar business day {} at {}",
-            phase.trading_day,
-            snapshot.local
-        );
-        if self.trading_day().is_some_and(|last| reported < last) {
-            return Ok(None);
+        let day = phase.trading_day;
+        if self.plan.as_ref().is_none_or(|(cached, _)| *cached != day) {
+            self.plan = Some((day, TradingDay::new(calendar.sessions(product, day)?)));
         }
-        if self
-            .plan
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != reported)
-        {
-            let sessions = calendar.sessions(product, reported)?;
-            self.plan = Some((reported, TradingDay::new(sessions)));
-        }
-        let located = self.plan().and_then(|plan| plan.session_for_phase(phase));
-        Ok(located.and_then(|(session, auction)| {
-            self.ingest_located(snapshot, instrument, session, auction)
-        }))
+        let (session, auction) = self.plan()
+            .and_then(|plan| plan.session_for_phase(&phase))
+            .context("CTP bar cannot locate the planned trading phase")?;
+        Ok(self.ingest_located(snapshot, observed, auction_trade, instrument, session, auction))
     }
 
-    fn ingest_located(
+    pub(super) fn ingest_located(
         &mut self,
         snapshot: &TimedSnapshot<'_>,
+        observed: CounterObservation,
+        matched: Option<AuctionTrade>,
         instrument: &FuturesContract,
         session: Session,
         auction: bool,
@@ -291,140 +215,108 @@ impl TradeSnapshots {
             (timestamp / MINUTE + 1) * MINUTE
         } + CLOSE_DELAY;
         let late = row.received.as_u64() >= cutoff;
-        // The current SHFE bar path uses only the last auction minute as a baseline.
         if auction && timestamp < session.start.saturating_sub(MINUTE) {
             return None;
         }
-        if self
-            .last
-            .is_some_and(|last| session.trading_day < last.session.trading_day)
-        {
-            return None;
-        }
-
-        let mut volume = u64::try_from(row.volume).ok();
-        let checked_price = |value: Option<Decimal>| {
-            let tick = instrument.price_increment.as_decimal();
-            value
-                .filter(|price| *price > Decimal::ZERO && *price % tick == Decimal::ZERO)
-                .and_then(|price| Price::from_decimal_dp(price, instrument.price_precision).ok())
-        };
-        let trade_price = || checked_price(row.last_price);
-        if auction && (volume == Some(0) || trade_price().is_none()) {
-            volume = None;
-        }
-        if self.source_day != row.trading_day {
-            self.source_day.clone_from(&row.trading_day);
-        }
-        self.last_seen = timestamp;
-        let same_day = self
-            .last
-            .is_some_and(|last| last.session.trading_day == session.trading_day);
-        if !same_day {
-            self.counter_rebase = false;
-        }
-        let regressed = same_day
-            && self
-                .last
-                .and_then(|last| last.volume)
-                .is_some_and(|prior| volume.is_none_or(|current| current < prior));
-        if regressed {
-            self.counter_rebase = true;
-            return (!auction).then_some(Observation {
-                session,
-                timestamp,
-                activity: Activity::Rebase,
-                day_extrema: None,
-                opening_auction: None,
-            });
-        }
-        let rebase = std::mem::take(&mut self.counter_rebase);
-        let opening_auction = if !late
-            && !rebase
-            && auction
-            && self.plan().is_some_and(|plan| plan.is_first(session))
-        {
-            volume.zip(trade_price()).and_then(|(quantity, price)| {
-                let amount = price
-                    .as_decimal()
-                    .checked_mul(Decimal::from(quantity))?
-                    .checked_mul(instrument.multiplier.as_decimal())?;
-                (quantity > 0 && row.turnover == Some(amount))
-                    .then_some(AuctionTrade { price, quantity })
-            })
-        } else {
-            None
-        };
-        let last = self.last.replace(Sample {
-            session,
-            timestamp,
-            volume,
-            auction,
-            opening_auction,
-        });
-        let disconnected = std::mem::take(&mut self.disconnected);
+        let last = self.last;
         if auction {
-            return None;
-        }
-
-        let delta = last.and_then(|last| {
-            if disconnected
-                && (last.session == session
-                    || last.timestamp < last.session.end.saturating_sub(SECOND))
-            {
-                return None;
-            }
-            let continuous = if last.session == session {
-                if last.auction {
-                    timestamp < session.start + SECOND
-                } else {
-                    timestamp - last.timestamp <= MAX_SNAPSHOT_GAP
+            let prior = last.filter(|last| last.session == session && last.auction);
+            let positive_or_unknown = match observed.change {
+                CounterChange::Delta(delta) => delta.quantity > 0,
+                CounterChange::Baseline { .. } => observed.current.is_none_or(|sample| sample.volume > 0),
+                _ => true,
+            };
+            let incomplete = prior.is_some_and(|sample| sample.auction_incomplete)
+                || (positive_or_unknown && (late || matched.is_none()));
+            let opening_auction = if !incomplete && self.plan().is_some_and(|plan| plan.is_first(session)) {
+                match (prior.and_then(|sample| sample.opening_auction), matched) {
+                    (Some(left), Some(right)) if left.price == right.price => {
+                        left.quantity.checked_add(right.quantity)
+                            .map(|quantity| AuctionTrade { price: left.price, quantity })
+                    }
+                    (Some(_), Some(_)) => None,
+                    (Some(left), None) => Some(left),
+                    (None, Some(right)) => Some(right),
+                    (None, None) => None,
                 }
             } else {
-                self.plan().is_some_and(|plan| {
-                    !last.auction
-                        && plan.adjacent(last.session, session)
-                        && last.timestamp >= last.session.end.saturating_sub(MAX_SNAPSHOT_GAP)
-                        && timestamp < session.start + SECOND
-                })
+                None
             };
-            continuous
-                .then_some(())
-                .and_then(|()| volume?.checked_sub(last.volume?))
+            let incomplete = incomplete || (prior.and_then(|sample| sample.opening_auction).is_some()
+                && opening_auction.is_none());
+            // Preserve the failed-auction attribution state even when the
+            // current cumulative counter is unavailable.
+            self.last = Some(LocatedSample {
+                session,
+                timestamp: snapshot.timestamp,
+                auction: true,
+                opening_auction,
+                auction_incomplete: incomplete,
+            });
+            return None;
+        }
+
+        self.last = observed.current.map(|sample| LocatedSample {
+            session,
+            timestamp: sample.ts_event,
+            auction: false,
+            opening_auction: None,
+            auction_incomplete: false,
         });
+        let delta = match (last, observed.change) {
+            (Some(last), CounterChange::Delta(delta))
+                if last.timestamp == delta.previous.ts_event
+                    && last.session.trading_day == delta.previous.trading_day =>
+            {
+                let prior = last.timestamp.as_u64();
+                let continuous = if last.session == session {
+                    if last.auction {
+                        timestamp < session.start + SECOND
+                    } else {
+                        timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
+                    }
+                } else {
+                    self.plan().is_some_and(|plan| {
+                        !last.auction
+                            && plan.adjacent(last.session, session)
+                            && prior >= last.session.end.saturating_sub(MAX_SNAPSHOT_GAP)
+                            && timestamp < session.start + SECOND
+                    })
+                };
+                continuous.then_some(delta.quantity)
+            }
+            _ => None,
+        };
         if late && delta == Some(0) {
             return None;
         }
-        let activity = match delta.filter(|_| !late && !rebase) {
+        let activity = match delta.filter(|_| !late) {
             Some(0) => Activity::NoTrade,
-            Some(quantity) => trade_price().map_or(Activity::Rebase, |price| Activity::Trade {
-                price,
-                quantity,
-            }),
+            Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
             None => Activity::Rebase,
         };
-        // The exchange reports business-day extrema, including trades whose prices
-        // never appeared as LastPrice in a sampled quote.
+        let checked_price = |value: Option<Decimal>| {
+            let tick = instrument.price_increment.as_decimal();
+            value.filter(|price| *price > Decimal::ZERO && *price % tick == Decimal::ZERO)
+                .and_then(|price| Price::from_decimal_dp(price, instrument.price_precision).ok())
+        };
         let day_extrema = (|| {
-            if volume? == 0 || matches!(activity, Activity::Rebase) {
+            if observed.current?.volume == 0 || matches!(activity, Activity::Rebase) {
                 return None;
             }
             let low = checked_price(row.day_low)?;
             let high = checked_price(row.day_high)?;
             let last_price = match activity {
                 Activity::Trade { price, .. } => price,
-                _ => trade_price()?,
+                _ => snapshot.trade_price(instrument)?,
             };
             (low <= last_price && last_price <= high).then_some((low, high))
         })();
+        let opening_auction = last
+            .filter(|last| last.session == session && last.auction && timestamp < session.start + SECOND)
+            .and_then(|last| last.opening_auction);
         Some(Observation {
-            session,
-            timestamp,
-            activity,
-            day_extrema,
-            opening_auction: last
-                .filter(|last| last.session == session && timestamp < session.start + SECOND)
-                .and_then(|last| last.opening_auction),
+            session, timestamp, activity, day_extrema, opening_auction,
         })
     }
 }

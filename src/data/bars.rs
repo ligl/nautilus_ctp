@@ -13,9 +13,10 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 
-use crate::{calendar::ExchangeCalendar, common::enums::CtpExchange};
+use crate::{calendar::{ExchangeCalendar, TradingPhase}, common::enums::CtpExchange};
 
 use super::{
+    observation::CounterObservation,
     periods::{CalendarPeriod, CalendarWindow},
     sessions::{SECOND, TradingDay, Window},
     trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
@@ -75,6 +76,8 @@ pub(super) struct BarSeries {
     unchecked_day: Option<Date>,
     calendar_progress: Option<(u64, u64)>,
     started: bool,
+    source_primed: bool,
+    skip_opening_auction: bool,
     incomplete: Option<u64>,
     closed_through: u64,
     reference: Option<(Date, Price)>,
@@ -101,11 +104,36 @@ impl BarSeries {
             unchecked_day: None,
             calendar_progress: None,
             started: false,
+            source_primed: false,
+            skip_opening_auction: false,
             incomplete: None,
             closed_through: 0,
             reference: None,
             windows: BTreeMap::new(),
         }
+    }
+
+    /// Admission belongs to each subscription, not to the shared counter.
+    pub(super) fn admit_source(
+        &mut self,
+        observed: CounterObservation,
+        observation: Option<Observation>,
+    ) -> Option<Observation> {
+        let was_primed = self.source_primed;
+        if observed.current.is_some() {
+            self.source_primed = true;
+        }
+        if !was_primed && observed.phase.is_some_and(|phase| phase.phase == TradingPhase::AuctionMatching) {
+            self.skip_opening_auction = true;
+        }
+        let mut observation = observation?;
+        if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
+            observation.activity = Activity::Rebase;
+            observation.opening_auction = None;
+            observation.day_extrema = None;
+        }
+        self.skip_opening_auction = false;
+        Some(observation)
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {

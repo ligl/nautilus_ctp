@@ -135,7 +135,8 @@ impl MarketObservationState {
                     };
                     ensure!(
                         phase.is_none_or(|phase| phase.trading_day == day),
-                        "CTP TradingDay {day} conflicts with calendar phase"
+                        "CTP TradingDay {day} conflicts with calendar business day {} at {}",
+                        phase.expect("conflicting phase exists").trading_day, snapshot.local
                     );
                     phase.copied()
                 }
