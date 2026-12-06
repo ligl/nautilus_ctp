@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1 原厂 SDK 构建与部署 ABI 一致性设计。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：P1 生产优先配置、Factory 与 SDK 私有接口精确设计。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -1215,6 +1215,111 @@ D1_OFFLINE=1 bash validation-probes/run-d1-local.sh
 基线 19914bf1a8914f49c3b83f2625e5773ffde6e734。直接审查锁定 ctp2rs 的 Cargo.toml、build.rs、wrapper.hpp、codegen/mod.rs、v1alpha1/builder.rs、v1alpha1/mod.rs 和两个原厂 TraderApi 版本头文件；对照本仓库 ENV-PREP-001、ctp-sdk-version.rs 和历史 TTS 构建记录。确定 §9.4.1 生产最小一致性方案，明确上游多版本 feature 只告警/优先匹配、include override 失败 fallback、生成缓存边界，以及 GetApiVersion 不能证明 ABI。裁定默认采用锁定原厂头文件、TTS 显式受控供方头文件、经核验部署库及角色特定预检，原生 Builder 与资源 pin 继续复用。首版限定 Linux x86_64 已研究 profile；不修改 ctp2rs 或 Nautilus Core，不增加多 SDK runtime，也不建立 SDKManager。
 
 接下来的验证依赖实际本地构建环境和经纪商认可 SDK 包：先复用已有版本工具/SDK smoke 与实际 cargo 编译输出，完成原厂候选头文件与库的来源、ABI 及构建输入复核；再冻结 P1 精确代码接口及执行顺序。此前 D1-LOCAL-001 的无 SDK 证据不受本次设计裁定影响。当前未修改 Cargo、lib.rs、任何生产代码或依赖；没有新增 SDK 探针或真实连接，S08 生产准入未通过。无实际经纪商 SDK 时只能继续验证现有候选包，正式生产门禁仍关闭。
+
+### 10.1.27 P1 精确编码设计：公共配置、Factory 与 SDK 私有边界（候选，未编码）
+
+基线 beac17cbfb0ca289e2d51187e9a8fb67e4215a31。读取根 Cargo.toml、lib.rs、common/mod.rs、config.rs、credential.rs、factories.rs、data.rs、execution.rs、examples/node_data_tester.rs 与四个独立 probe manifest；对照锁定 Nautilus LiveNodeBuilder、CacheView、OKX factory。发现 tts-node 的 nautilus-ctp 路径依赖当前未关闭 default features，同时依赖默认 TTS 的 tts-probe；若直接启用根原厂默认会使 ctp2rs 的 6.7.13/6.7.11 合并。因此默认 SDK 切换必须同步迁移消费者，不能只改根 feature。
+
+#### 构建边界
+
+目标 Cargo（依赖列表沿用根现有可选依赖，不新增通用 sdk feature）：
+
+```toml
+[features]
+default = ["ctp-v6_7_13"]
+ctp-v6_7_13 = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
+openctp-v6_7_11 = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
+```
+
+ctp2rs 保持 default-features=false、v1alpha1 和原 rev。lib.rs、common/mod.rs、原生模块、例子及 feature-gated 测试统一替换旧 cfg；两者同时启用仍 compile_error。tts-node 仅使用根纯 Rust 模块的调用路径明确 default-features=false；如某调用者实际需要根 Adapter，则显式选择 openctp-v6_7_11，与其真实 native 依赖匹配。tts-probe 的独立 tts/simnow/localctp feature 保留为实验环境选择，不当作生产公共 API。semantic/persistence 不引入根原生 SDK。迁移前本地以 git grep 核对整个 Git tree（包括 Cargo、cfg、README、examples、tests）；当前远端已读文件不是全树搜索，不宣称清点完整。更新运行说明及受影响 lockfile，保留历史报告原命令及 SHA；不为兼容旧错误 feature 留 alias。按 §9.4.1 独立验证实际解析图、头文件和发布产物。
+
+#### 公共配置候选
+
+以下是具体 Rust 字段/签名草案，不是当前可编译代码。最小分组依据是独立会话与共享事实，而不是一字段一类型。SDK 编译 profile 不在配置中重复声明；不以环境名字生成不同客户端。首版 CNY 账户、Hedging、国内期货规则是经设计限定的领域事实，不为固定值增加用户选项。
+
+```rust
+pub struct CtpFrontConfig {
+    pub library: PathBuf,
+    pub library_sha256: [u8; 32],
+    pub api_version: String,
+    pub address: String,
+    pub production_mode: bool,
+}
+
+pub struct CtpCredentials {
+    pub broker_id: String,
+    pub user_id: String,
+    pub password: SecretString,
+}
+
+pub struct CtpAuthentication {
+    pub app_id: String,
+    pub auth_code: SecretString,
+}
+
+pub struct CtpTraderConfig {
+    pub front: CtpFrontConfig,
+    pub credentials: CtpCredentials,
+    pub authentication: Option<CtpAuthentication>,
+}
+
+pub struct CtpDataClientConfig {
+    pub front: CtpFrontConfig,
+    pub credentials: CtpCredentials,
+    pub instrument_ids: Vec<InstrumentId>,
+    pub instrument_query: Option<CtpTraderConfig>,
+    pub connect_timeout: Duration,
+    pub calendar: Option<Arc<TradingCalendar>>,
+}
+
+pub struct CtpExecutionClientConfig {
+    pub trader: CtpTraderConfig,
+    pub account_id: AccountId,
+    pub investor_id: String,
+    pub native_account_id: String,
+    pub exchanges: Vec<CtpExchange>,
+    pub connect_timeout: Duration,
+    // P2/P3 冻结后才加入必需持久化路径及已验收交易权限字段。
+}
+```
+
+CtpFrontConfig 只表示一个物理 SDK 接入角色，可由 MD 或 Trader 复用，不同时持有两个库。library_sha256/api_version 必须来自已审核的部署基线而非运行时自动自证；不在配置中另放重复 SDK version/profile。是否将经审核的多个库摘要固化为部署制品而非每次手填，按真实使用流程决定，不新建全局 registry。一个 address 是现有首版入口；经纪商多前置确有需求时在同一类型扩展实际注册语义，不提前发明连接池。production_mode 保留原厂 API 参数，不代表准入。部署环境（正式/测评/模拟）须在部署资料明确记录；不增加仅重复地址和账户的无行为枚举。认证分离于通用登录凭据，MD 不持有 AppID/AuthCode；Trader instrument_query 与执行接入可复用实际相同的配置，也允许不同 credentials。UserProductInfo、动态密码或终端采集等字段按真实期货公司接入资料补齐，不能以任意空值或默认值宣称正式兼容。
+
+CtpExecutionClientConfig::exchanges 是允许的命令市场与路由集合，而非账户查询范围；空、重复、未知或未验收能力拒绝/禁止发送。账户绑定由 trader.credentials.broker_id、user_id、investor_id、native_account_id、Nautilus account_id 及已核验 CNY 回包形成，必要时用户/投资者/资金编号相同也显式核验。AccountId issuer=CTP，真实 Exchange 仍在 InstrumentId。账号与凭据 Debug 脱敏；CtpExecutionClientConfig 不因 derive Debug 泄露原生 InvestorID/资金账号；不强制把敏感信息序列化到日志。无 SDK 时纯 common credential 可保留，公开生产 Config 随原生功能构建。
+
+不要在 P1 强行冻结 P2/P3 的 durable intent/flow/settled history 路径或交易权限类型；P1 保持只读能力、原有保护断言与历史回归。settled_trade_fees/history 从长期配置移出必须在相应恢复切片提供等价或更强的经验证输入后一次迁移，不能先删字段导致当前已支持恢复退化，也不能为保留旧配置新增兼容层。上述草案是目标稳定配置，不是要求 P1 一次删除尚有使用者的历史输入。
+
+#### 使用流程与构造签名
+
+DataClient::venue() 固定 None；CtpDataClientConfig::routing() 从 instrument_ids 的真实交易所派生，ExecutionClient::venue() 固定 CTP；CtpExecutionClientConfig::routing() 从 exchanges 派生，均复用 Nautilus RoutingConfig，default 维持 false，宿主显式决定多 client 的默认路由。实际 builder 使用 add_data_client_with_routing / add_exec_client_with_routing；Factory 无 RoutingConfig 参数，不声称可证明宿主实际注册正确；命令 owner 按真实 account 与市场校验。删除 DataConfig 单/多分支、new_multi；只保留两个标准 factory，config_type 与具体类型一致。
+
+候选内部构造：
+
+```rust
+CtpDataClient::new(client_id: ClientId, cache: CacheView,
+    clock: Rc<RefCell<dyn Clock>>, config: CtpDataClientConfig) -> Result<Self>
+CtpExecutionClient::new(trader_id: TraderId, client_id: ClientId,
+    cache: CacheView, config: CtpExecutionClientConfig) -> Result<Self>
+```
+
+Factory 单次 downcast、克隆配置后构造；静态校验在唯一构造路径完成，不在 factory 与 client 重复实现。复用 CacheView 解决已加载定义的只读访问，拒绝借用跨 await：在宿主同步获取所需 owned 定义/缺失 ID，必要时才通过 instrument_query 建立短期 Trader；现有定义需核对标识/类型/必要字段/有效性，不把 cache 命中自动解释为可信；无已证定义且无查询接入时明确失败。已有定义与新查询结果冲突拒绝，不覆盖权威定义。新定义走标准 DataEvent 发布及公开 startup 交付，不能等待后续 Core loop 才会处理的事件。账户恢复额外定义按 §3.2/V1d 独立处理。复用原生 ExecutionClientCore/Emitter 以实际公共 API 和职责为准，不为形式一致重写可复用实现；sender 由 start/已确认宿主生命周期绑定，Factory 不持久拥有原生会话。
+
+#### ctp_api 私有接口及不变量
+
+MdSession::connect 只接收 MD front、登录凭据与 timeout（以及实际使用的原生会话参数），不接受整份 DataClientConfig；TraderSession::connect 只接收 Trader config 与 timeout，不接收行情/执行客户端的业务配置。query_instruments 接收明确 Trader config 与待查 InstrumentId 列表；请求行归属与实际合约 identity 校验后返回 owned InstrumentDefinition。Trader 查询方法使用已登录的会话身份和明确 InvestorID/资金查询主体，不把 CtpCredentials 当作账户绑定。原生 session owner 只保存本代已核验的登录事实（BrokerID/UserID/TradingDay，Trader 另有 FrontID/SessionID/MaxOrderRef），先验证回调后建立事实；状态初始不有效，断开/溢出失效。不把策略状态、持仓或恢复门禁装入原生层。
+
+一个私有 SDK 加载函数按 MD/Trader 角色使用现有 libloading + ctp2rs 符号，输入 CtpFrontConfig，输出经校验且生命周期固定的 canonical path/实际版本事实；若已批准的库无效则在 Create 前报错。函数不持有业务状态、无独立 manager，不在每帧调用。继续复用 NativeFront 的 API/SPI/flow 所有权及已证关闭流程；release 超时不得重开同 owner。实现 SHA-256 优先检查现有依赖直接可用性，再单独论证最小依赖（本轮不新增）。不以 catch_unwind 证明 native 安全。
+
+#### 迁移切片与门禁
+
+| 切片 | 修改范围 | 必须核验 |
+|---|---|---|
+| P1.1 | Cargo、cfg、实际 consumers/例子、独立构建入口 | 默认原厂、无 SDK、显式 OpenCTP、冲突图、锁定实际头文件；无自动连接 |
+| P1.2 | config/credential/factories、data/execution 唯一构造 | MD-only、Trader-only、单/多合约、provider CTP、静态拒绝、真实 LiveNode 注册 |
+| P1.3 | ctp_api 加载、登录与会话资源 | 正确/错误 SDK、身份、认证错误、Release/关闭、不伪造结算准入 |
+| P1.4 | metadata bootstrap、账户绑定及现有只读回归 | 有定义不建 Trader、缺定义失败/合法查询、全账户范围、V1/V4 对照不回退 |
+
+切片是实施顺序，不是四套临时接口；涉及构造者与调用者的变更在可编译事务内一起迁移。P1.1 之后不得使用历史 --features ctp-tts 命令混入默认原厂；旧 SHA 的实测证据保持有效，不重跑无影响实验。准确的 P1 代码尚未提交，生产 gate 仍关闭；SDK 源/头文件的来源与实际本地构建，以及正式接入资料仍缺。下一步以现有候选原厂 SDK 完成 V0 独立构建与预检证据（当前旧 feature 名），并确认是否需调整上述草案；不要无限增加设计章节或提前实现交易。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
