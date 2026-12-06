@@ -173,8 +173,17 @@ impl MdSession {
             .prefix("nautilus-ctp-md-")
             .tempdir()?;
         let path = sdk_path(&front.library)?;
+        let (sender, events) = callback_queue(1024);
+        let release = sender.release.clone();
+        let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
+        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
+        let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
+            events: sender,
+            capture_raw: Arc::clone(&capture_raw),
+            validity: Arc::clone(&validity),
+        });
         let lease = slot.acquire()?;
-        let mut api = std::panic::catch_unwind(|| {
+        let api = std::panic::catch_unwind(|| {
             MdApiBuilder::new()
                 .with_dynlib(&path)
                 .flow_path(format!("{}/", flow.path().display()))
@@ -187,21 +196,15 @@ impl MdSession {
             !api.api_ptr.is_null(),
             "CTP Md API constructor returned null"
         );
-        keep_sdk_loaded(path, api.dynlib.take());
-        let (sender, events) = callback_queue(1024);
-        let release = sender.release.clone();
-        let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
-        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
-        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
-            events: sender,
-            capture_raw: Arc::clone(&capture_raw),
-            validity: Arc::clone(&validity),
-        });
-        api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
-        api.register_front(&front.address);
-        api.init();
+        let mut api = NativeFront::new(api, callbacks, flow, release, MdApi::release, lease);
+        api.initialize(|api, spi| {
+            keep_sdk_loaded(path, api.dynlib.take());
+            api.register_spi(std::ptr::from_mut(spi));
+            api.register_front(&front.address);
+            api.init();
+        })?;
         let mut session = Self {
-            api: NativeFront::new(api, callbacks, flow, release, MdApi::release, lease),
+            api,
             events,
             capture_raw,
             next_request_id: 1,

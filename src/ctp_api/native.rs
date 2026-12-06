@@ -2,7 +2,9 @@
 
 use std::{
     collections::BTreeMap,
+    mem::{self, ManuallyDrop},
     ops::Deref,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -111,9 +113,28 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
         }
     }
 
+    /// Install the native callbacks only after the owner holds the API, SPI,
+    /// flow directory and lease. A partial native setup cannot be assumed
+    /// safe to release: retain the entire generation on an unwind.
+    pub(super) fn initialize(
+        &mut self,
+        setup: impl FnOnce(&mut A, &mut S),
+    ) -> Result<()> {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let (api, spi, _, _, _) = self.resources.as_mut().expect("CTP front is open");
+            setup(api, spi.as_mut());
+        }));
+        if result.is_err() {
+            mem::forget(self.resources.take());
+            log::error!("CTP native initialization panicked; retaining unconfirmed resources");
+            return Err(NativeReleaseError::Unconfirmed.into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn close(&mut self) -> Result<()> {
         if let Some(close) = self.take_release() {
-            let done = Self::release_in_background(close);
+            let done = Self::release_in_background(close)?;
             nautilus_common::live::dst::time::timeout(Duration::from_secs(2), done)
                 .await
                 .map_err(|_| NativeReleaseError::Timeout)?
@@ -125,18 +146,21 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
     fn take_release(&mut self) -> Option<impl FnOnce() + Send + 'static> {
         let (api, spi, flow, quiet, lease) = self.resources.take()?;
         let release = self.release;
+        // Retain resources even if Release unwinds or the release worker
+        // cannot be started. Only a normal return permits destruction.
+        let resources = ManuallyDrop::new((api, spi, flow, quiet, lease));
         Some(move || {
-            quiet.wait_for_callbacks();
-            release(&api);
-            // The SDK can still use the SPI and flow directory during Release.
-            drop((api, spi, flow));
+            resources.3.wait_for_callbacks();
+            release(&resources.0);
+            let (api, spi, flow, quiet, lease) = ManuallyDrop::into_inner(resources);
+            drop((api, spi, flow, quiet));
             lease.complete();
         })
     }
 
     fn release_in_background(
         close: impl FnOnce() + Send + 'static,
-    ) -> tokio::sync::oneshot::Receiver<()> {
+    ) -> Result<tokio::sync::oneshot::Receiver<()>> {
         let (done, receiver) = tokio::sync::oneshot::channel();
         let release = move || {
             close();
@@ -158,12 +182,12 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> NativeFront<A, S> {
             })
         {
             log::error!("Could not spawn CTP SDK release thread: {error}");
-            // Preserve the SDK/SPI lifetime if thread creation fails.
-            if let Some(release) = release.lock().ok().and_then(|mut release| release.take()) {
-                release();
-            }
+            // No synchronous fallback: native Release may block indefinitely
+            // on the caller's event loop. The closure owns retained resources.
+            drop(release.lock().ok().and_then(|mut release| release.take()));
+            return Err(NativeReleaseError::Failed.into());
         }
-        receiver
+        Ok(receiver)
     }
 }
 
@@ -178,7 +202,9 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Deref for NativeFront<A, S> 
 impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
     fn drop(&mut self) {
         if let Some(close) = self.take_release() {
-            drop(Self::release_in_background(close));
+            if let Err(error) = Self::release_in_background(close) {
+                log::error!("CTP native Drop could not start Release: {error:#}");
+            }
         }
     }
 }
@@ -300,10 +326,13 @@ mod tests {
     #[tokio::test]
     async fn release_completion_failure_is_distinct_from_connection_failure() {
         let slot = NativeFrontSlot::default();
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let flow = tempfile::tempdir().unwrap();
+        let path = flow.path().to_owned();
         let mut front = NativeFront::new(
             (),
-            Box::new(()),
-            tempfile::tempdir().unwrap(),
+            Box::new(DropProbe(Arc::clone(&destroyed))),
+            flow,
             Arc::new(FrontRelease::default()),
             |_| panic!("test release failure"),
             slot.acquire().unwrap(),
@@ -315,6 +344,67 @@ mod tests {
         ));
         assert!(slot.ensure_idle().is_err());
         assert!(slot.acquire().is_err());
+        assert!(!destroyed.load(Ordering::Acquire));
+        assert!(path.exists());
+        // The fixture deliberately retained the directory; remove the empty
+        // test directory, not a real SDK flow directory.
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn partial_initialization_retains_registered_spi_and_blocks_new_generation() {
+        let slot = NativeFrontSlot::default();
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let flow = tempfile::tempdir().unwrap();
+        let path = flow.path().to_owned();
+        let mut front = NativeFront::new(
+            (),
+            Box::new(DropProbe(Arc::clone(&destroyed))),
+            flow,
+            Arc::new(FrontRelease::default()),
+            |_| panic!("partial initialization must not attempt native Release"),
+            slot.acquire().unwrap(),
+        );
+        let error = front.initialize(|_, _| panic!("partial native setup")).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<NativeReleaseError>(),
+            Some(NativeReleaseError::Unconfirmed)
+        ));
+        drop(front);
+        assert!(!destroyed.load(Ordering::Acquire));
+        assert!(slot.acquire().is_err());
+        assert!(path.exists());
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn abandoned_release_closure_retains_native_resources() {
+        let slot = NativeFrontSlot::default();
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let flow = tempfile::tempdir().unwrap();
+        let path = flow.path().to_owned();
+        let mut front = NativeFront::new(
+            (),
+            Box::new(DropProbe(Arc::clone(&destroyed))),
+            flow,
+            Arc::new(FrontRelease::default()),
+            |_| panic!("release worker was never started"),
+            slot.acquire().unwrap(),
+        );
+        drop(front.take_release().unwrap());
+        drop(front);
+        assert!(!destroyed.load(Ordering::Acquire));
+        assert!(slot.ensure_idle().is_err());
+        assert!(path.exists());
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[tokio::test]

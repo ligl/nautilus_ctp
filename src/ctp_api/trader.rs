@@ -267,8 +267,17 @@ impl TraderSession {
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
         let path = sdk_path(&front.library)?;
+        let (sender, events) = callback_queue(128);
+        let private_update = Arc::new(AtomicBool::new(false));
+        let session_valid = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
+        let release = Arc::clone(&sender.release);
+        let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
+            events: sender,
+            private_update: Arc::clone(&private_update),
+            session_valid: Arc::clone(&session_valid),
+        });
         let lease = slot.acquire()?;
-        let mut api = std::panic::catch_unwind(|| {
+        let api = std::panic::catch_unwind(|| {
             TraderApiBuilder::new()
                 .with_dynlib(&path)
                 .flow_path(format!("{}/", flow.path().display()))
@@ -286,27 +295,21 @@ impl TraderSession {
             !api.api_ptr.is_null(),
             "CTP Trader API constructor returned null"
         );
-        keep_sdk_loaded(path, api.dynlib.take());
-        let (sender, events) = callback_queue(128);
-        let private_update = Arc::new(AtomicBool::new(false));
-        let session_valid = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
-        let release = Arc::clone(&sender.release);
-        let mut callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
-            events: sender,
-            private_update: Arc::clone(&private_update),
-            session_valid: Arc::clone(&session_valid),
-        });
-        api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
-        api.register_front(&front.address);
-        let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
-        #[cfg(feature = "openctp-v6_7_11")]
-        api.subscribe_private_topic(quick);
-        #[cfg(feature = "ctp-v6_7_13")]
-        api.subscribe_private_topic(quick, 1);
-        api.subscribe_public_topic(quick);
-        api.init();
+        let mut api = NativeFront::new(api, callbacks, flow, release, TraderApi::release, lease);
+        api.initialize(|api, spi| {
+            keep_sdk_loaded(path, api.dynlib.take());
+            api.register_spi(std::ptr::from_mut(spi));
+            api.register_front(&front.address);
+            let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
+            #[cfg(feature = "openctp-v6_7_11")]
+            api.subscribe_private_topic(quick);
+            #[cfg(feature = "ctp-v6_7_13")]
+            api.subscribe_private_topic(quick, 1);
+            api.subscribe_public_topic(quick);
+            api.init();
+        })?;
         Ok(Self {
-            api: NativeFront::new(api, callbacks, flow, release, TraderApi::release, lease),
+            api,
             events,
             queries: QueryPacing::new(),
             login: None,
