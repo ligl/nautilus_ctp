@@ -2,6 +2,12 @@
 
 2026-11-11 建立环境分工，2026-11-26 更新运行状态。TTS 7×24 和 SimNow 第二套 API 测试环境均已完成双前置登录、只读查询和首条行情采集。后续关键交易和恢复场景留待 SimNow 原厂复验。[环境准备](validation/results/environment-preparation.md) · [TTS 只读采集](validation/results/tts-read-only.md) · [SimNow 只读采集](validation/results/simnow-read-only.md)
 
+## 生产交付与测试环境的边界（2026-12-06 修订）
+
+正式期货公司 CTP 柜台是本项目唯一最终生产交付目标。SimNow 是原厂仿真验证，不是正式生产验收；TTS/LocalCTP 是测试兼容环境，不决定生产 SDK 或公共接口。目标构建契约以 [实施规范 §9.4](ctp-refactoring-implementation.md#94-sdk-构建诊断与独立验收) 为准：默认原厂 6.7.13 候选 SDK，OpenCTP 6.7.11 显式测试兼容构建，无 SDK 路径仅用于独立模块验证。ABI 相容时，原厂模拟/测评/正式柜台使用同一原厂构建产物，通过运行时配置决定连接，正式接入需独立核实期货公司认可的 SDK、前置、认证与适用终端信息采集要求；实盘交易须另行授权并通过业务安全门禁。当前正式柜台尚无验收证据，目标 feature 契约未实施。
+
+下文为历史环境选择及证据分工，保留既有测试记录的适用范围；旧 feature/命令只对应当时基线。“最终原厂验证环境”仅指模拟环境中的原厂复验，不是生产交付终点。
+
 ## 选择结论
 
 本项目以“证明 Nautilus 满足 CTP 语义”为目标，按用户选择采用以下分工：
