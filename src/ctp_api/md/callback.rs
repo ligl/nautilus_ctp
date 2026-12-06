@@ -1,25 +1,18 @@
 //! Native MD SPI callbacks and market snapshot mapping.
 
-use std::sync::{Arc, RwLock};
-
 use ctp2rs::v1alpha1::*;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_model::identifiers::InstrumentId;
 
-use crate::{
-    common::enums::{CtpExchange, UnknownCtpExchange},
-    market_data::{CtpMarketDataLevel, CtpTick},
-};
+use crate::market_data::{CtpMarketDataLevel, RawMarketData};
 
-use super::{BookLevel, Event, MdEvent, MdLogin, QuoteSnapshot, RawSubscriptions};
+use super::{Event, MdEvent, MdLogin};
 use super::super::{
     callback::CallbackSink,
-    protocol::{Response, sdk_decimal, text},
+    protocol::{Response, text},
 };
 
 pub(super) struct Callbacks {
     pub(super) events: CallbackSink<Event>,
-    pub(super) capture_raw: Arc<RwLock<RawSubscriptions>>,
 }
 
 impl MdSpi for Callbacks {
@@ -82,50 +75,10 @@ impl MdSpi for Callbacks {
 
     fn on_rtn_depth_market_data(&mut self, quote: Option<&CThostFtdcDepthMarketDataField>) {
         if let Some(quote) = quote {
-            let exchange = match quote_exchange(&quote.ExchangeID) {
-                Ok(exchange) => exchange,
-                Err(error) => {
-                    self.events.emit(Event::Md(MdEvent::UnknownQuoteExchange(error)));
-                    return;
-                }
-            };
             let received = get_atomic_clock_realtime().get_time_ns();
-            let instrument_id = text(&quote.InstrumentID);
-            let raw = self
-                .capture_raw
-                .read()
-                .ok()
-                .and_then(|ids| ids.get(instrument_id.as_str()).copied())
-                .map(|id| Box::new(raw_snapshot(quote, id, received)));
-            self.events.emit(Event::Md(MdEvent::Quote(QuoteSnapshot {
-                received,
-                raw,
-                instrument_id,
-                exchange,
-                action_day: text(&quote.ActionDay),
-                trading_day: text(&quote.TradingDay),
-                update_time: text(&quote.UpdateTime),
-                update_millis: quote.UpdateMillisec,
-                bids: [
-                    BookLevel::from_sdk(quote.BidPrice1, quote.BidVolume1),
-                    BookLevel::from_sdk(quote.BidPrice2, quote.BidVolume2),
-                    BookLevel::from_sdk(quote.BidPrice3, quote.BidVolume3),
-                    BookLevel::from_sdk(quote.BidPrice4, quote.BidVolume4),
-                    BookLevel::from_sdk(quote.BidPrice5, quote.BidVolume5),
-                ],
-                asks: [
-                    BookLevel::from_sdk(quote.AskPrice1, quote.AskVolume1),
-                    BookLevel::from_sdk(quote.AskPrice2, quote.AskVolume2),
-                    BookLevel::from_sdk(quote.AskPrice3, quote.AskVolume3),
-                    BookLevel::from_sdk(quote.AskPrice4, quote.AskVolume4),
-                    BookLevel::from_sdk(quote.AskPrice5, quote.AskVolume5),
-                ],
-                last_price: sdk_decimal(quote.LastPrice),
-                day_high: sdk_decimal(quote.HighestPrice),
-                day_low: sdk_decimal(quote.LowestPrice),
-                volume: quote.Volume,
-                turnover: sdk_decimal(quote.Turnover),
-            })));
+            self.events.emit(Event::Md(MdEvent::Quote(raw_snapshot(quote, received))));
+        } else {
+            self.events.mark_callback();
         }
     }
 
@@ -136,16 +89,14 @@ impl MdSpi for Callbacks {
 
 pub(super) fn raw_snapshot(
     quote: &CThostFtdcDepthMarketDataField,
-    instrument_id: InstrumentId,
     ts_init: UnixNanos,
-) -> CtpTick {
+) -> RawMarketData {
     let finite = |value: f64| value.is_finite().then_some(value);
     let level = |price, volume| CtpMarketDataLevel {
         price: finite(price),
         volume,
     };
-    CtpTick {
-        instrument_id,
+    RawMarketData {
         sdk_instrument_id: text(&quote.InstrumentID),
         exchange_id: text(&quote.ExchangeID),
         exchange_instrument_id: text(&quote.ExchangeInstID),
@@ -186,16 +137,6 @@ pub(super) fn raw_snapshot(
             level(quote.AskPrice4, quote.AskVolume4),
             level(quote.AskPrice5, quote.AskVolume5),
         ],
-        exchange_timestamp: None,
         ts_init,
-    }
-}
-
-pub(super) fn quote_exchange(raw: &[i8]) -> Result<Option<CtpExchange>, UnknownCtpExchange> {
-    let code = text(raw);
-    if code.is_empty() {
-        Ok(None)
-    } else {
-        code.parse().map(Some)
     }
 }

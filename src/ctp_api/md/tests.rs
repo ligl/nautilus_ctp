@@ -1,5 +1,7 @@
+use crate::{common::enums::CtpExchange, market_data::CtpTick};
+
 use super::*;
-use super::callback::{quote_exchange, raw_snapshot};
+use super::callback::raw_snapshot;
 use super::super::protocol::put;
 
 #[tokio::test]
@@ -8,7 +10,6 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     let validity = sink.validity();
     let mut callbacks = Callbacks {
         events: sink,
-        capture_raw: Arc::new(RwLock::new(BTreeMap::new())),
     };
     callbacks.on_front_connected();
     assert!(matches!(events.next().await.unwrap(), Event::Connected));
@@ -48,14 +49,46 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     assert!(!validity.is_valid());
 }
 
-#[rstest::rstest]
+#[test]
 fn distinguishes_a_missing_exchange_from_an_unknown_code() {
-    assert_eq!(quote_exchange(&[0; 5]).unwrap(), None);
-    assert_eq!(
-        quote_exchange(&[68, 67, 69, 0]).unwrap(),
-        Some(CtpExchange::Dce)
-    );
-    assert!(quote_exchange(&[88, 0]).is_err());
+    let mut sdk = CThostFtdcDepthMarketDataField::default();
+    assert_eq!(raw_snapshot(&sdk, 100.into()).exchange().unwrap(), None);
+    put(&mut sdk.ExchangeID, "DCE", "ExchangeID").unwrap();
+    assert_eq!(raw_snapshot(&sdk, 100.into()).exchange().unwrap(), Some(CtpExchange::Dce));
+    put(&mut sdk.ExchangeID, "X", "ExchangeID").unwrap();
+    let raw = raw_snapshot(&sdk, 100.into());
+    assert_eq!(raw.exchange_id, "X");
+    assert!(raw.exchange().is_err());
+}
+
+#[tokio::test]
+async fn depth_callback_transfers_one_owned_raw_event() {
+    let (sink, mut events) = callback_queue(4);
+    let mut callbacks = Callbacks { events: sink };
+    let mut sdk = CThostFtdcDepthMarketDataField {
+        LastPrice: 3100.0,
+        BidPrice1: f64::MAX,
+        BidVolume1: 5,
+        Volume: 42,
+        ..Default::default()
+    };
+    put(&mut sdk.InstrumentID, "rb2701", "InstrumentID").unwrap();
+    put(&mut sdk.ExchangeID, "X", "ExchangeID").unwrap();
+    callbacks.on_rtn_depth_market_data(Some(&sdk));
+    sdk.LastPrice = 0.0;
+    sdk.Volume = 0;
+    assert_eq!(events.queued(), 1);
+    let Event::Md(MdEvent::Quote(raw)) = events.next().await.unwrap() else {
+        panic!("Expected one owned MD callback");
+    };
+    assert_eq!(raw.sdk_instrument_id, "rb2701");
+    assert_eq!(raw.exchange_id, "X");
+    assert!(raw.exchange().is_err());
+    assert_eq!(raw.last_price, Some(3100.0));
+    assert_eq!(raw.volume, 42);
+    assert_eq!(raw.bids[0].price, Some(f64::MAX));
+    assert_eq!(raw.bids[0].volume, 5);
+    assert_eq!(events.queued(), 0);
 }
 
 #[test]
@@ -68,7 +101,7 @@ fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
         ..Default::default()
     };
     let id = "rb2701.SHFE".parse().unwrap();
-    let raw = raw_snapshot(&sdk, id, 100.into());
+    let raw = raw_snapshot(&sdk, 100.into()).into_tick(id, None);
     assert_eq!(raw.last_price, Some(f64::MAX));
     assert_eq!(raw.prev_close_price, None);
     assert_eq!(raw.bids[3].price, Some(sdk.BidPrice4));

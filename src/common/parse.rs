@@ -16,6 +16,15 @@ use rust_decimal::Decimal;
 
 use super::enums::CtpExchange;
 
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+pub(crate) fn sdk_decimal(value: f64) -> Option<Decimal> {
+    // CTP exposes these fields as doubles and can return DBL_MAX for a missing price.
+    if !value.is_finite() || value == f64::MAX || value == -f64::MAX {
+        return None;
+    }
+    value.to_string().parse().ok()
+}
+
 /// Instrument fields shared by the supported CTP SDK versions.
 #[derive(Debug, Clone, Copy)]
 pub struct CtpInstrument<'a> {

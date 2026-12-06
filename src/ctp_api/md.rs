@@ -3,8 +3,8 @@
 mod callback;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, RwLock},
+    collections::BTreeSet,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,62 +12,18 @@ use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
 use jiff::civil::Date;
 use nautilus_common::live::dst::time;
-use nautilus_core::UnixNanos;
-use nautilus_model::identifiers::InstrumentId;
-use rust_decimal::Decimal;
 
 use self::callback::Callbacks;
 use super::{
     callback::{CallbackStream, callback_queue},
     native::{NativeFront, NativeFrontSlot, NativeSessionValidity, keep_sdk_loaded, sdk_path},
-    protocol::{Response, check_send, sdk_decimal, user_login},
+    protocol::{Response, check_send, user_login},
 };
 use crate::{
-    common::{
-        credential::CtpCredentials,
-        enums::{CtpExchange, UnknownCtpExchange},
-    },
+    common::credential::CtpCredentials,
     config::CtpFrontConfig,
-    market_data::{CTP_BOOK_LEVELS, CtpTick},
+    market_data::RawMarketData,
 };
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct BookLevel {
-    pub price: Option<Decimal>,
-    pub volume: i32,
-}
-
-impl BookLevel {
-    fn from_sdk(price: f64, volume: i32) -> Self {
-        Self {
-            price: if volume == 0 || price == f64::MAX {
-                None
-            } else {
-                sdk_decimal(price)
-            },
-            volume,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct QuoteSnapshot {
-    pub instrument_id: String,
-    pub exchange: Option<CtpExchange>,
-    pub action_day: String,
-    pub trading_day: String,
-    pub update_time: String,
-    pub update_millis: i32,
-    pub bids: [BookLevel; CTP_BOOK_LEVELS],
-    pub asks: [BookLevel; CTP_BOOK_LEVELS],
-    pub last_price: Option<Decimal>,
-    pub day_high: Option<Decimal>,
-    pub day_low: Option<Decimal>,
-    pub volume: i32,
-    pub turnover: Option<Decimal>,
-    pub received: UnixNanos,
-    pub raw: Option<Box<CtpTick>>,
-}
 
 pub(crate) enum MdEvent {
     SubscriptionAck {
@@ -75,8 +31,7 @@ pub(crate) enum MdEvent {
         error_id: i32,
         symbol: String,
     },
-    UnknownQuoteExchange(UnknownCtpExchange),
-    Quote(QuoteSnapshot),
+    Quote(RawMarketData),
 }
 
 enum Event {
@@ -87,8 +42,6 @@ enum Event {
     Subscription(bool, Response, Option<String>),
     Error(Response),
 }
-
-type RawSubscriptions = BTreeMap<String, InstrumentId>;
 
 const LOGIN_ID: i32 = 1;
 
@@ -257,7 +210,6 @@ fn validate_login_reply(
 pub(crate) struct MdSession {
     api: NativeFront<MdApi, dyn MdSpi>,
     events: CallbackStream<Event>,
-    capture_raw: Arc<RwLock<RawSubscriptions>>,
     subscriptions: MdSubscriptions,
     subscription_timeout: Duration,
     validity: Arc<NativeSessionValidity>,
@@ -287,11 +239,9 @@ impl MdSession {
         let path = sdk_path(&front.library)?;
         let (sender, events) = callback_queue(1024);
         let quiet = sender.openctp_quiet();
-        let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
         let validity = sender.validity();
         let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
             events: sender,
-            capture_raw: Arc::clone(&capture_raw),
         });
         let lease = slot.acquire()?;
         let api = std::panic::catch_unwind(|| {
@@ -317,7 +267,6 @@ impl MdSession {
         let mut session = Self {
             api,
             events,
-            capture_raw,
             subscriptions: MdSubscriptions::default(),
             subscription_timeout: timeout,
             validity,
@@ -372,15 +321,6 @@ impl MdSession {
                 Event::Md(_) => {}
             }
         }
-    }
-
-    pub(crate) fn set_capture_raw(&self, subscriptions: RawSubscriptions) -> Result<()> {
-        *self
-            .capture_raw
-            .write()
-            .map_err(|_| anyhow::anyhow!("CTP raw subscription state is unavailable"))? =
-            subscriptions;
-        Ok(())
     }
 
     pub(crate) fn queued_callbacks(&self) -> usize {
@@ -494,7 +434,7 @@ impl MdSession {
             Event::Disconnected(reason) => bail!("CTP MD front disconnected ({reason})"),
             Event::Md(MdEvent::Quote(quote)) => {
                 self.ensure_valid()?;
-                self.subscriptions.accepts(&quote.instrument_id)
+                self.subscriptions.accepts(&quote.sdk_instrument_id)
                     .then_some(MdEvent::Quote(quote))
             }
             Event::Md(event) => {

@@ -9,9 +9,9 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::{ctp_api::BookLevel, market_data::CTP_BOOK_LEVELS};
+use crate::market_data::CTP_BOOK_LEVELS;
 
-use super::TimedSnapshot;
+use super::{BookLevel, TimedSnapshot};
 
 #[derive(Default)]
 pub(super) struct BookSnapshots {

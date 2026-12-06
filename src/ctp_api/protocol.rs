@@ -2,9 +2,11 @@
 
 use anyhow::{Result, ensure};
 use ctp2rs::v1alpha1::{CThostFtdcReqUserLoginField, CThostFtdcRspInfoField};
+#[cfg(test)]
 use rust_decimal::Decimal;
 
 use crate::common::credential::CtpCredentials;
+pub(super) use crate::common::parse::sdk_decimal;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Response {
@@ -56,14 +58,6 @@ pub(super) fn text(field: &[i8]) -> String {
         .map(|byte| *byte as u8)
         .collect::<Vec<_>>();
     String::from_utf8_lossy(&bytes).trim_end().to_owned()
-}
-
-pub(super) fn sdk_decimal(value: f64) -> Option<Decimal> {
-    // CTP exposes these fields as doubles and can return DBL_MAX for a missing price.
-    if !value.is_finite() || value == f64::MAX || value == -f64::MAX {
-        return None;
-    }
-    value.to_string().parse().ok()
 }
 
 pub(super) fn user_login(credentials: &CtpCredentials) -> Result<CThostFtdcReqUserLoginField> {

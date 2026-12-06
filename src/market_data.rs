@@ -60,6 +60,95 @@ pub struct CtpTick {
     pub ts_init: UnixNanos,
 }
 
+/// Owned MD callback fields before the Data worker resolves instrument identity.
+/// No SDK handle, subscription policy or normalized market state is retained.
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[derive(Debug)]
+pub(crate) struct RawMarketData {
+    pub sdk_instrument_id: String,
+    pub exchange_id: String,
+    pub exchange_instrument_id: String,
+    pub trading_day: String,
+    pub action_day: String,
+    pub update_time: String,
+    pub update_millis: i32,
+    pub last_price: Option<f64>,
+    pub prev_settlement_price: Option<f64>,
+    pub prev_close_price: Option<f64>,
+    pub prev_open_interest: Option<f64>,
+    pub open_price: Option<f64>,
+    pub highest_price: Option<f64>,
+    pub lowest_price: Option<f64>,
+    pub volume: i32,
+    pub turnover: Option<f64>,
+    pub open_interest: Option<f64>,
+    pub close_price: Option<f64>,
+    pub settlement_price: Option<f64>,
+    pub upper_limit_price: Option<f64>,
+    pub lower_limit_price: Option<f64>,
+    pub prev_delta: Option<f64>,
+    pub curr_delta: Option<f64>,
+    pub bids: [CtpMarketDataLevel; CTP_BOOK_LEVELS],
+    pub asks: [CtpMarketDataLevel; CTP_BOOK_LEVELS],
+    pub average_price: Option<f64>,
+    pub banding_upper_price: Option<f64>,
+    pub banding_lower_price: Option<f64>,
+    pub ts_init: UnixNanos,
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+impl RawMarketData {
+    pub(crate) fn exchange(
+        &self,
+    ) -> Result<Option<crate::common::enums::CtpExchange>, crate::common::enums::UnknownCtpExchange> {
+        if self.exchange_id.is_empty() {
+            Ok(None)
+        } else {
+            self.exchange_id.parse().map(Some)
+        }
+    }
+
+    pub(crate) fn into_tick(
+        self,
+        instrument_id: InstrumentId,
+        exchange_timestamp: Option<UnixNanos>,
+    ) -> CtpTick {
+        CtpTick {
+            instrument_id,
+            exchange_timestamp,
+            sdk_instrument_id: self.sdk_instrument_id,
+            exchange_id: self.exchange_id,
+            exchange_instrument_id: self.exchange_instrument_id,
+            trading_day: self.trading_day,
+            action_day: self.action_day,
+            update_time: self.update_time,
+            update_millis: self.update_millis,
+            last_price: self.last_price,
+            prev_settlement_price: self.prev_settlement_price,
+            prev_close_price: self.prev_close_price,
+            prev_open_interest: self.prev_open_interest,
+            open_price: self.open_price,
+            highest_price: self.highest_price,
+            lowest_price: self.lowest_price,
+            volume: self.volume,
+            turnover: self.turnover,
+            open_interest: self.open_interest,
+            close_price: self.close_price,
+            settlement_price: self.settlement_price,
+            upper_limit_price: self.upper_limit_price,
+            lower_limit_price: self.lower_limit_price,
+            prev_delta: self.prev_delta,
+            curr_delta: self.curr_delta,
+            bids: self.bids,
+            asks: self.asks,
+            average_price: self.average_price,
+            banding_upper_price: self.banding_upper_price,
+            banding_lower_price: self.banding_lower_price,
+            ts_init: self.ts_init,
+        }
+    }
+}
+
 impl CtpTick {
     /// Returns the subscription key for one configured CTP instrument.
     #[must_use]

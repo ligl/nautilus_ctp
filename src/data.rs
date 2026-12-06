@@ -59,13 +59,13 @@ use tokio::sync::watch;
 use crate::{
     calendar::ExchangeCalendar,
     common::enums::CtpExchange,
-    common::parse::{CtpInstrument, parse_future},
+    common::parse::{CtpInstrument, parse_future, sdk_decimal},
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpDataClientConfig,
     ctp_api::{
-        MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, QuoteSnapshot, query_instruments,
+        MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, query_instruments,
     },
-    market_data::{CTP_BOOK_LEVELS, CtpTick},
+    market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData},
 };
 
 use self::{
@@ -912,13 +912,6 @@ async fn run_md_session(
                     session.unsubscribe(symbol)?;
                 }
             }
-            session.set_capture_raw(
-                markets
-                    .iter()
-                    .filter(|(_, market)| market.desired.raw_market_data)
-                    .map(|(symbol, market)| (symbol.clone(), market.instrument.id))
-                    .collect(),
-            )?;
             configure = false;
         }
         let subscriptions_outstanding = !session.is_unsubscribed();
@@ -1010,9 +1003,8 @@ async fn run_md_session(
                             log::warn!("CTP MD subscription rejected for {}: {error_id}", market.instrument.id);
                         }
                     }
-                    Some(MdEvent::UnknownQuoteExchange(error)) => log::debug!("Skipped CTP quote: {error}"),
                     Some(MdEvent::Quote(raw)) => {
-                        if let Some(market) = markets.get_mut(&raw.instrument_id)
+                        if let Some(market) = markets.get_mut(&raw.sdk_instrument_id)
                             && market.desired.requires_market_data()
                         {
                             if !market.process(raw, egress, stale_after)? {
@@ -1030,13 +1022,13 @@ async fn run_md_session(
 impl ActiveMarket<'_> {
     fn process(
         &mut self,
-        mut raw: QuoteSnapshot,
+        input: RawMarketData,
         egress: &mut Egress,
         stale_after: Duration,
     ) -> Result<bool> {
         let instrument = &self.instrument;
         let wall = get_atomic_clock_realtime().get_time_ns();
-        let queue_age = Duration::from_nanos(wall.as_u64().saturating_sub(raw.received.as_u64()));
+        let queue_age = Duration::from_nanos(wall.as_u64().saturating_sub(input.ts_init.as_u64()));
         if queue_age > stale_after {
             anyhow::bail!("CTP callback processing fell behind for {}", instrument.id);
         }
@@ -1047,13 +1039,18 @@ impl ActiveMarket<'_> {
             books,
             book_deltas,
         } = &mut self.streams;
-        let custom = raw.raw.take().filter(|_| self.desired.raw_market_data);
+        let raw = match QuoteSnapshot::from_raw(&input, instrument.id) {
+            Ok(raw) => raw,
+            Err(error) => {
+                log::debug!("Skipped invalid CTP snapshot identity: {error:#}");
+                return Ok(true);
+            }
+        };
         let timed = TimedSnapshot::new(&raw, instrument.id);
-        if let Some(mut custom) = custom
-            && check_instrument(&raw, instrument.id).is_ok()
-        {
-            custom.exchange_timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
-            let event = CustomData::new(Arc::new(*custom), self.raw_type.clone());
+        if self.desired.raw_market_data {
+            let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
+            let custom = input.into_tick(instrument.id, timestamp);
+            let event = CustomData::new(Arc::new(custom), self.raw_type.clone());
             if !egress.publish(Data::Custom(event))? {
                 return Ok(false);
             }
@@ -1197,6 +1194,75 @@ fn accept_quote(last_quote: &mut Option<QuoteTick>, quote: &QuoteTick) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Default)]
+struct BookLevel {
+    pub price: Option<Decimal>,
+    pub volume: i32,
+}
+
+impl BookLevel {
+    fn from_raw(level: CtpMarketDataLevel) -> Self {
+        Self {
+            price: if level.volume == 0 {
+                None
+            } else {
+                level.price.and_then(sdk_decimal)
+            },
+            volume: level.volume,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct QuoteSnapshot {
+    pub instrument_id: String,
+    pub exchange: Option<CtpExchange>,
+    pub action_day: String,
+    pub trading_day: String,
+    pub update_time: String,
+    pub update_millis: i32,
+    pub bids: [BookLevel; CTP_BOOK_LEVELS],
+    pub asks: [BookLevel; CTP_BOOK_LEVELS],
+    pub last_price: Option<Decimal>,
+    pub day_high: Option<Decimal>,
+    pub day_low: Option<Decimal>,
+    pub volume: i32,
+    pub turnover: Option<Decimal>,
+    pub received: UnixNanos,
+}
+
+// Temporary normalized input for the existing projections; P2.2 replaces
+// their independent counter states. The callback queue owns only RawMarketData.
+impl QuoteSnapshot {
+    fn from_raw(raw: &RawMarketData, id: InstrumentId) -> Result<Self> {
+        let exchange = raw.exchange()?;
+        ensure!(
+            raw.sdk_instrument_id == id.symbol.as_str(),
+            "CTP quote instrument mismatch"
+        );
+        ensure!(
+            exchange.is_none_or(|exchange| Venue::from(exchange) == id.venue),
+            "CTP quote exchange mismatch"
+        );
+        Ok(Self {
+            instrument_id: raw.sdk_instrument_id.clone(),
+            exchange,
+            action_day: raw.action_day.clone(),
+            trading_day: raw.trading_day.clone(),
+            update_time: raw.update_time.clone(),
+            update_millis: raw.update_millis,
+            bids: raw.bids.map(BookLevel::from_raw),
+            asks: raw.asks.map(BookLevel::from_raw),
+            last_price: raw.last_price.and_then(sdk_decimal),
+            day_high: raw.highest_price.and_then(sdk_decimal),
+            day_low: raw.lowest_price.and_then(sdk_decimal),
+            volume: raw.volume,
+            turnover: raw.turnover.and_then(sdk_decimal),
+            received: raw.ts_init,
+        })
+    }
+}
+
 fn check_instrument(row: &QuoteSnapshot, id: InstrumentId) -> Result<()> {
     ensure!(
         row.instrument_id == id.symbol.as_str(),
@@ -1300,7 +1366,6 @@ mod tests {
 
     use super::*;
     use crate::calendar::TradingCalendar;
-    use crate::ctp_api::BookLevel;
 
     fn test_calendar() -> TradingCalendar {
         TradingCalendar::load(std::path::Path::new("test_data/trading-calendar")).unwrap()
@@ -1394,6 +1459,80 @@ mod tests {
         assert!(validate_definition(id, &future).is_err());
     }
 
+    fn raw_input() -> RawMarketData {
+        RawMarketData {
+            sdk_instrument_id: "rb2701".into(),
+            exchange_id: "SHFE".into(),
+            exchange_instrument_id: String::new(),
+            trading_day: "20261130".into(),
+            action_day: "20261130".into(),
+            update_time: "09:00:00".into(),
+            update_millis: 500,
+            last_price: Some(3100.0),
+            prev_settlement_price: None,
+            prev_close_price: None,
+            prev_open_interest: None,
+            open_price: None,
+            highest_price: None,
+            lowest_price: None,
+            volume: 42,
+            turnover: Some(1_302_000.0),
+            open_interest: None,
+            close_price: None,
+            settlement_price: None,
+            upper_limit_price: None,
+            lower_limit_price: None,
+            prev_delta: None,
+            curr_delta: None,
+            bids: [CtpMarketDataLevel { price: Some(f64::MAX), volume: 5 }; CTP_BOOK_LEVELS],
+            asks: [CtpMarketDataLevel { price: None, volume: 0 }; CTP_BOOK_LEVELS],
+            average_price: None,
+            banding_upper_price: None,
+            banding_lower_price: None,
+            ts_init: 100.into(),
+        }
+    }
+
+    #[test]
+    fn raw_input_resolves_identity_before_projection() {
+        let id = instrument().id;
+        let mut raw = raw_input();
+        assert!(QuoteSnapshot::from_raw(&raw, id).is_ok());
+        raw.exchange_id.clear();
+        assert!(QuoteSnapshot::from_raw(&raw, id).is_ok());
+        raw.exchange_id = "DCE".into();
+        assert!(QuoteSnapshot::from_raw(&raw, id).is_err());
+        raw.exchange_id = "X".into();
+        assert!(QuoteSnapshot::from_raw(&raw, id).is_err());
+        raw.exchange_id = "SHFE".into();
+        raw.sdk_instrument_id = "cu2701".into();
+        assert!(QuoteSnapshot::from_raw(&raw, id).is_err());
+    }
+
+    #[test]
+    fn raw_input_preserves_public_fields_and_independent_time_validity() {
+        let id = instrument().id;
+        let mut raw = raw_input();
+        let normalized = QuoteSnapshot::from_raw(&raw, id).unwrap();
+        assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
+        assert_eq!(normalized.volume, 42);
+        assert_eq!(normalized.bids[0].price, None);
+        assert_eq!(normalized.bids[0].volume, 5);
+        let timestamp = TimedSnapshot::new(&normalized, id).unwrap().timestamp;
+        assert_eq!(raw.ts_init, UnixNanos::from(100));
+        raw.update_millis = 1000;
+        let invalid = QuoteSnapshot::from_raw(&raw, id).unwrap();
+        assert!(TimedSnapshot::new(&invalid, id).is_err());
+        let tick = raw.into_tick(id, None);
+        assert_eq!(tick.instrument_id, id);
+        assert_eq!(tick.exchange_timestamp, None);
+        assert_eq!(tick.bids[0].price, Some(f64::MAX));
+        assert_eq!(tick.bids[0].volume, 5);
+        assert_eq!(tick.update_millis, 1000);
+        assert_eq!(tick.last_price, Some(3100.0));
+        assert_ne!(timestamp, tick.ts_init);
+    }
+
     fn captured_quote() -> QuoteSnapshot {
         let capture: Value =
             serde_json::from_str(include_str!("../test_data/shfe_rb2701_quote.json")).unwrap();
@@ -1425,7 +1564,6 @@ mod tests {
             bids,
             asks,
             last_price: None,
-            raw: None,
             day_high: None,
             day_low: None,
             volume: 0,
