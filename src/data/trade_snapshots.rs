@@ -80,6 +80,22 @@ impl TradeTicks {
             {
                 return None;
             }
+            if calendar_configured {
+                let current_phase = current.phase?;
+                let previous_phase = delta.previous.phase?;
+                // A short elapsed interval does not establish a continuous
+                // trading interval. Never allocate a closed/ordering/cancel
+                // interval to the next LastPrice.
+                let same_continuous_phase = previous_phase == current_phase
+                    && current_phase.is_continuous();
+                let auction_to_open = previous_phase.phase == TradingPhase::AuctionMatching
+                    && current_phase.is_continuous()
+                    && previous_phase.end == current_phase.start
+                    && current.ts_event.as_u64() < current_phase.start.as_u64().saturating_add(SECOND);
+                if !same_continuous_phase && !auction_to_open {
+                    return None;
+                }
+            }
             Some((snapshot.trade_price(instrument)?, delta.quantity))
         };
         let trade = match observed.phase.map(|phase| phase.phase) {

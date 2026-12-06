@@ -1811,6 +1811,58 @@ mod tests {
     }
 
     #[test]
+    fn trade_ticks_do_not_allocate_closed_interval_volume_to_the_open() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut stream = TestTradeTicks::default();
+        for (time, volume, expected) in [
+            ("10:29:59", 100, None),
+            ("10:30:00", 105, None),
+            ("10:30:01", 107, Some(2)),
+        ] {
+            let row = trade_snapshot("20261008", "20261008", time, volume, 3100);
+            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let trade = stream.ingest(&snapshot, &instrument, Some((exchange, "RB"))).unwrap();
+            assert_eq!(trade.map(|trade| trade.size), expected.map(|size: u32| Quantity::from(size)));
+        }
+    }
+
+    #[test]
+    fn snapshot_trade_identity_is_deterministic_and_turnover_is_not_per_price_evidence() {
+        let instrument = instrument();
+        let make = |time, volume, turnover: i32| {
+            let mut row = trade_snapshot("20261008", "20261008", time, volume, 3100);
+            row.turnover = Some(turnover.into());
+            row
+        };
+        let replay = || {
+            let mut stream = TestTradeTicks::default();
+            let mut trades = Vec::new();
+            for row in [make("09:00:01", 100, 3_100_000), make("09:00:02", 105, 3_255_000), make("09:00:02", 108, 3_348_000)] {
+                let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+                if let Some(trade) = stream.ingest(&snapshot, &instrument, None).unwrap() {
+                    trades.push(trade);
+                }
+            }
+            trades
+        };
+        let first = replay();
+        let second = replay();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].size, Quantity::from(5));
+        assert_eq!(first[0].price, Price::from("3100"));
+        assert_eq!(first[0].ts_event, first[1].ts_event);
+        assert_ne!(first[0].trade_id, first[1].trade_id);
+        assert_eq!(first[0].trade_id, second[0].trade_id);
+        assert_eq!(first[1].trade_id, second[1].trade_id);
+        assert!(first.iter().all(|trade| trade.trade_id.as_str().len() <= 36));
+        // Same total quantity, turnover and final price; different price distribution.
+        let individual = 3099 * 2 + 3101 * 2 + 3100;
+        assert_eq!(individual, 3100 * 5);
+    }
+
+    #[test]
     fn trade_ticks_publish_verified_simnow_auction_once_at_the_matching_time() {
         let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();

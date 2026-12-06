@@ -29,6 +29,7 @@ pub(super) struct CounterSample {
     pub ts_event: UnixNanos,
     pub volume: u64,
     pub turnover: Option<Decimal>,
+    pub phase: Option<TradingSession>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +153,7 @@ impl MarketObservationState {
             }
         };
 
-        let (current, change) = self.advance(day, timestamp, row.volume, row.turnover);
+        let (current, change) = self.advance(day, timestamp, row.volume, row.turnover, phase);
         match change {
             CounterChange::Unavailable(reason) => {
                 log::debug!("CTP counter unavailable for {}: {reason:?}", instrument.id);
@@ -172,6 +173,7 @@ impl MarketObservationState {
         timestamp: UnixNanos,
         volume: i32,
         turnover: Option<Decimal>,
+        phase: Option<TradingSession>,
     ) -> (Option<CounterSample>, CounterChange) {
         let previous = match self.counter {
             CounterState::Empty => None,
@@ -207,6 +209,7 @@ impl MarketObservationState {
             ts_event: timestamp,
             volume,
             turnover,
+            phase,
         };
         let delta = |previous: CounterSample| {
             (previous.trading_day == day).then(|| {
@@ -244,7 +247,7 @@ mod tests {
     #[test]
     fn counter_recovery_preserves_high_water_and_does_not_claim_bad_intervals() {
         let mut state = MarketObservationState::default();
-        let mut advance = |time: u64, volume| state.advance(day(), time.into(), volume, None).1;
+        let mut advance = |time: u64, volume| state.advance(day(), time.into(), volume, None, None).1;
         assert!(matches!(advance(1, 100), CounterChange::Baseline { previous_day: None }));
         assert!(matches!(advance(2, 105), CounterChange::Delta(CounterDelta { quantity: 5, .. })));
         assert!(matches!(advance(2, 108), CounterChange::Delta(CounterDelta { quantity: 3, .. })));
@@ -261,25 +264,25 @@ mod tests {
     #[test]
     fn disconnect_preserves_known_difference_but_not_continuity() {
         let mut state = MarketObservationState::default();
-        state.advance(day(), 1.into(), 100, Some(1000.into()));
+        state.advance(day(), 1.into(), 100, Some(1000.into()), None);
         state.interrupt(CounterIssue::ContinuityLost);
-        let (_, change) = state.advance(day(), 2.into(), 110, Some(1100.into()));
+        let (_, change) = state.advance(day(), 2.into(), 110, Some(1100.into()), None);
         assert!(matches!(change, CounterChange::Discontinuous {
             known_delta: Some(CounterDelta { quantity: 10, turnover: Some(amount), .. }),
             reason: CounterIssue::ContinuityLost,
         } if amount == Decimal::from(100)));
-        assert!(matches!(state.advance(day(), 3.into(), 112, None).1, CounterChange::Delta(CounterDelta { quantity: 2, .. })));
+        assert!(matches!(state.advance(day(), 3.into(), 112, None, None).1, CounterChange::Delta(CounterDelta { quantity: 2, .. })));
         let tomorrow = "2026-10-09".parse().unwrap();
-        assert!(matches!(state.advance(tomorrow, 4.into(), 20, None).1, CounterChange::Baseline { previous_day: Some(_) }));
-        assert_eq!(state.advance(day(), 5.into(), 120, None).1, CounterChange::Unavailable(CounterIssue::DayRegression));
-        assert_eq!(state.advance(tomorrow, 6.into(), 21, None).1, CounterChange::Discontinuous { known_delta: None, reason: CounterIssue::DayRegression });
+        assert!(matches!(state.advance(tomorrow, 4.into(), 20, None, None).1, CounterChange::Baseline { previous_day: Some(_) }));
+        assert_eq!(state.advance(day(), 5.into(), 120, None, None).1, CounterChange::Unavailable(CounterIssue::DayRegression));
+        assert_eq!(state.advance(tomorrow, 6.into(), 21, None, None).1, CounterChange::Discontinuous { known_delta: None, reason: CounterIssue::DayRegression });
     }
 
     #[test]
     fn missing_or_regressed_amount_does_not_erase_quantity_or_bridge_amount() {
         let mut state = MarketObservationState::default();
         let mut advance = |time: u64, volume, amount: Option<i32>| {
-            state.advance(day(), time.into(), volume, amount.map(Decimal::from))
+            state.advance(day(), time.into(), volume, amount.map(Decimal::from), None)
         };
         let (current, _) = advance(1, 0, None);
         assert_eq!(current.unwrap().turnover, None);
