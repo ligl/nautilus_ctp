@@ -359,7 +359,8 @@ impl BarSeries {
         let direct_bridge = planned
             && opening_auction.is_none()
             && previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
-                prior.session == session
+                prior.session == evidence.previous_session
+                    && prior.session.trading_day == session.trading_day
                     && prior.timestamp == evidence.previous_timestamp
                     && timestamp >= prior.timestamp
                     && elapsed >= prior.elapsed
@@ -369,7 +370,9 @@ impl BarSeries {
         // projection proved an exact single lot. It can extend an existing
         // same-window interval, never establish a zero-trade prefix or
         // bridge a prior window's tail.
-        let single_lot_bridge = direct_bridge && matches!(activity, Activity::Trade { quantity: 1, .. });
+        let single_lot_bridge = direct_bridge
+            && previous.as_ref().is_some_and(|prior| prior.session == session)
+            && matches!(activity, Activity::Trade { quantity: 1, .. });
         // A direct zero interval or a positive interval admitted under
         // the ordinary-boundary sampling profile may complete the preceding
         // pending tail. The positive quantity belongs solely to the new
@@ -412,10 +415,10 @@ impl BarSeries {
             {
                 return true;
             }
-            if prior.session == session {
+            if zero_bridge || prior.session == session {
                 return false;
             }
-            // Compressed trading time removes planned recesses, not missing
+            // Without direct no-trade evidence, compressed trading time removes planned recesses, not missing
             // observations at their edges. Require both phase endpoints and
             // equality of the planned coordinates at the join (no skipped phase).
             let prior_end = prior.elapsed.checked_add(prior.session.end - prior.timestamp);

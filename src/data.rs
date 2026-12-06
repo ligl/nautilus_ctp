@@ -5293,6 +5293,44 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case::known_zero(Some(1000), 1, true)]
+    #[case::unknown_amount(None, 1, false)]
+    #[case::positive_gap(Some(2000), 2, false)]
+    fn sparse_zero_interval_can_cover_recess_edges_inside_a_parent(
+        #[case] amount: Option<i32>,
+        #[case] volume: i32,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "30-MINUTE");
+        let mut series = [("30", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume, price, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+            frame.turnover = amount.map(Decimal::from);
+            frame
+        };
+        for frame in [
+            row("09:59:59", 0, 100, Some(0)),
+            row("10:00:00", 1, 100, Some(1000)),
+            row("10:10:00", 1, 100, Some(1000)),
+            row("10:35:00", volume, 100, amount),
+            row("10:35:30", volume + 1, 105, Some(amount.unwrap_or(1000) + 1050)),
+            row("10:44:59", volume + 1, 105, Some(amount.unwrap_or(1000) + 1050)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let cutoff = row("10:45:02", 0, 0, None).received;
+        let parent = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(parent.map(|bar| (bar.ts_event, bar.volume, bar.open, bar.close)),
+            publish.then_some((row("10:45:00", 0, 0, None).received, Quantity::from(2),
+                               Price::from("100"), Price::from("105"))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
+    #[rstest]
     #[case::timely(0, true)]
     #[case::cutoff(2, false)]
     fn sparse_long_zero_can_close_pending_parent_only_before_its_cutoff(

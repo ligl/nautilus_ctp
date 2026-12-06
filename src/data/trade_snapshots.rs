@@ -33,13 +33,15 @@ pub(super) struct Observation {
     pub day_extrema: Option<(Price, Price)>,
 }
 
-/// Direct same-phase counter interval. A NoTrade interval is included only
-/// if its turnover difference is also known zero. A positive Trade interval
+/// Direct same-business-day counter interval. A NoTrade interval is included
+/// only if its turnover difference is also known zero; it may cross planned
+/// recesses between continuous phases. A same-phase positive Trade interval
 /// retains its origin so each consumer can check its own window attribution.
 /// Beyond MAX_SNAPSHOT_GAP a planned positive interval is emitted only
 /// for a single lot whose amount equals LastPrice times the multiplier.
 #[derive(Clone, Copy)]
 pub(super) struct ContinuousDeltaEvidence {
+    pub previous_session: Session,
     pub previous_timestamp: u64,
     pub received: UnixNanos,
 }
@@ -368,7 +370,15 @@ impl BarObservations {
                                 })
                     }
                 } else {
-                    plan.is_some_and(|plan| {
+                    // Within one business day the unchanged trusted
+                    // cumulative counters also prove no trades through
+                    // a scheduled recess, even if its edges were silent.
+                    (plan.is_some()
+                        && !last.auction
+                        && last.session.trading_day == session.trading_day
+                        && delta.quantity == 0
+                        && delta.turnover == Some(Decimal::ZERO))
+                    || plan.is_some_and(|plan| {
                         !last.auction
                             && plan.adjacent(last.session, session)
                             && prior >= last.session.end.saturating_sub(MAX_SNAPSHOT_GAP)
@@ -414,15 +424,17 @@ impl BarObservations {
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))
-                if (matches!(activity, Activity::Trade { .. })
+                if ((matches!(activity, Activity::Trade { .. }) && last.session == session)
                     || (matches!(activity, Activity::NoTrade)
                         && delta.quantity == 0
-                        && delta.turnover == Some(Decimal::ZERO)))
+                        && delta.turnover == Some(Decimal::ZERO)
+                        && (last.session == session || plan.is_some())))
                     && opening_auction.is_none()
                     && !last.auction
-                    && last.session == session =>
+                    && last.session.trading_day == session.trading_day =>
             {
                 Some(ContinuousDeltaEvidence {
+                    previous_session: last.session,
                     previous_timestamp: last.timestamp.as_u64(),
                     received: row.received,
                 })
