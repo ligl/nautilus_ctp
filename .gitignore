@@ -27,3 +27,5 @@ rustc-ice-*.txt
 
 /config/test-environments/tts-7x24.local.env
 /config/test-environments/simnow.local.toml
+
+__pycache__

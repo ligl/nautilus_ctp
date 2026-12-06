@@ -1,0 +1,160 @@
+﻿exchange,contract,comparison,status,count
+CFFEX,IF2612,1d→1w,match,33
+CFFEX,IF2612,1m→15m continuous-time,match,400
+CFFEX,IF2612,1m→1d,different,18
+CFFEX,IF2612,1m→1d,match,7
+CFFEX,IF2612,1m→1h continuous-time,match,100
+CFFEX,IF2612,1m→1w,different,4
+CFFEX,IF2612,1m→1w,match,1
+CFFEX,IF2612,1m→30m continuous-time,match,200
+CFFEX,IF2612,1m→5m continuous-time,match,600
+CFFEX,T2612,1d→1w,match,38
+CFFEX,T2612,1m→15m continuous-time,match,381
+CFFEX,T2612,1m→15m continuous-time,missing input,48
+CFFEX,T2612,1m→15m continuous-time,missing native label,30
+CFFEX,T2612,1m→1d,different,5
+CFFEX,T2612,1m→1d,match,17
+CFFEX,T2612,1m→1d,missing input,5
+CFFEX,T2612,1m→1h continuous-time,match,112
+CFFEX,T2612,1m→1h continuous-time,missing input,21
+CFFEX,T2612,1m→1h continuous-time,missing native label,2
+CFFEX,T2612,1m→1w,different,2
+CFFEX,T2612,1m→1w,match,1
+CFFEX,T2612,1m→1w,missing input,1
+CFFEX,T2612,1m→30m continuous-time,match,201
+CFFEX,T2612,1m→30m continuous-time,missing input,33
+CFFEX,T2612,1m→30m continuous-time,missing native label,9
+CFFEX,T2612,1m→5m continuous-time,match,517
+CFFEX,T2612,1m→5m continuous-time,missing input,78
+CFFEX,T2612,1m→5m continuous-time,missing native label,142
+CFFEX,T2703,1d→1w,match,26
+CFFEX,T2703,1m→15m continuous-time,match,390
+CFFEX,T2703,1m→15m continuous-time,missing input,1
+CFFEX,T2703,1m→1d,different,5
+CFFEX,T2703,1m→1d,match,17
+CFFEX,T2703,1m→1d,missing input,1
+CFFEX,T2703,1m→1h continuous-time,match,114
+CFFEX,T2703,1m→1h continuous-time,missing input,1
+CFFEX,T2703,1m→1w,different,1
+CFFEX,T2703,1m→1w,match,3
+CFFEX,T2703,1m→30m continuous-time,match,206
+CFFEX,T2703,1m→30m continuous-time,missing input,1
+CFFEX,T2703,1m→5m continuous-time,match,1172
+CFFEX,T2703,1m→5m continuous-time,missing input,1
+CZCE,AP701,1d→1w,match,40
+CZCE,AP701,1m→15m continuous-time,match,390
+CZCE,AP701,1m→1d,different,26
+CZCE,AP701,1m→1h continuous-time,match,104
+CZCE,AP701,1m→1w,different,5
+CZCE,AP701,1m→30m continuous-time,match,208
+CZCE,AP701,1m→5m continuous-time,match,600
+CZCE,SR701,1d→1w,match,40
+CZCE,SR701,1m→15m continuous-time,match,391
+CZCE,SR701,1m→1d,different,12
+CZCE,SR701,1m→1d,match,5
+CZCE,SR701,1m→1h continuous-time,match,102
+CZCE,SR701,1m→1w,different,2
+CZCE,SR701,1m→1w,match,1
+CZCE,SR701,1m→30m continuous-time,match,204
+CZCE,SR701,1m→5m continuous-time,match,576
+DCE,JD2701,1d→1w,match,40
+DCE,JD2701,1m→15m continuous-time,match,390
+DCE,JD2701,1m→1d,different,18
+DCE,JD2701,1m→1d,match,8
+DCE,JD2701,1m→1h continuous-time,match,104
+DCE,JD2701,1m→1w,different,4
+DCE,JD2701,1m→1w,match,1
+DCE,JD2701,1m→30m continuous-time,match,208
+DCE,JD2701,1m→5m continuous-time,match,600
+DCE,M2701,1d→1w,match,40
+DCE,M2701,1m→15m continuous-time,match,391
+DCE,M2701,1m→1d,different,6
+DCE,M2701,1m→1d,match,11
+DCE,M2701,1m→1h continuous-time,match,102
+DCE,M2701,1m→1w,different,2
+DCE,M2701,1m→1w,match,1
+DCE,M2701,1m→30m continuous-time,match,204
+DCE,M2701,1m→5m continuous-time,match,576
+GFEX,LC2701,1d→1w,match,40
+GFEX,LC2701,1m→15m continuous-time,match,390
+GFEX,LC2701,1m→1d,different,23
+GFEX,LC2701,1m→1d,match,3
+GFEX,LC2701,1m→1h continuous-time,match,104
+GFEX,LC2701,1m→1w,different,5
+GFEX,LC2701,1m→30m continuous-time,match,208
+GFEX,LC2701,1m→5m continuous-time,match,600
+GFEX,SI2701,1d→1w,match,40
+GFEX,SI2701,1m→15m continuous-time,match,390
+GFEX,SI2701,1m→1d,different,8
+GFEX,SI2701,1m→1d,match,18
+GFEX,SI2701,1m→1h continuous-time,match,104
+GFEX,SI2701,1m→1w,different,1
+GFEX,SI2701,1m→1w,match,4
+GFEX,SI2701,1m→30m continuous-time,match,208
+GFEX,SI2701,1m→5m continuous-time,match,600
+INE,NR2701,1d→1w,match,37
+INE,NR2701,1d→1w,missing input,3
+INE,NR2701,1m→15m continuous-time,match,390
+INE,NR2701,1m→15m continuous-time,missing input,1
+INE,NR2701,1m→1d,different,7
+INE,NR2701,1m→1d,match,9
+INE,NR2701,1m→1d,missing input,1
+INE,NR2701,1m→1h continuous-time,match,101
+INE,NR2701,1m→1h continuous-time,missing input,1
+INE,NR2701,1m→1w,different,2
+INE,NR2701,1m→1w,missing input,1
+INE,NR2701,1m→30m continuous-time,match,203
+INE,NR2701,1m→30m continuous-time,missing input,1
+INE,NR2701,1m→5m continuous-time,match,575
+INE,NR2701,1m→5m continuous-time,missing input,1
+INE,SC2701,1d→1w,match,40
+INE,SC2701,1m→15m continuous-time,match,370
+INE,SC2701,1m→1d,different,8
+INE,SC2701,1m→1d,match,2
+INE,SC2701,1m→1h continuous-time,match,100
+INE,SC2701,1m→1h restart-morning,different,10
+INE,SC2701,1m→1h restart-morning,match,50
+INE,SC2701,1m→1h restart-morning,missing native label,40
+INE,SC2701,1m→1w,different,2
+INE,SC2701,1m→30m continuous-time,match,190
+INE,SC2701,1m→5m continuous-time,match,534
+SHFE,AG2702,1d→1w,match,40
+SHFE,AG2702,1m→15m continuous-time,match,370
+SHFE,AG2702,1m→1d,different,10
+SHFE,AG2702,1m→1h continuous-time,match,100
+SHFE,AG2702,1m→1h restart-morning,different,10
+SHFE,AG2702,1m→1h restart-morning,match,50
+SHFE,AG2702,1m→1h restart-morning,missing native label,40
+SHFE,AG2702,1m→1w,different,2
+SHFE,AG2702,1m→30m continuous-time,match,190
+SHFE,AG2702,1m→5m continuous-time,match,534
+SHFE,BU2701,1d→1w,match,40
+SHFE,BU2701,1m→15m continuous-time,match,391
+SHFE,BU2701,1m→1d,different,13
+SHFE,BU2701,1m→1d,match,4
+SHFE,BU2701,1m→1h continuous-time,match,102
+SHFE,BU2701,1m→1w,different,1
+SHFE,BU2701,1m→1w,match,2
+SHFE,BU2701,1m→30m continuous-time,match,204
+SHFE,BU2701,1m→5m continuous-time,match,576
+SHFE,CU2701,1d→1w,match,40
+SHFE,CU2701,1m→15m continuous-time,match,372
+SHFE,CU2701,1m→1d,different,8
+SHFE,CU2701,1m→1d,match,4
+SHFE,CU2701,1m→1h continuous-time,match,96
+SHFE,CU2701,1m→1w,different,1
+SHFE,CU2701,1m→1w,match,1
+SHFE,CU2701,1m→30m continuous-time,match,192
+SHFE,CU2701,1m→5m continuous-time,match,552
+SHFE,RB2701,1d→1w,match,40
+SHFE,RB2701,1m→15m continuous-time,match,391
+SHFE,RB2701,1m→1d,different,6
+SHFE,RB2701,1m→1d,match,11
+SHFE,RB2701,1m→1h continuous-time,match,102
+SHFE,RB2701,1m→1w,different,2
+SHFE,RB2701,1m→1w,match,1
+SHFE,RB2701,1m→30m continuous-time,match,204
+SHFE,RB2701,1m→5m continuous-time,match,576
+SHFE,RB2701,CTP→WH6 1m dec02-night,match,44
+SHFE,RB2701,CTP→WH6 1m nov30-close,match,2
+SHFE,RB2701,CTP→WH6 1m nov30-open,match,4

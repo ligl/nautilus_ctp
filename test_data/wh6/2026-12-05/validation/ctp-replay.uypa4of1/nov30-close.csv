@@ -1,0 +1,3 @@
+instrument,trading_day,period_minutes,end,open,high,low,close,volume
+rb2701.SHFE,2026-12-01,1,2026-11-30T14:59:00Z,3063,3064,3063,3063,429
+rb2701.SHFE,2026-12-01,1,2026-11-30T15:00:00Z,3063,3065,3063,3065,1289
