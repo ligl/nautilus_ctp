@@ -47,7 +47,7 @@ pub struct CtpDataClientConfig {
     pub front: CtpFrontConfig,
     pub credentials: CtpCredentials,
     /// Trader connection used to fetch instrument definitions when needed.
-    /// Currently required at connect time until cached definitions are supported.
+    /// Required only when configured instruments are missing from the host cache.
     pub instrument_query: Option<CtpTraderConfig>,
     pub instrument_ids: Vec<InstrumentId>,
     pub connect_timeout: Duration,

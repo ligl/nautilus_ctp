@@ -26,7 +26,7 @@ impl DataClientFactory for CtpDataClientFactory {
         &self,
         name: &str,
         config: &dyn ClientConfig,
-        _: CacheView,
+        cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<Box<dyn DataClient>> {
         let client_id = ClientId::new_checked(name)?;
@@ -36,6 +36,7 @@ impl DataClientFactory for CtpDataClientFactory {
             .context("expected CtpDataClientConfig")?;
         Ok(Box::new(CtpDataClient::new(
             client_id,
+            cache,
             config.clone(),
             clock,
         )?))
