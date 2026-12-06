@@ -1311,6 +1311,10 @@ P1.1 是必要的独立构建契约修正，不是开放生产交易能力；可
 
 用户报告迁移前原厂 SDK 本地测试通过（test ok；未收到原始日志，不扩大为正式柜台验收）。本次独立变更根 Cargo 默认 feature、相关 cfg、示例及测试入口，原厂 ctp-v6_7_13 默认启用，OpenCTP openctp-v6_7_11 显式启用且关闭默认 feature；tts-node 对根纯 Rust 依赖明确关闭默认 features，避免与独立 TTS probe 混版。不增加依赖，不改变 SDK 调用逻辑或交易业务。旧命令仅对应历史基线。迁移后需本地验证默认 cargo test --locked、无 SDK cargo test --locked --no-default-features、TTS cargo test --locked --no-default-features --features openctp-v6_7_11（使用匹配环境），以及互斥拒绝和 tts-node 独立构建。在线未执行 Cargo；此变更不代表生产接入或交易门禁开放。P1.2 以后仍按既定领域验收推进。
 
+### 10.1.30 P1.2a 唯一行情配置与显式路由（实现候选）
+
+用户报告 P1.1 默认原厂 SDK 的 cargo test --locked 通过（test ok，未收原始日志）；不推定其他 feature 或正式柜台已通过。本次合并 CtpDataClientConfig / CtpMultiDataClientConfig，唯一 instrument_ids 集合、唯一 new、唯一 Factory downcast；删除 new_multi 与旧配置，不保留别名。DataClient::venue() 固定 None，显式 routing() 对单/多合约一致。原生 MD front 状态不再随合约数量派生单一 venue，各合约真实市场身份仍保留。示例与现有路由/Bar 测试同步迁移；补空集合拒绝断言，保留重复 wire symbol 保护。执行 Config、Trader/MD 独立连接参数、账户绑定、metadata bootstrap、恢复输入本次不改，防止跨切片引入退化。在线未编译；需本地 cargo test --locked（包括实际 integration 测试入口及示例构建）。后续 P1.2b 再按 §4.1.1 分离配置和实际账户绑定，不开放交易。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

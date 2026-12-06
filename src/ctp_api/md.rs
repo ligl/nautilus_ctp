@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange},
-    config::CtpMultiDataClientConfig,
+    config::CtpDataClientConfig,
     market_data::{CtpMarketDataLevel, CtpTick},
 };
 
@@ -269,7 +269,7 @@ impl MdSession {
         self.api.close().await
     }
 
-    pub(crate) async fn connect(config: &CtpMultiDataClientConfig) -> Result<Self> {
+    pub(crate) async fn connect(config: &CtpDataClientConfig) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-md-")
             .tempdir()?;
@@ -329,7 +329,7 @@ impl MdSession {
         Ok(session)
     }
 
-    pub(crate) fn login(&mut self, config: &CtpMultiDataClientConfig) -> Result<()> {
+    pub(crate) fn login(&mut self, config: &CtpDataClientConfig) -> Result<()> {
         let request_id = self.next_request_id;
         self.next_request_id = request_id
             .checked_add(1)

@@ -126,7 +126,7 @@ nautilus_ctp/
 
 `CtpExchange` 枚举识别期货版 CTP 的六个交易所代码 `SHFE`、`INE`、`DCE`、`CZCE`、`CFFEX` 和 `GFEX`。交易所代码与 Nautilus `Venue` 一一对应，合约标识保留柜台原始大小写。合约查询要求合约和交易所均匹配。有明确交易所的行情必须与已加载定义一致。行情缺交易所时，只有该代码在合约查询里唯一对应配置市场才用已加载定义。期货合约按品种映射为商品、指数或债券，未知中金所期货品种需明确分类后接入。[中国证券业协会交易所代码表](https://www.csisc.cn/zbscbzw/c100468/202509/aeb0c6015e0a4ec1a7e77300e49f6288/files/%E3%80%8A%E6%9C%9F%E8%B4%A7%E5%85%AC%E5%8F%B8%E6%9F%9C%E5%8F%B0%E7%B3%BB%E7%BB%9F%E7%AE%A1%E7%90%86%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%20%E7%AC%AC1%E9%83%A8%E5%88%86%EF%BC%9A%E5%87%BA%E5%85%A5%E9%87%91%E6%8E%A5%E5%8F%A3%E6%A0%87%E5%87%86%E3%80%8B%E5%8F%91%E5%B8%83%E7%A8%BF.pdf#page=23) · [上期能源集运指数期货合约](https://www.shfe.com.cn/products/futures/index_f/ec_f/standard_ec_f/202601/t20260121_830168.html)
 
-同一行情前置、SDK 环境和登录配置下，`CtpMultiDataClientConfig::instrument_ids` 可以跨交易所配置，全部合约共用一个原生 MD 会话。用 `config.routing()` 生成 Nautilus 路由，并通过 `LiveNodeBuilder::add_data_client_with_routing` 注册，策略即可按交易所订阅。单合约可继续使用 `CtpDataClientConfig`。**现有实现限制（非目标契约）**：当前只读执行客户端的交易所由配置指定，并要求 Nautilus 账户发行方一致。该映射与统一资金账户的领域边界冲突，禁止扩展为每交易所独立资金账户，必须在重构中替换。目标按真实资金账户组织执行和恢复，交易所仅用于市场身份、路由选择与规则验收；一个 provider account 和执行客户端承载多 venue 是优先验证候选。下撤单、开平今昨、冻结、交易日历和结算的市场特有规则逐所验收，统一账户对账不得按市场拆散。SHFE 的已验证执行规则只适用于其证据范围。
+同一行情前置、SDK 环境和登录配置下，`CtpDataClientConfig::instrument_ids` 可以跨交易所配置，全部合约共用一个原生 MD 会话。用 `config.routing()` 生成 Nautilus 路由，并通过 `LiveNodeBuilder::add_data_client_with_routing` 注册，策略即可按交易所订阅。单合约与多合约均使用同一配置和显式路由；DataClient::venue() 固定 None。**现有实现限制（非目标契约）**：当前只读执行客户端的交易所由配置指定，并要求 Nautilus 账户发行方一致。该映射与统一资金账户的领域边界冲突，禁止扩展为每交易所独立资金账户，必须在重构中替换。目标按真实资金账户组织执行和恢复，交易所仅用于市场身份、路由选择与规则验收；一个 provider account 和执行客户端承载多 venue 是优先验证候选。下撤单、开平今昨、冻结、交易日历和结算的市场特有规则逐所验收，统一账户对账不得按市场拆散。SHFE 的已验证执行规则只适用于其证据范围。
 
 ## 首版能力
 

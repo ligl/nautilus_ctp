@@ -25,14 +25,13 @@ pub struct CtpFronts {
     pub production_mode: bool,
 }
 
-/// Configuration of a single-contract CTP data client.
+/// One CTP market-data client for instruments served by the same MD front.
 #[derive(Debug, Clone)]
 pub struct CtpDataClientConfig {
     pub fronts: CtpFronts,
     pub credentials: CtpCredentials,
-    pub instrument_id: InstrumentId,
+    pub instrument_ids: Vec<InstrumentId>,
     pub connect_timeout: Duration,
-    /// Required for bars. Trade ticks use it to identify verified auction phases when available.
     pub calendar: Option<Arc<TradingCalendar>>,
 }
 
@@ -42,23 +41,7 @@ impl ClientConfig for CtpDataClientConfig {
     }
 }
 
-/// One CTP market-data client for instruments served by the same MD front.
-#[derive(Debug, Clone)]
-pub struct CtpMultiDataClientConfig {
-    pub fronts: CtpFronts,
-    pub credentials: CtpCredentials,
-    pub instrument_ids: Vec<InstrumentId>,
-    pub connect_timeout: Duration,
-    pub calendar: Option<Arc<TradingCalendar>>,
-}
-
-impl ClientConfig for CtpMultiDataClientConfig {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl CtpMultiDataClientConfig {
+impl CtpDataClientConfig {
     /// Registers standard Nautilus subscriptions for each configured venue.
     #[must_use]
     pub fn routing(&self) -> RoutingConfig {

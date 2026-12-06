@@ -12,7 +12,6 @@ use nautilus_ctp::{
     common::enums::CtpExchange,
     config::{
         CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFronts,
-        CtpMultiDataClientConfig,
     },
     factories::{CtpDataClientFactory, CtpExecutionClientFactory},
 };
@@ -35,7 +34,7 @@ fn data_config(instrument: &str) -> CtpDataClientConfig {
             password: "test".into(),
             authentication: None,
         },
-        instrument_id: instrument.parse::<InstrumentId>().unwrap(),
+        instrument_ids: vec![instrument.parse::<InstrumentId>().unwrap()],
         connect_timeout: Duration::from_secs(1),
         calendar: None,
     }
@@ -56,22 +55,28 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
         .create("CTP-DCE", &dce, cache, clock)
         .unwrap();
     assert_eq!(shfe_client.client_id(), ClientId::from("CTP-SHFE"));
-    assert_eq!(shfe_client.venue(), Some(Venue::from("SHFE")));
+    assert_eq!(shfe_client.venue(), None);
     assert_eq!(dce_client.client_id(), ClientId::from("CTP-DCE"));
-    assert_eq!(dce_client.venue(), Some(Venue::from("DCE")));
+    assert_eq!(dce_client.venue(), None);
+    let shfe_routing = shfe.routing();
+    let dce_routing = dce.routing();
+    assert_eq!(shfe_routing.venues.as_deref().unwrap(), ["SHFE"]);
+    assert_eq!(dce_routing.venues.as_deref().unwrap(), ["DCE"]);
 
     let mut node = LiveNode::builder(trader, Environment::Sandbox)
         .unwrap()
-        .add_data_client(
+        .add_data_client_with_routing(
             Some("CTP-SHFE".into()),
             Box::new(CtpDataClientFactory),
             Box::new(shfe),
+            shfe_routing,
         )
         .unwrap()
-        .add_data_client(
+        .add_data_client_with_routing(
             Some("CTP-DCE".into()),
             Box::new(CtpDataClientFactory),
             Box::new(dce),
+            dce_routing,
         )
         .unwrap()
         .build()
@@ -81,18 +86,11 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
 
 #[tokio::test]
 async fn one_ctp_market_data_client_routes_multiple_venues() {
-    let shfe = data_config("rb2701.SHFE");
-    let mut config = CtpMultiDataClientConfig {
-        fronts: shfe.fronts,
-        credentials: shfe.credentials,
-        instrument_ids: vec![
-            shfe.instrument_id,
-            "m2701.DCE".parse().unwrap(),
-            "hc2701.SHFE".parse().unwrap(),
-        ],
-        connect_timeout: shfe.connect_timeout,
-        calendar: None,
-    };
+    let mut config = data_config("rb2701.SHFE");
+    config.instrument_ids.extend([
+        "m2701.DCE".parse::<InstrumentId>().unwrap(),
+        "hc2701.SHFE".parse::<InstrumentId>().unwrap(),
+    ]);
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let client = CtpDataClientFactory
@@ -113,6 +111,14 @@ async fn one_ctp_market_data_client_routes_multiple_venues() {
         .build()
         .unwrap();
     node.dispose();
+
+    let mut empty = config.clone();
+    empty.instrument_ids.clear();
+    let error = CtpDataClientFactory
+        .create("CTP", &empty, cache.clone(), clock.clone())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("CTP instruments are empty"));
 
     config.instrument_ids.push("rb2701.DCE".parse().unwrap());
     let error = CtpDataClientFactory

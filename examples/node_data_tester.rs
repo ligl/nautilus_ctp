@@ -27,7 +27,7 @@ mod native {
         common::enums::CtpExchange,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFronts, CtpMultiDataClientConfig, CtpSettledExecutionHistory, CtpSettledTradeFee,
+            CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
         market_data::CtpTick,
@@ -536,7 +536,7 @@ mod native {
                 password: setting("CTP_PASSWORD")?.into(),
                 authentication,
             },
-            instrument_id: id,
+            instrument_ids: instruments.clone(),
             calendar,
             connect_timeout: Duration::from_secs(12),
         };
@@ -575,25 +575,13 @@ mod native {
                 }),
             )?;
         }
-        if instruments.len() == 1 {
-            builder =
-                builder.add_data_client(None, Box::new(CtpDataClientFactory), Box::new(ctp))?;
-        } else {
-            let config = CtpMultiDataClientConfig {
-                fronts: ctp.fronts,
-                credentials: ctp.credentials,
-                instrument_ids: instruments.clone(),
-                connect_timeout: ctp.connect_timeout,
-                calendar: ctp.calendar,
-            };
-            let routing = config.routing();
-            builder = builder.add_data_client_with_routing(
-                None,
-                Box::new(CtpDataClientFactory),
-                Box::new(config),
-                routing,
-            )?;
-        }
+        let routing = ctp.routing();
+        builder = builder.add_data_client_with_routing(
+            None,
+            Box::new(CtpDataClientFactory),
+            Box::new(ctp),
+            routing,
+        )?;
         let routes: Vec<_> = instruments.iter().copied().map(|id| (id, None)).collect();
         let mut node = builder.build()?;
         let mut bar_subscriptions: Vec<(BarType, Option<ClientId>)> = Vec::new();

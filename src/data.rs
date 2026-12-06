@@ -60,7 +60,7 @@ use crate::{
     common::enums::CtpExchange,
     common::parse::{CtpInstrument, parse_future},
     common::reconnect::{FrontStatus, front_backoff},
-    config::{CtpDataClientConfig, CtpMultiDataClientConfig},
+    config::CtpDataClientConfig,
     ctp_api::{
         CTP_BOOK_LEVELS, MdEvent, MdSession, NativeReleaseTimeout, QuoteSnapshot, query_instruments,
     },
@@ -76,8 +76,7 @@ use self::{
 
 pub(crate) struct CtpDataClient {
     client_id: ClientId,
-    config: CtpMultiDataClientConfig,
-    venue: Option<Venue>,
+    config: CtpDataClientConfig,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
     clock: Rc<RefCell<dyn Clock>>,
     connected: Arc<AtomicBool>,
@@ -137,37 +136,10 @@ fn supported_book_depth(
 impl CtpDataClient {
     pub(crate) fn new(
         client_id: ClientId,
-        config: CtpDataClientConfig,
+        mut config: CtpDataClientConfig,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<Self> {
-        Self::new_multi(
-            client_id,
-            CtpMultiDataClientConfig {
-                fronts: config.fronts,
-                credentials: config.credentials,
-                instrument_ids: vec![config.instrument_id],
-                connect_timeout: config.connect_timeout,
-                calendar: config.calendar,
-            },
-            clock,
-        )
-    }
-
-    pub(crate) fn new_multi(
-        client_id: ClientId,
-        mut config: CtpMultiDataClientConfig,
-        clock: Rc<RefCell<dyn Clock>>,
-    ) -> Result<Self> {
-        let first = config
-            .instrument_ids
-            .first()
-            .context("CTP instruments are empty")?
-            .venue;
-        let venue = config
-            .instrument_ids
-            .iter()
-            .all(|id| id.venue == first)
-            .then_some(first);
+        ensure!(!config.instrument_ids.is_empty(), "CTP instruments are empty");
         config.instrument_ids.sort_unstable();
         let mut wire_symbols =
             std::collections::HashSet::with_capacity(config.instrument_ids.len());
@@ -197,7 +169,6 @@ impl CtpDataClient {
         Ok(Self {
             client_id,
             config,
-            venue,
             definitions: BTreeMap::new(),
             clock,
             connected: Arc::new(AtomicBool::new(false)),
@@ -372,7 +343,7 @@ impl DataClient for CtpDataClient {
     }
 
     fn venue(&self) -> Option<Venue> {
-        self.venue
+        None
     }
 
     fn start(&mut self) -> Result<()> {
@@ -471,7 +442,7 @@ impl DataClient for CtpDataClient {
         let connected = Arc::clone(&self.connected);
         let cancellation = self.tasks.cancellation_token();
         let config = self.config.clone();
-        let mut status = FrontStatus::new(self.client_id, self.venue, "ctp-md");
+        let mut status = FrontStatus::new(self.client_id, None::<Venue>, "ctp-md");
         self.connected.store(true, Ordering::Release);
         let result = self.tasks.spawn(async move {
             let result = run_md(
@@ -688,7 +659,7 @@ async fn run_md(
     mut session: MdSession,
     mut requests: watch::Receiver<SubscriptionSet>,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
-    config: &CtpMultiDataClientConfig,
+    config: &CtpDataClientConfig,
     connected: &AtomicBool,
     mut egress: Egress,
     status: &mut FrontStatus,
@@ -2584,7 +2555,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 password: "test".into(),
                 authentication: None,
             },
-            instrument_id: id,
+            instrument_ids: vec![id],
             connect_timeout: Duration::from_secs(1),
             calendar: None,
         };

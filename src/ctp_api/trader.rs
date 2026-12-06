@@ -25,7 +25,7 @@ use crate::{
         credential::CtpCredentials,
         enums::{CtpExchange, UnknownCtpExchange},
     },
-    config::{CtpFronts, CtpMultiDataClientConfig},
+    config::{CtpFronts, CtpDataClientConfig},
 };
 
 pub(crate) use snapshot::{
@@ -652,7 +652,7 @@ async fn collect_definition(
 }
 
 pub(crate) async fn query_instruments(
-    config: &CtpMultiDataClientConfig,
+    config: &CtpDataClientConfig,
 ) -> Result<Vec<InstrumentDefinition>> {
     let mut session =
         TraderSession::connect(&config.fronts, &config.credentials, config.connect_timeout).await?;
