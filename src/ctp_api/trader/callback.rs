@@ -179,7 +179,7 @@ impl TraderSpi for Callbacks {
 
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
         if row.is_some() {
-            self.events.release.mark_callback();
+            self.events.mark_callback();
             if !self.private_update.swap(true, Ordering::AcqRel) {
                 self.events.emit(Event::PrivateUpdate);
             }
@@ -188,7 +188,7 @@ impl TraderSpi for Callbacks {
 
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
         if row.is_some() {
-            self.events.release.mark_callback();
+            self.events.mark_callback();
             if !self.private_update.swap(true, Ordering::AcqRel) {
                 self.events.emit(Event::PrivateUpdate);
             }

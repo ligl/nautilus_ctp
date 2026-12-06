@@ -1,45 +1,76 @@
 //! Bounded transfer of owned SPI events into the asynchronous session.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
-use super::native::FrontRelease;
+use super::native::{FrontRelease, NativeSessionValidity};
 
 pub(super) struct CallbackSink<T> {
     sender: mpsc::Sender<T>,
-    pub(super) overflow: Arc<AtomicBool>,
-    pub(super) release: Arc<FrontRelease>,
+    validity: Arc<NativeSessionValidity>,
+    overflow_notify: Arc<Notify>,
+    release: Arc<FrontRelease>,
 }
 
 pub(super) struct CallbackStream<T> {
     receiver: mpsc::Receiver<T>,
-    overflow: Arc<AtomicBool>,
+    validity: Arc<NativeSessionValidity>,
+    overflow_notify: Arc<Notify>,
 }
 
 pub(super) fn callback_queue<T>(capacity: usize) -> (CallbackSink<T>, CallbackStream<T>) {
     let (sender, receiver) = mpsc::channel(capacity);
-    let overflow = Arc::new(AtomicBool::new(false));
+    let validity = Arc::new(NativeSessionValidity::new());
+    let overflow_notify = Arc::new(Notify::new());
     (
         CallbackSink {
             sender,
-            overflow: Arc::clone(&overflow),
+            validity: Arc::clone(&validity),
+            overflow_notify: Arc::clone(&overflow_notify),
             release: Arc::new(FrontRelease::default()),
         },
-        CallbackStream { receiver, overflow },
+        CallbackStream { receiver, validity, overflow_notify },
     )
 }
 
 impl<T> CallbackSink<T> {
-    pub(super) fn emit(&self, event: T) {
+    pub(super) fn validity(&self) -> Arc<NativeSessionValidity> {
+        Arc::clone(&self.validity)
+    }
+
+    pub(super) fn release_guard(&self) -> Arc<FrontRelease> {
+        Arc::clone(&self.release)
+    }
+
+    pub(super) fn mark_callback(&self) {
         self.release.mark_callback();
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(event) {
-            self.overflow.store(true, Ordering::Release);
+    }
+
+    fn fail_overflow(&self) {
+        self.validity.mark_overflow();
+        // A receiver may drain the full queue before the producer publishes
+        // the failure. Notify retains a permit even without a pending waiter.
+        self.overflow_notify.notify_one();
+    }
+
+    pub(super) fn emit(&self, event: T) {
+        self.mark_callback();
+        if self.validity.is_overflowed() {
+            return;
         }
+        match self.sender.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.fail_overflow(),
+            Err(mpsc::error::TrySendError::Closed(_)) => self.validity.invalidate(),
+        }
+    }
+}
+
+impl<T> Drop for CallbackSink<T> {
+    fn drop(&mut self) {
+        self.validity.invalidate();
     }
 }
 
@@ -49,20 +80,20 @@ impl<T> CallbackStream<T> {
     }
 
     pub(super) async fn next(&mut self) -> Result<T> {
-        ensure!(
-            !self.overflow.load(Ordering::Acquire),
-            "CTP callback queue overflowed"
-        );
-        let event = self
-            .receiver
-            .recv()
-            .await
-            .context("CTP callback queue closed")?;
-        ensure!(
-            !self.overflow.load(Ordering::Acquire),
-            "CTP callback queue overflowed"
-        );
-        Ok(event)
+        ensure!(!self.validity.is_overflowed(), "CTP callback queue overflowed");
+        let event = tokio::select! {
+            biased;
+            () = self.overflow_notify.notified() => None,
+            event = self.receiver.recv() => event,
+        };
+        ensure!(!self.validity.is_overflowed(), "CTP callback queue overflowed");
+        event.context("CTP callback queue closed")
+    }
+}
+
+impl<T> Drop for CallbackStream<T> {
+    fn drop(&mut self) {
+        self.validity.invalidate();
     }
 }
 
@@ -83,6 +114,53 @@ mod tests {
                 .to_string()
                 .contains("overflowed")
         );
+    }
+
+    #[tokio::test]
+    async fn overflow_wakes_a_receiver_after_the_queue_was_drained() {
+        use std::{future::{Future, poll_fn}, task::Poll};
+
+        let (sink, mut stream) = callback_queue(1);
+        let validity = sink.validity();
+        validity.front_connected();
+        validity.confirm_login().unwrap();
+        sink.emit(1);
+        assert_eq!(stream.next().await.unwrap(), 1);
+
+        // Model the interleaving where try_send already returned Full but the
+        // producer has not yet published the overflow flag.
+        let mut next = Box::pin(stream.next());
+        poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        sink.fail_overflow();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+            .await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("overflowed"));
+        assert!(!validity.is_valid());
+        validity.invalidate();
+        assert!(validity.is_overflowed());
+        assert!(stream.next().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_either_endpoint_invalidates_its_generation() {
+        let (sink, stream) = callback_queue::<()>(1);
+        let validity = sink.validity();
+        validity.front_connected();
+        validity.confirm_login().unwrap();
+        drop(stream);
+        assert!(!validity.is_valid());
+        drop(sink);
+
+        let (sink, mut stream) = callback_queue::<()>(1);
+        let validity = sink.validity();
+        validity.front_connected();
+        validity.confirm_login().unwrap();
+        drop(sink);
+        assert!(!validity.is_valid());
+        assert!(stream.next().await.unwrap_err().to_string().contains("closed"));
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use super::super::protocol::put;
 #[tokio::test]
 async fn md_login_requires_matching_identity_and_current_native_session() {
     let (sink, mut events) = callback_queue(4);
-    let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sink.overflow)));
+    let validity = sink.validity();
     let mut callbacks = Callbacks {
         events: sink,
         capture_raw: Arc::new(RwLock::new(BTreeMap::new())),

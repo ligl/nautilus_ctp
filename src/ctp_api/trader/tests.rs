@@ -82,8 +82,7 @@ async fn funds_and_investor_rows_require_the_explicit_native_binding() {
 
 #[test]
 fn trader_handle_is_valid_only_after_login_and_cannot_be_revived() {
-    let overflow = Arc::new(AtomicBool::new(false));
-    let state = NativeSessionValidity::new(Arc::clone(&overflow));
+    let state = NativeSessionValidity::new();
     assert!(!state.is_valid());
     assert!(state.confirm_login().is_err());
     state.front_connected();
@@ -95,21 +94,21 @@ fn trader_handle_is_valid_only_after_login_and_cannot_be_revived() {
     assert!(state.confirm_login().is_err());
     assert!(!state.is_valid());
 
-    let state = NativeSessionValidity::new(Arc::clone(&overflow));
+    let state = NativeSessionValidity::new();
     state.front_connected();
     state.invalidate();
     assert!(state.confirm_login().is_err());
     assert!(!state.is_valid());
 
-    let state = NativeSessionValidity::new(Arc::clone(&overflow));
+    let state = NativeSessionValidity::new();
     state.front_connected();
     state.front_connected();
     assert!(state.confirm_login().is_err());
 
-    let state = NativeSessionValidity::new(Arc::clone(&overflow));
+    let state = NativeSessionValidity::new();
     state.front_connected();
     state.confirm_login().unwrap();
-    overflow.store(true, Ordering::Release);
+    state.mark_overflow();
     assert!(!state.is_valid());
 }
 
@@ -118,7 +117,7 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
     use crate::config::CtpAuthentication;
 
     let (sink, mut events) = callback_queue(4);
-    let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sink.overflow)));
+    let validity = sink.validity();
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::new(AtomicBool::new(false)),

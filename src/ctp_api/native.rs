@@ -249,7 +249,6 @@ impl FrontRelease {
 /// become valid again; reconnect uses a new handle and callback queue.
 pub(super) struct NativeSessionValidity {
     state: AtomicU8,
-    overflow: Arc<AtomicBool>,
 }
 
 impl NativeSessionValidity {
@@ -257,11 +256,11 @@ impl NativeSessionValidity {
     const CONNECTED: u8 = 1;
     const LOGGED_IN: u8 = 2;
     const INVALID: u8 = 3;
+    const OVERFLOW: u8 = 4;
 
-    pub(super) fn new(overflow: Arc<AtomicBool>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: AtomicU8::new(Self::WAITING),
-            overflow,
         }
     }
 
@@ -282,7 +281,6 @@ impl NativeSessionValidity {
 
     pub(super) fn is_connecting(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::CONNECTED
-            && !self.overflow.load(Ordering::Acquire)
     }
 
     pub(super) fn confirm_login(&self) -> Result<()> {
@@ -302,17 +300,25 @@ impl NativeSessionValidity {
     }
 
     pub(super) fn invalidate(&self) {
-        self.state.store(Self::INVALID, Ordering::Release);
+        // Preserve the more specific terminal overflow reason.
+        self.state.fetch_max(Self::INVALID, Ordering::AcqRel);
+    }
+
+    pub(super) fn mark_overflow(&self) {
+        self.state.store(Self::OVERFLOW, Ordering::Release);
+    }
+
+    pub(super) fn is_overflowed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::OVERFLOW
     }
 
     pub(super) fn is_valid(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::LOGGED_IN
-            && !self.overflow.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub(super) fn valid_for_test() -> Self {
-        let state = Self::new(Arc::new(AtomicBool::new(false)));
+        let state = Self::new();
         state.front_connected();
         state.confirm_login().unwrap();
         state

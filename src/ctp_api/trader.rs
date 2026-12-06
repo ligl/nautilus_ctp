@@ -269,8 +269,8 @@ impl TraderSession {
         let path = sdk_path(&front.library)?;
         let (sender, events) = callback_queue(128);
         let private_update = Arc::new(AtomicBool::new(false));
-        let session_valid = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
-        let release = Arc::clone(&sender.release);
+        let session_valid = sender.validity();
+        let release = sender.release_guard();
         let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
             private_update: Arc::clone(&private_update),

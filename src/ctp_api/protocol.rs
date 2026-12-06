@@ -60,7 +60,7 @@ pub(super) fn text(field: &[i8]) -> String {
 
 pub(super) fn sdk_decimal(value: f64) -> Option<Decimal> {
     // CTP exposes these fields as doubles and can return DBL_MAX for a missing price.
-    if !value.is_finite() {
+    if !value.is_finite() || value == f64::MAX || value == -f64::MAX {
         return None;
     }
     value.to_string().parse().ok()
@@ -85,7 +85,41 @@ mod tests {
     #[rstest::rstest]
     fn sdk_price_sentinel_is_missing() {
         assert_eq!(sdk_decimal(f64::MAX), None);
+        assert_eq!(sdk_decimal(-f64::MAX), None);
         assert_eq!(sdk_decimal(f64::NAN), None);
+        assert_eq!(sdk_decimal(f64::INFINITY), None);
+        assert_eq!(sdk_decimal(0.0), Some(Decimal::ZERO));
         assert_eq!(sdk_decimal(0.2), Some(Decimal::new(2, 1)));
+    }
+
+    #[test]
+    fn request_fields_are_terminated_and_rejected_without_partial_write() {
+        let mut field = [7; 4];
+        for invalid in ["abcd", "a\0b", "非"] {
+            assert!(put(&mut field, invalid, "test").is_err());
+            assert_eq!(field, [7; 4]);
+        }
+        put(&mut field, "abc", "test").unwrap();
+        assert_eq!(field, [97, 98, 99, 0]);
+        put(&mut field, "a", "test").unwrap();
+        assert_eq!(field, [97, 0, 0, 0]);
+        assert_eq!(text(&[32, 97, 32, 0, 98]), " a");
+    }
+
+    #[test]
+    fn immediate_submission_and_terminal_response_are_distinct_facts() {
+        assert!(check_send(0, "query").is_ok());
+        assert!(check_send(-3, "query").is_err());
+        let info = CThostFtdcRspInfoField { ErrorID: 7, ..Default::default() };
+        let response = Response::new(Some(&info), 42, true);
+        assert_eq!(response.request_id, 42);
+        assert!(response.last);
+        assert!(response.check("query").is_err());
+
+        // Missing response info is compatible with a successful SDK reply;
+        // it is not evidence of a matching request or a terminal payload.
+        let response = Response::new(None, 42, false);
+        assert!(response.check("query").is_ok());
+        assert!(!response.last);
     }
 }

@@ -174,9 +174,9 @@ impl MdSession {
             .tempdir()?;
         let path = sdk_path(&front.library)?;
         let (sender, events) = callback_queue(1024);
-        let release = sender.release.clone();
+        let release = sender.release_guard();
         let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
-        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
+        let validity = sender.validity();
         let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
             events: sender,
             capture_raw: Arc::clone(&capture_raw),
