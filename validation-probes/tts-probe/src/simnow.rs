@@ -201,7 +201,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let dir = prepare_run(&transport)?;
         let (tx, _rx) = mpsc::sync_channel(8);
         let (md, trader) =
-            make_connections(&transport, &dir, tx, Arc::new(AtomicBool::new(false)), None)?;
+            make_connections(&transport, &dir, tx, Arc::new(AtomicBool::new(false)), None, None)?;
         drop(md);
         drop(trader);
         println!("SimNow 6.7.13 MD and Trader API instances created and released without Init");
@@ -260,9 +260,11 @@ fn capture_market_data(
         &dir.join("md-flow"),
         Sink {
             domain: "MD",
+            connection: "primary",
             tx,
             failed: failed.clone(),
             execution_ingress: None,
+            expected_identity: None,
         },
     )?;
     let mut collector = Collector {

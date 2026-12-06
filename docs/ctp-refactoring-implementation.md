@@ -1733,6 +1733,10 @@ P3.8实施顺序：a 已有WH6缓存和CTP记录候选调查；b 同柜台同时
 
 保留历史 export_rb2701_wh6_replay 名称、RB2701默认输入和50根对账口径，新增显式 CTP_WH6_INSTRUMENT=rb2709；必须提供 CTP_WH6_INSTRUMENT_CAPTURE 指向真实已完成、匹配SHFE/RB的Trader instrument查询事件，读取真实OpenDate/ExpireDate/VolumeMultiple/PriceTick等构造FuturesContract，不套用RB2701元数据。输出追加5m/15m独立聚合；回放原始LastPrice以Decimal/None映射、保留零差帧，实际receipt不变，验证非空ExchangeID。现有回放仍假定所有订阅在首帧之前采纳，且不重放原生断线调度，必须选择完整单次采集并另核验连接事件；不称为实时SDK验收。仓库WH6 manifest显示RB2709/Y2709日周最后一条为22:59:xx未收盘，修正 compare-wh6-sparse-windows.py 的calendar加载显式跳过非15:00原始日周标签，与已实际独立计算的closed-row范围一致，避免未收盘秒级标签导致复现失败。不修改历史源文件。未在线编译/执行Rust，尚缺低活跃原始CTP及合约定义；P3.8实时验收仍开放。
 
+### 10.1.104 P3.8d6 实收稀疏对账门禁与探针兼容修复
+
+独立 compare-sparse-rb-bars.py 依据SHFE实际业务日日历，使用事前固定、严格位于同连续阶段内的分钟对齐范围，按累计交易时间的1/5/15/30/60m计划分窗；排除竞价/实际收盘/跨休市验收（这些仍另行验证）。要求同一次已确认订阅、无显式MD错误/断开、单次连接、同业务日可信顺序/非回归的原始快照覆盖该固定范围；比较原始WH6起点/Adapter终点的Decimal OHLCV，原始缓存必须包住每个候选标签。双缺席不自动通过：使用固定半秒分配边界前严格左端点和右端点，要求区间全部观测累计量额一致，区分timely（右端receipt<end+2s）、posthoc及unproved；未证或量价差异失败，至少有正量匹配，不以全空伪造通过。posthoc仅证明历史无成交，不证明实时截止前可知。此工具仍需核对现场采集成功日志，不证明原生传输没有隐性丢失、所有OHLC逐笔真实或实时SDK调度。修正现有simnow MD-only probe 对当前 Sink connection/expected_identity 和 make_connections 新签名的编译契约（保持read-only身份None，primary连接），不修改其他路径。未在线编译或执行真实对账，需本地批量验证d1–d6；剩余真实低活跃CTP记录与原始WH6同步区间不可从已提交历史Bar推导。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
