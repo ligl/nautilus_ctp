@@ -761,6 +761,7 @@ async fn run_md_session(
     let mut bar_barrier = None;
     let stale_after = timeout.max(Duration::from_secs(5));
     loop {
+        session.ensure_valid()?;
         if configure {
             let desired = requests.borrow_and_update();
             for market in markets.values_mut() {
@@ -856,6 +857,7 @@ async fn run_md_session(
                     bar_barrier = Some(session.queued_callbacks());
                     continue;
                 }
+                session.ensure_valid()?;
                 let now = get_atomic_clock_realtime().get_time_ns();
                 for market in markets.values_mut() {
                     for (_, bars) in market.streams.bars.values_mut() {

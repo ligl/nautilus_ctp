@@ -5,7 +5,7 @@ mod snapshot;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -18,7 +18,7 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
-    CallbackSink, CallbackStream, NativeFront, Response, callback_queue, check_send,
+    CallbackSink, CallbackStream, NativeFront, NativeSessionValidity, Response, callback_queue, check_send,
     keep_sdk_loaded, put, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
@@ -56,80 +56,6 @@ pub(crate) struct InstrumentDefinition {
     pub expire_date: String,
     pub volume_multiple: i32,
     pub price_tick: Option<Decimal>,
-}
-
-/// The validity of this one native Trader handle. Once invalidated it cannot
-/// become valid again; reconnect uses a new handle and callback queue.
-pub(crate) struct TraderSessionValidity {
-    state: AtomicU8,
-    overflow: Arc<AtomicBool>,
-}
-
-impl TraderSessionValidity {
-    const WAITING: u8 = 0;
-    const CONNECTED: u8 = 1;
-    const LOGGED_IN: u8 = 2;
-    const INVALID: u8 = 3;
-
-    fn new(overflow: Arc<AtomicBool>) -> Self {
-        Self {
-            state: AtomicU8::new(Self::WAITING),
-            overflow,
-        }
-    }
-
-    fn front_connected(&self) {
-        if self
-            .state
-            .compare_exchange(
-                Self::WAITING,
-                Self::CONNECTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            self.invalidate();
-        }
-    }
-
-    fn is_connecting(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::CONNECTED
-            && !self.overflow.load(Ordering::Acquire)
-    }
-
-    fn confirm_login(&self) -> Result<()> {
-        ensure!(
-            self.state
-                .compare_exchange(
-                    Self::CONNECTED,
-                    Self::LOGGED_IN,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-                && self.is_valid(),
-            "CTP Trader session invalidated during login"
-        );
-        Ok(())
-    }
-
-    pub(crate) fn invalidate(&self) {
-        self.state.store(Self::INVALID, Ordering::Release);
-    }
-
-    pub(crate) fn is_valid(&self) -> bool {
-        self.state.load(Ordering::Acquire) == Self::LOGGED_IN
-            && !self.overflow.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn valid_for_test() -> Self {
-        let state = Self::new(Arc::new(AtomicBool::new(false)));
-        state.front_connected();
-        state.confirm_login().unwrap();
-        state
-    }
 }
 
 struct AuthenticationReply {
@@ -207,7 +133,7 @@ enum Event {
 struct Callbacks {
     events: CallbackSink<Event>,
     private_update: Arc<AtomicBool>,
-    session_valid: Arc<TraderSessionValidity>,
+    session_valid: Arc<NativeSessionValidity>,
 }
 
 impl TraderSpi for Callbacks {
@@ -364,7 +290,7 @@ impl TraderSpi for Callbacks {
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
     pub(crate) private_update: Arc<AtomicBool>,
-    pub(crate) session_valid: Arc<TraderSessionValidity>,
+    pub(crate) session_valid: Arc<NativeSessionValidity>,
 }
 
 impl TraderHealth {
@@ -379,7 +305,7 @@ pub(crate) struct TraderSession {
     queries: QueryPacing,
     login: Option<TraderLogin>,
     private_update: Arc<AtomicBool>,
-    session_valid: Arc<TraderSessionValidity>,
+    session_valid: Arc<NativeSessionValidity>,
 }
 
 impl Drop for TraderSession {
@@ -427,7 +353,7 @@ impl TraderSession {
         keep_sdk_loaded(path, api.dynlib.take());
         let (sender, events) = callback_queue(128);
         let private_update = Arc::new(AtomicBool::new(false));
-        let session_valid = Arc::new(TraderSessionValidity::new(Arc::clone(&sender.overflow)));
+        let session_valid = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
         let release = Arc::clone(&sender.release);
         let mut callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
@@ -848,7 +774,7 @@ mod tests {
     #[test]
     fn trader_handle_is_valid_only_after_login_and_cannot_be_revived() {
         let overflow = Arc::new(AtomicBool::new(false));
-        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        let state = NativeSessionValidity::new(Arc::clone(&overflow));
         assert!(!state.is_valid());
         assert!(state.confirm_login().is_err());
         state.front_connected();
@@ -860,18 +786,18 @@ mod tests {
         assert!(state.confirm_login().is_err());
         assert!(!state.is_valid());
 
-        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        let state = NativeSessionValidity::new(Arc::clone(&overflow));
         state.front_connected();
         state.invalidate();
         assert!(state.confirm_login().is_err());
         assert!(!state.is_valid());
 
-        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        let state = NativeSessionValidity::new(Arc::clone(&overflow));
         state.front_connected();
         state.front_connected();
         assert!(state.confirm_login().is_err());
 
-        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        let state = NativeSessionValidity::new(Arc::clone(&overflow));
         state.front_connected();
         state.confirm_login().unwrap();
         overflow.store(true, Ordering::Release);
@@ -883,7 +809,7 @@ mod tests {
         use crate::config::CtpAuthentication;
 
         let (sink, mut events) = callback_queue(4);
-        let validity = Arc::new(TraderSessionValidity::new(Arc::clone(&sink.overflow)));
+        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sink.overflow)));
         let mut callbacks = Callbacks {
             events: sink,
             private_update: Arc::new(AtomicBool::new(false)),
@@ -1055,7 +981,7 @@ mod tests {
         let mut callbacks = Callbacks {
             events: sink,
             private_update: Arc::clone(&private_update),
-            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         };
         let mut raw = CThostFtdcOrderField {
             OrderSubmitStatus: THOST_FTDC_OSS_Accepted as i8,

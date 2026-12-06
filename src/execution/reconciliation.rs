@@ -701,7 +701,7 @@ mod tests {
     use super::*;
     use crate::{
         common::parse::{CtpInstrument, parse_future},
-        ctp_api::{PositionSnapshot, TradeSnapshot, TraderSessionValidity},
+        ctp_api::{PositionSnapshot, TradeSnapshot, NativeSessionValidity},
     };
 
     fn snapshot(
@@ -747,7 +747,7 @@ mod tests {
             }],
             positions: vec![],
             private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         }
     }
 
@@ -895,7 +895,7 @@ mod tests {
             trades: Vec::new(),
             positions: Vec::new(),
             private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         };
         let mut flat_archive = CtpSettledExecutionHistory {
             for_trading_day: "20261202".into(),
@@ -987,7 +987,7 @@ mod tests {
 
     #[rstest]
     fn a_completed_query_cannot_be_applied_after_its_session_is_invalidated() {
-        let session_valid = Arc::new(TraderSessionValidity::valid_for_test());
+        let session_valid = Arc::new(NativeSessionValidity::valid_for_test());
         let coverage = ExecutionCoverage {
             login_trading_day: None,
             positions: Vec::new(),

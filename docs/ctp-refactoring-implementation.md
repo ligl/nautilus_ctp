@@ -1327,6 +1327,12 @@ P1.1 是必要的独立构建契约修正，不是开放生产交易能力；可
 
 TraderSessionValidity 是每个原生 handle 的小型原子有效性契约，不是业务 FSM：WAITING→CONNECTED→LOGGED_IN，任何断开、重复连接、关闭或队列溢出使本代失效，登录确认 CAS 不允许覆盖已失效状态。复用现有 callback overflow 标记，TraderHealth 和 ExecutionCoverage 共享同一个有效性事实，原有 private_update 独立表达私有数据变更。查询入口/返回检查本代有效性，后续原有对账仍检查同一个事实。新 handle 才建立新会话；不实现原生 SDK 内部管理、不新增依赖。新增原生回调事实与不可逆失效 Rust 测试，迁移既有对账反例测试。未改 MD 认证/登录、账户字段映射、结算、实际订单能力；MD 登录另一个最小切片。在线未编译，待本地 cargo test --locked 后再继续。
 
+### 10.1.33 P1.3b MD 登录与原生会话有效性（实现候选）
+
+用户报告 P1.3a 本地 cargo test --locked 通过（test ok，无原始日志）。将原 TraderSessionValidity 移至 ctp_api 公共私有边界，命名 NativeSessionValidity；MD 与 Trader 复用同一不可逆原生会话失效契约，不引入第二套状态机。MD 登录回报由 bool 改为 owned BrokerID/UserID/TradingDay，匹配唯一 pending 请求、成功终止回报、实际身份；保留原厂6.7.13已有 request_id=0 兼容路径，仅限本代唯一 pending 登录。非空日期须有效，空日期不作为 MD 启动失败条件，也不得用作行情日期推导。实际柜台是否提供完整身份及日期需独立实测，拒绝错误或空身份，不自动放宽。
+
+MD 连接/断开回调同步更新同一 handle 有效性；登录前不交付行情，失效后拒绝原生订阅、消费旧回调及定时 Bar 发布（在处理边界检查，不声称与异步 native callback 原子化整个业务处理）；已排队的 Nautilus 消息仍受现有 egress 机制约束。重连继续释放旧 handle 后重新建立。新增直接 SPI 回调和 pending 规则测试，保留原 Trader 有效性与恢复测试。未修改 SDK 依赖、行情归属算法、账户及交易能力；未证明正式柜台登录兼容性。在线未编译，待本地 cargo test --locked。后续 P1.4 合约定义及账户绑定。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

@@ -10,11 +10,11 @@ pub(crate) use trader::{
     query_instruments,
 };
 #[cfg(test)]
-pub(crate) use trader::{PositionSnapshot, TradeSnapshot, TraderSessionValidity};
+pub(crate) use trader::{PositionSnapshot, TradeSnapshot};
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::{
     collections::BTreeMap,
@@ -193,6 +193,80 @@ impl FrontRelease {
                 thread::sleep(remaining);
             }
         }
+    }
+}
+
+/// The validity of this one native CTP handle. Once invalidated it cannot
+/// become valid again; reconnect uses a new handle and callback queue.
+pub(crate) struct NativeSessionValidity {
+    state: AtomicU8,
+    overflow: Arc<AtomicBool>,
+}
+
+impl NativeSessionValidity {
+    const WAITING: u8 = 0;
+    const CONNECTED: u8 = 1;
+    const LOGGED_IN: u8 = 2;
+    const INVALID: u8 = 3;
+
+    fn new(overflow: Arc<AtomicBool>) -> Self {
+        Self {
+            state: AtomicU8::new(Self::WAITING),
+            overflow,
+        }
+    }
+
+    fn front_connected(&self) {
+        if self
+            .state
+            .compare_exchange(
+                Self::WAITING,
+                Self::CONNECTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.invalidate();
+        }
+    }
+
+    fn is_connecting(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CONNECTED
+            && !self.overflow.load(Ordering::Acquire)
+    }
+
+    fn confirm_login(&self) -> Result<()> {
+        ensure!(
+            self.state
+                .compare_exchange(
+                    Self::CONNECTED,
+                    Self::LOGGED_IN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+                && self.is_valid(),
+            "CTP native session invalidated during login"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.state.store(Self::INVALID, Ordering::Release);
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::LOGGED_IN
+            && !self.overflow.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn valid_for_test() -> Self {
+        let state = Self::new(Arc::new(AtomicBool::new(false)));
+        state.front_connected();
+        state.confirm_login().unwrap();
+        state
     }
 }
 

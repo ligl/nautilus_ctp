@@ -8,13 +8,14 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
+use jiff::civil::Date;
 use nautilus_common::live::dst::time;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use super::{
-    CallbackSink, CallbackStream, NativeFront, Response, callback_queue, check_send,
+    CallbackSink, CallbackStream, NativeFront, NativeSessionValidity, Response, callback_queue, check_send,
     keep_sdk_loaded, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
@@ -81,22 +82,78 @@ pub(crate) enum MdEvent {
 
 enum Event {
     Md(MdEvent),
-    Login(Response, bool),
+    Login(Response, Option<MdLogin>),
     Subscription(bool, Response, Option<String>),
     Error(Response),
 }
 
 type RawSubscriptions = BTreeMap<String, InstrumentId>;
 
-struct Callbacks(CallbackSink<Event>, Arc<RwLock<RawSubscriptions>>);
+struct MdLogin {
+    broker_id: String,
+    user_id: String,
+    trading_day: String,
+}
+
+struct PendingLogin {
+    request_id: i32,
+    broker_id: String,
+    user_id: String,
+}
+
+impl PendingLogin {
+    fn matches(&self, response: Response) -> bool {
+        response.request_id == self.request_id
+            || (cfg!(feature = "ctp-v6_7_13") && response.request_id == 0)
+    }
+
+    fn validate(&self, login: &MdLogin) -> Result<()> {
+        ensure!(
+            !login.broker_id.is_empty()
+                && !login.user_id.is_empty()
+                && login.broker_id == self.broker_id
+                && login.user_id == self.user_id,
+            "CTP MD login identity mismatch"
+        );
+        // A missing MD login date is not a market event date. Quotes carry
+        // their own exchange date fields.
+        ensure!(
+            login.trading_day.is_empty()
+                || (login.trading_day.len() == 8
+                    && login.trading_day.bytes().all(|b| b.is_ascii_digit())
+                    && Date::strptime("%Y%m%d", &login.trading_day).is_ok()),
+            "Invalid CTP MD login TradingDay"
+        );
+        Ok(())
+    }
+
+    fn complete(&self, response: Response, login: Option<MdLogin>) -> Result<Option<MdLogin>> {
+        response.check("MD login")?;
+        if let Some(row) = &login {
+            self.validate(row)?;
+        }
+        if response.last {
+            return Ok(Some(login.context("CTP MD login omitted its result")?));
+        }
+        Ok(None)
+    }
+}
+
+struct Callbacks {
+    events: CallbackSink<Event>,
+    capture_raw: Arc<RwLock<RawSubscriptions>>,
+    validity: Arc<NativeSessionValidity>,
+}
 
 impl MdSpi for Callbacks {
     fn on_front_connected(&mut self) {
-        self.0.emit(Event::Md(MdEvent::Connected));
+        self.validity.front_connected();
+        self.events.emit(Event::Md(MdEvent::Connected));
     }
 
     fn on_front_disconnected(&mut self, reason: i32) {
-        self.0.emit(Event::Md(MdEvent::Disconnected(reason)));
+        self.validity.invalidate();
+        self.events.emit(Event::Md(MdEvent::Disconnected(reason)));
     }
 
     fn on_rsp_user_login(
@@ -106,8 +163,14 @@ impl MdSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit(Event::Login(Response::new(info, id, last), login.is_some()));
+        self.events.emit(Event::Login(
+            Response::new(info, id, last),
+            login.map(|row| MdLogin {
+                broker_id: text(&row.BrokerID),
+                user_id: text(&row.UserID),
+                trading_day: text(&row.TradingDay),
+            }),
+        ));
     }
 
     fn on_rsp_sub_market_data(
@@ -117,7 +180,7 @@ impl MdSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit(Event::Subscription(
+        self.events.emit(Event::Subscription(
             true,
             Response::new(info, id, last),
             row.map(|row| text(&row.InstrumentID))
@@ -132,7 +195,7 @@ impl MdSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.0.emit(Event::Subscription(
+        self.events.emit(Event::Subscription(
             false,
             Response::new(info, id, last),
             row.map(|row| text(&row.InstrumentID))
@@ -145,19 +208,19 @@ impl MdSpi for Callbacks {
             let exchange = match quote_exchange(&quote.ExchangeID) {
                 Ok(exchange) => exchange,
                 Err(error) => {
-                    self.0.emit(Event::Md(MdEvent::UnknownQuoteExchange(error)));
+                    self.events.emit(Event::Md(MdEvent::UnknownQuoteExchange(error)));
                     return;
                 }
             };
             let received = get_atomic_clock_realtime().get_time_ns();
             let instrument_id = text(&quote.InstrumentID);
             let raw = self
-                .1
+                .capture_raw
                 .read()
                 .ok()
                 .and_then(|ids| ids.get(instrument_id.as_str()).copied())
                 .map(|id| Box::new(raw_snapshot(quote, id, received)));
-            self.0.emit(Event::Md(MdEvent::Quote(QuoteSnapshot {
+            self.events.emit(Event::Md(MdEvent::Quote(QuoteSnapshot {
                 received,
                 raw,
                 instrument_id,
@@ -190,7 +253,7 @@ impl MdSpi for Callbacks {
     }
 
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
-        self.0.emit(Event::Error(Response::new(info, id, last)));
+        self.events.emit(Event::Error(Response::new(info, id, last)));
     }
 }
 
@@ -265,11 +328,14 @@ pub(crate) struct MdSession {
     events: CallbackStream<Event>,
     capture_raw: Arc<RwLock<RawSubscriptions>>,
     next_request_id: i32,
-    login_pending: Option<i32>,
+    login_pending: Option<PendingLogin>,
+    login: Option<MdLogin>,
+    validity: Arc<NativeSessionValidity>,
 }
 
 impl MdSession {
     pub(crate) async fn close(mut self) -> Result<()> {
+        self.validity.invalidate();
         self.api.close().await
     }
 
@@ -299,7 +365,12 @@ impl MdSession {
         let (sender, events) = callback_queue(1024);
         let release = sender.release.clone();
         let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
-        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks(sender, Arc::clone(&capture_raw)));
+        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sender.overflow)));
+        let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
+            events: sender,
+            capture_raw: Arc::clone(&capture_raw),
+            validity: Arc::clone(&validity),
+        });
         api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
         api.register_front(&front.address);
         api.init();
@@ -309,12 +380,14 @@ impl MdSession {
             capture_raw,
             next_request_id: 1,
             login_pending: None,
+            login: None,
+            validity,
         };
         let result = time::timeout(timeout, async {
             loop {
                 match session.next().await? {
                     MdEvent::Connected => session.login(credentials)?,
-                    MdEvent::LoggedIn => return Ok::<(), anyhow::Error>(()),
+                    MdEvent::LoggedIn => return session.ensure_valid(),
                     MdEvent::Disconnected(reason) => {
                         bail!("CTP MD disconnected during login ({reason})")
                     }
@@ -338,6 +411,11 @@ impl MdSession {
     }
 
     fn login(&mut self, credentials: &CtpCredentials) -> Result<()> {
+        ensure!(
+            self.validity.is_connecting(),
+            "CTP MD front changed before login"
+        );
+        ensure!(self.login_pending.is_none(), "CTP MD login already pending");
         let request_id = self.next_request_id;
         self.next_request_id = request_id
             .checked_add(1)
@@ -346,7 +424,11 @@ impl MdSession {
         let code = self.api.req_user_login(&mut request, request_id);
         request.Password.fill(0);
         check_send(code, "MD login")?;
-        self.login_pending = Some(request_id);
+        self.login_pending = Some(PendingLogin {
+            request_id,
+            broker_id: credentials.broker_id.clone(),
+            user_id: credentials.user_id.clone(),
+        });
         Ok(())
     }
 
@@ -364,14 +446,24 @@ impl MdSession {
     }
 
     pub(crate) fn subscribe(&self, symbol: &str) -> Result<()> {
+        self.ensure_valid()?;
         check_send(self.api.subscribe_market_data(&[symbol]), "MD subscribe")
     }
 
     pub(crate) fn unsubscribe(&self, symbol: &str) -> Result<()> {
+        self.ensure_valid()?;
         check_send(
             self.api.unsubscribe_market_data(&[symbol]),
             "MD unsubscribe",
         )
+    }
+
+    pub(crate) fn ensure_valid(&self) -> Result<()> {
+        ensure!(
+            self.login.is_some() && self.validity.is_valid(),
+            "CTP MD session is not valid"
+        );
+        Ok(())
     }
 
     pub(crate) async fn next(&mut self) -> Result<MdEvent> {
@@ -386,19 +478,28 @@ impl MdSession {
         Ok(match self.events.next().await? {
             Event::Md(event @ (MdEvent::Connected | MdEvent::Disconnected(_))) => {
                 self.login_pending = None;
+                self.login = None;
                 Some(event)
             }
-            Event::Md(event) => Some(event),
-            Event::Login(response, has_login)
-                if self.login_pending.is_some_and(|id| {
-                    response.request_id == id
-                        || (cfg!(feature = "ctp-v6_7_13") && response.request_id == 0)
-                }) =>
+            Event::Md(event) => {
+                if self.login.is_some() {
+                    self.ensure_valid()?;
+                    Some(event)
+                } else {
+                    None
+                }
+            }
+            Event::Login(response, login)
+                if self
+                    .login_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.matches(response)) =>
             {
-                response.check("MD login")?;
-                if response.last {
-                    ensure!(has_login, "CTP MD login omitted its result");
+                let pending = self.login_pending.as_ref().expect("pending CTP MD login");
+                if let Some(login) = pending.complete(response, login)? {
+                    self.validity.confirm_login()?;
                     self.login_pending = None;
+                    self.login = Some(login);
                     Some(MdEvent::LoggedIn)
                 } else {
                     None
@@ -407,6 +508,7 @@ impl MdSession {
             Event::Subscription(subscribe, response, symbol)
                 if response.last || response.error_id != 0 =>
             {
+                self.ensure_valid()?;
                 Some(MdEvent::SubscriptionAck {
                     subscribe,
                     error_id: response.error_id,
@@ -425,6 +527,54 @@ impl MdSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn md_login_requires_matching_identity_and_current_native_session() {
+        let (sink, mut events) = callback_queue(4);
+        let validity = Arc::new(NativeSessionValidity::new(Arc::clone(&sink.overflow)));
+        let mut callbacks = Callbacks {
+            events: sink,
+            capture_raw: Arc::new(RwLock::new(BTreeMap::new())),
+            validity: Arc::clone(&validity),
+        };
+        let pending = PendingLogin {
+            request_id: 1,
+            broker_id: "9999".into(),
+            user_id: "test".into(),
+        };
+        callbacks.on_front_connected();
+        assert!(matches!(events.next().await.unwrap(), Event::Md(MdEvent::Connected)));
+        let mut row = CThostFtdcRspUserLoginField::default();
+        super::super::put(&mut row.BrokerID, "9999", "BrokerID").unwrap();
+        super::super::put(&mut row.UserID, "test", "UserID").unwrap();
+        super::super::put(&mut row.TradingDay, "20261207", "TradingDay").unwrap();
+        callbacks.on_rsp_user_login(Some(&row), None, 1, true);
+        let Event::Login(response, login) = events.next().await.unwrap() else {
+            panic!("Expected owned MD login reply");
+        };
+        assert!(pending.matches(response));
+        assert!(!pending.matches(Response { request_id: 2, ..response }));
+        assert_eq!(
+            pending.matches(Response { request_id: 0, ..response }),
+            cfg!(feature = "ctp-v6_7_13")
+        );
+        let mut login = pending.complete(response, login).unwrap().unwrap();
+        assert_eq!(login.trading_day, "20261207");
+        assert!(!validity.is_valid());
+        login.trading_day.clear();
+        pending.validate(&login).unwrap();
+        login.trading_day = "20260230".into();
+        assert!(pending.validate(&login).is_err());
+        login.trading_day.clear();
+        login.broker_id = "wrong".into();
+        assert!(pending.validate(&login).is_err());
+        assert!(pending.complete(response, None).is_err());
+        assert!(pending.complete(Response { error_id: 7, ..response }, None).is_err());
+
+        callbacks.on_front_disconnected(4097);
+        assert!(validity.confirm_login().is_err());
+        assert!(!validity.is_valid());
+    }
 
     #[rstest::rstest]
     fn distinguishes_a_missing_exchange_from_an_unknown_code() {

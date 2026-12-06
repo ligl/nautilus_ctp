@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 
-use super::{TraderSessionValidity, sdk_decimal, text};
+use super::{NativeSessionValidity, sdk_decimal, text};
 
 pub(crate) struct ExecutionCoverage {
     pub login_trading_day: Option<String>,
@@ -15,7 +15,7 @@ pub(crate) struct ExecutionCoverage {
     pub orders: Vec<OrderSnapshot>,
     pub trades: Vec<TradeSnapshot>,
     pub private_update: Arc<AtomicBool>,
-    pub session_valid: Arc<TraderSessionValidity>,
+    pub session_valid: Arc<NativeSessionValidity>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

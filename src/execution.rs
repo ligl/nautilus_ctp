@@ -404,7 +404,7 @@ mod tests {
         common::enums::CtpExchange,
         common::parse::{CtpInstrument, parse_future},
         config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig},
-        ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState, TraderSessionValidity},
+        ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState, NativeSessionValidity},
     };
 
     #[rstest]
@@ -507,7 +507,7 @@ mod tests {
         client.generation.store(1, Ordering::Release);
         *client.health.lock().unwrap() = Some(TraderHealth {
             private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         });
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
             let reply = requests.recv().await.unwrap();
@@ -539,7 +539,7 @@ mod tests {
                         orders,
                         trades: Vec::new(),
                         private_update: Arc::new(AtomicBool::new(false)),
-                        session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
+                        session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
                     }))
                     .is_ok()
             );
