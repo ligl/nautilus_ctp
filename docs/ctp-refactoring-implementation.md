@@ -1613,6 +1613,10 @@ TradingDay::window 拒绝零宽度、阶段范围外 timestamp，累计坐标/�
 
 用户报告 3288d1b 本地测试通过（无原始日志）。BarObservations 对同一已定位前端点及公共 CounterDelta 的时间/业务日匹配只执行一次，复用 direct pair 判断跨阶段 Unallocated、连续差分及 ContinuousDeltaEvidence，不改变竞价、迟到和计量归属规则。日内 BarSeries 仅当直接同阶段正差的前置源时间早于当前目标窗起点时才查询其映射窗口；此前置端点可能是已映射到新窗的 59.500，仍须经原分窗算法判断，不能用墙钟时间直接否定。判定不可归属时复用已查出的 prior.end，不再定位同一前窗。TradingDay::window 对起止边界落在已定位段内直接使用该段的累计坐标，跨段边界继续原查找及半开起点/右闭终点谓词。新增普通整分、59.500、精确收盘及跨休市 30m/15m 七组独立边界测试；沿用既有公共计量、多周期及跨窗正负例。TradingDay 为合约/业务日共享计划，CalendarWindow 为各日周周期的合约生命周期裁剪计划，二者范围及语义不同，不为去重强行合并；无新增缓存、持久状态或公开接口。仅能静态确认减少查找路径/重复核验，不宣称实测性能提升；未在线编译，不修改 Core/SDK/依赖，真实 SDK/WH6 验收保持。
 
+### 10.1.83 P3.5c 按实际日周订阅转换日极值（实现候选）
+
+用户报告 42390c3 本地测试通过（无原始日志）。原 QuoteSnapshot::from_raw 的 needs_bar 对任意 Bar 均转换 HighestPrice/LowestPrice，而唯一消费方为 Calendar-period BarSeries。Subscriptions::needs_day_extrema 直接检查当前日周订阅及原有接收时间 admission，无新增缓存/状态；仅此需求存在才转换两项，BarObservations 先检查两项均存在再执行价格网格验证，避免单侧缺失时做无用转换。仍保留原始回调完整字段、raw subscriber 原值、同一公共 Volume/Turnover 计量和 LastPrice 转换条件，未改变订阅首帧、开盘竞价或 Bar 覆盖逻辑。新增日内分钟/小时、尚未 admission 日线、已 admission 日线/周线六组需求及归一化反例，验证 raw 与公共计量独立。尚未实测性能；不为消除 TradeTick/Bar 可能的重复 LastPrice 网格验证引入跨帧缓存或改变消费者接口，本切片限于已证无消费的字段。未在线编译，不改 Core/SDK/依赖；真实 SDK/WH6 门禁仍保留。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

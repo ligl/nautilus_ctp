@@ -382,11 +382,14 @@ impl BarObservations {
             })
         };
         let day_extrema = (|| {
+            // A minute/hour-only consumer supplies neither field. Check
+            // both before performing price-grid conversion for either.
+            let (low, high) = (row.day_low?, row.day_high?);
             if observed.current?.volume == 0 || matches!(activity, Activity::Rebase | Activity::Unallocated { .. }) {
                 return None;
             }
-            let low = validated_price(row.day_low, instrument)?;
-            let high = validated_price(row.day_high, instrument)?;
+            let low = validated_price(Some(low), instrument)?;
+            let high = validated_price(Some(high), instrument)?;
             let last_price = match activity {
                 Activity::Trade { price, .. } => price,
                 _ => snapshot.trade_price(instrument)?,

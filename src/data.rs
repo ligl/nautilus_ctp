@@ -122,6 +122,13 @@ impl Subscriptions {
             || !self.bars.is_empty()
     }
 
+    /// Daily extrema are input only to calendar-period Bar consumers.
+    fn needs_day_extrema(&self, admitted: impl Fn(u64) -> bool) -> bool {
+        self.bars.values().any(|bar| {
+            matches!(bar.period, BarPeriod::Calendar(_)) && admitted(bar.instance)
+        })
+    }
+
     fn consumer_instances(&self) -> impl Iterator<Item = u64> + '_ {
         [self.quotes, self.trade_ticks, self.raw_market_data,
             self.book_depth.map(|book| book.instance),
@@ -1145,8 +1152,9 @@ impl ActiveMarket<'_> {
             || admitted(self.desired.book_deltas.map(|book| book.instance));
         let needs_bar = !self.streams.bars.is_empty();
         let needs_trade = admitted(self.desired.trade_ticks) || needs_bar;
+        let needs_day_extrema = self.desired.needs_day_extrema(|instance| admitted(Some(instance)));
         let raw = match QuoteSnapshot::from_raw(
-            &mut input, instrument.id, publish_raw, needs_book, needs_trade, needs_bar,
+            &mut input, instrument.id, publish_raw, needs_book, needs_trade, needs_day_extrema,
         ) {
             Ok(raw) => raw,
             Err(error) => {
@@ -1439,7 +1447,7 @@ impl QuoteSnapshot {
         preserve_raw: bool,
         needs_book: bool,
         needs_trade: bool,
-        needs_bar: bool,
+        needs_day_extrema: bool,
     ) -> Result<Self> {
         let exchange = raw.exchange()?;
         ensure!(
@@ -1465,8 +1473,8 @@ impl QuoteSnapshot {
             bids: if needs_book { raw.bids.map(BookLevel::from_raw) } else { [BookLevel::default(); CTP_BOOK_LEVELS] },
             asks: if needs_book { raw.asks.map(BookLevel::from_raw) } else { [BookLevel::default(); CTP_BOOK_LEVELS] },
             last_price: if needs_trade { raw.last_price.and_then(sdk_decimal) } else { None },
-            day_high: if needs_bar { raw.highest_price.and_then(sdk_decimal) } else { None },
-            day_low: if needs_bar { raw.lowest_price.and_then(sdk_decimal) } else { None },
+            day_high: if needs_day_extrema { raw.highest_price.and_then(sdk_decimal) } else { None },
+            day_low: if needs_day_extrema { raw.lowest_price.and_then(sdk_decimal) } else { None },
             volume: raw.volume,
             turnover: raw.turnover.and_then(sdk_decimal),
             received: raw.ts_init,
@@ -1720,6 +1728,46 @@ mod tests {
         assert_eq!(raw.trading_day, "20261130");
         assert_eq!(raw.bids[0].price, Some(f64::MAX));
         assert_eq!(raw.bids[0].volume, 5);
+    }
+
+    #[rstest]
+    #[case("1-MINUTE", true, false)]
+    #[case("30-MINUTE", true, false)]
+    #[case("1-HOUR", true, false)]
+    #[case("1-DAY", false, false)]
+    #[case("1-DAY", true, true)]
+    #[case("1-WEEK", true, true)]
+    fn only_admitted_calendar_bars_need_daily_extrema(
+        #[case] period: &str,
+        #[case] admit: bool,
+        #[case] expected: bool,
+    ) {
+        let instrument = instrument();
+        let id = instrument.id;
+        let mut desired = Subscriptions::default();
+        let intraday = test_bar_type(id, "5-MINUTE");
+        desired.bars.insert(intraday, BarSubscription {
+            period: bars::period(intraday, id).unwrap(), instance: 1,
+        });
+        let kind = test_bar_type(id, period);
+        desired.bars.insert(kind, BarSubscription {
+            period: bars::period(kind, id).unwrap(), instance: 2,
+        });
+        let needs_day_extrema = desired.needs_day_extrema(|instance| instance == 1 || admit);
+        assert_eq!(needs_day_extrema, expected);
+        let mut raw = raw_input();
+        raw.highest_price = Some(3200.0);
+        raw.lowest_price = Some(3000.0);
+        let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, false, true, needs_day_extrema).unwrap();
+        assert_eq!(normalized.day_high, expected.then_some(Decimal::from(3200)));
+        assert_eq!(normalized.day_low, expected.then_some(Decimal::from(3000)));
+        // The raw subscriber and the instrument-wide counter retain their
+        // independent facts, irrespective of which Bar periods are admitted.
+        assert_eq!(raw.highest_price, Some(3200.0));
+        assert_eq!(raw.lowest_price, Some(3000.0));
+        assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
+        assert_eq!(normalized.volume, 42);
+        assert_eq!(normalized.turnover, Some(Decimal::from(1_302_000)));
     }
 
     #[test]
