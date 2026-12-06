@@ -75,8 +75,10 @@ impl MdSpi for Callbacks {
 
     fn on_rtn_depth_market_data(&mut self, quote: Option<&CThostFtdcDepthMarketDataField>) {
         if let Some(quote) = quote {
-            let received = get_atomic_clock_realtime().get_time_ns();
-            self.events.emit(Event::Md(MdEvent::Quote(raw_snapshot(quote, received))));
+            self.events.emit_with(|| {
+                let received = get_atomic_clock_realtime().get_time_ns();
+                Event::Md(MdEvent::Quote(raw_snapshot(quote, received)))
+            });
         } else {
             self.events.mark_callback();
         }

@@ -332,8 +332,8 @@ impl MdSession {
         }
     }
 
-    pub(crate) fn queued_callbacks(&self) -> usize {
-        self.events.queued()
+    pub(crate) fn outstanding_callbacks(&self) -> usize {
+        self.events.outstanding()
     }
 
     /// Express a desired subscription; next_callback drives native changes.

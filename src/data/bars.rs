@@ -414,12 +414,24 @@ impl BarSeries {
         log::warn!("CTP bar {} quantity exceeds u64 for window ending at {end}", self.bar_type);
     }
 
+    #[cfg(test)]
     pub(super) fn close(
         &mut self,
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        self.close_with_tail_budget(now, instrument, MAX_TAIL_DISTANCE)
+        self.close_at(now, now, instrument)
+    }
+
+    /// Eligibility is fixed at the FIFO cutoff; ts_init remains the actual
+    /// publication time. A later deadline requires a new cutoff.
+    pub(super) fn close_at(
+        &mut self,
+        cutoff: UnixNanos,
+        now: UnixNanos,
+        instrument: &FuturesContract,
+    ) -> Result<Option<Bar>> {
+        self.close_with_tail_budget(cutoff, now, instrument, MAX_TAIL_DISTANCE)
     }
 
     // The old non-calendar fixture tests are not evidence for the live
@@ -430,16 +442,17 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        self.close_with_tail_budget(now, instrument, MAX_SNAPSHOT_GAP)
+        self.close_with_tail_budget(now, now, instrument, MAX_SNAPSHOT_GAP)
     }
 
     fn close_with_tail_budget(
         &mut self,
+        cutoff: UnixNanos,
         now: UnixNanos,
         instrument: &FuturesContract,
         tail_budget: u64,
     ) -> Result<Option<Bar>> {
-        if self.deadline().is_none_or(|at| now.as_u64() < at) {
+        if self.deadline().is_none_or(|at| cutoff.as_u64() < at) {
             return Ok(None);
         }
         let (end, window) = self

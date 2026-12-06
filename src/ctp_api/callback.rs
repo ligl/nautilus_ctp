@@ -65,12 +65,19 @@ impl<T> CallbackSink<T> {
     }
 
     pub(super) fn emit(&self, event: T) {
+        self.emit_with(|| event);
+    }
+
+    /// Reserve before sampling the reception clock or copying SDK fields.
+    /// The single SPI producer must finish this reservation before emitting
+    /// another callback. A cutoff can therefore count in-flight copies too.
+    pub(super) fn emit_with(&self, event: impl FnOnce() -> T) {
         self.mark_callback();
         if self.validity.is_overflowed() {
             return;
         }
-        match self.sender.try_send(event) {
-            Ok(()) => {}
+        match self.sender.try_reserve() {
+            Ok(permit) => permit.send(event()),
             Err(mpsc::error::TrySendError::Full(_)) => self.fail_overflow(),
             Err(mpsc::error::TrySendError::Closed(_)) => self.validity.invalidate(),
         }
@@ -89,8 +96,14 @@ impl<T> CallbackStream<T> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn queued(&self) -> usize {
         self.receiver.len()
+    }
+
+    /// Includes reserved slots whose callback payload has not been sent yet.
+    pub(super) fn outstanding(&self) -> usize {
+        self.receiver.max_capacity() - self.receiver.capacity()
     }
 
     pub(super) async fn next(&mut self) -> Result<T> {
@@ -192,6 +205,27 @@ mod tests {
         drop(sink);
         assert!(!validity.is_valid());
         assert!(stream.next().await.unwrap_err().to_string().contains("closed"));
+    }
+
+    #[tokio::test]
+    async fn cutoff_counts_reserved_callbacks_before_payload_copy_finishes() {
+        let (sink, mut stream) = callback_queue(4);
+        sink.emit(1);
+        let mut cutoff_count = 0;
+        sink.emit_with(|| {
+            assert_eq!(stream.queued(), 1);
+            cutoff_count = stream.outstanding();
+            assert_eq!(cutoff_count, 2);
+            2
+        });
+        sink.emit(3);
+        assert_eq!(stream.outstanding(), 3);
+        for expected in 1..=cutoff_count {
+            assert_eq!(stream.next().await.unwrap(), expected);
+        }
+        assert_eq!(stream.outstanding(), 1);
+        assert_eq!(stream.next().await.unwrap(), 3);
+        assert_eq!(stream.outstanding(), 0);
     }
 
     #[tokio::test]

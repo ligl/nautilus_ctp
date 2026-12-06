@@ -993,7 +993,8 @@ async fn run_md_session(
     // MdSession owns the one in-flight native subscription and its reply.
     let mut configure = true;
     let mut closing = false;
-    let mut bar_barrier = None;
+    // Freeze the eligible deadline horizon together with the FIFO prefix.
+    let mut bar_barrier: Option<(UnixNanos, usize)> = None;
     loop {
         session.ensure_valid()?;
         if configure {
@@ -1053,6 +1054,9 @@ async fn run_md_session(
                 }
             }
             () = async {
+                if bar_barrier.is_some() {
+                    return;
+                }
                 match bar_at {
                     Some(at) => {
                         let now = get_atomic_clock_realtime().get_time_ns().as_u64();
@@ -1062,18 +1066,19 @@ async fn run_md_session(
                     }
                     None => std::future::pending().await,
                 }
-            }, if bar_barrier.is_none_or(|remaining| remaining == 0) => {
-                // Only drain callbacks already queued at the cutoff. Continuous incoming
-                // quotes cannot keep a completed bar open indefinitely.
-                if bar_barrier.is_none() {
-                    bar_barrier = Some(session.queued_callbacks());
+            }, if bar_barrier.is_none_or(|(_, remaining)| remaining == 0) => {
+                // Count the bounded FIFO prefix, including reserved callback
+                // copies. New callbacks cannot indefinitely extend the prefix.
+                let Some((cutoff, _)) = bar_barrier.take() else {
+                    let cutoff = get_atomic_clock_realtime().get_time_ns();
+                    bar_barrier = Some((cutoff, session.outstanding_callbacks()));
                     continue;
-                }
+                };
                 session.ensure_valid()?;
                 let now = get_atomic_clock_realtime().get_time_ns();
                 for market in markets.values_mut() {
                     for (_, bars) in market.streams.bars.values_mut() {
-                        match bars.close(now, &market.instrument) {
+                        match bars.close_at(cutoff, now, &market.instrument) {
                             Ok(Some(bar)) => if !egress.publish(bar.into())? {
                                 return Ok(());
                             },
@@ -1082,11 +1087,10 @@ async fn run_md_session(
                         }
                     }
                 }
-                bar_barrier = None;
             }
             event = session.next_callback() => {
                 let event = event?;
-                if let Some(remaining) = bar_barrier.as_mut() {
+                if let Some((_, remaining)) = bar_barrier.as_mut() {
                     *remaining = remaining.saturating_sub(1);
                 }
                 match event {
@@ -2861,6 +2865,41 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         bars.ingest_on_day(observe(reopen, end - second, Activity::NoTrade), &plan);
         let bar = bars.close((end + trade_snapshots::CLOSE_DELAY).into(), &instrument).unwrap();
         assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(29)));
+        assert!(bars.deadline().is_none());
+    }
+
+    #[test]
+    fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        for second in [0, 59, 60, 119] {
+            bars.ingest_on_day(Observation {
+                session,
+                timestamp: session.start + second * sessions::SECOND,
+                activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
+                opening_auction: None,
+                day_extrema: None,
+            }, &plan);
+        }
+        let first_end = session.start + sessions::MINUTE;
+        let second_end = first_end + sessions::MINUTE;
+        let cutoff = UnixNanos::new(first_end + trade_snapshots::CLOSE_DELAY);
+        let now = UnixNanos::new(second_end + trade_snapshots::CLOSE_DELAY);
+        let first = bars.close_at(cutoff, now, &instrument).unwrap().unwrap();
+        assert_eq!(first.ts_event.as_u64(), first_end);
+        assert_eq!(first.ts_init, now);
+        assert!(bars.close_at(cutoff, now, &instrument).unwrap().is_none());
+        assert_eq!(bars.deadline(), Some(now.as_u64()));
+        let second = bars.close_at(now, now, &instrument).unwrap().unwrap();
+        assert_eq!(second.ts_event.as_u64(), second_end);
         assert!(bars.deadline().is_none());
     }
 
