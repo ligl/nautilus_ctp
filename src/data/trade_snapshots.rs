@@ -43,6 +43,13 @@ pub(super) enum Activity {
     Rebase,
     NoTrade,
     Trade { price: Price, quantity: u64 },
+    /// Known same-day cumulative difference, but the price path and
+    /// attribution across a planned recess cannot be established.
+    Unallocated {
+        quantity: u64,
+        previous_session: Session,
+        previous_timestamp: u64,
+    },
 }
 
 // This bounds the interval for attributing a volume change to one sampled
@@ -277,6 +284,25 @@ impl BarObservations {
             opening_auction: None,
             auction_incomplete: false,
         });
+        let unallocated = match (last, observed.change) {
+            (Some(last), CounterChange::Delta(delta))
+                if self.plan().is_some()
+                    && !last.auction
+                    && last.timestamp == delta.previous.ts_event
+                    && last.session.trading_day == delta.previous.trading_day
+                    && last.session.trading_day == session.trading_day
+                    && last.session != session
+                    && delta.quantity > 0
+                    && last.timestamp.as_u64() != last.session.end =>
+            {
+                Some(Activity::Unallocated {
+                    quantity: delta.quantity,
+                    previous_session: last.session,
+                    previous_timestamp: last.timestamp.as_u64(),
+                })
+            }
+            _ => None,
+        };
         let delta = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
                 if last.timestamp == delta.previous.ts_event
@@ -304,13 +330,13 @@ impl BarObservations {
         if late && delta == Some(0) {
             return None;
         }
-        let activity = match delta.filter(|_| !late) {
+        let activity = unallocated.unwrap_or_else(|| match delta.filter(|_| !late) {
             Some(0) => Activity::NoTrade,
             Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
             None => Activity::Rebase,
-        };
+        });
         let day_extrema = (|| {
-            if observed.current?.volume == 0 || matches!(activity, Activity::Rebase) {
+            if observed.current?.volume == 0 || matches!(activity, Activity::Rebase | Activity::Unallocated { .. }) {
                 return None;
             }
             let low = validated_price(row.day_low, instrument)?;

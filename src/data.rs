@@ -2498,6 +2498,74 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn recess_increment_without_close_endpoint_is_not_allocated_to_the_reopen() {
+        use trade_snapshots::Activity;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut source = TestBarObservations::default();
+        let mut series = ["1-MINUTE", "30-MINUTE"].map(|period| {
+            let kind = test_bar_type(instrument.id, period);
+            BarSeries::new(kind, bars::period(kind, instrument.id).unwrap())
+        });
+        let row = |time, volume| trade_snapshot("20261008", "20261008", time, volume, 100);
+        // Establish a genuinely open 30m window, not merely a window
+        // already rejected for a mid-window subscription start.
+        let baseline = row("09:59:59", 980);
+        let snapshot = TimedSnapshot::new(&baseline, instrument.id).unwrap();
+        source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
+        for minute in 0..14 {
+            let frame = row(&format!("10:{minute:02}:00"), 981 + minute);
+            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
+            for bar in &mut series {
+                while bar.deadline().is_some_and(|deadline| deadline <= frame.received.as_u64()) {
+                    bar.close(frame.received, &instrument).unwrap();
+                }
+                bar.ingest_on_day(observation, source.plan().unwrap());
+            }
+        }
+        assert!(series[1].deadline().is_some());
+        let mut reopen = row("10:30:00", 1020);
+        reopen.update_millis = 500;
+        reopen.received = snapshot_timestamp(snapshot_datetime(&reopen).unwrap()).unwrap();
+        for frame in [
+            row("10:13:59", 995),
+            row("10:14:00", 998),
+            row("10:14:05", 1000),
+            reopen,
+            row("10:30:30", 1023),
+            row("10:31:00", 1024),
+            row("10:31:59", 1025),
+        ] {
+            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB")
+                .unwrap().unwrap();
+            if frame.volume == 1000 {
+                while series[0].deadline().is_some_and(|deadline| deadline <= frame.received.as_u64()) {
+                    series[0].close(frame.received, &instrument).unwrap();
+                }
+                assert!(series[1].deadline().is_some());
+            }
+            if frame.volume == 1020 {
+                assert!(matches!(observation.activity, Activity::Unallocated { quantity: 20, .. }));
+            }
+            if frame.volume == 1023 {
+                assert!(matches!(observation.activity, Activity::Trade { quantity: 3, .. }));
+            }
+            for bar in &mut series {
+                bar.ingest_on_day(observation, source.plan().unwrap());
+            }
+        }
+        let now = row("10:32:02", 1025).received;
+        let recovered = series[0].close(now, &instrument).unwrap().unwrap();
+        assert_eq!(recovered.ts_event, row("10:32:00", 0).received);
+        assert_eq!(recovered.volume, Quantity::from(2));
+        assert!(series[0].deadline().is_none());
+        assert!(series[1].deadline().is_none());
+    }
+
+    #[test]
     fn calendar_bars_distinguish_confirmed_empty_minutes_from_snapshot_gaps() {
         let calendar = test_calendar();
         let calendar = calendar.exchange(CtpExchange::Shfe).unwrap();

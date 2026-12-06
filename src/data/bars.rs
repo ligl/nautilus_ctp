@@ -197,6 +197,11 @@ impl BarSeries {
             unreachable!("intraday aggregation requires an intraday period")
         };
         if let Some(window) = plan.window(observation.session, observation.timestamp, width) {
+            if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
+                let previous = plan.window(previous_session, previous_timestamp, width);
+                let first_end = previous.map_or(window.end, |previous| previous.end);
+                self.invalidate_unallocated(first_end, window.end, quantity);
+            }
             self.ingest_window(observation, window, true);
         }
     }
@@ -240,6 +245,11 @@ impl BarSeries {
             .as_ref()
             .unwrap()
             .window(observation.session, observation.timestamp)?;
+        if let Activity::Unallocated { quantity, .. } = observation.activity {
+            // Both endpoints are within the same business day. The calendar
+            // window's total is known, but its sampled OHLC/coverage is not.
+            self.invalidate_unallocated(window.end, window.end, quantity);
+        }
         let previous = self
             .calendar_progress
             .replace((window.end, window.elapsed))
@@ -254,6 +264,20 @@ impl BarSeries {
         }
         self.ingest_window(observation, window, true);
         Ok(())
+    }
+
+    fn invalidate_unallocated(&mut self, first_end: u64, end: u64, quantity: u64) {
+        // Pending earlier windows that could contain part of this increment
+        // cannot be finalized as complete. Already published windows remain
+        // immutable; their tail-evidence contract is addressed in P3.4.
+        self.windows.retain(|window_end, _| *window_end < first_end || *window_end > end);
+        if end > self.closed_through {
+            self.incomplete = Some(end);
+        }
+        log::trace!(
+            "CTP bar {} cannot attribute {quantity} contracts across windows {first_end}..={end}",
+            self.bar_type
+        );
     }
 
     fn ingest_window(&mut self, observation: Observation, window: Window, calendar_window: bool) {
@@ -274,7 +298,7 @@ impl BarSeries {
                 Activity::Trade { price, .. } => {
                     self.reference = Some((session.trading_day, price))
                 }
-                Activity::Rebase => self.reference = None,
+                Activity::Rebase | Activity::Unallocated { .. } => self.reference = None,
                 Activity::NoTrade => {
                     if let Some(trade) = opening_auction {
                         self.reference = Some((session.trading_day, trade.price));
@@ -290,7 +314,7 @@ impl BarSeries {
             && self.windows.get(&end).is_some_and(|window| {
                 elapsed.saturating_sub(window.last_elapsed) > MAX_SNAPSHOT_GAP
             });
-        if matches!(activity, Activity::Rebase)
+        if matches!(activity, Activity::Rebase | Activity::Unallocated { .. })
             || first_window && timestamp >= start + SECOND
             || lost_coverage
         {
@@ -333,7 +357,7 @@ impl BarSeries {
                         .or_insert_with(|| Ohlcv::new(price, timestamp, elapsed));
                 }
             }
-            Activity::Rebase => {}
+            Activity::Rebase | Activity::Unallocated { .. } => {}
         }
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
