@@ -16,6 +16,7 @@ use crate::calendar::{ExchangeCalendar, TradingPhase};
 
 use super::{
     TimedSnapshot,
+    observation::{CounterChange, CounterObservation},
     sessions::{MINUTE, SECOND, Session, TradingDay},
 };
 
@@ -50,126 +51,74 @@ const MAX_TRADE_SNAPSHOT_GAP: u64 = 60 * SECOND;
 
 #[derive(Default)]
 pub(super) struct TradeTicks {
-    last: Option<TickBaseline>,
-    needs_rebase: bool,
-}
-
-#[derive(Clone, Copy)]
-struct TickBaseline {
-    day: Date,
-    timestamp: UnixNanos,
-    volume: u64,
-    turnover: Option<Decimal>,
+    primed: bool,
 }
 
 impl TradeTicks {
     pub(super) fn request_rebase(&mut self) {
-        self.needs_rebase = true;
+        self.primed = false;
     }
 
-    pub(super) fn ingest(
+    pub(super) fn consume(
         &mut self,
         snapshot: &TimedSnapshot<'_>,
+        observed: CounterObservation,
         instrument: &FuturesContract,
         calendar: Option<(&ExchangeCalendar, &str)>,
     ) -> Result<Option<TradeTick>> {
-        let timestamp = snapshot.timestamp;
-        if timestamp < instrument.activation_ns || timestamp > instrument.expiration_ns {
-            return Ok(None);
-        }
-        let row = snapshot.raw;
-        ensure!(
-            row.trading_day.len() == 8 && row.trading_day.bytes().all(|byte| byte.is_ascii_digit()),
-            "invalid CTP TradingDay"
-        );
-        let day = Date::strptime("%Y%m%d", &row.trading_day).context("invalid CTP TradingDay")?;
-        let last = self.last;
-        if last.is_some_and(|last| day < last.day || timestamp < last.timestamp) {
-            return Ok(None);
-        }
-        let phase = calendar.and_then(|(calendar, product)| {
-            calendar
-                .session_at(product, timestamp)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    calendar
-                        .sessions(product, day)
-                        .ok()?
-                        .iter()
-                        .find(|phase| phase.contains(timestamp))
-                })
-        });
-        if phase.is_some_and(|phase| phase.trading_day != day) {
-            return Ok(None);
-        }
-        let Ok(volume) = u64::try_from(row.volume) else {
-            self.request_rebase();
+        // A new consumer cannot claim the interval preceding its first observation.
+        let Some(current) = observed.current else {
             return Ok(None);
         };
-        if last.is_some_and(|last| day == last.day && volume < last.volume) {
-            // Keep the high-water mark and discard the first interval crossing it.
-            self.request_rebase();
+        if !std::mem::replace(&mut self.primed, true) {
             return Ok(None);
         }
-        let turnover = if volume == 0 {
-            Some(Decimal::ZERO)
-        } else {
-            row.turnover
-        };
-        self.last = Some(TickBaseline {
-            day,
-            timestamp,
-            volume,
-            turnover,
-        });
-        let rebase = std::mem::take(&mut self.needs_rebase);
-        let Some(last) = last.filter(|_| !rebase) else {
+        let phase = observed.phase;
+        if calendar.is_some() && phase.is_none() {
             return Ok(None);
-        };
-
+        }
         if phase.is_some_and(|phase| {
-            matches!(
-                phase.phase,
-                TradingPhase::AuctionOrdering | TradingPhase::CancelOnly
-            )
+            matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
         }) {
             return Ok(None);
         }
         let in_auction = phase.is_some_and(|phase| phase.phase == TradingPhase::AuctionMatching);
-        let (quantity, previous_turnover) = if day == last.day
-            && timestamp.as_u64() - last.timestamp.as_u64() <= MAX_TRADE_SNAPSHOT_GAP
-        {
-            (volume - last.volume, last.turnover)
+        let (previous, ordinary) = match observed.change {
+            CounterChange::Delta(delta) => (delta.previous, Some(delta)),
+            CounterChange::Baseline { previous_day: Some(previous) } => (previous, None),
+            CounterChange::Baseline { previous_day: None } |
+            CounterChange::Unavailable(_) | CounterChange::Discontinuous { .. } => return Ok(None),
+        };
+        let day = current.trading_day;
+        let timestamp = current.ts_event;
+        let volume = current.volume;
+        let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|delta| {
+            timestamp.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) <= MAX_TRADE_SNAPSHOT_GAP
+        }) {
+            (delta.quantity, delta.turnover)
         } else if let Some(matching) = phase.filter(|_| in_auction) {
             let phases = calendar
                 .and_then(|(calendar, product)| calendar.sessions(product, day).ok())
                 .unwrap_or_default();
             let first_trading_phase = phases.iter().find(|phase| {
-                matches!(
-                    phase.phase,
-                    TradingPhase::AuctionMatching | TradingPhase::Continuous
-                )
+                matches!(phase.phase, TradingPhase::AuctionMatching | TradingPhase::Continuous)
             });
-            let prior_continuous = phases
-                .iter()
-                .rev()
+            let prior_continuous = phases.iter().rev()
                 .find(|phase| phase.is_continuous() && phase.end <= matching.start);
-            if (day > last.day || last.volume == 0)
-                && last.timestamp < matching.start
-                && first_trading_phase == Some(matching)
+            if (day > previous.trading_day || (previous.volume == 0 && previous.turnover == Some(Decimal::ZERO)))
+                && previous.ts_event < matching.start
+                && first_trading_phase == Some(&matching)
             {
-                // A previously observed zero counter or the prior business day
-                // anchors the first auction even if there were no intervening quotes.
-                (volume, Some(Decimal::ZERO))
-            } else if day == last.day
-                && prior_continuous.is_some_and(|prior| {
+                // Preserve the existing first-auction candidate policy. P3
+                // must still independently establish the source zero-origin.
+                (volume, current.turnover)
+            } else if let Some(delta) = ordinary.filter(|_| {
+                prior_continuous.is_some_and(|prior| {
                     (prior.end.as_u64().saturating_sub(SECOND)..=prior.end.as_u64())
-                        .contains(&last.timestamp.as_u64())
+                        .contains(&previous.ts_event.as_u64())
                 })
-            {
-                // Only bridge a scheduled break when its preceding close was seen.
-                (volume - last.volume, last.turnover)
+            }) {
+                (delta.quantity, delta.turnover)
             } else {
                 return Ok(None);
             }
@@ -180,29 +129,17 @@ impl TradeTicks {
             return Ok(None);
         };
         if in_auction {
-            let turnover_delta = row
-                .turnover
-                .zip(previous_turnover)
-                .and_then(|(current, previous)| current.checked_sub(previous));
-            let amount = price
-                .as_decimal()
-                .checked_mul(Decimal::from(quantity))
+            let amount = price.as_decimal().checked_mul(Decimal::from(quantity))
                 .and_then(|amount| amount.checked_mul(instrument.multiplier.as_decimal()));
             if amount.is_none() || turnover_delta != amount {
                 return Ok(None);
             }
         }
-
         let size = Quantity::from_decimal_dp(quantity.into(), instrument.size_precision)?;
         let id = TradeId::new_checked(format!("CTP-{:x}-{volume:x}", timestamp.as_u64()))?;
         Ok(Some(TradeTick::new_checked(
-            instrument.id,
-            price,
-            size,
-            AggressorSide::NoAggressor,
-            id,
-            timestamp,
-            row.received,
+            instrument.id, price, size, AggressorSide::NoAggressor,
+            id, timestamp, snapshot.raw.received,
         )?))
     }
 }

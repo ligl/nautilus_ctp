@@ -3,6 +3,7 @@
 mod bars;
 mod book;
 mod egress;
+mod observation;
 mod periods;
 mod sessions;
 mod trade_snapshots;
@@ -72,6 +73,7 @@ use self::{
     bars::{BarPeriod, BarSeries},
     book::BookSnapshots,
     egress::Egress,
+    observation::{CounterIssue, MarketObservationState},
     trade_snapshots::{TradeSnapshots, TradeTicks},
 };
 
@@ -703,6 +705,7 @@ struct ActiveMarket<'a> {
     raw_type: DataType,
     desired: Subscriptions,
     last_quote: Option<QuoteTick>,
+    observation: MarketObservationState,
     streams: MarketStreams,
     calendar_error: Option<String>,
     last_frame: Option<time::Instant>,
@@ -733,6 +736,7 @@ impl<'a> ActiveMarket<'a> {
             raw_type,
             desired: Subscriptions::default(),
             last_quote: None,
+            observation: MarketObservationState::default(),
             streams: MarketStreams::default(),
             calendar_error: None,
             last_frame: None,
@@ -766,6 +770,7 @@ impl<'a> ActiveMarket<'a> {
             self.calendar_ready.update(false);
         }
         if !desired.requires_market_data() {
+            self.observation.interrupt(CounterIssue::ContinuityLost);
             self.mark_unready();
         }
         self.desired = desired;
@@ -779,6 +784,7 @@ impl<'a> ActiveMarket<'a> {
     fn disconnected(&mut self, now: UnixNanos) {
         self.mark_unready();
         self.calendar_ready.update(false);
+        self.observation.interrupt(CounterIssue::ContinuityLost);
         self.streams.trade_ticks.request_rebase();
         self.streams.books.request_snapshot();
         self.streams.book_deltas.request_snapshot();
@@ -994,6 +1000,7 @@ async fn run_md_session(
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
                         let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
                         if !subscribe || error_id != 0 {
+                            market.observation.interrupt(CounterIssue::ContinuityLost);
                             market.mark_unready();
                         }
                         if error_id == 0 {
@@ -1042,6 +1049,7 @@ impl ActiveMarket<'_> {
         let raw = match QuoteSnapshot::from_raw(&input, instrument.id) {
             Ok(raw) => raw,
             Err(error) => {
+                self.observation.interrupt(CounterIssue::ContinuityLost);
                 log::debug!("Skipped invalid CTP snapshot identity: {error:#}");
                 return Ok(true);
             }
@@ -1058,10 +1066,21 @@ impl ActiveMarket<'_> {
         let snapshot = match timed {
             Ok(snapshot) => snapshot,
             Err(error) => {
+                self.observation.interrupt(CounterIssue::ContinuityLost);
                 log::debug!("Skipped invalid CTP snapshot: {error:#}");
                 return Ok(true);
             }
         };
+        if !self.observation.accept_time(snapshot.timestamp, raw.received) {
+            log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
+            return Ok(true);
+        }
+        // Maintain the counter even when the only consumer is Raw or Quote.
+        let observed = self.observation.observe(
+            &snapshot,
+            instrument,
+            self.calendar.map(|calendar| (calendar, self.product.as_str())),
+        );
         let fresh = Duration::from_nanos(
             raw.received
                 .as_u64()
@@ -1114,12 +1133,14 @@ impl ActiveMarket<'_> {
             }
         }
         if self.desired.trade_ticks.is_some() {
-            match trade_ticks.ingest(
-                &snapshot,
-                instrument,
-                self.calendar
-                    .map(|calendar| (calendar, self.product.as_str())),
-            ) {
+            let tick = observed.and_then(|observed| match observed {
+                Some(observed) => trade_ticks.consume(
+                    &snapshot, observed, instrument,
+                    self.calendar.map(|calendar| (calendar, self.product.as_str())),
+                ),
+                None => Ok(None),
+            });
+            match tick {
                 Ok(Some(tick)) => {
                     if !egress.publish(tick.into())? {
                         return Ok(false);
@@ -1128,6 +1149,8 @@ impl ActiveMarket<'_> {
                 Ok(None) => {}
                 Err(error) => log::debug!("Skipped invalid CTP trade tick: {error:#}"),
             }
+        } else if let Err(error) = observed {
+            log::debug!("Skipped invalid CTP counter: {error:#}");
         }
         if !bars.is_empty() {
             if let Some(calendar) = self.calendar {
@@ -1600,12 +1623,40 @@ mod tests {
         format!("{id}-{period}-LAST-EXTERNAL").parse().unwrap()
     }
 
+    #[derive(Default)]
+    struct TestTradeTicks {
+        observation: MarketObservationState,
+        projection: TradeTicks,
+    }
+
+    impl TestTradeTicks {
+        fn request_rebase(&mut self) {
+            self.observation.interrupt(CounterIssue::ContinuityLost);
+            self.projection.request_rebase();
+        }
+
+        fn ingest(
+            &mut self,
+            snapshot: &TimedSnapshot<'_>,
+            instrument: &FuturesContract,
+            calendar: Option<(&ExchangeCalendar, &str)>,
+        ) -> Result<Option<nautilus_model::data::TradeTick>> {
+            if !self.observation.accept_time(snapshot.timestamp, snapshot.raw.received) {
+                return Ok(None);
+            }
+            match self.observation.observe(snapshot, instrument, calendar)? {
+                Some(observed) => self.projection.consume(snapshot, observed, instrument, calendar),
+                None => Ok(None),
+            }
+        }
+    }
+
     #[test]
     fn trade_ticks_publish_only_observed_forward_volume_with_snapshot_time() {
         use nautilus_model::enums::AggressorSide;
 
         let instrument = instrument();
-        let mut stream = TradeTicks::default();
+        let mut stream = TestTradeTicks::default();
         let mut ingest = |clock, millis, volume, price, reconnect| {
             let mut row = trade_snapshot("20261008", "20261008", clock, volume, price);
             row.update_millis = millis;
@@ -1644,9 +1695,31 @@ mod tests {
     }
 
     #[test]
+    fn trade_subscription_does_not_reset_the_market_counter() {
+        use observation::{CounterChange, CounterDelta};
+
+        let instrument = instrument();
+        let mut state = MarketObservationState::default();
+        let mut projection = TradeTicks::default();
+        for (second, volume, subscribed) in [(1, 100, false), (2, 105, false), (3, 108, true), (4, 112, true)] {
+            let row = trade_snapshot("20261008", "20261008", &format!("09:00:{second:02}"), volume, 3079);
+            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            assert!(state.accept_time(snapshot.timestamp, row.received));
+            let observed = state.observe(&snapshot, &instrument, None).unwrap().unwrap();
+            if second == 3 {
+                assert!(matches!(observed.change, CounterChange::Delta(CounterDelta { quantity: 3, .. })));
+            }
+            if subscribed {
+                let result = projection.consume(&snapshot, observed, &instrument, None).unwrap();
+                assert_eq!(result.map(|tick| tick.size), (second == 4).then_some(Quantity::from(4)));
+            }
+        }
+    }
+
+    #[test]
     fn trade_ticks_use_first_and_post_reconnect_rows_as_baselines_without_bar_deadlines() {
         let instrument = instrument();
-        let mut stream = TradeTicks::default();
+        let mut stream = TestTradeTicks::default();
         let mut ingest = |clock, volume, price_valid: bool, reconnect| {
             let mut row = trade_snapshot("20261008", "20261008", clock, volume, 3079);
             if !price_valid {
@@ -1687,7 +1760,7 @@ mod tests {
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
         let calendar = Some((exchange, "RB"));
-        let mut stream = TradeTicks::default();
+        let mut stream = TestTradeTicks::default();
         // The first three reference rows from the 2026-12-01 SimNow night open.
         let make = |time, volume, price, turnover| {
             let mut row = trade_snapshot("20261130", "20261201", time, volume, price);
@@ -1697,7 +1770,7 @@ mod tests {
         let before = make("19:53:17", 0, 3073, 0);
         let auction = make("20:59:00", 7_207, 3071, 221_326_970);
         let continuous = make("21:00:00", 7_267, 3072, 223_169_670);
-        let ingest = |stream: &mut TradeTicks, row: &QuoteSnapshot, calendar| {
+        let ingest = |stream: &mut TestTradeTicks, row: &QuoteSnapshot, calendar| {
             stream
                 .ingest(
                     &TimedSnapshot::new(row, instrument.id).unwrap(),
@@ -1717,13 +1790,13 @@ mod tests {
             ingest(&mut stream, &continuous, calendar).unwrap().size,
             Quantity::from(60)
         );
-        let mut reconnect = TradeTicks::default();
+        let mut reconnect = TestTradeTicks::default();
         assert!(ingest(&mut reconnect, &auction, calendar).is_none());
         assert_eq!(
             ingest(&mut reconnect, &continuous, calendar).unwrap().size,
             Quantity::from(60)
         );
-        let mut no_calendar = TradeTicks::default();
+        let mut no_calendar = TestTradeTicks::default();
         assert!(ingest(&mut no_calendar, &before, None).is_none());
         assert!(ingest(&mut no_calendar, &auction, None).is_none());
     }
@@ -1740,7 +1813,7 @@ mod tests {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
-        let mut stream = TradeTicks::default();
+        let mut stream = TestTradeTicks::default();
         let mut ingest = |action_day, clock, volume, price, turnover: i32| {
             let mut row = trade_snapshot(action_day, "20261009", clock, volume, price);
             row.turnover = Some(turnover.into());

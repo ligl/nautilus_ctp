@@ -1,0 +1,303 @@
+//! Instrument-scoped source time and cumulative counter facts.
+
+use anyhow::{Context, Result, ensure};
+use jiff::civil::Date;
+use nautilus_core::UnixNanos;
+use nautilus_model::instruments::FuturesContract;
+use rust_decimal::Decimal;
+
+use crate::calendar::{ExchangeCalendar, TradingSession};
+
+use super::{TimedSnapshot, sessions::SECOND};
+
+// Retain the previous Bar path's future tolerance provisionally, independent
+// of Bar publication grace, source age and connection timeouts.
+const MAX_FUTURE_SKEW: u64 = 2 * SECOND;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CounterIssue {
+    InvalidVolume,
+    VolumeRegression,
+    InvalidTradingDay,
+    DayRegression,
+    ContinuityLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CounterSample {
+    pub trading_day: Date,
+    pub ts_event: UnixNanos,
+    pub volume: u64,
+    pub turnover: Option<Decimal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CounterDelta {
+    pub previous: CounterSample,
+    pub quantity: u64,
+    pub turnover: Option<Decimal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CounterChange {
+    Baseline { previous_day: Option<CounterSample> },
+    Delta(CounterDelta),
+    Unavailable(CounterIssue),
+    Discontinuous {
+        known_delta: Option<CounterDelta>,
+        reason: CounterIssue,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CounterObservation {
+    pub current: Option<CounterSample>,
+    pub change: CounterChange,
+    pub phase: Option<TradingSession>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum CounterState {
+    #[default]
+    Empty,
+    Anchored(CounterSample),
+    Interrupted {
+        last_trusted: CounterSample,
+        reason: CounterIssue,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct MarketObservationState {
+    watermark: Option<UnixNanos>,
+    counter: CounterState,
+}
+
+impl MarketObservationState {
+    /// Source-time validity is independent of any price or counter field.
+    pub(super) fn accept_time(&mut self, timestamp: UnixNanos, received: UnixNanos) -> bool {
+        if timestamp.as_u64() > received.as_u64().saturating_add(MAX_FUTURE_SKEW)
+            || self.watermark.is_some_and(|previous| timestamp < previous)
+        {
+            return false;
+        }
+        self.watermark = Some(timestamp);
+        true
+    }
+
+    pub(super) fn interrupt(&mut self, reason: CounterIssue) {
+        self.counter = match self.counter {
+            CounterState::Empty => CounterState::Empty,
+            CounterState::Anchored(last_trusted) => CounterState::Interrupted { last_trusted, reason },
+            CounterState::Interrupted { last_trusted, reason: previous } => {
+                // A connection loss cannot erase evidence of a counter/domain error.
+                let reason = if reason == CounterIssue::ContinuityLost { previous } else { reason };
+                CounterState::Interrupted { last_trusted, reason }
+            }
+        };
+    }
+
+    /// Called once for a time-accepted observation, irrespective of consumers.
+    pub(super) fn observe(
+        &mut self,
+        snapshot: &TimedSnapshot<'_>,
+        instrument: &FuturesContract,
+        calendar: Option<(&ExchangeCalendar, &str)>,
+    ) -> Result<Option<CounterObservation>> {
+        let timestamp = snapshot.timestamp;
+        if timestamp < instrument.activation_ns || timestamp > instrument.expiration_ns {
+            self.interrupt(CounterIssue::ContinuityLost);
+            return Ok(None);
+        }
+        let row = snapshot.raw;
+        let domain = (|| -> Result<_> {
+            ensure!(
+                row.trading_day.len() == 8 && row.trading_day.bytes().all(|byte| byte.is_ascii_digit()),
+                "invalid CTP TradingDay"
+            );
+            let day = Date::strptime("%Y%m%d", &row.trading_day).context("invalid CTP TradingDay")?;
+            let phase = match calendar {
+                Some((calendar, product)) => {
+                    // The exact end of a continuous phase has the existing close
+                    // policy; do not treat arbitrary unknown coverage as closed.
+                    let current = calendar.session_at(product, timestamp);
+                    let preceding = if current.as_ref().is_ok_and(|phase| phase.is_some()) {
+                        None
+                    } else {
+                        timestamp.as_u64().checked_sub(1).and_then(|before| {
+                            calendar.session_at(product, before.into()).ok().flatten()
+                                .filter(|phase| phase.is_continuous() && phase.end == timestamp)
+                        })
+                    };
+                    let phase = match preceding {
+                        Some(phase) => Some(phase),
+                        None => current?,
+                    };
+                    ensure!(
+                        phase.is_none_or(|phase| phase.trading_day == day),
+                        "CTP TradingDay {day} conflicts with calendar phase"
+                    );
+                    phase.copied()
+                }
+                None => None,
+            };
+            Ok((day, phase))
+        })();
+        let (day, phase) = match domain {
+            Ok(domain) => domain,
+            Err(error) => {
+                self.interrupt(CounterIssue::InvalidTradingDay);
+                return Err(error);
+            }
+        };
+
+        let (current, change) = self.advance(day, timestamp, row.volume, row.turnover);
+        match change {
+            CounterChange::Unavailable(reason) => {
+                log::debug!("CTP counter unavailable for {}: {reason:?}", instrument.id);
+            }
+            CounterChange::Discontinuous { known_delta, reason } => {
+                log::debug!("CTP counter rebased for {}: {reason:?}, unallocated quantity={:?}",
+                    instrument.id, known_delta.map(|delta| delta.quantity));
+            }
+            _ => {}
+        }
+        Ok(Some(CounterObservation { current, change, phase }))
+    }
+
+    fn advance(
+        &mut self,
+        day: Date,
+        timestamp: UnixNanos,
+        volume: i32,
+        turnover: Option<Decimal>,
+    ) -> (Option<CounterSample>, CounterChange) {
+        let previous = match self.counter {
+            CounterState::Empty => None,
+            CounterState::Anchored(sample) | CounterState::Interrupted { last_trusted: sample, .. } => Some(sample),
+        };
+        let issue = if previous.is_some_and(|sample| day < sample.trading_day) {
+            Some(CounterIssue::DayRegression)
+        } else if volume < 0 {
+            Some(CounterIssue::InvalidVolume)
+        } else if previous.is_some_and(|sample| day == sample.trading_day && (volume as u64) < sample.volume) {
+            Some(CounterIssue::VolumeRegression)
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            self.interrupt(issue);
+            return (None, CounterChange::Unavailable(issue));
+        }
+
+        let volume = volume as u64;
+        let turnover = turnover.filter(|amount| {
+            *amount >= Decimal::ZERO
+                && (volume != 0 || *amount == Decimal::ZERO)
+                && previous.filter(|sample| sample.trading_day == day)
+                    .is_none_or(|sample| sample.turnover.is_none_or(|prior| {
+                        *amount >= prior && (volume != sample.volume || *amount == prior)
+                    }))
+        });
+        // An invalid amount endpoint is missing for the next interval as well.
+        // Quantity still has its own trusted endpoint.
+        let current = CounterSample {
+            trading_day: day,
+            ts_event: timestamp,
+            volume,
+            turnover,
+        };
+        let delta = |previous: CounterSample| {
+            (previous.trading_day == day).then(|| {
+                let quantity = current.volume - previous.volume;
+                let turnover = current.turnover.zip(previous.turnover)
+                    .and_then(|(current, previous)| current.checked_sub(previous))
+                    .filter(|amount| *amount >= Decimal::ZERO && (quantity != 0 || *amount == Decimal::ZERO));
+                CounterDelta { previous, quantity, turnover }
+            })
+        };
+        let change = match self.counter {
+            CounterState::Empty => CounterChange::Baseline { previous_day: None },
+            CounterState::Anchored(previous) => match delta(previous) {
+                Some(delta) => CounterChange::Delta(delta),
+                None => CounterChange::Baseline { previous_day: Some(previous) },
+            },
+            CounterState::Interrupted { last_trusted, reason } => CounterChange::Discontinuous {
+                known_delta: if reason == CounterIssue::ContinuityLost { delta(last_trusted) } else { None },
+                reason,
+            },
+        };
+        self.counter = CounterState::Anchored(current);
+        (Some(current), change)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day() -> Date {
+        "2026-10-08".parse().unwrap()
+    }
+
+    #[test]
+    fn counter_recovery_preserves_high_water_and_does_not_claim_bad_intervals() {
+        let mut state = MarketObservationState::default();
+        let mut advance = |time: u64, volume| state.advance(day(), time.into(), volume, None).1;
+        assert!(matches!(advance(1, 100), CounterChange::Baseline { previous_day: None }));
+        assert!(matches!(advance(2, 105), CounterChange::Delta(CounterDelta { quantity: 5, .. })));
+        assert!(matches!(advance(2, 108), CounterChange::Delta(CounterDelta { quantity: 3, .. })));
+        assert!(matches!(advance(2, 108), CounterChange::Delta(CounterDelta { quantity: 0, .. })));
+        assert_eq!(advance(3, 90), CounterChange::Unavailable(CounterIssue::VolumeRegression));
+        assert_eq!(advance(4, 95), CounterChange::Unavailable(CounterIssue::VolumeRegression));
+        assert_eq!(advance(5, 109), CounterChange::Discontinuous { known_delta: None, reason: CounterIssue::VolumeRegression });
+        assert!(matches!(advance(6, 112), CounterChange::Delta(CounterDelta { quantity: 3, .. })));
+        assert_eq!(advance(7, -1), CounterChange::Unavailable(CounterIssue::InvalidVolume));
+        assert_eq!(advance(8, 120), CounterChange::Discontinuous { known_delta: None, reason: CounterIssue::InvalidVolume });
+        assert!(matches!(advance(9, 122), CounterChange::Delta(CounterDelta { quantity: 2, .. })));
+    }
+
+    #[test]
+    fn disconnect_preserves_known_difference_but_not_continuity() {
+        let mut state = MarketObservationState::default();
+        state.advance(day(), 1.into(), 100, Some(1000.into()));
+        state.interrupt(CounterIssue::ContinuityLost);
+        let (_, change) = state.advance(day(), 2.into(), 110, Some(1100.into()));
+        assert!(matches!(change, CounterChange::Discontinuous {
+            known_delta: Some(CounterDelta { quantity: 10, turnover: Some(amount), .. }),
+            reason: CounterIssue::ContinuityLost,
+        } if amount == Decimal::from(100)));
+        assert!(matches!(state.advance(day(), 3.into(), 112, None).1, CounterChange::Delta(CounterDelta { quantity: 2, .. })));
+        let tomorrow = "2026-10-09".parse().unwrap();
+        assert!(matches!(state.advance(tomorrow, 4.into(), 20, None).1, CounterChange::Baseline { previous_day: Some(_) }));
+        assert_eq!(state.advance(day(), 5.into(), 120, None).1, CounterChange::Unavailable(CounterIssue::DayRegression));
+        assert_eq!(state.advance(tomorrow, 6.into(), 21, None).1, CounterChange::Discontinuous { known_delta: None, reason: CounterIssue::DayRegression });
+    }
+
+    #[test]
+    fn missing_or_regressed_amount_does_not_erase_quantity_or_bridge_amount() {
+        let mut state = MarketObservationState::default();
+        let mut advance = |time: u64, volume, amount: Option<i32>| {
+            state.advance(day(), time.into(), volume, amount.map(Decimal::from))
+        };
+        let (current, _) = advance(1, 0, None);
+        assert_eq!(current.unwrap().turnover, None);
+        assert!(matches!(advance(2, 1, Some(100)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
+        assert!(matches!(advance(3, 2, Some(90)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
+        assert!(matches!(advance(4, 3, None).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
+        assert!(matches!(advance(5, 4, Some(400)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
+        assert!(matches!(advance(6, 4, Some(410)).1, CounterChange::Delta(CounterDelta { quantity: 0, turnover: None, .. })));
+        assert!(matches!(advance(7, 5, Some(500)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
+        assert!(matches!(advance(8, 6, Some(600)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: Some(amount), .. }) if amount == Decimal::from(100)));
+    }
+
+    #[test]
+    fn source_time_rejects_future_and_regression_without_poisoning_watermark() {
+        let mut state = MarketObservationState::default();
+        assert!(state.accept_time(100.into(), 100.into()));
+        assert!(!state.accept_time((MAX_FUTURE_SKEW + 101).into(), 100.into()));
+        assert!(!state.accept_time(99.into(), 100.into()));
+        assert!(state.accept_time(100.into(), 101.into()));
+        assert!(state.accept_time(101.into(), 101.into()));
+    }
+}
