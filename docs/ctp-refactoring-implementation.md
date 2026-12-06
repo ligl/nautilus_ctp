@@ -1345,6 +1345,14 @@ MD 连接/断开回调同步更新同一 handle 有效性；登录前不交付�
 
 新增 Rust SPI 身份回报正反例与静态空身份拒绝测试。现有示例启用执行时必须提供 CTP_INVESTOR_ID/CTP_NATIVE_ACCOUNT_ID；同步迁移既有受控 native 夹具和其运行环境，使用不同的固定 login/investor/funds 值，补此前缺失的 MD/Trader 登录、认证与账户身份回报；不是新增 Python 探针。真实环境必须提供实际身份，不自动填充。此切片保留旧 exchange/账户 issuer/历史归档及恢复映射限制；下一切片统一迁移 provider CTP、显式交易所路由、账户级 Cache 过滤、全账户报告及历史验收，不能仅替换 venue()。不修改 Nautilus Core、ctp2rs 或依赖。在线未编译，未运行夹具、真实柜台或下单；用户本地测试后继续。
 
+### 10.1.36 P1.4b-2 CTP provider 账户、真实市场路由与全账户恢复（实现候选）
+
+用户报告 P1.4b-1 本地 cargo test --locked 通过（test ok，无原始日志）。CtpExecutionClientConfig.exchange 替换为 exchanges: Vec<CtpExchange>，拒绝空/重复路由，routing() 返回标准 Nautilus RoutingConfig；AccountId issuer 必须 CTP，ExecutionClient::venue()、ExecutionMassStatus.venue 及前置状态采用 CTP。真实 InstrumentId.venue、native order/trade identity 的市场部分保持交易所。示例按配置合约的实际市场派生显式命令路由，使用 add_exec_client_with_routing。当前所有交易命令仍拒绝；不因路由配置推定实际市场交易能力。
+
+恢复报告按整个已绑定 InvestorID 的查询范围生成，不依据 exchanges 过滤；取消 instrument venue=account issuer 的错误判定。Cache 活跃订单、在途订单、持仓按 AccountId（不按 provider venue 或路由市场）检查；另拒绝本 client 尚无正确账户绑定的活动委托以及无法确认其他账户归属的国内期货未绑定订单。其他明确账户的业务不纳入本账户覆盖。报告与账户 issuer 一致性明确检查。已知 SHFE 成交/仓位/历史恢复限制仍保留；非 SHFE 不支持的回报导致整批拒绝，非路由市场的合法未成交订单仍必须纳入报告，缺定义则拒绝，不假装完整。SHFE 历史报告外层 venue=CTP，内层真实市场仍 SHFE，不将历史恢复能力扩展到其他市场。同步迁移现有验证夹具的 CTP-RECOVERY 账户标签和历史报告外层 venue；真实旧账户标识/历史/持仓不自动重写，已存在旧 exchange issuer 的持久化数据须在迁移前离线核对并明确迁移或隔离，不得直接用新空账户重启。账户与 client 的唯一真实归属仍需宿主部署保证；本切片不新增全局账户 registry。
+
+新增同账户两交易所订单（含非配置 route 的 SHFE 订单、相同原生 OrderSysID 仍不冲突）、其他账户隔离与跨市场 Cache 覆盖、静态路由拒绝/实际 builder 注册测试。保留已有费用、库存及历史验证。额外合约定义若不在 Cache 仍阻止恢复，后续研究如何用现有公共入口在启动前加载完整账户合约，不修改 Core。P1.4b-2 未实际编译/运行，尚不能宣称 P1 实际验收结束。未改变资金投影算法、结算权限、交易实现或依赖；生产门禁保持关闭。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

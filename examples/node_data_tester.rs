@@ -570,19 +570,28 @@ mod native {
             .transpose()?;
         let mut builder = LiveNodeBuilder::from_config(config)?;
         if let Some(account_id) = account_id {
-            builder = builder.add_exec_client(
+            let mut exchanges = instruments
+                .iter()
+                .map(|id| CtpExchange::try_from(id.venue))
+                .collect::<Result<Vec<_>, _>>()?;
+            exchanges.sort_unstable_by_key(|exchange| exchange.as_str());
+            exchanges.dedup();
+            let execution = CtpExecutionClientConfig {
+                trader,
+                exchanges,
+                account_id,
+                investor_id: setting("CTP_INVESTOR_ID")?,
+                native_account_id: setting("CTP_NATIVE_ACCOUNT_ID")?,
+                connect_timeout: ctp.connect_timeout,
+                settled_trade_fees: read_settled_fees()?,
+                settled_execution_history: read_settled_history()?,
+            };
+            let routing = execution.routing();
+            builder = builder.add_exec_client_with_routing(
                 None,
                 Box::new(CtpExecutionClientFactory),
-                Box::new(CtpExecutionClientConfig {
-                    trader,
-                    exchange: CtpExchange::try_from(id.venue)?,
-                    account_id,
-                    investor_id: setting("CTP_INVESTOR_ID")?,
-                    native_account_id: setting("CTP_NATIVE_ACCOUNT_ID")?,
-                    connect_timeout: ctp.connect_timeout,
-                    settled_trade_fees: read_settled_fees()?,
-                    settled_execution_history: read_settled_history()?,
-                }),
+                Box::new(execution),
+                routing,
             )?;
         }
         let routing = ctp.routing();

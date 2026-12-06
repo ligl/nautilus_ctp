@@ -202,7 +202,7 @@ impl TraderWorker {
                     ExecutionMassStatus::new(
                         self.client_id,
                         self.config.account_id,
-                        self.config.exchange.into(),
+                        self.config.account_id.get_issuer(),
                         now,
                         None,
                     )

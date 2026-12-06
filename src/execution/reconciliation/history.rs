@@ -37,10 +37,10 @@ pub(super) fn read(
 ) -> Result<Archive> {
     let report = &history.report;
     ensure!(
-        venue == Venue::from(CtpExchange::Shfe)
+        venue == Venue::from("CTP")
             && report.venue == venue
             && report.account_id == account,
-        "Settled history is outside the configured SHFE account"
+        "Settled history is outside the configured CTP account"
     );
     ensure!(
         report.reports_complete(),
@@ -124,7 +124,7 @@ pub(super) fn read(
         valid_native_id(native, "OrderSysID")?;
         ensure!(
             order.account_id == account
-                && order.instrument_id.venue == venue
+                && order.instrument_id.venue == Venue::from(CtpExchange::Shfe)
                 && symbol == order.instrument_id.to_string()
                 && trading_date(date)? < day
                 && order.ts_accepted <= order.ts_last
@@ -163,7 +163,7 @@ pub(super) fn read(
         let qty = lots(row.quantity)?;
         ensure!(
             row.account_id == account
-                && row.instrument_id.venue == venue
+                && row.instrument_id.venue == Venue::from(CtpExchange::Shfe)
                 && row.venue_position_id == Some(position_id(account, key)?)
                 && reconstructed.remove(&key) == Some(qty),
             "Historical CTP position is inconsistent with verified fills"

@@ -48,6 +48,10 @@ pub(super) fn build_mass_status(
     settled_fees: &[CtpSettledTradeFee],
     settled_history: Option<&CtpSettledExecutionHistory>,
 ) -> Result<ExecutionMassStatus> {
+    ensure!(
+        venue == Venue::from("CTP") && account.get_issuer() == venue,
+        "CTP mass status must use the provider account identity"
+    );
     ensure_current(&coverage)?;
     let day = ensure_single_trading_day(&coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
@@ -92,7 +96,7 @@ pub(super) fn build_mass_status(
             row.speculative && row.quantity > 0,
             "Invalid CTP trade volume or hedge flag"
         );
-        let instrument = instrument_id(&row.instrument, &row.exchange, account)?;
+        let instrument = instrument_id(&row.instrument, &row.exchange)?;
         ensure!(
             instrument.venue == Venue::from(CtpExchange::Shfe),
             "CTP filled-order recovery is currently validated for SHFE"
@@ -316,33 +320,55 @@ fn reports_match(old: &ExecutionMassStatus, new: &ExecutionMassStatus) -> bool {
     true
 }
 
-pub(super) fn ensure_cache_flat(cache: &Cache, venue: Venue) -> Result<()> {
+/// Unassigned active orders cannot be silently excluded by an account index.
+/// A known different client can own an unassigned order; otherwise a domestic
+/// futures order without an account is ambiguous. A known CTP client with a
+/// different account also requires explicit migration/reconciliation.
+fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -> Result<()> {
+    for order in cache
+        .orders_open_refs(None, None, None, None, None)
+        .into_iter()
+        .chain(cache.orders_inflight_refs(None, None, None, None, None))
+    {
+        let owner = cache.client_id(&order.client_order_id());
+        let bound = order.account_id();
+        ensure!(
+            owner != Some(&client) || bound == Some(account),
+            "Cached CTP order is not bound to the configured account"
+        );
+        let owner_account = owner.and_then(|id| cache.account_id_for_client(id));
+        ensure!(
+            bound.is_some()
+                || owner_account.is_some_and(|id| *id != account)
+                || CtpExchange::try_from(order.instrument_id().venue).is_err(),
+            "Cached domestic futures order has ambiguous account ownership"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_cache_flat(cache: &Cache, account: AccountId, client: ClientId) -> Result<()> {
+    ensure_order_ownership(cache, account, client)?;
     ensure!(
-        cache
-            .orders_open(Some(&venue), None, None, None, None)
-            .is_empty()
-            && cache
-                .orders_inflight(Some(&venue), None, None, None, None)
-                .is_empty()
-            && cache
-                .positions_open(Some(&venue), None, None, None, None)
-                .is_empty(),
+        cache.orders_open_refs(None, None, None, Some(&account), None).is_empty()
+            && cache.orders_inflight_refs(None, None, None, Some(&account), None).is_empty()
+            && cache.positions_open_refs(None, None, None, Some(&account), None).is_empty(),
         "CTP recovery cannot restore cached open execution state without matching persisted history"
     );
     Ok(())
 }
 
 pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
-    let venue = Some(&report.venue);
+    ensure_order_ownership(cache, report.account_id, report.client_id)?;
     let account = Some(&report.account_id);
     let orders = report.order_reports();
     let fills = report.fill_reports();
     let positions = report.position_reports();
 
     for order in cache
-        .orders_open_refs(venue, None, None, account, None)
+        .orders_open_refs(None, None, None, account, None)
         .into_iter()
-        .chain(cache.orders_inflight_refs(venue, None, None, account, None))
+        .chain(cache.orders_inflight_refs(None, None, None, account, None))
     {
         let venue_id = order
             .venue_order_id()
@@ -365,7 +391,7 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
         );
     }
 
-    for position in cache.positions_open_refs(venue, None, None, account, None) {
+    for position in cache.positions_open_refs(None, None, None, account, None) {
         let row = positions
             .get(&position.instrument_id)
             .and_then(|rows| {
@@ -444,16 +470,11 @@ pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
 fn instrument_id(
     symbol: &str,
     exchange: &Result<CtpExchange, UnknownCtpExchange>,
-    account: AccountId,
 ) -> Result<InstrumentId> {
     let venue = Venue::from(
         *exchange
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?,
-    );
-    ensure!(
-        venue == account.get_issuer(),
-        "CTP record falls outside the account route"
     );
     ensure!(
         !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()),
@@ -548,7 +569,7 @@ fn order_report(
     observed: UnixNanos,
     cache: &Cache,
 ) -> Result<OrderStatusReport> {
-    let instrument_id = instrument_id(&row.instrument, &row.exchange, account)?;
+    let instrument_id = instrument_id(&row.instrument, &row.exchange)?;
     let offset = row.offset.context("Unsupported CTP order offset")?;
     let side = row.side.context("Unknown CTP order direction")?;
     ensure!(
@@ -629,7 +650,7 @@ fn position_reports(
     let mut quantities = HashMap::new();
     let mut buckets = Inventory::new();
     for row in coverage.positions.iter().filter(|row| row.has_exposure()) {
-        let id = instrument_id(&row.instrument, &row.exchange, account)?;
+        let id = instrument_id(&row.instrument, &row.exchange)?;
         ensure!(
             id.venue == Venue::from(CtpExchange::Shfe) && row.speculative,
             "Unsupported CTP position route or hedge flag"
@@ -782,7 +803,7 @@ mod tests {
                 commission_cny: Decimal::new(318, 2),
             })
             .collect();
-        (cache, id, AccountId::from("SHFE-TEST"), fees)
+        (cache, id, AccountId::from("CTP-TEST"), fees)
     }
 
     fn carried_open() -> ExecutionCoverage {
@@ -818,7 +839,7 @@ mod tests {
             &cache,
             client,
             account,
-            instrument.venue,
+            Venue::from("CTP"),
             &fees,
             None,
         )
@@ -838,7 +859,7 @@ mod tests {
                 &cache,
                 client,
                 account,
-                instrument.venue,
+                Venue::from("CTP"),
                 &fees,
                 None
             )
@@ -860,7 +881,7 @@ mod tests {
             &cache,
             client,
             account,
-            instrument.venue,
+            Venue::from("CTP"),
             &[],
             Some(&archive),
         )
@@ -875,7 +896,7 @@ mod tests {
             &cache,
             client,
             account,
-            instrument.venue,
+            Venue::from("CTP"),
             &fees,
             Some(&archive),
         )
@@ -906,7 +927,7 @@ mod tests {
             &cache,
             client,
             account,
-            instrument.venue,
+            Venue::from("CTP"),
             &[],
             Some(&flat_archive),
         )
@@ -920,7 +941,7 @@ mod tests {
             &cache,
             client,
             account,
-            instrument.venue,
+            Venue::from("CTP"),
             &[],
             Some(&flat_archive),
         )
@@ -938,12 +959,57 @@ mod tests {
                 &cache,
                 client,
                 account,
-                instrument.venue,
+                Venue::from("CTP"),
                 &fees,
                 Some(&archive)
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn account_cache_checks_include_other_markets_but_not_other_accounts() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            events::{OrderAccepted, OrderEventAny, OrderSubmitted},
+            identifiers::{ClientOrderId, StrategyId, TraderId},
+            orders::{LimitOrder, OrderAny},
+        };
+
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let other = AccountId::from("CTP-OTHER");
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let id: InstrumentId = "m2701.DCE".parse().unwrap();
+        let make_order = |name: &str, account: AccountId| {
+            let order_id = ClientOrderId::new_checked(name).unwrap();
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                trader, strategy, id, order_id, OrderSide::Buy,
+                Quantity::from(1), Price::from("3100"), TimeInForce::Gtc,
+                None, false, false, false, None, None, None, None, None,
+                None, None, None, None, None, None, UUID4::new(), 0.into(),
+            ));
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                trader, strategy, id, order_id, account, UUID4::new(), 0.into(), 0.into(),
+            ))).unwrap();
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader, strategy, id, order_id, VenueOrderId::new_checked(name).unwrap(),
+                account, UUID4::new(), 0.into(), 0.into(), false,
+            ))).unwrap();
+            order
+        };
+        let mut cache = Cache::default();
+        cache.add_order(make_order("OTHER", other), None, Some(ClientId::from("OTHER")), false).unwrap();
+        cache.build_index();
+        assert!(ensure_cache_flat(&cache, account, client).is_ok());
+        let empty = ExecutionMassStatus::new(client, account, Venue::from("CTP"), 0.into(), None);
+        assert!(ensure_cache_covered(&cache, &empty).is_ok());
+        cache.add_order(make_order("OWN", account), None, Some(client), false).unwrap();
+        cache.build_index();
+        assert_eq!(cache.orders_open_refs(None, None, None, Some(&account), None).len(), 1);
+        assert!(ensure_cache_flat(&cache, account, client).is_err());
+        assert!(ensure_cache_covered(&cache, &empty).is_err());
     }
 
     #[test]
@@ -964,7 +1030,7 @@ mod tests {
         #[case] held: i32,
         #[case] failure: &str,
     ) {
-        let (cache, instrument, account, mut fees) = fixture();
+        let (cache, _, account, mut fees) = fixture();
         fees.truncate(fee_count);
         for fee in &mut fees {
             fee.price = fee_price.into();
@@ -977,7 +1043,7 @@ mod tests {
             &cache,
             ClientId::from("CTP"),
             account,
-            instrument.venue,
+            Venue::from("CTP"),
             &fees,
             None,
         )

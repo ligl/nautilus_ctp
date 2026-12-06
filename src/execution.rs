@@ -75,8 +75,14 @@ impl CtpExecutionClient {
             "CTP connect timeout must be positive"
         );
         ensure!(
-            config.account_id.get_issuer() == Venue::from(config.exchange),
-            "The Nautilus account issuer must match the configured CTP exchange"
+            config.account_id.get_issuer() == Venue::from("CTP"),
+            "The Nautilus account issuer must be CTP"
+        );
+        ensure!(!config.exchanges.is_empty(), "CTP execution routes are empty");
+        let mut routes = std::collections::HashSet::new();
+        ensure!(
+            config.exchanges.iter().all(|exchange| routes.insert(*exchange)),
+            "Duplicate CTP execution route"
         );
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
@@ -139,7 +145,7 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn venue(&self) -> Venue {
-        self.config.exchange.into()
+        self.config.account_id.get_issuer()
     }
 
     fn oms_type(&self) -> OmsType {
@@ -227,7 +233,7 @@ impl ExecutionClient for CtpExecutionClient {
         let may_recover_empty = self
             .cache
             .try_borrow()
-            .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.venue()).is_ok());
+            .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.account_id(), self.client_id).is_ok());
         self.empty_recovery_allowed
             .store(may_recover_empty, Ordering::Release);
         *self
@@ -450,19 +456,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty(0, 0, CtpExchange::Dce, true)]
-    #[case::one_unfilled_order(1, 0, CtpExchange::Dce, true)]
-    #[case::duplicate(2, 0, CtpExchange::Dce, false)]
-    #[case::partial_fill(1, 1, CtpExchange::Dce, false)]
-    #[case::other_exchange(1, 0, CtpExchange::Shfe, false)]
+    #[case::empty(0, 0, CtpExchange::Dce, false, true)]
+    #[case::one_unfilled_order(1, 0, CtpExchange::Dce, false, true)]
+    #[case::duplicate(2, 0, CtpExchange::Dce, false, false)]
+    #[case::partial_fill(1, 1, CtpExchange::Dce, false, false)]
+    #[case::missing_other_exchange_definition(1, 0, CtpExchange::Shfe, false, false)]
+    #[case::two_markets_one_account(2, 0, CtpExchange::Dce, true, true)]
     #[tokio::test]
     async fn startup_report_requires_complete_consistent_queries(
         #[case] rows: usize,
         #[case] traded: i32,
         #[case] exchange: CtpExchange,
+        #[case] with_peer: bool,
         #[case] succeeds: bool,
     ) {
-        let account_id = AccountId::from("DCE-TEST");
+        let account_id = AccountId::from("CTP-TEST");
         let mut cache = Cache::default();
         let instrument = parse_future(
             CtpInstrument {
@@ -480,6 +488,23 @@ mod tests {
         )
         .unwrap();
         cache.add_instrument(instrument.into()).unwrap();
+        if with_peer {
+            let peer = parse_future(
+                CtpInstrument {
+                    instrument_id: "rb2701",
+                    exchange_id: "SHFE",
+                    product_id: "rb",
+                    product_class: "1",
+                    open_date: "20260102",
+                    expire_date: "20270115",
+                    volume_multiple: 10,
+                    price_tick: Decimal::ONE,
+                },
+                UnixNanos::default(),
+                UnixNanos::default(),
+            ).unwrap();
+            cache.add_instrument(peer.into()).unwrap();
+        }
         let mut client = CtpExecutionClient::new(
             TraderId::from("TEST-001"),
             ClientId::from("CTP"),
@@ -498,7 +523,7 @@ mod tests {
                     },
                     authentication: None,
                 },
-                exchange: CtpExchange::Dce,
+                exchanges: vec![CtpExchange::Dce],
                 account_id,
                 investor_id: "investor".into(),
                 native_account_id: "funds".into(),
@@ -520,9 +545,9 @@ mod tests {
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
             let reply = requests.recv().await.unwrap();
             let orders = (0..rows)
-                .map(|_| OrderSnapshot {
-                    exchange: Ok(exchange),
-                    instrument: "m2701".into(),
+                .map(|index| OrderSnapshot {
+                    exchange: Ok(if with_peer && index == 1 { CtpExchange::Shfe } else { exchange }),
+                    instrument: if with_peer && index == 1 { "rb2701" } else { "m2701" }.into(),
                     system_id: "123".into(),
                     side: Some(CtpOrderSide::Sell),
                     state: Some(OrderState::Resting),
@@ -559,10 +584,16 @@ mod tests {
         let report = report.unwrap().unwrap();
         assert_eq!(report.account_id, account_id);
         assert_eq!(report.client_id, ClientId::from("CTP"));
-        assert_eq!(report.venue, Venue::from("DCE"));
+        assert_eq!(report.venue, Venue::from("CTP"));
         let orders = report.order_reports();
         assert_eq!(orders.len(), rows);
-        if let Some(order) = orders.values().next() {
+        if with_peer {
+            // SHFE is not a configured command route. It still belongs to
+            // the account and must appear in the complete recovery report.
+            assert!(orders.values().any(|order| order.instrument_id.to_string() == "rb2701.SHFE"));
+            assert!(orders.values().all(|order| order.account_id == account_id));
+        }
+        if let Some(order) = orders.values().find(|order| order.instrument_id.to_string() == "m2701.DCE") {
             assert_eq!(order.venue_order_id.as_str(), "m2701.DCE:20261116:123");
             assert_eq!(order.ts_accepted.as_u64(), 1_794_574_800_000_000_000);
             assert_eq!(order.order_status, OrderStatus::Accepted);

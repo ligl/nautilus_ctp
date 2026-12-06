@@ -83,8 +83,8 @@ impl CtpDataClientConfig {
 #[derive(Clone)]
 pub struct CtpExecutionClientConfig {
     pub trader: CtpTraderConfig,
-    /// Nautilus execution route for this account binding.
-    pub exchange: CtpExchange,
+    /// Explicit command routes; never a filter for native account reconciliation.
+    pub exchanges: Vec<CtpExchange>,
     pub account_id: AccountId,
     /// Native investor identity used for order, trade and position queries.
     pub investor_id: String,
@@ -118,9 +118,27 @@ pub struct CtpSettledTradeFee {
 impl fmt::Debug for CtpExecutionClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CtpExecutionClientConfig")
-            .field("exchange", &self.exchange)
+            .field("exchanges", &self.exchanges)
             .field("connect_timeout", &self.connect_timeout)
             .finish_non_exhaustive()
+    }
+}
+
+impl CtpExecutionClientConfig {
+    /// Explicit Nautilus execution routes for this account.
+    #[must_use]
+    pub fn routing(&self) -> RoutingConfig {
+        let mut venues: Vec<_> = self
+            .exchanges
+            .iter()
+            .map(|exchange| exchange.as_str().to_owned())
+            .collect();
+        venues.sort_unstable();
+        venues.dedup();
+        RoutingConfig {
+            venues: Some(venues),
+            ..Default::default()
+        }
     }
 }
 

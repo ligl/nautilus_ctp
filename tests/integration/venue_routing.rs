@@ -156,8 +156,8 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
             credentials: data.credentials,
             authentication: None,
         },
-        exchange: CtpExchange::Dce,
-        account_id: AccountId::from("DCE-TEST"),
+        exchanges: vec![CtpExchange::Dce, CtpExchange::Shfe],
+        account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(),
         native_account_id: "funds".into(),
         connect_timeout: data.connect_timeout,
@@ -170,7 +170,14 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
     let client = CtpExecutionClientFactory
         .create(trader, "CTP", &config, cache.clone(), clock.clone())
         .unwrap();
-    assert_eq!(client.venue(), Venue::from("DCE"));
+    assert_eq!(client.venue(), Venue::from("CTP"));
+    assert_eq!(config.routing().venues.as_deref().unwrap(), ["DCE", "SHFE"]);
+    let mut duplicate = config.clone();
+    duplicate.exchanges.push(CtpExchange::Dce);
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &duplicate, cache.clone(), clock.clone()).is_err());
+    let mut empty = config.clone();
+    empty.exchanges.clear();
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &empty, cache.clone(), clock.clone()).is_err());
 
     let mut invalid = config.clone();
     invalid.investor_id.clear();
@@ -178,6 +185,20 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
     let mut invalid = config.clone();
     invalid.native_account_id.clear();
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &invalid, cache.clone(), clock.clone()).err().unwrap().to_string().contains("account binding identity"));
+    let routing = config.routing();
+    let mut node = LiveNode::builder(trader, Environment::Sandbox)
+        .unwrap()
+        .add_exec_client_with_routing(
+            None,
+            Box::new(CtpExecutionClientFactory),
+            Box::new(config.clone()),
+            routing,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.dispose();
+
     config.account_id = AccountId::from("SHFE-TEST");
     let result = CtpExecutionClientFactory.create(trader, "CTP", &config, cache, clock);
     assert!(result.err().unwrap().to_string().contains("account issuer"));

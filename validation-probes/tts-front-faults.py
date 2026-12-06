@@ -166,7 +166,7 @@ async def run(args):
     subscription_timeout = args.fault == "md-subscription-timeout"
     env["CTP_TEST_OBSERVE_SECS"] = "24" if peer else "18" if holding else "12"
     if not args.fault.startswith("md"):
-        env["CTP_TEST_ACCOUNT_ID"] = "SHFE-RECOVERY"
+        env["CTP_TEST_ACCOUNT_ID"] = "CTP-RECOVERY"
     during_query = args.fault.startswith("trader-query")
     if during_query:
         env["CTP_TEST_RECONCILE"] = "1"
@@ -311,7 +311,7 @@ def overnight_history(instrument, account, with_fee):
     return {
         "for_trading_day": "20261202",
         "report": {
-            "client_id": "CTP", "account_id": account, "venue": "SHFE",
+            "client_id": "CTP", "account_id": account, "venue": "CTP",
             "report_id": str(uuid4()), "ts_init": filled,
             "order_reports": {order_id: order},
             "fill_reports": {order_id: [fill]},
@@ -371,7 +371,7 @@ async def run_trader_fixture(args):
             CTP_PASSWORD="fixture",
             CTP_APP_ID="fixture",
             CTP_AUTH_CODE="fixture",
-            CTP_TEST_ACCOUNT_ID="SHFE-RECOVERY",
+            CTP_TEST_ACCOUNT_ID="CTP-RECOVERY",
             CTP_TEST_RECONCILE="1",
             CTP_TEST_OBSERVE_SECS="11",
             CTP_FIXTURE_DISCONNECT_FILE=str(trigger),
@@ -496,7 +496,7 @@ def run_shutdown_loop(args):
     env.update(
         CTP_MD_FRONT=front["md_front"],
         CTP_TRADER_FRONT=front["trader_front"],
-        CTP_TEST_ACCOUNT_ID="SHFE-RECOVERY",
+        CTP_TEST_ACCOUNT_ID="CTP-RECOVERY",
     )
     for run in range(1, args.repeats + 1):
         path = args.log.with_name(f"{args.log.stem}-{run}{args.log.suffix}")
