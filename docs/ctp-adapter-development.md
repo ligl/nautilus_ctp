@@ -24,7 +24,7 @@
 | **模块和公共 API** | 用官方客户端、工厂和配置命名，按需落在 `data.rs`、`execution.rs`、`factories.rs`、`config.rs`。CTP SDK、SPI、查询和连接状态放在内部协议模块。公共 API 只暴露构建、接入和外部调用所需的类型，优先采用 Nautilus 模型。模块按生命周期和状态所有权拆分，验证工具调用生产接口。 |
 | **运行时和状态** | 由宿主 `LiveNode` 管理应用生命周期。Adapter 复用 Nautilus 的时钟、DST、任务组、事件发送和只读缓存视图。同步 trait 方法将异步工作交给共享运行时，原生回调只复制字段并交接控制权。关闭和重连按会话代次取消与排空。Nautilus 引擎维护其标准领域状态；Adapter 维护 SDK、协议以及 Nautilus 无法完整表达的 CTP 权威事实和领域状态，避免重复拥有同一事实。 |
 | **配置、错误和日志** | 使用类型化客户端配置和 Nautilus `SecretString`。可恢复或需分类的协议失败用类型化错误，编排入口可用 `anyhow::Result` 补充上下文。外部数据使用可失败的解析和校验。日志复用宿主的 `log`，连接、恢复和对账摘要用 INFO，逐消息细节用 DEBUG。凭据及柜台敏感字段在诊断边界脱敏，错误由所属边界报告。 |
-| **SDK 和 FFI** | 生产 crate 仅在 `src/ctp_api/` 直接使用 ctp2rs 和原始 CTP SDK。其他模块通过 `crate::ctp_api` 的自有 Rust 请求、回报和错误类型交互。SDK 版本差异、原生句柄、SPI 和借用生命周期归封装层，目录内管理资源释放与回调注销。SDK 相关 FFI 按上游 Rust 规范审查。[CTP API 封装边界](ctp-rust-adapter-design.md#ctp-api-封装边界) |
+| **SDK 和 FFI** | 生产 crate 仅在 `src/ctp_api/` 使用 ctp2rs 的公开 Rust API，按实际 SDK 版本及部署配置调用。ctp2rs 负责绑定生成、FFI 与 SDK 加载实现；本项目不重复管理头文件、检查虚表/符号、构建 ABI 校验器或 SDKManager。其他模块通过私有原生层的 Rust 请求、回报和错误类型交互。Adapter 负责自身 API/SPI/flow 的生命周期、会话身份、事件交付和真实 CTP 业务语义；已证版本特定生命周期缺陷按最小必要措施处理，优先向上游报告，不扩展为通用 SDK 管理。 |
 | **验证和交付** | 普通测试离线运行，实收样本放在 `test_data/` 并注明来源。使用 `rstest`、公开客户端集成测试和 Nautilus 确定性入口。按能力补 `DataTester`、`ExecTester` 和受控柜台验收。公开 API、配置、例子和能力说明随实现更新。 |
 
 ## 时间、事件与正确性（已确认）
