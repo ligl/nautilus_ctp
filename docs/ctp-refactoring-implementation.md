@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1 生产优先 SDK 与正式柜台交付契约重设计。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1 正式柜台 SDK、配置、Factory 与认证契约复审。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -146,6 +146,23 @@ ExecutionClient::venue()=CTP，AccountId 稳定绑定真实资金账户，删除
 - 超时与限流：依 §9.1 区分职责；仅暴露具有部署差异的必要配置。默认保守、已验收范围明确，不预设额外 enable bool 组合。当前读执行能力与未来已验收报单能力必须显式隔离；不以 production_mode 直接控制安全放行。
 
 Factory 只做类型检查、构造、配置校验与真实依赖注入，复用 Nautilus DataClientFactory/ExecutionClientFactory、CacheView、Clock、ExecutionClientCore 等公共机制；不负责登录、查询、恢复或长期持有会话。锁定 Factory 不接收实际 RoutingConfig，宿主 builder 单独设置路由，因此不能声称 Factory 已验证路由一致性。以合约集合/明确能力集合派生 routing()（或等价调用方式），不维护第二份互相冲突的配置；宿主集成需使用同一来源注册，实际命令入口核验账户与市场。显式覆盖/default/多真实账户同 venue 规则按 §7，错误路由不得靠猜测纠正。Factory name/config_type 与唯一具体类型相符。现有兼容 smoke 和真实 LiveNode 用例必须更新。
+
+### 4.1.1 正式柜台的最小配置与接入职责（2026-12-06 复审）
+
+现有 [config.rs](../src/config.rs)、[factories.rs](../src/factories.rs)、[credential.rs](../src/common/credential.rs)、[md.rs](../src/ctp_api/md.rs) 和 [trader.rs](../src/ctp_api/trader.rs) 显示：CtpFronts 强制同时给 MD/Trader 动态库与地址；行情 connect 无条件通过 query_instruments 新建 Trader 并使用行情配置内同一 credentials；Factory 接受两个 DataConfig 具体类型而 config_type 只声明一个；DataClient venue 随合约数变化，ExecutionClient venue 仍取单一 exchange。上述是现状缺陷/限制，不是目标兼容要求。
+
+目标配置仅按真实独立会话和业务职责组织，以下表达字段归属，不冻结额外公共包装类型或序列化格式：
+
+| 配置职责 | 必须明确的事实 | 不应携带 |
+|---|---|---|
+| MD 接入 | MD 动态库、前置、SDK 模式、实际 MD 登录凭据/柜台要求的登录参数 | 强制 Trader 库、交易权限、结算历史 |
+| Trader 接入 | Trader 动态库、前置、SDK 模式、独立登录凭据及认证/适用终端信息 | 行情订阅集合、Bar 状态 |
+| DataClient | 唯一 instrument_ids、MD 接入、必要 Calendar；只有需要通过 Trader 获取定义时才提供明确的 Trader bootstrap 接入 | 强制长期 Trader 或默认使用 MD 凭据登录 Trader |
+| ExecutionClient | Trader 接入、Nautilus AccountId、真实账户绑定（Broker/Investor/资金 AccountID 与币种，按已验收身份范围）、明确命令能力/路由与必要持久化路径 | 单一 exchange 作为账户身份，运行期 settled_trade_fees/history 静态注入 |
+
+允许 MD/Trader 复用相同接入配置中的实际凭据或模式值，但不得由一个字段推断另一个身份。一个 MD-only Client 不要求具备交易权限；一个 ExecutionClient 不因配置形状要求加载 MD SDK。合约定义可采用宿主已具备且可验证的定义或已验收的预加载输入；缺必需定义且有明确 Trader bootstrap 时才建立临时会话，完成查询后关闭。缺定义又无可用获取路径则明确失败，不从行情价格猜合约属性，不让 metadata 查询阻断不相关的已具备定义路径。通过 CacheView/真实定义的公开访问与合法交付核验上游 startup 边界（V1d）；不得直接写 Core Cache，也不得等待只能在后续 Core loop 应用的消息。执行恢复定义覆盖独立于行情订阅范围。是否需要新定义来源类型由 P1/P4 实际调用流程决定，不预先创建通用 provider registry。
+
+Factory 使用唯一配置类型、统一构造流程和真实公开依赖注入；只进行静态可校验项（必需字段、已支持市场/合约、账户绑定格式、路径配置、能力及路由派生），不在 create 登录/认证/查询或打开原生会话。不能在本地构造阶段宣称真实账户、动态库 ABI 或远端能力已验证。MD/Trader session owner 在真正 connect 时才执行原生检查与登录；只读临时 bootstrap 与执行 owner 若涉及同一真实账户/柜台共享限额，按实测约束避免冲突，不创建全局会话池。明确参数验证与远端证据的区别。
 
 ### 4.2 生命周期与配置边界验收
 
@@ -708,6 +725,17 @@ SDK SPI 只做有界 owned 复制与交付，单一 owner 处理领域语义。�
 
 当前 TraderSession::open 使用临时 flow 路径及 THOST_TERT_QUICK 私有/公有流订阅；不同 SDK 的 subscribe_private_topic ABI 不同。QUICK 不能作为历史回放覆盖证明，TempDir 也不提供跨进程流恢复持久性。不能直接切换 RESUME/RESTART 就宣称恢复正确：需验证每个 SDK/profile 的流模式、版本、回放边界、重复及漏回报、业务日与 flow 文件语义。若采用持久 flow，路径须按实际接入身份隔离、权限受控、避免并行写者；flow 是 SDK 协议游标数据，不是 §8.4 durable intent store。优先以完整权威查询、可核验私有流/历史证据建立收敛；根据实证选择最小 flow 策略。启动/在线恢复期间新私有回报不丢弃，未知覆盖阻断执行。保持 MD 与 Trader 独立连接/任务所有权。官方 TaskGroup/DST/backoff、ExecutionEventEmitter、标准 data/event sender 优先，按实际签名复用；不创建新的通用 runtime。
 
+### 9.3.1 正式柜台认证、身份与交易准入（2026-12-06 复审）
+
+依据锁定 ctp2rs 所附原厂 [Trader API 6.7.13 头文件](https://github.com/pseudocodes/ctp2rs/blob/2bad971d48d30ee5923f75e82f39dd58b8fe0af9/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h) 及 [Struct 定义](https://github.com/pseudocodes/ctp2rs/blob/2bad971d48d30ee5923f75e82f39dd58b8fe0af9/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h)：ReqAuthenticate 含 BrokerID/UserID/UserProductInfo/AuthCode/AppID，响应含身份及 App 信息；ReqUserLogin 另有产品信息、协议、终端地址、动态密码等字段。RegisterUserSystemInfo 明确为中继服务器多连接模式，认证后登录前；SubmitUserSystemInfo 为中继服务器操作员登录模式，操作员登录后上报。不因“穿透式监管”一词就给所有直连客户端强制调用中继接口，也不得伪造终端信息。生产首版以真实直连客户端为主，具体期货公司要求的终端采集组件、产品标识、认证与登录参数依其正式接入资料核实；若必须支持未实现的模式，则该部署不可就绪。没有真实证据时不声称免认证适用于实盘。
+
+现有 trader.rs::Callbacks 忽略认证 response payload；Login 只保留 TradingDay；session_valid 初始 true；账户快照丢弃 BrokerID/AccountID/交易日；查询直接用 credentials.user_id 填 InvestorID。MD login 亦需回查正确会话身份。目标最小契约：
+- SDK/ABI 已验证后创建唯一会话，注册 SPI/前置与流模式再 Init；等待本代连接事件。需要认证的 Trader 必须先取得本代、对应 request_id、无错误、终止且身份/应用字段匹配的认证回报，再按部署契约完成确实需要的终端步骤。未成功不得登录；无认证仅限明确获准的配置，不在认证失败后降级。
+- 登录成功必须保留并核验响应中真实 BrokerID/UserID、合法 TradingDay、Trader FrontID/SessionID/MaxOrderRef 等原生会话事实；不由本地 wall clock 或旧会话猜业务日，不把 MaxOrderRef 当跨账户全局 ID。认证/登录缺 payload、错误身份、迟到旧代、断开、回调丢失均不得建立有效会话。MD 只保留其实际响应及业务所需字段；无需将 Trader 特有身份强加给 MD。
+- UserID 是登录身份，InvestorID 是交易查询主体，AccountID 是资金账号；Nautilus AccountId 是稳定宿主标识。首版只支持明确的一对一账户绑定，值可相同但必须由部署资料及查询回报证实；请求根据 InvestorID 等实际字段填充，回包按真实身份/交易日/币种核验，不以相同字符串推导权限。全账户覆盖与账户绑定按 §7。
+- Trader 连接/登录只建立会话，不代表结算完成或可交易。原厂头文件提供 ReqSettlementInfoConfirm；先查询本业务日适用的实际结算确认状态，按期货公司要求和用户已授权策略处理确认，不能将只读启动变成自动确认结算的写操作；缺确认/权限/账户风险/恢复证据时保持只读或拒绝执行。不将 TTS 模拟结算行为当正式柜台授权。明确结算确认日期/编号等真实证据及跨日重新核验规则，具体是否需确认与步骤由柜台正式资料冻结。
+- 不把所有上述事实包装成新的公共通用 FSM。原生 session owner 保存必要登录事实，账户 owner 保存独立交易准入事实；复用 Nautilus 生命周期、已有回调关联和错误处理。原生 connected、logged-in、account bound、settlement allowed、reconciled/可发送是不同谓词，不是一个初始 true 的 bool。超时/失败不产生成功事实。
+
 ### 9.4 SDK 构建、诊断与独立验收
 
 **2026-12-06 生产优先重设计（替换旧按测试环境命名的根包 feature 契约，尚未实施）**。项目交付对象是期货公司正式 CTP 柜台，不是 TTS 或 SimNow 的专用 Adapter。测试环境只能提供限定证据，不得决定生产架构。当前根包默认无 SDK，ctp-tts/ctp-simnow 将供应方、ABI 与柜台环境混为一体；已有原厂6.7.13绑定候选并非已验收的正式柜台能力。此为 P1 前置设计缺陷，生产门禁继续关闭。
@@ -1154,6 +1182,12 @@ D1_OFFLINE=1 bash validation-probes/run-d1-local.sh
 ### 10.1.24 正式生产接入契约缺失的修正（设计，尚未实施）
 
 用户明确要求重新设计现有 SDK feature / 正式环境交付契约。重新审查根 Cargo.toml、lib.rs、ctp_api、config 与锁定 ctp2rs 真实源码，确定 §9.4 目标构建与运行边界。之前将 SimNow 原厂复验视作最终环境证据不足以证明正式生产接入。先完成原厂 SDK 默认路径、ABI 防误配及生产/测评配置契约的设计冻结，再进入 P1 编码；新增正式柜台接入和认证证据要求。未取得期货公司实际 SDK 包、正式前置及授权资料，不声称现有6.7.13可直接用于任何正式柜台，不要求提供密码到聊天或仓库。本轮只修订设计，不改 Cargo、lib.rs、生产实现或锁定依赖，不做真实柜台操作。§10.1.1–10.1.23 的旧 feature 名及命令仅用于旧基线，不作为目标生产交付说明。
+
+### 10.1.25 生产 SDK、Config、Factory 与登录契约复审（静态裁定）
+
+基线 e393d5ff2bb4dabffd3553b81f71f4ac4c30e3b7。已读取实际 config/factories/data/execution/ctp_api/credential 及锁定原厂6.7.13头文件，确定 §4.1.1、§9.3.1 的职责修正。另发现原生构造当前只 canonicalize 并校验文件存在，随后以 catch_unwind 包裹 Builder，再取出 dynlib 进程保留；这既不检查构建 ABI，也不能拦截 native crash。版本与库匹配须在创建虚表 API 之前进行，不能在 keep_sdk_loaded 取走 api.dynlib 后再调用依赖其 handle 的 get_api_version。不得为此卸载仍可能运行的 native code；保持单一 ABI 选择、经证实的库生命周期和 §9.2 关闭契约。§9.4 仍要求明确头文件来源、编译与运行一致性。
+
+下一步只在设计冻结前补齐实际原厂构建/认证资料与最小 SDK 预检方案：优先复用 ctp2rs 公开符号和现有 libloading，核验默认头文件、实际编译输入及运行库，不新增 SDK manager；若依赖 build.rs 的环境变量覆盖/fallback 或 feature 合并使严格约束不可由根 crate 单独保证，必须明确支持的可复现构建入口与剩余边界，不宣称普通 build.rs 能替依赖先行校验。原有 D1 无 SDK 实测不重复；尚未取得真实期货公司提供的 SDK/接入说明，认证/结算/正式账户验证均未执行。没有修改生产代码、依赖或访问柜台。P1 编码继续受 D1 门禁约束。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
