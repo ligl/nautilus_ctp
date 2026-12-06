@@ -15,7 +15,7 @@ use rust_decimal::Decimal;
 use crate::calendar::{ExchangeCalendar, TradingPhase};
 
 use super::{
-    TimedSnapshot,
+    TimedSnapshot, validated_price,
     observation::{CounterChange, CounterObservation},
     sessions::{MINUTE, SECOND, Session, TradingDay},
 };
@@ -309,17 +309,12 @@ impl BarObservations {
             Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
             None => Activity::Rebase,
         };
-        let checked_price = |value: Option<Decimal>| {
-            let tick = instrument.price_increment.as_decimal();
-            value.filter(|price| *price > Decimal::ZERO && *price % tick == Decimal::ZERO)
-                .and_then(|price| Price::from_decimal_dp(price, instrument.price_precision).ok())
-        };
         let day_extrema = (|| {
             if observed.current?.volume == 0 || matches!(activity, Activity::Rebase) {
                 return None;
             }
-            let low = checked_price(row.day_low)?;
-            let high = checked_price(row.day_high)?;
+            let low = validated_price(row.day_low, instrument)?;
+            let high = validated_price(row.day_high, instrument)?;
             let last_price = match activity {
                 Activity::Trade { price, .. } => price,
                 _ => snapshot.trade_price(instrument)?,

@@ -469,6 +469,17 @@ impl CtpDataClient {
     }
 
     fn set_trade_subscription(&self, ids: &[InstrumentId], subscribe: bool) -> Result<()> {
+        // No calendar is an explicit compatibility mode. A supplied calendar
+        // with no corresponding exchange is unknown coverage, not that mode.
+        if subscribe && let Some(calendar) = &self.config.calendar {
+            for id in ids {
+                let exchange = CtpExchange::try_from(id.venue)?;
+                ensure!(
+                    calendar.exchange(exchange).is_some(),
+                    "CTP trade calendar has no {exchange} data for {id}"
+                );
+            }
+        }
         self.change_subscriptions(ids, |requests| requests.set_trades(subscribe))
     }
 
@@ -1452,13 +1463,19 @@ impl<'a> TimedSnapshot<'a> {
     }
 
     fn trade_price(&self, instrument: &FuturesContract) -> Option<Price> {
-        let price = self.raw.last_price?;
-        let tick = instrument.price_increment.as_decimal();
-        if price <= Decimal::ZERO || price % tick != Decimal::ZERO {
-            return None;
-        }
-        Price::from_decimal_dp(price, instrument.price_precision).ok()
+        validated_price(self.raw.last_price, instrument)
     }
+}
+
+/// Common positive, on-grid CTP futures price contract. Missing and invalid
+/// prices remain unavailable, independent of the consumer of this field.
+fn validated_price(value: Option<Decimal>, instrument: &FuturesContract) -> Option<Price> {
+    let price = value?;
+    let tick = instrument.price_increment.as_decimal();
+    if price <= Decimal::ZERO || tick <= Decimal::ZERO || price.checked_rem(tick)? != Decimal::ZERO {
+        return None;
+    }
+    Price::from_decimal_dp(price, instrument.price_precision).ok()
 }
 
 #[cfg(test)]
@@ -3325,7 +3342,6 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let recovery = frame(&mut market, raw("09:00:09", 130, now));
         assert!(matches!(recovery.as_slice(), [Data::Custom(_), Data::Quote(_), Data::BookDeltas(_)]));
         assert_eq!(trades(&frame(&mut market, raw("09:00:10", 132, now))), vec![Quantity::from(2)]);
-        drop(frame);
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
@@ -3458,6 +3474,63 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(requests.native_instance, None);
         requests.set_quotes(true).unwrap();
         assert_ne!(requests.native_instance, native);
+    }
+
+    #[test]
+    fn common_price_contract_rejects_missing_nonpositive_and_off_grid_prices() {
+        let mut instrument = instrument();
+        assert!(validated_price(None, &instrument).is_none());
+        assert!(validated_price(Some(Decimal::ZERO), &instrument).is_none());
+        assert!(validated_price(Some(Decimal::from(-1)), &instrument).is_none());
+        assert!(validated_price(Some(Decimal::new(31005, 1)), &instrument).is_none());
+        assert_eq!(
+            validated_price(Some(Decimal::from(3100)), &instrument),
+            Some(Price::from("3100"))
+        );
+        instrument.price_increment = Price::from("0");
+        assert!(validated_price(Some(Decimal::from(3100)), &instrument).is_none());
+    }
+
+    #[test]
+    fn partial_calendar_does_not_silently_enable_unverified_trade_subscriptions() {
+        use nautilus_common::clock::VirtualClock;
+
+        let id = instrument().id;
+        let other: InstrumentId = "m2701.DCE".parse().unwrap();
+        let config = CtpDataClientConfig {
+            front: crate::config::CtpFrontConfig {
+                library: "unused".into(),
+                address: "tcp://127.0.0.1:1".into(),
+                production_mode: false,
+            },
+            credentials: crate::config::CtpCredentials {
+                broker_id: "test".into(),
+                user_id: "test".into(),
+                password: "test".into(),
+            },
+            instrument_query: None,
+            instrument_ids: vec![id, other],
+            connect_timeout: Duration::from_secs(1),
+            market_data_mode: CtpMarketDataMode::Live,
+            calendar: Some(Arc::new(test_calendar())),
+        };
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = CacheView::new(Rc::new(RefCell::new(nautilus_common::cache::Cache::default())));
+        let mut client = CtpDataClient::new(ClientId::from("CTP"), cache, config, clock).unwrap();
+        let (commands, receiver) = watch::channel(Some(SubscriptionSet::new()));
+        client.commands = Some(commands);
+        assert!(client.set_trade_subscription(&[id, other], true).is_err());
+        assert!(receiver.borrow().as_ref().unwrap().is_empty());
+
+        client.set_subscription(&[other], true).unwrap();
+        client.set_trade_subscription(&[id], true).unwrap();
+        assert!(receiver.borrow().as_ref().unwrap()[&id].trade_ticks.is_some());
+        assert!(receiver.borrow().as_ref().unwrap()[&other].quotes.is_some());
+        assert!(receiver.borrow().as_ref().unwrap()[&other].trade_ticks.is_none());
+
+        client.config.calendar = None;
+        client.set_trade_subscription(&[other], true).unwrap();
+        assert!(receiver.borrow().as_ref().unwrap()[&other].trade_ticks.is_some());
     }
 
     #[test]

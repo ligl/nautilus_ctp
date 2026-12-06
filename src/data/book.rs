@@ -5,13 +5,12 @@ use nautilus_model::{
     data::{BookOrder, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick},
     enums::{BookAction, OrderSide, RecordFlag},
     instruments::FuturesContract,
-    types::{Price, Quantity},
+    types::Quantity,
 };
-use rust_decimal::Decimal;
 
 use crate::market_data::CTP_BOOK_LEVELS;
 
-use super::{BookLevel, TimedSnapshot};
+use super::{BookLevel, TimedSnapshot, validated_price};
 
 #[derive(Default)]
 pub(super) struct BookSnapshots {
@@ -185,8 +184,6 @@ fn side(
     side: OrderSide,
     instrument: &FuturesContract,
 ) -> Result<[Option<BookOrder>; CTP_BOOK_LEVELS]> {
-    let tick = instrument.price_increment.as_decimal();
-    ensure!(tick > Decimal::ZERO, "Invalid CTP price increment");
     let mut orders = [None; CTP_BOOK_LEVELS];
     let mut previous = None;
     let mut empty = false;
@@ -197,8 +194,8 @@ fn side(
             continue;
         }
         ensure!(!empty, "Nonempty CTP book level after an empty level");
-        let price = level.price.ok_or_else(|| anyhow::anyhow!("Missing price for positive CTP book size"))?;
-        ensure!(price > Decimal::ZERO && price % tick == Decimal::ZERO, "Invalid CTP book price");
+        let price = validated_price(level.price, instrument)
+            .ok_or_else(|| anyhow::anyhow!("Invalid CTP book price for positive size"))?;
         ensure!(
             previous.is_none_or(|last| if side == OrderSide::Buy {
                 last > price
@@ -209,7 +206,7 @@ fn side(
         );
         *order = Some(BookOrder::new(
             side,
-            Price::from_decimal_dp(price, instrument.price_precision)?,
+            price,
             Quantity::from_decimal_dp(level.volume.into(), instrument.size_precision)?,
             0,
         ));
