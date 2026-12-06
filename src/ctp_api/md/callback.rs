@@ -25,12 +25,12 @@ pub(super) struct Callbacks {
 impl MdSpi for Callbacks {
     fn on_front_connected(&mut self) {
         self.events.front_connected();
-        self.events.emit(Event::Md(MdEvent::Connected));
+        self.events.emit(Event::Connected);
     }
 
     fn on_front_disconnected(&mut self, reason: i32) {
         self.events.front_disconnected();
-        self.events.emit(Event::Md(MdEvent::Disconnected(reason)));
+        self.events.emit(Event::Disconnected(reason));
     }
 
     fn on_rsp_user_login(

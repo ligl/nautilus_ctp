@@ -998,8 +998,6 @@ async fn run_md_session(
                     *remaining = remaining.saturating_sub(1);
                 }
                 match event? {
-                    Some(MdEvent::Connected | MdEvent::LoggedIn) => anyhow::bail!("CTP MD front changed"),
-                    Some(MdEvent::Disconnected(reason)) => anyhow::bail!("CTP MD front disconnected ({reason})"),
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
                         let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
                         if !subscribe || error_id != 0 {

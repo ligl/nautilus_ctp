@@ -10,13 +10,8 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
         events: sink,
         capture_raw: Arc::new(RwLock::new(BTreeMap::new())),
     };
-    let pending = PendingLogin {
-        request_id: 1,
-        broker_id: "9999".into(),
-        user_id: "test".into(),
-    };
     callbacks.on_front_connected();
-    assert!(matches!(events.next().await.unwrap(), Event::Md(MdEvent::Connected)));
+    assert!(matches!(events.next().await.unwrap(), Event::Connected));
     let mut row = CThostFtdcRspUserLoginField::default();
     put(&mut row.BrokerID, "9999", "BrokerID").unwrap();
     put(&mut row.UserID, "test", "UserID").unwrap();
@@ -25,24 +20,28 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     let Event::Login(response, login) = events.next().await.unwrap() else {
         panic!("Expected owned MD login reply");
     };
-    assert!(pending.matches(response));
-    assert!(!pending.matches(Response { request_id: 2, ..response }));
+    let mut login = login.unwrap();
+    fn validate(response: Response, login: Option<&MdLogin>) -> Result<bool> {
+        validate_login_reply(response, login, "9999", "test")
+    }
+    assert!(validate(response, Some(&login)).unwrap());
+    assert!(!validate(Response { request_id: 2, ..response }, Some(&login)).unwrap());
     assert_eq!(
-        pending.matches(Response { request_id: 0, ..response }),
+        validate(Response { request_id: 0, ..response }, Some(&login)).unwrap(),
         cfg!(feature = "ctp-v6_7_13")
     );
-    let mut login = pending.complete(response, login).unwrap().unwrap();
+    assert!(!validate(Response { last: false, ..response }, Some(&login)).unwrap());
     assert_eq!(login.trading_day, "20261207");
     assert!(!validity.is_valid());
     login.trading_day.clear();
-    pending.validate(&login).unwrap();
+    assert!(validate(response, Some(&login)).unwrap());
     login.trading_day = "20260230".into();
-    assert!(pending.validate(&login).is_err());
+    assert!(validate(response, Some(&login)).is_err());
     login.trading_day.clear();
     login.broker_id = "wrong".into();
-    assert!(pending.validate(&login).is_err());
-    assert!(pending.complete(response, None).is_err());
-    assert!(pending.complete(Response { error_id: 7, ..response }, None).is_err());
+    assert!(validate(response, Some(&login)).is_err());
+    assert!(validate(response, None).is_err());
+    assert!(validate(Response { error_id: 7, ..response }, None).is_err());
 
     callbacks.on_front_disconnected(4097);
     assert!(validity.confirm_login().is_err());
@@ -85,38 +84,44 @@ fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
 
 #[test]
 fn subscription_reply_resolves_terminal_row_without_symbol() {
-    let mut pending = Some(PendingSubscription::new("rb2701", true, Duration::from_secs(1)));
+    let mut state = MdSubscriptions::default();
+    state.set_desired("rb2701", true);
+    begin_subscription(&mut state);
     let row = Response { request_id: 0, error_id: 0, last: false };
-    assert!(PendingSubscription::acknowledge(&mut pending, true, row, Some("rb2701"))
+    assert!(state.acknowledge(true, row, Some("rb2701"))
         .unwrap().is_none());
-    assert!(pending.is_some());
+    assert!(state.pending.is_some());
     let final_row = Response { last: true, ..row };
-    let event = PendingSubscription::acknowledge(&mut pending, true, final_row, None).unwrap();
+    let event = state.acknowledge(true, final_row, None).unwrap();
     assert!(matches!(event, Some(MdEvent::SubscriptionAck { subscribe: true, error_id: 0, symbol }) if symbol == "rb2701"));
-    assert!(pending.is_none());
-    assert!(PendingSubscription::acknowledge(&mut pending, true, final_row, None).is_err());
+    assert!(state.pending.is_none());
+    assert!(state.acknowledge(true, final_row, None).is_err());
 }
 
 #[test]
 fn subscription_reply_must_match_direction_and_symbol() {
-    let mut pending = Some(PendingSubscription::new("rb2701", true, Duration::from_secs(1)));
+    let mut state = MdSubscriptions::default();
+    state.set_desired("rb2701", true);
+    begin_subscription(&mut state);
     let row = Response { request_id: 0, error_id: 0, last: false };
-    assert!(PendingSubscription::acknowledge(&mut pending, false, row, Some("rb2701")).is_err());
-    assert!(PendingSubscription::acknowledge(&mut pending, true, row, Some("cu2701")).is_err());
-    assert!(pending.is_some());
+    assert!(state.acknowledge(false, row, Some("rb2701")).is_err());
+    assert!(state.acknowledge(true, row, Some("cu2701")).is_err());
+    assert!(state.pending.is_some());
 }
 
 #[test]
 fn subscription_error_does_not_finish_request_before_terminal_reply() {
-    let mut pending = Some(PendingSubscription::new("rb2701", true, Duration::from_secs(1)));
+    let mut state = MdSubscriptions::default();
+    state.set_desired("rb2701", true);
+    begin_subscription(&mut state);
     let row = Response { request_id: 0, error_id: 6000, last: false };
-    assert!(PendingSubscription::acknowledge(&mut pending, true, row, Some("rb2701"))
+    assert!(state.acknowledge(true, row, Some("rb2701"))
         .unwrap().is_none());
-    assert!(pending.is_some());
+    assert!(state.pending.is_some());
     let final_row = Response { error_id: 0, last: true, ..row };
-    let event = PendingSubscription::acknowledge(&mut pending, true, final_row, None).unwrap();
+    let event = state.acknowledge(true, final_row, None).unwrap();
     assert!(matches!(event, Some(MdEvent::SubscriptionAck { subscribe: true, error_id: 6000, symbol }) if symbol == "rb2701"));
-    assert!(pending.is_none());
+    assert!(state.pending.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -126,10 +131,10 @@ async fn subscription_receive_cancellation_does_not_restart_the_deadline() {
     let pending = PendingSubscription::new("rb2701", true, timeout);
     let started = time::Instant::now();
     for _ in 0..3 {
-        assert!(time::timeout(Duration::from_secs(1), pending.next_callback(&mut events))
+        assert!(time::timeout(Duration::from_secs(1), MdSession::receive_callback(&mut events, Some(&pending)))
             .await.is_err());
     }
-    let error = pending.next_callback(&mut events).await.err().unwrap();
+    let error = MdSession::receive_callback(&mut events, Some(&pending)).await.err().unwrap();
     assert!(error.to_string().contains("acknowledgement timed out"));
     assert_eq!(time::Instant::now() - started, timeout);
     assert!(pending.ensure_not_expired().is_err());
@@ -142,10 +147,10 @@ async fn pending_subscription_consumes_only_one_callback_per_receive() {
     let response = Response { request_id: 0, error_id: 0, last: false };
     sink.emit(Event::Subscription(true, response, Some("rb2701".into())));
     sink.emit(Event::Subscription(true, Response { last: true, ..response }, None));
-    assert!(matches!(pending.next_callback(&mut events).await.unwrap(),
+    assert!(matches!(MdSession::receive_callback(&mut events, Some(&pending)).await.unwrap(),
         Event::Subscription(true, Response { last: false, .. }, _)));
     assert_eq!(events.queued(), 1);
-    assert!(matches!(pending.next_callback(&mut events).await.unwrap(),
+    assert!(matches!(MdSession::receive_callback(&mut events, Some(&pending)).await.unwrap(),
         Event::Subscription(true, Response { last: true, .. }, _)));
     assert_eq!(events.queued(), 0);
 }
@@ -159,7 +164,7 @@ async fn expired_subscription_does_not_consume_a_buffered_acknowledgement() {
     sink.emit(Event::Subscription(true, Response {
         request_id: 0, error_id: 0, last: true,
     }, None));
-    assert!(pending.next_callback(&mut events).await.is_err());
+    assert!(MdSession::receive_callback(&mut events, Some(&pending)).await.is_err());
     assert_eq!(events.queued(), 1);
 }
 
