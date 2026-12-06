@@ -172,17 +172,29 @@ impl TradingDay {
         };
         let start_offset = position / width * width;
         let end_offset = start_offset.saturating_add(width).min(self.duration);
-        let start = self.segments.iter().find_map(|segment| {
-            let duration = segment.session.end - segment.session.start;
-            (segment.offset..segment.offset + duration)
-                .contains(&start_offset)
-                .then(|| segment.session.start + (start_offset - segment.offset))
-        })?;
-        let end = self.segments.iter().find_map(|segment| {
-            let duration = segment.session.end - segment.session.start;
-            (segment.offset < end_offset && end_offset <= segment.offset + duration)
-                .then(|| segment.session.start + (end_offset - segment.offset))
-        })?;
+        // Most intraday windows stay inside the already located segment.
+        // Use the very same half-open start / right-closed end predicates
+        // as the fallback, so a recess boundary keeps its original meaning.
+        let segment_end = segment.offset + (segment.session.end - segment.session.start);
+        let start = if (segment.offset..segment_end).contains(&start_offset) {
+            segment.session.start + (start_offset - segment.offset)
+        } else {
+            self.segments.iter().find_map(|segment| {
+                let duration = segment.session.end - segment.session.start;
+                (segment.offset..segment.offset + duration)
+                    .contains(&start_offset)
+                    .then(|| segment.session.start + (start_offset - segment.offset))
+            })?
+        };
+        let end = if segment.offset < end_offset && end_offset <= segment_end {
+            segment.session.start + (end_offset - segment.offset)
+        } else {
+            self.segments.iter().find_map(|segment| {
+                let duration = segment.session.end - segment.session.start;
+                (segment.offset < end_offset && end_offset <= segment.offset + duration)
+                    .then(|| segment.session.start + (end_offset - segment.offset))
+            })?
+        };
         Some(Window {
             start,
             end,

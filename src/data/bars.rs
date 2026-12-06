@@ -213,6 +213,11 @@ impl BarSeries {
             // contain both endpoints and remain eligible independently.
             if let Activity::Trade { quantity, .. } = observation.activity
                 && let Some(evidence) = observation.continuous_delta
+                // With a direct same-session interval, a previous source
+                // timestamp at or after this window's start cannot belong
+                // to an earlier window. Earlier timestamps still require
+                // the exact half-second/session-close mapping.
+                && evidence.previous_timestamp < window.start
                 && let Some(prior) = plan.window(observation.session, evidence.previous_timestamp, width)
                 && prior.end < window.end
                 && (prior.end != window.start
@@ -225,8 +230,8 @@ impl BarSeries {
                     previous_timestamp: evidence.previous_timestamp,
                 };
                 observation.continuous_delta = None;
-            }
-            if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
+                self.invalidate_unallocated(prior.end, window.end, quantity);
+            } else if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
                 let previous = plan.window(previous_session, previous_timestamp, width);
                 let first_end = previous.map_or(window.end, |previous| previous.end);
                 self.invalidate_unallocated(first_end, window.end, quantity);

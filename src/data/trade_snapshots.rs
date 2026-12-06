@@ -315,17 +315,27 @@ impl BarObservations {
             opening_auction: None,
             auction_incomplete: false,
         });
-        let unallocated = match (last, observed.change) {
+        // All three projections below require the same direct counter
+        // endpoint. Match it once; a located frame alone is not a baseline.
+        let direct = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
-                if self.plan().is_some()
+                if last.timestamp == delta.previous.ts_event
+                    && last.session.trading_day == delta.previous.trading_day =>
+            {
+                Some((last, delta))
+            }
+            _ => None,
+        };
+        let plan = self.plan();
+        let unallocated = match direct {
+            Some((last, delta))
+                if plan.is_some()
                     && !last.auction
-                    && last.timestamp == delta.previous.ts_event
-                    && last.session.trading_day == delta.previous.trading_day
                     && last.session.trading_day == session.trading_day
                     && last.session != session
                     && delta.quantity > 0
                     && (last.timestamp.as_u64() != last.session.end
-                        || self.plan().is_some_and(|plan| plan.has_opening_auction(session))) =>
+                        || plan.is_some_and(|plan| plan.has_opening_auction(session))) =>
             {
                 Some(Activity::Unallocated {
                     quantity: delta.quantity,
@@ -335,11 +345,8 @@ impl BarObservations {
             }
             _ => None,
         };
-        let delta = match (last, observed.change) {
-            (Some(last), CounterChange::Delta(delta))
-                if last.timestamp == delta.previous.ts_event
-                    && last.session.trading_day == delta.previous.trading_day =>
-            {
+        let delta = match direct {
+            Some((last, delta)) => {
                 let prior = last.timestamp.as_u64();
                 let continuous = if last.session == session {
                     if last.auction {
@@ -348,7 +355,7 @@ impl BarObservations {
                         timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
                     }
                 } else {
-                    self.plan().is_some_and(|plan| {
+                    plan.is_some_and(|plan| {
                         !last.auction
                             && plan.adjacent(last.session, session)
                             && prior >= last.session.end.saturating_sub(MAX_SNAPSHOT_GAP)
@@ -359,7 +366,7 @@ impl BarObservations {
             }
             _ => None,
         };
-        let incomplete_auction = self.plan().is_some() && last.is_some_and(|last| {
+        let incomplete_auction = plan.is_some() && last.is_some_and(|last| {
             last.session == session && last.auction && last.auction_incomplete
         });
         if late && delta == Some(0) && !incomplete_auction {
@@ -389,17 +396,15 @@ impl BarObservations {
         let opening_auction = last
             .filter(|last| last.session == session && last.auction && timestamp < session.start + SECOND)
             .and_then(|last| last.opening_auction);
-        let continuous_delta = match (last, observed.change) {
-            (Some(last), CounterChange::Delta(delta))
+        let continuous_delta = match direct {
+            Some((last, delta))
                 if (matches!(activity, Activity::Trade { .. })
                     || (matches!(activity, Activity::NoTrade)
                         && delta.quantity == 0
                         && delta.turnover == Some(Decimal::ZERO)))
                     && opening_auction.is_none()
                     && !last.auction
-                    && last.session == session
-                    && last.timestamp == delta.previous.ts_event
-                    && delta.previous.trading_day == session.trading_day =>
+                    && last.session == session =>
             {
                 Some(ContinuousDeltaEvidence {
                     previous_timestamp: last.timestamp.as_u64(),

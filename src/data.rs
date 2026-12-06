@@ -2991,6 +2991,38 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case("09:00:59", 0, 1, "09:00:00", "09:01:00")]
+    #[case("09:00:59", 500, 1, "09:01:00", "09:02:00")]
+    #[case("10:14:59", 500, 1, "10:14:00", "10:15:00")]
+    #[case("10:15:00", 0, 1, "10:14:00", "10:15:00")]
+    #[case("10:14:59", 0, 30, "10:00:00", "10:45:00")]
+    #[case("10:30:00", 0, 30, "10:00:00", "10:45:00")]
+    #[case("10:30:00", 0, 15, "10:30:00", "10:45:00")]
+    fn located_segment_window_keeps_exact_recess_and_half_second_boundaries(
+        #[case] clock: &str,
+        #[case] millis: i32,
+        #[case] minutes: u64,
+        #[case] start: &str,
+        #[case] end: &str,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let row = |time: &str| trade_snapshot("20261008", "20261008", time, 0, 100);
+        let mut frame = row(clock);
+        frame.update_millis = millis;
+        let timestamp = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap().as_u64();
+        let phase = phases.iter().find(|phase| phase.is_continuous()
+            && (phase.start.as_u64()..=phase.end.as_u64()).contains(&timestamp)).unwrap();
+        let (session, _) = plan.session_for_phase(phase).unwrap();
+        let window = plan.window(session, timestamp, minutes * sessions::MINUTE).unwrap();
+        assert_eq!(window.start, row(start).received.as_u64());
+        assert_eq!(window.end, row(end).received.as_u64());
+    }
+
+    #[rstest]
     #[case("09:00:30", false)]
     #[case("09:00:59", true)]
     fn positive_cross_window_increment_is_assessed_per_period(
