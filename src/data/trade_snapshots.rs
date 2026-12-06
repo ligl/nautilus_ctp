@@ -353,6 +353,9 @@ impl BarObservations {
                         timestamp < session.start + SECOND
                     } else {
                         timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
+                            || (plan.is_some()
+                                && delta.quantity == 0
+                                && delta.turnover == Some(Decimal::ZERO))
                     }
                 } else {
                     plan.is_some_and(|plan| {

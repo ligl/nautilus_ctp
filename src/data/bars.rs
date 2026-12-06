@@ -352,6 +352,19 @@ impl BarSeries {
         let previous = self.progress.replace(CoverageProgress {
             end, elapsed, session, timestamp, incomplete,
         });
+        // Exact counter endpoints with known zero quantity AND turnover
+        // establish a no-trade interval independently of its duration.
+        // The producer excludes auction, discontinuity and unknown amount;
+        // require this subscription's own matching admitted endpoint too.
+        let zero_bridge = planned
+            && matches!(activity, Activity::NoTrade)
+            && opening_auction.is_none()
+            && previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
+                prior.session == session
+                    && prior.timestamp == evidence.previous_timestamp
+                    && timestamp >= prior.timestamp
+                    && elapsed >= prior.elapsed
+            });
         // A direct zero interval or a positive interval admitted under
         // the ordinary-boundary sampling profile may complete the preceding
         // pending tail. The positive quantity belongs solely to the new
@@ -364,14 +377,14 @@ impl BarSeries {
             && prior.end < end
             && prior.session == session
             && prior.timestamp == evidence.previous_timestamp
-            && (matches!(activity, Activity::NoTrade)
+            && (zero_bridge
                 || (matches!(activity, Activity::Trade { .. })
                     && ordinary_boundary_trade(prior.timestamp, timestamp, start)))
             && timestamp >= prior.timestamp
             && timestamp >= start.saturating_sub(SECOND)
             && timestamp < start.saturating_add(SECOND)
             && elapsed >= prior.elapsed
-            && elapsed - prior.elapsed <= MAX_SNAPSHOT_GAP
+            && (zero_bridge || elapsed - prior.elapsed <= MAX_SNAPSHOT_GAP)
             && evidence.received.as_u64() < prior.end.saturating_add(CLOSE_DELAY)
             && let Some((pending_end, pending)) = self.windows.back_mut()
             && *pending_end == prior.end
@@ -381,13 +394,15 @@ impl BarSeries {
         }
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
         let missing_start = if planned {
-            same_window.is_none() && timestamp >= start.saturating_add(SECOND)
+            same_window.is_none()
+                && timestamp >= start.saturating_add(SECOND)
+                && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start))
         } else {
             // Historical non-calendar test fixture only.
             previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
         };
         let lost_coverage = planned && same_window.is_some_and(|prior| {
-            if elapsed < prior.elapsed || elapsed - prior.elapsed > MAX_SNAPSHOT_GAP {
+            if elapsed < prior.elapsed || (elapsed - prior.elapsed > MAX_SNAPSHOT_GAP && !zero_bridge) {
                 return true;
             }
             if prior.session == session {

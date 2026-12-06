@@ -268,3 +268,5 @@ python3 validation-probes/compare-wh6-sparse-windows.py \\
   test_data/wh6/2026-12-06 /tmp/wh6-sparse-calendar.csv \\
   --symbols rb2709 y2709 jd2709 --shfe-calendar config/calendar/SHFE/2026.toml
 ```
+
+P3.8d2：同连续阶段、订阅自身直接匹配的可信累计量额零差可证明长静默区间，不再以60秒间隔拒绝该零差。已覆盖的新窗前缀及仍待发布且截止前证明的相邻前窗尾部可使用该证据；不恢复已关闭窗，不放宽正差或跨阶段归属，不补零量Bar。见 §10.1.100。

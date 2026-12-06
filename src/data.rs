@@ -5163,6 +5163,124 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         Ok(())
     }
 
+    #[rstest]
+    #[case::known_zero(Some(1000), 1, false, true)]
+    #[case::unknown_amount(None, 1, false, false)]
+    #[case::contradictory_amount(Some(1100), 1, false, false)]
+    #[case::positive_gap(Some(2000), 2, false, false)]
+    #[case::interrupted(Some(1000), 1, true, false)]
+    fn sparse_parent_keeps_long_direct_zero_intervals_but_not_unknown_gaps(
+        #[case] amount: Option<i32>,
+        #[case] volume: i32,
+        #[case] interrupt: bool,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "5-MINUTE");
+        let mut series = [("5", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume, price, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+            frame.turnover = amount.map(Decimal::from);
+            frame
+        };
+        for frame in [row("08:59:00", 0, 100, Some(0)), row("09:00:00", 1, 100, Some(1000))] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        if interrupt {
+            source.observation.interrupt(CounterIssue::ContinuityLost);
+            source.projection.interrupt();
+            series[0].1.interrupt();
+        }
+        for frame in [
+            row("09:03:00", volume, 100, amount),
+            row("09:03:30", volume + 1, 105, Some(3000)),
+            row("09:04:59", volume + 1, 105, Some(3000)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let bar = series[0].1.close(row("09:05:02", 0, 0, None).received, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.volume, bar.open, bar.close)),
+            publish.then_some((Quantity::from(2), Price::from("100"), Price::from("105"))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
+    #[rstest]
+    #[case::known_zero(true, true)]
+    #[case::unknown_amount(false, false)]
+    fn sparse_zero_interval_proves_new_window_prefix_without_reopening_old_windows(
+        #[case] known: bool,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume, price, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+            frame.turnover = amount.map(Decimal::from);
+            frame
+        };
+        for frame in [
+            row("08:59:00", 0, 100, Some(0)),
+            row("09:00:00", 1, 100, Some(1000)),
+            row("09:00:59", 1, 100, Some(1000)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let old = series[0].1.close(row("09:01:02", 0, 0, None).received, &instrument).unwrap().unwrap();
+        assert_eq!(old.volume, Quantity::from(1));
+        for frame in [
+            row("09:03:15", 1, 100, known.then_some(1000)),
+            row("09:03:30", 2, 105, Some(2050)),
+            row("09:03:59", 2, 105, Some(2050)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let bar = series[0].1.close(row("09:04:02", 0, 0, None).received, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume, bar.open)),
+            publish.then_some((row("09:04:00", 0, 0, None).received, Quantity::from(1), Price::from("105"))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
+    #[rstest]
+    #[case::timely(0, true)]
+    #[case::cutoff(2, false)]
+    fn sparse_long_zero_can_close_pending_parent_only_before_its_cutoff(
+        #[case] delay: u64,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "5-MINUTE");
+        let mut series = [("5", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame
+        };
+        for frame in [row("08:59:00", 0), row("09:00:00", 1)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let cutoff = row("09:05:02", 1).received;
+        let mut boundary = row("09:05:00", 1);
+        boundary.received = UnixNanos::new(boundary.received.as_u64() + delay * sessions::SECOND);
+        if boundary.received >= cutoff {
+            assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
+        }
+        ingest_recorded_bar_frame(&mut source, &mut series, &boundary, &instrument, exchange, "RB").unwrap();
+        let bar = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume)),
+            publish.then_some((row("09:05:00", 1).received, Quantity::from(1))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
     #[test]
     fn recorded_bar_replay_does_not_claim_an_unobserved_subscription_prefix() {
         let calendar = test_calendar();
