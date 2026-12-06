@@ -139,6 +139,41 @@ if [[ "$profile" == openctp ]]; then
         run tts-node-build cargo build "${flags[@]}" --manifest-path "$manifest" -vv
     else skip tts-node-build FEATURE_GRAPH; fi
 fi
+# Record fixed bundled source and candidate-package header comparison.
+# The cargo checkout is located by locked revision, not by the directory name.
+if [[ "$profile" == official ]]; then
+    record_headers() {
+        local p checkout selected="" count=0 h
+        shopt -s nullglob
+        for p in "${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/ctp2rs-*/*/ctp-dyn/Cargo.toml; do
+            checkout="$(dirname "$(dirname "$p")")"
+            if [[ "$(git -C "$checkout" rev-parse HEAD 2>/dev/null)" == 2bad971d48d30ee5923f75e82f39dd58b8fe0af9 ]]; then
+                selected="$(dirname "$p")/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64"
+                ((count+=1))
+                git -C "$checkout" status --porcelain
+                git -C "$checkout" diff --quiet && git -C "$checkout" diff --cached --quiet || return 1
+            fi
+        done
+        [[ "$count" == 1 ]] || { echo "Locked checkout count=$count; cannot resolve unique header source"; return 1; }
+        printf 'Bundled header source: %s\n' "$selected"
+        for h in ThostFtdcMdApi.h ThostFtdcTraderApi.h ThostFtdcUserApiStruct.h ThostFtdcUserApiDataType.h; do
+            sha256sum "$selected/$h" || return 1
+            if [[ -f "$envdir/build-include/$h" ]]; then
+                sha256sum "$envdir/build-include/$h" || return 1
+                if cmp -s "$selected/$h" "$envdir/build-include/$h"; then
+                    printf '%s BYTE_MATCH\n' "$h"
+                else
+                    printf '%s DIFFERENT_REQUIRES_ABI_REVIEW\n' "$h"
+                fi
+            else
+                printf '%s CANDIDATE_COPY_MISSING\n' "$h"
+            fi
+        done
+        # A byte difference does not prove an ABI difference; no acceptance here.
+        return 0
+    }
+    run bundled-headers record_headers
+fi
 # Record actual build-script include selections from fresh target output.
 # Do not infer the selected header path from the requested environment alone.
 run binding-input-log grep -H 'include: ' "$CARGO_TARGET_DIR"/debug/build/ctp2rs-*/output
