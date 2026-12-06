@@ -8,6 +8,16 @@
 
 临时验证程序和复现实验集中在 `validation-probes/`，各验证包独立构建。生产 adapter 在 `src/`。历史机器证据中的 `tools/` 路径保留当时的采集记录。
 
+## Build
+
+The default Cargo features enable the original CTP 6.7.13 SDK. Use a matching SDK distribution and the public ctp2rs setup instructions. SDK selection does not select or authorize a trading environment.
+
+- Original CTP: `cargo build --locked`
+- Pure Rust modules: `cargo test --locked --no-default-features`
+- OpenCTP TTS compatibility: `cargo build --locked --no-default-features --features openctp-v6_7_11`
+
+The two SDK features are mutually exclusive; do not use `--all-features`. Actual production trading remains subject to the documented implementation and acceptance gates.
+
 ## 文档入口
 
 - [CTP adapter crate 开发原则](docs/ctp-adapter-development.md)记录领域驱动重构、按业务语义选择上游参照、单 Cargo 包结构与整个 crate 的工程约束。

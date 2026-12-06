@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "ctp-tts")]
+#[cfg(feature = "openctp-v6_7_11")]
 use std::{thread, time::Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -162,13 +162,13 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
 
 #[derive(Default)]
 struct FrontRelease {
-    #[cfg(feature = "ctp-tts")]
+    #[cfg(feature = "openctp-v6_7_11")]
     last_callback: Mutex<Option<Instant>>,
 }
 
 impl FrontRelease {
     fn mark_callback(&self) {
-        #[cfg(feature = "ctp-tts")]
+        #[cfg(feature = "openctp-v6_7_11")]
         if let Ok(mut timestamp) = self.last_callback.lock() {
             *timestamp = Some(Instant::now());
         }
@@ -177,7 +177,7 @@ impl FrontRelease {
     fn wait_for_callbacks(&self) {
         // OpenCTP 6.7.11 runs more native work after returning from SPI callbacks.
         // Leave a quiet interval before Release can destroy its ASIO context.
-        #[cfg(feature = "ctp-tts")]
+        #[cfg(feature = "openctp-v6_7_11")]
         {
             const QUIET_PERIOD: Duration = Duration::from_millis(250);
             let deadline = Instant::now() + QUIET_PERIOD * 2;

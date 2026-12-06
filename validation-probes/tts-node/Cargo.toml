@@ -17,7 +17,7 @@ rust_decimal = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 nautilus-ctp-tts-probe = { path = "../tts-probe" }
-nautilus-ctp = { path = "../.." }
+nautilus-ctp = { path = "../..", default-features = false }
 nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
 nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
 nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }

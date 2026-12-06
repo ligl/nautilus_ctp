@@ -738,7 +738,7 @@ SDK SPI 只做有界 owned 复制与交付，单一 owner 处理领域语义。�
 
 ### 9.4 SDK 使用契约与正式柜台验收
 
-项目交付对象是期货公司正式 CTP 柜台。TTS、SimNow、LocalCTP 是验证环境，不决定 Adapter 的生产接口。现有根包默认无 SDK、按测试环境命名 feature 的做法在 P1 替换。
+项目交付对象是期货公司正式 CTP 柜台。TTS、SimNow、LocalCTP 是验证环境，不决定 Adapter 的生产接口。原有根包默认无 SDK、按测试环境命名 feature 的做法已在 P1.1 实现候选中替换，见 §10.1.29；仍待本地编译验证。
 
 锁定 Nautilus 4fe0e3c…、ctp2rs 2bad971d…；不修改两者。**nautilus_ctp 是 ctp2rs 的调用者，不是绑定生成器或 SDK 管理器。** 按其公开 Cargo feature 与 Rust API 使用匹配的原厂或兼容 SDK；头文件选择、绑定生成、C++ ABI、符号解析和原生库加载实现归 ctp2rs。Adapter 不重复实现这些职责。若公开接口存在真实缺陷，记录可复现问题，优先上游修复或评估依赖选型；不默认在 Adapter 内新增补偿框架。
 
@@ -1306,6 +1306,10 @@ cargo test --locked --no-default-features --features ctp-simnow
 这里 ctp-simnow 只是迁移前的旧名称；P1.1 实施后用默认 cargo test --locked。兼容路径按既有 TTS 环境与公开文档执行 cargo test --locked --no-default-features --features ctp-tts，迁移后改 openctp-v6_7_11。SDK 版本及编译环境按现有配置说明，不另造内部检查标准。保留本地实际日志及退出状态；真实柜台只读和交易能力另验。
 
 P1.1 是必要的独立构建契约修正，不是开放生产交易能力；可在明确的设计/实施授权与本地编译条件下单独推进，不因上游内部审查而阻塞。P1.2–P1.4 及后续交易、恢复切片遵守既定领域验收门禁。当前只修订规范、删除越界脚本，不修改生产实现/依赖；在线 Rust 构建仍未取得证据。
+
+### 10.1.29 P1.1 默认 SDK 构建契约迁移（实现候选）
+
+用户报告迁移前原厂 SDK 本地测试通过（test ok；未收到原始日志，不扩大为正式柜台验收）。本次独立变更根 Cargo 默认 feature、相关 cfg、示例及测试入口，原厂 ctp-v6_7_13 默认启用，OpenCTP openctp-v6_7_11 显式启用且关闭默认 feature；tts-node 对根纯 Rust 依赖明确关闭默认 features，避免与独立 TTS probe 混版。不增加依赖，不改变 SDK 调用逻辑或交易业务。旧命令仅对应历史基线。迁移后需本地验证默认 cargo test --locked、无 SDK cargo test --locked --no-default-features、TTS cargo test --locked --no-default-features --features openctp-v6_7_11（使用匹配环境），以及互斥拒绝和 tts-node 独立构建。在线未执行 Cargo；此变更不代表生产接入或交易门禁开放。P1.2 以后仍按既定领域验收推进。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 

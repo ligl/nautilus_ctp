@@ -255,13 +255,13 @@ SimNow 第一套的 2026-11-30 原生查询中，SHFE 两笔全成委托的 `Ord
 
 ### 运行只读验收
 
-`cargo test --locked --offline --features ctp-tts` 和 `--features ctp-simnow` 分别构建对应的 SDK ABI。已有三环境实收合约回放复用同一解析函数，见 [CTP-INSTRUMENT-ORDER-057](validation/results/ctp-instrument-order-validation.md)。
+`cargo test --locked --offline --no-default-features --features openctp-v6_7_11` 和默认 `cargo test --locked --offline` 分别构建 OpenCTP 与原厂 SDK 路径。已有三环境实收合约回放复用同一解析函数，见 [CTP-INSTRUMENT-ORDER-057](validation/results/ctp-instrument-order-validation.md)。
 
 ```sh
-cargo run --locked --offline --features ctp-tts --example node_data_tester
+cargo run --locked --offline --no-default-features --features openctp-v6_7_11 --example node_data_tester
 ```
 
-原厂 SDK 改用 `ctp-simnow`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
+原厂 SDK 使用默认 feature `ctp-v6_7_13`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用主合约交易所的账户初始化验收，取 Nautilus 内部的账号标签。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
 
 可用逗号分隔的 `CTP_EXTRA_INSTRUMENTS` 为 `node_data_tester` 加载共享行情前置的额外合约。设置 `CTP_TEST_OBSERVE_SECS` 可在同一节点持续观察报价和连接状态。原生断线与超时可用 [前置故障探针](../validation-probes/tts-front-faults.py) 重现。先构建匹配环境的 `node_data_tester`，再使用默认 TTS 配置或指定 `--environment simnow`。`md` 场景可用 `--peer-instrument m2701.DCE` 让大商所合约与上期所合约共用一条行情会话，并核对断线后两路订阅都恢复。原生断线探针通过本机中继断开或暂停透传。`trader-empty` 和 `trader-fills` 系列场景使用受控 Trader，通过 `--headers` 指定所选 SDK 的 Linux 头文件目录。
 
@@ -270,7 +270,7 @@ cargo run --locked --offline --features ctp-tts --example node_data_tester
 ```sh
 CTP_BAR_REPLAY=target/validation/ctp-060-strict-full-tail-spec.json \
   CTP_BAR_OPEN_REPLAY=target/validation/simnow-054-night-bars.AVhWWD/spec.json \
-  cargo test --locked --offline --features ctp-simnow data::tests -- --include-ignored
+  cargo test --locked --offline data::tests -- --include-ignored
 ```
 
 实收夜盘回放核对了 43 根完整分钟线，跳过接入时尚无独立累计量基线的第一根。SimNow 第一套原生行情链路下，策略收到 11:03 和 11:04 收线的两根分钟线，分别为 `3089/3089/3087/3088/272` 和 `3088/3089/3088/3089/119`，与同一时段另一会话独立采集计算的 OHLCV 一致。本机证据为 `target/validation/shfe-minute-adapter-comparison.json`。

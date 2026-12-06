@@ -384,7 +384,7 @@ impl MdSession {
             Event::Login(response, has_login)
                 if self.login_pending.is_some_and(|id| {
                     response.request_id == id
-                        || (cfg!(feature = "ctp-simnow") && response.request_id == 0)
+                        || (cfg!(feature = "ctp-v6_7_13") && response.request_id == 0)
                 }) =>
             {
                 response.check("MD login")?;

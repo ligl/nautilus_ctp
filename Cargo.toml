@@ -9,8 +9,9 @@ publish = false
 unsafe_op_in_unsafe_fn = "deny"
 
 [features]
-ctp-tts = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
-ctp-simnow = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
+default = ["ctp-v6_7_13"]
+openctp-v6_7_11 = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
+ctp-v6_7_13 = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/ctp_v6_7_13"]
 
 # All Nautilus dependencies use the exact same immutable revision.
 [dependencies]
