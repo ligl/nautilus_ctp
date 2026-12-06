@@ -1625,6 +1625,10 @@ TradingDay::window 拒绝零宽度、阶段范围外 timestamp，累计坐标/�
 
 用户报告 e372845 本地测试通过（无原始日志）。BarSeries 以 progress.end 拒绝旧目标窗，以 closed_through 拒绝已退休窗，因此待发布窗口按 end 严格递增，仅队尾可接纳当前观测；可信跨窗零差补足的也只能是切换前的队尾。替换 BTreeMap 为 VecDeque<(u64,Ohlcv)>：队首截止/关闭、队尾当前失效/更新、跨窗未归属仍按影响范围 retain，保持其他待发布窗。未设固定两个窗口上限，有限回调前缀排空或测试回放可能积累更多窗。OHLCV 更新先按既有竞价/成交/同日参考价顺序取得必要种子，再使用单一队尾可变引用处理竞价、成交、覆盖和日极值，无价零前缀仍仅保留 progress。新增三窗积压→跨窗失效→恢复第五窗的回归，验证未受影响前缀、严格截止、发布顺序、量价与恢复；既有零差、溢出、日周、断线和截止测试保留。没有改变窗口映射、发布政策、共享计量或 public API，无新增依赖或持久状态。静态减少树查找及节点分配，不宣称实测性能；未在线编译，不改 Core/SDK，真实 SDK/WH6 门禁保持。
 
+### 10.1.86 P3.6a 实收回放与历史夹具的验收边界（实现候选）
+
+用户报告 a58c4e0 本地测试通过（无原始日志）。终审发现两个 ignored SimNow 历史对照仍使用 ReplayBars/legacy session 与宽松尾预算，且以源时间代替接收时间、缺少真实订阅/竞价前缀证据；保留原历史 oracle 和测试名称（兼容既有本地命令），明确标记 legacy fixture，不计作生产验收。WH6 实收导出使用真实 received_ns 和生产 CalendarWindow，但原 TestBarObservations::ingest_with_calendar→ingest_planned 绕过每订阅 admit_source 及无效累计端点后的窗口退休。新增测试内 ingest_recorded_bar_frame 直接串联生产 accept_time/observe/auction_trade/consume/admit_source/ingest_planned，失效累计端点按 worker 同样 interrupt；错误仍 fail-fast，不静默跳过对账输入。假定所有导出周期在首个入选记录之前已订阅，未重建真实动态订阅命令；使用记录接收时间驱动既有 drain-before-input 截止，不能重建未录制的原生 callback reservation/队列、连接代次及 wall-clock 调度，尤其截止同刻和积压竞争不宣称完全等价。新增常规回放无首窗前缀→下一窗恢复→无效计量退休的合成回归。无生产代码变更；不修改历史 expected 来制造通过。真实新算法 WH6 对账、原生 SDK、日周/二次竞价/多品种仍待验收，未在线编译。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

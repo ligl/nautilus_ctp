@@ -4806,7 +4806,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     type ReplayBar = (u64, [String; 4], String);
 
-    fn replay_bars(case: &Value, pre_open: Option<&Value>, period: &str) -> Vec<ReplayBar> {
+    // Historical SimNow fixture lacks recorded arrival/adoption evidence.
+    // Keep its original oracle as a legacy regression, not a production
+    // coverage/receipt/auction acceptance test.
+    fn replay_legacy_fixture_bars(case: &Value, pre_open: Option<&Value>, period: &str) -> Vec<ReplayBar> {
         let instrument = instrument();
         let mut bars = ReplayBars::new(instrument.id, period);
         let mut actual = Vec::new();
@@ -4863,11 +4866,11 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             })
             .collect();
         assert!(!expected.is_empty());
-        assert_eq!(replay_bars(case, pre_open, "1-MINUTE"), expected);
+        assert_eq!(replay_legacy_fixture_bars(case, pre_open, "1-MINUTE"), expected);
     }
 
     #[test]
-    #[ignore = "requires the local SimNow captured replay specified by CTP_BAR_REPLAY"]
+    #[ignore = "legacy fixture only; requires CTP_BAR_REPLAY, not production acceptance"]
     fn minute_bars_match_the_captured_simnow_replay() {
         let path = std::env::var_os("CTP_BAR_REPLAY").expect("set CTP_BAR_REPLAY");
         let spec: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -4909,14 +4912,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 .collect();
             assert!(!expected.is_empty());
             assert_eq!(
-                replay_bars(case, None, &format!("{minutes}-MINUTE")),
+                replay_legacy_fixture_bars(case, None, &format!("{minutes}-MINUTE")),
                 expected
             );
         }
     }
 
     #[test]
-    #[ignore = "requires the local SimNow opening replay specified by CTP_BAR_OPEN_REPLAY"]
+    #[ignore = "legacy fixture only; requires CTP_BAR_OPEN_REPLAY, not production acceptance"]
     fn minute_bars_match_simnow_opening_auction_capture() {
         let path = std::path::PathBuf::from(
             std::env::var_os("CTP_BAR_OPEN_REPLAY").expect("set CTP_BAR_OPEN_REPLAY"),
@@ -4938,6 +4941,75 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             .expect("missing the captured SimNow auction");
         assert_eq!(auction["Volume"], case["initial_cumulative_volume"]);
         assert_minute_replay(case, Some(&auction));
+    }
+
+    // Recorded-receipt replay of the production counter, projection and
+    // per-subscription admission. All requested series are adopted before
+    // the first captured frame; the recording contains no adoption events.
+    fn ingest_recorded_bar_frame(
+        source: &mut TestBarObservations,
+        series: &mut [(&str, BarSeries)],
+        row: &QuoteSnapshot,
+        instrument: &FuturesContract,
+        calendar: &ExchangeCalendar,
+        product: &str,
+    ) -> Result<()> {
+        let snapshot = TimedSnapshot::new(row, instrument)?;
+        if !source.observation.accept_time(snapshot.timestamp, row.received) {
+            return Ok(());
+        }
+        let context = Some((calendar, product));
+        let observed = source.observation.observe(&snapshot, instrument, context)?;
+        if observed.is_none_or(|value| value.current.is_none()) {
+            source.projection.interrupt();
+            for (_, bars) in series.iter_mut() {
+                bars.interrupt();
+            }
+        }
+        let Some(observed) = observed else { return Ok(()) };
+        let auction = auction_trade(&snapshot, observed, instrument, context);
+        let observation = source.projection.consume(&snapshot, observed, auction, instrument, calendar, product)?;
+        for (_, bars) in series {
+            if let Some(accepted) = bars.admit_source(observed, observation)
+                && let Some(plan) = source.plan()
+            {
+                bars.ingest_planned(accepted, plan, calendar, product, instrument)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_bar_replay_does_not_claim_an_unobserved_subscription_prefix() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
+        // Starting at a continuous open with a nonzero cumulative amount
+        // is not equivalent to having witnessed its auction/prefix.
+        for frame in [
+            row("09:00:00", 100, 100),
+            row("09:00:59", 101, 101),
+            row("09:01:00", 102, 102),
+            row("09:01:59", 103, 103),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let now = row("09:02:02", 103, 103).received;
+        let bar = series[0].1.close(now, &instrument).unwrap().unwrap();
+        assert_eq!(bar.ts_event, row("09:02:00", 0, 0).received);
+        assert_eq!(bar.volume, Quantity::from(2));
+        assert_eq!(bar.open, Price::from("102"));
+        assert!(series[0].1.deadline().is_none());
+
+        // An invalid cumulative observation retires any still-pending Bar.
+        ingest_recorded_bar_frame(&mut source, &mut series, &row("09:02:00", 104, 104), &instrument, exchange, "RB").unwrap();
+        assert!(series[0].1.deadline().is_some());
+        ingest_recorded_bar_frame(&mut source, &mut series, &row("09:02:01", -1, 104), &instrument, exchange, "RB").unwrap();
+        assert!(series[0].1.deadline().is_none());
     }
 
     #[test]
@@ -5056,20 +5128,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             previous = row.received;
             count += 1;
             drain(&mut series, row.received, &mut rows)?;
-            let snapshot = TimedSnapshot::new(&row, &instrument)?;
-            if let Some(observation) =
-                snapshots.ingest_with_calendar(&snapshot, &instrument, exchange, "RB")?
-            {
-                for (_, bars) in &mut series {
-                    bars.ingest_planned(
-                        observation,
-                        snapshots.plan().unwrap(),
-                        exchange,
-                        "RB",
-                        &instrument,
-                    )?;
-                }
-            }
+            ingest_recorded_bar_frame(
+                &mut snapshots, &mut series, &row, &instrument, exchange, "RB",
+            )?;
         }
         ensure!(count > 0, "no matching RB2701 snapshots for {trading_day}");
         // Let the publication grace period expire without extending market-data coverage.
