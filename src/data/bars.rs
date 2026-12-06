@@ -1,6 +1,6 @@
 //! Session-aligned windows for standard external trade-price bar subscriptions.
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::Date;
@@ -85,7 +85,9 @@ pub(super) struct BarSeries {
     skip_opening_auction: bool,
     closed_through: u64,
     reference: Option<(Date, Price)>,
-    windows: BTreeMap<u64, Ohlcv>,
+    // End times are strictly increasing. Only the newest pending window
+    // can receive observations; the oldest is always the next to close.
+    windows: VecDeque<(u64, Ohlcv)>,
 }
 
 struct CoverageProgress {
@@ -119,7 +121,7 @@ impl BarSeries {
             skip_opening_auction: false,
             closed_through: 0,
             reference: None,
-            windows: BTreeMap::new(),
+            windows: VecDeque::new(),
         }
     }
 
@@ -149,7 +151,7 @@ impl BarSeries {
 
     pub(super) fn deadline(&self) -> Option<u64> {
         self.windows
-            .first_key_value()
+            .front()
             .map(|(end, _)| end.saturating_add(CLOSE_DELAY))
     }
 
@@ -164,7 +166,7 @@ impl BarSeries {
     /// Retire all windows that were open or known incomplete when coverage
     /// was lost. Retain the publication boundary across native generations.
     pub(super) fn interrupt(&mut self) {
-        let through = self.windows.last_key_value().map(|(end, _)| *end)
+        let through = self.windows.back().map(|(end, _)| *end)
             .into_iter()
             .chain(self.progress.as_ref().map(|progress| progress.end))
             .max();
@@ -292,7 +294,7 @@ impl BarSeries {
         // Pending earlier windows that could contain part of this increment
         // cannot be finalized as complete. Already published windows remain
         // immutable; their tail-evidence contract is addressed in P3.4.
-        self.windows.retain(|window_end, _| *window_end < first_end || *window_end > end);
+        self.windows.retain(|(window_end, _)| *window_end < first_end || *window_end > end);
         // The current window is marked incomplete by ingest_window.
         log::trace!(
             "CTP bar {} cannot attribute {quantity} contracts across windows {first_end}..={end}",
@@ -354,7 +356,8 @@ impl BarSeries {
             && elapsed >= prior.elapsed
             && elapsed - prior.elapsed <= MAX_SNAPSHOT_GAP
             && evidence.received.as_u64() < prior.end.saturating_add(CLOSE_DELAY)
-            && let Some(pending) = self.windows.get_mut(&prior.end)
+            && let Some((pending_end, pending)) = self.windows.back_mut()
+            && *pending_end == prior.end
             && pending.covered_through == prior.timestamp
         {
             pending.covered_through = timestamp.min(prior.end);
@@ -397,40 +400,34 @@ impl BarSeries {
         if incomplete {
             return;
         }
-        if let Some(trade) = opening_auction {
-            let window = self
-                .windows
-                .entry(end)
-                .or_insert_with(|| Ohlcv::new(trade.price, timestamp));
-            if !window.add_trade(trade.price, trade.quantity, timestamp) {
-                self.invalidate_overflow(end);
-                return;
-            }
+        // Only append when there is a price to seed the current window.
+        // A zero-volume prefix without a reference still has coverage
+        // progress, but does not create a price or pending Bar.
+        if self.windows.back().is_none_or(|(last_end, _)| *last_end != end) {
+            let seed = opening_auction.map(|trade| trade.price).or_else(|| match activity {
+                Activity::Trade { price, .. } => Some(price),
+                Activity::NoTrade => self.reference
+                    .filter(|(day, _)| *day == session.trading_day)
+                    .map(|(_, price)| price),
+                Activity::Rebase | Activity::Unallocated { .. } => None,
+            });
+            let Some(price) = seed else { return };
+            debug_assert!(self.windows.back().is_none_or(|(last_end, _)| *last_end < end));
+            self.windows.push_back((end, Ohlcv::new(price, timestamp)));
         }
-        if let Some(window) = self.windows.get_mut(&end) {
-            window.covered_through = timestamp;
+        let (_, window) = self.windows.back_mut().expect("current pending window");
+        if let Some(trade) = opening_auction
+            && !window.add_trade(trade.price, trade.quantity, timestamp)
+        {
+            self.invalidate_overflow(end);
+            return;
         }
-        match activity {
-            Activity::Trade { price, quantity } => {
-                let window = self
-                    .windows
-                    .entry(end)
-                    .or_insert_with(|| Ohlcv::new(price, timestamp));
-                if !window.add_trade(price, quantity, timestamp) {
-                    self.invalidate_overflow(end);
-                    return;
-                }
-            }
-            Activity::NoTrade => {
-                if let Some((day, price)) = self.reference
-                    && day == session.trading_day
-                {
-                    self.windows
-                        .entry(end)
-                        .or_insert_with(|| Ohlcv::new(price, timestamp));
-                }
-            }
-            Activity::Rebase | Activity::Unallocated { .. } => {}
+        window.covered_through = timestamp;
+        if let Activity::Trade { price, quantity } = activity
+            && !window.add_trade(price, quantity, timestamp)
+        {
+            self.invalidate_overflow(end);
+            return;
         }
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
@@ -441,7 +438,6 @@ impl BarSeries {
             && self.reference.is_some_and(|(day, price)| {
                 day == session.trading_day && low <= price && price <= high
             })
-            && let Some(window) = self.windows.get_mut(&end)
             && window.volume > 0
         {
             let previous = window.day_extrema.replace((session.trading_day, low, high));
@@ -459,7 +455,9 @@ impl BarSeries {
     fn invalidate_current(&mut self) {
         let progress = self.progress.as_mut().expect("current window progress");
         progress.incomplete = true;
-        self.windows.remove(&progress.end);
+        if self.windows.back().is_some_and(|(end, _)| *end == progress.end) {
+            self.windows.pop_back();
+        }
     }
 
     fn invalidate_overflow(&mut self, end: u64) {
@@ -510,7 +508,7 @@ impl BarSeries {
         }
         let (end, window) = self
             .windows
-            .pop_first()
+            .pop_front()
             .expect("the deadline belongs to a window");
         self.closed_through = self.closed_through.max(end);
         if window.covered_through < end.saturating_sub(tail_budget) {

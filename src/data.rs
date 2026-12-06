@@ -3187,6 +3187,59 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn ordered_pending_windows_preserve_unaffected_prefix_and_recovery() {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let second = sessions::SECOND;
+        let observe = |offset, activity| Observation {
+            session,
+            timestamp: session.start + offset * second,
+            activity,
+            continuous_delta: None,
+            opening_auction: None,
+            day_extrema: None,
+        };
+        let trade = |price| Activity::Trade { price, quantity: 2 };
+        // Three pending windows, as can occur while a cutoff prefix is
+        // being drained. No fixed two-window capacity is assumed.
+        for offset in [0, 60, 120] {
+            bars.ingest_on_day(observe(offset, trade(Price::from("100"))), &plan);
+            bars.ingest_on_day(observe(offset + 59, Activity::NoTrade), &plan);
+        }
+        bars.ingest_on_day(observe(180, Activity::Unallocated {
+            quantity: 5,
+            previous_session: session,
+            previous_timestamp: session.start + 179 * second,
+        }), &plan);
+        bars.ingest_on_day(observe(239, trade(Price::from("110"))), &plan);
+        bars.ingest_on_day(observe(240, trade(Price::from("105"))), &plan);
+        bars.ingest_on_day(observe(299, Activity::NoTrade), &plan);
+
+        let now = UnixNanos::new(session.start + 300 * second + trade_snapshots::CLOSE_DELAY);
+        let first_cutoff = UnixNanos::new(session.start + 60 * second + trade_snapshots::CLOSE_DELAY);
+        let first = bars.close_at(first_cutoff, now, &instrument).unwrap().unwrap();
+        assert_eq!(first.ts_event.as_u64(), session.start + 60 * second);
+        assert_eq!(first.volume, Quantity::from(2));
+        assert!(bars.close_at(first_cutoff, now, &instrument).unwrap().is_none());
+        let next = bars.close_at(now, now, &instrument).unwrap().unwrap();
+        assert_eq!(next.ts_event.as_u64(), session.start + 120 * second);
+        assert_eq!(next.volume, Quantity::from(2));
+        let recovered = bars.close_at(now, now, &instrument).unwrap().unwrap();
+        assert_eq!(recovered.ts_event.as_u64(), session.start + 300 * second);
+        assert_eq!(recovered.volume, Quantity::from(2));
+        assert_eq!(recovered.close, Price::from("105"));
+        assert!(bars.deadline().is_none());
+    }
+
+    #[test]
     fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
         use trade_snapshots::{Activity, Observation};
         let calendar = test_calendar();
