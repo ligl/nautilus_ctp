@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：D1-V4 收敛（运行期应用、未决提交、私有流、恢复门禁与任务边界准备）。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：D1 最终收敛静态复审与本地集中复验准备。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
 
 ## 0. 文档组织与设计门禁
 
@@ -1090,6 +1090,31 @@ target/debug/v3-evidence --private-flow "$run_dir" "$probe_root/private-flow.jso
 ```
 
 既有 accepted-recovery、submit-gate、fee-history、funds-fees/fee-correction 及原生 027/028/029/050/054 回归仍按原 README 和安全约束运行；不能用新合成探针替代。所有新增结果须保留原始失败和证据限制。V4 准备收敛并不表示 R/X/S 等验收完成；D1 最终门禁等待本地证据，当前所有 37 原审查问题及 87+6 验收追踪保持原状态，不新增生产切片。
+
+### 10.1.21 D1 最终收敛静态复审与本地集中复验（未运行）
+
+以 e57ce548d96a311491afcd951da1c8dc7b211440 为本轮复审基线，继续使用 Nautilus 4fe0e3c3b60f05b31f8682f24609d5914ddd4267 与 ctp2rs 2bad971d48d30ee5923f75e82f39dd58b8fe0af9。逐项核对新增探针的公开 API、采集字段与消费入口、请求序列和本地命令；本轮没有声称完成编译器级全量检查或发现所有缺陷。当前容器实际检查 command -v rustc / cargo 均无结果，未编译 Rust、未运行 SDK、未访问柜台。以下修正均为验证工具，不改变业务验收或生产实现。
+
+| 修正 | 依据及边界 | 提交 |
+|---|---|---|
+| V2d sender import | get_data_event_sender 实际定义于 common::live::runner，live::runner 提供 AsyncRunner，不将其当成 sender re-export。已核对锁定文件。 | 3635dfc3a548429d8e92ae3ea8e6536982e52542 |
+| V3e 脏切面判定 | 缺字段、标记不一致、缺登录/查询终止/身份/币种均不能被当成预期 DIRTY_CUT_REJECTED；先验证记录结构，再判定观察到的切面失效。 | aed54ae9790af9efa73cb14f16b16d4bb2cec643 |
+| V4d 采集尾部 | 原只读模式在最后 wait 条件满足后 Drop API，可能遗漏已排队尾部；Drop 返回后读取现有排队回调并记录本地 capture_end，保留尾部行及队列失败判据；不证明 SDK 已正确结束全部回调或柜台重放完整。 | 62771beee13d2b940f0f2eea01e689406f4ee48f |
+| V3b/V4d 核验顺序 | 可选查询实际顺序 params(20) → instrument(14) → margin(18) → commission(16)，按真实顺序核验而非 request ID 排序；private-flow 比较要求唯一最后 capture_end，旧样本需重新采集。 | 92ddac17b95d4da97faf9cf630b6bbea77d7cd22 |
+
+还核对了 Money/AccountBalance 的精确 Decimal 构造、checked_sub、辅助 clamp，BookUpdater/Cache/BarAggregator 的公开签名、V4 真实 LiveNode 的原生 report/decline/exhaustion/claim 路径，以及三个 SDK 独立 feature 清单；没有 Rust 编译证据，剩余 API/借用/特性/断言问题须以实际诊断处理。此前关于 Python 合成自检的 PASS 已撤销，不重新引入。
+
+新增 [run-d1-local.sh](../validation-probes/run-d1-local.sh)（f16301e4ea53615e06b20675703ef772e166f612、1f972918457ed5d2b68c98f619bbb832414dc500）。仅作 Bash 调度，实际验证全部为现有 Rust 测试或探针。仓库根执行：
+
+```bash
+bash validation-probes/run-d1-local.sh
+# 仅在已准备好缓存时选择离线：
+D1_OFFLINE=1 bash validation-probes/run-d1-local.sh
+```
+
+先检查工具、记录 HEAD/工作区状态、版本、参数；拒绝 tracked 工作树与 HEAD 不一致。每个目标独立构建/运行，复用 target；构建失败只跳过其依赖用例，不运行旧二进制，独立目标继续。根 no-default-features 测试已包含 ctp_trade_matching，不重复运行。覆盖 21 个 provider-account 用例（V1+V4）、market-consumers、close-reconstruction fixture、durable-intent、funds-fees/fee-correction、accepted-recovery、submit-gate、fee-history 及三组针对性单元测试与 v3-evidence 构建。退出码、原始日志/JSON、SHA256SUMS 保留在 target/validation/d1-local.XXXXXX。EXIT_0 只表示命令退出成功，尤其历史 funds-fees 等必须另外解读各 fixture 判据及观察结果，反例确认不是安全验收。脚本本轮未在本地实际运行。
+
+明确独立延后：session-backtest 特性构建及既有回放、persistence-probe 外部服务、各 SDK/根 feature 构建、V3 原生采集/结算及 V4 授权模拟恢复。按 §10.1.1、§10.1.13–10.1.20 和历史 README 单独执行，不将无 SDK 集中脚本变成自动连接/报单入口。D1 验收前必须逐项核对 87+6 追踪判据与原37问题；对现有历史有限 PASS 保留适用条件，新测试全部 NOT_RUN。当前可独立开展的集中复验准备完成，尚不能关闭实际验证或进入生产切片。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
