@@ -3186,6 +3186,93 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
     }
 
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn direct_bar_ohlc_excludes_carried_prices_when_the_window_has_trades(
+        #[case] traded: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+        let mut series = ["1-MINUTE", "5-MINUTE"].map(|period| {
+            let kind = test_bar_type(instrument.id, period);
+            BarSeries::new(kind, bars::period(kind, instrument.id).unwrap())
+        });
+        let second = sessions::SECOND;
+        let observe = |offset: u64, activity| Observation {
+            session,
+            timestamp: session.start + offset * second,
+            activity,
+            continuous_delta: None,
+            opening_auction: None,
+            day_extrema: None,
+        };
+        let trade = |price| Activity::Trade { price, quantity: 2 };
+        // Establish the carried reference in the preceding complete 5m.
+        for offset in [0, 60, 120, 180, 240] {
+            for bars in &mut series {
+                bars.ingest_on_day(observe(offset, trade(Price::from("100"))), &plan);
+                bars.ingest_on_day(observe(offset + 59, Activity::NoTrade), &plan);
+            }
+        }
+        let cutoff = UnixNanos::new(session.start + 300 * second + trade_snapshots::CLOSE_DELAY);
+        for bars in &mut series {
+            while bars.deadline().is_some_and(|at| at <= cutoff.as_u64()) {
+                assert!(bars.close(cutoff, &instrument).unwrap().is_some());
+            }
+        }
+
+        // The first child is a zero-volume Bar at the preceding price.
+        // That price does not belong to the new window's trade OHLC.
+        for offset in [300, 360, 420, 480, 540] {
+            let activity = if traded && offset == 360 {
+                trade(Price::from("110"))
+            } else if traded && offset == 480 {
+                trade(Price::from("112"))
+            } else {
+                Activity::NoTrade
+            };
+            for bars in &mut series {
+                bars.ingest_on_day(observe(offset, activity), &plan);
+                bars.ingest_on_day(observe(offset + 59, Activity::NoTrade), &plan);
+            }
+        }
+        let now = UnixNanos::new(session.start + 600 * second + trade_snapshots::CLOSE_DELAY);
+        let [one, five] = &mut series;
+        let mut children = Vec::new();
+        while one.deadline().is_some() {
+            children.push(one.close(now, &instrument).unwrap().unwrap());
+        }
+        let parent = five.close(now, &instrument).unwrap().unwrap();
+        assert_eq!(children.len(), 5);
+        assert_eq!(children[0].volume, Quantity::from(0));
+        assert_eq!(children[0].open, Price::from("100"));
+        assert_eq!(parent.volume.as_decimal(), children.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>());
+        assert_eq!(parent.ts_event, children.last().unwrap().ts_event);
+        let positive: Vec<_> = children.iter().filter(|bar| bar.volume.as_decimal() > Decimal::ZERO).collect();
+        if traded {
+            assert_eq!(positive.len(), 2);
+            assert_eq!(parent.volume, Quantity::from(4));
+            assert_ne!(parent.open, children[0].open);
+            assert_ne!(parent.low, children.iter().map(|bar| bar.low).min().unwrap());
+            assert_eq!(parent.open, positive[0].open);
+            assert_eq!(parent.high, positive.iter().map(|bar| bar.high).max().unwrap());
+            assert_eq!(parent.low, positive.iter().map(|bar| bar.low).min().unwrap());
+            assert_eq!(parent.close, positive.last().unwrap().close);
+        } else {
+            assert!(positive.is_empty());
+            assert_eq!(parent.volume, Quantity::from(0));
+            assert_eq!([parent.open, parent.high, parent.low, parent.close], [Price::from("100"); 4]);
+        }
+        assert!(five.deadline().is_none());
+    }
+
     #[test]
     fn ordered_pending_windows_preserve_unaffected_prefix_and_recovery() {
         use trade_snapshots::{Activity, Observation};
