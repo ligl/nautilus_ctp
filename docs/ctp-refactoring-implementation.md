@@ -1404,6 +1404,12 @@ Protocol 保留立即提交返回码与异步回报的区分、request_id/last �
 
 新增查询作用域成功/失败、超时取消影响已发 health、流控期间失效阻止提交测试；既有 pacing 测试建立真实登录状态。未修改依赖或 Core/ctp2rs，未在线编译运行，待本地 cargo test --locked；后续审查 MD 会话与接口、整体收敛。
 
+### 10.1.43 MD 订阅协议所有权与回调接口审查（实现候选）
+
+用户报告 8dffb2a 本地测试通过（test ok，无原始日志）。审查 MD Session、SPI、run_md_session、QuoteSubscription 及行情消费者。原生订阅在途状态原先分散在 worker 全局 pending 和每品种 pending；MdSession 丢弃非末尾成功回报，非末尾错误提前解除在途，且终端无 symbol 回报可能错误关联。现在 MdSession 持有唯一 PendingSubscription（symbol、方向、deadline、已观察错误），request_subscription 显式发起单品种变更，直到 last 才允许下一请求；每行检查方向和可用 symbol，保留非末尾错误；未知在途或不匹配回报 fail-closed；成功/拒绝终端回报带已关联的确定 symbol。MD callback 处理错误立即失效，超时由 worker 的既有 select 定时器驱动并调用 expire_subscription 失效；不在 MdSession 中另起 timer/task。DataClient 只持有品种 desired/active/rejected 及既有 quote watermark，删除两份在途状态。保留单回调消费、水位、重连、拒绝处理、raw capture 与行情映射算法。
+
+此策略依赖每次 native 单品种订阅正常提供终端响应；对缺失终端或无在途回报保守重连，不能区分 SDK 未提供 caller-assigned ID 时跨请求的相同方向/相同 symbol 迟到重复回报，需真实 SDK 夹具验证。新增三个协议测试覆盖无 symbol 终端、方向/品种不匹配、非末尾错误等待终端；调整既有订阅意图测试。QuoteSnapshot 与 CtpTick 重复字段转换、capture_raw 跨线程锁、unknown exchange 原始事实保留及统一数据观测属于 P2 行情语义重构，当前不提前改变其契约。未改 SDK/Core 或依赖，未在线编译运行，待本地 cargo test --locked。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。
@@ -1433,7 +1439,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、公开 SDK 接入/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。最新 P1 实施及组合审查状态以 §10.1.42 为准；P1 默认原厂切片、ctp_api 组织、NativeFront 与 Callback/Protocol 已有用户报告测试通过，Trader 查询事务候选待测试，正式接入与交易门禁仍未开放。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。最新 P1 实施及组合审查状态以 §10.1.43 为准；P1 默认原厂切片、ctp_api 组织、NativeFront、Callback/Protocol 及 Trader 查询事务已有用户报告测试通过，MD 订阅协议候选待测试，正式接入与交易门禁仍未开放。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 

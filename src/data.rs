@@ -889,9 +889,7 @@ async fn run_md_session(
     backoff: &mut ExponentialBackoff,
     busy: &watch::Sender<bool>,
 ) -> Result<()> {
-    // The SDK can give a terminal acknowledgement without an instrument row.
-    // Serialize native subscription changes so that reply still has one owner.
-    let mut pending: Option<(String, bool, time::Instant)> = None;
+    // MdSession owns the one in-flight native subscription and its reply.
     let mut configure = true;
     let mut bar_barrier = None;
     let stale_after = timeout.max(Duration::from_secs(5));
@@ -916,25 +914,17 @@ async fn run_md_session(
             )?;
             configure = false;
         }
-        if pending.is_none()
-            && let Some((symbol, market, subscribe)) =
-                markets.iter_mut().find_map(|(symbol, market)| {
-                    market
-                        .native
-                        .next_change()
-                        .map(|subscribe| (symbol, market, subscribe))
+        if session.subscription_deadline().is_none()
+            && let Some((symbol, subscribe)) =
+                markets.iter().find_map(|(symbol, market)| {
+                    market.native.next_change().map(|subscribe| (symbol, subscribe))
                 })
         {
             busy.send_replace(true);
-            if subscribe {
-                session.subscribe(symbol)?;
-            } else {
-                session.unsubscribe(symbol)?;
-            }
-            market.native.pending = Some(subscribe);
-            pending = Some((symbol.clone(), subscribe, time::Instant::now() + timeout));
+            session.request_subscription(symbol, subscribe, timeout)?;
         }
-        if pending.is_none() && !markets.values().any(|market| market.native.active) {
+        let subscription_deadline = session.subscription_deadline();
+        if subscription_deadline.is_none() && !markets.values().any(|market| market.native.active) {
             busy.send_replace(false);
         }
 
@@ -950,11 +940,11 @@ async fn run_md_session(
         tokio::select! {
             biased;
             () = async {
-                match pending.as_ref() {
-                    Some((_, _, at)) => time::sleep_until(*at).await,
+                match subscription_deadline {
+                    Some(at) => time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
-            } => anyhow::bail!("CTP MD subscription acknowledgement timed out"),
+            } => return session.expire_subscription(),
             changed = requests.changed() => {
                 if changed.is_err() {
                     return Ok(());
@@ -1015,21 +1005,16 @@ async fn run_md_session(
                     Some(MdEvent::Connected | MdEvent::LoggedIn) => anyhow::bail!("CTP MD front changed"),
                     Some(MdEvent::Disconnected(reason)) => anyhow::bail!("CTP MD front disconnected ({reason})"),
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
-                        if let Some((expected, direction, _)) = &pending
-                            && *direction == subscribe && symbol.as_ref().is_none_or(|value| value == expected)
-                        {
-                            let market = markets.get_mut(expected).expect("pending CTP instrument");
-                            market.native.acknowledge(subscribe, error_id)?;
-                            if !subscribe || error_id != 0 {
-                                market.mark_unready();
-                            }
-                            if error_id == 0 {
-                                backoff.reset();
-                                log::info!("CTP MD subscription confirmed for {}: {subscribe}", market.instrument.id);
-                            } else {
-                                log::warn!("CTP MD subscription rejected for {}: {error_id}", market.instrument.id);
-                            }
-                            pending = None;
+                        let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
+                        market.native.acknowledge(subscribe, error_id)?;
+                        if !subscribe || error_id != 0 {
+                            market.mark_unready();
+                        }
+                        if error_id == 0 {
+                            backoff.reset();
+                            log::info!("CTP MD subscription confirmed for {}: {subscribe}", market.instrument.id);
+                        } else {
+                            log::warn!("CTP MD subscription rejected for {}: {error_id}", market.instrument.id);
                         }
                     }
                     Some(MdEvent::UnknownQuoteExchange(error)) => log::debug!("Skipped CTP quote: {error}"),
@@ -1203,13 +1188,12 @@ impl ActiveMarket<'_> {
     }
 }
 
-/// One configured instrument, with at most one MD subscription change in flight.
+/// Desired and confirmed subscription state for one configured instrument.
 #[derive(Default)]
 struct QuoteSubscription {
     desired: bool,
     active: bool,
     rejected: bool,
-    pending: Option<bool>,
     last_quote: Option<QuoteTick>,
 }
 
@@ -1238,31 +1222,24 @@ impl QuoteSubscription {
 
     fn reset_front(&mut self) {
         self.active = false;
-        self.pending = None;
         self.rejected = false;
     }
 
     fn next_change(&self) -> Option<bool> {
-        (!self.rejected && self.pending.is_none() && self.desired != self.active)
-            .then_some(self.desired)
+        (!self.rejected && self.desired != self.active).then_some(self.desired)
     }
 
-    fn acknowledge(&mut self, subscribe: bool, error_id: i32) -> Result<bool> {
-        if self.pending != Some(subscribe) {
-            return Ok(false);
-        }
+    fn acknowledge(&mut self, subscribe: bool, error_id: i32) -> Result<()> {
         if subscribe && error_id != 0 {
             self.rejected = self.desired;
-            self.pending = None;
-            return Ok(true);
+            return Ok(());
         }
         ensure!(
             error_id == 0,
             "CTP MD subscription change rejected ({error_id})"
         );
         self.active = subscribe;
-        self.pending = None;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -3459,16 +3436,13 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             ..Default::default()
         };
         assert_eq!(subscription.next_change(), Some(true));
-        subscription.pending = Some(true);
-        assert!(!subscription.acknowledge(false, 0).unwrap());
-        assert!(subscription.acknowledge(true, 0).unwrap());
+        subscription.acknowledge(true, 0).unwrap();
         assert_eq!(subscription.next_change(), None);
         subscription.reset_front();
         assert_eq!(subscription.next_change(), Some(true));
-        subscription.pending = Some(true);
-        subscription.desired = false;
-        assert_eq!(subscription.next_change(), None);
-        assert!(subscription.acknowledge(true, 0).unwrap());
+        // The session may finish a subscribe after the desired state changed.
+        subscription.set_desired(false);
+        subscription.acknowledge(true, 0).unwrap();
         assert_eq!(subscription.next_change(), Some(false));
     }
 
@@ -3476,16 +3450,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     fn subscribe_rejection_keeps_other_market_subscriptions_available() {
         let mut rejected = QuoteSubscription {
             desired: true,
-            pending: Some(true),
             ..Default::default()
         };
         let mut other = QuoteSubscription {
             desired: true,
-            pending: Some(true),
             ..Default::default()
         };
-        assert!(rejected.acknowledge(true, 6000).unwrap());
-        assert!(other.acknowledge(true, 0).unwrap());
+        rejected.acknowledge(true, 6000).unwrap();
+        other.acknowledge(true, 0).unwrap();
         assert!(!rejected.active);
         assert!(other.active);
         assert_eq!(rejected.next_change(), None);

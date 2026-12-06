@@ -83,3 +83,39 @@ fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
         CtpTick::data_type("bu2701.SHFE".parse().unwrap()),
     );
 }
+
+#[test]
+fn subscription_reply_resolves_terminal_row_without_symbol() {
+    let mut pending = Some(PendingSubscription::new("rb2701", true, Duration::from_secs(1)));
+    let row = Response { request_id: 0, error_id: 0, last: false };
+    assert!(PendingSubscription::acknowledge(&mut pending, true, row, Some("rb2701"))
+        .unwrap().is_none());
+    assert!(pending.is_some());
+    let final_row = Response { last: true, ..row };
+    let event = PendingSubscription::acknowledge(&mut pending, true, final_row, None).unwrap();
+    assert!(matches!(event, Some(MdEvent::SubscriptionAck { subscribe: true, error_id: 0, symbol }) if symbol == "rb2701"));
+    assert!(pending.is_none());
+    assert!(PendingSubscription::acknowledge(&mut pending, true, final_row, None).is_err());
+}
+
+#[test]
+fn subscription_reply_must_match_direction_and_symbol() {
+    let mut pending = Some(PendingSubscription::new("rb2701", true, Duration::from_secs(1)));
+    let row = Response { request_id: 0, error_id: 0, last: false };
+    assert!(PendingSubscription::acknowledge(&mut pending, false, row, Some("rb2701")).is_err());
+    assert!(PendingSubscription::acknowledge(&mut pending, true, row, Some("cu2701")).is_err());
+    assert!(pending.is_some());
+}
+
+#[test]
+fn subscription_error_does_not_finish_request_before_terminal_reply() {
+    let mut pending = Some(PendingSubscription::new("rb2701", true, Duration::from_secs(1)));
+    let row = Response { request_id: 0, error_id: 6000, last: false };
+    assert!(PendingSubscription::acknowledge(&mut pending, true, row, Some("rb2701"))
+        .unwrap().is_none());
+    assert!(pending.is_some());
+    let final_row = Response { error_id: 0, last: true, ..row };
+    let event = PendingSubscription::acknowledge(&mut pending, true, final_row, None).unwrap();
+    assert!(matches!(event, Some(MdEvent::SubscriptionAck { subscribe: true, error_id: 6000, symbol }) if symbol == "rb2701"));
+    assert!(pending.is_none());
+}

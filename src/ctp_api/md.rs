@@ -76,7 +76,7 @@ pub(crate) enum MdEvent {
     SubscriptionAck {
         subscribe: bool,
         error_id: i32,
-        symbol: Option<String>,
+        symbol: String,
     },
     UnknownQuoteExchange(UnknownCtpExchange),
     Quote(QuoteSnapshot),
@@ -90,6 +90,57 @@ enum Event {
 }
 
 type RawSubscriptions = BTreeMap<String, InstrumentId>;
+
+/// One native subscription request, retained until its terminal response.
+/// The MD SDK does not expose a caller-assigned subscription request ID.
+struct PendingSubscription {
+    symbol: String,
+    subscribe: bool,
+    deadline: time::Instant,
+    error_id: i32,
+}
+
+impl PendingSubscription {
+    fn new(symbol: &str, subscribe: bool, timeout: Duration) -> Self {
+        Self {
+            symbol: symbol.to_owned(),
+            subscribe,
+            deadline: time::Instant::now() + timeout,
+            error_id: 0,
+        }
+    }
+
+    fn acknowledge(
+        pending: &mut Option<Self>,
+        subscribe: bool,
+        response: Response,
+        symbol: Option<&str>,
+    ) -> Result<Option<MdEvent>> {
+        let Some(request) = pending.as_mut() else {
+            bail!("CTP MD subscription response without an in-flight request");
+        };
+        ensure!(
+            request.subscribe == subscribe && symbol.is_none_or(|value| value == request.symbol),
+            "CTP MD subscription response does not match the in-flight request"
+        );
+        if response.error_id != 0 {
+            ensure!(
+                request.error_id == 0 || request.error_id == response.error_id,
+                "Conflicting CTP MD subscription response errors"
+            );
+            request.error_id = response.error_id;
+        }
+        if !response.last {
+            return Ok(None);
+        }
+        let request = pending.take().expect("matched pending subscription");
+        Ok(Some(MdEvent::SubscriptionAck {
+            subscribe: request.subscribe,
+            error_id: request.error_id,
+            symbol: request.symbol,
+        }))
+    }
+}
 
 struct MdLogin {
     broker_id: String,
@@ -148,6 +199,7 @@ pub(crate) struct MdSession {
     next_request_id: i32,
     login_pending: Option<PendingLogin>,
     login: Option<MdLogin>,
+    pending_subscription: Option<PendingSubscription>,
     validity: Arc<NativeSessionValidity>,
 }
 
@@ -210,6 +262,7 @@ impl MdSession {
             next_request_id: 1,
             login_pending: None,
             login: None,
+            pending_subscription: None,
             validity,
         };
         let result = time::timeout(timeout, async {
@@ -274,17 +327,41 @@ impl MdSession {
         self.events.queued()
     }
 
-    pub(crate) fn subscribe(&self, symbol: &str) -> Result<()> {
+    /// The session owns native request serialization and reply correlation;
+    /// desired/active market subscriptions belong to the data client.
+    pub(crate) fn request_subscription(
+        &mut self,
+        symbol: &str,
+        subscribe: bool,
+        timeout: Duration,
+    ) -> Result<()> {
         self.ensure_valid()?;
-        check_send(self.api.subscribe_market_data(&[symbol]), "MD subscribe")
+        ensure!(self.pending_subscription.is_none(), "CTP MD subscription already in flight");
+        ensure!(
+            !symbol.is_empty() && symbol.is_ascii() && !symbol.as_bytes().contains(&0),
+            "Invalid CTP MD subscription symbol"
+        );
+        let pending = PendingSubscription::new(symbol, subscribe, timeout);
+        let (code, operation) = if subscribe {
+            (self.api.subscribe_market_data(&[symbol]), "MD subscribe")
+        } else {
+            (self.api.unsubscribe_market_data(&[symbol]), "MD unsubscribe")
+        };
+        if let Err(error) = check_send(code, operation) {
+            self.validity.invalidate();
+            return Err(error);
+        }
+        self.pending_subscription = Some(pending);
+        Ok(())
     }
 
-    pub(crate) fn unsubscribe(&self, symbol: &str) -> Result<()> {
-        self.ensure_valid()?;
-        check_send(
-            self.api.unsubscribe_market_data(&[symbol]),
-            "MD unsubscribe",
-        )
+    pub(crate) fn subscription_deadline(&self) -> Option<time::Instant> {
+        self.pending_subscription.as_ref().map(|pending| pending.deadline)
+    }
+
+    pub(crate) fn expire_subscription(&self) -> Result<()> {
+        self.validity.invalidate();
+        bail!("CTP MD subscription acknowledgement timed out")
     }
 
     pub(crate) fn ensure_valid(&self) -> Result<()> {
@@ -306,10 +383,22 @@ impl MdSession {
     /// Consume exactly one native callback, including replies that produce no
     /// client event. The caller uses this boundary for its queue watermark.
     pub(crate) async fn next_callback(&mut self) -> Result<Option<MdEvent>> {
-        Ok(match self.events.next().await? {
+        let result = match self.events.next().await {
+            Ok(event) => self.handle_callback(event),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            self.validity.invalidate();
+        }
+        result
+    }
+
+    fn handle_callback(&mut self, event: Event) -> Result<Option<MdEvent>> {
+        Ok(match event {
             Event::Md(event @ (MdEvent::Connected | MdEvent::Disconnected(_))) => {
                 self.login_pending = None;
                 self.login = None;
+                self.pending_subscription = None;
                 Some(event)
             }
             Event::Md(event) => {
@@ -336,21 +425,20 @@ impl MdSession {
                     None
                 }
             }
-            Event::Subscription(subscribe, response, symbol)
-                if response.last || response.error_id != 0 =>
-            {
+            Event::Subscription(subscribe, response, symbol) => {
                 self.ensure_valid()?;
-                Some(MdEvent::SubscriptionAck {
+                PendingSubscription::acknowledge(
+                    &mut self.pending_subscription,
                     subscribe,
-                    error_id: response.error_id,
-                    symbol,
-                })
+                    response,
+                    symbol.as_deref(),
+                )?
             }
             Event::Error(response) => {
                 response.check("MD")?;
                 None
             }
-            Event::Subscription(..) | Event::Login(..) => None,
+            Event::Login(..) => None,
         })
     }
 }
