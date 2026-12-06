@@ -3104,6 +3104,65 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case(58_500, 59_500, 254, 10, true, true)]
+    #[case(58_500, 59_500, 247, 1, true, true)]
+    #[case(58_000, 60_500, 1343, 2, true, true)]
+    #[case(58_000, 59_500, 1929, 1, true, true)]
+    #[case(57_500, 60_500, 250, 2, false, false)]
+    #[case(58_000, 61_000, 250, 2, false, false)]
+    #[case(58_000, 60_500, 1500, 2, false, true)]
+    fn recorded_boundary_trade_profile_completes_only_the_pending_prior_tail(
+        #[case] previous_ms: u64,
+        #[case] current_ms: u64,
+        #[case] receipt_delay_ms: u64,
+        #[case] quantity: i32,
+        #[case] publish_prior: bool,
+        #[case] publish_current: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock, volume, price| trade_snapshot("20261008", "20261008", clock, volume, price);
+        let mut baseline = row("08:59:00", 0, 100);
+        baseline.turnover = Some(Decimal::ZERO);
+        let mut first = row("09:00:00", 1, 100);
+        first.turnover = Some(1000.into());
+        let make_frame = |offset: u64, volume, price, delay: u64| {
+            let seconds = offset / 1000;
+            let clock = format!("09:{:02}:{:02}", seconds / 60, seconds % 60);
+            let mut frame = row(&clock, volume, price);
+            frame.update_millis = (offset % 1000) as i32;
+            frame.received = UnixNanos::new(snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap().as_u64()
+                + delay * 1_000_000);
+            frame.turnover = Some(Decimal::from(1000 + (volume - 1) * 1050));
+            frame
+        };
+        let prior = make_frame(previous_ms, 1, 100, 0);
+        let current = make_frame(current_ms, 1 + quantity, 105, receipt_delay_ms);
+        let tail = make_frame(119_000, 1 + quantity, 105, 0);
+        for frame in [baseline, first, prior, current] {
+            // Match the deterministic replay's receipt deadline ordering.
+            while series[0].1.deadline().is_some_and(|at| at <= frame.received.as_u64()) {
+                // A due prior window here has no timely bridge evidence.
+                assert!(series[0].1.close(frame.received, &instrument).unwrap().is_none());
+            }
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let cutoff = row("09:01:02", 0, 0).received;
+        let previous = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(previous.map(|bar| (bar.volume, bar.close)),
+            publish_prior.then_some((Quantity::from(1), Price::from("100"))));
+        ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+        let current = series[0].1.close(row("09:02:02", 0, 0).received, &instrument).unwrap();
+        assert_eq!(current.map(|bar| (bar.volume.as_decimal(), bar.open, bar.close)),
+            publish_current.then_some((Decimal::from(quantity), Price::from("105"), Price::from("105"))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
+    #[rstest]
     #[case("09:00:30", false)]
     #[case("09:00:59", true)]
     fn positive_cross_window_increment_is_assessed_per_period(

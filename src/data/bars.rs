@@ -26,6 +26,20 @@ use super::{
 // This is not the inter-snapshot gap or the publication grace period.
 const MAX_TAIL_DISTANCE: u64 = SECOND;
 
+// RB2701/WH6 recorded ordinary-boundary comparisons support an interval
+// from boundary-2s through boundary+0.5s, including skipped half-second
+// samples. This allocation profile is not the standalone tail budget or
+// a permission to bridge a recess. Wider positive gaps remain unallocated.
+const MAX_BOUNDARY_PRE_DISTANCE: u64 = 2 * SECOND;
+const MAX_BOUNDARY_DELTA_GAP: u64 = 5 * SECOND / 2;
+
+fn ordinary_boundary_trade(previous: u64, current: u64, boundary: u64) -> bool {
+    previous >= boundary.saturating_sub(MAX_BOUNDARY_PRE_DISTANCE)
+        && current >= boundary.saturating_sub(SECOND / 2)
+        && current < boundary.saturating_add(SECOND)
+        && current.checked_sub(previous).is_some_and(|gap| gap <= MAX_BOUNDARY_DELTA_GAP)
+}
+
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let symbol = instrument.symbol.as_str();
     let product = symbol.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -223,8 +237,7 @@ impl BarSeries {
                 && let Some(prior) = plan.window(observation.session, evidence.previous_timestamp, width)
                 && prior.end < window.end
                 && (prior.end != window.start
-                    || evidence.previous_timestamp < prior.end.saturating_sub(MAX_TAIL_DISTANCE)
-                    || observation.timestamp >= window.start.saturating_add(SECOND))
+                    || !ordinary_boundary_trade(evidence.previous_timestamp, observation.timestamp, window.start))
             {
                 observation.activity = Activity::Unallocated {
                     quantity,
@@ -339,17 +352,21 @@ impl BarSeries {
         let previous = self.progress.replace(CoverageProgress {
             end, elapsed, session, timestamp, incomplete,
         });
-        // A directly proven zero interval may finish the previous pending
-        // window without transferring any price or volume. Do not infer it
-        // from a carried reference, a rebase, or a skipped counter endpoint.
+        // A direct zero interval or a positive interval admitted under
+        // the ordinary-boundary sampling profile may complete the preceding
+        // pending tail. The positive quantity belongs solely to the new
+        // window; never change the preceding window's price or volume.
+        // Require its own matching, still-pending coverage endpoint.
         if planned
-            && matches!(activity, Activity::NoTrade)
             && opening_auction.is_none()
             && let (Some(prior), Some(evidence)) = (previous.as_ref(), continuous_delta)
             && prior.end == start
             && prior.end < end
             && prior.session == session
             && prior.timestamp == evidence.previous_timestamp
+            && (matches!(activity, Activity::NoTrade)
+                || (matches!(activity, Activity::Trade { .. })
+                    && ordinary_boundary_trade(prior.timestamp, timestamp, start)))
             && timestamp >= prior.timestamp
             && timestamp >= start.saturating_sub(SECOND)
             && timestamp < start.saturating_add(SECOND)
