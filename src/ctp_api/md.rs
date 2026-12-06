@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,8 +18,11 @@ use super::{
     keep_sdk_loaded, sdk_decimal, sdk_path, text, user_login,
 };
 use crate::{
-    common::enums::{CtpExchange, UnknownCtpExchange},
-    config::CtpDataClientConfig,
+    common::{
+        credential::CtpCredentials,
+        enums::{CtpExchange, UnknownCtpExchange},
+    },
+    config::CtpFrontConfig,
     market_data::{CtpMarketDataLevel, CtpTick},
 };
 
@@ -269,16 +273,20 @@ impl MdSession {
         self.api.close().await
     }
 
-    pub(crate) async fn connect(config: &CtpDataClientConfig) -> Result<Self> {
+    pub(crate) async fn connect(
+        front: &CtpFrontConfig,
+        credentials: &CtpCredentials,
+        timeout: Duration,
+    ) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-md-")
             .tempdir()?;
-        let path = sdk_path(&config.fronts.md_library)?;
+        let path = sdk_path(&front.library)?;
         let mut api = std::panic::catch_unwind(|| {
             MdApiBuilder::new()
                 .with_dynlib(&path)
                 .flow_path(format!("{}/", flow.path().display()))
-                .production_mode(config.fronts.production_mode)
+                .production_mode(front.production_mode)
                 .build()
         })
         .map_err(|_| anyhow::anyhow!("Could not initialize CTP Md SDK from {}", path.display()))?
@@ -293,7 +301,7 @@ impl MdSession {
         let capture_raw = Arc::new(RwLock::new(BTreeMap::new()));
         let mut callbacks: Box<dyn MdSpi> = Box::new(Callbacks(sender, Arc::clone(&capture_raw)));
         api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
-        api.register_front(&config.fronts.md_address);
+        api.register_front(&front.address);
         api.init();
         let mut session = Self {
             api: NativeFront::new(api, callbacks, flow, release, MdApi::release),
@@ -302,10 +310,10 @@ impl MdSession {
             next_request_id: 1,
             login_pending: None,
         };
-        let result = time::timeout(config.connect_timeout, async {
+        let result = time::timeout(timeout, async {
             loop {
                 match session.next().await? {
-                    MdEvent::Connected => session.login(config)?,
+                    MdEvent::Connected => session.login(credentials)?,
                     MdEvent::LoggedIn => return Ok::<(), anyhow::Error>(()),
                     MdEvent::Disconnected(reason) => {
                         bail!("CTP MD disconnected during login ({reason})")
@@ -329,12 +337,12 @@ impl MdSession {
         Ok(session)
     }
 
-    pub(crate) fn login(&mut self, config: &CtpDataClientConfig) -> Result<()> {
+    fn login(&mut self, credentials: &CtpCredentials) -> Result<()> {
         let request_id = self.next_request_id;
         self.next_request_id = request_id
             .checked_add(1)
             .context("CTP MD request IDs exhausted")?;
-        let mut request = user_login(&config.credentials)?;
+        let mut request = user_login(credentials)?;
         let code = self.api.req_user_login(&mut request, request_id);
         request.Password.fill(0);
         check_send(code, "MD login")?;

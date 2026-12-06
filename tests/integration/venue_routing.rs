@@ -11,7 +11,7 @@ use nautilus_common::{
 use nautilus_ctp::{
     common::enums::CtpExchange,
     config::{
-        CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFronts,
+        CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig,
     },
     factories::{CtpDataClientFactory, CtpExecutionClientFactory},
 };
@@ -21,19 +21,17 @@ use rstest::rstest;
 
 fn data_config(instrument: &str) -> CtpDataClientConfig {
     CtpDataClientConfig {
-        fronts: CtpFronts {
-            md_library: "unused".into(),
-            trader_library: "unused".into(),
-            md_address: "tcp://127.0.0.1:1".to_owned(),
-            trader_address: "tcp://127.0.0.1:2".to_owned(),
+        front: CtpFrontConfig {
+            library: "unused".into(),
+            address: "tcp://127.0.0.1:1".to_owned(),
             production_mode: false,
         },
         credentials: CtpCredentials {
             broker_id: "test".to_owned(),
             user_id: "test".to_owned(),
             password: "test".into(),
-            authentication: None,
         },
+        instrument_query: None,
         instrument_ids: vec![instrument.parse::<InstrumentId>().unwrap()],
         connect_timeout: Duration::from_secs(1),
         calendar: None,
@@ -132,12 +130,32 @@ async fn one_ctp_market_data_client_routes_multiple_venues() {
     );
 }
 
+#[tokio::test]
+async fn missing_instrument_query_fails_before_native_connect() {
+    let config = data_config("rb2701.SHFE");
+    let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut client = CtpDataClientFactory
+        .create("CTP", &config, cache, clock)
+        .unwrap();
+    let error = client.connect().await.unwrap_err();
+    assert!(error.to_string().contains("instrument definitions require a Trader query connection"));
+    assert!(!client.is_connected());
+}
+
 #[rstest]
 fn execution_factory_rejects_a_mismatched_account_issuer() {
     let data = data_config("m2701.DCE");
     let mut config = CtpExecutionClientConfig {
-        fronts: data.fronts,
-        credentials: data.credentials,
+        trader: CtpTraderConfig {
+            front: CtpFrontConfig {
+                library: "unused".into(),
+                address: "tcp://127.0.0.1:2".to_owned(),
+                production_mode: false,
+            },
+            credentials: data.credentials,
+            authentication: None,
+        },
         exchange: CtpExchange::Dce,
         account_id: AccountId::from("DCE-TEST"),
         connect_timeout: data.connect_timeout,

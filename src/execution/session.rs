@@ -42,9 +42,9 @@ pub(super) async fn open_account(
     config: &CtpExecutionClientConfig,
 ) -> Result<(TraderSession, AccountBalance)> {
     let mut session =
-        TraderSession::connect(&config.fronts, &config.credentials, config.connect_timeout).await?;
+        TraderSession::connect(&config.trader, config.connect_timeout).await?;
     match session
-        .account(&config.credentials, config.connect_timeout)
+        .account(&config.trader.credentials, config.connect_timeout)
         .await
         .and_then(parse_balance)
     {
@@ -158,7 +158,7 @@ impl TraderWorker {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an expired session")));
                         continue;
                     }
-                    let result = session.execution_coverage(&self.config.credentials, self.config.connect_timeout).await;
+                    let result = session.execution_coverage(&self.config.trader.credentials, self.config.connect_timeout).await;
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                     if failure.is_some() {
                         self.generation.store(0, Ordering::Release);
@@ -175,7 +175,7 @@ impl TraderWorker {
     async fn reopen(&self) -> Result<(TraderSession, bool)> {
         let (mut session, balance) = open_account(&self.config).await?;
         let coverage = session
-            .execution_coverage(&self.config.credentials, self.config.connect_timeout)
+            .execution_coverage(&self.config.trader.credentials, self.config.connect_timeout)
             .await?;
         let now = get_atomic_clock_realtime().get_time_ns();
         let recovery = {

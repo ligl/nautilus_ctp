@@ -25,7 +25,7 @@ use crate::{
         credential::CtpCredentials,
         enums::{CtpExchange, UnknownCtpExchange},
     },
-    config::{CtpFronts, CtpDataClientConfig},
+    config::{CtpFrontConfig, CtpTraderConfig},
 };
 
 pub(crate) use snapshot::{
@@ -257,16 +257,16 @@ impl TraderSession {
         self.api.close().await
     }
 
-    fn open(fronts: &CtpFronts) -> Result<Self> {
+    fn open(front: &CtpFrontConfig) -> Result<Self> {
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
-        let path = sdk_path(&fronts.trader_library)?;
+        let path = sdk_path(&front.library)?;
         let mut api = std::panic::catch_unwind(|| {
             TraderApiBuilder::new()
                 .with_dynlib(&path)
                 .flow_path(format!("{}/", flow.path().display()))
-                .production_mode(fronts.production_mode)
+                .production_mode(front.production_mode)
                 .build()
         })
         .map_err(|_| {
@@ -291,7 +291,7 @@ impl TraderSession {
             session_valid: Arc::clone(&session_valid),
         });
         api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
-        api.register_front(&fronts.trader_address);
+        api.register_front(&front.address);
         let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
         #[cfg(feature = "openctp-v6_7_11")]
         api.subscribe_private_topic(quick);
@@ -310,12 +310,11 @@ impl TraderSession {
     }
 
     pub(crate) async fn connect(
-        fronts: &CtpFronts,
-        credentials: &CtpCredentials,
+        config: &CtpTraderConfig,
         timeout: Duration,
     ) -> Result<Self> {
-        let mut session = Self::open(fronts)?;
-        let result = time::timeout(timeout, session.login(credentials))
+        let mut session = Self::open(&config.front)?;
+        let result = time::timeout(timeout, session.login(config))
             .await
             .context("CTP Trader login timed out")
             .and_then(|login| login);
@@ -333,10 +332,11 @@ impl TraderSession {
         next_event(&mut self.events, request_id).await
     }
 
-    async fn login(&mut self, credentials: &CtpCredentials) -> Result<()> {
+    async fn login(&mut self, config: &CtpTraderConfig) -> Result<()> {
+        let credentials = &config.credentials;
         while !matches!(self.next(0).await?, Event::Connected) {}
 
-        if let Some(auth) = &credentials.authentication {
+        if let Some(auth) = &config.authentication {
             let mut request = CThostFtdcReqAuthenticateField::default();
             put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
             put(&mut request.UserID, &credentials.user_id, "UserID")?;
@@ -652,15 +652,16 @@ async fn collect_definition(
 }
 
 pub(crate) async fn query_instruments(
-    config: &CtpDataClientConfig,
+    config: &CtpTraderConfig,
+    instrument_ids: &[InstrumentId],
+    timeout: Duration,
 ) -> Result<Vec<InstrumentDefinition>> {
-    let mut session =
-        TraderSession::connect(&config.fronts, &config.credentials, config.connect_timeout).await?;
+    let mut session = TraderSession::connect(config, timeout).await?;
     let result = async {
-        let mut definitions = Vec::with_capacity(config.instrument_ids.len());
-        for &id in &config.instrument_ids {
+        let mut definitions = Vec::with_capacity(instrument_ids.len());
+        for &id in instrument_ids {
             definitions.push(
-                time::timeout(config.connect_timeout, session.lookup(id))
+                time::timeout(timeout, session.lookup(id))
                     .await
                     .with_context(|| format!("CTP instrument query timed out for {id}"))??,
             );

@@ -1315,6 +1315,12 @@ P1.1 是必要的独立构建契约修正，不是开放生产交易能力；可
 
 用户报告 P1.1 默认原厂 SDK 的 cargo test --locked 通过（test ok，未收原始日志）；不推定其他 feature 或正式柜台已通过。本次合并 CtpDataClientConfig / CtpMultiDataClientConfig，唯一 instrument_ids 集合、唯一 new、唯一 Factory downcast；删除 new_multi 与旧配置，不保留别名。DataClient::venue() 固定 None，显式 routing() 对单/多合约一致。原生 MD front 状态不再随合约数量派生单一 venue，各合约真实市场身份仍保留。示例与现有路由/Bar 测试同步迁移；补空集合拒绝断言，保留重复 wire symbol 保护。执行 Config、Trader/MD 独立连接参数、账户绑定、metadata bootstrap、恢复输入本次不改，防止跨切片引入退化。在线未编译；需本地 cargo test --locked（包括实际 integration 测试入口及示例构建）。后续 P1.2b 再按 §4.1.1 分离配置和实际账户绑定，不开放交易。
 
+### 10.1.31 P1.2b MD/Trader 配置及原生调用边界分离（实现候选）
+
+用户报告 P1.2a 本地 cargo test --locked 通过（test ok，无原始日志）。删除 CtpFronts；CtpFrontConfig 表达单一前置的 library/address/production_mode。CtpCredentials 仅持有登录信息；CtpTraderConfig 另持有 Trader authentication。DataClientConfig 使用独立 MD front/credentials 与可选 instrument_query；ExecutionClientConfig 仅需 trader 配置。MdSession::connect(front, credentials, timeout)、TraderSession::connect(trader, timeout)、query_instruments(trader, instrument_ids, timeout) 不再依赖完整业务配置。静态 front 校验复用；调用方、示例、现有测试同步迁移，不增加 SDK 管理或依赖。
+
+当前合约定义仍通过 Trader 查询，instrument_query=None 允许构造但 connect 明确拒绝（在 sender 访问及原生会话创建前），待 P1.4 复用已验证 CacheView 定义后才真正支持 MD-only connect。示例保持已知相同凭据的旧用法，仅由使用者显式复用，不把相等关系写入 Adapter。执行原有 exchange/account issuer、InvestorID 查询、settled_trade_fees/history 暂保留，后续单独迁移，未改变现有账户恢复、认证/回报、行情算法或权限。新增缺查询配置的无连接负例。在线未编译；等待本地 cargo test --locked。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

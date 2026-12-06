@@ -128,6 +128,8 @@ nautilus_ctp/
 
 同一行情前置、SDK 环境和登录配置下，`CtpDataClientConfig::instrument_ids` 可以跨交易所配置，全部合约共用一个原生 MD 会话。用 `config.routing()` 生成 Nautilus 路由，并通过 `LiveNodeBuilder::add_data_client_with_routing` 注册，策略即可按交易所订阅。单合约与多合约均使用同一配置和显式路由；DataClient::venue() 固定 None。**现有实现限制（非目标契约）**：当前只读执行客户端的交易所由配置指定，并要求 Nautilus 账户发行方一致。该映射与统一资金账户的领域边界冲突，禁止扩展为每交易所独立资金账户，必须在重构中替换。目标按真实资金账户组织执行和恢复，交易所仅用于市场身份、路由选择与规则验收；一个 provider account 和执行客户端承载多 venue 是优先验证候选。下撤单、开平今昨、冻结、交易日历和结算的市场特有规则逐所验收，统一账户对账不得按市场拆散。SHFE 的已验证执行规则只适用于其证据范围。
 
+当前 P1.2b 配置使用单前置 CtpFrontConfig、通用 CtpCredentials 和含认证的 CtpTraderConfig；行情与执行的连接参数独立。行情目前仍需 instrument_query 提供 Trader 合约查询，真正无需 Trader 的启动能力待已有定义加载路径实现；执行不再要求 MD 参数。旧 CtpFronts 已删除。
+
 ## 首版能力
 
 | 能力 | 范围与验收 |

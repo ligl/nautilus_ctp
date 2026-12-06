@@ -27,7 +27,7 @@ mod native {
         common::enums::CtpExchange,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFronts, CtpSettledExecutionHistory, CtpSettledTradeFee,
+            CtpFrontConfig, CtpSettledExecutionHistory, CtpSettledTradeFee, CtpTraderConfig,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
         market_data::CtpTick,
@@ -522,20 +522,29 @@ mod native {
         let calendar = env::var_os("CTP_CALENDAR_DIR")
             .map(|directory| TradingCalendar::load(Path::new(&directory)).map(Arc::new))
             .transpose()?;
+        let production_mode = setting("CTP_PRODUCTION_MODE")?.parse()?;
+        let credentials = CtpCredentials {
+            broker_id: setting("CTP_BROKER_ID")?,
+            user_id: setting("CTP_USER_ID")?,
+            password: setting("CTP_PASSWORD")?.into(),
+        };
+        let trader = CtpTraderConfig {
+            front: CtpFrontConfig {
+                library: setting("CTP_TRADER_LIBRARY")?.into(),
+                address: setting("CTP_TRADER_FRONT")?,
+                production_mode,
+            },
+            credentials: credentials.clone(),
+            authentication,
+        };
         let ctp = CtpDataClientConfig {
-            fronts: CtpFronts {
-                md_library: setting("CTP_MD_LIBRARY")?.into(),
-                trader_library: setting("CTP_TRADER_LIBRARY")?.into(),
-                md_address: setting("CTP_MD_FRONT")?,
-                trader_address: setting("CTP_TRADER_FRONT")?,
-                production_mode: setting("CTP_PRODUCTION_MODE")?.parse()?,
+            front: CtpFrontConfig {
+                library: setting("CTP_MD_LIBRARY")?.into(),
+                address: setting("CTP_MD_FRONT")?,
+                production_mode,
             },
-            credentials: CtpCredentials {
-                broker_id: setting("CTP_BROKER_ID")?,
-                user_id: setting("CTP_USER_ID")?,
-                password: setting("CTP_PASSWORD")?.into(),
-                authentication,
-            },
+            credentials,
+            instrument_query: Some(trader.clone()),
             instrument_ids: instruments.clone(),
             calendar,
             connect_timeout: Duration::from_secs(12),
@@ -565,8 +574,7 @@ mod native {
                 None,
                 Box::new(CtpExecutionClientFactory),
                 Box::new(CtpExecutionClientConfig {
-                    fronts: ctp.fronts.clone(),
-                    credentials: ctp.credentials.clone(),
+                    trader,
                     exchange: CtpExchange::try_from(id.venue)?,
                     account_id,
                     connect_timeout: ctp.connect_timeout,

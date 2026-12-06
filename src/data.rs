@@ -155,11 +155,9 @@ impl CtpDataClient {
                 "Duplicate CTP wire symbol {symbol}; MD subscriptions have no venue argument"
             );
         }
-        for front in [&config.fronts.md_address, &config.fronts.trader_address] {
-            ensure!(
-                front.starts_with("tcp://") && !front.as_bytes().contains(&0),
-                "Invalid CTP front address"
-            );
+        config.front.validate()?;
+        if let Some(trader) = &config.instrument_query {
+            trader.front.validate()?;
         }
         ensure!(
             !config.connect_timeout.is_zero(),
@@ -391,8 +389,19 @@ impl DataClient for CtpDataClient {
             self.tasks.start_generation()?;
         }
 
+        let trader = self
+            .config
+            .instrument_query
+            .as_ref()
+            .context("CTP instrument definitions require a Trader query connection")?;
         let sender = get_data_event_sender();
-        let rows = query_instruments(&self.config).await.inspect_err(|error| {
+        let rows = query_instruments(
+            trader,
+            &self.config.instrument_ids,
+            self.config.connect_timeout,
+        )
+        .await
+        .inspect_err(|error| {
             log::error!(
                 "CTP instrument bootstrap failed for {}: {error:#}",
                 self.client_id
@@ -422,11 +431,15 @@ impl DataClient for CtpDataClient {
             );
             definitions.insert(id, instrument);
         }
-        let session = MdSession::connect(&self.config)
-            .await
-            .inspect_err(|error| {
-                log::error!("CTP MD bootstrap failed for {}: {error:#}", self.client_id);
-            })?;
+        let session = MdSession::connect(
+            &self.config.front,
+            &self.config.credentials,
+            self.config.connect_timeout,
+        )
+        .await
+        .inspect_err(|error| {
+            log::error!("CTP MD bootstrap failed for {}: {error:#}", self.client_id);
+        })?;
         for instrument in definitions.values() {
             sender
                 .send(DataEvent::Data(
@@ -711,7 +724,7 @@ async fn run_md(
             let attempt = tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
-                result = MdSession::connect(config) => result,
+                result = MdSession::connect(&config.front, &config.credentials, config.connect_timeout) => result,
             };
             match attempt {
                 Ok(new_session) => {
@@ -2542,19 +2555,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
         let id = instrument().id;
         let config = CtpDataClientConfig {
-            fronts: crate::config::CtpFronts {
-                md_library: "unused".into(),
-                trader_library: "unused".into(),
-                md_address: "tcp://127.0.0.1:1".into(),
-                trader_address: "tcp://127.0.0.1:2".into(),
+            front: crate::config::CtpFrontConfig {
+                library: "unused".into(),
+                address: "tcp://127.0.0.1:1".into(),
                 production_mode: false,
             },
             credentials: crate::config::CtpCredentials {
                 broker_id: "test".into(),
                 user_id: "test".into(),
                 password: "test".into(),
-                authentication: None,
             },
+            instrument_query: None,
             instrument_ids: vec![id],
             connect_timeout: Duration::from_secs(1),
             calendar: None,

@@ -1,4 +1,4 @@
-//! Credentials and optional authentication shared by CTP clients.
+//! Login credentials and Trader authentication.
 
 use std::fmt;
 
@@ -10,7 +10,6 @@ pub struct CtpCredentials {
     pub broker_id: String,
     pub user_id: String,
     pub password: SecretString,
-    pub authentication: Option<CtpAuthentication>,
 }
 
 impl fmt::Debug for CtpCredentials {

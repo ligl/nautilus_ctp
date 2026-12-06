@@ -63,11 +63,10 @@ impl CtpExecutionClient {
         cache: CacheView,
         config: CtpExecutionClientConfig,
     ) -> Result<Self> {
+        config.trader.front.validate()?;
         ensure!(
-            config.fronts.trader_address.starts_with("tcp://")
-                && !config.fronts.trader_address.as_bytes().contains(&0)
-                && !config.connect_timeout.is_zero(),
-            "Invalid CTP execution connection settings"
+            !config.connect_timeout.is_zero(),
+            "CTP connect timeout must be positive"
         );
         ensure!(
             config.account_id.get_issuer() == Venue::from(config.exchange),
@@ -404,7 +403,7 @@ mod tests {
     use crate::{
         common::enums::CtpExchange,
         common::parse::{CtpInstrument, parse_future},
-        config::{CtpCredentials, CtpFronts},
+        config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig},
         ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState},
     };
 
@@ -480,17 +479,17 @@ mod tests {
             ClientId::from("CTP"),
             CacheView::new(Rc::new(RefCell::new(cache))),
             CtpExecutionClientConfig {
-                fronts: CtpFronts {
-                    md_library: "unused".into(),
-                    trader_library: "unused".into(),
-                    md_address: "tcp://127.0.0.1:1".to_owned(),
-                    trader_address: "tcp://127.0.0.1:1".to_owned(),
-                    production_mode: false,
-                },
-                credentials: CtpCredentials {
-                    broker_id: "test".to_owned(),
-                    user_id: "test".to_owned(),
-                    password: "test".into(),
+                trader: CtpTraderConfig {
+                    front: CtpFrontConfig {
+                        library: "unused".into(),
+                        address: "tcp://127.0.0.1:1".to_owned(),
+                        production_mode: false,
+                    },
+                    credentials: CtpCredentials {
+                        broker_id: "test".to_owned(),
+                        user_id: "test".to_owned(),
+                        password: "test".into(),
+                    },
                     authentication: None,
                 },
                 exchange: CtpExchange::Dce,

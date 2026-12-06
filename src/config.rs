@@ -15,23 +15,43 @@ use crate::calendar::TradingCalendar;
 pub use crate::common::credential::{CtpAuthentication, CtpCredentials};
 use crate::common::enums::CtpExchange;
 
-/// Front addresses and libraries for one CTP environment.
+/// Connection parameters for one native CTP front.
 #[derive(Debug, Clone)]
-pub struct CtpFronts {
-    pub md_library: PathBuf,
-    pub trader_library: PathBuf,
-    pub md_address: String,
-    pub trader_address: String,
+pub struct CtpFrontConfig {
+    pub library: PathBuf,
+    pub address: String,
     pub production_mode: bool,
+}
+
+impl CtpFrontConfig {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.address.starts_with("tcp://") && !self.address.as_bytes().contains(&0),
+            "Invalid CTP front address"
+        );
+        Ok(())
+    }
+}
+
+/// Connection and authentication parameters for a Trader session.
+#[derive(Debug, Clone)]
+pub struct CtpTraderConfig {
+    pub front: CtpFrontConfig,
+    pub credentials: CtpCredentials,
+    pub authentication: Option<CtpAuthentication>,
 }
 
 /// One CTP market-data client for instruments served by the same MD front.
 #[derive(Debug, Clone)]
 pub struct CtpDataClientConfig {
-    pub fronts: CtpFronts,
+    pub front: CtpFrontConfig,
     pub credentials: CtpCredentials,
+    /// Trader connection used to fetch instrument definitions when needed.
+    /// Currently required at connect time until cached definitions are supported.
+    pub instrument_query: Option<CtpTraderConfig>,
     pub instrument_ids: Vec<InstrumentId>,
     pub connect_timeout: Duration,
+    /// Required for bars. Trade ticks use it for verified auction phases when available.
     pub calendar: Option<Arc<TradingCalendar>>,
 }
 
@@ -62,8 +82,7 @@ impl CtpDataClientConfig {
 /// Configuration of the read-only CTP execution bootstrap.
 #[derive(Debug, Clone)]
 pub struct CtpExecutionClientConfig {
-    pub fronts: CtpFronts,
-    pub credentials: CtpCredentials,
+    pub trader: CtpTraderConfig,
     /// Nautilus execution route for this account binding.
     pub exchange: CtpExchange,
     pub account_id: AccountId,
