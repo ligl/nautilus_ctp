@@ -2711,6 +2711,59 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(bar.close((session.start + width + 2 * sessions::SECOND).into(), &instrument).unwrap().is_none());
     }
 
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn incomplete_progress_is_sticky_until_a_new_window(
+        #[case] interrupt: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let observe = |second: u64, activity| Observation {
+            session,
+            timestamp: session.start + second * sessions::SECOND,
+            activity,
+            continuous_delta: None,
+            opening_auction: None,
+            day_extrema: None,
+        };
+        let trade = Activity::Trade { price: Price::from("100"), quantity: 2 };
+        // A complete earlier window can still await publication while
+        // the current window has no eligible OHLCV.
+        bars.ingest_on_day(observe(0, trade), &plan);
+        bars.ingest_on_day(observe(59, Activity::NoTrade), &plan);
+        bars.ingest_on_day(observe(60, Activity::Rebase), &plan);
+        bars.ingest_on_day(observe(61, trade), &plan);
+        let first_end = session.start + 60 * sessions::SECOND;
+        let first = bars.close((first_end + trade_snapshots::CLOSE_DELAY).into(), &instrument).unwrap().unwrap();
+        assert_eq!(first.ts_event.as_u64(), first_end);
+        assert_eq!(first.volume, Quantity::from(2));
+        assert!(bars.deadline().is_none());
+        if interrupt {
+            bars.interrupt();
+        }
+        // Neither a valid new trade nor a tail observation can restore
+        // the rejected window, with or without an intervening interruption.
+        bars.ingest_on_day(observe(90, trade), &plan);
+        bars.ingest_on_day(observe(119, Activity::NoTrade), &plan);
+        assert!(bars.deadline().is_none());
+        bars.ingest_on_day(observe(120, trade), &plan);
+        bars.ingest_on_day(observe(179, Activity::NoTrade), &plan);
+        let end = session.start + 180 * sessions::SECOND;
+        let recovered = bars.close((end + trade_snapshots::CLOSE_DELAY).into(), &instrument).unwrap().unwrap();
+        assert_eq!(recovered.ts_event.as_u64(), end);
+        assert_eq!(recovered.volume, Quantity::from(2));
+        assert!(bars.deadline().is_none());
+    }
+
     #[test]
     fn recess_increment_without_close_endpoint_is_not_allocated_to_the_reopen() {
         use trade_snapshots::Activity;

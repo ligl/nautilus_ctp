@@ -83,7 +83,6 @@ pub(super) struct BarSeries {
     progress: Option<CoverageProgress>,
     source_primed: bool,
     skip_opening_auction: bool,
-    incomplete: Option<u64>,
     closed_through: u64,
     reference: Option<(Date, Price)>,
     windows: BTreeMap<u64, Ohlcv>,
@@ -94,6 +93,8 @@ struct CoverageProgress {
     elapsed: u64,
     session: Session,
     timestamp: u64,
+    // Sticky for this window, even when it has no OHLCV.
+    incomplete: bool,
 }
 
 struct Ohlcv {
@@ -116,7 +117,6 @@ impl BarSeries {
             progress: None,
             source_primed: false,
             skip_opening_auction: false,
-            incomplete: None,
             closed_through: 0,
             reference: None,
             windows: BTreeMap::new(),
@@ -167,13 +167,11 @@ impl BarSeries {
         let through = self.windows.last_key_value().map(|(end, _)| *end)
             .into_iter()
             .chain(self.progress.as_ref().map(|progress| progress.end))
-            .chain(self.incomplete)
             .max();
         if let Some(end) = through {
             self.closed_through = self.closed_through.max(end);
         }
         self.windows.clear();
-        self.incomplete = None;
         self.progress = None;
         self.reference = None;
         self.source_primed = false;
@@ -290,16 +288,14 @@ impl BarSeries {
         // cannot be finalized as complete. Already published windows remain
         // immutable; their tail-evidence contract is addressed in P3.4.
         self.windows.retain(|window_end, _| *window_end < first_end || *window_end > end);
-        if end > self.closed_through {
-            self.incomplete = Some(end);
-        }
+        // The current window is marked incomplete by ingest_window.
         log::trace!(
             "CTP bar {} cannot attribute {quantity} contracts across windows {first_end}..={end}",
             self.bar_type
         );
     }
 
-    fn ingest_window(&mut self, observation: Observation, window: Window, calendar_window: bool) {
+    fn ingest_window(&mut self, observation: Observation, window: Window, planned: bool) {
         let Observation {
             session,
             timestamp,
@@ -318,7 +314,7 @@ impl BarSeries {
         {
             return;
         }
-        if calendar_window {
+        if planned {
             match activity {
                 Activity::Trade { price, .. } => {
                     self.reference = Some((session.trading_day, price))
@@ -331,11 +327,15 @@ impl BarSeries {
                 }
             }
         }
-        let previous = self.progress.replace(CoverageProgress { end, elapsed, session, timestamp });
+        let incomplete = self.progress.as_ref()
+            .is_some_and(|prior| prior.end == end && prior.incomplete);
+        let previous = self.progress.replace(CoverageProgress {
+            end, elapsed, session, timestamp, incomplete,
+        });
         // A directly proven zero interval may finish the previous pending
         // window without transferring any price or volume. Do not infer it
         // from a carried reference, a rebase, or a skipped counter endpoint.
-        if calendar_window
+        if planned
             && matches!(activity, Activity::NoTrade)
             && opening_auction.is_none()
             && let (Some(prior), Some(evidence)) = (previous.as_ref(), continuous_delta)
@@ -355,13 +355,13 @@ impl BarSeries {
             pending.covered_through = timestamp.min(prior.end);
         }
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
-        let missing_start = if calendar_window {
+        let missing_start = if planned {
             same_window.is_none() && timestamp >= start.saturating_add(SECOND)
         } else {
             // Historical non-calendar test fixture only.
             previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
         };
-        let lost_coverage = calendar_window && same_window.is_some_and(|prior| {
+        let lost_coverage = planned && same_window.is_some_and(|prior| {
             if elapsed < prior.elapsed || elapsed - prior.elapsed > MAX_SNAPSHOT_GAP {
                 return true;
             }
@@ -382,15 +382,14 @@ impl BarSeries {
             || missing_start
             || lost_coverage
         {
-            self.incomplete = Some(end);
-            self.windows.remove(&end);
+            self.invalidate_current();
             log::trace!(
                 "CTP bar {} has incomplete coverage for window ending at {end}",
                 self.bar_type
             );
             return;
         }
-        if self.incomplete == Some(end) {
+        if incomplete {
             return;
         }
         if let Some(trade) = opening_auction {
@@ -452,9 +451,14 @@ impl BarSeries {
         }
     }
 
+    fn invalidate_current(&mut self) {
+        let progress = self.progress.as_mut().expect("current window progress");
+        progress.incomplete = true;
+        self.windows.remove(&progress.end);
+    }
+
     fn invalidate_overflow(&mut self, end: u64) {
-        self.incomplete = Some(end);
-        self.windows.remove(&end);
+        self.invalidate_current();
         log::warn!("CTP bar {} quantity exceeds u64 for window ending at {end}", self.bar_type);
     }
 
