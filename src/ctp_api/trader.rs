@@ -5,13 +5,14 @@ mod snapshot;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
+use jiff::civil::Date;
 use nautilus_common::live::dst::time;
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
@@ -57,12 +58,141 @@ pub(crate) struct InstrumentDefinition {
     pub price_tick: Option<Decimal>,
 }
 
+/// The validity of this one native Trader handle. Once invalidated it cannot
+/// become valid again; reconnect uses a new handle and callback queue.
+pub(crate) struct TraderSessionValidity {
+    state: AtomicU8,
+    overflow: Arc<AtomicBool>,
+}
+
+impl TraderSessionValidity {
+    const WAITING: u8 = 0;
+    const CONNECTED: u8 = 1;
+    const LOGGED_IN: u8 = 2;
+    const INVALID: u8 = 3;
+
+    fn new(overflow: Arc<AtomicBool>) -> Self {
+        Self {
+            state: AtomicU8::new(Self::WAITING),
+            overflow,
+        }
+    }
+
+    fn front_connected(&self) {
+        if self
+            .state
+            .compare_exchange(
+                Self::WAITING,
+                Self::CONNECTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.invalidate();
+        }
+    }
+
+    fn is_connecting(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CONNECTED
+            && !self.overflow.load(Ordering::Acquire)
+    }
+
+    fn confirm_login(&self) -> Result<()> {
+        ensure!(
+            self.state
+                .compare_exchange(
+                    Self::CONNECTED,
+                    Self::LOGGED_IN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+                && self.is_valid(),
+            "CTP Trader session invalidated during login"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.state.store(Self::INVALID, Ordering::Release);
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::LOGGED_IN
+            && !self.overflow.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn valid_for_test() -> Self {
+        let state = Self::new(Arc::new(AtomicBool::new(false)));
+        state.front_connected();
+        state.confirm_login().unwrap();
+        state
+    }
+}
+
+struct AuthenticationReply {
+    broker_id: String,
+    user_id: String,
+    app_id: String,
+}
+
+impl AuthenticationReply {
+    fn validate(&self, config: &CtpTraderConfig) -> Result<()> {
+        let auth = config
+            .authentication
+            .as_ref()
+            .context("CTP authentication was not requested")?;
+        ensure!(
+            self.broker_id == config.credentials.broker_id
+                && self.user_id == config.credentials.user_id
+                && self.app_id == auth.app_id
+                && !self.broker_id.is_empty()
+                && !self.user_id.is_empty()
+                && !self.app_id.is_empty(),
+            "CTP Trader authentication identity mismatch"
+        );
+        Ok(())
+    }
+}
+
+struct TraderLogin {
+    broker_id: String,
+    user_id: String,
+    trading_day: String,
+    // Retain the native session facts for the future execution/recovery path.
+    #[allow(dead_code)]
+    front_id: i32,
+    #[allow(dead_code)]
+    session_id: i32,
+    #[allow(dead_code)]
+    max_order_ref: String,
+}
+
+impl TraderLogin {
+    fn validate(&self, credentials: &CtpCredentials) -> Result<()> {
+        ensure!(
+            self.broker_id == credentials.broker_id && self.user_id == credentials.user_id
+                && !self.broker_id.is_empty() && !self.user_id.is_empty(),
+            "CTP Trader login identity mismatch"
+        );
+        ensure!(
+            self.trading_day.len() == 8
+                && self.trading_day.bytes().all(|b| b.is_ascii_digit())
+                && Date::strptime("%Y%m%d", &self.trading_day).is_ok(),
+            "Invalid CTP Trader login TradingDay"
+        );
+        Ok(())
+    }
+}
+
 enum Event {
     Connected,
     Disconnected(i32),
     PrivateUpdate,
-    Authentication(Response),
-    Login(Response, Option<String>),
+    Authentication(Response, Option<AuthenticationReply>),
+    Login(Response, Option<TraderLogin>),
     Instrument(
         Response,
         Option<Result<InstrumentDefinition, UnknownCtpExchange>>,
@@ -77,28 +207,35 @@ enum Event {
 struct Callbacks {
     events: CallbackSink<Event>,
     private_update: Arc<AtomicBool>,
-    session_valid: Arc<AtomicBool>,
+    session_valid: Arc<TraderSessionValidity>,
 }
 
 impl TraderSpi for Callbacks {
     fn on_front_connected(&mut self) {
+        self.session_valid.front_connected();
         self.events.emit(Event::Connected);
     }
 
     fn on_front_disconnected(&mut self, reason: i32) {
-        self.session_valid.store(false, Ordering::Release);
+        self.session_valid.invalidate();
         self.events.emit(Event::Disconnected(reason));
     }
 
     fn on_rsp_authenticate(
         &mut self,
-        _: Option<&CThostFtdcRspAuthenticateField>,
+        row: Option<&CThostFtdcRspAuthenticateField>,
         info: Option<&CThostFtdcRspInfoField>,
         id: i32,
         last: bool,
     ) {
-        self.events
-            .emit(Event::Authentication(Response::new(info, id, last)));
+        self.events.emit(Event::Authentication(
+            Response::new(info, id, last),
+            row.map(|row| AuthenticationReply {
+                broker_id: text(&row.BrokerID),
+                user_id: text(&row.UserID),
+                app_id: text(&row.AppID),
+            }),
+        ));
     }
 
     fn on_rsp_user_login(
@@ -110,7 +247,14 @@ impl TraderSpi for Callbacks {
     ) {
         self.events.emit(Event::Login(
             Response::new(info, id, last),
-            login.map(|row| text(&row.TradingDay)),
+            login.map(|row| TraderLogin {
+                broker_id: text(&row.BrokerID),
+                user_id: text(&row.UserID),
+                trading_day: text(&row.TradingDay),
+                front_id: row.FrontID,
+                session_id: row.SessionID,
+                max_order_ref: text(&row.MaxOrderRef),
+            }),
         ));
     }
 
@@ -220,12 +364,12 @@ impl TraderSpi for Callbacks {
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
     pub(crate) private_update: Arc<AtomicBool>,
-    pub(crate) session_valid: Arc<AtomicBool>,
+    pub(crate) session_valid: Arc<TraderSessionValidity>,
 }
 
 impl TraderHealth {
     pub(crate) fn is_current(&self) -> bool {
-        self.session_valid.load(Ordering::Acquire) && !self.private_update.load(Ordering::Acquire)
+        self.session_valid.is_valid() && !self.private_update.load(Ordering::Acquire)
     }
 }
 
@@ -233,14 +377,14 @@ pub(crate) struct TraderSession {
     api: NativeFront<TraderApi, dyn TraderSpi>,
     events: CallbackStream<Event>,
     queries: QueryPacing,
-    login_trading_day: Option<String>,
+    login: Option<TraderLogin>,
     private_update: Arc<AtomicBool>,
-    session_valid: Arc<AtomicBool>,
+    session_valid: Arc<TraderSessionValidity>,
 }
 
 impl Drop for TraderSession {
     fn drop(&mut self) {
-        self.session_valid.store(false, Ordering::Release);
+        self.session_valid.invalidate();
     }
 }
 
@@ -253,7 +397,7 @@ impl TraderSession {
     }
 
     pub(crate) async fn close(mut self) -> Result<()> {
-        self.session_valid.store(false, Ordering::Release);
+        self.session_valid.invalidate();
         self.api.close().await
     }
 
@@ -283,7 +427,7 @@ impl TraderSession {
         keep_sdk_loaded(path, api.dynlib.take());
         let (sender, events) = callback_queue(128);
         let private_update = Arc::new(AtomicBool::new(false));
-        let session_valid = Arc::new(AtomicBool::new(true));
+        let session_valid = Arc::new(TraderSessionValidity::new(Arc::clone(&sender.overflow)));
         let release = Arc::clone(&sender.release);
         let mut callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
@@ -303,7 +447,7 @@ impl TraderSession {
             api: NativeFront::new(api, callbacks, flow, release, TraderApi::release),
             events,
             queries: QueryPacing::new(),
-            login_trading_day: None,
+            login: None,
             private_update,
             session_valid,
         })
@@ -335,6 +479,10 @@ impl TraderSession {
     async fn login(&mut self, config: &CtpTraderConfig) -> Result<()> {
         let credentials = &config.credentials;
         while !matches!(self.next(0).await?, Event::Connected) {}
+        ensure!(
+            self.session_valid.is_connecting(),
+            "CTP Trader front changed before login"
+        );
 
         if let Some(auth) = &config.authentication {
             let mut request = CThostFtdcReqAuthenticateField::default();
@@ -350,29 +498,41 @@ impl TraderSession {
             request.AuthCode.fill(0);
             check_send(code, "Trader authentication")?;
             loop {
-                if let Event::Authentication(response) = self.next(AUTHENTICATE_ID).await?
+                if let Event::Authentication(response, row) = self.next(AUTHENTICATE_ID).await?
                     && response.request_id == AUTHENTICATE_ID
                 {
                     response.check("Trader authentication")?;
+                    if let Some(row) = &row {
+                        row.validate(config)?;
+                    }
                     if response.last {
+                        row.context("CTP Trader authentication omitted its result")?;
                         break;
                     }
                 }
             }
         }
 
+        ensure!(
+            self.session_valid.is_connecting(),
+            "CTP Trader front changed before login"
+        );
         let mut login = user_login(credentials)?;
         let code = self.api.req_user_login(&mut login, LOGIN_ID);
         login.Password.fill(0);
         check_send(code, "Trader login")?;
         loop {
-            if let Event::Login(response, trading_day) = self.next(LOGIN_ID).await?
+            if let Event::Login(response, row) = self.next(LOGIN_ID).await?
                 && response.request_id == LOGIN_ID
             {
                 response.check("Trader login")?;
+                if let Some(row) = &row {
+                    row.validate(credentials)?;
+                }
                 if response.last {
-                    let day = trading_day.context("CTP Trader login omitted its result")?;
-                    self.login_trading_day = Some(day).filter(|day| !day.is_empty());
+                    let login = row.context("CTP Trader login omitted its result")?;
+                    self.session_valid.confirm_login()?;
+                    self.login = Some(login);
                     break;
                 }
             }
@@ -381,6 +541,7 @@ impl TraderSession {
     }
 
     async fn lookup(&mut self, instrument_id: InstrumentId) -> Result<InstrumentDefinition> {
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         let mut request = CThostFtdcQryInstrumentField::default();
         let symbol = instrument_id.symbol.as_str();
         put(&mut request.InstrumentID, symbol, "InstrumentID")?;
@@ -392,7 +553,9 @@ impl TraderSession {
                 api.req_qry_instrument(&mut request, id)
             })
             .await?;
-        collect_definition(self, id, symbol, exchange).await
+        let definition = collect_definition(self, id, symbol, exchange).await?;
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        Ok(definition)
     }
 
     pub(crate) async fn account(
@@ -400,9 +563,12 @@ impl TraderSession {
         credentials: &CtpCredentials,
         timeout: Duration,
     ) -> Result<AccountSnapshot> {
-        time::timeout(timeout, self.query_account(credentials))
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        let account = time::timeout(timeout, self.query_account(credentials))
             .await
-            .context("CTP account query timed out")?
+            .context("CTP account query timed out")??;
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        Ok(account)
     }
 
     async fn query_account(&mut self, credentials: &CtpCredentials) -> Result<AccountSnapshot> {
@@ -441,12 +607,14 @@ impl TraderSession {
         credentials: &CtpCredentials,
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         time::timeout(timeout, async {
             let positions = self.query_positions(credentials).await?;
             let orders = self.query_orders(credentials).await?;
             let trades = self.query_trades(credentials).await?;
+            ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok(ExecutionCoverage {
-                login_trading_day: self.login_trading_day.clone(),
+                login_trading_day: self.login.as_ref().map(|login| login.trading_day.clone()),
                 positions,
                 orders,
                 trades,
@@ -677,6 +845,112 @@ pub(crate) async fn query_instruments(
 mod tests {
     use super::*;
 
+    #[test]
+    fn trader_handle_is_valid_only_after_login_and_cannot_be_revived() {
+        let overflow = Arc::new(AtomicBool::new(false));
+        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        assert!(!state.is_valid());
+        assert!(state.confirm_login().is_err());
+        state.front_connected();
+        assert!(!state.is_valid());
+        state.confirm_login().unwrap();
+        assert!(state.is_valid());
+        state.invalidate();
+        state.front_connected();
+        assert!(state.confirm_login().is_err());
+        assert!(!state.is_valid());
+
+        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        state.front_connected();
+        state.invalidate();
+        assert!(state.confirm_login().is_err());
+        assert!(!state.is_valid());
+
+        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        state.front_connected();
+        state.front_connected();
+        assert!(state.confirm_login().is_err());
+
+        let state = TraderSessionValidity::new(Arc::clone(&overflow));
+        state.front_connected();
+        state.confirm_login().unwrap();
+        overflow.store(true, Ordering::Release);
+        assert!(!state.is_valid());
+    }
+
+    #[tokio::test]
+    async fn trader_callbacks_preserve_authentication_and_login_facts() {
+        use crate::config::CtpAuthentication;
+
+        let (sink, mut events) = callback_queue(4);
+        let validity = Arc::new(TraderSessionValidity::new(Arc::clone(&sink.overflow)));
+        let mut callbacks = Callbacks {
+            events: sink,
+            private_update: Arc::new(AtomicBool::new(false)),
+            session_valid: Arc::clone(&validity),
+        };
+        let config = CtpTraderConfig {
+            front: CtpFrontConfig {
+                library: "unused".into(),
+                address: "tcp://127.0.0.1:1".into(),
+                production_mode: false,
+            },
+            credentials: CtpCredentials {
+                broker_id: "9999".into(),
+                user_id: "test".into(),
+                password: "test".into(),
+            },
+            authentication: Some(CtpAuthentication {
+                app_id: "test_app".into(),
+                auth_code: "test".into(),
+            }),
+        };
+        callbacks.on_front_connected();
+        assert!(matches!(events.next().await.unwrap(), Event::Connected));
+
+        let mut raw_auth = CThostFtdcRspAuthenticateField::default();
+        put(&mut raw_auth.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw_auth.UserID, "test", "UserID").unwrap();
+        put(&mut raw_auth.AppID, "test_app", "AppID").unwrap();
+        callbacks.on_rsp_authenticate(Some(&raw_auth), None, AUTHENTICATE_ID, true);
+        let Event::Authentication(response, Some(mut auth)) = events.next().await.unwrap() else {
+            panic!("Expected owned authentication reply");
+        };
+        assert_eq!(response.request_id, AUTHENTICATE_ID);
+        assert!(response.last);
+        auth.validate(&config).unwrap();
+        auth.app_id = "other".into();
+        assert!(auth.validate(&config).is_err());
+
+        let mut raw_login = CThostFtdcRspUserLoginField::default();
+        put(&mut raw_login.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw_login.UserID, "test", "UserID").unwrap();
+        put(&mut raw_login.TradingDay, "20261207", "TradingDay").unwrap();
+        put(&mut raw_login.MaxOrderRef, "123", "MaxOrderRef").unwrap();
+        raw_login.FrontID = 7;
+        raw_login.SessionID = 42;
+        callbacks.on_rsp_user_login(Some(&raw_login), None, LOGIN_ID, true);
+        let Event::Login(response, Some(mut login)) = events.next().await.unwrap() else {
+            panic!("Expected owned login reply");
+        };
+        assert_eq!(response.request_id, LOGIN_ID);
+        assert!(response.last);
+        login.validate(&config.credentials).unwrap();
+        assert_eq!((login.front_id, login.session_id), (7, 42));
+        assert_eq!(login.max_order_ref, "123");
+        assert!(!validity.is_valid());
+
+        login.trading_day = "20260230".into();
+        assert!(login.validate(&config.credentials).is_err());
+        login.trading_day = "20261207".into();
+        login.user_id = "other".into();
+        assert!(login.validate(&config.credentials).is_err());
+
+        callbacks.on_front_disconnected(4097);
+        assert!(validity.confirm_login().is_err());
+        assert!(!validity.is_valid());
+    }
+
     #[rstest::rstest]
     #[case(-2)]
     #[case(-3)]
@@ -781,7 +1055,7 @@ mod tests {
         let mut callbacks = Callbacks {
             events: sink,
             private_update: Arc::clone(&private_update),
-            session_valid: Arc::new(AtomicBool::new(true)),
+            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
         };
         let mut raw = CThostFtdcOrderField {
             OrderSubmitStatus: THOST_FTDC_OSS_Accepted as i8,

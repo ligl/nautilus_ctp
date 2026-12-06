@@ -10,7 +10,7 @@ pub(crate) use trader::{
     query_instruments,
 };
 #[cfg(test)]
-pub(crate) use trader::{PositionSnapshot, TradeSnapshot};
+pub(crate) use trader::{PositionSnapshot, TradeSnapshot, TraderSessionValidity};
 
 use std::sync::{
     Arc,

@@ -1321,6 +1321,12 @@ P1.1 是必要的独立构建契约修正，不是开放生产交易能力；可
 
 当前合约定义仍通过 Trader 查询，instrument_query=None 允许构造但 connect 明确拒绝（在 sender 访问及原生会话创建前），待 P1.4 复用已验证 CacheView 定义后才真正支持 MD-only connect。示例保持已知相同凭据的旧用法，仅由使用者显式复用，不把相等关系写入 Adapter。执行原有 exchange/account issuer、InvestorID 查询、settled_trade_fees/history 暂保留，后续单独迁移，未改变现有账户恢复、认证/回报、行情算法或权限。新增缺查询配置的无连接负例。在线未编译；等待本地 cargo test --locked。
 
+### 10.1.32 P1.3a Trader 认证、登录事实与会话有效性（实现候选）
+
+用户报告 P1.2b 本地 cargo test --locked 通过（test ok，无原始日志）。本次仅实现 Trader 会话的认证和登录契约：回调保留 BrokerID/UserID/AppID 和登录 BrokerID/UserID/TradingDay/FrontID/SessionID/MaxOrderRef；匹配本次请求 ID、成功状态、终止回报及真实身份，缺终止 payload、错误身份、无效交易日均拒绝。不把 session ID 的正负或 MaxOrderRef 数值擅自作为合法性判据；保留原始语义供后续委托恢复使用。认证可选仍由配置决定，认证失败不降级。正式柜台实际回报兼容性、UserProductInfo、终端采集及结算仍待真实接入验收；不能从本地合成测试推导正式认证成功。
+
+TraderSessionValidity 是每个原生 handle 的小型原子有效性契约，不是业务 FSM：WAITING→CONNECTED→LOGGED_IN，任何断开、重复连接、关闭或队列溢出使本代失效，登录确认 CAS 不允许覆盖已失效状态。复用现有 callback overflow 标记，TraderHealth 和 ExecutionCoverage 共享同一个有效性事实，原有 private_update 独立表达私有数据变更。查询入口/返回检查本代有效性，后续原有对账仍检查同一个事实。新 handle 才建立新会话；不实现原生 SDK 内部管理、不新增依赖。新增原生回调事实与不可逆失效 Rust 测试，迁移既有对账反例测试。未改 MD 认证/登录、账户字段映射、结算、实际订单能力；MD 登录另一个最小切片。在线未编译，待本地 cargo test --locked 后再继续。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

@@ -390,7 +390,7 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
 
 fn ensure_current(coverage: &ExecutionCoverage) -> Result<()> {
     ensure!(
-        coverage.session_valid.load(Ordering::Acquire),
+        coverage.session_valid.is_valid(),
         "CTP Trader disconnected before reconciliation"
     );
     ensure!(
@@ -701,7 +701,7 @@ mod tests {
     use super::*;
     use crate::{
         common::parse::{CtpInstrument, parse_future},
-        ctp_api::{PositionSnapshot, TradeSnapshot},
+        ctp_api::{PositionSnapshot, TradeSnapshot, TraderSessionValidity},
     };
 
     fn snapshot(
@@ -747,7 +747,7 @@ mod tests {
             }],
             positions: vec![],
             private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(AtomicBool::new(true)),
+            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
         }
     }
 
@@ -895,7 +895,7 @@ mod tests {
             trades: Vec::new(),
             positions: Vec::new(),
             private_update: Arc::new(AtomicBool::new(false)),
-            session_valid: Arc::new(AtomicBool::new(true)),
+            session_valid: Arc::new(TraderSessionValidity::valid_for_test()),
         };
         let mut flat_archive = CtpSettledExecutionHistory {
             for_trading_day: "20261202".into(),
@@ -987,7 +987,7 @@ mod tests {
 
     #[rstest]
     fn a_completed_query_cannot_be_applied_after_its_session_is_invalidated() {
-        let session_valid = Arc::new(AtomicBool::new(true));
+        let session_valid = Arc::new(TraderSessionValidity::valid_for_test());
         let coverage = ExecutionCoverage {
             login_trading_day: None,
             positions: Vec::new(),
@@ -997,7 +997,7 @@ mod tests {
             session_valid: Arc::clone(&session_valid),
         };
         assert!(ensure_order_only(&coverage).is_ok());
-        session_valid.store(false, Ordering::Release);
+        session_valid.invalidate();
         assert!(ensure_order_only(&coverage).is_err());
     }
 }
