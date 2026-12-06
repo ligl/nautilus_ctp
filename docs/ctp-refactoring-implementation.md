@@ -1555,7 +1555,11 @@ P2 不新增重复计量管线、管理器或历史缓存。尚需收口共同�
 
 ### 10.1.68 P3.1a Calendar/Bar 计划与错误边界（实现候选）
 
-P2 主体接续 P3，不关闭 M/V2 门禁。保留 Calendar 通用时区编译，在 ExchangeCalendar 保存原声明时区，CTP DataClient 对已配置合约对应的日历要求 Asia/Shanghai（精确声明名，暂不认定别名等价），使固定 ActionDay 解释与日历一致；其他 Calendar 使用者仍可编译任意合法时区。公共观察的精确连续收盘候选只在当前查询为已知休市时检查左侧 1ns，当前或必要左侧未知覆盖返回错误，不用左查询覆盖右侧错误，不改变源时间或 Calendar 半开查询。Bar TradingDay::new 返回 Result，检查所有 AuctionMatching 必须直接连接同业务日 Continuous、至少一个正时长连续阶段及累计时长 checked_add；日历合法但 Bar profile 不支持的排列明确拒绝，不把通用日历编译收紧。旧 unchecked_day 被明确的同日 failed_plan 取代：缓存不可变计划构建失败原因，每次返回 Err，成功才记录有效窗口；worker 仅在错误变化时报告，重复失败不能假就绪。新增不相邻竞价和同日重复失败反例，既有分窗/WH6 归属与 Bar 截止暂不改动。尚未实测边界、多交易所/前置和非上海配置，P3.1/P3 后续继续补独立反例及范围验收；未在线编译，未修改 Core/SDK/依赖。
+P2 主体接续 P3，不关闭 M/V2 门禁。保留 Calendar 通用时区编译，在 ExchangeCalendar 保存原声明时区，CTP DataClient 对已配置合约对应的日历要求 Asia/Shanghai（精确声明名，暂不认定别名等价），使固定 ActionDay 解释与日历一致；其他 Calendar 使用者仍可编译任意合法时区。公共观察的精确连续收盘候选原拟仅在当前查询为已知休市时检查左侧 1ns；经本地反例发现该限制过严，按 §10.1.69 收敛未知右侧的精确收盘例外。Calendar 半开查询及源时间不变。Bar TradingDay::new 返回 Result，检查所有 AuctionMatching 必须直接连接同业务日 Continuous、至少一个正时长连续阶段及累计时长 checked_add；日历合法但 Bar profile 不支持的排列明确拒绝，不把通用日历编译收紧。旧 unchecked_day 被明确的同日 failed_plan 取代：缓存不可变计划构建失败原因，每次返回 Err，成功才记录有效窗口；worker 仅在错误变化时报告，重复失败不能假就绪。新增不相邻竞价和同日重复失败反例，既有分窗/WH6 归属与 Bar 截止暂不改动。尚未实测边界、多交易所/前置和非上海配置，P3.1/P3 后续继续补独立反例及范围验收；未在线编译，未修改 Core/SDK/依赖。
+
+### 10.1.69 P3.1a 精确收盘跨覆盖边界修正（实现候选）
+
+用户本地报告 07e2f6c：152 passed、1 failed、3 ignored；失败为 closing_tick_at_uncovered_midnight_uses_the_covered_phase_on_its_left，outside known calendar coverage。原 P3.1a 将当前 civil date 未知与已知左侧阶段的精确收盘归属混同。保留原反例期望，不降低 Calendar 查询正确性：仅当前错误为 OutOfCoverage 且左侧 1ns 查询得到已知 Continuous、其 end 恰等于原始事件时间、已 Anchored 的可信计量前置端点属于同一阶段与同一 TradingDay 时，允许观察层按左侧收盘归属；其他错误及未知右侧非精确收盘仍返回错误。未建立基线、已中断、日标签冲突均不享受该例外；不将未知右侧解释为休市，不移动真实时间，不凭此证明采样覆盖或 Bar 完整。补充原测试中的无基线、中断与错误业务日反例。未在线编译，待本地回归。
 
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 

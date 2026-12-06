@@ -6,7 +6,7 @@ use nautilus_core::UnixNanos;
 use nautilus_model::instruments::FuturesContract;
 use rust_decimal::Decimal;
 
-use crate::calendar::{ExchangeCalendar, TradingSession};
+use crate::calendar::{CalendarQueryError, ExchangeCalendar, TradingSession};
 
 use super::{TimedSnapshot, sessions::SECOND};
 
@@ -123,18 +123,38 @@ impl MarketObservationState {
             let day = Date::strptime("%Y%m%d", &row.trading_day).context("invalid CTP TradingDay")?;
             let phase = match calendar {
                 Some((calendar, product)) => {
-                    // The exact end of a continuous phase has the existing close
-                    // policy; do not treat arbitrary unknown coverage as closed.
-                    // A known closed instant may accept the exact previous
-                    // continuous close. Unknown current coverage is not closed.
-                    let current = calendar.session_at(product, timestamp)?;
-                    let phase = match current {
-                        Some(phase) => Some(phase),
-                        None => match timestamp.as_u64().checked_sub(1) {
-                            Some(before) => calendar.session_at(product, before.into())?
-                                .filter(|phase| phase.is_continuous() && phase.end == timestamp),
-                            None => None,
-                        },
+                    // Calendar stays half-open. An exact closing snapshot
+                    // can belong to the known phase on its left, without
+                    // asserting anything about coverage on its right.
+                    let left_close = || -> Result<Option<&TradingSession>> {
+                        let Some(before) = timestamp.as_u64().checked_sub(1) else {
+                            return Ok(None);
+                        };
+                        Ok(calendar.session_at(product, before.into())?
+                            .filter(|phase| phase.is_continuous() && phase.end == timestamp))
+                    };
+                    let phase = match calendar.session_at(product, timestamp) {
+                        Ok(Some(phase)) => Some(phase),
+                        Ok(None) => left_close()?,
+                        Err(CalendarQueryError::OutOfCoverage) => {
+                            // The unknown-right exception requires an already
+                            // anchored endpoint in precisely that known phase.
+                            // It must not create a new baseline or bridge a gap.
+                            let close = left_close()?;
+                            match (close, self.counter) {
+                                (Some(phase), CounterState::Anchored(previous))
+                                    if previous.phase == Some(*phase)
+                                        && previous.trading_day == day
+                                        && phase.trading_day == day
+                                        && previous.ts_event >= phase.start
+                                        && previous.ts_event <= phase.end =>
+                                {
+                                    Some(phase)
+                                }
+                                _ => return Err(CalendarQueryError::OutOfCoverage.into()),
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
                     };
                     ensure!(
                         phase.is_none_or(|phase| phase.trading_day == day),

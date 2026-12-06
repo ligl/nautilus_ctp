@@ -2379,6 +2379,19 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             )
         };
         assert!(exchange.session_at("RB", close.received).is_err());
+        // Exact closure is not permission to initialize or resume an
+        // unobserved phase at an unknown calendar boundary.
+        let mut unanchored = TestBarObservations::default();
+        assert!(ingest(&mut unanchored, &close).is_err());
+        let mut interrupted = TestBarObservations::default();
+        assert!(ingest(&mut interrupted, &before).unwrap().is_some());
+        interrupted.disconnected();
+        assert!(ingest(&mut interrupted, &close).is_err());
+        let mut conflicting = TestBarObservations::default();
+        assert!(ingest(&mut conflicting, &before).unwrap().is_some());
+        let wrong_day = trade_snapshot("20261009", "20270105", "00:00:00", 21, 101);
+        assert!(ingest(&mut conflicting, &wrong_day).is_err());
+
         assert!(ingest(&mut trades, &before).unwrap().is_some());
         let close = ingest(&mut trades, &close).unwrap().unwrap();
         assert_eq!(close.timestamp, close.session.end);
