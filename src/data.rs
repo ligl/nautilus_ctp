@@ -5398,7 +5398,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    #[ignore = "requires a local RB2701 quote capture and a CSV output path"]
+    #[ignore = "requires a recorded quote capture and CSV output; RB2709 additionally requires a recorded contract definition"]
     fn export_rb2701_wh6_replay() -> Result<()> {
         use std::{
             env, fs,
@@ -5425,13 +5425,63 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let exchange = calendar
             .exchange(CtpExchange::Shfe)
             .context("missing SHFE calendar")?;
-        let instrument = instrument();
+        // Keep the historical RB2701 fixture and command unchanged.
+        // Never assign RB2701's activation/expiration dates to RB2709.
+        let symbol = env::var("CTP_WH6_INSTRUMENT").unwrap_or_else(|_| "rb2701".to_owned());
+        ensure!(matches!(symbol.as_str(), "rb2701" | "rb2709"), "unsupported recorded replay symbol");
+        let instrument = if symbol == "rb2701" {
+            instrument()
+        } else {
+            let metadata = env::var_os("CTP_WH6_INSTRUMENT_CAPTURE")
+                .context("set CTP_WH6_INSTRUMENT_CAPTURE to a completed CTP read-only instrument query log")?;
+            let mut definition = None;
+            let mut query_id = None;
+            let mut completed = false;
+            for line in BufReader::new(fs::File::open(metadata)?).lines() {
+                let event: Value = serde_json::from_str(&line?)?;
+                if event["kind"] != "instrument" || event["domain"] != "Trader" {
+                    continue;
+                }
+                let raw = &event["data"];
+                let id = event["request_id"].as_i64().context("missing instrument query request ID")?;
+                if raw["InstrumentID"] == symbol.as_str() {
+                    ensure!(event["error_id"].as_i64().unwrap_or(0) == 0, "instrument query error");
+                    ensure!(definition.is_none(), "duplicate replay contract definitions");
+                    query_id = Some(id);
+                    definition = Some(raw.clone());
+                }
+                if query_id == Some(id) {
+                    ensure!(event["error_id"].as_i64().unwrap_or(0) == 0, "instrument query error");
+                    if event["is_last"] == true {
+                        completed = true;
+                    }
+                }
+            }
+            ensure!(completed, "no completed replay instrument query");
+            let raw = definition.context("missing replay contract definition")?;
+            let field = |name: &str| -> Result<&str> {
+                raw[name].as_str().with_context(|| format!("missing instrument field {name}"))
+            };
+            ensure!(field("ExchangeID")? == "SHFE" && field("ProductID")?.eq_ignore_ascii_case("rb"),
+                "unexpected replay instrument identity");
+            parse_future(CtpInstrument {
+                instrument_id: field("InstrumentID")?,
+                exchange_id: field("ExchangeID")?,
+                product_id: field("ProductID")?,
+                product_class: field("ProductClass")?,
+                open_date: field("OpenDate")?,
+                expire_date: field("ExpireDate")?,
+                volume_multiple: raw["VolumeMultiple"].as_i64().context("missing VolumeMultiple")?.try_into()?,
+                price_tick: field("PriceTick")?.parse()?,
+            }, 0.into(), 0.into())?
+        };
         exchange.sessions("RB", trading_day)?;
         let mut snapshots = TestBarObservations::default();
         let periods: &[(&str, &str)] = if calendar_bars {
             &[("1-DAY", "1-DAY"), ("1-WEEK", "1-WEEK")]
         } else {
-            &[("1", "1-MINUTE"), ("30", "30-MINUTE"), ("60", "1-HOUR")]
+            &[("1", "1-MINUTE"), ("5", "5-MINUTE"), ("15", "15-MINUTE"),
+              ("30", "30-MINUTE"), ("60", "1-HOUR")]
         };
         let mut series = periods
             .iter()
@@ -5482,11 +5532,15 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     .as_i64()
                     .context("missing Volume")?
                     .try_into()?,
-                raw["LastPrice"]
-                    .as_str()
-                    .context("missing LastPrice")?
-                    .parse()?,
+                0,
             );
+            row.instrument_id = symbol.clone();
+            // Preserve missing/non-representable prices as unavailable,
+            // rather than aborting an otherwise useful zero-counter frame.
+            row.last_price = raw["LastPrice"].as_str().and_then(|price| price.parse().ok());
+            if let Some(exchange_id) = raw["ExchangeID"].as_str().filter(|value| !value.is_empty()) {
+                ensure!(exchange_id == "SHFE", "unexpected replay quote exchange");
+            }
             row.update_millis = raw["UpdateMillisec"]
                 .as_i64()
                 .context("missing UpdateMillisec")?
@@ -5517,7 +5571,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 &mut snapshots, &mut series, &row, &instrument, exchange, "RB",
             )?;
         }
-        ensure!(count > 0, "no matching RB2701 snapshots for {trading_day}");
+        ensure!(count > 0, "no matching {symbol} snapshots for {trading_day}");
         // Let the publication grace period expire without extending market-data coverage.
         drain(
             &mut series,

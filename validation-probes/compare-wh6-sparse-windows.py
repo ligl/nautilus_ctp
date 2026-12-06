@@ -19,11 +19,15 @@ PROFILES = {"rb2709": (*DAY, (time(21), time(23))),
             "jd2709": DAY}
 
 
-def load(path):
+def load(path, calendar_period=False):
     result = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
             stamp = datetime.fromisoformat(row["datetime"])
+            # WH6 day/week can end with a still-forming live row carrying
+            # the latest tick timestamp, not a final business-day close.
+            if calendar_period and stamp.time() != time(15):
+                continue
             if stamp.tzinfo is not None or stamp.second or stamp.microsecond:
                 raise ValueError(f"expected naive Beijing minute label: {path}: {stamp}")
             if stamp in result:
@@ -125,7 +129,7 @@ def inspect_shfe_calendar(folder, calendar, writer):
     minute = load(folder / f"{symbol}_min1.csv")
     if not minute:
         raise ValueError("empty minute cache")
-    native = {period: load(folder / f"{symbol}_{period}.csv")
+    native = {period: load(folder / f"{symbol}_{period}.csv", calendar_period=period in ("day", "week"))
               for period in (*PERIODS, "day", "week")}
     with calendar.open("rb") as stream:
         cal = tomllib.load(stream)
