@@ -213,7 +213,8 @@ fn dispatcher_boundary() -> Result<Value> {
     use nautilus_common::{messages::{DataEvent, data::DataResponseEnvelope}, msgbus::{self, TypedHandler}};
     use nautilus_core::UUID4;
     use nautilus_data::engine::config::DataEngineConfig;
-    use nautilus_live::runner::{AsyncRunner, get_data_event_sender};
+    use nautilus_common::live::runner::get_data_event_sender;
+    use nautilus_live::runner::AsyncRunner;
     let cache=Rc::new(RefCell::new(Cache::default()));
     let clock=Rc::new(RefCell::new(VirtualClock::new()));
     let config=DataEngineConfig { validate_data_sequence:true, ..Default::default() };
