@@ -110,6 +110,29 @@ impl PendingSubscription {
         }
     }
 
+    fn ensure_not_expired(&self) -> Result<()> {
+        ensure!(
+            time::Instant::now() < self.deadline,
+            "CTP MD subscription acknowledgement timed out"
+        );
+        Ok(())
+    }
+
+    /// One callback at most. The absolute deadline belongs to the request,
+    /// not to this cancellable receive future.
+    async fn next_callback(&self, events: &mut CallbackStream<Event>) -> Result<Event> {
+        self.ensure_not_expired()?;
+        let result = tokio::select! {
+            biased;
+            () = time::sleep_until(self.deadline) => {
+                bail!("CTP MD subscription acknowledgement timed out")
+            }
+            event = events.next() => event,
+        };
+        self.ensure_not_expired()?;
+        result
+    }
+
     fn acknowledge(
         pending: &mut Option<Self>,
         subscribe: bool,
@@ -200,6 +223,7 @@ pub(crate) struct MdSession {
     login_pending: Option<PendingLogin>,
     login: Option<MdLogin>,
     pending_subscription: Option<PendingSubscription>,
+    subscription_timeout: Duration,
     validity: Arc<NativeSessionValidity>,
 }
 
@@ -263,6 +287,7 @@ impl MdSession {
             login_pending: None,
             login: None,
             pending_subscription: None,
+            subscription_timeout: timeout,
             validity,
         };
         let result = time::timeout(timeout, async {
@@ -327,21 +352,31 @@ impl MdSession {
         self.events.queued()
     }
 
-    /// The session owns native request serialization and reply correlation;
-    /// desired/active market subscriptions belong to the data client.
-    pub(crate) fn request_subscription(
-        &mut self,
-        symbol: &str,
-        subscribe: bool,
-        timeout: Duration,
-    ) -> Result<()> {
+    /// Submit one native subscribe request; completion is delivered by next_callback.
+    pub(crate) fn subscribe(&mut self, symbol: &str) -> Result<()> {
+        self.request_subscription(symbol, true)
+    }
+
+    /// Submit one native unsubscribe request; completion is delivered by next_callback.
+    pub(crate) fn unsubscribe(&mut self, symbol: &str) -> Result<()> {
+        self.request_subscription(symbol, false)
+    }
+
+    /// Whether the session is waiting for a native subscription acknowledgement.
+    pub(crate) fn is_subscription_pending(&self) -> bool {
+        self.pending_subscription.is_some()
+    }
+
+    // The session owns native request serialization and reply correlation;
+    // desired/active market subscriptions belong to the data client.
+    fn request_subscription(&mut self, symbol: &str, subscribe: bool) -> Result<()> {
         self.ensure_valid()?;
         ensure!(self.pending_subscription.is_none(), "CTP MD subscription already in flight");
         ensure!(
             !symbol.is_empty() && symbol.is_ascii() && !symbol.as_bytes().contains(&0),
             "Invalid CTP MD subscription symbol"
         );
-        let pending = PendingSubscription::new(symbol, subscribe, timeout);
+        let pending = PendingSubscription::new(symbol, subscribe, self.subscription_timeout);
         let (code, operation) = if subscribe {
             (self.api.subscribe_market_data(&[symbol]), "MD subscribe")
         } else {
@@ -355,16 +390,15 @@ impl MdSession {
         Ok(())
     }
 
-    pub(crate) fn subscription_deadline(&self) -> Option<time::Instant> {
-        self.pending_subscription.as_ref().map(|pending| pending.deadline)
-    }
-
-    pub(crate) fn expire_subscription(&self) -> Result<()> {
-        self.validity.invalidate();
-        bail!("CTP MD subscription acknowledgement timed out")
-    }
-
     pub(crate) fn ensure_valid(&self) -> Result<()> {
+        // The client may be servicing another select branch. Check expiry
+        // before any further session work, including a bar cutoff.
+        if let Some(pending) = &self.pending_subscription
+            && let Err(error) = pending.ensure_not_expired()
+        {
+            self.validity.invalidate();
+            return Err(error);
+        }
         ensure!(
             self.login.is_some() && self.validity.is_valid(),
             "CTP MD session is not valid"
@@ -383,7 +417,11 @@ impl MdSession {
     /// Consume exactly one native callback, including replies that produce no
     /// client event. The caller uses this boundary for its queue watermark.
     pub(crate) async fn next_callback(&mut self) -> Result<Option<MdEvent>> {
-        let result = match self.events.next().await {
+        let event = match &self.pending_subscription {
+            Some(pending) => pending.next_callback(&mut self.events).await,
+            None => self.events.next().await,
+        };
+        let result = match event {
             Ok(event) => self.handle_callback(event),
             Err(error) => Err(error),
         };

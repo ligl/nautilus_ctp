@@ -914,17 +914,20 @@ async fn run_md_session(
             )?;
             configure = false;
         }
-        if session.subscription_deadline().is_none()
+        if !session.is_subscription_pending()
             && let Some((symbol, subscribe)) =
                 markets.iter().find_map(|(symbol, market)| {
                     market.native.next_change().map(|subscribe| (symbol, subscribe))
                 })
         {
             busy.send_replace(true);
-            session.request_subscription(symbol, subscribe, timeout)?;
+            if subscribe {
+                session.subscribe(symbol)?;
+            } else {
+                session.unsubscribe(symbol)?;
+            }
         }
-        let subscription_deadline = session.subscription_deadline();
-        if subscription_deadline.is_none() && !markets.values().any(|market| market.native.active) {
+        if !session.is_subscription_pending() && !markets.values().any(|market| market.native.active) {
             busy.send_replace(false);
         }
 
@@ -939,12 +942,6 @@ async fn run_md_session(
             .min();
         tokio::select! {
             biased;
-            () = async {
-                match subscription_deadline {
-                    Some(at) => time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => return session.expire_subscription(),
             changed = requests.changed() => {
                 if changed.is_err() {
                     return Ok(());

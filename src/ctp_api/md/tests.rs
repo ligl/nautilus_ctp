@@ -119,3 +119,47 @@ fn subscription_error_does_not_finish_request_before_terminal_reply() {
     assert!(matches!(event, Some(MdEvent::SubscriptionAck { subscribe: true, error_id: 6000, symbol }) if symbol == "rb2701"));
     assert!(pending.is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn subscription_receive_cancellation_does_not_restart_the_deadline() {
+    let (_sink, mut events) = callback_queue(4);
+    let timeout = Duration::from_secs(4);
+    let pending = PendingSubscription::new("rb2701", true, timeout);
+    let started = time::Instant::now();
+    for _ in 0..3 {
+        assert!(time::timeout(Duration::from_secs(1), pending.next_callback(&mut events))
+            .await.is_err());
+    }
+    let error = pending.next_callback(&mut events).await.err().unwrap();
+    assert!(error.to_string().contains("acknowledgement timed out"));
+    assert_eq!(time::Instant::now() - started, timeout);
+    assert!(pending.ensure_not_expired().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_subscription_consumes_only_one_callback_per_receive() {
+    let (sink, mut events) = callback_queue(4);
+    let pending = PendingSubscription::new("rb2701", true, Duration::from_secs(4));
+    let response = Response { request_id: 0, error_id: 0, last: false };
+    sink.emit(Event::Subscription(true, response, Some("rb2701".into())));
+    sink.emit(Event::Subscription(true, Response { last: true, ..response }, None));
+    assert!(matches!(pending.next_callback(&mut events).await.unwrap(),
+        Event::Subscription(true, Response { last: false, .. }, _)));
+    assert_eq!(events.queued(), 1);
+    assert!(matches!(pending.next_callback(&mut events).await.unwrap(),
+        Event::Subscription(true, Response { last: true, .. }, _)));
+    assert_eq!(events.queued(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_subscription_does_not_consume_a_buffered_acknowledgement() {
+    let (sink, mut events) = callback_queue(4);
+    let timeout = Duration::from_secs(2);
+    let pending = PendingSubscription::new("rb2701", true, timeout);
+    time::sleep(timeout).await;
+    sink.emit(Event::Subscription(true, Response {
+        request_id: 0, error_id: 0, last: true,
+    }, None));
+    assert!(pending.next_callback(&mut events).await.is_err());
+    assert_eq!(events.queued(), 1);
+}
