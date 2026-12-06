@@ -2818,6 +2818,52 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(bars.deadline().is_none());
     }
 
+    #[rstest]
+    #[case(59, 0, true)]
+    #[case(30, 0, false)]
+    #[case(59, 1, false)]
+    #[case(30, 1, false)]
+    fn bar_spanning_a_recess_requires_independent_phase_edges(
+        #[case] tail_second: u64,
+        #[case] reopen_second: u64,
+        #[case] publish: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let mut sessions = phases.iter().filter(|phase| phase.is_continuous())
+            .map(|phase| plan.session_for_phase(phase).unwrap().0);
+        let morning = sessions.next().unwrap();
+        let reopen = sessions.next().unwrap();
+        let kind = test_bar_type(instrument.id, "30-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let observe = |session, timestamp, activity| Observation {
+            session, timestamp, activity, opening_auction: None, day_extrema: None,
+        };
+        let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
+        let minute = sessions::MINUTE;
+        let second = sessions::SECOND;
+        // 10:00..10:15 + 10:30..10:45: one 30-minute trading-time window.
+        let start = morning.end - 15 * minute;
+        for timestamp in (start..morning.end).step_by(minute as usize) {
+            bars.ingest_on_day(observe(morning, timestamp, trade), &plan);
+        }
+        bars.ingest_on_day(observe(morning, morning.end - minute + tail_second * second, Activity::NoTrade), &plan);
+        bars.ingest_on_day(observe(reopen, reopen.start + reopen_second * second, Activity::NoTrade), &plan);
+        for timestamp in (reopen.start + minute..reopen.start + 15 * minute).step_by(minute as usize) {
+            bars.ingest_on_day(observe(reopen, timestamp, trade), &plan);
+        }
+        let end = reopen.start + 15 * minute;
+        bars.ingest_on_day(observe(reopen, end - second, Activity::NoTrade), &plan);
+        let bar = bars.close((end + trade_snapshots::CLOSE_DELAY).into(), &instrument).unwrap();
+        assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(29)));
+        assert!(bars.deadline().is_none());
+    }
+
     #[test]
     fn every_planned_window_requires_its_own_start_evidence() {
         use trade_snapshots::{Activity, Observation};

@@ -18,7 +18,7 @@ use crate::{calendar::{ExchangeCalendar, TradingPhase}, common::enums::CtpExchan
 use super::{
     observation::CounterObservation,
     periods::{CalendarPeriod, CalendarWindow},
-    sessions::{SECOND, TradingDay, Window},
+    sessions::{SECOND, Session, TradingDay, Window},
     trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
 };
 
@@ -80,13 +80,20 @@ pub(super) struct BarSeries {
     failed_plan: Option<(Date, String)>,
     // Latest observed window end and planned trading-time coordinate.
     // Exists even if there is not yet a price with which to seed OHLCV.
-    progress: Option<(u64, u64)>,
+    progress: Option<CoverageProgress>,
     source_primed: bool,
     skip_opening_auction: bool,
     incomplete: Option<u64>,
     closed_through: u64,
     reference: Option<(Date, Price)>,
     windows: BTreeMap<u64, Ohlcv>,
+}
+
+struct CoverageProgress {
+    end: u64,
+    elapsed: u64,
+    session: Session,
+    timestamp: u64,
 }
 
 struct Ohlcv {
@@ -158,7 +165,7 @@ impl BarSeries {
     pub(super) fn interrupt(&mut self) {
         let through = self.windows.last_key_value().map(|(end, _)| *end)
             .into_iter()
-            .chain(self.progress.map(|(end, _)| end))
+            .chain(self.progress.as_ref().map(|progress| progress.end))
             .chain(self.incomplete)
             .max();
         if let Some(end) = through {
@@ -285,7 +292,7 @@ impl BarSeries {
             elapsed,
         } = window;
         if end <= self.closed_through
-            || self.progress.is_some_and(|(previous_end, _)| end < previous_end)
+            || self.progress.as_ref().is_some_and(|previous| end < previous.end)
         {
             return;
         }
@@ -302,16 +309,30 @@ impl BarSeries {
                 }
             }
         }
-        let previous = self.progress.replace((end, elapsed));
-        let same_window = previous.filter(|(previous_end, _)| *previous_end == end);
+        let previous = self.progress.replace(CoverageProgress { end, elapsed, session, timestamp });
+        let same_window = previous.as_ref().filter(|previous| previous.end == end);
         let missing_start = if calendar_window {
             same_window.is_none() && timestamp >= start.saturating_add(SECOND)
         } else {
             // Historical non-calendar test fixture only.
             previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
         };
-        let lost_coverage = calendar_window && same_window.is_some_and(|(_, prior_elapsed)| {
-            elapsed < prior_elapsed || elapsed - prior_elapsed > MAX_SNAPSHOT_GAP
+        let lost_coverage = calendar_window && same_window.is_some_and(|prior| {
+            if elapsed < prior.elapsed || elapsed - prior.elapsed > MAX_SNAPSHOT_GAP {
+                return true;
+            }
+            if prior.session == session {
+                return false;
+            }
+            // Compressed trading time removes planned recesses, not missing
+            // observations at their edges. Require both phase endpoints and
+            // equality of the planned coordinates at the join (no skipped phase).
+            let prior_end = prior.elapsed.checked_add(prior.session.end - prior.timestamp);
+            let next_start = elapsed.checked_sub(timestamp - session.start);
+            prior.timestamp < prior.session.end.saturating_sub(MAX_TAIL_DISTANCE)
+                || timestamp >= session.start.saturating_add(SECOND)
+                || prior_end.is_none()
+                || prior_end != next_start
         });
         if matches!(activity, Activity::Rebase | Activity::Unallocated { .. })
             || missing_start
