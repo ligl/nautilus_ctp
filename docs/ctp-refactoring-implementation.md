@@ -1516,6 +1516,10 @@ P2.5b FIFO 可见数量切面无法覆盖正在 SPI 内复制、尚未入队的�
 
 收敛 ActiveMarket::interrupt_streams：明确断线/原生退订或拒绝、无法解释的身份/时间、时间有序但超龄的实时快照，使共享计量连续性中断、Quote 本地去重清除、Book 完整快照重建、Trade 首帧重定基、Bar 待归属状态清除。BarSeries::interrupt 保留既有实例和 closed_through，将已打开或已知不完整窗口截止全部退休（不发布），清除 pending/window reference/prime，避免重连重新发布已关闭或已丢失窗口；不因墙钟显示休市就证明此前窗口完整。Calendar/计量无有效端点同样中断 Bar 覆盖，不将盘口价格错误等同于数量错误。异常未来/乱序不得推进水位；早于可信水位的超龄旧帧不重置当前流。单纯活性等待超时仅撤销 freshness 信号，不凭无行情断言源已丢帧；P3 独立证明首尾覆盖及计划休市桥接。保守退休可能少发不完整 Bar，不能外推为最终 WH6 通过。新增跨 gap 旧窗口不可重新打开的独立测试，更新原日线缺口测试；未在线编译，不改 Core/SDK/依赖。
 
+### 10.1.64 P2.7b dispatcher handler 生命周期（实现候选）
+
+旧 begin_shutdown 在 try_borrow_mut 之前 take correlation，借用失败即丢失唯一清理凭据。现将宿主线程清理收敛为 egress::remove_handler，成功取走 handler（或已不存在）才释放本地 ID；借用冲突/总线不存在返回错误并保留 ID。async drain 等 TaskGroup 停止后清理；stop/reset/dispose 先发取消再尝试清理并传播失败；新 connect 若前代 ID 残留必须先完成 drain/清理，不覆盖旧凭据。spawn 失败仍尝试清理并保留失败凭据。新增真实 msgbus 借用冲突测试，证明可重试与幂等。弱 receipt 仍不等于绝对回收证明（宿主若在清理失败后直接丢弃对象，handler 生命周期仍需宿主验证），不声称解决跨 dispatcher 的应用确认或重复 marker；P2.7/M12 继续保留实际 live-loop 验收。未本地编译，不改 Core/SDK/依赖。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

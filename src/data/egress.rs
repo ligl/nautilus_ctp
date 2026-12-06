@@ -99,6 +99,18 @@ impl Egress {
     }
 }
 
+/// Host-owned registration cleanup. Retain the correlation until the host
+/// bus can actually remove it; a borrowed bus is not successful cleanup.
+pub(super) fn remove_handler(correlation: &mut Option<UUID4>) -> Result<()> {
+    let Some(id) = *correlation else { return Ok(()) };
+    let bus = msgbus::try_get_message_bus().context("Nautilus data dispatcher message bus is unavailable")?;
+    bus.try_borrow_mut()
+        .context("Nautilus data dispatcher message bus is borrowed during cleanup")?
+        .take_response_handler(&id);
+    *correlation = None;
+    Ok(())
+}
+
 fn arm_ack(correlation: UUID4, receipt: Weak<DispatcherReceipt>) -> Result<()> {
     let handler = TypedHandler::from(move |_: &DataResponseEnvelope| {
         if let Some(ack) = receipt.upgrade() {
@@ -127,6 +139,24 @@ mod tests {
         data::QuoteTick,
         types::{Price, Quantity},
     };
+
+    #[test]
+    fn handler_cleanup_retains_correlation_on_borrow_conflict() {
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        let egress = Egress::new(sender.into()).unwrap();
+        let id = egress.correlation();
+        let mut correlation = Some(id);
+        let bus = msgbus::get_message_bus();
+        let borrowed = bus.borrow_mut();
+        assert!(remove_handler(&mut correlation).is_err());
+        assert_eq!(correlation, Some(id));
+        assert!(borrowed.get_response_handler(&id).is_some());
+        drop(borrowed);
+        remove_handler(&mut correlation).unwrap();
+        assert!(correlation.is_none());
+        assert!(bus.borrow().get_response_handler(&id).is_none());
+        remove_handler(&mut correlation).unwrap();
+    }
 
     #[tokio::test]
     async fn recovery_drains_unmarked_tail_after_the_outstanding_ack() {

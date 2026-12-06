@@ -434,19 +434,14 @@ impl CtpDataClient {
         self.connected.store(false, Ordering::Release);
         self.commands = None;
         self.shutdown_ack = None;
-        if let Some(correlation) = self.egress_correlation.take()
-            && let Some(bus) = nautilus_common::msgbus::try_get_message_bus()
-            && let Ok(mut bus) = bus.try_borrow_mut()
-        {
-            bus.take_response_handler(&correlation);
-        }
         self.tasks.begin_shutdown();
     }
 
-    async fn drain(&self) -> Result<()> {
+    async fn drain(&mut self) -> Result<()> {
         self.tasks
             .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
             .await?;
+        egress::remove_handler(&mut self.egress_correlation)?;
         self.native_slot.ensure_idle()
     }
 
@@ -575,17 +570,17 @@ impl DataClient for CtpDataClient {
 
     fn stop(&mut self) -> Result<()> {
         self.begin_shutdown();
-        Ok(())
+        egress::remove_handler(&mut self.egress_correlation)
     }
 
     fn reset(&mut self) -> Result<()> {
         self.begin_shutdown();
-        Ok(())
+        egress::remove_handler(&mut self.egress_correlation)
     }
 
     fn dispose(&mut self) -> Result<()> {
         self.begin_shutdown();
-        Ok(())
+        egress::remove_handler(&mut self.egress_correlation)
     }
 
     fn is_connected(&self) -> bool {
@@ -608,7 +603,7 @@ impl DataClient for CtpDataClient {
         {
             return Ok(());
         }
-        if !self.tasks.is_open() || self.commands.is_some() {
+        if !self.tasks.is_open() || self.commands.is_some() || self.egress_correlation.is_some() {
             self.begin_shutdown();
             self.drain().await?;
             self.tasks.start_generation()?;
@@ -682,6 +677,9 @@ impl DataClient for CtpDataClient {
         });
         if result.is_err() {
             self.begin_shutdown();
+            if let Err(error) = egress::remove_handler(&mut self.egress_correlation) {
+                log::warn!("CTP dispatcher registration cleanup pending: {error:#}");
+            }
         }
         result?;
         self.commands = Some(commands);
@@ -1170,12 +1168,6 @@ impl ActiveMarket<'_> {
             Ok(observed) => observed,
             Err(error) => {
                 let message = format!("{error:#}");
-                // Unknown coverage or invalid trading-day facts cannot be
-                // used to finish any already open Bar window.
-                bar_observations.interrupt();
-                for (_, series) in bars.values_mut() {
-                    series.interrupt();
-                }
                 if !bars.is_empty() && self.calendar_error.as_ref() != Some(&message) {
                     log::warn!("Skipped CTP counter for {}: {message}", instrument.id);
                     self.calendar_error = Some(message);
