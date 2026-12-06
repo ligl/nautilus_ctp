@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：P1 生产优先配置、Factory 与 SDK 私有接口精确设计。生产编码状态：未开放。仓库设计基线 main@a9f434d376e8731061c12d2be33805322b87ba51，审查基线 9f4bceb6e7ee9168bf52cb90a7f76005aed7ec19。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。本文件是后续编码的统一入口，不是已有生产功能的声明。
+日期：2026-12-06；修订：生产 SDK 使用边界纠偏与 P1 最小设计
 
 ## 0. 文档组织与设计门禁
 
@@ -736,43 +736,21 @@ SDK SPI 只做有界 owned 复制与交付，单一 owner 处理领域语义。�
 - Trader 连接/登录只建立会话，不代表结算完成或可交易。原厂头文件提供 ReqSettlementInfoConfirm；先查询本业务日适用的实际结算确认状态，按期货公司要求和用户已授权策略处理确认，不能将只读启动变成自动确认结算的写操作；缺确认/权限/账户风险/恢复证据时保持只读或拒绝执行。不将 TTS 模拟结算行为当正式柜台授权。明确结算确认日期/编号等真实证据及跨日重新核验规则，具体是否需确认与步骤由柜台正式资料冻结。
 - 不把所有上述事实包装成新的公共通用 FSM。原生 session owner 保存必要登录事实，账户 owner 保存独立交易准入事实；复用 Nautilus 生命周期、已有回调关联和错误处理。原生 connected、logged-in、account bound、settlement allowed、reconciled/可发送是不同谓词，不是一个初始 true 的 bool。超时/失败不产生成功事实。
 
-### 9.4 SDK 构建、诊断与独立验收
+### 9.4 SDK 使用契约与正式柜台验收
 
-**2026-12-06 生产优先重设计（替换旧按测试环境命名的根包 feature 契约，尚未实施）**。项目交付对象是期货公司正式 CTP 柜台，不是 TTS 或 SimNow 的专用 Adapter。测试环境只能提供限定证据，不得决定生产架构。当前根包默认无 SDK，ctp-tts/ctp-simnow 将供应方、ABI 与柜台环境混为一体；已有原厂6.7.13绑定候选并非已验收的正式柜台能力。此为 P1 前置设计缺陷，生产门禁继续关闭。
+项目交付对象是期货公司正式 CTP 柜台。TTS、SimNow、LocalCTP 是验证环境，不决定 Adapter 的生产接口。现有根包默认无 SDK、按测试环境命名 feature 的做法在 P1 替换。
 
-锁定 Nautilus 4fe0e3c…、ctp2rs 2bad971d…，不为本次重设计升级依赖。锁定 [ctp2rs Cargo.toml](https://github.com/pseudocodes/ctp2rs/blob/2bad971d48d30ee5923f75e82f39dd58b8fe0af9/ctp-dyn/Cargo.toml) 的默认 SDK 已是原厂6.7.13；[build.rs](https://github.com/pseudocodes/ctp2rs/blob/2bad971d48d30ee5923f75e82f39dd58b8fe0af9/ctp-dyn/build.rs) 按 feature 与 CTP_API_INCLUDE_DIR 生成结构布局及虚表，多个版本可能仅 warning 并选首个，不能依赖该行为。6.7.13 是现有可验证的首版候选，不宣称所有期货公司均接受该版本。真实部署使用期货公司认可的对应原厂包与认证参数；不同原厂版本有实际需求及独立验证才增加支持。
+锁定 Nautilus 4fe0e3c…、ctp2rs 2bad971d…；不修改两者。**nautilus_ctp 是 ctp2rs 的调用者，不是绑定生成器或 SDK 管理器。** 按其公开 Cargo feature 与 Rust API 使用匹配的原厂或兼容 SDK；头文件选择、绑定生成、C++ ABI、符号解析和原生库加载实现归 ctp2rs。Adapter 不重复实现这些职责。若公开接口存在真实缺陷，记录可复现问题，优先上游修复或评估依赖选型；不默认在 Adapter 内新增补偿框架。
 
-**目标构建契约**（根包，非当前命令）：默认 feature = ["ctp-v6_7_13"]，映射原厂 ctp2rs/ctp_v6_7_13；显式兼容 feature "openctp-v6_7_11" 映射现有 OpenCTP 6.7.11（仅测试兼容路径，使用 --no-default-features），保留 --no-default-features 无 SDK 的纯模型与日历测试路径。两种 SDK 编译配置互斥，冲突失败，不以 all-features 混编，不允许 workspace feature unification 静默选择错误 ABI。独立 tts-node 等实际调用者随 P1 迁移，历史实验保留原基线及命令。正常 cargo build 及下游默认依赖可获得完整原厂 Adapter 接口；默认构建不自动连柜台、不自动获得交易权限。无 SDK 路径不是生产交付物。未来不按 TTS/SimNow/期货公司复制 crate 或业务管线，不预先实现所有 SDK 版本或运行期多 ABI 热切换。
+目标根包 default=["ctp-v6_7_13"] 映射原厂 ctp2rs/ctp_v6_7_13；openctp-v6_7_11 是显式测试兼容 feature（--no-default-features），无 SDK 路径继续用于纯 Rust 模块回归。两个根 SDK feature 互斥；独立消费者使用匹配的 feature，按正常 Cargo 依赖解析确认无混版。不建立运行时多版本选择器。6.7.13 为现有首版候选，实际期货公司认可版本仍需确认；需要其他版本时按实际使用需求扩展。
 
-**三个相互独立的边界**：
-- 编译：SDK 供应方、版本、原生头文件、平台/架构、ABI。SDK 差异仅限 ctp_api 内部；业务层及 Factory 使用统一 Rust 语义，禁止出现按 TTS/SimNow 的业务分支。OpenCTP Release workaround 仅限实证对应实现，不推广到原厂。
-- 运行：动态库路径、MD/Trader 前置、凭据、认证参数、明确部署环境，以及 SDK production_mode（原厂 union API 生产/测评模式）。原厂 SimNow、经纪商测评/仿真和正式柜台在 ABI 相容时使用同一原厂构建产物；由实际库、地址及柜台要求确定配置，不从 feature/地址/账号文本猜测真实环境，不把模拟等同测评模式。production_mode 不承担交易准入。保留必要配置，避免再加重复布尔开关或 SDK manager。
-- 执行：显式权限与已验证能力、账户绑定、结算/恢复、资金与库存门禁。正式环境必须明确配置且有期货公司认可的接入资质、AppID/AuthCode及适用的终端信息采集/认证契约；不从 TTS 成功或 SimNow 登录推导正式柜台授权。不得因默认构建或 production_mode=true 自动开放报单。实际正式账号首次接入以只读验证为先，任何真实报单须独立授权与安全条件。
+运行时只需对应动态库路径、前置、凭据、认证参数和 SDK production_mode。MD/Trader 按实际所需分别接入；正式柜台与原厂仿真/测评可使用同一 ABI 相容构建。production_mode 传给 SDK，不代表交易准入。正式接入按期货公司要求取得认证、账户绑定、结算与交易权限证据；模拟成功不证明正式可交易。
 
-**ABI 先验约束**：编译记录实际使用的头文件及来源/哈希、SDK profile、架构、绑定 SHA，部署记录对应 MD/Trader 库来源、哈希和版本；若显式 CTP_API_INCLUDE_DIR 无效或与选定 profile 不符则构建失败，不能接受上游 fallback 后宣称已匹配。P1 设计中落实构建和部署检查的最小实现，避免只凭动态库路径、GetApiVersion 或符号存在就调用未知 C++ 虚表。加载后创建 API 之前检查可用的版本/导出符号与已验收 profile，无法证明匹配则拒绝；版本字符串不证明完整 ABI，依据同包头文件/库的独立验证。禁止盲试 ABI 或捕获 panic 冒充 native 安全。依赖升级、SDK替换均重新验证。诊断区分生命周期、原生错误、queue loss、账户/数据失效、报告应用失败；敏感凭据/账户数据脱敏。
+使用 ctp2rs 的公开 Builder、API、SPI、请求与回调；连接时处理构造失败、空 API、登录错误和实际会话生命周期。保留 §9.2 的 API/SPI/flow 资源所有权及已有实证 native 生命周期保护，避免未确认 Release 就重开；这属于 Adapter 作为调用者的资源管理义务，不扩展为通用 loader。已有兼容 workaround 按真实版本和故障证据审查，不机械删除也不普遍施加。不得把 catch_unwind 当作 native 安全证明。
 
-#### 9.4.1 编译 ABI 与部署库的最小一致性方案（设计裁定）
+部署使用来源可信且与编译版本匹配的 SDK，按依赖公开说明准备环境；记录常规版本、构建命令和运行证据即可。已有历史 SDK 指纹保留为实验溯源资料，不转化为公共配置、运行时哈希准入或重复 ABI 测试。删除旧 §9.4.1 自定义头文件/符号/ABI 预检方案；不新增 SHA-256 依赖、SDKManager、额外构建器或绑定校验器。
 
-锁定 ctp2rs build.rs 从 wrapper.hpp 引入 ThostFtdcMdApi.h / ThostFtdcTraderApi.h（及其传递 include），分别用 clang codegen 与 bindgen 生成 API/SPI、结构体和 C++ 虚表。6.7.11 原厂头文件的 SubscribePrivateTopic 只有一个参数，6.7.13 有第二个序号参数；两版本 union Create 函数的参数形状可以相同，不能据此判定虚表兼容。openctp feature 在锁定 Linux 6.7.11 的 get_sdk_path 分支并不自动选择 TTS 包头文件；历史 TTS 实测使用了实际 TTS 包的 UTF-8 头文件副本，不得将该结果外推到任意同版本库。
-
-**构建端唯一事实来源**：首版 Linux x86_64 默认原厂 6.7.13 使用锁定 ctp2rs 自带的原厂头文件目录作为固定绑定输入，正常 cargo build 不要求用户设置 CTP_API_INCLUDE_DIR。原厂默认构建不接受该变量（包括空值）改变头文件来源；经纪商提供同版本 SDK 也先与该固定输入比较，不能因包名相同自动接受。若经纪商头文件或 ABI 不同，则单独核实并纳入正式支持 profile，不能依赖任意环境变量覆盖默认构建。OpenCTP 6.7.11 显式兼容构建使用已经核验的供方头文件（必要时保留原始字节和可追溯 UTF-8 副本），不得悄悄 fallback 到原厂6.7.11。首次仅支持上述两套 profile；其他平台/版本不宣称已支持。
-
-**发布前校验，不建立另一套编译器**：
-1. 使用独立干净 target、锁定 Cargo.lock 与 source revision；检查实际 Cargo 解析/编译的 ctp2rs feature 集（包括传递合并），只有 v1alpha1、对应唯一 SDK 版本、dynlib/union 及仅 OpenCTP 路径的 openctp；拒绝其他 SDK 版本或 API family。依据当前编译命令的 cargo tree/实际 compiler-artifact.features 记录验证结果，不能仅核对根 Cargo.toml。根 lib.rs 的 feature 互斥检查仍保留，它不证明传递依赖未被其他调用者合并。
-2. 发布构建在 cargo 之前验证环境、头文件来源/完整依赖集合及实际路径；默认原厂使用固定包，不接受 override；OpenCTP 路径先核验指定目录和所需头文件。锁定上游仅在变量存在时 emit rerun-if-env-changed，且未对整个 SDK include tree 声明 rerun-if-changed；更换环境、头文件或 profile 不复用旧的已生成绑定。记录上游 include 日志、实际编译 artifact features、target triple、工具链及头文件哈希。若需要轻量根 build.rs 用于常规本地误配置拒绝，它只作为辅助 guard，不能宣称能在依赖 build.rs 之前执行，不能替代发布前校验。复用 Cargo 与现有 SDK 准备/验证入口，不引入常驻 SDKManager 或二次 FFI 生成器。
-3. 来自期货公司认可渠道的原厂 SDK 包，核对对应 MD/Trader 头文件与绑定输入；原始字节不等时，仅允许明确记录的无 ABI 影响转码/差异经审查确认，不能自动忽略声明差异。独立核对平台、动态库和依赖、结构体关键 size/align/offset、API/SPI 方法顺序及签名；使用已存在的构建、版本工具及必要的独立 native smoke。没有匹配包或完整兼容证据则不标记可部署。编译输入与实际库的来源、摘要和测试证据为交付基线，不把版本字符串当 ABI fingerprint。
-
-**运行端最小检查**：每个实际需要的 MD 或 Trader 接入配置指定其动态库；发布/部署时给出已经审核批准的对应库身份（精确版本、SHA-256 及与上述构建 profile 的关联），不得在运行时对任意库自动计算摘要并自我批准。生产连接前验证实际文件与批准值、角色和当前编译 profile，库位于受控不可原地替换的部署路径；若不匹配，不执行 dlopen。只做实际接入库的检查，MD-only 不因 Trader 库缺失失败，反之亦然。哈希检查仅在加载边界，不进入行情热路径；优先复用已有 Rust 能力，确需 SHA-256 实现依赖时另行论证，不自行实现密码学。编译入的 profile 事实不作为用户可任意覆盖的 runtime SDK version 字段。
-
-通过受信文件校验后，复用 libloading 和 ctp2rs 公开 MDAPI_GET_API_VERSION_SYMBOL / TDAPI_GET_API_VERSION_SYMBOL、对应 CREATE_API_SYMBOL 常量。按角色解析确切的静态 GetApiVersion 及 Create 导出符号，拒绝缺符号、错误版本、空返回指针；复制版本字符串后再进入 ctp2rs 原生 Builder。禁止通用“先试 MD 再试 Trader”作为角色证明；不采用 get_api_version_symbol 一次加载即卸载的实现作为生产预检，因为该函数直接 CStr::from_ptr 且不保留库句柄。libloading::Library::new 本身会执行原生初始化代码，所以只能在来源/文件批准后加载，不称为纯静态或对恶意库安全；GetApiVersion 也不能证明完整 ABI。使用原有 ctp2rs Builder，不复制 Create/vtable FFI。文件校验与 Builder 的二次按路径加载不能构成对任意并发文件替换的原子防护，首版部署要求库路径/文件由受控发布方管理且整个进程存续期间不可替换，明确这一威胁模型，不支持热替换。
-
-预检取得的库句柄在 Builder 调用前即固定生命周期，沿用现有进程级 native code pin 安全边界；Builder 持有的 API 资源与 SPI/flow 直到确认 Release 完成，原生版本检查不能依赖已从 API 取走的 dynlib 字段。优先保留 API 自身 handle 并独立 pin 已预检库，具体实现需核验 ctp2rs Drop/released 行为及资源引用数量；不让每次重连无限增加固定句柄，不因创建失败随意卸载可能已启动原生工作的库。未知 Release 仍阻断新会话，不能由 version check 放行。
-
-**明确的最小边界**：SDK profile 不是运行时多版本选择器；不新增动态 SDK registry、通用 ABI adapter 工厂、进程间代理、重复 native wrapper 或每帧检查。复用一个私有 ctp_api 加载边界、一份已验证部署输入及当前 NativeFront 资源所有权；MD/Trader 单独检查。构建和运行检查均只降低已知误配风险，C++ ABI 的安全最终依赖受信 SDK、匹配的绑定输入和实际 native 验收，不作数学意义的完全证明。
-
-**S08 子项验收**：默认原厂无 override 独立构建、无 SDK、显式 TTS 正例、根/传递 feature 冲突、无效/错误/空 include 及旧 target 的错误复用；实际 SDK 包的四类头文件和库身份记录；正确/错误版本、同版本错误来源或摘要、交换 MD/Trader、缺符号/空版本、单侧配置、正常 API 创建/释放；原厂同一构建在已批准的模拟/测评/正式接入环境中的行为区别。旧 ENV-PREP-001 有原生版本加载和混版拒绝的限定实测，但本地6.7.13包下载来源未独立确认，不能作正式部署信任基线。实际 SDK 构建及上述新验收未运行。
-
-**交付与验收顺序**：首先原厂默认构建（原厂头文件及生产/测评库匹配）、无 SDK 回归、OpenCTP显式兼容构建及冲突编译反例；其次在同一原厂构建产物上完成SimNow/经纪商测评与正式只读接入的配置/认证/真实账号范围验证；正式交易按后续完整能力及期货公司接入要求另验。正式生产基线未取得之前，不把模拟环境验收当成交付完成。历史 V0–V4 证据在原版本适用范围继续有效，新增原厂生产准入是缺失的独立证据，不需要重跑不受影响的无 SDK 验证。
+验收只针对 Adapter 的实际使用能力：原厂默认构建、显式 OpenCTP 构建、无 SDK 回归、互斥配置、真实 API 构造/连接/认证/登录/查询/关闭，以及后续交易与恢复。按已知匹配 SDK、真实账户权限和环境分别验证；先只读，再独立授权的交易验证。不要求证明 ctp2rs 所有内部实现正确，也不将模拟柜台测试等同生产交付。
 
 | ID | 输入/对照 | 独立预期 |
 |---|---|---|
@@ -783,9 +761,9 @@ SDK SPI 只做有界 owned 复制与交付，单一 owner 处理领域语义。�
 | S05 | MD/Trader 队列溢出、最后事件丢失、关闭竞争、Egress failure | 及时失效；不再发布假完整/假就绪；真实回报可恢复 |
 | S06 | query 流控/late response、超时/取消、期间私有成交 | 明确 request 生命周期及限速作用域，不丢实际成交，不盲重发 |
 | S07 | QUICK/RESUME/RESTART、临时/持久 flow、重连/重启/日切 | 实收覆盖、重复与历史证据可核验，不把 flow 当意图存储 |
-| S08 | 默认原厂构建、无 SDK、显式 OpenCTP、冲突 feature、错误头文件/库、升级候选、同 ABI 不同环境 | 默认提供生产 Adapter 接口；固定版本/ABI与供应方边界，拒绝错误匹配；正式柜台接入资质/认证/只读与模拟证据独立验收，不自动开放交易 |
+| S08 | 默认原厂构建、无 SDK、显式 OpenCTP、冲突 feature、匹配 SDK 的实际接入 | 默认提供生产 Adapter 接口；公开接口可用，构造及连接错误可见；正式柜台认证/只读与模拟证据独立验收，不自动开放交易 |
 
-S01–S08 未执行；生成绑定和真实 native Release/流模式仍待验证。至此配置和 SDK 静态职责设计完成，但实际接口和原生生命周期安全门禁未关闭。
+S01–S08 未执行；生成绑定和真实 native Release/流模式仍待验证。至此配置和 SDK 静态职责设计完成，但实际接入和原生生命周期安全门禁未关闭。
 
 ## 10. 实施顺序、验证依赖及文档维护
 
@@ -795,7 +773,7 @@ D0.1/0.2 领域与整体架构、D1.1 行情、D1.2 Calendar/Bar、D1.3 Account/
 
 | 批次 | 必须证明的事实 | 关联验证 | 依赖 |
 |---|---|---|---|
-| V0 | 锁定依赖可复现、现有基线/探针可构建，实际 SDK ABI 与 Release 资源生命周期 | S03/S04/S08、T06、ENG-01/03 | 本地 Rust、两套 SDK、故障注入 |
+| V0 | 锁定依赖可复现、Adapter 与探针可构建，实际 SDK 公开接口及 Release 资源生命周期 | S03/S04/S08、T06、ENG-01/03 | 本地 Rust、两套 SDK、故障注入 |
 | V1 | provider account 与真实市场路由、Core 账户级权益/风险、额外合约交付、公开执行/报告接口 | C01–C06、A02–A04、X01/X02/X05/X06/X07、S01/S02 | V0 Rust 基线；独立真实 LiveNode 人工输入，不需真实报单 |
 | V2 | CTP 原始时间、累计量额/盘口、业务日、竞价、收盘和 WH6 实收口径；Core Quote/Trade 消费 | M08–M14、B01–B15、T01–T04 | V0 SDK；真实同源记录与已验证 Calendar；Core 消费探针可与 V1 并行 |
 | V3 | 真实账户身份、资金/保证金/费用、同桶冻结、原生订单键和真实查询/私有流切面 | A01/A05–A12、E01–E14、R01/R02/R03/R04/R09、S06/S07 | V0/V1；非空真实模拟柜台样本与结算证据；明确允许的模拟操作 |
@@ -1202,19 +1180,15 @@ D1_OFFLINE=1 bash validation-probes/run-d1-local.sh
 
 ### 10.1.24 正式生产接入契约缺失的修正（设计，尚未实施）
 
-用户明确要求重新设计现有 SDK feature / 正式环境交付契约。重新审查根 Cargo.toml、lib.rs、ctp_api、config 与锁定 ctp2rs 真实源码，确定 §9.4 目标构建与运行边界。之前将 SimNow 原厂复验视作最终环境证据不足以证明正式生产接入。先完成原厂 SDK 默认路径、ABI 防误配及生产/测评配置契约的设计冻结，再进入 P1 编码；新增正式柜台接入和认证证据要求。未取得期货公司实际 SDK 包、正式前置及授权资料，不声称现有6.7.13可直接用于任何正式柜台，不要求提供密码到聊天或仓库。本轮只修订设计，不改 Cargo、lib.rs、生产实现或锁定依赖，不做真实柜台操作。§10.1.1–10.1.23 的旧 feature 名及命令仅用于旧基线，不作为目标生产交付说明。
+用户明确要求重新设计现有 SDK feature / 正式环境交付契约。重新审查根 Cargo.toml、lib.rs、ctp_api、config 与锁定 ctp2rs 真实源码，确定 §9.4 目标构建与运行边界。之前将 SimNow 原厂复验视作最终环境证据不足以证明正式生产接入。先完成原厂 SDK 默认路径、公开 SDK 使用及生产/测评配置契约的设计冻结，再进入 P1 编码；新增正式柜台接入和认证证据要求。未取得期货公司实际 SDK 包、正式前置及授权资料，不声称现有6.7.13可直接用于任何正式柜台，不要求提供密码到聊天或仓库。本轮只修订设计，不改 Cargo、lib.rs、生产实现或锁定依赖，不做真实柜台操作。§10.1.1–10.1.23 的旧 feature 名及命令仅用于旧基线，不作为目标生产交付说明。
 
-### 10.1.25 生产 SDK、Config、Factory 与登录契约复审（静态裁定）
+### 10.1.25 生产 Config、Factory 与登录契约复审
 
-基线 e393d5ff2bb4dabffd3553b81f71f4ac4c30e3b7。已读取实际 config/factories/data/execution/ctp_api/credential 及锁定原厂6.7.13头文件，确定 §4.1.1、§9.3.1 的职责修正。另发现原生构造当前只 canonicalize 并校验文件存在，随后以 catch_unwind 包裹 Builder，再取出 dynlib 进程保留；这既不检查构建 ABI，也不能拦截 native crash。版本与库匹配须在创建虚表 API 之前进行，不能在 keep_sdk_loaded 取走 api.dynlib 后再调用依赖其 handle 的 get_api_version。不得为此卸载仍可能运行的 native code；保持单一 ABI 选择、经证实的库生命周期和 §9.2 关闭契约。§9.4 仍要求明确头文件来源、编译与运行一致性。
+§4.1.1、§9.3.1 的职责修正继续有效：MD/Trader 独立配置、唯一 DataConfig、实际认证及会话身份、资金账户绑定与结算准入。原生构造与释放通过 ctp2rs 公开接口，不能把捕获 Rust panic 当成原生安全证明。实际期货公司接入说明、认证和结算仍待核实。
 
-下一步只在设计冻结前补齐实际原厂构建/认证资料与最小 SDK 预检方案：优先复用 ctp2rs 公开符号和现有 libloading，核验默认头文件、实际编译输入及运行库，不新增 SDK manager；若依赖 build.rs 的环境变量覆盖/fallback 或 feature 合并使严格约束不可由根 crate 单独保证，必须明确支持的可复现构建入口与剩余边界，不宣称普通 build.rs 能替依赖先行校验。原有 D1 无 SDK 实测不重复；尚未取得真实期货公司提供的 SDK/接入说明，认证/结算/正式账户验证均未执行。没有修改生产代码、依赖或访问柜台。P1 编码继续受 D1 门禁约束。
+### 10.1.26 SDK 职责修正
 
-### 10.1.26 SDK 编译 ABI、部署预检及资源边界收敛（静态设计）
-
-基线 19914bf1a8914f49c3b83f2625e5773ffde6e734。直接审查锁定 ctp2rs 的 Cargo.toml、build.rs、wrapper.hpp、codegen/mod.rs、v1alpha1/builder.rs、v1alpha1/mod.rs 和两个原厂 TraderApi 版本头文件；对照本仓库 ENV-PREP-001、ctp-sdk-version.rs 和历史 TTS 构建记录。确定 §9.4.1 生产最小一致性方案，明确上游多版本 feature 只告警/优先匹配、include override 失败 fallback、生成缓存边界，以及 GetApiVersion 不能证明 ABI。裁定默认采用锁定原厂头文件、TTS 显式受控供方头文件、经核验部署库及角色特定预检，原生 Builder 与资源 pin 继续复用。首版限定 Linux x86_64 已研究 profile；不修改 ctp2rs 或 Nautilus Core，不增加多 SDK runtime，也不建立 SDKManager。
-
-接下来的验证依赖实际本地构建环境和经纪商认可 SDK 包：先复用已有版本工具/SDK smoke 与实际 cargo 编译输出，完成原厂候选头文件与库的来源、ABI 及构建输入复核；再冻结 P1 精确代码接口及执行顺序。此前 D1-LOCAL-001 的无 SDK 证据不受本次设计裁定影响。当前未修改 Cargo、lib.rs、任何生产代码或依赖；没有新增 SDK 探针或真实连接，S08 生产准入未通过。无实际经纪商 SDK 时只能继续验证现有候选包，正式生产门禁仍关闭。
+撤销 beac17c 所引入的自定义编译 ABI、头文件检查、动态库哈希与符号预检候选方案。该方案越过 ctp2rs 的职责，未实施、未运行，无需作为生产验收前置。有效的 SDK 使用边界以当前 §9.4 为准。
 
 ### 10.1.27 P1 精确编码设计：公共配置、Factory 与 SDK 私有边界（候选，未编码）
 
@@ -1231,7 +1205,7 @@ ctp-v6_7_13 = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "de
 openctp-v6_7_11 = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
 ```
 
-ctp2rs 保持 default-features=false、v1alpha1 和原 rev。lib.rs、common/mod.rs、原生模块、例子及 feature-gated 测试统一替换旧 cfg；两者同时启用仍 compile_error。tts-node 仅使用根纯 Rust 模块的调用路径明确 default-features=false；如某调用者实际需要根 Adapter，则显式选择 openctp-v6_7_11，与其真实 native 依赖匹配。tts-probe 的独立 tts/simnow/localctp feature 保留为实验环境选择，不当作生产公共 API。semantic/persistence 不引入根原生 SDK。迁移前本地以 git grep 核对整个 Git tree（包括 Cargo、cfg、README、examples、tests）；当前远端已读文件不是全树搜索，不宣称清点完整。更新运行说明及受影响 lockfile，保留历史报告原命令及 SHA；不为兼容旧错误 feature 留 alias。按 §9.4.1 独立验证实际解析图、头文件和发布产物。
+ctp2rs 保持 default-features=false、v1alpha1 和原 rev。lib.rs、common/mod.rs、原生模块、例子及 feature-gated 测试统一替换旧 cfg；两者同时启用仍 compile_error。tts-node 仅使用根纯 Rust 模块的调用路径明确 default-features=false；如某调用者实际需要根 Adapter，则显式选择 openctp-v6_7_11，与其真实 native 依赖匹配。tts-probe 的独立 tts/simnow/localctp feature 保留为实验环境选择，不当作生产公共 API。semantic/persistence 不引入根原生 SDK。迁移前本地以 git grep 核对整个 Git tree（包括 Cargo、cfg、README、examples、tests）；当前远端已读文件不是全树搜索，不宣称清点完整。更新运行说明及受影响 lockfile，保留历史报告原命令及 SHA；不为兼容旧错误 feature 留 alias。按 §9.4 使用公开 Cargo feature 并验证 Adapter 实际构建。
 
 #### 公共配置候选
 
@@ -1240,8 +1214,6 @@ ctp2rs 保持 default-features=false、v1alpha1 和原 rev。lib.rs、common/mod
 ```rust
 pub struct CtpFrontConfig {
     pub library: PathBuf,
-    pub library_sha256: [u8; 32],
-    pub api_version: String,
     pub address: String,
     pub production_mode: bool,
 }
@@ -1283,7 +1255,7 @@ pub struct CtpExecutionClientConfig {
 }
 ```
 
-CtpFrontConfig 只表示一个物理 SDK 接入角色，可由 MD 或 Trader 复用，不同时持有两个库。library_sha256/api_version 必须来自已审核的部署基线而非运行时自动自证；不在配置中另放重复 SDK version/profile。是否将经审核的多个库摘要固化为部署制品而非每次手填，按真实使用流程决定，不新建全局 registry。一个 address 是现有首版入口；经纪商多前置确有需求时在同一类型扩展实际注册语义，不提前发明连接池。production_mode 保留原厂 API 参数，不代表准入。部署环境（正式/测评/模拟）须在部署资料明确记录；不增加仅重复地址和账户的无行为枚举。认证分离于通用登录凭据，MD 不持有 AppID/AuthCode；Trader instrument_query 与执行接入可复用实际相同的配置，也允许不同 credentials。UserProductInfo、动态密码或终端采集等字段按真实期货公司接入资料补齐，不能以任意空值或默认值宣称正式兼容。
+CtpFrontConfig 只表示一个物理 SDK 接入角色，可由 MD 或 Trader 复用，不同时持有两个库。动态库由部署选择与编译 SDK 版本匹配的可信库；不在 Config 重复声明 SDK 版本或摘要，不新建全局 registry。一个 address 是现有首版入口；经纪商多前置确有需求时在同一类型扩展实际注册语义，不提前发明连接池。production_mode 保留原厂 API 参数，不代表准入。部署环境（正式/测评/模拟）须在部署资料明确记录；不增加仅重复地址和账户的无行为枚举。认证分离于通用登录凭据，MD 不持有 AppID/AuthCode；Trader instrument_query 与执行接入可复用实际相同的配置，也允许不同 credentials。UserProductInfo、动态密码或终端采集等字段按真实期货公司接入资料补齐，不能以任意空值或默认值宣称正式兼容。
 
 CtpExecutionClientConfig::exchanges 是允许的命令市场与路由集合，而非账户查询范围；空、重复、未知或未验收能力拒绝/禁止发送。账户绑定由 trader.credentials.broker_id、user_id、investor_id、native_account_id、Nautilus account_id 及已核验 CNY 回包形成，必要时用户/投资者/资金编号相同也显式核验。AccountId issuer=CTP，真实 Exchange 仍在 InstrumentId。账号与凭据 Debug 脱敏；CtpExecutionClientConfig 不因 derive Debug 泄露原生 InvestorID/资金账号；不强制把敏感信息序列化到日志。无 SDK 时纯 common credential 可保留，公开生产 Config 随原生功能构建。
 
@@ -1308,33 +1280,32 @@ Factory 单次 downcast、克隆配置后构造；静态校验在唯一构造路
 
 MdSession::connect 只接收 MD front、登录凭据与 timeout（以及实际使用的原生会话参数），不接受整份 DataClientConfig；TraderSession::connect 只接收 Trader config 与 timeout，不接收行情/执行客户端的业务配置。query_instruments 接收明确 Trader config 与待查 InstrumentId 列表；请求行归属与实际合约 identity 校验后返回 owned InstrumentDefinition。Trader 查询方法使用已登录的会话身份和明确 InvestorID/资金查询主体，不把 CtpCredentials 当作账户绑定。原生 session owner 只保存本代已核验的登录事实（BrokerID/UserID/TradingDay，Trader 另有 FrontID/SessionID/MaxOrderRef），先验证回调后建立事实；状态初始不有效，断开/溢出失效。不把策略状态、持仓或恢复门禁装入原生层。
 
-一个私有 SDK 加载函数按 MD/Trader 角色使用现有 libloading + ctp2rs 符号，输入 CtpFrontConfig，输出经校验且生命周期固定的 canonical path/实际版本事实；若已批准的库无效则在 Create 前报错。函数不持有业务状态、无独立 manager，不在每帧调用。继续复用 NativeFront 的 API/SPI/flow 所有权及已证关闭流程；release 超时不得重开同 owner。实现 SHA-256 优先检查现有依赖直接可用性，再单独论证最小依赖（本轮不新增）。不以 catch_unwind 证明 native 安全。
+MD/Trader 通过 ctp2rs 公开 Builder 创建 API，直接使用配置中的 library/address/production_mode；保留必要路径校验及构造错误处理。不建立额外 SDK 加载函数、预检器或符号解析层。继续审查 NativeFront 的 API/SPI/flow 所有权及真实关闭行为；release 超时不得重开同 owner。仅在已有实证需要时保留原生库生命周期保护，不为版本验证额外加载库。
 
 #### 迁移切片与门禁
 
 | 切片 | 修改范围 | 必须核验 |
 |---|---|---|
-| P1.1 | Cargo、cfg、实际 consumers/例子、独立构建入口 | 默认原厂、无 SDK、显式 OpenCTP、冲突图、锁定实际头文件；无自动连接 |
+| P1.1 | Cargo、cfg、实际 consumers/例子 | 默认原厂、无 SDK、显式 OpenCTP、根 feature 互斥及依赖使用一致；无自动连接 |
 | P1.2 | config/credential/factories、data/execution 唯一构造 | MD-only、Trader-only、单/多合约、provider CTP、静态拒绝、真实 LiveNode 注册 |
-| P1.3 | ctp_api 加载、登录与会话资源 | 正确/错误 SDK、身份、认证错误、Release/关闭、不伪造结算准入 |
+| P1.3 | ctp_api 请求/回报、登录与会话资源 | 公开 API 构造与连接、身份、认证错误、Release/关闭、不伪造结算准入 |
 | P1.4 | metadata bootstrap、账户绑定及现有只读回归 | 有定义不建 Trader、缺定义失败/合法查询、全账户范围、V1/V4 对照不回退 |
 
-切片是实施顺序，不是四套临时接口；涉及构造者与调用者的变更在可编译事务内一起迁移。P1.1 之后不得使用历史 --features ctp-tts 命令混入默认原厂；旧 SHA 的实测证据保持有效，不重跑无影响实验。准确的 P1 代码尚未提交，生产 gate 仍关闭；SDK 源/头文件的来源与实际本地构建，以及正式接入资料仍缺。下一步以现有候选原厂 SDK 完成 V0 独立构建与预检证据（当前旧 feature 名），并确认是否需调整上述草案；不要无限增加设计章节或提前实现交易。
+切片是实施顺序，不是四套临时接口；涉及构造者与调用者的变更在可编译事务内一起迁移。P1.1 之后不得使用历史 --features ctp-tts 命令混入默认原厂；旧 SHA 的实测证据保持有效，不重跑无影响实验。准确的 P1 代码尚未提交，生产 gate 仍关闭；实际本地 SDK 构建及正式接入资料仍缺。使用正常 Cargo 命令与已有公开接口实验取得 V0 证据；不再扩展 ctp2rs 内部验证。
 
-### 10.1.28 V0 原厂 SDK 候选本地复验入口（未运行）
+### 10.1.28 V0 验证范围纠偏（当前有效）
 
-新增 [run-v0-sdk-local.sh](../validation-probes/run-v0-sdk-local.sh)，提交 16847f48b7357d7787725ce87957dafcb103d8a7、622a9e14ed1c720871dcab2c10b6463069d0bc8e。基线仍为 P1 前现有 root feature，official 使用 ctp-simnow（历史名称，仅本次迁移前基线）且 unset CTP_API_INCLUDE_DIR，以实际验证锁定 ctp2rs 自带原厂头文件；openctp 使用 ctp-tts 与已记录 TTS UTF-8 头文件摘要。每次独立 fresh target，记录实际 feature 图并检查预期集合、构建日志、实际 include 选择，root 与对应 native probe build/test --no-run，OpenCTP 另构建 tts-node。原厂记录锁定 checkout 的四个头文件哈希和与本地候选 build-include 的字节比较，差异仅触发后续 ABI 审查，不宣称等价。复用已有纯 Rust 版本工具，仅对 ENV-PREP-001 已知哈希的历史候选库进行原生加载/版本检查；来源信任限制不变。无任何 API 创建、Init、连接、账号读取或报单；test --no-run 仅编译测试。LocalCTP、实际 SDK 生命周期与正式柜台资料仍独立待验。不重复 D1-LOCAL-001 的无 SDK 42 条命令。
+删除未运行的 run-v0-sdk-local.sh；不遍历 Cargo checkout、不检查生成绑定、头文件哈希或原生符号，不为此建立替代脚本。复用既有构建与实际接入探针，历史 ENV-PREP-001 及 D1-LOCAL-001 证据保留，不重复运行已通过的无 SDK 42 条命令。
 
-仓库根执行：
+在现有代码基线上，按已准备的原厂 SDK 环境与 ctp2rs 使用说明执行正常构建和 Rust 测试（不运行 ignored 在线测试）：
+
 ```bash
-git pull --ff-only
-bash validation-probes/run-v0-sdk-local.sh official
-# 原厂结果复核后独立执行兼容 profile：
-bash validation-probes/run-v0-sdk-local.sh openctp
+cargo test --locked --no-default-features --features ctp-simnow
 ```
-已完整缓存依赖时可设置 D1_OFFLINE=1。使用既有 target/test-environments SDK 路径与 ENV-PREP-001 指纹，不重新下载或自动认可新库。若缺失/不匹配，保留失败记录，不将来源未知的库替换为匹配。证据位于 target/validation/v0-official.XXXXXX 或 v0-openctp.XXXXXX；独立编译目录不在证据目录内，不需上传编译产物。完整证据目录用 tar -czf /tmp/v0-official-evidence.tar.gz -C <实际证据目录> . 打包；不以 exit=0 宣称正式 ABI 已通过。
 
-本轮实际在线容器无 cargo/rustc，脚本未执行，亦未在本地核验 Bash/Cargo 输出格式与路径。待用户回传证据后裁定编译输入及剩余缺口；若脚本自身出错先修复调度器，不计为 SDK 不兼容。不修改生产代码、依赖、Nautilus Core，不提前开放 P1 编码或真实交易。
+这里 ctp-simnow 只是迁移前的旧名称；P1.1 实施后用默认 cargo test --locked。兼容路径按既有 TTS 环境与公开文档执行 cargo test --locked --no-default-features --features ctp-tts，迁移后改 openctp-v6_7_11。SDK 版本及编译环境按现有配置说明，不另造内部检查标准。保留本地实际日志及退出状态；真实柜台只读和交易能力另验。
+
+P1.1 是必要的独立构建契约修正，不是开放生产交易能力；可在明确的设计/实施授权与本地编译条件下单独推进，不因上游内部审查而阻塞。P1.2–P1.4 及后续交易、恢复切片遵守既定领域验收门禁。当前只修订规范、删除越界脚本，不修改生产实现/依赖；在线 Rust 构建仍未取得证据。
 
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
@@ -1362,10 +1333,10 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §6 Calendar/Bar | 静态接口与结算完成 | B01–B15、T01–T04、采样/竞价/尾部 V2 |
 | §7 Account/Execution | 静态职责与状态完成 | A01–A12、E01–E14、资金/费用/OMS V1/V3/V4 |
 | §8 Recovery | 静态收敛与原生接口完成 | R01–R10、X01–X08、查询/耐久/Core 应用 V4 |
-| §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、ABI/Release/流恢复 V0/V3 |
+| §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、公开 SDK 接入/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成。最新状态以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建/ABI、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。生产编码未开放，禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成。最新状态以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。生产编码未开放，禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
@@ -1407,6 +1378,6 @@ D1.5a 整体静态设计审查已完成。最新状态以 §10.1.23 及 [D1-LOCA
 | RC-04 | §8 | 同键幂等、冲突/权威修正验证 |
 | ENG-01 | §9 | 释放、异常和新旧资源隔离 |
 | ENG-02 | §9 | 实际柜台查询流控作用域 |
-| ENG-03 | §9 | ABI、锁定依赖及升级契约 |
+| ENG-03 | §9 | 公开 SDK 使用、锁定依赖及升级契约 |
 | QA-01 | §5–10 | 独立 oracle 与反例 |
 | QA-02 | §5–10 | 真实日周、竞价、部分成交、跨市场/账户验收 |
