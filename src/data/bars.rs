@@ -73,7 +73,7 @@ pub(super) struct BarSeries {
     bar_type: BarType,
     period: BarPeriod,
     calendar_window: Option<CalendarWindow>,
-    unchecked_day: Option<Date>,
+    failed_plan: Option<(Date, String)>,
     calendar_progress: Option<(u64, u64)>,
     started: bool,
     source_primed: bool,
@@ -101,7 +101,7 @@ impl BarSeries {
             bar_type,
             period,
             calendar_window: None,
-            unchecked_day: None,
+            failed_plan: None,
             calendar_progress: None,
             started: false,
             source_primed: false,
@@ -219,13 +219,21 @@ impl BarSeries {
             .as_ref()
             .is_none_or(|window| !window.contains(day))
         {
-            if self.unchecked_day == Some(day) {
-                return Ok(());
+            if let Some((failed_day, reason)) = &self.failed_plan
+                && *failed_day == day
+            {
+                anyhow::bail!("{reason}");
             }
-            self.unchecked_day = Some(day);
-            self.calendar_window = Some(CalendarWindow::new(
-                period, day, calendar, product, instrument,
-            )?);
+            match CalendarWindow::new(period, day, calendar, product, instrument) {
+                Ok(window) => {
+                    self.calendar_window = Some(window);
+                    self.failed_plan = None;
+                }
+                Err(error) => {
+                    self.failed_plan = Some((day, format!("{error:#}")));
+                    return Err(error);
+                }
+            }
         }
         let window = self
             .calendar_window

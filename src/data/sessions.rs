@@ -1,6 +1,5 @@
 //! Apply CTP bar aggregation policy to compiled planned trading phases.
 
-#[cfg(test)]
 use anyhow::{Context, Result, ensure};
 use jiff::civil::Date;
 #[cfg(test)]
@@ -83,26 +82,35 @@ pub(super) struct Window {
 }
 
 impl TradingDay {
-    pub fn new(sessions: &[TradingSession]) -> Self {
-        let mut duration = 0;
-        let segments = sessions
-            .iter()
-            .filter(|phase| phase.is_continuous())
-            .map(|phase| {
-                let session = Session {
-                    start: phase.start.as_u64(),
-                    end: phase.end.as_u64(),
-                    trading_day: phase.trading_day,
-                };
-                let segment = TradingSegment {
-                    session,
-                    offset: duration,
-                };
-                duration += session.end - session.start;
-                segment
-            })
-            .collect();
-        Self { segments, duration }
+    pub fn new(sessions: &[TradingSession]) -> Result<Self> {
+        // A valid calendar can contain schedules unsupported by this Bar
+        // profile. Do not silently drop an unmatched auction.
+        for (index, phase) in sessions.iter().enumerate() {
+            if phase.phase == TradingPhase::AuctionMatching {
+                ensure!(
+                    sessions.get(index + 1).is_some_and(|next| {
+                        next.is_continuous() && next.start == phase.end
+                            && next.trading_day == phase.trading_day
+                    }),
+                    "CTP Bar profile requires auction matching to end at its continuous open"
+                );
+            }
+        }
+        let mut duration = 0_u64;
+        let mut segments = Vec::new();
+        for phase in sessions.iter().filter(|phase| phase.is_continuous()) {
+            let session = Session {
+                start: phase.start.as_u64(),
+                end: phase.end.as_u64(),
+                trading_day: phase.trading_day,
+            };
+            ensure!(session.start < session.end, "empty continuous phase");
+            segments.push(TradingSegment { session, offset: duration });
+            duration = duration.checked_add(session.end - session.start)
+                .context("CTP trading day duration overflows")?;
+        }
+        ensure!(!segments.is_empty(), "CTP Bar profile has no continuous phase");
+        Ok(Self { segments, duration })
     }
 
     pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(Session, bool)> {

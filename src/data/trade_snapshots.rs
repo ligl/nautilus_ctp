@@ -204,7 +204,7 @@ impl BarObservations {
         }
         let day = phase.trading_day;
         if self.plan.as_ref().is_none_or(|(cached, _)| *cached != day) {
-            self.plan = Some((day, TradingDay::new(calendar.sessions(product, day)?)));
+            self.plan = Some((day, TradingDay::new(calendar.sessions(product, day)?)?));
         }
         let (session, auction) = self.plan()
             .and_then(|plan| plan.session_for_phase(&phase))

@@ -113,6 +113,7 @@ fn compile_exchange(exchange: CtpExchange, path: &Path) -> Result<ExchangeCalend
 
         Ok(ExchangeCalendar {
             exchange,
+            timezone: schedule.timezone.clone(),
             civil_start,
             civil_days: civil_days.into_boxed_slice(),
             time_index,

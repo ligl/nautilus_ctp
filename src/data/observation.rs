@@ -125,18 +125,16 @@ impl MarketObservationState {
                 Some((calendar, product)) => {
                     // The exact end of a continuous phase has the existing close
                     // policy; do not treat arbitrary unknown coverage as closed.
-                    let current = calendar.session_at(product, timestamp);
-                    let preceding = if current.as_ref().is_ok_and(|phase| phase.is_some()) {
-                        None
-                    } else {
-                        timestamp.as_u64().checked_sub(1).and_then(|before| {
-                            calendar.session_at(product, before.into()).ok().flatten()
-                                .filter(|phase| phase.is_continuous() && phase.end == timestamp)
-                        })
-                    };
-                    let phase = match preceding {
+                    // A known closed instant may accept the exact previous
+                    // continuous close. Unknown current coverage is not closed.
+                    let current = calendar.session_at(product, timestamp)?;
+                    let phase = match current {
                         Some(phase) => Some(phase),
-                        None => current?,
+                        None => match timestamp.as_u64().checked_sub(1) {
+                            Some(before) => calendar.session_at(product, before.into())?
+                                .filter(|phase| phase.is_continuous() && phase.end == timestamp),
+                            None => None,
+                        },
                     };
                     ensure!(
                         phase.is_none_or(|phase| phase.trading_day == day),

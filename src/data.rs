@@ -298,7 +298,14 @@ impl CtpDataClient {
         let mut wire_symbols =
             std::collections::HashSet::with_capacity(config.instrument_ids.len());
         for id in &config.instrument_ids {
-            CtpExchange::try_from(id.venue)?;
+            let exchange = CtpExchange::try_from(id.venue)?;
+            if let Some(calendar) = config.calendar.as_ref().and_then(|calendar| calendar.exchange(exchange)) {
+                ensure!(
+                    calendar.timezone() == "Asia/Shanghai",
+                    "CTP calendar for {exchange} must use Asia/Shanghai, got {}",
+                    calendar.timezone()
+                );
+            }
             let symbol = id.symbol.as_str();
             ensure!(
                 !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()),
@@ -1305,6 +1312,7 @@ impl ActiveMarket<'_> {
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
                     let mut covered = observation.is_some();
+                    let mut planning_error = None;
                     for (subscription, series) in bars.values_mut() {
                         if !admitted(Some(subscription.instance)) {
                             covered = false;
@@ -1317,14 +1325,23 @@ impl ActiveMarket<'_> {
                             if let Err(error) = series.ingest_planned(
                                 observation, plan, calendar, product, instrument,
                             ) {
-                                log::warn!("Skipped CTP bar window for {}: {error:#}", instrument.id);
+                                if planning_error.is_none() {
+                                    planning_error = Some(format!("{error:#}"));
+                                }
                                 covered = false;
                             }
                             covered &= series.has_planned_window(observation.session.trading_day);
                         }
                     }
                     if observation.is_some() {
-                        self.calendar_error = None;
+                        if let Some(message) = planning_error {
+                            if self.calendar_error.as_ref() != Some(&message) {
+                                log::warn!("Skipped CTP bar window for {}: {message}", instrument.id);
+                            }
+                            self.calendar_error = Some(message);
+                        } else if covered {
+                            self.calendar_error = None;
+                        }
                         self.calendar_ready.update(covered);
                     }
                 }
@@ -1333,8 +1350,8 @@ impl ActiveMarket<'_> {
                     if self.calendar_error.as_ref() != Some(&message) {
                         log::warn!("Skipped CTP bar observation for {}: {message}", instrument.id);
                         self.calendar_error = Some(message);
-                        self.calendar_ready.update(false);
                     }
+                    self.calendar_ready.update(false);
                 }
             }
         }
@@ -2658,7 +2675,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         for (index, day) in days.iter().enumerate() {
             let day = day.parse::<Date>().unwrap();
             let phases = exchange.sessions("RB", day).unwrap();
-            let plan = sessions::TradingDay::new(phases);
+            let plan = sessions::TradingDay::new(phases).unwrap();
             let price = Price::from_decimal_dp(Decimal::from(100 + index as u64), 0).unwrap();
             let low = Price::from_decimal_dp(Decimal::from(90 + index as u64), 0).unwrap();
             let high = Price::from_decimal_dp(Decimal::from(120 - index as u64), 0).unwrap();
@@ -2784,7 +2801,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let phases = exchange
             .sessions(&product, captured.session.trading_day)
             .unwrap();
-        let plan = sessions::TradingDay::new(phases);
+        let plan = sessions::TradingDay::new(phases).unwrap();
         let mut quantity = 0_u64;
         let captured_minute = captured.timestamp / sessions::MINUTE * sessions::MINUTE;
         series[1].ingest_on_day(
@@ -2889,7 +2906,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let night_start = snapshot_timestamp("2026-10-09T21:00:00".parse().unwrap()).unwrap();
         let phase = exchange.session_at("RB", night_start).unwrap().unwrap();
         assert_eq!(phase.trading_day, monday);
-        let plan = sessions::TradingDay::new(exchange.sessions("RB", monday).unwrap());
+        let plan = sessions::TradingDay::new(exchange.sessions("RB", monday).unwrap()).unwrap();
         let (session, _) = plan.session_for_phase(phase).unwrap();
         let calendar_window = periods::CalendarWindow::new(
             periods::CalendarPeriod::Weeks(1),
@@ -3532,6 +3549,44 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         );
         instrument.price_increment = Price::from("0");
         assert!(validated_price(Some(Decimal::from(3100)), &instrument).is_none());
+    }
+
+    #[test]
+    fn bar_day_plan_rejects_unmatched_auction_without_rewriting_calendar_semantics() {
+        use crate::calendar::{TradingPhase, TradingSession};
+        let day = "2026-10-08".parse().unwrap();
+        let phase = |start: u64, end: u64, phase| TradingSession {
+            trading_day: day, start: start.into(), end: end.into(), phase,
+        };
+        let matching = phase(10, 20, TradingPhase::AuctionMatching);
+        let continuous = phase(30, 40, TradingPhase::Continuous);
+        assert!(sessions::TradingDay::new(&[matching, continuous]).is_err());
+        let continuous = phase(20, 40, TradingPhase::Continuous);
+        assert!(sessions::TradingDay::new(&[matching, continuous]).is_ok());
+        assert!(sessions::TradingDay::new(&[]).is_err());
+    }
+
+    #[test]
+    fn failed_calendar_plan_remains_a_failure_on_the_same_day() {
+        use trade_snapshots::{Activity, Observation};
+        let instrument = instrument();
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let phase = phases.iter().find(|phase| phase.is_continuous()).unwrap();
+        let (session, _) = plan.session_for_phase(phase).unwrap();
+        let bar_type = test_bar_type(instrument.id, "1-DAY");
+        let mut series = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
+        let observation = Observation {
+            session, timestamp: session.start, activity: Activity::NoTrade,
+            opening_auction: None, day_extrema: None,
+        };
+        for _ in 0..2 {
+            assert!(series.ingest_planned(observation, &plan, exchange, "UNKNOWN", &instrument).is_err());
+            assert!(!series.has_planned_window(day));
+        }
     }
 
     #[test]

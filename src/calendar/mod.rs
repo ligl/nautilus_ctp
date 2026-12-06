@@ -104,6 +104,7 @@ impl TradingCalendar {
 #[derive(Debug)]
 pub struct ExchangeCalendar {
     exchange: CtpExchange,
+    timezone: String,
     civil_start: Date,
     civil_days: Box<[CivilDayEntry]>,
     time_index: TimeIndex,
@@ -111,6 +112,14 @@ pub struct ExchangeCalendar {
     product_lookup: HashMap<String, usize>,
     products: Box<[ProductCalendar]>,
     sessions: Box<[TradingSession]>,
+}
+
+impl ExchangeCalendar {
+    /// Timezone used to compile the exchange's civil-time schedule.
+    #[must_use]
+    pub fn timezone(&self) -> &str {
+        &self.timezone
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
