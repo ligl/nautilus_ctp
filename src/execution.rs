@@ -64,6 +64,12 @@ impl CtpExecutionClient {
         config: CtpExecutionClientConfig,
     ) -> Result<Self> {
         config.trader.front.validate()?;
+        for identity in [&config.investor_id, &config.native_account_id] {
+            ensure!(
+                !identity.is_empty() && identity.bytes().all(|b| b.is_ascii_graphic()),
+                "Invalid CTP account binding identity"
+            );
+        }
         ensure!(
             !config.connect_timeout.is_zero(),
             "CTP connect timeout must be positive"
@@ -494,6 +500,8 @@ mod tests {
                 },
                 exchange: CtpExchange::Dce,
                 account_id,
+                investor_id: "investor".into(),
+                native_account_id: "funds".into(),
                 connect_timeout: Duration::from_secs(1),
                 settled_trade_fees: Vec::new(),
                 settled_execution_history: None,

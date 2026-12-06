@@ -1339,6 +1339,12 @@ MD 连接/断开回调同步更新同一 handle 有效性；登录前不交付�
 
 查询只覆盖缺失 ID，验证结果数及标识；MD 登录后、发布前重新读取宿主 Cache，已有定义市场事实冲突或消失则拒绝启动，已出现且一致的定义沿用宿主副本（保留其非行情元数据），仅仍缺失的定义走标准 DataEvent。无需写入 Core Cache 或等待 Core 事件应用；LiveNode 原生启动流程负责行情连接后、执行连接前 drain 合约消息。该复查只能看已应用 Cache，不能证明其他客户端尚未应用的事件无冲突，也不提供实时 metadata 刷新或跨客户端并发权威保证。既有本地定义副本用于运行期行情处理，不新增缓存管理器或 provider。新增 Cache 命中无需 Trader、无需重复发布、缺失无配置、同 ID 市场字段冲突及无效定义单元测试；已有 Factory 缺查询配置负例继续有效。执行恢复的额外合约定义范围及账户绑定另行处理。本次不修改 Nautilus Core、ctp2rs 或依赖，未运行本地编译或实际 MD-only 柜台连接。
 
+### 10.1.35 P1.4b-1 原生资金账户与查询主体绑定（实现候选）
+
+用户报告 P1.4a 本地 cargo test --locked 通过（test ok，无原始日志）。执行配置新增必需 investor_id/native_account_id，登录 UserID 不再充当查询 InvestorID；Debug 不输出原生账号或结算历史。使用已验证登录 BrokerID 与明确 InvestorID/AccountID/CNY 查询资金，保留并核验返回 BrokerID/AccountID/TradingDay/CurrencyID，唯一成功终止查询后本代会话保存配置绑定。后续查询从会话事实取 BrokerID 与已绑定 InvestorID，不再传入凭据；不按交易所缩小原生查询范围。订单/成交/持仓行保留原生 BrokerID/InvestorID/InvestUnitID，在业务投影前核验，订单若提供 AccountID/CurrencyID 也核验；未支持的非空投资单元拒绝，不将空可选字段解释为独立账户证明。资金行自身不含 InvestorID，查询成功不能单独证明柜台侧 InvestorID 与 AccountID 的唯一对应；实际绑定依赖经纪商资料与账户级查询实测。未增加真实账户权限或自动结算。
+
+新增 Rust SPI 身份回报正反例与静态空身份拒绝测试。现有示例启用执行时必须提供 CTP_INVESTOR_ID/CTP_NATIVE_ACCOUNT_ID；同步迁移既有受控 native 夹具和其运行环境，使用不同的固定 login/investor/funds 值，补此前缺失的 MD/Trader 登录、认证与账户身份回报；不是新增 Python 探针。真实环境必须提供实际身份，不自动填充。此切片保留旧 exchange/账户 issuer/历史归档及恢复映射限制；下一切片统一迁移 provider CTP、显式交易所路由、账户级 Cache 过滤、全账户报告及历史验收，不能仅替换 venue()。不修改 Nautilus Core、ctp2rs 或依赖。在线未编译，未运行夹具、真实柜台或下单；用户本地测试后继续。
+
 ### 10.2 生产重构顺序（D2 候选，未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。D1 前置可行性与具体接口经审查冻结后才执行下列切片；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

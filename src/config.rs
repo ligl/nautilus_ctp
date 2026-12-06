@@ -1,6 +1,6 @@
 //! Configuration for the CTP data and execution clients.
 
-use std::{any::Any, path::PathBuf, sync::Arc, time::Duration};
+use std::{any::Any, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
 use nautilus_live::config::RoutingConfig;
@@ -80,12 +80,16 @@ impl CtpDataClientConfig {
 }
 
 /// Configuration of the read-only CTP execution bootstrap.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CtpExecutionClientConfig {
     pub trader: CtpTraderConfig,
     /// Nautilus execution route for this account binding.
     pub exchange: CtpExchange,
     pub account_id: AccountId,
+    /// Native investor identity used for order, trade and position queries.
+    pub investor_id: String,
+    /// Native CNY funds account identity, distinct from the login UserID.
+    pub native_account_id: String,
     pub connect_timeout: Duration,
     /// Settlement rows verified for this account. Each row must match a queried trade.
     pub settled_trade_fees: Vec<CtpSettledTradeFee>,
@@ -109,6 +113,15 @@ pub struct CtpSettledTradeFee {
     pub quantity: u32,
     pub price: Decimal,
     pub commission_cny: Decimal,
+}
+
+impl fmt::Debug for CtpExecutionClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CtpExecutionClientConfig")
+            .field("exchange", &self.exchange)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientConfig for CtpExecutionClientConfig {

@@ -577,6 +577,8 @@ mod native {
                     trader,
                     exchange: CtpExchange::try_from(id.venue)?,
                     account_id,
+                    investor_id: setting("CTP_INVESTOR_ID")?,
+                    native_account_id: setting("CTP_NATIVE_ACCOUNT_ID")?,
                     connect_timeout: ctp.connect_timeout,
                     settled_trade_fees: read_settled_fees()?,
                     settled_execution_history: read_settled_history()?,

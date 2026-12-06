@@ -75,6 +75,8 @@ public:
     }
     int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
         CThostFtdcRspUserLoginField login{};
+        std::strcpy(login.BrokerID, "0000");
+        std::strcpy(login.UserID, "fixture");
         spi_->OnRspUserLogin(&login, nullptr, id, true);
         return 0;
     }
@@ -150,6 +152,9 @@ public:
     int ReqAuthenticate(CThostFtdcReqAuthenticateField*, int id) override {
         authenticated_ = true;
         CThostFtdcRspAuthenticateField response{};
+        std::strcpy(response.BrokerID, "0000");
+        std::strcpy(response.UserID, "fixture");
+        std::strcpy(response.AppID, "fixture");
         spi_->OnRspAuthenticate(&response, nullptr, id, true);
         std::puts("Fixture Trader authenticated");
         std::fflush(stdout);
@@ -158,6 +163,8 @@ public:
     int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
         if (!authenticated_) return -1;
         CThostFtdcRspUserLoginField response{};
+        std::strcpy(response.BrokerID, "0000");
+        std::strcpy(response.UserID, "fixture");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
         std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : "20261201");
         spi_->OnRspUserLogin(&response, nullptr, id, true);
@@ -176,17 +183,28 @@ public:
         spi_->OnRspQryInstrument(&instrument, nullptr, id, true);
         return 0;
     }
-    int ReqQryTradingAccount(CThostFtdcQryTradingAccountField*, int id) override {
+    int ReqQryTradingAccount(CThostFtdcQryTradingAccountField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->AccountID, "funds") != 0) return -1;
         CThostFtdcTradingAccountField account{};
+        std::strcpy(account.BrokerID, "0000");
+        std::strcpy(account.AccountID, "funds");
+        const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
+        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : "20261201");
         std::strcpy(account.CurrencyID, "CNY");
         account.Balance = 1000000.0;
         account.Available = 1000000.0;
         spi_->OnRspQryTradingAccount(&account, nullptr, id, true);
         return 0;
     }
-    int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField*, int id) override {
+    int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0) return -1;
         const auto emit = [&](const char* instrument, char direction, int quantity) {
             CThostFtdcInvestorPositionField row{};
+            std::strcpy(row.BrokerID, "0000");
+            std::strcpy(row.InvestorID, "investor");
             std::strcpy(row.InstrumentID, instrument);
             std::strcpy(row.ExchangeID, "SHFE");
             std::strcpy(row.TradingDay, overnight() ? "20261202" : "20261201");
@@ -207,9 +225,15 @@ public:
         spi_->OnRspQryInvestorPosition(nullptr, nullptr, id, true);
         return 0;
     }
-    int ReqQryOrder(CThostFtdcQryOrderField*, int id) override {
+    int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0) return -1;
         for (const auto& trade : trades()) {
             CThostFtdcOrderField row{};
+            std::strcpy(row.BrokerID, "0000");
+            std::strcpy(row.InvestorID, "investor");
+            std::strcpy(row.AccountID, "funds");
+            std::strcpy(row.CurrencyID, "CNY");
             std::strcpy(row.ExchangeID, "SHFE");
             std::strcpy(row.InstrumentID, trade.instrument);
             std::strcpy(row.OrderSysID, trade.order_id);
@@ -243,9 +267,13 @@ public:
         spi_->OnRspQryOrder(nullptr, nullptr, id, true);
         return 0;
     }
-    int ReqQryTrade(CThostFtdcQryTradeField*, int id) override {
+    int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0) return -1;
         for (const auto& trade : trades()) {
             CThostFtdcTradeField row{};
+            std::strcpy(row.BrokerID, "0000");
+            std::strcpy(row.InvestorID, "investor");
             std::strcpy(row.ExchangeID, "SHFE");
             std::strcpy(row.InstrumentID, trade.instrument);
             std::strcpy(row.OrderSysID, trade.order_id);

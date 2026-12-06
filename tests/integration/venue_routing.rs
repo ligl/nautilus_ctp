@@ -158,6 +158,8 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         },
         exchange: CtpExchange::Dce,
         account_id: AccountId::from("DCE-TEST"),
+        investor_id: "investor".into(),
+        native_account_id: "funds".into(),
         connect_timeout: data.connect_timeout,
         settled_trade_fees: Vec::new(),
         settled_execution_history: None,
@@ -170,6 +172,12 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         .unwrap();
     assert_eq!(client.venue(), Venue::from("DCE"));
 
+    let mut invalid = config.clone();
+    invalid.investor_id.clear();
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &invalid, cache.clone(), clock.clone()).err().unwrap().to_string().contains("account binding identity"));
+    let mut invalid = config.clone();
+    invalid.native_account_id.clear();
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &invalid, cache.clone(), clock.clone()).err().unwrap().to_string().contains("account binding identity"));
     config.account_id = AccountId::from("SHFE-TEST");
     let result = CtpExecutionClientFactory.create(trader, "CTP", &config, cache, clock);
     assert!(result.err().unwrap().to_string().contains("account issuer"));

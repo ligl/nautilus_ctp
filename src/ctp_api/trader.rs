@@ -113,6 +113,76 @@ impl TraderLogin {
     }
 }
 
+/// Configured query subject and funds account, checked against the CNY reply.
+struct AccountBinding {
+    investor_id: String,
+    account_id: String,
+}
+
+struct AccountReply {
+    broker_id: String,
+    account_id: String,
+    trading_day: String,
+    snapshot: AccountSnapshot,
+}
+
+impl AccountReply {
+    fn validate(&self, login: &TraderLogin, account_id: &str) -> Result<()> {
+        ensure!(
+            self.broker_id == login.broker_id
+                && self.account_id == account_id
+                && !self.account_id.is_empty()
+                && self.trading_day == login.trading_day
+                && self.snapshot.currency_id == "CNY",
+            "CTP funds account identity, currency or trading day mismatch"
+        );
+        Ok(())
+    }
+}
+
+/// Identity is checked before projecting a native query row into business data.
+struct InvestorRow<T> {
+    broker_id: String,
+    investor_id: String,
+    invest_unit_id: String,
+    // The native order response has these fields; positions and trades do not.
+    account_id: Option<String>,
+    currency_id: Option<String>,
+    row: T,
+}
+
+impl<T> InvestorRow<T> {
+    fn new(broker: &[i8], investor: &[i8], invest_unit: &[i8], row: T) -> Self {
+        Self {
+            broker_id: text(broker),
+            investor_id: text(investor),
+            invest_unit_id: text(invest_unit),
+            account_id: None,
+            currency_id: None,
+            row,
+        }
+    }
+
+    fn validate(&self, login: &TraderLogin, binding: &AccountBinding) -> Result<()> {
+        ensure!(
+            self.broker_id == login.broker_id
+                && self.investor_id == binding.investor_id
+                && !self.investor_id.is_empty(),
+            "CTP query row belongs to a different investor"
+        );
+        ensure!(
+            self.invest_unit_id.is_empty(),
+            "CTP investment unit scope is not supported"
+        );
+        ensure!(
+            self.account_id.as_ref().is_none_or(|id| id.is_empty() || id == &binding.account_id)
+                && self.currency_id.as_ref().is_none_or(|id| id.is_empty() || id == "CNY"),
+            "CTP query row belongs to a different funds account or currency"
+        );
+        Ok(())
+    }
+}
+
 enum Event {
     Connected,
     Disconnected(i32),
@@ -123,10 +193,10 @@ enum Event {
         Response,
         Option<Result<InstrumentDefinition, UnknownCtpExchange>>,
     ),
-    Account(Response, Option<AccountSnapshot>),
-    Order(Response, Option<OrderSnapshot>),
-    Position(Response, Option<PositionSnapshot>),
-    Trade(Response, Option<TradeSnapshot>),
+    Account(Response, Option<AccountReply>),
+    Order(Response, Option<InvestorRow<OrderSnapshot>>),
+    Position(Response, Option<InvestorRow<PositionSnapshot>>),
+    Trade(Response, Option<InvestorRow<TradeSnapshot>>),
     Error(Response),
 }
 
@@ -219,11 +289,16 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        let account = row.map(|row| AccountSnapshot {
-            currency_id: text(&row.CurrencyID),
-            balance: sdk_decimal(row.Balance),
-            available: sdk_decimal(row.Available),
-            position_profit: sdk_decimal(row.PositionProfit),
+        let account = row.map(|row| AccountReply {
+            broker_id: text(&row.BrokerID),
+            account_id: text(&row.AccountID),
+            trading_day: text(&row.TradingDay),
+            snapshot: AccountSnapshot {
+                currency_id: text(&row.CurrencyID),
+                balance: sdk_decimal(row.Balance),
+                available: sdk_decimal(row.Available),
+                position_profit: sdk_decimal(row.PositionProfit),
+            },
         });
         self.events
             .emit(Event::Account(Response::new(info, id, last), account));
@@ -238,7 +313,12 @@ impl TraderSpi for Callbacks {
     ) {
         self.events.emit(Event::Position(
             Response::new(info, id, last),
-            row.map(PositionSnapshot::from),
+            row.map(|row| InvestorRow::new(
+                &row.BrokerID,
+                &row.InvestorID,
+                &row.InvestUnitID,
+                PositionSnapshot::from(row),
+            )),
         ));
     }
 
@@ -251,7 +331,17 @@ impl TraderSpi for Callbacks {
     ) {
         self.events.emit(Event::Order(
             Response::new(info, id, last),
-            row.map(OrderSnapshot::from),
+            row.map(|row| {
+                let mut scoped = InvestorRow::new(
+                    &row.BrokerID,
+                    &row.InvestorID,
+                    &row.InvestUnitID,
+                    OrderSnapshot::from(row),
+                );
+                scoped.account_id = Some(text(&row.AccountID));
+                scoped.currency_id = Some(text(&row.CurrencyID));
+                scoped
+            }),
         ));
     }
 
@@ -264,7 +354,12 @@ impl TraderSpi for Callbacks {
     ) {
         self.events.emit(Event::Trade(
             Response::new(info, id, last),
-            row.map(TradeSnapshot::from),
+            row.map(|row| InvestorRow::new(
+                &row.BrokerID,
+                &row.InvestorID,
+                &row.InvestUnitID,
+                TradeSnapshot::from(row),
+            )),
         ));
     }
 
@@ -304,6 +399,7 @@ pub(crate) struct TraderSession {
     events: CallbackStream<Event>,
     queries: QueryPacing,
     login: Option<TraderLogin>,
+    account_binding: Option<AccountBinding>,
     private_update: Arc<AtomicBool>,
     session_valid: Arc<NativeSessionValidity>,
 }
@@ -374,6 +470,7 @@ impl TraderSession {
             events,
             queries: QueryPacing::new(),
             login: None,
+            account_binding: None,
             private_update,
             session_valid,
         })
@@ -486,21 +583,34 @@ impl TraderSession {
 
     pub(crate) async fn account(
         &mut self,
-        credentials: &CtpCredentials,
+        investor_id: &str,
+        native_account_id: &str,
         timeout: Duration,
     ) -> Result<AccountSnapshot> {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
-        let account = time::timeout(timeout, self.query_account(credentials))
+        ensure!(self.account_binding.is_none(), "CTP Trader account is already bound");
+        ensure!(!investor_id.is_empty() && !native_account_id.is_empty(), "Missing CTP account identity");
+        let account = time::timeout(timeout, self.query_account(investor_id, native_account_id))
             .await
             .context("CTP account query timed out")??;
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        self.account_binding = Some(AccountBinding {
+            investor_id: investor_id.to_owned(),
+            account_id: native_account_id.to_owned(),
+        });
         Ok(account)
     }
 
-    async fn query_account(&mut self, credentials: &CtpCredentials) -> Result<AccountSnapshot> {
+    async fn query_account(
+        &mut self,
+        investor_id: &str,
+        native_account_id: &str,
+    ) -> Result<AccountSnapshot> {
         let mut request = CThostFtdcQryTradingAccountField::default();
-        put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
-        put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
+        let login = self.login.as_ref().context("CTP Trader is not logged in")?;
+        put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, investor_id, "InvestorID")?;
+        put(&mut request.AccountID, native_account_id, "AccountID")?;
         put(&mut request.CurrencyID, "CNY", "CurrencyID")?;
         let api: &TraderApi = &self.api;
         let request_id = self
@@ -515,11 +625,11 @@ impl TraderSession {
                 && response.request_id == request_id
             {
                 response.check("account query")?;
-                if let Some(row) = row
-                    && row.currency_id == "CNY"
-                {
+                if let Some(row) = row {
+                    let login = self.login.as_ref().context("CTP Trader is not logged in")?;
+                    row.validate(login, native_account_id)?;
                     ensure!(account.is_none(), "CTP returned duplicate CNY account rows");
-                    account = Some(row);
+                    account = Some(row.snapshot);
                 }
                 if response.last {
                     return account.context("CTP did not return a CNY account");
@@ -528,16 +638,23 @@ impl TraderSession {
         }
     }
 
+    fn query_identity(&self) -> Result<(&TraderLogin, &AccountBinding)> {
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        Ok((
+            self.login.as_ref().context("CTP Trader is not logged in")?,
+            self.account_binding.as_ref().context("CTP Trader account is not bound")?,
+        ))
+    }
+
     pub(crate) async fn execution_coverage(
         &mut self,
-        credentials: &CtpCredentials,
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
-        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        self.query_identity()?;
         time::timeout(timeout, async {
-            let positions = self.query_positions(credentials).await?;
-            let orders = self.query_orders(credentials).await?;
-            let trades = self.query_trades(credentials).await?;
+            let positions = self.query_positions().await?;
+            let orders = self.query_orders().await?;
+            let trades = self.query_trades().await?;
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok(ExecutionCoverage {
                 login_trading_day: self.login.as_ref().map(|login| login.trading_day.clone()),
@@ -552,13 +669,11 @@ impl TraderSession {
         .context("CTP execution queries timed out")?
     }
 
-    async fn query_positions(
-        &mut self,
-        credentials: &CtpCredentials,
-    ) -> Result<Vec<PositionSnapshot>> {
+    async fn query_positions(&mut self) -> Result<Vec<PositionSnapshot>> {
         let mut request = CThostFtdcQryInvestorPositionField::default();
-        put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
-        put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
+        let (login, binding) = self.query_identity()?;
+        put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         let api: &TraderApi = &self.api;
         let id = self
             .queries
@@ -573,10 +688,11 @@ impl TraderSession {
         .await
     }
 
-    async fn query_trades(&mut self, credentials: &CtpCredentials) -> Result<Vec<TradeSnapshot>> {
+    async fn query_trades(&mut self) -> Result<Vec<TradeSnapshot>> {
         let mut request = CThostFtdcQryTradeField::default();
-        put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
-        put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
+        let (login, binding) = self.query_identity()?;
+        put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         let api: &TraderApi = &self.api;
         let id = self
             .queries
@@ -591,10 +707,11 @@ impl TraderSession {
         .await
     }
 
-    async fn query_orders(&mut self, credentials: &CtpCredentials) -> Result<Vec<OrderSnapshot>> {
+    async fn query_orders(&mut self) -> Result<Vec<OrderSnapshot>> {
         let mut request = CThostFtdcQryOrderField::default();
-        put(&mut request.BrokerID, &credentials.broker_id, "BrokerID")?;
-        put(&mut request.InvestorID, &credentials.user_id, "InvestorID")?;
+        let (login, binding) = self.query_identity()?;
+        put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         let api: &TraderApi = &self.api;
         let id = self
             .queries
@@ -613,7 +730,7 @@ impl TraderSession {
         &mut self,
         id: i32,
         operation: &str,
-        extract: impl Fn(Event) -> Option<(Response, Option<T>)>,
+        extract: impl Fn(Event) -> Option<(Response, Option<InvestorRow<T>>)>,
     ) -> Result<Vec<T>> {
         let mut rows = Vec::new();
         loop {
@@ -621,7 +738,11 @@ impl TraderSession {
                 && response.request_id == id
             {
                 response.check(operation)?;
-                rows.extend(row);
+                if let Some(row) = row {
+                    let (login, binding) = self.query_identity()?;
+                    row.validate(login, binding)?;
+                    rows.push(row.row);
+                }
                 if response.last {
                     return Ok(rows);
                 }
@@ -770,6 +891,85 @@ pub(crate) async fn query_instruments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn funds_and_investor_rows_require_the_explicit_native_binding() {
+        let (sink, mut events) = callback_queue(4);
+        let mut callbacks = Callbacks {
+            events: sink,
+            private_update: Arc::new(AtomicBool::new(false)),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
+        };
+        let login = TraderLogin {
+            broker_id: "9999".into(),
+            user_id: "login".into(),
+            trading_day: "20261207".into(),
+            front_id: 1,
+            session_id: 2,
+            max_order_ref: "3".into(),
+        };
+        let binding = AccountBinding {
+            investor_id: "investor".into(),
+            account_id: "funds".into(),
+        };
+        let mut raw = CThostFtdcTradingAccountField::default();
+        put(&mut raw.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw.AccountID, "funds", "AccountID").unwrap();
+        put(&mut raw.TradingDay, "20261207", "TradingDay").unwrap();
+        put(&mut raw.CurrencyID, "CNY", "CurrencyID").unwrap();
+        callbacks.on_rsp_qry_trading_account(Some(&raw), None, 3, true);
+        let Event::Account(response, Some(mut account)) = events.next().await.unwrap() else {
+            panic!("Expected owned account reply");
+        };
+        assert!(response.last);
+        account.validate(&login, &binding.account_id).unwrap();
+        assert!(account.validate(&login, &login.user_id).is_err());
+        account.trading_day = "20261208".into();
+        assert!(account.validate(&login, &binding.account_id).is_err());
+        account.trading_day = login.trading_day.clone();
+        account.broker_id = "other".into();
+        assert!(account.validate(&login, &binding.account_id).is_err());
+        account.broker_id = login.broker_id.clone();
+        account.snapshot.currency_id = "USD".into();
+        assert!(account.validate(&login, &binding.account_id).is_err());
+
+        let mut raw_order = CThostFtdcOrderField::default();
+        put(&mut raw_order.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw_order.InvestorID, "investor", "InvestorID").unwrap();
+        put(&mut raw_order.AccountID, "funds", "AccountID").unwrap();
+        put(&mut raw_order.CurrencyID, "CNY", "CurrencyID").unwrap();
+        callbacks.on_rsp_qry_order(Some(&raw_order), None, 4, true);
+        let Event::Order(_, Some(mut order)) = events.next().await.unwrap() else {
+            panic!("Expected scoped order reply");
+        };
+        order.validate(&login, &binding).unwrap();
+        order.investor_id = login.user_id.clone();
+        assert!(order.validate(&login, &binding).is_err());
+        order.investor_id = binding.investor_id.clone();
+        order.account_id = Some("wrong".into());
+        assert!(order.validate(&login, &binding).is_err());
+        order.account_id = Some(binding.account_id.clone());
+        order.invest_unit_id = "unit".into();
+        assert!(order.validate(&login, &binding).is_err());
+
+        let mut raw_position = CThostFtdcInvestorPositionField::default();
+        put(&mut raw_position.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw_position.InvestorID, "investor", "InvestorID").unwrap();
+        callbacks.on_rsp_qry_investor_position(Some(&raw_position), None, 5, true);
+        let Event::Position(_, Some(position)) = events.next().await.unwrap() else {
+            panic!("Expected scoped position reply");
+        };
+        position.validate(&login, &binding).unwrap();
+
+        let mut raw_trade = CThostFtdcTradeField::default();
+        put(&mut raw_trade.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw_trade.InvestorID, "other", "InvestorID").unwrap();
+        callbacks.on_rsp_qry_trade(Some(&raw_trade), None, 6, true);
+        let Event::Trade(_, Some(trade)) = events.next().await.unwrap() else {
+            panic!("Expected scoped trade reply");
+        };
+        assert!(trade.validate(&login, &binding).is_err());
+    }
 
     #[test]
     fn trader_handle_is_valid_only_after_login_and_cannot_be_revived() {
@@ -1008,11 +1208,12 @@ mod tests {
         callbacks.on_rtn_order(Some(&raw));
         assert!(private_update.load(Ordering::Acquire));
 
-        let Event::Order(response, Some(order)) = events.next().await.unwrap() else {
+        let Event::Order(response, Some(scoped)) = events.next().await.unwrap() else {
             panic!("Expected an owned order snapshot");
         };
         assert_eq!(response.request_id, 8);
         assert!(!response.last);
+        let order = scoped.row;
         assert_eq!(order.exchange.unwrap(), CtpExchange::Dce);
         assert_eq!(order.system_id, "123");
         assert_eq!(order.instrument, "m2701");

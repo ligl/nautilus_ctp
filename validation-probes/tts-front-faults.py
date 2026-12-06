@@ -366,6 +366,8 @@ async def run_trader_fixture(args):
             CTP_PRODUCTION_MODE="false",
             CTP_BROKER_ID="0000",
             CTP_USER_ID="fixture",
+            CTP_INVESTOR_ID="investor",
+            CTP_NATIVE_ACCOUNT_ID="funds",
             CTP_PASSWORD="fixture",
             CTP_APP_ID="fixture",
             CTP_AUTH_CODE="fixture",
