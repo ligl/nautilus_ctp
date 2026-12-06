@@ -1,17 +1,17 @@
 //! Verifies CTP market data through the standard Rust LiveNode, without order access.
 
-#[cfg(not(any(feature = "openctp-v6_7_11", feature = "ctp-v6_7_13")))]
+#[cfg(not(any(feature = "openctp", feature = "ctp")))]
 fn main() {
-    eprintln!("Use default features (CTP 6.7.13), or --no-default-features --features openctp-v6_7_11");
+    eprintln!("Use default features (CTP 6.7.13), or --no-default-features --features openctp");
 }
 
-#[cfg(any(feature = "openctp-v6_7_11", feature = "ctp-v6_7_13"))]
+#[cfg(any(feature = "openctp", feature = "ctp"))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     native::run().await
 }
 
-#[cfg(any(feature = "openctp-v6_7_11", feature = "ctp-v6_7_13"))]
+#[cfg(any(feature = "openctp", feature = "ctp"))]
 mod native {
     use std::{
         cell::RefCell, collections::HashSet, env, num::NonZeroUsize, path::Path, rc::Rc, sync::Arc,

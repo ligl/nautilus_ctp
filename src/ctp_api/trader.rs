@@ -300,9 +300,9 @@ impl TraderSession {
             api.register_spi(std::ptr::from_mut(spi));
             api.register_front(&front.address);
             let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
-            #[cfg(feature = "openctp-v6_7_11")]
+            #[cfg(feature = "openctp")]
             api.subscribe_private_topic(quick);
-            #[cfg(feature = "ctp-v6_7_13")]
+            #[cfg(feature = "ctp")]
             api.subscribe_private_topic(quick, 1);
             api.subscribe_public_topic(quick);
             api.init();

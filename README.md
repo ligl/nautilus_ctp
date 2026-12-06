@@ -10,11 +10,11 @@
 
 ## Build
 
-The default Cargo features enable the original CTP 6.7.13 SDK. Use a matching SDK distribution and the public ctp2rs setup instructions. SDK selection does not select or authorize a trading environment.
+The default feature `ctp` selects the original CTP SDK (currently 6.7.13). The `openctp` feature selects OpenCTP (currently 6.7.11). These stable feature names identify SDK families, not versions or trading environments. The ABI version remains pinned in Cargo.toml through the corresponding ctp2rs features. Use a matching SDK distribution and the public ctp2rs setup instructions. SDK selection does not select or authorize a trading environment.
 
 - Original CTP: `cargo build --locked`
 - Pure Rust modules: `cargo test --locked --no-default-features`
-- OpenCTP TTS compatibility: `cargo build --locked --no-default-features --features openctp-v6_7_11`
+- OpenCTP TTS compatibility: `cargo build --locked --no-default-features --features openctp`
 
 The two SDK features are mutually exclusive; do not use `--all-features`. Actual production trading remains subject to the documented implementation and acceptance gates.
 

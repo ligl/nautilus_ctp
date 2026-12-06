@@ -28,7 +28,7 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     assert!(!validate(Response { request_id: 2, ..response }, Some(&login)).unwrap());
     assert_eq!(
         validate(Response { request_id: 0, ..response }, Some(&login)).unwrap(),
-        cfg!(feature = "ctp-v6_7_13")
+        cfg!(feature = "ctp")
     );
     assert!(!validate(Response { last: false, ..response }, Some(&login)).unwrap());
     assert_eq!(login.trading_day, "20261207");

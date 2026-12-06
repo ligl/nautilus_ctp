@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "openctp-v6_7_11")]
+#[cfg(feature = "openctp")]
 use std::{thread, time::Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -209,13 +209,13 @@ impl<A: Send + 'static, S: Send + ?Sized + 'static> Drop for NativeFront<A, S> {
 /// build this is a zero-sized value with no shared allocation.
 #[derive(Clone, Default)]
 pub(super) struct OpenCtpCallbackQuiet {
-    #[cfg(feature = "openctp-v6_7_11")]
+    #[cfg(feature = "openctp")]
     last_callback: Arc<Mutex<Option<Instant>>>,
 }
 
 impl OpenCtpCallbackQuiet {
     pub(super) fn mark_callback(&self) {
-        #[cfg(feature = "openctp-v6_7_11")]
+        #[cfg(feature = "openctp")]
         if let Ok(mut timestamp) = self.last_callback.lock() {
             *timestamp = Some(Instant::now());
         }
@@ -224,7 +224,7 @@ impl OpenCtpCallbackQuiet {
     fn wait_before_release(&self) {
         // OpenCTP 6.7.11 runs more native work after returning from SPI callbacks.
         // Leave a quiet interval before Release can destroy its ASIO context.
-        #[cfg(feature = "openctp-v6_7_11")]
+        #[cfg(feature = "openctp")]
         {
             const QUIET_PERIOD: Duration = Duration::from_millis(250);
             let deadline = Instant::now() + QUIET_PERIOD * 2;

@@ -225,7 +225,7 @@ fn validate_login_reply(
     user_id: &str,
 ) -> Result<bool> {
     if response.request_id != LOGIN_ID
-        && !(cfg!(feature = "ctp-v6_7_13") && response.request_id == 0)
+        && !(cfg!(feature = "ctp") && response.request_id == 0)
     {
         return Ok(false);
     }
