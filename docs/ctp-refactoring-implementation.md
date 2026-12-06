@@ -1617,6 +1617,10 @@ TradingDay::window 拒绝零宽度、阶段范围外 timestamp，累计坐标/�
 
 用户报告 42390c3 本地测试通过（无原始日志）。原 QuoteSnapshot::from_raw 的 needs_bar 对任意 Bar 均转换 HighestPrice/LowestPrice，而唯一消费方为 Calendar-period BarSeries。Subscriptions::needs_day_extrema 直接检查当前日周订阅及原有接收时间 admission，无新增缓存/状态；仅此需求存在才转换两项，BarObservations 先检查两项均存在再执行价格网格验证，避免单侧缺失时做无用转换。仍保留原始回调完整字段、raw subscriber 原值、同一公共 Volume/Turnover 计量和 LastPrice 转换条件，未改变订阅首帧、开盘竞价或 Bar 覆盖逻辑。新增日内分钟/小时、尚未 admission 日线、已 admission 日线/周线六组需求及归一化反例，验证 raw 与公共计量独立。尚未实测性能；不为消除 TradeTick/Bar 可能的重复 LastPrice 网格验证引入跨帧缓存或改变消费者接口，本切片限于已证无消费的字段。未在线编译，不改 Core/SDK/依赖；真实 SDK/WH6 门禁仍保留。
 
+### 10.1.84 P3.5d 单帧 LastPrice 验证复用（实现候选）
+
+用户报告 8367a5c 本地测试通过（无原始日志）。TimedSnapshot 构造绑定同一 FuturesContract 借用，使用标准库非同步 OnceCell<Option<Price>> 在已有单帧对象内惰性保存 LastPrice 价格网格/精度验证结果（含 None），auction_trade、TradeTicks、BarObservations 统一调用无 instrument 参数的 trade_price()。不再允许首次调用用某合约价格定义、后续调用另一个价格定义获得错误缓存；不提前验证仅 Raw/Quote 或无实际价格需求的输入，不跨帧继承值，不代替 BarSeries.reference，不改变公开接口、公共计量或各消费者的认领条件。新增初始未计算、合法值/非法值结果复用、独立下一帧恢复的单帧验证测试；既有竞价/TradeTick/Bar 共用计量、无效价格及日极值测试继续覆盖语义。无新增依赖、同步锁、任务或持久缓存；仅静态确认每帧最多一次 LastPrice 网格验证，尚未做性能基准/在线编译，不改 Core/SDK；实收门禁保持。
+
 ### 10.2 生产重构顺序（分切片实施，真实交易未开放）
 
 生产编码按完整职责切片，不按原 37 项逐一打补丁，不长期并行维护旧/新业务管线。P1 已按 §10.1.29–10.1.37 分切片推进；各后续阶段须核对自身前置证据后实施；每个切片保留前置约束，独立提交并验证，不使不支持能力意外开放。

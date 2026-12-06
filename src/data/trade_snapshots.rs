@@ -113,7 +113,7 @@ impl TradeTicks {
                     return None;
                 }
             }
-            Some((snapshot.trade_price(instrument)?, delta.quantity))
+            Some((snapshot.trade_price()?, delta.quantity))
         };
         let trade = match observed.phase.map(|phase| phase.phase) {
             Some(TradingPhase::AuctionMatching) => auction.map(|trade| (trade.price, trade.quantity)),
@@ -183,7 +183,7 @@ pub(super) fn auction_trade(
             return None;
         }
     };
-    let price = snapshot.trade_price(instrument).filter(|_| quantity > 0)?;
+    let price = snapshot.trade_price().filter(|_| quantity > 0)?;
     let amount = price.as_decimal().checked_mul(Decimal::from(quantity))?
         .checked_mul(instrument.multiplier.as_decimal())?;
     (turnover_delta == Some(amount)).then_some(AuctionTrade { price, quantity })
@@ -377,7 +377,7 @@ impl BarObservations {
         } else {
             unallocated.unwrap_or_else(|| match delta.filter(|_| !late) {
                 Some(0) => Activity::NoTrade,
-                Some(quantity) => snapshot.trade_price(instrument).map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
+                Some(quantity) => snapshot.trade_price().map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
                 None => Activity::Rebase,
             })
         };
@@ -392,7 +392,7 @@ impl BarObservations {
             let high = validated_price(Some(high), instrument)?;
             let last_price = match activity {
                 Activity::Trade { price, .. } => price,
-                _ => snapshot.trade_price(instrument)?,
+                _ => snapshot.trade_price()?,
             };
             (low <= last_price && last_price <= high).then_some((low, high))
         })();

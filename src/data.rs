@@ -9,7 +9,7 @@ mod sessions;
 mod trade_snapshots;
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     rc::Rc,
     sync::{
@@ -1163,7 +1163,7 @@ impl ActiveMarket<'_> {
                 return Ok(true);
             }
         };
-        let timed = TimedSnapshot::new(&raw, instrument.id);
+        let timed = TimedSnapshot::new(&raw, instrument);
         if publish_raw {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
             let custom = input.into_tick(instrument.id, timestamp);
@@ -1497,24 +1497,30 @@ fn check_instrument(row: &QuoteSnapshot, id: InstrumentId) -> Result<()> {
 
 struct TimedSnapshot<'a> {
     raw: &'a QuoteSnapshot,
+    instrument: &'a FuturesContract,
     local: DateTime,
     timestamp: UnixNanos,
+    // At most one validation for this frame, including an unavailable price.
+    // This is not a carried reference price or a cross-frame cache.
+    last_price: OnceCell<Option<Price>>,
 }
 
 impl<'a> TimedSnapshot<'a> {
-    fn new(raw: &'a QuoteSnapshot, instrument_id: InstrumentId) -> Result<Self> {
-        check_instrument(raw, instrument_id)?;
+    fn new(raw: &'a QuoteSnapshot, instrument: &'a FuturesContract) -> Result<Self> {
+        check_instrument(raw, instrument.id)?;
         let local = snapshot_datetime(raw)?;
         let timestamp = snapshot_timestamp(local)?;
         Ok(Self {
             raw,
+            instrument,
             local,
             timestamp,
+            last_price: OnceCell::new(),
         })
     }
 
-    fn trade_price(&self, instrument: &FuturesContract) -> Option<Price> {
-        validated_price(self.raw.last_price, instrument)
+    fn trade_price(&self) -> Option<Price> {
+        *self.last_price.get_or_init(|| validated_price(self.raw.last_price, self.instrument))
     }
 }
 
@@ -1531,7 +1537,7 @@ fn validated_price(value: Option<Decimal>, instrument: &FuturesContract) -> Opti
 
 #[cfg(test)]
 fn parse_quote(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<QuoteTick> {
-    let snapshot = TimedSnapshot::new(row, instrument.id)?;
+    let snapshot = TimedSnapshot::new(row, instrument)?;
     ValidatedBook::new(&snapshot, instrument)?
         .quote(&snapshot, instrument)?
         .context("CTP quote requires both valid sides")
@@ -1771,19 +1777,46 @@ mod tests {
     }
 
     #[test]
+    fn last_price_validation_is_lazy_and_local_to_each_timed_snapshot() {
+        let instrument = instrument();
+        let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
+        let first = row("09:00:00", 1, 100);
+        let valid = TimedSnapshot::new(&first, &instrument).unwrap();
+        assert!(valid.last_price.get().is_none());
+        assert_eq!(valid.trade_price(), Some(Price::from("100")));
+        assert_eq!(valid.last_price.get(), Some(&Some(Price::from("100"))));
+        assert_eq!(valid.trade_price(), Some(Price::from("100")));
+
+        let mut invalid_row = row("09:00:01", 2, 100);
+        invalid_row.last_price = Some(Decimal::new(1005, 1));
+        let invalid = TimedSnapshot::new(&invalid_row, &instrument).unwrap();
+        assert!(invalid.last_price.get().is_none());
+        assert_eq!(invalid.trade_price(), None);
+        assert_eq!(invalid.last_price.get(), Some(&None));
+        assert_eq!(invalid.trade_price(), None);
+        assert_eq!(valid.trade_price(), Some(Price::from("100")));
+
+        let next = row("09:00:02", 3, 102);
+        let next = TimedSnapshot::new(&next, &instrument).unwrap();
+        assert!(next.last_price.get().is_none());
+        assert_eq!(next.trade_price(), Some(Price::from("102")));
+    }
+
+    #[test]
     fn raw_input_preserves_public_fields_and_independent_time_validity() {
-        let id = instrument().id;
+        let instrument = instrument();
+        let id = instrument.id;
         let mut raw = raw_input();
         let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).unwrap();
         assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
         assert_eq!(normalized.volume, 42);
         assert_eq!(normalized.bids[0].price, None);
         assert_eq!(normalized.bids[0].volume, 5);
-        let timestamp = TimedSnapshot::new(&normalized, id).unwrap().timestamp;
+        let timestamp = TimedSnapshot::new(&normalized, &instrument).unwrap().timestamp;
         assert_eq!(raw.ts_init, UnixNanos::from(100));
         raw.update_millis = 1000;
         let invalid = QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).unwrap();
-        assert!(TimedSnapshot::new(&invalid, id).is_err());
+        assert!(TimedSnapshot::new(&invalid, &instrument).is_err());
         let tick = raw.into_tick(id, None);
         assert_eq!(tick.instrument_id, id);
         assert_eq!(tick.exchange_timestamp, None);
@@ -1961,7 +1994,7 @@ mod tests {
             if reconnect {
                 stream.request_rebase();
             }
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             stream.ingest(&snapshot, &instrument, None).unwrap()
         };
 
@@ -1999,7 +2032,7 @@ mod tests {
         let mut projection = TradeTicks::default();
         for (second, volume, subscribed) in [(1, 100, false), (2, 105, false), (3, 108, true), (4, 112, true)] {
             let row = trade_snapshot("20261008", "20261008", &format!("09:00:{second:02}"), volume, 3079);
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             assert!(state.accept_time(snapshot.timestamp, row.received));
             let observed = state.observe(&snapshot, &instrument, None).unwrap().unwrap();
             if second == 3 {
@@ -2025,7 +2058,7 @@ mod tests {
             if reconnect {
                 stream.request_rebase();
             }
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             stream.ingest(&snapshot, &instrument, None).unwrap()
         };
         assert!(ingest("09:00:58", 100, false, false).is_none());
@@ -2062,7 +2095,7 @@ mod tests {
             ("10:30:01", 107, Some(2)),
         ] {
             let row = trade_snapshot("20261008", "20261008", time, volume, 3100);
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             let trade = stream.ingest(&snapshot, &instrument, Some((exchange, "RB"))).unwrap();
             assert_eq!(trade.map(|trade| trade.size), expected.map(|size: u32| Quantity::from(size)));
         }
@@ -2080,7 +2113,7 @@ mod tests {
             let mut stream = TestTradeTicks::default();
             let mut trades = Vec::new();
             for row in [make("09:00:01", 100, 3_100_000), make("09:00:02", 105, 3_255_000), make("09:00:02", 108, 3_348_000)] {
-                let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+                let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
                 if let Some(trade) = stream.ingest(&snapshot, &instrument, None).unwrap() {
                     trades.push(trade);
                 }
@@ -2121,7 +2154,7 @@ mod tests {
         let ingest = |stream: &mut TestTradeTicks, row: &QuoteSnapshot, calendar| {
             stream
                 .ingest(
-                    &TimedSnapshot::new(row, instrument.id).unwrap(),
+                    &TimedSnapshot::new(row, &instrument).unwrap(),
                     &instrument,
                     calendar,
                 )
@@ -2165,7 +2198,7 @@ mod tests {
         let mut ingest = |action_day, clock, volume, price, turnover: i32| {
             let mut row = trade_snapshot(action_day, "20261009", clock, volume, price);
             row.turnover = Some(turnover.into());
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             stream
                 .ingest(&snapshot, &instrument, Some((exchange, "RB")))
                 .unwrap()
@@ -2192,7 +2225,7 @@ mod tests {
         let instrument = instrument();
         let mut row = trade_snapshot("20261009", "20261009", "08:59:00", 51, 150);
         row.turnover = Some(51_500.into());
-        let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
         let matching = *exchange.session_at("RB", snapshot.timestamp).unwrap().unwrap();
         let previous_time = trade_snapshot("20261009", "20261009", "08:58:59", 50, 100).received;
         let ordering = *exchange.session_at("RB", previous_time).unwrap().unwrap();
@@ -2251,7 +2284,7 @@ mod tests {
                 row("21:01:00", volume + 4, 104, turnover + 4_090),
                 row("21:01:59", volume + 5, 105, turnover + 5_140),
             ] {
-                let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+                let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
                 if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
                     if frame.update_time == "21:00:00" {
                         assert!(matches!(observation.activity, Activity::Rebase));
@@ -2290,7 +2323,7 @@ mod tests {
         ].into_iter().enumerate() {
             let mut row = trade_snapshot("20261008", "20261009", time, volume, 100);
             row.turnover = Some(Decimal::from(amount));
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             assert!(state.accept_time(snapshot.timestamp, row.received));
             let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
             let matched = auction_trade(&snapshot, observed, &instrument, context);
@@ -2336,7 +2369,7 @@ mod tests {
         let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let mut before = trade_snapshot("20261008", "20261009", "23:00:00", 100, 100);
         before.turnover = Some(100_000.into());
-        let snapshot = TimedSnapshot::new(&before, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&before, &instrument).unwrap();
         source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
         let row = |time: &str, volume: i32, price: i32, amount: i32| {
             let mut row = trade_snapshot("20261009", "20261009", time, volume, price);
@@ -2348,7 +2381,7 @@ mod tests {
             row("09:00:00", 102 + quantity, 101, 102_020 + quantity * 1000),
             row("09:00:59", 103 + quantity, 102, 103_040 + quantity * 1000),
         ] {
-            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
                 bars.ingest_on_day(observation, source.plan().unwrap());
             }
@@ -2370,10 +2403,10 @@ mod tests {
         let instrument = instrument();
         let mut source = TestBarObservations::default();
         let before = trade_snapshot("20261008", "20261009", "23:00:00", 100, 100);
-        let snapshot = TimedSnapshot::new(&before, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&before, &instrument).unwrap();
         source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
         let after = trade_snapshot("20261009", "20261009", "09:00:00", 100 + increment, 101);
-        let snapshot = TimedSnapshot::new(&after, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&after, &instrument).unwrap();
         let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
         if allocated {
             assert!(matches!(observation.activity, Activity::NoTrade));
@@ -2381,7 +2414,7 @@ mod tests {
             assert!(matches!(observation.activity, Activity::Unallocated { quantity: 5, .. }));
         }
         let next = trade_snapshot("20261009", "20261009", "09:00:01", 101 + increment, 102);
-        let snapshot = TimedSnapshot::new(&next, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&next, &instrument).unwrap();
         let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
         assert!(matches!(observation.activity, Activity::Trade { quantity: 1, .. }));
     }
@@ -2396,14 +2429,14 @@ mod tests {
         let mut bars = BarObservations::default();
         let mut row = trade_snapshot("20261008", "20261009", "20:59:00", 20, 100);
         row.turnover = Some(20_000.into());
-        let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
         assert!(state.accept_time(snapshot.timestamp, row.received));
         let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
         let auction = auction_trade(&snapshot, observed, &instrument, context);
         assert!(auction.is_none());
         assert!(bars.consume(&snapshot, observed, auction, &instrument, exchange, "RB").unwrap().is_none());
         let row = trade_snapshot("20261008", "20261009", "21:00:00", 22, 100);
-        let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
         assert!(state.accept_time(snapshot.timestamp, row.received));
         let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
         let bar = bars.consume(&snapshot, observed, None, &instrument, exchange, "RB").unwrap().unwrap();
@@ -2428,7 +2461,7 @@ mod tests {
             ("10:33:01", 1002, Some(true)),
         ] {
             let row = trade_snapshot("20261204", "20261204", time, volume, 100);
-            let snapshot = TimedSnapshot::new(&row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             let observed = bars.ingest(&snapshot, &instrument).unwrap();
             assert_eq!(observed.map(|bar| matches!(bar.activity, trade_snapshots::Activity::Trade { quantity: 1, .. })), expected);
         }
@@ -2463,7 +2496,7 @@ mod tests {
         ] {
             if let Some(observation) = snapshots
                 .ingest_with_calendar(
-                    &TimedSnapshot::new(&frame, instrument.id).unwrap(),
+                    &TimedSnapshot::new(&frame, &instrument).unwrap(),
                     &instrument,
                     exchange,
                     "RB",
@@ -2499,7 +2532,7 @@ mod tests {
         let mut trades = TestBarObservations::default();
         let error = trades
             .ingest_with_calendar(
-                &TimedSnapshot::new(&wrong, instrument.id).unwrap(),
+                &TimedSnapshot::new(&wrong, &instrument).unwrap(),
                 &instrument,
                 calendar,
                 "RB",
@@ -2514,7 +2547,7 @@ mod tests {
         assert!(
             trades
                 .ingest_with_calendar(
-                    &TimedSnapshot::new(&malformed, instrument.id).unwrap(),
+                    &TimedSnapshot::new(&malformed, &instrument).unwrap(),
                     &instrument,
                     calendar,
                     "RB",
@@ -2523,7 +2556,7 @@ mod tests {
         );
         let observation = trades
             .ingest_with_calendar(
-                &TimedSnapshot::new(&right, instrument.id).unwrap(),
+                &TimedSnapshot::new(&right, &instrument).unwrap(),
                 &instrument,
                 calendar,
                 "RB",
@@ -2537,7 +2570,7 @@ mod tests {
         assert!(
             trades
                 .ingest_with_calendar(
-                    &TimedSnapshot::new(&closed, instrument.id).unwrap(),
+                    &TimedSnapshot::new(&closed, &instrument).unwrap(),
                     &instrument,
                     calendar,
                     "RB",
@@ -2587,7 +2620,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let after = trade_snapshot("20261009", "20270104", "00:00:01", 22, 102);
         let ingest = |trades: &mut TestBarObservations, raw| {
             trades.ingest_with_calendar(
-                &TimedSnapshot::new(raw, instrument.id).unwrap(),
+                &TimedSnapshot::new(raw, &instrument).unwrap(),
                 &instrument,
                 exchange,
                 "RB",
@@ -2638,7 +2671,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let date = |time: &str| row(time, 0, 0).received;
         normalized
             .ingest_with_calendar(
-                &TimedSnapshot::new(&baseline, instrument.id).unwrap(),
+                &TimedSnapshot::new(&baseline, &instrument).unwrap(),
                 &instrument,
                 calendar,
                 "RB",
@@ -2659,7 +2692,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     _ => 100,
                 };
                 let snapshot = row(&time, volume, price);
-                let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
+                let input = TimedSnapshot::new(&snapshot, &instrument).unwrap();
                 let observation = normalized
                     .ingest_with_calendar(&input, &instrument, calendar, "RB")
                     .unwrap()
@@ -2673,7 +2706,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 if minute < end {
                     let tail_time = format!("{:02}:{:02}:59", minute / 60, minute % 60);
                     let tail = row(&tail_time, volume, price);
-                    let input = TimedSnapshot::new(&tail, instrument.id).unwrap();
+                    let input = TimedSnapshot::new(&tail, &instrument).unwrap();
                     let observation = normalized
                         .ingest_with_calendar(&input, &instrument, calendar, "RB")
                         .unwrap().unwrap();
@@ -2827,12 +2860,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         // Establish a genuinely open 30m window, not merely a window
         // already rejected for a mid-window subscription start.
         let baseline = row("09:59:59", 980);
-        let snapshot = TimedSnapshot::new(&baseline, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&baseline, &instrument).unwrap();
         source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
         for minute in 0..14 {
             let time = format!("10:{minute:02}:00");
             let frame = trade_snapshot("20261008", "20261008", &time, 981 + minute, 100);
-            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
             for bar in &mut series {
                 while bar.deadline().is_some_and(|deadline| deadline <= frame.received.as_u64()) {
@@ -2855,7 +2888,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row("10:31:00", 1024),
             row("10:31:59", 1025),
         ] {
-            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB")
                 .unwrap().unwrap();
             if frame.volume == 1000 {
@@ -3011,7 +3044,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut tail = row("09:01:59", 1 + increment, 101);
         tail.turnover = boundary.turnover;
         for (index, frame) in [baseline, first, middle, boundary, tail].into_iter().enumerate() {
-            let input = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let input = TimedSnapshot::new(&frame, &instrument).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&input, &instrument, exchange, "RB").unwrap() {
                 if index == 3 {
                     assert_eq!(observation.continuous_delta.is_some(), increment > 0 || known_turnover);
@@ -3103,7 +3136,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row("09:04:00", 7, 103),
             row("09:04:59", 7, 103),
         ] {
-            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
                 if frame.update_time == "09:01:00" {
                     // The shared observation retains the known increment;
@@ -3251,7 +3284,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row("09:02:00", 1, 150),
             row("09:02:59", 1, 150),
         ] {
-            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
                 bars.ingest_on_day(observation, source.plan().unwrap());
             }
@@ -3297,7 +3330,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             ("09:05:59", 7, 98),
         ] {
             let snapshot = row(time, volume, price);
-            let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
+            let input = TimedSnapshot::new(&snapshot, &instrument).unwrap();
             if let Some(observation) = trades
                 .ingest_with_calendar(&input, &instrument, calendar, "RB")
                 .unwrap()
@@ -3341,7 +3374,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             let mut snapshot = row(time, volume, price);
             snapshot.update_millis = millis;
             snapshot.received = snapshot_timestamp(snapshot_datetime(&snapshot).unwrap()).unwrap();
-            let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
+            let input = TimedSnapshot::new(&snapshot, &instrument).unwrap();
             if let Some(observation) = trades
                 .ingest_with_calendar(&input, &instrument, calendar, "RB")
                 .unwrap()
@@ -3433,7 +3466,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row(later, 23, 103),
             row(if start == "21:00:00" { "21:00:59" } else { "09:00:59" }, 23, 103),
         ] {
-            let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
+            let input = TimedSnapshot::new(&snapshot, &instrument).unwrap();
             if let Some(observation) = trades
                 .ingest_with_calendar(&input, &instrument, calendar, "RB")
                 .unwrap()
@@ -3585,7 +3618,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let trade_price = price(last);
         let mut trades = TestBarObservations::default();
         let mut ingest = |row: &QuoteSnapshot| {
-            let snapshot = TimedSnapshot::new(row, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(row, &instrument).unwrap();
             trades
                 .ingest_with_calendar(&snapshot, &instrument, exchange, &product)
                 .unwrap()
@@ -3808,7 +3841,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut trades = TestBarObservations::default();
         let row = |time, volume| trade_snapshot("20261008", "20261008", time, volume, 100);
         for snapshot in [row("08:59:00", 0), row("09:00:00", 1)] {
-            let input = TimedSnapshot::new(&snapshot, instrument.id).unwrap();
+            let input = TimedSnapshot::new(&snapshot, &instrument).unwrap();
             if let Some(observation) = trades
                 .ingest_with_calendar(&input, &instrument, exchange, "RB")
                 .unwrap()
@@ -3829,7 +3862,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let raw = row("09:00:02", 4);
         let observation = trades
             .ingest_with_calendar(
-                &TimedSnapshot::new(&raw, instrument.id).unwrap(),
+                &TimedSnapshot::new(&raw, &instrument).unwrap(),
                 &instrument,
                 exchange,
                 "RB",
@@ -3889,7 +3922,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         fn ingest(&mut self, row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<()> {
             if let Some(input) = self
                 .snapshots
-                .ingest(&TimedSnapshot::new(row, instrument.id)?, instrument)?
+                .ingest(&TimedSnapshot::new(row, instrument)?, instrument)?
             {
                 self.series.ingest(input);
             }
@@ -4109,7 +4142,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row("21:04:00", 82, 100),
             row("21:04:50", 82, 50),
         ] {
-            let snapshot = TimedSnapshot::new(&snapshot, instrument_id).unwrap();
+            let snapshot = TimedSnapshot::new(&snapshot, &instrument).unwrap();
             if let Some(observation) = snapshots.ingest(&snapshot, &instrument).unwrap() {
                 one.ingest(observation);
                 five.ingest(observation);
@@ -4970,7 +5003,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             previous = row.received;
             count += 1;
             drain(&mut series, row.received, &mut rows)?;
-            let snapshot = TimedSnapshot::new(&row, instrument.id)?;
+            let snapshot = TimedSnapshot::new(&row, &instrument)?;
             if let Some(observation) =
                 snapshots.ingest_with_calendar(&snapshot, &instrument, exchange, "RB")?
             {
@@ -5057,7 +5090,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         };
         raw.asks[0].volume = 0;
         let read = |raw: &QuoteSnapshot| {
-            TimedSnapshot::new(raw, instrument.id)
+            TimedSnapshot::new(raw, &instrument)
                 .unwrap()
                 .book_depth(&instrument, CTP_BOOK_LEVELS)
                 .unwrap()
@@ -5097,14 +5130,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         for level in bad {
             let mut raw = valid.clone();
             raw.bids[1] = level;
-            let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+            let snapshot = TimedSnapshot::new(&raw, &instrument).unwrap();
             assert!(ValidatedBook::new(&snapshot, &instrument).is_err());
             assert!(parse_quote(&raw, &instrument).is_err());
             assert!(snapshot.book_depth(&instrument, 1).is_err());
         }
         let mut raw = valid;
         raw.bids[2] = BookLevel { price: Some(3071.into()), volume: 5 };
-        let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&raw, &instrument).unwrap();
         assert!(ValidatedBook::new(&snapshot, &instrument).is_err());
         raw.bids[0] = BookLevel { price: None, volume: 5 };
         assert!(parse_quote(&raw, &instrument).is_err());
@@ -5115,7 +5148,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let mut raw = captured_quote();
         raw.bids[1] = BookLevel { price: Some(3071.into()), volume: 8 };
-        let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&raw, &instrument).unwrap();
         let book = ValidatedBook::new(&snapshot, &instrument).unwrap();
         let quote = book.quote(&snapshot, &instrument).unwrap().unwrap();
         let full = book.depth(&snapshot, &instrument, 5).unwrap();
@@ -5130,7 +5163,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(book.depth(&snapshot, &instrument, 0).is_err());
 
         raw.asks.fill(BookLevel::default());
-        let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+        let snapshot = TimedSnapshot::new(&raw, &instrument).unwrap();
         let book = ValidatedBook::new(&snapshot, &instrument).unwrap();
         assert!(book.quote(&snapshot, &instrument).unwrap().is_none());
         let depth = book.depth(&snapshot, &instrument, 5).unwrap();
@@ -5143,7 +5176,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let mut raw = captured_quote();
         let read = |raw: &QuoteSnapshot| {
-            TimedSnapshot::new(raw, instrument.id)
+            TimedSnapshot::new(raw, &instrument)
                 .unwrap()
                 .book_depth(&instrument, CTP_BOOK_LEVELS)
         };
@@ -5174,7 +5207,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let mut raw = captured_quote();
         let read = |raw: &QuoteSnapshot| {
-            TimedSnapshot::new(raw, instrument.id)
+            TimedSnapshot::new(raw, &instrument)
                 .unwrap()
                 .book_depth(&instrument, CTP_BOOK_LEVELS)
                 .unwrap()
