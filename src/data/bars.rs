@@ -78,8 +78,9 @@ pub(super) struct BarSeries {
     period: BarPeriod,
     calendar_window: Option<CalendarWindow>,
     failed_plan: Option<(Date, String)>,
-    calendar_progress: Option<(u64, u64)>,
-    started: bool,
+    // Latest observed window end and planned trading-time coordinate.
+    // Exists even if there is not yet a price with which to seed OHLCV.
+    progress: Option<(u64, u64)>,
     source_primed: bool,
     skip_opening_auction: bool,
     incomplete: Option<u64>,
@@ -95,7 +96,6 @@ struct Ohlcv {
     close: Price,
     volume: u64,
     last_observation: u64,
-    last_elapsed: u64,
     day_extrema: Option<(Date, Price, Price)>,
 }
 
@@ -106,8 +106,7 @@ impl BarSeries {
             period,
             calendar_window: None,
             failed_plan: None,
-            calendar_progress: None,
-            started: false,
+            progress: None,
             source_primed: false,
             skip_opening_auction: false,
             incomplete: None,
@@ -159,7 +158,7 @@ impl BarSeries {
     pub(super) fn interrupt(&mut self) {
         let through = self.windows.last_key_value().map(|(end, _)| *end)
             .into_iter()
-            .chain(self.calendar_progress.map(|(end, _)| end))
+            .chain(self.progress.map(|(end, _)| end))
             .chain(self.incomplete)
             .max();
         if let Some(end) = through {
@@ -167,7 +166,7 @@ impl BarSeries {
         }
         self.windows.clear();
         self.incomplete = None;
-        self.calendar_progress = None;
+        self.progress = None;
         self.reference = None;
         self.source_primed = false;
         self.skip_opening_auction = false;
@@ -254,18 +253,6 @@ impl BarSeries {
             // window's total is known, but its sampled OHLC/coverage is not.
             self.invalidate_unallocated(window.end, window.end, quantity);
         }
-        let previous = self
-            .calendar_progress
-            .replace((window.end, window.elapsed))
-            .filter(|&(end, _)| end == window.end);
-        let lost_coverage = match previous {
-            Some((_, elapsed)) => window.elapsed.saturating_sub(elapsed) > MAX_SNAPSHOT_GAP,
-            None => window.elapsed >= SECOND,
-        };
-        if lost_coverage {
-            self.incomplete = Some(window.end);
-            self.windows.remove(&window.end);
-        }
         self.ingest_window(observation, window, true);
         Ok(())
     }
@@ -297,6 +284,11 @@ impl BarSeries {
             end,
             elapsed,
         } = window;
+        if end <= self.closed_through
+            || self.progress.is_some_and(|(previous_end, _)| end < previous_end)
+        {
+            return;
+        }
         if calendar_window {
             match activity {
                 Activity::Trade { price, .. } => {
@@ -310,16 +302,19 @@ impl BarSeries {
                 }
             }
         }
-        if end <= self.closed_through {
-            return;
-        }
-        let first_window = !std::mem::replace(&mut self.started, true);
-        let lost_coverage = calendar_window
-            && self.windows.get(&end).is_some_and(|window| {
-                elapsed.saturating_sub(window.last_elapsed) > MAX_SNAPSHOT_GAP
-            });
+        let previous = self.progress.replace((end, elapsed));
+        let same_window = previous.filter(|(previous_end, _)| *previous_end == end);
+        let missing_start = if calendar_window {
+            same_window.is_none() && timestamp >= start.saturating_add(SECOND)
+        } else {
+            // Historical non-calendar test fixture only.
+            previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
+        };
+        let lost_coverage = calendar_window && same_window.is_some_and(|(_, prior_elapsed)| {
+            elapsed < prior_elapsed || elapsed - prior_elapsed > MAX_SNAPSHOT_GAP
+        });
         if matches!(activity, Activity::Rebase | Activity::Unallocated { .. })
-            || first_window && timestamp >= start + SECOND
+            || missing_start
             || lost_coverage
         {
             self.incomplete = Some(end);
@@ -337,23 +332,22 @@ impl BarSeries {
             let window = self
                 .windows
                 .entry(end)
-                .or_insert_with(|| Ohlcv::new(trade.price, timestamp, elapsed));
-            if !window.add_trade(trade.price, trade.quantity, timestamp, elapsed) {
+                .or_insert_with(|| Ohlcv::new(trade.price, timestamp));
+            if !window.add_trade(trade.price, trade.quantity, timestamp) {
                 self.invalidate_overflow(end);
                 return;
             }
         }
         if let Some(window) = self.windows.get_mut(&end) {
             window.last_observation = timestamp;
-            window.last_elapsed = elapsed;
         }
         match activity {
             Activity::Trade { price, quantity } => {
                 let window = self
                     .windows
                     .entry(end)
-                    .or_insert_with(|| Ohlcv::new(price, timestamp, elapsed));
-                if !window.add_trade(price, quantity, timestamp, elapsed) {
+                    .or_insert_with(|| Ohlcv::new(price, timestamp));
+                if !window.add_trade(price, quantity, timestamp) {
                     self.invalidate_overflow(end);
                     return;
                 }
@@ -364,7 +358,7 @@ impl BarSeries {
                 {
                     self.windows
                         .entry(end)
-                        .or_insert_with(|| Ohlcv::new(price, timestamp, elapsed));
+                        .or_insert_with(|| Ohlcv::new(price, timestamp));
                 }
             }
             Activity::Rebase | Activity::Unallocated { .. } => {}
@@ -458,13 +452,13 @@ impl BarSeries {
 }
 
 impl Ohlcv {
-    fn add_trade(&mut self, price: Price, quantity: u64, timestamp: u64, elapsed: u64) -> bool {
+    fn add_trade(&mut self, price: Price, quantity: u64, timestamp: u64) -> bool {
         let Some(volume) = self.volume.checked_add(quantity) else {
             return false;
         };
         // A seeded zero-volume window takes its opening price from the first trade.
         if self.volume == 0 {
-            *self = Self::new(price, timestamp, elapsed);
+            *self = Self::new(price, timestamp);
         }
         self.high = self.high.max(price);
         self.low = self.low.min(price);
@@ -473,7 +467,7 @@ impl Ohlcv {
         true
     }
 
-    fn new(price: Price, timestamp: u64, elapsed: u64) -> Self {
+    fn new(price: Price, timestamp: u64) -> Self {
         Self {
             open: price,
             high: price,
@@ -481,7 +475,6 @@ impl Ohlcv {
             close: price,
             volume: 0,
             last_observation: timestamp,
-            last_elapsed: elapsed,
             day_extrema: None,
         }
     }

@@ -2405,6 +2405,8 @@ mod tests {
             row("21:01:03", 18, 103),
             row("21:01:55", 18, 103),
             row("21:01:59", 18, 103),
+            row("21:02:00", 19, 104),
+            row("21:02:59", 19, 104),
         ] {
             if let Some(observation) = snapshots
                 .ingest_with_calendar(
@@ -2415,14 +2417,20 @@ mod tests {
                 )
                 .unwrap()
             {
+                if frame.update_time == "21:01:03" {
+                    assert!(matches!(observation.activity, trade_snapshots::Activity::Trade { quantity: 1, .. }));
+                }
                 bars.ingest_on_day(observation, snapshots.plan().unwrap());
             }
         }
-        let close = row("21:02:02", 0, 0).received;
+        // The next interval starts too late for the candidate start policy.
+        // Its known increment remains a fact but cannot justify a complete Bar.
+        assert!(bars.close(row("21:02:02", 0, 0).received, &instrument).unwrap().is_none());
+        let close = row("21:03:02", 0, 0).received;
         let bar = bars.close(close, &instrument).unwrap().unwrap();
-        assert_eq!(bar.ts_event, row("21:02:00", 0, 0).received);
+        assert_eq!(bar.ts_event, row("21:03:00", 0, 0).received);
         assert_eq!(bar.volume, Quantity::from(1));
-        assert_eq!(bar.open, Price::from("103"));
+        assert_eq!(bar.open, Price::from("104"));
         assert!(bars.close(close, &instrument).unwrap().is_none());
     }
 
@@ -2807,6 +2815,47 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(2)));
         // Neither a published nor a retired incomplete window can reopen.
         bars.ingest_on_day(Observation { timestamp: end - sessions::SECOND, ..first }, &plan);
+        assert!(bars.deadline().is_none());
+    }
+
+    #[test]
+    fn every_planned_window_requires_its_own_start_evidence() {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let observe = |second: u64, activity| Observation {
+            session,
+            timestamp: session.start + second * sessions::SECOND,
+            activity,
+            opening_auction: None,
+            day_extrema: None,
+        };
+        let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
+        // A zero prefix before any observed trade is valid coverage even
+        // though it cannot seed OHLCV. The first actual trade sets the open.
+        bars.ingest_on_day(observe(0, Activity::NoTrade), &plan);
+        assert!(bars.deadline().is_none());
+        bars.ingest_on_day(observe(30, trade), &plan);
+        bars.ingest_on_day(observe(59, Activity::NoTrade), &plan);
+        // A later window misses its start; its tail cannot repair that.
+        bars.ingest_on_day(observe(70, trade), &plan);
+        bars.ingest_on_day(observe(119, Activity::NoTrade), &plan);
+        bars.ingest_on_day(observe(120, trade), &plan);
+        bars.ingest_on_day(observe(179, Activity::NoTrade), &plan);
+        let now = (session.start + 182 * sessions::SECOND).into();
+        let first = bars.close(now, &instrument).unwrap().unwrap();
+        let recovered = bars.close(now, &instrument).unwrap().unwrap();
+        assert_eq!(first.ts_event.as_u64(), session.start + 60 * sessions::SECOND);
+        assert_eq!(recovered.ts_event.as_u64(), session.start + 180 * sessions::SECOND);
+        assert_eq!(first.volume, Quantity::from(1));
+        assert_eq!(recovered.volume, Quantity::from(1));
         assert!(bars.deadline().is_none());
     }
 
