@@ -63,8 +63,9 @@ fi
 
 # Root no-SDK tests include ctp_trade_matching; do not run it twice.
 run root-no-sdk cargo test "${cargo_flags[@]}" --no-default-features
-run semantic-unit cargo test "${cargo_flags[@]}" --manifest-path "$semantic" \
-    --bin provider-account --bin v3-evidence --bin ctp-close-reconstruction
+for target in provider-account v3-evidence ctp-close-reconstruction; do
+    run "unit-$target" cargo test "${cargo_flags[@]}" --manifest-path "$semantic" --bin "$target"
+done
 provider_cases=(
     route inflight accepted-stale accepted-reflected equity
     two-accounts two-accounts-low ambiguous-accounts
@@ -74,32 +75,45 @@ provider_cases=(
     gate-current gate-old-generation gate-old-revision
 )
 
-# Build all targeted no-SDK probes once. On failure do not accidentally run stale binaries.
-if run semantic-build cargo build "${cargo_flags[@]}" --manifest-path "$semantic" \
-    --bin provider-account --bin market-consumers --bin v3-evidence \
-    --bin ctp-close-reconstruction --bin durable-intent --bin funds-fees \
-    --bin accepted-recovery --bin submit-gate --bin fee-history; then
+# Compile each targeted binary once, sharing Cargo's incremental artifacts.
+# A failing target must not suppress independent evidence or run stale binaries.
+build() {
+    run "build-$1" cargo build "${cargo_flags[@]}" --manifest-path "$semantic" --bin "$1"
+}
+if build provider-account; then
     for case in "${provider_cases[@]}"; do
         run "provider-$case" timeout 40s "$bin/provider-account" "$case" "$out/provider-$case.json"
     done
-    run market-consumers timeout 60s "$bin/market-consumers" "$out/market-consumers.json"
-    run close-reconstruction timeout 60s "$bin/ctp-close-reconstruction" \
-        "$fixture/close-reconstruction.json" "$out/close-reconstruction.json"
-    run durable-intent timeout 60s "$bin/durable-intent" "$out/intent-run" "$out/durable-intent.json"
-    run funds-fees timeout 180s "$bin/funds-fees" "$fixture/funds-fees.json" "$out/funds-fees.json"
-    run fee-correction timeout 180s "$bin/funds-fees" "$fixture/fee-correction.json" "$out/fee-correction.json"
-    run accepted-recovery timeout 180s "$bin/accepted-recovery" \
-        "$fixture/accepted-recovery.json" "$out/accepted-run" "$out/accepted-recovery.json"
-    run submit-gate timeout 300s "$bin/submit-gate" \
-        "$fixture/submit-gate.json" "$out/gate-run" "$out/submit-gate.json"
-    run fee-history timeout 120s "$bin/fee-history" \
-        "$fixture/fee-history.json" "$out/fee-history-run" "$out/fee-history.json"
 else
     for case in "${provider_cases[@]}"; do skip "provider-$case"; done
-    for case in market-consumers close-reconstruction durable-intent funds-fees fee-correction accepted-recovery submit-gate fee-history; do
-        skip "$case"
-    done
 fi
+if build market-consumers; then
+    run market-consumers timeout 60s "$bin/market-consumers" "$out/market-consumers.json"
+else skip market-consumers; fi
+if build ctp-close-reconstruction; then
+    run close-reconstruction timeout 60s "$bin/ctp-close-reconstruction" \
+        "$fixture/close-reconstruction.json" "$out/close-reconstruction.json"
+else skip close-reconstruction; fi
+if build durable-intent; then
+    run durable-intent timeout 60s "$bin/durable-intent" "$out/intent-run" "$out/durable-intent.json"
+else skip durable-intent; fi
+build v3-evidence
+if build funds-fees; then
+    run funds-fees timeout 180s "$bin/funds-fees" "$fixture/funds-fees.json" "$out/funds-fees.json"
+    run fee-correction timeout 180s "$bin/funds-fees" "$fixture/fee-correction.json" "$out/fee-correction.json"
+else skip funds-fees; skip fee-correction; fi
+if build accepted-recovery; then
+    run accepted-recovery timeout 180s "$bin/accepted-recovery" \
+        "$fixture/accepted-recovery.json" "$out/accepted-run" "$out/accepted-recovery.json"
+else skip accepted-recovery; fi
+if build submit-gate; then
+    run submit-gate timeout 300s "$bin/submit-gate" \
+        "$fixture/submit-gate.json" "$out/gate-run" "$out/submit-gate.json"
+else skip submit-gate; fi
+if build fee-history; then
+    run fee-history timeout 120s "$bin/fee-history" \
+        "$fixture/fee-history.json" "$out/fee-history-run" "$out/fee-history.json"
+else skip fee-history; fi
 # Independent historical and native captures need their own inputs/SDK profiles.
 printf '%s\t%s\t-\n' \
     session-backtest DEFERRED_SEPARATE_FEATURE \
