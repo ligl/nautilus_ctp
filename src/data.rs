@@ -71,7 +71,7 @@ use crate::{
 
 use self::{
     bars::{BarPeriod, BarSeries},
-    book::BookSnapshots,
+    book::{BookSnapshots, ValidatedBook},
     egress::Egress,
     observation::{CounterIssue, MarketObservationState},
     trade_snapshots::{BarObservations, TradeTicks, auction_trade},
@@ -146,7 +146,9 @@ fn supported_book_depth(
         BookType::L2_MBP => CTP_BOOK_LEVELS,
         BookType::L3_MBO => anyhow::bail!("CTP book subscriptions require market by price"),
     };
-    Ok(depth.map_or(maximum, |depth| depth.get().min(maximum)))
+    let depth = depth.map_or(maximum, std::num::NonZeroUsize::get);
+    ensure!(depth <= maximum, "CTP {book_type:?} supports at most {maximum} levels");
+    Ok(depth)
 }
 
 fn validate_definition(id: InstrumentId, instrument: &FuturesContract) -> Result<()> {
@@ -1107,41 +1109,61 @@ impl ActiveMarket<'_> {
         if fresh {
             self.last_frame = Some(time::Instant::now());
         }
-        // Publish the native quote first so the engine can de-duplicate a
-        // quote derived from the same snapshot. Trade handlers then see the book.
-        if self.desired.quotes {
-            match snapshot.quote(instrument) {
-                Ok(quote) if accept_quote(&mut self.last_quote, &quote) => {
-                    if !egress.publish(quote.into())? {
-                        return Ok(false);
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => log::debug!("Skipped invalid CTP quote: {error:#}"),
-            }
-        }
-        if let Some(depth) = self.desired.book_depth {
-            match snapshot.book_depth(instrument, depth) {
-                Ok(book) if books.accept(&book) => {
-                    if !egress.publish(book.into())? {
-                        return Ok(false);
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => log::debug!("Skipped invalid CTP book depth: {error:#}"),
-            }
-        }
-        if let Some(depth) = self.desired.book_deltas {
-            match snapshot.book_depth(instrument, depth) {
+        // Normalize the complete source book once, then project the requested
+        // views. A malformed deeper level cannot silently become a new best.
+        if self.desired.quotes || self.desired.book_depth.is_some() || self.desired.book_deltas.is_some() {
+            match ValidatedBook::new(&snapshot, instrument) {
                 Ok(book) => {
-                    if let Some(deltas) = book_deltas.deltas(&book)
-                        && !egress.publish(deltas.into())?
-                    {
-                        return Ok(false);
+                    // Quote precedes TradeTick, preserving existing publication order.
+                    if self.desired.quotes {
+                        match book.quote(&snapshot, instrument) {
+                            Ok(Some(quote)) if accept_quote(&mut self.last_quote, &quote) => {
+                                if !egress.publish(quote.into())? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(None) => self.last_quote = None,
+                            Ok(Some(_)) => {}
+                            Err(error) => log::debug!("Skipped invalid CTP quote: {error:#}"),
+                        }
+                    }
+                    if let Some(depth) = self.desired.book_depth {
+                        match book.depth(&snapshot, instrument, depth) {
+                            Ok(book) if books.accept(&book) => {
+                                if !egress.publish(book.into())? {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                books.request_snapshot();
+                                log::debug!("Skipped invalid CTP book depth: {error:#}");
+                            }
+                        }
+                    }
+                    if let Some(depth) = self.desired.book_deltas {
+                        match book.depth(&snapshot, instrument, depth) {
+                            Ok(book) => {
+                                if let Some(deltas) = book_deltas.deltas(&book)
+                                    && !egress.publish(deltas.into())?
+                                {
+                                    return Ok(false);
+                                }
+                            }
+                            Err(error) => {
+                                book_deltas.request_snapshot();
+                                log::debug!("Skipped invalid CTP book snapshot for deltas: {error:#}");
+                            }
+                        }
                     }
                 }
                 Err(error) => {
-                    log::debug!("Skipped invalid CTP book snapshot for deltas: {error:#}")
+                    // Do not clear the downstream book with an untrusted frame.
+                    // Its next valid input must rebuild, not claim continuity.
+                    self.last_quote = None;
+                    books.request_snapshot();
+                    book_deltas.request_snapshot();
+                    log::debug!("Skipped invalid CTP book for {}: {error:#}", instrument.id);
                 }
             }
         }
@@ -1320,36 +1342,6 @@ impl<'a> TimedSnapshot<'a> {
         })
     }
 
-    fn quote(&self, instrument: &FuturesContract) -> Result<QuoteTick> {
-        let row = self.raw;
-        let [best_bid, ..] = row.bids;
-        let [best_ask, ..] = row.asks;
-        let bid = best_bid.price.context("missing CTP bid")?;
-        let ask = best_ask.price.context("missing CTP ask")?;
-        let tick = instrument.price_increment.as_decimal();
-        ensure!(
-            bid.is_sign_positive()
-                && bid != Decimal::ZERO
-                && ask >= bid
-                && bid % tick == Decimal::ZERO
-                && ask % tick == Decimal::ZERO,
-            "Invalid CTP top-of-book prices"
-        );
-        ensure!(
-            best_bid.volume > 0 && best_ask.volume > 0,
-            "Invalid CTP top-of-book sizes"
-        );
-        QuoteTick::new_checked(
-            instrument.id,
-            Price::from_decimal_dp(bid, instrument.price_precision)?,
-            Price::from_decimal_dp(ask, instrument.price_precision)?,
-            Quantity::from_decimal_dp(best_bid.volume.into(), instrument.size_precision)?,
-            Quantity::from_decimal_dp(best_ask.volume.into(), instrument.size_precision)?,
-            self.timestamp,
-            row.received,
-        )
-    }
-
     fn trade_price(&self, instrument: &FuturesContract) -> Option<Price> {
         let price = self.raw.last_price?;
         let tick = instrument.price_increment.as_decimal();
@@ -1362,7 +1354,10 @@ impl<'a> TimedSnapshot<'a> {
 
 #[cfg(test)]
 fn parse_quote(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<QuoteTick> {
-    TimedSnapshot::new(row, instrument.id)?.quote(instrument)
+    let snapshot = TimedSnapshot::new(row, instrument.id)?;
+    ValidatedBook::new(&snapshot, instrument)?
+        .quote(&snapshot, instrument)?
+        .context("CTP quote requires both valid sides")
 }
 
 fn snapshot_datetime(row: &QuoteSnapshot) -> Result<DateTime> {
@@ -3113,7 +3108,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 .contains("require a configured trading calendar")
         );
         assert!(reader()[&id].bars.is_empty());
-        let book = |book_type| {
+        let book = |book_type, depth| {
             SubscribeBookDepth::new(
                 id,
                 book_type,
@@ -3121,14 +3116,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 None,
                 Default::default(),
                 0.into(),
-                std::num::NonZeroUsize::new(10),
+                std::num::NonZeroUsize::new(depth),
                 false,
                 None,
                 None,
             )
         };
-        assert!(client.subscribe_book_depth(book(BookType::L3_MBO)).is_err());
-        client.subscribe_book_depth(book(BookType::L2_MBP)).unwrap();
+        assert!(client.subscribe_book_depth(book(BookType::L3_MBO, 5)).is_err());
+        assert!(client.subscribe_book_depth(book(BookType::L2_MBP, 10)).is_err());
+        assert!(client.subscribe_book_depth(book(BookType::L1_MBP, 2)).is_err());
+        client.subscribe_book_depth(book(BookType::L2_MBP, 5)).unwrap();
         assert_eq!(reader()[&id].book_depth, Some(CTP_BOOK_LEVELS));
         client
             .subscribe_book_deltas(SubscribeBookDeltas::new(
@@ -3629,12 +3626,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn book_depth_keeps_valid_levels_and_can_clear_either_side() {
+    fn book_depth_keeps_contiguous_levels_and_can_clear_either_side() {
         use nautilus_model::orderbook::OrderBook;
 
         let instrument = instrument();
         let mut raw = captured_quote();
-        raw.bids[2] = BookLevel {
+        raw.bids[1] = BookLevel {
             price: Some(3071.into()),
             volume: 8,
         };
@@ -3663,6 +3660,62 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         book.apply_depth(&read(&raw)).unwrap();
         assert!(book.best_bid_price().is_none());
         assert!(book.best_ask_price().is_none());
+    }
+
+    #[test]
+    fn all_book_views_reject_invalid_or_noncontiguous_source_levels() {
+        let instrument = instrument();
+        let valid = captured_quote();
+        let bad = [
+            BookLevel { price: None, volume: 5 },
+            BookLevel { price: Some(Decimal::ZERO), volume: 5 },
+            BookLevel { price: None, volume: -1 },
+            BookLevel { price: Some(Decimal::new(30725, 1)), volume: 5 },
+            BookLevel { price: Some(3073.into()), volume: 5 },
+            BookLevel { price: Some(3074.into()), volume: 5 },
+        ];
+        for level in bad {
+            let mut raw = valid.clone();
+            raw.bids[1] = level;
+            let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+            assert!(ValidatedBook::new(&snapshot, &instrument).is_err());
+            assert!(parse_quote(&raw, &instrument).is_err());
+            assert!(snapshot.book_depth(&instrument, 1).is_err());
+        }
+        let mut raw = valid;
+        raw.bids[2] = BookLevel { price: Some(3071.into()), volume: 5 };
+        let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+        assert!(ValidatedBook::new(&snapshot, &instrument).is_err());
+        raw.bids[0] = BookLevel { price: None, volume: 5 };
+        assert!(parse_quote(&raw, &instrument).is_err());
+    }
+
+    #[test]
+    fn quote_and_depth_use_the_same_validated_top_and_preserve_empty_sides() {
+        let instrument = instrument();
+        let mut raw = captured_quote();
+        raw.bids[1] = BookLevel { price: Some(3071.into()), volume: 8 };
+        let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+        let book = ValidatedBook::new(&snapshot, &instrument).unwrap();
+        let quote = book.quote(&snapshot, &instrument).unwrap().unwrap();
+        let full = book.depth(&snapshot, &instrument, 5).unwrap();
+        let top = book.depth(&snapshot, &instrument, 1).unwrap();
+        assert_eq!(quote.bid_price, full.bids[0].price);
+        assert_eq!(quote.bid_size, full.bids[0].size);
+        assert_eq!(quote.ask_price, top.asks[0].price);
+        assert_eq!(quote.ask_size, top.asks[0].size);
+        assert_eq!(top.bids.len(), 1);
+        assert_eq!(full.bids.len(), 2);
+        assert!(book.depth(&snapshot, &instrument, 6).is_err());
+        assert!(book.depth(&snapshot, &instrument, 0).is_err());
+
+        raw.asks.fill(BookLevel::default());
+        let snapshot = TimedSnapshot::new(&raw, instrument.id).unwrap();
+        let book = ValidatedBook::new(&snapshot, &instrument).unwrap();
+        assert!(book.quote(&snapshot, &instrument).unwrap().is_none());
+        let depth = book.depth(&snapshot, &instrument, 5).unwrap();
+        assert!(depth.asks.is_empty());
+        assert_eq!(depth.bids.len(), 2);
     }
 
     #[test]
@@ -3717,7 +3770,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(snapshots.deltas(&initial).is_none());
 
         raw.bids[0].volume += 5;
-        raw.bids[2] = BookLevel {
+        raw.bids[1] = BookLevel {
             price: Some(3071.into()),
             volume: 8,
         };
