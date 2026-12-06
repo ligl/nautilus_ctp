@@ -139,21 +139,24 @@ impl TradingDay {
     }
 
     pub fn window(&self, session: Session, timestamp: u64, width: u64) -> Option<Window> {
+        if width == 0 || !(session.start..=session.end).contains(&timestamp) {
+            return None;
+        }
         let segment = self
             .segments
             .iter()
             .find(|segment| segment.session == session)?;
-        let elapsed = segment.offset + (timestamp - session.start);
+        let elapsed = segment.offset.checked_add(timestamp - session.start)?;
         // SHFE half-second snapshots at ordinary minute boundaries carry the
         // increment assigned to the following minute by the WH6 bar feed.
         // Keep the snapshot time for continuity and the actual session close.
         let half_second = SECOND / 2;
         let position = if timestamp == session.end {
-            elapsed - 1
+            elapsed.checked_sub(1)?
         } else if timestamp % MINUTE == MINUTE - half_second
             && session.end - timestamp > half_second
         {
-            elapsed + half_second
+            elapsed.checked_add(half_second)?
         } else {
             elapsed
         };

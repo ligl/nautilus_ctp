@@ -2498,6 +2498,39 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn invalid_window_inputs_and_quantity_overflow_cannot_produce_a_bar() {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let phase = phases.iter().find(|phase| phase.is_continuous()).unwrap();
+        let (session, _) = plan.session_for_phase(phase).unwrap();
+        let width = sessions::MINUTE;
+        assert!(plan.window(session, session.start - 1, width).is_none());
+        assert!(plan.window(session, session.end + 1, width).is_none());
+        assert!(plan.window(session, session.start, 0).is_none());
+        assert!(plan.window(session, session.end, width).is_some());
+
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bar = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let observe = |offset, quantity| Observation {
+            session, timestamp: session.start + offset,
+            activity: Activity::Trade { price: Price::from("100"), quantity },
+            opening_auction: None, day_extrema: None,
+        };
+        // Synthetic internal range test, not a claim about native i32 Volume.
+        bar.ingest_on_day(observe(0, u64::MAX), &plan);
+        assert!(bar.deadline().is_some());
+        bar.ingest_on_day(observe(sessions::SECOND, 1), &plan);
+        bar.ingest_on_day(observe(2 * sessions::SECOND, 2), &plan);
+        assert!(bar.deadline().is_none());
+        assert!(bar.close((session.start + width + 2 * sessions::SECOND).into(), &instrument).unwrap().is_none());
+    }
+
+    #[test]
     fn recess_increment_without_close_endpoint_is_not_allocated_to_the_reopen() {
         use trade_snapshots::Activity;
         let calendar = test_calendar();

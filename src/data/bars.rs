@@ -139,7 +139,7 @@ impl BarSeries {
     pub(super) fn deadline(&self) -> Option<u64> {
         self.windows
             .first_key_value()
-            .map(|(end, _)| *end + CLOSE_DELAY)
+            .map(|(end, _)| end.saturating_add(CLOSE_DELAY))
     }
 
     pub(super) fn has_planned_window(&self, day: Date) -> bool {
@@ -334,7 +334,10 @@ impl BarSeries {
                 .windows
                 .entry(end)
                 .or_insert_with(|| Ohlcv::new(trade.price, timestamp, elapsed));
-            window.add_trade(trade.price, trade.quantity, timestamp, elapsed);
+            if !window.add_trade(trade.price, trade.quantity, timestamp, elapsed) {
+                self.invalidate_overflow(end);
+                return;
+            }
         }
         if let Some(window) = self.windows.get_mut(&end) {
             window.last_observation = timestamp;
@@ -346,7 +349,10 @@ impl BarSeries {
                     .windows
                     .entry(end)
                     .or_insert_with(|| Ohlcv::new(price, timestamp, elapsed));
-                window.add_trade(price, quantity, timestamp, elapsed);
+                if !window.add_trade(price, quantity, timestamp, elapsed) {
+                    self.invalidate_overflow(end);
+                    return;
+                }
             }
             Activity::NoTrade => {
                 if let Some((day, price)) = self.reference
@@ -376,6 +382,12 @@ impl BarSeries {
         }
     }
 
+    fn invalidate_overflow(&mut self, end: u64) {
+        self.incomplete = Some(end);
+        self.windows.remove(&end);
+        log::warn!("CTP bar {} quantity exceeds u64 for window ending at {end}", self.bar_type);
+    }
+
     pub(super) fn close(
         &mut self,
         now: UnixNanos,
@@ -389,7 +401,7 @@ impl BarSeries {
             .pop_first()
             .expect("the deadline belongs to a window");
         self.closed_through = end;
-        if window.last_observation < end - MAX_SNAPSHOT_GAP {
+        if window.last_observation < end.saturating_sub(MAX_SNAPSHOT_GAP) {
             log::trace!(
                 "CTP bar {} lacks observations near its close at {end}",
                 self.bar_type
@@ -415,7 +427,10 @@ impl BarSeries {
 }
 
 impl Ohlcv {
-    fn add_trade(&mut self, price: Price, quantity: u64, timestamp: u64, elapsed: u64) {
+    fn add_trade(&mut self, price: Price, quantity: u64, timestamp: u64, elapsed: u64) -> bool {
+        let Some(volume) = self.volume.checked_add(quantity) else {
+            return false;
+        };
         // A seeded zero-volume window takes its opening price from the first trade.
         if self.volume == 0 {
             *self = Self::new(price, timestamp, elapsed);
@@ -423,7 +438,8 @@ impl Ohlcv {
         self.high = self.high.max(price);
         self.low = self.low.min(price);
         self.close = price;
-        self.volume += quantity;
+        self.volume = volume;
+        true
     }
 
     fn new(price: Price, timestamp: u64, elapsed: u64) -> Self {
