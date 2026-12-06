@@ -314,7 +314,8 @@ impl BarObservations {
                     && last.session.trading_day == session.trading_day
                     && last.session != session
                     && delta.quantity > 0
-                    && last.timestamp.as_u64() != last.session.end =>
+                    && (last.timestamp.as_u64() != last.session.end
+                        || self.plan().is_some_and(|plan| plan.has_opening_auction(session))) =>
             {
                 Some(Activity::Unallocated {
                     quantity: delta.quantity,

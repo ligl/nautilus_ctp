@@ -72,6 +72,7 @@ pub(super) struct TradingDay {
 struct TradingSegment {
     session: Session,
     offset: u64,
+    opening_auction: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -98,14 +99,19 @@ impl TradingDay {
         }
         let mut duration = 0_u64;
         let mut segments = Vec::new();
-        for phase in sessions.iter().filter(|phase| phase.is_continuous()) {
+        for (index, phase) in sessions.iter().enumerate().filter(|(_, phase)| phase.is_continuous()) {
             let session = Session {
                 start: phase.start.as_u64(),
                 end: phase.end.as_u64(),
                 trading_day: phase.trading_day,
             };
             ensure!(session.start < session.end, "empty continuous phase");
-            segments.push(TradingSegment { session, offset: duration });
+            let opening_auction = index.checked_sub(1)
+                .and_then(|previous| sessions.get(previous))
+                .is_some_and(|previous| previous.phase == TradingPhase::AuctionMatching
+                    && previous.end == phase.start
+                    && previous.trading_day == phase.trading_day);
+            segments.push(TradingSegment { session, offset: duration, opening_auction });
             duration = duration.checked_add(session.end - session.start)
                 .context("CTP trading day duration overflows")?;
         }
@@ -130,6 +136,10 @@ impl TradingDay {
         self.segments
             .windows(2)
             .any(|pair| pair[0].session == previous && pair[1].session == current)
+    }
+
+    pub fn has_opening_auction(&self, session: Session) -> bool {
+        self.segments.iter().any(|segment| segment.session == session && segment.opening_auction)
     }
 
     pub fn is_first(&self, session: Session) -> bool {

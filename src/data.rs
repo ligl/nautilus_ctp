@@ -2303,6 +2303,35 @@ mod tests {
         assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(3)));
     }
 
+    #[rstest]
+    #[case(0, true)]
+    #[case(5, false)]
+    fn missing_later_matching_snapshot_does_not_allocate_positive_volume_to_continuous_open(
+        #[case] increment: i32,
+        #[case] allocated: bool,
+    ) {
+        use trade_snapshots::Activity;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut source = TestBarObservations::default();
+        let before = trade_snapshot("20261008", "20261009", "23:00:00", 100, 100);
+        let snapshot = TimedSnapshot::new(&before, instrument.id).unwrap();
+        source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
+        let after = trade_snapshot("20261009", "20261009", "09:00:00", 100 + increment, 101);
+        let snapshot = TimedSnapshot::new(&after, instrument.id).unwrap();
+        let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
+        if allocated {
+            assert!(matches!(observation.activity, Activity::NoTrade));
+        } else {
+            assert!(matches!(observation.activity, Activity::Unallocated { quantity: 5, .. }));
+        }
+        let next = trade_snapshot("20261009", "20261009", "09:00:01", 101 + increment, 102);
+        let snapshot = TimedSnapshot::new(&next, instrument.id).unwrap();
+        let observation = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap().unwrap();
+        assert!(matches!(observation.activity, Activity::Trade { quantity: 1, .. }));
+    }
+
     #[test]
     fn first_auction_frame_alone_is_not_a_verified_trade() {
         let calendar = test_calendar();
@@ -2724,6 +2753,45 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn zero_volume_does_not_create_a_reference_or_reprice_a_zero_bar() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut source = TestBarObservations::default();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let row = |time: &str, volume: i32, price: i32| {
+            trade_snapshot("20261008", "20261008", time, volume, price)
+        };
+        for frame in [
+            row("08:59:00", 0, 80),
+            row("09:00:00", 0, 80),
+            row("09:00:59", 0, 80),
+            row("09:01:00", 1, 100),
+            row("09:01:59", 1, 150),
+            row("09:02:00", 1, 150),
+            row("09:02:59", 1, 150),
+        ] {
+            let snapshot = TimedSnapshot::new(&frame, instrument.id).unwrap();
+            if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
+                bars.ingest_on_day(observation, source.plan().unwrap());
+            }
+            if frame.update_time == "09:00:59" {
+                assert!(bars.deadline().is_none());
+            }
+        }
+        let now = row("09:03:02", 1, 150).received;
+        let traded = bars.close(now, &instrument).unwrap().unwrap();
+        let empty = bars.close(now, &instrument).unwrap().unwrap();
+        assert_eq!(traded.ts_event, row("09:02:00", 0, 0).received);
+        assert_eq!(traded.volume, Quantity::from(1));
+        assert_eq!(empty.ts_event, row("09:03:00", 0, 0).received);
+        assert_eq!(empty.volume.as_decimal(), Decimal::ZERO);
+        assert_eq!([empty.open, empty.high, empty.low, empty.close], [Price::from("100"); 4]);
+        assert!(bars.deadline().is_none());
+    }
+
+    #[test]
     fn calendar_bars_distinguish_confirmed_empty_minutes_from_snapshot_gaps() {
         let calendar = test_calendar();
         let calendar = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -3086,6 +3154,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 if timestamp == captured_minute {
                     series[0]
                         .ingest_planned(captured, &plan, exchange, &product, &instrument)
+                        .unwrap();
+                    // A synthetically changed LastPrice with unchanged volume
+                    // cannot replace a verified range around the actual trade.
+                    series[0]
+                        .ingest_planned(
+                            Observation {
+                                day_extrema: Some((price(high + 1), price(high + 5))),
+                                ..captured
+                            },
+                            &plan, exchange, &product, &instrument,
+                        )
                         .unwrap();
                 }
             }

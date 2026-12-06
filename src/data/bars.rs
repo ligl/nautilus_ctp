@@ -367,6 +367,13 @@ impl BarSeries {
         }
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
+            // The producer checks the raw LastPrice. A zero-delta snapshot
+            // cannot replace this consumer's independently observed trade
+            // reference or establish a new daily price range around a
+            // different, unobserved price.
+            && self.reference.is_some_and(|(day, price)| {
+                day == session.trading_day && low <= price && price <= high
+            })
             && let Some(window) = self.windows.get_mut(&end)
             && window.volume > 0
         {
