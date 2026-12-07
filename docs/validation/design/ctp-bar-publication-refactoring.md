@@ -425,3 +425,28 @@ preserves input SHA256, HEAD, rustc, per-run logs, CSV and comparisons;
 zero/hybrid mismatches are experimental evidence, while default must
 match all 50. The original local captures and actual completed instrument
 query are prerequisites. No native comparison results are claimed yet.
+
+## 22. P4.3 first native production replay result (2026-12-07)
+
+User-reported completed run, instrument query:
+`target/test-environment-state/simnow/run-1795876578845917616-25/events.jsonl`.
+Fixed oracle, same three original slices:
+
+| Policy | Ordinary | Opening | Closing | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Default 2000/2000ms | 44/44 | 3/4 | 2/2 | 49/50 |
+| Zero 0/0ms | 40/44 | 0/4 | 0/2 | 40/50 |
+| Hybrid 400/1000ms | 44/44 | 3/4 | 2/2 | 49/50 |
+
+All nine runs produced comparison results. No default or hybrid policy
+passes the full fixed oracle. Ordinary and closing results reproduce the
+prior research for those slices; opening requires separate investigation.
+The summary alone does not identify the failing row or establish that the
+default and hybrid failures are identical. Before changing aggregation or
+budgets, inspect the opening comparison CSV, replay warnings and per-series
+quantity diagnostics. The older ignored fixture path directly projects
+observations; production replay additionally exercises live source-age
+checks and runtime admission. Compare these paths and original opening
+counter/auction facts if the difference points there. No causality is
+asserted without the original local data. No production code or budget
+changed. Full original evidence files and hashes not yet inspected.
