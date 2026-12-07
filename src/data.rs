@@ -5622,6 +5622,68 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[0].1.deadline().is_none());
     }
 
+    #[rstest]
+    #[case::unchanged(Some(1000), 1, Some(1000), 1, false, true)]
+    #[case::unknown_amount(None, 1, Some(1000), 1, false, false)]
+    #[case::changed_off_session(Some(2000), 2, Some(2000), 2, false, false)]
+    #[case::changed_reopen(Some(1000), 1, Some(2000), 2, false, false)]
+    #[case::interrupted(Some(1000), 1, Some(1000), 1, true, false)]
+    fn off_session_zero_chain_preserves_reopen_prefix(
+        #[case] off_amount: Option<i32>,
+        #[case] off_volume: i32,
+        #[case] reopen_amount: Option<i32>,
+        #[case] reopen_volume: i32,
+        #[case] interrupt: bool,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, millis: i32, volume: i32, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.update_millis = millis;
+            frame.turnover = amount.map(Decimal::from);
+            frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+            frame
+        };
+        for frame in [
+            row("10:13:59", 0, 0, Some(0)),
+            row("10:14:00", 0, 0, Some(0)),
+            row("10:14:15", 0, 1, Some(1000)),
+            row("10:14:58", 500, 1, Some(1000)),
+            row("10:15:00", 500, off_volume, off_amount),
+            row("10:16:00", 0, off_volume, off_amount),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+            // Retire the previous window at its actual cutoff, before
+            // advancing through the recess.
+            if frame.update_time == "10:15:00" {
+                let cutoff = row("10:15:02", 0, 0, None).received;
+                let _ = series[0].1.close(cutoff, &instrument).unwrap();
+            }
+        }
+        if interrupt {
+            source.disconnected();
+            series[0].1.interrupt();
+        }
+        for frame in [
+            row("10:30:00", 500, reopen_volume, reopen_amount),
+            row("10:30:02", 500, reopen_volume + 1, reopen_amount.map(|amount| amount + 1000)),
+            row("10:30:59", 0, reopen_volume + 1, reopen_amount.map(|amount| amount + 1000)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let end = row("10:31:00", 0, 0, None).received;
+        let cutoff = row("10:31:02", 0, 0, None).received;
+        let bar = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume)),
+            publish.then_some((end, Quantity::from(1))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
     #[test]
     fn recorded_bar_replay_does_not_claim_an_unobserved_subscription_prefix() {
         let calendar = test_calendar();

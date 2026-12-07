@@ -33,9 +33,10 @@ pub(super) struct Observation {
     pub day_extrema: Option<(Price, Price)>,
 }
 
-/// Direct same-business-day counter interval. A NoTrade interval is included
+/// Same-business-day counter interval. A NoTrade interval is included
 /// only if its turnover difference is also known zero; it may cross planned
-/// recesses between continuous phases. A same-phase positive Trade interval
+/// recesses between continuous phases via an uninterrupted chain of zero
+/// counter differences. Positive intervals always require direct endpoints. A same-phase positive Trade interval
 /// retains its origin so each consumer can check its own window attribution.
 /// Beyond MAX_SNAPSHOT_GAP a planned positive interval is emitted only
 /// for a single lot whose amount equals LastPrice times the multiplier.
@@ -193,10 +194,21 @@ pub(super) fn auction_trade(
     (turnover_delta == Some(amount)).then_some(AuctionTrade { price, quantity })
 }
 
+// A carried zero-counter proof may join only adjacent continuous phases
+// of the same business day, without an intervening opening auction.
+fn plan_zero_recess_bridge(plan: Option<&TradingDay>, last: LocatedSample, session: Session) -> bool {
+    !last.auction && last.session.trading_day == session.trading_day
+        && plan.is_some_and(|plan| plan.adjacent(last.session, session)
+            && !plan.has_opening_auction(session))
+}
+
 /// Bar-specific phase and attribution state. Does not own cumulative counters.
 #[derive(Default)]
 pub(super) struct BarObservations {
     last: Option<LocatedSample>,
+    // Right endpoint of a directly evidenced zero-counter chain from
+    // last through off-session snapshots. This is NOT a located sample.
+    off_session_zero: Option<UnixNanos>,
     plan: Option<(Date, TradingDay)>,
 }
 
@@ -212,6 +224,7 @@ struct LocatedSample {
 impl BarObservations {
     pub(super) fn interrupt(&mut self) {
         self.last = None;
+        self.off_session_zero = None;
     }
 
     pub(super) fn plan(&self) -> Option<&TradingDay> {
@@ -227,8 +240,12 @@ impl BarObservations {
         calendar: &ExchangeCalendar,
         product: &str,
     ) -> Result<Option<Observation>> {
-        let Some(phase) = observed.phase else { return Ok(None) };
+        let Some(phase) = observed.phase else {
+            self.extend_off_session_zero(observed);
+            return Ok(None);
+        };
         if !phase.is_continuous() && phase.phase != TradingPhase::AuctionMatching {
+            self.off_session_zero = None;
             return Ok(None);
         }
         let day = phase.trading_day;
@@ -239,6 +256,40 @@ impl BarObservations {
             .and_then(|plan| plan.session_for_phase(&phase))
             .context("CTP bar cannot locate the planned trading phase")?;
         Ok(self.ingest_located(snapshot, observed, auction_trade, instrument, session, auction))
+    }
+
+    // Preserve the actual located left endpoint while independently
+    // verifying every intervening non-trading counter interval. A missing,
+    // nonzero or discontinuous counter breaks this proof; it cannot be
+    // repaired by subsequent unchanged snapshots.
+    fn extend_off_session_zero(&mut self, observed: CounterObservation) {
+        let previous_endpoint = self.off_session_zero.take();
+        let (Some(last), Some(current), CounterChange::Delta(delta)) =
+            (self.last, observed.current, observed.change)
+        else { return; };
+        if last.auction
+            || current.phase.is_some()
+            || current.trading_day != last.session.trading_day
+            || delta.previous.trading_day != last.session.trading_day
+            || delta.previous.ts_event != previous_endpoint.unwrap_or(last.timestamp)
+            || delta.quantity != 0
+            || delta.turnover != Some(Decimal::ZERO)
+            || delta.previous.ts_event > current.ts_event
+            || current.ts_event.as_u64() <= last.session.end
+        {
+            return;
+        }
+        // The first skipped endpoint must follow the actual continuous
+        // phase. Later endpoints may be outside the trading schedule.
+        if previous_endpoint.is_none()
+            && !delta.previous.phase.is_some_and(|phase| {
+                phase.is_continuous() && phase.start.as_u64() == last.session.start
+                    && phase.end.as_u64() == last.session.end
+            })
+        {
+            return;
+        }
+        self.off_session_zero = Some(current.ts_event);
     }
 
     pub(super) fn ingest_located(
@@ -262,6 +313,7 @@ impl BarObservations {
             return None;
         }
         let last = self.last;
+        let off_session_zero = self.off_session_zero.take();
         if auction {
             let prior = last.filter(|last| last.session == session && last.auction);
             let positive_or_unknown = match observed.change {
@@ -323,7 +375,10 @@ impl BarObservations {
         // endpoint. Match it once; a located frame alone is not a baseline.
         let direct = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
-                if last.timestamp == delta.previous.ts_event
+                if (last.timestamp == delta.previous.ts_event
+                    || (plan_zero_recess_bridge(self.plan(), last, session)
+                        && off_session_zero == Some(delta.previous.ts_event)
+                        && delta.quantity == 0 && delta.turnover == Some(Decimal::ZERO)))
                     && last.session.trading_day == delta.previous.trading_day =>
             {
                 Some((last, delta))
