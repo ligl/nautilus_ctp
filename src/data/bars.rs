@@ -19,8 +19,10 @@ use super::{
     observation::{CounterChange, CounterObservation},
     periods::{CalendarPeriod, CalendarWindow},
     sessions::{SECOND, Session, TradingDay, Window},
-    trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
+    trade_snapshots::{Activity, CLOSE_DELAY, Observation},
 };
+#[cfg(test)]
+use super::trade_snapshots::LEGACY_FIXTURE_MAX_SNAPSHOT_GAP;
 
 // Transitional cross-phase edge check, independent of publication.
 // Legacy unplanned fixtures also retain their original tail contract.
@@ -540,12 +542,12 @@ impl BarSeries {
             if zero_bridge || prior.session == session {
                 return false;
             }
-            if elapsed - prior.elapsed > MAX_SNAPSHOT_GAP {
-                return true;
-            }
-            // Without direct no-trade evidence, compressed trading time removes planned recesses, not missing
-            // observations at their edges. Require both phase endpoints and
-            // equality of the planned coordinates at the join (no skipped phase).
+            // Without direct no-trade evidence, compressed trading time
+            // removes planned recesses, not missing observations at their
+            // edges. Require both phase endpoints and equality of the planned
+            // coordinates at the join (no skipped phase). These conditions
+            // already bound the compressed gap to less than two seconds;
+            // a separate elapsed-time limit is redundant.
             let prior_end = prior.elapsed.checked_add(prior.session.end - prior.timestamp);
             let next_start = elapsed.checked_sub(timestamp - session.start);
             prior.timestamp < prior.session.end.saturating_sub(MAX_PHASE_EDGE_DISTANCE)
@@ -689,7 +691,7 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        self.close_with_tail_budget(now, now, instrument, MAX_SNAPSHOT_GAP)
+        self.close_with_tail_budget(now, now, instrument, LEGACY_FIXTURE_MAX_SNAPSHOT_GAP)
     }
 
     fn close_with_tail_budget(

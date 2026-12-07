@@ -21,7 +21,9 @@ use super::{
 };
 
 pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
-pub(super) const MAX_SNAPSHOT_GAP: u64 = MINUTE;
+// Historical, non-calendar fixtures only. This is not a native feed rule.
+#[cfg(test)]
+pub(super) const LEGACY_FIXTURE_MAX_SNAPSHOT_GAP: u64 = MINUTE;
 
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
@@ -393,8 +395,16 @@ impl BarObservations {
                         // A trusted same-phase cumulative delta is a source
                         // fact regardless of silence duration. Turnover is
                         // independently optional; do not invent fill prices.
-                        // Keep the isolated non-calendar fixture contract.
-                        plan.is_some() || timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
+                        if plan.is_some() {
+                            true
+                        } else {
+                            // Only the historical non-calendar fixtures lack
+                            // a plan; retain their original regression oracle.
+                            #[cfg(test)]
+                            { timestamp.saturating_sub(prior) <= LEGACY_FIXTURE_MAX_SNAPSHOT_GAP }
+                            #[cfg(not(test))]
+                            { false }
+                        }
                     }
                 } else {
                     // Within one business day the unchanged trusted
@@ -408,8 +418,14 @@ impl BarObservations {
                     || plan.is_some_and(|plan| {
                         !last.auction
                             && plan.adjacent(last.session, session)
-                            && prior >= last.session.end.saturating_sub(MAX_SNAPSHOT_GAP)
                             && timestamp < session.start + SECOND
+                            // A positive increment requires the exact left
+                            // close and no intervening matching auction
+                            // (otherwise handled as Unallocated above).
+                            // A zero quantity with unknown amount is only a
+                            // current endpoint, not proof across the recess;
+                            // window-specific coverage is checked by BarSeries.
+                            && (delta.quantity == 0 || prior == last.session.end)
                     })
                 };
                 continuous.then_some(delta.quantity)

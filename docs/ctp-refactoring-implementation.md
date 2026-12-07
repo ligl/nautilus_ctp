@@ -12,6 +12,8 @@
 
 **当前覆盖性裁定（2026-12-07，源时钟与运行时钟）：** 删除 MAX_FUTURE_SKEW 公共准入门槛；取代上述暂定 2s 及未来偏差中断语义。保留源序水位与合约/日历域验证、原始时间字段、已证实的域错误中断。源序水位不是源真实性证明；运行时钟正确性是实时 Bar 定时前提，Bar 收线截止、FIFO 屏障和不可重开不变。见 [§32](validation/design/ctp-bar-publication-refactoring.md#32-source-order-and-runtime-clock-are-independent).
 
+**当前覆盖性裁定（2026-12-07，Bar 跨阶段覆盖）：** 删除生产路径 MAX_SNAPSHOT_GAP 60s。压缩交易时间的端点衔接约束已经蕴含小于 2s 的差值；跨阶段正差仍须确切左收盘及既有竞价/相邻规则。零量差但金额未知在相邻阶段开盘可提供当前端点，不能证明跨休市父窗覆盖。旧非日历测试的 60s oracle 独立命名并仅测试编译。1s 端点 profile、Bar 收线及不可重开规则不在本次修改范围内。见 [§33](validation/design/ctp-bar-publication-refactoring.md#33-remove-the-production-snapshot-gap-budget)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

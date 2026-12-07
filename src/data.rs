@@ -6096,6 +6096,53 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[0].1.deadline().is_none());
     }
 
+    #[test]
+    fn unknown_amount_at_reopen_is_not_recess_coverage_but_can_start_a_new_window() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("30", "30-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume, price, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+            frame.turnover = amount.map(Decimal::from);
+            frame
+        };
+        for frame in [
+            row("09:59:59", 0, 100, Some(0)),
+            row("10:00:00", 1, 100, Some(1000)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let cutoff = row("10:01:02", 0, 0, None).received;
+        assert_eq!(series[0].1.close(cutoff, &instrument).unwrap().unwrap().volume, Quantity::from(1));
+
+        // The last observed left-phase endpoint is five minutes before
+        // close, and the reopening quantity is unchanged but amount absent.
+        // There is no full recess proof. The 30m parent must be invalidated,
+        // but the fresh 1m window has an observed opening endpoint.
+        for frame in [
+            row("10:10:00", 1, 100, Some(1000)),
+            row("10:30:00", 1, 100, None),
+            row("10:30:30", 2, 105, Some(2050)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        assert!(series[1].1.deadline().is_none());
+        let cutoff = row("10:31:02", 0, 0, None).received;
+        let minute = series[0].1.close(cutoff, &instrument).unwrap().unwrap();
+        assert_eq!(minute.ts_event, row("10:31:00", 0, 0, None).received);
+        assert_eq!(minute.volume, Quantity::from(1));
+        assert_eq!(minute.open, Price::from("105"));
+        assert_eq!(minute.close, Price::from("105"));
+        let tail = row("10:44:59", 2, 105, Some(2050));
+        ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+        assert!(series[1].1.close(row("10:45:02", 0, 0, None).received, &instrument).unwrap().is_none());
+    }
+
     #[rstest]
     #[case::timely(0, 0, true)]
     #[case::timely_after_positive_boundary_budget(1500, 0, true)]

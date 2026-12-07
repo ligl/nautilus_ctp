@@ -856,3 +856,52 @@ conflict is rejected both within and beyond the former 2s bound, then
 recovery and stale-coordinate suppression remain. No Bar policy,
 Core, SDK, public API or calendar changes in this slice. Re-run local
 Rust tests and fixed native Bar oracle.
+
+## 33. Remove the production snapshot-gap budget
+
+User reported 083aae7 cargo test --locked passing and the unchanged
+native Bar oracle (default/hybrid 50/50, zero 40/50).
+The previous MAX_SNAPSHOT_GAP=60s was shared by two production
+cross-phase checks and two isolated historical non-calendar fixture
+checks. Same-phase production projection already ignores silence
+duration; actual interruption remains explicit.
+
+BarSeries: when the spanning window is not covered by direct trusted
+zero evidence and moves to another phase, the existing checks require
+the prior observation no more than 1s before the prior phase end,
+the current observation strictly less than 1s after the current phase
+start, and equality of compressed trading coordinates at the join.
+Consequently elapsed - prior.elapsed is the sum of those two distances,
+strictly below 2s whenever those checks pass. The 60s check cannot
+exclude any otherwise admissible transition; remove it. Do not remove
+or endorse the provisional 1s phase-edge profile in this step.
+
+BarObservations: preserve same-phase quantity sampling, exact
+left-close requirement for a positive cross-phase increment,
+Unallocated for a missing close or intervening matching auction,
+adjacent-plan and existing right opening coordinate requirement.
+The arbitrary prior-tail 60s test cannot establish attribution.
+For a zero quantity with unknown amount, an observed first-second
+coordinate in an adjacent phase is a valid current endpoint but not
+a trusted zero-quantity-and-amount bridge. A spanning parent still
+needs independent phase-edge/coordinate proof; a separately starting
+window need not inherit the unobserved left tail. Remove the 60s
+condition rather than transferring it to a smaller elapsed threshold.
+Known zero quantity and amount direct-bridge policy is unchanged.
+No new synthetic trades or bars, no changed auction policy.
+
+The historical non-calendar fixture oracle retains 60s under
+LEGACY_FIXTURE_MAX_SNAPSHOT_GAP, compiled only under cfg(test).
+Do not interpret the old silent-gap and tail fixtures as native
+market rules. No production path uses that constant. Existing
+historical assertions are not changed. Further fixture migration is
+separate from the production correction.
+
+Regression: prior tail 5 minutes before recess, unchanged quantity
+but missing amount at next phase open, then a valid positive
+same-phase increment. The 30m spanning window must be invalidated,
+but the new 1m window publishes only its own 1 contract. Existing
+exact-close, unresolved positive gap, known-zero bridge, actual
+interruption and sparse parent regressions remain intact. No change
+to default/hybrid/zero publication budgets or Calendar, SDK/Core
+or public API. Local compilation and fixed native replay required.
