@@ -36,3 +36,38 @@ bash validation-probes/run-data-validation.sh \
 ## 关闭条件
 
 各验收项须具备明确领域契约、独立期望值、可复核输入/输出、可追溯代码版本、异常反例及实际执行证据。未得到证据的能力维持待验，不因现有局部测试通过而扩大生产支持范围。性能基线必须区分 source clock、receipt clock、monotonic service time、queue wait、publication latency，不能将虚拟时间或跨时钟偏差当作测量结果。Trader/Execution 后续工作待用户另行决定。
+
+
+## 第一轮实测基线（用户报告，3888aed）
+
+证据目录 target/validation/data-validation.WI4IyT：12 项实际执行 exit=0，四项 DEFERRED（live-md-core、native-multi-product-periods、native-faults-and-latency、storage-roundtrip）。原生固定 1m 对账 Default/Hybrid 50/50、Zero 40/50。以下取 round 1–3 各指标的中位数（不合并原始延迟样本），max 为正式三轮最大值：
+
+| Profile | frames/s | P50 ns | P95 ns | P99 ns | max ns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| raw | 687868 | 1297 | 1360 | 2751 | 13681 |
+| quote-book-trade | 193232 | 5051 | 5158 | 7150 | 34262 |
+| bars-5-periods | 492925 | 1853 | 1914 | 3576 | 14743 |
+| all-projections | 155669 | 6235 | 6587 | 9625 | 30581 |
+
+全投影吞吐范围 146960–155706 frames/s；第二轮 P95/P99 11947/14286ns，显示短轮次尾延迟波动。四种负载输出断言均通过。每轮仅 3600 帧，非持续负载或 SDK/Core 延迟；Raw profile 并非无校验空路径；不同组合差值不等于单一投影成本。尚未收到 environment.txt 和 SHA256SUMS，不声称独立验证机器配置或证据完整性。
+
+Calendar 比较（direct/binary，ns/query，sequential/random/alternating products）：
+
+| 规模 | 编译 ms | sequential | random | alternating |
+| --- | ---: | --- | --- | --- |
+| 1y/20 | 1.058 | 60/92 | 59/85 | 69/96 |
+| 5y/50 | 4.913 | 48/89 | 61/114 | 74/175 |
+| 10y/100 | 16.277 | 47/95 | 65/142 | 85/249 |
+| 30y/100 | 51.741 | 47/108 | 73/214 | 126/426 |
+
+查询结果已逐项对比独立预验证二分索引，现有 direct 查询在本机样本上全部更快，保留结构，不做猜测式优化。D10 共享投影与 Calendar 初步基线通过；内存、分配、长时、多合约、原生队列及 Core 延迟仍待验证。
+
+## 第二轮：六种行情类型的生产 Replay 消费
+
+新增独立 market-replay all-projections 子命令，沿用锁定 Nautilus BacktestEngine、CtpReplayDriver、CtpReplayDataClient、DataEngine、真实 DataActor 订阅接口与 Cache；不连接原生 Trader/MD。设置 Core book-derived quotes 为 false，避免把合成报价混入 Adapter QuoteTick oracle，启用 sequence validation；由 delta subscription 管理 Cache book，depth 独立消费。六帧固定输入：空撮合基线、四次单手正差、最后零差；正常五档、单边、正量非法价格 sentinel、恢复、无变化。source/receipt 相差100ms。独立期望 raw=6、quote=4、trade=4、depth=5、delta batches=4、5m bar=1/4手；验证完整 raw 字段、quote/trade/深度字段和时间、delta reset/F_LAST、独立 L2 重建及 managed Cache book top、LAST 与 Bar、诊断。坏盘口不应影响正量 TradeTick 与 Bar。实际 Rust/probe 执行待本地验证；若失败须分析真实 Core 或 Adapter 契约，不能放宽 oracle 以迁就结果。此场景仍是合成而非原生 Live 验收。
+
+```bash
+cargo run --locked --manifest-path validation-probes/market-replay/Cargo.toml -- all-projections
+```
+
+集中脚本新增该命令。保持原固定 Bar replay 的入口及行为不变。本轮只加探针与文档，不修改生产算法。

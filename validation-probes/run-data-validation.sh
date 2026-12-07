@@ -51,6 +51,7 @@ run data-unit cargo test --locked --lib 'data::'
 run calendar-unit cargo test --locked --no-default-features --test calendar
 run data-core-consumers cargo run --locked --manifest-path "$semantic" --bin market-consumers -- "$out/market-consumers.json"
 run production-replay-synthetic cargo run --locked --manifest-path "$replay"
+run production-replay-all-projections cargo run --locked --manifest-path "$replay" -- all-projections
 for probe in validation-probes/test-compare-joinquant-wh6.py validation-probes/test-research-native-boundary-latency.py validation-probes/test-research-native-close-policies.py validation-probes/test-research-native-clock-offsets.py validation-probes/test-research-joinquant-boundaries.py; do
     run "$(basename "$probe" .py)" python3 "$probe"
 done

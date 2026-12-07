@@ -5,6 +5,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 mod recorded;
+mod all_projections;
 
 use anyhow::{Result, ensure};
 use nautilus_backtest::{config::{BacktestEngineConfig, SimulatedVenueConfig}, engine::BacktestEngine};
@@ -205,9 +206,9 @@ fn run(
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        synthetic()
-    } else {
-        recorded::run(&args)
+    match args.as_slice() {
+        [] => synthetic(),
+        [mode] if mode == "all-projections" => all_projections::run(),
+        _ => recorded::run(&args),
     }
 }
