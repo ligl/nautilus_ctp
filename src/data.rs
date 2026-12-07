@@ -775,14 +775,16 @@ impl DataClient for CtpDataClient {
     }
 }
 
-struct ActiveMarket<'a> {
+// Admission ordering is supplied by the runtime: native callbacks use a
+// monotonic Instant; a historical driver can use a deterministic event ordinal.
+struct ActiveMarket<'a, Admission = std::time::Instant> {
     calendar: Option<&'a ExchangeCalendar>,
     market_data_mode: CtpMarketDataMode,
     instrument: FuturesContract,
     product: String,
     raw_type: DataType,
     desired: Subscriptions,
-    admitted_after: BTreeMap<u64, std::time::Instant>,
+    admitted_after: BTreeMap<u64, Admission>,
     last_quote: Option<QuoteTick>,
     observation: MarketObservationState,
     streams: MarketStreams,
@@ -793,7 +795,7 @@ struct ActiveMarket<'a> {
     calendar_ready: FrontStatus,
 }
 
-impl<'a> ActiveMarket<'a> {
+impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
     fn new(
         instrument: FuturesContract,
         front_status: &FrontStatus,
@@ -827,7 +829,7 @@ impl<'a> ActiveMarket<'a> {
         }
     }
 
-    fn configure(&mut self, desired: Subscriptions, adopted_at: std::time::Instant) {
+    fn configure(&mut self, desired: Subscriptions, adopted_at: Admission) {
         let current: std::collections::BTreeSet<_> = desired.consumer_instances().collect();
         self.admitted_after.retain(|instance, _| current.contains(instance));
         for instance in current {
@@ -891,6 +893,28 @@ impl<'a> ActiveMarket<'a> {
             .values()
             .filter_map(|(_, series)| series.deadline())
             .min()
+    }
+
+    // The runtime chooses the eligible deadline horizon and publication time.
+    // Both modes use the same BarSeries finalization and failure handling.
+    fn close_due(
+        &mut self,
+        cutoff: UnixNanos,
+        now: UnixNanos,
+        mut publish: impl FnMut(Data) -> Result<bool>,
+    ) -> Result<bool> {
+        for (_, bars) in self.streams.bars.values_mut() {
+            match bars.close_at(cutoff, now, &self.instrument) {
+                Ok(Some(bar)) => {
+                    if !publish(bar.into())? {
+                        return Ok(false);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("Skipped invalid CTP bar: {error:#}"),
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1059,14 +1083,8 @@ async fn run_md_session(
                 session.ensure_valid()?;
                 let now = get_atomic_clock_realtime().get_time_ns();
                 for market in markets.values_mut() {
-                    for (_, bars) in market.streams.bars.values_mut() {
-                        match bars.close_at(cutoff, now, &market.instrument) {
-                            Ok(Some(bar)) => if !egress.publish(bar.into())? {
-                                return Ok(());
-                            },
-                            Ok(None) => {}
-                            Err(error) => log::warn!("Skipped invalid CTP bar: {error:#}"),
-                        }
+                    if !market.close_due(cutoff, now, |data| egress.publish(data))? {
+                        return Ok(());
                     }
                 }
             }
@@ -1107,20 +1125,32 @@ async fn run_md_session(
 impl ActiveMarket<'_> {
     fn process(
         &mut self,
-        mut input: RawMarketData,
+        input: RawMarketData,
         egress: &mut Egress,
     ) -> Result<bool> {
         let received_at = input.received_at;
-        // A callback already being copied at adoption must not become a new
+        if received_at.elapsed() > MAX_CALLBACK_QUEUE_AGE {
+            anyhow::bail!("CTP callback processing fell behind for {}", self.instrument.id);
+        }
+        self.process_frame(input, received_at, |data| egress.publish(data))
+    }
+}
+
+impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
+    // The caller owns callback admission order, runtime queue latency and the
+    // publication boundary. Market observations and projections are shared.
+    fn process_frame(
+        &mut self,
+        mut input: RawMarketData,
+        received_at: Admission,
+        mut publish: impl FnMut(Data) -> Result<bool>,
+    ) -> Result<bool> {
+        // A frame already being copied at adoption must not become a new
         // consumer's first frame merely because it enters the FIFO later.
         let admitted = |instance: Option<u64>| instance.is_some_and(|id| {
             self.admitted_after.get(&id).is_some_and(|boundary| received_at > *boundary)
         });
         let instrument = &self.instrument;
-        let queue_age = received_at.elapsed();
-        if queue_age > MAX_CALLBACK_QUEUE_AGE {
-            anyhow::bail!("CTP callback processing fell behind for {}", instrument.id);
-        }
         let publish_raw = admitted(self.desired.raw_market_data);
         let needs_book = admitted(self.desired.quotes)
             || admitted(self.desired.book_depth.map(|book| book.instance))
@@ -1143,7 +1173,7 @@ impl ActiveMarket<'_> {
             let timestamp = timed.as_ref().ok().map(|snapshot| snapshot.timestamp);
             let custom = input.into_tick(instrument.id, timestamp);
             let event = CustomData::new(Arc::new(custom), self.raw_type.clone());
-            if !egress.publish(Data::Custom(event))? {
+            if !publish(Data::Custom(event))? {
                 return Ok(false);
             }
         }
@@ -1224,7 +1254,7 @@ impl ActiveMarket<'_> {
                     if admitted(self.desired.quotes) {
                         match book.quote(&snapshot, instrument) {
                             Ok(Some(quote)) if accept_quote(&mut self.last_quote, &quote) => {
-                                if !egress.publish(quote.into())? {
+                                if !publish(quote.into())? {
                                     return Ok(false);
                                 }
                             }
@@ -1236,7 +1266,7 @@ impl ActiveMarket<'_> {
                     if let Some(subscription) = self.desired.book_depth.filter(|book| admitted(Some(book.instance))) {
                         match book.depth(&snapshot, instrument, subscription.depth) {
                             Ok(book) if books.accept(&book) => {
-                                if !egress.publish(book.into())? {
+                                if !publish(book.into())? {
                                     return Ok(false);
                                 }
                             }
@@ -1251,7 +1281,7 @@ impl ActiveMarket<'_> {
                         match book.depth(&snapshot, instrument, subscription.depth) {
                             Ok(book) => {
                                 if let Some(deltas) = book_deltas.deltas(&book)
-                                    && !egress.publish(deltas.into())?
+                                    && !publish(deltas.into())?
                                 {
                                     return Ok(false);
                                 }
@@ -1282,7 +1312,7 @@ impl ActiveMarket<'_> {
             };
             match tick {
                 Ok(Some(tick)) => {
-                    if !egress.publish(tick.into())? {
+                    if !publish(tick.into())? {
                         return Ok(false);
                     }
                 }
