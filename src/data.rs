@@ -1232,11 +1232,11 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             log::debug!("Skipped CTP snapshot outside instrument lifetime for {}", instrument.id);
             return Ok(true);
         }
-        log::trace!("CTP_REPLAY_TRACE input instrument={} source={} receipt={} trading_day={} action_day={} volume={} turnover={:?} last={:?}",
+        log::debug!("CTP_REPLAY_TRACE input instrument={} source={} receipt={} trading_day={} action_day={} volume={} turnover={:?} last={:?}",
             instrument.id, snapshot.timestamp.as_u64(), raw.received.as_u64(), raw.trading_day,
             raw.action_day, raw.volume, raw.turnover, raw.last_price);
         if !allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received) {
-            log::trace!("CTP_REPLAY_TRACE reject source_age source={} receipt={} out_of_order={}",
+            log::debug!("CTP_REPLAY_TRACE reject source_age source={} receipt={} out_of_order={}",
                 snapshot.timestamp.as_u64(), raw.received.as_u64(),
                 self.observation.is_out_of_order(snapshot.timestamp));
             // Raw diagnostics were published above. An old live-source frame
@@ -1248,7 +1248,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             return Ok(true);
         }
         if !self.observation.accept_time(snapshot.timestamp, raw.received) {
-            log::trace!("CTP_REPLAY_TRACE reject source_time source={} receipt={}",
+            log::debug!("CTP_REPLAY_TRACE reject source_time source={} receipt={}",
                 snapshot.timestamp.as_u64(), raw.received.as_u64());
             log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
             return Ok(true);
@@ -1277,7 +1277,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 None
             }
         };
-        log::trace!("CTP_REPLAY_TRACE counter source={} observation={observed:?}", snapshot.timestamp.as_u64());
+        log::debug!("CTP_REPLAY_TRACE counter source={} observation={observed:?}", snapshot.timestamp.as_u64());
         if observed.is_none_or(|value| value.current.is_none()) {
             bar_observations.interrupt();
             for (_, series) in bars.values_mut() {
@@ -1290,7 +1290,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         } else {
             None
         };
-        log::trace!("CTP_REPLAY_TRACE auction source={} matched={:?}",
+        log::debug!("CTP_REPLAY_TRACE auction source={} matched={:?}",
             snapshot.timestamp.as_u64(), auction.map(|trade| (trade.quantity, trade.price)));
         let fresh = self.ready.is_some() && self.market_data_mode == CtpMarketDataMode::Live
             && source_is_fresh(snapshot.timestamp, raw.received);
@@ -1377,7 +1377,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             let product = self.product.as_str();
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
-                    log::trace!("CTP_REPLAY_TRACE projection source={} located={} auction_quantity={:?}",
+                    log::debug!("CTP_REPLAY_TRACE projection source={} located={} auction_quantity={:?}",
                         snapshot.timestamp.as_u64(), observation.is_some(),
                         observation.and_then(|value| value.opening_auction).map(|trade| trade.quantity));
                     let mut covered = observation.is_some();

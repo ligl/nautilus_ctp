@@ -496,3 +496,16 @@ Run only the original opening capture with default close policy and
 inspect the CTP_REPLAY_TRACE prefix before deciding any further change.
 Actual raw receipt/date fields are not available remotely. Local build
 and trace evidence remain prerequisites for root-cause closure.
+
+## 25. Release diagnostic level correction
+
+User reproduced the opening failure but no CTP_REPLAY_TRACE messages
+were emitted in the release probe. The pinned Nautilus workspace log
+dependency enables release_max_level_debug (upstream Cargo.toml), so
+trace macros are compiled out in release regardless of LoggerConfig.
+Move the eight temporary diagnostic markers to Debug and enable Debug
+with print_config in the opt-in probe. No change to aggregation, native
+inputs or budgets. These per-frame messages are temporary debugging
+instrumentation and should be removed after diagnosis. The source
+admission/auction cause remains unconfirmed until the actual messages
+or original source/receipt fields are inspected.

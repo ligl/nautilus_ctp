@@ -147,7 +147,7 @@ fn run(
     let mut config = BacktestEngineConfig::default();
     if std::env::var("CTP_REPLAY_TRACE").as_deref() == Ok("1") {
         config.logging = nautilus_common::logging::logger::LoggerConfig::from_spec(
-            "stdout=Trace;is_colored=false",
+            "stdout=Debug;is_colored=false;print_config",
         )?;
     }
     let mut engine = BacktestEngine::new(config)?;
