@@ -209,9 +209,11 @@ impl BarSeries {
             self.skip_opening_auction = true;
         }
         let mut observation = observation?;
-        if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
+        if !was_primed || (self.skip_opening_auction
+            && (observation.opening_prefix || observation.opening_auction.is_some())) {
             observation.activity = Activity::Rebase;
             observation.continuous_delta = None;
+            observation.opening_prefix = false;
             observation.opening_auction = None;
             observation.day_extrema = None;
         }
@@ -465,6 +467,7 @@ impl BarSeries {
             timestamp,
             activity,
             continuous_delta,
+            opening_prefix,
             mut opening_auction,
             day_extrema,
             received,
@@ -486,7 +489,7 @@ impl BarSeries {
         // contract. Only a window containing the open can own the auction
         // and the entire positive delta. Zero can establish a later prefix
         // without moving the auction volume forward.
-        let auction_prefix = planned && opening_auction.is_some()
+        let auction_prefix = planned && opening_prefix
             && matches!(activity, Activity::Trade { .. } | Activity::NoTrade);
         let unresolved_auction = auction_prefix && start > session.start
             && matches!(activity, Activity::Trade { .. });

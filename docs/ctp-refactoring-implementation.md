@@ -30,6 +30,8 @@
 
 **当前覆盖性裁定（2026-12-07，Bar 窗口起点）：** 首次订阅/断线恢复的 Rebase 仍使当前窗失效，不能以精确开盘或首秒内时间代替缺失前缀。其他无覆盖证据的新窗仅可使用计划映射的窗口起点（含既有半秒边界映射），同窗跨阶段无覆盖证据的端点兜底要求精确左右阶段坐标及压缩时间衔接；已验证连续、零差、竞价和正差桥保持。投影层剩余竞价/未知金额零差首秒规则独立待审。见 [§41](validation/design/ctp-bar-publication-refactoring.md#41-opening-coordinate-is-not-first-second-coverage)。
 
+**当前开盘前缀裁定（2026-12-07）：** 区分已证实首场开盘前缀与正竞价成交 carry-in；首场撮合累计量为零也可建立前缀，无须虚构零量竞价成交。直接后续可信正差由包含整个前缀的窗采样，跨窗正差不可分配；无矛盾零量差可证明后续静默，金额缺失不等于矛盾。计划投影剩余开盘首秒兜底改精确开盘，旧非日历测试 profile 保留；后续竞价正量归属不放宽。见 [§42](validation/design/ctp-bar-publication-refactoring.md#42-empty-auction-prefix-and-exact-opening-fallback)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

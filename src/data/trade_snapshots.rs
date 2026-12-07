@@ -32,6 +32,9 @@ pub(super) struct Observation {
     pub received: UnixNanos,
     pub activity: Activity,
     pub continuous_delta: Option<ContinuousDeltaEvidence>,
+    // The first business-day opening prefix can be established even
+    // when the verified matching quantity is zero.
+    pub opening_prefix: bool,
     pub opening_auction: Option<AuctionTrade>,
     pub day_extrema: Option<(Price, Price)>,
 }
@@ -315,8 +318,11 @@ impl BarObservations {
                 CounterChange::Baseline { .. } => observed.current.is_none_or(|sample| sample.volume > 0),
                 _ => true,
             };
-            let inconsistent_zero = matches!(observed.change, CounterChange::Delta(delta)
-                if delta.quantity == 0 && delta.turnover.is_none());
+            let inconsistent_zero = observed.current.is_some_and(|current|
+                current.volume == 0 && current.turnover_conflicted)
+                || matches!(observed.change, CounterChange::Delta(delta)
+                    if delta.quantity == 0 && (delta.previous.turnover_conflicted
+                        || observed.current.is_some_and(|current| current.turnover_conflicted)));
             let first = self.plan().is_some_and(|plan| plan.is_first(session));
             // A matching increment is not proof of the preceding cumulative
             // amount at the first auction of a business day. For later
@@ -328,8 +334,7 @@ impl BarObservations {
                 || missing_first_prefix
                 || unsupported_later_quantity
                 || (positive_or_unknown && matched.is_none())
-                || (prior.and_then(|sample| sample.opening_auction).is_some()
-                    && inconsistent_zero);
+                || (self.plan().is_some() && inconsistent_zero);
             let opening_auction = if !incomplete && first {
                 match (prior.and_then(|sample| sample.opening_auction), matched) {
                     (Some(left), Some(right)) if left.price == right.price => {
@@ -397,12 +402,16 @@ impl BarObservations {
         // fills; positive quantity does NOT identify the matching/continuous
         // split. A Bar containing the entire prefix can sample that quantity
         // at LastPrice without assigning it to a particular market phase.
-        // Unknown-amount zero retains the existing opening profile.
-        let auction_prefix = plan.is_some() && direct.is_some_and(|(last, delta)| {
-            last.session == session && last.auction && !last.auction_incomplete
-                && last.opening_auction.is_some()
-                && (delta.quantity > 0 || delta.turnover == Some(Decimal::ZERO))
-        });
+        // A first-day matching observation with zero cumulative volume
+        // establishes an empty opening prefix independently of carry-in.
+        // For zero deltas, missing amount is not a counter conflict.
+        let auction_prefix = plan.is_some_and(|plan| plan.is_first(session))
+            && direct.is_some_and(|(last, delta)| {
+                last.session == session && last.auction && !last.auction_incomplete
+                    && (last.opening_auction.is_some() || delta.previous.volume == 0)
+                    && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
+                        && observed.current.is_some_and(|current| !current.turnover_conflicted)))
+            });
         let unallocated = match direct {
             Some((last, delta))
                 if plan.is_some()
@@ -426,7 +435,16 @@ impl BarObservations {
                 let prior = last.timestamp.as_u64();
                 let continuous = if last.session == session {
                     if last.auction {
-                        auction_prefix || timestamp < session.start + SECOND
+                        // The legacy unplanned fixtures have their own
+                        // historical opening oracle. Planned fallback is
+                        // the exact open, not an arbitrary first second.
+                        auction_prefix || (if plan.is_some() {
+                            timestamp == session.start
+                                && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
+                                    && observed.current.is_some_and(|current| !current.turnover_conflicted)))
+                        } else {
+                            timestamp < session.start + SECOND
+                        })
                     } else {
                         // A trusted same-phase cumulative delta is a source
                         // fact regardless of silence duration. Turnover is
@@ -459,11 +477,12 @@ impl BarObservations {
                             // (otherwise handled as Unallocated above).
                             // Its right interval is checked by each Bar period,
                             // not by a fixed number of seconds after the open.
-                            // Unknown-amount zero retains the opening profile.
+                            // Without a qualified zero bridge, an exact
+                            // open can seed the independent fresh window.
                             && (if delta.quantity > 0 {
                                 prior == last.session.end
                             } else {
-                                timestamp < session.start + SECOND
+                                timestamp == session.start
                             })
                     })
                 };
@@ -500,7 +519,7 @@ impl BarObservations {
         })();
         let opening_auction = last
             .filter(|last| last.session == session && last.auction
-                && (auction_prefix || timestamp < session.start + SECOND))
+                && (auction_prefix || (plan.is_none() && timestamp < session.start + SECOND)))
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))
@@ -522,7 +541,8 @@ impl BarObservations {
             _ => None,
         };
         Some(Observation {
-            session, timestamp, received: row.received, activity, continuous_delta, day_extrema, opening_auction,
+            session, timestamp, received: row.received, activity, continuous_delta, day_extrema,
+            opening_prefix: auction_prefix, opening_auction,
         })
     }
 }

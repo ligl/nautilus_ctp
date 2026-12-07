@@ -2614,6 +2614,54 @@ mod tests {
     }
 
     #[rstest]
+    #[case::positive_in_first_minute("21:00:03", 0, 2, true)]
+    #[case::positive_in_next_minute("21:00:59", 500, 2, false)]
+    #[case::positive_after_first_minute("21:01:03", 0, 2, false)]
+    #[case::zero_after_first_minute("21:01:03", 0, 0, true)]
+    fn empty_first_auction_provides_prefix_without_synthetic_trades(
+        #[case] first: &str,
+        #[case] millis: i32,
+        #[case] volume: i32,
+        #[case] minute_publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("5", "5-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |time: &str, volume: i32, price: i32| {
+            let mut frame = trade_snapshot("20261008", "20261009", time, volume, price);
+            frame.turnover = None;
+            frame
+        };
+        for frame in [row("20:58:59", 0, 100), row("20:59:00", 0, 100)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let mut opening = row(first, volume, 105);
+        opening.update_millis = millis;
+        opening.received = snapshot_timestamp(snapshot_datetime(&opening).unwrap()).unwrap();
+        ingest_recorded_bar_frame(&mut source, &mut series, &opening, &instrument, exchange, "RB").unwrap();
+        let later = if first == "21:00:03" { "21:00:30" } else { "21:01:30" };
+        let next = row(later, volume + 1, 106);
+        ingest_recorded_bar_frame(&mut source, &mut series, &next, &instrument, exchange, "RB").unwrap();
+        let minute = series[0].1.close(row("21:02:02", 0, 0).received, &instrument).unwrap();
+        let minute_quantity: u64 = if volume == 0 { 1 } else { 3 };
+        assert_eq!(minute.map(|bar| (bar.volume, bar.open, bar.close)),
+            minute_publish.then_some((Quantity::from(minute_quantity),
+                Price::from(if volume == 0 { "106" } else { "105" }), Price::from("106"))));
+        assert_eq!(series[0].1.diagnostics().unallocated_quantity, if minute_publish { 0 } else { 2 });
+        let tail = row("21:04:59", volume + 1, 106);
+        ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+        let parent = series[1].1.close(row("21:05:02", 0, 0).received, &instrument).unwrap().unwrap();
+        assert_eq!((parent.volume, parent.open, parent.close),
+            (Quantity::from((volume + 1) as u64),
+                Price::from(if volume == 0 { "106" } else { "105" }), Price::from("106")));
+    }
+
+    #[rstest]
     #[case(0, true)]
     #[case(5, false)]
     fn later_auction_zero_or_positive_quantity_respects_unverified_bar_profile(
@@ -3086,7 +3134,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: (session.start + offset).into(),
             activity: Activity::Trade { price: Price::from("100"), quantity },
             continuous_delta: None,
-            opening_auction: None, day_extrema: None,
+            opening_prefix: false, opening_auction: None, day_extrema: None,
         };
         // Synthetic internal range test, not a claim about native i32 Volume.
         bar.ingest_on_day(observe(0, u64::MAX), &plan);
@@ -3119,7 +3167,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: (session.start + second * sessions::SECOND).into(),
             activity,
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         let trade = Activity::Trade { price: Price::from("100"), quantity: 2 };
@@ -3249,7 +3297,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: (session.start).into(),
             activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         bars.ingest_on_day(first, &plan);
@@ -3296,7 +3344,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "30-MINUTE");
         let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let observe = |session, timestamp, activity| Observation {
-            session, timestamp, received: timestamp.into(), activity, continuous_delta: None, opening_auction: None, day_extrema: None,
+            session, timestamp, received: timestamp.into(), activity, continuous_delta: None, opening_prefix: false, opening_auction: None, day_extrema: None,
         };
         let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
         let minute = sessions::MINUTE;
@@ -3574,7 +3622,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: (session.start + offset * second).into(),
             activity,
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         let trade = |price| Activity::Trade { price, quantity: 2 };
@@ -3654,7 +3702,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: (session.start + offset * second).into(),
             activity,
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         let trade = |price| Activity::Trade { price, quantity: 2 };
@@ -3708,7 +3756,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 received: (session.start + second * sessions::SECOND).into(),
                 activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
                 continuous_delta: None,
-                opening_auction: None,
+                opening_prefix: false, opening_auction: None,
                 day_extrema: None,
             }, &plan);
         }
@@ -3744,7 +3792,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: (session.start + second * sessions::SECOND).into(),
             activity,
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
@@ -4027,6 +4075,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                             received: (timestamp).into(),
                             activity: Activity::Trade { price, quantity: 1 },
                             continuous_delta: None,
+                            opening_prefix: auction,
                             opening_auction: auction.then(|| AuctionTrade {
                                 price: Price::from("101"),
                                 quantity: 1,
@@ -4048,7 +4097,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         received: (session.end).into(),
                         activity: Activity::NoTrade,
                         continuous_delta: None,
-                        opening_auction: None,
+                        opening_prefix: false, opening_auction: None,
                         day_extrema: Some((low, high)),
                     },
                     &plan, exchange, "RB", instrument,
@@ -4185,7 +4234,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                                 quantity: 1,
                             },
                             continuous_delta: None,
-                            opening_auction: None,
+                            opening_prefix: false, opening_auction: None,
                             day_extrema: (timestamp == captured_minute)
                                 .then(|| (price(low - 3), price(high + 3))),
                         },
@@ -4220,7 +4269,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     received: (session.end).into(),
                     activity: Activity::NoTrade,
                     continuous_delta: None,
-                    opening_auction: None,
+                    opening_prefix: false, opening_auction: None,
                     day_extrema: None,
                 },
                 &plan, exchange, &product, &instrument,
@@ -4325,7 +4374,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
             day_extrema: None,
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
         };
         let first_end = start + sessions::MINUTE;
         let second_end = first_end + sessions::MINUTE;
@@ -4811,7 +4860,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             bars.ingest_on_day(Observation {
                 session, timestamp: at, received: at.into(),
                 activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
-                continuous_delta: None, opening_auction: None, day_extrema: None,
+                continuous_delta: None, opening_prefix: false, opening_auction: None, day_extrema: None,
             }, &plan);
             assert_eq!(bars.deadline(), Some(session.start + end * sessions::MINUTE + budget * 1_000_000));
         }
@@ -4846,7 +4895,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: session.start.into(),
             activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         bars.ingest_on_day(first, &plan);
@@ -5013,7 +5062,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: session.start.into(),
             activity: Activity::NoTrade,
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         };
         series.ingest_on_day(first, &plan);
@@ -5630,7 +5679,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observation = Observation {
             session, timestamp: session.start, received: session.start.into(), activity: Activity::NoTrade,
             continuous_delta: None,
-            opening_auction: None, day_extrema: None,
+            opening_prefix: false, opening_auction: None, day_extrema: None,
         };
         for _ in 0..2 {
             assert!(series.ingest_planned(observation, &plan, exchange, "UNKNOWN", &instrument).is_err());
@@ -5900,7 +5949,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     quantity: 2,
                 },
                 continuous_delta: None,
-                opening_auction: None,
+                opening_prefix: false, opening_auction: None,
                 day_extrema: None,
             });
         }
@@ -6494,7 +6543,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             received: at(start),
             activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
             continuous_delta: None,
-            opening_auction: None,
+            opening_prefix: false, opening_auction: None,
             day_extrema: None,
         }, &plan);
         let cutoff = UnixNanos::new(at(end).as_u64() + trade_snapshots::CLOSE_DELAY);
