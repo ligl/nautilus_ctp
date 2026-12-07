@@ -5527,10 +5527,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case::timely(0, true)]
-    #[case::cutoff(2, false)]
+    #[case::timely(0, 0, true)]
+    #[case::timely_after_positive_boundary_budget(1500, 0, true)]
+    #[case::cutoff(0, 2000, false)]
+    #[case::event_at_cutoff(2000, 0, false)]
+    #[case::late(1500, 1000, false)]
     fn sparse_long_zero_can_close_pending_parent_only_before_its_cutoff(
-        #[case] delay: u64,
+        #[case] event_offset_ms: u64,
+        #[case] delay_ms: u64,
         #[case] publish: bool,
     ) {
         let calendar = test_calendar();
@@ -5548,8 +5552,19 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
         let cutoff = row("09:05:02", 1).received;
-        let mut boundary = row("09:05:00", 1);
-        boundary.received = UnixNanos::new(boundary.received.as_u64() + delay * sessions::SECOND);
+        let boundary_time = if event_offset_ms >= 2000 {
+            "09:05:02"
+        } else if event_offset_ms >= 1000 {
+            "09:05:01"
+        } else {
+            "09:05:00"
+        };
+        let mut boundary = row(boundary_time, 1);
+        boundary.update_millis = (event_offset_ms % 1000) as i32;
+        boundary.received = UnixNanos::new(
+            snapshot_timestamp(snapshot_datetime(&boundary).unwrap()).unwrap().as_u64()
+                + delay_ms * 1_000_000,
+        );
         if boundary.received >= cutoff {
             assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
         }

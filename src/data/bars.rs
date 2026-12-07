@@ -390,7 +390,11 @@ impl BarSeries {
                     && ordinary_boundary_trade(prior.timestamp, timestamp, start)))
             && timestamp >= prior.timestamp
             && timestamp >= start.saturating_sub(SECOND)
-            && timestamp < start.saturating_add(SECOND)
+            // A known zero-volume AND zero-turnover interval has no trade
+            // to allocate to either side. Its right endpoint need not fit
+            // the positive-trade near-boundary profile; it only has to be
+            // received before the preceding pending window's cutoff.
+            && (zero_bridge || timestamp < start.saturating_add(SECOND))
             && elapsed >= prior.elapsed
             && (zero_bridge || elapsed - prior.elapsed <= MAX_SNAPSHOT_GAP)
             && evidence.received.as_u64() < prior.end.saturating_add(CLOSE_DELAY)
