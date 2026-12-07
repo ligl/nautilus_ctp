@@ -791,27 +791,27 @@ struct ActiveMarket<'a, Admission = std::time::Instant> {
     calendar_error: Option<String>,
     // A timely live frame has been accepted in this stream generation.
     // This is not a continuously updated cache-freshness indicator.
-    ready: FrontStatus,
-    calendar_ready: FrontStatus,
+    ready: Option<FrontStatus>,
+    calendar_ready: Option<FrontStatus>,
 }
 
 impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
     fn new(
         instrument: FuturesContract,
-        front_status: &FrontStatus,
+        front_status: Option<&FrontStatus>,
         calendar: Option<&'a ExchangeCalendar>,
         market_data_mode: CtpMarketDataMode,
     ) -> Self {
         let product = instrument.underlying.as_str().to_ascii_uppercase();
         let raw_type = CtpTick::data_type(instrument.id);
-        let ready = front_status.child_for_venue(
+        let ready = front_status.map(|status| status.child_for_venue(
             instrument.id.venue,
             format!("ctp-md-data/{}", instrument.id.symbol),
-        );
-        let calendar_ready = front_status.child_for_venue(
+        ));
+        let calendar_ready = front_status.map(|status| status.child_for_venue(
             instrument.id.venue,
             format!("ctp-md-calendar/{}", instrument.id.symbol),
-        );
+        ));
         Self {
             calendar,
             market_data_mode,
@@ -859,18 +859,18 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
         if self.streams.bars.is_empty() {
             self.streams.bar_observations = BarObservations::default();
             self.calendar_error = None;
-            self.calendar_ready.update(false);
+            update_market_status(&mut self.calendar_ready, false);
         }
         if !desired.requires_market_data() {
             self.observation.interrupt(CounterIssue::ContinuityLost);
-            self.ready.update(false);
+            update_market_status(&mut self.ready, false);
         }
         self.desired = desired;
     }
 
     fn interrupt_streams(&mut self) {
-        self.ready.update(false);
-        self.calendar_ready.update(false);
+        update_market_status(&mut self.ready, false);
+        update_market_status(&mut self.calendar_ready, false);
         self.observation.interrupt(CounterIssue::ContinuityLost);
         self.last_quote = None;
         self.streams.trade_ticks.request_rebase();
@@ -940,7 +940,7 @@ async fn run_md(
         let exchange_calendar = calendar.and_then(|calendar| calendar.exchange(exchange));
         markets.insert(
             instrument.id.symbol.to_string(),
-            ActiveMarket::new(instrument, status, exchange_calendar, config.market_data_mode),
+            ActiveMarket::new(instrument, Some(status), exchange_calendar, config.market_data_mode),
         );
     }
     tokio::pin!(shutdown);
@@ -1132,7 +1132,7 @@ impl ActiveMarket<'_> {
         if received_at.elapsed() > MAX_CALLBACK_QUEUE_AGE {
             anyhow::bail!("CTP callback processing fell behind for {}", self.instrument.id);
         }
-        self.process_frame(input, received_at, |data| egress.publish(data))
+        self.process_frame(input, |data| egress.publish(data))
     }
 }
 
@@ -1141,12 +1141,12 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
     // publication boundary. Market observations and projections are shared.
     fn process_frame(
         &mut self,
-        mut input: RawMarketData,
-        received_at: Admission,
+        mut input: RawMarketData<Admission>,
         mut publish: impl FnMut(Data) -> Result<bool>,
     ) -> Result<bool> {
         // A frame already being copied at adoption must not become a new
         // consumer's first frame merely because it enters the FIFO later.
+        let received_at = input.received_at;
         let admitted = |instance: Option<u64>| instance.is_some_and(|id| {
             self.admitted_after.get(&id).is_some_and(|boundary| received_at > *boundary)
         });
@@ -1220,7 +1220,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 if !bars.is_empty() && self.calendar_error.as_ref() != Some(&message) {
                     log::warn!("Skipped CTP counter for {}: {message}", instrument.id);
                     self.calendar_error = Some(message);
-                    self.calendar_ready.update(false);
+                    update_market_status(&mut self.calendar_ready, false);
                 } else {
                     log::debug!("Skipped invalid CTP counter: {message}");
                 }
@@ -1232,18 +1232,18 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             for (_, series) in bars.values_mut() {
                 series.interrupt();
             }
-            self.calendar_ready.update(false);
+            update_market_status(&mut self.calendar_ready, false);
         }
         let auction = if needs_trade {
             observed.and_then(|observed| auction_trade(&snapshot, observed, instrument, calendar_context))
         } else {
             None
         };
-        let fresh = self.market_data_mode == CtpMarketDataMode::Live
+        let fresh = self.ready.is_some() && self.market_data_mode == CtpMarketDataMode::Live
             && source_is_fresh(snapshot.timestamp, raw.received);
         if !fresh {
             // Historical test frames must not certify a live stream.
-            self.ready.update(false);
+            update_market_status(&mut self.ready, false);
         }
         // Normalize the complete source book once, then project the requested
         // views. A malformed deeper level cannot silently become a new best.
@@ -1355,7 +1355,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                         } else if covered {
                             self.calendar_error = None;
                         }
-                        self.calendar_ready.update(covered);
+                        update_market_status(&mut self.calendar_ready, covered);
                     }
                 }
                 Err(error) => {
@@ -1364,15 +1364,21 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                         log::warn!("Skipped CTP bar observation for {}: {message}", instrument.id);
                         self.calendar_error = Some(message);
                     }
-                    self.calendar_ready.update(false);
+                    update_market_status(&mut self.calendar_ready, false);
                 }
             }
         }
-        if fresh && !self.ready.is_connected() {
+        if fresh && self.ready.as_ref().is_some_and(|ready| !ready.is_connected()) {
             log::info!("CTP MD accepted a timely live snapshot for {}", instrument.id);
-            self.ready.update(true);
+            update_market_status(&mut self.ready, true);
         }
         Ok(true)
+    }
+}
+
+fn update_market_status(status: &mut Option<FrontStatus>, connected: bool) {
+    if let Some(status) = status {
+        status.update(connected);
     }
 }
 
@@ -1442,8 +1448,8 @@ struct QuoteSnapshot {
 // queue owns only RawMarketData; the counter has one independent owner.
 // The normalized fields are not retained as another raw market cache.
 impl QuoteSnapshot {
-    fn from_raw(
-        raw: &mut RawMarketData,
+    fn from_raw<Receipt>(
+        raw: &mut RawMarketData<Receipt>,
         id: InstrumentId,
         preserve_raw: bool,
         needs_book: bool,
@@ -1666,6 +1672,10 @@ mod tests {
     }
 
     fn raw_input() -> RawMarketData {
+        raw_input_at(std::time::Instant::now())
+    }
+
+    fn raw_input_at<Receipt>(received_at: Receipt) -> RawMarketData<Receipt> {
         RawMarketData {
             sdk_instrument_id: "rb2701".into(),
             exchange_id: "SHFE".into(),
@@ -1696,7 +1706,7 @@ mod tests {
             banding_upper_price: None,
             banding_lower_price: None,
             ts_init: 100.into(),
-            received_at: std::time::Instant::now(),
+            received_at,
         }
     }
 
@@ -4382,8 +4392,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     // Exercise the production projection entry, not a test-only counter
     // adapter. Source wall time is explicit; monotonic timestamps are
     // controlled relative to adoption, without sleeping or a native SDK.
-    fn worker_test_frame(day: &str, time: &str, volume: i32, at: std::time::Instant) -> RawMarketData {
-        let mut raw = raw_input();
+    fn worker_test_frame<Receipt>(day: &str, time: &str, volume: i32, at: Receipt) -> RawMarketData<Receipt> {
+        let mut raw = raw_input_at(at);
         raw.action_day = day.into();
         raw.trading_day = day.into();
         raw.update_time = time.into();
@@ -4395,7 +4405,6 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         raw.bids[0] = CtpMarketDataLevel { price: Some(3100.0), volume: 10 };
         raw.asks[0] = CtpMarketDataLevel { price: Some(3101.0), volume: 10 };
         raw.ts_init = trade_snapshot(day, day, time, volume, 3100).received;
-        raw.received_at = at;
         raw
     }
 
@@ -4407,7 +4416,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
-        let mut market = ActiveMarket::new(instrument.clone(), &status, Some(exchange), CtpMarketDataMode::HistoricalTest);
+        let mut market = ActiveMarket::new(instrument.clone(), Some(&status), Some(exchange), CtpMarketDataMode::HistoricalTest);
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4453,6 +4462,66 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
+    #[test]
+    fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "5-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut live = ActiveMarket::new(instrument.clone(), Some(&status), Some(exchange), CtpMarketDataMode::Live);
+        // Apply the same source-age contract relative to the simulated receipt,
+        // without a native connection or a real monotonic clock.
+        let mut replay = ActiveMarket::<u64>::new(instrument.clone(), None, Some(exchange), CtpMarketDataMode::Live);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut egress = Egress::new(sender.into()).unwrap();
+        let now = std::time::Instant::now();
+        let mut desired = Subscriptions::default();
+        desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+        live.configure(desired.clone(), now - Duration::from_millis(1));
+        replay.configure(desired, 0);
+        let mut output = Vec::new();
+        for (i, (clock, volume)) in [
+            ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
+            ("09:03:30", 2), ("09:04:59", 2),
+        ].into_iter().enumerate() {
+            assert!(live.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
+            assert!(replay.process_frame(worker_test_frame("20261008", clock, volume, i as u64 + 1), |data| {
+                output.push(data);
+                Ok(true)
+            }).unwrap());
+            assert_eq!(live.next_deadline(), replay.next_deadline());
+        }
+        assert!(output.is_empty());
+        assert!(events.is_empty());
+        let cutoff = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
+        assert!(live.close_due(cutoff, cutoff, |data| egress.publish(data)).unwrap());
+        assert!(replay.close_due(cutoff, cutoff, |data| {
+            output.push(data);
+            Ok(true)
+        }).unwrap());
+        let DataEvent::Data(Data::Bar(live_bar)) = events.try_recv().unwrap() else {
+            panic!("expected live bar");
+        };
+        let [Data::Bar(replay_bar)] = output.as_slice() else {
+            panic!("expected one replay bar");
+        };
+        assert_eq!(live_bar.bar_type, replay_bar.bar_type);
+        assert_eq!(live_bar.ts_event, replay_bar.ts_event);
+        assert_eq!(live_bar.ts_init, replay_bar.ts_init);
+        assert_eq!([live_bar.open, live_bar.high, live_bar.low, live_bar.close],
+                   [replay_bar.open, replay_bar.high, replay_bar.low, replay_bar.close]);
+        assert_eq!(live_bar.volume, replay_bar.volume);
+        assert_eq!(live_bar.volume, Quantity::from(2));
+        assert!(events.is_empty());
+        assert!(live.next_deadline().is_none());
+        assert!(replay.next_deadline().is_none());
+        assert!(replay.ready.is_none());
+        assert!(replay.calendar_ready.is_none());
+        egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
     #[rstest]
     #[case::silent(false)]
     #[case::interrupted(true)]
@@ -4463,7 +4532,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let kind = test_bar_type(instrument.id, "5-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
-        let mut market = ActiveMarket::new(instrument.clone(), &status, Some(exchange), CtpMarketDataMode::Live);
+        let mut market = ActiveMarket::new(instrument.clone(), Some(&status), Some(exchange), CtpMarketDataMode::Live);
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4474,23 +4543,23 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         for (clock, volume) in [("08:59:00", 0), ("09:00:00", 1)] {
             assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
         }
-        assert!(market.ready.is_connected());
+        assert!(market.ready.as_ref().unwrap().is_connected());
         let deadline = market.next_deadline().unwrap();
         // No observation is not an interruption. The next source timestamp
         // advances by three minutes without any synthetic state transition.
         if interrupt {
             market.interrupt_streams();
             assert!(market.next_deadline().is_none());
-            assert!(!market.ready.is_connected());
+            assert!(!market.ready.as_ref().unwrap().is_connected());
         } else {
             assert_eq!(market.next_deadline(), Some(deadline));
-            assert!(market.ready.is_connected());
+            assert!(market.ready.as_ref().unwrap().is_connected());
         }
 
         for (clock, volume) in [("09:03:00", 1), ("09:03:30", 2), ("09:04:59", 2)] {
             assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
         }
-        assert!(market.ready.is_connected());
+        assert!(market.ready.as_ref().unwrap().is_connected());
         let cutoff = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
         let bar = market.streams.bars.get_mut(&kind).unwrap().1.close_at(cutoff, cutoff, &instrument).unwrap();
         assert_eq!(bar.map(|bar| (bar.ts_event.as_u64(), bar.volume, bar.open, bar.close)),
@@ -4504,7 +4573,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[test]
     fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery() {
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
-        let mut market = ActiveMarket::new(instrument(), &status, None, CtpMarketDataMode::Live);
+        let mut market = ActiveMarket::new(instrument(), Some(&status), None, CtpMarketDataMode::Live);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4563,7 +4632,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[test]
     fn worker_rejects_out_of_lifetime_frames_before_advancing_standard_watermark() {
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
-        let mut market = ActiveMarket::new(instrument(), &status, None, CtpMarketDataMode::Live);
+        let mut market = ActiveMarket::new(instrument(), Some(&status), None, CtpMarketDataMode::Live);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4578,14 +4647,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(market.process(expired, &mut egress).unwrap());
         assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Custom(_))));
         assert!(events.is_empty());
-        assert!(!market.ready.is_connected());
+        assert!(!market.ready.as_ref().unwrap().is_connected());
         let valid = worker_test_frame("20261130", "09:00:00", 100, now);
         assert!(market.process(valid, &mut egress).unwrap());
         assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Custom(_))));
         assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Quote(_))));
         assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::BookDepth(_))));
         assert!(events.is_empty());
-        assert!(market.ready.is_connected());
+        assert!(market.ready.as_ref().unwrap().is_connected());
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
@@ -4593,7 +4662,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     fn monotonic_admission_boundary_applies_only_to_new_consumer_instances() {
         let instrument = instrument();
         let status = FrontStatus::new(ClientId::from("CTP"), None::<Venue>, "test-md");
-        let mut market = ActiveMarket::new(instrument, &status, None, CtpMarketDataMode::Live);
+        let mut market = ActiveMarket::new(instrument, Some(&status), None, CtpMarketDataMode::Live);
         let mut desired = Subscriptions::default();
         let start = std::time::Instant::now();
         let second = start + Duration::from_secs(1);

@@ -64,7 +64,7 @@ pub struct CtpTick {
 /// No SDK handle, subscription policy or normalized market state is retained.
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 #[derive(Debug)]
-pub(crate) struct RawMarketData {
+pub(crate) struct RawMarketData<Receipt = std::time::Instant> {
     pub sdk_instrument_id: String,
     pub exchange_id: String,
     pub exchange_instrument_id: String,
@@ -94,11 +94,12 @@ pub(crate) struct RawMarketData {
     pub banding_upper_price: Option<f64>,
     pub banding_lower_price: Option<f64>,
     pub ts_init: UnixNanos,
-    pub received_at: std::time::Instant,
+    // Runtime admission coordinate, not part of the source snapshot.
+    pub received_at: Receipt,
 }
 
 #[cfg(any(feature = "openctp", feature = "ctp"))]
-impl RawMarketData {
+impl<Receipt> RawMarketData<Receipt> {
     pub(crate) fn exchange(
         &self,
     ) -> Result<Option<crate::common::enums::CtpExchange>, crate::common::enums::UnknownCtpExchange> {
