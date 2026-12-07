@@ -5773,6 +5773,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     #[test]
     fn shared_bar_plan_failure_replaces_stale_plan_without_interrupting_source_counter() {
+        use observation::CounterChange;
         use trade_snapshots::Activity;
         let root = tempfile::tempdir().unwrap();
         let exchange_dir = root.path().join("SHFE");

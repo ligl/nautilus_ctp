@@ -1,6 +1,6 @@
 //! Normalize one CTP cumulative market-data stream into observed trade increments.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
