@@ -107,13 +107,14 @@ impl TradeTicks {
             // silence; actual interruptions never produce CounterChange::Delta.
             let same_continuous_phase = previous_phase == current_phase
                 && current_phase.is_continuous();
-            // Retain the existing TradeTick opening profile. A near-open
-            // cumulative delta is not proof of the exact matching/continuous
-            // split; Bar window attribution is an independent contract.
+            // Adjacent matching and continuous phases contain no intervening
+            // non-trading interval. A trusted delta can be sampled at the
+            // current coordinate regardless of silence duration. This does
+            // not identify the matching/continuous split or actual fills.
             let auction_to_open = previous_phase.phase == TradingPhase::AuctionMatching
                 && current_phase.is_continuous()
-                && previous_phase.end == current_phase.start
-                && current.ts_event.as_u64() < current_phase.start.as_u64().saturating_add(SECOND);
+                && previous_phase.trading_day == current_phase.trading_day
+                && previous_phase.end == current_phase.start;
             if !same_continuous_phase && !auction_to_open {
                 return None;
             }

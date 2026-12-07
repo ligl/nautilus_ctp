@@ -2136,6 +2136,51 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::at_open("21:00:00", false, true, true)]
+    #[case::after_first_second("21:00:03", false, true, true)]
+    #[case::sparse_open("21:10:00", false, true, true)]
+    #[case::reconnect("21:00:03", true, true, false)]
+    #[case::invalid_price("21:00:03", false, false, false)]
+    fn trade_ticks_sample_adjacent_matching_and_continuous_delta_without_time_budget(
+        #[case] clock: &str,
+        #[case] reconnect: bool,
+        #[case] price_valid: bool,
+        #[case] publish: bool,
+    ) {
+        use nautilus_model::enums::AggressorSide;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let context = (exchange, "RB");
+        let mut stream = TestTradeTicks::default();
+        let matching = trade_snapshot("20261008", "20261009", "20:59:00", 20, 100);
+        // A subscription starting at a matching observation establishes
+        // its own baseline, without claiming the earlier auction volume.
+        let input = TimedSnapshot::new(&matching, &instrument).unwrap();
+        assert!(stream.ingest(&input, &instrument, context).unwrap().is_none());
+        if reconnect {
+            stream.request_rebase();
+        }
+        let mut opening = trade_snapshot("20261008", "20261009", clock, 25, 105);
+        // Turnover is optional for sampled positive deltas; it is not a
+        // reconstructed per-fill price or a proof of the phase split.
+        opening.turnover = None;
+        if !price_valid {
+            opening.last_price = None;
+        }
+        opening.received = UnixNanos::new(opening.received.as_u64() + 10_000_000);
+        let input = TimedSnapshot::new(&opening, &instrument).unwrap();
+        let tick = stream.ingest(&input, &instrument, context).unwrap();
+        assert_eq!(tick.map(|tick| (tick.price, tick.size, tick.aggressor_side, tick.ts_event, tick.ts_init)),
+            publish.then_some((Price::from("105"), Quantity::from(5), AggressorSide::NoAggressor,
+                input.timestamp, opening.received)));
+        assert!(stream.ingest(&input, &instrument, context).unwrap().is_none());
+        let recovery = trade_snapshot("20261008", "20261009", "21:11:00", 27, 106);
+        let input = TimedSnapshot::new(&recovery, &instrument).unwrap();
+        assert_eq!(stream.ingest(&input, &instrument, context).unwrap().unwrap().size, Quantity::from(2));
+    }
+
     #[test]
     fn trade_ticks_do_not_allocate_closed_interval_volume_to_the_open() {
         let calendar = test_calendar();
@@ -2537,7 +2582,11 @@ mod tests {
         opening.update_millis = millis;
         opening.received = snapshot_timestamp(snapshot_datetime(&opening).unwrap()).unwrap();
         let snapshot = TimedSnapshot::new(&opening, &instrument).unwrap();
-        // Bar admission does not broaden the TradeTick phase profile.
+        // TradeTick samples the direct adjacent-phase increment at its
+        // source coordinate, independently of any Bar's window coverage.
+        let tick = ticks.ingest(&snapshot, &instrument, context).unwrap().unwrap();
+        assert_eq!((tick.price, tick.size, tick.ts_event, tick.ts_init),
+            (Price::from("105"), Quantity::from(2), snapshot.timestamp, opening.received));
         assert!(ticks.ingest(&snapshot, &instrument, context).unwrap().is_none());
         ingest_recorded_bar_frame(&mut source, &mut series, &opening, &instrument, exchange, "RB").unwrap();
         let minute = series[0].1.close(row("21:02:02", 22, 105, 22_100).received, &instrument).unwrap();
