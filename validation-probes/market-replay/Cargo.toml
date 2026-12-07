@@ -1,0 +1,20 @@
+[package]
+name = "nautilus-ctp-market-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+rust_decimal = "1"
+serde_json = "1"
+jiff = { version = "0.2.42", default-features = false, features = ["std"] }
+nautilus-ctp = { path = "../.." }
+nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }

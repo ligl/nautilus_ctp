@@ -1,0 +1,162 @@
+//! End-to-end production replay acceptance probe.
+//! Historical input -> BacktestEngine -> ReplayDriver -> CTP production
+//! market processing -> DataEngine -> Recorder and Cache.
+
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+use anyhow::{Result, ensure};
+use nautilus_backtest::{config::{BacktestEngineConfig, SimulatedVenueConfig}, engine::BacktestEngine};
+use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore}, nautilus_actor};
+use nautilus_core::UnixNanos;
+use nautilus_ctp::{
+    calendar::TradingCalendar,
+    instruments::{CtpInstrument, parse_future},
+    market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
+    replay::{CtpReplayDataClient, CtpReplayDriver, CtpReplayInput},
+};
+use nautilus_data::client::DataClientAdapter;
+use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_model::{
+    data::{Bar, BarType},
+    enums::{AccountType, BookType, OmsType},
+    identifiers::{ClientId, InstrumentId},
+    types::{Money, Price, Quantity},
+};
+use rust_decimal::Decimal;
+
+#[derive(Debug)]
+struct Recorder {
+    core: DataActorCore,
+    client: ClientId,
+    kind: BarType,
+    bars: Rc<RefCell<Vec<Bar>>>,
+}
+nautilus_actor!(Recorder);
+
+impl DataActor for Recorder {
+    fn on_start(&mut self) -> Result<()> {
+        self.subscribe_bars(self.kind, Some(self.client), None);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, bar: &Bar) -> Result<()> {
+        self.bars.borrow_mut().push(*bar);
+        Ok(())
+    }
+
+    fn on_stop(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn ts(time: &str) -> Result<UnixNanos> {
+    let value: jiff::Timestamp = format!("2026-10-08T{time}+08:00").parse()?;
+    Ok(UnixNanos::from(u64::try_from(value.as_nanosecond())?))
+}
+
+fn input(id: InstrumentId, time: &str, volume: i32) -> Result<CtpReplayInput> {
+    let at = ts(time)?;
+    let absent = CtpMarketDataLevel { price: None, volume: 0 };
+    Ok(CtpReplayInput(CtpTick {
+        instrument_id: id,
+        sdk_instrument_id: id.symbol.to_string(),
+        exchange_id: id.venue.to_string(),
+        exchange_instrument_id: String::new(),
+        trading_day: "20261008".into(),
+        action_day: "20261008".into(),
+        update_time: time.into(),
+        update_millis: 0,
+        last_price: Some(3100.0),
+        prev_settlement_price: None,
+        prev_close_price: None,
+        prev_open_interest: None,
+        open_price: None,
+        highest_price: None,
+        lowest_price: None,
+        volume,
+        turnover: Some(f64::from(volume) * 31_000.0),
+        open_interest: None,
+        close_price: None,
+        settlement_price: None,
+        upper_limit_price: None,
+        lower_limit_price: None,
+        prev_delta: None,
+        curr_delta: None,
+        bids: [absent; CTP_BOOK_LEVELS],
+        asks: [absent; CTP_BOOK_LEVELS],
+        average_price: None,
+        banding_upper_price: None,
+        banding_lower_price: None,
+        exchange_timestamp: Some(at),
+        ts_init: at,
+    }))
+}
+
+fn main() -> Result<()> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let calendar = Arc::new(TradingCalendar::load(&root.join("test_data/trading-calendar"))?);
+    // Synthetic fixture only. Real-file replay must load authoritative definitions.
+    let instrument = parse_future(CtpInstrument {
+        instrument_id: "rb2701",
+        exchange_id: "SHFE",
+        product_id: "rb",
+        product_class: "1",
+        open_date: "20260116",
+        expire_date: "20270115",
+        volume_multiple: 10,
+        price_tick: Decimal::ONE,
+    }, 0.into(), 0.into())?;
+    let id = instrument.id;
+    let kind: BarType = format!("{id}-5-MINUTE-LAST-EXTERNAL").parse()?;
+    let client_id = ClientId::from("CTP-REPLAY");
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default())?;
+    engine.add_venue(SimulatedVenueConfig::builder()
+        .venue(id.venue)
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000000 CNY")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()?)?;
+    engine.add_instrument(&instrument.clone().into())?;
+
+    let (client, feed) = CtpReplayDataClient::new(
+        client_id, vec![instrument], calendar, engine.kernel().clock.clone(),
+    )?;
+    engine.kernel().data_engine.borrow_mut().register_client(
+        DataClientAdapter::new(client_id, None, false, false, Box::new(client)),
+        None,
+    );
+    let (driver, status) = CtpReplayDriver::new(DataActorConfig::default(), feed)?;
+    let bars = Rc::new(RefCell::new(Vec::new()));
+    engine.add_actor(Recorder {
+        core: DataActorCore::new(DataActorConfig::default()),
+        client: client_id, kind, bars: bars.clone(),
+    })?;
+    engine.add_actor(driver)?;
+    let rows = [
+        ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
+        ("09:03:30", 2), ("09:04:59", 2),
+    ];
+    let data = rows.into_iter().map(|(time, volume)| Ok(input(id, time, volume)?.into_data()))
+        .collect::<Result<Vec<_>>>()?;
+    engine.add_data(data, Some(client_id), true, true)?;
+    engine.run(Some(ts("08:59:00")?), Some(ts("09:05:02")?), None, false)?;
+    status.ensure_complete(rows.len() as u64)?;
+    {
+        let observed = bars.borrow();
+        let [bar] = observed.as_slice() else { anyhow::bail!("Expected one production bar, got {}", observed.len()); };
+        ensure!(bar.bar_type == kind && bar.ts_event == ts("09:05:00")?
+            && bar.ts_init == ts("09:05:02")?, "Bar identity or timestamp mismatch");
+        ensure!([bar.open, bar.high, bar.low, bar.close] == [Price::from("3100"); 4],
+            "Production OHLC mismatch");
+        ensure!(bar.volume == Quantity::from(2), "Production volume mismatch");
+        let cache = engine.kernel().cache.borrow();
+        ensure!(cache.bar_count(&kind) == 1, "Wrong cache bar count");
+        ensure!(cache.bar(&kind).map(|bar| bar.ts_event) == Some(ts("09:05:00")?),
+            "Wrong cache bar timestamp");
+        println!("PASS production CTP replay: {bar:?}");
+    }
+    engine.dispose();
+    Ok(())
+}
