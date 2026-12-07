@@ -509,3 +509,55 @@ inputs or budgets. These per-frame messages are temporary debugging
 instrumentation and should be removed after diagnosis. The source
 admission/auction cause remains unconfirmed until the actual messages
 or original source/receipt fields are inspected.
+
+## 26. P4.3 native acceptance and source freshness separation (2026-12-07)
+
+The root cause of the missing opening Bar was the shared source-age
+rejection before counter observation, not the close budget. In the
+original 2026-11-30 night capture (trading day 2026-12-01), the
+19:53:17.500 zero baseline arrived at 20:55:13.199, the 20:59 auction
+snapshot (7207 contracts at 3071) arrived 5.110s after its source time,
+and the 21:00 snapshot (cumulative 7267) arrived 15.325s late. The
+subsequent ordered snapshots also arrived late. The former five-second
+gate could interrupt the counter and Bar streams despite valid native
+counter continuity.
+
+Commit 63c922d separates source-age admission for immediate Quote,
+Book and snapshot-derived TradeTick publication from native counter
+observation and Bar projection. Ordered, lifetime-valid observations
+still pass the shared future-time, counter-domain, allocation,
+subscription-admission and window-retirement contracts. A delayed
+observation does not establish live readiness and suppresses immediate
+standard publications in Live mode; immediate TradeTick is rebased
+and book snapshots are requested for recovery. Raw diagnostics remain
+independent. Actual interruptions still invalidate continuity. This
+does not permit reopening retired windows or publishing a Bar before
+its existing close policy allows it. HistoricalTest behavior is
+unchanged. The delayed ordered native snapshot regression exercises
+the production projection path.
+
+User reports cargo test --locked PASS at 63c922d. The original opening
+replay now publishes all four 1m Bars; first OHLCV is
+3071/3072/3064/3066/21470, matching the repository WH6 oracle.
+Published 1m quantity 41218; late/unallocated 0; invalidated 1499.
+The latter quantity's exact attribution is not established by the
+supplied prefix; the capture is truncated and does not establish
+higher-period completeness.
+
+User-reported fixed 50-row production replay:
+
+| Policy | Ordinary | Opening | Closing | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Default 2000/2000ms | 44/44 | 4/4 | 2/2 | 50/50 |
+| Zero 0/0ms | 40/44 | 0/4 | 0/2 | 40/50 |
+| Hybrid 400/1000ms | 44/44 | 4/4 | 2/2 | 50/50 |
+
+P4.3 fixed native oracle acceptance is satisfied. Retain the existing
+2000/2000ms production default; the hybrid result is experimental
+evidence from one instrument and three slices, not a general latency
+guarantee. Zero does not satisfy this oracle. Remove temporary
+CTP_REPLAY_TRACE markers and probe logging override; keep regression
+tests and bounded per-series quantity diagnostics. No new aggregation,
+budget, or publication behavior changes in this cleanup. Full local
+run artifacts and input hashes have not been independently inspected;
+the cleanup commit still requires local compilation/test confirmation.

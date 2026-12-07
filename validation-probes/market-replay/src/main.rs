@@ -144,13 +144,7 @@ fn run(
     let id = instrument.id;
     let expected = u64::try_from(data.len())?;
     let client_id = ClientId::from("CTP-REPLAY");
-    let mut config = BacktestEngineConfig::default();
-    if std::env::var("CTP_REPLAY_TRACE").as_deref() == Ok("1") {
-        config.logging = nautilus_common::logging::logger::LoggerConfig::from_spec(
-            "stdout=Debug;is_colored=false;print_config",
-        )?;
-    }
-    let mut engine = BacktestEngine::new(config)?;
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default())?;
     engine.add_venue(SimulatedVenueConfig::builder()
         .venue(id.venue)
         .oms_type(OmsType::Netting)

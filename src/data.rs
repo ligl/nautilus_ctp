@@ -1232,12 +1232,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             log::debug!("Skipped CTP snapshot outside instrument lifetime for {}", instrument.id);
             return Ok(true);
         }
-        log::debug!("CTP_REPLAY_TRACE input instrument={} source={} receipt={} trading_day={} action_day={} volume={} turnover={:?} last={:?}",
-            instrument.id, snapshot.timestamp.as_u64(), raw.received.as_u64(), raw.trading_day,
-            raw.action_day, raw.volume, raw.turnover, raw.last_price);
         if !self.observation.accept_time(snapshot.timestamp, raw.received) {
-            log::debug!("CTP_REPLAY_TRACE reject source_time source={} receipt={}",
-                snapshot.timestamp.as_u64(), raw.received.as_u64());
             log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
             return Ok(true);
         }
@@ -1246,13 +1241,6 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         // Out-of-order/future observations have already been rejected above.
         let publish_immediate = allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received);
         if !publish_immediate {
-            log::debug!("CTP_REPLAY_TRACE suppress immediate source_age source={} receipt={}",
-                snapshot.timestamp.as_u64(), raw.received.as_u64());
-            update_market_status(&mut self.ready, false);
-            self.last_quote = None;
-            self.streams.trade_ticks.request_rebase();
-            self.streams.books.request_snapshot();
-            self.streams.book_deltas.request_snapshot();
         }
         let MarketStreams {
             bars,
@@ -1278,7 +1266,6 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 None
             }
         };
-        log::debug!("CTP_REPLAY_TRACE counter source={} observation={observed:?}", snapshot.timestamp.as_u64());
         if observed.is_none_or(|value| value.current.is_none()) {
             bar_observations.interrupt();
             for (_, series) in bars.values_mut() {
@@ -1291,8 +1278,6 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         } else {
             None
         };
-        log::debug!("CTP_REPLAY_TRACE auction source={} matched={:?}",
-            snapshot.timestamp.as_u64(), auction.map(|trade| (trade.quantity, trade.price)));
         let fresh = self.ready.is_some() && self.market_data_mode == CtpMarketDataMode::Live
             && source_is_fresh(snapshot.timestamp, raw.received);
         if !fresh {
@@ -1378,9 +1363,6 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             let product = self.product.as_str();
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
-                    log::debug!("CTP_REPLAY_TRACE projection source={} located={} auction_quantity={:?}",
-                        snapshot.timestamp.as_u64(), observation.is_some(),
-                        observation.and_then(|value| value.opening_auction).map(|trade| trade.quantity));
                     let mut covered = observation.is_some();
                     let mut planning_error = None;
                     for (subscription, series) in bars.values_mut() {
