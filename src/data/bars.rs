@@ -481,12 +481,15 @@ impl BarSeries {
         {
             return;
         }
-        // A delayed verified auction with zero subsequent trades proves
-        // the continuous prefix, but the auction itself belongs only to
-        // the window containing the phase open. Never move it to a later
-        // minute when the first continuous snapshot is sparse.
-        let auction_zero_prefix = planned && opening_auction.is_some()
-            && matches!(activity, Activity::NoTrade);
+        // A verified auction and its direct positive or known-zero
+        // following delta cover the opening prefix under the sampled Bar
+        // contract. Only a window containing the open can own the auction
+        // and the entire positive delta. Zero can establish a later prefix
+        // without moving the auction volume forward.
+        let auction_prefix = planned && opening_auction.is_some()
+            && matches!(activity, Activity::Trade { .. } | Activity::NoTrade);
+        let unresolved_auction = auction_prefix && start > session.start
+            && matches!(activity, Activity::Trade { .. });
         if planned && start > session.start
             && let Some(auction) = opening_auction.take()
         {
@@ -555,7 +558,9 @@ impl BarSeries {
             same_window.is_none()
                 && timestamp >= start.saturating_add(SECOND)
                 && !continuous_prefix
-                && !auction_zero_prefix
+                // An opening prefix cannot establish a missing earlier
+                // business day or earlier part of a larger calendar window.
+                && !(auction_prefix && start >= session.start)
                 && !(reopen_bridge && start == session.start)
                 && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start))
         } else {
@@ -585,11 +590,11 @@ impl BarSeries {
             Activity::Trade { quantity, .. } => u128::from(quantity),
             _ => 0,
         } + opening_auction.map_or(0, |auction| u128::from(auction.quantity));
-        if unresolved_reopen {
+        if unresolved_reopen || unresolved_auction {
             self.diagnostics.unallocated_quantity += projected_quantity;
             self.invalidate_current();
             log::trace!(
-                "CTP bar {} cannot allocate {projected_quantity} contracts from the phase open to window ending at {end}",
+                "CTP bar {} cannot allocate {projected_quantity} contracts from the opening prefix to window ending at {end}",
                 self.bar_type
             );
             return;

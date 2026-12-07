@@ -107,6 +107,9 @@ impl TradeTicks {
             // silence; actual interruptions never produce CounterChange::Delta.
             let same_continuous_phase = previous_phase == current_phase
                 && current_phase.is_continuous();
+            // Retain the existing TradeTick opening profile. A near-open
+            // cumulative delta is not proof of the exact matching/continuous
+            // split; Bar window attribution is an independent contract.
             let auction_to_open = previous_phase.phase == TradingPhase::AuctionMatching
                 && current_phase.is_continuous()
                 && previous_phase.end == current_phase.start
@@ -373,14 +376,16 @@ impl BarObservations {
             _ => None,
         };
         let plan = self.plan();
-        // A verified carried auction followed by a direct known-zero
-        // counter interval proves no additional fills between matching
-        // and this continuous observation, regardless of elapsed time.
-        // It does not prove the split of a positive interval.
-        let auction_zero_prefix = plan.is_some() && direct.is_some_and(|(last, delta)| {
+        // The verified first auction and direct following cumulative
+        // delta cover the opening prefix. Known zero proves no additional
+        // fills; positive quantity does NOT identify the matching/continuous
+        // split. A Bar containing the entire prefix can sample that quantity
+        // at LastPrice without assigning it to a particular market phase.
+        // Unknown-amount zero retains the existing opening profile.
+        let auction_prefix = plan.is_some() && direct.is_some_and(|(last, delta)| {
             last.session == session && last.auction && !last.auction_incomplete
                 && last.opening_auction.is_some()
-                && delta.quantity == 0 && delta.turnover == Some(Decimal::ZERO)
+                && (delta.quantity > 0 || delta.turnover == Some(Decimal::ZERO))
         });
         let unallocated = match direct {
             Some((last, delta))
@@ -405,7 +410,7 @@ impl BarObservations {
                 let prior = last.timestamp.as_u64();
                 let continuous = if last.session == session {
                     if last.auction {
-                        auction_zero_prefix || timestamp < session.start + SECOND
+                        auction_prefix || timestamp < session.start + SECOND
                     } else {
                         // A trusted same-phase cumulative delta is a source
                         // fact regardless of silence duration. Turnover is
@@ -479,7 +484,7 @@ impl BarObservations {
         })();
         let opening_auction = last
             .filter(|last| last.session == session && last.auction
-                && (auction_zero_prefix || timestamp < session.start + SECOND))
+                && (auction_prefix || timestamp < session.start + SECOND))
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))

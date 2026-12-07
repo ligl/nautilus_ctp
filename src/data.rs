@@ -2501,6 +2501,68 @@ mod tests {
     }
 
     #[rstest]
+    #[case::within_first_minute("21:00:03", 0, true)]
+    #[case::mapped_next_minute("21:00:59", 500, false)]
+    #[case::after_first_minute("21:01:03", 0, false)]
+    fn verified_auction_positive_prefix_requires_a_containing_window(
+        #[case] first: &str,
+        #[case] millis: i32,
+        #[case] first_minute: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let context = (exchange, "RB");
+        let mut series = [("1", "1-MINUTE"), ("5", "5-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let mut ticks = TestTradeTicks::default();
+        let row = |time: &str, volume: i32, price: i32, amount: i32| {
+            let mut frame = trade_snapshot("20261008", "20261009", time, volume, price);
+            frame.turnover = Some(Decimal::from(amount));
+            frame
+        };
+        for frame in [
+            row("20:58:59", 0, 100, 0),
+            row("20:59:00", 20, 100, 20_000),
+        ] {
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
+            let trade = ticks.ingest(&snapshot, &instrument, context).unwrap();
+            assert_eq!(trade.map(|trade| trade.size), (frame.volume > 0).then_some(Quantity::from(20)));
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let mut opening = row(first, 22, 105, 22_100);
+        opening.update_millis = millis;
+        opening.received = snapshot_timestamp(snapshot_datetime(&opening).unwrap()).unwrap();
+        let snapshot = TimedSnapshot::new(&opening, &instrument).unwrap();
+        // Bar admission does not broaden the TradeTick phase profile.
+        assert!(ticks.ingest(&snapshot, &instrument, context).unwrap().is_none());
+        ingest_recorded_bar_frame(&mut source, &mut series, &opening, &instrument, exchange, "RB").unwrap();
+        let minute = series[0].1.close(row("21:02:02", 22, 105, 22_100).received, &instrument).unwrap();
+        assert_eq!(minute.map(|bar| (bar.ts_event, bar.volume, bar.open, bar.close)),
+            first_minute.then_some((row("21:01:00", 0, 100, 0).received,
+                Quantity::from(22), Price::from("100"), Price::from("105"))));
+        assert_eq!(series[0].1.diagnostics().invalidated_quantity, if first_minute { 0 } else { 20 });
+        assert_eq!(series[0].1.diagnostics().unallocated_quantity, if first_minute { 0 } else { 2 });
+        let recovery = row("21:02:30", 23, 106, 23_160);
+        let snapshot = TimedSnapshot::new(&recovery, &instrument).unwrap();
+        assert_eq!(ticks.ingest(&snapshot, &instrument, context).unwrap().unwrap().size, Quantity::from(1));
+        ingest_recorded_bar_frame(&mut source, &mut series, &recovery, &instrument, exchange, "RB").unwrap();
+        let recovered = series[0].1.close(row("21:03:02", 23, 106, 23_160).received, &instrument).unwrap().unwrap();
+        assert_eq!((recovered.ts_event, recovered.volume),
+            (row("21:03:00", 0, 100, 0).received, Quantity::from(1)));
+        let tail = row("21:04:59", 23, 106, 23_160);
+        ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+        let parent = series[1].1.close(row("21:05:02", 23, 106, 23_160).received, &instrument).unwrap().unwrap();
+        assert_eq!((parent.volume, parent.open, parent.close),
+            (Quantity::from(23), Price::from("100"), Price::from("106")));
+        assert_eq!(series[1].1.diagnostics().invalidated_quantity, 0);
+        assert_eq!(series[1].1.diagnostics().unallocated_quantity, 0);
+    }
+
+    #[rstest]
     #[case(0, true)]
     #[case(5, false)]
     fn later_auction_zero_or_positive_quantity_respects_unverified_bar_profile(

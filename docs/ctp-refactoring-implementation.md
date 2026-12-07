@@ -20,6 +20,8 @@
 
 **当前覆盖性裁定（2026-12-07，已验证竞价后的零差）：** 已验证首场竞价成交且后续直接累计量额零差时，竞价 carry-in 与连续前缀覆盖不受开盘首秒限制。各 Bar 窗口只能接纳属于自身的竞价量；若首个连续观察落在后续窗口，不补发此前窗口，明确记入失效量，后续窗口可使用已证实的静默前缀。正增量转换和未知金额零差不放宽。见 [§36](validation/design/ctp-bar-publication-refactoring.md#36-verified-auction-zero-prefix)。
 
+**当前覆盖性裁定（2026-12-07，已验证首场竞价后的正差）：** 直接可信正差与已验证竞价可由包含整个开盘前缀的 Bar 采样归属，不再以首秒限制该 Bar；不能推导正差在竞价与连续交易之间的真实分割。若落入后续窗口，竞价量记失效、正差记不可分配且当前窗失效。开盘前缀不能替代更早的日历窗口覆盖。TradeTick 原首秒 profile、后续竞价与未知金额零差不变。见 [§37](validation/design/ctp-bar-publication-refactoring.md#37-positive-auction-prefix-and-bar-attribution)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
