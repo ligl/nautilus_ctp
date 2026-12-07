@@ -3021,6 +3021,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let first = Observation {
             session,
             timestamp: session.start,
+            received: (session.start).into(),
             activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
             continuous_delta: None,
             opening_auction: None,
@@ -3474,6 +3475,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             bars.ingest_on_day(Observation {
                 session,
                 timestamp: session.start + second * sessions::SECOND,
+                received: (session.start + second * sessions::SECOND).into(),
                 activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
                 continuous_delta: None,
                 opening_auction: None,
@@ -3783,6 +3785,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         Observation {
                             session,
                             timestamp,
+                            received: (timestamp).into(),
                             activity: Activity::Trade { price, quantity: 1 },
                             continuous_delta: None,
                             opening_auction: auction.then(|| AuctionTrade {
@@ -3937,6 +3940,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                         Observation {
                             session,
                             timestamp,
+                            received: (timestamp).into(),
                             activity: Activity::Trade {
                                 price: trade_price,
                                 quantity: 1,
@@ -3974,6 +3978,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 Observation {
                     session,
                     timestamp: session.end,
+                    received: (session.end).into(),
                     activity: Activity::NoTrade,
                     continuous_delta: None,
                     opening_auction: None,
@@ -5207,6 +5212,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             bars.ingest(Observation {
                 session,
                 timestamp: start + minute * sessions::MINUTE,
+                received: (start + minute * sessions::MINUTE).into(),
                 activity: Activity::Trade {
                     price: Price::from("100"),
                     quantity: 2,
