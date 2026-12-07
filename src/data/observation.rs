@@ -19,6 +19,7 @@ pub(super) enum CounterIssue {
     InvalidVolume,
     VolumeRegression,
     InvalidTradingDay,
+    InvalidTimestamp,
     DayRegression,
     ContinuityLost,
 }
@@ -75,19 +76,18 @@ pub(super) struct MarketObservationState {
 }
 
 impl MarketObservationState {
-    pub(super) fn is_out_of_order(&self, timestamp: UnixNanos) -> bool {
-        self.watermark.is_some_and(|previous| timestamp < previous)
-    }
-
-    /// Source-time validity is independent of any price or counter field.
-    pub(super) fn accept_time(&mut self, timestamp: UnixNanos, received: UnixNanos) -> bool {
-        if timestamp.as_u64() > received.as_u64().saturating_add(MAX_FUTURE_SKEW)
-            || self.is_out_of_order(timestamp)
-        {
-            return false;
+    /// A stale coordinate is ignored. An implausible forward coordinate is
+    /// an observation whose time attribution cannot be trusted. Neither
+    /// advances the watermark, which is committed only after domain validation.
+    fn check_time(&self, timestamp: UnixNanos, received: UnixNanos) -> Result<bool> {
+        if self.watermark.is_some_and(|previous| timestamp < previous) {
+            return Ok(false);
         }
-        self.watermark = Some(timestamp);
-        true
+        ensure!(
+            timestamp.as_u64() <= received.as_u64().saturating_add(MAX_FUTURE_SKEW),
+            "CTP source timestamp exceeds provisional future tolerance"
+        );
+        Ok(true)
     }
 
     pub(super) fn interrupt(&mut self, reason: CounterIssue) {
@@ -102,7 +102,10 @@ impl MarketObservationState {
         };
     }
 
-    /// Called once for a time-accepted observation, irrespective of consumers.
+    /// Validate source time and its market domain, then advance the common
+    /// observation once, irrespective of consumers. None is an ignored old
+    /// or out-of-lifetime frame; Err is an untrusted time-domain observation.
+    /// Independent quantity/amount errors are represented by CounterChange.
     pub(super) fn observe(
         &mut self,
         snapshot: &TimedSnapshot<'_>,
@@ -172,10 +175,17 @@ impl MarketObservationState {
     ) -> Result<Option<CounterObservation>> {
         let timestamp = snapshot.timestamp;
         if timestamp < instrument.activation_ns || timestamp > instrument.expiration_ns {
-            self.interrupt(CounterIssue::ContinuityLost);
             return Ok(None);
         }
         let row = snapshot.raw;
+        match self.check_time(timestamp, row.received) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                self.interrupt(CounterIssue::InvalidTimestamp);
+                return Err(error);
+            }
+        }
         let domain = (|| -> Result<_> {
             ensure!(
                 row.trading_day.len() == 8 && row.trading_day.bytes().all(|byte| byte.is_ascii_digit()),
@@ -193,6 +203,9 @@ impl MarketObservationState {
             }
         };
 
+        // Market-time domain is now valid. Field-specific failures may
+        // invalidate the counter but must not invalidate this time coordinate.
+        self.watermark = Some(timestamp);
         let (current, change) = self.advance(day, timestamp, row.volume, row.turnover, phase);
         match change {
             CounterChange::Unavailable(reason) => {
@@ -336,12 +349,16 @@ mod tests {
     }
 
     #[test]
-    fn source_time_rejects_future_and_regression_without_poisoning_watermark() {
-        let mut state = MarketObservationState::default();
-        assert!(state.accept_time(100.into(), 100.into()));
-        assert!(!state.accept_time((MAX_FUTURE_SKEW + 101).into(), 100.into()));
-        assert!(!state.accept_time(99.into(), 100.into()));
-        assert!(state.accept_time(100.into(), 101.into()));
-        assert!(state.accept_time(101.into(), 101.into()));
+    fn source_time_checks_are_non_mutating_and_distinguish_old_from_implausible() {
+        let state = MarketObservationState {
+            watermark: Some(100.into()),
+            ..Default::default()
+        };
+        assert!(!state.check_time(99.into(), 100.into()).unwrap());
+        assert!(state.check_time(100.into(), 101.into()).unwrap());
+        assert!(state.check_time((MAX_FUTURE_SKEW + 100).into(), 100.into()).unwrap());
+        assert!(state.check_time((MAX_FUTURE_SKEW + 101).into(), 100.into()).is_err());
+        assert!(state.check_time(101.into(), 101.into()).unwrap());
+        assert_eq!(state.watermark, Some(100.into()));
     }
 }

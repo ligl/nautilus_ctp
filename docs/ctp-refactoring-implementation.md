@@ -8,6 +8,8 @@
 
 **当前覆盖性裁定（2026-12-07，回调队列）：** 删除 MAX_CALLBACK_QUEUE_AGE 5s 强制重连门槛。回调处理延迟不构成数据缺口；保留真实溢出、原生会话失效、Egress 容量及确认屏障、单调订阅边界与 Bar 截止。历史章节关于队列年龄触发失效的决定已被取代。见 [§29](validation/design/ctp-bar-publication-refactoring.md#29-callback-queue-latency-is-not-a-feed-gap)。
 
+**当前覆盖性裁定（2026-12-07，源时间状态）：** 统一由 MarketObservationState::observe 完成时间域验证及水位提交；未通过时不得推进水位或交付标准行情。倒序旧帧无状态副作用；未来异常或日历域失败中断可信计量和各投影，不将无法归属的增量补发。已知休市与未知覆盖仍区分，独立价格/数量字段验证不影响已确认时间坐标。2s 未来偏差暂保留，不宣称其值已验证。见 [§30](validation/design/ctp-bar-publication-refactoring.md#30-validate-time-domain-before-committing-the-watermark)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

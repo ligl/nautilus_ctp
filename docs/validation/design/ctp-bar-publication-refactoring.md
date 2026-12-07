@@ -709,3 +709,53 @@ cases. Existing callback overflow and Egress boundary regressions
 remain unchanged. This simulates delayed processing at the worker
 boundary, not a measured native SDK stall or throughput benchmark.
 Repeat local compilation/tests and the fixed native Bar replay.
+
+## 30. Validate time domain before committing the watermark
+
+User reported e0b3b02 passing cargo test --locked and unchanged native
+Bar oracle (default 50/50, hybrid 50/50, zero 40/50). These are
+prior-commit results.
+
+The existing 2s MAX_FUTURE_SKEW was a provisional guard against a
+forward time coordinate poisoning the monotonic source watermark.
+Clock skew and transport latency cannot be separated using only one
+source/receipt pair. Nautilus pinned 4fe0e3c3 QuoteTick/TradeTick
+constructors do not enforce ts_event <= ts_init; the inspected data
+engine and adapter dispatch paths do not establish such an invariant.
+Do not infer that removing the guard is safe: same-phase erroneous
+forward coordinates can suppress subsequent valid observations and
+advance Bar windows. The 2s value remains unchanged and provisional.
+
+MarketObservationState::observe now owns time validation and commits
+the watermark only after the market-time domain is resolved. It
+distinguishes an old/out-of-lifetime ignored coordinate (None) from
+an implausible forward time or invalid calendar/day domain (Err).
+An old observation does not affect counter or projection state.
+A future rejection interrupts the counter with InvalidTimestamp; a
+domain rejection uses the existing InvalidTradingDay reason. Neither
+commits the watermark. The common worker retains raw diagnostics,
+rejects all standard projections on Err and interrupts its streams,
+preserving the more specific counter reason. The next trusted sample
+may establish a new baseline, never attribute uncertain volume to
+its price. Known closed time (phase None after successful lookup)
+continues to permit valid quote/book observations but not ordinary
+trade attribution. This is an intentional tightening of standard
+quote/book behavior on unknown coverage or TradingDay conflicts.
+Independent quantity, amount and price validation remains distinct;
+valid time commits even if a non-time field is invalid. Preserve the
+existing exact continuous-close exception at unknown right coverage.
+No correction, clamping or replacement of source or receipt time.
+
+Remove split accept_time/observe calls from all test helpers and
+recorded fixture paths; the latter remains fail-fast on domain errors,
+including implausible future time, and ignores old coordinates without
+interrupting Bar state. The legacy test-only phase resolver remains.
+Production and Replay share the same observation. Tests cover
+non-mutating source checks, both bad forward-time cases, raw-only
+delivery, pending Bar invalidation, lower valid recovery coordinate,
+book CLEAR, no attribution of the uncertain interval and ordinary
+stale-frame handling without interruption. The clock bound is not
+changed, and this does not resolve local clock synchronization or
+prove a source timestamp is correct within the tolerance. Further
+calibration needs actual paired source/receipt timestamps and trusted
+clock evidence; existing native Bar comparisons cannot establish it.

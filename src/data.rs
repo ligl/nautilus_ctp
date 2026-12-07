@@ -1209,18 +1209,33 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 return Ok(true);
             }
         };
-        // Instrument lifetime is a common standard-data contract, not only
-        // a trade-counter check. Raw diagnostics retain the source facts.
-        if snapshot.timestamp < instrument.activation_ns || snapshot.timestamp > instrument.expiration_ns {
-            log::debug!("Skipped CTP snapshot outside instrument lifetime for {}", instrument.id);
-            return Ok(true);
-        }
-        if !self.observation.accept_time(snapshot.timestamp, raw.received) {
-            log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
-            return Ok(true);
-        }
-        // Preserve source and receipt timestamps. Source age alone does not
-        // invalidate an ordered native observation or a consumer projection.
+        // A valid market-time coordinate is common to all standard data.
+        // Raw diagnostics retain the original facts, including rejected time.
+        // Validate before committing either the watermark or any projection.
+        let observed = match self.observation.observe(
+            &snapshot, instrument, (self.calendar.get(), self.product.as_str()),
+        ) {
+            Ok(Some(observed)) => observed,
+            Ok(None) => {
+                log::debug!("Skipped old or out-of-lifetime CTP snapshot for {}", instrument.id);
+                return Ok(true);
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if self.calendar_error.as_ref() != Some(&message) {
+                    log::warn!("Skipped CTP standard data for {}: {message}", instrument.id);
+                    self.calendar_error = Some(message);
+                } else {
+                    log::debug!("Skipped invalid CTP time domain: {message}; source={}, receipt={}", snapshot.timestamp, raw.received);
+                }
+                // The observation retains the more specific counter error.
+                // Never bridge an untrusted time interval or publish its book.
+                self.interrupt_streams();
+                return Ok(true);
+            }
+        };
+        // Maintain the common observation even with only Raw or Quote demand.
+        // Independent field failures retain their existing projection policies.
         let MarketStreams {
             bars,
             bar_observations,
@@ -1228,35 +1243,19 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             books,
             book_deltas,
         } = &mut self.streams;
-        // Maintain the counter even when the only consumer is Raw or Quote.
+        if bars.is_empty() {
+            self.calendar_error = None;
+        }
         let calendar = self.calendar.get();
         let calendar_context = (calendar, self.product.as_str());
-        let observed = match self.observation.observe(&snapshot, instrument, calendar_context) {
-            Ok(observed) => {
-                if bars.is_empty() {
-                    self.calendar_error = None;
-                }
-                observed
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                if (!bars.is_empty() || admitted(self.desired.trade_ticks)) && self.calendar_error.as_ref() != Some(&message) {
-                    log::warn!("Skipped CTP counter for {}: {message}", instrument.id);
-                    self.calendar_error = Some(message);
-                } else {
-                    log::debug!("Skipped invalid CTP counter: {message}");
-                }
-                None
-            }
-        };
-        if observed.is_none_or(|value| value.current.is_none()) {
+        if observed.current.is_none() {
             bar_observations.interrupt();
             for (_, series) in bars.values_mut() {
                 series.interrupt();
             }
         }
         let auction = if needs_trade {
-            observed.and_then(|observed| auction_trade(&snapshot, observed, instrument, calendar_context))
+            auction_trade(&snapshot, observed, instrument, calendar_context)
         } else {
             None
         };
@@ -1319,12 +1318,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             }
         }
         if admitted(self.desired.trade_ticks) {
-            let tick = match observed {
-                Some(observed) => trade_ticks.consume(
-                    &snapshot, observed, auction, instrument,
-                ),
-                None => Ok(None),
-            };
+            let tick = trade_ticks.consume(&snapshot, observed, auction, instrument);
             match tick {
                 Ok(Some(tick)) => {
                     if !publish(tick.into())? {
@@ -1335,7 +1329,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 Err(error) => log::debug!("Skipped invalid CTP trade tick: {error:#}"),
             }
         }
-        if !bars.is_empty() && let Some(observed) = observed {
+        if !bars.is_empty() {
             let product = self.product.as_str();
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
@@ -1976,9 +1970,6 @@ mod tests {
             calendar: &ExchangeCalendar,
             product: &str,
         ) -> Result<Option<trade_snapshots::Observation>> {
-            if !self.observation.accept_time(snapshot.timestamp, snapshot.raw.received) {
-                return Ok(None);
-            }
             let context = (calendar, product);
             let Some(observed) = self.observation.observe(snapshot, instrument, context)? else {
                 return Ok(None);
@@ -1992,9 +1983,6 @@ mod tests {
             snapshot: &TimedSnapshot<'_>,
             instrument: &FuturesContract,
         ) -> Result<Option<trade_snapshots::Observation>> {
-            if !self.observation.accept_time(snapshot.timestamp, snapshot.raw.received) {
-                return Ok(None);
-            }
             let located = sessions::locate_legacy_fixture(
                 snapshot.local, snapshot.timestamp.as_u64(), &snapshot.raw.trading_day,
             )?;
@@ -2025,9 +2013,6 @@ mod tests {
             instrument: &FuturesContract,
             calendar: (&ExchangeCalendar, &str),
         ) -> Result<Option<nautilus_model::data::TradeTick>> {
-            if !self.observation.accept_time(snapshot.timestamp, snapshot.raw.received) {
-                return Ok(None);
-            }
             match self.observation.observe(snapshot, instrument, calendar)? {
                 Some(observed) => self.projection.consume(
                     snapshot, observed, auction_trade(snapshot, observed, instrument, calendar),
@@ -2100,7 +2085,6 @@ mod tests {
         for (second, volume, subscribed) in [(1, 100, false), (2, 105, false), (3, 108, true), (4, 112, true)] {
             let row = trade_snapshot("20261008", "20261008", &format!("09:00:{second:02}"), volume, 3079);
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-            assert!(state.accept_time(snapshot.timestamp, row.received));
             let observed = state.observe(&snapshot, &instrument, (exchange, "RB")).unwrap().unwrap();
             if second == 3 {
                 assert!(matches!(observed.change, CounterChange::Delta(CounterDelta { quantity: 3, .. })));
@@ -2435,7 +2419,6 @@ mod tests {
             let mut row = trade_snapshot("20261008", "20261009", time, volume, 100);
             row.turnover = Some(Decimal::from(amount));
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-            assert!(state.accept_time(snapshot.timestamp, row.received));
             let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
             let matched = auction_trade(&snapshot, observed, &instrument, context);
             let trade = ticks.consume(&snapshot, observed, matched, &instrument).unwrap();
@@ -2541,14 +2524,12 @@ mod tests {
         let mut row = trade_snapshot("20261008", "20261009", "20:59:00", 20, 100);
         row.turnover = Some(20_000.into());
         let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-        assert!(state.accept_time(snapshot.timestamp, row.received));
         let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
         let auction = auction_trade(&snapshot, observed, &instrument, context);
         assert!(auction.is_none());
         assert!(bars.consume(&snapshot, observed, auction, &instrument, exchange, "RB").unwrap().is_none());
         let row = trade_snapshot("20261008", "20261009", "21:00:00", 22, 100);
         let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-        assert!(state.accept_time(snapshot.timestamp, row.received));
         let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
         let bar = bars.consume(&snapshot, observed, None, &instrument, exchange, "RB").unwrap().unwrap();
         assert!(bar.opening_auction.is_none());
@@ -5210,6 +5191,82 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(market.admitted_after.get(&desired.trade_ticks.unwrap()), Some(&third));
     }
 
+    #[rstest]
+    #[case::future(true)]
+    #[case::conflicting_trading_day(false)]
+    fn worker_rejects_untrusted_time_before_watermark_and_rebases_projections(
+        #[case] future: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+        let mut desired = Subscriptions::default();
+        desired.set_raw(true).unwrap();
+        desired.set_quotes(true).unwrap();
+        desired.set_trades(true).unwrap();
+        desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
+        desired.bars.insert(kind, BarSubscription { period, instance: 100 });
+        market.configure(desired, 0);
+
+        let frame = |time, volume, sequence| {
+            let mut frame = worker_test_frame("20261008", time, volume, sequence);
+            frame.bids[0].volume += volume;
+            frame
+        };
+        let process = |market: &mut ActiveMarket<'_, u64>, frame| {
+            let mut output = Vec::new();
+            assert!(market.process_frame(frame, |event| {
+                output.push(event);
+                Ok(true)
+            }).unwrap());
+            output
+        };
+        let trades = |output: &[Data]| output.iter().filter_map(|event| match event {
+            Data::Trade(tick) => Some(tick.size),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let has_clear = |output: &[Data]| output.iter().any(|event| match event {
+            Data::BookDeltas(book) => book.deltas.iter().any(|delta|
+                delta.action == nautilus_model::enums::BookAction::Clear),
+            _ => false,
+        });
+
+        process(&mut market, frame("08:59:00", 0, 1));
+        process(&mut market, frame("09:00:00", 1, 2));
+        assert_eq!(trades(&process(&mut market, frame("09:00:05", 2, 3))), vec![Quantity::from(1)]);
+        assert!(market.next_deadline().is_some());
+
+        // Both bad coordinates are ahead of the following valid observation.
+        // One fails clock plausibility; one is within the existing tolerance
+        // but contradicts the market's business-day domain.
+        let mut bad = frame(if future { "09:00:30" } else { "09:00:09" }, 3, 4);
+        bad.ts_init = frame("09:00:07", 3, 4).ts_init;
+        if !future {
+            bad.trading_day = "20261009".into();
+        }
+        assert!(matches!(process(&mut market, bad).as_slice(), [Data::Custom(_)]));
+        assert!(market.next_deadline().is_none());
+
+        // The invalid coordinate never became the accepted watermark.
+        // Recover without attributing the uncertain quantity to this price.
+        let resumed = process(&mut market, frame("09:00:08", 4, 5));
+        assert!(resumed.iter().any(|event| matches!(event, Data::Quote(_))));
+        assert!(has_clear(&resumed));
+        assert!(trades(&resumed).is_empty());
+        assert_eq!(trades(&process(&mut market, frame("09:00:09", 5, 6))), vec![Quantity::from(1)]);
+
+        // Ordinary old arrivals do not break the newly trusted interval.
+        let mut stale = frame("09:00:07", 99, 7);
+        stale.ts_init = frame("09:00:10", 6, 7).ts_init;
+        assert!(matches!(process(&mut market, stale).as_slice(), [Data::Custom(_)]));
+        let next = process(&mut market, frame("09:00:10", 6, 8));
+        assert_eq!(trades(&next), vec![Quantity::from(1)]);
+        assert!(!has_clear(&next));
+    }
+
     #[test]
     fn delayed_ordered_native_snapshots_preserve_all_projections() {
         let calendar = test_calendar();
@@ -5820,18 +5877,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         product: &str,
     ) -> Result<()> {
         let snapshot = TimedSnapshot::new(row, instrument)?;
-        if !source.observation.accept_time(snapshot.timestamp, row.received) {
-            return Ok(());
-        }
         let context = (calendar, product);
-        let observed = source.observation.observe(&snapshot, instrument, context)?;
-        if observed.is_none_or(|value| value.current.is_none()) {
+        let Some(observed) = source.observation.observe(&snapshot, instrument, context)? else {
+            return Ok(());
+        };
+        if observed.current.is_none() {
             source.projection.interrupt();
             for (_, bars) in series.iter_mut() {
                 bars.interrupt();
             }
         }
-        let Some(observed) = observed else { return Ok(()) };
         let auction = auction_trade(&snapshot, observed, instrument, context);
         let observation = source.projection.consume(&snapshot, observed, auction, instrument, calendar, product)?;
         for (_, bars) in series {
