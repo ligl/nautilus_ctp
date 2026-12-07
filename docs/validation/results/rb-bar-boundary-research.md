@@ -339,3 +339,37 @@ Existing native closing slice from previous local validation:
 target/validation/simnow-054-close-bars.PM0HYP/events.jsonl (business day
 2026-12-01), fixed two closing bars ending 2026-11-30 22:59 and 23:00.
 Local file existence and updated tool execution remain to be checked.
+
+
+### Actual phase-end experiment: local reproduction 2026-12-07
+
+Six focused tests passed. Native RB2701 legacy capture (business day
+2026-12-01) includes one front connection, one login, one subscription
+event and 324 snapshots. The comparison probe does not certify continuous
+subscription coverage. Fixed end labels 2026-11-30 22:59 and 23:00:
+
+- 22:59:59.500: +1 lot at 3065, receipt 1796050800577228771,
+  577228771ns after session end.
+- 23:00:00.000: +0 lots, receipt 1796050802011204079,
+  2011204079ns after session end.
+- No later snapshot in this capture. Pure progress leaves final window
+  unresolved. No positive exact phase-end increment was observed.
+
+Retrospective plain attribution differs in both windows (1716 lots);
+half-second attribution matches both (1718 lots). The fixed range
+includes a left boundary affected by attribution, hence totals differ.
+With half-second attribution the 0/50/100/200/400/1000/2000ms hybrid
+matches are 0/0/0/1/1/2/2 of 2, with late lots 17/17/17/8/1/0/0.
+At 1000ms the first window publishes at 521.515670ms after its end,
+the final window at 1000ms. No tested cutoff is beyond last receipt.
+These are modeled, not measured adapter publication times.
+
+Ordinary 400ms and actual phase-end 1000ms budgets with the hybrid
+trigger fit the two independent native slices (46/46). The four
+opening-window oracle is separate and not yet replayed with this
+candidate. Budgets are sample-supported, not universally correct and
+not approved as production defaults. Exact phase-end positive input
+and absent final snapshots require deterministic synthetic tests.
+A longer fixed wait does not establish upstream completeness.
+
+Proceed to candidate design in ../design/ctp-bar-publication-refactoring.md.
