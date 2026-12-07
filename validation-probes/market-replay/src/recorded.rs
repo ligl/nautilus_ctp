@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
+    config::CtpBarAttribution,
     instruments::{CtpInstrument, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
     replay::CtpReplayInput,
@@ -120,10 +121,15 @@ fn load_input(event: &Value, instrument: &FuturesContract) -> Result<CtpReplayIn
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let [mode, capture, metadata, symbol, output] = args else {
-        anyhow::bail!("usage: market-replay recorded <snapshot.jsonl> <instrument-query.jsonl> <symbol> <bars.csv>");
+    let [mode, capture, metadata, symbol, output, convention] = args else {
+        anyhow::bail!("usage: market-replay recorded <snapshot.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> <plain|shfe-half-second>");
     };
     ensure!(mode == "recorded", "Unknown replay mode");
+    let attribution = match convention.as_str() {
+        "plain" => CtpBarAttribution::Plain,
+        "shfe-half-second" => CtpBarAttribution::ShfeHalfSecond,
+        _ => anyhow::bail!("Unknown recorded Bar timestamp convention: {convention}"),
+    };
     let instrument = definition(Path::new(metadata), symbol)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let calendar = Arc::new(TradingCalendar::load(&root.join("config/calendar"))?);
@@ -149,7 +155,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let kinds: Vec<BarType> = periods.iter()
         .map(|(_, period)| format!("{}-{period}-LAST-EXTERNAL", instrument.id).parse())
         .collect::<std::result::Result<_, _>>()?;
-    let bars = super::run(instrument, calendar, kinds.clone(), inputs, start, end)?;
+    let bars = super::run(instrument, calendar, kinds.clone(), inputs, start, end, attribution)?;
     let mut file = BufWriter::new(File::create(output)?);
     writeln!(file, "period_minutes,end_ns,open,high,low,close,volume,ts_init_ns")?;
     for bar in bars {

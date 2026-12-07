@@ -53,6 +53,18 @@ pub enum CtpMarketDataMode {
     HistoricalTest,
 }
 
+/// Sampling convention used only to assign snapshots to intraday Bar windows.
+/// Source timestamps, receipt timestamps and cumulative counters are unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CtpBarAttribution {
+    /// Existing native SHFE snapshot profile, validated against RB2701 WH6 bars.
+    #[default]
+    ShfeHalfSecond,
+    /// Ordinary half-open intraday allocation, validated for the RB2709
+    /// JoinQuant sample. Exact continuous-phase close remains left-owned.
+    Plain,
+}
+
 /// One CTP market-data client for instruments served by the same MD front.
 #[derive(Debug, Clone)]
 pub struct CtpDataClientConfig {

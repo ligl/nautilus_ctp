@@ -890,7 +890,7 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
                 .or_insert_with(|| (subscription, BarSeries::new(bar_type, subscription.period)));
         }
         if self.streams.bars.is_empty() {
-            self.streams.bar_observations = BarObservations::default();
+            self.streams.bar_observations.clear();
             self.calendar_error = None;
             update_market_status(&mut self.calendar_ready, false);
         }
@@ -3141,6 +3141,49 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case("09:00:59", 500, 1, "09:00:00", "09:01:00")]
+    #[case("09:01:00", 0, 1, "09:01:00", "09:02:00")]
+    #[case("10:14:59", 500, 1, "10:14:00", "10:15:00")]
+    #[case("10:15:00", 0, 1, "10:14:00", "10:15:00")]
+    #[case("10:30:00", 0, 30, "10:00:00", "10:45:00")]
+    fn plain_attribution_preserves_source_and_phase_boundaries(
+        #[case] clock: &str,
+        #[case] millis: i32,
+        #[case] minutes: u64,
+        #[case] start: &str,
+        #[case] end: &str,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let native = sessions::TradingDay::new(phases).unwrap();
+        let plain = sessions::TradingDay::new(phases).unwrap()
+            .with_attribution(crate::config::CtpBarAttribution::Plain);
+        let row = |time: &str| trade_snapshot("20261008", "20261008", time, 0, 100);
+        let mut frame = row(clock);
+        frame.update_millis = millis;
+        let timestamp = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap().as_u64();
+        let phase = phases.iter().find(|phase| phase.is_continuous()
+            && (phase.start.as_u64()..=phase.end.as_u64()).contains(&timestamp)).unwrap();
+        let (session, _) = plain.session_for_phase(phase).unwrap();
+        let width = minutes * sessions::MINUTE;
+        let window = plain.window(session, timestamp, width).unwrap();
+        assert_eq!(window.start, row(start).received.as_u64());
+        assert_eq!(window.end, row(end).received.as_u64());
+        assert_eq!(window.elapsed, native.window(session, timestamp, width).unwrap().elapsed);
+    }
+
+    #[test]
+    fn bar_observation_clear_preserves_attribution() {
+        let mut observations = BarObservations::new(crate::config::CtpBarAttribution::Plain);
+        observations.clear();
+        observations.interrupt();
+        assert_eq!(observations.attribution(), crate::config::CtpBarAttribution::Plain);
+        assert!(observations.plan().is_none());
+    }
+
+    #[rstest]
     #[case(58_500, 59_500, 254, 10, true, true)]
     #[case(58_500, 59_500, 247, 1, true, true)]
     #[case(58_000, 60_500, 1343, 2, true, true)]
@@ -4509,6 +4552,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let client_id = ClientId::from("CTP-REPLAY");
         let (mut client, feed) = replay::CtpReplayDataClient::new(
             client_id, vec![instrument], Arc::new(test_calendar()), clock.clone(),
+            crate::config::CtpBarAttribution::ShfeHalfSecond,
         ).unwrap();
         client.start().unwrap();
         client.subscribe_bars(SubscribeBars::new(

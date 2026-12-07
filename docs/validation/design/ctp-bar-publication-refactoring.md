@@ -184,3 +184,19 @@ Implementation order: first explicit attribution and policy interfaces;
 then simplify observation/aggregation, preserve anomaly handling; then
 shared publication coordinator with timer and ingress contracts; finally
 run A-C before switching default behavior. Candidate design only.
+
+
+## 7. Implementation stage 1: explicit input attribution
+
+Native production keeps the existing SHFE half-second convention. The
+historical CtpReplayDataClient constructor now requires the source
+attribution explicitly (CtpBarAttribution in config); recorded probe
+accepts plain or shfe-half-second as its last argument, and JoinQuant
+comparison declares plain. Source timestamps and actual elapsed
+coordinates are unchanged. The per-source BarObservations plan retains
+this convention across resets, reconnects and removal of all Bar
+subscriptions. Existing day/week mapping and TradeTick are unaffected.
+No coverage or publication logic has changed at this stage. Changing
+the JoinQuant allocation convention alone does not establish complete
+production replay parity. Six focused cases added; compile and native
+regression remain local acceptance requirements.

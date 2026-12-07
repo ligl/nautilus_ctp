@@ -5,7 +5,7 @@ use jiff::civil::Date;
 #[cfg(test)]
 use jiff::civil::DateTime;
 
-use crate::calendar::{TradingPhase, TradingSession};
+use crate::{calendar::{TradingPhase, TradingSession}, config::CtpBarAttribution};
 
 pub(super) const SECOND: u64 = 1_000_000_000;
 pub(super) const MINUTE: u64 = 60 * SECOND;
@@ -67,6 +67,7 @@ pub(super) fn locate_legacy_fixture(
 pub(super) struct TradingDay {
     segments: Vec<TradingSegment>,
     duration: u64,
+    attribution: CtpBarAttribution,
 }
 
 struct TradingSegment {
@@ -116,7 +117,12 @@ impl TradingDay {
                 .context("CTP trading day duration overflows")?;
         }
         ensure!(!segments.is_empty(), "CTP Bar profile has no continuous phase");
-        Ok(Self { segments, duration })
+        Ok(Self { segments, duration, attribution: CtpBarAttribution::default() })
+    }
+
+    pub(super) fn with_attribution(mut self, attribution: CtpBarAttribution) -> Self {
+        self.attribution = attribution;
+        self
     }
 
     pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(Session, bool)> {
@@ -157,13 +163,14 @@ impl TradingDay {
             .iter()
             .find(|segment| segment.session == session)?;
         let elapsed = segment.offset.checked_add(timestamp - session.start)?;
-        // SHFE half-second snapshots at ordinary minute boundaries carry the
-        // increment assigned to the following minute by the WH6 bar feed.
-        // Keep the snapshot time for continuity and the actual session close.
+        // The native SHFE profile assigns ordinary :59.500 snapshots to
+        // the following minute. Plain replay uses the reported timestamp.
+        // Both preserve exact phase closes and the raw elapsed coordinate.
         let half_second = SECOND / 2;
         let position = if timestamp == session.end {
             elapsed.checked_sub(1)?
-        } else if timestamp % MINUTE == MINUTE - half_second
+        } else if self.attribution == CtpBarAttribution::ShfeHalfSecond
+            && timestamp % MINUTE == MINUTE - half_second
             && session.end - timestamp > half_second
         {
             elapsed.checked_add(half_second)?
