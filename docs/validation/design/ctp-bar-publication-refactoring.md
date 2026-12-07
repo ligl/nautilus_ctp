@@ -791,3 +791,68 @@ WH6 bars or JoinQuant ticks lacking original receipt timestamps.
 Run the Python unit tests and capture the summary.json evidence; a
 production conclusion additionally needs clock synchronization evidence
 and representative actual production sessions.
+
+## 32. Source order and runtime clock are independent
+
+User reported 5,718 SimNow timestamp pairs in three captures (4,889,
+505, 324), no negative receipt-minus-source offset and no leads over
+2s. These samples do not justify a universal 2s clock assumption.
+The largest observed offset was 3,715,698.793ms in the opening capture;
+the reason is not established. The independent audit remains research.
+
+Pinned Nautilus 4fe0e3c3 Bybit parse_ws_trade_tick and Binance Spot
+parse_trade keep source and init time independently, without a
+generic future-offset gate in the inspected paths. AtomicTime
+time_since_epoch uses max(OS time, previous + 1ns), guaranteeing
+monotonicity, not synchronization or absolute accuracy.
+The generic BarAggregator handle_quote/handle_trade supplies ts_init
+to its builder; BarBuilder rejects regressed ts_init. TimeBarAggregator
+uses its runtime Clock for timer events and VirtualClock in historical
+mode. This is not CTP's required source-time/session attribution.
+References: crates/adapters/bybit/src/websocket/parse.rs:220-240,
+crates/adapters/binance/src/spot/websocket/public_json/parse.rs:70-99,
+crates/core/src/time.rs:324-365,
+crates/data/src/aggregation.rs:74-101,265-290,1797-1906,1945-1974.
+
+Delete MAX_FUTURE_SKEW and its InvalidTimestamp rejection reason.
+A source timestamp that is valid in its own market domain and ordered
+relative to the accepted watermark does not become invalid because a
+different clock records a smaller number. No replacement threshold,
+clamp, clock offset estimator, buffering or local-time substitution.
+Keep parsing, lifetime, calendar/business-day validation before
+committing the watermark, and independent counter/price checks.
+An old coordinate is ignored without state effects. A proven domain
+conflict still interrupts projections and must not advance the
+watermark. Do not reset it at a reconnect merely to admit older data:
+that could violate already published source order or reopen retired
+Bar history. Equal source times remain admissible.
+
+This deliberately accepts domain-valid forward source coordinates
+even when their truth cannot be independently established. The
+watermark guarantees nondecreasing accepted source coordinates,
+not authenticity or upstream completeness; an undetectably erroneous
+forward timestamp can still block later earlier observations. The old
+2s gate only covered some such cases and could falsely reject correct
+data when the local clock is slow. CTP snapshots lack an independent
+authoritative sequence/time correction contract in the current adapter.
+No automatic watermark reset or source correction is justified.
+
+Live Bar source allocation, receipt-time deadline, frozen FIFO prefix
+and retirement are unchanged. A later-window source observation can
+arm early publication, but never before the prior planned window end
+(max(end, receipt)); an off-session zero-progress observation likewise
+requires receipt >= end. Runtime clock must be a correctly maintained
+UTC epoch clock for live scheduling; wall-clock synchronization and
+source-clock quality are deployment conditions, not frame validity.
+Replay continues to use captured receipt on its VirtualClock and
+requires ordered receipt scheduling. No claim that a misconfigured
+clock can yield correct real-time close timing or complete coverage.
+
+Regression: both signed receipt offsets in common worker projections
+(+6s and -6s), original Quote/Trade/Book timestamps, ordinary Bar
+volume, and no close before a planned end even if later source
+progress has arrived ahead of the runtime clock. Proven business-day
+conflict is rejected both within and beyond the former 2s bound, then
+recovery and stale-coordinate suppression remain. No Bar policy,
+Core, SDK, public API or calendar changes in this slice. Re-run local
+Rust tests and fixed native Bar oracle.

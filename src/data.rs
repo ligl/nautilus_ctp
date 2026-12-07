@@ -5192,10 +5192,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case::future(true)]
-    #[case::conflicting_trading_day(false)]
+    #[case::near_receipt("09:00:09")]
+    #[case::ahead_of_receipt("09:00:30")]
     fn worker_rejects_untrusted_time_before_watermark_and_rebases_projections(
-        #[case] future: bool,
+        #[case] bad_time: &str,
     ) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -5239,14 +5239,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(trades(&process(&mut market, frame("09:00:05", 2, 3))), vec![Quantity::from(1)]);
         assert!(market.next_deadline().is_some());
 
-        // Both bad coordinates are ahead of the following valid observation.
-        // One fails clock plausibility; one is within the existing tolerance
-        // but contradicts the market's business-day domain.
-        let mut bad = frame(if future { "09:00:30" } else { "09:00:09" }, 3, 4);
+        // Both coordinates are ahead of the following valid observation.
+        // The proven business-day conflict, not their distance from the
+        // receipt clock, is what prevents them from advancing the watermark.
+        let mut bad = frame(bad_time, 3, 4);
         bad.ts_init = frame("09:00:07", 3, 4).ts_init;
-        if !future {
-            bad.trading_day = "20261009".into();
-        }
+        bad.trading_day = "20261009".into();
         assert!(matches!(process(&mut market, bad).as_slice(), [Data::Custom(_)]));
         assert!(market.next_deadline().is_none());
 
@@ -5267,8 +5265,13 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(!has_clear(&next));
     }
 
-    #[test]
-    fn delayed_ordered_native_snapshots_preserve_all_projections() {
+    #[rstest]
+    #[case::delayed(6_000_000_000, 0)]
+    #[case::source_ahead(-6_000_000_000, -6_000_000_000)]
+    fn ordered_native_snapshots_preserve_all_projections_across_clock_offsets(
+        #[case] offset_ns: i64,
+        #[case] tail_offset_ns: i64,
+    ) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -5283,15 +5286,15 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         market.configure(desired, 0);
 
         let mut output = Vec::new();
-        for (index, (clock, volume, delay_ns)) in [
-            ("08:59:00", 0, 6_000_000_000_u64),
-            ("09:00:00", 1, 6_000_000_000),
-            ("09:00:10", 2, 6_000_000_000),
-            ("09:00:59", 3, 0),
+        for (index, (clock, volume, offset)) in [
+            ("08:59:00", 0, offset_ns),
+            ("09:00:00", 1, offset_ns),
+            ("09:00:10", 2, offset_ns),
+            ("09:00:59", 3, tail_offset_ns),
         ].into_iter().enumerate() {
             let mut frame = worker_test_frame("20261008", clock, volume, index as u64 + 1);
             let source = frame.ts_init;
-            let received: UnixNanos = (source.as_u64() + delay_ns).into();
+            let received: UnixNanos = source.as_u64().checked_add_signed(offset).unwrap().into();
             frame.ts_init = received;
             // Each observation changes the bid size, so every admitted
             // book emits an update instead of a forced replacement.
@@ -5325,9 +5328,26 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 assert_eq!(trades[0].ts_init, received);
             }
         }
+        if offset_ns < 0 {
+            // Source progress crosses the minute boundary while the runtime
+            // receipt clock is still before that boundary. It may arm early
+            // publication, but cannot publish before the planned window end.
+            let mut next = worker_test_frame("20261008", "09:01:00", 3, 5_u64);
+            let end = next.ts_init;
+            let received: UnixNanos = end.as_u64().checked_add_signed(offset_ns).unwrap().into();
+            next.ts_init = received;
+            assert!(market.process_frame(next, |_| Ok(true)).unwrap());
+            assert!(market.next_deadline().is_some_and(|deadline| deadline >= end.as_u64()));
+            let mut early = Vec::new();
+            assert!(market.close_due(received, received, |event| {
+                early.push(event);
+                Ok(true)
+            }).unwrap());
+            assert!(early.is_empty());
+        }
         // A late arrival with an older source coordinate remains inadmissible;
         // it must not overwrite the quote or change the Bar counter.
-        let mut old = worker_test_frame("20261008", "09:00:05", 100, 5_u64);
+        let mut old = worker_test_frame("20261008", "09:00:05", 100, 6_u64);
         old.ts_init = trade_snapshot("20261008", "20261008", "09:01:00", 3, 3100).received;
         output.clear();
         assert!(market.process_frame(old, |event| {

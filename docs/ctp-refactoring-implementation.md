@@ -10,6 +10,8 @@
 
 **当前覆盖性裁定（2026-12-07，源时间状态）：** 统一由 MarketObservationState::observe 完成时间域验证及水位提交；未通过时不得推进水位或交付标准行情。倒序旧帧无状态副作用；未来异常或日历域失败中断可信计量和各投影，不将无法归属的增量补发。已知休市与未知覆盖仍区分，独立价格/数量字段验证不影响已确认时间坐标。2s 未来偏差暂保留，不宣称其值已验证。见 [§30](validation/design/ctp-bar-publication-refactoring.md#30-validate-time-domain-before-committing-the-watermark)。
 
+**当前覆盖性裁定（2026-12-07，源时钟与运行时钟）：** 删除 MAX_FUTURE_SKEW 公共准入门槛；取代上述暂定 2s 及未来偏差中断语义。保留源序水位与合约/日历域验证、原始时间字段、已证实的域错误中断。源序水位不是源真实性证明；运行时钟正确性是实时 Bar 定时前提，Bar 收线截止、FIFO 屏障和不可重开不变。见 [§32](validation/design/ctp-bar-publication-refactoring.md#32-source-order-and-runtime-clock-are-independent).
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

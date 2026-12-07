@@ -8,18 +8,13 @@ use rust_decimal::Decimal;
 
 use crate::calendar::{CalendarQueryError, ExchangeCalendar, TradingSession};
 
-use super::{TimedSnapshot, sessions::SECOND};
-
-// Retain the previous Bar path's future tolerance provisionally, independent
-// of Bar publication grace, source age and connection timeouts.
-const MAX_FUTURE_SKEW: u64 = 2 * SECOND;
+use super::TimedSnapshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CounterIssue {
     InvalidVolume,
     VolumeRegression,
     InvalidTradingDay,
-    InvalidTimestamp,
     DayRegression,
     ContinuityLost,
 }
@@ -76,18 +71,11 @@ pub(super) struct MarketObservationState {
 }
 
 impl MarketObservationState {
-    /// A stale coordinate is ignored. An implausible forward coordinate is
-    /// an observation whose time attribution cannot be trusted. Neither
-    /// advances the watermark, which is committed only after domain validation.
-    fn check_time(&self, timestamp: UnixNanos, received: UnixNanos) -> Result<bool> {
-        if self.watermark.is_some_and(|previous| timestamp < previous) {
-            return Ok(false);
-        }
-        ensure!(
-            timestamp.as_u64() <= received.as_u64().saturating_add(MAX_FUTURE_SKEW),
-            "CTP source timestamp exceeds provisional future tolerance"
-        );
-        Ok(true)
+    /// Ordering of accepted source coordinates, not a clock-synchronization
+    /// test or proof of the source timestamp's truth. Equal-time snapshots
+    /// are allowed. The watermark is committed only after domain validation.
+    fn is_out_of_order(&self, timestamp: UnixNanos) -> bool {
+        self.watermark.is_some_and(|previous| timestamp < previous)
     }
 
     pub(super) fn interrupt(&mut self, reason: CounterIssue) {
@@ -178,13 +166,8 @@ impl MarketObservationState {
             return Ok(None);
         }
         let row = snapshot.raw;
-        match self.check_time(timestamp, row.received) {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
-            Err(error) => {
-                self.interrupt(CounterIssue::InvalidTimestamp);
-                return Err(error);
-            }
+        if self.is_out_of_order(timestamp) {
+            return Ok(None);
         }
         let domain = (|| -> Result<_> {
             ensure!(
@@ -349,16 +332,14 @@ mod tests {
     }
 
     #[test]
-    fn source_time_checks_are_non_mutating_and_distinguish_old_from_implausible() {
+    fn source_order_check_is_non_mutating_and_allows_equal_coordinates() {
         let state = MarketObservationState {
             watermark: Some(100.into()),
             ..Default::default()
         };
-        assert!(!state.check_time(99.into(), 100.into()).unwrap());
-        assert!(state.check_time(100.into(), 101.into()).unwrap());
-        assert!(state.check_time((MAX_FUTURE_SKEW + 100).into(), 100.into()).unwrap());
-        assert!(state.check_time((MAX_FUTURE_SKEW + 101).into(), 100.into()).is_err());
-        assert!(state.check_time(101.into(), 101.into()).unwrap());
+        assert!(state.is_out_of_order(99.into()));
+        assert!(!state.is_out_of_order(100.into()));
+        assert!(!state.is_out_of_order(101.into()));
         assert_eq!(state.watermark, Some(100.into()));
     }
 }
