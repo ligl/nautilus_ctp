@@ -177,9 +177,11 @@ impl BarSeries {
             return;
         }
         let end = phase.end.as_u64();
-        if received.as_u64() < end || received.as_u64() >= end.saturating_add(CLOSE_DELAY) {
+        if received.as_u64() < end {
             return;
         }
+        // The pending window is still within the runtime-admitted prefix.
+        // Retirement, not a second receipt-time cutoff, ends admission.
         let Some(prior) = &self.progress else { return };
         if prior.incomplete || prior.end != end
             || prior.session.start != phase.start.as_u64()
@@ -323,14 +325,18 @@ impl BarSeries {
         Ok(())
     }
 
-    // Transitional deadline policy: retain the existing exclusive 2s cutoff,
-    // but apply it to the assigned BarType window, not to a shared minute.
-    // The publication/FIFO refactor will replace this receipt-time test
-    // with the runtime admission boundary. Never mutate retired windows.
+    // For an existing pending window the runtime owns admission: Live
+    // drains the reserved FIFO prefix before retirement, Replay admits the
+    // equal-time receipt prefix before closing. Do not apply a second wall
+    // deadline to an observation already admitted by that runtime.
+    //
+    // Empty windows do not schedule timers. Derive their retirement lazily
+    // from receipt time (not worker processing time); equality is admitted.
     fn reject_retired_or_late(&self, observation: &Observation, end: u64) -> bool {
+        let pending = self.windows.back().is_some_and(|(window_end, _)| *window_end == end);
         let rejected = end <= self.closed_through
-            || observation.received.as_u64() >= end.saturating_add(CLOSE_DELAY)
-            || self.progress.as_ref().is_some_and(|previous| end < previous.end);
+            || self.progress.as_ref().is_some_and(|previous| end < previous.end)
+            || (!pending && observation.received.as_u64() > end.saturating_add(CLOSE_DELAY));
         if rejected {
             if let Activity::Trade { quantity, .. } | Activity::Unallocated { quantity, .. } = observation.activity {
                 log::warn!("CTP bar {} rejected observed {quantity} contracts for retired or late window ending at {end}, receipt={}",

@@ -4573,6 +4573,111 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn pending_bar_admits_reserved_prefix_until_retired() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::<u64>::new(
+            instrument, None, Some(exchange), CtpMarketDataMode::Live,
+        );
+        let mut desired = Subscriptions::default();
+        desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+        market.configure(desired, 0);
+        for (i, (clock, volume)) in [
+            ("08:59:00", 0), ("09:00:00", 1),
+        ].into_iter().enumerate() {
+            assert!(market.process_frame(
+                worker_test_frame("20261008", clock, volume, i as u64 + 1),
+                |_| panic!("unexpected output before Bar close"),
+            ).unwrap());
+        }
+        let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
+        let cutoff = at("09:01:02");
+        let now = at("09:01:03");
+        // Simulate a callback reserved in the frozen FIFO prefix whose
+        // recorded receipt is after the nominal deadline.
+        let mut reserved = worker_test_frame("20261008", "09:00:59", 2, 3);
+        reserved.ts_init = now;
+        assert!(market.process_frame(reserved, |_| panic!("unexpected output")).unwrap());
+        let mut output = Vec::new();
+        assert!(market.close_due(cutoff, now, |data| {
+            output.push(data);
+            Ok(true)
+        }).unwrap());
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected one Bar"); };
+        assert_eq!(bar.ts_event, at("09:01:00"));
+        assert_eq!(bar.ts_init, now);
+        assert_eq!(bar.volume, Quantity::from(2));
+
+        // The next callback was not part of the drained prefix. Even with
+        // the same source timestamp, its increment cannot reopen the Bar.
+        let mut late = worker_test_frame("20261008", "09:00:59", 3, 4);
+        late.ts_init = now;
+        assert!(market.process_frame(late, |_| panic!("unexpected output")).unwrap());
+        assert!(market.next_deadline().is_none());
+        let mut next = worker_test_frame("20261008", "09:01:04", 4, 5);
+        next.ts_init = at("09:01:04");
+        assert!(market.process_frame(next, |_| panic!("unexpected output")).unwrap());
+        output.clear();
+        let next_cutoff = at("09:02:02");
+        assert!(market.close_due(next_cutoff, next_cutoff, |data| {
+            output.push(data);
+            Ok(true)
+        }).unwrap());
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected next Bar"); };
+        assert_eq!(bar.ts_event, at("09:02:00"));
+        assert_eq!(bar.volume, Quantity::from(1));
+        assert!(market.next_deadline().is_none());
+    }
+
+    #[rstest]
+    #[case(0, true)]
+    #[case(1, false)]
+    fn empty_window_uses_receipt_deadline_even_without_timer(
+        #[case] beyond_cutoff_ns: u64,
+        #[case] publish: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(
+            phases.iter().find(|phase| phase.is_continuous()).unwrap(),
+        ).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let end = session.start + sessions::MINUTE;
+        let cutoff = end + trade_snapshots::CLOSE_DELAY;
+        let first = Observation {
+            session,
+            timestamp: session.start,
+            received: session.start.into(),
+            activity: Activity::NoTrade,
+            continuous_delta: None,
+            opening_auction: None,
+            day_extrema: None,
+        };
+        series.ingest_on_day(first, &plan);
+        assert!(series.deadline().is_none());
+        series.ingest_on_day(Observation {
+            timestamp: end - sessions::SECOND,
+            received: (cutoff + beyond_cutoff_ns).into(),
+            activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
+            ..first
+        }, &plan);
+        let now = UnixNanos::new(cutoff + beyond_cutoff_ns);
+        let result = series.close(now, &instrument).unwrap();
+        assert_eq!(result.map(|bar| (bar.ts_event.as_u64(), bar.volume)),
+            publish.then_some((end, Quantity::from(1))));
+        assert!(series.deadline().is_none());
+    }
+
+    #[test]
     fn market_drains_all_due_windows_under_one_frozen_cutoff() {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();

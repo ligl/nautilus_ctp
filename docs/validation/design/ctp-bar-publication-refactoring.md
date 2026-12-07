@@ -297,3 +297,20 @@ markets. The existing 2s deadline, receipt rejection and phase-edge
 semantics remain unchanged. A regression test covers two due windows
 and a third whose deadline has passed in processing time but not in the
 frozen admission horizon. Local Rust validation is pending.
+
+## 14. P3.2: runtime admission and lazy empty-window retirement
+
+A pending nonempty window accepts observations from the runtime's
+already admitted prefix until actual retirement, not a second receipt
+cutoff. This matters when the native callback reservation precedes its
+payload copy/receipt timestamp, or when the worker is delayed. The
+existing two-second deadline still schedules closure; it is not an
+upstream completeness guarantee. No callback outside the drained
+prefix can reopen a retired window. For a window without a pending
+object/timer, derive lateness from its own receipt deadline, admitting
+equality and rejecting strictly later receipts. Keep source ordering,
+subscription admission and interruption rules. Phase-close zero evidence
+may repair only an existing pending matching window in the admitted
+prefix. Tests simulate a reserved late copy, retirement, a subsequent
+late increment, and exact/after-deadline empty windows. Native clock
+and FIFO interleaving evidence and local Rust validation remain pending.
