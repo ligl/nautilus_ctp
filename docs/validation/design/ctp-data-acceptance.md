@@ -71,3 +71,14 @@ cargo run --locked --manifest-path validation-probes/market-replay/Cargo.toml --
 ```
 
 集中脚本新增该命令。保持原固定 Bar replay 的入口及行为不变。本轮只加探针与文档，不修改生产算法。
+
+
+## 第二轮实测结果及第三轮（多合约、共享订阅）
+
+用户报告 8b2c4b6 all-projections 通过：真实 DataActor 订阅六类行情，PASS raw=6 quotes=4 trades=4 depth=5 delta_batches=4 bars=1 volume=4。独立盘口重建、字段/时间与 Cache 断言通过。原日志 on_stop 未覆盖警告，Dispose 发出退订命令；此并非持续运行中共享订阅退订验证。BacktestEngine 自带模拟 Trader/Execution 生命周期，总订单/持仓均为零，未使用 CTP Trader。
+
+第三轮新增 multi-load N（1–24 个合成 RB 身份；非实际同时上市清单），一小时 3600 个整秒正差及空撮合基线，同一时刻 N 个合约共享 receipt（源时间+100ms），每个合约独立价格、增量、五档大小变化。真实 BacktestEngine / DataEngine / CtpReplayDriver / Adapter / Actor / Cache，所有投影和 1/5/15/30/60m；每帧字段、时间、数量、逐周期 OHLCV、独立诊断及末尾 Cache 检查。主 Actor 只保留每合约计数和失败证据；第二 Actor 同时订阅首合约 TradeTick、1m Bar，09:30:00.250 主动退订，预期 1801 trades、30 bars、退订后无事件且主 Actor 完整接收，不应重复生成数据或重定基。输入预生成并一次性装入 BacktestEngine，计时仅 engine.run（含启动/停止、虚拟时钟、Core 和 oracle sink），bypass_logging=true；非真实 SDK/队列吞吐、非端到端实时延迟或稳态内存验证。默认集中脚本运行 12 合约（43212 frames，948 Bars）；可分别运行 1/12/24 观察规模变化。待本地编译和执行，不修改生产算法或 Trader。
+
+```bash
+cargo run --locked --release --manifest-path validation-probes/market-replay/Cargo.toml -- multi-load 12
+```

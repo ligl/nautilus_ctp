@@ -6,6 +6,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 mod recorded;
 mod all_projections;
+mod multi_load;
 
 use anyhow::{Result, ensure};
 use nautilus_backtest::{config::{BacktestEngineConfig, SimulatedVenueConfig}, engine::BacktestEngine};
@@ -209,6 +210,7 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [] => synthetic(),
         [mode] if mode == "all-projections" => all_projections::run(),
+        [mode, count] if mode == "multi-load" => multi_load::run(count.parse()?),
         _ => recorded::run(&args),
     }
 }
