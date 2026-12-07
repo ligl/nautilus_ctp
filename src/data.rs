@@ -1241,6 +1241,11 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         // Out-of-order/future observations have already been rejected above.
         let publish_immediate = allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received);
         if !publish_immediate {
+            update_market_status(&mut self.ready, false);
+            self.last_quote = None;
+            self.streams.trade_ticks.request_rebase();
+            self.streams.books.request_snapshot();
+            self.streams.book_deltas.request_snapshot();
         }
         let MarketStreams {
             bars,

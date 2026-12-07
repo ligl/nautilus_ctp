@@ -561,6 +561,8 @@ impl BarSeries {
             || missing_start
             || lost_coverage
         {
+            self.diagnostics.invalidated_quantity += projected_quantity;
+            self.invalidate_current();
             log::trace!(
                 "CTP bar {} has incomplete coverage for window ending at {end}",
                 self.bar_type
