@@ -18,6 +18,8 @@
 
 **当前覆盖性裁定（2026-12-07，无竞价相邻阶段正差）：** 精确左收盘、直接可信累计差、同业务日相邻连续阶段且无中间竞价时，不再以开盘首秒限制正差。各 Bar 订阅以自身已接纳的左端点及目标窗口覆盖右阶段起点为条件；跨窗口正差不可分配，已覆盖的跨休市父窗可接受其完整右前缀。保留未知金额零差、竞价、首次订阅及发布时间规则。见 [§35](validation/design/ctp-bar-publication-refactoring.md#35-positive-reopen-increments-belong-to-a-window-not-a-second)。
 
+**当前覆盖性裁定（2026-12-07，已验证竞价后的零差）：** 已验证首场竞价成交且后续直接累计量额零差时，竞价 carry-in 与连续前缀覆盖不受开盘首秒限制。各 Bar 窗口只能接纳属于自身的竞价量；若首个连续观察落在后续窗口，不补发此前窗口，明确记入失效量，后续窗口可使用已证实的静默前缀。正增量转换和未知金额零差不放宽。见 [§36](validation/design/ctp-bar-publication-refactoring.md#36-verified-auction-zero-prefix)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

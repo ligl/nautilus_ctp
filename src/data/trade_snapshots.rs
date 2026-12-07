@@ -373,6 +373,15 @@ impl BarObservations {
             _ => None,
         };
         let plan = self.plan();
+        // A verified carried auction followed by a direct known-zero
+        // counter interval proves no additional fills between matching
+        // and this continuous observation, regardless of elapsed time.
+        // It does not prove the split of a positive interval.
+        let auction_zero_prefix = plan.is_some() && direct.is_some_and(|(last, delta)| {
+            last.session == session && last.auction && !last.auction_incomplete
+                && last.opening_auction.is_some()
+                && delta.quantity == 0 && delta.turnover == Some(Decimal::ZERO)
+        });
         let unallocated = match direct {
             Some((last, delta))
                 if plan.is_some()
@@ -396,7 +405,7 @@ impl BarObservations {
                 let prior = last.timestamp.as_u64();
                 let continuous = if last.session == session {
                     if last.auction {
-                        timestamp < session.start + SECOND
+                        auction_zero_prefix || timestamp < session.start + SECOND
                     } else {
                         // A trusted same-phase cumulative delta is a source
                         // fact regardless of silence duration. Turnover is
@@ -469,7 +478,8 @@ impl BarObservations {
             (low <= last_price && last_price <= high).then_some((low, high))
         })();
         let opening_auction = last
-            .filter(|last| last.session == session && last.auction && timestamp < session.start + SECOND)
+            .filter(|last| last.session == session && last.auction
+                && (auction_zero_prefix || timestamp < session.start + SECOND))
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))

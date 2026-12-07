@@ -465,7 +465,7 @@ impl BarSeries {
             timestamp,
             activity,
             continuous_delta,
-            opening_auction,
+            mut opening_auction,
             day_extrema,
             received,
         } = observation;
@@ -480,6 +480,21 @@ impl BarSeries {
             || self.progress.as_ref().is_some_and(|previous| end < previous.end)
         {
             return;
+        }
+        // A delayed verified auction with zero subsequent trades proves
+        // the continuous prefix, but the auction itself belongs only to
+        // the window containing the phase open. Never move it to a later
+        // minute when the first continuous snapshot is sparse.
+        let auction_zero_prefix = planned && opening_auction.is_some()
+            && matches!(activity, Activity::NoTrade);
+        if planned && start > session.start
+            && let Some(auction) = opening_auction.take()
+        {
+            self.diagnostics.invalidated_quantity += u128::from(auction.quantity);
+            log::trace!(
+                "CTP bar {} cannot carry {} auction contracts into later window ending at {end}",
+                self.bar_type, auction.quantity,
+            );
         }
         if planned {
             match activity {
@@ -540,6 +555,7 @@ impl BarSeries {
             same_window.is_none()
                 && timestamp >= start.saturating_add(SECOND)
                 && !continuous_prefix
+                && !auction_zero_prefix
                 && !(reopen_bridge && start == session.start)
                 && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start))
         } else {

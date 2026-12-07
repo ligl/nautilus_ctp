@@ -2450,6 +2450,57 @@ mod tests {
     }
 
     #[rstest]
+    #[case::within_first_minute("21:00:03", 0, "21:00:30", true)]
+    #[case::mapped_next_minute("21:00:59", 500, "21:01:30", false)]
+    #[case::after_first_minute("21:01:03", 0, "21:01:30", false)]
+    fn verified_auction_zero_prefix_is_not_limited_to_first_second(
+        #[case] first: &str,
+        #[case] millis: i32,
+        #[case] later: &str,
+        #[case] first_minute: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("5", "5-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |time: &str, volume: i32, price: i32, amount: i32| {
+            let mut frame = trade_snapshot("20261008", "20261009", time, volume, price);
+            frame.turnover = Some(Decimal::from(amount));
+            frame
+        };
+        for frame in [
+            row("20:58:59", 0, 100, 0),
+            row("20:59:00", 20, 100, 20_000),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let mut opening = row(first, 20, 100, 20_000);
+        opening.update_millis = millis;
+        opening.received = snapshot_timestamp(snapshot_datetime(&opening).unwrap()).unwrap();
+        ingest_recorded_bar_frame(&mut source, &mut series, &opening, &instrument, exchange, "RB").unwrap();
+        let later_frame = row(later, 22, 105, 22_100);
+        ingest_recorded_bar_frame(&mut source, &mut series, &later_frame, &instrument, exchange, "RB").unwrap();
+        let minute = series[0].1.close(row("21:02:02", 22, 105, 22_100).received, &instrument).unwrap().unwrap();
+        let expected_end = if first_minute { "21:01:00" } else { "21:02:00" };
+        assert_eq!((minute.ts_event, minute.volume, minute.open, minute.close),
+            (row(expected_end, 0, 100, 0).received,
+             Quantity::from(if first_minute { 22 } else { 2 }),
+             Price::from(if first_minute { "100" } else { "105" }), Price::from("105")));
+        assert!(series[0].1.deadline().is_none());
+        assert_eq!(series[0].1.diagnostics().invalidated_quantity, if first_minute { 0 } else { 20 });
+        let tail = row("21:04:59", 22, 105, 22_100);
+        ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+        let parent = series[1].1.close(row("21:05:02", 22, 105, 22_100).received, &instrument).unwrap().unwrap();
+        assert_eq!((parent.volume, parent.open, parent.close),
+            (Quantity::from(22), Price::from("100"), Price::from("105")));
+        assert_eq!(series[1].1.diagnostics().invalidated_quantity, 0);
+    }
+
+    #[rstest]
     #[case(0, true)]
     #[case(5, false)]
     fn later_auction_zero_or_positive_quantity_respects_unverified_bar_profile(
