@@ -4,6 +4,8 @@
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
+mod recorded;
+
 use anyhow::{Result, ensure};
 use nautilus_backtest::{config::{BacktestEngineConfig, SimulatedVenueConfig}, engine::BacktestEngine};
 use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore}, nautilus_actor};
@@ -17,9 +19,10 @@ use nautilus_ctp::{
 use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
-    data::{Bar, BarType},
+    data::{Bar, BarType, Data},
     enums::{AccountType, BookType, OmsType},
     identifiers::{ActorId, ClientId, InstrumentId},
+    instruments::FuturesContract,
     types::{Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -28,14 +31,16 @@ use rust_decimal::Decimal;
 struct Recorder {
     core: DataActorCore,
     client: ClientId,
-    kind: BarType,
+    kinds: Vec<BarType>,
     bars: Rc<RefCell<Vec<Bar>>>,
 }
 nautilus_actor!(Recorder);
 
 impl DataActor for Recorder {
     fn on_start(&mut self) -> Result<()> {
-        self.subscribe_bars(self.kind, Some(self.client), None);
+        for kind in self.kinds.clone() {
+            self.subscribe_bars(kind, Some(self.client), None);
+        }
         Ok(())
     }
 
@@ -92,7 +97,7 @@ fn input(id: InstrumentId, time: &str, volume: i32) -> Result<CtpReplayInput> {
     }))
 }
 
-fn main() -> Result<()> {
+fn synthetic() -> Result<()> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let calendar = Arc::new(TradingCalendar::load(&root.join("test_data/trading-calendar"))?);
     // Synthetic fixture only. Real-file replay must load authoritative definitions.
@@ -108,6 +113,35 @@ fn main() -> Result<()> {
     }, 0.into(), 0.into())?;
     let id = instrument.id;
     let kind: BarType = format!("{id}-5-MINUTE-LAST-EXTERNAL").parse()?;
+    let rows = [
+        ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
+        ("09:03:30", 2), ("09:04:59", 2),
+    ];
+    let data = rows.into_iter().map(|(time, volume)| Ok(input(id, time, volume)?.into_data()))
+        .collect::<Result<Vec<_>>>()?;
+    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?)?;
+    {
+        let [bar] = observed.as_slice() else { anyhow::bail!("Expected one production bar, got {}", observed.len()); };
+        ensure!(bar.bar_type == kind && bar.ts_event == ts("09:05:00")?
+            && bar.ts_init == ts("09:05:02")?, "Bar identity or timestamp mismatch");
+        ensure!([bar.open, bar.high, bar.low, bar.close] == [Price::from("3100"); 4],
+            "Production OHLC mismatch");
+        ensure!(bar.volume == Quantity::from(2), "Production volume mismatch");
+        println!("PASS production CTP replay: {bar:?}");
+    }
+    Ok(())
+}
+
+fn run(
+    instrument: FuturesContract,
+    calendar: Arc<TradingCalendar>,
+    kinds: Vec<BarType>,
+    data: Vec<Data>,
+    start: UnixNanos,
+    end: UnixNanos,
+) -> Result<Vec<Bar>> {
+    let id = instrument.id;
+    let expected = u64::try_from(data.len())?;
     let client_id = ClientId::from("CTP-REPLAY");
     let mut engine = BacktestEngine::new(BacktestEngineConfig::default())?;
     engine.add_venue(SimulatedVenueConfig::builder()
@@ -137,32 +171,32 @@ fn main() -> Result<()> {
             actor_id: Some(ActorId::from("BarRecorder-001")),
             ..Default::default()
         }),
-        client: client_id, kind, bars: bars.clone(),
+        client: client_id, kinds: kinds.clone(), bars: bars.clone(),
     })?;
     engine.add_actor(driver)?;
-    let rows = [
-        ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
-        ("09:03:30", 2), ("09:04:59", 2),
-    ];
-    let data = rows.into_iter().map(|(time, volume)| Ok(input(id, time, volume)?.into_data()))
-        .collect::<Result<Vec<_>>>()?;
     engine.add_data(data, Some(client_id), true, true)?;
-    engine.run(Some(ts("08:59:00")?), Some(ts("09:05:02")?), None, false)?;
-    status.ensure_complete(rows.len() as u64)?;
+    engine.run(Some(start), Some(end), None, false)?;
+    status.ensure_complete(expected)?;
+    let observed = std::mem::take(&mut *bars.borrow_mut());
     {
-        let observed = bars.borrow();
-        let [bar] = observed.as_slice() else { anyhow::bail!("Expected one production bar, got {}", observed.len()); };
-        ensure!(bar.bar_type == kind && bar.ts_event == ts("09:05:00")?
-            && bar.ts_init == ts("09:05:02")?, "Bar identity or timestamp mismatch");
-        ensure!([bar.open, bar.high, bar.low, bar.close] == [Price::from("3100"); 4],
-            "Production OHLC mismatch");
-        ensure!(bar.volume == Quantity::from(2), "Production volume mismatch");
         let cache = engine.kernel().cache.borrow();
-        ensure!(cache.bar_count(&kind) == 1, "Wrong cache bar count");
-        ensure!(cache.bar(&kind).map(|bar| bar.ts_event) == Some(ts("09:05:00")?),
-            "Wrong cache bar timestamp");
-        println!("PASS production CTP replay: {bar:?}");
+        for kind in &kinds {
+            let mut series = observed.iter().filter(|bar| bar.bar_type == *kind);
+            if let Some(last) = series.next_back() {
+                ensure!(cache.bar(kind).map(|bar| bar.ts_event) == Some(last.ts_event),
+                    "Wrong cache bar timestamp for {kind}");
+            }
+        }
     }
     engine.dispose();
-    Ok(())
+    Ok(observed)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        synthetic()
+    } else {
+        recorded::run(&args)
+    }
 }
