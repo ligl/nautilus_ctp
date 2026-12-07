@@ -40,6 +40,8 @@
 
 **竞价准入整体审查（2026-12-07）：** 首次可信撮合基线为零量时不设 skip_opening_auction；后续已验证撮合增量属于本订阅，允许与后续连续增量共同形成开盘 Bar。正量首次撮合基线仍排除历史 carry-in；无有效计数不建立订阅基线。见 [§46](validation/design/ctp-bar-publication-refactoring.md#46-matching-admission-is-a-quantity-baseline-not-a-phase-ban)。
 
+**Bar 诊断数量审查（2026-12-07）：** 已建立订阅基线后，连续投影/准入转为 Rebase 时，直接可信 Delta 的数量必须计入 invalidated_quantity；Rebase 本身不携带连续量，窗口中既有量及竞价 carry-in 仍由既有窗口失效逻辑独立计数。不将首次基线之前的历史量、断续差或未投影的竞价累计量混入该步骤。见 [§47](validation/design/ctp-bar-publication-refactoring.md#47-account-for-direct-quantity-rejected-by-rebase)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

@@ -223,6 +223,17 @@ impl BarSeries {
             observation.day_extrema = None;
         }
         self.skip_opening_auction = false;
+        // Rebase does not carry a continuous quantity into ingest_window.
+        // Once this subscription has a trusted baseline, a direct known
+        // increment rejected by the projection/admission must not disappear
+        // from its diagnostics. Historical pre-baseline quantity and
+        // discontinuous differences are outside this accounting step.
+        if was_primed
+            && matches!(observation.activity, Activity::Rebase)
+            && let CounterChange::Delta(delta) = observed.change
+        {
+            self.diagnostics.invalidated_quantity += u128::from(delta.quantity);
+        }
         Some(observation)
     }
 

@@ -2681,6 +2681,9 @@ mod tests {
                 Price::from(if additional_matching > 0 { "100" } else { "105" }), Price::from("105"))));
         let diagnostics = bars.diagnostics();
         assert_eq!(diagnostics.published_quantity, if publish { (additional_matching + 2) as u128 } else { 0 });
+        // The direct continuous increment after this subscription's
+        // baseline is known even when historical auction carry-in is refused.
+        assert_eq!(diagnostics.invalidated_quantity, if publish { 0 } else { 2 });
         assert_eq!(diagnostics.pending_quantity, 0);
         assert!(bars.deadline().is_none());
     }
@@ -6238,6 +6241,53 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             }
         }
         Ok(())
+    }
+
+    #[rstest]
+    #[case::missing_price(None)]
+    #[case::off_grid_price(Some("100.5"))]
+    fn rejected_price_rebase_accounts_for_known_direct_quantity(
+        #[case] bad_price: Option<&str>,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("5", "5-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |time, volume| {
+            let mut frame = trade_snapshot("20261008", "20261008", time, volume, 100);
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame
+        };
+        for frame in [row("08:59:00", 0), row("09:00:00", 1)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let mut bad = row("09:00:30", 6);
+        bad.last_price = bad_price.map(|price| price.parse::<Decimal>().unwrap());
+        ingest_recorded_bar_frame(&mut source, &mut series, &bad, &instrument, exchange, "RB").unwrap();
+        for (_, bars) in &series {
+            let d = bars.diagnostics();
+            assert_eq!((d.invalidated_quantity, d.pending_quantity, d.published_quantity), (6, 0, 0));
+            assert_eq!(d.unallocated_quantity, 0);
+            assert!(bars.deadline().is_none());
+        }
+        // Neither a duplicate invalid-price observation nor subsequent
+        // valid trades can recover the invalidated window's earlier quantity.
+        ingest_recorded_bar_frame(&mut source, &mut series, &bad, &instrument, exchange, "RB").unwrap();
+        for frame in [row("09:00:45", 7), row("09:01:00", 8), row("09:01:58", 8)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let minute = series[0].1.close(row("09:02:02", 8).received, &instrument).unwrap().unwrap();
+        assert_eq!(minute.volume, Quantity::from(1));
+        assert!(series[1].1.close(row("09:05:02", 8).received, &instrument).unwrap().is_none());
+        for (_, bars) in &series {
+            let d = bars.diagnostics();
+            assert_eq!(d.published_quantity + d.pending_quantity + d.invalidated_quantity
+                + d.unallocated_quantity + d.late_quantity, 8);
+        }
     }
 
     #[rstest]
