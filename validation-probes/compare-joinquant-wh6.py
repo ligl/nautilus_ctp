@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Replay JoinQuant snapshots through the existing CTP Rust replay test.
+"""Compare JoinQuant snapshots with WH6 through the production replay path.
 
-Run from any directory. Python 3.11+, cargo and a completed CTP instrument
-query JSONL (RB2709) are required. No SDK connection is opened.
-Only the production replay's supported SHFE RB contracts are accepted.
+Python 3.11+, cargo and a completed CTP instrument query JSONL are required.
+Runs native Nautilus BacktestEngine, CtpReplayDataClient and DataActor.
+Only the currently validated SHFE RB contract profile is accepted.
 Exit 0: all comparisons match; 1: differences; 2: incomplete/error.
 """
 import argparse
 import csv
 import gzip
 import json
-import os
 import re
 import subprocess
 import tempfile
@@ -69,14 +68,14 @@ def calendar():
     return plans
 
 
-def convert(path, symbol, plans, temp):
+def convert(path, symbol, plans, capture):
     by_civil = {}
     for day, phases in plans.items():
         for a, b, phase in phases:
             by_civil.setdefault(a.date(), []).append((a, b, day))
-    streams, bounds = {}, {}
+    bounds = {}
     previous = None
-    try:
+    with capture.open("w", encoding="utf-8") as stream:
         for row in read_csv(path):
             t = datetime.strptime(row["time"], "%Y%m%d%H%M%S.%f").replace(tzinfo=TZ)
             if previous is not None and t < previous:
@@ -90,24 +89,27 @@ def convert(path, symbol, plans, temp):
             volume = number(row["volume"])
             if volume < 0 or volume != int(volume) or volume > 2147483647:
                 raise ValueError(f"invalid cumulative volume at {t}")
-            if day not in streams:
-                streams[day] = (temp / f"{day}.jsonl").open("w")
-                bounds[day] = [t, t]
-            bounds[day][1] = t
+            bounds.setdefault(day, [t, t])[1] = t
+            def level_size(key):
+                value = number(row[key])
+                if value < 0 or value != int(value) or value > 2147483647:
+                    raise ValueError(f"invalid {key} at {t}")
+                return int(value)
+            def optional_price(key):
+                value = row.get(key)
+                return None if value in (None, "") else str(number(value))
             data = dict(InstrumentID=symbol, ExchangeID="SHFE",
                         ActionDay=t.strftime("%Y%m%d"), TradingDay=day.strftime("%Y%m%d"),
                         UpdateTime=t.strftime("%H:%M:%S"), UpdateMillisec=t.microsecond//1000,
                         Volume=int(volume), LastPrice=str(number(row["current"])),
                         Turnover=str(number(row["money"])), HighestPrice=str(number(row["high"])),
-                        LowestPrice=str(number(row["low"])))
-            # CTP timestamps have millisecond precision; JoinQuant has no
-            # recorded receipt time. Use normalized event time as virtual receipt.
+                        LowestPrice=str(number(row["low"])), OpenInterest=str(number(row["position"])),
+                        BidPrice1=optional_price("b1_p"), BidVolume1=level_size("b1_v"),
+                        AskPrice1=optional_price("a1_p"), AskVolume1=level_size("a1_v"))
+            # No recorded receipt time: use millisecond-normalized source time.
             received = ns(t) // 1000000 * 1000000
-            streams[day].write(json.dumps(dict(kind="quote_snapshot", data=data,
-                                               received_ns=str(received))) + "\n")
-    finally:
-        for f in streams.values():
-            f.close()
+            stream.write(json.dumps(dict(kind="quote_snapshot", data=data,
+                                         received_ns=str(received))) + "\n")
     return bounds
 
 
@@ -141,29 +143,27 @@ def compare(path, args, plans, writer):
     counts = Counter()
     with tempfile.TemporaryDirectory(prefix="jq-ctp-") as folder:
         temp = Path(folder)
-        bounds = convert(path, symbol, plans, temp)
+        capture = temp / "snapshots.jsonl"
+        bounds = convert(path, symbol, plans, capture)
         if not bounds:
             raise ValueError("no ticks")
+        output = temp / "bars.csv"
+        subprocess.run(["cargo", "run", "--release", "--manifest-path",
+                        str(ROOT / "validation-probes/market-replay/Cargo.toml"),
+                        "--", "recorded", str(capture),
+                        str(args.instrument_capture.resolve()), symbol, str(output)],
+                       cwd=ROOT, check=True)
+        ours = {}
+        for row in read_csv(output):
+            epoch_ns = int(row["end_ns"])
+            if epoch_ns % 1000:
+                raise ValueError("unexpected sub-microsecond bar end")
+            end = (EPOCH + timedelta(microseconds=epoch_ns // 1000)).astimezone(TZ)
+            key = int(row["period_minutes"]), end
+            if key in ours:
+                raise ValueError(f"duplicate replay bar {key}")
+            ours[key] = values(row)
         for day, (first, last) in sorted(bounds.items()):
-            output = temp / f"{day}.csv"
-            env = dict(os.environ, CTP_WH6_CAPTURE=str(temp / f"{day}.jsonl"),
-                       CTP_WH6_CSV=str(output), CTP_WH6_TRADING_DAY=day.strftime("%Y%m%d"),
-                       CTP_WH6_LAST_TRADING_DAY=day.strftime("%Y%m%d"),
-                       CTP_WH6_CALENDAR_BARS="0", CTP_WH6_INSTRUMENT=symbol)
-            if symbol == "rb2709":
-                if args.instrument_capture is None:
-                    raise ValueError("RB2709 requires --instrument-capture (completed CTP query)")
-                env["CTP_WH6_INSTRUMENT_CAPTURE"] = str(args.instrument_capture.resolve())
-            subprocess.run(["cargo", "test", "--locked", "--lib",
-                            "data::tests::export_rb2701_wh6_replay", "--",
-                            "--ignored", "--exact", "--nocapture"],
-                           cwd=ROOT, env=env, check=True)
-            ours = {}
-            for row in read_csv(output):
-                key = int(row["period_minutes"]), stamp(row["end"])
-                if key in ours:
-                    raise ValueError(f"duplicate replay bar {key}")
-                ours[key] = values(row)
             labels = []
             for a, b, phase in plans[day]:
                 if phase == "continuous":
@@ -190,7 +190,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ticks", type=Path)
     parser.add_argument("--wh6", type=Path, default=ROOT/"test_data/wh6")
-    parser.add_argument("--instrument-capture", type=Path)
+    parser.add_argument("--instrument-capture", type=Path, required=True,
+                        help="completed CTP Trader instrument query JSONL")
     parser.add_argument("--output", type=Path, default=Path("joinquant-wh6-comparison.csv"))
     args = parser.parse_args()
     paths = ([args.ticks] if args.ticks.is_file() else
