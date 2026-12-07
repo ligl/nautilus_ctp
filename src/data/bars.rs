@@ -191,6 +191,12 @@ impl BarSeries {
         }
     }
 
+    // Structural evidence for the streaming soak; never a production API.
+    #[cfg(test)]
+    pub(super) fn pending_storage(&self) -> (usize, usize) {
+        (self.windows.len(), self.windows.capacity())
+    }
+
     /// Admission belongs to each subscription, not to the shared counter.
     pub(super) fn admit_source(
         &mut self,

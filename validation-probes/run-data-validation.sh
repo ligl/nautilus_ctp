@@ -58,6 +58,7 @@ for probe in validation-probes/test-compare-joinquant-wh6.py validation-probes/t
 done
 run data-projection-benchmark cargo test --locked --release --lib 'data::tests::benchmark_data_projection_profiles' -- --ignored --nocapture --test-threads=1
 run calendar-benchmark cargo test --locked --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1
+run data-projection-soak cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
 if [[ -n "$instrument_capture" ]]; then
     run native-rb2701 python3 validation-probes/accept-native-rb2701.py --instrument-capture "$instrument_capture" --output "$out/native-rb2701"
 else

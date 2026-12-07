@@ -4884,6 +4884,186 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         raw
     }
 
+    // Exercise persistent market state without a preloaded historical
+    // stream, Core Cache, or retained output vector. Synthetic business
+    // days, not an exchange schedule or a real-time latency measurement.
+    #[test]
+    #[ignore = "release-mode streaming data soak"]
+    fn soak_data_projection_state() {
+        use jiff::{Span, civil::{Date, Weekday}};
+        use std::{fmt::Write, time::Instant};
+        const CONTRACTS: usize = 12;
+        const DAYS: usize = 20;
+        const SECONDS: usize = 3600;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("SHFE");
+        std::fs::create_dir(&directory).unwrap();
+        let dates: Vec<_> = Date::new(2026, 10, 1).unwrap()
+            .series(Span::new().days(1))
+            .filter(|date| !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday))
+            .take(DAYS).collect();
+        let mut annual = String::from(
+            "schema_version = 1\nexchange = \"SHFE\"\ncoverage_start = 2026-09-30\ncoverage_end = 2026-10-31\ndays = [\n"
+        );
+        for date in &dates {
+            writeln!(annual, "{{ date = {date} }},").unwrap();
+        }
+        annual.push(']');
+        std::fs::write(directory.join("2026.toml"), annual).unwrap();
+        std::fs::write(directory.join("schedule.toml"), r#"
+schema_version = 1
+exchange = "SHFE"
+timezone = "Asia/Shanghai"
+[schedules.SOAK]
+day = [
+    { start = 08:59:00, end = 09:00:00, phase = "auction_matching" },
+    { start = 09:00:00, end = 10:00:00, phase = "continuous" },
+]
+[[assignments]]
+schedule = "SOAK"
+products = ["RB"]
+valid_from = 2026-01-01
+valid_until = 2027-01-01
+"#).unwrap();
+        let calendar = TradingCalendar::load(root.path()).unwrap();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let mut markets: Vec<_> = (0..CONTRACTS).map(|i| {
+            let instrument = shfe_test_instrument(&format!("rb27{:02}", i + 1));
+            let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+            let mut desired = Subscriptions::default();
+            desired.set_raw(true).unwrap();
+            desired.set_quotes(true).unwrap();
+            desired.set_trades(true).unwrap();
+            desired.set_book(BookChannel::Depth, Some(CTP_BOOK_LEVELS)).unwrap();
+            desired.set_book(BookChannel::Deltas, Some(CTP_BOOK_LEVELS)).unwrap();
+            let kinds = ["1-MINUTE", "5-MINUTE", "15-MINUTE", "30-MINUTE", "1-HOUR"]
+                .map(|period| test_bar_type(market.instrument.id, period));
+            for kind in kinds {
+                desired.set_bar(kind, bars::period(kind, market.instrument.id).unwrap(), true).unwrap();
+            }
+            market.configure(desired, 0);
+            (market, kinds)
+        }).collect();
+
+        // Linux process-level RSS includes test harness, allocator retained
+        // pages and calendar. Missing procfs is reported, not treated as 0.
+        let memory = || {
+            let status = std::fs::read_to_string("/proc/self/status").ok();
+            let field = |key: &str| -> Option<u64> {
+                status.as_deref()?.lines().find(|line| line.starts_with(key))?
+                    .split_whitespace().nth(1)?.parse().ok()
+            };
+            (field("VmRSS:"), field("VmHWM:"))
+        };
+        println!("DATA_SOAK initial contracts={CONTRACTS} days={DAYS} memory_kib={:?}", memory());
+        let mut first_capacity = None;
+        let mut sequence = 0_u64;
+        for (day_index, date) in dates.into_iter().enumerate() {
+            let day = date.to_string().replace('-', "");
+            let started = Instant::now();
+            let mut counts = [[0_usize; 5]; CONTRACTS];
+            let mut trade_volume = [0_u64; CONTRACTS];
+            let mut published = [[[0_u64; 2]; 5]; CONTRACTS];
+            let mut max_pending = 0;
+            let mut sink = |i: usize, kinds: &[BarType; 5], data: Data| -> Result<bool> {
+                let price = 3100 + 10 * i as i32;
+                match data {
+                    Data::Custom(_) => counts[i][0] += 1,
+                    Data::Quote(_) => counts[i][1] += 1,
+                    Data::Trade(tick) => {
+                        counts[i][2] += 1;
+                        assert_eq!(tick.price.as_decimal(), Decimal::from(price));
+                        assert_eq!(tick.size, Quantity::from(1 + (i % 3) as u64));
+                        trade_volume[i] += 1 + (i % 3) as u64;
+                    }
+                    Data::BookDepth(_) => counts[i][3] += 1,
+                    Data::BookDeltas(_) => counts[i][4] += 1,
+                    Data::Bar(bar) => {
+                        let p = kinds.iter().position(|kind| *kind == bar.bar_type).unwrap();
+                        let width = [60, 300, 900, 1800, 3600][p];
+                        let volume = width * (1 + (i % 3) as u64);
+                        assert!([bar.open, bar.high, bar.low, bar.close].iter()
+                            .all(|p| p.as_decimal() == Decimal::from(price)));
+                        assert_eq!(bar.volume, Quantity::from(volume));
+                        published[i][p][0] += 1;
+                        published[i][p][1] += volume;
+                    }
+                    _ => panic!("unexpected projection"),
+                }
+                Ok(true)
+            };
+
+            for index in 0..=SECONDS {
+                let clock = if index == 0 { "08:59:00".to_owned() } else {
+                    format!("09:{:02}:{:02}", (index - 1) / 60, (index - 1) % 60)
+                };
+                for (i, (market, kinds)) in markets.iter_mut().enumerate() {
+                    sequence += 1;
+                    let price = 3100 + 10 * i as i32;
+                    let volume = (index * (1 + i % 3)) as i32;
+                    let mut raw = worker_test_frame(&day, &clock, volume, sequence);
+                    raw.sdk_instrument_id = market.instrument.id.symbol.to_string();
+                    raw.last_price = Some(f64::from(price));
+                    raw.turnover = Some(f64::from(volume) * f64::from(price) * 10.0);
+                    for level in 0..CTP_BOOK_LEVELS {
+                        raw.bids[level] = CtpMarketDataLevel {
+                            price: Some(f64::from(price) - level as f64),
+                            volume: if index == 0 { 9 } else { 10 + (index % 2) as i32 },
+                        };
+                        raw.asks[level] = CtpMarketDataLevel {
+                            price: Some(f64::from(price) + 1.0 + level as f64), volume: 20,
+                        };
+                    }
+                    let now = raw.ts_init;
+                    while let Some(deadline) = market.next_deadline().filter(|d| *d < now.as_u64()) {
+                        let at = UnixNanos::new(deadline);
+                        assert!(market.close_due(at, at, |data| sink(i, kinds, data)).unwrap());
+                    }
+                    assert!(market.process_frame(raw, |data| sink(i, kinds, data)).unwrap());
+                    for (_, series) in market.streams.bars.values() {
+                        let (pending, _) = series.pending_storage();
+                        max_pending = max_pending.max(pending);
+                        assert!(pending <= 2, "unbounded pending windows under timely stream");
+                    }
+                    assert!(market.close_due(now, now, |data| sink(i, kinds, data)).unwrap());
+                }
+            }
+            let cutoff = trade_snapshot(&day, &day, "10:00:02", 0, 3100).received;
+            for (i, (market, kinds)) in markets.iter_mut().enumerate() {
+                assert!(market.close_due(cutoff, cutoff, |data| sink(i, kinds, data)).unwrap());
+            }
+            drop(sink);
+            let mut capacity = 0;
+            for (i, (market, kinds)) in markets.iter().enumerate() {
+                let total = SECONDS as u64 * (1 + (i % 3) as u64);
+                assert_eq!(counts[i], [SECONDS + 1, SECONDS + 1, SECONDS, SECONDS + 1, SECONDS + 1]);
+                assert_eq!(trade_volume[i], total);
+                assert_eq!(market.admitted_after.len(), 10);
+                assert_eq!(market.streams.bars.len(), 5);
+                assert!(market.next_deadline().is_none());
+                for (p, kind) in kinds.iter().enumerate() {
+                    assert_eq!(published[i][p], [[60,12,4,2,1][p], total]);
+                    let series = &market.streams.bars.get(kind).unwrap().1;
+                    let (pending, reserved) = series.pending_storage();
+                    assert_eq!(pending, 0);
+                    capacity += reserved;
+                    let d = series.diagnostics();
+                    assert_eq!(d.published_quantity, u128::from(total) * (day_index + 1) as u128);
+                    assert_eq!(d.pending_quantity + d.late_quantity + d.unallocated_quantity + d.invalidated_quantity, 0);
+                }
+            }
+            if let Some(first) = first_capacity {
+                assert_eq!(capacity, first, "pending allocation capacity grew under repeated workload");
+            } else {
+                first_capacity = Some(capacity);
+            }
+            println!("DATA_SOAK day={} frames_total={sequence} max_pending_per_series={max_pending} pending_capacity={capacity} elapsed_ns={} memory_kib={:?}",
+                day_index + 1, started.elapsed().as_nanos(), memory());
+        }
+        assert_eq!(sequence, (CONTRACTS * DAYS * (SECONDS + 1)) as u64);
+        println!("PASS data-soak contracts={CONTRACTS} days={DAYS} frames={sequence}");
+    }
+
     // Benchmark the shared production market path, without SDK callback
     // copying, queueing, Egress or Core. Inputs are prebuilt; no real sleeps.
     // This is a correctness-checked microbenchmark, not a live latency SLA.

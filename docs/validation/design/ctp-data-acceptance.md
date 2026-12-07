@@ -82,3 +82,14 @@ cargo run --locked --manifest-path validation-probes/market-replay/Cargo.toml --
 ```bash
 cargo run --locked --release --manifest-path validation-probes/market-replay/Cargo.toml -- multi-load 12
 ```
+
+
+## 第三轮实测及第四轮（持续状态与内存）
+
+用户报告 72aea47 multi-load 12 成功：43212 frames、948 Bars、shared_trades=1801、shared_bars=30、elapsed_ns=671716668、64331 frames/s。60 个 BarSeries、六类投影、主 Actor 完整接收、第二 Actor 主动退订，独立逐帧/逐窗、Cache 与诊断断言通过。单次 release run 含 BacktestEngine/Core、计时/断言/初始化与停止；与单合约微基准不同，不归因差值于 Core，不宣称原生容量或实时延迟。
+
+第四轮新增 ignored release streaming soak：12 合成合约持续保留同一 ActiveMarket/订阅实例，20 个合成工作日（非真实交易日历），每天 1h 连续阶段和零撮合基线，864240 Snapshot，五个 Bar 周期、全部投影；不预载输入、不累积输出、不含 Core Cache。逐日校验输出数量、各合约独立成交价及增量、OHLCV、五周期累计诊断，检查订阅准入表固定10项、60 个 BarSeries、及时输入下 pending 窗口数每系列不超过2、每日截止全部清空、同一负载下 VecDeque 总容量不超过首日（当前断言等于首日）。每个 checkpoint 报告 /proc/self/status 的 VmRSS/VmHWM（KiB, Option；非 Linux 可缺失）、pending capacity、累计帧数和运行耗时；RSS 包含 allocator 保留、测试进程等，只是辅助证据，不以任意 RSS 阈值判定泄漏，不等价于活跃堆分配统计或长期实盘 SLA。输入按帧生成，计时包含输入构造和 oracle；下一阶段独立分配/原生/队列与 Core 长时测试仍开放。新增测试专用 storage accessor；没有生产逻辑变更。待本地验证。
+
+```bash
+cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
+```
