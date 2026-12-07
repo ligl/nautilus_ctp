@@ -15,6 +15,7 @@ struct ReplayState {
     markets: BTreeMap<InstrumentId, ActiveMarket<'static, u64>>,
     sequence: u64,
     started: bool,
+    retired_bars: BTreeMap<BarType, CtpBarDiagnostics>,
 }
 
 /// DataClient registered with Nautilus DataEngine for historical CTP snapshots.
@@ -66,7 +67,7 @@ impl CtpReplayDataClient {
             market.bar_close_policy = policy;
             ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
         }
-        let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false }));
+        let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false, retired_bars: BTreeMap::new() }));
         Ok((
             Self { client_id, state: state.clone(), clock: clock.clone() },
             CtpReplayFeed { state, clock },
@@ -112,7 +113,21 @@ impl CtpReplayDataClient {
         }
         let sequence = state.sequence;
         for (id, desired) in changes {
-            state.markets.get_mut(&id).expect("validated instrument").configure(desired, sequence);
+            // Nautilus actors unsubscribe on stop, before the caller can
+            // inspect run evidence. Retain only bounded aggregate totals,
+            // not the retired subscription or its windows.
+            let state = &mut *state;
+            let market = state.markets.get_mut(&id).expect("validated instrument");
+            for (&kind, (subscription, series)) in &market.streams.bars {
+                if desired.bars.get(&kind) != Some(subscription) {
+                    let mut snapshot = series.diagnostics();
+                    // Explicit cancellation discards pending windows.
+                    snapshot.invalidated_quantity += snapshot.pending_quantity;
+                    snapshot.pending_quantity = 0;
+                    accumulate(state.retired_bars.entry(kind).or_default(), snapshot);
+                }
+            }
+            market.configure(desired, sequence);
         }
         Ok(())
     }
@@ -144,6 +159,7 @@ impl DataClient for CtpReplayDataClient {
         let mut state = self.state.borrow_mut();
         state.started = false;
         state.sequence = 0;
+        state.retired_bars.clear();
         for market in state.markets.values_mut() {
             let calendar = market.calendar.take();
             let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), None, None, CtpMarketDataMode::Live);
@@ -189,14 +205,28 @@ impl DataClient for CtpReplayDataClient {
     }
 }
 
+fn accumulate(total: &mut CtpBarDiagnostics, value: CtpBarDiagnostics) {
+    total.published_quantity += value.published_quantity;
+    total.pending_quantity += value.pending_quantity;
+    total.late_quantity += value.late_quantity;
+    total.unallocated_quantity += value.unallocated_quantity;
+    total.invalidated_quantity += value.invalidated_quantity;
+}
+
 impl CtpReplayFeed {
-    /// Current subscription instances only; take the snapshot before disposal.
+    /// Aggregate per BarType since reset, including retired subscriptions.
+    /// Pending volume cancelled on unsubscribe/stop is invalidated, not
+    /// published. Take the snapshot before disposal resets the client.
     #[must_use]
     pub fn bar_diagnostics(&self) -> BTreeMap<BarType, CtpBarDiagnostics> {
         let state = self.state.borrow();
-        state.markets.values().flat_map(|market| {
-            market.streams.bars.iter().map(|(&kind, (_, bars))| (kind, bars.diagnostics()))
-        }).collect()
+        let mut totals = state.retired_bars.clone();
+        for market in state.markets.values() {
+            for (&kind, (_, bars)) in &market.streams.bars {
+                accumulate(totals.entry(kind).or_default(), bars.diagnostics());
+            }
+        }
+        totals
     }
 
     /// Earliest pending production close deadline, in virtual time.

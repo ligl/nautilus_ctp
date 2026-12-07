@@ -189,8 +189,15 @@ fn run(
             }
         }
     }
-    for (kind, diagnostics) in feed.bar_diagnostics() {
-        println!("BAR_DIAGNOSTICS {kind} {diagnostics:?}");
+    let diagnostics = feed.bar_diagnostics();
+    for kind in &kinds {
+        let totals = diagnostics.get(kind)
+            .ok_or_else(|| anyhow::anyhow!("Missing Bar diagnostics for {kind}"))?;
+        let delivered = observed.iter().filter(|bar| bar.bar_type == *kind)
+            .map(|bar| bar.volume.as_decimal()).sum::<Decimal>();
+        ensure!(delivered == totals.published_quantity.to_string().parse::<Decimal>()?,
+            "Published quantity differs from DataEngine actor output for {kind}");
+        println!("BAR_DIAGNOSTICS {kind} {totals:?}");
     }
     engine.dispose();
     Ok(observed)

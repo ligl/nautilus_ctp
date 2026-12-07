@@ -408,3 +408,20 @@ quantities, non-admitted observations and pre-projection failures are not
 asserted to be accounted for. Runtime shutdown may retire pending windows;
 constructed Bars still require downstream acceptance. Native per-window
 oracle comparison and local Rust validation remain pending.
+
+## 21. P4.3 preparation: retained diagnostics and fixed native acceptance runner
+
+User reports the synthetic production replay PASS with volume 2 and
+2000ms lag. The pinned upstream BacktestEngine non-streaming end stops
+actors before stopping data clients; automatic unsubscription can erase
+active BarSeries before the probe inspects them. Retain aggregate
+per-BarType replay diagnostics when a subscription ends; cancel pending
+quantity explicitly and reset totals on client reset. The probe now
+requires diagnostics for every subscribed series and checks constructed
+quantity against actual actor delivery. No change to Live publication.
+accept-native-rb2701.py runs the fixed three original slices (44+4+2),
+with default, zero, and hybrid budgets via the production replay. It
+preserves input SHA256, HEAD, rustc, per-run logs, CSV and comparisons;
+zero/hybrid mismatches are experimental evidence, while default must
+match all 50. The original local captures and actual completed instrument
+query are prerequisites. No native comparison results are claimed yet.
