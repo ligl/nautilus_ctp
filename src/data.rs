@@ -6470,6 +6470,57 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case::exact_close_timely("10:15:00", false)]
+    #[case::exact_close_late("10:15:00", true)]
+    #[case::missing_close_timely("10:14:59", false)]
+    #[case::missing_close_late("10:14:59", true)]
+    fn skipped_phase_positive_delta_invalidates_pending_windows_even_if_right_is_late(
+        #[case] left: &str,
+        #[case] late: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("30", "30-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |time, volume| {
+            let mut frame = trade_snapshot("20261008", "20261008", time, volume, 100);
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame
+        };
+        // Simulate a reserved FIFO prefix: no timer retirement between
+        // the affected left window and the later admitted callback.
+        for frame in [row("09:59:59", 0), row("10:00:00", 1),
+            row("10:14:00", 2), row(left, 2)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let mut right = row("13:30:00", 4);
+        if late {
+            right.received = row("14:00:00", 4).received;
+        }
+        // An entire continuous phase (10:30–11:30) was unobserved.
+        // Even an exact 10:15 close cannot allocate its positive delta.
+        ingest_recorded_bar_frame(&mut source, &mut series, &right, &instrument, exchange, "RB").unwrap();
+        let cutoff = row("14:00:02", 4).received;
+        let earlier = series[0].1.close(cutoff, &instrument).unwrap().unwrap();
+        assert_eq!((earlier.ts_event, earlier.volume),
+            (row("10:01:00", 0).received, Quantity::from(1)));
+        assert!(series[0].1.deadline().is_none());
+        assert!(series[1].1.deadline().is_none());
+        for (label, bars) in &series {
+            let d = bars.diagnostics();
+            assert_eq!(d.unallocated_quantity, 2);
+            assert_eq!(d.late_quantity, 0);
+            assert_eq!(d.invalidated_quantity, if *label == "1" { 1 } else { 2 });
+            assert_eq!(d.published_quantity + d.pending_quantity + d.invalidated_quantity
+                + d.unallocated_quantity + d.late_quantity, 4);
+        }
+    }
+
+    #[rstest]
     #[case::first_minute("10:30:03", 0, true)]
     #[case::half_second_boundary("10:30:59", 500, false)]
     #[case::second_minute("10:31:03", 0, false)]

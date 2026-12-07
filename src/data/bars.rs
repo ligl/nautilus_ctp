@@ -356,9 +356,7 @@ impl BarSeries {
             unreachable!("intraday aggregation requires an intraday period")
         };
         if let Some(window) = plan.window(observation.session, observation.timestamp, width) {
-            if self.reject_retired_or_late(&observation, window) {
-                return;
-            }
+            let rejected = self.reject_retired_or_late(&observation, window);
             // Trusted same-phase increments are sampled at their current
             // source coordinate, independent of period or elapsed silence.
             // Only the projection's genuinely unresolved cross-phase
@@ -368,7 +366,11 @@ impl BarSeries {
                 let first_end = previous.map_or(window.end, |previous| previous.end);
                 self.invalidate_unallocated(first_end, window.end, quantity);
             }
-            self.ingest_window(observation, window, true);
+            // A rejected right endpoint still supplies evidence that
+            // earlier, not-yet-retired affected windows are incomplete.
+            if !rejected {
+                self.ingest_window(observation, window, true);
+            }
         }
     }
 
@@ -411,15 +413,15 @@ impl BarSeries {
             .as_ref()
             .unwrap()
             .window(observation.session, observation.timestamp)?;
-        if self.reject_retired_or_late(&observation, window) {
-            return Ok(());
-        }
+        let rejected = self.reject_retired_or_late(&observation, window);
         if let Activity::Unallocated { quantity, .. } = observation.activity {
             // Both endpoints are within the same business day. The calendar
             // window's total is known, but its sampled OHLC/coverage is not.
             self.invalidate_unallocated(window.end, window.end, quantity);
         }
-        self.ingest_window(observation, window, true);
+        if !rejected {
+            self.ingest_window(observation, window, true);
+        }
         Ok(())
     }
 
@@ -440,7 +442,9 @@ impl BarSeries {
         if rejected {
             match observation.activity {
                 Activity::Trade { quantity, .. } => self.diagnostics.late_quantity += u128::from(quantity),
-                Activity::Unallocated { quantity, .. } => self.diagnostics.unallocated_quantity += u128::from(quantity),
+                // Unallocated is counted once by invalidate_unallocated,
+                // independently of the right endpoint's admission.
+                Activity::Unallocated { .. } => {},
                 _ => {}
             }
             if let Some(auction) = observation.opening_auction {
@@ -470,7 +474,14 @@ impl BarSeries {
             keep
         });
         self.diagnostics.invalidated_quantity += discarded;
-        // The current window is marked incomplete by ingest_window.
+        // If the right endpoint was rejected, ingest_window will not
+        // run. Preserve sticky invalidity for existing affected progress.
+        if let Some(progress) = self.progress.as_mut()
+            && (first_end..=end).contains(&progress.end)
+        {
+            progress.incomplete = true;
+        }
+        // An admitted new right window is invalidated by ingest_window.
         log::trace!(
             "CTP bar {} cannot attribute {quantity} contracts across windows {first_end}..={end}",
             self.bar_type

@@ -42,6 +42,8 @@
 
 **Bar 诊断数量审查（2026-12-07）：** 已建立订阅基线后，连续投影/准入转为 Rebase 时，直接可信 Delta 的数量必须计入 invalidated_quantity；Rebase 本身不携带连续量，窗口中既有量及竞价 carry-in 仍由既有窗口失效逻辑独立计数。不将首次基线之前的历史量、断续差或未投影的竞价累计量混入该步骤。见 [§47](validation/design/ctp-bar-publication-refactoring.md#47-account-for-direct-quantity-rejected-by-rebase)。
 
+**跨阶段异常量审查（2026-12-07）：** 同业务日直接正差跨越非相邻连续阶段时，即使左端为精确收盘，也必须 Unallocated，不能降为无范围的 Rebase。右端拒绝不免除已接纳的异常量对未退休受影响窗口的失效义务；Unallocated 仅计一次，受影响的现有 progress 保持 sticky invalidity，已退休 Bar 不修改。见 [§48](validation/design/ctp-bar-publication-refactoring.md#48-unallocated-interval-evidence-survives-right-endpoint-rejection)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
