@@ -257,3 +257,16 @@ its last observed phase still requires the existing edge evidence.
 Tests now cover no tail, late minute vs open parent, ordinary zero
 progress with missing amount and Live/Replay parity without a tail.
 Local Rust compilation and the fixed native oracle are pending.
+
+## 11. P2.3b: ordinary intraday prefix silence
+
+For later intraday windows within a continuously observed phase, a
+missing near-start snapshot no longer rejects the new window by itself.
+This is not a relaxation of counter admission or positive cross-window
+attribution: Rebase and Unallocated remain invalidations. An incomplete
+prior window may establish a baseline for a later window but cannot be
+reopened. The first subscription/reconnect window, transitions between
+continuous phases, calendar bars and legacy fixtures retain their
+existing checks. Regression cases include delayed zero-prefix snapshots
+with and without known turnover and an ordinary window starting silently.
+Local Cargo validation is pending, as for P2.3a.

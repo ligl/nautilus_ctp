@@ -3502,7 +3502,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn every_planned_window_requires_its_own_start_evidence() {
+    fn ordinary_later_window_does_not_require_near_start_snapshot() {
         use trade_snapshots::{Activity, Observation};
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -3529,17 +3529,22 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(bars.deadline().is_none());
         bars.ingest_on_day(observe(30, trade), &plan);
         bars.ingest_on_day(observe(59, Activity::NoTrade), &plan);
-        // A later window misses its start; its tail cannot repair that.
-        bars.ingest_on_day(observe(70, trade), &plan);
+        // The subscription already has an observed continuous phase.
+        // Silence at the next window's start is not a new subscription gap.
+        bars.ingest_on_day(observe(70, Activity::NoTrade), &plan);
+        bars.ingest_on_day(observe(90, trade), &plan);
         bars.ingest_on_day(observe(119, Activity::NoTrade), &plan);
         bars.ingest_on_day(observe(120, trade), &plan);
         bars.ingest_on_day(observe(179, Activity::NoTrade), &plan);
         let now = (session.start + 182 * sessions::SECOND).into();
         let first = bars.close(now, &instrument).unwrap().unwrap();
+        let second = bars.close(now, &instrument).unwrap().unwrap();
         let recovered = bars.close(now, &instrument).unwrap().unwrap();
         assert_eq!(first.ts_event.as_u64(), session.start + 60 * sessions::SECOND);
+        assert_eq!(second.ts_event.as_u64(), session.start + 120 * sessions::SECOND);
         assert_eq!(recovered.ts_event.as_u64(), session.start + 180 * sessions::SECOND);
         assert_eq!(first.volume, Quantity::from(1));
+        assert_eq!(second.volume, Quantity::from(1));
         assert_eq!(recovered.volume, Quantity::from(1));
         assert!(bars.deadline().is_none());
     }
@@ -5509,8 +5514,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     #[rstest]
     #[case::known_zero(true, true)]
-    #[case::unknown_amount(false, false)]
-    fn sparse_zero_interval_proves_new_window_prefix_without_reopening_old_windows(
+    #[case::unknown_amount(false, true)]
+    fn sparse_same_phase_zero_preserves_later_window_without_reopening_old_windows(
         #[case] known: bool,
         #[case] publish: bool,
     ) {

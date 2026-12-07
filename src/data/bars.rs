@@ -474,9 +474,21 @@ impl BarSeries {
             pending.covered_through = timestamp.min(prior.end);
         }
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
+        // A later window in an already observed continuous phase does
+        // not require its own near-start snapshot. The observation
+        // projection has validated the counter interval; cross-window
+        // positive ambiguity is handled before ingestion. The initial
+        // subscription/reconnect window and phase transitions retain
+        // their existing admission checks.
+        let continuous_prefix = planned
+            && matches!(self.period, BarPeriod::Intraday(_))
+            && previous.as_ref().is_some_and(|prior| {
+                prior.end < end && prior.session == session && prior.timestamp <= timestamp
+            });
         let missing_start = if planned {
             same_window.is_none()
                 && timestamp >= start.saturating_add(SECOND)
+                && !continuous_prefix
                 && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start))
         } else {
             // Historical non-calendar test fixture only.
