@@ -659,3 +659,53 @@ refusal, runtime uncovered source date, long same-phase increments and reconnect
 long auction ordering vs off-phase and invalid amount. Re-run all root tests,
 examples and native 50-row replay; native environment verification and new
 low-activity market samples remain outstanding.
+
+## 29. Callback queue latency is not a feed gap
+
+User reported e6122e9 cargo test --locked passing and unchanged native
+Bar oracle results (default 50/50, hybrid 50/50, zero 40/50). The
+previous failure at the final listed civil date was a fixture boundary
+error: Oct 12 is fully covered, Oct 13 has unknown night assignment,
+and Oct 14 is outside coverage. These are prior-commit results.
+
+MAX_CALLBACK_QUEUE_AGE formerly failed ActiveMarket::process when an
+admitted raw callback had waited over 5 seconds, discarding the frame
+and initiating native generation recovery even if no event was lost.
+Delete this condition and its constant. A valid FIFO prefix must not
+be discarded solely because processing was delayed. Preserve the
+monotonic receipt coordinate for subscription admission, and preserve
+the original source and wall-clock receipt timestamps.
+
+Keep the MD 1024-slot bounded callback transfer, try_reserve and
+irreversible overflow/closed generation validity, overflow wakeup,
+native disconnect recovery, Egress 256-event batches (at most 512
+events and one marker outstanding), and actual delivery failure
+recovery. EGRESS_RECOVERY_DRAIN_TIMEOUT remains a bound on waiting
+for an explicit dispatcher receipt, not a market data age criterion.
+No changes to Trader, SDK, Nautilus Core, queue capacities or Bar
+publication policy. Do not claim completeness upstream of the SDK.
+
+The Bar runtime's frozen FIFO prefix includes reserved slots;
+deadline/retirement and observation receipt-time admission remain
+independent of processing delay. Late processing can still delay
+publication, and consumers must decide whether a cached market price
+is sufficiently timely for their own decisions.
+
+Pinned upstream 4fe0e3c3 data paths: Binance Spot, Bybit and OKX
+send_data use EventSender; AsyncRunner owns an unbounded data channel,
+and EventSender::send reports a closed receiver. Bybit book recovery
+uses actual sequence validation. These inspected paths provide no
+generic callback-age reconnect criterion. Do not replace our bounded
+SPI/dispatcher transfer with upstream's unbounded ingress.
+
+Regression: run the existing production worker mixed-consumer and
+sparse-Bar tests both with ordinary monotonic receipt coordinates
+and with coordinates shifted six seconds into the past. No actual
+sleep and no changes to source/wall receipt timestamps. Preserve
+Raw/Quote/Book/Trade delivery, independent consumer boundaries,
+invalid-field handling, explicit recovery, Bar volume and retirement.
+The sparse test checks genuine interruption separately in both age
+cases. Existing callback overflow and Egress boundary regressions
+remain unchanged. This simulates delayed processing at the worker
+boundary, not a measured native SDK stall or throughput benchmark.
+Repeat local compilation/tests and the fixed native Bar replay.

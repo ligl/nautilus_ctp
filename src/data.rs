@@ -94,9 +94,7 @@ pub(crate) struct CtpDataClient {
 
 type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 
-// Independent, provisional live-feed budgets; not derived from connection or
-// subscription request deadlines. Final source profiles need native evidence.
-const MAX_CALLBACK_QUEUE_AGE: Duration = Duration::from_secs(5);
+// Bound recovery's wait for the actual dispatcher acknowledgement.
 const EGRESS_RECOVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
@@ -1156,17 +1154,15 @@ impl ActiveMarket<'_> {
         input: RawMarketData,
         egress: &mut Egress,
     ) -> Result<bool> {
-        let received_at = input.received_at;
-        if received_at.elapsed() > MAX_CALLBACK_QUEUE_AGE {
-            anyhow::bail!("CTP callback processing fell behind for {}", self.instrument.id);
-        }
         self.process_frame(input, |data| egress.publish(data))
     }
 }
 
 impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
-    // The caller owns callback admission order, runtime queue latency and the
-    // publication boundary. Market observations and projections are shared.
+    // The caller owns callback admission order and the publication boundary.
+    // Processing delay alone is not an interruption. The bounded native
+    // callback queue and Egress detect actual delivery failures.
+    // Market observations and projections are shared.
     fn process_frame(
         &mut self,
         mut input: RawMarketData<Admission>,
@@ -5042,9 +5038,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case::silent(false)]
-    #[case::interrupted(true)]
-    fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(#[case] interrupt: bool) {
+    #[case::silent(false, 0)]
+    #[case::interrupted(true, 0)]
+    #[case::queued_silent(false, 6)]
+    #[case::queued_interrupted(true, 6)]
+    fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
+        #[case] interrupt: bool,
+        #[case] queue_age_secs: u64,
+    ) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -5053,7 +5054,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut market = ActiveMarket::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
-        let now = std::time::Instant::now();
+        // Model a callback already waiting in the FIFO without sleeping or
+        // altering its captured wall-clock receipt or source time.
+        let now = std::time::Instant::now() - Duration::from_secs(queue_age_secs);
         let mut desired = Subscriptions::default();
         desired.bars.insert(kind, BarSubscription { period, instance: 1 });
         market.configure(desired, now - Duration::from_millis(1));
@@ -5084,14 +5087,20 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
-    #[test]
-    fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery() {
+    #[rstest]
+    #[case::timely(0)]
+    #[case::queued(6)]
+    fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery(
+        #[case] queue_age_secs: u64,
+    ) {
         let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let mut market = ActiveMarket::new(instrument(), MarketCalendar::Borrowed(exchange));
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
-        let now = std::time::Instant::now();
+        // Preserve the exact relative subscription boundaries even when all
+        // frames have waited longer than the former queue-age threshold.
+        let now = std::time::Instant::now() - Duration::from_secs(queue_age_secs);
         let original = now - Duration::from_millis(20);
         let boundary = now - Duration::from_millis(10);
         let before = now - Duration::from_millis(15);

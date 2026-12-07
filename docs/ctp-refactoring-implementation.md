@@ -6,6 +6,8 @@
 
 **当前覆盖性裁定（2026-12-07，交易日历）：** Trading Calendar 为标准行情客户端的必选依赖，Live 与 Replay 的公共观察必须识别交易阶段，删除无日历兼容路径及 MAX_TRADE_SNAPSHOT_GAP。缺失交易所/品种拒绝配置或连接，Live 验证当前自然日，HistoricalTest/Replay 验证源时间。历史章节中无日历兼容及 TradeTick 60s 限制均已被取代；不改 Bar 独立覆盖、收线预算与旧合成测试专用 fixture。见 [§28](validation/design/ctp-bar-publication-refactoring.md#28-mandatory-trading-calendar-and-trade-projection)。
 
+**当前覆盖性裁定（2026-12-07，回调队列）：** 删除 MAX_CALLBACK_QUEUE_AGE 5s 强制重连门槛。回调处理延迟不构成数据缺口；保留真实溢出、原生会话失效、Egress 容量及确认屏障、单调订阅边界与 Bar 截止。历史章节关于队列年龄触发失效的决定已被取代。见 [§29](validation/design/ctp-bar-publication-refactoring.md#29-callback-queue-latency-is-not-a-feed-gap)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
