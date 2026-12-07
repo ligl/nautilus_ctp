@@ -68,11 +68,11 @@ def research(ticks, wh6):
         if price <= 0 or outside:
             raise ValueError(f"unattributed positive increment {t}")
         counts["positive_increments"] += 1
-        pos = 0
+        pos = timedelta(0)
         location = None
         for a, b in continuous[day]:
             if a <= t <= b:
-                location = (pos + t-a, t == b, a, b)
+                location = (pos + (t - a), t == b, a, b)
                 break
             # Auction assignment here is a hypothesis, not proof of
             # unobserved fills. Require the actual planned matching phase.
@@ -80,7 +80,7 @@ def research(ticks, wh6):
                    for p, q, kind in plans[day]):
                 location = (pos, False, a, b)
                 break
-            pos += b-a
+            pos += b - a
         if location is None:
             raise ValueError(f"no continuous or matching phase for {t}")
         pos, at_close, a, b = location
