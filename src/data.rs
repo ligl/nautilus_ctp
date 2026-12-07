@@ -3274,11 +3274,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[case::exact_close(60, 0, true)]
     #[case::last_second_is_not_close(59, 0, false)]
     #[case::earlier(30, 0, false)]
-    #[case::late_open(60, 1, false)]
-    #[case::both_missing(30, 1, false)]
+    #[case::half_second_after_open(60, 500, false)]
+    #[case::late_open(60, 1000, false)]
+    #[case::both_missing(30, 1000, false)]
     fn bar_spanning_a_recess_requires_independent_phase_edges(
         #[case] tail_second: u64,
-        #[case] reopen_second: u64,
+        #[case] reopen_millis: u64,
         #[case] publish: bool,
     ) {
         use trade_snapshots::{Activity, Observation};
@@ -3306,7 +3307,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             bars.ingest_on_day(observe(morning, timestamp, trade), &plan);
         }
         bars.ingest_on_day(observe(morning, morning.end - minute + tail_second * second, Activity::NoTrade), &plan);
-        bars.ingest_on_day(observe(reopen, reopen.start + reopen_second * second, Activity::NoTrade), &plan);
+        bars.ingest_on_day(observe(reopen, reopen.start + reopen_millis * 1_000_000, Activity::NoTrade), &plan);
         for timestamp in (reopen.start + minute..reopen.start + 15 * minute).step_by(minute as usize) {
             bars.ingest_on_day(observe(reopen, timestamp, trade), &plan);
         }
@@ -6315,10 +6316,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case::missing(None, true)]
-    #[case::conflicting(Some(1100), false)]
+    #[case::missing_at_open(None, 0, true, true)]
+    #[case::missing_after_open(None, 500, true, true)]
+    #[case::conflicting_at_open(Some(1100), 0, true, false)]
+    #[case::conflicting_after_open(Some(1100), 500, false, false)]
     fn zero_quantity_at_reopen_distinguishes_missing_and_conflicting_amount(
         #[case] amount: Option<i32>,
+        #[case] millis: i32,
+        #[case] minute_publish: bool,
         #[case] parent_publish: bool,
     ) {
         let calendar = test_calendar();
@@ -6345,21 +6350,24 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
         // Unchanged quantity directly bridges adjacent continuous phases
         // if amount is unavailable, but not if it contradicts the counters.
-        // The fresh 1m window retains its independent opening endpoint.
+        // Without that bridge, a fresh 1m window needs its actual
+        // opening coordinate, not a sample up to one second later.
+        let mut reopen = row("10:30:00", 1, 100, amount);
+        reopen.update_millis = millis;
+        reopen.received = snapshot_timestamp(snapshot_datetime(&reopen).unwrap()).unwrap();
         for frame in [
             row("10:10:00", 1, 100, Some(1000)),
-            row("10:30:00", 1, 100, amount),
+            reopen,
             row("10:30:30", 2, 105, Some(2050)),
         ] {
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
         assert_eq!(series[1].1.deadline().is_some(), parent_publish);
         let cutoff = row("10:31:02", 0, 0, None).received;
-        let minute = series[0].1.close(cutoff, &instrument).unwrap().unwrap();
-        assert_eq!(minute.ts_event, row("10:31:00", 0, 0, None).received);
-        assert_eq!(minute.volume, Quantity::from(1));
-        assert_eq!(minute.open, Price::from("105"));
-        assert_eq!(minute.close, Price::from("105"));
+        let minute = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(minute.map(|bar| (bar.ts_event, bar.volume, bar.open, bar.close)),
+            minute_publish.then_some((row("10:31:00", 0, 0, None).received,
+                Quantity::from(1), Price::from("105"), Price::from("105"))));
         let tail = row("10:44:59", 2, 105, Some(2050));
         ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
         let parent = series[1].1.close(row("10:45:02", 0, 0, None).received, &instrument).unwrap();
@@ -6657,8 +6665,15 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[0].1.deadline().is_none());
     }
 
-    #[test]
-    fn recorded_bar_replay_does_not_claim_an_unobserved_subscription_prefix() {
+    #[rstest]
+    #[case::initial_at_open(0, false)]
+    #[case::initial_after_open(500, false)]
+    #[case::reconnect_at_open(0, true)]
+    #[case::reconnect_after_open(500, true)]
+    fn recorded_bar_replay_does_not_claim_an_unobserved_subscription_prefix(
+        #[case] millis: i32,
+        #[case] reconnect: bool,
+    ) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -6668,8 +6683,16 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let row = |time, volume, price| trade_snapshot("20261008", "20261008", time, volume, price);
         // Starting at a continuous open with a nonzero cumulative amount
         // is not equivalent to having witnessed its auction/prefix.
+        if reconnect {
+            ingest_recorded_bar_frame(&mut source, &mut series, &row("08:59:00", 0, 100), &instrument, exchange, "RB").unwrap();
+            source.disconnected();
+            series[0].1.interrupt();
+        }
+        let mut first = row("09:00:00", 100, 100);
+        first.update_millis = millis;
+        first.received = snapshot_timestamp(snapshot_datetime(&first).unwrap()).unwrap();
         for frame in [
-            row("09:00:00", 100, 100),
+            first,
             row("09:00:59", 101, 101),
             row("09:01:00", 102, 102),
             row("09:01:59", 103, 103),

@@ -546,9 +546,10 @@ impl BarSeries {
         // A later window in an already observed continuous phase does
         // not require its own near-start snapshot. The observation
         // projection has validated the counter interval and samples the
-        // positive quantity at its current coordinate. The initial
-        // subscription/reconnect window and phase transitions retain
-        // their existing admission checks.
+        // positive quantity at its current coordinate. Without a prefix
+        // proof, require the window's opening coordinate, including an
+        // earlier source coordinate mapped to that opening by the plan.
+        // Rebase still invalidates the first subscription/reconnect window.
         let continuous_prefix = planned
             && matches!(self.period, BarPeriod::Intraday(_))
             && previous.as_ref().is_some_and(|prior| {
@@ -556,7 +557,7 @@ impl BarSeries {
             });
         let missing_start = if planned {
             same_window.is_none()
-                && timestamp >= start.saturating_add(SECOND)
+                && timestamp > start
                 && !continuous_prefix
                 // An opening prefix cannot establish a missing earlier
                 // business day or earlier part of a larger calendar window.
@@ -578,12 +579,13 @@ impl BarSeries {
             }
             // Without direct no-trade evidence, an observation before
             // the left close does not establish the remaining interval.
-            // Require the actual observed close coordinate, the existing
-            // right-opening profile and adjacent compressed coordinates.
+            // Require the actual observed close and open coordinates
+            // (or the qualified positive reopen bridge), and adjacent
+            // compressed coordinates.
             // This is a sampled-endpoint contract, not proof of all fills.
             let next_start = elapsed.checked_sub(timestamp - session.start);
             prior.timestamp != prior.session.end
-                || (!reopen_bridge && timestamp >= session.start.saturating_add(SECOND))
+                || (!reopen_bridge && timestamp != session.start)
                 || next_start != Some(prior.elapsed)
         });
         let projected_quantity = match activity {

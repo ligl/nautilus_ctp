@@ -28,6 +28,8 @@
 
 **当前覆盖性裁定（2026-12-07，休市零差链）：** 最近有效成交额仅作为同业务日金额校验锚点，缺失或拒绝的金额不抹去该锚点；直接金额差仍只由相邻有效金额计算。相邻无竞价连续阶段之间的休市观察链，每段须为可信零量差且两端无已识别金额矛盾；缺失金额本身不打断链，正量、矛盾或断连则不可由后续零差修复。提前收线仍保留原直接零量零额触发与时钟宽限，覆盖证据不是交易所终结性保证。见 [§40](validation/design/ctp-bar-publication-refactoring.md#40-zero-chain-and-publication-evidence)。
 
+**当前覆盖性裁定（2026-12-07，Bar 窗口起点）：** 首次订阅/断线恢复的 Rebase 仍使当前窗失效，不能以精确开盘或首秒内时间代替缺失前缀。其他无覆盖证据的新窗仅可使用计划映射的窗口起点（含既有半秒边界映射），同窗跨阶段无覆盖证据的端点兜底要求精确左右阶段坐标及压缩时间衔接；已验证连续、零差、竞价和正差桥保持。投影层剩余竞价/未知金额零差首秒规则独立待审。见 [§41](validation/design/ctp-bar-publication-refactoring.md#41-opening-coordinate-is-not-first-second-coverage)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
