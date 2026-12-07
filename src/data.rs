@@ -1235,23 +1235,24 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         log::debug!("CTP_REPLAY_TRACE input instrument={} source={} receipt={} trading_day={} action_day={} volume={} turnover={:?} last={:?}",
             instrument.id, snapshot.timestamp.as_u64(), raw.received.as_u64(), raw.trading_day,
             raw.action_day, raw.volume, raw.turnover, raw.last_price);
-        if !allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received) {
-            log::debug!("CTP_REPLAY_TRACE reject source_age source={} receipt={} out_of_order={}",
-                snapshot.timestamp.as_u64(), raw.received.as_u64(),
-                self.observation.is_out_of_order(snapshot.timestamp));
-            // Raw diagnostics were published above. An old live-source frame
-            // cannot advance standard time watermarks or counter endpoints.
-            // A delayed duplicate/old frame cannot break newer observations.
-            if !self.observation.is_out_of_order(snapshot.timestamp) {
-                self.interrupt_streams();
-            }
-            return Ok(true);
-        }
         if !self.observation.accept_time(snapshot.timestamp, raw.received) {
             log::debug!("CTP_REPLAY_TRACE reject source_time source={} receipt={}",
                 snapshot.timestamp.as_u64(), raw.received.as_u64());
             log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
             return Ok(true);
+        }
+        // Source freshness gates immediate market publications, not the
+        // ordered native counter observations used by Bar aggregation.
+        // Out-of-order/future observations have already been rejected above.
+        let publish_immediate = allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received);
+        if !publish_immediate {
+            log::debug!("CTP_REPLAY_TRACE suppress immediate source_age source={} receipt={}",
+                snapshot.timestamp.as_u64(), raw.received.as_u64());
+            update_market_status(&mut self.ready, false);
+            self.last_quote = None;
+            self.streams.trade_ticks.request_rebase();
+            self.streams.books.request_snapshot();
+            self.streams.book_deltas.request_snapshot();
         }
         let MarketStreams {
             bars,
@@ -1300,7 +1301,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         }
         // Normalize the complete source book once, then project the requested
         // views. A malformed deeper level cannot silently become a new best.
-        if needs_book {
+        if publish_immediate && needs_book {
             match ValidatedBook::new(&snapshot, instrument) {
                 Ok(book) => {
                     // Quote precedes TradeTick, preserving existing publication order.
@@ -1356,7 +1357,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 }
             }
         }
-        if admitted(self.desired.trade_ticks) {
+        if publish_immediate && admitted(self.desired.trade_ticks) {
             let tick = match observed {
                 Some(observed) => trade_ticks.consume(
                     &snapshot, observed, auction, instrument, self.calendar.is_some(),
@@ -5159,6 +5160,51 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         market.configure(desired.clone(), third);
         assert!(!market.admitted_after.contains_key(&trade));
         assert_eq!(market.admitted_after.get(&desired.trade_ticks.unwrap()), Some(&third));
+    }
+
+    #[test]
+    fn delayed_ordered_native_snapshots_preserve_bar_counter_without_immediate_publication() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::<u64>::new(instrument.clone(), None, Some(exchange), CtpMarketDataMode::Live);
+        let mut desired = Subscriptions::default();
+        desired.set_quotes(true).unwrap();
+        desired.set_trades(true).unwrap();
+        desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
+        desired.bars.insert(kind, BarSubscription { period, instance: 100 });
+        market.configure(desired, 0);
+
+        let mut output = Vec::new();
+        for (index, (clock, volume, delay_ns)) in [
+            ("08:59:00", 0, 6_000_000_000_u64),
+            ("09:00:00", 1, 6_000_000_000),
+            ("09:00:10", 2, 0),
+            ("09:00:59", 3, 0),
+        ].into_iter().enumerate() {
+            let mut frame = worker_test_frame("20261008", clock, volume, index as u64 + 1);
+            frame.ts_init = (frame.ts_init.as_u64() + delay_ns).into();
+            output.clear();
+            assert!(market.process_frame(frame, |event| {
+                output.push(event);
+                Ok(true)
+            }).unwrap());
+            if delay_ns != 0 {
+                assert!(output.is_empty());
+            } else if index == 2 {
+                assert!(output.iter().any(|event| matches!(event, Data::Quote(_))));
+                assert!(output.iter().any(|event| matches!(event, Data::BookDeltas(_))));
+                assert!(!output.iter().any(|event| matches!(event, Data::Trade(_))));
+            }
+        }
+        let cutoff = trade_snapshot("20261008", "20261008", "09:01:02", 3, 3100).received;
+        let bar = market.streams.bars.get_mut(&kind).unwrap().1
+            .close_at(cutoff, cutoff, &instrument).unwrap().unwrap();
+        assert_eq!(bar.ts_event, trade_snapshot("20261008", "20261008", "09:01:00", 3, 3100).received);
+        assert_eq!(bar.volume, Quantity::from(3));
+        assert!(market.next_deadline().is_none());
     }
 
     #[test]
