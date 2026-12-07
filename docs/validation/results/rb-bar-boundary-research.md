@@ -260,3 +260,36 @@ separately test actual final-window publication with late exact-phase-end
 input. Explicitly account for late increments without changing their
 assigned windows or already-published Bars. A phase ending is not a
 source-delivery acknowledgement.
+
+
+### Four residual late lots, native RB2701 (2026-12-02 night)
+
+User supplied the four half-second-profile late rows:
+| Source time | Assigned end | Cutoff excess ns | Quantity |
+| --- | --- | ---: | ---: |
+| 22:46:58.000 | 22:47:00 | 390597719 | 1 |
+| 22:47:59.000 | 22:48:00 | 173011679 | 1 |
+| 22:48:59.000 | 22:49:00 | 98618229 | 1 |
+| 22:55:58.500 | 22:56:00 | 49143046 | 1 |
+
+All are in the fixed 44-window oracle. At ideal inclusive cutoff with
+fixed 0/50/100/200/400/2000ms grace, residual quantity is 4/3/2/1/0/0.
+This does not establish a universal bound; no grace has been selected.
+
+A source-progress trigger is a distinct candidate: for ordinary windows,
+the first observed snapshot allocated to the following window is evidence
+that this ordered local stream has advanced. It is not proof of all upstream
+trades being delivered. The source timestamp, assigned coordinate, receipt
+and wall-clock publication remain separate. A pure progress trigger can
+wait indefinitely on a silent symbol. A bounded hybrid publishes at the
+earlier of the progress trigger (not before the window end) and a clock
+deadline. The clock deadline is a latency policy, not completeness evidence.
+A real phase close is excluded because exact endpoint increments belong left.
+
+The new research-native-close-policies.py compares retrospective, pure
+clock, pure progress and hybrid policies against the fixed native WH6
+44-window oracle using recorded receipt timestamps. Both allocation
+hypotheses are evaluated, no WH6 feedback is used to assign data, and no
+production code is modified. The simplified observed delta at LastPrice
+is a candidate, not a guarantee of exact OHLCV for coalesced executions.
+The tool requires local native input and has not yet been run against it.
