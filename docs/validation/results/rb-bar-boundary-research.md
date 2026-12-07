@@ -405,3 +405,21 @@ Extend research-native-boundary-latency.py to report continuous and positive mil
 ### Research calendar reader correction
 
 The native audit could not start on the user-provided 49-snapshot RB2701 capture (TradingDay 20261127): the shared Python research reader still hard-coded the removed COMMODITY_2300 schedule identifier. Resolve RB assignments on the business day with exclusive valid_until, using the configured schedule, night date and day templates. This also repairs the dependent JoinQuant and native research probes. Add current-repository and synthetic assignment transition/overlap regression tests. No production Rust calendar, Bar attribution or acceptance oracle changes. Local Python tests and native audit remain required.
+
+
+### Native millisecond-domain audit: local reproduction
+
+User-reported execution of the corrected research reader on 2026-12-07:
+
+| RB2701 TradingDay | Snapshots | ms=0 | ms=500 | Other ms | Positive increments | Observed contracts | Ordinary last-second observations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2026-11-27 | 49 | 25 | 24 | 0 | 28 | 228 | 0 |
+| 2026-12-01 | 324 | 162 | 162 | 0 | 164 | 2057 | 4 |
+| 2026-12-03 | 4889 | 2474 | 2415 | 0 | 1315 | 11038 | 80 |
+| Total | 5262 | 2661 | 2601 | 0 | 1507 | 13323 | 84 |
+
+No mapped window regressions or regressed quantity in either hypothesis at 1/5/15/30/60m. The ordinary sample contains seven positive ordinary :59.500 increments, the closing sample two. The latter also contains one positive final-half-second increment and one exact phase-close observation with zero increment. No positive exact phase-close observation in these samples. The 49-row sample has source/receipt offset around 47.87h, no ordinary last-second observations and no use as contemporaneous latency or attribution evidence. The 4889-row sample is snapshot-only, not evidence of subscription continuity. The 324-row sample passed the probe's subscription checks.
+
+At inclusive zero-grace cutoff, the ordinary sample has 92 (plain) versus 4 (half-second) late contracts at 1m; the closing sample 26 versus 20 at 1m, and 11 under both hypotheses at 5/15/30/60m. This is a modeled cutoff comparison, not production publication latency or attribution proof.
+
+On the observed 0/500ms lattice and the minute-aligned RB phases, the allocation coordinate is nondecreasing: an ordinary final half-second moves forward by exactly one lattice step, the next ordinary exact minute shares that allocation coordinate, and the actual phase end remains in its left window. Compressed trading-time offsets preserve order across recesses. Integer window partitioning preserves the resulting order. Add exhaustive lattice tests over the planned RB trading day, including the night segment, all phase ends and supported comparison periods. This is a conditional mathematical property, not an official exchange timestamp contract. Retain current native mapping and existing close policy. Do not reject off-lattice source coordinates or broaden the shift without independent evidence. Other SHFE products, venues, live production feeds and positive exact phase-end quantities remain outside this audit's proof. Local Rust regression execution still required.

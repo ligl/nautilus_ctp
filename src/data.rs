@@ -3512,6 +3512,39 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case(1)]
+    #[case(5)]
+    #[case(15)]
+    #[case(30)]
+    #[case(60)]
+    fn native_half_second_windows_are_monotone_on_observed_coordinate_domain(
+        #[case] minutes: u64,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let day = "2026-10-09".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let step = sessions::SECOND / 2;
+        let width = minutes * sessions::MINUTE;
+        let mut previous = None;
+        for phase in phases.iter().filter(|phase| phase.is_continuous()) {
+            let (session, _) = plan.session_for_phase(phase).unwrap();
+            for timestamp in (session.start..=session.end).step_by(step as usize) {
+                let window = plan.window(session, timestamp, width).unwrap();
+                assert!(window.start < window.end);
+                assert!(window.start <= timestamp || window.start - timestamp == step);
+                assert!(timestamp <= window.end);
+                if let Some((start, end, elapsed)) = previous {
+                    assert!(window.start >= start && window.end >= end && window.elapsed >= elapsed,
+                        "mapped window regressed at {timestamp} for {minutes}m");
+                }
+                previous = Some((window.start, window.end, window.elapsed));
+            }
+        }
+    }
+
+    #[rstest]
     #[case(58_500, 59_500, 254, 10, true, true)]
     #[case(58_500, 59_500, 247, 1, true, true)]
     #[case(58_000, 60_500, 1343, 2, true, true)]
