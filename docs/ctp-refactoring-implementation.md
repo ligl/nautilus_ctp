@@ -16,6 +16,8 @@
 
 **当前覆盖性裁定（2026-12-07，左阶段端点）：** 取消生产 MAX_PHASE_EDGE_DISTANCE 1s 近尾替代；跨阶段同窗无可信零量额桥时须有精确左收盘坐标、既有右开盘 profile 与压缩交易时间衔接。后续竞价正差的左连续阶段 fallback 同样采用精确收盘坐标而非近尾时长，保留成交额验证。此为采样端点契约而非完整逐笔证明；同阶段最终窗口收线不要求末秒快照。右开盘首秒规则独立待审。历史非日历尾部 oracle 仅测试。见 [§34](validation/design/ctp-bar-publication-refactoring.md#34-close-coordinate-is-not-near-close-proximity)。
 
+**当前覆盖性裁定（2026-12-07，无竞价相邻阶段正差）：** 精确左收盘、直接可信累计差、同业务日相邻连续阶段且无中间竞价时，不再以开盘首秒限制正差。各 Bar 订阅以自身已接纳的左端点及目标窗口覆盖右阶段起点为条件；跨窗口正差不可分配，已覆盖的跨休市父窗可接受其完整右前缀。保留未知金额零差、竞价、首次订阅及发布时间规则。见 [§35](validation/design/ctp-bar-publication-refactoring.md#35-positive-reopen-increments-belong-to-a-window-not-a-second)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

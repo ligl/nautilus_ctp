@@ -6098,6 +6098,56 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[0].1.deadline().is_none());
     }
 
+    #[rstest]
+    #[case::first_minute("10:30:03", 0, true)]
+    #[case::half_second_boundary("10:30:59", 500, false)]
+    #[case::second_minute("10:31:03", 0, false)]
+    fn exact_close_positive_reopen_is_allocated_by_target_window(
+        #[case] clock: &str,
+        #[case] millis: i32,
+        #[case] minute_publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("30", "30-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, volume: i32, price: i32, amount: i32| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+            frame.turnover = Some(Decimal::from(amount));
+            frame
+        };
+        for frame in [
+            row("09:59:59", 0, 100, 0),
+            row("10:00:00", 1, 100, 1000),
+            row("10:15:00", 1, 100, 1000),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let before_reopen = row("10:15:02", 1, 100, 1000).received;
+        assert_eq!(series[0].1.close(before_reopen, &instrument).unwrap().unwrap().volume, Quantity::from(1));
+        assert!(series[0].1.deadline().is_none());
+        assert!(series[1].1.deadline().is_some());
+        let mut reopen = row(clock, 3, 105, 3100);
+        reopen.update_millis = millis;
+        reopen.received = snapshot_timestamp(snapshot_datetime(&reopen).unwrap()).unwrap();
+        ingest_recorded_bar_frame(&mut source, &mut series, &reopen, &instrument, exchange, "RB").unwrap();
+        let cutoff = row("10:32:02", 3, 105, 3100).received;
+        let minute = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(minute.map(|bar| (bar.ts_event, bar.volume)),
+            minute_publish.then_some((row("10:31:00", 0, 100, 0).received, Quantity::from(2))));
+        assert_eq!(series[0].1.diagnostics().unallocated_quantity, if minute_publish { 0 } else { 2 });
+        let tail = row("10:44:59", 3, 105, 3100);
+        ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+        let parent = series[1].1.close(row("10:45:02", 3, 105, 3100).received, &instrument).unwrap().unwrap();
+        assert_eq!((parent.ts_event, parent.volume, parent.open, parent.close),
+            (row("10:45:00", 0, 100, 0).received, Quantity::from(3), Price::from("100"), Price::from("105")));
+        assert_eq!(series[1].1.diagnostics().unallocated_quantity, 0);
+    }
+
     #[test]
     fn unknown_amount_at_reopen_is_not_recess_coverage_but_can_start_a_new_window() {
         let calendar = test_calendar();

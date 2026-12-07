@@ -964,3 +964,12 @@ carry-in, and half-second minute assignment need a separate audit
 against the existing external Bar profile. Do not infer their validity
 from the deletion of the left near-close rule. The 2s publication
 budget, Core, SDK and calendar are unchanged.
+
+
+## 35. Positive reopen increments belong to a window, not a second
+
+The user reported the Rust suite and fixed native oracle passing at bdf40a9: default and hybrid 50/50, zero 40/50 (the acceptance script prints matched/expected).
+
+A direct trusted same-day positive counter delta between adjacent continuous phases without a matching auction, from an observed exact left close, has an identifiable right-phase interval under the sampled-coordinate contract of §34. No fixed elapsed time after the right open proves or disproves that interval's fit in a Bar. The source projection retains the positive quantity and the actual left endpoint in ContinuousDeltaEvidence. Each subscription must match its own admitted left endpoint and evaluate its own planned window. A new window must start at the right phase open; an existing spanning window must contain that open and retain adjacent compressed coordinates. A positive delta whose right prefix crosses the target window boundary is unallocated for that period, not moved to its last minute. Existing incomplete coverage is sticky; no reopening or synthetic endpoint. For a 10:15 exact close and 10:31:03 reopen, the 10:30–10:31 and 10:31–10:32 minute allocations are unknown, while the existing 10:00–10:45 compressed 30m window can sample the quantity once. The existing half-second window mapping applies to the right endpoint.
+
+Do not change TradeTick, auction carry-in, unknown-amount zero opening profile, initial/reconnect coverage, close policy or Calendar/Core/SDK. The exact endpoint is still a sampled coordinate, not exchange finality, and OHLC remains sampled rather than reconstructed fills. Add production projection/admission regression cases at 10:30:03, 10:30:59.500 and 10:31:03; verify independent minute/parent quantity and unallocated diagnostics. Local compile and fixed native replay remain required.

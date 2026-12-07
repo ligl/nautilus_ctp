@@ -39,8 +39,12 @@ pub(super) struct Observation {
 /// Same-business-day counter interval. A NoTrade interval is included
 /// only if its turnover difference is also known zero; it may cross planned
 /// recesses between continuous phases via an uninterrupted chain of zero
-/// counter differences. Positive intervals always require direct endpoints. A same-phase positive Trade interval
-/// retains its origin as counter evidence, not as a separate allocation rule.
+/// counter differences. Positive intervals always require direct endpoints.
+/// A positive interval may cross adjacent continuous phases only from the
+/// observed left close without an intervening matching auction. Its origin
+/// lets each Bar period decide whether the right interval fits its window.
+/// A same-phase positive Trade interval retains its origin as counter
+/// evidence, not as a separate allocation rule.
 /// A planned same-phase positive interval has no elapsed-time limit:
 /// the observed quantity is sampled at LastPrice, not reconstructed fills.
 #[derive(Clone, Copy)]
@@ -420,14 +424,17 @@ impl BarObservations {
                     || plan.is_some_and(|plan| {
                         !last.auction
                             && plan.adjacent(last.session, session)
-                            && timestamp < session.start + SECOND
                             // A positive increment requires the exact left
                             // close and no intervening matching auction
                             // (otherwise handled as Unallocated above).
-                            // A zero quantity with unknown amount is only a
-                            // current endpoint, not proof across the recess;
-                            // window-specific coverage is checked by BarSeries.
-                            && (delta.quantity == 0 || prior == last.session.end)
+                            // Its right interval is checked by each Bar period,
+                            // not by a fixed number of seconds after the open.
+                            // Unknown-amount zero retains the opening profile.
+                            && (if delta.quantity > 0 {
+                                prior == last.session.end
+                            } else {
+                                timestamp < session.start + SECOND
+                            })
                     })
                 };
                 continuous.then_some(delta.quantity)
@@ -466,7 +473,8 @@ impl BarObservations {
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))
-                if ((matches!(activity, Activity::Trade { .. }) && last.session == session)
+                if ((matches!(activity, Activity::Trade { .. })
+                        && (last.session == session || plan.is_some()))
                     || (matches!(activity, Activity::NoTrade)
                         && delta.quantity == 0
                         && delta.turnover == Some(Decimal::ZERO)

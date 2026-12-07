@@ -514,6 +514,17 @@ impl BarSeries {
             });
         let zero_bridge = direct_bridge && matches!(activity, Activity::NoTrade);
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
+        // Positive increments from the exact prior close can be sampled
+        // only if the entire right-phase prefix fits this period's window.
+        // Require this subscription's own admitted left endpoint.
+        let cross_phase_positive = planned
+            && matches!(activity, Activity::Trade { .. })
+            && continuous_delta.is_some_and(|evidence| evidence.previous_session != session);
+        let reopen_bridge = cross_phase_positive && direct_bridge
+            && start <= session.start
+            && previous.as_ref().is_some_and(|prior| prior.timestamp == prior.session.end);
+        let unresolved_reopen = cross_phase_positive
+            && (!reopen_bridge || (same_window.is_none() && start != session.start));
         // A later window in an already observed continuous phase does
         // not require its own near-start snapshot. The observation
         // projection has validated the counter interval and samples the
@@ -529,6 +540,7 @@ impl BarSeries {
             same_window.is_none()
                 && timestamp >= start.saturating_add(SECOND)
                 && !continuous_prefix
+                && !(reopen_bridge && start == session.start)
                 && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start))
         } else {
             // Historical non-calendar test fixture only.
@@ -550,13 +562,22 @@ impl BarSeries {
             // This is a sampled-endpoint contract, not proof of all fills.
             let next_start = elapsed.checked_sub(timestamp - session.start);
             prior.timestamp != prior.session.end
-                || timestamp >= session.start.saturating_add(SECOND)
+                || (!reopen_bridge && timestamp >= session.start.saturating_add(SECOND))
                 || next_start != Some(prior.elapsed)
         });
         let projected_quantity = match activity {
             Activity::Trade { quantity, .. } => u128::from(quantity),
             _ => 0,
         } + opening_auction.map_or(0, |auction| u128::from(auction.quantity));
+        if unresolved_reopen {
+            self.diagnostics.unallocated_quantity += projected_quantity;
+            self.invalidate_current();
+            log::trace!(
+                "CTP bar {} cannot allocate {projected_quantity} contracts from the phase open to window ending at {end}",
+                self.bar_type
+            );
+            return;
+        }
         if matches!(activity, Activity::Rebase | Activity::Unallocated { .. })
             || missing_start
             || lost_coverage
