@@ -48,6 +48,8 @@
 
 **共享 Bar 计划生命周期（2026-12-07）：** 编译日历为固定市场配置，BarObservations 按业务日缓存计划成功/失败的单一结果。失败取代上一日成功计划并清除 Bar 局部覆盖证据，禁止旧计划回退及逐帧重复构造；源计数、Quote/TradeTick 和无关待发布窗口保持独立。下一个业务日重新编译。见 [§50](validation/design/ctp-bar-publication-refactoring.md#50-cache-the-shared-bar-plan-outcome)。
 
+**P2/P3 当前聚合审查基线（2026-12-07）：** b9b24e8 用户报告 Rust 测试通过，固定 RB2701 1m 原生回放 Default/Hybrid 均 50/50，Zero 40/50（对照实验）。以 [§52 当前契约与验收边界](validation/design/ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition) 作为本轮收敛结论；其中覆盖 §51 的休市正差普通待发布窗失效裁定，取代历史候选规则。保留单一原生生产路径、现有状态所有权、默认截止和历史测试专用入口，不扩大支持范围。仅关闭本轮限定实现审查；P3 全量实收、正式生产环境、其他品种/周期、性能及全源计量证据仍开放，原37项关闭矩阵不自动变更。下一工作包审查 P4 统一账户、权威资金与只读对账，不因此开放交易。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
