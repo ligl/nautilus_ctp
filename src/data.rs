@@ -2179,13 +2179,22 @@ mod tests {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
-        let mut stream = TestTradeTicks::default();
-        let before = trade_snapshot("20261013", "20261013", "09:00:00", 100, 3100);
-        assert!(stream.ingest(&TimedSnapshot::new(&before, &instrument).unwrap(),
-            &instrument, (exchange, "RB")).unwrap().is_none());
-        let unknown = trade_snapshot("20261014", "20261014", "09:00:00", 105, 3101);
-        assert!(stream.ingest(&TimedSnapshot::new(&unknown, &instrument).unwrap(),
-            &instrument, (exchange, "RB")).is_err());
+        // The final listed business day (Oct 13) does not have complete
+        // natural-date coverage: its following night assignment is unknown.
+        // Oct 12 is fully covered and provides a valid initial observation.
+        for day in ["20261013", "20261014"] {
+            let mut stream = TestTradeTicks::default();
+            let before = trade_snapshot("20261012", "20261012", "09:00:00", 100, 3100);
+            assert!(exchange.session_at("RB", before.received).unwrap().unwrap().is_continuous());
+            assert!(stream.ingest(&TimedSnapshot::new(&before, &instrument).unwrap(),
+                &instrument, (exchange, "RB")).unwrap().is_none());
+
+            let unknown = trade_snapshot(day, day, "09:00:00", 105, 3101);
+            assert_eq!(exchange.session_at("RB", unknown.received),
+                Err(crate::calendar::CalendarQueryError::OutOfCoverage));
+            assert!(stream.ingest(&TimedSnapshot::new(&unknown, &instrument).unwrap(),
+                &instrument, (exchange, "RB")).is_err());
+        }
     }
 
     #[test]
