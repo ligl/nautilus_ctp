@@ -293,3 +293,49 @@ hypotheses are evaluated, no WH6 feedback is used to assign data, and no
 production code is modified. The simplified observed delta at LastPrice
 is a candidate, not a guarantee of exact OHLCV for coalesced executions.
 The tool requires local native input and has not yet been run against it.
+
+
+### Ordinary native 44-window close-policy comparison: reproduced locally
+
+2026-12-07 user output, fixed 2026-12-02 22:15–22:58 end labels:
+retrospective plain 32/44, half-second 44/44, both 10818 observed lots.
+The half-second evidence-only policy matches 44/44 with median
+549.518726ms and maximum 1842.770974ms. The following results are
+idealized publication timestamps from recorded receipt times, not runtime
+latency measurements.
+
+| Half-second policy | Matches | Late lots | Median ms | Max ms |
+| --- | ---: | ---: | ---: | ---: |
+| clock 0ms | 40 | 4 | 0 | 0 |
+| hybrid 50ms | 41 | 3 | 50 | 50 |
+| hybrid 100ms | 42 | 2 | 100 | 100 |
+| hybrid 200ms | 43 | 1 | 200 | 200 |
+| hybrid 400ms | 44 | 0 | 400 | 400 |
+| hybrid 1000ms | 44 | 0 | 549.518726 | 1000 |
+| evidence only | 44 | 0 | 549.518726 | 1842.770974 |
+| clock 2000ms | 44 | 0 | 2000 | 2000 |
+
+Clock 400ms also matches all 44; hybrid 400ms can publish earlier for
+some windows (min 0ms), without increasing the modeled maximum.
+400ms is a candidate budget on this sample only; no production setting
+has been approved. The plain profile remains wrong even with unlimited
+retrospective data. Do not select attribution by minimizing late volume.
+
+### Actual phase-end follow-up
+
+Extend the existing probe to allow the final continuous-phase minute.
+An exact phase-end sample and its final half-second stay in the final
+window under both hypotheses. Multiple snapshots with the same exact
+source time may be admitted; that time alone does not establish finality.
+For the experimental progress trigger, require a strictly later same-day
+observation with zero volume delta; positive cross-phase increments are
+reported, not silently assigned. This is stream progress, not proof
+of upstream completeness. If there is no such observation, the final
+pure-progress policy is unresolved. A clock policy may still be simulated;
+count cutoffs beyond the last recorded receipt, which cannot establish
+observed capture coverage. No production code has changed.
+
+Existing native closing slice from previous local validation:
+target/validation/simnow-054-close-bars.PM0HYP/events.jsonl (business day
+2026-12-01), fixed two closing bars ending 2026-11-30 22:59 and 23:00.
+Local file existence and updated tool execution remain to be checked.

@@ -2,8 +2,9 @@
 """Compare idealized close policies on a recorded native RB2701 continuous slice.
 
 Research only. Recorded receipt time substitutes for local FIFO admission.
-A subsequent-window snapshot proves progress of this recorded ordered stream,
-not exchange completeness. No production execution or wall-clock measurement.
+A subsequent-window snapshot indicates progress of this recorded ordered
+stream, not exchange completeness. Exact phase-end events remain in the
+final window. No production execution or wall-clock measurement.
 """
 import argparse
 import csv
@@ -61,10 +62,10 @@ def load(capture, day, symbol, connection):
     return samples
 
 
-def allocate(t, profile):
-    # This probe deliberately covers ordinary continuous minute boundaries
-    # only. Actual phase-end and auction rules are outside its scope.
-    if profile == "half_second" and t.second == 59 and t.microsecond == 500000:
+def allocate(t, profile, phase_end):
+    if t == phase_end:
+        return phase_end - MIN
+    if profile == "half_second" and t.second == 59 and t.microsecond == 500000 and t + HALF < phase_end:
         t += HALF
     return t.replace(second=0, microsecond=0)
 
@@ -93,16 +94,32 @@ def compare(args, writer):
     start, finish = args.from_end, args.through_end
     day = args.trading_day
     phases = common.calendar()[day]
-    matches = [(a,b) for a,b,kind in phases if kind=="continuous" and a < start-MIN and finish < b]
+    matches = [(a,b) for a,b,kind in phases if kind=="continuous" and a < start-MIN and finish <= b]
     if start > finish or any(t.second or t.microsecond for t in (start,finish)) or len(matches)!=1:
-        raise ValueError("use a fixed minute-aligned range strictly inside one continuous phase")
+        raise ValueError("use a fixed minute-aligned range inside one continuous phase, with an earlier baseline")
     a,b = matches[0]
     groups = native.inspect_capture(args.capture)
     connection = native.select_connection(groups, args.symbol, day, args.connection)
-    samples = load(args.capture, day, args.symbol, connection)
-    samples = [s for s in samples if a <= s[0] < b]
-    if not samples or samples[0][0] >= start-MIN or samples[-1][0] < finish:
-        raise ValueError("need a baseline before the first window and a later snapshot")
+    all_samples = load(args.capture, day, args.symbol, connection)
+    samples = [s for s in all_samples if a <= s[0] <= b]
+    post_phase = next((s for s in all_samples if s[0] > b), None)
+    if not samples or samples[0][0] >= start-MIN:
+        raise ValueError("need a baseline before the first window")
+    if finish < b and samples[-1][0] < finish:
+        raise ValueError("need a later snapshot after the ordinary comparison range")
+    if finish == b:
+        for sample in samples:
+            if sample[0] >= b-HALF:
+                print("PHASE_END_SNAPSHOT", sample[0].isoformat(),
+                      "receipt_ns", sample[1], "quantity", sample[2],
+                      "price", sample[3], "excess_ns", sample[1]-common.ns(b))
+        print("FIRST_POST_PHASE", post_phase)
+        if not post_phase:
+            print("WARNING: no post-phase snapshot; pure progress at final window remains unresolved")
+        elif post_phase[2]:
+            print("WARNING: positive cross-phase increment is not allocated by this probe")
+        if samples[-1][0] < b:
+            print("WARNING: no exact phase-end snapshot; observed data alone cannot establish finality")
     ref = {}
     for r in common.read_csv(args.wh6):
         end = common.stamp(r["datetime"]) + MIN
@@ -114,7 +131,7 @@ def compare(args, writer):
     print("CAPTURE", args.capture, "connection", connection, "phase snapshots", len(samples))
     print("WARNING: snapshot sequence only; subscription continuity not established by this probe")
     for profile in ("plain","half_second"):
-        coordinates = [allocate(s[0],profile) for s in samples]
+        coordinates = [allocate(s[0],profile,b) for s in samples]
         if any(x>y for x,y in zip(coordinates,coordinates[1:])):
             raise ValueError("allocation order regressed")
         policies = [("retrospective", None), ("evidence",None)]
@@ -127,6 +144,7 @@ def compare(args, writer):
             lags=[]
             late=0
             total=0
+            beyond_capture=0
             for i in range(n):
                 end=start+i*MIN
                 end_ns=common.ns(end)
@@ -134,6 +152,13 @@ def compare(args, writer):
                 hi=bisect_left(coordinates,end)
                 events=samples[lo:hi]
                 evidence=samples[hi][1] if hi<len(samples) else None
+                # Do not treat an exact phase-end snapshot as proof that
+                # no more snapshots at that timestamp will arrive. For the
+                # final window require a strictly later same-day observation
+                # with no positive cross-phase increment. This is a candidate
+                # source-progress trigger, not a delivery guarantee.
+                if end == b:
+                    evidence = post_phase[1] if post_phase and not post_phase[2] else None
                 if policy=="retrospective":
                     cutoff=None
                 elif policy.startswith("clock_"):
@@ -146,6 +171,8 @@ def compare(args, writer):
                     counts["unresolved"]+=1
                     writer.writerow((profile,policy,end.isoformat(),"unresolved", "", evidence, "", all_qty, "", ""))
                     continue
+                if cutoff is not None and cutoff > all_samples[-1][1]:
+                    beyond_capture += 1
                 bar=aggregate(events,cutoff)
                 accepted=bar[4] if bar else 0
                 late+=all_qty-accepted
@@ -160,7 +187,8 @@ def compare(args, writer):
                 writer.writerow((profile,policy,end.isoformat(),state,cutoff,evidence,lag,
                                  all_qty,accepted,all_qty-accepted))
             print(profile,policy,dict(counts),"quantity",total,"late",late,
-                  "publication_lag",native.summary(lags))
+                  "publication_lag",native.summary(lags),
+                  "cutoff_beyond_last_recorded_receipt",beyond_capture)
 
 
 if __name__=="__main__":
