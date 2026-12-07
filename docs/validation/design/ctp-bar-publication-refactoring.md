@@ -314,3 +314,19 @@ may repair only an existing pending matching window in the admitted
 prefix. Tests simulate a reserved late copy, retirement, a subsequent
 late increment, and exact/after-deadline empty windows. Native clock
 and FIFO interleaving evidence and local Rust validation remain pending.
+
+## 15. P3.3a: hybrid close for ordinary intraday windows
+
+P3.1/2 passed the user's local Cargo test. A valid admitted observation
+in a later window of the same continuous phase arms the preceding
+ordinary pending window at max(window end, observation receipt), bounded
+by its original two-second clock deadline. Positive and zero-volume
+progress use the same rule, including a later empty window. No close
+before the calendar end; Rebase/Unallocated do not arm a close. The
+first qualifying receipt is retained. The existing native worker and
+replay driver recompute the earliest deadline after input processing;
+retirement still drains a bounded FIFO prefix and uses the actual
+publication timestamp. Phase-end and calendar close behavior and
+production grace budget remain unchanged. Added deterministic early,
+pre-end, clock-fallback and equal-receipt replay cases. Local compilation
+and full native replay remain pending.

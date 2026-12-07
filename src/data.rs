@@ -4572,6 +4572,115 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
     }
 
+    #[rstest]
+    #[case(59_500, 0, 60_000, true)]
+    #[case(59_500, 750, 60_250, true)]
+    #[case(60_000, 300, 60_300, false)]
+    #[case(60_000, 2500, 62_000, false)]
+    fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
+        #[case] source_ms: u64,
+        #[case] receipt_delay_ms: u64,
+        #[case] expected_ms: u64,
+        #[case] positive: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(
+            phases.iter().find(|phase| phase.is_continuous()).unwrap(),
+        ).unwrap();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let first = Observation {
+            session,
+            timestamp: session.start,
+            received: session.start.into(),
+            activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
+            continuous_delta: None,
+            opening_auction: None,
+            day_extrema: None,
+        };
+        bars.ingest_on_day(first, &plan);
+        let end = session.start + sessions::MINUTE;
+        assert_eq!(bars.deadline(), Some(end + trade_snapshots::CLOSE_DELAY));
+        let receipt = session.start + (source_ms + receipt_delay_ms) * 1_000_000;
+        bars.ingest_on_day(Observation {
+            timestamp: session.start + source_ms * 1_000_000,
+            received: receipt.into(),
+            activity: if positive {
+                Activity::Trade { price: Price::from("105"), quantity: 3 }
+            } else { Activity::NoTrade },
+            ..first
+        }, &plan);
+        let expected = session.start + expected_ms * 1_000_000;
+        assert_eq!(bars.deadline(), Some(expected));
+        assert!(bars.close_at((expected - 1).into(), receipt.max(expected).into(), &instrument).unwrap().is_none());
+        let bar = bars.close_at(expected.into(), receipt.max(expected).into(), &instrument).unwrap().unwrap();
+        assert_eq!(bar.ts_event.as_u64(), end);
+        assert_eq!(bar.ts_init.as_u64(), receipt.max(expected));
+        assert_eq!(bar.volume, Quantity::from(2));
+        assert_eq!(bar.close, Price::from("100"));
+        let next = bars.close((end + sessions::MINUTE + trade_snapshots::CLOSE_DELAY).into(), &instrument).unwrap();
+        assert_eq!(next.map(|bar| (bar.volume, bar.open)),
+            positive.then_some((Quantity::from(3), Price::from("105"))));
+        assert!(bars.deadline().is_none());
+    }
+
+    #[test]
+    fn replay_feed_rearms_close_at_progress_receipt_and_admits_equal_time_prefix() {
+        use nautilus_common::clock::VirtualClock;
+        let instrument = instrument();
+        let id = instrument.id;
+        let kind = test_bar_type(id, "1-MINUTE");
+        let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
+        let start = at("08:59:00");
+        let mut clock = VirtualClock::new();
+        clock.advance_time(start, true);
+        let clock = Rc::new(RefCell::new(clock));
+        let client_id = ClientId::from("CTP-REPLAY");
+        let (mut client, feed) = replay::CtpReplayDataClient::new(
+            client_id, vec![instrument], Arc::new(test_calendar()), clock.clone(),
+        ).unwrap();
+        client.start().unwrap();
+        client.subscribe_bars(SubscribeBars::new(
+            vec![kind], Some(client_id), Some(id.venue), Default::default(), start, None, None,
+        )).unwrap();
+        for (time, volume) in [("08:59:00", 0), ("09:00:00", 1)] {
+            let raw = worker_test_frame("20261008", time, volume, ());
+            let ts = raw.ts_init;
+            clock.borrow_mut().advance_time(ts, true);
+            assert!(feed.ingest(raw.into_tick(id, Some(ts))).unwrap().is_empty());
+        }
+        assert_eq!(feed.next_deadline(), Some(at("09:01:02")));
+        let receipt = at("09:01:01");
+        clock.borrow_mut().advance_time(receipt, true);
+        for (time, volume) in [("09:01:00", 2), ("09:01:00", 3)] {
+            let mut raw = worker_test_frame("20261008", time, volume, ());
+            let source = raw.ts_init;
+            raw.ts_init = receipt;
+            assert!(feed.ingest(raw.into_tick(id, Some(source))).unwrap().is_empty());
+        }
+        assert_eq!(feed.next_deadline(), Some(receipt));
+        let output = feed.close_due().unwrap();
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected one prior Bar"); };
+        assert_eq!(bar.ts_event, at("09:01:00"));
+        assert_eq!(bar.ts_init, receipt);
+        assert_eq!(bar.volume, Quantity::from(1));
+        let next = at("09:02:02");
+        assert_eq!(feed.next_deadline(), Some(next));
+        clock.borrow_mut().advance_time(next, true);
+        let output = feed.close_due().unwrap();
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected next Bar"); };
+        assert_eq!(bar.volume, Quantity::from(2));
+        assert_eq!(bar.ts_init, next);
+        assert!(feed.next_deadline().is_none());
+        client.dispose().unwrap();
+    }
+
     #[test]
     fn pending_bar_admits_reserved_prefix_until_retired() {
         let calendar = test_calendar();

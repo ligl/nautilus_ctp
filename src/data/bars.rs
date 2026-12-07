@@ -107,6 +107,7 @@ struct Ohlcv {
     volume: u64,
     covered_through: u64,
     ordinary_planned_close: bool,
+    early_close_at: Option<u64>,
     day_extrema: Option<(Date, Price, Price)>,
 }
 
@@ -202,7 +203,10 @@ impl BarSeries {
     pub(super) fn deadline(&self) -> Option<u64> {
         self.windows
             .front()
-            .map(|(end, _)| end.saturating_add(CLOSE_DELAY))
+            .map(|(end, window)| {
+                let clock_deadline = end.saturating_add(CLOSE_DELAY);
+                window.early_close_at.map_or(clock_deadline, |at| at.min(clock_deadline))
+            })
     }
 
     pub(super) fn has_planned_window(&self, day: Date) -> bool {
@@ -370,7 +374,7 @@ impl BarSeries {
             continuous_delta,
             opening_auction,
             day_extrema,
-            ..
+            received,
         } = observation;
         let Window {
             start,
@@ -470,6 +474,22 @@ impl BarSeries {
         }
         if incomplete {
             return;
+        }
+        // A valid later-window observation advances the ordered local
+        // stream, not an exchange watermark. Arm the previous ordinary
+        // window no earlier than its end and no earlier than this receipt.
+        // Do this even when the new window is empty. A Rebase, unresolved
+        // phase transition or invalid window above is not early evidence.
+        if planned
+            && previous.as_ref().is_some_and(|prior| {
+                prior.session == session && prior.end < end && !prior.incomplete
+            })
+            && let Some((pending_end, pending)) = self.windows.back_mut()
+            && *pending_end < end
+            && pending.ordinary_planned_close
+            && pending.early_close_at.is_none()
+        {
+            pending.early_close_at = Some((*pending_end).max(received.as_u64()));
         }
         // WH6's sparse series has no Bar for a zero-trade window.
         // Keep its coverage progress, but allocate OHLCV only for a trade
@@ -640,6 +660,7 @@ impl Ohlcv {
             volume: 0,
             covered_through: timestamp,
             ordinary_planned_close: false,
+            early_close_at: None,
             day_extrema: None,
         }
     }
