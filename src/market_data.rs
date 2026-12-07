@@ -100,6 +100,43 @@ pub(crate) struct RawMarketData<Receipt = std::time::Instant> {
 
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 impl<Receipt> RawMarketData<Receipt> {
+    // Replay re-validates raw SDK fields through the same production path;
+    // the previously parsed exchange timestamp is not authoritative.
+    pub(crate) fn from_tick(tick: CtpTick, received_at: Receipt) -> Self {
+        Self {
+            sdk_instrument_id: tick.sdk_instrument_id,
+            exchange_id: tick.exchange_id,
+            exchange_instrument_id: tick.exchange_instrument_id,
+            trading_day: tick.trading_day,
+            action_day: tick.action_day,
+            update_time: tick.update_time,
+            update_millis: tick.update_millis,
+            last_price: tick.last_price,
+            prev_settlement_price: tick.prev_settlement_price,
+            prev_close_price: tick.prev_close_price,
+            prev_open_interest: tick.prev_open_interest,
+            open_price: tick.open_price,
+            highest_price: tick.highest_price,
+            lowest_price: tick.lowest_price,
+            volume: tick.volume,
+            turnover: tick.turnover,
+            open_interest: tick.open_interest,
+            close_price: tick.close_price,
+            settlement_price: tick.settlement_price,
+            upper_limit_price: tick.upper_limit_price,
+            lower_limit_price: tick.lower_limit_price,
+            prev_delta: tick.prev_delta,
+            curr_delta: tick.curr_delta,
+            bids: tick.bids,
+            asks: tick.asks,
+            average_price: tick.average_price,
+            banding_upper_price: tick.banding_upper_price,
+            banding_lower_price: tick.banding_lower_price,
+            ts_init: tick.ts_init,
+            received_at,
+        }
+    }
+
     pub(crate) fn exchange(
         &self,
     ) -> Result<Option<crate::common::enums::CtpExchange>, crate::common::enums::UnknownCtpExchange> {

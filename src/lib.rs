@@ -16,6 +16,8 @@ mod ctp_api;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 mod data;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
+pub use data::replay;
+#[cfg(any(feature = "openctp", feature = "ctp"))]
 mod execution;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub mod factories;

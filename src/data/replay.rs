@@ -1,0 +1,222 @@
+//! Synchronous CTP replay client and feed for Nautilus historical runtimes.
+//!
+//! The client handles normal DataEngine commands; its paired feed is driven
+//! only by the historical runtime at virtual receipt/close times. No native
+//! session, separate aggregation algorithm or realtime receipt is involved.
+
+use super::*;
+use crate::calendar::TradingCalendar;
+
+struct ReplayState {
+    markets: BTreeMap<InstrumentId, ActiveMarket<'static, u64>>,
+    sequence: u64,
+    started: bool,
+}
+
+/// DataClient registered with Nautilus DataEngine for historical CTP snapshots.
+/// It never connects to a broker. Register the same instrument definitions in
+/// the host engine before starting. The client and feed have one shared state.
+pub struct CtpReplayDataClient {
+    client_id: ClientId,
+    state: Rc<RefCell<ReplayState>>,
+    clock: Rc<RefCell<dyn Clock>>,
+}
+
+/// Historical runtime boundary. The host must dispatch the returned Data
+/// through DataEngine after releasing the input callback's engine borrow.
+pub struct CtpReplayFeed {
+    state: Rc<RefCell<ReplayState>>,
+    clock: Rc<RefCell<dyn Clock>>,
+}
+
+impl CtpReplayDataClient {
+    pub fn new(
+        client_id: ClientId,
+        instruments: Vec<FuturesContract>,
+        calendar: Rc<TradingCalendar>,
+        clock: Rc<RefCell<dyn Clock>>,
+    ) -> Result<(Self, CtpReplayFeed)> {
+        ensure!(!instruments.is_empty(), "CTP replay instruments are empty");
+        ensure_custom_data_json_registered::<CtpTick>()?;
+        let mut markets = BTreeMap::new();
+        for instrument in instruments {
+            let id = instrument.id;
+            validate_definition(id, &instrument)?;
+            let exchange = CtpExchange::try_from(id.venue)?;
+            let definition = calendar.exchange(exchange).context("Missing replay exchange calendar")?;
+            ensure!(definition.timezone() == "Asia/Shanghai", "Invalid CTP calendar timezone");
+            let mut market = ActiveMarket::<u64>::new(instrument, None, None, CtpMarketDataMode::Live);
+            market.calendar = Some(MarketCalendar::Shared(calendar.clone(), exchange));
+            ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
+        }
+        let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false }));
+        Ok((
+            Self { client_id, state: state.clone(), clock: clock.clone() },
+            CtpReplayFeed { state, clock },
+        ))
+    }
+
+    // Stage all changes before adopting any, as in the native client.
+    fn change(
+        &self,
+        ids: &[InstrumentId],
+        mut apply: impl FnMut(&ActiveMarket<'static, u64>, &mut Subscriptions) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!ids.is_empty(), "CTP replay subscription has no instruments");
+        let mut state = self.state.borrow_mut();
+        let mut changes = BTreeMap::new();
+        for id in ids {
+            let market = state.markets.get(id).context("Unconfigured replay instrument")?;
+            let desired = changes.entry(*id).or_insert_with(|| market.desired.clone());
+            apply(market, desired)?;
+        }
+        let sequence = state.sequence;
+        for (id, desired) in changes {
+            state.markets.get_mut(&id).expect("validated instrument").configure(desired, sequence);
+        }
+        Ok(())
+    }
+
+    fn set_bars(&self, types: &[BarType], subscribe: bool) -> Result<()> {
+        ensure!(!types.is_empty(), "CTP replay bar subscription has no bar types");
+        let timestamp = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        let mut changes = BTreeMap::new();
+        for &kind in types {
+            let id = kind.instrument_id();
+            let market = state.markets.get(&id).context("Unconfigured replay instrument")?;
+            let period = bars::period(kind, id)?;
+            if subscribe {
+                let calendar = market.calendar.as_ref().context("Missing replay calendar")?.get();
+                require_bar_calendar(&market.instrument, calendar, period, timestamp)?;
+            }
+            let desired = changes.entry(id).or_insert_with(|| market.desired.clone());
+            desired.set_bar(kind, period, subscribe)?;
+        }
+        let sequence = state.sequence;
+        for (id, desired) in changes {
+            state.markets.get_mut(&id).expect("validated instrument").configure(desired, sequence);
+        }
+        Ok(())
+    }
+
+    fn set_raw(&self, kind: &DataType, subscribe: bool) -> Result<()> {
+        let id = self.state.borrow().markets.keys().copied()
+            .find(|&id| *kind == CtpTick::data_type(id)).context("Unknown CTP replay data type")?;
+        self.change(&[id], |_, desired| desired.set_raw(subscribe))
+    }
+}
+
+#[async_trait(?Send)]
+impl DataClient for CtpReplayDataClient {
+    fn client_id(&self) -> ClientId { self.client_id }
+    fn venue(&self) -> Option<Venue> { None }
+    fn start(&mut self) -> Result<()> {
+        self.state.borrow_mut().started = true;
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        state.started = false;
+        for market in state.markets.values_mut() {
+            market.disconnected();
+        }
+        Ok(())
+    }
+    fn reset(&mut self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        state.started = false;
+        state.sequence = 0;
+        for market in state.markets.values_mut() {
+            let calendar = market.calendar.take();
+            let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), None, None, CtpMarketDataMode::Live);
+            next.calendar = calendar;
+            *market = next;
+        }
+        Ok(())
+    }
+    fn dispose(&mut self) -> Result<()> { self.reset() }
+    fn is_connected(&self) -> bool { self.state.borrow().started }
+    fn is_disconnected(&self) -> bool { !self.is_connected() }
+
+    fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, true) }
+    fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, false) }
+    fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> Result<()> {
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_quotes(true))
+    }
+    fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> Result<()> {
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_quotes(false))
+    }
+    fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> Result<()> {
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_trades(true))
+    }
+    fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> Result<()> {
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_trades(false))
+    }
+    fn subscribe(&mut self, cmd: SubscribeCustomData) -> Result<()> { self.set_raw(&cmd.data_type, true) }
+    fn unsubscribe(&mut self, cmd: &UnsubscribeCustomData) -> Result<()> { self.set_raw(&cmd.data_type, false) }
+    fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> Result<()> {
+        let depth = supported_book_depth(cmd.book_type, cmd.depth)?;
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_book(BookChannel::Depth, Some(depth)))
+    }
+    fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> Result<()> {
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_book(BookChannel::Depth, None))
+    }
+    fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> Result<()> {
+        let depth = supported_book_depth(cmd.book_type, cmd.depth)?;
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_book(BookChannel::Deltas, Some(depth)))
+    }
+    fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> Result<()> {
+        self.change(&cmd.instrument_ids, |_, desired| desired.set_book(BookChannel::Deltas, None))
+    }
+}
+
+impl CtpReplayFeed {
+    /// Earliest pending production close deadline, in virtual time.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<UnixNanos> {
+        self.state.borrow().markets.values().filter_map(ActiveMarket::next_deadline).min().map(Into::into)
+    }
+
+    /// Admit one snapshot at its virtual receipt timestamp. At an equal-time
+    /// close boundary, the driver must first admit the already received FIFO
+    /// prefix, then call close_due. Earlier deadlines cannot be skipped.
+    pub fn ingest(&self, tick: CtpTick) -> Result<Vec<Data>> {
+        let now = self.clock.borrow().timestamp_ns();
+        ensure!(tick.ts_init == now, "CTP replay receipt differs from virtual clock");
+        ensure!(self.next_deadline().is_none_or(|deadline| deadline >= now), "CTP replay missed close deadline");
+        let mut state = self.state.borrow_mut();
+        ensure!(state.started, "CTP replay client not started");
+        let id = tick.instrument_id;
+        ensure!(state.markets.contains_key(&id), "Unconfigured replay instrument {id}");
+        state.sequence = state.sequence.checked_add(1).context("CTP replay sequence exhausted")?;
+        let sequence = state.sequence;
+        let market = state.markets.get_mut(&id).expect("validated instrument");
+        let mut output = Vec::new();
+        if market.desired.requires_market_data() {
+            ensure!(market.process_frame(RawMarketData::from_tick(tick, sequence), |data| {
+                output.push(data);
+                Ok(true)
+            })?, "CTP replay output interrupted");
+        }
+        Ok(output)
+    }
+
+    /// Close at the current virtual time, without fabricating source coverage.
+    /// Only a deadline actually reached by the historical runtime can fire.
+    pub fn close_due(&self) -> Result<Vec<Data>> {
+        let now = self.clock.borrow().timestamp_ns();
+        let mut state = self.state.borrow_mut();
+        ensure!(state.started, "CTP replay client not started");
+        let mut output = Vec::new();
+        while let Some(deadline) = state.markets.values().filter_map(ActiveMarket::next_deadline).min() {
+            if deadline > now.as_u64() { break; }
+            ensure!(deadline == now.as_u64(), "CTP replay close timer fired late");
+            for market in state.markets.values_mut() {
+                ensure!(market.close_due(now, now, |data| { output.push(data); Ok(true) })?,
+                    "CTP replay output interrupted");
+            }
+        }
+        Ok(output)
+    }
+}

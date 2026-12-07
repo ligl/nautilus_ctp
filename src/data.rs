@@ -5,6 +5,7 @@ mod book;
 mod egress;
 mod observation;
 mod periods;
+pub mod replay;
 mod sessions;
 mod trade_snapshots;
 
@@ -151,6 +152,18 @@ impl Subscriptions {
             self.native_instance = None;
         }
         Ok(())
+    }
+
+    fn set_bar(&mut self, bar_type: BarType, period: BarPeriod, subscribe: bool) -> Result<()> {
+        if subscribe {
+            if !self.bars.contains_key(&bar_type) {
+                let instance = self.allocate_instance()?;
+                self.bars.insert(bar_type, BarSubscription { period, instance });
+            }
+        } else {
+            self.bars.remove(&bar_type);
+        }
+        self.update_native_intent()
     }
 
     fn set_quotes(&mut self, subscribe: bool) -> Result<()> {
@@ -532,22 +545,7 @@ impl CtpDataClient {
             .definitions
             .get(&id)
             .context("CTP bar instrument definition is unavailable")?;
-        let timestamp = self.clock.borrow().timestamp_ns();
-        let wall_time = jiff::Timestamp::from_nanosecond(i128::from(timestamp.as_u64()))?;
-        let date = get_timezone("Asia/Shanghai")?.to_datetime(wall_time).date();
-        let product = instrument.underlying.as_str().to_ascii_uppercase();
-        calendar
-            .validate_coverage(&product, date, date)
-            .with_context(|| format!("CTP bar calendar does not cover {id} on {date}"))?;
-        if let BarPeriod::Calendar(period) = period {
-            let phase = match calendar.session_at(&product, timestamp)? {
-                Some(phase) => phase,
-                None => calendar.next_session(&product, timestamp)?,
-            };
-            periods::CalendarWindow::new(period, phase.trading_day, calendar, &product, instrument)
-                .with_context(|| format!("CTP calendar cannot plan the current {id} bar window"))?;
-        }
-        Ok(())
+        require_bar_calendar(instrument, calendar, period, self.clock.borrow().timestamp_ns())
     }
 
     fn set_bar_subscription(&self, types: &[BarType], subscribe: bool) -> Result<()> {
@@ -564,18 +562,36 @@ impl CtpDataClient {
             let requests = requests.entry(id).or_default();
             if subscribe {
                 self.require_exchange_calendar(id, period)?;
-                if !requests.bars.contains_key(&bar_type) {
-                    let instance = requests.allocate_instance()?;
-                    requests.bars.insert(bar_type, BarSubscription { period, instance });
-                }
-            } else {
-                requests.bars.remove(&bar_type);
             }
-            requests.update_native_intent()?;
+            requests.set_bar(bar_type, period, subscribe)?;
         }
         commands.send(Some(requests))?;
         Ok(())
     }
+}
+
+fn require_bar_calendar(
+    instrument: &FuturesContract,
+    calendar: &ExchangeCalendar,
+    period: BarPeriod,
+    timestamp: UnixNanos,
+) -> Result<()> {
+    let id = instrument.id;
+    let wall_time = jiff::Timestamp::from_nanosecond(i128::from(timestamp.as_u64()))?;
+    let date = get_timezone("Asia/Shanghai")?.to_datetime(wall_time).date();
+    let product = instrument.underlying.as_str().to_ascii_uppercase();
+    calendar
+        .validate_coverage(&product, date, date)
+        .with_context(|| format!("CTP bar calendar does not cover {id} on {date}"))?;
+    if let BarPeriod::Calendar(period) = period {
+        let phase = match calendar.session_at(&product, timestamp)? {
+            Some(phase) => phase,
+            None => calendar.next_session(&product, timestamp)?,
+        };
+        periods::CalendarWindow::new(period, phase.trading_day, calendar, &product, instrument)
+            .with_context(|| format!("CTP calendar cannot plan the current {id} bar window"))?;
+    }
+    Ok(())
 }
 
 #[async_trait(?Send)]
@@ -777,8 +793,25 @@ impl DataClient for CtpDataClient {
 
 // Admission ordering is supplied by the runtime: native callbacks use a
 // monotonic Instant; a historical driver can use a deterministic event ordinal.
+// Native workers borrow their configured calendar. Replay clients own a
+// shared calendar because DataEngine registers 'static clients.
+enum MarketCalendar<'a> {
+    Borrowed(&'a ExchangeCalendar),
+    Shared(Rc<crate::calendar::TradingCalendar>, CtpExchange),
+}
+
+impl MarketCalendar<'_> {
+    fn get(&self) -> &ExchangeCalendar {
+        match self {
+            Self::Borrowed(calendar) => calendar,
+            Self::Shared(calendar, exchange) => calendar.exchange(*exchange)
+                .expect("validated exchange calendar"),
+        }
+    }
+}
+
 struct ActiveMarket<'a, Admission = std::time::Instant> {
-    calendar: Option<&'a ExchangeCalendar>,
+    calendar: Option<MarketCalendar<'a>>,
     market_data_mode: CtpMarketDataMode,
     instrument: FuturesContract,
     product: String,
@@ -813,7 +846,7 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
             format!("ctp-md-calendar/{}", instrument.id.symbol),
         ));
         Self {
-            calendar,
+            calendar: calendar.map(MarketCalendar::Borrowed),
             market_data_mode,
             instrument,
             product,
@@ -1212,7 +1245,8 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             book_deltas,
         } = &mut self.streams;
         // Maintain the counter even when the only consumer is Raw or Quote.
-        let calendar_context = self.calendar.map(|calendar| (calendar, self.product.as_str()));
+        let calendar = self.calendar.as_ref().map(MarketCalendar::get);
+        let calendar_context = calendar.map(|calendar| (calendar, self.product.as_str()));
         let observed = match self.observation.observe(&snapshot, instrument, calendar_context) {
             Ok(observed) => observed,
             Err(error) => {
@@ -1320,7 +1354,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 Err(error) => log::debug!("Skipped invalid CTP trade tick: {error:#}"),
             }
         }
-        if !bars.is_empty() && let (Some(calendar), Some(observed)) = (self.calendar, observed) {
+        if !bars.is_empty() && let (Some(calendar), Some(observed)) = (calendar, observed) {
             let product = self.product.as_str();
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
