@@ -50,9 +50,13 @@ Require raw native source capture + independent WH6 reference before
 changing the production attribution profile.
 
 Reproduction entry: `python3 validation-probes/research-joinquant-boundaries.py`.
-The numerical comparison was independently executed against repository data
-in a research script; this equivalent Python entry still needs local
-execution. No production code changed.
+The independent comparison was reproduced by the user locally after the
+probe arithmetic fix `7af1366` (2026-12-07): 50,740 snapshots, 148 positive
+increments, two positive exact ordinary-minute timestamps and one positive
+ordinary half-second timestamp. Plain: 260 match / 1560 both absent;
+half-second: 259 match / 1559 both absent / 1 missing / 1 extra. The two
+mismatches have the exact timestamps and values documented above.
+No production code changed.
 
 ## Candidate publication contract
 
@@ -82,3 +86,45 @@ execution. No production code changed.
    comparison range fixed. Do not change production rules to fit the
    JoinQuant source until timestamp semantics and phase-close policy are
    resolved.
+
+## Next experiment: isolate allocation from publication
+
+The reproduced historical result establishes that the source is sufficient for
+the observed retrospective reconstruction, not that all needed events are
+available at a real-time boundary. Do not infer a transport watermark from a
+snapshot's proximity to the boundary, or from a quiet connection.
+
+Keep allocation and publication separate in the experiment:
+- For normal continuous-phase boundaries, use the existing calendar windows.
+  Determine the allocation coordinate before evaluating whether the window
+  is already retired. Do not shift source event or receipt timestamps.
+- Evaluate plain and ordinary-half-second attribution as distinct hypotheses.
+  The latter is supported by the existing native RB2701 oracle, while the
+  former is supported by the JoinQuant RB2709 oracle. Do not make a
+  per-contract exception or claim a source-specific production profile is
+  established until native data is independently checked.
+- Compare a no-fixed-delay clock policy to the existing production baseline.
+  At a timer boundary drain only the bounded admitted FIFO prefix. A same-time
+  input must be processed before the close when it belongs to that prefix.
+  A following-window increment does not block preceding-window publication.
+- An observed positive increment assigned to a retired window must be
+  accounted for as late/unallocated, not silently added to another window.
+  Continue the trustworthy cumulative counter baseline. No retrospective
+  mutation of a published standard Bar.
+- Treat actual phase-end positive increments separately. A snapshot timestamp
+  equal to the phase end belongs to the final window under the candidate
+  allocation rule; the ordinary half-second shift does not apply there.
+  A positive exact-close sample has not yet been observed in this RB2709
+  fixture. A final snapshot that has not entered the queue cannot be included
+  by a local barrier. Test synthetic ordering and acquire native evidence
+  before deciding on a phase-close-specific policy.
+
+Acceptance must include zero silence-based invalidations in the candidate,
+explicit accounting for positive observed quantity, no generated zero-volume
+bars, unchanged calendar alignment, per-BarType chronological publication,
+and separate measurement of publication lag and late quantity. Preserve the
+native 50-bar and JoinQuant 260-bar oracles; the latter uses assumed receipt
+time equal to source time and cannot measure actual network delay. Stress
+synthetic delayed arrivals, exact ties, and phase-close arrivals after the
+timer. Do not change production code or replace the existing runtime path
+until these constraints are reviewed.
