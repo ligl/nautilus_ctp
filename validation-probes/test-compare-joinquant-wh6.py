@@ -2,6 +2,7 @@
 """Trading-day attribution regression tests for the source converter."""
 import importlib.util
 import unittest
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 
@@ -13,6 +14,56 @@ spec.loader.exec_module(module)
 
 def ts(value):
     return datetime.fromisoformat(value).replace(tzinfo=module.TZ)
+
+class CalendarReaderTests(unittest.TestCase):
+    def test_current_repository_rb_assignment(self):
+        plans = module.calendar()
+        day = date(2026, 11, 27)
+        self.assertIn((ts("2026-11-26 21:00:00"), ts("2026-11-26 23:00:00"), "continuous"), plans[day])
+        self.assertIn((ts("2026-11-27 09:00:00"), ts("2026-11-27 10:15:00"), "continuous"), plans[day])
+        self.assertTrue(all(a.date() == date(2026, 10, 8) for a, _, _ in plans[date(2026, 10, 8)]))
+
+    def test_assignment_names_and_exclusive_dates(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "schedule.toml").write_text("""schema_version = 1
+exchange = "SHFE"
+timezone = "Asia/Shanghai"
+[schedules.A]
+day = [{start = 09:00:00, end = 10:00:00, phase = "continuous"}]
+[schedules.B]
+day = [{start = 09:00:00, end = 11:00:00, phase = "continuous"}]
+[[assignments]]
+products = ["RB"]
+schedule = "A"
+valid_from = 2026-01-01
+valid_until = 2026-01-06
+[[assignments]]
+products = ["RB"]
+schedule = "B"
+valid_from = 2026-01-06
+valid_until = 2027-01-01
+""", encoding="utf-8")
+            (root / "2026.toml").write_text("""schema_version = 1
+exchange = "SHFE"
+coverage_start = 2026-01-01
+coverage_end = 2026-12-31
+days = [{date = 2026-01-05}, {date = 2026-01-06}]
+""", encoding="utf-8")
+            plans = module.calendar(root)
+            self.assertEqual(plans[date(2026, 1, 5)][0][1], ts("2026-01-05 10:00:00"))
+            self.assertEqual(plans[date(2026, 1, 6)][0][1], ts("2026-01-06 11:00:00"))
+            with (root / "schedule.toml").open("a", encoding="utf-8") as stream:
+                stream.write("""
+[[assignments]]
+products = ["RB"]
+schedule = "A"
+valid_from = 2026-01-06
+valid_until = 2027-01-01
+""")
+            with self.assertRaisesRegex(ValueError, "expected one SHFE RB assignment"):
+                module.calendar(root)
+
 
 class TradingDayTests(unittest.TestCase):
     def setUp(self):

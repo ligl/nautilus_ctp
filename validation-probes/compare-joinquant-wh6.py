@@ -51,20 +51,48 @@ def ns(t):
     return (delta.days * 86400 + delta.seconds) * 10**9 + delta.microseconds * 1000
 
 
-def calendar():
-    root = ROOT / "config/calendar/SHFE"
-    schedule = tomllib.loads((root / "schedule.toml").read_text())["schedules"]["COMMODITY_2300"]
+def calendar(root=None):
+    """Independent research reader for the SHFE RB calendar only.
+
+    Resolve the product assignment by business day (valid_until exclusive),
+    rather than treating a schedule's internal name as a product identifier.
+    The production Rust calendar remains authoritative for runtime admission.
+    """
+    root = ROOT / "config/calendar/SHFE" if root is None else Path(root)
+    config = tomllib.loads((root / "schedule.toml").read_text())
+    if (config["schema_version"], config["exchange"], config["timezone"]) != (1, "SHFE", "Asia/Shanghai"):
+        raise ValueError("unsupported SHFE research calendar schema")
+    rules = [r for r in config["assignments"] if "RB" in r["products"]]
     plans = {}
     for path in sorted(root.glob("[0-9][0-9][0-9][0-9].toml")):
-        for day in tomllib.loads(path.read_text())["days"]:
+        year = tomllib.loads(path.read_text())
+        if (year["schema_version"], year["exchange"]) != (1, "SHFE"):
+            raise ValueError(f"unsupported calendar schema: {path}")
+        for day in year["days"]:
+            business_day = day["date"]
+            if not year["coverage_start"] <= business_day <= year["coverage_end"]:
+                raise ValueError(f"trading day outside calendar coverage: {business_day}")
+            active = [r for r in rules if r["valid_from"] <= business_day < r["valid_until"]]
+            if len(active) != 1:
+                raise ValueError(f"expected one SHFE RB assignment for {business_day}, found {len(active)}")
+            schedule = config["schedules"][active[0]["schedule"]]
+            night = day.get("night") if schedule.get("night") else None
+            day_template = schedule["day"] if night is not None else schedule.get("day_without_night", schedule["day"])
             phases = []
-            for key, date in (("night", day.get("night")), ("day", day["date"])):
-                if date is None:
+            for civil_day, template in ((night, schedule.get("night", [])), (business_day, day_template)):
+                if civil_day is None:
                     continue
-                for p in schedule[key]:
-                    phases.append((datetime.combine(date, p["start"], TZ),
-                                   datetime.combine(date, p["end"], TZ), p["phase"]))
-            plans[day["date"]] = phases
+                for p in template:
+                    start = datetime.combine(civil_day + timedelta(days=p.get("start_day_offset", 0)), p["start"], TZ)
+                    end = datetime.combine(civil_day + timedelta(days=p.get("end_day_offset", 0)), p["end"], TZ)
+                    if start >= end or (phases and start < phases[-1][1]):
+                        raise ValueError(f"invalid/overlapping RB phase on {business_day}")
+                    phases.append((start, end, p["phase"]))
+            if business_day in plans or not phases:
+                raise ValueError(f"duplicate or empty RB trading day: {business_day}")
+            plans[business_day] = phases
+    if not plans:
+        raise ValueError("no SHFE RB calendar days")
     return plans
 
 
