@@ -7,6 +7,9 @@
 use super::*;
 use crate::calendar::TradingCalendar;
 
+mod driver;
+pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};
+
 struct ReplayState {
     markets: BTreeMap<InstrumentId, ActiveMarket<'static, u64>>,
     sequence: u64,
