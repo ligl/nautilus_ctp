@@ -19,7 +19,7 @@ use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{Bar, BarType},
     enums::{AccountType, BookType, OmsType},
-    identifiers::{ClientId, InstrumentId},
+    identifiers::{ActorId, ClientId, InstrumentId},
     types::{Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -127,10 +127,16 @@ fn main() -> Result<()> {
         DataClientAdapter::new(client_id, None, false, false, Box::new(client)),
         None,
     );
-    let (driver, status) = CtpReplayDriver::new(DataActorConfig::default(), feed)?;
+    let (driver, status) = CtpReplayDriver::new(DataActorConfig {
+        actor_id: Some(ActorId::from("CtpReplayDriver-001")),
+        ..Default::default()
+    }, feed)?;
     let bars = Rc::new(RefCell::new(Vec::new()));
     engine.add_actor(Recorder {
-        core: DataActorCore::new(DataActorConfig::default()),
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(ActorId::from("BarRecorder-001")),
+            ..Default::default()
+        }),
         client: client_id, kind, bars: bars.clone(),
     })?;
     engine.add_actor(driver)?;
