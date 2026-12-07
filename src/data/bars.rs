@@ -207,6 +207,8 @@ impl BarSeries {
         }
         let mut observation = observation?;
         if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
+            log::trace!("CTP_REPLAY_TRACE admission_rebase bar={} source={} was_primed={} skip_opening_auction={}",
+                self.bar_type, observation.timestamp, was_primed, self.skip_opening_auction);
             observation.activity = Activity::Rebase;
             observation.continuous_delta = None;
             observation.opening_auction = None;
@@ -561,6 +563,9 @@ impl BarSeries {
             || missing_start
             || lost_coverage
         {
+            log::trace!("CTP_REPLAY_TRACE invalidate bar={} source={} end={} rebase={} unallocated={} missing_start={} lost_coverage={} projected_quantity={}",
+                self.bar_type, timestamp, end, matches!(activity, Activity::Rebase),
+                matches!(activity, Activity::Unallocated { .. }), missing_start, lost_coverage, projected_quantity);
             self.diagnostics.invalidated_quantity += projected_quantity;
             self.invalidate_current();
             log::trace!(

@@ -1232,15 +1232,15 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             log::debug!("Skipped CTP snapshot outside instrument lifetime for {}", instrument.id);
             return Ok(true);
         }
-        let source_age_allowed = allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received);
-        let counter_only = !source_age_allowed
-            && self.calendar.as_ref().is_some_and(|calendar| {
-                pre_open_zero_baseline(&snapshot, calendar.get(), &self.product)
-            });
-        if !source_age_allowed && !counter_only {
+        log::trace!("CTP_REPLAY_TRACE input instrument={} source={} receipt={} trading_day={} action_day={} volume={} turnover={:?} last={:?}",
+            instrument.id, snapshot.timestamp.as_u64(), raw.received.as_u64(), raw.trading_day,
+            raw.action_day, raw.volume, raw.turnover, raw.last_price);
+        if !allows_source_age(self.market_data_mode, snapshot.timestamp, raw.received) {
+            log::trace!("CTP_REPLAY_TRACE reject source_age source={} receipt={} out_of_order={}",
+                snapshot.timestamp.as_u64(), raw.received.as_u64(),
+                self.observation.is_out_of_order(snapshot.timestamp));
             // Raw diagnostics were published above. An old live-source frame
-            // cannot advance standard time watermarks or counter endpoints,
-            // except for the independently verified pre-open zero baseline.
+            // cannot advance standard time watermarks or counter endpoints.
             // A delayed duplicate/old frame cannot break newer observations.
             if !self.observation.is_out_of_order(snapshot.timestamp) {
                 self.interrupt_streams();
@@ -1248,6 +1248,8 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             return Ok(true);
         }
         if !self.observation.accept_time(snapshot.timestamp, raw.received) {
+            log::trace!("CTP_REPLAY_TRACE reject source_time source={} receipt={}",
+                snapshot.timestamp.as_u64(), raw.received.as_u64());
             log::debug!("Skipped unordered or future CTP snapshot for {}", instrument.id);
             return Ok(true);
         }
@@ -1275,6 +1277,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 None
             }
         };
+        log::trace!("CTP_REPLAY_TRACE counter source={} observation={observed:?}", snapshot.timestamp.as_u64());
         if observed.is_none_or(|value| value.current.is_none()) {
             bar_observations.interrupt();
             for (_, series) in bars.values_mut() {
@@ -1282,29 +1285,13 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             }
             update_market_status(&mut self.calendar_ready, false);
         }
-        if counter_only {
-            // This is a counter fact, not a current price, auction trade,
-            // continuous observation or readiness event. Honor each
-            // subscription's own admission boundary as for a timely
-            // pre-open snapshot. Do not bypass counter validity.
-            if let Some(observed) = observed.filter(|value| value.current.is_some()) {
-                for (subscription, series) in bars.values_mut() {
-                    if admitted(Some(subscription.instance)) {
-                        let _ = series.admit_source(observed, None, raw.received);
-                    }
-                }
-                log::debug!("CTP {} admitted pre-open zero counter baseline, source={}, receipt={}",
-                    instrument.id, snapshot.timestamp, raw.received);
-            }
-            update_market_status(&mut self.ready, false);
-            update_market_status(&mut self.calendar_ready, false);
-            return Ok(true);
-        }
         let auction = if needs_trade {
             observed.and_then(|observed| auction_trade(&snapshot, observed, instrument, calendar_context))
         } else {
             None
         };
+        log::trace!("CTP_REPLAY_TRACE auction source={} matched={:?}",
+            snapshot.timestamp.as_u64(), auction.map(|trade| (trade.quantity, trade.price)));
         let fresh = self.ready.is_some() && self.market_data_mode == CtpMarketDataMode::Live
             && source_is_fresh(snapshot.timestamp, raw.received);
         if !fresh {
@@ -1390,6 +1377,9 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             let product = self.product.as_str();
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
+                    log::trace!("CTP_REPLAY_TRACE projection source={} located={} auction_quantity={:?}",
+                        snapshot.timestamp.as_u64(), observation.is_some(),
+                        observation.and_then(|value| value.opening_auction).map(|trade| trade.quantity));
                     let mut covered = observation.is_some();
                     let mut planning_error = None;
                     for (subscription, series) in bars.values_mut() {
@@ -1445,49 +1435,6 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
 fn update_market_status(status: &mut Option<FrontStatus>, connected: bool) {
     if let Some(status) = status {
         status.update(connected);
-    }
-}
-
-/// An unchanged pre-open snapshot can have an old exchange UpdateTime
-/// even when its callback is received before the next auction. Admit
-/// only a zero-volume AND zero-turnover fact inside the independently
-/// covered interval between the preceding business day's final phase
-/// and this business day's first matching phase. Never extend this
-/// exception to continuous/auction trading or to a post-open receipt.
-fn pre_open_zero_baseline(
-    snapshot: &TimedSnapshot<'_>,
-    calendar: &ExchangeCalendar,
-    product: &str,
-) -> bool {
-    use crate::calendar::TradingPhase;
-    let raw = snapshot.raw;
-    if raw.volume != 0 || raw.turnover != Some(Decimal::ZERO) {
-        return false;
-    }
-    let Ok(day) = jiff::civil::Date::strptime("%Y%m%d", &raw.trading_day) else {
-        return false;
-    };
-    let Ok(phases) = calendar.sessions(product, day) else { return false };
-    let Some(first) = phases.iter().find(|phase| {
-        phase.is_continuous() || phase.phase == TradingPhase::AuctionMatching
-    }) else { return false };
-    if first.phase != TradingPhase::AuctionMatching
-        || snapshot.timestamp > raw.received
-        || raw.received >= first.start
-    {
-        return false;
-    }
-    let Ok(previous_day) = calendar.previous_trading_day(day) else { return false };
-    let Ok(previous_phases) = calendar.sessions(product, previous_day) else { return false };
-    let Some(previous_end) = previous_phases.last().map(|phase| phase.end) else { return false };
-    if snapshot.timestamp <= previous_end {
-        return false;
-    }
-    match calendar.session_at(product, snapshot.timestamp) {
-        Ok(None) => true,
-        Ok(Some(phase)) => phase.trading_day == day
-            && matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly),
-        Err(_) => false,
     }
 }
 
@@ -4586,65 +4533,6 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         raw.asks[0] = CtpMarketDataLevel { price: Some(3101.0), volume: 10 };
         raw.ts_init = trade_snapshot(day, day, time, volume, 3100).received;
         raw
-    }
-
-    #[rstest]
-    #[case::valid("19:53:17", "20:58:30", 0, Some(0.0), false, true)]
-    #[case::positive_volume("19:53:17", "20:58:30", 1, Some(31_000.0), false, false)]
-    #[case::unknown_turnover("19:53:17", "20:58:30", 0, None, false, false)]
-    #[case::contradictory_turnover("19:53:17", "20:58:30", 0, Some(1.0), false, false)]
-    #[case::after_matching_start("19:53:17", "20:59:00", 0, Some(0.0), false, false)]
-    #[case::old_trading_phase("14:59:00", "20:58:30", 0, Some(0.0), false, false)]
-    #[case::explicit_interruption("19:53:17", "20:58:30", 0, Some(0.0), true, false)]
-    fn worker_pre_open_stale_zero_counter_is_not_a_current_quote(
-        #[case] source: &str,
-        #[case] receipt: &str,
-        #[case] baseline_volume: i32,
-        #[case] turnover: Option<f64>,
-        #[case] interrupt: bool,
-        #[case] complete: bool,
-    ) {
-        let calendar = test_calendar();
-        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
-        let instrument = instrument();
-        let kind = test_bar_type(instrument.id, "1-MINUTE");
-        let mut market = ActiveMarket::<u64>::new(
-            instrument.clone(), None, Some(exchange), CtpMarketDataMode::Live,
-        );
-        let mut desired = Subscriptions::default();
-        desired.set_quotes(true).unwrap();
-        desired.set_trades(true).unwrap();
-        desired.set_bar(kind, bars::period(kind, instrument.id).unwrap(), true).unwrap();
-        market.configure(desired, 0);
-        let at = |time| trade_snapshot("20261008", "20261009", time, 0, 3100).received;
-        let mut baseline = worker_test_frame("20261008", source, baseline_volume, 1);
-        baseline.trading_day = "20261009".into();
-        baseline.ts_init = at(receipt);
-        baseline.turnover = turnover;
-        assert!(market.process_frame(baseline, |_| panic!("stale baseline published standard data")).unwrap());
-        assert!(market.next_deadline().is_none());
-        assert!(market.last_quote.is_none());
-        if interrupt {
-            market.interrupt_streams();
-        }
-        for (index, (time, volume)) in [
-            ("20:59:00", 20), ("21:00:00", 22), ("21:00:30", 23),
-        ].into_iter().enumerate() {
-            let mut frame = worker_test_frame("20261008", time, volume, index as u64 + 2);
-            frame.trading_day = "20261009".into();
-            assert!(market.process_frame(frame, |_| Ok(true)).unwrap());
-        }
-        let cutoff = at("21:01:02");
-        let mut output = Vec::new();
-        assert!(market.close_due(cutoff, cutoff, |data| { output.push(data); Ok(true) }).unwrap());
-        if complete {
-            let [Data::Bar(bar)] = output.as_slice() else { panic!("expected complete opening Bar"); };
-            assert_eq!(bar.ts_event, at("21:01:00"));
-            assert_eq!(bar.volume, Quantity::from(23));
-            assert_eq!(bar.open, Price::from("3100"));
-        } else {
-            assert!(output.is_empty(), "unverified prefix must not publish a partial opening Bar");
-        }
     }
 
     #[test]

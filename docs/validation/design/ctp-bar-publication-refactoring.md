@@ -478,3 +478,21 @@ shared Live/Replay rule, not a replay-only mode or a changed grace budget.
 Regression tests cover these positive and negative cases through
 ActiveMarket. Native 50-row re-run and local Rust tests required before
 acceptance; default publication budget remains 2000/2000ms.
+
+## 24. Failed opening candidate and evidence-only diagnostic slice
+
+User reports all nine comparisons unchanged after 756a61b (default
+49/50, zero 40/50, hybrid 49/50). The proposed pre-open stale-zero
+exception is not validated by the native sample; withdraw that source
+change and its candidate-specific tests rather than broaden it again.
+The prior §23 is a historical candidate, not the current contract.
+
+Add trace-level evidence at production source admission, counter result,
+auction match, projection, subscription rebase and window invalidation.
+The standalone probe opts in via CTP_REPLAY_TRACE=1 (pinned Nautilus
+LoggerConfig::from_spec); default logging remains unchanged. No raw
+snapshot mutation, synthetic prelude, policy change or WH6 oracle change.
+Run only the original opening capture with default close policy and
+inspect the CTP_REPLAY_TRACE prefix before deciding any further change.
+Actual raw receipt/date fields are not available remotely. Local build
+and trace evidence remain prerequisites for root-cause closure.
