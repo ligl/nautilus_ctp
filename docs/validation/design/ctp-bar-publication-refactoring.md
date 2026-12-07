@@ -222,3 +222,22 @@ Auction amount/phase validation, gap and tail coverage checks, native
 attribution and TradeTick behavior remain unchanged. New regression tests
 exercise the delayed positive observation and a still-open 5m parent.
 Rust compilation and local native replay are pending.
+
+## 9. P2.2: same-phase silence is not counter discontinuity
+
+P2.1 compiled and passed the user's full cargo test. Planned same-phase
+BarObservations no longer rejects a trusted cumulative delta because
+its endpoints are more than 60 seconds apart, or requires amount to
+match one lot at LastPrice to relax that threshold. Cumulative volume
+and optional turnover are independently validated by MarketObservationState.
+An invalid or missing amount is still not trusted amount evidence; it
+does not erase a valid volume endpoint. Positive increments require a
+valid sampled price. This is consistent with existing short-gap semantics,
+not a claim to reconstruct individual trades. BarSeries no longer rejects
+same-window same-phase observations solely for elapsed gaps. Explicit
+Rebase/Unallocated and interruptions remain invalidations. Cross-phase,
+auction, inter-window attribution and remaining prefix/tail restrictions
+are intentionally unchanged at this stage; legacy unplanned test fixture
+and TradeTick remain unchanged. Regression cases cover long multi-lot,
+missing/contradictory turnover, interrupted and parent-specific intervals.
+Local Rust validation is pending.

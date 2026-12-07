@@ -39,8 +39,8 @@ pub(super) struct Observation {
 /// recesses between continuous phases via an uninterrupted chain of zero
 /// counter differences. Positive intervals always require direct endpoints. A same-phase positive Trade interval
 /// retains its origin so each consumer can check its own window attribution.
-/// Beyond MAX_SNAPSHOT_GAP a planned positive interval is emitted only
-/// for a single lot whose amount equals LastPrice times the multiplier.
+/// A planned same-phase positive interval has no elapsed-time limit:
+/// the observed quantity is sampled at LastPrice, not reconstructed fills.
 #[derive(Clone, Copy)]
 pub(super) struct ContinuousDeltaEvidence {
     pub previous_session: Session,
@@ -406,18 +406,11 @@ impl BarObservations {
                     if last.auction {
                         timestamp < session.start + SECOND
                     } else {
-                        timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
-                            || (plan.is_some()
-                                && match delta.quantity {
-                                    0 => delta.turnover == Some(Decimal::ZERO),
-                                    // Exactly one lot has one price. Confirm
-                                    // its amount before relaxing the sampled
-                                    // interval budget; allocation is per Bar.
-                                    1 => snapshot.trade_price()
-                                        .and_then(|price| price.as_decimal().checked_mul(instrument.multiplier.as_decimal()))
-                                        .is_some_and(|amount| delta.turnover == Some(amount)),
-                                    _ => false,
-                                })
+                        // A trusted same-phase cumulative delta is a source
+                        // fact regardless of silence duration. Turnover is
+                        // independently optional; do not invent fill prices.
+                        // Keep the isolated non-calendar fixture contract.
+                        plan.is_some() || timestamp.saturating_sub(prior) <= MAX_SNAPSHOT_GAP
                     }
                 } else {
                     // Within one business day the unchanged trusted

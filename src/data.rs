@@ -5408,12 +5408,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     #[rstest]
     #[case::known_zero(Some(1000), 1, false, true)]
-    #[case::unknown_amount(None, 1, false, false)]
-    #[case::contradictory_amount(Some(1100), 1, false, false)]
-    #[case::multi_lot_gap(Some(3000), 3, false, false)]
-    #[case::single_lot_wrong_amount(Some(2001), 2, false, false)]
+    #[case::unknown_amount(None, 1, false, true)]
+    #[case::contradictory_amount(Some(1100), 1, false, true)]
+    #[case::multi_lot_gap(Some(3000), 3, false, true)]
+    #[case::single_lot_wrong_amount(Some(2001), 2, false, true)]
     #[case::interrupted(Some(1000), 1, true, false)]
-    fn sparse_parent_keeps_long_direct_zero_intervals_but_not_unknown_gaps(
+    fn sparse_parent_keeps_same_phase_quantity_but_not_interrupted_intervals(
         #[case] amount: Option<i32>,
         #[case] volume: i32,
         #[case] interrupt: bool,
@@ -5447,15 +5447,15 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         let bar = series[0].1.close(row("09:05:02", 0, 0, None).received, &instrument).unwrap();
         assert_eq!(bar.map(|bar| (bar.volume, bar.open, bar.close)),
-            publish.then_some((Quantity::from(2), Price::from("100"), Price::from("105"))));
+            publish.then_some((Quantity::from((volume + 1) as u64), Price::from("100"), Price::from("105"))));
         assert!(series[0].1.deadline().is_none());
     }
 
     #[rstest]
     #[case::exact_amount(Some(2050), true)]
-    #[case::wrong_amount(Some(2051), false)]
-    #[case::unknown_amount(None, false)]
-    fn sparse_long_single_lot_interval_is_only_allocated_inside_its_own_window(
+    #[case::wrong_amount(Some(2051), true)]
+    #[case::unknown_amount(None, true)]
+    fn sparse_long_positive_interval_keeps_parent_independent_of_turnover(
         #[case] amount: Option<i32>,
         #[case] publish_parent: bool,
     ) {

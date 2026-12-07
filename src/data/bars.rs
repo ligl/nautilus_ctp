@@ -441,13 +441,6 @@ impl BarSeries {
                     && elapsed >= prior.elapsed
             });
         let zero_bridge = direct_bridge && matches!(activity, Activity::NoTrade);
-        // A long positive interval reaches this point only when the
-        // projection proved an exact single lot. It can extend an existing
-        // same-window interval, never establish a zero-trade prefix or
-        // bridge a prior window's tail.
-        let single_lot_bridge = direct_bridge
-            && previous.as_ref().is_some_and(|prior| prior.session == session)
-            && matches!(activity, Activity::Trade { quantity: 1, .. });
         // A direct zero interval or a positive interval admitted under
         // the ordinary-boundary sampling profile may complete the preceding
         // pending tail. The positive quantity belongs solely to the new
@@ -489,13 +482,16 @@ impl BarSeries {
             previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
         };
         let lost_coverage = planned && same_window.is_some_and(|prior| {
-            if elapsed < prior.elapsed
-                || (elapsed - prior.elapsed > MAX_SNAPSHOT_GAP && !(zero_bridge || single_lot_bridge))
-            {
+            if elapsed < prior.elapsed {
                 return true;
             }
+            // Normal silence within one continuous phase is not loss of
+            // coverage. Explicit Rebase/Unallocated still invalidate.
             if zero_bridge || prior.session == session {
                 return false;
+            }
+            if elapsed - prior.elapsed > MAX_SNAPSHOT_GAP {
+                return true;
             }
             // Without direct no-trade evidence, compressed trading time removes planned recesses, not missing
             // observations at their edges. Require both phase endpoints and
