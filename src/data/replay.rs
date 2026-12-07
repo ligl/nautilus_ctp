@@ -5,7 +5,7 @@
 //! session, separate aggregation algorithm or realtime receipt is involved.
 
 use super::*;
-use crate::{calendar::TradingCalendar, config::CtpBarAttribution};
+use crate::calendar::TradingCalendar;
 
 mod driver;
 pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};
@@ -33,13 +33,11 @@ pub struct CtpReplayFeed {
 }
 
 impl CtpReplayDataClient {
-    /// The caller explicitly declares the recorded source's Bar timestamp convention.
     pub fn new(
         client_id: ClientId,
         instruments: Vec<FuturesContract>,
         calendar: Arc<TradingCalendar>,
         clock: Rc<RefCell<dyn Clock>>,
-        attribution: CtpBarAttribution,
     ) -> Result<(Self, CtpReplayFeed)> {
         ensure!(!instruments.is_empty(), "CTP replay instruments are empty");
         ensure_custom_data_json_registered::<CtpTick>()?;
@@ -52,7 +50,6 @@ impl CtpReplayDataClient {
             ensure!(definition.timezone() == "Asia/Shanghai", "Invalid CTP calendar timezone");
             let mut market = ActiveMarket::<u64>::new(instrument, None, None, CtpMarketDataMode::Live);
             market.calendar = Some(MarketCalendar::Shared(calendar.clone(), exchange));
-            market.streams.bar_observations = BarObservations::new(attribution);
             ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
         }
         let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false }));
@@ -137,7 +134,6 @@ impl DataClient for CtpReplayDataClient {
             let calendar = market.calendar.take();
             let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), None, None, CtpMarketDataMode::Live);
             next.calendar = calendar;
-            next.streams.bar_observations = BarObservations::new(market.streams.bar_observations.attribution());
             *market = next;
         }
         Ok(())

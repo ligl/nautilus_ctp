@@ -184,7 +184,7 @@ def compare(path, args, plans, writer):
         subprocess.run(["cargo", "run", "--release", "--manifest-path",
                         str(ROOT / "validation-probes/market-replay/Cargo.toml"),
                         "--", "recorded", str(capture),
-                        str(args.instrument_capture.resolve()), symbol, str(output), "plain"],
+                        str(args.instrument_capture.resolve()), symbol, str(output)],
                        cwd=ROOT, check=True)
         ours = {}
         for row in read_csv(output):

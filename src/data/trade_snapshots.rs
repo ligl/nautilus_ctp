@@ -12,7 +12,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::{calendar::{ExchangeCalendar, TradingPhase}, config::CtpBarAttribution};
+use crate::calendar::{ExchangeCalendar, TradingPhase};
 
 use super::{
     TimedSnapshot, validated_price,
@@ -205,7 +205,6 @@ fn plan_zero_recess_bridge(plan: Option<&TradingDay>, last: LocatedSample, sessi
 /// Bar-specific phase and attribution state. Does not own cumulative counters.
 #[derive(Default)]
 pub(super) struct BarObservations {
-    attribution: CtpBarAttribution,
     last: Option<LocatedSample>,
     // Right endpoint of a directly evidenced zero-counter chain from
     // last through off-session snapshots. This is NOT a located sample.
@@ -223,18 +222,6 @@ struct LocatedSample {
 }
 
 impl BarObservations {
-    pub(super) fn new(attribution: CtpBarAttribution) -> Self {
-        Self { attribution, ..Self::default() }
-    }
-
-    pub(super) fn attribution(&self) -> CtpBarAttribution {
-        self.attribution
-    }
-
-    pub(super) fn clear(&mut self) {
-        *self = Self::new(self.attribution);
-    }
-
     pub(super) fn interrupt(&mut self) {
         self.last = None;
         self.off_session_zero = None;
@@ -263,8 +250,7 @@ impl BarObservations {
         }
         let day = phase.trading_day;
         if self.plan.as_ref().is_none_or(|(cached, _)| *cached != day) {
-            self.plan = Some((day, TradingDay::new(calendar.sessions(product, day)?)?
-                .with_attribution(self.attribution)));
+            self.plan = Some((day, TradingDay::new(calendar.sessions(product, day)?)?));
         }
         let (session, auction) = self.plan()
             .and_then(|plan| plan.session_for_phase(&phase))

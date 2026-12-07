@@ -373,3 +373,19 @@ and absent final snapshots require deterministic synthetic tests.
 A longer fixed wait does not establish upstream completeness.
 
 Proceed to candidate design in ../design/ctp-bar-publication-refactoring.md.
+
+
+## Source-authority decision (2026-12-07; supersedes source-specific proposals)
+
+The adapter has one native CTP data contract, shared by Live and Replay.
+JoinQuant/WH6 tick data is supplementary research only. WH6 bars are an
+independent comparison reference. Neither third-party source can define
+an alternative production allocation rule. Earlier two-profile comparisons
+remain valid historical experiments, not proposals to support both
+profiles. The 260/260 plain JoinQuant result is not a production CTP
+acceptance requirement. The native SHFE half-second mapping has support
+from the recorded native/WH6 comparison, but official specification and
+cross-feed generality are not established by that observation alone.
+Do not force third-party timestamps into the native convention.
+The 57cdc4c implementation introducing CtpBarAttribution is reverted
+in full; the single native path and prior API are restored.

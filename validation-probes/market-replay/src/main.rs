@@ -12,7 +12,6 @@ use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore}, nautil
 use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
-    config::CtpBarAttribution,
     instruments::{CtpInstrument, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
     replay::{CtpReplayDataClient, CtpReplayDriver, CtpReplayInput},
@@ -120,7 +119,7 @@ fn synthetic() -> Result<()> {
     ];
     let data = rows.into_iter().map(|(time, volume)| Ok(input(id, time, volume)?.into_data()))
         .collect::<Result<Vec<_>>>()?;
-    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?, CtpBarAttribution::ShfeHalfSecond)?;
+    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?)?;
     {
         let [bar] = observed.as_slice() else { anyhow::bail!("Expected one production bar, got {}", observed.len()); };
         ensure!(bar.bar_type == kind && bar.ts_event == ts("09:05:00")?
@@ -140,7 +139,6 @@ fn run(
     data: Vec<Data>,
     start: UnixNanos,
     end: UnixNanos,
-    attribution: CtpBarAttribution,
 ) -> Result<Vec<Bar>> {
     let id = instrument.id;
     let expected = u64::try_from(data.len())?;
@@ -157,7 +155,7 @@ fn run(
     engine.add_instrument(&instrument.clone().into())?;
 
     let (client, feed) = CtpReplayDataClient::new(
-        client_id, vec![instrument], calendar, engine.kernel().clock.clone(), attribution,
+        client_id, vec![instrument], calendar, engine.kernel().clock.clone(),
     )?;
     engine.kernel().data_engine.borrow_mut().register_client(
         DataClientAdapter::new(client_id, None, false, false, Box::new(client)),

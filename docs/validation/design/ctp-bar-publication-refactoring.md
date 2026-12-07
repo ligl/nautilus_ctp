@@ -37,19 +37,26 @@ belong to the last window. Keep the cumulative trading-time calendar
 for parent periods including recesses. A phase-end policy is relevant
 only when the Bar itself ends there, not to an open parent spanning recess.
 
-JoinQuant RB2709 uses ordinary half-open attribution in the validated
-historical experiment. The two source samples do not establish a universal
-transformation between feeds. Do not change native timestamps or pretend
-historical input was received from native CTP. A replay input must declare
-its allocation convention explicitly; production native retains its
-current convention. Do not choose per symbol, by WH6 feedback, or by
-minimizing lateness.
+Native CTP market data and its documented/observed semantics are the sole
+authority for the adapter's input and allocation contract. Exchange-specific
+trading rules, when established for native CTP data, are legitimate; a
+vendor-specific historical-data compatibility mode is not. WH6 bars are
+an independent comparison reference, not an input semantic authority.
+JoinQuant and WH6 ticks are supplementary research data only. Their
+timestamp provenance may differ; a mismatch does not justify changing
+the CTP allocation rule or adding a selectable alternative. Live and
+Replay must apply exactly the same native CTP rules. Do not shift or
+rewrite third-party timestamps to force a match. The existing SHFE
+half-second mapping remains a native-evidence-supported candidate, not
+an officially documented CTP guarantee; continue validating it with
+native captures and authoritative exchange/CTP documentation.
 
 Candidate continuous same-business-day sampling contract assigns each
 valid observed positive cumulative increment to its snapshot LastPrice
 and allocated window, even after a long ordinary silent interval.
 This is a documented sampled-price approximation (not all trades occurred
-at LastPrice). The two independent intraday samples support testing it.
+at LastPrice). Native CTP samples support testing it; third-party samples are exploratory
+only and cannot establish the production contract.
 Do not fabricate positive off-session events or bridge known interruptions,
 unobserved auction quantities, inconsistent counters, or unresolved
 cross-phase positive intervals merely to satisfy a reference. Keep these
@@ -168,11 +175,14 @@ Explicitly test both zero-budget and experimental hybrid policies; a
 zero-budget late-quantity count is expected rather than a false match.
 Preserve native opening auction and phase closure.
 
-C. JoinQuant RB2709 260 positive bars and 1560 both absent in existing
-comparison range, explicitly declared plain attribution and synthetic
-receipt times. Exercise production path via BacktestEngine, not the
-research Python aggregator. Verify all 290 observed lots per period.
-No assertion that absent windows prove no exchange trades.
+C. Exercise production path via BacktestEngine using captured native CTP
+snapshots and the same allocation/publication rules as Live. Preserve
+actual receipt timestamps when available. The JoinQuant RB2709 independent
+plain reconstruction (260 matches) remains research evidence only;
+it is not a production acceptance target and may disagree under the
+native rule. If replaying vendor input for diagnostic comparison, report
+source-semantic and aggregation differences separately where established;
+never require a perfect vendor match or alter the adapter to achieve it.
 
 D. Full cargo test, native read-only runtime capture and real publication
 latency distribution (P50/P95/P99/max, timer/processing lag and late
@@ -180,23 +190,20 @@ quantity). Validate day/week and other supported products before any
 expanded claims. Current local native raw fixture not in repository;
 user runs Rust builds and local oracle. No new production trading actions.
 
-Implementation order: first explicit attribution and policy interfaces;
-then simplify observation/aggregation, preserve anomaly handling; then
-shared publication coordinator with timer and ingress contracts; finally
+Implementation order: preserve the single native CTP allocation contract;
+simplify observation/aggregation while preserving anomaly handling; design
+shared publication coordination with timer and ingress contracts; then
 run A-C before switching default behavior. Candidate design only.
 
+## 7. Binding source-authority decision (2026-12-07)
 
-## 7. Implementation stage 1: explicit input attribution
-
-Native production keeps the existing SHFE half-second convention. The
-historical CtpReplayDataClient constructor now requires the source
-attribution explicitly (CtpBarAttribution in config); recorded probe
-accepts plain or shfe-half-second as its last argument, and JoinQuant
-comparison declares plain. Source timestamps and actual elapsed
-coordinates are unchanged. The per-source BarObservations plan retains
-this convention across resets, reconnects and removal of all Bar
-subscriptions. Existing day/week mapping and TradeTick are unaffected.
-No coverage or publication logic has changed at this stage. Changing
-the JoinQuant allocation convention alone does not establish complete
-production replay parity. Six focused cases added; compile and native
-regression remain local acceptance requirements.
+The proposed CtpBarAttribution enum and per-source replay selection in
+57cdc4c are withdrawn. Revert that entire implementation, including
+constructor/CLI changes and tests dedicated to the alternative profile.
+Keep independent research probes as research, not compatibility code.
+Do not add replacement source switches or normalize vendor timestamps
+to fit native CTP. Future implementation uses the single native rule,
+and acceptance is based on native captures through the common production
+path. The observed native SHFE half-second hypothesis still requires
+broader verification; this decision does not assert official confirmation
+of that particular mapping.
