@@ -2258,9 +2258,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case("22:59:59", 51_500, true)]
-    #[case("22:59:58", 51_500, false)]
-    #[case("22:59:59", 51_499, false)]
+    #[case::exact_close("23:00:00", 51_500, true)]
+    #[case::last_second_is_not_close("22:59:59", 51_500, false)]
+    #[case::earlier("22:59:58", 51_500, false)]
+    #[case::amount_conflict("23:00:00", 51_499, false)]
     fn trade_ticks_bridge_a_later_auction_only_with_a_confirmed_prior_close(
         #[case] close: &str,
         #[case] auction_turnover: i32,
@@ -3106,10 +3107,11 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case(59, 0, true)]
-    #[case(30, 0, false)]
-    #[case(59, 1, false)]
-    #[case(30, 1, false)]
+    #[case::exact_close(60, 0, true)]
+    #[case::last_second_is_not_close(59, 0, false)]
+    #[case::earlier(30, 0, false)]
+    #[case::late_open(60, 1, false)]
+    #[case::both_missing(30, 1, false)]
     fn bar_spanning_a_recess_requires_independent_phase_edges(
         #[case] tail_second: u64,
         #[case] reopen_second: u64,

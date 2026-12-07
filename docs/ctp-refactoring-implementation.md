@@ -14,6 +14,8 @@
 
 **当前覆盖性裁定（2026-12-07，Bar 跨阶段覆盖）：** 删除生产路径 MAX_SNAPSHOT_GAP 60s。压缩交易时间的端点衔接约束已经蕴含小于 2s 的差值；跨阶段正差仍须确切左收盘及既有竞价/相邻规则。零量差但金额未知在相邻阶段开盘可提供当前端点，不能证明跨休市父窗覆盖。旧非日历测试的 60s oracle 独立命名并仅测试编译。1s 端点 profile、Bar 收线及不可重开规则不在本次修改范围内。见 [§33](validation/design/ctp-bar-publication-refactoring.md#33-remove-the-production-snapshot-gap-budget)。
 
+**当前覆盖性裁定（2026-12-07，左阶段端点）：** 取消生产 MAX_PHASE_EDGE_DISTANCE 1s 近尾替代；跨阶段同窗无可信零量额桥时须有精确左收盘坐标、既有右开盘 profile 与压缩交易时间衔接。后续竞价正差的左连续阶段 fallback 同样采用精确收盘坐标而非近尾时长，保留成交额验证。此为采样端点契约而非完整逐笔证明；同阶段最终窗口收线不要求末秒快照。右开盘首秒规则独立待审。历史非日历尾部 oracle 仅测试。见 [§34](validation/design/ctp-bar-publication-refactoring.md#34-close-coordinate-is-not-near-close-proximity)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

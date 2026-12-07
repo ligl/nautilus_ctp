@@ -165,9 +165,11 @@ pub(super) fn auction_trade(
             (current.volume, current.turnover)
         } else if let Some(delta) = ordinary.filter(|_| {
             prior_continuous.is_some_and(|prior| {
+                // The last second of continuous trading is still a trading
+                // interval. A positive difference may contain its trades
+                // even when the amount equals the later matching price.
                 previous.phase == Some(*prior)
-                    && (prior.end.as_u64().saturating_sub(SECOND)..=prior.end.as_u64())
-                        .contains(&previous.ts_event.as_u64())
+                    && previous.ts_event == prior.end
             })
         }) {
             (delta.quantity, delta.turnover)

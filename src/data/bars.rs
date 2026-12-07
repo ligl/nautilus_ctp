@@ -24,9 +24,10 @@ use super::{
 #[cfg(test)]
 use super::trade_snapshots::LEGACY_FIXTURE_MAX_SNAPSHOT_GAP;
 
-// Transitional cross-phase edge check, independent of publication.
-// Legacy unplanned fixtures also retain their original tail contract.
-const MAX_PHASE_EDGE_DISTANCE: u64 = SECOND;
+// Historical unplanned fixtures use their own tail oracle. It is not
+// a production phase-coverage or source-admission threshold.
+#[cfg(test)]
+const LEGACY_FIXTURE_TAIL_DISTANCE: u64 = SECOND;
 
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let symbol = instrument.symbol.as_str();
@@ -542,18 +543,15 @@ impl BarSeries {
             if zero_bridge || prior.session == session {
                 return false;
             }
-            // Without direct no-trade evidence, compressed trading time
-            // removes planned recesses, not missing observations at their
-            // edges. Require both phase endpoints and equality of the planned
-            // coordinates at the join (no skipped phase). These conditions
-            // already bound the compressed gap to less than two seconds;
-            // a separate elapsed-time limit is redundant.
-            let prior_end = prior.elapsed.checked_add(prior.session.end - prior.timestamp);
+            // Without direct no-trade evidence, an observation before
+            // the left close does not establish the remaining interval.
+            // Require the actual observed close coordinate, the existing
+            // right-opening profile and adjacent compressed coordinates.
+            // This is a sampled-endpoint contract, not proof of all fills.
             let next_start = elapsed.checked_sub(timestamp - session.start);
-            prior.timestamp < prior.session.end.saturating_sub(MAX_PHASE_EDGE_DISTANCE)
+            prior.timestamp != prior.session.end
                 || timestamp >= session.start.saturating_add(SECOND)
-                || prior_end.is_none()
-                || prior_end != next_start
+                || next_start != Some(prior.elapsed)
         });
         let projected_quantity = match activity {
             Activity::Trade { quantity, .. } => u128::from(quantity),
@@ -680,7 +678,11 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        self.close_with_tail_budget(cutoff, now, instrument, MAX_PHASE_EDGE_DISTANCE)
+        #[cfg(test)]
+        let legacy_tail = Some(LEGACY_FIXTURE_TAIL_DISTANCE);
+        #[cfg(not(test))]
+        let legacy_tail = None;
+        self.close_inner(cutoff, now, instrument, legacy_tail)
     }
 
     // The old non-calendar fixture tests are not evidence for the live
@@ -691,15 +693,15 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        self.close_with_tail_budget(now, now, instrument, LEGACY_FIXTURE_MAX_SNAPSHOT_GAP)
+        self.close_inner(now, now, instrument, Some(LEGACY_FIXTURE_MAX_SNAPSHOT_GAP))
     }
 
-    fn close_with_tail_budget(
+    fn close_inner(
         &mut self,
         cutoff: UnixNanos,
         now: UnixNanos,
         instrument: &FuturesContract,
-        tail_budget: u64,
+        legacy_tail: Option<u64>,
     ) -> Result<Option<Bar>> {
         if self.deadline().is_none_or(|at| cutoff.as_u64() < at) {
             return Ok(None);
@@ -717,7 +719,9 @@ impl BarSeries {
         // unobserved final phase/day is a different coverage problem.
         let complete = match window.planned_phase_end {
             Some(phase_end) => end <= phase_end,
-            None => window.last_observation_at >= end.saturating_sub(tail_budget),
+            None => legacy_tail.is_some_and(|budget| {
+                window.last_observation_at >= end.saturating_sub(budget)
+            }),
         };
         if !complete {
             self.diagnostics.invalidated_quantity += u128::from(window.volume);

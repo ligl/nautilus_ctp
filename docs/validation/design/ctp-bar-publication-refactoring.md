@@ -905,3 +905,62 @@ exact-close, unresolved positive gap, known-zero bridge, actual
 interruption and sparse parent regressions remain intact. No change
 to default/hybrid/zero publication budgets or Calendar, SDK/Core
 or public API. Local compilation and fixed native replay required.
+
+## 34. Close coordinate is not near-close proximity
+
+User reported 0a10190 passing the Rust suite and unchanged fixed
+native oracle (default/hybrid 50/50, zero 40/50).
+
+Audit distinguishes left close, right opening profile, first-window
+subscription coverage, auction/continuous attribution and runtime
+publication. They are not one duration contract. The original
+MAX_PHASE_EDGE_DISTANCE only mattered for production spanning-window
+coverage; its other use was the historical unplanned close fallback.
+auction_trade independently used a literal last-second interval.
+
+A snapshot one second before continuous close leaves a trading
+interval. For example, one trade at price 150 between that snapshot
+and close followed by no trade in matching produces exactly the
+same quantity/amount/LastPrice evidence as one trade in matching
+at 150. The amount equality cannot distinguish these histories.
+Use the actual left continuous close coordinate in the later auction
+fallback; retain the same-business-day counter and amount checks.
+Same matching, adjacent ordering/cancel and first-day zero/prior-day
+baseline auction cases remain unchanged.
+
+For a spanning Bar with no direct trusted zero quantity/amount
+bridge, require the actual prior close coordinate instead of any
+snapshot within the previous second. Keep the right opening profile
+(< start + 1s), monotone compressed progress and adjacent coordinate
+equality. Since prior.timestamp == prior.session.end, the prior
+compressed end is exactly prior.elapsed; simplify that equality.
+Known-zero evidence still bypasses the edge heuristic. An independent
+new window and a window wholly in its final observed phase keep
+their existing rules; the clock deadline does not require a last
+second observation. No change to publication or reopening policy.
+
+This is a conservative sampled-coordinate contract. An exact closing
+timestamp is not an authoritative final-feed marker; same-timestamp
+updates and unobserved trades remain possible. The change can reject
+legitimate parent or later-auction projections when the source never
+reports an exact left close and no separate proof exists. Do not
+claim improved feed completeness or invent a close endpoint. A
+stronger solution needs independent source evidence. Current native
+50-minute comparison does not cover all parent or later-auction cases.
+
+Remove MAX_PHASE_EDGE_DISTANCE, keep the old test-only one-second
+unplanned tail oracle under LEGACY_FIXTURE_TAIL_DISTANCE and the
+test-only 60s oracle; production close explicitly passes no fallback
+for an unplanned window. No new runtime configuration or clock.
+Tests intentionally replace the old near-close acceptance assertions:
+exact close succeeds, last-second and earlier close fail without
+proof, and exact close with contradictory amount or late reopening
+still fails. Existing trusted-zero, exact-close, sparse final-phase,
+calendar parent and real interruption tests remain.
+
+The other literal first-second gates are not changed here. In
+particular the mapping of opening Snapshot coordinates, auction
+carry-in, and half-second minute assignment need a separate audit
+against the existing external Bar profile. Do not infer their validity
+from the deletion of the left near-close rule. The 2s publication
+budget, Core, SDK and calendar are unchanged.
