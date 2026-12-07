@@ -6891,6 +6891,71 @@ day_without_night = [
     }
 
     #[rstest]
+    #[case::direct(false, false, false)]
+    #[case::after_zero(true, false, true)]
+    #[case::retired(false, true, true)]
+    fn off_session_positive_interval_respects_pending_ordinary_window_coverage(
+        #[case] after_zero: bool,
+        #[case] retired: bool,
+        #[case] minute_publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("1", "1-MINUTE"), ("15", "15-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |clock, millis, volume| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.update_millis = millis;
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+            frame
+        };
+        for frame in [
+            row("09:59:59", 0, 0), row("10:00:00", 0, 1),
+            row("10:13:00", 0, 2), row("10:13:30", 0, 3),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let cutoff = row("10:13:30", 0, 3).received;
+        assert_eq!(series[0].1.close(cutoff, &instrument).unwrap().unwrap().volume, Quantity::from(1));
+        let mut minute = None;
+        if retired {
+            minute = series[0].1.close(row("10:14:02", 0, 3).received, &instrument).unwrap();
+        }
+        // Without retirement, model the already reserved callback prefix.
+        // A zero interval first proves no extra volume through the
+        // ordinary window; a direct positive interval does not.
+        if after_zero {
+            ingest_recorded_bar_frame(&mut source, &mut series,
+                &row("10:15:00", 500, 3), &instrument, exchange, "RB").unwrap();
+        }
+        ingest_recorded_bar_frame(&mut source, &mut series,
+            &row("10:15:01", 0, 4), &instrument, exchange, "RB").unwrap();
+        let cutoff = row("10:15:02", 0, 4).received;
+        if minute.is_none() {
+            minute = series[0].1.close(cutoff, &instrument).unwrap();
+        }
+        assert_eq!(minute.map(|bar| (bar.ts_event, bar.volume)),
+            minute_publish.then_some((row("10:14:00", 0, 0).received, Quantity::from(2))));
+        assert!(series[1].1.close(cutoff, &instrument).unwrap().is_none());
+        let d = series[0].1.diagnostics();
+        assert_eq!(d.published_quantity, if minute_publish { 3 } else { 1 });
+        assert_eq!(d.invalidated_quantity, if minute_publish { 0 } else { 2 });
+        let d = series[1].1.diagnostics();
+        assert_eq!(d.invalidated_quantity, 3);
+        for (_, bars) in &series {
+            let d = bars.diagnostics();
+            assert_eq!(d.unallocated_quantity, 1);
+            assert_eq!(d.published_quantity + d.invalidated_quantity + d.unallocated_quantity, 4);
+            assert!(bars.deadline().is_none());
+        }
+    }
+
+    #[rstest]
     #[case::known_zero(Some(1000), 1, 0, true)]
     #[case::unknown_amount(None, 1, 0, true)]
     #[case::contradictory_amount(Some(1100), 1, 0, true)]

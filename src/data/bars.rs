@@ -254,14 +254,19 @@ impl BarSeries {
             || delta.previous.trading_day != prior.session.trading_day
             || current.ts_event.as_u64() <= prior.session.end
             || delta.previous.ts_event.as_u64() < prior.timestamp
-            || prior.end < prior.session.end
+            // A direct unresolved increment can span the remaining
+            // tail of an ordinary window as well as the phase end.
+            // Once its left endpoint is beyond an ordinary window,
+            // later off-session increments cannot affect that window.
+            || (prior.end < prior.session.end
+                && delta.previous.ts_event.as_u64() >= prior.end)
             || prior.incomplete
         {
             return;
         }
         let end = prior.end;
-        // A parent spanning this recess also loses its coverage. Do
-        // not touch earlier ordinary or already retired windows.
+        // A parent spanning this recess also loses its coverage.
+        // Preserve unrelated earlier windows and retired Bars.
         if end > self.closed_through {
             log::warn!("CTP bar {} cannot attribute {} off-session contracts in window ending at {end}",
                 self.bar_type, delta.quantity);
