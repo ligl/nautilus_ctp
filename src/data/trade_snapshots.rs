@@ -211,7 +211,10 @@ pub(super) struct BarObservations {
     // Right endpoint of a directly evidenced zero-counter chain from
     // last through off-session snapshots. This is NOT a located sample.
     off_session_zero: Option<UnixNanos>,
-    plan: Option<(Date, TradingDay)>,
+    // The compiled calendar is immutable for this market. Cache both
+    // outcomes by business day; an unsupported plan is not retryable
+    // on every snapshot, and a prior day's plan is not a fallback.
+    plan: Option<(Date, std::result::Result<TradingDay, String>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -230,7 +233,7 @@ impl BarObservations {
     }
 
     pub(super) fn plan(&self) -> Option<&TradingDay> {
-        self.plan.as_ref().map(|(_, plan)| plan)
+        self.plan.as_ref().and_then(|(_, plan)| plan.as_ref().ok())
     }
 
     pub(super) fn consume(
@@ -252,11 +255,23 @@ impl BarObservations {
         }
         let day = phase.trading_day;
         if self.plan.as_ref().is_none_or(|(cached, _)| *cached != day) {
-            self.plan = Some((day, TradingDay::new(calendar.sessions(product, day)?)?));
+            let result = (|| -> Result<TradingDay> {
+                TradingDay::new(calendar.sessions(product, day)?)
+            })();
+            if result.is_err() {
+                // A rejected day supplies no located endpoint or carried
+                // coverage. Leave the common counter and other consumers
+                // independent, and do not discard unrelated prior Bars.
+                self.interrupt();
+            }
+            self.plan = Some((day, result.map_err(|error| format!("{error:#}"))));
         }
-        let (session, auction) = self.plan()
-            .and_then(|plan| plan.session_for_phase(&phase))
-            .context("CTP bar cannot locate the planned trading phase")?;
+        let (_, result) = self.plan.as_ref().expect("compiled day outcome");
+        let plan = result.as_ref().map_err(|message| anyhow::anyhow!("{message}"))?;
+        let Some((session, auction)) = plan.session_for_phase(&phase) else {
+            self.interrupt();
+            anyhow::bail!("CTP bar cannot locate the planned trading phase");
+        };
         Ok(self.ingest_located(snapshot, observed, auction_trade, instrument, session, auction))
     }
 

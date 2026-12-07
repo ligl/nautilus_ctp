@@ -5772,6 +5772,76 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
+    fn shared_bar_plan_failure_replaces_stale_plan_without_interrupting_source_counter() {
+        use trade_snapshots::Activity;
+        let root = tempfile::tempdir().unwrap();
+        let exchange_dir = root.path().join("SHFE");
+        std::fs::create_dir(&exchange_dir).unwrap();
+        // A valid calendar can describe a matching phase unsupported by
+        // this Bar profile. Only the day without a night uses this template.
+        let schedule = include_str!("../test_data/trading-calendar/SHFE/schedule.toml")
+            .replace("[[assignments]]", r#"
+day_without_night = [
+    { start = 09:00:00, end = 15:00:00, phase = "continuous" },
+    { start = 15:00:00, end = 15:01:00, phase = "auction_matching" },
+]
+[[assignments]]"#);
+        std::fs::write(exchange_dir.join("schedule.toml"), schedule).unwrap();
+        let annual = include_str!("../test_data/trading-calendar/SHFE/2026.toml")
+            .replace("{ date = 2026-10-12, night = 2026-10-09 }", "{ date = 2026-10-12 }");
+        std::fs::write(exchange_dir.join("2026.toml"), annual).unwrap();
+        let calendar = TradingCalendar::load(root.path()).unwrap();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut state = MarketObservationState::default();
+        let mut projection = BarObservations::default();
+        let context = (exchange, "RB");
+        let row = |day, time, volume| {
+            let mut frame = trade_snapshot(day, day, time, volume, 100);
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame
+        };
+        let mut failure = None;
+        for (index, frame) in [
+            row("20261009", "09:00:00", 10),
+            row("20261009", "09:00:01", 11),
+            row("20261012", "09:00:00", 20),
+            row("20261012", "09:00:01", 22),
+            row("20261013", "09:00:00", 30),
+            row("20261013", "09:00:01", 33),
+        ].into_iter().enumerate() {
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
+            let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
+            let matched = auction_trade(&snapshot, observed, &instrument, context);
+            let result = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB");
+            match index {
+                2 | 3 => {
+                    let message = result.err().expect("unsupported matching phase").to_string();
+                    assert!(message.contains("auction matching to end at its continuous open"));
+                    assert!(projection.plan().is_none(), "old successful plan is not a fallback");
+                    if let Some(previous) = &failure {
+                        assert_eq!(&message, previous);
+                    }
+                    failure = Some(message);
+                    if index == 3 {
+                        assert!(matches!(observed.change, CounterChange::Delta(delta) if delta.quantity == 2));
+                    }
+                }
+                _ => {
+                    let observation = result.unwrap().unwrap();
+                    assert!(projection.plan().is_some());
+                    match index {
+                        0 | 4 => assert!(matches!(observation.activity, Activity::Rebase)),
+                        1 => assert!(matches!(observation.activity, Activity::Trade { quantity: 1, .. })),
+                        5 => assert!(matches!(observation.activity, Activity::Trade { quantity: 3, .. })),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn failed_calendar_plan_remains_a_failure_on_the_same_day() {
         use trade_snapshots::{Activity, Observation};
         let instrument = instrument();
