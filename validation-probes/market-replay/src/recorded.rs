@@ -50,7 +50,7 @@ fn definition(path: &Path, symbol: &str) -> Result<FuturesContract> {
         && row["connection"] == event["connection"];
     let responses: Vec<_> = rows.iter().filter(same_request).collect();
     ensure!(responses.last().is_some_and(|row| row["is_last"] == true)
-        && responses.iter().all(|row| row["error_id"].as_i64() == Some(0)),
+        && responses.iter().all(|row| row["error_id"].is_null() || row["error_id"].as_i64() == Some(0)),
         "No successful completed instrument query for {symbol}");
     let raw = &event["data"];
     ensure!(text(raw, "ExchangeID")? == "SHFE", "Unsupported replay exchange");

@@ -68,24 +68,56 @@ def calendar():
     return plans
 
 
+def resolve_trading_day(t, row, phases, previous):
+    """Resolve the business-day field, not eligibility for aggregation.
+
+    A timestamp outside the planned phases is NOT a trading timestamp.
+    A repeated snapshot after a known phase may retain that phase's business
+    day if its previous input already established the same day. Never move
+    the source timestamp, extend the calendar, or invent a new baseline.
+    """
+    active = {day for a, b, phase, day in phases if a <= t < b}
+    if not active:
+        active = {day for a, b, phase, day in phases
+                  if phase == "continuous" and t == b}
+    if len(active) == 1:
+        return active.pop(), False
+    if active:
+        raise ValueError(f"ambiguous calendar trading day for {t}")
+
+    # Between planned phases or after the final close, only an unchanged
+    # snapshot from the already established business day is attributable.
+    # Do not infer a trading day across an uncovered civil date.
+    ended = [p for p in phases if p[1] < t]
+    if ended and previous is not None:
+        latest_end = max(p[1] for p in ended)
+        days = {day for a, b, phase, day in ended if b == latest_end}
+        previous_time, previous_day, previous_row = previous
+        if (days == {previous_day} and previous_time.date() == t.date()
+                and {k: v for k, v in row.items() if k != "time"}
+                    == {k: v for k, v in previous_row.items() if k != "time"}):
+            return previous_day, True
+    raise ValueError(f"no evidenced calendar trading day for {t}")
+
+
 def convert(path, symbol, plans, capture):
     by_civil = {}
     for day, phases in plans.items():
         for a, b, phase in phases:
-            by_civil.setdefault(a.date(), []).append((a, b, day))
+            by_civil.setdefault(a.date(), []).append((a, b, phase, day))
     bounds = {}
     previous = None
+    count = 0
+    off_session = 0
     with capture.open("w", encoding="utf-8") as stream:
         for row in read_csv(path):
             t = datetime.strptime(row["time"], "%Y%m%d%H%M%S.%f").replace(tzinfo=TZ)
-            if previous is not None and t < previous:
+            if previous is not None and t < previous[0]:
                 raise ValueError("tick timestamps out of order")
-            previous = t
-            candidates = {day for a, b, day in by_civil.get(t.date(), [])
-                          if a <= t <= b}
-            if len(candidates) != 1:
-                raise ValueError(f"no unique calendar trading day for {t}")
-            day = candidates.pop()
+            day, outside = resolve_trading_day(t, row, by_civil.get(t.date(), []), previous)
+            previous = (t, day, row)
+            count += 1
+            off_session += int(outside)
             volume = number(row["volume"])
             if volume < 0 or volume != int(volume) or volume > 2147483647:
                 raise ValueError(f"invalid cumulative volume at {t}")
@@ -110,6 +142,7 @@ def convert(path, symbol, plans, capture):
             received = ns(t) // 1000000 * 1000000
             stream.write(json.dumps(dict(kind="quote_snapshot", data=data,
                                          received_ns=str(received))) + "\n")
+    print(f"{path.name}: {count} snapshots, {off_session} unchanged off-session snapshots retained")
     return bounds
 
 
@@ -194,6 +227,9 @@ def main():
                         help="completed CTP Trader instrument query JSONL")
     parser.add_argument("--output", type=Path, default=Path("joinquant-wh6-comparison.csv"))
     args = parser.parse_args()
+    if not args.instrument_capture.is_file():
+        parser.error(f"instrument capture is not a file: {args.instrument_capture}; "
+                     "use an actual completed CTP Trader instrument query log")
     paths = ([args.ticks] if args.ticks.is_file() else
              sorted(p for p in args.ticks.rglob("*") if p.is_file() and
                     p.name.lower().endswith((".csv", ".csv.gz"))))
