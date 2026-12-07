@@ -35,7 +35,45 @@ def summary(values):
             "negative": sum(x < 0 for x in values)}
 
 
-def audit(capture, symbol, day, connection, writer):
+def connection_id(event):
+    value = event.get("connection")
+    return "<legacy>" if value is None or value == "" else str(value)
+
+
+def inspect_capture(capture):
+    groups = Counter()
+    events = Counter()
+    with capture.open(encoding="utf-8") as stream:
+        for line in stream:
+            e = json.loads(line)
+            if e.get("domain") != "MD":
+                continue
+            connection = connection_id(e)
+            kind = e.get("kind")
+            events[connection, kind] += 1
+            if kind == "quote_snapshot":
+                r = e.get("data") or {}
+                groups[connection, str(r.get("InstrumentID", "")).lower(),
+                       str(r.get("TradingDay", ""))] += 1
+    print("MD_EVENTS", dict(events))
+    print("MD_QUOTES", dict(groups))
+    return groups
+
+
+def select_connection(groups, symbol, day, requested):
+    candidates = sorted({connection for connection, instrument, trading_day in groups
+                         if instrument == symbol and trading_day == day.strftime("%Y%m%d")})
+    if requested is not None:
+        if requested not in candidates:
+            raise ValueError(f"no matching quotes on {requested}; matching connections: {candidates}")
+        return requested
+    if len(candidates) != 1:
+        raise ValueError(f"expected one matching connection, found {candidates}; "
+                         "check MD_QUOTES or specify --connection")
+    return candidates[0]
+
+
+def audit(capture, symbol, day, connection, writer, snapshot_only=False):
     phases = common.calendar()[day]
     continuous = [(a, b) for a, b, kind in phases if kind == "continuous"]
     minutes = [a + i * MIN for a, b in continuous for i in range((b-a)//MIN)]
@@ -47,7 +85,7 @@ def audit(capture, symbol, day, connection, writer):
     with capture.open(encoding="utf-8") as stream:
         for line in stream:
             e = json.loads(line)
-            if e.get("domain") != "MD" or e.get("connection") != connection:
+            if e.get("domain") != "MD" or connection_id(e) != connection:
                 continue
             kind, r = e["kind"], e.get("data") or {}
             if e.get("error_id") not in (None, 0) or kind in ("error", "front_disconnected"):
@@ -65,7 +103,7 @@ def audit(capture, symbol, day, connection, writer):
                 continue
             if r.get("TradingDay") != day.strftime("%Y%m%d"):
                 continue
-            if not (connected and acknowledged and completed):
+            if not snapshot_only and not (connected and acknowledged and completed):
                 counts["before_subscription_complete"] += 1
                 continue
             if r.get("ExchangeID", "") not in ("", "SHFE"):
@@ -130,8 +168,17 @@ def audit(capture, symbol, day, connection, writer):
                         writer.writerow((symbol, day, policy, width, category, t.isoformat(),
                                          received, end.isoformat(), offset, excess, delta, price,
                                          int(is_late)))
-    if not (connected and acknowledged and completed and counts["snapshots"]):
-        raise ValueError("no acknowledged matching MD capture")
+    if not counts["snapshots"] or (not snapshot_only and not (connected and acknowledged and completed)):
+        raise ValueError(
+            f"no acknowledged matching MD capture: connection={connection!r}, "
+            f"connected={connected}, acknowledged={acknowledged}, completed={completed}, "
+            f"accepted={counts['snapshots']}, "
+            f"before_subscription_complete={counts['before_subscription_complete']}. "
+            "If the capture intentionally contains only snapshots, use --snapshot-only "
+            "for a limited observed-delta audit; it does not establish subscription continuity."
+        )
+    if snapshot_only:
+        print("WARNING: snapshot-only research; subscription continuity is not established")
     print("CAPTURE", capture, symbol, day, connection)
     print("SOURCE", dict(counts))
     print("RECEIPT_OFFSET", summary(offsets))
@@ -151,12 +198,29 @@ if __name__ == "__main__":
     parser.add_argument("capture", type=Path)
     parser.add_argument("--symbol", choices=("rb2701", "rb2709"), required=True)
     parser.add_argument("--trading-day", type=date.fromisoformat, required=True)
-    parser.add_argument("--connection", default="primary")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--connection", help="select a connection; default: unique matching group")
+    parser.add_argument("--inspect", action="store_true", help="list MD event and quote groups only")
+    parser.add_argument("--snapshot-only", action="store_true",
+                        help="allow logs without subscription evidence; research only")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    groups = inspect_capture(args.capture)
+    if args.inspect:
+        parser.exit()
+    if args.output is None:
+        parser.error("--output is required unless --inspect is used")
+    try:
+        connection = select_connection(groups, args.symbol, args.trading_day, args.connection)
+    except ValueError as error:
+        parser.error(str(error))
+    # Validate the entire audit before creating the output. A failed attempt
+    # must not leave a header-only or partially populated evidence file.
+    import io
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(("symbol", "trading_day", "profile", "minutes", "category",
+                     "source_time", "received_ns", "window_end", "receipt_offset_ns",
+                     "cutoff_excess_ns", "quantity", "last_price", "late"))
+    audit(args.capture, args.symbol, args.trading_day, connection, writer, args.snapshot_only)
     with args.output.open("x", newline="", encoding="utf-8") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(("symbol", "trading_day", "profile", "minutes", "category",
-                         "source_time", "received_ns", "window_end", "receipt_offset_ns",
-                         "cutoff_excess_ns", "quantity", "last_price", "late"))
-        audit(args.capture, args.symbol, args.trading_day, args.connection, writer)
+        stream.write(buffer.getvalue())
