@@ -209,8 +209,11 @@ impl BarSeries {
             self.skip_opening_auction = true;
         }
         let mut observation = observation?;
-        if !was_primed || (self.skip_opening_auction
-            && (observation.opening_prefix || observation.opening_auction.is_some())) {
+        // A zero-volume matching baseline contains no historical trades.
+        // It may establish an opening prefix for this subscription. Only
+        // an actual positive auction carry-in risks importing quantity
+        // observed before this subscription was primed.
+        if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
             observation.activity = Activity::Rebase;
             observation.continuous_delta = None;
             observation.opening_prefix = false;

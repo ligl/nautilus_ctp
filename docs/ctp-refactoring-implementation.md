@@ -32,6 +32,8 @@
 
 **当前开盘前缀裁定（2026-12-07）：** 区分已证实首场开盘前缀与正竞价成交 carry-in；首场撮合累计量为零也可建立前缀，无须虚构零量竞价成交。直接后续可信正差由包含整个前缀的窗采样，跨窗正差不可分配；无矛盾零量差可证明后续静默，金额缺失不等于矛盾。计划投影剩余开盘首秒兜底改精确开盘，旧非日历测试 profile 保留；后续竞价正量归属不放宽。见 [§42](validation/design/ctp-bar-publication-refactoring.md#42-empty-auction-prefix-and-exact-opening-fallback)。
 
+**订阅准入修正（2026-12-07）：** 4cb06b9 的本地回归暴露空竞价前缀被错误当作订阅前正成交 carry-in；恢复仅对实际正竞价 carry-in 使用 skip_opening_auction。空撮合零量基线可建立本订阅自己的前缀，后续直接可信正差不应被 Rebase 丢弃。保持实际正量 carry-in 保护与首次连续帧 Rebase 不变。见 [§43](validation/design/ctp-bar-publication-refactoring.md#43-zero-matching-baseline-subscription-admission)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

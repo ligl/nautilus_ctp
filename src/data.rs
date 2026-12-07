@@ -2614,6 +2614,62 @@ mod tests {
     }
 
     #[rstest]
+    #[case::empty_baseline(0, false, true)]
+    #[case::positive_baseline(20, false, false)]
+    #[case::empty_baseline_after_interrupt(0, true, true)]
+    #[case::positive_baseline_after_interrupt(20, true, false)]
+    fn matching_subscription_baseline_excludes_only_historical_auction_quantity(
+        #[case] matched_volume: i32,
+        #[case] interrupted: bool,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let context = (exchange, "RB");
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        let mut state = MarketObservationState::default();
+        let mut projection = BarObservations::default();
+        let row = |clock: &str, volume: i32, price: i32, amount: i32| {
+            let mut frame = trade_snapshot("20261008", "20261009", clock, volume, price);
+            frame.turnover = Some(Decimal::from(amount));
+            frame
+        };
+        // Shared observations start before this Bar subscription. Reset
+        // only the subscription in the interrupted case, not the shared
+        // instrument stream (as when a Bar subscription is replaced).
+        for (index, frame) in [
+            row("20:58:59", 0, 100, 0),
+            row("20:59:00", matched_volume, 100, matched_volume * 1000),
+            row("21:00:03", matched_volume + 2, 105, matched_volume * 1000 + 2100),
+            row("21:00:59", matched_volume + 2, 105, matched_volume * 1000 + 2100),
+        ].into_iter().enumerate() {
+            let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
+            let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
+            let matched = auction_trade(&snapshot, observed, &instrument, context);
+            let observation = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB").unwrap();
+            if index == 0 {
+                if interrupted {
+                    assert!(bars.admit_source(observed, observation, frame.received).is_none());
+                    bars.interrupt();
+                }
+                continue;
+            }
+            if let Some(admitted) = bars.admit_source(observed, observation, frame.received) {
+                if index == 2 {
+                    assert_eq!(admitted.opening_prefix, publish);
+                    assert_eq!(matches!(admitted.activity, trade_snapshots::Activity::Rebase), !publish);
+                }
+                bars.ingest_on_day(admitted, projection.plan().unwrap());
+            }
+        }
+        let end = row("21:01:02", 0, 100, 0).received;
+        assert_eq!(bars.close(end, &instrument).unwrap().map(|bar| (bar.volume, bar.open, bar.close)),
+            publish.then_some((Quantity::from(2), Price::from("105"), Price::from("105"))));
+    }
+
+    #[rstest]
     #[case::positive_in_first_minute("21:00:03", 0, 2, true)]
     #[case::positive_in_next_minute("21:00:59", 500, 2, false)]
     #[case::positive_after_first_minute("21:01:03", 0, 2, false)]
