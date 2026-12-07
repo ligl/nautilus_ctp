@@ -39,8 +39,8 @@ pub(super) struct Observation {
 /// Same-business-day counter interval. A NoTrade interval is included
 /// if its turnover difference is known zero, or for a direct adjacent
 /// continuous-phase recess without an auction, if the quantity is zero
-/// and neither amount endpoint is explicitly contradicted. The off-session
-/// chain still requires known zero quantity and turnover at each link.
+/// and neither amount endpoint is explicitly contradicted. An off-session
+/// chain may carry this qualified zero evidence link by link.
 /// Positive intervals always require direct endpoints.
 /// A positive interval may cross adjacent continuous phases only from the
 /// observed left close without an intervening matching auction. Its origin
@@ -258,9 +258,9 @@ impl BarObservations {
     }
 
     // Preserve the actual located left endpoint while independently
-    // verifying every intervening non-trading counter interval. A missing,
-    // nonzero or discontinuous counter breaks this proof; it cannot be
-    // repaired by subsequent unchanged snapshots.
+    // verifying every intervening non-trading counter interval. Nonzero
+    // quantity, explicit amount conflict or discontinuity breaks this
+    // proof; subsequent unchanged snapshots cannot repair it.
     fn extend_off_session_zero(&mut self, observed: CounterObservation) {
         let previous_endpoint = self.off_session_zero.take();
         let (Some(last), Some(current), CounterChange::Delta(delta)) =
@@ -272,7 +272,8 @@ impl BarObservations {
             || delta.previous.trading_day != last.session.trading_day
             || delta.previous.ts_event != previous_endpoint.unwrap_or(last.timestamp)
             || delta.quantity != 0
-            || delta.turnover != Some(Decimal::ZERO)
+            || delta.previous.turnover_conflicted
+            || current.turnover_conflicted
             || delta.previous.ts_event > current.ts_event
             || current.ts_event.as_u64() <= last.session.end
         {
@@ -371,7 +372,9 @@ impl BarObservations {
                 if (last.timestamp == delta.previous.ts_event
                     || (plan_zero_recess_bridge(self.plan(), last, session)
                         && off_session_zero == Some(delta.previous.ts_event)
-                        && delta.quantity == 0 && delta.turnover == Some(Decimal::ZERO)))
+                        && delta.quantity == 0
+                        && !delta.previous.turnover_conflicted
+                        && observed.current.is_some_and(|current| !current.turnover_conflicted)))
                     && last.session.trading_day == delta.previous.trading_day =>
             {
                 Some((last, delta))
@@ -382,7 +385,7 @@ impl BarObservations {
         // Volume is the primary trade-count invariant. For a direct
         // adjacent no-auction recess, an unavailable amount does not
         // negate zero volume. A supplied contradicted amount is different.
-        // The existing off-session chain still needs both known zeros.
+        // A carried off-session chain qualifies each link independently.
         let zero_recess_bridge = direct.is_some_and(|(last, delta)| {
             plan_zero_recess_bridge(plan, last, session)
                 && delta.quantity == 0

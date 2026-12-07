@@ -71,6 +71,9 @@ enum CounterState {
 pub(super) struct MarketObservationState {
     watermark: Option<UnixNanos>,
     counter: CounterState,
+    // Validation anchor only: missing or rejected amounts do not erase
+    // the last known amount. Never use it to manufacture a delta.
+    last_known_turnover: Option<(Date, u64, Decimal)>,
 }
 
 impl MarketObservationState {
@@ -237,12 +240,19 @@ impl MarketObservationState {
         let turnover = turnover.filter(|amount| {
             *amount >= Decimal::ZERO
                 && (volume != 0 || *amount == Decimal::ZERO)
-                && previous.filter(|sample| sample.trading_day == day)
-                    .is_none_or(|sample| sample.turnover.is_none_or(|prior| {
-                        *amount >= prior && (volume != sample.volume || *amount == prior)
-                    }))
+                && self.last_known_turnover.filter(|(prior_day, _, _)| *prior_day == day)
+                    .is_none_or(|(_, prior_volume, prior)| {
+                        *amount >= prior && (volume != prior_volume || *amount == prior)
+                    })
         });
-        // An invalid amount endpoint is missing for the next interval as well.
+        if self.last_known_turnover.is_some_and(|(prior_day, _, _)| prior_day != day) {
+            self.last_known_turnover = None;
+        }
+        if let Some(amount) = turnover {
+            self.last_known_turnover = Some((day, volume, amount));
+        }
+        // An invalid or missing amount remains unavailable to the next
+        // direct difference, even though validation retains the anchor.
         // Quantity still has its own trusted endpoint.
         let current = CounterSample {
             trading_day: day,
@@ -334,6 +344,28 @@ mod tests {
         assert!(matches!(advance(6, 4, Some(410)).1, CounterChange::Delta(CounterDelta { quantity: 0, turnover: None, .. })));
         assert!(matches!(advance(7, 5, Some(500)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
         assert!(matches!(advance(8, 6, Some(600)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: Some(amount), .. }) if amount == Decimal::from(100)));
+    }
+
+    #[test]
+    fn missing_amount_does_not_erase_the_same_day_validation_anchor() {
+        let mut state = MarketObservationState::default();
+        let day = day();
+        state.advance(day, 1.into(), 100, Some(100_000.into()), None);
+        state.advance(day, 2.into(), 100, None, None);
+        let (current, change) = state.advance(day, 3.into(), 100, Some(101_000.into()), None);
+        assert!(current.unwrap().turnover_conflicted);
+        assert!(matches!(change, CounterChange::Delta(CounterDelta { quantity: 0, turnover: None, .. })));
+        let (current, change) = state.advance(day, 4.into(), 100, Some(100_000.into()), None);
+        assert!(!current.unwrap().turnover_conflicted);
+        assert!(matches!(change, CounterChange::Delta(CounterDelta { quantity: 0, turnover: None, .. })));
+        state.advance(day, 5.into(), 101, None, None);
+        let (current, _) = state.advance(day, 6.into(), 102, Some(99_000.into()), None);
+        assert!(current.unwrap().turnover_conflicted);
+        let (current, _) = state.advance(day, 7.into(), 102, Some(102_000.into()), None);
+        assert!(!current.unwrap().turnover_conflicted);
+        let tomorrow = "2026-10-09".parse().unwrap();
+        let (current, _) = state.advance(tomorrow, 8.into(), 1, Some(1000.into()), None);
+        assert_eq!(current.unwrap().turnover, Some(1000.into()));
     }
 
     #[rstest::rstest]
