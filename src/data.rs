@@ -5971,12 +5971,87 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
+    #[case("1-MINUTE", "10:14:00", "10:15:00", true)]
+    #[case("15-MINUTE", "10:00:00", "10:15:00", true)]
+    #[case("30-MINUTE", "10:00:00", "10:45:00", false)]
+    fn clock_close_distinguishes_final_phase_silence_from_unobserved_phase(
+        #[case] period: &str,
+        #[case] start: &str,
+        #[case] end: &str,
+        #[case] publish: bool,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let day = "2026-10-08".parse().unwrap();
+        let phases = exchange.sessions("RB", day).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(
+            phases.iter().find(|phase| phase.is_continuous()).unwrap(),
+        ).unwrap();
+        let at = |time| trade_snapshot("20261008", "20261008", time, 0, 100).received;
+        let kind = test_bar_type(instrument.id, period);
+        let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
+        bars.ingest_on_day(Observation {
+            session,
+            timestamp: at(start).as_u64(),
+            received: at(start),
+            activity: Activity::Trade { price: Price::from("100"), quantity: 2 },
+            continuous_delta: None,
+            opening_auction: None,
+            day_extrema: None,
+        }, &plan);
+        let cutoff = UnixNanos::new(at(end).as_u64() + trade_snapshots::CLOSE_DELAY);
+        assert_eq!(bars.deadline(), Some(cutoff.as_u64()));
+        let bar = bars.close(cutoff, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume)),
+            publish.then_some((at(end), Quantity::from(2))));
+        assert!(bars.deadline().is_none());
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn off_session_positive_delta_invalidates_pending_close_and_spanning_parent(
+        #[case] after_zero: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut series = [("15", "15-MINUTE"), ("30", "30-MINUTE")].map(|(label, period)| {
+            let kind = test_bar_type(instrument.id, period);
+            (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+        });
+        let mut source = TestBarObservations::default();
+        let row = |clock, millis, volume| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.update_millis = millis;
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+            frame
+        };
+        for frame in [row("09:59:59", 0, 0), row("10:00:00", 0, 1), row("10:14:59", 500, 2)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        assert!(series.iter().all(|(_, bars)| bars.deadline().is_some()));
+        if after_zero {
+            let frame = row("10:15:00", 500, 2);
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        // Both callbacks are admitted before retirement, as in a FIFO prefix.
+        let frame = row("10:15:01", 0, 3);
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        assert!(series.iter().all(|(_, bars)| bars.deadline().is_none()));
+    }
+
+    #[rstest]
     #[case::known_zero(Some(1000), 1, 0, true)]
-    #[case::unknown_amount(None, 1, 0, false)]
-    #[case::contradictory_amount(Some(1100), 1, 0, false)]
+    #[case::unknown_amount(None, 1, 0, true)]
+    #[case::contradictory_amount(Some(1100), 1, 0, true)]
     #[case::positive_increment(Some(2000), 2, 0, false)]
-    #[case::late_zero(Some(1000), 1, 2000, false)]
-    fn off_session_zero_counter_proves_only_a_pending_phase_close(
+    #[case::late_zero(Some(1000), 1, 2000, true)]
+    fn off_session_progress_and_phase_close_validity_are_independent(
         #[case] amount: Option<i32>,
         #[case] volume: i32,
         #[case] delay_ms: u64,
@@ -6007,15 +6082,24 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let cutoff = row("10:15:02", 0, 0, None).received;
         let mut boundary = row("10:15:00", 500, volume, amount);
         boundary.received = UnixNanos::new(boundary.received.as_u64() + delay_ms * 1_000_000);
+        let mut bar = None;
         if boundary.received >= cutoff {
-            assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
+            bar = series[0].1.close(cutoff, &instrument).unwrap();
         }
         ingest_recorded_bar_frame(&mut source, &mut series, &boundary, &instrument, exchange, "RB").unwrap();
         if boundary.received < cutoff {
-            let expected = if publish { boundary.received } else { cutoff };
-            assert_eq!(series[0].1.deadline(), Some(expected.as_u64()));
+            let expected = if volume > 1 {
+                None
+            } else if amount == Some(1000) {
+                Some(boundary.received.as_u64())
+            } else {
+                Some(cutoff.as_u64())
+            };
+            assert_eq!(series[0].1.deadline(), expected);
         }
-        let bar = series[0].1.close(cutoff, &instrument).unwrap();
+        if bar.is_none() {
+            bar = series[0].1.close(cutoff, &instrument).unwrap();
+        }
         assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume, bar.open, bar.close)),
             publish.then_some((end, Quantity::from(1), Price::from("100"), Price::from("100"))));
         assert!(series[0].1.deadline().is_none());

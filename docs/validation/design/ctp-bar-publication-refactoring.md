@@ -1,6 +1,6 @@
 # CTP Bar aggregation and publication refactoring
 
-Status: candidate design for review; no production behavior changed.
+Status: phased implementation in progress; P3.3 passed local Cargo tests. Native replay acceptance remains pending.
 Source baseline: 4a25ff20fc65ce9dfc4cb36274458e3161ca1dd1. Evidence: [boundary research](../results/rb-bar-boundary-research.md).
 
 ## 1. Scope and semantic contract
@@ -344,3 +344,22 @@ unchanged pending P3.4. New tests exercise multiple exact-end positive
 increments and later zero progress; unknown or contradictory turnover,
 positive off-session increments and late observations cannot arm it.
 Local Cargo and native replay validation are pending.
+
+## 17. P3.4: final-phase coverage is not tail distance
+
+P3.3a/b passed the user's local Cargo test. Planned Bar finalization no
+longer uses distance from the last snapshot to the Bar end, including
+actual continuous-phase close and day/week windows. Require that the
+final continuous phase has been reached, so an entirely unobserved
+later phase/day is still incomplete. Legacy fixture tail and unresolved
+cross-phase transition checks remain separate. Off-session positive
+same-day increments now explicitly invalidate the affected current
+pending window, including a parent spanning the recess and a second
+positive off-session observation after a zero. Never assign such quantity
+to a price or reopen a retired Bar. Missing/invalid turnover with zero
+quantity does not prove early closure but no longer vetoes clock closure.
+Direct later trusted zero evidence is retained only as an early trigger;
+no synthetic covered-through endpoint. Tests distinguish no tail from
+an absent final phase and known off-session positive quantity from silence.
+The two-second grace and cross-phase/auction rules remain unchanged.
+Local Cargo validation and native acceptance are pending.

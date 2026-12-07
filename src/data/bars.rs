@@ -22,9 +22,9 @@ use super::{
     trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
 };
 
-// Candidate tail-evidence budget for the SHFE sampled-price profile.
-// This is not the inter-snapshot gap or the publication grace period.
-const MAX_TAIL_DISTANCE: u64 = SECOND;
+// Transitional cross-phase edge check, independent of publication.
+// Legacy unplanned fixtures also retain their original tail contract.
+const MAX_PHASE_EDGE_DISTANCE: u64 = SECOND;
 
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let symbol = instrument.symbol.as_str();
@@ -105,8 +105,10 @@ struct Ohlcv {
     low: Price,
     close: Price,
     volume: u64,
-    covered_through: u64,
-    ordinary_planned_close: bool,
+    last_observation_at: u64,
+    // None is restricted to historical unplanned fixture aggregation.
+    // A planned parent must actually reach its final continuous phase.
+    planned_phase_end: Option<u64>,
     early_close_at: Option<u64>,
     day_extrema: Option<(Date, Price, Price)>,
 }
@@ -136,7 +138,7 @@ impl BarSeries {
     ) -> Option<Observation> {
         let was_primed = self.source_primed;
         if was_primed && observation.is_none() {
-            self.prove_phase_close(observed, received);
+            self.observe_off_session(observed, received);
         }
         if observed.current.is_some() {
             self.source_primed = true;
@@ -155,56 +157,55 @@ impl BarSeries {
         Some(observation)
     }
 
-    // A raw snapshot after a planned phase can prove zero trades through
-    // its close without itself becoming a trade or a located observation.
-    // Only the matching pending window may use this evidence. In particular,
-    // do not move progress.timestamp or claim a continuous-phase sample at
-    // the synthetic close, and do not repair a window that already failed.
-    fn prove_phase_close(&mut self, observed: CounterObservation, received: UnixNanos) {
+    // Outside-session observations are not trades. A known positive
+    // same-day increment across the phase edge is an explicit allocation
+    // fault, whereas silence or unavailable turnover is not one.
+    fn observe_off_session(&mut self, observed: CounterObservation, received: UnixNanos) {
         let (Some(current), CounterChange::Delta(delta)) = (observed.current, observed.change) else {
             return;
         };
-        let Some(phase) = delta.previous.phase.filter(|phase| phase.is_continuous()) else {
-            return;
-        };
+        let Some(prior) = &self.progress else { return };
         if current.phase.is_some()
-            || current.trading_day != phase.trading_day
-            || delta.previous.trading_day != phase.trading_day
-            || current.ts_event <= phase.end
-            || delta.previous.ts_event > phase.end
-            || delta.quantity != 0
-            || delta.turnover != Some(rust_decimal::Decimal::ZERO)
+            || current.trading_day != prior.session.trading_day
+            || delta.previous.trading_day != prior.session.trading_day
+            || current.ts_event.as_u64() <= prior.session.end
+            || delta.previous.ts_event.as_u64() < prior.timestamp
+            || prior.end < prior.session.end
+            || prior.incomplete
         {
             return;
         }
-        let end = phase.end.as_u64();
-        if received.as_u64() < end {
+        let end = prior.end;
+        if delta.quantity > 0 {
+            // A parent spanning this recess also loses its coverage. Do
+            // not touch earlier ordinary or already retired windows.
+            if end > self.closed_through {
+                log::warn!("CTP bar {} cannot attribute {} off-session contracts in window ending at {end}",
+                    self.bar_type, delta.quantity);
+                self.invalidate_current();
+            }
             return;
         }
-        // The pending window is still within the runtime-admitted prefix.
-        // Retirement, not a second receipt-time cutoff, ends admission.
-        let Some(prior) = &self.progress else { return };
-        if prior.incomplete || prior.end != end
-            || prior.session.start != phase.start.as_u64()
-            || prior.session.end != end
-            || prior.session.trading_day != phase.trading_day
+        // Only direct trusted zero progress strictly past an actual
+        // phase end can arm early publication. No synthetic endpoint.
+        let Some(phase) = delta.previous.phase.filter(|phase| phase.is_continuous()) else {
+            return;
+        };
+        if !matches!(self.period, BarPeriod::Intraday(_))
+            || end != prior.session.end
+            || phase.start.as_u64() != prior.session.start
+            || phase.end.as_u64() != end
             || prior.timestamp != delta.previous.ts_event.as_u64()
+            || delta.turnover != Some(rust_decimal::Decimal::ZERO)
+            || received.as_u64() < end
         {
             return;
         }
         if let Some((pending_end, window)) = self.windows.back_mut()
             && *pending_end == end
-            && window.covered_through == prior.timestamp
+            && window.early_close_at.is_none()
         {
-            window.covered_through = end;
-            // A strictly later trusted off-session zero increment advances
-            // the local stream beyond the phase end. An exact-end snapshot
-            // alone cannot do so: more snapshots may share its timestamp.
-            if matches!(self.period, BarPeriod::Intraday(_))
-                && window.early_close_at.is_none()
-            {
-                window.early_close_at = Some(received.as_u64());
-            }
+            window.early_close_at = Some(received.as_u64());
         }
     }
 
@@ -464,7 +465,7 @@ impl BarSeries {
             // equality of the planned coordinates at the join (no skipped phase).
             let prior_end = prior.elapsed.checked_add(prior.session.end - prior.timestamp);
             let next_start = elapsed.checked_sub(timestamp - session.start);
-            prior.timestamp < prior.session.end.saturating_sub(MAX_TAIL_DISTANCE)
+            prior.timestamp < prior.session.end.saturating_sub(MAX_PHASE_EDGE_DISTANCE)
                 || timestamp >= session.start.saturating_add(SECOND)
                 || prior_end.is_none()
                 || prior_end != next_start
@@ -494,7 +495,8 @@ impl BarSeries {
             })
             && let Some((pending_end, pending)) = self.windows.back_mut()
             && *pending_end < end
-            && pending.ordinary_planned_close
+            && matches!(self.period, BarPeriod::Intraday(_))
+            && pending.planned_phase_end.is_some_and(|phase_end| *pending_end < phase_end)
             && pending.early_close_at.is_none()
         {
             pending.early_close_at = Some((*pending_end).max(received.as_u64()));
@@ -518,19 +520,14 @@ impl BarSeries {
             self.invalidate_overflow(end);
             return;
         }
-        window.covered_through = timestamp;
+        window.last_observation_at = timestamp;
         if let Activity::Trade { price, quantity } = activity
             && !window.add_trade(price, quantity, timestamp)
         {
             self.invalidate_overflow(end);
             return;
         }
-        // A normal intraday close inside the current continuous phase
-        // needs no trailing snapshot. Keep phase-end, calendar and legacy
-        // contracts separate until their edge semantics are migrated.
-        window.ordinary_planned_close = planned
-            && matches!(self.period, BarPeriod::Intraday(_))
-            && end < session.end;
+        window.planned_phase_end = planned.then_some(session.end);
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
             // The producer checks the raw LastPrice. A zero-delta snapshot
@@ -584,7 +581,7 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        self.close_with_tail_budget(cutoff, now, instrument, MAX_TAIL_DISTANCE)
+        self.close_with_tail_budget(cutoff, now, instrument, MAX_PHASE_EDGE_DISTANCE)
     }
 
     // The old non-calendar fixture tests are not evidence for the live
@@ -616,11 +613,16 @@ impl BarSeries {
         if window.volume == 0 {
             return Ok(None);
         }
-        if !window.ordinary_planned_close
-            && window.covered_through < end.saturating_sub(tail_budget)
-        {
+        // Silence inside the final observed phase is not a defect,
+        // even at the actual session close. A parent with an entirely
+        // unobserved final phase/day is a different coverage problem.
+        let complete = match window.planned_phase_end {
+            Some(phase_end) => end <= phase_end,
+            None => window.last_observation_at >= end.saturating_sub(tail_budget),
+        };
+        if !complete {
             log::trace!(
-                "CTP bar {} lacks observations near its close at {end}",
+                "CTP bar {} has incomplete final-phase or legacy coverage at {end}",
                 self.bar_type
             );
             return Ok(None);
@@ -666,8 +668,8 @@ impl Ohlcv {
             low: price,
             close: price,
             volume: 0,
-            covered_through: timestamp,
-            ordinary_planned_close: false,
+            last_observation_at: timestamp,
+            planned_phase_end: None,
             early_close_at: None,
             day_extrema: None,
         }
