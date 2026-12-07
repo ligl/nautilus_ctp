@@ -158,9 +158,12 @@ impl TradingDay {
             .iter()
             .find(|segment| segment.session == session)?;
         let elapsed = segment.offset.checked_add(timestamp - session.start)?;
-        // SHFE half-second snapshots at ordinary minute boundaries carry the
-        // increment assigned to the following minute by the WH6 bar feed.
-        // Keep the snapshot time for continuity and the actual session close.
+        // Native SHFE attribution convention supported by the fixed
+        // SimNow/WH6 oracle, not an exchange timestamp guarantee. Apply
+        // only the observed exact ordinary :59.500 coordinate; do not
+        // extrapolate to other milliseconds or mutate source time.
+        // See docs/validation/results/rb-bar-boundary-research.md for the
+        // conflicting third-party sample and nonmonotonicity limitation.
         let half_second = SECOND / 2;
         let position = if timestamp == session.end {
             elapsed.checked_sub(1)?

@@ -34,6 +34,8 @@
 
 **订阅准入修正（2026-12-07）：** 4cb06b9 的本地回归暴露空竞价前缀被错误当作订阅前正成交 carry-in；恢复仅对实际正竞价 carry-in 使用 skip_opening_auction。空撮合零量基线可建立本订阅自己的前缀，后续直接可信正差不应被 Rebase 丢弃。保持实际正量 carry-in 保护与首次连续帧 Rebase 不变。见 [§43](validation/design/ctp-bar-publication-refactoring.md#43-zero-matching-baseline-subscription-admission)。
 
+**归属规则审查（2026-12-07）：** 保留单一原生 SHFE 半秒映射及阶段收盘例外，作为原生样本支持的归属约定，不宣称为交易所规定。精确 :59.500 后可能出现 :59.800 的映射窗口倒退；先通过研究探针统计实际毫秒坐标及窗口回退，不修改生产行为或扩展第三方 profile。见 [§44](validation/design/ctp-bar-publication-refactoring.md#44-native-half-second-mapping-is-an-attribution-convention)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

@@ -73,6 +73,18 @@ def select_connection(groups, symbol, day, requested):
     return candidates[0]
 
 
+def track_window_progress(high_water, policy, width, index, source, quantity):
+    """Research-only mapped index progression, independent of receipt delay."""
+    key = (policy, width)
+    prior = high_water.get(key)
+    if prior is not None and index < prior[0]:
+        return {"policy": policy, "minutes": width,
+                "prior_source": prior[1].isoformat(), "prior_index": prior[0],
+                "source": source.isoformat(), "index": index, "quantity": quantity}
+    high_water[key] = (index, source)
+    return None
+
+
 def audit(capture, symbol, day, connection, writer, snapshot_only=False):
     phases = common.calendar()[day]
     continuous = [(a, b) for a, b, kind in phases if kind == "continuous"]
@@ -82,6 +94,12 @@ def audit(capture, symbol, day, connection, writer, snapshot_only=False):
     counts = Counter()
     offsets, positive_offsets, boundary_offsets = [], [], []
     late = {p: Counter() for p in ("plain", "half_second")}
+    milliseconds = Counter()
+    positive_milliseconds = Counter()
+    ordinary_last_second = Counter()
+    high_water = {}
+    regressions = Counter()
+    regression_quantity = Counter()
     with capture.open(encoding="utf-8") as stream:
         for line in stream:
             e = json.loads(line)
@@ -142,6 +160,21 @@ def audit(capture, symbol, day, connection, writer, snapshot_only=False):
             if at_close:
                 counts["exact_phase_close_snapshots"] += 1
                 boundary_offsets.append(offset)
+            # Audit every mapped observation, including zero increments:
+            # window progress can advance on a quote-only snapshot.
+            milliseconds[ms] += 1
+            if delta:
+                positive_milliseconds[ms] += 1
+            if t.second == 59 and t.replace(second=0, microsecond=0) + MIN < b:
+                ordinary_last_second[ms] += 1
+            for policy in late:
+                for width in WIDTHS:
+                    index = research.window_index(pos, t, a, b, at_close, policy, width)
+                    regression = track_window_progress(high_water, policy, width, index, t, delta)
+                    if regression is not None:
+                        regressions[policy, width] += 1
+                        regression_quantity[policy, width] += delta
+                        print("MAPPED_WINDOW_REGRESSION", json.dumps(regression, sort_keys=True))
             if not delta:
                 continue
             price = common.number(str(r["LastPrice"]))
@@ -181,6 +214,13 @@ def audit(capture, symbol, day, connection, writer, snapshot_only=False):
         print("WARNING: snapshot-only research; subscription continuity is not established")
     print("CAPTURE", capture, symbol, day, connection)
     print("SOURCE", dict(counts))
+    print("CONTINUOUS_MILLISECONDS", dict(sorted(milliseconds.items())))
+    print("POSITIVE_MILLISECONDS", dict(sorted(positive_milliseconds.items())))
+    print("ORDINARY_LAST_SECOND_MILLISECONDS", dict(sorted(ordinary_last_second.items())))
+    for policy in late:
+        print("MAPPED_WINDOW_PROGRESS", policy, {w: {
+            "regressed_observations": regressions[policy, w],
+            "regressed_quantity": regression_quantity[policy, w]} for w in WIDTHS})
     print("RECEIPT_OFFSET", summary(offsets))
     print("POSITIVE_OFFSET", summary(positive_offsets))
     print("EXACT_PHASE_CLOSE_OFFSET", summary(boundary_offsets))
