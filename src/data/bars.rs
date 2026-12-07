@@ -197,6 +197,14 @@ impl BarSeries {
             && window.covered_through == prior.timestamp
         {
             window.covered_through = end;
+            // A strictly later trusted off-session zero increment advances
+            // the local stream beyond the phase end. An exact-end snapshot
+            // alone cannot do so: more snapshots may share its timestamp.
+            if matches!(self.period, BarPeriod::Intraday(_))
+                && window.early_close_at.is_none()
+            {
+                window.early_close_at = Some(received.as_u64());
+            }
         }
     }
 

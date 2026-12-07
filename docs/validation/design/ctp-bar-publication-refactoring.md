@@ -330,3 +330,17 @@ publication timestamp. Phase-end and calendar close behavior and
 production grace budget remain unchanged. Added deterministic early,
 pre-end, clock-fallback and equal-receipt replay cases. Local compilation
 and full native replay remain pending.
+
+## 16. P3.3b: phase-end progress is strictly later
+
+Intraday windows ending at a continuous phase's actual close can now
+arm early publication from the existing direct, trusted off-session
+zero-counter evidence at a strictly later same-day source timestamp.
+The eligibility time is the receipt, bounded by the unchanged two-second
+clock deadline. Exact phase-end and final half-second snapshots remain
+left-owned, and repeated equal-time increments do not arm early close.
+The current phase-tail validity predicate and calendar Bar behavior are
+unchanged pending P3.4. New tests exercise multiple exact-end positive
+increments and later zero progress; unknown or contradictory turnover,
+positive off-session increments and late observations cannot arm it.
+Local Cargo and native replay validation are pending.

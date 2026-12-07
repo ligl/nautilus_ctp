@@ -5932,6 +5932,44 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[0].1.deadline().is_none());
     }
 
+    #[test]
+    fn exact_phase_end_is_left_owned_until_strictly_later_zero_progress() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, millis: i32, volume: i32| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.update_millis = millis;
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+            frame
+        };
+        let end = row("10:15:00", 0, 0).received;
+        let fallback = row("10:15:02", 0, 0).received;
+        for frame in [
+            row("10:13:59", 0, 0),
+            row("10:14:00", 0, 1),
+            row("10:14:59", 500, 2),
+            row("10:15:00", 0, 3),
+            row("10:15:00", 0, 4),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        assert_eq!(series[0].1.deadline(), Some(fallback.as_u64()));
+        assert!(series[0].1.close(end, &instrument).unwrap().is_none());
+        let progress = row("10:15:00", 500, 4);
+        ingest_recorded_bar_frame(&mut source, &mut series, &progress, &instrument, exchange, "RB").unwrap();
+        assert_eq!(series[0].1.deadline(), Some(progress.received.as_u64()));
+        let bar = series[0].1.close(progress.received, &instrument).unwrap().unwrap();
+        assert_eq!(bar.ts_event, end);
+        assert_eq!(bar.ts_init, progress.received);
+        assert_eq!(bar.volume, Quantity::from(4));
+        assert!(series[0].1.deadline().is_none());
+    }
+
     #[rstest]
     #[case::known_zero(Some(1000), 1, 0, true)]
     #[case::unknown_amount(None, 1, 0, false)]
@@ -5973,6 +6011,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
         }
         ingest_recorded_bar_frame(&mut source, &mut series, &boundary, &instrument, exchange, "RB").unwrap();
+        if boundary.received < cutoff {
+            let expected = if publish { boundary.received } else { cutoff };
+            assert_eq!(series[0].1.deadline(), Some(expected.as_u64()));
+        }
         let bar = series[0].1.close(cutoff, &instrument).unwrap();
         assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume, bar.open, bar.close)),
             publish.then_some((end, Quantity::from(1), Price::from("100"), Price::from("100"))));
