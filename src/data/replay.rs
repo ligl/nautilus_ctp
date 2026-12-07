@@ -9,7 +9,7 @@ use crate::calendar::TradingCalendar;
 
 mod driver;
 pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};
-pub use super::bars::CtpBarClosePolicy;
+pub use super::bars::{CtpBarClosePolicy, CtpBarDiagnostics};
 
 struct ReplayState {
     markets: BTreeMap<InstrumentId, ActiveMarket<'static, u64>>,
@@ -28,6 +28,7 @@ pub struct CtpReplayDataClient {
 
 /// Historical runtime boundary. The host must dispatch the returned Data
 /// through DataEngine after releasing the input callback's engine borrow.
+#[derive(Clone)]
 pub struct CtpReplayFeed {
     state: Rc<RefCell<ReplayState>>,
     clock: Rc<RefCell<dyn Clock>>,
@@ -189,6 +190,15 @@ impl DataClient for CtpReplayDataClient {
 }
 
 impl CtpReplayFeed {
+    /// Current subscription instances only; take the snapshot before disposal.
+    #[must_use]
+    pub fn bar_diagnostics(&self) -> BTreeMap<BarType, CtpBarDiagnostics> {
+        let state = self.state.borrow();
+        state.markets.values().flat_map(|market| {
+            market.streams.bars.iter().map(|(&kind, (_, bars))| (kind, bars.diagnostics()))
+        }).collect()
+    }
+
     /// Earliest pending production close deadline, in virtual time.
     #[must_use]
     pub fn next_deadline(&self) -> Option<UnixNanos> {

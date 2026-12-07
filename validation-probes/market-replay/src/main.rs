@@ -165,7 +165,7 @@ fn run(
     let (driver, status) = CtpReplayDriver::new(DataActorConfig {
         actor_id: Some(ActorId::from("CtpReplayDriver-001")),
         ..Default::default()
-    }, feed)?;
+    }, feed.clone())?;
     let bars = Rc::new(RefCell::new(Vec::new()));
     engine.add_actor(Recorder {
         core: DataActorCore::new(DataActorConfig {
@@ -188,6 +188,9 @@ fn run(
                     "Wrong cache bar timestamp for {kind}");
             }
         }
+    }
+    for (kind, diagnostics) in feed.bar_diagnostics() {
+        println!("BAR_DIAGNOSTICS {kind} {diagnostics:?}");
     }
     engine.dispose();
     Ok(observed)

@@ -392,3 +392,19 @@ a recess; lazy empty-window retirement uses the same budget as pending
 windows. Calendar day/week defaults remain unchanged. No source timing
 or allocation rule is selectable. Local Rust and native oracle validation
 remain pending; no production budget change has been selected.
+
+## 20. P4.2b: bounded per-subscription quantity diagnostics
+
+BarSeries now exposes scalar u128 totals for constructed/published,
+pending, late, unallocated and invalidated projected quantities. Account
+for discarded pending volume on interruption, unallocated interval,
+invalidated window, overflow and finalization failure. Count projected
+late trade/auction quantities without reopening windows, and record known
+positive off-session quantity separately. The production replay probe
+prints each currently subscribed BarType before disposal. These are
+projection-level quantities, not a complete raw-volume reconciliation:
+initial baselines, unknown/rebased source intervals, unsupported auction
+quantities, non-admitted observations and pre-projection failures are not
+asserted to be accounted for. Runtime shutdown may retire pending windows;
+constructed Bars still require downstream acceptance. Native per-window
+oracle comparison and local Rust validation remain pending.

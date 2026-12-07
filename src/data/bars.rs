@@ -104,9 +104,21 @@ impl CtpBarClosePolicy {
     }
 }
 
+/// Quantity accounting for projected Bar observations in the current
+/// subscription instance. Not a raw feed completeness or exchange fill audit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CtpBarDiagnostics {
+    pub published_quantity: u128,
+    pub pending_quantity: u128,
+    pub late_quantity: u128,
+    pub unallocated_quantity: u128,
+    pub invalidated_quantity: u128,
+}
+
 pub(super) struct BarSeries {
     bar_type: BarType,
     close_policy: CtpBarClosePolicy,
+    diagnostics: CtpBarDiagnostics,
     period: BarPeriod,
     calendar_window: Option<CalendarWindow>,
     failed_plan: Option<(Date, String)>,
@@ -151,6 +163,7 @@ impl BarSeries {
         Self {
             bar_type,
             close_policy: CtpBarClosePolicy::default(),
+            diagnostics: CtpBarDiagnostics::default(),
             period,
             calendar_window: None,
             failed_plan: None,
@@ -166,6 +179,13 @@ impl BarSeries {
     pub(super) fn with_close_policy(mut self, policy: CtpBarClosePolicy) -> Self {
         self.close_policy = policy;
         self
+    }
+
+    pub(super) fn diagnostics(&self) -> CtpBarDiagnostics {
+        CtpBarDiagnostics {
+            pending_quantity: self.windows.iter().map(|(_, window)| u128::from(window.volume)).sum(),
+            ..self.diagnostics
+        }
     }
 
     /// Admission belongs to each subscription, not to the shared counter.
@@ -203,6 +223,9 @@ impl BarSeries {
         let (Some(current), CounterChange::Delta(delta)) = (observed.current, observed.change) else {
             return;
         };
+        if current.phase.is_none() && delta.quantity > 0 {
+            self.diagnostics.unallocated_quantity += u128::from(delta.quantity);
+        }
         let Some(prior) = &self.progress else { return };
         if current.phase.is_some()
             || current.trading_day != prior.session.trading_day
@@ -274,6 +297,8 @@ impl BarSeries {
         if let Some(end) = through {
             self.closed_through = self.closed_through.max(end);
         }
+        self.diagnostics.invalidated_quantity += self.windows.iter()
+            .map(|(_, window)| u128::from(window.volume)).sum::<u128>();
         self.windows.clear();
         self.progress = None;
         self.reference = None;
@@ -384,7 +409,7 @@ impl BarSeries {
     //
     // Empty windows do not schedule timers. Derive their retirement lazily
     // from receipt time (not worker processing time); equality is admitted.
-    fn reject_retired_or_late(&self, observation: &Observation, window: Window) -> bool {
+    fn reject_retired_or_late(&mut self, observation: &Observation, window: Window) -> bool {
         let end = window.end;
         let deadline = end.saturating_add(self.close_policy.budget(self.period, window.ends_at_phase_close));
         let pending = self.windows.back().is_some_and(|(window_end, _)| *window_end == end);
@@ -392,6 +417,14 @@ impl BarSeries {
             || self.progress.as_ref().is_some_and(|previous| end < previous.end)
             || (!pending && observation.received.as_u64() > deadline);
         if rejected {
+            match observation.activity {
+                Activity::Trade { quantity, .. } => self.diagnostics.late_quantity += u128::from(quantity),
+                Activity::Unallocated { quantity, .. } => self.diagnostics.unallocated_quantity += u128::from(quantity),
+                _ => {}
+            }
+            if let Some(auction) = observation.opening_auction {
+                self.diagnostics.late_quantity += u128::from(auction.quantity);
+            }
             if let Activity::Trade { quantity, .. } | Activity::Unallocated { quantity, .. } = observation.activity {
                 log::warn!("CTP bar {} rejected observed {quantity} contracts for retired or late window ending at {end}, receipt={}",
                     self.bar_type, observation.received);
@@ -408,7 +441,14 @@ impl BarSeries {
         // Pending earlier windows that could contain part of this increment
         // cannot be finalized as complete. Already published windows remain
         // immutable; their tail-evidence contract is addressed in P3.4.
-        self.windows.retain(|(window_end, _)| *window_end < first_end || *window_end > end);
+        self.diagnostics.unallocated_quantity += u128::from(quantity);
+        let mut discarded = 0_u128;
+        self.windows.retain(|(window_end, window)| {
+            let keep = *window_end < first_end || *window_end > end;
+            if !keep { discarded += u128::from(window.volume); }
+            keep
+        });
+        self.diagnostics.invalidated_quantity += discarded;
         // The current window is marked incomplete by ingest_window.
         log::trace!(
             "CTP bar {} cannot attribute {quantity} contracts across windows {first_end}..={end}",
@@ -513,10 +553,15 @@ impl BarSeries {
                 || prior_end.is_none()
                 || prior_end != next_start
         });
+        let projected_quantity = match activity {
+            Activity::Trade { quantity, .. } => u128::from(quantity),
+            _ => 0,
+        } + opening_auction.map_or(0, |auction| u128::from(auction.quantity));
         if matches!(activity, Activity::Rebase | Activity::Unallocated { .. })
             || missing_start
             || lost_coverage
         {
+            self.diagnostics.invalidated_quantity += projected_quantity;
             self.invalidate_current();
             log::trace!(
                 "CTP bar {} has incomplete coverage for window ending at {end}",
@@ -525,6 +570,7 @@ impl BarSeries {
             return;
         }
         if incomplete {
+            self.diagnostics.invalidated_quantity += projected_quantity;
             return;
         }
         // A valid later-window observation advances the ordered local
@@ -560,6 +606,7 @@ impl BarSeries {
         if let Some(trade) = opening_auction
             && !window.add_trade(trade.price, trade.quantity, timestamp)
         {
+            self.diagnostics.invalidated_quantity += projected_quantity;
             self.invalidate_overflow(end);
             return;
         }
@@ -567,6 +614,10 @@ impl BarSeries {
         if let Activity::Trade { price, quantity } = activity
             && !window.add_trade(price, quantity, timestamp)
         {
+            // The auction (if present) is already in the pending volume.
+            if let Activity::Trade { quantity, .. } = activity {
+                self.diagnostics.invalidated_quantity += u128::from(quantity);
+            }
             self.invalidate_overflow(end);
             return;
         }
@@ -599,7 +650,9 @@ impl BarSeries {
         let progress = self.progress.as_mut().expect("current window progress");
         progress.incomplete = true;
         if self.windows.back().is_some_and(|(end, _)| *end == progress.end) {
-            self.windows.pop_back();
+            if let Some((_, window)) = self.windows.pop_back() {
+                self.diagnostics.invalidated_quantity += u128::from(window.volume);
+            }
         }
     }
 
@@ -665,6 +718,7 @@ impl BarSeries {
             None => window.last_observation_at >= end.saturating_sub(tail_budget),
         };
         if !complete {
+            self.diagnostics.invalidated_quantity += u128::from(window.volume);
             log::trace!(
                 "CTP bar {} has incomplete final-phase or legacy coverage at {end}",
                 self.bar_type
@@ -676,16 +730,28 @@ impl BarSeries {
             .map_or((window.low, window.high), |(_, low, high)| {
                 (window.low.min(low), window.high.max(high))
             });
-        Ok(Some(Bar::new_checked(
-            self.bar_type,
-            window.open,
-            high,
-            low,
-            window.close,
-            Quantity::from_decimal_dp(window.volume.into(), instrument.size_precision)?,
-            end.into(),
-            now,
-        )?))
+        let result = (|| -> Result<Bar> {
+            Ok(Bar::new_checked(
+                self.bar_type,
+                window.open,
+                high,
+                low,
+                window.close,
+                Quantity::from_decimal_dp(window.volume.into(), instrument.size_precision)?,
+                end.into(),
+                now,
+            )?)
+        })();
+        match result {
+            Ok(bar) => {
+                self.diagnostics.published_quantity += u128::from(window.volume);
+                Ok(Some(bar))
+            }
+            Err(error) => {
+                self.diagnostics.invalidated_quantity += u128::from(window.volume);
+                Err(error)
+            }
+        }
     }
 }
 
