@@ -50,6 +50,8 @@
 
 **P2/P3 当前聚合审查基线（2026-12-07）：** b9b24e8 用户报告 Rust 测试通过，固定 RB2701 1m 原生回放 Default/Hybrid 均 50/50，Zero 40/50（对照实验）。以 [§52 当前契约与验收边界](validation/design/ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition) 作为本轮收敛结论；其中覆盖 §51 的休市正差普通待发布窗失效裁定，取代历史候选规则。保留单一原生生产路径、现有状态所有权、默认截止和历史测试专用入口，不扩大支持范围。仅关闭本轮限定实现审查；P3 全量实收、正式生产环境、其他品种/周期、性能及全源计量证据仍开放，原37项关闭矩阵不自动变更。下一工作包审查 P4 统一账户、权威资金与只读对账，不因此开放交易。
 
+**当前阶段调整（2026-12-07，用户明确）：** 暂停 P4/P5 Trader/Execution 功能验证；只推进 Data 模块完整链路、领域正确性、语义正确性和性能验收。下一阶段以 [Data 模块独立验收计划](validation/design/ctp-data-acceptance.md) 为准，不将上文 P4 下一步作为当前任务。仅使用现有合约定义记录作为必要行情输入，不登录 Trader 前置或启动真实交易。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。

@@ -4884,6 +4884,137 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         raw
     }
 
+    // Benchmark the shared production market path, without SDK callback
+    // copying, queueing, Egress or Core. Inputs are prebuilt; no real sleeps.
+    // This is a correctness-checked microbenchmark, not a live latency SLA.
+    #[test]
+    #[ignore = "release-mode data-path benchmark"]
+    fn benchmark_data_projection_profiles() {
+        use std::{hint::black_box, time::Instant};
+        const FRAMES: usize = 3600;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kinds = ["1-MINUTE", "5-MINUTE", "15-MINUTE", "30-MINUTE", "1-HOUR"]
+            .map(|period| test_bar_type(instrument.id, period));
+        let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
+        for (profile, raw_on, book_on, trade_on, bars_on) in [
+            ("raw", true, false, false, false),
+            ("quote-book-trade", false, true, true, false),
+            ("bars-5-periods", false, false, false, true),
+            ("all-projections", true, true, true, true),
+        ] {
+            for round in 0..4 {
+                let mut market = ActiveMarket::<u64>::new(
+                    instrument.clone(), MarketCalendar::Borrowed(exchange),
+                );
+                let mut desired = Subscriptions::default();
+                desired.set_raw(raw_on).unwrap();
+                desired.set_quotes(book_on).unwrap();
+                desired.set_trades(trade_on).unwrap();
+                if book_on {
+                    desired.set_book(BookChannel::Depth, Some(CTP_BOOK_LEVELS)).unwrap();
+                    desired.set_book(BookChannel::Deltas, Some(CTP_BOOK_LEVELS)).unwrap();
+                }
+                if bars_on {
+                    for kind in kinds {
+                        desired.set_bar(kind, bars::period(kind, instrument.id).unwrap(), true).unwrap();
+                    }
+                }
+                market.configure(desired, 0);
+                let frame = |clock: &str, volume: i32, sequence: u64| {
+                    let mut raw = worker_test_frame("20261008", clock, volume, sequence);
+                    for index in 0..CTP_BOOK_LEVELS {
+                        raw.bids[index] = CtpMarketDataLevel {
+                            price: Some(3100.0 - index as f64),
+                            volume: 10 + (volume % 2),
+                        };
+                        raw.asks[index] = CtpMarketDataLevel {
+                            price: Some(3101.0 + index as f64), volume: 10,
+                        };
+                    }
+                    raw
+                };
+                let inputs: Vec<_> = (0..FRAMES).map(|i| {
+                    let clock = format!("09:{:02}:{:02}", i / 60, i % 60);
+                    frame(&clock, (i + 1) as i32, i as u64 + 2)
+                }).collect();
+                // Start with a valid empty opening-auction baseline.
+                assert!(market.process_frame(frame("08:59:00", 0, 1), |_| Ok(true)).unwrap());
+                let mut counts = [0_usize; 5]; // raw, quote, trade, depth, deltas
+                let mut volume_by_bar = BTreeMap::<BarType, (usize, Decimal)>::new();
+                let mut trade_volume = Decimal::ZERO;
+                let mut sink = |data: Data| -> Result<bool> {
+                    match black_box(data) {
+                        Data::Custom(_) => counts[0] += 1,
+                        Data::Quote(_) => counts[1] += 1,
+                        Data::Trade(tick) => {
+                            counts[2] += 1;
+                            trade_volume += tick.size.as_decimal();
+                        }
+                        Data::BookDepth(_) => counts[3] += 1,
+                        Data::BookDeltas(_) => counts[4] += 1,
+                        Data::Bar(bar) => {
+                            let total = volume_by_bar.entry(bar.bar_type).or_default();
+                            total.0 += 1;
+                            total.1 += bar.volume.as_decimal();
+                            assert_eq!(bar.open, Price::from("3100"));
+                            assert_eq!(bar.close, Price::from("3100"));
+                        }
+                        _ => panic!("unexpected market output"),
+                    }
+                    Ok(true)
+                };
+                let mut samples = Vec::with_capacity(FRAMES);
+                let start = Instant::now();
+                for input in inputs {
+                    let receipt = input.ts_init;
+                    let began = Instant::now();
+                    // Strictly earlier deadline first; equal receipt
+                    // prefix is admitted before close, as in replay.
+                    while let Some(deadline) = market.next_deadline().filter(|d| *d < receipt.as_u64()) {
+                        let deadline = UnixNanos::new(deadline);
+                        assert!(market.close_due(deadline, deadline, &mut sink).unwrap());
+                    }
+                    assert!(market.process_frame(input, &mut sink).unwrap());
+                    assert!(market.close_due(receipt, receipt, &mut sink).unwrap());
+                    samples.push(began.elapsed().as_nanos());
+                }
+                let cutoff = at("10:00:02");
+                while let Some(deadline) = market.next_deadline().filter(|d| *d <= cutoff.as_u64()) {
+                    let deadline = UnixNanos::new(deadline);
+                    assert!(market.close_due(deadline, deadline, &mut sink).unwrap());
+                }
+                let elapsed = start.elapsed();
+                drop(sink);
+                assert!(market.next_deadline().is_none());
+                assert_eq!(counts, [
+                    if raw_on { FRAMES } else { 0 },
+                    if book_on { FRAMES } else { 0 },
+                    if trade_on { FRAMES } else { 0 },
+                    if book_on { FRAMES } else { 0 },
+                    if book_on { FRAMES } else { 0 },
+                ]);
+                assert_eq!(trade_volume, Decimal::from(if trade_on { FRAMES as u64 } else { 0 }));
+                assert_eq!(volume_by_bar.len(), if bars_on { kinds.len() } else { 0 });
+                if bars_on {
+                    for (kind, count) in kinds.into_iter().zip([60, 12, 4, 2, 1]) {
+                        assert_eq!(volume_by_bar.get(&kind), Some(&(count, Decimal::from(FRAMES as u64))));
+                        let d = market.streams.bars.get(&kind).unwrap().1.diagnostics();
+                        assert_eq!(d.published_quantity, FRAMES as u128);
+                        assert_eq!(d.pending_quantity + d.invalidated_quantity + d.late_quantity + d.unallocated_quantity, 0);
+                    }
+                }
+                samples.sort_unstable();
+                let percentile = |p: usize| samples[(samples.len() - 1) * p / 100];
+                // Round zero is warm-up. No machine-specific speed gate.
+                println!("DATA_BENCH profile={profile} round={round} frames={FRAMES} elapsed_ns={} frames_per_sec={:.0} p50_ns={} p95_ns={} p99_ns={} max_ns={} output_counts={counts:?}",
+                    elapsed.as_nanos(), FRAMES as f64 / elapsed.as_secs_f64(),
+                    percentile(50), percentile(95), percentile(99), samples[FRAMES - 1]);
+            }
+        }
+    }
+
     #[test]
     fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() {
         let calendar = test_calendar();
