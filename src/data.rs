@@ -2375,6 +2375,7 @@ mod tests {
             ts_event: previous_time,
             volume: 50,
             turnover: Some(50_000.into()),
+            turnover_conflicted: false,
             phase: Some(ordering),
         };
         let current = CounterSample {
@@ -2382,6 +2383,7 @@ mod tests {
             ts_event: snapshot.timestamp,
             volume: 51,
             turnover: Some(51_500.into()),
+            turnover_conflicted: false,
             phase: Some(matching),
         };
         // Synthetic observations isolate the attribution contract: a short
@@ -6224,7 +6226,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     #[rstest]
     #[case::known_zero(Some(1000), 1, true)]
-    #[case::unknown_amount(None, 1, false)]
+    #[case::unknown_amount(None, 1, true)]
+    #[case::contradicted_amount(Some(1100), 1, false)]
+    #[case::regressed_amount(Some(900), 1, false)]
     #[case::positive_gap(Some(2000), 2, false)]
     fn sparse_zero_interval_can_cover_recess_edges_inside_a_parent(
         #[case] amount: Option<i32>,
@@ -6310,8 +6314,13 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(series[1].1.diagnostics().unallocated_quantity, 0);
     }
 
-    #[test]
-    fn unknown_amount_at_reopen_is_not_recess_coverage_but_can_start_a_new_window() {
+    #[rstest]
+    #[case::missing(None, true)]
+    #[case::conflicting(Some(1100), false)]
+    fn zero_quantity_at_reopen_distinguishes_missing_and_conflicting_amount(
+        #[case] amount: Option<i32>,
+        #[case] parent_publish: bool,
+    ) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -6334,18 +6343,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let cutoff = row("10:01:02", 0, 0, None).received;
         assert_eq!(series[0].1.close(cutoff, &instrument).unwrap().unwrap().volume, Quantity::from(1));
 
-        // The last observed left-phase endpoint is five minutes before
-        // close, and the reopening quantity is unchanged but amount absent.
-        // There is no full recess proof. The 30m parent must be invalidated,
-        // but the fresh 1m window has an observed opening endpoint.
+        // Unchanged quantity directly bridges adjacent continuous phases
+        // if amount is unavailable, but not if it contradicts the counters.
+        // The fresh 1m window retains its independent opening endpoint.
         for frame in [
             row("10:10:00", 1, 100, Some(1000)),
-            row("10:30:00", 1, 100, None),
+            row("10:30:00", 1, 100, amount),
             row("10:30:30", 2, 105, Some(2050)),
         ] {
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
-        assert!(series[1].1.deadline().is_none());
+        assert_eq!(series[1].1.deadline().is_some(), parent_publish);
         let cutoff = row("10:31:02", 0, 0, None).received;
         let minute = series[0].1.close(cutoff, &instrument).unwrap().unwrap();
         assert_eq!(minute.ts_event, row("10:31:00", 0, 0, None).received);
@@ -6354,7 +6362,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(minute.close, Price::from("105"));
         let tail = row("10:44:59", 2, 105, Some(2050));
         ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
-        assert!(series[1].1.close(row("10:45:02", 0, 0, None).received, &instrument).unwrap().is_none());
+        let parent = series[1].1.close(row("10:45:02", 0, 0, None).received, &instrument).unwrap();
+        assert_eq!(parent.map(|bar| (bar.volume, bar.open, bar.close)),
+            parent_publish.then_some((Quantity::from(2), Price::from("100"), Price::from("105"))));
     }
 
     #[rstest]

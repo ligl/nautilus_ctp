@@ -517,10 +517,10 @@ impl BarSeries {
         let previous = self.progress.replace(CoverageProgress {
             end, elapsed, session, timestamp, incomplete,
         });
-        // Exact counter endpoints with known zero quantity AND turnover
-        // establish a no-trade interval independently of its duration.
-        // The producer excludes auction, discontinuity and unknown amount;
-        // require this subscription's own matching admitted endpoint too.
+        // The producer supplies qualified no-trade interval evidence
+        // (known zero amount, or direct adjacent no-auction zero quantity
+        // without an explicit amount conflict). Require this subscription's
+        // own matching admitted endpoint as well.
         let direct_bridge = planned
             && opening_auction.is_none()
             && previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {

@@ -25,6 +25,9 @@ pub(super) struct CounterSample {
     pub ts_event: UnixNanos,
     pub volume: u64,
     pub turnover: Option<Decimal>,
+    // A supplied amount rejected by counter validation is not the
+    // same as an unavailable amount. Retain that endpoint distinction.
+    pub turnover_conflicted: bool,
     pub phase: Option<TradingSession>,
 }
 
@@ -230,6 +233,7 @@ impl MarketObservationState {
         }
 
         let volume = volume as u64;
+        let supplied_turnover = turnover;
         let turnover = turnover.filter(|amount| {
             *amount >= Decimal::ZERO
                 && (volume != 0 || *amount == Decimal::ZERO)
@@ -245,6 +249,7 @@ impl MarketObservationState {
             ts_event: timestamp,
             volume,
             turnover,
+            turnover_conflicted: supplied_turnover.is_some() && turnover.is_none(),
             phase,
         };
         let delta = |previous: CounterSample| {
@@ -329,6 +334,30 @@ mod tests {
         assert!(matches!(advance(6, 4, Some(410)).1, CounterChange::Delta(CounterDelta { quantity: 0, turnover: None, .. })));
         assert!(matches!(advance(7, 5, Some(500)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: None, .. })));
         assert!(matches!(advance(8, 6, Some(600)).1, CounterChange::Delta(CounterDelta { quantity: 1, turnover: Some(amount), .. }) if amount == Decimal::from(100)));
+    }
+
+    #[rstest::rstest]
+    #[case(None, false)]
+    #[case(Some(1000), false)]
+    #[case(Some(1100), true)]
+    #[case(Some(900), true)]
+    #[case(Some(-1), true)]
+    fn missing_and_conflicting_turnover_endpoints_are_distinct(
+        #[case] amount: Option<i32>,
+        #[case] conflicted: bool,
+    ) {
+        let mut state = MarketObservationState::default();
+        state.advance(day(), 1.into(), 1, Some(1000.into()), None);
+        let (current, change) = state.advance(day(), 2.into(), 1, amount.map(Decimal::from), None);
+        let current = current.unwrap();
+        assert_eq!(current.turnover_conflicted, conflicted);
+        assert_eq!(current.turnover, amount.filter(|value| *value == 1000).map(Decimal::from));
+        assert!(matches!(change, CounterChange::Delta(CounterDelta { quantity: 0, .. })));
+        // The rejected endpoint must remain distinguishable from missing
+        // data when it is the previous endpoint of the next interval.
+        let (_, change) = state.advance(day(), 3.into(), 1, None, None);
+        assert!(matches!(change, CounterChange::Delta(CounterDelta { previous, .. })
+            if previous.turnover_conflicted == conflicted));
     }
 
     #[test]

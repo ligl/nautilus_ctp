@@ -37,9 +37,11 @@ pub(super) struct Observation {
 }
 
 /// Same-business-day counter interval. A NoTrade interval is included
-/// only if its turnover difference is also known zero; it may cross planned
-/// recesses between continuous phases via an uninterrupted chain of zero
-/// counter differences. Positive intervals always require direct endpoints.
+/// if its turnover difference is known zero, or for a direct adjacent
+/// continuous-phase recess without an auction, if the quantity is zero
+/// and neither amount endpoint is explicitly contradicted. The off-session
+/// chain still requires known zero quantity and turnover at each link.
+/// Positive intervals always require direct endpoints.
 /// A positive interval may cross adjacent continuous phases only from the
 /// observed left close without an intervening matching auction. Its origin
 /// lets each Bar period decide whether the right interval fits its window.
@@ -377,6 +379,16 @@ impl BarObservations {
             _ => None,
         };
         let plan = self.plan();
+        // Volume is the primary trade-count invariant. For a direct
+        // adjacent no-auction recess, an unavailable amount does not
+        // negate zero volume. A supplied contradicted amount is different.
+        // The existing off-session chain still needs both known zeros.
+        let zero_recess_bridge = direct.is_some_and(|(last, delta)| {
+            plan_zero_recess_bridge(plan, last, session)
+                && delta.quantity == 0
+                && !delta.previous.turnover_conflicted
+                && observed.current.is_some_and(|current| !current.turnover_conflicted)
+        });
         // The verified first auction and direct following cumulative
         // delta cover the opening prefix. Known zero proves no additional
         // fills; positive quantity does NOT identify the matching/continuous
@@ -431,7 +443,7 @@ impl BarObservations {
                     // Within one business day the unchanged trusted
                     // cumulative counters also prove no trades through
                     // a scheduled recess, even if its edges were silent.
-                    (plan.is_some()
+                    zero_recess_bridge || (plan.is_some()
                         && !last.auction
                         && last.session.trading_day == session.trading_day
                         && delta.quantity == 0
@@ -493,7 +505,7 @@ impl BarObservations {
                         && (last.session == session || plan.is_some()))
                     || (matches!(activity, Activity::NoTrade)
                         && delta.quantity == 0
-                        && delta.turnover == Some(Decimal::ZERO)
+                        && (delta.turnover == Some(Decimal::ZERO) || zero_recess_bridge)
                         && (last.session == session || plan.is_some())))
                     && opening_auction.is_none()
                     && !last.auction

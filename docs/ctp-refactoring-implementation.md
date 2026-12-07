@@ -24,6 +24,8 @@
 
 **当前成交投影裁定（2026-12-07，TradeTick 相邻竞价/连续阶段）：** Snapshot-derived TradeTick 采样的是可信正差而非真实逐笔或阶段分割。直接相邻且同业务日的撮合/连续阶段不再受开盘首秒限制；仍要求直接可信计数、有效 LastPrice 和订阅基线。撮合本身的成交额验证、跨休市和跨日保护及所有 Bar 规则不变。见 [§38](validation/design/ctp-bar-publication-refactoring.md#38-tradetick-adjacent-auction-continuous-delta)。
 
+**当前覆盖性裁定（2026-12-07，直接无竞价休市零差）：** 累计量为主计数，成交额缺失并非计数矛盾。保留已提供但被校验拒绝的金额端点标记；同业务日、直接可信零量差、相邻连续阶段且无中间竞价时，若两端无已识别金额矛盾，可证明静默并跨休市覆盖。已拒绝金额不可冒充缺失金额。竞价、跨休市非交易观察链、提前发布及其他窗口规则暂保持。见 [§39](validation/design/ctp-bar-publication-refactoring.md#39-missing-turnover-is-not-a-counter-conflict)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
