@@ -1,24 +1,26 @@
-# 上期所 2026 年交易日历来源
+# SHFE 2026 交易日历来源
 
-2026-12-05 核对。年度文件覆盖 2026-01-01 至 2026-12-31 的交易日期，含 242 个交易日和 235 个有夜盘起始自然日的交易日。品种时段首批覆盖螺纹钢（RB）、热轧卷板（HC）和石油沥青（BU）期货。
+2026-12-07 整理。年度文件覆盖 2026-01-01 至 2026-12-31，含 242 个交易日和 235 个夜盘起始自然日。`schedule.toml` 扩展至数据集列出的 19 个期货品种：`AD, AG, AL, AO, AU, BR, BU, CU, FU, HC, NI, OP, PB, RB, RU, SN, SP, SS, ZN`。
 
-- 年度休市以交易所公布的 2026 年安排为依据。常规交易按周一至周五，节假日和调休周末按交易所公告处理。 [上期所休市安排](https://www.shfe.com.cn/services/calenderandholidays/holiday/)
-- 三个品种共享一套日盘和夜盘时段。日盘和夜盘分别含申报、撮合和连续交易阶段。三个品种的常规夜盘于当日 23:00 结束。 [上期所交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/) · [上期所日盘集合竞价研究](https://www.shfe.com.cn/services/marketresearch/magazine/202408/W020240814416403834724.pdf)
-- 普通夜盘归属之后首个交易日。周五晚可归属下周一，节前取消的夜盘从恢复交易的首个交易日省略，恢复当晚的夜盘写在下一交易日下。
+- 交易日及夜盘归属来自上期所公布的 2026 年休市安排，并与 [Markets Open 2026 假期数据](https://marketsopen.today/data/china-exchange-holidays-2026.json)（`2026.10.22-rc.1`，CC BY 4.0）逐日比对，242 个交易日和夜盘映射完全一致。
+- 上述品种时段以 [Futures Clock 开放数据](https://futuresclock.com/data/trading-hours.json)（`1.9.21`，数据审阅日 2026-12-04）整理；其汇编要求注明来源，许可范围和免责声明见[许可说明](https://futuresclock.com/data/license.txt)。上期所[官方交易时间](https://www.shfe.com.cn/services/calenderandholidays/tradinghours/)列出的集合竞价和连续交易阶段已保留。
+- 集合竞价时段另与三个独立第三方项目交叉核对：[EasyTradingTeam/EasyTrading](https://github.com/EasyTradingTeam/EasyTrading/blob/39fb6e6d9a4b8951b891fe3fdbd0d5ab759f3408/demo_nodejs/lib/Md.js) 和 [akfamily/akquant](https://github.com/akfamily/akquant/blob/414fe8174de51c5c87c44c65f8e5f4989a72d450/src/calendar/schedule.rs) 明确记录日盘 08:55-08:59 报单、08:59-09:00 撮合及有夜盘品种 20:55-20:59 报单、20:59-21:00 撮合；[itfin/Tx](https://github.com/itfin/Tx/blob/c4c80cbf4d97590daa3f56dd12ce05a9b482b2bc/core/ftbase.q) 独立记录竞价前时段及 09:00/21:00 连续交易开始，与上期所官方时段相符。其余交易时段仍按 Futures Clock，并非官方完整合约清单。
+- Futures Clock 的 live-linked 品种清单不等同于 CTP 实时合约查询结果，也不能证明覆盖全部曾上市或当前可挂牌品种。其部分记录的 `scheduleValidFrom` 落在 2026 年内；因未取得相应历史快照，本配置将列出的时段用于全年，年内变更仍需按交易所公告核验。该数据是用户同意的第三方补充，不替代官方公告。
+
+上期所年度休市公告中的夜盘取消日和恢复日：
 
 | 节假日 | 停夜盘自然日 | 恢复日盘 | 公告 |
 | --- | --- | --- | --- |
 | 元旦 | 2025-12-31 | 2026-01-05 | [上期发〔2025〕385 号](https://www.shfe.cn/publicnotice/notice/202512/t20251226_829924.html) |
-| 春节 | 2026-02-13 | 2026-02-24 | [上期发〔2026〕58 号（东方财富转载）](https://finance.eastmoney.com/a/202602093645646434.html) |
+| 春节 | 2026-02-13 | 2026-02-24 | [上期发〔2026〕58 号转载](https://finance.eastmoney.com/a/202602093645646434.html) |
 | 清明节 | 2026-04-03 | 2026-04-07 | [上期发〔2026〕127 号](https://www.shfe.com.cn/publicnotice/notice/202603/t20260331_830986.html) |
-| 劳动节 | 2026-04-30 | 2026-05-06 | [上期发〔2026〕165 号（东方财富转载）](https://finance.eastmoney.com/a/202604273720305216.html) |
+| 劳动节 | 2026-04-30 | 2026-05-06 | [上期发〔2026〕165 号转载](https://finance.eastmoney.com/a/202604273720305216.html) |
 | 端午节 | 2026-06-18 | 2026-06-22 | [上期发〔2026〕238 号](https://www.shfe.com.cn/publicnotice/notice/202606/t20260615_832075.html) |
 | 中秋节 | 2026-09-24 | 2026-09-28 | [上期发〔2026〕327 号](https://www.shfe.com.cn/publicnotice/notice/202609/t20260921_833503.html) |
 | 国庆节 | 2026-09-30 | 2026-10-08 | [上期发〔2026〕327 号](https://www.shfe.com.cn/publicnotice/notice/202609/t20260921_833503.html) |
 
-自动采集、人工补录和校验发布使用同一套维护入口。 [上期所日历维护工具](../../../tools/calendar/README.md)
-
-遇到跨年夜盘，按所属交易日写入下一年度文件。当前完整自然日查询覆盖至 2026-12-30。2026-12-31 的交易日及当日交易日阶段可用 `sessions` 查询，整天的自然日覆盖要等 2027 年上期所交易日和夜盘归属录入后才能判定。
+夜盘归属所属交易日；周五夜盘可归属下周一交易日。节后首个交易日没有前一晚夜盘，恢复交易当晚的夜盘归属下一交易日。跨年夜盘和自然日覆盖仍须结合下一年度日历判断。
+由于尚无 2027 年交易日及夜盘事实，自然日连续覆盖目前只能验证至 2026-12-30；2026-12-31 的交易日和日盘时段仍可查询。
 
 ```bash
 cargo run --locked --bin ctp-calendar -- --root config/calendar check

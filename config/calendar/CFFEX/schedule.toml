@@ -1,0 +1,32 @@
+# Product sessions from Futures Clock open data 1.9.21; see sources.md.
+schema_version = 1
+exchange = "CFFEX"
+timezone = "Asia/Shanghai"
+
+[schedules.INDEX_1500]
+day = [
+    { start = 09:25:00, end = 09:29:00, phase = "auction_ordering" },
+    { start = 09:29:00, end = 09:30:00, phase = "auction_matching" },
+    { start = 09:30:00, end = 11:30:00, phase = "continuous" },
+    { start = 13:00:00, end = 15:00:00, phase = "continuous" },
+]
+
+[schedules.TREASURY_1515]
+day = [
+    { start = 09:25:00, end = 09:29:00, phase = "auction_ordering" },
+    { start = 09:29:00, end = 09:30:00, phase = "auction_matching" },
+    { start = 09:30:00, end = 11:30:00, phase = "continuous" },
+    { start = 13:00:00, end = 15:15:00, phase = "continuous" },
+]
+
+[[assignments]]
+schedule = "INDEX_1500"
+products = ["IC", "IF", "IH", "IM"]
+valid_from = 2026-01-01
+valid_until = 2027-01-01
+
+[[assignments]]
+schedule = "TREASURY_1515"
+products = ["T", "TF", "TL", "TS"]
+valid_from = 2026-01-01
+valid_until = 2027-01-01

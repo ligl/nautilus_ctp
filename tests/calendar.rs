@@ -340,8 +340,38 @@ days = [{date = 1991-04-15, night = 1991-04-13}, {date = 1991-04-16}]
 }
 
 #[test]
+fn ctp_product_ids_allow_internal_hyphens() {
+    let schedule = SCHEDULE.replace(r#"products = ["AU", "AG"]"#, r#"products = ["L-F", "AG"]"#);
+    let root = fixture(&schedule);
+    write(root.path(), "2026.toml", DECEMBER);
+    write(root.path(), "2027.toml", JANUARY);
+
+    let calendar = TradingCalendar::load(root.path()).unwrap();
+    assert_eq!(
+        calendar
+            .exchange(CtpExchange::Shfe)
+            .unwrap()
+            .sessions("L-F", date("2026-12-31"))
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn strict_validation_rejects_invalid_facts() {
     for (bad, expected) in [
+        (
+            SCHEDULE.replace(r#"products = ["AU", "AG"]"#, r#"products = ["-AU", "AG"]"#),
+            "invalid normalized product",
+        ),
+        (
+            SCHEDULE.replace(
+                r#"products = ["AU", "AG"]"#,
+                r#"products = ["AU--X", "AG"]"#,
+            ),
+            "invalid normalized product",
+        ),
         (
             SCHEDULE.replace("day_without_night", "day_with_night"),
             "unknown field",
@@ -603,6 +633,120 @@ fn compiled_queries_match_linear_reference_at_boundaries_and_random_times() {
                     .any(|candidate| std::ptr::eq(phase, candidate))
             );
         }
+    }
+}
+
+#[test]
+fn production_2026_covers_all_six_ctp_exchanges() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/calendar");
+    let calendar = TradingCalendar::load(&root).unwrap();
+    let cases = [
+        (CtpExchange::Shfe, "RB", 8),
+        (CtpExchange::Ine, "SC", 8),
+        (CtpExchange::Dce, "L-F", 8),
+        (CtpExchange::Czce, "UR", 5),
+        (CtpExchange::Cffex, "T", 4),
+        (CtpExchange::Gfex, "SI", 5),
+    ];
+
+    for (venue, product, expected_sessions) in cases {
+        let exchange = calendar.exchange(venue).unwrap();
+        assert_eq!(
+            exchange
+                .trading_days(date("2026-01-01"), date("2026-12-31"))
+                .unwrap()
+                .len(),
+            242,
+            "{venue}"
+        );
+        assert_eq!(
+            exchange
+                .sessions(product, date("2026-10-27"))
+                .unwrap()
+                .len(),
+            expected_sessions,
+            "{venue} {product}"
+        );
+    }
+}
+
+#[test]
+fn production_2026_auction_phases_are_cross_exchange_and_at_boundaries() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/calendar");
+    let calendar = TradingCalendar::load(&root).unwrap();
+    let day_auctions = [
+        (CtpExchange::Shfe, "RB"),
+        (CtpExchange::Ine, "EC"),
+        (CtpExchange::Dce, "JD"),
+        (CtpExchange::Czce, "UR"),
+        (CtpExchange::Gfex, "SI"),
+    ];
+    for (venue, product) in day_auctions {
+        let exchange = calendar.exchange(venue).unwrap();
+        let opening = exchange
+            .session_at(product, ts("2026-10-27T08:55:00+08:00"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            opening.phase,
+            TradingPhase::AuctionOrdering,
+            "{venue} {product}"
+        );
+        assert_eq!(opening.trading_day, date("2026-10-27"));
+        let matching = exchange
+            .session_at(product, ts("2026-10-27T08:59:00+08:00"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matching.phase,
+            TradingPhase::AuctionMatching,
+            "{venue} {product}"
+        );
+        assert_eq!(matching.end, ts("2026-10-27T09:00:00+08:00"));
+    }
+
+    let cffex = calendar.exchange(CtpExchange::Cffex).unwrap();
+    let opening = cffex
+        .session_at("IF", ts("2026-10-27T09:25:00+08:00"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(opening.phase, TradingPhase::AuctionOrdering);
+    assert_eq!(opening.end, ts("2026-10-27T09:29:00+08:00"));
+    let matching = cffex
+        .session_at("IF", ts("2026-10-27T09:29:00+08:00"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(matching.phase, TradingPhase::AuctionMatching);
+    assert_eq!(matching.end, ts("2026-10-27T09:30:00+08:00"));
+
+    let night_auctions = [
+        (CtpExchange::Shfe, "RB"),
+        (CtpExchange::Ine, "SC"),
+        (CtpExchange::Dce, "A"),
+        (CtpExchange::Czce, "CF"),
+    ];
+    for (venue, product) in night_auctions {
+        let exchange = calendar.exchange(venue).unwrap();
+        let opening = exchange
+            .session_at(product, ts("2026-10-26T20:55:00+08:00"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            opening.phase,
+            TradingPhase::AuctionOrdering,
+            "{venue} {product}"
+        );
+        assert_eq!(opening.trading_day, date("2026-10-27"));
+        let matching = exchange
+            .session_at(product, ts("2026-10-26T20:59:00+08:00"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matching.phase,
+            TradingPhase::AuctionMatching,
+            "{venue} {product}"
+        );
+        assert_eq!(matching.end, ts("2026-10-26T21:00:00+08:00"));
     }
 }
 

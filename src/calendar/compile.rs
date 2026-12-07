@@ -221,9 +221,12 @@ fn validate_schedule(schedule: &ScheduleFile) -> Result<BTreeMap<&str, Vec<&Prod
         for product in &rule.products {
             ensure!(
                 !product.is_empty()
-                    && product
-                        .bytes()
-                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()),
+                    && product.bytes().all(|byte| {
+                        byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+                    && !product.starts_with('-')
+                    && !product.ends_with('-')
+                    && !product.contains("--"),
                 "invalid normalized product {product:?}"
             );
             products.entry(product).or_default().push(rule);

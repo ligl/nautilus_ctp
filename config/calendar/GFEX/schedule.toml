@@ -1,0 +1,19 @@
+# Product sessions from Futures Clock open data 1.9.21; see sources.md.
+schema_version = 1
+exchange = "GFEX"
+timezone = "Asia/Shanghai"
+
+[schedules.DAY_ONLY]
+day = [
+    { start = 08:55:00, end = 08:59:00, phase = "auction_ordering" },
+    { start = 08:59:00, end = 09:00:00, phase = "auction_matching" },
+    { start = 09:00:00, end = 10:15:00, phase = "continuous" },
+    { start = 10:30:00, end = 11:30:00, phase = "continuous" },
+    { start = 13:30:00, end = 15:00:00, phase = "continuous" },
+]
+
+[[assignments]]
+schedule = "DAY_ONLY"
+products = ["LC", "PD", "PS", "PT", "SI"]
+valid_from = 2026-01-01
+valid_until = 2027-01-01
