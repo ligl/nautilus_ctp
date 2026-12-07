@@ -122,4 +122,4 @@ TradingPhase 保留独立枚举，不复用 Nautilus MarketStatusAction。固定
 
 ## 实施范围及剩余核验
 
-实现位于 `src/calendar/`，集成测试位于 `tests/calendar.rs`。上层启动时加载 TOML 文件，通过 `CtpDataClientConfig.calendar` 向跨线程的行情任务共享实例。六所完整历史规则、合约限制、与 Nautilus 公共类型及新 Adapter 消费者的衔接、最终 Rust API、性能仍需核验。不审查旧 Calendar 迁移兼容性。动态热更新、累计交易时间双向转换及完整品种索引去重推迟至明确需求或实测收益出现。
+实现位于 `src/calendar/`，集成测试位于 `tests/calendar.rs`。上层启动时加载 TOML 文件，通过必选的 `CtpDataClientConfig.calendar: Arc<TradingCalendar>` 向跨线程的行情任务共享实例；标准行情客户端不允许以缺失日历代替交易阶段知识。六所完整历史规则、合约限制、与 Nautilus 公共类型及新 Adapter 消费者的衔接、最终 Rust API、性能仍需核验。不审查旧 Calendar 迁移兼容性。动态热更新、累计交易时间双向转换及完整品种索引去重推迟至明确需求或实测收益出现。

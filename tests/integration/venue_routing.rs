@@ -1,6 +1,6 @@
 //! Exchange identity through the public Nautilus factory interfaces.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use nautilus_common::{
     cache::{Cache, CacheView},
@@ -9,6 +9,7 @@ use nautilus_common::{
     factories::{DataClientFactory, ExecutionClientFactory},
 };
 use nautilus_ctp::{
+    calendar::TradingCalendar,
     common::enums::CtpExchange,
     config::{
         CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig,
@@ -18,6 +19,22 @@ use nautilus_ctp::{
 use nautilus_live::node::LiveNode;
 use nautilus_model::identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue};
 use rstest::rstest;
+
+// Synthetic routing-only fixture. DCE rules here are not production data.
+fn routing_calendar() -> Arc<TradingCalendar> {
+    let root = tempfile::tempdir().unwrap();
+    let schedule = include_str!("../../test_data/trading-calendar/SHFE/schedule.toml");
+    let year = include_str!("../../test_data/trading-calendar/SHFE/2026.toml");
+    for venue in ["SHFE", "DCE"] {
+        let directory = root.path().join(venue);
+        std::fs::create_dir(&directory).unwrap();
+        let schedule = schedule.replace("SHFE", venue);
+        let schedule = if venue == "DCE" { schedule.replace("\"RB\", \"HC\", \"BU\"", "\"M\"") } else { schedule };
+        std::fs::write(directory.join("schedule.toml"), schedule).unwrap();
+        std::fs::write(directory.join("2026.toml"), year.replace("SHFE", venue)).unwrap();
+    }
+    Arc::new(TradingCalendar::load(root.path()).unwrap())
+}
 
 fn data_config(instrument: &str) -> CtpDataClientConfig {
     CtpDataClientConfig {
@@ -35,7 +52,7 @@ fn data_config(instrument: &str) -> CtpDataClientConfig {
         instrument_query: None,
         instrument_ids: vec![instrument.parse::<InstrumentId>().unwrap()],
         connect_timeout: Duration::from_secs(1),
-        calendar: None,
+        calendar: routing_calendar(),
     }
 }
 

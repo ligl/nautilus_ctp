@@ -115,6 +115,12 @@ pub struct ExchangeCalendar {
 }
 
 impl ExchangeCalendar {
+    /// Whether this calendar defines the normalized product code.
+    #[must_use]
+    pub fn contains_product(&self, product: &str) -> bool {
+        self.product_lookup.contains_key(product)
+    }
+
     /// Timezone used to compile the exchange's civil-time schedule.
     #[must_use]
     pub fn timezone(&self) -> &str {

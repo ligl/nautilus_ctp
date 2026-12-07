@@ -4,6 +4,8 @@
 
 **当前覆盖性裁定（2026-12-07）：** [P4.3 后续 MD 源时间设计](validation/design/ctp-bar-publication-refactoring.md#27-source-freshness-and-transport-status-separation) 取代本文件历史阶段中保留 5s Source Freshness 门槛、逐合约 ctp-md-data / ctp-md-calendar Socket 状态的旧决定。保留历史研究证据，不把旧候选契约当作当前实现。HistoricalTest 仅保留原生实时 Bar 订阅禁入，不影响公共投影；实际消费者的时效性与执行风险契约独立。
 
+**当前覆盖性裁定（2026-12-07，交易日历）：** Trading Calendar 为标准行情客户端的必选依赖，Live 与 Replay 的公共观察必须识别交易阶段，删除无日历兼容路径及 MAX_TRADE_SNAPSHOT_GAP。缺失交易所/品种拒绝配置或连接，Live 验证当前自然日，HistoricalTest/Replay 验证源时间。历史章节中无日历兼容及 TradeTick 60s 限制均已被取代；不改 Bar 独立覆盖、收线预算与旧合成测试专用 fixture。见 [§28](validation/design/ctp-bar-publication-refactoring.md#28-mandatory-trading-calendar-and-trade-projection)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
@@ -184,7 +186,7 @@ CTP DepthMarketData 是合约市场状态快照，不是逐笔成交。累计 Vo
 |---|---|---|
 | InstrumentID / ExchangeID | 柜台合约身份 | 同原生订阅唯一映射及已验证定义；空 ExchangeID 仅在唯一映射时补足；未知/冲突不得猜测 |
 | ActionDay / UpdateTime / UpdateMillisec | 原始时间标签 | 按已验收前置/交易所口径解释为上海市场绝对时间；毫秒范围 0..999，夜盘、节前、跨日反例必须验证；禁止直接用 TradingDay 代替自然日 |
-| TradingDay | 柜台报告的业务日标签 | 严格解析；与已知日历冲突时拒绝成交计量归属，未知覆盖与已知休市不同；无日历下仍可保留源标签 |
+| TradingDay | 柜台报告的业务日标签 | 严格解析；与已知日历冲突时拒绝成交计量归属，未知覆盖与已知休市不同；原始 SDK 采集可独立保留源标签，标准行情客户端必须配置日历 |
 | Volume | 累计计数（实际单位须核实） | 非负整数量，验证一侧计数与日重置口径；不得将缺失/回退转为 0 |
 | Turnover | 累计成交额 | Decimal，按产品/柜台核实单位、乘数、精度、累计舍入及重置；不可用时数量事实不因此消失 |
 | LastPrice | 最新成交价格观察 | 合约价格网格及有效域；不表示快照发生了一笔成交，不表示增量内每笔价格 |
@@ -266,7 +268,7 @@ CounterState::Interrupted 必须有可信旧端点；无端点时保持 Empty，
 
 锁定版 [TradeTick](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/data/trade.rs#L33-L93) 表达价格、正成交量、venue trade ID 和成交事件时间。CTP 原始 MD 不提供完整逐笔价格、时间、方向及成交身份。Betfair 按价格累计量差与 CTP 全合约累计量差不同，不能照搬价格分配。
 
-保留快照兼容 TradeTick 能力的设计方向，但禁止将其称为真实逐笔成交。候选普通连续交易投影为：已验证正的累计增量且当前 LastPrice 有效、归属区间满足已验收连续性/阶段契约、消费订阅在整个认领区间有效时，构造 size=ΔV、price=LastPrice、aggressor=NoAggressor、ts_event=观察时间、ts_init=接收时间（或明确的构造时间契约）、synthetic TradeId。不同价格的成交合并在 LastPrice 是有损映射，并非价格证明；Turnover 差可提供一致性或反证，但即便 ΔTurnover=ΔV×LastPrice×multiplier，仍可能存在均值相同的异价成交。不能因此认定真实单笔。真实集合竞价同价归属需已知交易阶段及柜台证据；具体 §6 冻结。跨未知阶段、断线、回退、未覆盖期间不将累计量强行归属于新价格或新窗口。无日历与已知日历冲突的政策必须显式区分；普通兼容模式是否允许无日历取决于验收范围，严格 Bar 不允许未知覆盖。
+保留快照兼容 TradeTick 能力的设计方向，但禁止将其称为真实逐笔成交。候选普通连续交易投影为：已验证正的累计增量且当前 LastPrice 有效、归属区间满足已验收连续性/阶段契约、消费订阅在整个认领区间有效时，构造 size=ΔV、price=LastPrice、aggressor=NoAggressor、ts_event=观察时间、ts_init=接收时间（或明确的构造时间契约）、synthetic TradeId。不同价格的成交合并在 LastPrice 是有损映射，并非价格证明；Turnover 差可提供一致性或反证，但即便 ΔTurnover=ΔV×LastPrice×multiplier，仍可能存在均值相同的异价成交。不能因此认定真实单笔。真实集合竞价同价归属需已知交易阶段及柜台证据；具体 §6 冻结。跨未知阶段、断线、回退、未覆盖期间不将累计量强行归属于新价格或新窗口。标准行情客户端禁止无日历兼容模式；未知覆盖、已知休市与日历冲突必须区分，TradeTick 不能认领未知阶段，Bar 必须遵守独立覆盖契约。
 
 synthetic TradeId 应确定性区分同时间不同正增量，且同一已认领端点重放不产生新 ID；候选身份为已验证交易日+累计量终点，在 InstrumentId 作用域内唯一；若 Core 或存储要求更宽作用域、字段长度限制、重置例外，验证后再冻结编码。禁止依赖每次新 UUID、接收时刻或重连代次冒充原始成交身份。订阅中途开始时不发布开始之前累计变化；公共基线保留，投影可在新订阅首个观察之后认领，不得重置其他消费者。合法兼容投影不得补发负量、零量、基线累计量或无价格的量。观察结果失效或输出队列不可确认时不得继续声称连续投影。
 
@@ -303,7 +305,7 @@ Bar 不再维护另一套原始 Volume/Turnover 基线。它消费已规范化�
 | M07 | Quote 持续订阅，Trade/Bar 快速启停与重复订阅 | 公共计量不重置，不回认订阅前量；原生订阅数量、投影初始化及实例正确 |
 | M08 | 合法单边、双空、双侧恢复、正量 sentinel、乱序档位 | 不凭空补侧，Book 清除正确；验证 Quote/Cache MID、stop、估值与仿真消费者，失败则保留能力门禁 |
 | M09 | 5手跨不同价格与5手合并 Last，另同均值的异价组合 | 独立逐价真实分布与兼容投影区别明确；不能用等额证明逐笔；实际匹配差异可解释 |
-| M10 | 无日历、未知覆盖、已知休市、竞价及业务日冲突 | 不混同状态；不能静默归属不明增量；Bar 需已证明阶段覆盖 |
+| M10 | 缺失日历、未知覆盖、已知休市、竞价及业务日冲突 | 缺失日历拒绝配置；不能静默归属不明增量；Bar 需已证明阶段覆盖 |
 | M11 | 仅 Raw、仅 Quote、仅 Trade、仅 Bar、混合订阅；回调队列溢出 | 同一基础事实语义、对应能力失效、无过期事件继续发布；Raw 时间来源明确 |
 | M12 | 同帧 Quote/Book/Trade、派生 quote、快照/增量、输出失败 | Core 实际消费顺序、去重、差分还原及断流重建可验证 |
 | M13 | 启动及重连后只有 LastPrice 无成交增量；已有旧 LAST | 原始 Last 可读；不虚构成交；Core Cache/Risk/Portfolio/触发行为及限制有证据 |

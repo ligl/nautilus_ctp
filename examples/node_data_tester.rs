@@ -519,9 +519,9 @@ mod native {
             (None, None) => None,
             _ => anyhow::bail!("Set both CTP_APP_ID and CTP_AUTH_CODE"),
         };
-        let calendar = env::var_os("CTP_CALENDAR_DIR")
-            .map(|directory| TradingCalendar::load(Path::new(&directory)).map(Arc::new))
-            .transpose()?;
+        let calendar_dir = env::var_os("CTP_CALENDAR_DIR")
+            .unwrap_or_else(|| "config/calendar".into());
+        let calendar = Arc::new(TradingCalendar::load(Path::new(&calendar_dir))?);
         let production_mode = setting("CTP_PRODUCTION_MODE")?.parse()?;
         let credentials = CtpCredentials {
             broker_id: setting("CTP_BROKER_ID")?,

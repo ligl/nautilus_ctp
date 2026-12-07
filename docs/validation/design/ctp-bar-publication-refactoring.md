@@ -617,3 +617,45 @@ subscription boundaries and Bar tests remain. HistoricalTest Bar
 admission rejection is tested with a configured calendar. Local
 compilation and the fixed 50-row native replay must be repeated;
 the previous P4.3 result is not new-commit evidence.
+
+## 28. Mandatory trading calendar and trade projection
+
+User reported ede7fce cargo test --locked and the fixed native Bar oracle
+(default 50/50, hybrid 50/50, zero 40/50) passing. Those are prior-commit
+results, not acceptance of this refactor.
+
+TradingCalendar is mandatory for the standard CTP DataClient. A missing
+exchange is rejected at client construction. After actual FuturesContract
+metadata is available, require its normalized underlying product, not an
+inferred wire-symbol prefix. Live connection also validates current local
+civil-date coverage. HistoricalTest checks source-time coverage, not current
+wall time; Replay validates configured exchange/product and shares the
+source-time observation contract. Unknown dates/products never imply a
+continuous trading phase. Known closed time remains a distinct result.
+Quote/book projections retain their independent field validity; raw SDK
+capture tools remain independent. No calendar data is invented for unsupported
+production products. Current production calendar covers SHFE RB/HC/BU.
+
+ActiveMarket has a nonoptional borrowed/shared MarketCalendar from construction;
+Replay reset preserves the calendar. Production MarketObservationState::observe
+takes an exchange calendar and product. The old isolated no-calendar synthetic
+Bar fixture is cfg(test) only and does not exercise the live/replay API.
+Remove MAX_TRADE_SNAPSHOT_GAP and calendar_configured. Same-phase ordered
+CounterChange::Delta positive increments with a valid LastPrice are sampled
+irrespective of silence duration. Real interruptions, invalid counters, day
+changes, unknown/nontrading phases and cross-phase attribution guards remain.
+Auction direct increments in the same matching or adjacent ordering/cancel phase
+retain existing amount and phase checks, without an arbitrary 60s gate. No
+claim of individual fill reconstruction. The shared auction candidate may
+affect Bar opening recognition; other Bar allocation/coverage/deadline rules,
+MAX_SNAPSHOT_GAP and 2000/2000ms defaults are unchanged.
+
+Public calendar configuration is breaking: use Arc<TradingCalendar>, not
+Option. node_data_tester defaults to config/calendar with explicit override.
+The cross-venue routing unit fixture is synthetic and never used in production.
+Tests cover missing exchange, actual live connect refusal for unknown product
+and uncovered current date before native connection, replay constructor product
+refusal, runtime uncovered source date, long same-phase increments and reconnect,
+long auction ordering vs off-phase and invalid amount. Re-run all root tests,
+examples and native 50-row replay; native environment verification and new
+low-activity market samples remain outstanding.

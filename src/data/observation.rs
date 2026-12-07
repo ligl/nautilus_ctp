@@ -107,7 +107,68 @@ impl MarketObservationState {
         &mut self,
         snapshot: &TimedSnapshot<'_>,
         instrument: &FuturesContract,
-        calendar: Option<(&ExchangeCalendar, &str)>,
+        (calendar, product): (&ExchangeCalendar, &str),
+    ) -> Result<Option<CounterObservation>> {
+        let timestamp = snapshot.timestamp;
+        self.observe_with_phase(snapshot, instrument, |state, day| {
+            // Calendar stays half-open. An exact closing snapshot
+            // can belong to the known phase on its left, without
+            // asserting anything about coverage on its right.
+            let left_close = || -> Result<Option<&TradingSession>> {
+                let Some(before) = timestamp.as_u64().checked_sub(1) else {
+                    return Ok(None);
+                };
+                Ok(calendar.session_at(product, before.into())?
+                    .filter(|phase| phase.is_continuous() && phase.end == timestamp))
+            };
+            let phase = match calendar.session_at(product, timestamp) {
+                Ok(Some(phase)) => Some(phase),
+                Ok(None) => left_close()?,
+                Err(CalendarQueryError::OutOfCoverage) => {
+                    // The unknown-right exception requires an already
+                    // anchored endpoint in precisely that known phase.
+                    // It must not create a new baseline or bridge a gap.
+                    let close = left_close()?;
+                    match (close, state.counter) {
+                        (Some(phase), CounterState::Anchored(previous))
+                            if previous.phase == Some(*phase)
+                                && previous.trading_day == day
+                                && phase.trading_day == day
+                                && previous.ts_event >= phase.start
+                                && previous.ts_event <= phase.end =>
+                        {
+                            Some(phase)
+                        }
+                        _ => return Err(CalendarQueryError::OutOfCoverage.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                phase.is_none_or(|phase| phase.trading_day == day),
+                "CTP TradingDay {day} conflicts with calendar business day {} at {}",
+                phase.expect("conflicting phase exists").trading_day, snapshot.local
+            );
+            Ok(phase.copied())
+        })
+    }
+
+    // Isolated synthetic legacy Bar fixtures only; no native or replay caller
+    // can invoke an observation without an exchange calendar.
+    #[cfg(test)]
+    pub(super) fn observe_legacy_fixture(
+        &mut self,
+        snapshot: &TimedSnapshot<'_>,
+        instrument: &FuturesContract,
+    ) -> Result<Option<CounterObservation>> {
+        self.observe_with_phase(snapshot, instrument, |_, _| Ok(None))
+    }
+
+    fn observe_with_phase(
+        &mut self,
+        snapshot: &TimedSnapshot<'_>,
+        instrument: &FuturesContract,
+        resolve: impl FnOnce(&Self, Date) -> Result<Option<TradingSession>>,
     ) -> Result<Option<CounterObservation>> {
         let timestamp = snapshot.timestamp;
         if timestamp < instrument.activation_ns || timestamp > instrument.expiration_ns {
@@ -121,50 +182,7 @@ impl MarketObservationState {
                 "invalid CTP TradingDay"
             );
             let day = Date::strptime("%Y%m%d", &row.trading_day).context("invalid CTP TradingDay")?;
-            let phase = match calendar {
-                Some((calendar, product)) => {
-                    // Calendar stays half-open. An exact closing snapshot
-                    // can belong to the known phase on its left, without
-                    // asserting anything about coverage on its right.
-                    let left_close = || -> Result<Option<&TradingSession>> {
-                        let Some(before) = timestamp.as_u64().checked_sub(1) else {
-                            return Ok(None);
-                        };
-                        Ok(calendar.session_at(product, before.into())?
-                            .filter(|phase| phase.is_continuous() && phase.end == timestamp))
-                    };
-                    let phase = match calendar.session_at(product, timestamp) {
-                        Ok(Some(phase)) => Some(phase),
-                        Ok(None) => left_close()?,
-                        Err(CalendarQueryError::OutOfCoverage) => {
-                            // The unknown-right exception requires an already
-                            // anchored endpoint in precisely that known phase.
-                            // It must not create a new baseline or bridge a gap.
-                            let close = left_close()?;
-                            match (close, self.counter) {
-                                (Some(phase), CounterState::Anchored(previous))
-                                    if previous.phase == Some(*phase)
-                                        && previous.trading_day == day
-                                        && phase.trading_day == day
-                                        && previous.ts_event >= phase.start
-                                        && previous.ts_event <= phase.end =>
-                                {
-                                    Some(phase)
-                                }
-                                _ => return Err(CalendarQueryError::OutOfCoverage.into()),
-                            }
-                        }
-                        Err(error) => return Err(error.into()),
-                    };
-                    ensure!(
-                        phase.is_none_or(|phase| phase.trading_day == day),
-                        "CTP TradingDay {day} conflicts with calendar business day {} at {}",
-                        phase.expect("conflicting phase exists").trading_day, snapshot.local
-                    );
-                    phase.copied()
-                }
-                None => None,
-            };
+            let phase = resolve(self, day)?;
             Ok((day, phase))
         })();
         let (day, phase) = match domain {

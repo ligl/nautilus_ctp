@@ -317,13 +317,13 @@ impl CtpDataClient {
             std::collections::HashSet::with_capacity(config.instrument_ids.len());
         for id in &config.instrument_ids {
             let exchange = CtpExchange::try_from(id.venue)?;
-            if let Some(calendar) = config.calendar.as_ref().and_then(|calendar| calendar.exchange(exchange)) {
-                ensure!(
-                    calendar.timezone() == "Asia/Shanghai",
-                    "CTP calendar for {exchange} must use Asia/Shanghai, got {}",
-                    calendar.timezone()
-                );
-            }
+            let calendar = config.calendar.exchange(exchange)
+                .with_context(|| format!("CTP calendar has no {exchange} data for {id}"))?;
+            ensure!(
+                calendar.timezone() == "Asia/Shanghai",
+                "CTP calendar for {exchange} must use Asia/Shanghai, got {}",
+                calendar.timezone()
+            );
             let symbol = id.symbol.as_str();
             ensure!(
                 !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()),
@@ -494,17 +494,6 @@ impl CtpDataClient {
     }
 
     fn set_trade_subscription(&self, ids: &[InstrumentId], subscribe: bool) -> Result<()> {
-        // No calendar is an explicit compatibility mode. A supplied calendar
-        // with no corresponding exchange is unknown coverage, not that mode.
-        if subscribe && let Some(calendar) = &self.config.calendar {
-            for id in ids {
-                let exchange = CtpExchange::try_from(id.venue)?;
-                ensure!(
-                    calendar.exchange(exchange).is_some(),
-                    "CTP trade calendar has no {exchange} data for {id}"
-                );
-            }
-        }
         self.change_subscriptions(ids, |requests| requests.set_trades(subscribe))
     }
 
@@ -531,13 +520,8 @@ impl CtpDataClient {
     fn require_exchange_calendar(&self, id: InstrumentId, period: BarPeriod) -> Result<()> {
         ensure!(self.config.market_data_mode == CtpMarketDataMode::Live,
             "CTP live bar subscriptions require live market data mode");
-        let calendar = self
-            .config
-            .calendar
-            .as_ref()
-            .context("CTP bar subscriptions require a configured trading calendar")?;
         let exchange = CtpExchange::try_from(id.venue)?;
-        let calendar = calendar
+        let calendar = self.config.calendar
             .exchange(exchange)
             .with_context(|| format!("CTP bar calendar has no {exchange} data"))?;
         let instrument = self
@@ -567,6 +551,13 @@ impl CtpDataClient {
         commands.send(Some(requests))?;
         Ok(())
     }
+}
+
+fn require_market_product(instrument: &FuturesContract, calendar: &ExchangeCalendar) -> Result<()> {
+    let product = instrument.underlying.as_str().to_ascii_uppercase();
+    ensure!(calendar.contains_product(&product),
+        "CTP calendar has no product {product} for {}", instrument.id);
+    Ok(())
 }
 
 fn require_bar_calendar(
@@ -650,6 +641,24 @@ impl DataClient for CtpDataClient {
 
         self.native_slot.ensure_idle()?;
         let (mut definitions, missing) = self.load_definitions().await?;
+        // Use the actual instrument definition rather than guessing a product
+        // from the wire symbol. Historical test coverage is checked at source
+        // time; a live client must have coverage of the current natural day.
+        let live_date = if self.config.market_data_mode == CtpMarketDataMode::Live {
+            let now = self.clock.borrow().timestamp_ns();
+            let now = jiff::Timestamp::from_nanosecond(i128::from(now.as_u64()))?;
+            Some(get_timezone("Asia/Shanghai")?.to_datetime(now).date())
+        } else { None };
+        for instrument in definitions.values() {
+            let exchange = CtpExchange::try_from(instrument.id.venue)?;
+            let calendar = self.config.calendar.exchange(exchange).context("Missing CTP exchange calendar")?;
+            require_market_product(instrument, calendar)?;
+            if let Some(date) = live_date {
+                let product = instrument.underlying.as_str().to_ascii_uppercase();
+                calendar.validate_coverage(&product, date, date)
+                    .with_context(|| format!("CTP calendar does not cover {} on {date}", instrument.id))?;
+            }
+        }
         let sender = get_data_event_sender();
         let session = MdSession::connect(
             &self.config.front,
@@ -794,6 +803,7 @@ impl DataClient for CtpDataClient {
 // monotonic Instant; a historical driver can use a deterministic event ordinal.
 // Native workers borrow their configured calendar. Replay clients own a
 // shared calendar because DataEngine registers 'static clients.
+#[derive(Clone)]
 enum MarketCalendar<'a> {
     Borrowed(&'a ExchangeCalendar),
     Shared(Arc<crate::calendar::TradingCalendar>, CtpExchange),
@@ -810,7 +820,7 @@ impl MarketCalendar<'_> {
 }
 
 struct ActiveMarket<'a, Admission = std::time::Instant> {
-    calendar: Option<MarketCalendar<'a>>,
+    calendar: MarketCalendar<'a>,
     bar_close_policy: bars::CtpBarClosePolicy,
     instrument: FuturesContract,
     product: String,
@@ -826,12 +836,12 @@ struct ActiveMarket<'a, Admission = std::time::Instant> {
 impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
     fn new(
         instrument: FuturesContract,
-        calendar: Option<&'a ExchangeCalendar>,
+        calendar: MarketCalendar<'a>,
     ) -> Self {
         let product = instrument.underlying.as_str().to_ascii_uppercase();
         let raw_type = CtpTick::data_type(instrument.id);
         Self {
-            calendar: calendar.map(MarketCalendar::Borrowed),
+            calendar,
             bar_close_policy: bars::CtpBarClosePolicy::default(),
             instrument,
             product,
@@ -950,15 +960,15 @@ async fn run_md(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let mut backoff = front_backoff()?;
-    let calendar = config.calendar.as_deref();
+    let calendar = &config.calendar;
     let client_id = status.client_id();
     let mut markets = BTreeMap::new();
     for instrument in definitions.into_values() {
         let exchange = CtpExchange::try_from(instrument.id.venue)?;
-        let exchange_calendar = calendar.and_then(|calendar| calendar.exchange(exchange));
+        let exchange_calendar = calendar.exchange(exchange).context("Missing CTP exchange calendar")?;
         markets.insert(
             instrument.id.symbol.to_string(),
-            ActiveMarket::new(instrument, exchange_calendar),
+            ActiveMarket::new(instrument, MarketCalendar::Borrowed(exchange_calendar)),
         );
     }
     tokio::pin!(shutdown);
@@ -1223,13 +1233,18 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
             book_deltas,
         } = &mut self.streams;
         // Maintain the counter even when the only consumer is Raw or Quote.
-        let calendar = self.calendar.as_ref().map(MarketCalendar::get);
-        let calendar_context = calendar.map(|calendar| (calendar, self.product.as_str()));
+        let calendar = self.calendar.get();
+        let calendar_context = (calendar, self.product.as_str());
         let observed = match self.observation.observe(&snapshot, instrument, calendar_context) {
-            Ok(observed) => observed,
+            Ok(observed) => {
+                if bars.is_empty() {
+                    self.calendar_error = None;
+                }
+                observed
+            }
             Err(error) => {
                 let message = format!("{error:#}");
-                if !bars.is_empty() && self.calendar_error.as_ref() != Some(&message) {
+                if (!bars.is_empty() || admitted(self.desired.trade_ticks)) && self.calendar_error.as_ref() != Some(&message) {
                     log::warn!("Skipped CTP counter for {}: {message}", instrument.id);
                     self.calendar_error = Some(message);
                 } else {
@@ -1310,7 +1325,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         if admitted(self.desired.trade_ticks) {
             let tick = match observed {
                 Some(observed) => trade_ticks.consume(
-                    &snapshot, observed, auction, instrument, self.calendar.is_some(),
+                    &snapshot, observed, auction, instrument,
                 ),
                 None => Ok(None),
             };
@@ -1324,7 +1339,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                 Err(error) => log::debug!("Skipped invalid CTP trade tick: {error:#}"),
             }
         }
-        if !bars.is_empty() && let (Some(calendar), Some(observed)) = (calendar, observed) {
+        if !bars.is_empty() && let Some(observed) = observed {
             let product = self.product.as_str();
             match bar_observations.consume(&snapshot, observed, auction, instrument, calendar, product) {
                 Ok(observation) => {
@@ -1610,7 +1625,7 @@ mod tests {
             instrument_ids: vec![id],
             connect_timeout: Duration::from_secs(1),
             market_data_mode: CtpMarketDataMode::Live,
-            calendar: None,
+            calendar: Arc::new(TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap()),
         };
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let client = CtpDataClient::new(
@@ -1640,6 +1655,59 @@ mod tests {
         .unwrap();
         let error = client.load_definitions().await.unwrap_err();
         assert!(error.to_string().contains("instrument definitions require a Trader query connection"));
+    }
+
+    #[test]
+    fn market_calendar_requires_the_actual_instrument_product() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        assert!(require_market_product(&instrument(), exchange).is_ok());
+        assert!(require_market_product(&shfe_test_instrument("ag2701"), exchange).is_err());
+    }
+
+    #[tokio::test]
+    async fn live_client_rejects_unknown_product_and_uncovered_date_before_native_connect() {
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+
+        for (symbol, day, expected) in [
+            ("ag2701", "20261008", "no product AG"),
+            ("rb2701", "20261130", "does not cover"),
+        ] {
+            let instrument = shfe_test_instrument(symbol);
+            let id = instrument.id;
+            let host = Rc::new(RefCell::new(Cache::default()));
+            host.borrow_mut().add_instrument(instrument.into()).unwrap();
+            let mut clock = VirtualClock::new();
+            clock.advance_time(trade_snapshot(day, day, "09:00:00", 0, 3100).received, true);
+            let config = CtpDataClientConfig {
+                front: crate::config::CtpFrontConfig {
+                    library: "unused".into(),
+                    address: "tcp://127.0.0.1:1".into(),
+                    production_mode: false,
+                },
+                credentials: crate::config::CtpCredentials {
+                    broker_id: "test".into(), user_id: "test".into(), password: "test".into(),
+                },
+                instrument_query: None,
+                instrument_ids: vec![id],
+                connect_timeout: Duration::from_secs(1),
+                market_data_mode: CtpMarketDataMode::Live,
+                calendar: Arc::new(test_calendar()),
+            };
+            let mut client = CtpDataClient::new(ClientId::from("CTP"), CacheView::new(host), config,
+                Rc::new(RefCell::new(clock))).unwrap();
+            let error = client.connect().await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(!client.is_connected());
+        }
+    }
+
+    #[test]
+    fn replay_client_rejects_unknown_product_at_construction() {
+        let clock = Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new()));
+        let result = replay::CtpReplayDataClient::new(ClientId::from("CTP"),
+            vec![shfe_test_instrument("ag2701")], Arc::new(test_calendar()), clock);
+        assert!(result.err().unwrap().to_string().contains("no product AG"));
     }
 
     #[test]
@@ -1915,7 +1983,7 @@ mod tests {
             if !self.observation.accept_time(snapshot.timestamp, snapshot.raw.received) {
                 return Ok(None);
             }
-            let context = Some((calendar, product));
+            let context = (calendar, product);
             let Some(observed) = self.observation.observe(snapshot, instrument, context)? else {
                 return Ok(None);
             };
@@ -1934,7 +2002,7 @@ mod tests {
             let located = sessions::locate_legacy_fixture(
                 snapshot.local, snapshot.timestamp.as_u64(), &snapshot.raw.trading_day,
             )?;
-            let Some(observed) = self.observation.observe(snapshot, instrument, None)? else {
+            let Some(observed) = self.observation.observe_legacy_fixture(snapshot, instrument)? else {
                 return Ok(None);
             };
             Ok(located.and_then(|(session, auction)| {
@@ -1959,7 +2027,7 @@ mod tests {
             &mut self,
             snapshot: &TimedSnapshot<'_>,
             instrument: &FuturesContract,
-            calendar: Option<(&ExchangeCalendar, &str)>,
+            calendar: (&ExchangeCalendar, &str),
         ) -> Result<Option<nautilus_model::data::TradeTick>> {
             if !self.observation.accept_time(snapshot.timestamp, snapshot.raw.received) {
                 return Ok(None);
@@ -1967,7 +2035,7 @@ mod tests {
             match self.observation.observe(snapshot, instrument, calendar)? {
                 Some(observed) => self.projection.consume(
                     snapshot, observed, auction_trade(snapshot, observed, instrument, calendar),
-                    instrument, calendar.is_some(),
+                    instrument,
                 ),
                 None => Ok(None),
             }
@@ -1978,6 +2046,8 @@ mod tests {
     fn trade_ticks_publish_only_observed_forward_volume_with_snapshot_time() {
         use nautilus_model::enums::AggressorSide;
 
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
         let mut stream = TestTradeTicks::default();
         let mut ingest = |clock, millis, volume, price, reconnect| {
@@ -1989,7 +2059,7 @@ mod tests {
                 stream.request_rebase();
             }
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-            stream.ingest(&snapshot, &instrument, None).unwrap()
+            stream.ingest(&snapshot, &instrument, (exchange, "RB")).unwrap()
         };
 
         assert!(ingest("09:00:58", 500, 100, 3079, false).is_none());
@@ -2014,13 +2084,20 @@ mod tests {
         assert!(ingest("09:01:03", 0, 121, 3081, false).is_none());
         let recovered = ingest("09:01:04", 0, 123, 3082, false).unwrap();
         assert_eq!(recovered.size.as_decimal(), Decimal::from(2));
-        assert!(ingest("09:02:05", 0, 140, 3083, false).is_none());
+        let sparse = ingest("09:02:05", 0, 140, 3083, false).unwrap();
+        assert_eq!(sparse.size, Quantity::from(17));
+        assert_eq!(sparse.price, Price::from("3083"));
+        assert!(ingest("09:04:05", 0, 140, 3083, false).is_none());
+        assert!(ingest("09:06:05", 0, 150, 3084, true).is_none());
+        assert_eq!(ingest("09:08:05", 0, 151, 3085, false).unwrap().size, Quantity::from(1));
     }
 
     #[test]
     fn trade_subscription_does_not_reset_the_market_counter() {
         use observation::{CounterChange, CounterDelta};
 
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
         let mut state = MarketObservationState::default();
         let mut projection = TradeTicks::default();
@@ -2028,12 +2105,12 @@ mod tests {
             let row = trade_snapshot("20261008", "20261008", &format!("09:00:{second:02}"), volume, 3079);
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             assert!(state.accept_time(snapshot.timestamp, row.received));
-            let observed = state.observe(&snapshot, &instrument, None).unwrap().unwrap();
+            let observed = state.observe(&snapshot, &instrument, (exchange, "RB")).unwrap().unwrap();
             if second == 3 {
                 assert!(matches!(observed.change, CounterChange::Delta(CounterDelta { quantity: 3, .. })));
             }
             if subscribed {
-                let result = projection.consume(&snapshot, observed, None, &instrument, false).unwrap();
+                let result = projection.consume(&snapshot, observed, None, &instrument).unwrap();
                 assert_eq!(result.map(|tick| tick.size), (second == 4).then_some(Quantity::from(4)));
             }
         }
@@ -2041,6 +2118,8 @@ mod tests {
 
     #[test]
     fn trade_ticks_use_first_and_post_reconnect_rows_as_baselines_without_bar_deadlines() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
         let mut stream = TestTradeTicks::default();
         let mut ingest = |clock, volume, price_valid: bool, reconnect| {
@@ -2053,7 +2132,7 @@ mod tests {
                 stream.request_rebase();
             }
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-            stream.ingest(&snapshot, &instrument, None).unwrap()
+            stream.ingest(&snapshot, &instrument, (exchange, "RB")).unwrap()
         };
         assert!(ingest("09:00:58", 100, false, false).is_none());
         assert_eq!(
@@ -2090,13 +2169,29 @@ mod tests {
         ] {
             let row = trade_snapshot("20261008", "20261008", time, volume, 3100);
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-            let trade = stream.ingest(&snapshot, &instrument, Some((exchange, "RB"))).unwrap();
+            let trade = stream.ingest(&snapshot, &instrument, (exchange, "RB")).unwrap();
             assert_eq!(trade.map(|trade| trade.size), expected.map(|size: u32| Quantity::from(size)));
         }
     }
 
     #[test]
+    fn trade_ticks_do_not_treat_uncovered_dates_as_continuous() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut stream = TestTradeTicks::default();
+        let before = trade_snapshot("20261013", "20261013", "09:00:00", 100, 3100);
+        assert!(stream.ingest(&TimedSnapshot::new(&before, &instrument).unwrap(),
+            &instrument, (exchange, "RB")).unwrap().is_none());
+        let unknown = trade_snapshot("20261014", "20261014", "09:00:00", 105, 3101);
+        assert!(stream.ingest(&TimedSnapshot::new(&unknown, &instrument).unwrap(),
+            &instrument, (exchange, "RB")).is_err());
+    }
+
+    #[test]
     fn snapshot_trade_identity_is_deterministic_and_turnover_is_not_per_price_evidence() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
         let make = |time, volume, turnover: i32| {
             let mut row = trade_snapshot("20261008", "20261008", time, volume, 3100);
@@ -2108,7 +2203,7 @@ mod tests {
             let mut trades = Vec::new();
             for row in [make("09:00:01", 100, 3_100_000), make("09:00:02", 105, 3_255_000), make("09:00:02", 108, 3_348_000)] {
                 let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-                if let Some(trade) = stream.ingest(&snapshot, &instrument, None).unwrap() {
+                if let Some(trade) = stream.ingest(&snapshot, &instrument, (exchange, "RB")).unwrap() {
                     trades.push(trade);
                 }
             }
@@ -2134,7 +2229,7 @@ mod tests {
         let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
-        let calendar = Some((exchange, "RB"));
+        let calendar = (exchange, "RB");
         let mut stream = TestTradeTicks::default();
         // The first three reference rows from the 2026-12-01 SimNow night open.
         let make = |time, volume, price, turnover| {
@@ -2171,9 +2266,6 @@ mod tests {
             ingest(&mut reconnect, &continuous, calendar).unwrap().size,
             Quantity::from(60)
         );
-        let mut no_calendar = TestTradeTicks::default();
-        assert!(ingest(&mut no_calendar, &before, None).is_none());
-        assert!(ingest(&mut no_calendar, &auction, None).is_none());
     }
 
     #[rstest]
@@ -2194,7 +2286,7 @@ mod tests {
             row.turnover = Some(turnover.into());
             let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
             stream
-                .ingest(&snapshot, &instrument, Some((exchange, "RB")))
+                .ingest(&snapshot, &instrument, (exchange, "RB"))
                 .unwrap()
         };
         assert!(ingest("20261008", close, 50, 100, 50_000).is_none());
@@ -2209,6 +2301,26 @@ mod tests {
                 .size,
             Quantity::from(2),
         );
+    }
+
+    #[rstest]
+    #[case("08:58:59", true)]
+    #[case("08:56:00", true)]
+    #[case("08:54:59", false)]
+    fn auction_interval_requires_phase_and_amount_not_elapsed_time(#[case] prior: &str, #[case] valid_phase: bool) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        for (amount, expected) in [(51_500, valid_phase), (51_499, false)] {
+            let mut stream = TestTradeTicks::default();
+            let mut left = trade_snapshot("20261009", "20261009", prior, 50, 100);
+            left.turnover = Some(50_000.into());
+            let mut right = trade_snapshot("20261009", "20261009", "08:59:00", 51, 150);
+            right.turnover = Some(amount.into());
+            assert!(stream.ingest(&TimedSnapshot::new(&left, &instrument).unwrap(), &instrument, (exchange, "RB")).unwrap().is_none());
+            let tick = stream.ingest(&TimedSnapshot::new(&right, &instrument).unwrap(), &instrument, (exchange, "RB")).unwrap();
+            assert_eq!(tick.map(|tick| tick.size), expected.then_some(Quantity::from(1)));
+        }
     }
 
     #[test]
@@ -2246,7 +2358,7 @@ mod tests {
             }),
             phase: Some(matching),
         };
-        let context = Some((exchange, "RB"));
+        let context = (exchange, "RB");
         assert_eq!(auction_trade(&snapshot, observed(previous), &instrument, context).unwrap().quantity, 1);
         assert!(auction_trade(
             &snapshot, observed(CounterSample { phase: None, ..previous }), &instrument, context
@@ -2306,7 +2418,7 @@ mod tests {
         let mut projection = BarObservations::default();
         let mut early = BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(sessions::MINUTE));
         let mut late = BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(sessions::MINUTE));
-        let context = Some((exchange, "RB"));
+        let context = (exchange, "RB");
         for (index, (time, volume, amount)) in [
             ("20:58:59", 0, 0),
             ("20:59:00", 20, 20_000),
@@ -2321,7 +2433,7 @@ mod tests {
             assert!(state.accept_time(snapshot.timestamp, row.received));
             let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
             let matched = auction_trade(&snapshot, observed, &instrument, context);
-            let trade = ticks.consume(&snapshot, observed, matched, &instrument, true).unwrap();
+            let trade = ticks.consume(&snapshot, observed, matched, &instrument).unwrap();
             let bar = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB").unwrap();
             let admitted = early.admit_source(observed, bar, row.received);
             let late_admitted = (index >= 2).then(|| late.admit_source(observed, bar, row.received)).flatten();
@@ -2418,7 +2530,7 @@ mod tests {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
-        let context = Some((exchange, "RB"));
+        let context = (exchange, "RB");
         let mut state = MarketObservationState::default();
         let mut bars = BarObservations::default();
         let mut row = trade_snapshot("20261008", "20261009", "20:59:00", 20, 100);
@@ -4469,7 +4581,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
-        let mut market = ActiveMarket::new(instrument.clone(), Some(exchange));
+        let mut market = ActiveMarket::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4669,7 +4781,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
         let mut market = ActiveMarket::<u64>::new(
-            instrument, Some(exchange),
+            instrument, MarketCalendar::Borrowed(exchange),
         );
         let mut desired = Subscriptions::default();
         desired.bars.insert(kind, BarSubscription { period, instance: 1 });
@@ -4774,7 +4886,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
         let mut market = ActiveMarket::<u64>::new(
-            instrument, Some(exchange),
+            instrument, MarketCalendar::Borrowed(exchange),
         );
         let mut desired = Subscriptions::default();
         desired.bars.insert(kind, BarSubscription { period, instance: 1 });
@@ -4870,10 +4982,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let kind = test_bar_type(instrument.id, "5-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
-        let mut live = ActiveMarket::new(instrument.clone(), Some(exchange));
+        let mut live = ActiveMarket::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
         // Replay uses the same source observation and projection without a
         // native connection or a real monotonic clock.
-        let mut replay = ActiveMarket::<u64>::new(instrument.clone(), Some(exchange));
+        let mut replay = ActiveMarket::<u64>::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4929,7 +5041,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let kind = test_bar_type(instrument.id, "5-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
-        let mut market = ActiveMarket::new(instrument.clone(), Some(exchange));
+        let mut market = ActiveMarket::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
         let (sender, events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -4965,7 +5077,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     #[test]
     fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recovery() {
-        let mut market = ActiveMarket::new(instrument(), None);
+        let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let mut market = ActiveMarket::new(instrument(), MarketCalendar::Borrowed(exchange));
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -5023,7 +5137,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
     #[test]
     fn worker_rejects_out_of_lifetime_frames_before_advancing_standard_watermark() {
-        let mut market = ActiveMarket::new(instrument(), None);
+        let calendar = TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let mut market = ActiveMarket::new(instrument(), MarketCalendar::Borrowed(exchange));
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut egress = Egress::new(sender.into()).unwrap();
         let now = std::time::Instant::now();
@@ -5050,7 +5166,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[test]
     fn monotonic_admission_boundary_applies_only_to_new_consumer_instances() {
         let instrument = instrument();
-        let mut market = ActiveMarket::new(instrument, None);
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let mut market = ActiveMarket::new(instrument, MarketCalendar::Borrowed(exchange));
         let mut desired = Subscriptions::default();
         let start = std::time::Instant::now();
         let second = start + Duration::from_secs(1);
@@ -5081,7 +5199,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let instrument = instrument();
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let period = bars::period(kind, instrument.id).unwrap();
-        let mut market = ActiveMarket::<u64>::new(instrument.clone(), Some(exchange));
+        let mut market = ActiveMarket::<u64>::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
         let mut desired = Subscriptions::default();
         desired.set_quotes(true).unwrap();
         desired.set_trades(true).unwrap();
@@ -5259,7 +5377,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn partial_calendar_does_not_silently_enable_unverified_trade_subscriptions() {
+    fn client_rejects_missing_exchange_calendar_before_native_connect() {
         use nautilus_common::clock::VirtualClock;
 
         let id = instrument().id;
@@ -5279,25 +5397,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             instrument_ids: vec![id, other],
             connect_timeout: Duration::from_secs(1),
             market_data_mode: CtpMarketDataMode::Live,
-            calendar: Some(Arc::new(test_calendar())),
+            calendar: Arc::new(test_calendar()),
         };
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = CacheView::new(Rc::new(RefCell::new(nautilus_common::cache::Cache::default())));
-        let mut client = CtpDataClient::new(ClientId::from("CTP"), cache, config, clock).unwrap();
-        let (commands, receiver) = watch::channel(Some(SubscriptionSet::new()));
-        client.commands = Some(commands);
-        assert!(client.set_trade_subscription(&[id, other], true).is_err());
-        assert!(receiver.borrow().as_ref().unwrap().is_empty());
-
-        client.set_subscription(&[other], true).unwrap();
-        client.set_trade_subscription(&[id], true).unwrap();
-        assert!(receiver.borrow().as_ref().unwrap()[&id].trade_ticks.is_some());
-        assert!(receiver.borrow().as_ref().unwrap()[&other].quotes.is_some());
-        assert!(receiver.borrow().as_ref().unwrap()[&other].trade_ticks.is_none());
-
-        client.config.calendar = None;
-        client.set_trade_subscription(&[other], true).unwrap();
-        assert!(receiver.borrow().as_ref().unwrap()[&other].trade_ticks.is_some());
+        let error = CtpDataClient::new(ClientId::from("CTP"), cache, config, clock).err().unwrap();
+        assert!(error.to_string().contains("CTP calendar has no DCE data"));
     }
 
     #[test]
@@ -5320,7 +5425,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             instrument_ids: vec![id],
             connect_timeout: Duration::from_secs(1),
             market_data_mode: CtpMarketDataMode::Live,
-            calendar: None,
+            calendar: Arc::new(TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap()),
         };
         let client_id = ClientId::from("CTP");
         let mut clock = VirtualClock::new();
@@ -5352,13 +5457,6 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                 None,
             )
         };
-        let missing = client.subscribe_bars(subscribe(vec![short])).unwrap_err();
-        assert!(
-            missing
-                .to_string()
-                .contains("require a configured trading calendar")
-        );
-        assert!(reader()[&id].bars.is_empty());
         let book = |book_type, depth| {
             SubscribeBookDepth::new(
                 id,
@@ -5405,9 +5503,6 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             )
         };
         client.subscribe_trades(subscribe_trades()).unwrap();
-        client.config.calendar = Some(Arc::new(
-            TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap(),
-        ));
         let trade_instance = reader()[&id].trade_ticks.unwrap();
         client.config.market_data_mode = CtpMarketDataMode::HistoricalTest;
         let historical = client.subscribe_bars(subscribe(vec![short])).unwrap_err();
@@ -5710,7 +5805,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         if !source.observation.accept_time(snapshot.timestamp, row.received) {
             return Ok(());
         }
-        let context = Some((calendar, product));
+        let context = (calendar, product);
         let observed = source.observation.observe(&snapshot, instrument, context)?;
         if observed.is_none_or(|value| value.current.is_none()) {
             source.projection.interrupt();

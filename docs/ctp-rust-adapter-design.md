@@ -201,19 +201,19 @@ nautilus_ctp/
 
 MD 订阅请求使用合约代码。客户端要求同一会话内每个代码唯一，并通过 Trader 合约查询校验其交易所。收到行情后，若快照携带交易所则再次核对。行情、交易日历、成交基线和盘口分别使用合约自身所属交易所。前置通过订阅回报拒绝个别合约时，已有订阅继续提供行情。被拒合约可在退订后重新订阅，也会在会话重连时重新尝试。
 
-TTS 原生断线探针验证了 `rb2701.SHFE` 和 `m2701.DCE` 通过同一个客户端按交易所订阅。两路报价在切断前均到达，重新登录后分别收到订阅确认并恢复，合约内的报价时间保持非递减。
+旧版本 TTS 原生断线探针（当前 DCE 正式日历仍未配置）验证了 `rb2701.SHFE` 和 `m2701.DCE` 通过同一个客户端按交易所订阅。两路报价在切断前均到达，重新登录后分别收到订阅确认并恢复，合约内的报价时间保持非递减。
 
 `ctp-trader-front` 表示原生会话在线，`ctp-trader-account` 表示账户快照已完成适配器侧核验。外部委托、成交或断线会使旧快照失效。重连仍须通过账户及执行报告校验。若执行状态已变化且缺少完整对账证据，账户保持不可用。SDK 释放在独立线程执行，正常关闭和重连等待释放结果，超过两秒会停止该会话的恢复流程。原生共享库内部崩溃仍属于进程级故障。
 
 ### TradeTick
 
-`subscribe_trades` 和 `unsubscribe_trades` 独立控制。成交、报价、盘口、原始快照和 K 线共用该合约的一个原生 CTP 行情订阅。常规 `TradeTick` 依靠 CTP `TradingDay`、快照时间、`LastPrice` 和累计 `Volume`，可在无日历或日历覆盖不足时工作。`ts_event` 为快照时间，`ts_init` 为接收时间。成交量取相邻快照的累计量差，价格取本帧经合约最小变动价位校验的 `LastPrice`，数量按合约精度构造。一个增量可能汇总多个价位、多笔成交，其方向为 `NoAggressor`，`TradeId` 由快照时间和累计量生成，在合约内使用。Bar 的收线缓冲和窗口完整性只作用于 Bar。
+`subscribe_trades` 和 `unsubscribe_trades` 独立控制。成交、报价、盘口、原始快照和 K 线共用该合约的一个原生 CTP 行情订阅。Trading Calendar 为行情客户端必选依赖；缺失交易所或品种定义不能启动标准行情客户端，实盘连接前验证当前自然日覆盖，历史测试及 Replay 在源事件时间检查覆盖。TradeTick 依靠可信同业务日累计量差及已知交易阶段，普通正差采样 LastPrice；同连续阶段不以固定 60 秒拒绝，真实中断、跨阶段和跨业务日归属保护保留。集合竞价采用既有阶段与成交额验证，不再使用统一采样间隔过滤。未知/休市不能按普通成交处理。ts_event 为快照时间，ts_init 为接收时间；NoAggressor、合成 TradeId 及非真实逐笔语义不变。Bar 的独立窗口覆盖与收线策略不变。
 
-- 首次订阅、重新订阅和断线恢复后的首个有效计数建立基线，即使已提供有效的 `LastPrice`。前后快照相隔超过 60 秒，或者 `TradingDay` 前进时，常规路径也重新建立基线。旧交易日及倒序时间戳忽略。同一时间戳上的不同正增量可分别发布。
+- 首次订阅、重新订阅和断线恢复后的首个有效计数建立基线，即使已提供有效的 `LastPrice`。`TradingDay` 前进时，常规计量建立新业务日基线。同一已验证连续交易阶段内的正常静默不导致重定基或过滤。旧交易日及倒序时间戳忽略。同一时间戳上的不同正增量可分别发布。
 - 同一交易日累计量回退时保留已接受的最高计数。首次达到或跨过该计数的帧重新建立基线，之后的正增量恢复发布。若正增量所在帧缺少有效 `LastPrice`，仍推进累计量基线，该增量不由后续价格补发。这个处理可能少计成交量，避免重发历史成交或将缺口成交归到恢复时的单个价格。
-- 日历覆盖当前时段时，可区分集合竞价撮合、委托和仅撤单阶段。委托和仅撤单阶段只更新基线。撮合阶段须有可用的前置计数，并且 `Turnover` 增量等于 `LastPrice × Volume 增量 × 合约乘数`，通过才以撮合快照时间发布。首场撮合可用已观察的零计数或连接持续时的上一交易日作为起点。跨休市识别后续竞价须见到休市前最后一秒内的连续交易快照。撮合首帧只有累计值且缺少前置观察时只建立基线。日历缺失时按常规增量处理，不跨长缺口推断竞价成交。
+- 日历覆盖当前时段时，可区分集合竞价撮合、委托和仅撤单阶段。委托和仅撤单阶段只更新基线。撮合阶段须有可用的前置计数，并且 `Turnover` 增量等于 `LastPrice × Volume 增量 × 合约乘数`，通过才以撮合快照时间发布。首场撮合可用已观察的零计数或连接持续时的上一交易日作为起点。跨休市识别后续竞价须见到休市前最后一秒内的连续交易快照。撮合首帧只有累计值且缺少前置观察时只建立基线。未知覆盖或无法证明的阶段不认领普通或竞价成交。
 
-`node_data_tester` 可用 `CTP_TEST_TRADE=1` 在标准 `on_trade` 回调观察主合约。可选的 `CTP_CALENDAR_DIR=config/calendar` 启用竞价阶段识别。SimNow `rb2701.SHFE` 的一个实收夜盘样本中，盘前首帧 `LastPrice` 为 3073，累计量为零，20:59 撮合帧可核对为 3071 元、7,207 手，21:00 随后发布 60 手。实收盘中样本也有首帧价格有效而累计量非零的情况。
+`node_data_tester` 可用 `CTP_TEST_TRADE=1` 在标准 `on_trade` 回调观察主合约。默认加载 `config/calendar`，通过 `CTP_CALENDAR_DIR` 可替换日历目录。SimNow `rb2701.SHFE` 的一个实收夜盘样本中，盘前首帧 `LastPrice` 为 3073，累计量为零，20:59 撮合帧可核对为 3071 元、7,207 手，21:00 随后发布 60 手。实收盘中样本也有首帧价格有效而累计量非零的情况。
 
 TTS 7×24 模拟前置的 `rb2701.SHFE` 只读断线试验中，首次订阅和重新订阅的首帧均返回 `LastPrice=3088`、累计量 33,659 手，重连首帧重复了原快照。观察期间累计量保持不变，策略未收到 `TradeTick`。另一次原始快照联测的重连首帧时间前进了 500 毫秒，价格 3087 和累计量 33,663 手均与首次订阅相同。受控回放另覆盖重连首帧价格有效及无效后，新增成交恢复发布的情况。其他前置和品种的首帧价格可用性仍需取样。
 
@@ -223,11 +223,11 @@ TTS 7×24 模拟前置的 `rb2701.SHFE` 只读断线试验中，首次订阅和�
 
 通过 Nautilus `subscribe_data` 订阅 `nautilus_ctp::market_data::CtpTick::data_type(instrument_id)`，从 `on_data` 读取同名 `CustomData`。每条 `CtpTick` 对应一帧 CTP 深度行情回调，包含 SDK 的日期与时间字段、交易日累计成交量和成交额、持仓、价格统计及五档盘口。数据类型元数据包含合约 ID，订阅按配置的合约校验身份。有限浮点值保留 SDK 精度，包括 `f64::MAX` 等占位值，非有限值转为 JSON `null`。无法解析交易所时间时 `exchange_timestamp` 为空，Nautilus 事件时间回退为接收时间。
 
-`node_data_tester` 可用 `CTP_TEST_RAW=1` 检查交付。受控 `LiveNode` 在不配置日历时收到 17 条原始快照和 16 条标准 `TradeTick`，首帧的 `DBL_MAX` 保留在原始数据中，后续成交增量各为 3 手。
+`node_data_tester` 可用 `CTP_TEST_RAW=1` 检查交付。受控 `LiveNode` 在当时已删除的无日历兼容模式下收到 17 条原始快照和 16 条标准 `TradeTick`，首帧的 `DBL_MAX` 保留在原始数据中，后续成交增量各为 3 手。
 
 ### 盘口与 K 线
 
-`subscribe_book_depth` 和 `unsubscribe_book_depth` 对应标准 `OrderBookDepth`，与报价、成交增量和 K 线共用同一个原生行情订阅。盘口订阅独立于交易日历。`L1_MBP` 最多返回一档，`L2_MBP` 最多返回 CTP 推送的五档，实际深度由前置提供的有效档位和请求深度共同决定。空档省略，单边和全空快照可用于清空托管盘口。CTP 快照未提供逐委托 ID、订单数或交易所序号，相应字段使用零值。`managed=true` 由 Nautilus 更新缓存中的订单簿。重连后首份有效快照重新发布，同一时间戳上的档位变化继续发布。
+`subscribe_book_depth` 和 `unsubscribe_book_depth` 对应标准 `OrderBookDepth`，与报价、成交增量和 K 线共用同一个原生行情订阅。行情客户端始终配置交易日历；盘口投影的字段合法性不以处于连续交易阶段为条件。`L1_MBP` 最多返回一档，`L2_MBP` 最多返回 CTP 推送的五档，实际深度由前置提供的有效档位和请求深度共同决定。空档省略，单边和全空快照可用于清空托管盘口。CTP 快照未提供逐委托 ID、订单数或交易所序号，相应字段使用零值。`managed=true` 由 Nautilus 更新缓存中的订单簿。重连后首份有效快照重新发布，同一时间戳上的档位变化继续发布。
 
 `subscribe_book_deltas` 将相邻 CTP 快照之间观察到的价档变化发布为 `OrderBookDeltas`。首次订阅或重连后的首帧以 `Clear` 开始，再加入当前有效档位。后续只发送新增、消失及数量变化的价档。Nautilus 的 `subscribe_book_at_interval` 使用这条流维护盘口，再通过 `on_book` 发布定时快照。对于同一合约，托管订单簿可由深度流或增量流其中之一更新。
 
@@ -241,7 +241,7 @@ K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际
 
 Bar 订阅检查品种的当前自然日覆盖，日线及周线还检查当前计划窗口。运行时保留有界日历/计量错误诊断，不使用 SocketStateChanged 表达日历覆盖。收线先处理当时已在 SDK 回调队列中的帧。迟到快照可以推进累计量基线，其量不会补进下一根柱。计数回退保留同交易日高水位，回到高水位的首个间隔标记为不完整。发布新日历文件后按发布流程重启节点，并用 `status` 检查覆盖到期时间。[日历维护](../tools/calendar/README.md)
 
-TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
+旧版本 TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
 
 广期所样本有一次在已收到报价后、节点断开客户端期间因 SIGSEGV 退出，多次原样复测正常退出，断开稳定性仍待定位。首次异常保留在 `target/validation/ctp-tts-venue-si2701.GFEX.log`。SimNow 第一套的 DCE 复测在启动连接时失败，独立的连接探针也超时，本次未取得 SimNow 非 SHFE 的行情证据。
 
@@ -262,6 +262,8 @@ SimNow 第一套的 2026-11-30 原生查询中，SHFE 两笔全成委托的 `Ord
 ```sh
 cargo run --locked --offline --no-default-features --features openctp --example node_data_tester
 ```
+
+**行情日历配置：** `CtpDataClientConfig.calendar: Arc<TradingCalendar>` 必填。示例 `node_data_tester` 默认加载 `config/calendar`，可通过 `CTP_CALENDAR_DIR` 显式替换；不创建虚构 7×24 交易日历，不按 SDK 环境推导。当前正式日历仅覆盖 SHFE RB/HC/BU；其他品种必须提供经验证的日历。原生 SDK 采集探针可独立运行。
 
 **行情源时钟契约：** `CtpDataClientConfig.market_data_mode` 保留 `CtpMarketDataMode::Live`（默认）和显式 `HistoricalTest`。两者使用相同合法有序行情投影，不以源年龄拒绝标准行情。TTS 7×24 历史兼容验证可显式设置 `CTP_TEST_MARKET_DATA_MODE=historical-test`，禁止实时 Bar 订阅（实时墙钟无法驱动历史源窗口），不是历史回放引擎，不证明可交易；应使用独立测试节点及 CtpReplayDataClient/CtpReplayFeed 实现历史虚拟时钟回放。SDK family 和原生 production_mode 不决定该配置。
 

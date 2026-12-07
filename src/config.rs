@@ -64,8 +64,8 @@ pub struct CtpDataClientConfig {
     pub instrument_ids: Vec<InstrumentId>,
     pub connect_timeout: Duration,
     pub market_data_mode: CtpMarketDataMode,
-    /// Required for bars. Trade ticks use it for verified auction phases when available.
-    pub calendar: Option<Arc<TradingCalendar>>,
+    /// Mandatory exchange/product trading rules for the configured market data.
+    pub calendar: Arc<TradingCalendar>,
 }
 
 impl ClientConfig for CtpDataClientConfig {

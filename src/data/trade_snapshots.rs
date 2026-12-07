@@ -67,10 +67,6 @@ pub(super) enum Activity {
     },
 }
 
-// This bounds the interval for attributing a volume change to one sampled
-// price. It is independent of the Bar publication grace period.
-const MAX_TRADE_SNAPSHOT_GAP: u64 = 60 * SECOND;
-
 #[derive(Default)]
 pub(super) struct TradeTicks {
     primed: bool,
@@ -87,7 +83,6 @@ impl TradeTicks {
         observed: CounterObservation,
         auction: Option<AuctionTrade>,
         instrument: &FuturesContract,
-        calendar_configured: bool,
     ) -> Result<Option<TradeTick>> {
         let Some(current) = observed.current else {
             return Ok(None);
@@ -97,33 +92,27 @@ impl TradeTicks {
         }
         let ordinary = || {
             let CounterChange::Delta(delta) = observed.change else { return None };
-            if delta.quantity == 0
-                || current.ts_event.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) > MAX_TRADE_SNAPSHOT_GAP
-            {
+            if delta.quantity == 0 {
                 return None;
             }
-            if calendar_configured {
-                let current_phase = current.phase?;
-                let previous_phase = delta.previous.phase?;
-                // A short elapsed interval does not establish a continuous
-                // trading interval. Never allocate a closed/ordering/cancel
-                // interval to the next LastPrice.
-                let same_continuous_phase = previous_phase == current_phase
-                    && current_phase.is_continuous();
-                let auction_to_open = previous_phase.phase == TradingPhase::AuctionMatching
-                    && current_phase.is_continuous()
-                    && previous_phase.end == current_phase.start
-                    && current.ts_event.as_u64() < current_phase.start.as_u64().saturating_add(SECOND);
-                if !same_continuous_phase && !auction_to_open {
-                    return None;
-                }
+            let current_phase = current.phase?;
+            let previous_phase = delta.previous.phase?;
+            // Same-phase cumulative observations remain valid through normal
+            // silence; actual interruptions never produce CounterChange::Delta.
+            let same_continuous_phase = previous_phase == current_phase
+                && current_phase.is_continuous();
+            let auction_to_open = previous_phase.phase == TradingPhase::AuctionMatching
+                && current_phase.is_continuous()
+                && previous_phase.end == current_phase.start
+                && current.ts_event.as_u64() < current_phase.start.as_u64().saturating_add(SECOND);
+            if !same_continuous_phase && !auction_to_open {
+                return None;
             }
             Some((snapshot.trade_price()?, delta.quantity))
         };
         let trade = match observed.phase.map(|phase| phase.phase) {
             Some(TradingPhase::AuctionMatching) => auction.map(|trade| (trade.price, trade.quantity)),
             Some(TradingPhase::Continuous) => ordinary(),
-            None if !calendar_configured => ordinary(),
             _ => None,
         };
         let Some((price, quantity)) = trade else { return Ok(None) };
@@ -142,7 +131,7 @@ pub(super) fn auction_trade(
     snapshot: &TimedSnapshot<'_>,
     observed: CounterObservation,
     instrument: &FuturesContract,
-    calendar: Option<(&ExchangeCalendar, &str)>,
+    (calendar, product): (&ExchangeCalendar, &str),
 ) -> Option<AuctionTrade> {
     let current = observed.current?;
     let matching = observed.phase.filter(|phase| phase.phase == TradingPhase::AuctionMatching)?;
@@ -157,13 +146,9 @@ pub(super) fn auction_trade(
                 && matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
                 && phase.end == matching.start)
     });
-    let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|delta| {
-        same_matching_or_ordering
-            && current.ts_event.as_u64().saturating_sub(delta.previous.ts_event.as_u64()) <= MAX_TRADE_SNAPSHOT_GAP
-    }) {
+    let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|_| same_matching_or_ordering) {
         (delta.quantity, delta.turnover)
     } else {
-        let (calendar, product) = calendar?;
         let phases = calendar.sessions(product, current.trading_day).ok()?;
         let first_trading_phase = phases.iter().find(|phase| {
             matches!(phase.phase, TradingPhase::AuctionMatching | TradingPhase::Continuous)
