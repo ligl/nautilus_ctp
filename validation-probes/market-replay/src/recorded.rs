@@ -1,7 +1,7 @@
 //! Recorded source input. This module only converts facts and records the
 //! production bars delivered by the normal DataEngine/Actor path.
 
-use std::{fs::File, io::{BufRead, BufReader, BufWriter, Write}, path::Path};
+use std::{collections::BTreeSet, fs::File, io::{BufRead, BufReader, BufWriter, Write}, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
@@ -76,9 +76,10 @@ fn level(raw: &Value, price: &str, volume: &str) -> Result<CtpMarketDataLevel> {
 fn load_input(event: &Value, instrument: &FuturesContract) -> Result<CtpReplayInput> {
     let raw = &event["data"];
     let id = instrument.id;
+    let exchange = text(raw, "ExchangeID")?;
     ensure!(event["kind"] == "quote_snapshot"
         && text(raw, "InstrumentID")? == id.symbol.as_str()
-        && text(raw, "ExchangeID")? == id.venue.as_str(), "Unexpected snapshot identity");
+        && (exchange.is_empty() || exchange == id.venue.as_str()), "Unexpected snapshot identity");
     let at = UnixNanos::from(text(event, "received_ns")?.parse::<u64>()?);
     let absent = CtpMarketDataLevel { price: None, volume: 0 };
     let mut bids = [absent; CTP_BOOK_LEVELS];
@@ -88,7 +89,7 @@ fn load_input(event: &Value, instrument: &FuturesContract) -> Result<CtpReplayIn
     Ok(CtpReplayInput(CtpTick {
         instrument_id: id,
         sdk_instrument_id: id.symbol.to_string(),
-        exchange_id: id.venue.to_string(),
+        exchange_id: exchange.to_owned(),
         exchange_instrument_id: String::new(),
         trading_day: text(raw, "TradingDay")?.into(),
         action_day: text(raw, "ActionDay")?.into(),
@@ -119,19 +120,90 @@ fn load_input(event: &Value, instrument: &FuturesContract) -> Result<CtpReplayIn
     }))
 }
 
+fn connection(event: &Value) -> &str {
+    event["connection"].as_str().filter(|value| !value.is_empty()).unwrap_or("<legacy>")
+}
+
+fn market_event(event: &Value) -> bool {
+    event["domain"].is_null() || event["domain"] == "MD"
+}
+
+fn selected_quote(event: &Value, symbol: &str) -> bool {
+    market_event(event) && event["kind"] == "quote_snapshot"
+        && event["data"]["InstrumentID"] == symbol
+}
+
 pub fn run(args: &[String]) -> Result<()> {
-    let [mode, capture, metadata, symbol, output] = args else {
-        anyhow::bail!("usage: market-replay recorded <snapshot.jsonl> <instrument-query.jsonl> <symbol> <bars.csv>");
+    let [mode, capture, metadata, symbol, output, options @ ..] = args else {
+        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS]");
     };
     ensure!(mode == "recorded", "Unknown replay mode");
+    let mut requested = None;
+    let mut through: Option<u64> = None;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let value = options.next().context("Missing replay option value")?;
+        match option.as_str() {
+            "--connection" if requested.is_none() => requested = Some(value.as_str()),
+            "--through-ns" if through.is_none() => through = Some(value.parse()?),
+            _ => anyhow::bail!("Unknown or repeated replay option {option}"),
+        }
+    }
+    // Select exactly one native connection. Never merge counters from
+    // multiple fronts, or silently bridge a recorded disconnection.
+    let mut candidates = BTreeSet::new();
+    for line in BufReader::new(File::open(capture)?).lines() {
+        let event: Value = serde_json::from_str(&line?)?;
+        if selected_quote(&event, symbol) {
+            candidates.insert(connection(&event).to_owned());
+        }
+    }
+    let selected = match requested {
+        Some(name) if candidates.contains(name) => name.to_owned(),
+        Some(name) => anyhow::bail!("No snapshots for {symbol} on {name}; candidates: {candidates:?}"),
+        None if candidates.len() == 1 => candidates.into_iter().next().unwrap(),
+        None => anyhow::bail!("Select exactly one connection for {symbol}: {candidates:?}"),
+    };
     let instrument = definition(Path::new(metadata), symbol)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let calendar = Arc::new(TradingCalendar::load(&root.join("config/calendar"))?);
     let mut inputs = Vec::new();
     let mut first = None;
     let mut last = None;
+    let mut connected = false;
+    let mut subscription_ack = false;
+    let mut subscription_complete = false;
+    let mut all_quotes_acknowledged = true;
     for line in BufReader::new(File::open(capture)?).lines() {
         let event: Value = serde_json::from_str(&line?)?;
+        if !market_event(&event) || connection(&event) != selected {
+            continue;
+        }
+        ensure!(event["error_id"].is_null() || event["error_id"].as_i64() == Some(0),
+            "Selected MD connection contains an error");
+        match event["kind"].as_str() {
+            Some("front_disconnected" | "error") => anyhow::bail!("Selected MD connection is interrupted"),
+            Some("front_connected") => {
+                ensure!(!connected && inputs.is_empty(), "Selected MD capture contains multiple generations");
+                connected = true;
+            }
+            Some("subscribe") => {
+                if event["data"]["InstrumentID"] == *symbol {
+                    subscription_ack = true;
+                }
+                if event["is_last"] == true {
+                    subscription_complete = true;
+                }
+            }
+            Some("unsubscribe") if event["data"]["InstrumentID"] == *symbol => {
+                anyhow::bail!("Selected MD capture contains a subscription interruption");
+            }
+            _ => {}
+        }
+        if !selected_quote(&event, symbol) {
+            continue;
+        }
+        all_quotes_acknowledged &= connected && subscription_ack && subscription_complete;
         let input = load_input(&event, &instrument)?;
         let at = input.0.ts_init;
         ensure!(last.is_none_or(|prev| at >= prev), "Unordered replay receipt");
@@ -143,14 +215,20 @@ pub fn run(args: &[String]) -> Result<()> {
     let last = last.context("No replay input")?;
     // Allow publication of pending windows after the last observed snapshot.
     // This does not extend market coverage or inject an extra snapshot.
-    let end = UnixNanos::from(last.as_u64().checked_add(2_000_000_000).context("Replay end overflow")?);
+    let default_end = last.as_u64().checked_add(2_000_000_000).context("Replay end overflow")?;
+    let end = UnixNanos::from(through.unwrap_or(default_end));
+    ensure!(end >= last, "Replay end precedes last input receipt");
+    eprintln!("Replay connection={selected}, snapshots={}, observed subscription acknowledgement for every snapshot={all_quotes_acknowledged}", inputs.len());
+    if !all_quotes_acknowledged {
+        eprintln!("WARNING: snapshot-only or incomplete subscription evidence; replay does not certify native coverage");
+    }
     let periods = [(1, "1-MINUTE"), (5, "5-MINUTE"), (15, "15-MINUTE"),
                    (30, "30-MINUTE"), (60, "1-HOUR")];
     let kinds: Vec<BarType> = periods.iter()
         .map(|(_, period)| format!("{}-{period}-LAST-EXTERNAL", instrument.id).parse())
         .collect::<std::result::Result<_, _>>()?;
     let bars = super::run(instrument, calendar, kinds.clone(), inputs, start, end)?;
-    let mut file = BufWriter::new(File::create(output)?);
+    let mut file = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(output)?);
     writeln!(file, "period_minutes,end_ns,open,high,low,close,volume,ts_init_ns")?;
     for bar in bars {
         let index = kinds.iter().position(|kind| *kind == bar.bar_type).context("Unexpected bar type")?;

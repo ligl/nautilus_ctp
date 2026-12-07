@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 BEIJING = ZoneInfo("Asia/Shanghai")
+EPOCH = datetime(1970, 1, 1, tzinfo=ZoneInfo("UTC"))
 MINUTE = timedelta(minutes=1)
 FIELDS = ("open", "high", "low", "close", "volume")
 
@@ -38,6 +39,44 @@ def indexed(path, stamp, select, start, finish):
     return bars
 
 
+def adapter_stamp(row):
+    # The production replay exports exact integer nanoseconds, while the
+    # historical export used a Beijing wall-time label.
+    if "end_ns" in row:
+        ns = int(row["end_ns"])
+        if ns % 60_000_000_000:
+            raise ValueError(f"Non-minute replay boundary: {ns}")
+        return (EPOCH + timedelta(seconds=ns // 1_000_000_000)).astimezone(BEIJING)
+    return local_stamp(row["end"])
+
+
+def adapter_select(row):
+    return (row["period_minutes"] == "1" and
+            ("instrument" not in row or row["instrument"].lower() == "rb2701.shfe"))
+
+
+def report_latency(path, start, finish):
+    lags = []
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            if not adapter_select(row) or "ts_init_ns" not in row or "end_ns" not in row:
+                continue
+            if start <= adapter_stamp(row) <= finish:
+                lag = int(row["ts_init_ns"]) - int(row["end_ns"])
+                if lag < 0:
+                    raise ValueError("Bar published before its window end")
+                lags.append(lag)
+    if not lags:
+        return
+    lags.sort()
+    def percentile(p):
+        return lags[((len(lags) - 1) * p + 99) // 100] / 1_000_000
+    print("Replay publication lag (virtual ms):",
+          "n", len(lags), "min", lags[0] / 1_000_000,
+          "p50", percentile(50), "p95", percentile(95),
+          "p99", percentile(99), "max", lags[-1] / 1_000_000)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adapter_csv", type=Path)
@@ -52,11 +91,7 @@ def main():
 
     # No calendar inference or filtering based on Adapter output. The caller
     # selects an independently known continuous range, including every minute.
-    ours = indexed(args.adapter_csv,
-                   lambda row: local_stamp(row["end"]),
-                   lambda row: row["instrument"].lower() == "rb2701.shfe"
-                   and row["period_minutes"] == "1",
-                   start, finish)
+    ours = indexed(args.adapter_csv, adapter_stamp, adapter_select, start, finish)
     native = indexed(args.wh6_csv,
                      lambda row: local_stamp(row["datetime"]) + MINUTE,
                      lambda row: True, start, finish)
@@ -81,6 +116,7 @@ def main():
                              *("" if left is None else left[field] for field in FIELDS),
                              *("" if right is None else right[field] for field in FIELDS)))
     print(f"{passed}/{count} checks passed; details in {args.output}")
+    report_latency(args.adapter_csv, start, finish)
     return 0 if passed == count else 1
 
 

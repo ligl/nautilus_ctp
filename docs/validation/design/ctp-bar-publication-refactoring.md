@@ -363,3 +363,20 @@ no synthetic covered-through endpoint. Tests distinguish no tail from
 an absent final phase and known off-session positive quantity from silence.
 The two-second grace and cross-phase/auction rules remain unchanged.
 Local Cargo validation and native acceptance are pending.
+
+## 18. P4.1: recorded native replay ingress and oracle comparison
+
+The production BacktestEngine probe now accepts a full event JSONL or a
+snapshot-only legacy file. Select one instrument/connection; reject
+recorded errors, disconnects, repeated connection generations and
+subscription interruptions rather than merging counters across them.
+A blank raw ExchangeID is preserved, as accepted by production identity
+validation; the authoritative instrument query still provides the venue.
+Print observed subscription acknowledgement status; snapshot-only evidence
+cannot certify native coverage. Optional --through-ns controls the virtual
+end without adding fake snapshots, and existing output files are not
+overwritten. The existing 1m RB2701 comparison accepts both legacy
+wall-time CSV and production replay integer-nanosecond CSV, and reports
+virtual Bar publication lag P50/P95/P99/max within the fixed oracle range.
+These are virtual publication timestamps, not measured live processing
+latency. Native 44+4+2 comparison and local Rust/probe validation are pending.
