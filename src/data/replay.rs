@@ -62,7 +62,7 @@ impl CtpReplayDataClient {
             let exchange = CtpExchange::try_from(id.venue)?;
             let definition = calendar.exchange(exchange).context("Missing replay exchange calendar")?;
             ensure!(definition.timezone() == "Asia/Shanghai", "Invalid CTP calendar timezone");
-            let mut market = ActiveMarket::<u64>::new(instrument, None, None, CtpMarketDataMode::Live);
+            let mut market = ActiveMarket::<u64>::new(instrument, None);
             market.calendar = Some(MarketCalendar::Shared(calendar.clone(), exchange));
             market.bar_close_policy = policy;
             ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
@@ -162,7 +162,7 @@ impl DataClient for CtpReplayDataClient {
         state.retired_bars.clear();
         for market in state.markets.values_mut() {
             let calendar = market.calendar.take();
-            let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), None, None, CtpMarketDataMode::Live);
+            let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), None);
             next.calendar = calendar;
             next.bar_close_policy = market.bar_close_policy;
             *market = next;

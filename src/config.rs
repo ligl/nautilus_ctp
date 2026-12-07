@@ -41,15 +41,15 @@ pub struct CtpTraderConfig {
     pub authentication: Option<CtpAuthentication>,
 }
 
-/// Source-time contract, independent of SDK family and native production mode.
+/// Native source clock contract, independent of SDK family and production mode.
+/// Both modes use the same ordered snapshot projections and original timestamps.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CtpMarketDataMode {
-    /// A live source must not publish historical snapshots as live data.
+    /// Native source intended for realtime use; permits live Bar subscriptions.
     #[default]
     Live,
-    /// Explicit diagnostic compatibility mode for historical test fronts.
-    /// Not a replay engine: retains source ordering and original timestamps,
-    /// never claims live readiness, and does not support live bar deadlines.
+    /// Explicit diagnostic mode for historical test fronts. Does not support
+    /// wall-clock-driven live Bar deadlines and is not a historical replay engine.
     HistoricalTest,
 }
 

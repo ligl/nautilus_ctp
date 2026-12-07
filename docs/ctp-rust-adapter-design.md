@@ -141,7 +141,7 @@ nautilus_ctp/
 
 ## 接口与状态归属
 
-1. **SDK 边界**。MD SPI 和 Trader SPI 分别拥有各自的生命周期。回调复制借用数据后进入有界队列，由运行时任务处理映射与发布。执行队列无法可靠交付时撤销交易就绪并重新对账。行情丢失传播新鲜度或缺口状态。任务按会话代次取消及排空，旧回报不能改变新查询批次。
+1. **SDK 边界**。MD SPI 和 Trader SPI 分别拥有各自的生命周期。回调复制借用数据后进入有界队列，由运行时任务处理映射与发布。执行队列无法可靠交付时撤销交易就绪并重新对账。行情丢失触发明确的连续性中断与恢复。任务按会话代次取消及排空，旧回报不能改变新查询批次。
 2. **合约与行情**。SDK 边界把价格转成精确十进制。合约发布先于该合约行情。行情连接只在命令通道可用后恢复订阅，MD 的连接恢复与 Trader 的交易资格分别维护。合约日期用上海本地日历边界表示，实际收盘和报单资格由交易时段控制。
 3. **执行与恢复**。工厂构造对应客户端，执行端使用只读 `CacheView`。先提供统一账户的初始 `AccountState` 和完整对账报告，核验 Core 已应用且与权威事实收敛，再开放已验收的新单能力。已跟踪策略单走订单状态机，外部单保留柜台身份并交由引擎报告路径处理。适配器持有原请求关联、柜台委托和成交身份、累计成交及今昨可平信息。断线立即关闭新单入口。未确认发送沿用原关联查询。复用 Nautilus 的命令结果分类、订单上下文、去重与任务生命周期机制，并测试适用边界。
 4. **费用**。用十进制计算，并区分估算、未知和实收。只有可逐笔归属的费用可以用于实收对账。核心状态经引擎事件和报告更新。直接写缓存的仓位调整探针仅记录账务效果。没有支持的引擎修正入口时，保留对账记录，并将完整原生费用闭环留在验收项。
@@ -197,7 +197,7 @@ nautilus_ctp/
 
 根包已经实现只读 SDK 会话、合约查询、行情订阅、标准客户端工厂，以及执行客户端的 CNY 账户初始化。适配器在 `ctp_api/` 内访问绑定。行情与执行通过 `LiveNode` 交付标准事件。TTS 和 SimNow 第一套实测均验证策略收到 `rb2701.SHFE` 报价前已看到合约，且 Nautilus 缓存可读取已初始化的账户。
 
-策略可从 `ctp-md` 观察前置状态；`ctp-md-data/<合约代码>` 保留现有状态名称，仅表示本流代次已接纳及时的实时快照，明确中断、退订或无效源事件按原契约撤销，不表示当前缓存仍然新鲜、盘口仍有效或成交完整。取消合约静默定时器，不因没有回调产生状态事件、告警或推断成交。收到的实时源快照年龄校验 `SOURCE_FRESHNESS_BUDGET`（5 秒）与回调队列年龄预算独立保留，均不是合约静默阈值。明确连接/流中断才执行 `interrupt_streams`，清理覆盖并撤销相关状态。`ctp-md-calendar/<合约代码>` 表示计划可用性，而非完整 Bar 或无成交证明。缓存数据的时效是否满足交易要求由消费者根据 ts_event/ts_init、交易时段和实际需求判断。每个行情客户端在 Nautilus 数据分发队列中最多保留两批合计 512 条实时事件及一条内部确认。确认在前一批处理后返回。积压越过上限时，适配器将其视为行情缺口并使会话重建，等分发确认后再尝试重新订阅。策略应结合状态和事件时间判断缓存新鲜度。
+策略可从 `ctp-md` 观察真实 MD 前置连接状态；不再发布逐合约 `ctp-md-data/<合约代码>` 或 `ctp-md-calendar/<合约代码>` 伪 Socket 状态。删除统一源年龄 5 秒过滤及其触发的 Quote 去重重置、TradeTick 重定基、Book 重建；合法有序的迟到源观察按各投影契约处理，保留 ts_event/ts_init。订阅实例、计量连续性、时间水位、未来偏差、Bar 截止和不可重开规则不变。日历订阅前检查及运行时错误诊断保留；不将可用计划等同于完整 Bar。回调队列年龄预算独立保留；明确连接/流中断才执行相应中断与恢复。每个行情客户端在 Nautilus 数据分发队列中最多保留两批合计 512 条实时事件及一条内部确认；积压越限按现有缺口恢复契约处理。缓存时效及交易许可由使用价格的消费者根据当前时钟、时间戳、交易时段和自身风险契约判断；旧缓存不会因 Adapter 过滤或状态通知自动失效。
 
 MD 订阅请求使用合约代码。客户端要求同一会话内每个代码唯一，并通过 Trader 合约查询校验其交易所。收到行情后，若快照携带交易所则再次核对。行情、交易日历、成交基线和盘口分别使用合约自身所属交易所。前置通过订阅回报拒绝个别合约时，已有订阅继续提供行情。被拒合约可在退订后重新订阅，也会在会话重连时重新尝试。
 
@@ -239,7 +239,7 @@ SHFE 螺纹钢、热轧卷板和石油沥青支持标准 `LAST-EXTERNAL` 订阅�
 
 K 线订阅依赖已发布的交易日历。日内窗口按业务日累计实际交易时间，休市后接着累计，实际收盘时保留不足一个周期的最后一根。窗口结束后预留 2 秒收线缓冲，Bar 事件时间为窗口结束时刻。普通边界增量归下一根，交易段结束时刻的已归属快照计入前一段的最后窗口。竞价成交暂留在连续交易序列之外，合格的竞价快照可提供开盘累计量基线。覆盖不完整的窗口暂不发布。旧的逐连续段聚合仅用于历史样本回归。秒级周期和独立竞价柱仍待实现。[CTP K 线聚合规则](ctp-bar-aggregation.md)
 
-Bar 订阅检查品种的当前自然日覆盖，日线及周线还检查当前计划窗口。运行时的日历状态通过 `ctp-md-calendar/<合约代码>` 单独报告。收线先处理当时已在 SDK 回调队列中的帧。迟到快照可以推进累计量基线，其量不会补进下一根柱。计数回退保留同交易日高水位，回到高水位的首个间隔标记为不完整。发布新日历文件后按发布流程重启节点，并用 `status` 检查覆盖到期时间。[日历维护](../tools/calendar/README.md)
+Bar 订阅检查品种的当前自然日覆盖，日线及周线还检查当前计划窗口。运行时保留有界日历/计量错误诊断，不使用 SocketStateChanged 表达日历覆盖。收线先处理当时已在 SDK 回调队列中的帧。迟到快照可以推进累计量基线，其量不会补进下一根柱。计数回退保留同交易日高水位，回到高水位的首个间隔标记为不完整。发布新日历文件后按发布流程重启节点，并用 `status` 检查覆盖到期时间。[日历维护](../tools/calendar/README.md)
 
 TTS 的六所样本均通过 Trader 查询合约，经 MD 接收报价，由策略确认标准 `QuoteTick` 的完整合约身份。测试合约为 `rb2701.SHFE`、`ec2701.INE`、`m2701.DCE`、`SR701.CZCE`、`IF2612.CFFEX`、`si2701.GFEX`。同一个 `LiveNode` 还通过 Nautilus 的交易所路由订阅并收到了 SHFE 和 DCE 两路报价。将 `rb2701` 配成 DCE 时，实测在加载合约阶段拒绝启动。另以 DCE 账户标签实测 CNY 账户初始化。证据见 `target/validation/ctp-tts-venue-matrix-final.json`、`ctp-tts-two-venues.log`、`ctp-tts-wrong-exchange.log` 和 `ctp-tts-venue-dce-account.log`。
 
@@ -263,7 +263,7 @@ SimNow 第一套的 2026-11-30 原生查询中，SHFE 两笔全成委托的 `Ord
 cargo run --locked --offline --no-default-features --features openctp --example node_data_tester
 ```
 
-**行情源时间契约：** `CtpDataClientConfig.market_data_mode` 采用 `CtpMarketDataMode::Live`（默认枚举值）或显式 `HistoricalTest`。实时模式拒绝陈旧标准投影但保留订阅的原始诊断；TTS 7×24 历史兼容验证可显式设置 `CTP_TEST_MARKET_DATA_MODE=historical-test`，不认证实时就绪、不支持实时 Bar 截止，也不是完整的历史循环回放引擎。SDK family 和原生 production_mode 不决定该配置。直接构造配置的调用者须补充字段。以下为既有使用说明。
+**行情源时钟契约：** `CtpDataClientConfig.market_data_mode` 保留 `CtpMarketDataMode::Live`（默认）和显式 `HistoricalTest`。两者使用相同合法有序行情投影，不以源年龄拒绝标准行情。TTS 7×24 历史兼容验证可显式设置 `CTP_TEST_MARKET_DATA_MODE=historical-test`，禁止实时 Bar 订阅（实时墙钟无法驱动历史源窗口），不是历史回放引擎，不证明可交易；应使用独立测试节点及 CtpReplayDataClient/CtpReplayFeed 实现历史虚拟时钟回放。SDK family 和原生 production_mode 不决定该配置。
 
 原厂 SDK 使用默认 feature `ctp`。示例接受 `CTP_MD_LIBRARY`、`CTP_TRADER_LIBRARY`、`CTP_MD_FRONT`、`CTP_TRADER_FRONT`、`CTP_PRODUCTION_MODE`、`CTP_BROKER_ID`、`CTP_USER_ID`、`CTP_PASSWORD`、`CTP_INSTRUMENT`，认证需要时同时设置 `CTP_APP_ID` 和 `CTP_AUTH_CODE`。可选 `CTP_PEER_INSTRUMENT` 指定另一交易所的一只合约，验证同节点行情路由。可选 `CTP_TEST_ACCOUNT_ID` 启用统一 CTP 只读账户验收，取 issuer=CTP 的 Nautilus 内部账号标签（例如 CTP-RECOVERY）；示例将配置合约的实际交易所作为显式 execution routes，账户对账不按该集合过滤；启用时必须明确设置实际 `CTP_INVESTOR_ID` 与 `CTP_NATIVE_ACCOUNT_ID`，不从 `CTP_USER_ID` 推导。两者仅用于账户/查询主体核验，不作为正式交易权限。使用现有真实前置故障/关闭探针时也须提供这两个实际环境变量；受控夹具使用独立固定测试值。再设 `CTP_TEST_RECONCILE=1` 验证启动对账。可通过 `CTP_TEST_SETTLED_FEES` 传入逐笔费用 JSON 文件。每条记录的字符串字段为 `instrument_id`、`trading_day`、`trade_id`、`order_system_id`、`quantity`、`price`、`commission_cny`。可通过 `CTP_TEST_SETTLED_HISTORY` 传入带 `for_trading_day` 和 `report` 的 JSON 文件，其中 `report` 为 Nautilus 的 `ExecutionMassStatus`。示例只发送读请求和行情订阅。
 

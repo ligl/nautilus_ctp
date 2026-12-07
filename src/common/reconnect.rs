@@ -56,18 +56,8 @@ impl FrontStatus {
         }
     }
 
-    pub(crate) fn child_for_venue(&self, venue: Venue, endpoint: String) -> Self {
-        let mut status = self.child(endpoint);
-        status.venue = Some(venue);
-        status
-    }
-
     pub(crate) fn client_id(&self) -> ClientId {
         self.client
-    }
-
-    pub(crate) fn is_connected(&self) -> bool {
-        self.connected
     }
 
     pub(crate) fn update(&mut self, connected: bool) {

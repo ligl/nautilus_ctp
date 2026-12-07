@@ -1,6 +1,8 @@
 # CTP Adapter 重构编码设计规范
 
-日期：2026-12-06；修订：生产 SDK 使用边界纠偏与 P1 最小设计
+日期：2026-12-07；修订：MD 源时间语义收敛
+
+**当前覆盖性裁定（2026-12-07）：** [P4.3 后续 MD 源时间设计](validation/design/ctp-bar-publication-refactoring.md#27-source-freshness-and-transport-status-separation) 取代本文件历史阶段中保留 5s Source Freshness 门槛、逐合约 ctp-md-data / ctp-md-calendar Socket 状态的旧决定。保留历史研究证据，不把旧候选契约当作当前实现。HistoricalTest 仅保留原生实时 Bar 订阅禁入，不影响公共投影；实际消费者的时效性与执行风险契约独立。
 
 ## 0. 文档组织与设计门禁
 
@@ -943,7 +945,7 @@ cargo test --locked --no-default-features --test ctp_trade_matching
 
 **裁定：历史观察与当前可用性分离，而不是修改历史。** Core Cache 的最后价格是最近已交付的历史观察；Adapter 对自己原生输入及投影负责，不重新实现 Core cache。正常市场空侧是可信盘口事实，可用 Book DELETE 或完整 snapshot 表达；断流/未订阅/非法字段是未知，不发布伪造零价、伪造空市场或伪造 TradeTick。断流后不继续增量拼旧盘口；新会话/重新生效订阅的第一份可信完整 book 用已有 CLEAR+ADD/F_SNAPSHOT/F_LAST 机制替换旧状态（可合法全空/单边，区别于未知）。首次可信 Quote 即使价量等于旧代亦须重新交付当前观察；若原生 DataEngine 派生报价去重，则不能将该路径视为 fresh proof。TradeTick 首帧仍只建基线，下一可信正差方可更新 LAST，不因刷新需求违反成交契约。已收线历史 Bar 不因断线改写；未闭合窗口按 §6 覆盖处理。
 
-**复用已有 FrontStatus 和 SystemEvent。** 当前 [FrontStatus](../src/common/reconnect.rs) 已向 Nautilus 发送 SocketStateChange；ActiveMarket 已有每合约 ctp-md-data/{symbol} 与 ctp-md-calendar/{symbol} 子端点。保留原生通知机制；[DataActor::subscribe_socket_state / on_socket_state](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/actor/data_actor.rs#L1635-L1668) 可供宿主明确订阅。真实 front connected、订阅 active、可信当前观察、投影有效、Bar 覆盖是不同事实，不把子端点 connected 当原生连接或全部数据 ready。当前 src/data.rs 932–1100 仅凭时间 fresh 就置 ready，非法/陈旧投影可能已经发送，stale 定时只 mark_unready；重构将时间验证前移到统一观察入口，按消费者所需证据处理，不以 fresh bool 一次性恢复全部消费者。静默不等于无成交或断线，按实际 session/期望活跃与独立阈值判断，交易休息不自动伪造故障；无可信市场观测时不认证新的交易价格。只保存现有 owner 内必要的代次、观察水位及投影初始化事实；不建全局 HealthManager，不重复保存完整价格历史，不预先增加一套状态事件协议。FrontStatus 忽略 sender 失败且 system/data 分属 runner 不同队列，通知可能先于/晚于数据、不是应用 ACK 或原子交易门禁；现有诊断仅作可观察性。实际需要的跨 MD/执行风险依赖和同步方式按对应命令能力证明后最小化建立，不能宣称策略订阅 SocketStateChanged 已使 Core 自动安全。
+**复用已有 FrontStatus 和 SystemEvent（MD 当前裁定）。** [FrontStatus](../src/common/reconnect.rs) 通过 Nautilus SystemEvent 发布真实 MD 前置连接状态 ctp-md；不再创建逐合约数据/日历伪 Socket 端点。上游 [SocketState](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/messages/system/socket.rs) 明确定义 transport availability。真实连接、订阅、时间水位、投影有效性、Bar 计划覆盖是不同事实。合法有序的延迟帧不因固定源年龄被拒绝或重定基；日历检查、异常诊断及实际连续性保护保留。策略可订阅真实 socket 事件，但不能把事件当作缓存时效证明或应用 ACK；SystemEvent 与 Data 分属不同队列，不能据此保证原子交易门禁。执行侧状态与跨 MD/执行风险依赖仍需独立证明，不改 Core、不建全局 HealthManager。
 
 **实际交易边界**：首版已限定显式限价/开平/撤单等已验收能力，独立区分账户/执行可用性和所需行情有效性。风险增加命令须满足 §7 的真实账户、资金、库存和命令所需价格证据；不因为行情断开无条件禁止已知真实订单撤单、也不把所有合法显式限价单都定义为依赖 LAST/双边 Quote。依赖即时有效市场价格的市价/trailing/本地 emulated stop 在未证明完整触发/失效契约时不得宣称支持；已存在本地条件单需由宿主使用公开取消/停止及明确部署政策处理，不能仅靠最后 SDK gate 阻止发送就宣称保护了订单状态。禁止以新通用 RiskEngine、OrderEmulator 或跨 crate 全局缓存弥补上游语义；不修改 Core。Backtest/Sandbox 按 §10.1.7 验证真实盘口/撮合模型，不自动复用实盘价格有效性结论。
 
@@ -1657,7 +1659,7 @@ TradingDay::window 拒绝零宽度、阶段范围外 timestamp，累计坐标/�
 | T01 | planned_bar_deadline_requires_independent_tail_evidence | 实收尾证据 |
 | T02 | ctp_api/callback.rs: cutoff_counts_reserved_callbacks_before_payload_copy_finishes; draining_a_cutoff_cannot_close_a_window_that_became_due_later | 原生回调并发、截止同刻 |
 | T03 | ctp_api/callback.rs: callback_overflow_invalidates_buffered_events; data/egress.rs: dispatcher_stall_limits_queued_events_and_ack_allows_progress; a_gap_retires_pending_intraday_windows_without_reopening_closed_bars | 同刻故障联动及真实宿主 ACK |
-| T04 | source_age_requires_explicit_historical_test_mode; source_freshness_is_independent_of_connection_and_queue_time; draining_a_cutoff_cannot_close_a_window_that_became_due_later | 完整虚拟时钟/原生调度与墙钟跳变 |
+| T04 | delayed_ordered_native_snapshots_preserve_all_projections; standard_bar_commands_track_each_subscription_independently; draining_a_cutoff_cannot_close_a_window_that_became_due_later | 完整虚拟时钟/原生调度与墙钟跳变 |
 
 新增同一帧序列进入 ActiveMarket::process 和 recorded replay 的无 SDK 对照：首窗无订阅前缀、第二窗正常建立后负累计失效、第三窗重定基拒绝、第四窗独立恢复；比较截止、OHLCV、时间标签，不把测试直接调用 close_at 视为真实调度或 Core 发布验证。未改生产代码。下一阶段只准备/执行 P3.7 独立实收验收，不继续无证据微调候选阈值。最小顺序：固定提交及三 feature 构建/测试；以已存原始 RB2701 同源记录及 WH6 导出复验当前算法；保留缺失/额外/差异行与采样证据，不改变 oracle；补完整交易日、第二次竞价、周及 HC/BU 后再决定支持范围。若本地记录不足须明确缺口，P3 生产退出仍未满足。P4 可按 §10.2 独立前置条件推进，不能因 P3 代码审查结束自动开放生产报单。未在线编译。
 

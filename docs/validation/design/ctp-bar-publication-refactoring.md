@@ -561,3 +561,59 @@ tests and bounded per-series quantity diagnostics. No new aggregation,
 budget, or publication behavior changes in this cleanup. Full local
 run artifacts and input hashes have not been independently inspected;
 the cleanup commit still requires local compilation/test confirmation.
+
+## 27. Source freshness and transport status separation
+
+User reported the P4.3 cleanup HEAD 63cfb45 passes cargo test --locked.
+The fixed 50-row RB2701 oracle is accepted; the following separate
+MD source-time refactor does not change Bar policy or allocation.
+
+At pinned Nautilus 4fe0e3c3, Binance Spot and Bybit parse and publish
+ordered quote/trade observations without a generic absolute source-age
+gate on the reviewed paths; Betfair derives trades from cumulative
+volume. OKX's book-health monitor logs stale books separately from
+sequence-based book recovery. DataEngine quote/trade dispatch stores
+and publishes observations; Cache push_front does not sort ticks by
+event time. RiskEngine market_order_price uses cached prices without
+a source-age check on that path. Suppressing a delayed but newer
+observation does not invalidate older cached prices. In particular,
+SocketState in crates/common/src/messages/system/socket.rs expressly
+represents transport availability, not market freshness or calendar
+coverage.
+
+Remove SOURCE_FRESHNESS_BUDGET, allows_source_age, source_is_fresh,
+publish_immediate and the age-induced projection reset. Keep original
+source/receipt timestamps, identity/lifetime validation, future
+tolerance, source watermark, cumulative-domain checks, per-consumer
+admission, actual interruption/recovery, separate TradeTick source
+interval attribution and Bar close/retirement. No common projection
+depends on the native source mode. Delayed but ordered observations
+can be projected by all subscribed consumers under their own existing
+contracts. This does not certify a price as suitable for immediate
+orders and does not open unvalidated order capabilities.
+
+Remove the per-instrument ctp-md-data and ctp-md-calendar pseudo
+SocketState endpoints; retain real ctp-md transport events and existing
+calendar validation, planning, error deduplication and quantity
+diagnostics. This changes observable endpoint names; consumers must
+use ctp-md for transport and data timestamps/session rules for age.
+No new health protocol, timer, state manager or Core changes. Trader
+account/transport status design remains outside this MD slice.
+
+CtpMarketDataMode remains an explicit native source clock contract:
+HistoricalTest still rejects native live Bar subscriptions, whose
+deadlines use real time, but has no independent observation rules.
+Replay already has a distinct historical virtual-clock boundary and
+shares ActiveMarket without a source mode. Do not infer source type
+from the SDK family or permit historical test feeds in production
+trading nodes. MAX_CALLBACK_QUEUE_AGE is not source age and is
+unchanged.
+
+Regression: delayed and then timely ordered observations produce
+QuoteTick, BookDeltas without age-induced CLEAR and valid TradeTicks
+with original timestamps; older out-of-order arrival is rejected;
+the same opening Bar remains volume 3. Existing actual interruption,
+subscription boundaries and Bar tests remain. HistoricalTest Bar
+admission rejection is tested with a configured calendar. Local
+compilation and the fixed 50-row native replay must be repeated;
+the previous P4.3 result is not new-commit evidence.
