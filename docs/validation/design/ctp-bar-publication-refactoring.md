@@ -450,3 +450,31 @@ checks and runtime admission. Compare these paths and original opening
 counter/auction facts if the difference points there. No causality is
 asserted without the original local data. No production code or budget
 changed. Full original evidence files and hashes not yet inspected.
+
+## 23. P4.3 opening counter-prefix candidate
+
+User supplied default and hybrid comparison CSV: identical missing 21:01
+opening Bar (WH6 3071/3072/3064/3066, volume 21470); subsequent three
+match, published 19748, late/unallocated 0, invalidated 10258 for 1m.
+The invalidated quantity is only projected quantity, not all missing
+source volume. Earlier native sample record establishes 19:53:17.500
+zero volume/turnover and 20:59 matching 7207 at 3071, turnover exactly
+221326970 with multiplier 10. Actual receipt of the first sample remains
+unverified in this turn. The direct ignored probe bypasses live source
+age, which is a plausible explanation, not a confirmed cause.
+
+Candidate: distinguish a stale pre-open zero counter baseline from
+standard current market data. Require known calendar coverage of the
+previous business day's final phase and the current first matching
+phase, source strictly after the prior final phase, receipt strictly
+before matching, source not after receipt, volume and turnover exactly
+zero, and source either closed or in the same business day's ordering/
+cancel-only phase. Keep identity, lifetime, source order and counter
+checks; observe through the same owner and prime only admitted Bar
+subscriptions. Do not publish stale Quote/Book/Trade/Bar or assert ready.
+No exception for stale trading phase, nonzero/unknown counters, receipt
+after matching, missing calendar, or explicit interruption. This is a
+shared Live/Replay rule, not a replay-only mode or a changed grace budget.
+Regression tests cover these positive and negative cases through
+ActiveMarket. Native 50-row re-run and local Rust tests required before
+acceptance; default publication budget remains 2000/2000ms.
