@@ -2524,11 +2524,14 @@ mod tests {
         );
         let row =
             |clock, volume, price| trade_snapshot("20261008", "20261009", clock, volume, price);
+        let mut baseline = row("20:58:59", 0, 100);
+        baseline.turnover = Some(Decimal::ZERO);
         let mut auction = row("20:59:00", 10, 100);
         auction.turnover = Some(Decimal::from(10_000));
         let mut late = row("21:00:59", 17, 102);
         late.received = row("21:01:02", 0, 0).received;
         for frame in [
+            baseline,
             auction,
             row("21:00:00", 10, 100),
             row("21:00:40", 12, 101),
@@ -2539,6 +2542,11 @@ mod tests {
             row("21:02:00", 19, 104),
             row("21:02:59", 19, 104),
         ] {
+            if frame.update_time == "21:00:59" {
+                let first = bars.close(frame.received, &instrument).unwrap().unwrap();
+                assert_eq!(first.ts_event, row("21:01:00", 0, 0).received);
+                assert_eq!(first.volume, Quantity::from(12));
+            }
             if let Some(observation) = snapshots
                 .ingest_with_calendar(
                     &TimedSnapshot::new(&frame, &instrument).unwrap(),
@@ -2557,9 +2565,12 @@ mod tests {
                 bars.ingest_on_day(observation, snapshots.plan().unwrap());
             }
         }
-        // The next interval starts too late for the candidate start policy.
-        // Its known increment remains a fact but cannot justify a complete Bar.
-        assert!(bars.close(row("21:02:02", 0, 0).received, &instrument).unwrap().is_none());
+        // The late five contracts cannot enter either the retired window
+        // or the next Bar. The next observed delta is exactly one.
+        let next = bars.close(row("21:02:02", 0, 0).received, &instrument).unwrap().unwrap();
+        assert_eq!(next.ts_event, row("21:02:00", 0, 0).received);
+        assert_eq!(next.volume, Quantity::from(1));
+        assert_eq!(next.open, Price::from("103"));
         let close = row("21:03:02", 0, 0).received;
         let bar = bars.close(close, &instrument).unwrap().unwrap();
         assert_eq!(bar.ts_event, row("21:03:00", 0, 0).received);
@@ -3096,10 +3107,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[rstest]
     #[case(0, true, 0, 0, true)]
     #[case(0, true, 500, 0, true)]
-    #[case(1, true, 0, 0, false)]
+    #[case(1, true, 0, 0, true)]
     #[case(0, false, 0, 0, true)]
     #[case(0, true, 0, 2, true)]
-    fn ordinary_prior_window_survives_silence_but_not_unallocated_quantity(
+    fn ordinary_prior_window_is_unchanged_by_following_sampled_increment(
         #[case] increment: i32,
         #[case] known_turnover: bool,
         #[case] millis: i32,
@@ -3141,9 +3152,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let first_bar = bars.close(row("09:01:02", 0, 0).received, &instrument).unwrap();
         assert_eq!(first_bar.map(|bar| (bar.ts_event, bar.volume, bar.close)),
             publish_previous.then_some((first_end, Quantity::from(1), Price::from("100"))));
-        // A positive interval from 09:00:30 is ambiguous; the zero
-        // interval has no trades. Neither produces a second sparse Bar.
-        assert!(bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap().is_none());
+        // Sample the positive increment at the current coordinate. A
+        // zero increment does not manufacture an empty Bar.
+        let second = bars.close(row("09:02:02", 0, 0).received, &instrument).unwrap();
+        assert_eq!(second.map(|bar| (bar.ts_event, bar.volume, bar.open)),
+            (increment > 0).then_some((row("09:02:00", 0, 0).received,
+                Quantity::from(increment as u64), Price::from("101"))));
         assert!(bars.deadline().is_none());
     }
 
@@ -3184,8 +3198,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[case(58_500, 59_500, 247, 1, true, true)]
     #[case(58_000, 60_500, 1343, 2, true, true)]
     #[case(58_000, 59_500, 1929, 1, true, true)]
-    #[case(57_500, 60_500, 250, 2, false, false)]
-    #[case(58_000, 61_000, 250, 2, false, false)]
+    #[case(57_500, 60_500, 250, 2, true, true)]
+    #[case(58_000, 61_000, 250, 2, true, true)]
     #[case(58_000, 60_500, 1500, 2, true, true)]
     fn recorded_boundary_trade_profile_preserves_ordinary_prior_window(
         #[case] previous_ms: u64,
@@ -3242,11 +3256,11 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case("09:00:30", false)]
-    #[case("09:00:59", true)]
-    fn positive_cross_window_increment_is_assessed_per_period(
+    #[case("09:00:01")]
+    #[case("09:00:30")]
+    #[case("09:00:59")]
+    fn same_phase_positive_cross_window_increment_is_sampled_consistently(
         #[case] previous: &str,
-        #[case] complete_minutes: bool,
     ) {
         use trade_snapshots::Activity;
         let calendar = test_calendar();
@@ -3277,8 +3291,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
                 if frame.update_time == "09:01:00" {
-                    // The shared observation retains the known increment;
-                    // only the finer series may find its allocation ambiguous.
+                    // The same observed increment is sampled for every period.
                     assert!(matches!(observation.activity, Activity::Trade { quantity: 3, .. }));
                     assert_eq!(observation.continuous_delta.unwrap().previous_timestamp,
                         row(previous, 0, 0).received.as_u64());
@@ -3310,19 +3323,17 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert_eq!(five.volume, Quantity::from(7));
         assert_eq!([five.open, five.high, five.low, five.close],
             [100, 110, 98, 103].map(|value| Price::from_decimal_dp(Decimal::from(value), 0).unwrap()));
-        if complete_minutes {
-            assert_eq!(minutes.len(), 5);
-            assert_eq!(minutes[0].open, five.open);
-            assert_eq!(minutes.last().unwrap().close, five.close);
-            assert_eq!(minutes.iter().map(|bar| bar.high).max().unwrap(), five.high);
-            assert_eq!(minutes.iter().map(|bar| bar.low).min().unwrap(), five.low);
-            assert_eq!(minutes.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>(), five.volume.as_decimal());
-        } else {
-            assert_eq!(minutes.len(), 3);
-            assert_eq!(minutes[0].ts_event, row("09:03:00", 0, 0).received);
-            assert_eq!(minutes.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>(), Decimal::from(3));
-        }
+        assert_eq!(minutes.len(), 5);
+        assert_eq!(minutes[0].open, five.open);
+        assert_eq!(minutes[0].volume, Quantity::from(1));
+        assert_eq!(minutes[1].volume, Quantity::from(3));
+        assert_eq!(minutes[1].open, Price::from("105"));
+        assert_eq!(minutes.last().unwrap().close, five.close);
+        assert_eq!(minutes.iter().map(|bar| bar.high).max().unwrap(), five.high);
+        assert_eq!(minutes.iter().map(|bar| bar.low).min().unwrap(), five.low);
+        assert_eq!(minutes.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>(), five.volume.as_decimal());
     }
+
 
     #[rstest]
     #[case(false)]
@@ -3587,7 +3598,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn calendar_bars_distinguish_confirmed_empty_minutes_from_snapshot_gaps() {
+    fn planned_sparse_bars_sample_positive_quantity_without_filling_empty_windows() {
         let calendar = test_calendar();
         let calendar = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -3623,11 +3634,15 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         }
         let now = row("09:06:02", 7, 98).received;
         let first = series.close(now, &instrument).unwrap().unwrap();
+        let sparse = series.close(now, &instrument).unwrap().unwrap();
         let recovered = series.close(now, &instrument).unwrap().unwrap();
         assert_eq!(first.ts_event, row("09:01:00", 0, 0).received);
         assert_eq!(first.volume.as_decimal(), Decimal::ONE);
-        // A confirmed empty minute is absent; the subsequent unknown
-        // windows must still not leak their unallocated positive quantity.
+        // No invented intermediate Bars; the observed quantity is sampled
+        // in the later window, not retrospectively distributed.
+        assert_eq!(sparse.ts_event, row("09:04:00", 0, 0).received);
+        assert_eq!(sparse.volume, Quantity::from(4));
+        assert_eq!(sparse.open, Price::from("120"));
         assert_eq!(recovered.ts_event, row("09:06:00", 0, 0).received);
         assert_eq!(recovered.volume.as_decimal(), Decimal::from(2));
         assert!(series.close(now, &instrument).unwrap().is_none());
@@ -5500,9 +5515,12 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             }
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
-        assert_eq!(minutes.len(), 1);
+        assert_eq!(minutes.len(), 2);
         assert_eq!(minutes[0].ts_event, row("09:01:00", 0, 0, None).received);
         assert_eq!(minutes[0].volume, Quantity::from(1));
+        assert_eq!(minutes[1].ts_event, row("09:04:00", 0, 0, None).received);
+        assert_eq!(minutes[1].volume, Quantity::from(1));
+        assert_eq!(minutes[1].open, Price::from("105"));
         let cutoff = row("09:05:02", 0, 0, None).received;
         assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
         let parent = series[1].1.close(cutoff, &instrument).unwrap();

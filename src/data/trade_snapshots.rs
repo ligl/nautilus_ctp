@@ -38,14 +38,13 @@ pub(super) struct Observation {
 /// only if its turnover difference is also known zero; it may cross planned
 /// recesses between continuous phases via an uninterrupted chain of zero
 /// counter differences. Positive intervals always require direct endpoints. A same-phase positive Trade interval
-/// retains its origin so each consumer can check its own window attribution.
+/// retains its origin as counter evidence, not as a separate allocation rule.
 /// A planned same-phase positive interval has no elapsed-time limit:
 /// the observed quantity is sampled at LastPrice, not reconstructed fills.
 #[derive(Clone, Copy)]
 pub(super) struct ContinuousDeltaEvidence {
     pub previous_session: Session,
     pub previous_timestamp: u64,
-    pub received: UnixNanos,
 }
 
 #[derive(Clone, Copy)]
@@ -476,7 +475,6 @@ impl BarObservations {
                 Some(ContinuousDeltaEvidence {
                     previous_session: last.session,
                     previous_timestamp: last.timestamp.as_u64(),
-                    received: row.received,
                 })
             }
             _ => None,

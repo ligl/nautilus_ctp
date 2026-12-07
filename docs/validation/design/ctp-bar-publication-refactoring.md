@@ -270,3 +270,18 @@ continuous phases, calendar bars and legacy fixtures retain their
 existing checks. Regression cases include delayed zero-prefix snapshots
 with and without known turnover and an ordinary window starting silently.
 Local Cargo validation is pending, as for P2.3a.
+
+## 12. P2.4: one continuous-phase sampled allocation rule
+
+P2.3a/b passed the user's local Cargo test. Trusted positive same-phase
+increments now belong to the current snapshot's native allocation
+coordinate regardless of how many ordinary windows the interval crosses.
+Remove the two-second/2.5-second near-boundary attribution heuristic and
+its redundant prior-tail repair. No positive increment is spread over
+unobserved windows. A known unresolved cross-phase increment remains
+Unallocated; auction, phase-edge, calendar and legacy rules and the
+current per-window publication deadline remain unchanged. Tests assert
+child/parent quantity and OHLC consistency when all are timely, sparse
+windows, and late quantity exclusion while preserving the next delta.
+Native source timing is unchanged; sampled OHLC is not a claim of exact
+execution reconstruction. Local Rust validation is pending.

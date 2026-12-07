@@ -26,20 +26,6 @@ use super::{
 // This is not the inter-snapshot gap or the publication grace period.
 const MAX_TAIL_DISTANCE: u64 = SECOND;
 
-// RB2701/WH6 recorded ordinary-boundary comparisons support an interval
-// from boundary-2s through boundary+0.5s, including skipped half-second
-// samples. This allocation profile is not the standalone tail budget or
-// a permission to bridge a recess. Wider positive gaps remain unallocated.
-const MAX_BOUNDARY_PRE_DISTANCE: u64 = 2 * SECOND;
-const MAX_BOUNDARY_DELTA_GAP: u64 = 5 * SECOND / 2;
-
-fn ordinary_boundary_trade(previous: u64, current: u64, boundary: u64) -> bool {
-    previous >= boundary.saturating_sub(MAX_BOUNDARY_PRE_DISTANCE)
-        && current >= boundary.saturating_sub(SECOND / 2)
-        && current < boundary.saturating_add(SECOND)
-        && current.checked_sub(previous).is_some_and(|gap| gap <= MAX_BOUNDARY_DELTA_GAP)
-}
-
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let symbol = instrument.symbol.as_str();
     let product = symbol.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -265,7 +251,7 @@ impl BarSeries {
         }
     }
 
-    pub(super) fn ingest_on_day(&mut self, mut observation: Observation, plan: &TradingDay) {
+    pub(super) fn ingest_on_day(&mut self, observation: Observation, plan: &TradingDay) {
         let BarPeriod::Intraday(width) = self.period else {
             unreachable!("intraday aggregation requires an intraday period")
         };
@@ -273,31 +259,11 @@ impl BarSeries {
             if self.reject_retired_or_late(&observation, window.end) {
                 return;
             }
-            // A positive sampled increment is not proof of its allocation
-            // across an arbitrary gap at a Bar boundary. Keep the existing
-            // SHFE near-boundary candidate, but reject a wider interval that
-            // straddles this particular series' windows. Larger windows may
-            // contain both endpoints and remain eligible independently.
-            if let Activity::Trade { quantity, .. } = observation.activity
-                && let Some(evidence) = observation.continuous_delta
-                // With a direct same-session interval, a previous source
-                // timestamp at or after this window's start cannot belong
-                // to an earlier window. Earlier timestamps still require
-                // the exact half-second/session-close mapping.
-                && evidence.previous_timestamp < window.start
-                && let Some(prior) = plan.window(observation.session, evidence.previous_timestamp, width)
-                && prior.end < window.end
-                && (prior.end != window.start
-                    || !ordinary_boundary_trade(evidence.previous_timestamp, observation.timestamp, window.start))
-            {
-                observation.activity = Activity::Unallocated {
-                    quantity,
-                    previous_session: observation.session,
-                    previous_timestamp: evidence.previous_timestamp,
-                };
-                observation.continuous_delta = None;
-                self.invalidate_unallocated(prior.end, window.end, quantity);
-            } else if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
+            // Trusted same-phase increments are sampled at their current
+            // source coordinate, independent of period or elapsed silence.
+            // Only the projection's genuinely unresolved cross-phase
+            // increments invalidate affected windows.
+            if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
                 let previous = plan.window(previous_session, previous_timestamp, width);
                 let first_end = previous.map_or(window.end, |previous| previous.end);
                 self.invalidate_unallocated(first_end, window.end, quantity);
@@ -442,42 +408,11 @@ impl BarSeries {
                     && elapsed >= prior.elapsed
             });
         let zero_bridge = direct_bridge && matches!(activity, Activity::NoTrade);
-        // A direct zero interval or a positive interval admitted under
-        // the ordinary-boundary sampling profile may complete the preceding
-        // pending tail. The positive quantity belongs solely to the new
-        // window; never change the preceding window's price or volume.
-        // Require its own matching, still-pending coverage endpoint.
-        if planned
-            && opening_auction.is_none()
-            && let (Some(prior), Some(evidence)) = (previous.as_ref(), continuous_delta)
-            && prior.end == start
-            && prior.end < end
-            && prior.session == session
-            && prior.timestamp == evidence.previous_timestamp
-            && (zero_bridge
-                || (matches!(activity, Activity::Trade { .. })
-                    && ordinary_boundary_trade(prior.timestamp, timestamp, start)))
-            && timestamp >= prior.timestamp
-            && timestamp >= start.saturating_sub(SECOND)
-            // A known zero-volume AND zero-turnover interval has no trade
-            // to allocate to either side. Its right endpoint need not fit
-            // the positive-trade near-boundary profile; it only has to be
-            // received before the preceding pending window's cutoff.
-            && (zero_bridge || timestamp < start.saturating_add(SECOND))
-            && elapsed >= prior.elapsed
-            && (zero_bridge || elapsed - prior.elapsed <= MAX_SNAPSHOT_GAP)
-            && evidence.received.as_u64() < prior.end.saturating_add(CLOSE_DELAY)
-            && let Some((pending_end, pending)) = self.windows.back_mut()
-            && *pending_end == prior.end
-            && pending.covered_through == prior.timestamp
-        {
-            pending.covered_through = timestamp.min(prior.end);
-        }
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
         // A later window in an already observed continuous phase does
         // not require its own near-start snapshot. The observation
-        // projection has validated the counter interval; cross-window
-        // positive ambiguity is handled before ingestion. The initial
+        // projection has validated the counter interval and samples the
+        // positive quantity at its current coordinate. The initial
         // subscription/reconnect window and phase transitions retain
         // their existing admission checks.
         let continuous_prefix = planned
