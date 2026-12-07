@@ -4901,7 +4901,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let dates: Vec<_> = Date::new(2026, 10, 1).unwrap()
             .series(Span::new().days(1))
             .filter(|date| !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday))
-            .take(DAYS).collect();
+            // Include one following business day to prove the final
+            // measured civil day's night coverage. Closed civil dates
+            // alone do not establish the next business day's night.
+            .take(DAYS + 1).collect();
         let mut annual = String::from(
             "schema_version = 1\nexchange = \"SHFE\"\ncoverage_start = 2026-09-30\ncoverage_end = 2026-10-31\ndays = [\n"
         );
@@ -4927,6 +4930,10 @@ valid_until = 2027-01-01
 "#).unwrap();
         let calendar = TradingCalendar::load(root.path()).unwrap();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        for &date in dates.iter().take(DAYS) {
+            exchange.validate_coverage("RB", date, date)
+                .unwrap_or_else(|error| panic!("soak calendar coverage for {date}: {error}"));
+        }
         let mut markets: Vec<_> = (0..CONTRACTS).map(|i| {
             let instrument = shfe_test_instrument(&format!("rb27{:02}", i + 1));
             let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
@@ -4958,7 +4965,7 @@ valid_until = 2027-01-01
         println!("DATA_SOAK initial contracts={CONTRACTS} days={DAYS} memory_kib={:?}", memory());
         let mut first_capacity = None;
         let mut sequence = 0_u64;
-        for (day_index, date) in dates.into_iter().enumerate() {
+        for (day_index, date) in dates.into_iter().take(DAYS).enumerate() {
             let day = date.to_string().replace('-', "");
             let started = Instant::now();
             let mut counts = [[0_usize; 5]; CONTRACTS];
@@ -5036,7 +5043,8 @@ valid_until = 2027-01-01
             let mut capacity = 0;
             for (i, (market, kinds)) in markets.iter().enumerate() {
                 let total = SECONDS as u64 * (1 + (i % 3) as u64);
-                assert_eq!(counts[i], [SECONDS + 1, SECONDS + 1, SECONDS, SECONDS + 1, SECONDS + 1]);
+                assert_eq!(counts[i], [SECONDS + 1, SECONDS + 1, SECONDS, SECONDS + 1, SECONDS + 1],
+                    "projection counts on {date} for {}", market.instrument.id);
                 assert_eq!(trade_volume[i], total);
                 assert_eq!(market.admitted_after.len(), 10);
                 assert_eq!(market.streams.bars.len(), 5);
