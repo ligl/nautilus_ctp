@@ -196,11 +196,10 @@ impl BarSeries {
         &mut self,
         observed: CounterObservation,
         observation: Option<Observation>,
-        received: UnixNanos,
     ) -> Option<Observation> {
         let was_primed = self.source_primed;
         if was_primed && observation.is_none() {
-            self.observe_off_session(observed, received);
+            self.observe_off_session(observed);
         }
         if !was_primed && let Some(current) = observed.current {
             self.source_primed = true;
@@ -240,16 +239,18 @@ impl BarSeries {
     // Outside-session observations are not trades. A known positive
     // same-day increment across the phase edge is an explicit allocation
     // fault, whereas silence or unavailable turnover is not one.
-    fn observe_off_session(&mut self, observed: CounterObservation, received: UnixNanos) {
+    fn observe_off_session(&mut self, observed: CounterObservation) {
         let (Some(current), CounterChange::Delta(delta)) = (observed.current, observed.change) else {
             return;
         };
-        if current.phase.is_none() && delta.quantity > 0 {
-            self.diagnostics.unallocated_quantity += u128::from(delta.quantity);
+        if current.phase.is_some() || delta.quantity == 0 {
+            // A zero interval is coverage evidence, not a finality marker.
+            // Phase-ending windows retain the configured clock deadline.
+            return;
         }
+        self.diagnostics.unallocated_quantity += u128::from(delta.quantity);
         let Some(prior) = &self.progress else { return };
-        if current.phase.is_some()
-            || current.trading_day != prior.session.trading_day
+        if current.trading_day != prior.session.trading_day
             || delta.previous.trading_day != prior.session.trading_day
             || current.ts_event.as_u64() <= prior.session.end
             || delta.previous.ts_event.as_u64() < prior.timestamp
@@ -259,36 +260,12 @@ impl BarSeries {
             return;
         }
         let end = prior.end;
-        if delta.quantity > 0 {
-            // A parent spanning this recess also loses its coverage. Do
-            // not touch earlier ordinary or already retired windows.
-            if end > self.closed_through {
-                log::warn!("CTP bar {} cannot attribute {} off-session contracts in window ending at {end}",
-                    self.bar_type, delta.quantity);
-                self.invalidate_current();
-            }
-            return;
-        }
-        // Only direct trusted zero progress strictly past an actual
-        // phase end can arm early publication. No synthetic endpoint.
-        let Some(phase) = delta.previous.phase.filter(|phase| phase.is_continuous()) else {
-            return;
-        };
-        if !matches!(self.period, BarPeriod::Intraday(_))
-            || end != prior.session.end
-            || phase.start.as_u64() != prior.session.start
-            || phase.end.as_u64() != end
-            || prior.timestamp != delta.previous.ts_event.as_u64()
-            || delta.turnover != Some(rust_decimal::Decimal::ZERO)
-            || received.as_u64() < end
-        {
-            return;
-        }
-        if let Some((pending_end, window)) = self.windows.back_mut()
-            && *pending_end == end
-            && window.early_close_at.is_none()
-        {
-            window.early_close_at = Some(received.as_u64());
+        // A parent spanning this recess also loses its coverage. Do
+        // not touch earlier ordinary or already retired windows.
+        if end > self.closed_through {
+            log::warn!("CTP bar {} cannot attribute {} off-session contracts in window ending at {end}",
+                self.bar_type, delta.quantity);
+            self.invalidate_current();
         }
     }
 

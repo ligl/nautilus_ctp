@@ -1340,7 +1340,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                             covered = false;
                             continue;
                         }
-                        let accepted = series.admit_source(observed, observation, raw.received);
+                        let accepted = series.admit_source(observed, observation);
                         if let Some(observation) = accepted
                             && let Some(plan) = bar_observations.plan()
                         {
@@ -2471,8 +2471,8 @@ mod tests {
             let matched = auction_trade(&snapshot, observed, &instrument, context);
             let trade = ticks.consume(&snapshot, observed, matched, &instrument).unwrap();
             let bar = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB").unwrap();
-            let admitted = early.admit_source(observed, bar, row.received);
-            let late_admitted = (index >= 2).then(|| late.admit_source(observed, bar, row.received)).flatten();
+            let admitted = early.admit_source(observed, bar);
+            let late_admitted = (index >= 2).then(|| late.admit_source(observed, bar)).flatten();
             if index == 1 {
                 assert_eq!(trade.unwrap().size, Quantity::from(20));
             } else if index == 2 {
@@ -2660,12 +2660,12 @@ mod tests {
             let observation = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB").unwrap();
             if index == 0 {
                 if interrupted {
-                    assert!(bars.admit_source(observed, observation, frame.received).is_none());
+                    assert!(bars.admit_source(observed, observation).is_none());
                     bars.interrupt();
                 }
                 continue;
             }
-            if let Some(admitted) = bars.admit_source(observed, observation, frame.received) {
+            if let Some(admitted) = bars.admit_source(observed, observation) {
                 if index == 3 {
                     assert_eq!(admitted.opening_prefix, publish);
                     assert_eq!(matches!(admitted.activity, trade_snapshots::Activity::Rebase), !publish);
@@ -6234,7 +6234,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let auction = auction_trade(&snapshot, observed, instrument, context);
         let observation = source.projection.consume(&snapshot, observed, auction, instrument, calendar, product)?;
         for (_, bars) in series {
-            if let Some(accepted) = bars.admit_source(observed, observation, row.received)
+            if let Some(accepted) = bars.admit_source(observed, observation)
                 && let Some(plan) = source.plan()
             {
                 bars.ingest_planned(accepted, plan, calendar, product, instrument)?;
@@ -6683,7 +6683,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[test]
-    fn exact_phase_end_is_left_owned_until_strictly_later_zero_progress() {
+    fn exact_phase_end_is_left_owned_and_zero_progress_does_not_shorten_deadline() {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -6712,11 +6712,21 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(series[0].1.close(end, &instrument).unwrap().is_none());
         let progress = row("10:15:00", 500, 4);
         ingest_recorded_bar_frame(&mut source, &mut series, &progress, &instrument, exchange, "RB").unwrap();
-        assert_eq!(series[0].1.deadline(), Some(progress.received.as_u64()));
-        let bar = series[0].1.close(progress.received, &instrument).unwrap().unwrap();
+        assert_eq!(series[0].1.deadline(), Some(fallback.as_u64()));
+        assert!(series[0].1.close(progress.received, &instrument).unwrap().is_none());
+        let bar = series[0].1.close(fallback, &instrument).unwrap().unwrap();
         assert_eq!(bar.ts_event, end);
-        assert_eq!(bar.ts_init, progress.received);
+        assert_eq!(bar.ts_init, fallback);
         assert_eq!(bar.volume, Quantity::from(4));
+        assert!(series[0].1.deadline().is_none());
+
+        // Later abnormal quantity cannot mutate a retired standard Bar.
+        let later = row("10:15:03", 0, 5);
+        ingest_recorded_bar_frame(&mut source, &mut series, &later, &instrument, exchange, "RB").unwrap();
+        let diagnostics = series[0].1.diagnostics();
+        assert_eq!(diagnostics.published_quantity, 4);
+        assert_eq!(diagnostics.unallocated_quantity, 1);
+        assert_eq!(diagnostics.invalidated_quantity, 0);
         assert!(series[0].1.deadline().is_none());
     }
 
@@ -6788,8 +6798,13 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         if after_zero {
             let frame = row("10:15:00", 500, 2);
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+            // The timer can actually run between the two callbacks.
+            // Zero progress must not retire the phase-ending Bar early.
+            for (_, bars) in &mut series {
+                assert!(bars.close(frame.received, &instrument).unwrap().is_none());
+            }
         }
-        // Both callbacks are admitted before retirement, as in a FIFO prefix.
+        // The positive callback arrives before the configured cutoff.
         let frame = row("10:15:01", 0, 3);
         ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         assert!(series.iter().all(|(_, bars)| bars.deadline().is_none()));
@@ -6840,8 +6855,6 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         if boundary.received < cutoff {
             let expected = if volume > 1 {
                 None
-            } else if amount == Some(1000) {
-                Some(boundary.received.as_u64())
             } else {
                 Some(cutoff.as_u64())
             };

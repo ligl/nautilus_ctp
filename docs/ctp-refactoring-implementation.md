@@ -44,6 +44,8 @@
 
 **跨阶段异常量审查（2026-12-07）：** 同业务日直接正差跨越非相邻连续阶段时，即使左端为精确收盘，也必须 Unallocated，不能降为无范围的 Rebase。右端拒绝不免除已接纳的异常量对未退休受影响窗口的失效义务；Unallocated 仅计一次，受影响的现有 progress 保持 sticky invalidity，已退休 Bar 不修改。见 [§48](validation/design/ctp-bar-publication-refactoring.md#48-unallocated-interval-evidence-survives-right-endpoint-rejection)。
 
+**实际阶段收线裁定（2026-12-07）：** 休市零量/零额差只证明已观察区间，不证明后续不会出现影响待发布收盘窗的异常正差；取消实际阶段结束的休市零差提前收线，保留配置的阶段收线预算与 FIFO 截止。普通同阶段后窗进度触发不变。取代 §16/§40 中实际阶段提前收线候选。见 [§49](validation/design/ctp-bar-publication-refactoring.md#49-phase-ending-windows-retain-the-clock-deadline)。
+
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
