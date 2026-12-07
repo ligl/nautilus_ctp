@@ -80,6 +80,7 @@ pub(super) struct Window {
     pub start: u64,
     pub end: u64,
     pub elapsed: u64,
+    pub ends_at_phase_close: bool,
 }
 
 impl TradingDay {
@@ -199,6 +200,7 @@ impl TradingDay {
             start,
             end,
             elapsed,
+            ends_at_phase_close: self.segments.iter().any(|segment| segment.session.end == end),
         })
     }
 }

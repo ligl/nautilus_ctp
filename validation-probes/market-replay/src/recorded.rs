@@ -9,7 +9,7 @@ use nautilus_ctp::{
     calendar::TradingCalendar,
     instruments::{CtpInstrument, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
-    replay::CtpReplayInput,
+    replay::{CtpBarClosePolicy, CtpReplayInput},
 };
 use nautilus_model::{data::BarType, instruments::FuturesContract};
 use serde_json::Value;
@@ -135,17 +135,21 @@ fn selected_quote(event: &Value, symbol: &str) -> bool {
 
 pub fn run(args: &[String]) -> Result<()> {
     let [mode, capture, metadata, symbol, output, options @ ..] = args else {
-        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS]");
+        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS] [--ordinary-ms N] [--phase-end-ms N]");
     };
     ensure!(mode == "recorded", "Unknown replay mode");
     let mut requested = None;
     let mut through: Option<u64> = None;
+    let mut ordinary_ms: Option<u64> = None;
+    let mut phase_end_ms: Option<u64> = None;
     let mut options = options.iter();
     while let Some(option) = options.next() {
         let value = options.next().context("Missing replay option value")?;
         match option.as_str() {
             "--connection" if requested.is_none() => requested = Some(value.as_str()),
             "--through-ns" if through.is_none() => through = Some(value.parse()?),
+            "--ordinary-ms" if ordinary_ms.is_none() => ordinary_ms = Some(value.parse()?),
+            "--phase-end-ms" if phase_end_ms.is_none() => phase_end_ms = Some(value.parse()?),
             _ => anyhow::bail!("Unknown or repeated replay option {option}"),
         }
     }
@@ -227,7 +231,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let kinds: Vec<BarType> = periods.iter()
         .map(|(_, period)| format!("{}-{period}-LAST-EXTERNAL", instrument.id).parse())
         .collect::<std::result::Result<_, _>>()?;
-    let bars = super::run(instrument, calendar, kinds.clone(), inputs, start, end)?;
+    let policy = CtpBarClosePolicy::from_millis(ordinary_ms.unwrap_or(2000), phase_end_ms.unwrap_or(2000))?;
+    eprintln!("Replay close policy: {policy:?}");
+    let bars = super::run(instrument, calendar, kinds.clone(), inputs, start, end, policy)?;
     let mut file = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(output)?);
     writeln!(file, "period_minutes,end_ns,open,high,low,close,volume,ts_init_ns")?;
     for bar in bars {

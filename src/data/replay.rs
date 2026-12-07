@@ -9,6 +9,7 @@ use crate::calendar::TradingCalendar;
 
 mod driver;
 pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};
+pub use super::bars::CtpBarClosePolicy;
 
 struct ReplayState {
     markets: BTreeMap<InstrumentId, ActiveMarket<'static, u64>>,
@@ -39,6 +40,17 @@ impl CtpReplayDataClient {
         calendar: Arc<TradingCalendar>,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<(Self, CtpReplayFeed)> {
+        Self::with_close_policy(client_id, instruments, calendar, clock, CtpBarClosePolicy::default())
+    }
+
+    /// Experimental replay budgets use the same production BarSeries.
+    pub fn with_close_policy(
+        client_id: ClientId,
+        instruments: Vec<FuturesContract>,
+        calendar: Arc<TradingCalendar>,
+        clock: Rc<RefCell<dyn Clock>>,
+        policy: CtpBarClosePolicy,
+    ) -> Result<(Self, CtpReplayFeed)> {
         ensure!(!instruments.is_empty(), "CTP replay instruments are empty");
         ensure_custom_data_json_registered::<CtpTick>()?;
         let mut markets = BTreeMap::new();
@@ -50,6 +62,7 @@ impl CtpReplayDataClient {
             ensure!(definition.timezone() == "Asia/Shanghai", "Invalid CTP calendar timezone");
             let mut market = ActiveMarket::<u64>::new(instrument, None, None, CtpMarketDataMode::Live);
             market.calendar = Some(MarketCalendar::Shared(calendar.clone(), exchange));
+            market.bar_close_policy = policy;
             ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
         }
         let state = Rc::new(RefCell::new(ReplayState { markets, sequence: 0, started: false }));
@@ -134,6 +147,7 @@ impl DataClient for CtpReplayDataClient {
             let calendar = market.calendar.take();
             let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), None, None, CtpMarketDataMode::Live);
             next.calendar = calendar;
+            next.bar_close_policy = market.bar_close_policy;
             *market = next;
         }
         Ok(())

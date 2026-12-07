@@ -380,3 +380,15 @@ wall-time CSV and production replay integer-nanosecond CSV, and reports
 virtual Bar publication lag P50/P95/P99/max within the fixed oracle range.
 These are virtual publication timestamps, not measured live processing
 latency. Native 44+4+2 comparison and local Rust/probe validation are pending.
+
+## 19. P4.2a: experiment budgets on the common publication path
+
+The user reproduced PASS for the independent synthetic BacktestEngine
+probe. Explicit replay close budgets (including zero) are now selectable
+with --ordinary-ms and --phase-end-ms. Native Live and existing replay
+constructors keep the same 2000/2000ms default. Window classification
+comes from the actual planned calendar end, including parents spanning
+a recess; lazy empty-window retirement uses the same budget as pending
+windows. Calendar day/week defaults remain unchanged. No source timing
+or allocation rule is selectable. Local Rust and native oracle validation
+remain pending; no production budget change has been selected.

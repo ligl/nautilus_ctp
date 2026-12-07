@@ -73,8 +73,40 @@ pub(super) fn period(bar_type: BarType, instrument: InstrumentId) -> Result<BarP
     })
 }
 
+/// Publication latency budgets, not a completeness guarantee. The live
+/// default is unchanged. Historical experiments can select other budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CtpBarClosePolicy {
+    ordinary_ns: u64,
+    phase_end_ns: u64,
+}
+
+impl Default for CtpBarClosePolicy {
+    fn default() -> Self {
+        Self { ordinary_ns: CLOSE_DELAY, phase_end_ns: CLOSE_DELAY }
+    }
+}
+
+impl CtpBarClosePolicy {
+    pub fn from_millis(ordinary: u64, phase_end: u64) -> Result<Self> {
+        Ok(Self {
+            ordinary_ns: ordinary.checked_mul(1_000_000).context("Ordinary close budget overflow")?,
+            phase_end_ns: phase_end.checked_mul(1_000_000).context("Phase close budget overflow")?,
+        })
+    }
+
+    fn budget(self, period: BarPeriod, ends_at_phase_close: bool) -> u64 {
+        match period {
+            BarPeriod::Calendar(_) => CLOSE_DELAY,
+            BarPeriod::Intraday(_) if ends_at_phase_close => self.phase_end_ns,
+            BarPeriod::Intraday(_) => self.ordinary_ns,
+        }
+    }
+}
+
 pub(super) struct BarSeries {
     bar_type: BarType,
+    close_policy: CtpBarClosePolicy,
     period: BarPeriod,
     calendar_window: Option<CalendarWindow>,
     failed_plan: Option<(Date, String)>,
@@ -110,6 +142,7 @@ struct Ohlcv {
     // A planned parent must actually reach its final continuous phase.
     planned_phase_end: Option<u64>,
     early_close_at: Option<u64>,
+    clock_deadline: u64,
     day_extrema: Option<(Date, Price, Price)>,
 }
 
@@ -117,6 +150,7 @@ impl BarSeries {
     pub(super) fn new(bar_type: BarType, period: BarPeriod) -> Self {
         Self {
             bar_type,
+            close_policy: CtpBarClosePolicy::default(),
             period,
             calendar_window: None,
             failed_plan: None,
@@ -127,6 +161,11 @@ impl BarSeries {
             reference: None,
             windows: VecDeque::new(),
         }
+    }
+
+    pub(super) fn with_close_policy(mut self, policy: CtpBarClosePolicy) -> Self {
+        self.close_policy = policy;
+        self
     }
 
     /// Admission belongs to each subscription, not to the shared counter.
@@ -212,9 +251,8 @@ impl BarSeries {
     pub(super) fn deadline(&self) -> Option<u64> {
         self.windows
             .front()
-            .map(|(end, window)| {
-                let clock_deadline = end.saturating_add(CLOSE_DELAY);
-                window.early_close_at.map_or(clock_deadline, |at| at.min(clock_deadline))
+            .map(|(_, window)| {
+                window.early_close_at.map_or(window.clock_deadline, |at| at.min(window.clock_deadline))
             })
     }
 
@@ -260,6 +298,7 @@ impl BarSeries {
                     start,
                     end,
                     elapsed: timestamp,
+                    ends_at_phase_close: end == session.end,
                 },
                 false,
             );
@@ -271,7 +310,7 @@ impl BarSeries {
             unreachable!("intraday aggregation requires an intraday period")
         };
         if let Some(window) = plan.window(observation.session, observation.timestamp, width) {
-            if self.reject_retired_or_late(&observation, window.end) {
+            if self.reject_retired_or_late(&observation, window) {
                 return;
             }
             // Trusted same-phase increments are sampled at their current
@@ -326,7 +365,7 @@ impl BarSeries {
             .as_ref()
             .unwrap()
             .window(observation.session, observation.timestamp)?;
-        if self.reject_retired_or_late(&observation, window.end) {
+        if self.reject_retired_or_late(&observation, window) {
             return Ok(());
         }
         if let Activity::Unallocated { quantity, .. } = observation.activity {
@@ -345,11 +384,13 @@ impl BarSeries {
     //
     // Empty windows do not schedule timers. Derive their retirement lazily
     // from receipt time (not worker processing time); equality is admitted.
-    fn reject_retired_or_late(&self, observation: &Observation, end: u64) -> bool {
+    fn reject_retired_or_late(&self, observation: &Observation, window: Window) -> bool {
+        let end = window.end;
+        let deadline = end.saturating_add(self.close_policy.budget(self.period, window.ends_at_phase_close));
         let pending = self.windows.back().is_some_and(|(window_end, _)| *window_end == end);
         let rejected = end <= self.closed_through
             || self.progress.as_ref().is_some_and(|previous| end < previous.end)
-            || (!pending && observation.received.as_u64() > end.saturating_add(CLOSE_DELAY));
+            || (!pending && observation.received.as_u64() > deadline);
         if rejected {
             if let Activity::Trade { quantity, .. } | Activity::Unallocated { quantity, .. } = observation.activity {
                 log::warn!("CTP bar {} rejected observed {quantity} contracts for retired or late window ending at {end}, receipt={}",
@@ -389,7 +430,9 @@ impl BarSeries {
             start,
             end,
             elapsed,
+            ends_at_phase_close,
         } = window;
+        let clock_deadline = end.saturating_add(self.close_policy.budget(self.period, ends_at_phase_close));
         if end <= self.closed_through
             || self.progress.as_ref().is_some_and(|previous| end < previous.end)
         {
@@ -528,6 +571,7 @@ impl BarSeries {
             return;
         }
         window.planned_phase_end = planned.then_some(session.end);
+        window.clock_deadline = clock_deadline;
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
             // The producer checks the raw LastPrice. A zero-delta snapshot
@@ -671,6 +715,7 @@ impl Ohlcv {
             last_observation_at: timestamp,
             planned_phase_end: None,
             early_close_at: None,
+            clock_deadline: 0,
             day_extrema: None,
         }
     }

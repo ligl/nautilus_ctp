@@ -14,7 +14,7 @@ use nautilus_ctp::{
     calendar::TradingCalendar,
     instruments::{CtpInstrument, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
-    replay::{CtpReplayDataClient, CtpReplayDriver, CtpReplayInput},
+    replay::{CtpBarClosePolicy, CtpReplayDataClient, CtpReplayDriver, CtpReplayInput},
 };
 use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
@@ -119,7 +119,7 @@ fn synthetic() -> Result<()> {
     ];
     let data = rows.into_iter().map(|(time, volume)| Ok(input(id, time, volume)?.into_data()))
         .collect::<Result<Vec<_>>>()?;
-    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?)?;
+    let observed = run(instrument, calendar, vec![kind], data, ts("08:59:00")?, ts("09:05:02")?, CtpBarClosePolicy::default())?;
     {
         let [bar] = observed.as_slice() else { anyhow::bail!("Expected one production bar, got {}", observed.len()); };
         ensure!(bar.bar_type == kind && bar.ts_event == ts("09:05:00")?
@@ -139,6 +139,7 @@ fn run(
     data: Vec<Data>,
     start: UnixNanos,
     end: UnixNanos,
+    policy: CtpBarClosePolicy,
 ) -> Result<Vec<Bar>> {
     let id = instrument.id;
     let expected = u64::try_from(data.len())?;
@@ -154,8 +155,8 @@ fn run(
         .build()?)?;
     engine.add_instrument(&instrument.clone().into())?;
 
-    let (client, feed) = CtpReplayDataClient::new(
-        client_id, vec![instrument], calendar, engine.kernel().clock.clone(),
+    let (client, feed) = CtpReplayDataClient::with_close_policy(
+        client_id, vec![instrument], calendar, engine.kernel().clock.clone(), policy,
     )?;
     engine.kernel().data_engine.borrow_mut().register_client(
         DataClientAdapter::new(client_id, None, false, false, Box::new(client)),

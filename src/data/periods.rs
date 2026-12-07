@@ -120,6 +120,7 @@ impl CalendarWindow {
             start: self.start,
             end: self.end,
             elapsed: segment.elapsed + (timestamp - segment.start),
+            ends_at_phase_close: true,
         })
     }
 }

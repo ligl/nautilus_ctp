@@ -813,6 +813,7 @@ impl MarketCalendar<'_> {
 struct ActiveMarket<'a, Admission = std::time::Instant> {
     calendar: Option<MarketCalendar<'a>>,
     market_data_mode: CtpMarketDataMode,
+    bar_close_policy: bars::CtpBarClosePolicy,
     instrument: FuturesContract,
     product: String,
     raw_type: DataType,
@@ -848,6 +849,7 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
         Self {
             calendar: calendar.map(MarketCalendar::Borrowed),
             market_data_mode,
+            bar_close_policy: bars::CtpBarClosePolicy::default(),
             instrument,
             product,
             raw_type,
@@ -887,7 +889,8 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
             self.streams
                 .bars
                 .entry(bar_type)
-                .or_insert_with(|| (subscription, BarSeries::new(bar_type, subscription.period)));
+                .or_insert_with(|| (subscription, BarSeries::new(bar_type, subscription.period)
+                    .with_close_policy(self.bar_close_policy)));
         }
         if self.streams.bars.is_empty() {
             self.streams.bar_observations = BarObservations::default();
@@ -4570,6 +4573,43 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(replay[0].1.deadline().is_none());
         assert!(events.is_empty());
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
+    #[rstest]
+    #[case(0, 0)]
+    #[case(400, 1000)]
+    #[case(2000, 2000)]
+    fn planned_window_deadlines_use_actual_calendar_end_class(
+        #[case] ordinary: u64,
+        #[case] phase_end: u64,
+    ) {
+        use trade_snapshots::{Activity, Observation};
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let phases = exchange.sessions("RB", "2026-10-08".parse().unwrap()).unwrap();
+        let plan = sessions::TradingDay::new(phases).unwrap();
+        let (session, _) = plan.session_for_phase(
+            phases.iter().find(|phase| phase.is_continuous()).unwrap(),
+        ).unwrap();
+        let policy = bars::CtpBarClosePolicy::from_millis(ordinary, phase_end).unwrap();
+        for (period, width, start, end, budget) in [
+            ("1-MINUTE", 1, 0, 1, ordinary),
+            ("15-MINUTE", 15, 60, 75, phase_end),
+            // Ends in the next phase, at 10:45, not a phase boundary.
+            ("30-MINUTE", 30, 60, 105, ordinary),
+        ] {
+            let kind = test_bar_type(instrument.id, period);
+            let mut bars = BarSeries::new(kind, BarPeriod::Intraday(width * sessions::MINUTE))
+                .with_close_policy(policy);
+            let at = session.start + start * sessions::MINUTE;
+            bars.ingest_on_day(Observation {
+                session, timestamp: at, received: at.into(),
+                activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
+                continuous_delta: None, opening_auction: None, day_extrema: None,
+            }, &plan);
+            assert_eq!(bars.deadline(), Some(session.start + end * sessions::MINUTE + budget * 1_000_000));
+        }
     }
 
     #[rstest]
