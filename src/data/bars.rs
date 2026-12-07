@@ -202,11 +202,13 @@ impl BarSeries {
         if was_primed && observation.is_none() {
             self.observe_off_session(observed, received);
         }
-        if observed.current.is_some() {
+        if !was_primed && let Some(current) = observed.current {
             self.source_primed = true;
-        }
-        if !was_primed && observed.phase.is_some_and(|phase| phase.phase == TradingPhase::AuctionMatching) {
-            self.skip_opening_auction = true;
+            // The first trusted matching baseline may already contain
+            // historical quantity. A zero baseline cannot: subsequently
+            // verified matching increments belong to this subscription.
+            self.skip_opening_auction = current.volume > 0
+                && observed.phase.is_some_and(|phase| phase.phase == TradingPhase::AuctionMatching);
         }
         let mut observation = observation?;
         // A zero-volume matching baseline contains no historical trades.

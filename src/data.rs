@@ -2614,12 +2614,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::empty_baseline(0, false, true)]
-    #[case::positive_baseline(20, false, false)]
-    #[case::empty_baseline_after_interrupt(0, true, true)]
-    #[case::positive_baseline_after_interrupt(20, true, false)]
+    #[case::empty_baseline(0, 0, false, true)]
+    #[case::positive_baseline(20, 0, false, false)]
+    #[case::empty_baseline_after_interrupt(0, 0, true, true)]
+    #[case::positive_baseline_after_interrupt(20, 0, true, false)]
+    #[case::observed_matching_after_empty_baseline(0, 20, false, true)]
+    #[case::observed_matching_after_empty_reset(0, 20, true, true)]
+    #[case::partial_matching_after_positive_baseline(20, 5, false, false)]
+    #[case::partial_matching_after_positive_reset(20, 5, true, false)]
     fn matching_subscription_baseline_excludes_only_historical_auction_quantity(
         #[case] matched_volume: i32,
+        #[case] additional_matching: i32,
         #[case] interrupted: bool,
         #[case] publish: bool,
     ) {
@@ -2642,8 +2647,12 @@ mod tests {
         for (index, frame) in [
             row("20:58:59", 0, 100, 0),
             row("20:59:00", matched_volume, 100, matched_volume * 1000),
-            row("21:00:03", matched_volume + 2, 105, matched_volume * 1000 + 2100),
-            row("21:00:59", matched_volume + 2, 105, matched_volume * 1000 + 2100),
+            row("20:59:01", matched_volume + additional_matching, 100,
+                (matched_volume + additional_matching) * 1000),
+            row("21:00:03", matched_volume + additional_matching + 2, 105,
+                (matched_volume + additional_matching) * 1000 + 2100),
+            row("21:00:59", matched_volume + additional_matching + 2, 105,
+                (matched_volume + additional_matching) * 1000 + 2100),
         ].into_iter().enumerate() {
             let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
@@ -2657,16 +2666,23 @@ mod tests {
                 continue;
             }
             if let Some(admitted) = bars.admit_source(observed, observation, frame.received) {
-                if index == 2 {
+                if index == 3 {
                     assert_eq!(admitted.opening_prefix, publish);
                     assert_eq!(matches!(admitted.activity, trade_snapshots::Activity::Rebase), !publish);
+                    assert_eq!(admitted.opening_auction.map(|trade| trade.quantity),
+                        (publish && additional_matching > 0).then_some(additional_matching as u64));
                 }
                 bars.ingest_on_day(admitted, projection.plan().unwrap());
             }
         }
         let end = row("21:01:02", 0, 100, 0).received;
         assert_eq!(bars.close(end, &instrument).unwrap().map(|bar| (bar.volume, bar.open, bar.close)),
-            publish.then_some((Quantity::from(2), Price::from("105"), Price::from("105"))));
+            publish.then_some((Quantity::from((additional_matching + 2) as u64),
+                Price::from(if additional_matching > 0 { "100" } else { "105" }), Price::from("105"))));
+        let diagnostics = bars.diagnostics();
+        assert_eq!(diagnostics.published_quantity, if publish { (additional_matching + 2) as u128 } else { 0 });
+        assert_eq!(diagnostics.pending_quantity, 0);
+        assert!(bars.deadline().is_none());
     }
 
     #[rstest]
