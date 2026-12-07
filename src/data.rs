@@ -1365,7 +1365,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
                             covered = false;
                             continue;
                         }
-                        let accepted = series.admit_source(observed, observation);
+                        let accepted = series.admit_source(observed, observation, raw.received);
                         if let Some(observation) = accepted
                             && let Some(plan) = bar_observations.plan()
                         {
@@ -2374,8 +2374,8 @@ mod tests {
             let matched = auction_trade(&snapshot, observed, &instrument, context);
             let trade = ticks.consume(&snapshot, observed, matched, &instrument, true).unwrap();
             let bar = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB").unwrap();
-            let admitted = early.admit_source(observed, bar);
-            let late_admitted = (index >= 2).then(|| late.admit_source(observed, bar)).flatten();
+            let admitted = early.admit_source(observed, bar, row.received);
+            let late_admitted = (index >= 2).then(|| late.admit_source(observed, bar, row.received)).flatten();
             if index == 1 {
                 assert_eq!(trade.unwrap().size, Quantity::from(20));
             } else if index == 2 {
@@ -5350,7 +5350,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let auction = auction_trade(&snapshot, observed, instrument, context);
         let observation = source.projection.consume(&snapshot, observed, auction, instrument, calendar, product)?;
         for (_, bars) in series {
-            if let Some(accepted) = bars.admit_source(observed, observation)
+            if let Some(accepted) = bars.admit_source(observed, observation, row.received)
                 && let Some(plan) = source.plan()
             {
                 bars.ingest_planned(accepted, plan, calendar, product, instrument)?;
@@ -5572,6 +5572,53 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let bar = series[0].1.close(cutoff, &instrument).unwrap();
         assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume)),
             publish.then_some((row("09:05:00", 1).received, Quantity::from(1))));
+        assert!(series[0].1.deadline().is_none());
+    }
+
+    #[rstest]
+    #[case::known_zero(Some(1000), 1, 0, true)]
+    #[case::unknown_amount(None, 1, 0, false)]
+    #[case::contradictory_amount(Some(1100), 1, 0, false)]
+    #[case::positive_increment(Some(2000), 2, 0, false)]
+    #[case::late_zero(Some(1000), 1, 2000, false)]
+    fn off_session_zero_counter_proves_only_a_pending_phase_close(
+        #[case] amount: Option<i32>,
+        #[case] volume: i32,
+        #[case] delay_ms: u64,
+        #[case] publish: bool,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+        let mut source = TestBarObservations::default();
+        let row = |clock: &str, millis: i32, volume: i32, amount: Option<i32>| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.update_millis = millis;
+            frame.turnover = amount.map(Decimal::from);
+            frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+            frame
+        };
+        for frame in [
+            row("10:13:59", 0, 0, Some(0)),
+            row("10:14:00", 0, 0, Some(0)),
+            row("10:14:15", 0, 1, Some(1000)),
+            row("10:14:58", 500, 1, Some(1000)),
+        ] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        let end = row("10:15:00", 0, 0, None).received;
+        let cutoff = row("10:15:02", 0, 0, None).received;
+        let mut boundary = row("10:15:00", 500, volume, amount);
+        boundary.received = UnixNanos::new(boundary.received.as_u64() + delay_ms * 1_000_000);
+        if boundary.received >= cutoff {
+            assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
+        }
+        ingest_recorded_bar_frame(&mut source, &mut series, &boundary, &instrument, exchange, "RB").unwrap();
+        let bar = series[0].1.close(cutoff, &instrument).unwrap();
+        assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume, bar.open, bar.close)),
+            publish.then_some((end, Quantity::from(1), Price::from("100"), Price::from("100"))));
         assert!(series[0].1.deadline().is_none());
     }
 

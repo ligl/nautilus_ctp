@@ -16,7 +16,7 @@ use nautilus_model::{
 use crate::{calendar::{ExchangeCalendar, TradingPhase}, common::enums::CtpExchange};
 
 use super::{
-    observation::CounterObservation,
+    observation::{CounterChange, CounterObservation},
     periods::{CalendarPeriod, CalendarWindow},
     sessions::{SECOND, Session, TradingDay, Window},
     trade_snapshots::{Activity, CLOSE_DELAY, MAX_SNAPSHOT_GAP, Observation},
@@ -144,8 +144,12 @@ impl BarSeries {
         &mut self,
         observed: CounterObservation,
         observation: Option<Observation>,
+        received: UnixNanos,
     ) -> Option<Observation> {
         let was_primed = self.source_primed;
+        if was_primed && observation.is_none() {
+            self.prove_phase_close(observed, received);
+        }
         if observed.current.is_some() {
             self.source_primed = true;
         }
@@ -161,6 +165,49 @@ impl BarSeries {
         }
         self.skip_opening_auction = false;
         Some(observation)
+    }
+
+    // A raw snapshot after a planned phase can prove zero trades through
+    // its close without itself becoming a trade or a located observation.
+    // Only the matching pending window may use this evidence. In particular,
+    // do not move progress.timestamp or claim a continuous-phase sample at
+    // the synthetic close, and do not repair a window that already failed.
+    fn prove_phase_close(&mut self, observed: CounterObservation, received: UnixNanos) {
+        let (Some(current), CounterChange::Delta(delta)) = (observed.current, observed.change) else {
+            return;
+        };
+        let Some(phase) = delta.previous.phase.filter(|phase| phase.is_continuous()) else {
+            return;
+        };
+        if current.phase.is_some()
+            || current.trading_day != phase.trading_day
+            || delta.previous.trading_day != phase.trading_day
+            || current.ts_event <= phase.end
+            || delta.previous.ts_event > phase.end
+            || delta.quantity != 0
+            || delta.turnover != Some(rust_decimal::Decimal::ZERO)
+        {
+            return;
+        }
+        let end = phase.end.as_u64();
+        if received.as_u64() < end || received.as_u64() >= end.saturating_add(CLOSE_DELAY) {
+            return;
+        }
+        let Some(prior) = &self.progress else { return };
+        if prior.incomplete || prior.end != end
+            || prior.session.start != phase.start.as_u64()
+            || prior.session.end != end
+            || prior.session.trading_day != phase.trading_day
+            || prior.timestamp != delta.previous.ts_event.as_u64()
+        {
+            return;
+        }
+        if let Some((pending_end, window)) = self.windows.back_mut()
+            && *pending_end == end
+            && window.covered_through == prior.timestamp
+        {
+            window.covered_through = end;
+        }
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
