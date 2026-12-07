@@ -5788,8 +5788,15 @@ day_without_night = [
 ]
 [[assignments]]"#);
         std::fs::write(exchange_dir.join("schedule.toml"), schedule).unwrap();
+        // session_at requires full civil-date coverage, including the
+        // possible evening session of the next business day. Extend the
+        // fixture past the recovery date rather than treating its
+        // unknown night as closed.
         let annual = include_str!("../test_data/trading-calendar/SHFE/2026.toml")
-            .replace("{ date = 2026-10-12, night = 2026-10-09 }", "{ date = 2026-10-12 }");
+            .replace("{ date = 2026-10-12, night = 2026-10-09 }", "{ date = 2026-10-12 }")
+            .replace("coverage_end = 2026-10-13", "coverage_end = 2026-10-14")
+            .replace("{ date = 2026-10-13, night = 2026-10-12 },",
+                "{ date = 2026-10-13, night = 2026-10-12 },\n    { date = 2026-10-14, night = 2026-10-13 },");
         std::fs::write(exchange_dir.join("2026.toml"), annual).unwrap();
         let calendar = TradingCalendar::load(root.path()).unwrap();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -5812,7 +5819,9 @@ day_without_night = [
             row("20261013", "09:00:01", 33),
         ].into_iter().enumerate() {
             let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
-            let observed = state.observe(&snapshot, &instrument, context).unwrap().unwrap();
+            let observed = state.observe(&snapshot, &instrument, context)
+                .unwrap_or_else(|error| panic!("source domain failed at fixture frame {index}: {error:#}"))
+                .expect("fixture source frame must be admitted");
             let matched = auction_trade(&snapshot, observed, &instrument, context);
             let result = projection.consume(&snapshot, observed, matched, &instrument, exchange, "RB");
             match index {
