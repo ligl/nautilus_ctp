@@ -759,3 +759,35 @@ changed, and this does not resolve local clock synchronization or
 prove a source timestamp is correct within the tolerance. Further
 calibration needs actual paired source/receipt timestamps and trusted
 clock evidence; existing native Bar comparisons cannot establish it.
+
+## 31. Source/receipt clock-offset evidence
+
+User reported 4e0ecaa passing the full local Rust suite and the fixed
+native Bar replay (50/50 default, 50/50 hybrid, 40/50 zero).
+MAX_FUTURE_SKEW remains the provisional 2s guard; no runtime changes.
+
+Use the standalone research-native-clock-offsets.py on original
+events.jsonl captures. Label each run's environment explicitly; never
+pool separate files, native connections, recorded lifecycle segments,
+instruments or reported business days. Preserve original file order,
+integer nanoseconds, line numbers and SHA-256 inputs. Report signed
+receipt-minus-source distributions (nearest-rank quantiles), negative
+counts, strict leads over 2s, exact-boundary counts, source/receipt
+steps, offset changes and regressions. Malformed rows are evidence,
+not silently discarded successes; they break adjacency and produce
+a nonzero exit with partial evidence retained.
+
+Optional phase labels use the existing compiled ctp-calendar sessions
+CLI and explicit instrument-to-product mappings; these describe the
+reported TradingDay plan, not a complete session_at admission proof.
+Unmatched times do not prove closure. Unknown calendars stay unknown.
+The 2s counts are timestamp candidates, not actual production rejection
+counts (other guards and subscription state are independent).
+No credential fields are exported.
+
+The original local native captures are not tracked in Git. Do not
+infer production clock calibration from SimNow, TTS historical loops,
+WH6 bars or JoinQuant ticks lacking original receipt timestamps.
+Run the Python unit tests and capture the summary.json evidence; a
+production conclusion additionally needs clock synchronization evidence
+and representative actual production sessions.
