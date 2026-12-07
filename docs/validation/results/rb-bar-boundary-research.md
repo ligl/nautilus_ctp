@@ -217,3 +217,46 @@ timestamp convention and callback cost matter. TTS 7x24 replay is unsuitable
 for real-world latency inference. Use SimNow during actual trading hours
 or production read-only MD. This tool awaits execution against local native
 captures. No production code changed.
+
+
+### Native RB2701 receipt-offset audit: local reproduction 2026-12-07
+
+User-reported output from the existing SimNow RB2701 20261203 legacy
+snapshot-only capture (4889 snapshots; no connection/subscription events).
+The first cumulative volume of 67915 is not an observed increment.
+1315 continuous positive increments total 11038 lots, with 15 positive
+ordinary exact-minute and 7 positive ordinary half-second observations.
+
+| Population | Min ms | P50 ms | P95 ms | P99 ms | Max ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All snapshots | 197.005770 | 1063.350911 | 1592.232012 | 2175.864661 | 4364.872564 |
+| Positive increments | 201.458700 | 1058.547427 | 1611.640013 | 2327.202096 | 4364.872564 |
+
+All receipt offsets are nonnegative. Under ideal inclusive zero-grace
+cutoff, 1m plain attribution counts 10946 timely and 92 late lots; existing
+half-second attribution counts 11034 timely and 4 late lots. Each larger
+period counts 11038 timely, zero late under both hypotheses. These are
+observed quantity counts over the capture, not a WH6 Bar comparison over
+the historical 44-window oracle. A net reduction in late quantity does
+not independently establish correctness of shifting source timestamps:
+allocation must be validated against independent WH6 OHLCV. Receipt
+offset includes clock skew, sampling convention, and processing/transport
+delay; no physical one-way latency inference is justified.
+
+No exact continuous-phase-end snapshot was recorded in this capture.
+Subscription continuity and real-time completeness remain unverified.
+The CSV of individual boundary and late increments has not been supplied;
+cannot yet identify the remaining four lots, their cutoff excess, or
+whether any affected windows are within the fixed 44-bar oracle. Next
+inspect the existing audit CSV and separately obtain exact phase-end
+evidence. Production rules remain unchanged.
+
+Candidate design direction: keep native half-second attribution as the
+existing independently tested hypothesis, not a latency compensation
+heuristic. No fixed ordinary-window grace is the latency-first candidate;
+a small grace cannot be selected from global receipt-offset percentiles.
+Measure cutoff excess of positive increments by allocated window, and
+separately test actual final-window publication with late exact-phase-end
+input. Explicitly account for late increments without changing their
+assigned windows or already-published Bars. A phase ending is not a
+source-delivery acknowledgement.
