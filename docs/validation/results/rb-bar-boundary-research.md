@@ -173,9 +173,10 @@ done
 python3 validation-probes/research-joinquant-boundaries.py --receipt-lag-ms 2500 --close-grace-ms 2000
 ```
 
-The numerical experiment was executed independently; the equivalent Python
-extension and its eight focused regression tests await local reproduction.
-No production code changed.
+The user reproduced all eight focused regression tests successfully and the
+0/100/250/500/501/1000/2000/5000 ms scenarios on 2026-12-07. Counts and
+per-period quantity accounting match the independent calculation. No production
+code changed.
 
 ### Implementation consequences
 
@@ -198,3 +199,21 @@ No production code changed.
   actual receipt times is needed to decide a distinct final-window
   confirmation policy. No native quote-capture JSONL is present in the
   inspected repository tree; do not infer timing from JoinQuant.
+
+
+## Native receipt-offset audit
+
+The new research-native-boundary-latency.py reads native probe JSONL with
+ActionDay/UpdateTime/UpdateMillisec and received_ns. It requires a selected
+business day, symbol and uninterrupted acknowledged MD connection, does not
+invent the initial cumulative delta, and reports noncontinuous increments
+separately. Both attribution hypotheses are evaluated at an inclusive clock
+cutoff per period. CSV records positive exact-minute, half-second and
+phase-end events and all late increments. Zero late volume is not proof of
+upstream completeness.
+
+Receipt offset is not pure network latency. Clock synchronization, source
+timestamp convention and callback cost matter. TTS 7x24 replay is unsuitable
+for real-world latency inference. Use SimNow during actual trading hours
+or production read-only MD. This tool awaits execution against local native
+captures. No production code changed.
