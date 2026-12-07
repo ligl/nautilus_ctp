@@ -120,6 +120,7 @@ struct Ohlcv {
     close: Price,
     volume: u64,
     covered_through: u64,
+    ordinary_planned_close: bool,
     day_extrema: Option<(Date, Price, Price)>,
 }
 
@@ -543,6 +544,12 @@ impl BarSeries {
             self.invalidate_overflow(end);
             return;
         }
+        // A normal intraday close inside the current continuous phase
+        // needs no trailing snapshot. Keep phase-end, calendar and legacy
+        // contracts separate until their edge semantics are migrated.
+        window.ordinary_planned_close = planned
+            && matches!(self.period, BarPeriod::Intraday(_))
+            && end < session.end;
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
             // The producer checks the raw LastPrice. A zero-delta snapshot
@@ -628,7 +635,9 @@ impl BarSeries {
         if window.volume == 0 {
             return Ok(None);
         }
-        if window.covered_through < end.saturating_sub(tail_budget) {
+        if !window.ordinary_planned_close
+            && window.covered_through < end.saturating_sub(tail_budget)
+        {
             log::trace!(
                 "CTP bar {} lacks observations near its close at {end}",
                 self.bar_type
@@ -677,6 +686,7 @@ impl Ohlcv {
             close: price,
             volume: 0,
             covered_through: timestamp,
+            ordinary_planned_close: false,
             day_extrema: None,
         }
     }

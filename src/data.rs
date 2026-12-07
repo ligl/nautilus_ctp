@@ -2588,7 +2588,9 @@ mod tests {
         }
         // The minute is retired before the delayed positive snapshot arrives.
         let minute_cutoff = row("09:01:02", 0).received;
-        assert!(series[0].1.close(minute_cutoff, &instrument).unwrap().is_none());
+        let minute = series[0].1.close(minute_cutoff, &instrument).unwrap().unwrap();
+        assert_eq!(minute.ts_event, row("09:01:00", 0).received);
+        assert_eq!(minute.volume, Quantity::from(1));
         let mut delayed = row("09:00:59", 2);
         delayed.received = row("09:01:03", 0).received;
         ingest_recorded_bar_frame(&mut source, &mut series, &delayed, &instrument, exchange, "RB").unwrap();
@@ -3000,11 +3002,11 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     }
 
     #[rstest]
-    #[case(0, false)]
-    #[case(30, false)]
-    #[case(58, false)]
+    #[case(0, true)]
+    #[case(30, true)]
+    #[case(58, true)]
     #[case(59, true)]
-    fn planned_bar_deadline_requires_independent_tail_evidence(
+    fn ordinary_planned_bar_does_not_require_tail_evidence(
         #[case] last_second: u64,
         #[case] publish: bool,
     ) {
@@ -3095,9 +3097,9 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[case(0, true, 0, 0, true)]
     #[case(0, true, 500, 0, true)]
     #[case(1, true, 0, 0, false)]
-    #[case(0, false, 0, 0, false)]
-    #[case(0, true, 0, 2, false)]
-    fn only_direct_timely_zero_delta_can_complete_the_previous_window(
+    #[case(0, false, 0, 0, true)]
+    #[case(0, true, 0, 2, true)]
+    fn ordinary_prior_window_survives_silence_but_not_unallocated_quantity(
         #[case] increment: i32,
         #[case] known_turnover: bool,
         #[case] millis: i32,
@@ -3184,8 +3186,8 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[case(58_000, 59_500, 1929, 1, true, true)]
     #[case(57_500, 60_500, 250, 2, false, false)]
     #[case(58_000, 61_000, 250, 2, false, false)]
-    #[case(58_000, 60_500, 1500, 2, false, true)]
-    fn recorded_boundary_trade_profile_completes_only_the_pending_prior_tail(
+    #[case(58_000, 60_500, 1500, 2, true, true)]
+    fn recorded_boundary_trade_profile_preserves_ordinary_prior_window(
         #[case] previous_ms: u64,
         #[case] current_ms: u64,
         #[case] receipt_delay_ms: u64,
@@ -3217,16 +3219,19 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let prior = make_frame(previous_ms, 1, 100, 0);
         let current = make_frame(current_ms, 1 + quantity, 105, receipt_delay_ms);
         let tail = make_frame(119_000, 1 + quantity, 105, 0);
+        let mut previous = None;
         for frame in [baseline, first, prior, current] {
             // Match the deterministic replay's receipt deadline ordering.
             while series[0].1.deadline().is_some_and(|at| at <= frame.received.as_u64()) {
-                // A due prior window here has no timely bridge evidence.
-                assert!(series[0].1.close(frame.received, &instrument).unwrap().is_none());
+                assert!(previous.is_none());
+                previous = series[0].1.close(frame.received, &instrument).unwrap();
             }
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
         let cutoff = row("09:01:02", 0, 0).received;
-        let previous = series[0].1.close(cutoff, &instrument).unwrap();
+        if previous.is_none() {
+            previous = series[0].1.close(cutoff, &instrument).unwrap();
+        }
         assert_eq!(previous.map(|bar| (bar.volume, bar.close)),
             publish_prior.then_some((Quantity::from(1), Price::from("100"))));
         ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
@@ -4608,7 +4613,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut output = Vec::new();
         for (i, (clock, volume)) in [
             ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
-            ("09:03:30", 2), ("09:04:59", 2),
+            ("09:03:30", 2),
         ].into_iter().enumerate() {
             assert!(live.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
             assert!(replay.process_frame(worker_test_frame("20261008", clock, volume, i as u64 + 1), |data| {
@@ -5472,6 +5477,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             frame.turnover = amount.map(Decimal::from);
             frame
         };
+        let mut minutes = Vec::new();
         for frame in [
             row("08:59:00", 0, 100, Some(0)),
             row("09:00:00", 1, 100, Some(1000)),
@@ -5479,13 +5485,19 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             row("09:03:59", 2, 105, amount),
             row("09:04:59", 2, 105, amount),
         ] {
-            for (_, bars) in &mut series {
+            for (label, bars) in &mut series {
                 while bars.deadline().is_some_and(|at| at <= frame.received.as_u64()) {
-                    assert!(bars.close(frame.received, &instrument).unwrap().is_none());
+                    if let Some(bar) = bars.close(frame.received, &instrument).unwrap() {
+                        assert_eq!(*label, "1");
+                        minutes.push(bar);
+                    }
                 }
             }
             ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         }
+        assert_eq!(minutes.len(), 1);
+        assert_eq!(minutes[0].ts_event, row("09:01:00", 0, 0, None).received);
+        assert_eq!(minutes[0].volume, Quantity::from(1));
         let cutoff = row("09:05:02", 0, 0, None).received;
         assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
         let parent = series[1].1.close(cutoff, &instrument).unwrap();
@@ -5576,10 +5588,10 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
     #[rstest]
     #[case::timely(0, 0, true)]
     #[case::timely_after_positive_boundary_budget(1500, 0, true)]
-    #[case::cutoff(0, 2000, false)]
-    #[case::event_at_cutoff(2000, 0, false)]
-    #[case::late(1500, 1000, false)]
-    fn sparse_long_zero_can_close_pending_parent_only_before_its_cutoff(
+    #[case::cutoff(0, 2000, true)]
+    #[case::event_at_cutoff(2000, 0, true)]
+    #[case::late(1500, 1000, true)]
+    fn sparse_ordinary_parent_closes_without_a_timely_following_snapshot(
         #[case] event_offset_ms: u64,
         #[case] delay_ms: u64,
         #[case] publish: bool,
@@ -5612,11 +5624,14 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
             snapshot_timestamp(snapshot_datetime(&boundary).unwrap()).unwrap().as_u64()
                 + delay_ms * 1_000_000,
         );
+        let mut bar = None;
         if boundary.received >= cutoff {
-            assert!(series[0].1.close(cutoff, &instrument).unwrap().is_none());
+            bar = series[0].1.close(cutoff, &instrument).unwrap();
         }
         ingest_recorded_bar_frame(&mut source, &mut series, &boundary, &instrument, exchange, "RB").unwrap();
-        let bar = series[0].1.close(cutoff, &instrument).unwrap();
+        if bar.is_none() {
+            bar = series[0].1.close(cutoff, &instrument).unwrap();
+        }
         assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume)),
             publish.then_some((row("09:05:00", 1).received, Quantity::from(1))));
         assert!(series[0].1.deadline().is_none());

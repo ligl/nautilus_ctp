@@ -241,3 +241,19 @@ are intentionally unchanged at this stage; legacy unplanned test fixture
 and TradeTick remain unchanged. Regression cases cover long multi-lot,
 missing/contradictory turnover, interrupted and parent-specific intervals.
 Local Rust validation is pending.
+
+## 10. P2.3a: ordinary intraday tail silence
+
+P2.2 passed the user's local Cargo test. For planned intraday windows
+ending strictly inside the last observed continuous phase, a valid
+positive pending Bar no longer requires a snapshot near the window end.
+A deadline retires it with the admitted quantity and sampled OHLC.
+Silence is not a counter interruption; a later observation does not
+retroactively revise the Bar. Explicit invalidations, unallocated
+cross-window increments, subscription-prefix checks, the existing 2s
+publication cutoff, phase-edge evidence, day/week and non-calendar
+legacy fixture behavior remain unchanged. A parent whose end lies after
+its last observed phase still requires the existing edge evidence.
+Tests now cover no tail, late minute vs open parent, ordinary zero
+progress with missing amount and Live/Replay parity without a tail.
+Local Rust compilation and the fixed native oracle are pending.
