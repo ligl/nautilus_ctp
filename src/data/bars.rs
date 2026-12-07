@@ -397,6 +397,7 @@ impl BarSeries {
             continuous_delta,
             opening_auction,
             day_extrema,
+            ..
         } = observation;
         let Window {
             start,

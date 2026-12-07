@@ -2856,7 +2856,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
 
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let mut bar = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
-        let observe = |offset, quantity| Observation {
+        let observe = |offset: u64, quantity| Observation {
             session, timestamp: session.start + offset,
             received: (session.start + offset).into(),
             activity: Activity::Trade { price: Price::from("100"), quantity },
@@ -3418,7 +3418,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "1-MINUTE");
         let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let second = sessions::SECOND;
-        let observe = |offset, activity| Observation {
+        let observe = |offset: u64, activity| Observation {
             session,
             timestamp: session.start + offset * second,
             received: (session.start + offset * second).into(),
