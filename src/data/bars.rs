@@ -269,6 +269,9 @@ impl BarSeries {
             unreachable!("intraday aggregation requires an intraday period")
         };
         if let Some(window) = plan.window(observation.session, observation.timestamp, width) {
+            if self.reject_retired_or_late(&observation, window.end) {
+                return;
+            }
             // A positive sampled increment is not proof of its allocation
             // across an arbitrary gap at a Bar boundary. Keep the existing
             // SHFE near-boundary candidate, but reject a wider interval that
@@ -341,6 +344,9 @@ impl BarSeries {
             .as_ref()
             .unwrap()
             .window(observation.session, observation.timestamp)?;
+        if self.reject_retired_or_late(&observation, window.end) {
+            return Ok(());
+        }
         if let Activity::Unallocated { quantity, .. } = observation.activity {
             // Both endpoints are within the same business day. The calendar
             // window's total is known, but its sampled OHLC/coverage is not.
@@ -348,6 +354,27 @@ impl BarSeries {
         }
         self.ingest_window(observation, window, true);
         Ok(())
+    }
+
+    // Transitional deadline policy: retain the existing exclusive 2s cutoff,
+    // but apply it to the assigned BarType window, not to a shared minute.
+    // The publication/FIFO refactor will replace this receipt-time test
+    // with the runtime admission boundary. Never mutate retired windows.
+    fn reject_retired_or_late(&self, observation: &Observation, end: u64) -> bool {
+        let rejected = end <= self.closed_through
+            || observation.received.as_u64() >= end.saturating_add(CLOSE_DELAY)
+            || self.progress.as_ref().is_some_and(|previous| end < previous.end);
+        if rejected {
+            if let Activity::Trade { quantity, .. } | Activity::Unallocated { quantity, .. } = observation.activity {
+                log::warn!("CTP bar {} rejected observed {quantity} contracts for retired or late window ending at {end}, receipt={}",
+                    self.bar_type, observation.received);
+            }
+            if let Some(auction) = observation.opening_auction {
+                log::warn!("CTP bar {} rejected {} auction contracts for retired or late window ending at {end}",
+                    self.bar_type, auction.quantity);
+            }
+        }
+        rejected
     }
 
     fn invalidate_unallocated(&mut self, first_end: u64, end: u64, quantity: u64) {

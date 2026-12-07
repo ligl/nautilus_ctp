@@ -27,6 +27,7 @@ pub(super) const MAX_SNAPSHOT_GAP: u64 = MINUTE;
 pub(super) struct Observation {
     pub session: Session,
     pub timestamp: u64,
+    pub received: UnixNanos,
     pub activity: Activity,
     pub continuous_delta: Option<ContinuousDeltaEvidence>,
     pub opening_auction: Option<AuctionTrade>,
@@ -303,12 +304,6 @@ impl BarObservations {
     ) -> Option<Observation> {
         let timestamp = snapshot.timestamp.as_u64();
         let row = snapshot.raw;
-        let cutoff = if timestamp == session.end {
-            session.end
-        } else {
-            (timestamp / MINUTE + 1) * MINUTE
-        } + CLOSE_DELAY;
-        let late = row.received.as_u64() >= cutoff;
         if auction && timestamp < session.start.saturating_sub(MINUTE) {
             return None;
         }
@@ -333,7 +328,7 @@ impl BarObservations {
             let incomplete = prior.is_some_and(|sample| sample.auction_incomplete)
                 || missing_first_prefix
                 || unsupported_later_quantity
-                || (positive_or_unknown && (late || matched.is_none()))
+                || (positive_or_unknown && matched.is_none())
                 || (prior.and_then(|sample| sample.opening_auction).is_some()
                     && inconsistent_zero);
             let opening_auction = if !incomplete && first {
@@ -447,13 +442,10 @@ impl BarObservations {
         let incomplete_auction = plan.is_some() && last.is_some_and(|last| {
             last.session == session && last.auction && last.auction_incomplete
         });
-        if late && delta == Some(0) && !incomplete_auction {
-            return None;
-        }
         let activity = if incomplete_auction {
             Activity::Rebase
         } else {
-            unallocated.unwrap_or_else(|| match delta.filter(|_| !late) {
+            unallocated.unwrap_or_else(|| match delta {
                 Some(0) => Activity::NoTrade,
                 Some(quantity) => snapshot.trade_price().map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
                 None => Activity::Rebase,
@@ -497,7 +489,7 @@ impl BarObservations {
             _ => None,
         };
         Some(Observation {
-            session, timestamp, activity, continuous_delta, day_extrema, opening_auction,
+            session, timestamp, received: row.received, activity, continuous_delta, day_extrema, opening_auction,
         })
     }
 }

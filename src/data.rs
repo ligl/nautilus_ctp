@@ -2548,6 +2548,9 @@ mod tests {
                 )
                 .unwrap()
             {
+                if frame.update_time == "21:00:59" {
+                    assert!(matches!(observation.activity, trade_snapshots::Activity::Trade { quantity: 5, .. }));
+                }
                 if frame.update_time == "21:01:03" {
                     assert!(matches!(observation.activity, trade_snapshots::Activity::Trade { quantity: 1, .. }));
                 }
@@ -2563,6 +2566,37 @@ mod tests {
         assert_eq!(bar.volume, Quantity::from(1));
         assert_eq!(bar.open, Price::from("104"));
         assert!(bars.close(close, &instrument).unwrap().is_none());
+    }
+
+    #[test]
+    fn delayed_minute_increment_remains_available_to_open_parent_window() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let mut source = TestBarObservations::default();
+        let mut series = [
+            ("1", BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(sessions::MINUTE))),
+            ("5", BarSeries::new(test_bar_type(instrument.id, "5-MINUTE"), BarPeriod::Intraday(5 * sessions::MINUTE))),
+        ];
+        let row = |clock, volume| {
+            let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
+            frame.turnover = Some(Decimal::from(volume * 1000));
+            frame
+        };
+        for frame in [row("08:59:00", 0), row("09:00:00", 1)] {
+            ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+        }
+        // The minute is retired before the delayed positive snapshot arrives.
+        let minute_cutoff = row("09:01:02", 0).received;
+        assert!(series[0].1.close(minute_cutoff, &instrument).unwrap().is_none());
+        let mut delayed = row("09:00:59", 2);
+        delayed.received = row("09:01:03", 0).received;
+        ingest_recorded_bar_frame(&mut source, &mut series, &delayed, &instrument, exchange, "RB").unwrap();
+        assert!(series[0].1.deadline().is_none());
+        ingest_recorded_bar_frame(&mut source, &mut series, &row("09:04:59", 2), &instrument, exchange, "RB").unwrap();
+        let parent = series[1].1.close(row("09:05:02", 0).received, &instrument).unwrap().unwrap();
+        assert_eq!(parent.ts_event, row("09:05:00", 0).received);
+        assert_eq!(parent.volume, Quantity::from(2));
     }
 
     #[test]
@@ -2824,6 +2858,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let mut bar = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let observe = |offset, quantity| Observation {
             session, timestamp: session.start + offset,
+            received: (session.start + offset).into(),
             activity: Activity::Trade { price: Price::from("100"), quantity },
             continuous_delta: None,
             opening_auction: None, day_extrema: None,
@@ -2856,6 +2891,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observe = |second: u64, activity| Observation {
             session,
             timestamp: session.start + second * sessions::SECOND,
+            received: (session.start + second * sessions::SECOND).into(),
             activity,
             continuous_delta: None,
             opening_auction: None,
@@ -3032,7 +3068,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let kind = test_bar_type(instrument.id, "30-MINUTE");
         let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
         let observe = |session, timestamp, activity| Observation {
-            session, timestamp, activity, continuous_delta: None, opening_auction: None, day_extrema: None,
+            session, timestamp, received: timestamp.into(), activity, continuous_delta: None, opening_auction: None, day_extrema: None,
         };
         let trade = Activity::Trade { price: Price::from("100"), quantity: 1 };
         let minute = sessions::MINUTE;
@@ -3304,6 +3340,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observe = |offset: u64, activity| Observation {
             session,
             timestamp: session.start + offset * second,
+            received: (session.start + offset * second).into(),
             activity,
             continuous_delta: None,
             opening_auction: None,
@@ -3383,6 +3420,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observe = |offset, activity| Observation {
             session,
             timestamp: session.start + offset * second,
+            received: (session.start + offset * second).into(),
             activity,
             continuous_delta: None,
             opening_auction: None,
@@ -3471,6 +3509,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let observe = |second: u64, activity| Observation {
             session,
             timestamp: session.start + second * sessions::SECOND,
+            received: (session.start + second * sessions::SECOND).into(),
             activity,
             continuous_delta: None,
             opening_auction: None,
@@ -3764,6 +3803,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
                     Observation {
                         session,
                         timestamp: session.end,
+                        received: (session.end).into(),
                         activity: Activity::NoTrade,
                         continuous_delta: None,
                         opening_auction: None,
@@ -4037,6 +4077,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let trade = |timestamp| Observation {
             session,
             timestamp,
+            received: (timestamp).into(),
             activity: Activity::Trade { price: Price::from("100"), quantity: 1 },
             day_extrema: None,
             continuous_delta: None,
@@ -4882,7 +4923,7 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         let bar_type = test_bar_type(instrument.id, "1-DAY");
         let mut series = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
         let observation = Observation {
-            session, timestamp: session.start, activity: Activity::NoTrade,
+            session, timestamp: session.start, received: session.start.into(), activity: Activity::NoTrade,
             continuous_delta: None,
             opening_auction: None, day_extrema: None,
         };

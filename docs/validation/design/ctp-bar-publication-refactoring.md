@@ -207,3 +207,18 @@ and acceptance is based on native captures through the common production
 path. The observed native SHFE half-second hypothesis still requires
 broader verification; this decision does not assert official confirmation
 of that particular mapping.
+
+## 8. P2.1: move publication cutoff out of BarObservations
+
+The shared projection no longer checks a wall-minute receipt deadline.
+Observation carries the original receipt timestamp; planned intraday and
+calendar series reject retired/late observations against their own assigned
+window. The existing exclusive two-second cutoff is retained temporarily
+until the runtime FIFO/publication refactor. Late observations cannot
+invalidate earlier windows through cross-window allocation checks; the
+shared counter remains advanced once. Known quantity is logged on rejection.
+A delayed minute increment can remain eligible for a higher-period bar.
+Auction amount/phase validation, gap and tail coverage checks, native
+attribution and TradeTick behavior remain unchanged. New regression tests
+exercise the delayed positive observation and a still-open 5m parent.
+Rust compilation and local native replay are pending.
