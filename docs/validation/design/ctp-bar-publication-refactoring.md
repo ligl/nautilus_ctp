@@ -285,3 +285,15 @@ child/parent quantity and OHLC consistency when all are timely, sparse
 windows, and late quantity exclusion while preserving the next delta.
 Native source timing is unchanged; sampled OHLC is not a claim of exact
 execution reconstruction. Local Rust validation is pending.
+
+## 13. P3.1: drain the complete eligible FIFO horizon
+
+P2.4 passed the user's local Cargo test. ActiveMarket::close_due now
+retires every pending window whose deadline is at or before the fixed
+cutoff, including rejected windows that produce no Bar. All emitted Bars
+retain actual publication time; later deadlines require a new cutoff.
+Replay delegates to the same drain rather than repeatedly scanning all
+markets. The existing 2s deadline, receipt rejection and phase-edge
+semantics remain unchanged. A regression test covers two due windows
+and a third whose deadline has passed in processing time but not in the
+frozen admission horizon. Local Rust validation is pending.

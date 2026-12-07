@@ -937,14 +937,19 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
         mut publish: impl FnMut(Data) -> Result<bool>,
     ) -> Result<bool> {
         for (_, bars) in self.streams.bars.values_mut() {
-            match bars.close_at(cutoff, now, &self.instrument) {
-                Ok(Some(bar)) => {
-                    if !publish(bar.into())? {
-                        return Ok(false);
+            // Drain every window eligible under this same frozen cutoff.
+            // An invalid/empty retired window must not block its successor,
+            // and processing time must not expand the admitted FIFO horizon.
+            while bars.deadline().is_some_and(|at| at <= cutoff.as_u64()) {
+                match bars.close_at(cutoff, now, &self.instrument) {
+                    Ok(Some(bar)) => {
+                        if !publish(bar.into())? {
+                            return Ok(false);
+                        }
                     }
+                    Ok(None) => {}
+                    Err(error) => log::warn!("Skipped invalid CTP bar: {error:#}"),
                 }
-                Ok(None) => {}
-                Err(error) => log::warn!("Skipped invalid CTP bar: {error:#}"),
             }
         }
         Ok(true)
@@ -4565,6 +4570,59 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(replay[0].1.deadline().is_none());
         assert!(events.is_empty());
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
+    #[test]
+    fn market_drains_all_due_windows_under_one_frozen_cutoff() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::<u64>::new(
+            instrument, None, Some(exchange), CtpMarketDataMode::Live,
+        );
+        let mut desired = Subscriptions::default();
+        desired.bars.insert(kind, BarSubscription { period, instance: 1 });
+        market.configure(desired, 0);
+        for (i, (clock, volume)) in [
+            ("08:59:00", 0), ("09:00:00", 1),
+            ("09:01:00", 2), ("09:02:00", 3),
+        ].into_iter().enumerate() {
+            assert!(market.process_frame(
+                worker_test_frame("20261008", clock, volume, i as u64 + 1),
+                |_| panic!("unexpected output before Bar close"),
+            ).unwrap());
+        }
+        let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
+        let cutoff = at("09:02:02");
+        let now = at("09:03:02");
+        let mut output = Vec::new();
+        assert!(market.close_due(cutoff, now, |data| {
+            output.push(data);
+            Ok(true)
+        }).unwrap());
+        let [Data::Bar(first), Data::Bar(second)] = output.as_slice() else {
+            panic!("expected exactly two eligible windows");
+        };
+        assert_eq!(first.ts_event, at("09:01:00"));
+        assert_eq!(second.ts_event, at("09:02:00"));
+        assert_eq!(first.ts_init, now);
+        assert_eq!(second.ts_init, now);
+        assert_eq!(first.volume, Quantity::from(1));
+        assert_eq!(second.volume, Quantity::from(1));
+        assert_eq!(market.next_deadline(), Some(now.as_u64()));
+        output.clear();
+        assert!(market.close_due(now, now, |data| {
+            output.push(data);
+            Ok(true)
+        }).unwrap());
+        let [Data::Bar(third)] = output.as_slice() else {
+            panic!("expected only the newly eligible window");
+        };
+        assert_eq!(third.ts_event, at("09:03:00"));
+        assert_eq!(third.volume, Quantity::from(1));
+        assert!(market.next_deadline().is_none());
     }
 
     #[test]
