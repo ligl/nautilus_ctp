@@ -797,7 +797,7 @@ impl DataClient for CtpDataClient {
 // shared calendar because DataEngine registers 'static clients.
 enum MarketCalendar<'a> {
     Borrowed(&'a ExchangeCalendar),
-    Shared(Rc<crate::calendar::TradingCalendar>, CtpExchange),
+    Shared(Arc<crate::calendar::TradingCalendar>, CtpExchange),
 }
 
 impl MarketCalendar<'_> {
@@ -4494,6 +4494,50 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         assert!(replay[0].1.deadline().is_none());
         assert!(events.is_empty());
         egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    }
+
+    #[test]
+    fn replay_client_subscriptions_and_feed_drive_production_bar() {
+        use nautilus_common::clock::VirtualClock;
+        let instrument = instrument();
+        let id = instrument.id;
+        let kind = test_bar_type(id, "5-MINUTE");
+        let mut clock = VirtualClock::new();
+        let start = trade_snapshot("20261008", "20261008", "08:59:00", 0, 3100).received;
+        clock.advance_time(start, true);
+        let clock = Rc::new(RefCell::new(clock));
+        let client_id = ClientId::from("CTP-REPLAY");
+        let (mut client, feed) = replay::CtpReplayDataClient::new(
+            client_id, vec![instrument], Arc::new(test_calendar()), clock.clone(),
+        ).unwrap();
+        client.start().unwrap();
+        client.subscribe_bars(SubscribeBars::new(
+            vec![kind], Some(client_id), Some(id.venue), Default::default(), start, None, None,
+        )).unwrap();
+
+        for (time, volume) in [
+            ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
+            ("09:03:30", 2), ("09:04:59", 2),
+        ] {
+            let raw = worker_test_frame("20261008", time, volume, ());
+            let ts = raw.ts_init;
+            clock.borrow_mut().advance_time(ts, true);
+            let tick = raw.into_tick(id, Some(ts));
+            assert!(feed.ingest(tick).unwrap().is_empty());
+        }
+        let close = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
+        assert_eq!(feed.next_deadline(), Some(close));
+        clock.borrow_mut().advance_time(close, true);
+        let output = feed.close_due().unwrap();
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected replay bar"); };
+        assert_eq!(bar.bar_type, kind);
+        assert_eq!(bar.ts_event, trade_snapshot("20261008", "20261008", "09:05:00", 2, 3100).received);
+        assert_eq!(bar.ts_init, close);
+        assert_eq!(bar.volume, Quantity::from(2));
+        assert!(feed.next_deadline().is_none());
+        assert!(feed.close_due().unwrap().is_empty());
+        client.dispose().unwrap();
+        assert!(client.is_disconnected());
     }
 
     #[test]

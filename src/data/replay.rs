@@ -33,7 +33,7 @@ impl CtpReplayDataClient {
     pub fn new(
         client_id: ClientId,
         instruments: Vec<FuturesContract>,
-        calendar: Rc<TradingCalendar>,
+        calendar: Arc<TradingCalendar>,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> Result<(Self, CtpReplayFeed)> {
         ensure!(!instruments.is_empty(), "CTP replay instruments are empty");
