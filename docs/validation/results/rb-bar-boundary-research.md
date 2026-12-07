@@ -128,3 +128,73 @@ time equal to source time and cannot measure actual network delay. Stress
 synthetic delayed arrivals, exact ties, and phase-close arrivals after the
 timer. Do not change production code or replace the existing runtime path
 until these constraints are reviewed.
+
+## Simulated clock-boundary experiment (2026-12-07)
+
+Independent numerical calculation against the repository fixture, not an
+execution of the production Rust adapter. Constant synthetic receipt lag
+preserves snapshot order. The idealized timer admits inputs at or before its
+cutoff, including an exact tie. It retires all elapsed calendar windows,
+including those with no positive quantity. Each observed increment belongs
+to its assigned window or is reported as late for that period; no transfer
+to the next window. The two-second experiment is a simplified grace policy,
+not the existing production baseline with coverage invalidations.
+
+Plain allocation, zero fixed grace:
+
+| Synthetic lag (ms) | Match | Missing | Different | Extra | 1m late contracts |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 260 | 0 | 0 | 0 | 0 |
+| 100 | 260 | 0 | 0 | 0 | 0 |
+| 250 | 260 | 0 | 0 | 0 | 0 |
+| 500 | 260 | 0 | 0 | 0 | 0 |
+| 501 | 259 | 1 | 0 | 0 | 2 |
+| 1000 | 259 | 1 | 0 | 0 | 2 |
+| 1500 | 255 | 5 | 0 | 0 | 10 |
+| 2000 | 254 | 6 | 0 | 0 | 13 |
+| 2500 | 254 | 6 | 0 | 0 | 13 |
+| 5000 | 250 | 7 | 3 | 0 | 15 |
+
+At 501 ms, the two lots of the 22:58:59.500 snapshot miss the 1m cutoff,
+but remain timely for every larger subscribed window. At 5000 ms the
+5m and 15m windows each have one late contract, while 30m and 60m still
+have none. The independently checked volume invariant per period is
+accepted quantity + late quantity = 290. Zero-delay half-second profile
+still has the known 259/260 match and one extra. A 2s grace with plain
+allocation and lag up to 2500ms matches 260/260 on this particular sample;
+this is not a general latency bound and not evidence that 2s is required.
+
+Reproduce with:
+```sh
+python3 validation-probes/test-research-joinquant-boundaries.py
+for lag in 0 100 250 500 501 1000 1500 2000 2500 5000; do
+  python3 validation-probes/research-joinquant-boundaries.py --receipt-lag-ms "$lag"
+done
+python3 validation-probes/research-joinquant-boundaries.py --receipt-lag-ms 2500 --close-grace-ms 2000
+```
+
+The numerical experiment was executed independently; the equivalent Python
+extension and its eight focused regression tests await local reproduction.
+No production code changed.
+
+### Implementation consequences
+
+- A retired horizon cannot be derived solely from previously published
+  nonempty windows. An empty elapsed window is equally retired. This does
+  not imply materializing every empty window or scheduling empty-bar timers;
+  derive eligibility from the publication horizon and actual calendar
+  window. Distinguish an admitted FIFO prefix from future arrivals so a
+  delayed worker is not mistaken for a delayed source.
+- A late increment for a 1m series may be timely for 5m or 1h; decide
+  retirement per BarType, not globally, and maintain the shared counter
+  baseline once.
+- Keep original exchange event time and local receipt time. Equality at the
+  timer cutoff is defined by admission order in a real runtime, not by
+  timestamp comparison alone. A local barrier can drain reserved callbacks,
+  but cannot see a callback that has not yet been admitted.
+- For actual phase ends, an exact endpoint belongs to the last window.
+  Synthetic tests prove the attribution/eligibility distinction, not that
+  such endpoint snapshots will arrive by the cutoff. Native capture with
+  actual receipt times is needed to decide a distinct final-window
+  confirmation policy. No native quote-capture JSONL is present in the
+  inspected repository tree; do not infer timing from JoinQuant.

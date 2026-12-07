@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Research only: compare timestamp attribution, not production completeness.
 
-JoinQuant has no original receipt timestamps. No wall-clock scheduling,
-transport completeness, or true individual execution time is inferred.
+JoinQuant has no original receipt timestamps. The optional simulated receipt
+lag is constant and preserves source order. Neither actual runtime scheduling,
+transport completeness, nor true individual execution time is inferred.
 The independently recomputed OHLCV uses each observed positive cumulative
 increment at LastPrice. This is not an executable production policy.
 """
@@ -22,7 +23,25 @@ MIN = common.MIN
 HALF = timedelta(milliseconds=500)
 
 
-def research(ticks, wh6):
+def window_index(pos, t, a, b, at_close, policy, width):
+    """Return the index of the first trading minute in the assigned window."""
+    if at_close:
+        pos -= timedelta(microseconds=1)
+    elif policy == "half_second" and a <= t < b and t.second == 59 and t.microsecond == 500000 and b-t > HALF:
+        pos += HALF
+    return pos // (width * MIN) * width
+
+
+def admitted(received, end, grace):
+    # Idealized runtime ordering: inputs at the exact cutoff are admitted
+    # before finalization. A real FIFO admission barrier is not a time test.
+    # This applies even if the earlier window had no trades at its cutoff.
+    return received <= end + grace
+
+
+def research(ticks, wh6, receipt_lag_ms=None, close_grace_ms=0):
+    lag = None if receipt_lag_ms is None else timedelta(milliseconds=receipt_lag_ms)
+    grace = timedelta(milliseconds=close_grace_ms)
     plans = common.calendar()
     by_civil = {}
     for day, phases in plans.items():
@@ -40,6 +59,9 @@ def research(ticks, wh6):
     bounds = {}
     counts = Counter()
     output = {"plain": {}, "half_second": {}}
+    late = {policy: Counter() for policy in output}
+    accepted = {policy: Counter() for policy in output}
+    total_quantity = 0
     for row in common.read_csv(ticks):
         t = datetime.strptime(row["time"], "%Y%m%d%H%M%S.%f").replace(tzinfo=common.TZ)
         if previous is not None and t < previous[0]:
@@ -68,6 +90,7 @@ def research(ticks, wh6):
         if price <= 0 or outside:
             raise ValueError(f"unattributed positive increment {t}")
         counts["positive_increments"] += 1
+        total_quantity += int(delta)
         pos = timedelta(0)
         location = None
         for a, b in continuous[day]:
@@ -91,14 +114,15 @@ def research(ticks, wh6):
         if a <= t < b and t.second == 59 and t.microsecond == 500000:
             counts["positive_phase_final_half" if b-t == HALF else "positive_ordinary_half"] += 1
         for policy, series in output.items():
-            at = pos
-            if at_close:
-                at -= timedelta(microseconds=1)
-            elif policy == "half_second" and a <= t < b and t.second == 59 and t.microsecond == 500000 and b-t > HALF:
-                at += HALF
             for width in common.PERIODS:
-                i = at // (width * MIN) * width
-                key = (width, labels[day][i])
+                i = window_index(pos, t, a, b, at_close, policy, width)
+                minutes = labels[day]
+                key = (width, minutes[i])
+                end = minutes[min(i + width, len(minutes)) - 1] + MIN
+                if lag is not None and not admitted(t + lag, end, grace):
+                    late[policy][width] += int(delta)
+                    continue
+                accepted[policy][width] += int(delta)
                 bar = series.get(key)
                 if bar is None:
                     series[key] = [price, price, price, price, delta]
@@ -109,6 +133,9 @@ def research(ticks, wh6):
                     bar[4] += delta
 
     print("SOURCE", dict(counts))
+    if lag is not None:
+        print("CLOCK", {"receipt_lag_ms": receipt_lag_ms,
+                        "close_grace_ms": close_grace_ms, "equal_time": "input_first"})
     for policy, series in output.items():
         total = Counter()
         for width, suffix in common.PERIODS.items():
@@ -138,11 +165,27 @@ def research(ticks, wh6):
             print(policy, width, dict(count))
             total.update(count)
         print("TOTAL", policy, dict(total))
+        for width in common.PERIODS:
+            published = sum(int(bar[4]) for (w, _), bar in series.items() if w == width)
+            if published != accepted[policy][width] or published + late[policy][width] != total_quantity:
+                raise ValueError(f"quantity conservation failed: {policy} {width}")
+        if lag is not None:
+            print("QUANTITY", policy, {width: {"accepted": accepted[policy][width],
+                                               "late": late[policy][width]}
+                                       for width in common.PERIODS})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ticks", type=Path, default=common.ROOT/"test_data/joinquant/RB2709.XSGE.csv")
     parser.add_argument("--wh6", type=Path, default=common.ROOT/"test_data/wh6/2026-12-06/SHFE/rb2709")
+    parser.add_argument("--receipt-lag-ms", type=int,
+                        help="simulate constant event-to-receipt lag; absent means retrospective")
+    parser.add_argument("--close-grace-ms", type=int, default=0,
+                        help="simulated close delay, not the production coverage policy")
     args = parser.parse_args()
-    research(args.ticks, args.wh6)
+    if (args.receipt_lag_ms is not None and args.receipt_lag_ms < 0) or args.close_grace_ms < 0:
+        parser.error("lag and grace must be nonnegative")
+    if args.receipt_lag_ms is None and args.close_grace_ms:
+        parser.error("grace requires an explicit simulated receipt lag")
+    research(args.ticks, args.wh6, args.receipt_lag_ms, args.close_grace_ms)
