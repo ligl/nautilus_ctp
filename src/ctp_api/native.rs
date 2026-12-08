@@ -276,18 +276,42 @@ impl OpenCtpCallbackQuiet {
 /// become valid again; reconnect uses a new handle and callback queue.
 pub(super) struct NativeSessionValidity {
     state: AtomicU8,
+    // Written only by the disconnect callback, before publishing its terminal
+    // state. Normal callback and session validity checks never read this field.
+    disconnect_reason: OnceLock<i32>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeSessionFailure {
+    Invalid,
+    Disconnected(i32),
+    CallbackOverflow,
+}
+
+impl std::fmt::Display for NativeSessionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("CTP native session is not valid"),
+            Self::Disconnected(reason) => write!(f, "CTP native front disconnected ({reason})"),
+            Self::CallbackOverflow => f.write_str("CTP callback queue overflowed"),
+        }
+    }
+}
+
+impl std::error::Error for NativeSessionFailure {}
 
 impl NativeSessionValidity {
     const WAITING: u8 = 0;
     const CONNECTED: u8 = 1;
     const LOGGED_IN: u8 = 2;
     const INVALID: u8 = 3;
-    const OVERFLOW: u8 = 4;
+    const DISCONNECTED: u8 = 4;
+    const OVERFLOW: u8 = 5;
 
     pub(super) fn new() -> Self {
         Self {
             state: AtomicU8::new(Self::WAITING),
+            disconnect_reason: OnceLock::new(),
         }
     }
 
@@ -326,8 +350,26 @@ impl NativeSessionValidity {
         Ok(())
     }
 
+    pub(super) fn front_disconnected(&self, reason: i32) {
+        // Do not replace an earlier terminal cause, and never allow the
+        // disconnect callback to overwrite an observed queue overflow.
+        let _ = self.disconnect_reason.set(reason);
+        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state < Self::INVALID).then_some(Self::DISCONNECTED)
+        });
+    }
+
+    pub(super) fn failure(&self) -> NativeSessionFailure {
+        match self.state.load(Ordering::Acquire) {
+            Self::OVERFLOW => NativeSessionFailure::CallbackOverflow,
+            Self::DISCONNECTED => self.disconnect_reason.get().copied()
+                .map_or(NativeSessionFailure::Invalid, NativeSessionFailure::Disconnected),
+            _ => NativeSessionFailure::Invalid,
+        }
+    }
+
     pub(super) fn invalidate(&self) {
-        // Preserve the more specific terminal overflow reason.
+        // Preserve an existing specific terminal cause.
         self.state.fetch_max(Self::INVALID, Ordering::AcqRel);
     }
 
@@ -355,6 +397,29 @@ impl NativeSessionValidity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_disconnect_reason_survives_generic_invalidation_and_reconnect_callback() {
+        let state = NativeSessionValidity::valid_for_test();
+        state.front_disconnected(0x1001);
+        assert!(!state.is_valid());
+        assert_eq!(state.failure(), NativeSessionFailure::Disconnected(0x1001));
+        state.invalidate();
+        state.front_connected();
+        state.front_disconnected(0x2001);
+        assert_eq!(state.failure(), NativeSessionFailure::Disconnected(0x1001));
+        state.mark_overflow();
+        state.invalidate();
+        assert_eq!(state.failure(), NativeSessionFailure::CallbackOverflow);
+    }
+
+    #[test]
+    fn native_disconnect_does_not_relabel_an_earlier_generic_failure() {
+        let state = NativeSessionValidity::valid_for_test();
+        state.invalidate();
+        state.front_disconnected(0x1001);
+        assert_eq!(state.failure(), NativeSessionFailure::Invalid);
+    }
 
     #[test]
     fn sdk_version_requires_the_selected_family_and_exact_abi_version() {
