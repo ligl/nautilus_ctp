@@ -86,24 +86,50 @@ def run_logged(command, cwd, env, path):
                        stderr=subprocess.STDOUT, check=True)
 
 
-def build_test(worktree, env, out, label):
-    command = ["cargo", "test", "--locked", "--release", "--lib", "--no-run",
-               "--message-format=json"]
-    stdout = out / f"{label}-build.jsonl"
-    with stdout.open("x") as stream, (out / f"{label}-build.stderr").open("x") as err:
-        subprocess.run(command, cwd=worktree, env=env, stdout=stream, stderr=err, check=True)
-    candidates = set()
-    for line in stdout.read_text().splitlines():
+def select_fresh_binary(log, worktree, target):
+    candidates = []
+    for line in log.splitlines():
         if not line.startswith("{"):
             continue
         row = json.loads(line)
         if (row.get("reason") == "compiler-artifact" and row.get("executable")
                 and row["target"]["name"] == "nautilus_ctp" and row["profile"]["test"]):
-            candidates.add(row["executable"])
+            candidates.append(row)
     if len(candidates) != 1:
-        raise ValueError(f"Expected one lib test binary, got {candidates}")
+        raise ValueError(f"Expected one lib test artifact, got {len(candidates)}")
+    row = candidates[0]
+    if row.get("fresh") is not False:
+        raise ValueError("Adapter test artifact was reused rather than compiled")
+    if Path(row["manifest_path"]).resolve() != (worktree / "Cargo.toml").resolve():
+        raise ValueError("Artifact manifest does not match requested worktree")
+    if Path(row["target"]["src_path"]).resolve() != (worktree / "src/lib.rs").resolve():
+        raise ValueError("Artifact source does not match requested worktree")
+    if row["profile"].get("opt_level") != "3" or row["profile"].get("debug_assertions") is not False:
+        raise ValueError("Artifact is not the expected release test profile")
+    binary = Path(row["executable"]).resolve()
+    if not binary.is_relative_to(target.resolve()):
+        raise ValueError("Artifact escaped the isolated target directory")
+    return binary
+
+
+def require_distinct_binaries(hashes):
+    if hashes["baseline"]["binary"] == hashes["candidate"]["binary"]:
+        raise ValueError("Identical A/B binaries: cannot establish a version-specific comparison")
+
+
+def build_test(worktree, env, out, label, target):
+    # Separate, newly created targets for each revision. A shared target
+    # previously reported fresh=true for the second detached worktree.
+    target.mkdir(exist_ok=False)
+    build_env = dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))
+    command = ["cargo", "test", "--locked", "--release", "--lib", "--no-run",
+               "--message-format=json"]
+    stdout = out / f"{label}-build.jsonl"
+    with stdout.open("x") as stream, (out / f"{label}-build.stderr").open("x") as err:
+        subprocess.run(command, cwd=worktree, env=build_env, stdout=stream, stderr=err, check=True)
+    artifact = select_fresh_binary(stdout.read_text(), worktree, target)
     binary = out / f"{label}-lib-test"
-    shutil.copy2(next(iter(candidates)), binary)
+    shutil.copy2(artifact, binary)
     return binary
 
 
@@ -127,10 +153,13 @@ def main():
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="data-projection-ab.", dir=parent))
     print(f"Evidence directory: {out}", flush=True)
-    # Shared target reuses dependencies; copy each finished executable before
-    # building the other revision. No cargo invocation inside timed runs.
-    env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"), NAUTILUS_LOG="stdout=Warn")
+    # The one-time rebuild is intentional: isolate Cargo artifact and
+    # fingerprint state. Keep both source worktrees and copied binaries;
+    # remove each disposable target after copying to bound disk usage.
+    env = dict(os.environ, NAUTILUS_LOG="stdout=Warn")
     paths, binaries = {}, {}
+    scratch = tempfile.TemporaryDirectory(prefix="ctp-ab-build-", dir=ROOT / "target")
+    scratch_root = Path(scratch.name)
     meta = {"commits": commits, "pairs": args.pairs, "cpu": args.cpu,
             "affinity": sorted(os.sched_getaffinity(0)),
             "uname": capture(["uname", "-sm"]),
@@ -138,7 +167,7 @@ def main():
                                   ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
                                    "CARGO_PROFILE_RELEASE_OPT_LEVEL", "RUSTUP_TOOLCHAIN",
                                    "CTP_API_INCLUDE_DIR", "LIBCLANG_PATH", "NAUTILUS_LOG")},
-            "versions": {}, "hashes": {}}
+            "versions": {}, "hashes": {}, "build_isolation": "fresh_target_per_revision"}
     if shutil.which("lscpu"):
         (out / "lscpu.txt").write_text(capture(["lscpu"]) + "\n")
     try:
@@ -166,9 +195,12 @@ def main():
         if body(paths["baseline"]) != body(paths["candidate"]):
             raise ValueError("Benchmark implementation mismatch")
         for label, path in paths.items():
-            binaries[label] = build_test(path, env, out, label)
+            target = scratch_root / label
+            binaries[label] = build_test(path, env, out, label, target)
             meta["hashes"][label]["binary"] = sha256(binaries[label])
+            shutil.rmtree(target)
         (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
+        require_distinct_binaries(meta["hashes"])
 
         def measure(label, test, name):
             command = ([ "taskset", "-c", str(args.cpu)] if args.cpu is not None else [])
@@ -212,6 +244,7 @@ def main():
         for binary in binaries.values():
             binary.unlink()
     finally:
+        scratch.cleanup()
         for path in paths.values():
             subprocess.run(["git", "worktree", "remove", str(path)], cwd=ROOT, check=True)
 

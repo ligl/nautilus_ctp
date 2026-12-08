@@ -1,5 +1,7 @@
 """Unit tests for the A/B parser and paired comparison."""
 import importlib.util
+import json
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -25,6 +27,37 @@ class TestAB(unittest.TestCase):
             ab.parse_bench(sample() + "\n" + sample())
         with self.assertRaises(ValueError):
             ab.parse_bench(sample().replace("frames=3600", "frames=1"))
+
+    def test_artifact_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worktree = root / "source"
+            target = root / "target"
+            binary = target / "release/test"
+            artifact = {
+                "reason": "compiler-artifact", "fresh": False,
+                "manifest_path": str(worktree / "Cargo.toml"),
+                "target": {"name": "nautilus_ctp", "src_path": str(worktree / "src/lib.rs")},
+                "profile": {"test": True, "opt_level": "3", "debug_assertions": False},
+                "executable": str(binary),
+            }
+            self.assertEqual(ab.select_fresh_binary(json.dumps(artifact), worktree, target), binary)
+            for bad in [
+                dict(artifact, fresh=True),
+                dict(artifact, manifest_path=str(root / "other/Cargo.toml")),
+                dict(artifact, executable=str(root / "other/test")),
+                dict(artifact, target=dict(artifact["target"], src_path=str(root / "other/src/lib.rs"))),
+                dict(artifact, profile=dict(artifact["profile"], opt_level="0")),
+            ]:
+                with self.assertRaises(ValueError):
+                    ab.select_fresh_binary(json.dumps(bad), worktree, target)
+            with self.assertRaises(ValueError):
+                ab.select_fresh_binary(json.dumps(artifact) + "\n" + json.dumps(artifact), worktree, target)
+
+    def test_identical_binaries_rejected(self):
+        with self.assertRaises(ValueError):
+            ab.require_distinct_binaries({"baseline": {"binary": "a"}, "candidate": {"binary": "a"}})
+        ab.require_distinct_binaries({"baseline": {"binary": "a"}, "candidate": {"binary": "b"}})
 
     def test_regression_direction(self):
         baseline = ab.parse_bench(sample())

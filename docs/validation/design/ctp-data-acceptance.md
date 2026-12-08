@@ -212,3 +212,10 @@ bash validation-probes/run-md-recovery-validation.sh "$HEADERS_CTP" "$HEADERS_OP
 Live fixture 可选 Strategy callback delivery 观测：source event、Adapter ts_init、actor 入口系统时间；Bar 的 ts_init 是 publication time，不是 native receipt；负值原样记录，source-to-init 包含合成注入、时钟差与等待；init-to-actor 包含排队/处理/调度并带探针开销，不等价于纯 SDK callback、exchange wire latency 或独立实盘 SLA。仅固定小样本描述性统计。新增测试待本地执行。
 
 剩余真实市场证据：独立上游切换、多标的多周期实际行情与独立 oracle、真实 Native 延迟分布及目标存储后端（如确有需求）。受控数据验收通过不自动宣告生产可用。
+
+
+### 收尾证据复核及 A/B 证据拒绝（2026-12-08）
+
+实际读取用户上传 data-closeout-evidence.tar.gz，两轮 I7kOfG / BsdsSo，122 个文件，四份 SHA256SUMS 所列 176 项（含嵌套重复）全部匹配。两轮 data-regression 各 25 项 EXIT_0（含 storage-write/read），固定 native RB capture 未提供；storage-read 六投影、生产回放及损坏数据检查 PASS；multi-load 43212 frames/948 bars、66125/66180 frames/s；独立 data-projection-soak 864240 frames、pending<=2、capacity=240、RSS 7372→7680 / 7596→7848 KiB；subscription soak 240 cycles/960 frames/14 interruptions、pending<=1。RSS 仅辅助证据。CTP live fixture 两轮各 11 raw/9 quote/9 depth/9 deltas/6 trade/1 bar、3 clears/3 ACK、退避 [1080,1048] / [1017,1240] ms；Bar 截止后超额等待 2.019177 / 0.666530 ms，实际事件到发布时间约 2s。init-to-actor 各类观察值最大不超过 2.924ms；小样本合成时钟与探针开销，不作为部署 SLA。
+
+A/B 两轮 **INVALID_ARTIFACT_REUSE**：baseline-build.jsonl 为 fresh=false，candidate-build.jsonl 为 fresh=true；相同 executable 路径且四个二进制摘要均为 efe038470dfafdaca7091abad739fabbce3e8ea66cb1b919c77f737f16217a93。两个版本的实际对照未建立，不能用 12 对结果判断退化，也不能将其 A/B soak 标为候选版本证据。独立 regression 的 soak 与 native fixture 证据不受该 A/B 拒绝直接影响。修正 A/B：每版本新建隔离 Cargo target/build dir，记录并强制 fresh=false、正确 manifest/src path、release profile、artifact 路径归属及不同 binary SHA256；拷贝后清理临时 target；新增反例单测。只需重新执行 A/B，不重复已通过的其他批次。待本地运行。
