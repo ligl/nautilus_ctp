@@ -201,3 +201,14 @@ I3 60418b1 双feature discovery fixture PASS，TTS正式load_all PASS（880期�
 ```bash
 bash validation-probes/run-md-recovery-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"
 ```
+
+
+### 双 ABI 恢复实测与收尾验收批次
+
+用户报告 `1f0d947`，证据目录 `target/validation/md-recovery.COJaTn`：11/11 EXIT_0，包含 verifier、CTP/OpenCTP 完整单测、example build、login-timeout、projection-recovery、live-recovery。受控双 ABI 六类数据、managed book、真实墙钟合成日历 Bar 与 backoff reset 验收通过；未独立复核完整日志或文件哈希，不扩大为真实交易所/独立上游验收。
+
+本轮收尾入口复用已有 data-only 回归和 paired A/B 工具；候选和 `ec241be` 的 Cargo.toml/Cargo.lock 及 benchmark 函数相同，A/B 仍需实际测量与审查，不设任意绝对性能门槛。新增 storage-write/storage-read 两个独立进程：生产 Replay 的六类输出写入实际 JSON 文件，CtpTick 使用 Nautilus CustomData envelope 及注册表，标准类型用官方 serde；reader 以存储 raw 重新运行相同生产路径并复核独立黄金和完整序列化字段。额外 raw-only 记录验证有限 sentinel、缺失源时间、相邻 binary64 和 signed zero。此为文件/codec/replay 验收，不是 Parquet catalog、Redis、数据库事务或聚合运行态 crash recovery；不引入新存储后端。现有旧 session-bar persistence probe 不作为当前 CtpTick 能力证明。
+
+Live fixture 可选 Strategy callback delivery 观测：source event、Adapter ts_init、actor 入口系统时间；Bar 的 ts_init 是 publication time，不是 native receipt；负值原样记录，source-to-init 包含合成注入、时钟差与等待；init-to-actor 包含排队/处理/调度并带探针开销，不等价于纯 SDK callback、exchange wire latency 或独立实盘 SLA。仅固定小样本描述性统计。新增测试待本地执行。
+
+剩余真实市场证据：独立上游切换、多标的多周期实际行情与独立 oracle、真实 Native 延迟分布及目标存储后端（如确有需求）。受控数据验收通过不自动宣告生产可用。

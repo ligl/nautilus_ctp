@@ -138,6 +138,20 @@ class TestFailoverEvidence(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 probe.verify_md_projection_fixture(bad, SYMBOL, base)
 
+    def test_delivery_statistics_preserve_negative_and_distinct_clocks(self):
+        lines = [
+            "CTP probe delivery raw event_ns=100 init_ns=90 actor_ns=110",
+            "CTP probe delivery raw event_ns=200 init_ns=230 actor_ns=250",
+            "CTP probe delivery bar event_ns=300 init_ns=400 actor_ns=399",
+        ]
+        result = probe.summarize_delivery(lines, {"raw": 2, "bar": 1})
+        self.assertEqual(result["raw"]["source_to_init"]["min_ns"], -10)
+        self.assertEqual(result["raw"]["source_to_init"]["negative"], 1)
+        self.assertEqual(result["raw"]["init_to_actor"]["max_ns"], 20)
+        self.assertEqual(result["bar"]["init_to_actor"]["negative"], 1)
+        with self.assertRaises(AssertionError):
+            probe.summarize_delivery(lines[:-1], {"raw": 2, "bar": 1})
+
     def test_fixture_sdk_version_matches_header_family(self):
         self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type, int seq)"), "v6.7.13")
         self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type)"), "openctp-tts v6.7.11")

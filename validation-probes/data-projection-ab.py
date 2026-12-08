@@ -112,6 +112,7 @@ def main():
     parser.add_argument("--baseline", default=BASE)
     parser.add_argument("--candidate", default="HEAD")
     parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--output-parent", type=Path, help="Place A/B evidence under a batch evidence directory")
     parser.add_argument("--cpu", type=int, help="Pin both test binaries to one allowed Linux CPU")
     args = parser.parse_args()
     if args.pairs < 4:
@@ -122,7 +123,7 @@ def main():
         parser.error("Tracked source must be clean")
     commits = {label: capture(["git", "rev-parse", "--verify", ref + "^{commit}"])
                for label, ref in (("baseline", args.baseline), ("candidate", args.candidate))}
-    parent = ROOT / "target/validation"
+    parent = args.output_parent.resolve() if args.output_parent else ROOT / "target/validation"
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="data-projection-ab.", dir=parent))
     print(f"Evidence directory: {out}", flush=True)
@@ -208,6 +209,8 @@ def main():
                       f"  paired regression={row['paired_regression_pct_median']:+.2f}%"
                       f"  range={row['paired_regression_pct_range']}")
         print("MEASURED_REVIEW_REQUIRED: positive regression means worse; no automatic pass")
+        for binary in binaries.values():
+            binary.unlink()
     finally:
         for path in paths.values():
             subprocess.run(["git", "worktree", "remove", str(path)], cwd=ROOT, check=True)

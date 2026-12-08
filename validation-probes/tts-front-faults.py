@@ -961,6 +961,29 @@ def verify_md_login_fixture(lines, symbol):
     return result
 
 
+def summarize_delivery(lines, expected_counts):
+    samples = {kind: [] for kind in expected_counts}
+    for line in lines:
+        match = re.fullmatch(r"CTP probe delivery (\w+) event_ns=(\d+) init_ns=(\d+) actor_ns=(\d+)", line)
+        if not match:
+            continue
+        kind, event, init, actor = match.groups()
+        assert kind in samples, kind
+        event, init, actor = map(int, (event, init, actor))
+        samples[kind].append((init - event, actor - init))
+    def stats(values):
+        values = sorted(values)
+        return {"n": len(values), "min_ns": values[0],
+                "p50_ns": values[(len(values) - 1) // 2],
+                "p95_ns": values[(95 * len(values) + 99) // 100 - 1],
+                "max_ns": values[-1], "negative": sum(value < 0 for value in values)}
+    for kind, expected in expected_counts.items():
+        assert len(samples[kind]) == expected, (kind, len(samples[kind]), expected)
+    return {kind: {"source_to_init": stats([a for a, _ in values]),
+                   "init_to_actor": stats([b for _, b in values])}
+            for kind, values in samples.items()}
+
+
 def verify_md_projection_fixture(lines, symbol, live_base=None):
     lines = [ANSI_CSI.sub("", line) for line in lines]
     live = live_base is not None
@@ -1111,6 +1134,7 @@ def run_md_login_fixture(args):
             env.update(CTP_FIXTURE_MD_LIVE_BASE=str(base), CTP_TEST_MARKET_DATA_MODE="live",
                        CTP_TEST_BAR="1", CTP_TEST_BAR_PERIODS="1-MINUTE,5-MINUTE,15-MINUTE,1-DAY",
                        CTP_TEST_EXPECT_BAR_COUNT="1", CTP_TEST_BAR_PUBLICATION="1",
+                       CTP_TEST_DELIVERY_LATENCY="1",
                        CTP_TEST_OBSERVE_SECS="240")
         with args.log.open("x", encoding="utf-8") as record:
             if live:
@@ -1127,6 +1151,10 @@ def run_md_login_fixture(args):
         lines = args.log.read_text().splitlines()
         verify = verify_md_projection_fixture if projection else verify_md_login_fixture
         result = verify(lines, "rb2701.SHFE", base * 10**9 if live else None) if projection else verify(lines, "rb2701.SHFE")
+        if live:
+            result["delivery_timing"] = summarize_delivery(
+                [ANSI_CSI.sub("", line) for line in lines],
+                {"raw": 11, "quote": 9, "depth": 9, "deltas": 9, "trade": 6, "bar": 1})
         result.update(case=args.fault, child_exit=code,
                       head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                       binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest(),

@@ -210,6 +210,8 @@ fn main() -> Result<()> {
     match args.as_slice() {
         [] => synthetic(),
         [mode] if mode == "all-projections" => all_projections::run(),
+        [mode, path] if mode == "storage-write" || mode == "storage-read" =>
+            all_projections::storage(std::path::Path::new(path), mode == "storage-read"),
         [mode, count] if mode == "multi-load" => multi_load::run(count.parse()?),
         _ => recorded::run(&args),
     }

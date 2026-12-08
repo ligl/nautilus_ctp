@@ -85,6 +85,20 @@ mod native {
         book_interval: Option<NonZeroUsize>,
     }
 
+    fn observation_ns() -> Option<u128> {
+        if env::var("CTP_TEST_DELIVERY_LATENCY").as_deref() != Ok("1") {
+            return None;
+        }
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .ok().map(|duration| duration.as_nanos())
+    }
+
+    fn print_delivery(kind: &str, event: u64, init: u64, delivered: Option<u128>) {
+        if let Some(at) = delivered {
+            println!("CTP probe delivery {kind} event_ns={event} init_ns={init} actor_ns={at}");
+        }
+    }
+
     impl QuoteConsumer {
         fn unsubscribe_book(&mut self) {
             if let Some((id, client_id, _)) = self.book_route.take() {
@@ -236,6 +250,7 @@ mod native {
         }
 
         fn on_book_deltas(&mut self, batch: &OrderBookDeltas) -> Result<()> {
+            print_delivery("deltas", batch.ts_event.as_u64(), batch.ts_init.as_u64(), observation_ns());
             ensure!(self.delta_route.is_some_and(|(id, _, _)| id == batch.instrument_id),
                 "Received unexpected CTP book deltas");
             ensure!(batch.deltas.last().is_some_and(|delta| RecordFlag::F_LAST.matches(delta.flags)),
@@ -261,6 +276,7 @@ mod native {
         }
 
         fn on_book_depth(&mut self, book: &OrderBookDepth) -> Result<()> {
+            print_delivery("depth", book.ts_event.as_u64(), book.ts_init.as_u64(), observation_ns());
             ensure!(
                 self.book_route
                     .is_some_and(|(id, _, _)| id == book.instrument_id),
@@ -323,6 +339,7 @@ mod native {
         }
 
         fn on_trade(&mut self, trade: &TradeTick) -> Result<()> {
+            print_delivery("trade", trade.ts_event.as_u64(), trade.ts_init.as_u64(), observation_ns());
             ensure!(
                 self.trade_route
                     .is_some_and(|(id, _)| id == trade.instrument_id),
@@ -338,6 +355,7 @@ mod native {
         }
 
         fn on_data(&mut self, custom: &CustomData) -> Result<()> {
+            let delivered = observation_ns();
             let raw = custom
                 .data
                 .as_any()
@@ -348,6 +366,8 @@ mod native {
                     .is_some_and(|(id, _)| id == raw.instrument_id),
                 "Unexpected CTP raw instrument"
             );
+            print_delivery("raw", raw.exchange_timestamp.unwrap_or(raw.ts_init).as_u64(),
+                raw.ts_init.as_u64(), delivered);
             println!(
                 "CTP raw {} volume={} last={:?} event_ns={:?}",
                 raw.instrument_id,
@@ -367,6 +387,7 @@ mod native {
         }
 
         fn on_bar(&mut self, bar: &Bar) -> Result<()> {
+            print_delivery("bar", bar.ts_event.as_u64(), bar.ts_init.as_u64(), observation_ns());
             ensure!(
                 self.bar_subscriptions
                     .iter()
@@ -393,6 +414,7 @@ mod native {
         }
 
         fn on_quote(&mut self, quote: &QuoteTick) -> Result<()> {
+            print_delivery("quote", quote.ts_event.as_u64(), quote.ts_init.as_u64(), observation_ns());
             let id = quote.instrument_id;
             ensure!(
                 self.routes.iter().any(|(instrument, _)| *instrument == id),

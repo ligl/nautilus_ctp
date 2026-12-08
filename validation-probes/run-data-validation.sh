@@ -17,8 +17,9 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "Commit or stash tracked changes before collecting evidence." >&2
     exit 2
 fi
-mkdir -p target/validation || exit 1
-out="$(mktemp -d "$root/target/validation/data-validation.XXXXXX")" || exit 1
+parent="${CTP_DATA_VALIDATION_PARENT:-$root/target/validation}"
+mkdir -p "$parent" || exit 1
+out="$(mktemp -d "$parent/data-validation.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 # Default to quiet diagnostics; an explicit caller setting takes precedence.
@@ -77,7 +78,13 @@ fi
 defer live-md-core DEFERRED_NATIVE_MD
 defer native-multi-product-periods DEFERRED_CAPTURE
 defer native-faults-and-latency DEFERRED_NATIVE_MD
-defer storage-roundtrip DEFERRED_SEPARATE_DATA_PROBE
+run storage-write cargo run --locked --manifest-path "$replay" -- storage-write "$out/market-data.json"
+if [[ -f "$out/market-data.json" ]]; then
+    run storage-read cargo run --locked --manifest-path "$replay" -- storage-read "$out/market-data.json"
+else
+    defer storage-read DEFERRED_WRITE_FAILED
+fi
+defer parquet-catalog-roundtrip DEFERRED_STORAGE_BACKEND
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"
     failed=1

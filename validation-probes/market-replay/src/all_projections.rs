@@ -77,6 +77,16 @@ impl DataActor for AllRecorder {
 }
 
 pub(super) fn run() -> Result<()> {
+    run_with_storage(None, false)
+}
+
+// Both processes execute the existing independent projection oracle. The
+// reader additionally takes its replay inputs from the persisted bytes.
+pub(super) fn storage(path: &std::path::Path, read: bool) -> Result<()> {
+    run_with_storage(Some(path), read)
+}
+
+fn run_with_storage(path: Option<&std::path::Path>, read: bool) -> Result<()> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let calendar = Arc::new(TradingCalendar::load(&root.join("test_data/trading-calendar"))?);
     let instrument = parse_future(CtpInstrument {
@@ -121,6 +131,20 @@ pub(super) fn run() -> Result<()> {
         }
         expected.push(tick);
     }
+
+    let saved = if read {
+        let path = path.context("Missing storage input path")?;
+        let value: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        ensure!(value["schema_version"] == 1, "Unsupported storage fixture schema");
+        let restored = decode_raw(&value["raw"], id)?;
+        ensure!(restored == expected, "Persisted source differs from the independent fixture");
+        ensure!(serde_json::to_value(&restored)? == serde_json::to_value(&expected)?,
+            "Persisted source field or precision mismatch");
+        expected = restored;
+        Some(value)
+    } else {
+        None
+    };
 
     let client_id = ClientId::from("CTP-REPLAY");
     let mut engine = BacktestEngine::new(BacktestEngineConfig {
@@ -240,7 +264,95 @@ pub(super) fn run() -> Result<()> {
         "Unexpected Bar diagnostics: {totals:?}");
     println!("PASS all-projections raw={} quotes={} trades={} depth={} delta_batches={} bars={} volume={}",
         out.raw.len(), out.quotes.len(), out.trades.len(), out.depth.len(), out.deltas.len(), out.bars.len(), bar.volume);
+    if let Some(path) = path {
+        let snapshot = encode_storage(&out, id)?;
+        if let Some(saved) = saved {
+            validate_storage(&saved, &snapshot)?;
+            let mut damaged = saved.clone();
+            damaged["deltas"][0]["deltas"] = serde_json::json!([]);
+            ensure!(validate_storage(&damaged, &snapshot).is_err(),
+                "Corrupted delta batch was accepted");
+            let mut damaged = saved.clone();
+            damaged["raw"][0]["payload"]["volume"] = serde_json::json!(999);
+            ensure!(decode_raw(&damaged["raw"], id)? != expected,
+                "Corrupted raw source was indistinguishable");
+            println!("PASS storage-read six projections, production replay and corruption checks");
+        } else {
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+            serde_json::to_writer(&mut file, &snapshot)?;
+            file.sync_all()?;
+            println!("PASS storage-write six projections");
+        }
+    }
     drop(out);
     engine.dispose();
+    Ok(())
+}
+
+
+// Persist the public custom-data envelope (including its subscription key)
+// and official model codecs, not an adapter-private observation state.
+fn encode_storage(out: &Observed, id: InstrumentId) -> Result<serde_json::Value> {
+    use serde_json::{json, to_value};
+    let raw = out.raw.iter().map(|tick| {
+        to_value(CustomData::new(Arc::new(tick.clone()), CtpTick::data_type(id)))
+    }).collect::<std::result::Result<Vec<_>, _>>()?;
+    // Extra raw-only edge record: unavailable event time and finite SDK
+    // sentinel, adjacent binary64 values and signed zero. Never replay it
+    // into the fixture's production stream.
+    let mut edge = out.raw[0].clone();
+    edge.exchange_timestamp = None;
+    edge.last_price = Some(f64::MAX);
+    edge.prev_delta = Some(-0.0);
+    edge.curr_delta = Some(f64::from_bits(1.0_f64.to_bits() + 1));
+    edge.bids[0].price = Some(f64::from_bits(3100.0_f64.to_bits() + 1));
+    let edge = to_value(CustomData::new(Arc::new(edge), CtpTick::data_type(id)))?;
+    Ok(json!({
+        "schema_version": 1, "raw": raw, "raw_edge": edge,
+        "quotes": to_value(&out.quotes)?, "trades": to_value(&out.trades)?,
+        "depth": to_value(&out.depth)?, "deltas": to_value(&out.deltas)?,
+        "bars": to_value(&out.bars)?,
+    }))
+}
+
+fn decode_raw(value: &serde_json::Value, id: InstrumentId) -> Result<Vec<CtpTick>> {
+    use nautilus_model::data::custom::ensure_custom_data_json_registered;
+    ensure_custom_data_json_registered::<CtpTick>()?;
+    value.as_array().context("Missing raw envelope array")?.iter().map(|row| {
+        let custom = CustomData::from_json_bytes(&serde_json::to_vec(row)?)?;
+        ensure!(custom.data_type == CtpTick::data_type(id), "Custom data subscription key changed");
+        let tick = custom.data.as_any().downcast_ref::<CtpTick>()
+            .context("Wrong restored custom-data type")?;
+        ensure!(tick.instrument_id == id, "Restored raw identity changed");
+        Ok(tick.clone())
+    }).collect()
+}
+
+fn validate_storage(saved: &serde_json::Value, actual: &serde_json::Value) -> Result<()> {
+    // Canonical serialized comparison also checks flags, timestamps and
+    // nested levels; OrderBookDeltas::PartialEq only checks ID and sequence.
+    macro_rules! check {
+        ($key:literal, $ty:ty) => {{
+            let typed: Vec<$ty> = serde_json::from_value(saved[$key].clone())?;
+            ensure!(serde_json::to_value(&typed)? == actual[$key],
+                "Stored {} differs from fresh projection", $key);
+        }};
+    }
+    check!("quotes", QuoteTick);
+    check!("trades", TradeTick);
+    check!("depth", OrderBookDepth);
+    check!("deltas", OrderBookDeltas);
+    check!("bars", Bar);
+    ensure!(saved == actual, "Persisted envelope differs from fresh projection");
+    let edge = CustomData::from_json_bytes(&serde_json::to_vec(&saved["raw_edge"])?)?;
+    let tick = edge.data.as_any().downcast_ref::<CtpTick>().context("Missing edge payload")?;
+    ensure!(edge.data_type == CtpTick::data_type(tick.instrument_id)
+        && tick.exchange_timestamp.is_none()
+        && edge.data.ts_event() == tick.ts_init
+        && tick.last_price.map(f64::to_bits) == Some(f64::MAX.to_bits())
+        && tick.prev_delta.map(f64::to_bits) == Some((-0.0_f64).to_bits())
+        && tick.curr_delta.map(f64::to_bits) == Some(1.0_f64.to_bits() + 1)
+        && tick.bids[0].price.map(f64::to_bits) == Some(3100.0_f64.to_bits() + 1),
+        "Raw-only finite sentinel, optional timestamp or binary64 precision lost");
     Ok(())
 }
