@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use ctp2rs::v1alpha1::*;
+use ctp2rs::v1alpha1::{
+    *, THOST_FTDC_IR_All as INVESTOR_RANGE_ALL, THOST_FTDC_IR_Single as INVESTOR_RANGE_SINGLE,
+};
 use nautilus_common::live::dst::time;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::InstrumentId;
@@ -151,12 +153,12 @@ impl<T> ContractRateRow<T> {
         ensure!(self.exchange.is_empty() || self.exchange == instrument.venue.as_str(), "CTP rate exchange mismatch");
         ensure!(self.invest_unit_id.is_empty(), "CTP rate investment unit unsupported");
         let investor_range = match self.investor_range as u8 {
-            THOST_FTDC_IR_All => {
+            INVESTOR_RANGE_ALL => {
                 ensure!(self.investor_id.is_empty() || self.investor_id == binding.investor_id,
                     "CTP rate investor mismatch");
                 InvestorRange::All
             }
-            THOST_FTDC_IR_Single => {
+            INVESTOR_RANGE_SINGLE => {
                 ensure!(self.investor_id == binding.investor_id, "CTP rate investor mismatch");
                 InvestorRange::Single
             }
@@ -360,7 +362,7 @@ mod tests {
         put(&mut row.BrokerID, "9999", "BrokerID").unwrap();
         put(&mut row.InvestorID, "investor", "InvestorID").unwrap();
         put(&mut row.InstrumentID, "rb2701", "InstrumentID").unwrap();
-        row.InvestorRange = THOST_FTDC_IR_Single as i8;
+        row.InvestorRange = INVESTOR_RANGE_SINGLE as i8;
         row.HedgeFlag = THOST_FTDC_HF_Speculation as i8;
         row.LongMarginRatioByMoney = 0.16;
         row.ShortMarginRatioByMoney = 0.07;
@@ -385,7 +387,7 @@ mod tests {
         put(&mut raw.InvestorID, "other", "InvestorID").unwrap();
         assert!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
         put(&mut raw.InvestorID, "", "InvestorID").unwrap();
-        raw.InvestorRange = THOST_FTDC_IR_All as i8;
+        raw.InvestorRange = INVESTOR_RANGE_ALL as i8;
         assert_eq!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).unwrap().investor_range, InvestorRange::All);
         raw.InvestorRange = THOST_FTDC_IR_Group as i8;
         assert!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).is_err());

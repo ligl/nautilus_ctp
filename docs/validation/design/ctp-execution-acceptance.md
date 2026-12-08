@@ -99,3 +99,7 @@ AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向�
 ### E1.2/E1.3 首轮本地回归与拒绝诊断
 
 用户本地报告 b47ea12 的 `target/validation/execution-account.QyTbeZ`：13 项中 11 EXIT_0，两套 ABI 的 trader-rates-wrong-scope 均 EXIT_1；unit/build/empty/fills/rates 及 verifier 成功。完整失败日志未取得，故不认定负向用例已通过。锁定 Nautilus `crates/execution/src/engine/mod.rs::connect` 聚合失败时只记录 connection failed，不保留客户端错误原因；Adapter 的 ContractRateRow::bind 已精确拒绝 Single investor mismatch，且 open_account 在发布前失败，但原脚本要求日志包含具体原因。补丁在 account bootstrap 失败路径记录错误链后关闭 session，保留原 Err，不改变准入条件或上游。负例要求实际 margin 查询、明确拒绝、之后 native release，且无 commission 查询、账户发布/对账/Trader connected 的日志证据；不能仅凭非零子进程退出判为成功。下一次仅重跑两套 ABI 的 wrong-scope fixture（需分别重建 binary），其余通过项保留。若仍失败，读取对应 native.log 与脚本 log 定位，不能放宽判据。
+
+### E1.2/E1.3 双 ABI 专项复验（2026-12-08）
+
+用户报告 269d7e0 两套 SDK 的 trader-rates-wrong-scope 均输出 refused startup，且 build 成功。与 b47ea12 已有 11 项 EXIT_0 组合，13 项验收门禁全部取得通过报告；并非同一提交的完整 13 项运行。完整 native.log 与哈希尚未独立复核。确认错误作用域负例的新增严格判据通过，关闭本轮费率观测切片回归门禁（不等于实盘费率有效性、风险模型、实收费用或交易安全已验证）。本次编译报告 SDK InvestorRange 混合大小写常量在 match pattern 的两项 non_upper_case_globals 警告；仅用 Rust 局部 import alias 修正，不更改常量值、分支、SDK、全局 lint 或经济语义。警告清除效果待下一轮本地编译合并验证。
