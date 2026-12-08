@@ -1744,6 +1744,65 @@ mod tests {
     }
 
     #[test]
+    fn mixed_instrument_bootstrap_rechecks_cache_before_publication() {
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+
+        let host = Rc::new(RefCell::new(Cache::default()));
+        let rb = instrument();
+        let hc = shfe_test_instrument("hc2701");
+        let rb_id = rb.id;
+        let hc_id = hc.id;
+        host.borrow_mut().add_instrument(rb.clone().into()).unwrap();
+        let config = CtpDataClientConfig {
+            front: crate::config::CtpFrontConfig {
+                library: "unused".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
+                production_mode: false,
+            },
+            credentials: crate::config::CtpCredentials {
+                broker_id: "test".into(),
+                user_id: "test".into(),
+                password: "test".into(),
+            },
+            instrument_query: None,
+            instrument_ids: vec![rb_id, hc_id],
+            connect_timeout: Duration::from_secs(1),
+            market_data_mode: CtpMarketDataMode::Live,
+            calendar: Arc::new(TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap()),
+        };
+        let client = CtpDataClient::new(ClientId::from("CTP"), CacheView::new(host.clone()),
+            config, Rc::new(RefCell::new(VirtualClock::new()))).unwrap();
+
+        // Model the selection after the missing HC definition has been loaded.
+        // The provider is not allowed to write into the host cache.
+        let selected = BTreeMap::from([(rb_id, rb.clone()), (hc_id, hc.clone())]);
+        let missing = [hc_id];
+        let mut definitions = selected.clone();
+        assert_eq!(client.pending_definitions(&mut definitions, &missing).unwrap(), [hc_id]);
+        assert!(host.borrow().instrument(&hc_id).is_none());
+
+        // Another source may publish HC while the native query or MD login
+        // is in flight. Preserve the authoritative host metadata and don't
+        // publish a duplicate when market facts agree.
+        let mut authoritative = hc.clone();
+        authoritative.ts_init = 123.into();
+        host.borrow_mut().add_instrument(authoritative.into()).unwrap();
+        let mut definitions = selected.clone();
+        assert!(client.pending_definitions(&mut definitions, &missing).unwrap().is_empty());
+        assert_eq!(definitions[&hc_id].ts_init.as_u64(), 123);
+
+        // Same ID but conflicting multiplier must fail before publication.
+        let mut conflict = selected;
+        conflict.get_mut(&hc_id).unwrap().multiplier = Quantity::from(20);
+        assert!(client.pending_definitions(&mut conflict, &missing).unwrap_err()
+            .to_string().contains("Conflicting CTP instrument definition"));
+        let cache = host.borrow();
+        let current = cached_future(hc_id, cache.instrument(&hc_id).unwrap()).unwrap();
+        assert_eq!(current.multiplier, hc.multiplier);
+        assert_eq!(current.ts_init.as_u64(), 123);
+    }
+
+    #[test]
     fn market_calendar_requires_the_actual_instrument_product() {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();

@@ -86,3 +86,10 @@ fe0eec3 TTS 全量28,904：六所880期货全部通过转换、26,584期权；�
 正式 load_all 使用一次无字段 ReqQryInstrument，范围是六家已支持国内期货交易所 ProductClass Futures；明确非本范围的非空 ASCII 字母数字 ExchangeID 排除，不特判 TTS，空/非法 ExchangeID 保留并验证；国内已知非支持类别2/3/4/5/6/7/I排除，国内未知类别保留并在转换时失败。Native discovery 独立 purpose，回调先按范围过滤，保留所有错误与终止响应；既有 overflow fail-closed。普通精确查询与 Execution 仍用128队列；全量专用4096队列（安全裕量，不是实测最大），16,384期货总数上限，超过拒绝。使用调用方 timeout（全量建议60s以上），不隐式改变配置。成功要求终止、有效 generation、非空、ID唯一、全部转换、Release确认；原子替换整个 Store 并 set_initialized，旧合约不会留存。失败/取消保留先前 Store，initialized 表示曾完成全量快照而非持续实时同步。非空 filters 仍明确拒绝，按 ID 查找不变，DataClient 不隐式全量加载；尚待 fixture及实际 TTS验收，SimNow在线保留BLOCKED。
 
 I3 验收入口：fixture --discovery 执行512期货+10000期权+末条TTS外部产品的同步突发，验证旧Store替换；后续四次全量重复ID、被排除期权携带错误、4097期货队列溢出、空结果均失败并保留旧Store，检查每次Release及最终flow清理。真实 TTS 入口 research-instrument-discovery.py --provider 使用公开 load_all，验证初始化、合约模型及六所分布，不使用研究专用65536队列。待两feature本地执行。
+
+
+### I3 正式加载实测（60418b1）及 I4 入口
+
+用户报告 ctp/openctp --discovery fixture 均 PASS：512期货/10000期权/范围外末条过滤，重复/错误/溢出/空结果回滚，Native Release和flow清理。真实TTS通过正式 Provider load_all：initialized=true，880期货，CFFEX28/CZCE247/DCE250/GFEX54/INE63/SHFE238，23.252s，与研究样本数量一致。I3受控和TTS在线门禁通过；原厂在线仍BLOCKED；本次未提供两feature全量cargo test日志，不将其标为本轮全量回归通过。
+
+I4：增加混合Cache/查询结果的发布前校验测试：只返回缺失HC为pending，不写Core；模拟异步期间外部同定义写入，保留host ts_init且不重复发布；同ID市场事实冲突失败、Core保持不变。这是选择结果/发布计划的单元语义测试，不冒充实际混合Native连接。run-data-validation.sh 加入两feature Provider、Trader query及instrument capture单元门禁（ignored在线探针保持不运行）。继续使用真实TTS MD-only录制启动路径，移除Trader SDK/前置配置，确认预加载、MD订阅/故障恢复。完整Data回归及A/B仍待执行；原厂SimNow在线保持独立BLOCKED。无生产代码改动。

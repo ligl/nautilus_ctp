@@ -185,3 +185,6 @@ I1 `c0beb35` 用户报告 test ok（此前要求两 SDK feature 回归）。I2 �
 I2 4389e4e 用户报告双 feature fixture PASS，header provenance 待 SHA256 复核。查询 Session 不订阅私有/公共流的新候选须重新执行 fixture 和真实 TTS；原厂在线 SimNow 仍 BLOCKED。
 
 I2 b465422 双 feature fixture PASS、TTS online query-only bootstrap + MD runtime failover PASS；原厂在线仍 BLOCKED。I3 新增 ignored 全量 discovery 研究入口，生产 load_all 不变，待真实 TTS 统计。
+
+
+I3 60418b1 双feature discovery fixture PASS，TTS正式load_all PASS（880期货/23.252s/initialized=true）。I4新增混合Cache发布前一致性测试及双feature Provider/Trader/capture回归命令；MD-only真实TTS及Data全量回归待执行。原厂在线仍BLOCKED。

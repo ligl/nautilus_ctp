@@ -51,6 +51,12 @@ run() {
 }
 defer() { printf '%s\t%s\t-\n' "$1" "$2" >> "$out/status.tsv"; }
 run data-unit cargo test --locked --lib 'data::'
+run provider-unit-ctp cargo test --locked --lib 'provider::'
+run provider-unit-openctp cargo test --locked --no-default-features --features openctp --lib 'provider::'
+run trader-query-unit-ctp cargo test --locked --lib 'ctp_api::trader::tests::'
+run trader-query-unit-openctp cargo test --locked --no-default-features --features openctp --lib 'ctp_api::trader::tests::'
+run instrument-capture-ctp cargo test --locked --example node_data_tester 'instrument_capture::tests::'
+run instrument-capture-openctp cargo test --locked --no-default-features --features openctp --example node_data_tester 'instrument_capture::tests::'
 run calendar-unit cargo test --locked --no-default-features --test calendar
 run data-core-consumers cargo run --locked --manifest-path "$semantic" --bin market-consumers -- "$out/market-consumers.json"
 run production-replay-synthetic cargo run --locked --manifest-path "$replay"
