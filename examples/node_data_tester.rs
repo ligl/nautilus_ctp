@@ -12,6 +12,10 @@ async fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(any(feature = "openctp", feature = "ctp"))]
+#[path = "support/instrument_capture.rs"]
+mod instrument_capture;
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
 mod native {
     use std::{
         cell::RefCell, collections::HashSet, env, num::NonZeroUsize, path::Path, rc::Rc, sync::Arc,
@@ -21,6 +25,7 @@ mod native {
     use anyhow::{Context, Result, ensure};
     use nautilus_common::{
         actor::DataActor, enums::Environment, live::dst::time, messages::system::SocketStateChanged,
+        msgbus::{self, MessagingSwitchboard},
     };
     use nautilus_ctp::{
         calendar::TradingCalendar,
@@ -42,6 +47,7 @@ mod native {
         enums::{BarAggregation, BookType},
         events::OrderEventAny,
         identifiers::{AccountId, ClientId, InstrumentId},
+        instruments::InstrumentAny,
         orderbook::OrderBook,
         orders::Order,
         reports::ExecutionMassStatus,
@@ -522,7 +528,29 @@ mod native {
             Err(env::VarError::NotPresent) => {}
             Err(error) => return Err(error).context("Read CTP_EXTRA_INSTRUMENTS"),
         }
-        let authentication = match (
+        let instrument_capture = env::var_os("CTP_TEST_INSTRUMENT_CAPTURE");
+        let account_id = env::var("CTP_TEST_ACCOUNT_ID")
+            .ok()
+            .map(AccountId::new_checked)
+            .transpose()?;
+        ensure!(instrument_capture.is_none() || account_id.is_none(),
+                "Recorded instrument bootstrap is MD-only; execution is not allowed");
+        let captured = instrument_capture.as_ref()
+            .map(|path| super::instrument_capture::load(Path::new(path), &instruments))
+            .transpose()?;
+        let calendar_dir = env::var_os("CTP_CALENDAR_DIR")
+            .unwrap_or_else(|| "config/calendar".into());
+        let calendar = Arc::new(TradingCalendar::load(Path::new(&calendar_dir))?);
+        let production_mode = setting("CTP_PRODUCTION_MODE")?.parse()?;
+        let credentials = CtpCredentials {
+            broker_id: setting("CTP_BROKER_ID")?,
+            user_id: setting("CTP_USER_ID")?,
+            password: setting("CTP_PASSWORD")?.into(),
+        };
+        let trader = if captured.is_some() {
+            None
+        } else {
+            let authentication = match (
             env::var("CTP_APP_ID").ok().filter(|s| !s.is_empty()),
             env::var("CTP_AUTH_CODE").ok().filter(|s| !s.is_empty()),
         ) {
@@ -533,23 +561,15 @@ mod native {
             (None, None) => None,
             _ => anyhow::bail!("Set both CTP_APP_ID and CTP_AUTH_CODE"),
         };
-        let calendar_dir = env::var_os("CTP_CALENDAR_DIR")
-            .unwrap_or_else(|| "config/calendar".into());
-        let calendar = Arc::new(TradingCalendar::load(Path::new(&calendar_dir))?);
-        let production_mode = setting("CTP_PRODUCTION_MODE")?.parse()?;
-        let credentials = CtpCredentials {
-            broker_id: setting("CTP_BROKER_ID")?,
-            user_id: setting("CTP_USER_ID")?,
-            password: setting("CTP_PASSWORD")?.into(),
-        };
-        let trader = CtpTraderConfig {
-            front: CtpFrontConfig {
-                library: setting("CTP_TRADER_LIBRARY")?.into(),
-                addresses: vec![setting("CTP_TRADER_FRONT")?],
-                production_mode,
-            },
-            credentials: credentials.clone(),
-            authentication,
+            Some(CtpTraderConfig {
+                front: CtpFrontConfig {
+                    library: setting("CTP_TRADER_LIBRARY")?.into(),
+                    addresses: vec![setting("CTP_TRADER_FRONT")?],
+                    production_mode,
+                },
+                credentials: credentials.clone(),
+                authentication,
+            })
         };
         let market_data_mode = match env::var("CTP_TEST_MARKET_DATA_MODE").as_deref() {
             Ok("historical-test") => CtpMarketDataMode::HistoricalTest,
@@ -565,7 +585,7 @@ mod native {
                 production_mode,
             },
             credentials,
-            instrument_query: Some(trader.clone()),
+            instrument_query: trader.clone(),
             instrument_ids: instruments.clone(),
             calendar,
             connect_timeout: Duration::from_secs(12),
@@ -591,10 +611,6 @@ mod native {
         if expected_recovered_position.is_some() || inspect_recovery {
             config.exec_engine.generate_missing_orders = false;
         }
-        let account_id = env::var("CTP_TEST_ACCOUNT_ID")
-            .ok()
-            .map(AccountId::new_checked)
-            .transpose()?;
         let mut builder = LiveNodeBuilder::from_config(config)?;
         if let Some(account_id) = account_id {
             let mut exchanges = instruments
@@ -604,7 +620,7 @@ mod native {
             exchanges.sort_unstable_by_key(|exchange| exchange.as_str());
             exchanges.dedup();
             let execution = CtpExecutionClientConfig {
-                trader,
+                trader: trader.context("Missing execution Trader configuration")?,
                 exchanges,
                 account_id,
                 investor_id: setting("CTP_INVESTOR_ID")?,
@@ -630,6 +646,20 @@ mod native {
         )?;
         let routes: Vec<_> = instruments.iter().copied().map(|id| (id, None)).collect();
         let mut node = builder.build()?;
+        if let Some(definitions) = captured {
+            // The host DataEngine owns Cache writes. Its typed endpoint is
+            // registered during node construction, before client connect.
+            for definition in definitions {
+                let id = definition.id;
+                msgbus::send_data(
+                    MessagingSwitchboard::data_engine_process_data(),
+                    InstrumentAny::from(definition).into(),
+                );
+                println!("CTP probe preloaded instrument {id}");
+            }
+            // Missing/rejected metadata cannot silently fall back to Trader:
+            // instrument_query=None makes the data client's bootstrap fail.
+        }
         let mut bar_subscriptions: Vec<(BarType, Option<ClientId>)> = Vec::new();
         if test_bar == "all" || test_bar == "1" {
             let requested = env::var("CTP_TEST_BAR_PERIODS").unwrap_or_else(|_| "1-MINUTE".into());

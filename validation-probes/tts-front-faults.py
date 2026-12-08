@@ -114,6 +114,7 @@ def clean_environment():
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
         "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE", "CTP_TEST_STOP_SIGNAL",
+        "CTP_TEST_INSTRUMENT_CAPTURE",
     ):
         env.pop(name, None)
     return env
@@ -407,15 +408,20 @@ async def run_md_failover(args):
         if key.startswith("CTP_TEST_") or key in ("CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS"):
             env.pop(key)
     symbol = args.instrument
+    if args.instrument_capture is not None:
+        env["CTP_TEST_INSTRUMENT_CAPTURE"] = str(args.instrument_capture.resolve(strict=True))
+        env.pop("CTP_TRADER_LIBRARY", None)
+        env.pop("CTP_TRADER_FRONT", None)
     env.update(
         CTP_INSTRUMENT=symbol,
-        CTP_TRADER_FRONT=front["trader_front"],
         CTP_TEST_MARKET_DATA_MODE=market_mode,
         CTP_TEST_RAW="1",
         CTP_TEST_BOOK_DEPTH="1",
         CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
         NAUTILUS_LOG="stdout=Info;is_colored=false",
     )
+    if args.instrument_capture is None:
+        env["CTP_TRADER_FRONT"] = front["trader_front"]
     primary = FrontRelay(front["md_front"])
     backup = FrontRelay(args.backup_md_front or front["md_front"])
     shutdown_case = args.fault in MD_SHUTDOWN_CASES
@@ -555,6 +561,9 @@ async def run_md_failover(args):
             with Path(path).open("rb") as stream:
                 return hashlib.file_digest(stream, "sha256").hexdigest()
 
+        if args.instrument_capture is not None:
+            assert any(f"CTP probe preloaded instrument {symbol}" in line for line in lines)
+            result["instrument_capture_sha256"] = sha256(args.instrument_capture)
         result.update(case=args.fault, environment=args.environment, instrument=symbol,
                       head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                       binary_sha256=sha256(args.binary),
@@ -732,11 +741,17 @@ async def run_md_soak(args):
         if key.startswith("CTP_TEST_") or key in ("CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS"):
             env.pop(key)
     symbol = args.instrument
+    if args.instrument_capture is not None:
+        env["CTP_TEST_INSTRUMENT_CAPTURE"] = str(args.instrument_capture.resolve(strict=True))
+        env.pop("CTP_TRADER_LIBRARY", None)
+        env.pop("CTP_TRADER_FRONT", None)
+    else:
+        env["CTP_TRADER_FRONT"] = front["trader_front"]
     # A dedicated temporary root makes flow-directory evidence attributable
     # to this child, including directories retained by unconfirmed cleanup.
     flow_root = args.log.with_suffix(args.log.suffix + ".flow")
     flow_root.mkdir(exist_ok=False)
-    env.update(CTP_INSTRUMENT=symbol, CTP_TRADER_FRONT=front["trader_front"],
+    env.update(CTP_INSTRUMENT=symbol,
                CTP_TEST_MARKET_DATA_MODE=market_mode, CTP_TEST_RAW="1",
                CTP_TEST_BOOK_DEPTH="1", CTP_TEST_STOP_SIGNAL="1",
                CTP_TEST_SOAK_RECEIPTS="1", CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
@@ -853,6 +868,9 @@ async def run_md_soak(args):
         def digest(path):
             with Path(path).open("rb") as stream:
                 return hashlib.file_digest(stream, "sha256").hexdigest()
+        if args.instrument_capture is not None:
+            assert any(f"CTP probe preloaded instrument {symbol}" in line for line in lines)
+            result["instrument_capture_sha256"] = digest(args.instrument_capture)
         result.update(case=MD_SOAK_CASE, environment=args.environment, instrument=symbol,
                       head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                       binary_sha256=digest(args.binary), md_library_sha256=digest(env["CTP_MD_LIBRARY"]),
@@ -1147,7 +1165,14 @@ if __name__ == "__main__":
     parser.add_argument("--observe-secs", type=int, default=65, help="Node observation window for MD failover")
     parser.add_argument("--backup-md-front", help="Optional distinct MD endpoint of the same logical service")
     parser.add_argument("--cycles", type=int, default=12, help="Number of cuts in the native MD soak")
+    parser.add_argument("--instrument-capture", type=Path,
+                        help="Completed native Trader instrument query recording; no online Trader bootstrap")
     options = parser.parse_args()
+    if options.instrument_capture is not None:
+        if options.fault not in (*MD_FAILOVER_CASES, MD_SOAK_CASE):
+            parser.error("--instrument-capture requires an MD failover/soak case")
+        if not options.instrument_capture.is_file():
+            parser.error("--instrument-capture must be an existing JSONL file")
     if options.fault == MD_SOAK_CASE:
         if options.cycles < 2 or options.observe_secs < 35 or options.peer_instrument:
             parser.error("MD soak requires >=2 cycles, >=35 seconds and one instrument")

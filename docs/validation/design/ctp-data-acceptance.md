@@ -166,3 +166,10 @@ python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failove
 
 
 2026-12-08 TTS Soak（110c9e7，用户本地）第0代通过，Front0 Release 251ms，Front1 bootstrap 93ms，recovery 1494ms、ACK 及 raw/quote/book 均恢复，600s 后正常关闭；两代收到完全相同的 event_ns=1796614200500000000、volume=116443、last=3076 历史快照，严格源时间推进 gate 未满足。修订 Soak：保持 Quote source watermark 非递减，源时间推进次数独立观测；示例 opt-in 输出已有 ts_init；以当前 relay 建立转发连接前本机 realtime 为下界，结合前代 receipt、exact lifecycle/ACK/forwarded 数量，要求三个投影同 (ts_event, ts_init) 且 receipt 跨代严格递增。避免旧日志尾部或不同快照拼成检查点。先收集 receipt，再校验 lifecycle/ACK，避免日志与 stdout 到达顺序差异。测试假定同一主机 realtime 无回拨；不证明行情新鲜度，不改生产逻辑。原始失败日志保留，新文件重跑。
+
+
+### Native Session Soak 实测及 MD-only bootstrap
+
+用户报告修订后 OpenCTP 12 cuts / 13 generations 全部完成，246.352s 至末代健康检查点。ACK 13、源时间相等2次/推进10次、严格跨代 receipt、raw/quote/book 同源快照；A/B 转发7/6，最终正常 Shutdown、flow dirs 清理通过。健康采样 threads=12、fds=17、socket_fds=5 全部不变；RSS/HWM 47468→48128 KiB（+660 KiB），前6次+608、后6次+52。未见明显持续资源累积，阶段接受，不等于长期泄漏证明。用户报告 Python 10项通过。
+
+新增示例 `CTP_TEST_INSTRUMENT_CAPTURE` / failover & soak `--instrument-capture PATH`。从原生 Trader instrument JSONL 读取所需完整定义，核对合约/交易所、请求 ID/连接、唯一成功终止回报、字段和 receipt；使用既有 parse_future 转换。在 LiveNode build 后、run 前通过锁定 Nautilus DataEngine typed endpoint 发布 InstrumentAny，由 Core 管理 Cache；DataClient instrument_query=None，缓存缺失失败而非查询回退。显式禁止结合 execution 账户；不要求 Trader library/front 或在线 Trader 登录；原模式不变。记录 capture SHA256。此为测试端元数据输入，不新增生产配置/Cache 写权限，不证明历史定义当前仍有效；操作员须选择真实、适用合约及同一逻辑服务的查询记录。待本地编译验证及原始 SDK 测试。SimNow 网络可用性独立。
