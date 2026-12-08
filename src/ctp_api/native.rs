@@ -354,7 +354,7 @@ impl NativeSessionValidity {
         // Do not replace an earlier terminal cause, and never allow the
         // disconnect callback to overwrite an observed queue overflow.
         let _ = self.disconnect_reason.set(reason);
-        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        let _ = self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
             (state < Self::INVALID).then_some(Self::DISCONNECTED)
         });
     }
