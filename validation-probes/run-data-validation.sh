@@ -56,7 +56,7 @@ run data-core-consumers cargo run --locked --manifest-path "$semantic" --bin mar
 run production-replay-synthetic cargo run --locked --manifest-path "$replay"
 run production-replay-all-projections cargo run --locked --manifest-path "$replay" -- all-projections
 run production-replay-multi-load cargo run --locked --release --manifest-path "$replay" -- multi-load 12
-for probe in validation-probes/test-compare-joinquant-wh6.py validation-probes/test-research-native-boundary-latency.py validation-probes/test-research-native-close-policies.py validation-probes/test-research-native-clock-offsets.py validation-probes/test-research-joinquant-boundaries.py; do
+for probe in validation-probes/test-compare-joinquant-wh6.py validation-probes/test-research-native-boundary-latency.py validation-probes/test-research-native-close-policies.py validation-probes/test-research-native-clock-offsets.py validation-probes/test-research-joinquant-boundaries.py validation-probes/test-md-failover-evidence.py validation-probes/test-data-projection-ab.py; do
     run "$(basename "$probe" .py)" python3 "$probe"
 done
 run data-projection-benchmark cargo test --locked --release --lib 'data::tests::benchmark_data_projection_profiles' -- --ignored --nocapture --test-threads=1

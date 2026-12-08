@@ -120,3 +120,15 @@ python3 validation-probes/tts-front-faults.py md-failover-runtime target/md-fail
 
 
 2026-12-08 TTS 6.7.11 首轮证据（`fb5e956`，用户本地）：启动不可达场景通过；运行期切断主 relay 后，Native 回调 reason=0，Release 250ms，原分类 RetryCurrent 导致 4 次登录响应超时且备用前置从未尝试。本次修订将 OpenCTP reason=0 与 Bootstrap 超时纳入 TryNextFront，明确登录拒绝及 Native Release 安全门禁不变。修订后需重新执行三个场景；不将首轮运行期失败标为通过。
+
+
+### 2026-12-08 补充验收
+
+用户报告 `cbd0185` OpenCTP TTS 6.7.11：runtime PASS（34 Quote、2 subscription ACK、主备均确认 Release）、login-timeout PASS（24 Quote、1 ACK、备用 Release）；同上游双 relay。首轮 startup PASS 在 `fb5e956`，仍需同版补跑。SimNow 7×24 配置 40011/40001，TCP 均 Connection refused，独立 MD-only 探针 connect timeout；原厂验收 BLOCKED，非实现 FAIL，不变更现有配置。
+
+新增全前置故障场景：
+- `md-failover-all-down-startup`：两个本地地址绑定但不监听，初始扫轮恰好两次尝试、两次失败，无行情/订阅，节点应拒绝启动（被测进程 exit=1 是预期，验收器 exit=0）。
+- `md-failover-all-down-recover`：主路正常，备用静默；切断主路后 B、A 均登录超时，收到完整失败扫轮证据后恢复 B；要求扫轮之间至少 1s、成功恢复、无主动切回、正常关闭。观察建议 `--observe-secs 100`。仅网络路径及有限扫轮验证，不是长期泄漏证明。
+- 后续还需持续不可用期间关闭/取消与多轮 Native 资源验收；不以本场景推导这些结论。
+
+A/B：`python3 validation-probes/data-projection-ab.py`，默认基线 ec241be、候选 HEAD、6 个配对交替执行。同一机、同锁文件/feature/release、同 benchmark 主体；隔离工作树与单独保存编译完成的测试二进制，原始逐轮日志、配对变化及 Soak 记录写入 target/validation；无 SDK 联机。默认不设任意允许退化阈值，人工审查 paired median/range 及重复性；不以脚本 exit=0 等价无退化证明。比较范围为共享行情投影，不包含 SDK callback/队列/Egress/Core。支持 `--cpu`（Linux taskset）固定同一逻辑核，默认不改变用户 CPU affinity。未实际运行前不得标为通过。

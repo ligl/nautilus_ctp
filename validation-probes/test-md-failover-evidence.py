@@ -43,6 +43,31 @@ class TestFailoverEvidence(unittest.TestCase):
         with self.assertRaises(AssertionError):
             probe.verify_md_failover("md-failover-login-timeout", self.startup(), SYMBOL)
 
+    def test_all_down_startup_is_bounded(self):
+        lines = [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),
+                 md("front attempt", 1), md("connection failed", 1, "action=TryNextFront")]
+        probe.verify_md_failover("md-failover-all-down-startup", lines, SYMBOL)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-all-down-startup",
+                                     lines + [md("front attempt", 0)], SYMBOL)
+
+    def test_all_down_recovery_requires_paced_next_sweep(self):
+        from datetime import datetime, timedelta, timezone
+        rows = self.runtime()
+        insert = rows.index(md("front attempt", 1)) + 1
+        rows[insert:insert] = [
+            md("connection failed", 1, "action=TryNextFront"),
+            md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),
+            md("front attempt", 1),
+        ]
+        def stamp(step):
+            start = datetime(2026, 12, 8, tzinfo=timezone.utc)
+            return [(start + timedelta(seconds=i * step)).isoformat() + " " + row
+                    if row.startswith("CTP MD ") else row for i, row in enumerate(rows)]
+        probe.verify_md_failover("md-failover-all-down-recover", stamp(2), SYMBOL)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-all-down-recover", stamp(0.1), SYMBOL)
+
     def test_release_must_precede_next_attempt(self):
         lines = self.runtime()
         lines.remove(md("session released", 0))

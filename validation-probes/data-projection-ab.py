@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Paired, offline release A/B for the unchanged CTP projection benchmark."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "ec241be08ec1c9b55d3e181de79747d1e324cc8e"
+BENCH = "data::tests::benchmark_data_projection_profiles"
+SOAK = "data::tests::soak_data_projection_state"
+PROFILES = {"raw", "quote-book-trade", "bars-5-periods", "all-projections"}
+METRICS = ("elapsed_ns", "frames_per_sec", "p50_ns", "p95_ns", "p99_ns", "max_ns")
+
+
+def parse_bench(log):
+    records = {}
+    expected_counts = {
+        "raw": [3600, 0, 0, 0, 0],
+        "quote-book-trade": [0, 3600, 3600, 3600, 3600],
+        "bars-5-periods": [0, 0, 0, 0, 0],
+        "all-projections": [3600] * 5,
+    }
+    for line in log.splitlines():
+        if "DATA_BENCH " not in line:
+            continue
+        row = dict(re.findall(r"(\w+)=([^\s]+)", line.split("DATA_BENCH ", 1)[1]))
+        profile, round_id = row["profile"], int(row["round"])
+        counts = re.search(r"output_counts=(\[[^\]]+\])", line)
+        if (profile not in PROFILES or round_id not in range(4) or
+                int(row["frames"]) != 3600 or not counts or
+                json.loads(counts.group(1)) != expected_counts[profile]):
+            raise ValueError(f"Unexpected benchmark workload: {line}")
+        key = profile, round_id
+        if key in records:
+            raise ValueError(f"Duplicate benchmark row: {key}")
+        values = {name: int(row[name]) for name in METRICS}
+        if min(values.values()) <= 0:
+            raise ValueError(f"Invalid measurement: {values}")
+        records[key] = values
+    if set(records) != {(p, i) for p in PROFILES for i in range(4)}:
+        raise ValueError("Incomplete benchmark output")
+    return {p: {m: statistics.median(records[p, i][m] for i in range(4))
+                for m in METRICS} for p in sorted(PROFILES)}
+
+
+def paired_summary(pairs):
+    result = {}
+    for profile in sorted(PROFILES):
+        metrics = {}
+        for name in METRICS:
+            a = [pair["baseline"][profile][name] for pair in pairs]
+            b = [pair["candidate"][profile][name] for pair in pairs]
+            # Positive = slower for time metrics, worse for throughput.
+            delta = [100 * (x - y) / x if name == "frames_per_sec"
+                     else 100 * (y - x) / x for x, y in zip(a, b)]
+            metrics[name] = {
+                "baseline_median": statistics.median(a),
+                "candidate_median": statistics.median(b),
+                "paired_regression_pct_median": statistics.median(delta),
+                "paired_regression_pct_range": [min(delta), max(delta)],
+                "paired_regression_pct": delta,
+            }
+        result[profile] = metrics
+    return result
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def capture(command, cwd=ROOT, env=None):
+    return subprocess.check_output(command, cwd=cwd, env=env, text=True).strip()
+
+
+def run_logged(command, cwd, env, path):
+    with path.open("x", encoding="utf-8") as stream:
+        subprocess.run(command, cwd=cwd, env=env, stdout=stream,
+                       stderr=subprocess.STDOUT, check=True)
+
+
+def build_test(worktree, env, out, label):
+    command = ["cargo", "test", "--locked", "--release", "--lib", "--no-run",
+               "--message-format=json"]
+    stdout = out / f"{label}-build.jsonl"
+    with stdout.open("x") as stream, (out / f"{label}-build.stderr").open("x") as err:
+        subprocess.run(command, cwd=worktree, env=env, stdout=stream, stderr=err, check=True)
+    candidates = set()
+    for line in stdout.read_text().splitlines():
+        if not line.startswith("{"):
+            continue
+        row = json.loads(line)
+        if (row.get("reason") == "compiler-artifact" and row.get("executable")
+                and row["target"]["name"] == "nautilus_ctp" and row["profile"]["test"]):
+            candidates.add(row["executable"])
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one lib test binary, got {candidates}")
+    binary = out / f"{label}-lib-test"
+    shutil.copy2(next(iter(candidates)), binary)
+    return binary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", default=BASE)
+    parser.add_argument("--candidate", default="HEAD")
+    parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--cpu", type=int, help="Pin both test binaries to one allowed Linux CPU")
+    args = parser.parse_args()
+    if args.pairs < 4:
+        parser.error("At least four pairs are required")
+    if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):
+        parser.error("CPU is outside the process affinity mask")
+    if capture(["git", "status", "--porcelain", "--untracked-files=no"]):
+        parser.error("Tracked source must be clean")
+    commits = {label: capture(["git", "rev-parse", "--verify", ref + "^{commit}"])
+               for label, ref in (("baseline", args.baseline), ("candidate", args.candidate))}
+    parent = ROOT / "target/validation"
+    parent.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix="data-projection-ab.", dir=parent))
+    print(f"Evidence directory: {out}", flush=True)
+    # Shared target reuses dependencies; copy each finished executable before
+    # building the other revision. No cargo invocation inside timed runs.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"), NAUTILUS_LOG="stdout=Warn")
+    paths, binaries = {}, {}
+    meta = {"commits": commits, "pairs": args.pairs, "cpu": args.cpu,
+            "affinity": sorted(os.sched_getaffinity(0)),
+            "uname": capture(["uname", "-sm"]),
+            "build_environment": {key: env.get(key) for key in
+                                  ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                                   "CARGO_PROFILE_RELEASE_OPT_LEVEL", "RUSTUP_TOOLCHAIN",
+                                   "CTP_API_INCLUDE_DIR", "LIBCLANG_PATH", "NAUTILUS_LOG")},
+            "versions": {}, "hashes": {}}
+    if shutil.which("lscpu"):
+        (out / "lscpu.txt").write_text(capture(["lscpu"]) + "\n")
+    try:
+        for label, commit in commits.items():
+            path = out / f"{label}-source"
+            subprocess.run(["git", "worktree", "add", "--detach", str(path), commit],
+                           cwd=ROOT, check=True)
+            paths[label] = path
+            meta["versions"][label] = [capture(["rustc", "-Vv"], cwd=path),
+                                       capture(["cargo", "-V"], cwd=path)]
+            meta["hashes"][label] = {name: sha256(path / name)
+                                      for name in ("Cargo.toml", "Cargo.lock")}
+        if meta["versions"]["baseline"] != meta["versions"]["candidate"]:
+            raise ValueError("Toolchain mismatch")
+        if meta["hashes"]["baseline"] != meta["hashes"]["candidate"]:
+            raise ValueError("Manifest or lockfile mismatch; not an isolated A/B")
+        # Check the entire benchmark function and its trailing test block
+        # against the two revisions; helper/production changes are evaluated
+        # by the actual correctness assertions and source review.
+        def body(path):
+            source = (path / "src/data.rs").read_text()
+            start = source.index("    fn benchmark_data_projection_profiles() {")
+            end = source.index("\n    }", start) + len("\n    }")
+            return source[start:end]
+        if body(paths["baseline"]) != body(paths["candidate"]):
+            raise ValueError("Benchmark implementation mismatch")
+        for label, path in paths.items():
+            binaries[label] = build_test(path, env, out, label)
+            meta["hashes"][label]["binary"] = sha256(binaries[label])
+        (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+        def measure(label, test, name):
+            command = ([ "taskset", "-c", str(args.cpu)] if args.cpu is not None else [])
+            command += [str(binaries[label]), test, "--exact", "--ignored",
+                        "--nocapture", "--test-threads=1"]
+            log = out / f"{name}-{label}.log"
+            run_logged(command, paths[label], env, log)
+            text = log.read_text()
+            if "1 passed; 0 failed" not in text:
+                raise ValueError(f"Expected exactly one successful test: {log}")
+            return text
+
+        # Warm both executables once; discard warmup from the statistics.
+        for label in paths:
+            parse_bench(measure(label, BENCH, "warmup"))
+        pairs = []
+        for i in range(args.pairs):
+            order = ("baseline", "candidate") if i % 2 == 0 else ("candidate", "baseline")
+            pair = {}
+            for label in order:
+                pair[label] = parse_bench(measure(label, BENCH, f"pair-{i:02d}"))
+            pairs.append(pair)
+            print(f"Pair {i + 1}/{args.pairs} complete", flush=True)
+        soak = {}
+        for label in ("baseline", "candidate"):
+            log = measure(label, SOAK, "soak")
+            if "PASS data-soak contracts=12 days=20 frames=864240" not in log:
+                raise ValueError("Incomplete soak evidence")
+            soak[label] = [line for line in log.splitlines() if "DATA_SOAK " in line]
+        report = {"pairs": pairs, "summary": paired_summary(pairs), "soak": soak,
+                  "verdict": "MEASURED_REVIEW_REQUIRED"}
+        (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        for profile, metrics in report["summary"].items():
+            print(profile)
+            for name in ("frames_per_sec", "p50_ns", "p95_ns", "p99_ns"):
+                row = metrics[name]
+                print(f"  {name}: {row['baseline_median']:.1f} -> {row['candidate_median']:.1f}"
+                      f"  paired regression={row['paired_regression_pct_median']:+.2f}%"
+                      f"  range={row['paired_regression_pct_range']}")
+        print("MEASURED_REVIEW_REQUIRED: positive regression means worse; no automatic pass")
+    finally:
+        for path in paths.values():
+            subprocess.run(["git", "worktree", "remove", str(path)], cwd=ROOT, check=True)
+
+
+if __name__ == "__main__":
+    main()

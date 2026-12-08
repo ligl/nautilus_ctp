@@ -266,7 +266,9 @@ async def run(args):
     print(f"{args.fault}: passed, {relay.connections} local front connections ({relay.forwarded} forwarded)")
 
 
-MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-failover-runtime")
+MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-failover-runtime",
+                     "md-failover-all-down-startup", "md-failover-all-down-recover")
+MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover")
 
 
 def md_lifecycle(lines):
@@ -298,12 +300,32 @@ def md_lifecycle(lines):
 
 def verify_md_failover(case, lines, symbol):
     events = md_lifecycle(lines)
-    required = (
-        [("attempt", 0), ("failed", 0), ("attempt", 1), ("confirmed", 1)]
-        if case != "md-failover-runtime" else
-        [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
-         ("attempt", 1), ("confirmed", 1), ("recovered", 1)]
-    )
+    if case == "md-failover-all-down-startup":
+        assert events == [("attempt", 0), ("failed", 0), ("attempt", 1), ("failed", 1)], events
+        assert sum("CTP MD connection failed for " in line and "action=TryNextFront" in line
+                   for line in lines) == 2, "Missing front failure decisions"
+        assert not any(f"CTP MD subscription confirmed for {symbol}: true" in line
+                       or line.startswith(f"{symbol} bid=") for line in lines), "Unexpected startup data"
+        return {"lifecycle": events, "subscription_acks": 0, "quote_count": 0}
+    if case == "md-failover-all-down-recover":
+        required = [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
+                    ("attempt", 1), ("failed", 1), ("attempt", 0), ("failed", 0),
+                    ("attempt", 1), ("confirmed", 1), ("recovered", 1)]
+        # Both failed attempts must finish before the next round begins.
+        # Logger timestamps represent the cold-path event emission, not
+        # delayed stdout delivery. This verifies the minimum pacing only.
+        stamped = [(event, datetime.fromisoformat(line.split()[0]))
+                   for line in lines for event in md_lifecycle([line])]
+        failure = next(at for event, at in stamped if event == ("failed", 0))
+        retry = next(at for event, at in stamped if event == ("attempt", 1) and at > failure)
+        assert (retry - failure).total_seconds() >= 1.0, "No inter-round backoff"
+        assert sum("CTP MD connection failed for " in line and "action=TryNextFront" in line
+                   for line in lines) == 2, "Missing complete failed sweep"
+    elif case == "md-failover-runtime":
+        required = [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
+                    ("attempt", 1), ("confirmed", 1), ("recovered", 1)]
+    else:
+        required = [("attempt", 0), ("failed", 0), ("attempt", 1), ("confirmed", 1)]
     cursor = 0
     for event in events:
         if cursor < len(required) and event == required[cursor]:
@@ -319,16 +341,17 @@ def verify_md_failover(case, lines, symbol):
         assert any("CTP MD login response timed out" in line for line in failures), "Login timeout was not observed"
     first_backup = events.index(("confirmed", 1))
     assert not any(kind == "attempt" for kind, _ in events[first_backup + 1:]), "Unexpected reconnect after backup login"
-    assert sum(kind == "attempt" for kind, _ in events) == 2, events
+    assert sum(kind == "attempt" for kind, _ in events) == (
+        4 if case == "md-failover-all-down-recover" else 2), events
     assert ("released", 1) in events, "Missing final Native Release confirmation"
 
     acknowledgements = [line for line in lines if f"CTP MD subscription confirmed for {symbol}: true" in line]
-    expected_acks = 2 if case == "md-failover-runtime" else 1
+    expected_acks = 2 if case in MD_RUNTIME_CASES else 1
     assert len(acknowledgements) >= expected_acks, "Missing native subscription recovery"
     quote_re = re.compile(rf"^{re.escape(symbol)} bid=.*event_ns=(\d+)")
     timestamps = [int(m.group(1)) for line in lines if (m := quote_re.search(line))]
     assert timestamps and timestamps == sorted(timestamps), "Quote source watermark regressed"
-    if case == "md-failover-runtime":
+    if case in MD_RUNTIME_CASES:
         states = [state for line in lines
                   if (m := re.search(r"^CTP socket ctp-md (Connected|Disconnected)", line))
                   for state in [m.group(1)]]
@@ -358,8 +381,12 @@ async def run_md_failover(args):
     )
     primary = FrontRelay(front["md_front"])
     backup = FrontRelay(args.backup_md_front or front["md_front"])
-    unreachable = args.fault == "md-failover-startup"
-    startup = args.fault != "md-failover-runtime"
+    all_down_start = args.fault == "md-failover-all-down-startup"
+    all_down_recover = args.fault == "md-failover-all-down-recover"
+    unreachable = args.fault == "md-failover-startup" or all_down_start
+    startup = args.fault not in MD_RUNTIME_CASES
+    if all_down_recover:
+        backup.mode = "silent"
     if args.fault == "md-failover-login-timeout":
         primary.mode = "silent"
     # Unreachable startup: reserve the port without listening.
@@ -377,10 +404,12 @@ async def run_md_failover(args):
     restored_counts = None
     confirmed_backup = False
     ack_count = 0
+    failed_fronts = set()
     started = time.monotonic()
     code = None
     try:
-        server_b = await asyncio.start_server(backup.serve, "127.0.0.1", 0)
+        server_b = await asyncio.start_server(backup.serve, "127.0.0.1", 0,
+                                              start_serving=not all_down_start)
         address = lambda server: f"tcp://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         env["CTP_MD_FRONT"] = f"{address(server_a)},{address(server_b)}"
         with args.log.open("x", encoding="utf-8") as record:
@@ -398,8 +427,16 @@ async def run_md_failover(args):
                         (f"{symbol} bid=", "quote"), (f"CTP raw {symbol} ", "raw"),
                         (f"CTP book {symbol} ", "book"),
                     ] if line.startswith(prefix)), None)
-                    if ("confirmed", 1) in md_lifecycle([line]):
-                        confirmed_backup = True
+                    for event, index in md_lifecycle([line]):
+                        if event == "confirmed" and index == 1:
+                            confirmed_backup = True
+                        if event == "failed":
+                            failed_fronts.add(index)
+                    if all_down_recover and failed_fronts == {0, 1} and backup.mode == "silent":
+                        # Both attempts have failed and their native cleanup
+                        # has returned. Restore B only before the next round.
+                        backup.mode = "forward"
+                        record.write("PROBE backup_restored_after_failed_sweep\n")
                     if f"CTP MD subscription confirmed for {symbol}: true" in line:
                         ack_count += 1
                     if not injected:
@@ -426,20 +463,28 @@ async def run_md_failover(args):
                     elif restored_at is not None and kind == "quote":
                         after_restore_quote = True
                 code = await child.wait()
-        assert code == 0, f"Read-only node exited {code}"
+        if all_down_start:
+            assert code == 1, f"Expected startup refusal, got exit {code}"
+            assert primary.connections == backup.connections == 0, "Unexpected accepted connection"
+            assert "Failed to connect data clients" in "".join(lines), "Missing startup failure"
+        else:
+            assert code == 0, f"Read-only node exited {code}"
         assert injected, f"Primary baseline incomplete: {sorted(baseline)}; injection not performed"
-        assert restored_at is not None, (
-            f"Backup recovery incomplete: lifecycle={md_lifecycle(lines)}, "
-            f"subscription_acks={ack_count}, resumed={sorted(resumed)}, "
-            f"relay_connections=({primary.connections}, {backup.connections}), "
-            f"relay_forwarded=({primary.forwarded}, {backup.forwarded})"
-        )
-        if args.fault == "md-failover-login-timeout":
-            assert primary.connections > 0 and primary.forwarded == 0, "Silent primary did not accept TCP without forwarding"
-        assert time.monotonic() - restored_at >= 5, "Insufficient no-failback observation window"
-        assert after_restore_quote, "No quote after restoring primary"
-        assert primary.forwarded == restored_counts[0], "Primary was used again after restoration"
-        assert backup.forwarded == restored_counts[1], "Backup reconnected during stability observation"
+        if not all_down_start:
+            assert restored_at is not None, (
+                f"Backup recovery incomplete: lifecycle={md_lifecycle(lines)}, "
+                f"subscription_acks={ack_count}, resumed={sorted(resumed)}, "
+                f"relay_connections=({primary.connections}, {backup.connections}), "
+                f"relay_forwarded=({primary.forwarded}, {backup.forwarded})"
+            )
+            if args.fault == "md-failover-login-timeout":
+                assert primary.connections > 0 and primary.forwarded == 0, "Silent primary did not accept TCP without forwarding"
+            if all_down_recover:
+                assert backup.connections >= 2 and failed_fronts == {0, 1}, "Failed sweep was not exercised"
+            assert time.monotonic() - restored_at >= 5, "Insufficient no-failback observation window"
+            assert after_restore_quote, "No quote after restoring primary"
+            assert primary.forwarded == restored_counts[0], "Primary was used again after restoration"
+            assert backup.forwarded == restored_counts[1], "Backup reconnected during stability observation"
         result = verify_md_failover(args.fault, lines, symbol)
         def sha256(path):
             with Path(path).open("rb") as stream:
