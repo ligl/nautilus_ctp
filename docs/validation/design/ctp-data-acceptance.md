@@ -238,3 +238,23 @@ A/B 两轮 **INVALID_ARTIFACT_REUSE**：baseline-build.jsonl 为 fresh=false，c
 
 当前源码的 stop 保留订阅意图但 ActiveMarket::disconnected 清空准入坐标；旧 start 仅设 started=true，保留订阅的同一 client 再启动会静默丢弃标准投影。修复为仅在 stopped→started 时按当前虚拟序号重新 adopt 既有意图；保留 source watermark、重定基与退休窗口，不桥接停止期间增量；reset 仍彻底清除状态。新增 replay_restart_readopts_retained_subscriptions_without_bridging_gap，覆盖无重新订阅的恢复、重复 start、已退休窗口、稀疏恢复和 reset 后无旧订阅。待本地回归；未改 native 热路径，不要求重做既有 A/B。README 新增当前 Data 能力与验收入口，历史文档仍作为历史实验而非全部能力已通过的声明。
 
+
+
+### 最后一轮工程审查与验收门禁
+
+`9338ad1` 本地双 ABI 回归：每套 357 library + 12 calendar + 5 Core trade-matching + 26 integration = 400 passed，0 failed，9 ignored；新增 Replay restart 通过，两套共 800 passed。Production Replay all-projections PASS（raw=6 quotes=4 trades=4 depth=5 delta_batches=4 bars=1 volume=4）。用户提供完整输出，非原生双 ABI recovery 的重新执行。
+
+审查 `src/ctp_api/native.rs`：SDK 版本/可信库约束、独立 generation validity、slot lease、API/SPI/flow lifetime、Release 转移、超时与取消边界保持原设计。Release 不确认时保留资源并禁止重用 slot；OpenCTP quiet interval 是兼容性启发式而非 ABI 安全证明，保留此前受控及真实 SDK 证据。无共享 native/trader 逻辑改动。审查 Calendar 查询：未知覆盖与闭市区分、相邻日期夜盘归属、exact close 左边界及日/周窗口覆盖保持原设计；年度文件滚动发布需重启节点，不能把覆盖到期解释为交易所停市。
+
+锁定上游 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267` 的 `crates/common/src/clients/data.rs` / `crates/data/src/client.rs` / `crates/data/src/engine/mod.rs`：request 默认明确 Err，订阅部分默认 log + Ok，Core 将成功订阅记入集合；stop/disconnect 保留 Core 订阅所有权，connect 不自动重放。修正两处边界：Live/Replay 明确拒绝不支持的八类订阅（instrument(s) updates、mark/index/funding、status/close、option greeks）；Live 完整 worker 销毁时若仍有订阅意图，不能以空状态重新连接并向 Core 声称成功，需 DataEngine reset（成功 reset 清除 host ownership）或重建 node。自动 Native session recovery 始终保持原 worker 和状态，不受此门禁影响。选择限制完整生命周期复用，而非引入跨 worker 持久状态及重复 Bar 的风险。新增针对性测试，待双 ABI 回归。已停止扩展常规测试与性能优化；最终开发冻结以该补丁回归为条件。
+
+现行能力清单以本节和 README 的 Market data status 为准，前文时间序列为历史证据：
+- D01 配置、合约、日历：受控验收通过；实际年度滚动覆盖由部署维护。
+- D02 MD 生命周期：受控双 ABI recovery、实际 SDK 双 relay 与资源采样通过；独立上游尚未验证；完整 worker 重用限制如上。
+- D03 原始 CtpTick、D04 Quote/Book、D05 Snapshot-derived TradeTick：受控投影、字段、重定基、Core 真实消费验证通过；非逐笔成交，不证明源完整性。
+- D06 Bar：合成独立 oracle、固定 RB 1m 和既有 WH6 样本、Live 合成日历通过；不扩大为全市场/品种真实行情一致性。
+- D07 端到端、D08 Replay：生产 Replay、受控 Native 至 Actor、生命周期与多消费者通过；最终边界补丁待回归。
+- D09 JSON codec/file/replay：已通过；Parquet/Redis 等目标存储后端不属本次 Adapter 数据职责，未测试并不声明支持。
+- 性能：有效 A/B 未见系统性实质退化，20日有界状态、受控 Native delivery timing 已验证；真实独立市场 latency/capacity SLA 未验证。
+- 不承诺缓存价格新鲜度、异步 subscription ACK 成功、交易许可或逐笔成交。上游旧 LAST/BID/ASK 缓存可继续触发消费者；既有 ctp_trade_matching tests 刻画限制而非证明交易安全。需在后续 Execution/Strategy 的使用契约独立处理，禁止将 Snapshot-derived TradeTick 当真实逐笔成交或把连接健康当交易许可。
+- 真实独立前置、真实多品种/多周期独立行情对账、真实部署延迟、目标存储后端均保留原 Deferred，不以已有 EXIT_0 代替。Trader/Execution 不在本次放行范围。

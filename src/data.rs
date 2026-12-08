@@ -90,6 +90,9 @@ pub(crate) struct CtpDataClient {
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     commands: Option<watch::Sender<Option<SubscriptionSet>>>,
+    // The host retains subscription ownership across stop/disconnect. A
+    // destroyed worker cannot silently restart with empty subscription state.
+    restart_requires_reset: bool,
     shutdown_ack: Option<watch::Receiver<bool>>,
     egress_correlation: Option<nautilus_core::UUID4>,
 }
@@ -302,6 +305,7 @@ impl CtpDataClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             commands: None,
+            restart_requires_reset: false,
             shutdown_ack: None,
             egress_correlation: None,
         })
@@ -376,7 +380,18 @@ impl CtpDataClient {
         Ok(pending)
     }
 
+    fn remember_discarded_intent(&mut self) {
+        if self.commands.as_ref().is_some_and(|commands| {
+            commands.borrow().as_ref().is_some_and(|requests| {
+                requests.values().any(Subscriptions::requires_market_data)
+            })
+        }) {
+            self.restart_requires_reset = true;
+        }
+    }
+
     fn begin_shutdown(&mut self) {
+        self.remember_discarded_intent();
         self.connected.store(false, Ordering::Release);
         self.commands = None;
         self.shutdown_ack = None;
@@ -534,7 +549,11 @@ impl DataClient for CtpDataClient {
 
     fn reset(&mut self) -> Result<()> {
         self.begin_shutdown();
-        egress::remove_handler(&mut self.egress_correlation)
+        egress::remove_handler(&mut self.egress_correlation)?;
+        // DataEngine clears its retained subscription ownership on a
+        // successful client reset. Native cleanup still gates connect().
+        self.restart_requires_reset = false;
+        Ok(())
     }
 
     fn dispose(&mut self) -> Result<()> {
@@ -565,8 +584,12 @@ impl DataClient for CtpDataClient {
         if !self.tasks.is_open() || self.commands.is_some() || self.egress_correlation.is_some() {
             self.begin_shutdown();
             self.drain().await?;
+            ensure!(!self.restart_requires_reset,
+                "CTP MD worker lost retained subscriptions; reset DataEngine or rebuild the node before reconnecting");
             self.tasks.start_generation()?;
         }
+        ensure!(!self.restart_requires_reset,
+            "CTP MD worker lost retained subscriptions; reset DataEngine or rebuild the node before reconnecting");
 
         self.native_slot.ensure_idle()?;
         // A cancelled startup query may still be releasing its native owner.
@@ -669,6 +692,9 @@ impl DataClient for CtpDataClient {
     }
 
     async fn disconnect(&mut self) -> Result<()> {
+        // Capture the discarded intent before the terminal watch value
+        // replaces it. The runtime's internal failover does not take this path.
+        self.remember_discarded_intent();
         // Give a live subscription a chance to acknowledge cancellation before SDK Release.
         if let (Some(commands), Some(ack)) = (&self.commands, &mut self.shutdown_ack)
             && commands.send(None).is_ok()
@@ -678,6 +704,38 @@ impl DataClient for CtpDataClient {
         }
         self.begin_shutdown();
         self.drain().await
+    }
+
+    fn subscribe_instruments(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstruments) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstruments")
+    }
+
+    fn subscribe_instrument(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstrument) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstrument")
+    }
+
+    fn subscribe_mark_prices(&mut self, _cmd: nautilus_common::messages::data::SubscribeMarkPrices) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeMarkPrices")
+    }
+
+    fn subscribe_index_prices(&mut self, _cmd: nautilus_common::messages::data::SubscribeIndexPrices) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeIndexPrices")
+    }
+
+    fn subscribe_funding_rates(&mut self, _cmd: nautilus_common::messages::data::SubscribeFundingRates) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeFundingRates")
+    }
+
+    fn subscribe_instrument_status(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstrumentStatus) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstrumentStatus")
+    }
+
+    fn subscribe_instrument_close(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstrumentClose) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstrumentClose")
+    }
+
+    fn subscribe_option_greeks(&mut self, _cmd: nautilus_common::messages::data::SubscribeOptionGreeks) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeOptionGreeks")
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> Result<()> {
@@ -6790,6 +6848,59 @@ day_without_night = [
         let cache = CacheView::new(Rc::new(RefCell::new(nautilus_common::cache::Cache::default())));
         let error = CtpDataClient::new(ClientId::from("CTP"), cache, config, clock).err().unwrap();
         assert!(error.to_string().contains("CTP calendar has no DCE data"));
+    }
+
+    #[tokio::test]
+    async fn live_shutdown_with_retained_intent_requires_host_reset() {
+        use nautilus_common::clock::VirtualClock;
+        let id = instrument().id;
+        let client_id = ClientId::from("CTP");
+        let config = CtpDataClientConfig {
+            front: crate::config::CtpFrontConfig {
+                library: "unused".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
+                production_mode: false,
+            },
+            credentials: crate::config::CtpCredentials {
+                broker_id: "test".into(), user_id: "test".into(), password: "test".into(),
+            },
+            instrument_query: None,
+            instrument_ids: vec![id],
+            connect_timeout: Duration::from_secs(1),
+            market_data_mode: CtpMarketDataMode::Live,
+            calendar: Arc::new(test_calendar()),
+        };
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = CacheView::new(Rc::new(RefCell::new(nautilus_common::cache::Cache::default())));
+        let mut client = CtpDataClient::new(client_id, cache, config, clock.clone()).unwrap();
+        let (mut replay, _) = replay::CtpReplayDataClient::new(
+            client_id, vec![instrument()], Arc::new(test_calendar()), clock,
+        ).unwrap();
+        let unsupported = || nautilus_common::messages::data::SubscribeInstrument::new(
+            id, Some(client_id), None, Default::default(), 0.into(), None, None,
+        );
+        assert!(client.subscribe_instrument(unsupported()).is_err());
+        assert!(replay.subscribe_instrument(unsupported()).is_err());
+        let (commands, receiver) = watch::channel(Some(SubscriptionSet::new()));
+        client.commands = Some(commands);
+        client.set_trade_subscription(&[id], true).unwrap();
+        assert!(receiver.borrow().as_ref().unwrap()[&id].requires_market_data());
+        // An explicit disconnect must remember the intent even after it
+        // sends the terminal watch value. No native connection is needed.
+        let (ack, shutdown_ack) = watch::channel(true);
+        client.shutdown_ack = Some(shutdown_ack);
+        client.disconnect().await.unwrap();
+        drop(ack);
+        assert!(client.restart_requires_reset);
+        assert!(client.connect().await.unwrap_err().to_string().contains("reset DataEngine"));
+        client.reset().unwrap();
+        assert!(!client.restart_requires_reset);
+
+        // A stopped empty worker has not discarded any host subscription.
+        let (commands, _receiver) = watch::channel(Some(SubscriptionSet::new()));
+        client.commands = Some(commands);
+        client.stop().unwrap();
+        assert!(!client.restart_requires_reset);
     }
 
     #[test]

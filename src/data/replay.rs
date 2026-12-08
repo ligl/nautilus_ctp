@@ -181,6 +181,38 @@ impl DataClient for CtpReplayDataClient {
     fn is_connected(&self) -> bool { self.state.borrow().started }
     fn is_disconnected(&self) -> bool { !self.is_connected() }
 
+    fn subscribe_instruments(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstruments) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstruments")
+    }
+
+    fn subscribe_instrument(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstrument) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstrument")
+    }
+
+    fn subscribe_mark_prices(&mut self, _cmd: nautilus_common::messages::data::SubscribeMarkPrices) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeMarkPrices")
+    }
+
+    fn subscribe_index_prices(&mut self, _cmd: nautilus_common::messages::data::SubscribeIndexPrices) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeIndexPrices")
+    }
+
+    fn subscribe_funding_rates(&mut self, _cmd: nautilus_common::messages::data::SubscribeFundingRates) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeFundingRates")
+    }
+
+    fn subscribe_instrument_status(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstrumentStatus) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstrumentStatus")
+    }
+
+    fn subscribe_instrument_close(&mut self, _cmd: nautilus_common::messages::data::SubscribeInstrumentClose) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeInstrumentClose")
+    }
+
+    fn subscribe_option_greeks(&mut self, _cmd: nautilus_common::messages::data::SubscribeOptionGreeks) -> Result<()> {
+        anyhow::bail!("CTP does not support SubscribeOptionGreeks")
+    }
+
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, true) }
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> Result<()> { self.set_bars(&cmd.bar_types, false) }
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> Result<()> {
