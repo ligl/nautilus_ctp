@@ -99,6 +99,6 @@ cargo test --locked --release --lib 'data::tests::soak_data_projection_state' --
 
 - 配置与选择：空/重复/非法地址拒绝，TD 多地址拒绝；初始 A 失败转 B，成功保持 B，全部失败有限扫轮；本地错误不轮转，fatal 停止。执行 config 与 data 单元测试。
 - Native 生命周期：在同一逻辑服务使用两个有效 MD 前置及一个确定不可达端点，分别验证原厂 CTP 和 OpenCTP；受控切断活动连接，确认先释放再连接、逻辑 endpoint 不变、订阅恢复、无主动 failback；模拟连续快速断线、全部不可用、关闭/取消、Release 未确认。不得混用柜台环境。单元测试不是 native 验收证据。
-- 连续性：断线前后核查 Quote/Trade/Book/Bar，缺口不补造，累计量重定基、Book Clear 重建、已发布 Bar 不重开，动态订阅仍正确。既有 replay/soak 回归加真实切换证据。
+- 连续性：断线前后核查 Quote/Trade/Book/Bar，缺口不补造，累计量重定基、Book Clear 重建、已发布 Bar 不重开，动态订阅仍正确。既有 replay/soak 回归、新增 `soak_data_subscription_lifecycle`（合成会话边界与消费者反复变更）加真实切换证据。
 - 性能：同机器、同 release profile、同输入、多次对照 P1 基线 `ec241be` 与实施版本。覆盖 raw、quote/book/trade、bar 和 all-projections 及长期内存有界；不得以日志统计替代性能测量。源码约束：逐行情不新增时钟、分配、锁、原子操作、统计更新、日志或消息复制。无可测量退化方可接受 P4。
 - 基础观测：INFO 下核对前置索引、attempt/成功/失败、bootstrap、front_wait/login_wait、uptime/release/recovery 时长；WARN 下故障仍可诊断。首个有效行情受交易时段与品种活跃度影响，不用作网络故障判据。Source Age、分位数及动态排名留待非侵入式消费者/离线研究。

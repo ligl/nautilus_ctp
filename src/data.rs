@@ -5021,6 +5021,162 @@ days = [{date = 2027-01-04, night = 2026-10-08}]
         raw
     }
 
+    // Exercise the production projection state across repeated subscription
+    // generation changes and the same disconnect boundary used by run_md.
+    // This is synthetic; it does not establish native SDK failover behavior.
+    #[test]
+    #[ignore = "release-mode subscription lifecycle soak"]
+    fn soak_data_subscription_lifecycle() {
+        use nautilus_model::enums::BookAction;
+        const CYCLES: usize = 240;
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let one = test_bar_type(instrument.id, "1-MINUTE");
+        let five = test_bar_type(instrument.id, "5-MINUTE");
+        let p1 = bars::period(one, instrument.id).unwrap();
+        let p5 = bars::period(five, instrument.id).unwrap();
+        let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+        let mut desired = Subscriptions::default();
+        desired.set_quotes(true).unwrap();
+        desired.set_bar(one, p1, true).unwrap();
+        market.configure(desired.clone(), 0);
+
+        let mut sequence = 0_u64;
+        let mut volume = 100_i32;
+        let mut last_bar = BTreeMap::new();
+        let mut max_pending = 0;
+        let mut switches = 0;
+        let started = std::time::Instant::now();
+
+        fn step(
+            market: &mut ActiveMarket<'_, u64>,
+            sequence: &mut u64,
+            volume: &mut i32,
+            last_bar: &mut BTreeMap<BarType, UnixNanos>,
+            max_pending: &mut usize,
+        ) -> Vec<Data> {
+            *sequence += 1;
+            *volume += 1;
+            let time = format!("09:{:02}:{:02}", *sequence / 60, *sequence % 60);
+            let mut raw = worker_test_frame("20261008", &time, *volume, *sequence);
+            raw.bids[0].volume = 10 + *sequence as i32;
+            let now = raw.ts_init;
+            let mut output = Vec::new();
+            let mut sink = |event: Data| -> Result<bool> {
+                if let Data::Bar(bar) = &event {
+                    if let Some(previous) = last_bar.insert(bar.bar_type, bar.ts_event) {
+                        assert!(bar.ts_event > previous, "published Bar reopened or duplicated");
+                    }
+                }
+                output.push(event);
+                Ok(true)
+            };
+            while let Some(deadline) = market.next_deadline().filter(|d| *d < now.as_u64()) {
+                let at = UnixNanos::new(deadline);
+                assert!(market.close_due(at, at, &mut sink).unwrap());
+            }
+            assert!(market.process_frame(raw, &mut sink).unwrap());
+            assert!(market.close_due(now, now, &mut sink).unwrap());
+            for (_, series) in market.streams.bars.values() {
+                let (pending, _) = series.pending_storage();
+                *max_pending = (*max_pending).max(pending);
+                assert!(pending <= 2);
+            }
+            output
+        }
+
+        let trade_sizes = |output: &[Data]| output.iter().filter_map(|event| {
+            if let Data::Trade(tick) = event { Some(tick.size) } else { None }
+        }).collect::<Vec<_>>();
+        let has_quote = |output: &[Data]| output.iter().any(|event| matches!(event, Data::Quote(_)));
+        let has_clear = |output: &[Data]| output.iter().any(|event| match event {
+            Data::BookDeltas(book) => book.deltas.iter().any(|delta| delta.action == BookAction::Clear),
+            _ => false,
+        });
+
+        for cycle in 0..CYCLES {
+            if cycle > 0 && cycle % 16 == 0 {
+                // True session gap: never allocate its accumulated volume
+                // to the first newly admitted observation.
+                market.disconnected();
+                assert!(market.admitted_after.is_empty());
+                volume += 50;
+                switches += 1;
+                market.configure(desired.clone(), sequence);
+            }
+            let native = desired.native_instance;
+            let quote = desired.quotes.unwrap();
+            let stable_bar = desired.bars[&one].instance;
+            let stable_admission = market.admitted_after[&stable_bar];
+
+            desired.set_trades(true).unwrap();
+            desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
+            desired.set_bar(five, p5, true).unwrap();
+            market.configure(desired.clone(), sequence);
+            let trade = desired.trade_ticks.unwrap();
+            let delta = desired.book_deltas.unwrap().instance;
+            let churn_bar = desired.bars[&five].instance;
+            assert_eq!(market.admitted_after.len(), 5);
+            assert_eq!(desired.native_instance, native);
+            assert_eq!(market.admitted_after[&stable_bar], stable_admission);
+
+            let first = step(&mut market, &mut sequence, &mut volume, &mut last_bar, &mut max_pending);
+            assert!(has_quote(&first));
+            assert!(trade_sizes(&first).is_empty());
+            assert!(has_clear(&first));
+            let second = step(&mut market, &mut sequence, &mut volume, &mut last_bar, &mut max_pending);
+            assert_eq!(trade_sizes(&second), vec![Quantity::from(1)]);
+            assert!(!has_clear(&second));
+
+            // Change only Quote generation; the Trade and 1m Bar consumer
+            // retain their admission boundaries and their projection state.
+            desired.set_quotes(false).unwrap();
+            desired.set_quotes(true).unwrap();
+            market.configure(desired.clone(), sequence);
+            assert!(!market.admitted_after.contains_key(&quote));
+            assert_eq!(desired.trade_ticks, Some(trade));
+            assert_eq!(market.admitted_after[&stable_bar], stable_admission);
+            assert_eq!(desired.native_instance, native);
+            let third = step(&mut market, &mut sequence, &mut volume, &mut last_bar, &mut max_pending);
+            assert!(has_quote(&third));
+            assert_eq!(trade_sizes(&third), vec![Quantity::from(1)]);
+            assert!(!has_clear(&third));
+
+            desired.set_trades(false).unwrap();
+            desired.set_book(BookChannel::Deltas, None).unwrap();
+            desired.set_bar(five, p5, false).unwrap();
+            market.configure(desired.clone(), sequence);
+            assert_eq!(market.admitted_after.len(), 2);
+            assert_eq!(market.streams.bars.len(), 1);
+            for instance in [trade, delta, churn_bar] {
+                assert!(!market.admitted_after.contains_key(&instance));
+            }
+            assert_eq!(market.admitted_after[&stable_bar], stable_admission);
+            let fourth = step(&mut market, &mut sequence, &mut volume, &mut last_bar, &mut max_pending);
+            assert!(has_quote(&fourth));
+            assert!(trade_sizes(&fourth).is_empty());
+            assert!(!fourth.iter().any(|event| matches!(event, Data::BookDeltas(_))));
+
+            if (cycle + 1) % 24 == 0 {
+                desired.set_quotes(false).unwrap();
+                desired.set_bar(one, p1, false).unwrap();
+                market.configure(desired.clone(), sequence);
+                assert!(market.admitted_after.is_empty());
+                assert!(market.streams.bars.is_empty());
+                assert!(market.next_deadline().is_none());
+                assert!(desired.native_instance.is_none());
+                desired.set_quotes(true).unwrap();
+                desired.set_bar(one, p1, true).unwrap();
+                market.configure(desired.clone(), sequence);
+                assert_ne!(desired.native_instance, native);
+                assert_eq!(market.admitted_after.len(), 2);
+            }
+        }
+        assert_eq!(sequence, (CYCLES * 4) as u64);
+        println!("DATA_SUBSCRIPTION_SOAK cycles={CYCLES} frames={sequence} session_interruptions={switches} max_pending_per_series={max_pending} elapsed_ns={}", started.elapsed().as_nanos());
+    }
+
     // Exercise persistent market state without a preloaded historical
     // stream, Core Cache, or retained output vector. Synthetic business
     // days, not an exchange schedule or a real-time latency measurement.
