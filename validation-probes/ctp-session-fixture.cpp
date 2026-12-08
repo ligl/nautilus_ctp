@@ -334,3 +334,7 @@ CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool)
 CThostFtdcMdApi* CThostFtdcMdApi::CreateFtdcMdApi(const char*, bool, bool, bool) {
     return new FixtureMd;
 }
+
+// Match the selected header family; the adapter must still validate the SDK ABI prefix.
+const char* CThostFtdcMdApi::GetApiVersion() { return FIXTURE_VERSION; }
+const char* CThostFtdcTraderApi::GetApiVersion() { return FIXTURE_VERSION; }

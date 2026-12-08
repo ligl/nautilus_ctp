@@ -78,6 +78,12 @@ class TestFailoverEvidence(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 probe.verify_md_login_fixture([line for line in lines if line != marker], SYMBOL)
 
+    def test_fixture_sdk_version_matches_header_family(self):
+        self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type, int seq)"), "v6.7.13")
+        self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type)"), "openctp-tts v6.7.11")
+        with self.assertRaises(ValueError):
+            probe.fixture_sdk_version("")
+
     def test_all_down_startup_is_bounded(self):
         lines = [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),
                  md("front attempt", 1), md("connection failed", 1, "action=TryNextFront")]

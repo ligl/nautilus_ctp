@@ -911,8 +911,17 @@ async def run_md_soak(args):
             await server.wait_closed()
 
 
+def fixture_sdk_version(header):
+    # Use the same header-family discriminator as the Provider fixture.
+    private = re.search(r"virtual void SubscribePrivateTopic\(([^)]*)\)", header)
+    if not private:
+        raise ValueError("Cannot identify SDK family from Trader header")
+    return "v6.7.13" if "," in private[1] else "openctp-tts v6.7.11"
+
+
 def compile_trader_fixture(headers, directory):
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
+    version = fixture_sdk_version(header)
     source = Path(__file__).with_name("ctp-session-fixture.cpp")
     implemented = source.read_text().split("class FixtureTrader", 1)[1]
     stubs = []
@@ -929,7 +938,7 @@ def compile_trader_fixture(headers, directory):
     library = directory / "fixture-trader.so"
     subprocess.run(
         ["c++", "-std=c++20", "-shared", "-fPIC", "-pthread", "-I", str(headers),
-         "-I", str(directory), str(source), "-o", str(library)],
+         "-I", str(directory), f'-DFIXTURE_VERSION="{version}"', str(source), "-o", str(library)],
         check=True,
     )
     return library
