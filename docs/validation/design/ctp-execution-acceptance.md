@@ -70,3 +70,10 @@ E1 具体 Rust 类型及资金映射依据真实数据复核后冻结；当前�
 新增 SPI 字段/无效 sentinel 检查及 metadata 精度/缺失/时间专项单测，保留既有余额用例。未修改报撤单、MD、Provider、Core 或依赖；本地双 ABI 编译回归待执行。下一批围绕 [CTP-FEE-SOURCE-038](../results/ctp-fee-sources.md)、[SIMNOW-MULTI-RESERVE-048](../results/simnow-multi-reserve.md)、[双进程接管](../results/tts-native-cold-takeover.md)、[查询竞态](../results/tts-query-race.md)、[双存储](../results/tts-dual-store.md) 提取正式费率/身份/库存及恢复契约，不重跑已有证明；真实权限及发送门禁关闭。
 
 E1.1 本地批量入口：`bash validation-probes/run-execution-account-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"`。复用已存在的 native Trader empty / fills fixtures（本机合成 SDK，不连接实际柜台），双 ABI 全量 Rust 回归和 example 构建；首条策略报价检查已应用 Core AccountState 的 observation metadata、receipt、币种、标准字段与未映射标记，verifier 要求故障前确有此证据。未证明所有 Core 持久化后端或重连后各次 metadata 的完整消费；不重新执行 MD native fixture 与性能 A/B。
+
+
+### E1.1 双 ABI 回归结果（2026-12-08）
+
+用户本地报告 `target/validation/execution-account.8gwqdC`：verifier、ctp-unit、ctp-build、ctp-trader-empty、ctp-trader-fills、openctp-unit、openctp-build、openctp-trader-empty、openctp-trader-fills 共 9/9 EXIT_0。实现基线 871a650，按本轮执行上下文记录；未独立读取 environment.txt、完整日志及 SHA256SUMS。E1.1 切片回归门禁关闭：账户原生事实及接收时间映射、Core 已应用 metadata 检查、受控空账户及有成交账户恢复，两套 ABI 均无报告失败。不能据此认定真实资金估值、保证金、手续费、在线资金反映、交易放行或生产环境通过。
+
+下一批将 E1.2/E1.3 合并实施：优先复用既有 margin rate / broker trading params / commission rate 原生采集及费率验证研究。原生查询作用域、来源、有效交易日和缺失字段先于任何计算；账户特定费率不能覆盖全局公共 Instrument；按额与按手项并存，不默认零或相对率已经是绝对率；逐笔费用估算与实收严格区分，不把账户累计手续费差额或估算冒充权威逐笔费用。资金反映门禁 E1.4 依赖后续真实订单、成交及权威账户查询的因果证据，不提前开放报单。无需重复 E1.1 批次，下一次有生产代码变更时合并回归。
