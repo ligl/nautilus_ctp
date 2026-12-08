@@ -25,7 +25,7 @@ impl TraderSpi for Callbacks {
     }
 
     fn on_front_disconnected(&mut self, reason: i32) {
-        self.events.front_disconnected();
+        self.events.front_disconnected(reason);
         self.events.emit(Event::Disconnected(reason));
     }
 
