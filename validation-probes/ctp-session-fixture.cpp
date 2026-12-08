@@ -57,6 +57,7 @@ public:
                         CThostFtdcDepthMarketDataField quote{};
                         std::strcpy(quote.InstrumentID, instrument.c_str());
                         std::strcpy(quote.ExchangeID, "SHFE");
+                        std::strcpy(quote.TradingDay, "20261201");
                         std::strcpy(quote.ActionDay, "20261130");
                         std::strcpy(quote.UpdateTime, "21:01:00");
                         quote.UpdateMillisec = updates++ % 1000;
