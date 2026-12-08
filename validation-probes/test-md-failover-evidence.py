@@ -99,12 +99,13 @@ class TestFailoverEvidence(unittest.TestCase):
             rows.extend([md("front attempt", index), md("login confirmed", index)])
             if i:
                 rows.extend([md("login recovered", index), "CTP socket ctp-md Connected"])
-            rows.extend([ACK, QUOTE, md("session released", index)])
+            rows.extend([ACK, QUOTE.replace("event_ns=100", f"event_ns={100 + i}"), md("session released", index)])
             if i < 2:
                 rows.extend(["CTP socket ctp-md Disconnected",
                              md("session lost", index, "action=TryNextFront")])
             checkpoints.append({"generation": i, "front": index,
                                 "data": ["book", "quote", "raw"],
+                                "subscription_acks": i + 1, "quote_event_ns": 100 + i,
                                 "forwarded": [(i + 2) // 2, (i + 1) // 2],
                                 "resources": {"threads": 6, "fds": 12, "socket_fds": 1,
                                               "rss_kib": 1000, "hwm_kib": 1100,
@@ -117,6 +118,15 @@ class TestFailoverEvidence(unittest.TestCase):
             probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, ["leftover"])
         with self.assertRaises(AssertionError):
             probe.verify_md_soak(rows + [md("front attempt", 0)], SYMBOL, 2, checkpoints, [])
+        bad_acks = rows.copy()
+        bad_acks.remove(ACK)
+        bad_acks.insert(bad_acks.index(ACK), ACK)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(bad_acks, SYMBOL, 2, checkpoints, [])
+        checkpoints[2]["quote_event_ns"] = checkpoints[1]["quote_event_ns"]
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
+        checkpoints[2]["quote_event_ns"] = 102
         checkpoints[2]["resources"]["md_flow_dirs"] = checkpoints[0]["resources"]["md_flow_dirs"]
         with self.assertRaises(AssertionError):
             probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])

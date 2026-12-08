@@ -161,3 +161,5 @@ python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failove
 ```
 
 待本地执行。短次通过后再提高代数；不将测试进程正常退出等价于所有资源无泄漏。MD-only instrument bootstrap 解耦及 Native 完整投影恢复仍开放。
+
+补充 Soak oracle：每一已确认 generation 在 Release 前必须恰有一个有效订阅 ACK；每代检查点记录累计 ACK 和实际 strategy quote_event_ns，要求较上一代切断前观察到的 Quote 水位严格推进，并核对检查点时间戳确实存在于策略输出。避免仅总计 ACK 或重复旧 Quote 导致假阳性。保留初始/终止 socket 通知可在策略生命周期外的契约；并发日志仍不是逐帧代际证明。无生产变更。

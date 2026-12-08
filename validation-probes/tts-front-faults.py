@@ -623,8 +623,18 @@ def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
     assert events == expected, f"Unexpected native lifecycle: {events}"
     failures = [line for line in lines if "CTP MD session lost for " in line]
     assert len(failures) == cycles and all("action=TryNextFront" in line for line in failures)
-    acks = sum(f"CTP MD subscription confirmed for {symbol}: true" in line for line in lines)
-    assert acks == cycles + 1, f"Expected one ACK per generation, got {acks}"
+    generation_acks = []
+    for line in lines:
+        for event, _ in md_lifecycle([line]):
+            if event == "confirmed":
+                generation_acks.append(0)
+            elif event == "released":
+                assert generation_acks and generation_acks[-1] == 1, "Missing per-generation ACK"
+        if f"CTP MD subscription confirmed for {symbol}: true" in line:
+            assert generation_acks, "Subscription ACK before login"
+            generation_acks[-1] += 1
+    assert generation_acks == [1] * (cycles + 1), generation_acks
+    acks = sum(generation_acks)
     states = [m.group(1) for line in lines
               if (m := re.search(r"^CTP socket ctp-md (Connected|Disconnected)", line))]
     # The initial Connected notification may predate strategy registration.
@@ -644,9 +654,15 @@ def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
                    "Previous CTP native resources are not confirmed released" in line for line in lines)
     assert len(checkpoints) == cycles + 1
     seen_dirs = set()
+    previous_quote = None
     for i, row in enumerate(checkpoints):
         assert row["generation"] == i and row["front"] == i % 2, row
         assert row["data"] == ["book", "quote", "raw"], row
+        assert row["subscription_acks"] == i + 1, row
+        quote = row["quote_event_ns"]
+        assert quote in timestamps, f"Missing checkpoint quote in strategy output: {row}"
+        assert previous_quote is None or quote > previous_quote, f"No quote source-time advance: {row}"
+        previous_quote = quote
         assert row["forwarded"] == [(i + 2) // 2, (i + 1) // 2], row
         dirs = row["resources"]["md_flow_dirs"]
         assert len(dirs) == 1 and dirs[0] not in seen_dirs, f"Overlapping/reused flow directories: {row}"
@@ -695,6 +711,10 @@ async def run_md_soak(args):
     stop_sent = False
     waiting_for_release = False
     last_release = None
+    last_quote = None
+    quote_at_cut = None
+    checkpoint_quote = None
+    quote_re = re.compile(rf"^{re.escape(symbol)} bid=.*event_ns=(\d+)")
     try:
         for relay in relays:
             servers.append(await asyncio.start_server(relay.serve, "127.0.0.1", 0))
@@ -707,9 +727,10 @@ async def run_md_soak(args):
             )
             async with asyncio.timeout(args.observe_secs + 20):
                 async for raw in child.stdout:
-                    line = raw.decode(errors="replace")
-                    record.write(line)
+                    original = raw.decode(errors="replace")
+                    record.write(original)
                     record.flush()
+                    line = ANSI_CSI.sub("", original)
                     lines.append(line)
                     if stop_sent:
                         continue
@@ -731,12 +752,20 @@ async def run_md_soak(args):
                             raise AssertionError(f"Unexpected soak failure: {line}")
                     if f"CTP MD subscription confirmed for {symbol}: true" in line:
                         acks += 1
-                    # The dispatcher is drained before a new session opens;
-                    # count only output observed after login and native ACK.
+                    quote = quote_re.search(line)
+                    if quote:
+                        timestamp = int(quote.group(1))
+                        assert last_quote is None or timestamp >= last_quote, "Quote watermark regressed"
+                        last_quote = timestamp
+                    # A new session follows an Egress FIFO drain. ACK/log and
+                    # strategy stdout are separate paths; an advancing quote
+                    # reduces the risk of counting duplicate old output.
                     if confirmed != generation + 1 or recovered != generation or acks != generation + 1:
                         continue
-                    for prefix, kind in ((f"{symbol} bid=", "quote"), (f"CTP raw {symbol} ", "raw"),
-                                         (f"CTP book {symbol} ", "book")):
+                    if quote and (quote_at_cut is None or last_quote > quote_at_cut):
+                        data_seen.add("quote")
+                        checkpoint_quote = last_quote
+                    for prefix, kind in ((f"CTP raw {symbol} ", "raw"), (f"CTP book {symbol} ", "book")):
                         if line.startswith(prefix):
                             data_seen.add(kind)
                     if data_seen != {"quote", "raw", "book"}:
@@ -749,7 +778,8 @@ async def run_md_soak(args):
                            "elapsed_seconds": round(time.monotonic() - started, 3),
                            "since_previous_release_seconds": None if last_release is None else
                                round(time.monotonic() - last_release, 3),
-                           "forwarded": forwarded, "data": sorted(data_seen), "resources": resources}
+                           "forwarded": forwarded, "data": sorted(data_seen), "resources": resources,
+                           "subscription_acks": acks, "quote_event_ns": checkpoint_quote}
                     checkpoints.append(row)
                     record.write("PROBE checkpoint " + json.dumps(row) + "\n")
                     record.flush()
@@ -761,6 +791,8 @@ async def run_md_soak(args):
                     relays[generation % 2].cut()
                     waiting_for_release = True
                     generation += 1
+                    quote_at_cut = last_quote
+                    checkpoint_quote = None
                     data_seen.clear()
                     record.write(f"PROBE cut generation={generation - 1}\n")
                     record.flush()
