@@ -11,6 +11,9 @@ fn md_recovery_classifies_only_supported_failure_facts() {
         let error = anyhow::Error::new(NativeSessionFailure::Disconnected(reason)).context("outer");
         assert_eq!(MdRecoveryAction::for_error(&error), TryNextFront);
     }
+    let unspecified_disconnect = anyhow::Error::new(NativeSessionFailure::Disconnected(0));
+    assert_eq!(MdRecoveryAction::for_error(&unspecified_disconnect),
+        if cfg!(feature = "openctp") { TryNextFront } else { RetryCurrent });
     for failure in [NativeSessionFailure::Invalid, NativeSessionFailure::CallbackOverflow,
         NativeSessionFailure::Disconnected(0x2003), NativeSessionFailure::Disconnected(-1)] {
         assert_eq!(MdRecoveryAction::for_error(&failure.into()), RetryCurrent);
@@ -19,7 +22,7 @@ fn md_recovery_classifies_only_supported_failure_facts() {
         assert_eq!(MdRecoveryAction::for_error(&failure.into()), Stop);
     }
     assert_eq!(MdRecoveryAction::for_error(&MdBootstrapFailure::ConnectTimeout.into()), TryNextFront);
-    assert_eq!(MdRecoveryAction::for_error(&MdBootstrapFailure::LoginTimeout.into()), RetryCurrent);
+    assert_eq!(MdRecoveryAction::for_error(&MdBootstrapFailure::LoginTimeout.into()), TryNextFront);
     for error_id in [3, 4, 11, 12, 48, 49, 63, 64, 75, 131, 132, 140, 145, 4042, 4043, 4060] {
         let response = Response { request_id: LOGIN_ID, error_id, last: true };
         let error = check_login_response(response).unwrap_err();

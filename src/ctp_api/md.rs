@@ -90,8 +90,12 @@ impl MdRecoveryAction {
         match error.downcast_ref::<MdBootstrapFailure>() {
             Some(MdBootstrapFailure::LocalSetup | MdBootstrapFailure::Credentials
                 | MdBootstrapFailure::LoginIdentity) => return Self::Stop,
-            Some(MdBootstrapFailure::ConnectTimeout) => return Self::TryNextFront,
-            Some(MdBootstrapFailure::LoginTimeout) => return Self::RetryCurrent,
+            // Either deadline means this endpoint did not complete bootstrap.
+            // An absent response is not an explicit credential rejection.
+            // The bounded sweep and inter-round backoff limit retries.
+            Some(MdBootstrapFailure::ConnectTimeout | MdBootstrapFailure::LoginTimeout) => {
+                return Self::TryNextFront;
+            }
             Some(MdBootstrapFailure::LoginResponse) => {
                 // CTP 6.7.11/6.7.13 error.xml: explicit invalid login,
                 // inactive/missing identity, authentication/permission or
@@ -108,6 +112,11 @@ impl MdRecoveryAction {
         }
         match error.downcast_ref::<NativeSessionFailure>() {
             Some(NativeSessionFailure::Disconnected(0x1001 | 0x1002 | 0x2001 | 0x2002)) => Self::TryNextFront,
+            // OpenCTP TTS 6.7.11 reports reason 0 on a controlled TCP cut.
+            // The callback still establishes a lost connection, even though
+            // this SDK does not provide a specific reason in that case.
+            #[cfg(feature = "openctp")]
+            Some(NativeSessionFailure::Disconnected(0)) => Self::TryNextFront,
             _ => Self::RetryCurrent,
         }
     }

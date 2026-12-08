@@ -36,6 +36,13 @@ class TestFailoverEvidence(unittest.TestCase):
         probe.verify_md_failover("md-failover-startup", self.startup(), SYMBOL)
         probe.verify_md_failover("md-failover-runtime", self.runtime(), SYMBOL)
 
+    def test_silent_primary_requires_login_timeout(self):
+        lines = [line.replace("action=TryNextFront", "action=TryNextFront: CTP MD login response timed out")
+                 for line in self.startup()]
+        probe.verify_md_failover("md-failover-login-timeout", lines, SYMBOL)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-login-timeout", self.startup(), SYMBOL)
+
     def test_release_must_precede_next_attempt(self):
         lines = self.runtime()
         lines.remove(md("session released", 0))

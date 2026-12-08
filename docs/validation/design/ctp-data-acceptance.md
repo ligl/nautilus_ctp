@@ -116,4 +116,7 @@ python3 validation-probes/tts-front-faults.py md-failover-startup target/md-fail
 python3 validation-probes/tts-front-faults.py md-failover-runtime target/md-failover-simnow-runtime.log --environment simnow
 ```
 
-默认使用两个独立本地 TCP relay 连接同一测试柜台；显式提供 `--backup-md-front` 才测试另一个经核对属于同一逻辑服务的实际远端地址。启动场景主 relay 绑定但不监听，运行场景等待主路 raw/quote/book 后切断；备用登录、订阅及数据恢复后重新启用主 relay，观察无主动 failback、正常关闭及 Release 证据。测试需要有可用行情及本地测试凭据，使用独立日志和成功 JSON 证据，不记录网络负载或凭据；同上游 relay 仅证明 SDK/Adapter 路径切换，不证明真实双远端冗余。TTS 历史测试不作实时 Bar 验收；交易增量、Bar 及完整盘口重建仍需独立实际样本或合成证据。若服务窗口/行情不满足，保留日志，不认定通过。
+默认使用两个独立本地 TCP relay 连接同一测试柜台；显式提供 `--backup-md-front` 才测试另一个经核对属于同一逻辑服务的实际远端地址。启动场景主 relay 绑定但不监听，另有 `md-failover-login-timeout` 场景，主 relay 接受 TCP 但不返回协议响应，验证登录超时切换；运行场景等待主路 raw/quote/book 后切断；备用登录、订阅及数据恢复后重新启用主 relay，观察无主动 failback、正常关闭及 Release 证据。测试需要有可用行情及本地测试凭据，使用独立日志和成功 JSON 证据，不记录网络负载或凭据；同上游 relay 仅证明 SDK/Adapter 路径切换，不证明真实双远端冗余。TTS 历史测试不作实时 Bar 验收；交易增量、Bar 及完整盘口重建仍需独立实际样本或合成证据。若服务窗口/行情不满足，保留日志，不认定通过。
+
+
+2026-12-08 TTS 6.7.11 首轮证据（`fb5e956`，用户本地）：启动不可达场景通过；运行期切断主 relay 后，Native 回调 reason=0，Release 250ms，原分类 RetryCurrent 导致 4 次登录响应超时且备用前置从未尝试。本次修订将 OpenCTP reason=0 与 Bootstrap 超时纳入 TryNextFront，明确登录拒绝及 Native Release 安全门禁不变。修订后需重新执行三个场景；不将首轮运行期失败标为通过。

@@ -266,7 +266,7 @@ async def run(args):
     print(f"{args.fault}: passed, {relay.connections} local front connections ({relay.forwarded} forwarded)")
 
 
-MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-runtime")
+MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-failover-runtime")
 
 
 def md_lifecycle(lines):
@@ -300,7 +300,7 @@ def verify_md_failover(case, lines, symbol):
     events = md_lifecycle(lines)
     required = (
         [("attempt", 0), ("failed", 0), ("attempt", 1), ("confirmed", 1)]
-        if case == "md-failover-startup" else
+        if case != "md-failover-runtime" else
         [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
          ("attempt", 1), ("confirmed", 1), ("recovered", 1)]
     )
@@ -315,13 +315,15 @@ def verify_md_failover(case, lines, symbol):
     failures = [line for line in lines if "front_index=0" in line
                 and ("CTP MD connection failed for " in line or "CTP MD session lost for " in line)]
     assert any("action=TryNextFront" in line for line in failures), "No front-failure decision"
+    if case == "md-failover-login-timeout":
+        assert any("CTP MD login response timed out" in line for line in failures), "Login timeout was not observed"
     first_backup = events.index(("confirmed", 1))
     assert not any(kind == "attempt" for kind, _ in events[first_backup + 1:]), "Unexpected reconnect after backup login"
     assert sum(kind == "attempt" for kind, _ in events) == 2, events
     assert ("released", 1) in events, "Missing final Native Release confirmation"
 
     acknowledgements = [line for line in lines if f"CTP MD subscription confirmed for {symbol}: true" in line]
-    expected_acks = 1 if case == "md-failover-startup" else 2
+    expected_acks = 2 if case == "md-failover-runtime" else 1
     assert len(acknowledgements) >= expected_acks, "Missing native subscription recovery"
     quote_re = re.compile(rf"^{re.escape(symbol)} bid=.*event_ns=(\d+)")
     timestamps = [int(m.group(1)) for line in lines if (m := quote_re.search(line))]
@@ -356,11 +358,14 @@ async def run_md_failover(args):
     )
     primary = FrontRelay(front["md_front"])
     backup = FrontRelay(args.backup_md_front or front["md_front"])
-    startup = args.fault == "md-failover-startup"
-    # Bound but not listening: the primary address is reserved and cannot
-    # inadvertently point at another local service during startup injection.
+    unreachable = args.fault == "md-failover-startup"
+    startup = args.fault != "md-failover-runtime"
+    if args.fault == "md-failover-login-timeout":
+        primary.mode = "silent"
+    # Unreachable startup: reserve the port without listening.
+    # Login timeout startup: accept TCP, but do not send protocol replies.
     server_a = await asyncio.start_server(primary.serve, "127.0.0.1", 0,
-                                          start_serving=not startup)
+                                          start_serving=not unreachable)
     server_b = None
     child = None
     lines = []
@@ -412,7 +417,7 @@ async def run_md_failover(args):
                         resumed.add(kind)
                     if restored_at is None and resumed == {"quote", "raw", "book"}:
                         assert backup.forwarded > 0, "No data transport through backup relay"
-                        if startup:
+                        if unreachable:
                             await server_a.start_serving()
                         primary.mode = "forward"
                         restored_at = time.monotonic()
@@ -422,7 +427,15 @@ async def run_md_failover(args):
                         after_restore_quote = True
                 code = await child.wait()
         assert code == 0, f"Read-only node exited {code}"
-        assert injected and restored_at is not None, "Incomplete failover observation (market may be inactive)"
+        assert injected, f"Primary baseline incomplete: {sorted(baseline)}; injection not performed"
+        assert restored_at is not None, (
+            f"Backup recovery incomplete: lifecycle={md_lifecycle(lines)}, "
+            f"subscription_acks={ack_count}, resumed={sorted(resumed)}, "
+            f"relay_connections=({primary.connections}, {backup.connections}), "
+            f"relay_forwarded=({primary.forwarded}, {backup.forwarded})"
+        )
+        if args.fault == "md-failover-login-timeout":
+            assert primary.connections > 0 and primary.forwarded == 0, "Silent primary did not accept TCP without forwarding"
         assert time.monotonic() - restored_at >= 5, "Insufficient no-failback observation window"
         assert after_restore_quote, "No quote after restoring primary"
         assert primary.forwarded == restored_counts[0], "Primary was used again after restoration"
