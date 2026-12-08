@@ -7,6 +7,7 @@ use nautilus_common::{
     clock::VirtualClock,
     enums::Environment,
     factories::{DataClientFactory, ExecutionClientFactory},
+    logging::logger::LoggerConfig,
 };
 use nautilus_ctp::{
     calendar::TradingCalendar,
@@ -19,6 +20,12 @@ use nautilus_ctp::{
 use nautilus_live::node::LiveNode;
 use nautilus_model::identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue};
 use rstest::rstest;
+
+// Keep the process-global Nautilus logger quiet in integration tests.
+fn test_logging() -> LoggerConfig {
+    LoggerConfig::from_env()
+        .unwrap_or_else(|_| LoggerConfig::from_spec("stdout=Warn").expect("valid test logging spec"))
+}
 
 // Synthetic routing-only fixture. DCE rules here are not production data.
 fn routing_calendar() -> Arc<TradingCalendar> {
@@ -81,6 +88,7 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
 
     let mut node = LiveNode::builder(trader, Environment::Sandbox)
         .unwrap()
+        .with_logging(test_logging())
         .add_data_client_with_routing(
             Some("CTP-SHFE".into()),
             Box::new(CtpDataClientFactory),
@@ -117,6 +125,7 @@ async fn one_ctp_market_data_client_routes_multiple_venues() {
     assert_eq!(routing.venues.as_deref().unwrap(), ["DCE", "SHFE"]);
     let mut node = LiveNode::builder(TraderId::from("CTPROUTE-003"), Environment::Sandbox)
         .unwrap()
+        .with_logging(test_logging())
         .add_data_client_with_routing(
             None,
             Box::new(CtpDataClientFactory),
@@ -206,6 +215,7 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
     let routing = config.routing();
     let mut node = LiveNode::builder(trader, Environment::Sandbox)
         .unwrap()
+        .with_logging(test_logging())
         .add_exec_client_with_routing(
             None,
             Box::new(CtpExecutionClientFactory),
