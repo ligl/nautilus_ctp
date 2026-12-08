@@ -166,7 +166,7 @@ async fn missing_instrument_query_fails_before_native_connect() {
         .create("CTP", &config, cache, clock)
         .unwrap();
     let error = client.connect().await.unwrap_err();
-    assert!(error.to_string().contains("instrument definitions require a Trader query connection"));
+    assert!(error.to_string().contains("instrument definitions require an InstrumentProvider"), "{error:#}");
     assert!(!client.is_connected());
 }
 
