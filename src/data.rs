@@ -6143,6 +6143,83 @@ valid_until = 2027-01-01
         assert_eq!(market.admitted_after.get(&desired.trade_ticks.unwrap()), Some(&third));
     }
 
+    // The same market object survives native generation replacement in run_md.
+    // Exercise actual disconnect/adoption and every standard projection together.
+    #[test]
+    fn worker_recovery_isolates_gap_quantity_and_retires_interrupted_bars() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kind = test_bar_type(instrument.id, "1-MINUTE");
+        let period = bars::period(kind, instrument.id).unwrap();
+        let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+        let mut desired = Subscriptions::default();
+        desired.set_raw(true).unwrap();
+        desired.set_quotes(true).unwrap();
+        desired.set_trades(true).unwrap();
+        desired.set_book(BookChannel::Depth, Some(1)).unwrap();
+        desired.set_book(BookChannel::Deltas, Some(1)).unwrap();
+        desired.set_bar(kind, period, true).unwrap();
+        market.configure(desired.clone(), 0);
+        let frame = |market: &mut ActiveMarket<'_, u64>, clock, volume, sequence| {
+            let mut raw = worker_test_frame("20261008", clock, volume, sequence);
+            raw.last_price = Some(3100.0);
+            raw.bids[0].volume += volume;
+            let mut output = Vec::new();
+            assert!(market.process_frame(raw, |data| {
+                output.push(data);
+                Ok(true)
+            }).unwrap());
+            output
+        };
+        let trades = |output: &[Data]| output.iter().filter_map(|event| match event {
+            Data::Trade(tick) => Some(tick.size),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let has_clear = |output: &[Data]| output.iter().any(|event| match event {
+            Data::BookDeltas(book) => book.deltas.iter().any(|delta|
+                delta.action == nautilus_model::enums::BookAction::Clear),
+            _ => false,
+        });
+        let at = |clock| trade_snapshot("20261008", "20261008", clock, 0, 3100).received;
+        let close = |market: &mut ActiveMarket<'_, u64>, clock| {
+            let now = at(clock);
+            let mut output = Vec::new();
+            assert!(market.close_due(now, now, |data| {
+                output.push(data);
+                Ok(true)
+            }).unwrap());
+            output
+        };
+
+        frame(&mut market, "08:59:00", 0, 1);
+        frame(&mut market, "09:00:00", 100, 2);
+        assert_eq!(trades(&frame(&mut market, "09:00:10", 105, 3)), vec![Quantity::from(5)]);
+        assert_eq!(trades(&frame(&mut market, "09:00:20", 110, 4)), vec![Quantity::from(5)]);
+        assert!(market.next_deadline().is_some());
+        market.disconnected();
+        assert!(market.admitted_after.is_empty());
+        assert!(market.next_deadline().is_none());
+        market.configure(desired, 5);
+        // Old source time, even with a new receipt, is diagnostic raw only.
+        assert!(matches!(frame(&mut market, "09:00:19", 108, 6).as_slice(), [Data::Custom(_)]));
+        let resumed = frame(&mut market, "09:00:30", 130, 7);
+        assert!(resumed.iter().any(|event| matches!(event, Data::Quote(_))));
+        assert!(has_clear(&resumed));
+        assert!(trades(&resumed).is_empty());
+        assert_eq!(trades(&frame(&mut market, "09:00:40", 133, 8)), vec![Quantity::from(3)]);
+        assert_eq!(trades(&frame(&mut market, "09:00:50", 138, 9)), vec![Quantity::from(5)]);
+        assert!(close(&mut market, "09:01:02").is_empty());
+
+        // The first entirely covered later window can publish; neither the
+        // disconnected quantity nor the retired minute may reappear in it.
+        assert_eq!(trades(&frame(&mut market, "09:01:03", 140, 10)), vec![Quantity::from(2)]);
+        let output = close(&mut market, "09:02:02");
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected one recovered Bar"); };
+        assert_eq!(bar.ts_event, at("09:02:00"));
+        assert_eq!(bar.volume, Quantity::from(2));
+    }
+
     #[rstest]
     #[case::near_receipt("09:00:09")]
     #[case::ahead_of_receipt("09:00:30")]
