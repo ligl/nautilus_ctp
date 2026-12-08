@@ -25,17 +25,44 @@ impl Response {
     }
 
     pub(super) fn check(self, operation: &str) -> Result<()> {
-        ensure!(
-            self.error_id == 0,
-            "CTP {operation} error {}",
-            self.error_id
-        );
+        if self.error_id != 0 {
+            return Err(ProtocolError::Response {
+                operation: operation.to_owned(),
+                request_id: self.request_id,
+                error_id: self.error_id,
+                last: self.last,
+            }.into());
+        }
         Ok(())
     }
 }
 
+/// Submission return codes and response error IDs are distinct domains.
+/// Keep the original facts for recovery decisions; format only on failure.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ProtocolError {
+    Submission { operation: String, code: i32 },
+    Response { operation: String, request_id: i32, error_id: i32, last: bool },
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Submission { operation, code } => write!(f, "CTP {operation} returned {code}"),
+            Self::Response { operation, error_id, .. } => write!(f, "CTP {operation} error {error_id}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
 pub(super) fn check_send(code: i32, operation: &str) -> Result<()> {
-    ensure!(code == 0, "CTP {operation} returned {code}");
+    if code != 0 {
+        return Err(ProtocolError::Submission {
+            operation: operation.to_owned(),
+            code,
+        }.into());
+    }
     Ok(())
 }
 
@@ -108,7 +135,18 @@ mod tests {
         let response = Response::new(Some(&info), 42, true);
         assert_eq!(response.request_id, 42);
         assert!(response.last);
-        assert!(response.check("query").is_err());
+        let error = response.check("query").unwrap_err();
+        assert_eq!(error.downcast_ref::<ProtocolError>(), Some(&ProtocolError::Response {
+            operation: "query".into(),
+            request_id: 42,
+            error_id: 7,
+            last: true,
+        }));
+        let error = check_send(-3, "query").unwrap_err();
+        assert_eq!(error.downcast_ref::<ProtocolError>(), Some(&ProtocolError::Submission {
+            operation: "query".into(),
+            code: -3,
+        }));
 
         // Missing response info is compatible with a successful SDK reply;
         // it is not evidence of a matching request or a terminal payload.
