@@ -40,7 +40,7 @@ fn md_recovery_classifies_only_supported_failure_facts() {
 }
 
 #[tokio::test]
-async fn md_login_requires_matching_identity_and_current_native_session() {
+async fn md_login_validates_supplied_identity_and_current_native_session() {
     let (sink, mut events) = callback_queue(4);
     let validity = sink.validity();
     let mut callbacks = Callbacks {
@@ -82,6 +82,40 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     callbacks.on_front_disconnected(4097);
     assert!(validity.confirm_login().is_err());
     assert!(!validity.is_valid());
+}
+
+#[test]
+fn md_login_accepts_missing_echoes_but_rejects_conflicting_identity() {
+    let response = Response { request_id: LOGIN_ID, error_id: 0, last: true };
+    for broker in ["", "9999", "wrong"] {
+        for user in ["", "test", "wrong"] {
+            let login = MdLogin {
+                broker_id: broker.into(),
+                user_id: user.into(),
+                trading_day: "20261207".into(),
+            };
+            let result = validate_login_reply(response, Some(&login), "9999", "test");
+            if broker == "wrong" || user == "wrong" {
+                let error = result.unwrap_err();
+                assert_eq!(MdRecoveryAction::for_error(&error), MdRecoveryAction::Stop);
+            } else {
+                assert!(result.unwrap());
+            }
+        }
+    }
+    let login = MdLogin {
+        broker_id: String::new(),
+        user_id: String::new(),
+        trading_day: "20261207".into(),
+    };
+    assert_eq!(
+        validate_login_reply(Response { request_id: 0, ..response }, Some(&login), "9999", "test").unwrap(),
+        cfg!(feature = "ctp"),
+    );
+    assert!(!validate_login_reply(Response { request_id: 2, ..response }, Some(&login), "9999", "test").unwrap());
+    assert!(!validate_login_reply(Response { last: false, ..response }, Some(&login), "9999", "test").unwrap());
+    assert!(validate_login_reply(Response { error_id: 7, ..response }, Some(&login), "9999", "test").is_err());
+    assert!(validate_login_reply(response, None, "9999", "test").is_err());
 }
 
 #[tokio::test]

@@ -277,10 +277,10 @@ fn validate_login_reply(
     }
     check_login_response(response)?;
     if let Some(login) = login {
-        if login.broker_id.is_empty()
-            || login.user_id.is_empty()
-            || login.broker_id != broker_id
-            || login.user_id != user_id
+        // SimNow CTP 6.7.13 (2026-12-08) confirms MD login and delivers
+        // quotes without identity echoes. Any supplied identity must match.
+        if (!login.broker_id.is_empty() && login.broker_id != broker_id)
+            || (!login.user_id.is_empty() && login.user_id != user_id)
         {
             return Err(MdBootstrapFailure::LoginIdentity.into());
         }
