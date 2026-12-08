@@ -269,8 +269,11 @@ impl MdSpi for MdCallbacks {
         id: i32,
         last: bool,
     ) {
-        self.0
-            .emit("login", Some(id), Some(last), info, login.map(login_data));
+        self.0.emit("login", Some(id), Some(last), info, login.map(|r| {
+            let mut data = login_data(r);
+            data["identity_evidence"] = self.0.identity(&r.BrokerID, &r.UserID);
+            data
+        }));
     }
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
         self.0.emit("error", Some(id), Some(last), info, None);
