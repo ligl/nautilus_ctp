@@ -163,3 +163,6 @@ python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failove
 待本地执行。短次通过后再提高代数；不将测试进程正常退出等价于所有资源无泄漏。MD-only instrument bootstrap 解耦及 Native 完整投影恢复仍开放。
 
 补充 Soak oracle：每一已确认 generation 在 Release 前必须恰有一个有效订阅 ACK；每代检查点记录累计 ACK 和实际 strategy quote_event_ns，要求较上一代切断前观察到的 Quote 水位严格推进，并核对检查点时间戳确实存在于策略输出。避免仅总计 ACK 或重复旧 Quote 导致假阳性。保留初始/终止 socket 通知可在策略生命周期外的契约；并发日志仍不是逐帧代际证明。无生产变更。
+
+
+2026-12-08 TTS Soak（110c9e7，用户本地）第0代通过，Front0 Release 251ms，Front1 bootstrap 93ms，recovery 1494ms、ACK 及 raw/quote/book 均恢复，600s 后正常关闭；两代收到完全相同的 event_ns=1796614200500000000、volume=116443、last=3076 历史快照，严格源时间推进 gate 未满足。修订 Soak：保持 Quote source watermark 非递减，源时间推进次数独立观测；示例 opt-in 输出已有 ts_init；以当前 relay 建立转发连接前本机 realtime 为下界，结合前代 receipt、exact lifecycle/ACK/forwarded 数量，要求三个投影同 (ts_event, ts_init) 且 receipt 跨代严格递增。避免旧日志尾部或不同快照拼成检查点。先收集 receipt，再校验 lifecycle/ACK，避免日志与 stdout 到达顺序差异。测试假定同一主机 realtime 无回拨；不证明行情新鲜度，不改生产逻辑。原始失败日志保留，新文件重跑。

@@ -99,13 +99,18 @@ class TestFailoverEvidence(unittest.TestCase):
             rows.extend([md("front attempt", index), md("login confirmed", index)])
             if i:
                 rows.extend([md("login recovered", index), "CTP socket ctp-md Connected"])
-            rows.extend([ACK, QUOTE.replace("event_ns=100", f"event_ns={100 + i}"), md("session released", index)])
+            event, receipt = 100, 1000 + 100 * i
+            rows.extend([ACK, QUOTE, *[
+                f"CTP probe receipt {kind} {SYMBOL} event_ns={event} init_ns={receipt}"
+                for kind in ("raw", "quote", "book")
+            ], md("session released", index)])
             if i < 2:
                 rows.extend(["CTP socket ctp-md Disconnected",
                              md("session lost", index, "action=TryNextFront")])
             checkpoints.append({"generation": i, "front": index,
                                 "data": ["book", "quote", "raw"],
-                                "subscription_acks": i + 1, "quote_event_ns": 100 + i,
+                                "subscription_acks": i + 1, "quote_event_ns": event,
+                                "snapshot_init_ns": receipt, "relay_forward_started_ns": receipt - 50,
                                 "forwarded": [(i + 2) // 2, (i + 1) // 2],
                                 "resources": {"threads": 6, "fds": 12, "socket_fds": 1,
                                               "rss_kib": 1000, "hwm_kib": 1100,
@@ -114,6 +119,8 @@ class TestFailoverEvidence(unittest.TestCase):
                  "Event loop stopped"]
         result = probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
         self.assertEqual(result["resources"]["threads"]["series"], [6, 6, 6])
+        self.assertEqual(result["source_time_advances"], 0)
+        self.assertEqual(result["source_time_equal_transitions"], 2)
         with self.assertRaises(AssertionError):
             probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, ["leftover"])
         with self.assertRaises(AssertionError):
@@ -123,13 +130,33 @@ class TestFailoverEvidence(unittest.TestCase):
         bad_acks.insert(bad_acks.index(ACK), ACK)
         with self.assertRaises(AssertionError):
             probe.verify_md_soak(bad_acks, SYMBOL, 2, checkpoints, [])
-        checkpoints[2]["quote_event_ns"] = checkpoints[1]["quote_event_ns"]
+        checkpoints[2]["snapshot_init_ns"] = checkpoints[1]["snapshot_init_ns"]
         with self.assertRaises(AssertionError):
             probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
-        checkpoints[2]["quote_event_ns"] = 102
+        checkpoints[2]["snapshot_init_ns"] = 1200
+        missing_book = [line for line in rows if "receipt book" not in line or "init_ns=1200" not in line]
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(missing_book, SYMBOL, 2, checkpoints, [])
+        checkpoints[2]["quote_event_ns"] = 99
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
+        checkpoints[2]["quote_event_ns"] = 100
         checkpoints[2]["resources"]["md_flow_dirs"] = checkpoints[0]["resources"]["md_flow_dirs"]
         with self.assertRaises(AssertionError):
             probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
+
+    def test_soak_receipt_correlation_rejects_old_and_mixed_frames(self):
+        frames = {}
+        for kind, init in (("raw", 1000), ("quote", 1001), ("book", 1001)):
+            probe.remember_soak_receipt(frames, (kind, 100, init), 1000, 999)
+        self.assertNotIn({"raw", "quote", "book"}, frames.values())
+        probe.remember_soak_receipt(frames, ("raw", 100, 1001), 1000, 999)
+        self.assertEqual(frames[100, 1001], {"raw", "quote", "book"})
+        probe.remember_soak_receipt(frames, ("book", 100, 999), 1000, 998)
+        self.assertNotIn((100, 999), frames)
+        self.assertEqual(probe.soak_receipt(
+            f"CTP probe receipt quote {SYMBOL} event_ns=100 init_ns=1001", SYMBOL),
+            ("quote", 100, 1001))
 
     def test_release_must_precede_next_attempt(self):
         lines = self.runtime()

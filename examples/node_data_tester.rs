@@ -228,6 +228,10 @@ mod native {
                 levels(&book.asks),
                 book.ts_event
             );
+            if env::var("CTP_TEST_SOAK_RECEIPTS").as_deref() == Ok("1") {
+                println!("CTP probe receipt book {} event_ns={} init_ns={}",
+                         book.instrument_id, book.ts_event.as_u64(), book.ts_init.as_u64());
+            }
             if self.book_managed {
                 let cache = self.cache();
                 let cached = cache
@@ -299,6 +303,12 @@ mod native {
                 raw.last_price,
                 raw.exchange_timestamp.map(|ts| ts.as_u64())
             );
+            if env::var("CTP_TEST_SOAK_RECEIPTS").as_deref() == Ok("1") {
+                if let Some(event) = raw.exchange_timestamp {
+                    println!("CTP probe receipt raw {} event_ns={} init_ns={}",
+                             raw.instrument_id, event.as_u64(), raw.ts_init.as_u64());
+                }
+            }
             *self.raw_received.borrow_mut() = true;
             self.stop_after_expected_data();
             Ok(())
@@ -387,6 +397,10 @@ mod native {
                 "{} bid={} ask={} event_ns={}",
                 id, quote.bid_price, quote.ask_price, quote.ts_event
             );
+            if env::var("CTP_TEST_SOAK_RECEIPTS").as_deref() == Ok("1") {
+                println!("CTP probe receipt quote {} event_ns={} init_ns={}",
+                         id, quote.ts_event.as_u64(), quote.ts_init.as_u64());
+            }
             self.received.borrow_mut().insert(id);
             self.stop_after_expected_data();
             Ok(())

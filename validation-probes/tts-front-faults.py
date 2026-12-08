@@ -53,6 +53,7 @@ class FrontRelay:
         self.active = set()
         self.connections = 0
         self.forwarded = 0
+        self.forward_started_ns = None
         self.mode = "forward"
         self.accepted = asyncio.Event()
 
@@ -66,7 +67,9 @@ class FrontRelay:
             if self.mode in {"cut", "silent"}:
                 await reader.read()
                 return
+            began_ns = time.time_ns()
             incoming, upstream = await asyncio.open_connection(*self.peer)
+            self.forward_started_ns = began_ns
             self.forwarded += 1
             pipes = [
                 asyncio.create_task(self.forward(reader, upstream)),
@@ -608,6 +611,27 @@ def md_soak_resources(pid, flow_root):
     }
 
 
+def soak_receipt(line, symbol):
+    match = re.fullmatch(
+        rf"CTP probe receipt (raw|quote|book) {re.escape(symbol)} event_ns=(\d+) init_ns=(\d+)",
+        line.strip(),
+    )
+    if match:
+        return match.group(1), int(match.group(2)), int(match.group(3))
+    return None
+
+
+def remember_soak_receipt(frames, receipt, lower_bound, previous_init):
+    if receipt is None or lower_bound is None:
+        return
+    kind, event_ns, init_ns = receipt
+    if init_ns < lower_bound or (previous_init is not None and init_ns <= previous_init):
+        return
+    frames.setdefault((event_ns, init_ns), set()).add(kind)
+    while len(frames) > 256:
+        del frames[next(iter(frames))]
+
+
 def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
     lines = [ANSI_CSI.sub("", line) for line in lines]
     expected = []
@@ -655,14 +679,30 @@ def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
     assert len(checkpoints) == cycles + 1
     seen_dirs = set()
     previous_quote = None
+    previous_init = None
+    receipt_frames = {}
+    for line in lines:
+        receipt = soak_receipt(line, symbol)
+        if receipt is not None:
+            kind, event_ns, init_ns = receipt
+            receipt_frames.setdefault((event_ns, init_ns), set()).add(kind)
+    source_advances = 0
     for i, row in enumerate(checkpoints):
         assert row["generation"] == i and row["front"] == i % 2, row
         assert row["data"] == ["book", "quote", "raw"], row
         assert row["subscription_acks"] == i + 1, row
         quote = row["quote_event_ns"]
         assert quote in timestamps, f"Missing checkpoint quote in strategy output: {row}"
-        assert previous_quote is None or quote > previous_quote, f"No quote source-time advance: {row}"
-        previous_quote = quote
+        assert previous_quote is None or quote >= previous_quote, f"Regressed quote source time: {row}"
+        if previous_quote is not None and quote > previous_quote:
+            source_advances += 1
+        receipt = row["snapshot_init_ns"]
+        lower_bound = row["relay_forward_started_ns"]
+        assert receipt >= lower_bound, f"Receipt predates current route: {row}"
+        assert previous_init is None or lower_bound > previous_init, f"Overlapping route boundary: {row}"
+        assert previous_init is None or receipt > previous_init, f"Repeated old receipt: {row}"
+        assert receipt_frames.get((quote, receipt)) == {"raw", "quote", "book"}, f"No correlated snapshot: {row}"
+        previous_quote, previous_init = quote, receipt
         assert row["forwarded"] == [(i + 2) // 2, (i + 1) // 2], row
         dirs = row["resources"]["md_flow_dirs"]
         assert len(dirs) == 1 and dirs[0] not in seen_dirs, f"Overlapping/reused flow directories: {row}"
@@ -678,6 +718,8 @@ def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
                         "min": min(values), "max": max(values), "series": values}
     return {"lifecycle": events, "subscription_acks": acks, "quote_count": len(timestamps),
             "cycles": cycles, "native_shutdown_confirmed": True,
+            "source_time_advances": source_advances,
+            "source_time_equal_transitions": cycles - source_advances,
             "resources": metrics, "checkpoints": checkpoints,
             "resource_verdict": "MEASURED_REVIEW_REQUIRED"}
 
@@ -697,7 +739,7 @@ async def run_md_soak(args):
     env.update(CTP_INSTRUMENT=symbol, CTP_TRADER_FRONT=front["trader_front"],
                CTP_TEST_MARKET_DATA_MODE=market_mode, CTP_TEST_RAW="1",
                CTP_TEST_BOOK_DEPTH="1", CTP_TEST_STOP_SIGNAL="1",
-               CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
+               CTP_TEST_SOAK_RECEIPTS="1", CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
                TMPDIR=str(flow_root.resolve()), NAUTILUS_LOG="stdout=Info;is_colored=false")
     relays = [FrontRelay(front["md_front"]), FrontRelay(args.backup_md_front or front["md_front"])]
     servers, lines, checkpoints = [], [], []
@@ -707,13 +749,12 @@ async def run_md_soak(args):
     confirmed = 0
     recovered = 0
     acks = 0
-    data_seen = set()
+    frames = {}
     stop_sent = False
     waiting_for_release = False
     last_release = None
     last_quote = None
-    quote_at_cut = None
-    checkpoint_quote = None
+    previous_init = None
     quote_re = re.compile(rf"^{re.escape(symbol)} bid=.*event_ns=(\d+)")
     try:
         for relay in relays:
@@ -757,29 +798,34 @@ async def run_md_soak(args):
                         timestamp = int(quote.group(1))
                         assert last_quote is None or timestamp >= last_quote, "Quote watermark regressed"
                         last_quote = timestamp
-                    # A new session follows an Egress FIFO drain. ACK/log and
-                    # strategy stdout are separate paths; an advancing quote
-                    # reduces the risk of counting duplicate old output.
+                    # Logger and strategy stdout arrive independently. Keep
+                    # receipt evidence even before login/ACK log delivery,
+                    # but only from the current forwarded TCP connection.
+                    route = relays[generation % 2]
+                    forwarded = [relay.forwarded for relay in relays]
+                    expected_forwarded = [(generation + 2) // 2, (generation + 1) // 2]
+                    if forwarded == expected_forwarded and not waiting_for_release:
+                        remember_soak_receipt(frames, soak_receipt(line, symbol),
+                                              route.forward_started_ns, previous_init)
                     if confirmed != generation + 1 or recovered != generation or acks != generation + 1:
                         continue
-                    if quote and (quote_at_cut is None or last_quote > quote_at_cut):
-                        data_seen.add("quote")
-                        checkpoint_quote = last_quote
-                    for prefix, kind in ((f"CTP raw {symbol} ", "raw"), (f"CTP book {symbol} ", "book")):
-                        if line.startswith(prefix):
-                            data_seen.add(kind)
-                    if data_seen != {"quote", "raw", "book"}:
+                    complete = next((key for key, kinds in frames.items()
+                                     if kinds == {"raw", "quote", "book"}), None)
+                    if complete is None:
                         continue
-                    forwarded = [relay.forwarded for relay in relays]
-                    assert forwarded == [(generation + 2) // 2, (generation + 1) // 2], forwarded
+                    checkpoint_quote, checkpoint_init = complete
+                    assert forwarded == expected_forwarded, forwarded
+                    assert checkpoint_init >= route.forward_started_ns
                     assert not waiting_for_release
                     resources = md_soak_resources(child.pid, flow_root)
                     row = {"generation": generation, "front": generation % 2,
                            "elapsed_seconds": round(time.monotonic() - started, 3),
                            "since_previous_release_seconds": None if last_release is None else
                                round(time.monotonic() - last_release, 3),
-                           "forwarded": forwarded, "data": sorted(data_seen), "resources": resources,
-                           "subscription_acks": acks, "quote_event_ns": checkpoint_quote}
+                           "forwarded": forwarded, "data": ["book", "quote", "raw"], "resources": resources,
+                           "subscription_acks": acks, "quote_event_ns": checkpoint_quote,
+                           "snapshot_init_ns": checkpoint_init,
+                           "relay_forward_started_ns": route.forward_started_ns}
                     checkpoints.append(row)
                     record.write("PROBE checkpoint " + json.dumps(row) + "\n")
                     record.flush()
@@ -791,13 +837,17 @@ async def run_md_soak(args):
                     relays[generation % 2].cut()
                     waiting_for_release = True
                     generation += 1
-                    quote_at_cut = last_quote
-                    checkpoint_quote = None
-                    data_seen.clear()
+                    previous_init = checkpoint_init
+                    frames.clear()
                     record.write(f"PROBE cut generation={generation - 1}\n")
                     record.flush()
                 code = await child.wait()
-        assert code == 0 and stop_sent, f"Soak did not complete: child_exit={code}, generation={generation}"
+        assert code == 0 and stop_sent, (
+            f"Soak did not complete: child_exit={code}, generation={generation}, "
+            f"confirmed={confirmed}, recovered={recovered}, acks={acks}, "
+            f"forwarded={[r.forwarded for r in relays]}, "
+            f"pending_receipts={list(frames.items())[-3:]}, last_quote={last_quote}"
+        )
         final_dirs = sorted(p.name for p in flow_root.glob("nautilus-ctp-md-*") if p.is_dir())
         result = verify_md_soak(lines, symbol, args.cycles, checkpoints, final_dirs)
         def digest(path):
