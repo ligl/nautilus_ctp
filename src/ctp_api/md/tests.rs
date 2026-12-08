@@ -49,6 +49,22 @@ async fn md_login_requires_matching_identity_and_current_native_session() {
     assert!(!validity.is_valid());
 }
 
+#[tokio::test]
+async fn md_disconnect_reason_is_available_before_callback_dequeue() {
+    let (sink, mut events) = callback_queue(4);
+    let validity = sink.validity();
+    let mut callbacks = Callbacks { events: sink };
+    callbacks.on_front_connected();
+    assert!(matches!(events.next().await.unwrap(), Event::Connected));
+    validity.confirm_login().unwrap();
+
+    callbacks.on_front_disconnected(0x2001);
+    assert!(!validity.is_valid());
+    assert_eq!(validity.failure(), NativeSessionFailure::Disconnected(0x2001));
+    assert_eq!(events.queued(), 1);
+    assert!(matches!(events.next().await.unwrap(), Event::Disconnected(0x2001)));
+}
+
 #[test]
 fn distinguishes_a_missing_exchange_from_an_unknown_code() {
     let mut sdk = CThostFtdcDepthMarketDataField::default();
