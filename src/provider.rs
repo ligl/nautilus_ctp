@@ -1,0 +1,259 @@
+//! Native CTP futures instrument discovery, independent of MD and execution sessions.
+use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use nautilus_common::{
+    clock::Clock,
+    providers::{InstrumentProvider, InstrumentStore},
+};
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    identifiers::InstrumentId,
+    instruments::{FuturesContract, InstrumentAny},
+    types::{Currency, Quantity},
+};
+use rust_decimal::Decimal;
+
+use crate::{
+    common::{enums::CtpExchange, parse::{CtpInstrument, parse_future}},
+    config::CtpTraderConfig,
+    ctp_api::{InstrumentDefinition, NativeFrontSlot, query_instruments},
+};
+
+/// Loads supported futures definitions through a temporary, read-only Trader
+/// query session. The host owns the Core Cache and publication of definitions.
+/// No persistent native connection, execution account or market subscription
+/// is owned by this provider.
+pub struct CtpInstrumentProvider {
+    query: CtpTraderConfig,
+    timeout: Duration,
+    clock: Rc<RefCell<dyn Clock>>,
+    slot: NativeFrontSlot,
+    store: InstrumentStore,
+}
+
+impl CtpInstrumentProvider {
+    /// Construct a provider without loading a library or connecting to a front.
+    /// Each configured ID is queried using the same temporary query session.
+    pub fn new(
+        query: CtpTraderConfig,
+        timeout: Duration,
+        clock: Rc<RefCell<dyn Clock>>,
+    ) -> Result<Self> {
+        query.front.single_address()?;
+        ensure!(!timeout.is_zero(), "CTP instrument query timeout must be positive");
+        Ok(Self {
+            query,
+            timeout,
+            clock,
+            slot: NativeFrontSlot::default(),
+            store: InstrumentStore::new(),
+        })
+    }
+
+    /// A cancelled loading future may have started asynchronous SDK release.
+    /// Await confirmed cleanup with the existing bounded native release budget.
+    /// Timeout never forcibly releases the resource slot.
+    pub async fn wait_idle(&self) -> Result<()> {
+        self.slot.wait_idle(Duration::from_secs(2)).await
+    }
+}
+
+fn validate_ids(ids: &[InstrumentId]) -> Result<()> {
+    let mut unique = HashSet::with_capacity(ids.len());
+    for id in ids {
+        CtpExchange::try_from(id.venue)?;
+        let symbol = id.symbol.as_str();
+        ensure!(!symbol.is_empty() && symbol.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "Invalid CTP futures instrument code");
+        ensure!(unique.insert(*id), "Duplicate CTP instrument query ID {id}");
+    }
+    Ok(())
+}
+
+fn reject_filters(filters: Option<&HashMap<String, String>>) -> Result<()> {
+    ensure!(filters.is_none_or(HashMap::is_empty), "CTP instrument query filters are not supported");
+    Ok(())
+}
+
+fn checked_batch(
+    ids: &[InstrumentId],
+    rows: Vec<InstrumentDefinition>,
+    timestamp: UnixNanos,
+) -> Result<Vec<InstrumentAny>> {
+    ensure!(rows.len() == ids.len(), "Incomplete CTP instrument query");
+    ids.iter().copied().zip(rows).map(|(id, row)| {
+        let product_class = char::from(row.product_class as u8).to_string();
+        let instrument = parse_future(CtpInstrument {
+            instrument_id: &row.instrument_id,
+            exchange_id: row.exchange.as_str(),
+            product_id: &row.product_id,
+            product_class: &product_class,
+            open_date: &row.open_date,
+            expire_date: &row.expire_date,
+            volume_multiple: row.volume_multiple,
+            price_tick: row.price_tick.context("invalid CTP PriceTick")?,
+        }, timestamp, timestamp)?;
+        ensure!(instrument.id == id, "CTP instrument definition differs from {id}");
+        validate_definition(id, &instrument)?;
+        Ok(InstrumentAny::from(instrument))
+    }).collect()
+}
+
+#[async_trait(?Send)]
+impl InstrumentProvider for CtpInstrumentProvider {
+    fn store(&self) -> &InstrumentStore {
+        &self.store
+    }
+
+    fn store_mut(&mut self) -> &mut InstrumentStore {
+        &mut self.store
+    }
+
+    async fn load_all(&mut self, filters: Option<&HashMap<String, String>>) -> Result<()> {
+        reject_filters(filters)?;
+        // Do not pretend a configured subset is the entire venue universe.
+        anyhow::bail!("CTP full instrument discovery is not implemented")
+    }
+
+    async fn load_ids(&mut self, ids: &[InstrumentId],
+                      filters: Option<&HashMap<String, String>>) -> Result<()> {
+        reject_filters(filters)?;
+        validate_ids(ids)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.wait_idle().await?;
+        // query_instruments completes every requested query and confirms
+        // native Release before yielding the rows. No partial Store mutation.
+        let rows = query_instruments(&self.query, ids, self.timeout, &self.slot).await?;
+        let timestamp = self.clock.try_borrow().context("CTP provider clock unavailable")?.timestamp_ns();
+        let instruments = checked_batch(ids, rows, timestamp)?;
+        self.store.add_bulk(instruments);
+        // A targeted batch is not proof of complete venue initialization.
+        Ok(())
+    }
+
+    async fn load(&mut self, id: &InstrumentId,
+                  filters: Option<&HashMap<String, String>>) -> Result<()> {
+        self.load_ids(std::slice::from_ref(id), filters).await
+    }
+}
+
+pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract) -> Result<()> {
+    ensure!(
+        instrument.id == id && instrument.raw_symbol == id.symbol,
+        "CTP instrument identity mismatch for {id}"
+    );
+    ensure!(
+        instrument.exchange.as_ref().is_some_and(|exchange| exchange.as_str() == id.venue.as_str())
+            && instrument.currency == Currency::CNY(),
+        "Invalid CTP instrument exchange or currency for {id}"
+    );
+    ensure!(
+        instrument.price_increment.as_decimal() > Decimal::ZERO
+            && instrument.price_precision == instrument.price_increment.precision
+            && instrument.size_precision == 0
+            && instrument.size_increment == Quantity::from(1)
+            && instrument.lot_size == Quantity::from(1)
+            && instrument.multiplier.as_decimal() > Decimal::ZERO
+            && instrument.multiplier.as_decimal().fract().is_zero()
+            && instrument.tick_scheme.is_none()
+            && instrument.activation_ns <= instrument.expiration_ns,
+        "Invalid CTP futures metadata for {id}"
+    );
+    Ok(())
+}
+
+pub(crate) fn cached_future(id: InstrumentId, instrument: &InstrumentAny) -> Result<FuturesContract> {
+    let InstrumentAny::FuturesContract(future) = instrument else {
+        anyhow::bail!("CTP cached instrument is not a futures contract: {id}");
+    };
+    validate_definition(id, future)?;
+    Ok(future.clone())
+}
+
+/// FuturesContract equality is identity-based; compare the market facts instead.
+pub(crate) fn same_market_definition(a: &FuturesContract, b: &FuturesContract) -> bool {
+    a.id == b.id
+        && a.raw_symbol == b.raw_symbol
+        && a.exchange == b.exchange
+        && a.asset_class == b.asset_class
+        && a.underlying == b.underlying
+        && a.currency == b.currency
+        && a.price_precision == b.price_precision
+        && a.price_increment == b.price_increment
+        && a.size_precision == b.size_precision
+        && a.size_increment == b.size_increment
+        && a.lot_size == b.lot_size
+        && a.multiplier == b.multiplier
+        && a.tick_scheme == b.tick_scheme
+        && a.activation_ns == b.activation_ns
+        && a.expiration_ns == b.expiration_ns
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_common::clock::VirtualClock;
+    use crate::config::{CtpFrontConfig, CtpCredentials};
+
+    fn provider() -> CtpInstrumentProvider {
+        CtpInstrumentProvider::new(CtpTraderConfig {
+            front: CtpFrontConfig {
+                library: "must-not-load-sdk".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
+                production_mode: false,
+            },
+            credentials: CtpCredentials {
+                broker_id: "test".into(), user_id: "test".into(), password: "test".into(),
+            },
+            authentication: None,
+        }, Duration::from_secs(1), Rc::new(RefCell::new(VirtualClock::new()))).unwrap()
+    }
+
+    fn row(symbol: &str) -> InstrumentDefinition {
+        InstrumentDefinition {
+            instrument_id: symbol.into(),
+            exchange: CtpExchange::Shfe,
+            product_id: symbol.trim_end_matches(|c: char| c.is_ascii_digit()).into(),
+            product_class: b'1' as i8,
+            open_date: "20260116".into(),
+            expire_date: "20270115".into(),
+            volume_multiple: 10,
+            price_tick: Some(Decimal::ONE),
+        }
+    }
+
+    #[test]
+    fn batch_validation_is_complete_and_identity_checked() {
+        let ids = ["rb2701.SHFE".parse().unwrap(), "hc2701.SHFE".parse().unwrap()];
+        let mut provider = provider();
+        let batch = checked_batch(&ids, vec![row("rb2701"), row("hc2701")], 10.into()).unwrap();
+        provider.store_mut().add_bulk(batch);
+        assert_eq!(provider.store().count(), 2);
+        assert!(!provider.store().is_initialized());
+        assert!(checked_batch(&ids, vec![row("rb2701")], 11.into()).is_err());
+        assert!(checked_batch(&ids, vec![row("hc2701"), row("rb2701")], 11.into()).is_err());
+        let mut invalid = row("hc2701");
+        invalid.price_tick = None;
+        assert!(checked_batch(&ids, vec![row("rb2701"), invalid], 11.into()).is_err());
+        assert_eq!(provider.store().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_operations_without_native_io() {
+        let mut provider = provider();
+        let id = "rb2701.SHFE".parse().unwrap();
+        provider.load_ids(&[], None).await.unwrap();
+        assert!(provider.load_ids(&[id, id], None).await.unwrap_err().to_string().contains("Duplicate"));
+        let filters = HashMap::from([("product".into(), "rb".into())]);
+        assert!(provider.load(&id, Some(&filters)).await.unwrap_err().to_string().contains("filters"));
+        assert!(provider.load_all(None).await.unwrap_err().to_string().contains("not implemented"));
+        assert!(provider.store().is_empty());
+        assert!(!provider.store().is_initialized());
+        provider.wait_idle().await.unwrap();
+    }
+}

@@ -1,6 +1,6 @@
 # CTP Instrument Provider 设计审查
 
-状态：2026-12-08 架构审查候选；未实现，不作为生产验收通过声明。
+状态：2026-12-08 I1 实现候选已提交，待本地编译及测试；不作为生产验收通过声明。
 基线：nautilus_ctp 8003b934f2d6b6e8959939236efefcb37fca08e2；NautilusTrader 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
 
 ## 1. 真实上游契约
@@ -46,3 +46,8 @@ I4：DataClientFactory/LiveNode integration；cache-only/online partial/complete
 I5：Execution metadata readiness 另立专项；真实账户未订阅合约覆盖，不依赖 MD 活动连接。Native 完整投影恢复验收在 Provider 重构后继续。
 
 当前仅形成审查候选，不声称上述实现或测试已完成。
+
+
+### I1 实施记录
+
+新增 `src/provider.rs`：公开 CtpInstrumentProvider、原生 InstrumentProvider/InstrumentStore，独立 NativeFrontSlot、Query config、Clock；复用既有 query_instruments/parse_future，整批转换完成后提交 Store。DataClient 冷路径构造可选 Provider，已有 Cache 命中不查询，原 pending_definitions 冲突检查和发布顺序保持；Provider 取消后的独立 slot 在 connect/drain 确认，未确认不允许下一次 bootstrap。配置字段 instrument_query 保留。实现明确拒绝 load_all 和非空 filters；不将 targeted load 标记为全量 initialized。新增合成检查和有配置但无 SDK 的 Cache 命中用例。无投影、MD 恢复及 Execution 业务改动；I2/I3/I4/I5 未关闭，待本地编译验证。

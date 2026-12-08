@@ -21,4 +21,6 @@ pub use data::replay;
 mod execution;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub mod factories;
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+pub mod provider;
 pub mod market_data;

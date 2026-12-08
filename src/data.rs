@@ -29,6 +29,7 @@ use nautilus_common::{
     cache::CacheView,
     clients::DataClient,
     clock::Clock,
+    providers::InstrumentProvider,
     live::{dst::time, runner::get_data_event_sender},
     messages::{
         DataEvent,
@@ -52,7 +53,7 @@ use nautilus_model::{
     enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{FuturesContract, InstrumentAny},
-    types::{Currency, Price, Quantity},
+    types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 use tokio::sync::watch;
@@ -60,13 +61,14 @@ use tokio::sync::watch;
 use crate::{
     calendar::ExchangeCalendar,
     common::enums::CtpExchange,
-    common::parse::{CtpInstrument, parse_future, sdk_decimal},
+    common::parse::sdk_decimal,
     common::reconnect::{FrontSelection, FrontStatus, front_backoff},
     config::{CtpDataClientConfig, CtpMarketDataMode},
     ctp_api::{
-        MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot, query_instruments,
+        MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot,
     },
     market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData},
+    provider::{CtpInstrumentProvider, cached_future, same_market_definition},
 };
 
 use self::{
@@ -80,6 +82,7 @@ use self::{
 pub(crate) struct CtpDataClient {
     client_id: ClientId,
     config: CtpDataClientConfig,
+    provider: Option<CtpInstrumentProvider>,
     cache: CacheView,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
     clock: Rc<RefCell<dyn Clock>>,
@@ -249,58 +252,6 @@ fn supported_book_depth(
     Ok(depth)
 }
 
-fn validate_definition(id: InstrumentId, instrument: &FuturesContract) -> Result<()> {
-    ensure!(
-        instrument.id == id && instrument.raw_symbol == id.symbol,
-        "CTP instrument identity mismatch for {id}"
-    );
-    ensure!(
-        instrument.exchange.as_ref().is_some_and(|exchange| exchange.as_str() == id.venue.as_str())
-            && instrument.currency == Currency::CNY(),
-        "Invalid CTP instrument exchange or currency for {id}"
-    );
-    ensure!(
-        instrument.price_increment.as_decimal() > Decimal::ZERO
-            && instrument.price_precision == instrument.price_increment.precision
-            && instrument.size_precision == 0
-            && instrument.size_increment == Quantity::from(1)
-            && instrument.lot_size == Quantity::from(1)
-            && instrument.multiplier.as_decimal() > Decimal::ZERO
-            && instrument.multiplier.as_decimal().fract().is_zero()
-            && instrument.tick_scheme.is_none()
-            && instrument.activation_ns <= instrument.expiration_ns,
-        "Invalid CTP futures metadata for {id}"
-    );
-    Ok(())
-}
-
-fn cached_future(id: InstrumentId, instrument: &InstrumentAny) -> Result<FuturesContract> {
-    let InstrumentAny::FuturesContract(future) = instrument else {
-        anyhow::bail!("CTP cached instrument is not a futures contract: {id}");
-    };
-    validate_definition(id, future)?;
-    Ok(future.clone())
-}
-
-/// FuturesContract equality is identity-based; compare the market facts instead.
-fn same_market_definition(a: &FuturesContract, b: &FuturesContract) -> bool {
-    a.id == b.id
-        && a.raw_symbol == b.raw_symbol
-        && a.exchange == b.exchange
-        && a.asset_class == b.asset_class
-        && a.underlying == b.underlying
-        && a.currency == b.currency
-        && a.price_precision == b.price_precision
-        && a.price_increment == b.price_increment
-        && a.size_precision == b.size_precision
-        && a.size_increment == b.size_increment
-        && a.lot_size == b.lot_size
-        && a.multiplier == b.multiplier
-        && a.tick_scheme == b.tick_scheme
-        && a.activation_ns == b.activation_ns
-        && a.expiration_ns == b.expiration_ns
-}
-
 impl CtpDataClient {
     pub(crate) fn new(
         client_id: ClientId,
@@ -332,17 +283,18 @@ impl CtpDataClient {
             );
         }
         config.front.validate()?;
-        if let Some(trader) = &config.instrument_query {
-            trader.front.single_address()?;
-        }
         ensure!(
             !config.connect_timeout.is_zero(),
             "CTP connect timeout must be positive"
         );
+        let provider = config.instrument_query.clone()
+            .map(|query| CtpInstrumentProvider::new(query, config.connect_timeout, Rc::clone(&clock)))
+            .transpose()?;
         ensure_custom_data_json_registered::<CtpTick>()?;
         Ok(Self {
             client_id,
             config,
+            provider,
             cache,
             definitions: BTreeMap::new(),
             clock,
@@ -358,7 +310,7 @@ impl CtpDataClient {
     /// Resolve instrument metadata on the host, borrowing CacheView only
     /// synchronously. A cache hit is never an instruction to query Trader again.
     async fn load_definitions(
-        &self,
+        &mut self,
     ) -> Result<(BTreeMap<InstrumentId, FuturesContract>, Vec<InstrumentId>)> {
         let (mut definitions, missing) = {
             let cache = self
@@ -380,43 +332,15 @@ impl CtpDataClient {
             return Ok((definitions, missing));
         }
 
-        let trader = self
-            .config
-            .instrument_query
-            .as_ref()
-            .context("CTP instrument definitions require a Trader query connection")?;
-        let rows = query_instruments(trader, &missing, self.config.connect_timeout, &self.native_slot)
-            .await
-            .inspect_err(|error| {
-                log::error!(
-                    "CTP instrument bootstrap failed for {}: {error:#}",
-                    self.client_id
-                );
-            })?;
-        ensure!(rows.len() == missing.len(), "Incomplete CTP instrument query");
-        let timestamp = self.clock.borrow().timestamp_ns();
-        for (id, row) in missing.iter().copied().zip(rows) {
-            let product_class = char::from(row.product_class as u8).to_string();
-            let instrument = parse_future(
-                CtpInstrument {
-                    instrument_id: &row.instrument_id,
-                    exchange_id: row.exchange.as_str(),
-                    product_id: &row.product_id,
-                    product_class: &product_class,
-                    open_date: &row.open_date,
-                    expire_date: &row.expire_date,
-                    volume_multiple: row.volume_multiple,
-                    price_tick: row.price_tick.context("invalid CTP PriceTick")?,
-                },
-                timestamp,
-                timestamp,
-            )?;
-            ensure!(
-                instrument.id == id,
-                "CTP instrument definition differs from {id}"
-            );
-            validate_definition(id, &instrument)?;
-            definitions.insert(id, instrument);
+        let provider = self.provider.as_mut()
+            .context("CTP instrument definitions require an InstrumentProvider (Trader query connection)")?;
+        provider.load_ids(&missing, None).await.inspect_err(|error| {
+            log::error!("CTP instrument bootstrap failed for {}: {error:#}", self.client_id);
+        })?;
+        for &id in &missing {
+            let instrument = provider.store().find(&id)
+                .with_context(|| format!("Provider did not load CTP instrument {id}"))?;
+            definitions.insert(id, cached_future(id, instrument)?);
         }
         Ok((definitions, missing))
     }
@@ -466,7 +390,11 @@ impl CtpDataClient {
         egress::remove_handler(&mut self.egress_correlation)?;
         // A cancelled reconnect can drop the NativeFront before its native
         // release worker returns. Joining the MD task is not sufficient.
-        self.native_slot.wait_idle(Duration::from_secs(2)).await?;
+        let md_release = self.native_slot.wait_idle(Duration::from_secs(2)).await;
+        if let Some(provider) = &self.provider {
+            provider.wait_idle().await?;
+        }
+        md_release?;
         log::info!("CTP MD native shutdown confirmed for {}", self.client_id);
         Ok(())
     }
@@ -641,6 +569,11 @@ impl DataClient for CtpDataClient {
         }
 
         self.native_slot.ensure_idle()?;
+        // A cancelled startup query may still be releasing its native owner.
+        // Cache hits must not bypass that independent cleanup boundary.
+        if let Some(provider) = &self.provider {
+            provider.wait_idle().await?;
+        }
         let (mut definitions, missing) = self.load_definitions().await?;
         // Use the actual instrument definition rather than guessing a product
         // from the wire symbol. Historical test coverage is checked at source
@@ -1710,7 +1643,8 @@ mod tests {
         assert!(FrontSelection::new(0).is_err());
     }
 
-    use crate::calendar::TradingCalendar;
+    use crate::{calendar::TradingCalendar, common::parse::{CtpInstrument, parse_future},
+        provider::validate_definition};
 
     fn test_calendar() -> TradingCalendar {
         TradingCalendar::load(std::path::Path::new("test_data/trading-calendar")).unwrap()
@@ -1764,7 +1698,7 @@ mod tests {
             calendar: Arc::new(TradingCalendar::load(std::path::Path::new("config/calendar")).unwrap()),
         };
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let client = CtpDataClient::new(
+        let mut client = CtpDataClient::new(
             ClientId::from("CTP"),
             CacheView::new(host.clone()),
             config.clone(),
@@ -1781,8 +1715,23 @@ mod tests {
         definitions.get_mut(&id).unwrap().multiplier = Quantity::from(20);
         assert!(client.pending_definitions(&mut definitions, &missing).is_err());
 
+        config.instrument_query = Some(crate::config::CtpTraderConfig {
+            front: crate::config::CtpFrontConfig {
+                library: "must-not-load-trader-sdk".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
+                production_mode: false,
+            },
+            credentials: config.credentials.clone(),
+            authentication: None,
+        });
+        let mut client = CtpDataClient::new(ClientId::from("CTP"), CacheView::new(host.clone()),
+            config.clone(), clock.clone()).unwrap();
+        let (_, missing) = client.load_definitions().await.unwrap();
+        assert!(missing.is_empty());
+        assert!(client.provider.as_ref().unwrap().store().is_empty());
+        config.instrument_query = None;
         config.instrument_ids.push("hc2701.SHFE".parse().unwrap());
-        let client = CtpDataClient::new(
+        let mut client = CtpDataClient::new(
             ClientId::from("CTP"),
             CacheView::new(host),
             config,
@@ -1790,7 +1739,7 @@ mod tests {
         )
         .unwrap();
         let error = client.load_definitions().await.unwrap_err();
-        assert!(error.to_string().contains("instrument definitions require a Trader query connection"));
+        assert!(error.to_string().contains("instrument definitions require an InstrumentProvider"));
     }
 
     #[test]
