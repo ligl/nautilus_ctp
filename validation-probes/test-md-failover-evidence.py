@@ -76,6 +76,22 @@ class TestFailoverEvidence(unittest.TestCase):
         with self.assertRaises(AssertionError):
             probe.verify_md_failover("md-failover-all-down-recover", stamp(0.1), SYMBOL)
 
+    def test_shutdown_requires_cleanup_and_correct_phase(self):
+        rows = self.runtime()
+        lost = rows.index(md("session lost", 0, "action=TryNextFront"))
+        prefix = rows[:lost + 1]
+        prefix += ["CTP MD reconnect backoff for CTP: front_index=1 delay_ms=1000"]
+        stopped = ["CTP probe stop signal received", "CTP MD native shutdown confirmed for CTP",
+                   "Event loop stopped"]
+        probe.verify_md_failover("md-failover-shutdown-backoff", prefix + stopped, SYMBOL)
+        connecting = prefix + [md("front attempt", 1), "CTP MD reconnect cancelled for CTP"] + stopped
+        probe.verify_md_failover("md-failover-shutdown-connect", connecting, SYMBOL)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-shutdown-backoff", connecting, SYMBOL)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-shutdown-connect",
+                                     connecting[:-2] + connecting[-1:], SYMBOL)
+
     def test_release_must_precede_next_attempt(self):
         lines = self.runtime()
         lines.remove(md("session released", 0))

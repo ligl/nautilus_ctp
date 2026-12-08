@@ -94,18 +94,46 @@ impl std::error::Error for NativeReleaseError {}
 /// One native resource slot per logical client, independent of its task generation.
 /// A cancelled future must not make a native handle appear released.
 #[derive(Clone, Default)]
-pub(crate) struct NativeFrontSlot(Arc<AtomicBool>);
+pub(crate) struct NativeFrontSlot(Arc<NativeFrontState>);
+
+#[derive(Default)]
+struct NativeFrontState {
+    occupied: AtomicBool,
+    released: tokio::sync::Notify,
+}
 
 impl NativeFrontSlot {
     pub(crate) fn ensure_idle(&self) -> Result<()> {
-        if self.0.load(Ordering::Acquire) {
+        if self.0.occupied.load(Ordering::Acquire) {
             return Err(NativeReleaseError::Unconfirmed.into());
         }
         Ok(())
     }
 
+    /// Wait for cleanup after a cancelled owner future. A task join does
+    /// not establish completion of a native Release worker. The caller must
+    /// have closed session admission before waiting for a shutdown proof.
+    pub(crate) async fn wait_idle(&self, timeout: Duration) -> Result<()> {
+        nautilus_common::live::dst::time::timeout(timeout, async {
+            loop {
+                let released = self.0.released.notified();
+                tokio::pin!(released);
+                // Register before checking the authoritative atomic state;
+                // Release may complete between the check and the await.
+                released.as_mut().enable();
+                if self.ensure_idle().is_ok() {
+                    return;
+                }
+                released.await;
+            }
+        })
+        .await
+        .map_err(|_| NativeReleaseError::Unconfirmed)?;
+        Ok(())
+    }
+
     pub(super) fn acquire(&self) -> Result<NativeFrontLease> {
-        self.0
+        self.0.occupied
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| NativeReleaseError::Unconfirmed)?;
         Ok(NativeFrontLease(Arc::clone(&self.0)))
@@ -114,11 +142,12 @@ impl NativeFrontSlot {
 
 // Deliberately not an RAII unlock: an unconfirmed constructor or release
 // failure must leave the client blocked. Only completed native cleanup unlocks.
-pub(super) struct NativeFrontLease(Arc<AtomicBool>);
+pub(super) struct NativeFrontLease(Arc<NativeFrontState>);
 
 impl NativeFrontLease {
     fn complete(self) {
-        self.0.store(false, Ordering::Release);
+        self.0.occupied.store(false, Ordering::Release);
+        self.0.released.notify_waiters();
     }
 }
 
@@ -591,6 +620,63 @@ mod tests {
             }
         }).await.unwrap();
         assert!(slot.acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_cancelled_native_owner_and_resource_destruction() {
+        struct ReleaseControl {
+            started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            finish: std::sync::mpsc::Receiver<()>,
+        }
+        let slot = NativeFrontSlot::default();
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let flow = tempfile::tempdir().unwrap();
+        let path = flow.path().to_owned();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let front = NativeFront::new(
+            ReleaseControl {
+                started: Mutex::new(Some(started_tx)),
+                finish: finish_rx,
+            },
+            Box::new(DropProbe(Arc::clone(&destroyed))),
+            flow,
+            OpenCtpCallbackQuiet::default(),
+            |control| {
+                control.started.lock().unwrap().take().unwrap().send(()).unwrap();
+                control.finish.recv().unwrap();
+            },
+            slot.acquire().unwrap(),
+        );
+        // Cancelling a bootstrap future drops its owner without joining Release.
+        drop(front);
+        started_rx.await.unwrap();
+        assert!(slot.acquire().is_err());
+        assert!(!destroyed.load(Ordering::Acquire));
+        assert!(path.exists());
+        let mut idle = Box::pin(slot.wait_idle(Duration::from_secs(2)));
+        // Poll once while the worker is still blocked, then permit Release.
+        assert!(std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            Poll::Ready(idle.as_mut().poll(cx).is_pending())
+        }).await);
+        finish_tx.send(()).unwrap();
+        idle.await.unwrap();
+        assert!(destroyed.load(Ordering::Acquire));
+        assert!(!path.exists());
+        assert!(slot.acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_idle_deadline_does_not_unlock_unconfirmed_slot() {
+        let slot = NativeFrontSlot::default();
+        let lease = slot.acquire().unwrap();
+        let error = slot.wait_idle(Duration::from_millis(1)).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<NativeReleaseError>(),
+                         Some(NativeReleaseError::Unconfirmed)));
+        assert!(slot.acquire().is_err());
+        lease.complete();
+        slot.wait_idle(Duration::from_secs(1)).await.unwrap();
     }
 
     #[tokio::test]

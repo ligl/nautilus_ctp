@@ -464,7 +464,11 @@ impl CtpDataClient {
             .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
             .await?;
         egress::remove_handler(&mut self.egress_correlation)?;
-        self.native_slot.ensure_idle()
+        // A cancelled reconnect can drop the NativeFront before its native
+        // release worker returns. Joining the MD task is not sufficient.
+        self.native_slot.wait_idle(Duration::from_secs(2)).await?;
+        log::info!("CTP MD native shutdown confirmed for {}", self.client_id);
+        Ok(())
     }
 
     fn change_subscriptions(
@@ -1079,17 +1083,22 @@ async fn run_md(
             return Err(error);
         }
         loop {
+            let delay = backoff.next_duration();
+            log::info!("CTP MD reconnect backoff for {client_id}: front_index={} delay_ms={}", fronts.index(), delay.as_millis());
             tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
-                _ = time::sleep(backoff.next_duration()) => {}
+                _ = time::sleep(delay) => {}
             }
             if requests.borrow().is_none() {
                 return Ok(());
             }
             let attempt = tokio::select! {
                 biased;
-                _ = &mut shutdown => return Ok(()),
+                _ = &mut shutdown => {
+                    log::info!("CTP MD reconnect cancelled for {client_id}");
+                    return Ok(());
+                },
                 result = connect_md_round(&mut fronts, config, native_slot, client_id) => result,
             };
             match attempt {

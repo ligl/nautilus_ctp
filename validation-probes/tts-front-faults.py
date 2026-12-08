@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import tomllib
@@ -53,10 +54,12 @@ class FrontRelay:
         self.connections = 0
         self.forwarded = 0
         self.mode = "forward"
+        self.accepted = asyncio.Event()
 
     async def serve(self, reader, writer):
         self.active.add(writer)
         self.connections += 1
+        self.accepted.set()
         upstream = None
         pipes = []
         try:
@@ -107,7 +110,7 @@ def clean_environment():
         "CTP_FIXTURE_LOGIN_DAY",
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
-        "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE",
+        "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE", "CTP_TEST_STOP_SIGNAL",
     ):
         env.pop(name, None)
     return env
@@ -267,8 +270,10 @@ async def run(args):
 
 
 MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-failover-runtime",
-                     "md-failover-all-down-startup", "md-failover-all-down-recover")
-MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover")
+                     "md-failover-all-down-startup", "md-failover-all-down-recover",
+                     "md-failover-shutdown-backoff", "md-failover-shutdown-connect")
+MD_SHUTDOWN_CASES = ("md-failover-shutdown-backoff", "md-failover-shutdown-connect")
+MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover", *MD_SHUTDOWN_CASES)
 
 
 # Strip SGR/CSI escapes only in the verifier; preserve the original log.
@@ -306,6 +311,24 @@ def verify_md_failover(case, lines, symbol):
     lines = [ANSI_CSI.sub("", line) for line in lines]
     events = md_lifecycle(lines)
     backoff_seconds = None
+    if case in MD_SHUTDOWN_CASES:
+        expected = [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0)]
+        if case == "md-failover-shutdown-connect":
+            expected.append(("attempt", 1))
+        # A cancelled bootstrap may complete with a failure before shutdown
+        # reaches the worker. That does not prove in-flight cancellation.
+        assert events == expected, f"Unexpected shutdown lifecycle: {events}"
+        assert any("CTP probe stop signal received" in line for line in lines), "Missing explicit stop"
+        assert any("CTP MD reconnect backoff for " in line for line in lines), "No recovery backoff"
+        if case == "md-failover-shutdown-connect":
+            assert any("CTP MD reconnect cancelled for " in line for line in lines), "No bootstrap cancellation"
+        assert any("CTP MD native shutdown confirmed for " in line for line in lines), "Native cleanup unconfirmed"
+        assert any("Event loop stopped" in line for line in lines), "Node did not stop"
+        assert not any("CTP MD session release failed" in line or "Previous CTP native resources are not confirmed released" in line
+                       for line in lines), "Native release failure"
+        acks = sum(f"CTP MD subscription confirmed for {symbol}: true" in line for line in lines)
+        assert acks == 1, f"Unexpected subscription recovery: {acks}"
+        return {"lifecycle": events, "subscription_acks": acks, "native_shutdown_confirmed": True}
     if case == "md-failover-all-down-startup":
         assert events == [("attempt", 0), ("failed", 0), ("attempt", 1), ("failed", 1)], events
         assert sum("CTP MD connection failed for " in line and "action=TryNextFront" in line
@@ -391,11 +414,14 @@ async def run_md_failover(args):
     )
     primary = FrontRelay(front["md_front"])
     backup = FrontRelay(args.backup_md_front or front["md_front"])
+    shutdown_case = args.fault in MD_SHUTDOWN_CASES
+    if shutdown_case:
+        env["CTP_TEST_STOP_SIGNAL"] = "1"
     all_down_start = args.fault == "md-failover-all-down-startup"
     all_down_recover = args.fault == "md-failover-all-down-recover"
     unreachable = args.fault == "md-failover-startup" or all_down_start
     startup = args.fault not in MD_RUNTIME_CASES
-    if all_down_recover:
+    if all_down_recover or shutdown_case:
         backup.mode = "silent"
     if args.fault == "md-failover-login-timeout":
         primary.mode = "silent"
@@ -417,6 +443,8 @@ async def run_md_failover(args):
     failed_fronts = set()
     started = time.monotonic()
     code = None
+    stop_task = None
+    stop_sent = False
     try:
         server_b = await asyncio.start_server(backup.serve, "127.0.0.1", 0,
                                               start_serving=not all_down_start)
@@ -437,6 +465,12 @@ async def run_md_failover(args):
                         (f"{symbol} bid=", "quote"), (f"CTP raw {symbol} ", "raw"),
                         (f"CTP book {symbol} ", "book"),
                     ] if line.startswith(prefix)), None)
+                    if (args.fault == "md-failover-shutdown-backoff" and
+                            "CTP MD reconnect backoff for " in line):
+                        assert injected and not stop_sent, "Unexpected stop trigger"
+                        child.send_signal(signal.SIGUSR1)
+                        stop_sent = True
+                        record.write("PROBE stop_during_backoff\n")
                     for event, index in md_lifecycle([line]):
                         if event == "confirmed" and index == 1:
                             confirmed_backup = True
@@ -457,6 +491,15 @@ async def run_md_failover(args):
                             primary.cut()
                             injected = True
                             record.write("PROBE primary_cut\n")
+                            if args.fault == "md-failover-shutdown-connect":
+                                async def stop_after_accept():
+                                    nonlocal stop_sent
+                                    await backup.accepted.wait()
+                                    child.send_signal(signal.SIGUSR1)
+                                    stop_sent = True
+                                    record.write("PROBE stop_during_connect\n")
+                                    record.flush()
+                                stop_task = asyncio.create_task(stop_after_accept())
                         continue
                     # Only count data after backup login/ACK evidence, not
                     # the possibly queued tail of the old generation.
@@ -480,7 +523,15 @@ async def run_md_failover(args):
         else:
             assert code == 0, f"Read-only node exited {code}"
         assert injected, f"Primary baseline incomplete: {sorted(baseline)}; injection not performed"
-        if not all_down_start:
+        if shutdown_case:
+            assert stop_sent, "Explicit stop was not injected"
+            assert baseline == {"quote", "raw", "book"}, baseline
+            assert backup.forwarded == 0, "Backup unexpectedly reached the upstream"
+            if args.fault == "md-failover-shutdown-connect":
+                assert backup.connections > 0, "No accepted backup TCP connection"
+            else:
+                assert backup.connections == 0, "Shutdown failed to prevent next connection"
+        elif not all_down_start:
             assert restored_at is not None, (
                 f"Backup recovery incomplete: lifecycle={md_lifecycle(lines)}, "
                 f"subscription_acks={ack_count}, resumed={sorted(resumed)}, "
@@ -515,6 +566,9 @@ async def run_md_failover(args):
             json.dump(result, evidence, indent=2)
         print(f"{args.fault}: passed, {result}")
     finally:
+        if stop_task is not None:
+            stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
         if child is not None and child.returncode is None:
             child.terminate()
             try:

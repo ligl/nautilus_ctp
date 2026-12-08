@@ -135,3 +135,15 @@ A/B：`python3 validation-probes/data-projection-ab.py`，默认基线 ec241be�
 
 
 2026-12-08 用户实测 `44034a8`：A/B 6 对、两个 Soak 均完成；paired regression 中位数（吞吐/P50/P95/P99, %）raw -2.29/-1.63/-10.89/-2.84；quote-book-trade +0.12/-0.67/+1.00/+2.07；bars +2.76/+1.55/+5.89/+71.25；all +1.76/-0.66/+9.52/+9.45。Bars P99 配对范围 -6.24% 至 +176.60%，性能门禁保持 OPEN，固定同一逻辑 CPU 复测；不可据此断言性能退化原因。原报告目录 data-projection-ab.xgwhps0m（用户本机）。all-down-startup PASS：两次尝试两次失败，零订阅/报价，child_exit=1，25.562s；all-down-recover 到达最终 verifier，ANSI SGR 包裹 ISO 时间戳导致 ValueError，修复解析后可离线检查原日志，完整验收仍需有效结果。原始日志不改写。
+
+
+### Shutdown 专项与性能复验（2026-12-08）
+
+用户报告 CPU4 固定、12 对 A/B（ec241be/44034a8）：paired regression 中位数（吞吐/P50/P95/P99，%）raw -0.83/-0.57/-12.14/+4.71；quote-book-trade -0.48/+0.31/-3.00/+1.48；bars +0.17/-0.33/-2.89/+5.68；all +1.42/+0.50/+9.27/-2.67。Bars P99 初次 +71.25% 未复现；源码差异未发现新增投影热路径操作。共享投影阶段性能接受，保留 all P95 信号及 SMT/测量噪声限制，不外推至原生链路。原报告 data-projection-ab.o9h46_w_，用户本机。全前置失效恢复在线断言后，修正 ANSI 解析并离线验收通过：4 attempt、2 ACK、9 quote、完整扫轮间隔 2.165594s。
+
+Shutdown 修正：MD worker 取消等待 bootstrap 后，NativeFront Drop 启动 Release worker，TaskGroup join 不等于 native cleanup。MD drain 在关闭 admission、完成 task join 及 egress 注销后，以 NativeFrontSlot 的 Release 完成通知有界等待（2s），而非立即失败；超时仍报 NativeReleaseError::Unconfirmed，绝不强制解锁。原子状态仍为权威，通知只用于冷路径；Release、SPI/API/flow 销毁后才能释放 slot。TD 仍使用既有 shutdown 契约。补充事件驱动的合成 native owner cancellation 和超时锁定测试；原生 Release 超时/异常不能假装成功。
+
+新增 Linux/Unix 只读 probe：
+- md-failover-shutdown-backoff：进入 reconnect backoff 的日志触发 SIGUSR1，经测试例程 LiveNodeHandle.stop 正常关闭，不开始备用尝试。
+- md-failover-shutdown-connect：主路失效，备用 relay 接受 TCP 但不返回协议响应，accept 事件触发 SIGUSR1；不得等待完整登录 deadline，不得继续连接其他前置或发布恢复状态；必须观察 task join 后 native shutdown confirmed、正常退出。信号只在示例显式启用，不修改 Adapter 信号处理。
+- 以上为单次生命周期测试，不证明长时间多次 Native 释放无资源增长；仍需重复切换与真实投影恢复。SimNow 保持 BLOCKED，未改柜台配置。

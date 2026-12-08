@@ -701,10 +701,33 @@ mod native {
             book_managed: env::var("CTP_TEST_BOOK_MANAGED").as_deref() == Ok("1"),
             book_interval,
         })?;
+        // Opt-in test controller: an external relay probe can stop the
+        // hosted node at a witnessed lifecycle boundary, not a guessed delay.
+        let stop_on_signal = env::var("CTP_TEST_STOP_SIGNAL").as_deref() == Ok("1");
+        #[cfg(unix)]
+        let stop_signal = if stop_on_signal {
+            Some(tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?)
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        ensure!(!stop_on_signal, "CTP_TEST_STOP_SIGNAL requires Unix");
+        let stop_requested = async {
+            let deadline = time::sleep(Duration::from_secs(observe.unwrap_or(default_observation)));
+            #[cfg(unix)]
+            if let Some(mut signal) = stop_signal {
+                tokio::select! {
+                    _ = signal.recv() => println!("CTP probe stop signal received"),
+                    () = deadline => {},
+                }
+                return;
+            }
+            deadline.await;
+        };
         let mut run = std::pin::pin!(node.run_with_mode(NodeRunMode::Hosted));
         tokio::select! {
             result = &mut run => result?,
-            () = time::sleep(Duration::from_secs(observe.unwrap_or(default_observation))) => {
+            () = stop_requested => {
                 handle.stop();
                 time::timeout(Duration::from_secs(8), &mut run).await.context("CTP node shutdown timed out")??;
             }
