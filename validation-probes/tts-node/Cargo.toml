@@ -18,8 +18,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 nautilus-ctp-tts-probe = { path = "../tts-probe" }
 nautilus-ctp = { path = "../..", default-features = false }
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }

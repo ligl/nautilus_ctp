@@ -1,0 +1,22 @@
+# Dependency upgrade candidate — 2026-12-08
+
+Status: LOCK_RESOLUTION_AND_REGRESSION_PENDING. Main baseline 4cb8ba9ee4ef52abf311250999f609977ec4a3a1 retained until local resolution and validation.
+
+| Dependency | Previous | Candidate |
+| --- | --- | --- |
+| NautilusTrader develop | 0.69.0 / 4fe0e3c3b60f05b31f8682f24609d5914ddd4267 | 0.70.0 / 663695d39621a249858e2e05c64b1e2035d5b803 |
+| ctp2rs master | 2bad971d48d30ee5923f75e82f39dd58b8fe0af9 | 0.1.11 / f5d1e3244bb1e8831742e0efbe7a707780e39261 |
+
+The GitHub branch heads were read on 2026-12-08. Nautilus is 472 commits ahead; ctp2rs 3 ahead (release and macOS path changes). All six manifests use one immutable revision per dependency. Persistence probe's direct Arrow requirement follows upstream 60.2.0 to avoid incompatible Arrow major types. Preserve the existing CTP 6.7.13, OpenCTP 6.7.11, and probe-only LocalCTP feature choices. Upstream minimum Rust is 1.100.1. No new upstream dependencies or SDK feature choices are added by this patch.
+
+Reviewed old/new trait signatures for DataClient, ExecutionClient, ExecutionEventEmitter, TaskGroup, Money, CacheView. New ExecutionClient::supports_order_status_query defaults true; override false for the read-only CTP client which does not implement targeted order status reports. New DataClient::allows_implicit_default_routing defaults true; preserve the existing routing behavior in this dependency-only candidate. Other upstream changes (including callback scheduling, reconciliation, cache validation and bar warmup) require local compilation and behavioral regressions. No claim of full compatibility based on signature review.
+
+The environment creating this candidate has no Cargo/Rust compiler or direct git network access. Existing Cargo.lock files intentionally remain historical, not hand-edited; this branch is NOT a --locked buildable release until Cargo resolves all six locks. Use local Cargo with Rust >=1.100.1:
+
+```bash
+git ls-files '*Cargo.toml' | while IFS= read -r manifest; do
+    cargo update --workspace --manifest-path "$manifest" || exit 1
+done
+```
+
+Review all six lock diffs, check pinned revisions and dependency duplication, then run both ABI unit tests and the existing execution-account and MD regression entry points. Compile the independent probes against their own locks. Do not merge this branch into main before resolving locks and checking compatibility. Historical accepted evidence applies to the prior pinned baseline; upgraded dependency evidence is separate. No actual order submission or broker connection required by this upgrade.

@@ -19,11 +19,11 @@ bytes = "1.12.1"
 ustr = "1.1.0"
 jiff = { version = "0.2.42", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
-nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267", optional = true }
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267", optional = true }
-nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
-nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "4fe0e3c3b60f05b31f8682f24609d5914ddd4267" }
+nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", optional = true }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", optional = true }
+nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }

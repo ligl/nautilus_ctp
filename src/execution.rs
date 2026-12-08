@@ -157,6 +157,12 @@ impl ExecutionClient for CtpExecutionClient {
         self.config.account_id.get_issuer()
     }
 
+    fn supports_order_status_query(&self, _instrument_id: nautilus_model::identifiers::InstrumentId) -> bool {
+        // The current read-only client implements mass reconciliation, not
+        // targeted native order queries. Do not advertise unsupported queries.
+        false
+    }
+
     fn oms_type(&self) -> OmsType {
         OmsType::Hedging
     }

@@ -30,7 +30,7 @@ required-features = ["localctp"]
 
 [dependencies]
 anyhow = "1"
-ctp2rs = { git = "https://github.com/pseudocodes/ctp2rs", rev = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9", default-features = false, features = ["v1alpha1"] }
+ctp2rs = { git = "https://github.com/pseudocodes/ctp2rs", rev = "f5d1e3244bb1e8831742e0efbe7a707780e39261", default-features = false, features = ["v1alpha1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
