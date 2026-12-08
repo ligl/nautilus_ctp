@@ -271,6 +271,10 @@ MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-fai
 MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover")
 
 
+# Strip SGR/CSI escapes only in the verifier; preserve the original log.
+ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
 def md_lifecycle(lines):
     """Extract adapter lifecycle records in logger FIFO order.
 
@@ -299,7 +303,9 @@ def md_lifecycle(lines):
 
 
 def verify_md_failover(case, lines, symbol):
+    lines = [ANSI_CSI.sub("", line) for line in lines]
     events = md_lifecycle(lines)
+    backoff_seconds = None
     if case == "md-failover-all-down-startup":
         assert events == [("attempt", 0), ("failed", 0), ("attempt", 1), ("failed", 1)], events
         assert sum("CTP MD connection failed for " in line and "action=TryNextFront" in line
@@ -318,7 +324,8 @@ def verify_md_failover(case, lines, symbol):
                    for line in lines for event in md_lifecycle([line])]
         failure = next(at for event, at in stamped if event == ("failed", 0))
         retry = next(at for event, at in stamped if event == ("attempt", 1) and at > failure)
-        assert (retry - failure).total_seconds() >= 1.0, "No inter-round backoff"
+        backoff_seconds = (retry - failure).total_seconds()
+        assert backoff_seconds >= 1.0, f"No inter-round backoff: {backoff_seconds}s"
         assert sum("CTP MD connection failed for " in line and "action=TryNextFront" in line
                    for line in lines) == 2, "Missing complete failed sweep"
     elif case == "md-failover-runtime":
@@ -357,8 +364,11 @@ def verify_md_failover(case, lines, symbol):
                   for state in [m.group(1)]]
         assert any(a == "Disconnected" and b == "Connected"
                    for a, b in zip(states, states[1:])), f"No logical socket recovery: {states}"
-    return {"lifecycle": events, "subscription_acks": len(acknowledgements),
-            "quote_count": len(timestamps)}
+    result = {"lifecycle": events, "subscription_acks": len(acknowledgements),
+              "quote_count": len(timestamps)}
+    if backoff_seconds is not None:
+        result["inter_round_backoff_seconds"] = backoff_seconds
+    return result
 
 
 async def run_md_failover(args):

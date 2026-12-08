@@ -132,3 +132,6 @@ python3 validation-probes/tts-front-faults.py md-failover-runtime target/md-fail
 - 后续还需持续不可用期间关闭/取消与多轮 Native 资源验收；不以本场景推导这些结论。
 
 A/B：`python3 validation-probes/data-projection-ab.py`，默认基线 ec241be、候选 HEAD、6 个配对交替执行。同一机、同锁文件/feature/release、同 benchmark 主体；隔离工作树与单独保存编译完成的测试二进制，原始逐轮日志、配对变化及 Soak 记录写入 target/validation；无 SDK 联机。默认不设任意允许退化阈值，人工审查 paired median/range 及重复性；不以脚本 exit=0 等价无退化证明。比较范围为共享行情投影，不包含 SDK callback/队列/Egress/Core。支持 `--cpu`（Linux taskset）固定同一逻辑核，默认不改变用户 CPU affinity。未实际运行前不得标为通过。
+
+
+2026-12-08 用户实测 `44034a8`：A/B 6 对、两个 Soak 均完成；paired regression 中位数（吞吐/P50/P95/P99, %）raw -2.29/-1.63/-10.89/-2.84；quote-book-trade +0.12/-0.67/+1.00/+2.07；bars +2.76/+1.55/+5.89/+71.25；all +1.76/-0.66/+9.52/+9.45。Bars P99 配对范围 -6.24% 至 +176.60%，性能门禁保持 OPEN，固定同一逻辑 CPU 复测；不可据此断言性能退化原因。原报告目录 data-projection-ab.xgwhps0m（用户本机）。all-down-startup PASS：两次尝试两次失败，零订阅/报价，child_exit=1，25.562s；all-down-recover 到达最终 verifier，ANSI SGR 包裹 ISO 时间戳导致 ValueError，修复解析后可离线检查原日志，完整验收仍需有效结果。原始日志不改写。

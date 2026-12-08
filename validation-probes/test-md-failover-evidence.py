@@ -64,7 +64,15 @@ class TestFailoverEvidence(unittest.TestCase):
             start = datetime(2026, 12, 8, tzinfo=timezone.utc)
             return [(start + timedelta(seconds=i * step)).isoformat() + " " + row
                     if row.startswith("CTP MD ") else row for i, row in enumerate(rows)]
-        probe.verify_md_failover("md-failover-all-down-recover", stamp(2), SYMBOL)
+        result = probe.verify_md_failover("md-failover-all-down-recover", stamp(2), SYMBOL)
+        self.assertEqual(result["inter_round_backoff_seconds"], 2.0)
+        # Nautilus emits ANSI SGR around its ISO timestamp even with the
+        # requested plain output configuration in the native test.
+        colored = [("\x1b[1m" + row.split(" ", 1)[0] + "\x1b[0m " +
+                    "\x1b[32m" + row.split(" ", 1)[1] + "\x1b[0m")
+                   if "CTP MD " in row else row for row in stamp(2)]
+        self.assertEqual(probe.verify_md_failover("md-failover-all-down-recover",
+                                                 colored, SYMBOL), result)
         with self.assertRaises(AssertionError):
             probe.verify_md_failover("md-failover-all-down-recover", stamp(0.1), SYMBOL)
 
