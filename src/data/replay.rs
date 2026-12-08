@@ -5,7 +5,7 @@
 //! session, separate aggregation algorithm or realtime receipt is involved.
 
 use super::*;
-use crate::calendar::TradingCalendar;
+use crate::{calendar::TradingCalendar, provider::validate_definition};
 
 mod driver;
 pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};

@@ -53,7 +53,7 @@ use nautilus_model::{
     enums::BookType,
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{FuturesContract, InstrumentAny},
-    types::{Price, Quantity},
+    types::Price,
 };
 use rust_decimal::Decimal;
 use tokio::sync::watch;
@@ -1643,6 +1643,7 @@ mod tests {
         assert!(FrontSelection::new(0).is_err());
     }
 
+    use nautilus_model::types::Quantity;
     use crate::{calendar::TradingCalendar, common::parse::{CtpInstrument, parse_future},
         provider::validate_definition};
 
