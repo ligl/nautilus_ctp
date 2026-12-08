@@ -1,6 +1,6 @@
 # CTP Instrument Provider 设计审查
 
-状态：2026-12-08 I1 实现候选已提交，待本地编译及测试；不作为生产验收通过声明。
+状态：2026-12-08 I1 用户报告两 SDK feature 回归 test ok；I2 受控 fixture 候选待本地执行；不作为生产验收通过声明。
 基线：nautilus_ctp 8003b934f2d6b6e8959939236efefcb37fca08e2；NautilusTrader 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
 
 ## 1. 真实上游契约
@@ -51,3 +51,8 @@ I5：Execution metadata readiness 另立专项；真实账户未订阅合约覆�
 ### I1 实施记录
 
 新增 `src/provider.rs`：公开 CtpInstrumentProvider、原生 InstrumentProvider/InstrumentStore，独立 NativeFrontSlot、Query config、Clock；复用既有 query_instruments/parse_future，整批转换完成后提交 Store。DataClient 冷路径构造可选 Provider，已有 Cache 命中不查询，原 pending_definitions 冲突检查和发布顺序保持；Provider 取消后的独立 slot 在 connect/drain 确认，未确认不允许下一次 bootstrap。配置字段 instrument_query 保留。实现明确拒绝 load_all 和非空 filters；不将 targeted load 标记为全量 initialized。新增合成检查和有配置但无 SDK 的 Cache 命中用例。无投影、MD 恢复及 Execution 业务改动；I2/I3/I4/I5 未关闭，待本地编译验证。
+
+
+### I2：受控 Native Provider 生命周期
+
+用户在 c0beb35 报告 test ok，I1 回归阶段接受。新增独立 query-only C++ fixture，分别用绑定版本对应 Linux 6.7.13/6.7.11 headers 构建；不加载真实 SDK、无需前置及账户、不发订单。通过公开 InstrumentProvider 加载单合约、批量第二项转换失败、无终止回报 timeout、明确外部信号取消、阻塞 Native Release 后重试；要求原 Store 不被部分提交，下一代 Native open 严格在 Release 后，最终 flow 目录清理。fixture stdin 仅测试 release gate，生产路径无新增等待或开销。证据记录 binary/fixture/header/log SHA256。真实 TTS/SimNow query-only topics 行为及在线 load_ids 仍待验收；fixture 不证明真实 SDK ABI 或柜台行为。待本地执行。

@@ -1,0 +1,64 @@
+// Controlled query-only Trader ABI fixture, not a real brokerage SDK.
+#include "ThostFtdcTraderApi.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+class ProviderFixture final : public CThostFtdcTraderApi {
+public:
+    void RegisterSpi(CThostFtdcTraderSpi* spi) override { spi_ = spi; }
+    void Init() override { std::puts("FIXTURE open"); std::fflush(stdout); spi_->OnFrontConnected(); }
+    void Release() override {
+        if (hold_release_) {
+            std::puts("FIXTURE release waiting");
+            std::fflush(stdout);
+            // External controller releases this deliberately blocked test
+            // worker only after witnessing a pending successor load.
+            if (std::getchar() != 'R') std::abort();
+        }
+        std::puts("FIXTURE released");
+        std::fflush(stdout);
+        delete this;
+    }
+    int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
+        CThostFtdcRspUserLoginField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.UserID, "fixture");
+        std::strcpy(row.TradingDay, "20261208");
+        spi_->OnRspUserLogin(&row, nullptr, id, true);
+        return 0;
+    }
+    int ReqQryInstrument(CThostFtdcQryInstrumentField* request, int id) override {
+        std::printf("FIXTURE query %s id=%d\n", request->InstrumentID, id);
+        std::fflush(stdout);
+        if (std::strcmp(request->InstrumentID, "cancel2701") == 0) {
+            hold_release_ = true;
+            return 0;
+        }
+        if (std::strcmp(request->InstrumentID, "silent2701") == 0) return 0;
+        CThostFtdcInstrumentField row{};
+        std::strcpy(row.InstrumentID, request->InstrumentID);
+        std::strcpy(row.ExchangeID, "SHFE");
+        std::memcpy(row.ProductID, request->InstrumentID, 2);
+        std::strcpy(row.OpenDate, "20260116");
+        std::strcpy(row.ExpireDate, "20270115");
+        row.ProductClass = THOST_FTDC_PC_Futures;
+        row.VolumeMultiple = 10;
+        row.PriceTick = std::strcmp(request->InstrumentID, "bad2701") == 0 ? 0.0 : 1.0;
+        // Separate terminal callback also exercises the completed-query gate.
+        spi_->OnRspQryInstrument(&row, nullptr, id, false);
+        spi_->OnRspQryInstrument(nullptr, nullptr, id, true);
+        return 0;
+    }
+#include "provider-unimplemented.inc"
+private:
+    CThostFtdcTraderSpi* spi_ = nullptr;
+    bool hold_release_ = false;
+};
+}
+
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
+    return new ProviderFixture;
+}
+const char* CThostFtdcTraderApi::GetApiVersion() { return FIXTURE_VERSION; }

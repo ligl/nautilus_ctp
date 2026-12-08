@@ -178,3 +178,6 @@ python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failove
 ### Instrument Provider 架构门禁
 
 Data 模块最终验收暂停于合约定义来源与职责重构，见 [CTP Instrument Provider 设计审查](../../ctp-instrument-provider-design.md)。已有 Native/Data/性能证据保留于原 commit；待重构后进行 metadata bootstrap 与 Data 回归。MD-only 录制入口仍待本地验证；SimNow 保持独立 BLOCKED。不得将尚未实现的 Provider 或全量查询标为通过。
+
+
+I1 `c0beb35` 用户报告 test ok（此前要求两 SDK feature 回归）。I2 新增独立 Provider fixture 生命周期工具，待本地执行，参见 [Provider 设计](../../ctp-instrument-provider-design.md)。
