@@ -43,6 +43,29 @@ class TestFailoverEvidence(unittest.TestCase):
         with self.assertRaises(AssertionError):
             probe.verify_md_failover("md-failover-login-timeout", self.startup(), SYMBOL)
 
+    def test_bootstrap_timeout_records_actual_phase(self):
+        for phrase, phase in (
+            ("CTP MD front connection timed out", "front_connect"),
+            ("CTP MD login response timed out", "login_response"),
+        ):
+            lines = [line.replace("action=TryNextFront", "action=TryNextFront: " + phrase)
+                     for line in self.startup()]
+            result = probe.verify_md_failover(probe.MD_BOOTSTRAP_TIMEOUT_CASE, lines, SYMBOL)
+            self.assertEqual(result["bootstrap_timeout_phase"], phase)
+            if phase == "front_connect":
+                with self.assertRaises(AssertionError):
+                    probe.verify_md_failover("md-failover-login-timeout", lines, SYMBOL)
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover(probe.MD_BOOTSTRAP_TIMEOUT_CASE, self.startup(), SYMBOL)
+
+    def test_soak_budget_scales_with_backoff(self):
+        self.assertEqual(probe.soak_backoff_seconds(2), 3)
+        self.assertEqual(probe.soak_backoff_seconds(6), 61)
+        self.assertEqual(probe.soak_backoff_seconds(12), 241)
+        self.assertGreater(probe.default_soak_observe_secs(12), 241)
+        self.assertGreater(probe.default_soak_observe_secs(24),
+                           probe.default_soak_observe_secs(12))
+
     def test_all_down_startup_is_bounded(self):
         lines = [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),
                  md("front attempt", 1), md("connection failed", 1, "action=TryNextFront")]

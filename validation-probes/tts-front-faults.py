@@ -273,7 +273,11 @@ async def run(args):
     print(f"{args.fault}: passed, {relay.connections} local front connections ({relay.forwarded} forwarded)")
 
 
-MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-failover-runtime",
+MD_BOOTSTRAP_TIMEOUT_CASE = "md-failover-bootstrap-timeout"
+# Retain the legacy strict login-timeout case for existing callers; a silent
+# TCP relay does not guarantee the SDK reaches OnFrontConnected.
+MD_TIMEOUT_CASES = (MD_BOOTSTRAP_TIMEOUT_CASE, "md-failover-login-timeout")
+MD_FAILOVER_CASES = ("md-failover-startup", *MD_TIMEOUT_CASES, "md-failover-runtime",
                      "md-failover-all-down-startup", "md-failover-all-down-recover",
                      "md-failover-shutdown-backoff", "md-failover-shutdown-connect")
 MD_SHUTDOWN_CASES = ("md-failover-shutdown-backoff", "md-failover-shutdown-connect")
@@ -372,8 +376,16 @@ def verify_md_failover(case, lines, symbol):
     failures = [line for line in lines if "front_index=0" in line
                 and ("CTP MD connection failed for " in line or "CTP MD session lost for " in line)]
     assert any("action=TryNextFront" in line for line in failures), "No front-failure decision"
-    if case == "md-failover-login-timeout":
-        assert any("CTP MD login response timed out" in line for line in failures), "Login timeout was not observed"
+    timeout_phase = None
+    if case in MD_TIMEOUT_CASES:
+        phases = [phase for phrase, phase in (
+            ("CTP MD front connection timed out", "front_connect"),
+            ("CTP MD login response timed out", "login_response"),
+        ) if any(phrase in line and "action=TryNextFront" in line for line in failures)]
+        assert len(phases) == 1, "Exactly one bootstrap timeout phase must be observed"
+        timeout_phase = phases[0]
+        if case == "md-failover-login-timeout":
+            assert timeout_phase == "login_response", "Login timeout was not observed"
     first_backup = events.index(("confirmed", 1))
     assert not any(kind == "attempt" for kind, _ in events[first_backup + 1:]), "Unexpected reconnect after backup login"
     assert sum(kind == "attempt" for kind, _ in events) == (
@@ -396,6 +408,8 @@ def verify_md_failover(case, lines, symbol):
               "quote_count": len(timestamps)}
     if backoff_seconds is not None:
         result["inter_round_backoff_seconds"] = backoff_seconds
+    if timeout_phase is not None:
+        result["bootstrap_timeout_phase"] = timeout_phase
     return result
 
 
@@ -433,10 +447,10 @@ async def run_md_failover(args):
     startup = args.fault not in MD_RUNTIME_CASES
     if all_down_recover or shutdown_case:
         backup.mode = "silent"
-    if args.fault == "md-failover-login-timeout":
+    if args.fault in MD_TIMEOUT_CASES:
         primary.mode = "silent"
     # Unreachable startup: reserve the port without listening.
-    # Login timeout startup: accept TCP, but do not send protocol replies.
+    # Bootstrap timeout startup: accept TCP, but do not send protocol replies.
     server_a = await asyncio.start_server(primary.serve, "127.0.0.1", 0,
                                           start_serving=not unreachable)
     server_b = None
@@ -548,7 +562,7 @@ async def run_md_failover(args):
                 f"relay_connections=({primary.connections}, {backup.connections}), "
                 f"relay_forwarded=({primary.forwarded}, {backup.forwarded})"
             )
-            if args.fault == "md-failover-login-timeout":
+            if args.fault in MD_TIMEOUT_CASES:
                 assert primary.connections > 0 and primary.forwarded == 0, "Silent primary did not accept TCP without forwarding"
             if all_down_recover:
                 assert backup.connections >= 2 and failed_fronts == {0, 1}, "Failed sweep was not exercised"
@@ -1148,6 +1162,17 @@ def run_shutdown_loop(args):
     print(f"shutdown-loop: {args.repeats} clean exits")
 
 
+def soak_backoff_seconds(cycles):
+    """Nominal backoff budget, mirroring src/common/reconnect.rs (1s, 2x, 30s)."""
+    return sum(min(1 << i, 30) for i in range(min(cycles, 5))) + max(0, cycles - 5) * 30
+
+
+def default_soak_observe_secs(cycles):
+    # Allow extra time for jitter, SDK release/bootstrap, ACK and fresh data.
+    # This is a practical budget, not a guaranteed upper bound.
+    return max(65, soak_backoff_seconds(cycles) + 10 * (cycles + 1))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fault", choices=[
@@ -1162,12 +1187,14 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=40, help="Number of shutdown-loop runs")
     parser.add_argument("--peer-instrument", "--same-venue-peer", help="Also subscribe and recover another CTP instrument on the same MD front")
     parser.add_argument("--instrument", default="rb2701.SHFE", help="Instrument for MD failover acceptance")
-    parser.add_argument("--observe-secs", type=int, default=65, help="Node observation window for MD failover")
+    parser.add_argument("--observe-secs", type=int, help="Node observation window (default 65s; soak derives from cycles)")
     parser.add_argument("--backup-md-front", help="Optional distinct MD endpoint of the same logical service")
     parser.add_argument("--cycles", type=int, default=12, help="Number of cuts in the native MD soak")
     parser.add_argument("--instrument-capture", type=Path,
                         help="Completed native Trader instrument query recording; no online Trader bootstrap")
     options = parser.parse_args()
+    if options.observe_secs is None:
+        options.observe_secs = default_soak_observe_secs(options.cycles) if options.fault == MD_SOAK_CASE else 65
     if options.instrument_capture is not None:
         if options.fault not in (*MD_FAILOVER_CASES, MD_SOAK_CASE):
             parser.error("--instrument-capture requires an MD failover/soak case")
@@ -1176,6 +1203,8 @@ if __name__ == "__main__":
     if options.fault == MD_SOAK_CASE:
         if options.cycles < 2 or options.observe_secs < 35 or options.peer_instrument:
             parser.error("MD soak requires >=2 cycles, >=35 seconds and one instrument")
+        if options.observe_secs <= soak_backoff_seconds(options.cycles):
+            parser.error("MD soak observation window must exceed nominal cumulative backoff")
         asyncio.run(run_md_soak(options))
         raise SystemExit(0)
     if options.fault in MD_FAILOVER_CASES:
