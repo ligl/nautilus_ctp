@@ -66,6 +66,18 @@ class TestFailoverEvidence(unittest.TestCase):
         self.assertGreater(probe.default_soak_observe_secs(24),
                            probe.default_soak_observe_secs(12))
 
+    def test_login_fixture_requires_actual_suppressed_request_and_release(self):
+        lines = [line.replace("action=TryNextFront", "action=TryNextFront: CTP MD login response timed out")
+                 for line in self.startup()]
+        lines += ["Fixture MD login request accepted without reply",
+                  "Fixture MD silent session released",
+                  "CTP MD native shutdown confirmed for CTP", "Event loop stopped"]
+        probe.verify_md_login_fixture(lines, SYMBOL)
+        for marker in ("Fixture MD login request accepted without reply",
+                       "Fixture MD silent session released"):
+            with self.assertRaises(AssertionError):
+                probe.verify_md_login_fixture([line for line in lines if line != marker], SYMBOL)
+
     def test_all_down_startup_is_bounded(self):
         lines = [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),
                  md("front attempt", 1), md("connection failed", 1, "action=TryNextFront")]

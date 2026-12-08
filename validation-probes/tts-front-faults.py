@@ -110,7 +110,7 @@ def clean_environment():
         "CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
         "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_FIXTURE_SETTLED_TRADE",
         "CTP_FIXTURE_RECOVERY_FAULT", "CTP_FIXTURE_RECOVERY_FAULT_FILE",
-        "CTP_FIXTURE_LOGIN_DAY",
+        "CTP_FIXTURE_LOGIN_DAY", "CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT",
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
         "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE", "CTP_TEST_STOP_SIGNAL",
@@ -282,6 +282,7 @@ MD_FAILOVER_CASES = ("md-failover-startup", *MD_TIMEOUT_CASES, "md-failover-runt
                      "md-failover-shutdown-backoff", "md-failover-shutdown-connect")
 MD_SHUTDOWN_CASES = ("md-failover-shutdown-backoff", "md-failover-shutdown-connect")
 MD_SOAK_CASE = "md-failover-soak"
+MD_LOGIN_FIXTURE_CASE = "md-login-timeout-fixture"
 MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover", *MD_SHUTDOWN_CASES)
 
 
@@ -934,6 +935,62 @@ def compile_trader_fixture(headers, directory):
     return library
 
 
+def verify_md_login_fixture(lines, symbol):
+    result = verify_md_failover("md-failover-login-timeout", lines, symbol)
+    events = md_lifecycle(lines)
+    assert events == [("attempt", 0), ("failed", 0), ("attempt", 1),
+                      ("confirmed", 1), ("released", 1)], events
+    assert result["subscription_acks"] == 1
+    markers = ["Fixture MD login request accepted without reply",
+               "Fixture MD silent session released"]
+    for marker in markers:
+        assert sum(line.strip() == marker for line in lines) == 1, marker
+    assert any("CTP MD native shutdown confirmed for " in line for line in lines)
+    assert any("Event loop stopped" in line for line in lines)
+    return result
+
+
+def run_md_login_fixture(args):
+    # No real credentials, online Trader bootstrap or upstream network.
+    env = clean_environment()
+    for key in list(env):
+        if key.startswith(("CTP_TEST_", "CTP_FIXTURE_")):
+            env.pop(key)
+    with tempfile.TemporaryDirectory(prefix="ctp-md-login-fixture-") as name:
+        directory = Path(name)
+        library = compile_trader_fixture(args.headers, directory)
+        capture = directory / "instrument.jsonl"
+        capture.write_text(json.dumps({
+            "kind": "instrument", "domain": "Trader", "connection": "fixture",
+            "request_id": 1, "is_last": True, "error_id": 0,
+            "received_ns": "1796717273230805297",
+            "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE", "ProductID": "rb",
+                     "ProductClass": "1", "OpenDate": "20260116", "ExpireDate": "20270115",
+                     "VolumeMultiple": 10, "PriceTick": "1"}
+        }) + "\n")
+        env.update(CTP_MD_FRONT="tcp://127.0.0.1:1,tcp://127.0.0.1:2",
+                   CTP_MD_LIBRARY=str(library), CTP_PRODUCTION_MODE="false",
+                   CTP_BROKER_ID="0000", CTP_USER_ID="fixture", CTP_PASSWORD="fixture",
+                   CTP_INSTRUMENT="rb2701.SHFE", CTP_TEST_INSTRUMENT_CAPTURE=str(capture),
+                   CTP_TEST_MARKET_DATA_MODE="historical-test",
+                   CTP_TEST_RAW="1", CTP_TEST_BOOK_DEPTH="1", CTP_TEST_OBSERVE_SECS="35",
+                   CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:1")
+        env.pop("CTP_TRADER_LIBRARY", None)
+        env.pop("CTP_TRADER_FRONT", None)
+        with args.log.open("x", encoding="utf-8") as record:
+            child = subprocess.run([args.binary], env=env, stdout=record,
+                                   stderr=subprocess.STDOUT, timeout=60)
+        assert child.returncode == 0, f"Fixture node exited {child.returncode}"
+        lines = args.log.read_text().splitlines()
+        result = verify_md_login_fixture(lines, "rb2701.SHFE")
+        result.update(case=MD_LOGIN_FIXTURE_CASE, child_exit=child.returncode,
+                      head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                      binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest(),
+                      fixture_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
+                      log_sha256=hashlib.sha256(args.log.read_bytes()).hexdigest())
+        print(f"{MD_LOGIN_FIXTURE_CASE}: passed, {result}")
+
+
 def overnight_history(instrument, account, with_fee):
     accepted = int(datetime.fromisoformat("2026-11-30T21:00:47+08:00").timestamp()) * 10**9
     filled = accepted + 10**9
@@ -1178,7 +1235,7 @@ if __name__ == "__main__":
     parser.add_argument("fault", choices=[
         "md", "trader", "md-timeout", "md-subscription-timeout", "trader-timeout",
         "trader-query-timeout", "trader-query-disconnect", *TRADER_FIXTURES, "shutdown-loop",
-        *MD_FAILOVER_CASES, MD_SOAK_CASE,
+        *MD_FAILOVER_CASES, MD_SOAK_CASE, MD_LOGIN_FIXTURE_CASE,
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
@@ -1200,6 +1257,11 @@ if __name__ == "__main__":
             parser.error("--instrument-capture requires an MD failover/soak case")
         if not options.instrument_capture.is_file():
             parser.error("--instrument-capture must be an existing JSONL file")
+    if options.fault == MD_LOGIN_FIXTURE_CASE:
+        if options.headers is None or options.peer_instrument or options.backup_md_front:
+            parser.error("MD login fixture requires matching --headers and no peer or backup endpoint")
+        run_md_login_fixture(options)
+        raise SystemExit(0)
     if options.fault == MD_SOAK_CASE:
         if options.cycles < 2 or options.observe_secs < 35 or options.peer_instrument:
             parser.error("MD soak requires >=2 cycles, >=35 seconds and one instrument")

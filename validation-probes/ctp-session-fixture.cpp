@@ -38,7 +38,10 @@ constexpr OpeningTrade multiple_trades[] = {
 class FixtureMd final : public CThostFtdcMdApi {
 public:
     void RegisterSpi(CThostFtdcMdSpi* spi) override { spi_ = spi; }
-    void RegisterFront(char*) override {}
+    void RegisterFront(char* address) override {
+        const char* silent = std::getenv("CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT");
+        suppress_login_ = silent != nullptr && std::strcmp(address, silent) == 0;
+    }
     void RegisterNameServer(char*) override {}
     void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
     const char* GetTradingDay() override { return "20261201"; }
@@ -71,9 +74,18 @@ public:
     void Release() override {
         worker_.request_stop();
         worker_.join();
+        if (suppress_login_) {
+            std::puts("Fixture MD silent session released");
+            std::fflush(stdout);
+        }
         delete this;
     }
     int ReqUserLogin(CThostFtdcReqUserLoginField*, int id) override {
+        if (suppress_login_) {
+            std::puts("Fixture MD login request accepted without reply");
+            std::fflush(stdout);
+            return 0;
+        }
         CThostFtdcRspUserLoginField login{};
         std::strcpy(login.BrokerID, "0000");
         std::strcpy(login.UserID, "fixture");
@@ -104,6 +116,7 @@ public:
     int ReqQryMulticastInstrument(CThostFtdcQryMulticastInstrumentField*, int) override { return -1; }
 
 private:
+    bool suppress_login_ = false;
     CThostFtdcMdSpi* spi_ = nullptr;
     std::mutex subscription_;
     std::set<std::string> instruments_;
