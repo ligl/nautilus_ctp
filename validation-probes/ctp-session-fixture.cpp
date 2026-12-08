@@ -276,6 +276,62 @@ public:
         spi_->OnRspQryTradingAccount(&account, nullptr, id, true);
         return 0;
     }
+    int ReqQryBrokerTradingParams(CThostFtdcQryBrokerTradingParamsField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->AccountID, "funds") != 0 ||
+            std::strcmp(request->CurrencyID, "CNY") != 0) return -1;
+        CThostFtdcBrokerTradingParamsField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.InvestorID, "investor");
+        std::strcpy(row.AccountID, "funds");
+        std::strcpy(row.CurrencyID, "RMB");
+        row.MarginPriceType = THOST_FTDC_MPT_OpenPrice;
+        row.Algorithm = THOST_FTDC_AG_OnlyLost;
+        std::printf("Fixture Trader rate query broker params completed\n");
+        std::fflush(stdout);
+        spi_->OnRspQryBrokerTradingParams(&row, nullptr, id, true);
+        return 0;
+    }
+    int ReqQryInstrumentMarginRate(CThostFtdcQryInstrumentMarginRateField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            request->HedgeFlag != THOST_FTDC_HF_Speculation) return -1;
+        CThostFtdcInstrumentMarginRateField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.InvestorID, std::getenv("CTP_FIXTURE_WRONG_RATE_SCOPE") ? "other" : "investor");
+        std::strcpy(row.InstrumentID, request->InstrumentID);
+        row.InvestorRange = THOST_FTDC_IR_Single;
+        row.HedgeFlag = THOST_FTDC_HF_Speculation;
+        row.LongMarginRatioByMoney = 0.16;
+        row.LongMarginRatioByVolume = 0;
+        row.ShortMarginRatioByMoney = 0.07;
+        row.ShortMarginRatioByVolume = __DBL_MAX__;
+        std::printf("Fixture Trader rate query margin completed\n");
+        std::fflush(stdout);
+        spi_->OnRspQryInstrumentMarginRate(&row, nullptr, id, false);
+        spi_->OnRspQryInstrumentMarginRate(nullptr, nullptr, id, true);
+        return 0;
+    }
+    int ReqQryInstrumentCommissionRate(CThostFtdcQryInstrumentCommissionRateField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->ExchangeID, "SHFE") != 0) return -1;
+        CThostFtdcInstrumentCommissionRateField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.ExchangeID, "SHFE");
+        std::strcpy(row.InstrumentID, request->InstrumentID);
+        row.InvestorRange = THOST_FTDC_IR_All;
+        row.BizType = THOST_FTDC_BZTP_Future;
+        row.OpenRatioByMoney = 0.0001;
+        row.CloseRatioByMoney = 0.0001;
+        row.CloseTodayRatioByMoney = 0.000101;
+        std::printf("Fixture Trader rate query commission completed\n");
+        std::fflush(stdout);
+        spi_->OnRspQryInstrumentCommissionRate(&row, nullptr, id, true);
+        return 0;
+    }
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;

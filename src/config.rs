@@ -124,6 +124,9 @@ pub struct CtpExecutionClientConfig {
     /// Native CNY funds account identity, distinct from the login UserID.
     pub native_account_id: String,
     pub connect_timeout: Duration,
+    /// Explicit instruments for read-only broker rate observations at bootstrap.
+    /// Empty disables the queries; these are not a declaration of trading readiness.
+    pub rate_instruments: Vec<InstrumentId>,
     /// Settlement rows verified for this account. Each row must match a queried trade.
     pub settled_trade_fees: Vec<CtpSettledTradeFee>,
     pub settled_execution_history: Option<CtpSettledExecutionHistory>,
@@ -152,6 +155,7 @@ impl fmt::Debug for CtpExecutionClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CtpExecutionClientConfig")
             .field("exchanges", &self.exchanges)
+            .field("rate_instruments", &self.rate_instruments)
             .field("connect_timeout", &self.connect_timeout)
             .finish_non_exhaustive()
     }

@@ -7,7 +7,7 @@ use nautilus_model::types::{AccountBalance, Currency, Money};
 use rust_decimal::Decimal;
 use serde_json::json;
 
-use crate::ctp_api::AccountSnapshot;
+use crate::ctp_api::{AccountSnapshot, RateFacts};
 
 /// One transient publication, not a second mutable account ledger.
 /// The native account query has no exchange event timestamp; received_at is
@@ -16,6 +16,17 @@ pub(super) struct AccountProjection {
     pub balance: AccountBalance,
     pub info: Params,
     pub received_at: UnixNanos,
+}
+
+impl AccountProjection {
+    pub(super) fn attach_rate_facts(&mut self, facts: RateFacts) -> Result<()> {
+        // Separate schema: query observations are not the account row's
+        // timestamp or a broker-atomic account snapshot.
+        let mut info = (*self.info).clone();
+        info.insert("ctp_rates".to_owned(), serde_json::to_value(facts)?);
+        self.info = Params::new(info);
+        Ok(())
+    }
 }
 
 pub(super) fn project(snapshot: AccountSnapshot) -> Result<AccountProjection> {

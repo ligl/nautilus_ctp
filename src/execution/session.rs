@@ -45,15 +45,18 @@ pub(super) async fn open_account(
 ) -> Result<(TraderSession, AccountProjection)> {
     let mut session =
         TraderSession::connect(&config.trader, config.connect_timeout, native_slot).await?;
-    match session
-        .bind_account(
-            &config.investor_id,
-            &config.native_account_id,
-            config.connect_timeout,
-        )
-        .await
-        .and_then(account::project)
-    {
+    let result: Result<AccountProjection> = async {
+        let snapshot = session.bind_account(
+            &config.investor_id, &config.native_account_id, config.connect_timeout,
+        ).await?;
+        let mut account = account::project(snapshot)?;
+        if !config.rate_instruments.is_empty() {
+            let facts = session.query_rate_facts(&config.rate_instruments, config.connect_timeout).await?;
+            account.attach_rate_facts(facts)?;
+        }
+        Ok(account)
+    }.await;
+    match result {
         Ok(account) => Ok((session, account)),
         Err(error) => {
             session

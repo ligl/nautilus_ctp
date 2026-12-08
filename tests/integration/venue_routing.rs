@@ -188,6 +188,7 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         investor_id: "investor".into(),
         native_account_id: "funds".into(),
         connect_timeout: data.connect_timeout,
+        rate_instruments: Vec::new(),
         settled_trade_fees: Vec::new(),
         settled_execution_history: None,
     };
@@ -202,6 +203,11 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
     let mut duplicate = config.clone();
     duplicate.exchanges.push(CtpExchange::Dce);
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &duplicate, cache.clone(), clock.clone()).is_err());
+    let mut bad_rates = config.clone();
+    bad_rates.rate_instruments = vec!["rb2701.SHFE".parse().unwrap(), "rb2701.SHFE".parse().unwrap()];
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &bad_rates, cache.clone(), clock.clone()).is_err());
+    bad_rates.rate_instruments = vec!["IF2701.CFFEX".parse().unwrap()];
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &bad_rates, cache.clone(), clock.clone()).is_err());
     let mut empty = config.clone();
     empty.exchanges.clear();
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &empty, cache.clone(), clock.clone()).is_err());

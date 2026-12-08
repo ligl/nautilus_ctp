@@ -23,6 +23,7 @@ RECOVERY_FAULTS = {
     "private-trade": "CTP private execution state changed before reconciliation",
 }
 STARTUP_FAILURES = {
+    "trader-rates-wrong-scope": "CTP rate investor mismatch",
     "trader-fills-missing-fee": "Missing settled per-trade CTP commission",
     "trader-fills-overnight-no-history": "CTP position has no verified opening history",
     "trader-fills-overnight-no-fee": "missing field `commission`",
@@ -30,7 +31,7 @@ STARTUP_FAILURES = {
     "trader-fills-stale-day": "CTP reconciliation batch spans trading days",
 }
 TRADER_FIXTURES = (
-    "trader-empty", "trader-fills", "trader-fills-overnight", "trader-fills-multi", *STARTUP_FAILURES,
+    "trader-empty", "trader-fills", "trader-rates", "trader-fills-overnight", "trader-fills-multi", *STARTUP_FAILURES,
     *(f"trader-fills-{fault}" for fault in RECOVERY_FAULTS),
 )
 MULTI_FILLS = (
@@ -114,7 +115,7 @@ def clean_environment():
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
         "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE", "CTP_TEST_STOP_SIGNAL",
-        "CTP_TEST_INSTRUMENT_CAPTURE",
+        "CTP_TEST_INSTRUMENT_CAPTURE", "CTP_TEST_RATE_FACTS", "CTP_FIXTURE_VERIFY_RATE_VALUES", "CTP_FIXTURE_WRONG_RATE_SCOPE",
     ):
         env.pop(name, None)
     return env
@@ -1295,6 +1296,11 @@ async def run_trader_fixture(args):
             CTP_FIXTURE_DISCONNECT_FILE=str(trigger),
             CTP_INSTRUMENT=instrument,
         )
+        with_rates = args.fault.startswith("trader-rates")
+        if with_rates:
+            env.update(CTP_TEST_RATE_FACTS="1", CTP_FIXTURE_VERIFY_RATE_VALUES="1", CTP_TEST_OBSERVE_SECS="19")
+        if args.fault == "trader-rates-wrong-scope":
+            env["CTP_FIXTURE_WRONG_RATE_SCOPE"] = "1"
         if fault in RECOVERY_FAULTS:
             env.update(CTP_FIXTURE_RECOVERY_FAULT=fault,
                        CTP_FIXTURE_RECOVERY_FAULT_FILE=str(recovery_fault_file))
@@ -1336,7 +1342,7 @@ async def run_trader_fixture(args):
         quotes = set()
         trigger_index = None
         try:
-            async with asyncio.timeout(24):
+            async with asyncio.timeout(45 if with_rates else 24):
                 with args.log.open("w") as record:
                     async for data in child.stdout:
                         line = data.decode(errors="replace")
@@ -1364,6 +1370,8 @@ async def run_trader_fixture(args):
     assert any("CTP account facts visible in Nautilus" in line for line in lines[:lost]), (
         "No Core-applied account observation before fault"
     )
+    if with_rates:
+        assert any("CTP rate facts visible in Nautilus" in line for line in lines[:lost])
     auth = next(i for i, line in enumerate(lines) if i > lost and "Fixture Trader authenticated" in line)
     late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
     assert lost < late < auth
@@ -1391,6 +1399,11 @@ async def run_trader_fixture(args):
         print(f"{args.fault}: blocked execution recovery and kept the original cache and quotes")
         return
     recovered = next(i for i, line in enumerate(lines) if i > auth and reconnect_message in line)
+    if with_rates:
+        for kind in ("broker params", "margin", "commission"):
+            marker = f"Fixture Trader rate query {kind} completed"
+            assert sum(marker in line for line in lines[:lost]) == 1, kind
+            assert sum(marker in line for line in lines[auth:recovered]) == 1, kind
     assert any("CTP socket ctp-trader Connected" in line for line in lines[disconnected + 1:])
     assert any("Updated AccountState" in line for line in lines[auth:])
     if multi:

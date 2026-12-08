@@ -176,6 +176,27 @@ impl TraderSpi for Callbacks {
             .emit(Event::Account(Response::new(info, id, last), account));
     }
 
+    fn on_rsp_qry_broker_trading_params(
+        &mut self, row: Option<&CThostFtdcBrokerTradingParamsField>,
+        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool,
+    ) {
+        self.events.emit(Event::BrokerParams(Response::new(info, id, last), row.map(Into::into)));
+    }
+
+    fn on_rsp_qry_instrument_margin_rate(
+        &mut self, row: Option<&CThostFtdcInstrumentMarginRateField>,
+        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool,
+    ) {
+        self.events.emit(Event::MarginRate(Response::new(info, id, last), row.map(Into::into)));
+    }
+
+    fn on_rsp_qry_instrument_commission_rate(
+        &mut self, row: Option<&CThostFtdcInstrumentCommissionRateField>,
+        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool,
+    ) {
+        self.events.emit(Event::CommissionRate(Response::new(info, id, last), row.map(Into::into)));
+    }
+
     fn on_rsp_qry_investor_position(
         &mut self,
         row: Option<&CThostFtdcInvestorPositionField>,

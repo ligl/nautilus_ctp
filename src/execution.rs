@@ -86,6 +86,12 @@ impl CtpExecutionClient {
             config.exchanges.iter().all(|exchange| routes.insert(*exchange)),
             "Duplicate CTP execution route"
         );
+        let mut symbols = std::collections::HashSet::new();
+        for instrument in &config.rate_instruments {
+            let exchange = crate::common::enums::CtpExchange::try_from(instrument.venue)?;
+            ensure!(routes.contains(&exchange), "CTP rate instrument outside configured execution routes");
+            ensure!(symbols.insert(instrument.symbol), "Duplicate or ambiguous CTP rate instrument symbol");
+        }
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             trader_id,
@@ -481,6 +487,7 @@ mod tests {
                 investor_id: "investor".into(),
                 native_account_id: "funds".into(),
                 connect_timeout: Duration::from_secs(1),
+                rate_instruments: Vec::new(),
                 settled_trade_fees: Vec::new(),
                 settled_execution_history: None,
             },

@@ -2,6 +2,7 @@
 
 mod callback;
 mod query;
+mod rates;
 mod snapshot;
 
 use std::{
@@ -36,6 +37,9 @@ use crate::{
     },
     config::{CtpFrontConfig, CtpTraderConfig},
 };
+
+pub(crate) use rates::RateFacts;
+use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
 pub(crate) use snapshot::{
     ExecutionCoverage, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
@@ -235,6 +239,9 @@ enum Event {
         Option<Result<InstrumentDefinition, UnknownInstrumentExchange>>,
     ),
     Account(Response, Option<AccountReply>),
+    BrokerParams(Response, Option<BrokerParamsRow>),
+    MarginRate(Response, Option<ContractRateRow<MarginRate>>),
+    CommissionRate(Response, Option<ContractRateRow<CommissionRate>>),
     Order(Response, Option<InvestorRow<OrderSnapshot>>),
     Position(Response, Option<InvestorRow<PositionSnapshot>>),
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),

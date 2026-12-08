@@ -84,3 +84,14 @@ E1.1 本地批量入口：`bash validation-probes/run-execution-account-validati
 统一 Adapter 自有领域模型、序列化字段及对外 metadata 键为 snake_case，SDK/FFI 字段、原始回报采集和历史研究证据保留原生字段名称。映射在 SDK 边界明确完成；不为命名一致性重写第三方标准类型的字段或历史证据。
 
 `AccountState.info.ctp_account` 从混合命名 v1 迁移为 snake_case v2。全部 14 个金额键与 AccountSnapshot 一致（尤其 CurrMargin → current_margin）；其余七个元数据键不变，schema_version 从 1 增至 2，以免已有持久化事件的 v1 和新契约使用同一版本号。不重复发布旧键，不改旧事件，不改资金算法、Decimal 字符串/null 语义、时间、账户身份或报单权限。现有旧记录仍是历史 v1 证据；外部自定义消费者若直接读取旧 metadata 需按版本适配。生产 Core 的标准 AccountBalance 不受影响。同步 node_data_tester 的消费断言，并增加完整键集合契约测试。待本地双 ABI 批量回归；可与 E1.2/E1.3 下一次代码回归合并。
+
+
+## 7. E1.2/E1.3：原生保证金、交易参数与手续费率（实施候选）
+
+复用 [UNKNOWN-SUBMIT-027](../results/tts-native-unknown-submit.md)、[CTP-FEE-SOURCE-038](../results/ctp-fee-sources.md) 与 semantic-probe/v3-evidence 的领域事实；实际核对 ctp2rs 锁定 2bad971 的 6.7.11/6.7.13 Linux 头文件，两套六种请求/响应结构相关字段一致。TraderSession 在现有绑定及 QueryPacing/QueryGuard 上增加 broker trading params、instrument margin/commission rate 三种查询，逐请求校验响应号、成功终止、单行及当前代。对缺失/重复/错误响应不造默认费率；超时/取消失效当代。
+
+新增明确可选 bootstrap rate_instruments 列表，空列表不查询，路由外或重复/同名歧义拒绝。此选项用于明确需要观测费率的合约（不是行情订阅列表或实际报单授权）；不扫描全市场。与既有绑定账户同一 Trader session 查询，每批受 connect_timeout 约束，先验证同代唯一精确期货定义和乘数；允许 rate 回报 ExchangeID 为空但保留 exchange_reported=false，非空必须匹配。BrokerID、InvestorID、AccountID/币种（broker params 允许实际样本 RMB，空 AccountID 保留未回显标记）、InvestUnitID、InvestorRange、投机 hedge、期货 BizType 按各回报实际字段核验。All 允许空或当前 investor；Single 必须精确；Group 无成员证据拒绝。BizType 空仅表示未知。费率自身没有 TradingDay 或生效时刻字段，保留 login_trading_day 和各回报本机时间，effective_time_verified=false；绝不把查询日当历史成交费率生效证明。
+
+AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向、按金额/按手项、相对模式、开/平/平今费率、原生参数代码及 scope/receipt；不存原生账号凭据，不改 ctp_account v2。已知零与不可解析 null 不同；relative/未知参数/缺失金额可被观测而不成为有效风险输入。RateTerms 的纯 Decimal 算术候选为 quantity × (price × multiplier × by_money + by_volume)，不取分、不推断未知为零；只供后续按正确价格基准/方向/offset/有效性校验后的估算使用，目前没有命令/成交消费，禁止把估算作为 settled fee 或自动替换 Core margin/commission。原有 AccountBalance/Instrument 保持不变，当前只读。
+
+使用现有受控 C++ fixture 验证实际查询参数、两种返回结束形式、空 ExchangeID、全体/个人范围、缺失保证金项、RMB 参数及错误 investor 的拒绝；Core 策略检查首条已应用 ctp_rates。双 ABI 批量入口沿用 run-execution-account-validation.sh，新增 trader-rates / trader-rates-wrong-scope。真实柜台新增查询兼容性、费率生效/刷新、相对率转绝对、权威逐笔费、资金反映因果/实际命令安全仍未证。当前不开放任何交易命令；不修改 Data Module、Core 或依赖。

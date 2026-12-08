@@ -451,6 +451,37 @@ mod native {
                         "CTP account observation changed across the Core boundary"
                     );
                     println!("CTP account facts visible in Nautilus");
+                    if env::var("CTP_TEST_RATE_FACTS").as_deref() == Ok("1") {
+                        let rates = state.info.as_ref().and_then(|info| info.get("ctp_rates"))
+                            .context("Missing CTP rate observations in Core")?;
+                        let rows = rates["contracts"].as_array().context("Missing contract rate rows")?;
+                        let row = rows.iter().find(|row| row["instrument_id"] == id.to_string())
+                            .context("Missing requested contract rate")?;
+                        ensure!(
+                            rates["schema_version"] == 1
+                                && rates["login_trading_day"] == raw["trading_day"]
+                                && rates["effective_time_verified"] == false
+                                && row["multiplier"].as_i64().is_some_and(|value| value > 0)
+                                && row["margin"]["received_at_ns"].as_u64().is_some()
+                                && row["commission"]["received_at_ns"].as_u64().is_some(),
+                            "CTP rate observation changed across the Core boundary"
+                        );
+                        if env::var("CTP_FIXTURE_VERIFY_RATE_VALUES").as_deref() == Ok("1") {
+                            ensure!(
+                                row["margin"]["investor_range"] == "single"
+                                    && row["margin"]["exchange_reported"] == false
+                                    && row["margin"]["rate"]["long"]["by_money"] == "0.16"
+                                    && row["margin"]["rate"]["short"]["by_volume"].is_null()
+                                    && row["commission"]["investor_range"] == "all"
+                                    && row["commission"]["exchange_reported"] == true
+                                    && row["commission"]["rate"]["close_today"]["by_money"] == "0.000101"
+                                    && rates["broker_params"]["currency_id"] == "RMB"
+                                    && rates["broker_params"]["margin_price_type"] == "4",
+                                "CTP fixture rate values differ from the native input"
+                            );
+                        }
+                        println!("CTP rate facts visible in Nautilus: {id}");
+                    }
                 }
                 println!("CTP account bootstrap visible in Nautilus");
             }
@@ -723,6 +754,9 @@ mod native {
                 investor_id: setting("CTP_INVESTOR_ID")?,
                 native_account_id: setting("CTP_NATIVE_ACCOUNT_ID")?,
                 connect_timeout: ctp.connect_timeout,
+                rate_instruments: if env::var("CTP_TEST_RATE_FACTS").as_deref() == Ok("1") {
+                    instruments.clone()
+                } else { Vec::new() },
                 settled_trade_fees: read_settled_fees()?,
                 settled_execution_history: read_settled_history()?,
             };
