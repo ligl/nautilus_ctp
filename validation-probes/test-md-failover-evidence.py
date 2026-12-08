@@ -92,6 +92,35 @@ class TestFailoverEvidence(unittest.TestCase):
             probe.verify_md_failover("md-failover-shutdown-connect",
                                      connecting[:-2] + connecting[-1:], SYMBOL)
 
+    def test_soak_requires_exact_generations_and_unique_flow_dirs(self):
+        rows, checkpoints = [], []
+        for i in range(3):
+            index = i % 2
+            rows.extend([md("front attempt", index), md("login confirmed", index)])
+            if i:
+                rows.extend([md("login recovered", index), "CTP socket ctp-md Connected"])
+            rows.extend([ACK, QUOTE, md("session released", index)])
+            if i < 2:
+                rows.extend(["CTP socket ctp-md Disconnected",
+                             md("session lost", index, "action=TryNextFront")])
+            checkpoints.append({"generation": i, "front": index,
+                                "data": ["book", "quote", "raw"],
+                                "forwarded": [(i + 2) // 2, (i + 1) // 2],
+                                "resources": {"threads": 6, "fds": 12, "socket_fds": 1,
+                                              "rss_kib": 1000, "hwm_kib": 1100,
+                                              "md_flow_dirs": [f"nautilus-ctp-md-{i}"]}})
+        rows += ["CTP probe stop signal received", "CTP MD native shutdown confirmed for CTP",
+                 "Event loop stopped"]
+        result = probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
+        self.assertEqual(result["resources"]["threads"]["series"], [6, 6, 6])
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, ["leftover"])
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(rows + [md("front attempt", 0)], SYMBOL, 2, checkpoints, [])
+        checkpoints[2]["resources"]["md_flow_dirs"] = checkpoints[0]["resources"]["md_flow_dirs"]
+        with self.assertRaises(AssertionError):
+            probe.verify_md_soak(rows, SYMBOL, 2, checkpoints, [])
+
     def test_release_must_precede_next_attempt(self):
         lines = self.runtime()
         lines.remove(md("session released", 0))

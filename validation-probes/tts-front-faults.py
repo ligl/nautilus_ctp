@@ -273,6 +273,7 @@ MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-login-timeout", "md-fai
                      "md-failover-all-down-startup", "md-failover-all-down-recover",
                      "md-failover-shutdown-backoff", "md-failover-shutdown-connect")
 MD_SHUTDOWN_CASES = ("md-failover-shutdown-backoff", "md-failover-shutdown-connect")
+MD_SOAK_CASE = "md-failover-soak"
 MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover", *MD_SHUTDOWN_CASES)
 
 
@@ -584,6 +585,217 @@ async def run_md_failover(args):
                 await server.wait_closed()
 
 
+
+def md_soak_resources(pid, flow_root):
+    """Read-only Linux process observations at comparable healthy checkpoints."""
+    proc = Path("/proc") / str(pid)
+    status = dict(line.split(":", 1) for line in (proc / "status").read_text().splitlines()
+                  if ":" in line)
+    fds = []
+    for fd in (proc / "fd").iterdir():
+        try:
+            fds.append(os.readlink(fd))
+        except FileNotFoundError:
+            continue  # a transient fd closed during enumeration
+    return {
+        "threads": int(status["Threads"]),
+        "fds": len(fds),
+        "socket_fds": sum(target.startswith("socket:[") for target in fds),
+        "rss_kib": int(status["VmRSS"].split()[0]),
+        "hwm_kib": int(status["VmHWM"].split()[0]),
+        "md_flow_dirs": sorted(path.name for path in flow_root.glob("nautilus-ctp-md-*")
+                               if path.is_dir()),
+    }
+
+
+def verify_md_soak(lines, symbol, cycles, checkpoints, final_flow_dirs):
+    lines = [ANSI_CSI.sub("", line) for line in lines]
+    expected = []
+    for generation in range(cycles + 1):
+        front = generation % 2
+        expected.extend([("attempt", front), ("confirmed", front)])
+        if generation:
+            expected.append(("recovered", front))
+        expected.append(("released", front))
+        if generation < cycles:
+            expected.append(("lost", front))
+    events = md_lifecycle(lines)
+    assert events == expected, f"Unexpected native lifecycle: {events}"
+    failures = [line for line in lines if "CTP MD session lost for " in line]
+    assert len(failures) == cycles and all("action=TryNextFront" in line for line in failures)
+    acks = sum(f"CTP MD subscription confirmed for {symbol}: true" in line for line in lines)
+    assert acks == cycles + 1, f"Expected one ACK per generation, got {acks}"
+    states = [m.group(1) for line in lines
+              if (m := re.search(r"^CTP socket ctp-md (Connected|Disconnected)", line))]
+    # The initial Connected notification may predate strategy registration.
+    # All post-cut Disconnected/Connected transitions must be observed.
+    if states and states[0] == "Connected":
+        states.pop(0)
+    # Final Disconnected may be delivered after strategy stop.
+    expected_states = ["Disconnected", "Connected"] * cycles
+    assert states in (expected_states, expected_states + ["Disconnected"]), states
+    quote_re = re.compile(rf"^{re.escape(symbol)} bid=.*event_ns=(\d+)")
+    timestamps = [int(m.group(1)) for line in lines if (m := quote_re.search(line))]
+    assert len(timestamps) >= cycles + 1 and timestamps == sorted(timestamps), "Quote watermark/count"
+    assert any("CTP probe stop signal received" in line for line in lines)
+    assert any("CTP MD native shutdown confirmed for " in line for line in lines)
+    assert any("Event loop stopped" in line for line in lines)
+    assert not any("CTP MD session release failed" in line or
+                   "Previous CTP native resources are not confirmed released" in line for line in lines)
+    assert len(checkpoints) == cycles + 1
+    seen_dirs = set()
+    for i, row in enumerate(checkpoints):
+        assert row["generation"] == i and row["front"] == i % 2, row
+        assert row["data"] == ["book", "quote", "raw"], row
+        assert row["forwarded"] == [(i + 2) // 2, (i + 1) // 2], row
+        dirs = row["resources"]["md_flow_dirs"]
+        assert len(dirs) == 1 and dirs[0] not in seen_dirs, f"Overlapping/reused flow directories: {row}"
+        seen_dirs.add(dirs[0])
+    assert not final_flow_dirs, f"Leaked MD flow directories: {final_flow_dirs}"
+    # RSS includes allocator retention, SDK, logger and host cache. Threads/fds
+    # can vary transiently. Preserve every checkpoint; never turn an arbitrary
+    # RSS tolerance into a proof of no native leaks.
+    metrics = {}
+    for key in ("threads", "fds", "socket_fds", "rss_kib", "hwm_kib"):
+        values = [row["resources"][key] for row in checkpoints]
+        metrics[key] = {"first": values[0], "last": values[-1],
+                        "min": min(values), "max": max(values), "series": values}
+    return {"lifecycle": events, "subscription_acks": acks, "quote_count": len(timestamps),
+            "cycles": cycles, "native_shutdown_confirmed": True,
+            "resources": metrics, "checkpoints": checkpoints,
+            "resource_verdict": "MEASURED_REVIEW_REQUIRED"}
+
+
+async def run_md_soak(args):
+    """Alternate two relay routes in one read-only LiveNode; never merge streams."""
+    env, front = config(args.environment)
+    market_mode = env.get("CTP_TEST_MARKET_DATA_MODE", "live")
+    for key in list(env):
+        if key.startswith("CTP_TEST_") or key in ("CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS"):
+            env.pop(key)
+    symbol = args.instrument
+    # A dedicated temporary root makes flow-directory evidence attributable
+    # to this child, including directories retained by unconfirmed cleanup.
+    flow_root = args.log.with_suffix(args.log.suffix + ".flow")
+    flow_root.mkdir(exist_ok=False)
+    env.update(CTP_INSTRUMENT=symbol, CTP_TRADER_FRONT=front["trader_front"],
+               CTP_TEST_MARKET_DATA_MODE=market_mode, CTP_TEST_RAW="1",
+               CTP_TEST_BOOK_DEPTH="1", CTP_TEST_STOP_SIGNAL="1",
+               CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
+               TMPDIR=str(flow_root.resolve()), NAUTILUS_LOG="stdout=Info;is_colored=false")
+    relays = [FrontRelay(front["md_front"]), FrontRelay(args.backup_md_front or front["md_front"])]
+    servers, lines, checkpoints = [], [], []
+    child = None
+    started = time.monotonic()
+    generation = 0
+    confirmed = 0
+    recovered = 0
+    acks = 0
+    data_seen = set()
+    stop_sent = False
+    waiting_for_release = False
+    last_release = None
+    try:
+        for relay in relays:
+            servers.append(await asyncio.start_server(relay.serve, "127.0.0.1", 0))
+        env["CTP_MD_FRONT"] = ",".join(f"tcp://127.0.0.1:{s.sockets[0].getsockname()[1]}"
+                                       for s in servers)
+        with args.log.open("x", encoding="utf-8") as record:
+            child = await asyncio.create_subprocess_exec(
+                args.binary, env=env, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            async with asyncio.timeout(args.observe_secs + 20):
+                async for raw in child.stdout:
+                    line = raw.decode(errors="replace")
+                    record.write(line)
+                    record.flush()
+                    lines.append(line)
+                    if stop_sent:
+                        continue
+                    for event, index in md_lifecycle([line]):
+                        if event == "released" and waiting_for_release:
+                            assert index == (generation - 1) % 2
+                            # Re-enable the old route only after its native
+                            # release, never while its SDK may auto-reconnect.
+                            relays[index].mode = "forward"
+                            waiting_for_release = False
+                            last_release = time.monotonic()
+                        elif event == "confirmed":
+                            assert index == generation % 2
+                            confirmed += 1
+                        elif event == "recovered":
+                            assert index == generation % 2
+                            recovered += 1
+                        elif event in ("failed", "release_failed"):
+                            raise AssertionError(f"Unexpected soak failure: {line}")
+                    if f"CTP MD subscription confirmed for {symbol}: true" in line:
+                        acks += 1
+                    # The dispatcher is drained before a new session opens;
+                    # count only output observed after login and native ACK.
+                    if confirmed != generation + 1 or recovered != generation or acks != generation + 1:
+                        continue
+                    for prefix, kind in ((f"{symbol} bid=", "quote"), (f"CTP raw {symbol} ", "raw"),
+                                         (f"CTP book {symbol} ", "book")):
+                        if line.startswith(prefix):
+                            data_seen.add(kind)
+                    if data_seen != {"quote", "raw", "book"}:
+                        continue
+                    forwarded = [relay.forwarded for relay in relays]
+                    assert forwarded == [(generation + 2) // 2, (generation + 1) // 2], forwarded
+                    assert not waiting_for_release
+                    resources = md_soak_resources(child.pid, flow_root)
+                    row = {"generation": generation, "front": generation % 2,
+                           "elapsed_seconds": round(time.monotonic() - started, 3),
+                           "since_previous_release_seconds": None if last_release is None else
+                               round(time.monotonic() - last_release, 3),
+                           "forwarded": forwarded, "data": sorted(data_seen), "resources": resources}
+                    checkpoints.append(row)
+                    record.write("PROBE checkpoint " + json.dumps(row) + "\n")
+                    record.flush()
+                    print("MD_SOAK " + json.dumps(row), flush=True)
+                    if generation == args.cycles:
+                        child.send_signal(signal.SIGUSR1)
+                        stop_sent = True
+                        continue
+                    relays[generation % 2].cut()
+                    waiting_for_release = True
+                    generation += 1
+                    data_seen.clear()
+                    record.write(f"PROBE cut generation={generation - 1}\n")
+                    record.flush()
+                code = await child.wait()
+        assert code == 0 and stop_sent, f"Soak did not complete: child_exit={code}, generation={generation}"
+        final_dirs = sorted(p.name for p in flow_root.glob("nautilus-ctp-md-*") if p.is_dir())
+        result = verify_md_soak(lines, symbol, args.cycles, checkpoints, final_dirs)
+        def digest(path):
+            with Path(path).open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+        result.update(case=MD_SOAK_CASE, environment=args.environment, instrument=symbol,
+                      head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                      binary_sha256=digest(args.binary), md_library_sha256=digest(env["CTP_MD_LIBRARY"]),
+                      log_sha256=digest(args.log), distinct_upstreams=relays[0].peer != relays[1].peer,
+                      connections=[r.connections for r in relays], forwarded=[r.forwarded for r in relays],
+                      child_exit=code, elapsed_seconds=round(time.monotonic() - started, 3),
+                      final_md_flow_dirs=final_dirs)
+        with args.log.with_suffix(args.log.suffix + ".json").open("x") as output:
+            json.dump(result, output, indent=2)
+        print(f"{MD_SOAK_CASE}: lifecycle passed; resource review required: {result['resources']}")
+    finally:
+        if child is not None and child.returncode is None:
+            child.terminate()
+            try:
+                await asyncio.wait_for(child.wait(), timeout=5)
+            except TimeoutError:
+                child.kill()
+                await child.wait()
+        for relay in relays:
+            relay.cut()
+        for server in servers:
+            server.close()
+            await server.wait_closed()
+
+
 def compile_trader_fixture(headers, directory):
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
     source = Path(__file__).with_name("ctp-session-fixture.cpp")
@@ -841,7 +1053,7 @@ if __name__ == "__main__":
     parser.add_argument("fault", choices=[
         "md", "trader", "md-timeout", "md-subscription-timeout", "trader-timeout",
         "trader-query-timeout", "trader-query-disconnect", *TRADER_FIXTURES, "shutdown-loop",
-        *MD_FAILOVER_CASES,
+        *MD_FAILOVER_CASES, MD_SOAK_CASE,
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
@@ -852,7 +1064,13 @@ if __name__ == "__main__":
     parser.add_argument("--instrument", default="rb2701.SHFE", help="Instrument for MD failover acceptance")
     parser.add_argument("--observe-secs", type=int, default=65, help="Node observation window for MD failover")
     parser.add_argument("--backup-md-front", help="Optional distinct MD endpoint of the same logical service")
+    parser.add_argument("--cycles", type=int, default=12, help="Number of cuts in the native MD soak")
     options = parser.parse_args()
+    if options.fault == MD_SOAK_CASE:
+        if options.cycles < 2 or options.observe_secs < 35 or options.peer_instrument:
+            parser.error("MD soak requires >=2 cycles, >=35 seconds and one instrument")
+        asyncio.run(run_md_soak(options))
+        raise SystemExit(0)
     if options.fault in MD_FAILOVER_CASES:
         if options.observe_secs < 35:
             parser.error("MD failover requires at least 35 observation seconds")

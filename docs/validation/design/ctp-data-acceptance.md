@@ -147,3 +147,17 @@ Shutdown 修正：MD worker 取消等待 bootstrap 后，NativeFront Drop 启动
 - md-failover-shutdown-backoff：进入 reconnect backoff 的日志触发 SIGUSR1，经测试例程 LiveNodeHandle.stop 正常关闭，不开始备用尝试。
 - md-failover-shutdown-connect：主路失效，备用 relay 接受 TCP 但不返回协议响应，accept 事件触发 SIGUSR1；不得等待完整登录 deadline，不得继续连接其他前置或发布恢复状态；必须观察 task join 后 native shutdown confirmed、正常退出。信号只在示例显式启用，不修改 Adapter 信号处理。
 - 以上为单次生命周期测试，不证明长时间多次 Native 释放无资源增长；仍需重复切换与真实投影恢复。SimNow 保持 BLOCKED，未改柜台配置。
+
+
+### Native Session Soak（2026-12-08）
+
+用户报告 `dfc3c38`：Python 8 项通过；OpenCTP backoff Shutdown PASS（3.071s、备用 TCP=0）；connect Shutdown PASS（4.09s、备用 TCP=1、forwarded=0）；两者 native_shutdown_confirmed=true，child_exit=0。Rust 全套执行数量未由所贴末尾摘要独立核实。
+
+新增同一 LiveNode 反复故障切换的 Linux probe：`md-failover-soak`，默认 12 次切断（13 个 MD Session），使用实际 login/recovered/ACK 和 raw/quote/depth 消费证据触发下一次切断。旧路只在 native release 确认后恢复可用，新一代必须严格 A/B 交替；检查完整 lifecycle、逻辑 socket 状态、ACK、Quote 水位、独立 relay 转发计数及正常 Shutdown。在每代健康检查点记录 /proc/PID/status Threads/VmRSS/VmHWM 和 /proc/PID/fd 数量、socket fd、独立 TMPDIR 中 MD flow dirs；每代恰有一个不同目录，正常退出后不得留有 MD flow dir。采样非原子且可能与 SDK 线程清理交错，RSS 包含 allocator/日志/Core 等，不以任意阈值判断泄漏；线程/FD/RSS 趋势需审查。仅真实 SDK 双 relay 路径、单合约，不证明旧 SPI 回调逐条隔离或真实双柜台冗余。TTS 稀疏行情可能无法完成指定代数，应保存证据而非放宽断言。无生产代码改动。
+
+```bash
+cargo build --locked --example node_data_tester --no-default-features --features openctp
+python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failover-tts-soak.log --environment tts --cycles 12 --observe-secs 600
+```
+
+待本地执行。短次通过后再提高代数；不将测试进程正常退出等价于所有资源无泄漏。MD-only instrument bootstrap 解耦及 Native 完整投影恢复仍开放。
