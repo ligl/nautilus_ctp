@@ -22,6 +22,13 @@ pub(crate) fn front_backoff() -> anyhow::Result<ExponentialBackoff> {
     )
 }
 
+/// Clear accumulated MD reconnect pacing only after a stable logged-in session.
+pub(crate) fn reset_md_backoff_after_session(backoff: &mut ExponentialBackoff, uptime: Duration) {
+    if uptime >= Duration::from_secs(30) {
+        backoff.reset();
+    }
+}
+
 /// Cursor over the immutable, validated front list. Never reprioritizes a
 /// healthy active front. A complete failed sweep returns to its start.
 pub(crate) struct FrontSelection {
@@ -111,5 +118,36 @@ impl FrontStatus {
 impl Drop for FrontStatus {
     fn drop(&mut self) {
         self.update(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md_backoff_reset_requires_full_stability_interval() {
+        let mut backoff = front_backoff().unwrap();
+        for base in [1, 2, 4, 8, 16] {
+            assert_eq!(backoff.current_delay(), Duration::from_secs(base));
+            let delay = backoff.next_duration();
+            assert!((Duration::from_secs(base)..=Duration::from_millis(base * 1000 + 250)).contains(&delay));
+        }
+        assert_eq!(backoff.current_delay(), Duration::from_secs(30));
+        reset_md_backoff_after_session(&mut backoff, Duration::from_secs(30) - Duration::from_nanos(1));
+        assert_eq!(backoff.current_delay(), Duration::from_secs(30));
+        assert!((Duration::from_millis(29_750)..=Duration::from_secs(30)).contains(&backoff.next_duration()));
+
+        reset_md_backoff_after_session(&mut backoff, Duration::from_secs(30));
+        assert_eq!(backoff.current_delay(), Duration::from_secs(1));
+        assert!((Duration::from_secs(1)..=Duration::from_millis(1250)).contains(&backoff.next_duration()));
+        assert_eq!(backoff.current_delay(), Duration::from_secs(2));
+
+        reset_md_backoff_after_session(&mut backoff, Duration::ZERO);
+        assert_eq!(backoff.current_delay(), Duration::from_secs(2));
+        let _ = backoff.next_duration();
+        assert_eq!(backoff.current_delay(), Duration::from_secs(4));
+        reset_md_backoff_after_session(&mut backoff, Duration::from_secs(31));
+        assert_eq!(backoff.current_delay(), Duration::from_secs(1));
     }
 }

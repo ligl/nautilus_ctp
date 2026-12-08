@@ -62,7 +62,7 @@ use crate::{
     calendar::ExchangeCalendar,
     common::enums::CtpExchange,
     common::parse::sdk_decimal,
-    common::reconnect::{FrontSelection, FrontStatus, front_backoff},
+    common::reconnect::{FrontSelection, FrontStatus, front_backoff, reset_md_backoff_after_session},
     config::{CtpDataClientConfig, CtpMarketDataMode},
     ctp_api::{
         MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot,
@@ -996,9 +996,7 @@ async fn run_md(
         log::warn!("CTP MD session lost for {client_id}: front_index={} uptime_ms={uptime_ms} action={action:?}: {error:#}", fronts.index());
         // At least one maximum-backoff interval without a detected session
         // failure is required before clearing accumulated reconnect pacing.
-        if session_uptime >= Duration::from_secs(30) {
-            backoff.reset();
-        }
+        reset_md_backoff_after_session(&mut backoff, session_uptime);
         if action == MdRecoveryAction::TryNextFront {
             fronts.advance();
         }
