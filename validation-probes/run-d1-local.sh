@@ -17,6 +17,8 @@ mkdir -p "$root/target/validation" || exit 1
 out="$(mktemp -d "$root/target/validation/d1-local.XXXXXX")" || exit 1
 # Use one explicit target directory; independent SDK builds remain separate.
 export CARGO_TARGET_DIR="$root/target"
+# Default to quiet diagnostics; an explicit caller setting takes precedence.
+export NAUTILUS_LOG="${NAUTILUS_LOG:-stdout=Warn}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 cargo_flags=(--locked)
 if [[ "${D1_OFFLINE:-0}" == 1 ]]; then cargo_flags+=(--offline); fi
@@ -32,6 +34,7 @@ skipped=0
     cargo -V
     uname -sm
     printf 'CARGO_TARGET_DIR=%s\nCARGO_BUILD_JOBS=%s\n' "$CARGO_TARGET_DIR" "$CARGO_BUILD_JOBS"
+    printf 'NAUTILUS_LOG=%s\n' "$NAUTILUS_LOG"
     printf 'Cargo flags: %s\n' "${cargo_flags[*]}"
 } > "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
