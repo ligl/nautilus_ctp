@@ -41,6 +41,11 @@ public:
     void RegisterFront(char* address) override {
         const char* silent = std::getenv("CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT");
         suppress_login_ = silent != nullptr && std::strcmp(address, silent) == 0;
+        const char* cut = std::getenv("CTP_FIXTURE_MD_CUT_FILE");
+        if (cut) {
+            recovery_file_ = cut;
+            recovery_primary_ = std::strcmp(address, "tcp://127.0.0.1:1") == 0;
+        }
     }
     void RegisterNameServer(char*) override {}
     void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
@@ -50,7 +55,13 @@ public:
         spi_->OnFrontConnected();
         worker_ = std::jthread([this](std::stop_token stop) {
             int updates = 0;
+            int step = 0;
             while (!stop.stop_requested()) {
+                if (!recovery_file_.empty() && recovery_primary_ && step == 3
+                    && std::filesystem::exists(recovery_file_)) {
+                    spi_->OnFrontDisconnected(0x1001);
+                    return;
+                }
                 {
                     std::lock_guard lock(subscription_);
                     for (const auto& instrument : instruments_) {
@@ -59,11 +70,25 @@ public:
                         std::strcpy(quote.ExchangeID, "SHFE");
                         std::strcpy(quote.TradingDay, "20261201");
                         std::strcpy(quote.ActionDay, "20261130");
-                        std::strcpy(quote.UpdateTime, "21:01:00");
-                        quote.UpdateMillisec = updates++ % 1000;
+                        if (!recovery_file_.empty()) {
+                            constexpr int primary_volumes[] = {100, 105, 110};
+                            constexpr int backup_volumes[] = {108, 130, 133, 138, 138};
+                            constexpr const char* primary_times[] = {"21:01:00", "21:01:01", "21:01:02"};
+                            constexpr const char* backup_times[] = {"21:01:01", "21:01:03", "21:01:04", "21:01:05", "21:01:05"};
+                            const int count = recovery_primary_ ? 3 : 5;
+                            if (step >= count) continue;
+                            quote.Volume = recovery_primary_ ? primary_volumes[step] : backup_volumes[step];
+                            std::strcpy(quote.UpdateTime, recovery_primary_ ? primary_times[step] : backup_times[step]);
+                            quote.LastPrice = 3100;
+                            quote.Turnover = quote.Volume * 31000.0;
+                            ++step;
+                        } else {
+                            std::strcpy(quote.UpdateTime, "21:01:00");
+                            quote.UpdateMillisec = updates++ % 1000;
+                        }
                         quote.BidPrice1 = 3100;
                         quote.AskPrice1 = 3101;
-                        quote.BidVolume1 = 2;
+                        quote.BidVolume1 = recovery_file_.empty() ? 2 : quote.Volume;
                         quote.AskVolume1 = 3;
                         spi_->OnRtnDepthMarketData(&quote);
                     }
@@ -118,6 +143,8 @@ public:
 
 private:
     bool suppress_login_ = false;
+    bool recovery_primary_ = false;
+    std::string recovery_file_;
     CThostFtdcMdSpi* spi_ = nullptr;
     std::mutex subscription_;
     std::set<std::string> instruments_;

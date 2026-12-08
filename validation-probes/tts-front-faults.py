@@ -110,7 +110,7 @@ def clean_environment():
         "CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
         "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_FIXTURE_SETTLED_TRADE",
         "CTP_FIXTURE_RECOVERY_FAULT", "CTP_FIXTURE_RECOVERY_FAULT_FILE",
-        "CTP_FIXTURE_LOGIN_DAY", "CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT",
+        "CTP_FIXTURE_LOGIN_DAY", "CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT", "CTP_FIXTURE_MD_CUT_FILE",
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
         "CTP_TEST_BAR_PERIODS", "CTP_TEST_MARKET_DATA_MODE", "CTP_TEST_STOP_SIGNAL",
@@ -283,6 +283,7 @@ MD_FAILOVER_CASES = ("md-failover-startup", *MD_TIMEOUT_CASES, "md-failover-runt
 MD_SHUTDOWN_CASES = ("md-failover-shutdown-backoff", "md-failover-shutdown-connect")
 MD_SOAK_CASE = "md-failover-soak"
 MD_LOGIN_FIXTURE_CASE = "md-login-timeout-fixture"
+MD_PROJECTION_FIXTURE_CASE = "md-projection-recovery-fixture"
 MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover", *MD_SHUTDOWN_CASES)
 
 
@@ -959,6 +960,33 @@ def verify_md_login_fixture(lines, symbol):
     return result
 
 
+def verify_md_projection_fixture(lines, symbol):
+    lines = [ANSI_CSI.sub("", line) for line in lines]
+    result = verify_md_failover("md-failover-runtime", lines, symbol)
+    assert result["lifecycle"] == [
+        ("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
+        ("attempt", 1), ("confirmed", 1), ("recovered", 1), ("released", 1),
+    ], result
+    assert result["subscription_acks"] == 2, result
+    raw = [int(m.group(1)) for line in lines if
+           (m := re.match(rf"^CTP raw {re.escape(symbol)} volume=(\d+) ", line))]
+    assert raw == [100, 105, 110, 108, 130, 133, 138, 138], raw
+    trades = [(m.group(1), float(m.group(2)), int(m.group(3))) for line in lines if
+              (m := re.match(rf"^CTP trade {re.escape(symbol)} trade_id=(\S+) price=\S+ size=(\S+) event_ns=(\d+)", line))]
+    assert [size for _, size, _ in trades] == [5, 5, 3, 5], trades
+    assert len({trade_id for trade_id, _, _ in trades}) == 4, trades
+    base = int(datetime.fromisoformat("2026-11-30T21:01:00+08:00").timestamp()) * 10**9
+    assert [at for _, _, at in trades] == [base + second * 10**9 for second in (1, 2, 4, 5)], trades
+    for prefix in (f"{symbol} bid=", f"CTP book {symbol} "):
+        stamps = [int(m.group(1)) for line in lines if line.startswith(prefix)
+                  and (m := re.search(r"event_ns=(\d+)", line))]
+        assert stamps == [base + second * 10**9 for second in (0, 1, 2, 3, 4, 5)], (prefix, stamps)
+    assert sum(line.strip() == "PROBE fixture_primary_cut" for line in lines) == 1
+    assert any("CTP MD native shutdown confirmed for " in line for line in lines)
+    assert any("Event loop stopped" in line for line in lines)
+    return dict(result, raw_volumes=raw, trade_sizes=[size for _, size, _ in trades])
+
+
 def run_md_login_fixture(args):
     # No real credentials, online Trader bootstrap or upstream network.
     env = clean_environment()
@@ -986,18 +1014,52 @@ def run_md_login_fixture(args):
                    CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:1")
         env.pop("CTP_TRADER_LIBRARY", None)
         env.pop("CTP_TRADER_FRONT", None)
+        projection = args.fault == MD_PROJECTION_FIXTURE_CASE
+        cut = directory / "cut-primary"
+        if projection:
+            env.pop("CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT")
+            env.update(CTP_FIXTURE_MD_CUT_FILE=str(cut), CTP_TEST_TRADE="1")
         with args.log.open("x", encoding="utf-8") as record:
-            child = subprocess.run([args.binary], env=env, stdout=record,
-                                   stderr=subprocess.STDOUT, timeout=60)
-        assert child.returncode == 0, f"Fixture node exited {child.returncode}"
+            if projection:
+                code = asyncio.run(run_projection_fixture_child(args.binary, env, record, cut))
+            else:
+                code = subprocess.run([args.binary], env=env, stdout=record,
+                                      stderr=subprocess.STDOUT, timeout=60).returncode
+        assert code == 0, f"Fixture node exited {code}"
         lines = args.log.read_text().splitlines()
-        result = verify_md_login_fixture(lines, "rb2701.SHFE")
-        result.update(case=MD_LOGIN_FIXTURE_CASE, child_exit=child.returncode,
+        verify = verify_md_projection_fixture if projection else verify_md_login_fixture
+        result = verify(lines, "rb2701.SHFE")
+        result.update(case=args.fault, child_exit=code,
                       head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                       binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest(),
                       fixture_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),
                       log_sha256=hashlib.sha256(args.log.read_bytes()).hexdigest())
-        print(f"{MD_LOGIN_FIXTURE_CASE}: passed, {result}")
+        print(f"{args.fault}: passed, {result}")
+
+
+async def run_projection_fixture_child(binary, env, record, cut):
+    # Inject only after the Strategy has received the primary's second trade.
+    # This avoids invalidating callbacks still queued inside the native worker.
+    child = await asyncio.create_subprocess_exec(
+        binary, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    trade_count = 0
+    try:
+        async with asyncio.timeout(60):
+            async for data in child.stdout:
+                line = data.decode(errors="replace")
+                record.write(line)
+                record.flush()
+                if line.startswith("CTP trade rb2701.SHFE "):
+                    trade_count += 1
+                    if trade_count == 2:
+                        record.write("PROBE fixture_primary_cut\n")
+                        record.flush()
+                        cut.touch()
+            return await child.wait()
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
 
 
 def overnight_history(instrument, account, with_fee):
@@ -1244,7 +1306,7 @@ if __name__ == "__main__":
     parser.add_argument("fault", choices=[
         "md", "trader", "md-timeout", "md-subscription-timeout", "trader-timeout",
         "trader-query-timeout", "trader-query-disconnect", *TRADER_FIXTURES, "shutdown-loop",
-        *MD_FAILOVER_CASES, MD_SOAK_CASE, MD_LOGIN_FIXTURE_CASE,
+        *MD_FAILOVER_CASES, MD_SOAK_CASE, MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE,
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
@@ -1266,7 +1328,7 @@ if __name__ == "__main__":
             parser.error("--instrument-capture requires an MD failover/soak case")
         if not options.instrument_capture.is_file():
             parser.error("--instrument-capture must be an existing JSONL file")
-    if options.fault == MD_LOGIN_FIXTURE_CASE:
+    if options.fault in (MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE):
         if options.headers is None or options.peer_instrument or options.backup_md_front:
             parser.error("MD login fixture requires matching --headers and no peer or backup endpoint")
         run_md_login_fixture(options)
