@@ -14,7 +14,7 @@ pub(crate) use native::{NativeFrontSlot, NativeReleaseError};
 pub(crate) use trader::{
     AccountSnapshot, ExecutionCoverage, InstrumentDefinition, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
     OrderState, PositionBucket, PositionSide as CtpPositionSide, TraderHealth, TraderSession,
-    query_instruments,
+    discover_instruments, query_instruments,
 };
 #[cfg(test)]
 pub(crate) use trader::{PositionSnapshot, TradeSnapshot};

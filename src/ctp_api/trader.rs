@@ -43,6 +43,8 @@ pub(crate) use snapshot::{
 
 const AUTHENTICATE_ID: i32 = 1;
 const LOGIN_ID: i32 = 2;
+const DISCOVERY_QUEUE_CAPACITY: usize = 4096;
+const MAX_DISCOVERED_FUTURES: usize = 16_384;
 pub(crate) struct AccountSnapshot {
     pub currency_id: String,
     pub balance: Option<Decimal>,
@@ -256,6 +258,7 @@ impl TraderHealth {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TraderSessionPurpose {
     InstrumentQuery,
+    InstrumentDiscovery,
     Execution,
     #[cfg(test)]
     InstrumentDiscoveryProbe,
@@ -298,6 +301,7 @@ impl TraderSession {
             .tempdir()?;
         let path = sdk_path(&front.library)?;
         let capacity = match purpose {
+            TraderSessionPurpose::InstrumentDiscovery => DISCOVERY_QUEUE_CAPACITY,
             #[cfg(test)]
             TraderSessionPurpose::InstrumentDiscoveryProbe => 65_536,
             _ => 128,
@@ -309,6 +313,7 @@ impl TraderSession {
         let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
             private_update: Arc::clone(&private_update),
+            discovery: purpose == TraderSessionPurpose::InstrumentDiscovery,
         });
         let lease = slot.acquire()?;
         let api = std::panic::catch_unwind(|| {
@@ -722,6 +727,47 @@ pub(crate) async fn query_instruments(
         Ok(definitions)
     }
     .await;
+    session.close().await?;
+    result
+}
+
+/// Load the domestic futures universe in one read-only native request.
+pub(crate) async fn discover_instruments(
+    config: &CtpTraderConfig,
+    timeout: Duration,
+    slot: &NativeFrontSlot,
+) -> Result<Vec<InstrumentDefinition>> {
+    let mut session = TraderSession::connect_for(
+        config, timeout, slot, TraderSessionPurpose::InstrumentDiscovery,
+    ).await?;
+    let result = time::timeout(timeout, async {
+        let mut request = CThostFtdcQryInstrumentField::default();
+        let guard = QueryGuard::new(&session.session_valid);
+        let api: &TraderApi = &session.api;
+        let id = session.queries.send(&mut session.events, "instrument discovery",
+            |id| api.req_qry_instrument(&mut request, id)).await?;
+        let mut rows = Vec::new();
+        loop {
+            if let Event::Instrument(response, row) = session.next(id).await?
+                && response.request_id == id
+            {
+                response.check("instrument discovery")?;
+                if let Some(row) = row.transpose()? {
+                    ensure!(rows.len() < MAX_DISCOVERED_FUTURES,
+                        "CTP instrument discovery exceeds supported capacity");
+                    rows.push(row);
+                } else {
+                    ensure!(response.last, "CTP instrument discovery returned a nonterminal null row");
+                }
+                if response.last {
+                    break;
+                }
+            }
+        }
+        guard.complete()?;
+        ensure!(!rows.is_empty(), "CTP instrument discovery returned no supported futures");
+        Ok(rows)
+    }).await.context("CTP instrument discovery timed out").and_then(|result| result);
     session.close().await?;
     result
 }

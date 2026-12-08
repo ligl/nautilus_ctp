@@ -77,3 +77,10 @@ I3：两套锁定 SDK QryInstrumentField 均支持 ExchangeID、InstrumentID、E
 无过滤 ReqQryInstrument 终止成功，28,904 条：六所已识别 27,464（普通期货 880、期权 26,584），未知 ExchangeID 1,440（原回调先解析交易所，无法确定类别）；已识别 ID 重复 0。首条 394ms，末条 23,915ms，消费观测积压峰值下界50。SHFE 过滤 6,326 条（期货238、期权6,088），未知/范围外/重复均0，末条6,884ms，峰值下界27。数量一致不等于完整字段一致。两次测试都成功，尚不证明生产128队列可靠，也不证明所有880期货能转换。
 
 第二轮研究：未知交易所错误保留原始 ExchangeID/InstrumentID/ProductID/ProductClass，不改变精确查询拒绝未知交易所的契约；测试按原始交易所和类别汇总、采样，使用现有 checked_batch 逐条验证所有受支持期货，并输出按交易所的期货定义指纹（同一 Rust 构建内比较，非加密哈希）。继续保持生产 load_all 未实现。优先选择六个明确交易所过滤查询或单次全量查询并严格分类，需要依据未知交易所语义、字段转换结果及完整性判断；不可静默跳过未知普通期货。生产专用回包机制应避免为大量不支持期权分配完整 Event，不放大普通 Trader 队列；测试数据不足以直接确定容量及 deadline。
+
+
+### I3 第二轮实测及正式实现候选（2026-12-08）
+
+fe0eec3 TTS 全量28,904：六所880期货全部通过转换、26,584期权；其余1,440为SSE/SZSE期权1,424、五个证券市场股票15、TTS/TEST期货1。SHFE独立238期货，指纹451fe3096237196f与全量一致；全量21.608s，SHFE4.023s，队列观测峰值下界76/37。不是远端全集证明。
+
+正式 load_all 使用一次无字段 ReqQryInstrument，范围是六家已支持国内期货交易所 ProductClass Futures；明确非本范围的非空 ASCII 字母数字 ExchangeID 排除，不特判 TTS，空/非法 ExchangeID 保留并验证；国内已知非支持类别2/3/4/5/6/7/I排除，国内未知类别保留并在转换时失败。Native discovery 独立 purpose，回调先按范围过滤，保留所有错误与终止响应；既有 overflow fail-closed。普通精确查询与 Execution 仍用128队列；全量专用4096队列（安全裕量，不是实测最大），16,384期货总数上限，超过拒绝。使用调用方 timeout（全量建议60s以上），不隐式改变配置。成功要求终止、有效 generation、非空、ID唯一、全部转换、Release确认；原子替换整个 Store 并 set_initialized，旧合约不会留存。失败/取消保留先前 Store，initialized 表示曾完成全量快照而非持续实时同步。非空 filters 仍明确拒绝，按 ID 查找不变，DataClient 不隐式全量加载；尚待 fixture及实际 TTS验收，SimNow在线保留BLOCKED。

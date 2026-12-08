@@ -7,6 +7,7 @@ async fn funds_and_investor_rows_require_the_explicit_native_binding() {
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::new(AtomicBool::new(false)),
+        discovery: false,
     };
     let login = TraderLogin {
         broker_id: "9999".into(),
@@ -120,6 +121,7 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::new(AtomicBool::new(false)),
+        discovery: false,
     };
     let config = CtpTraderConfig {
         front: CtpFrontConfig {
@@ -339,6 +341,7 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     let mut callbacks = Callbacks {
         events: sink,
         private_update: Arc::clone(&private_update),
+        discovery: false,
     };
     let mut raw = CThostFtdcOrderField {
         OrderSubmitStatus: THOST_FTDC_OSS_Accepted as i8,
@@ -551,4 +554,41 @@ async fn instrument_discovery_native_probe() -> Result<()> {
     let summary = result?;
     println!("INSTRUMENT_DISCOVERY {summary}");
     Ok(())
+}
+
+
+#[tokio::test]
+async fn discovery_filters_payloads_but_preserves_error_and_terminal() {
+    let (sink, mut events) = callback_queue(4);
+    let mut callbacks = Callbacks {
+        events: sink,
+        private_update: Arc::new(AtomicBool::new(false)),
+        discovery: true,
+    };
+    let mut row = CThostFtdcInstrumentField::default();
+    put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
+    row.ProductClass = b'2' as i8;
+    for _ in 0..10_000 {
+        callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
+    }
+    assert_eq!(events.queued(), 0);
+    put(&mut row.ExchangeID, "TTS", "ExchangeID").unwrap();
+    row.ProductClass = b'1' as i8;
+    callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
+    assert_eq!(events.queued(), 0);
+    callbacks.on_rsp_qry_instrument(Some(&row), None, 3, true);
+    assert!(matches!(events.next().await.unwrap(),
+        Event::Instrument(response, None) if response.last && response.request_id == 3));
+    let mut info = CThostFtdcRspInfoField::default();
+    info.ErrorID = 42;
+    callbacks.on_rsp_qry_instrument(Some(&row), Some(&info), 3, false);
+    assert!(matches!(events.next().await.unwrap(),
+        Event::Instrument(response, None) if response.error_id == 42 && !response.last));
+    row.ExchangeID.fill(0);
+    callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
+    assert!(matches!(events.next().await.unwrap(), Event::Instrument(_, Some(Err(_)))));
+    put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
+    row.ProductClass = b'?' as i8;
+    callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
+    assert!(matches!(events.next().await.unwrap(), Event::Instrument(_, Some(Ok(row))) if row.product_class == b'?' as i8));
 }

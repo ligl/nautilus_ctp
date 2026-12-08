@@ -9,7 +9,7 @@ use nautilus_common::{
 };
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    identifiers::InstrumentId,
+    identifiers::{InstrumentId, Symbol},
     instruments::{FuturesContract, InstrumentAny},
     types::{Currency, Quantity},
 };
@@ -18,7 +18,7 @@ use rust_decimal::Decimal;
 use crate::{
     common::{enums::CtpExchange, parse::{CtpInstrument, parse_future}},
     config::CtpTraderConfig,
-    ctp_api::{InstrumentDefinition, NativeFrontSlot, query_instruments},
+    ctp_api::{InstrumentDefinition, NativeFrontSlot, discover_instruments, query_instruments},
 };
 
 /// Loads supported futures definitions through a temporary, read-only Trader
@@ -35,7 +35,8 @@ pub struct CtpInstrumentProvider {
 
 impl CtpInstrumentProvider {
     /// Construct a provider without loading a library or connecting to a front.
-    /// Each configured ID is queried using the same temporary query session.
+    /// Timeout applies to login and each query, including full discovery.
+    /// Full discovery can require tens of seconds; choose a suitable timeout.
     pub fn new(
         query: CtpTraderConfig,
         timeout: Duration,
@@ -101,6 +102,19 @@ pub(crate) fn checked_batch(
     }).collect()
 }
 
+fn complete_discovery(rows: Vec<InstrumentDefinition>, timestamp: UnixNanos) -> Result<InstrumentStore> {
+    ensure!(!rows.is_empty(), "CTP instrument discovery returned no supported futures");
+    let ids: Vec<_> = rows.iter().map(|row| {
+        Ok(InstrumentId::new(Symbol::new_checked(row.instrument_id.as_str())?, row.exchange.into()))
+    }).collect::<Result<_>>()?;
+    validate_ids(&ids)?;
+    let instruments = checked_batch(&ids, rows, timestamp)?;
+    let mut store = InstrumentStore::new();
+    store.add_bulk(instruments);
+    store.set_initialized();
+    Ok(store)
+}
+
 #[async_trait(?Send)]
 impl InstrumentProvider for CtpInstrumentProvider {
     fn store(&self) -> &InstrumentStore {
@@ -113,8 +127,13 @@ impl InstrumentProvider for CtpInstrumentProvider {
 
     async fn load_all(&mut self, filters: Option<&HashMap<String, String>>) -> Result<()> {
         reject_filters(filters)?;
-        // Do not pretend a configured subset is the entire venue universe.
-        anyhow::bail!("CTP full instrument discovery is not implemented")
+        self.wait_idle().await?;
+        let rows = discover_instruments(&self.query, self.timeout, &self.slot).await?;
+        let timestamp = self.clock.try_borrow().context("CTP provider clock unavailable")?.timestamp_ns();
+        // Successful discovery replaces the previous complete snapshot.
+        // Failure or cancellation never mutates the previous Store.
+        self.store = complete_discovery(rows, timestamp)?;
+        Ok(())
     }
 
     async fn load_ids(&mut self, ids: &[InstrumentId],
@@ -243,6 +262,18 @@ mod tests {
         assert_eq!(provider.store().count(), 2);
     }
 
+    #[test]
+    fn full_discovery_requires_nonempty_unique_valid_futures() {
+        let store = complete_discovery(vec![row("rb2701"), row("hc2701")], 10.into()).unwrap();
+        assert!(store.is_initialized());
+        assert_eq!(store.count(), 2);
+        assert!(complete_discovery(vec![], 10.into()).is_err());
+        assert!(complete_discovery(vec![row("rb2701"), row("rb2701")], 10.into()).is_err());
+        let mut invalid = row("hc2701");
+        invalid.product_class = b'?' as i8;
+        assert!(complete_discovery(vec![row("rb2701"), invalid], 10.into()).is_err());
+    }
+
     #[tokio::test]
     async fn rejects_unsupported_operations_without_native_io() {
         let mut provider = provider();
@@ -251,7 +282,7 @@ mod tests {
         assert!(provider.load_ids(&[id, id], None).await.unwrap_err().to_string().contains("Duplicate"));
         let filters = HashMap::from([("product".into(), "rb".into())]);
         assert!(provider.load(&id, Some(&filters)).await.unwrap_err().to_string().contains("filters"));
-        assert!(provider.load_all(None).await.unwrap_err().to_string().contains("not implemented"));
+        assert!(provider.load_all(Some(&filters)).await.unwrap_err().to_string().contains("filters"));
         assert!(provider.store().is_empty());
         assert!(!provider.store().is_initialized());
         provider.wait_idle().await.unwrap();

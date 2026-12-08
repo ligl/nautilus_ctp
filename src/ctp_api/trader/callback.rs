@@ -16,6 +16,31 @@ use super::super::{
 pub(super) struct Callbacks {
     pub(super) events: CallbackSink<Event>,
     pub(super) private_update: Arc<AtomicBool>,
+    pub(super) discovery: bool,
+}
+
+/// Only discovery may exclude out-of-scope rows; exact queries retain
+/// their original response validation.
+fn excluded_from_discovery(row: &CThostFtdcInstrumentField) -> bool {
+    let mut code = [0u8; 8];
+    let mut len = 0;
+    for b in row.ExchangeID.iter().copied().take_while(|b| *b != 0) {
+        if len == code.len() {
+            return false;
+        }
+        code[len] = b as u8;
+        len += 1;
+    }
+    let code = &code[..len];
+    if code.is_empty() || !code.iter().all(u8::is_ascii_alphanumeric) {
+        return false; // malformed identity must not be silently excluded
+    }
+    let domestic = matches!(code, b"SHFE" | b"INE" | b"DCE" | b"CZCE" | b"CFFEX" | b"GFEX");
+    if !domestic {
+        return true;
+    }
+    // Recognized unsupported product classes from the pinned SDKs.
+    matches!(row.ProductClass as u8, b'2' | b'3' | b'4' | b'5' | b'6' | b'7' | b'I')
 }
 
 impl TraderSpi for Callbacks {
@@ -73,6 +98,22 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
+        let response = Response::new(info, id, last);
+        if self.discovery {
+            // Errors and terminal callbacks must survive payload filtering.
+            if response.error_id != 0 {
+                self.events.emit(Event::Instrument(response, None));
+                return;
+            }
+            if row.is_some_and(excluded_from_discovery) {
+                if last {
+                    self.events.emit(Event::Instrument(response, None));
+                } else {
+                    self.events.mark_callback();
+                }
+                return;
+            }
+        }
         let definition = row.map(|row| {
             let exchange_id = text(&row.ExchangeID);
             let exchange = exchange_id.parse().map_err(|_| UnknownInstrumentExchange {
@@ -93,7 +134,7 @@ impl TraderSpi for Callbacks {
             })
         });
         self.events
-            .emit(Event::Instrument(Response::new(info, id, last), definition));
+            .emit(Event::Instrument(response, definition));
     }
 
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
