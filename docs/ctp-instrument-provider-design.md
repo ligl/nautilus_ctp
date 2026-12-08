@@ -1,0 +1,48 @@
+# CTP Instrument Provider 设计审查
+
+状态：2026-12-08 架构审查候选；未实现，不作为生产验收通过声明。
+基线：nautilus_ctp 8003b934f2d6b6e8959939236efefcb37fca08e2；NautilusTrader 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
+
+## 1. 真实上游契约
+
+- [common/providers.rs](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/providers.rs) 定义 `InstrumentProvider`（async_trait(?Send)）及 `InstrumentStore`（按 InstrumentId 索引、插入顺序、初始化标志）。load_ids 默认逐项 load，适配器可覆盖；load_all 必须代表加载 venue 可用的定义，而不是当前订阅集合。
+- [Betfair provider.rs](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/betfair/src/provider.rs) 实现上述 trait；[data.rs](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/betfair/src/data.rs) 持有 Provider、connect 时 load_all 并通过 DataEvent 发布定义。Coinbase/IB 有独立 Provider 但不强制使用同一 trait。
+- [client factories](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/factories/client.rs) 向 live data/execution factory 提供 CacheView 而非可写 Cache；无统一 Provider 注册入口。
+- [LiveNode](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs) 先连接 data clients、flush instrument events、再连接 exec clients。依赖此公开行为，不修改 Core。
+
+## 2. 当前实现缺陷及须保持的能力
+
+`src/data.rs::load_definitions` 同时执行 Cache 命中、Trader 查询、转换、校验；`pending_definitions` 在异步返回后重读 Cache，拒绝冲突并保留 Core 元数据。不得在重构中丢失后者。现有 `src/ctp_api/trader.rs::query_instruments` 用一个临时 TraderSession 顺序按 ID 查询（QueryPacing 1100ms，QueryGuard，逐查询超时，完成后 close）；collect_definition 核对 symbol、exchange、request、唯一结果和成功 last。当前未实现全量查询。TraderSession::open 无论用途均订阅 private/public topics；Provider 专项要审查是否可避免无关主题，不能未经两 SDK 验证直接删除。
+
+当前同一 DataClient NativeFrontSlot 串行保护 query 和 MD；Execution 独立 Slot。Provider 不能简单拆一个 Slot 后遗漏取消/Release 未确认保护。
+
+## 3. 目标边界（第一阶段）
+
+实现公开 `CtpInstrumentProvider`，使用 Nautilus 原生 trait/store，Provider 拥有查询配置、timeout、查询 Session 的资源 Slot。只读查询，不绑定交易账户，不执行订单；不持有 MD Session 或 ExecutionClient，不依赖已登录 Execution Trader。Provider 调用 Native Query，使用已有 `parse_future`，校验结果，成功后提交 Store；不要把 Native SDK 类型公开。
+
+DataClientFactory 按配置构建可选 Provider，DataClient 在冷路径使用 Provider；允许无 Provider 的 Cache-only 模式。第一阶段保持 CtpDataClientConfig.instrument_query 的兼容语义；后续是否改为明确 Provider config 需按调用方迁移审查，不建立两套同时生效的配置。配置保留不代表 Native MD 依赖 Trader。查询失败/超时/取消不得破坏已有效的 Cache 或已完成 Store。查询完成及 Release 确认后才能使用返回结果建立 MD；取消后的重试/关闭必须确认 Provider Slot，不能出现旧查询 native 仍活跃而下一次 bootstrap 误报成功。MD Slot 独立保护 MD 代际。关闭/重连不隐式触发合约查询；已有定义继续使用。
+
+Provider Store 是加载结果及初始化状态，Core Cache 是节点运行时事实权威，MD 的既有 definitions/worker copies 是运行期投影所需只读快照。不再额外设计共享表、全局实例或锁。Provider 不直接写 Cache，不长期持有 Cache 借用，不把 Store 当作 Core 的替代；发布通过标准 DataEvent。DataClient 负责订阅范围与日历覆盖，Provider 不依赖 TradingCalendar。不改变 execution reconcile 业务逻辑。
+
+## 4. 加载契约
+
+- load(id)：精确获取一个完整受支持期货定义；缺失、重复、交易所冲突、错误、超时均失败。
+- load_ids(ids)：覆盖 trait 默认实现，先校验唯一、合法 IDs；非空批次一条临时查询会话，复用现有顺序查询及 pacing；整批完整、转换成功、native Release 确认才提交 Store，不留部分成功。空集合无 IO。明确区分加载（显式查询）与 store.find（本地读）。
+- load_all：语义为当前逻辑 CTP 服务返回的全部受支持的普通期货定义（当前六所、ProductClass Futures），不等于 configured instrument_ids；全量返回包含期权/组合等非支持类型，须明确分类，不能当期货转换。合法受支持期货出现非法字段不得静默跳过。全量查询不是第一阶段必要条件：现有 callback queue=128，未知全量突发、前置范围、时限、两个 SDK 行为；先明确返回 unsupported，绝不把 load_ids 冒充 load_all。待专门原生验收后实现全量，并据此确定 initialized 的含义。单次 load/load_ids 不声称全市场已初始化。非空 filters 第一阶段明确拒绝，不静默忽略；后续研究明确受支持过滤字段。不得猜造产品/合约列表。
+- Core Cache 已有且合法定义无需在线加载。异步查询期间若 Core 已有同 ID，比较 market facts（身份、产品、精度、最小跳动、乘数、期限等），冲突拒绝；一致保留 Core 的 authoritative 非市场字段（如 margin），不覆盖。只发布真正缺失定义；DataClient 按配置 instrument_ids 选取 MD universe，不以 Provider Store 的所有定义隐式订阅。
+
+## 5. Execution 与历史模式
+
+Execution 当前 reconciliation::contract 对所有实际出现合约从 Cache 查找，缺失失败。MD 的行情订阅集合不等于账户对账所需集合；绝不可因不订阅某合约而过滤其真实风险。Execution-only、外部手工持仓、未订阅合约的 metadata readiness 是独立待验收边界。不能假定先启动 DataClient 就覆盖所有账户合约。第一阶段只保留现状、不扩大 Trader 业务范围；在 Execution 专项设计中研究 host 预加载或 Provider 按实际报告补齐，并验证发布/Cache readiness 顺序，不强行让 MD 代办账户合约查询。
+
+Backtest/Sandbox 使用历史有效定义由 host 注入；Native MD-only 使用已验证合约 Cache，不要求在线 Trader，不把测试 JSONL 解析作为生产 Provider 接口。现场加载时限、到期、刷新策略及同一逻辑服务来源由专门规则约束，不把缓存命中等同于最新定义。
+
+## 6. 实施及门禁
+
+I1：提取 Provider 与合约校验，保留已建立的 Cache 权威/冲突检查、错误分类和 ID 精确查询；不动投影 hot path、MD failover 或 execution 业务。
+I2：Provider 资源生命周期与原生查询验收：load/ids、缓存命中无 Trader IO、缺失无 Provider、转换失败不提交、取消/超时不解锁、Release 后重试，openctp/ctp feature；审查 query-only topics，不能因未订阅而破坏登录。
+I3：load_all / filters 专项：确认两 SDK header/query 回包、合约类型过滤、流控、队列溢出、完整性及内存；必要时专门 bounded query transport，不更改行情 callback hot path。空全量结果需证明服务响应完整，不能据此发布半份 universe。
+I4：DataClientFactory/LiveNode integration；cache-only/online partial/complete/conflict、Core publication、MD-only capture；既有全量 data validation、projection A/B 复验；SimNow 原厂证据保持 BLOCKED 直至服务可用。
+I5：Execution metadata readiness 另立专项；真实账户未订阅合约覆盖，不依赖 MD 活动连接。Native 完整投影恢复验收在 Provider 重构后继续。
+
+当前仅形成审查候选，不声称上述实现或测试已完成。

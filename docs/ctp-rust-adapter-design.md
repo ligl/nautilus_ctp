@@ -130,6 +130,8 @@ nautilus_ctp/
 
 当前配置使用有序非空 `CtpFrontConfig.addresses`、通用 CtpCredentials 和含认证的 CtpTraderConfig；行情与执行的连接参数独立。MD 支持多个同一逻辑服务的候选前置，TD（含合约查询）当前严格要求一个地址。行情优先读取 Nautilus CacheView 中符合当前 CTP 期货定义约束的合约，只有缺失时需要 instrument_query 提供 Trader 查询；执行不再要求 MD 参数。当前实现候选待本地编译及实际 MD-only 接入验收。旧 CtpFronts 已删除。
 
+Instrument Provider 专项审查：现状仍为 DataClient 内嵌临时 Trader 查询；目标及分阶段契约见 [CTP Instrument Provider 设计审查](ctp-instrument-provider-design.md)。此链接描述尚未实施的重构，不能当作当前能力。
+
 ## 首版能力
 
 | 能力 | 范围与验收 |

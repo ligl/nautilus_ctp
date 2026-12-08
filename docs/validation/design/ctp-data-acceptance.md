@@ -173,3 +173,8 @@ python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failove
 用户报告修订后 OpenCTP 12 cuts / 13 generations 全部完成，246.352s 至末代健康检查点。ACK 13、源时间相等2次/推进10次、严格跨代 receipt、raw/quote/book 同源快照；A/B 转发7/6，最终正常 Shutdown、flow dirs 清理通过。健康采样 threads=12、fds=17、socket_fds=5 全部不变；RSS/HWM 47468→48128 KiB（+660 KiB），前6次+608、后6次+52。未见明显持续资源累积，阶段接受，不等于长期泄漏证明。用户报告 Python 10项通过。
 
 新增示例 `CTP_TEST_INSTRUMENT_CAPTURE` / failover & soak `--instrument-capture PATH`。从原生 Trader instrument JSONL 读取所需完整定义，核对合约/交易所、请求 ID/连接、唯一成功终止回报、字段和 receipt；使用既有 parse_future 转换。在 LiveNode build 后、run 前通过锁定 Nautilus DataEngine typed endpoint 发布 InstrumentAny，由 Core 管理 Cache；DataClient instrument_query=None，缓存缺失失败而非查询回退。显式禁止结合 execution 账户；不要求 Trader library/front 或在线 Trader 登录；原模式不变。记录 capture SHA256。此为测试端元数据输入，不新增生产配置/Cache 写权限，不证明历史定义当前仍有效；操作员须选择真实、适用合约及同一逻辑服务的查询记录。待本地编译验证及原始 SDK 测试。SimNow 网络可用性独立。
+
+
+### Instrument Provider 架构门禁
+
+Data 模块最终验收暂停于合约定义来源与职责重构，见 [CTP Instrument Provider 设计审查](../../ctp-instrument-provider-design.md)。已有 Native/Data/性能证据保留于原 commit；待重构后进行 metadata bootstrap 与 Data 回归。MD-only 录制入口仍待本地验证；SimNow 保持独立 BLOCKED。不得将尚未实现的 Provider 或全量查询标为通过。
