@@ -5914,6 +5914,66 @@ valid_until = 2027-01-01
     }
 
     #[test]
+    fn replay_restart_readopts_retained_subscriptions_without_bridging_gap() {
+        use nautilus_common::clock::VirtualClock;
+        let instrument = instrument();
+        let id = instrument.id;
+        let kind = test_bar_type(id, "1-MINUTE");
+        let at = |time| trade_snapshot("20261008", "20261008", time, 0, 3100).received;
+        let mut clock = VirtualClock::new();
+        clock.advance_time(at("08:59:00"), true);
+        let clock = Rc::new(RefCell::new(clock));
+        let client_id = ClientId::from("CTP-REPLAY");
+        let (mut client, feed) = replay::CtpReplayDataClient::new(
+            client_id, vec![instrument], Arc::new(test_calendar()), clock.clone(),
+        ).unwrap();
+        client.start().unwrap();
+        client.subscribe_bars(SubscribeBars::new(
+            vec![kind], Some(client_id), Some(id.venue), Default::default(), at("08:59:00"), None, None,
+        )).unwrap();
+        client.subscribe_trades(SubscribeTrades::new(
+            id, Some(client_id), None, Default::default(), at("08:59:00"), None, None,
+        )).unwrap();
+        let input = |time, volume| {
+            let mut raw = worker_test_frame("20261008", time, volume, ());
+            raw.last_price = Some(3100.0);
+            let ts = raw.ts_init;
+            clock.borrow_mut().advance_time(ts, true);
+            raw.into_tick(id, Some(ts))
+        };
+        let trade_sizes = |data: &[Data]| data.iter().filter_map(|data| match data {
+            Data::Trade(tick) => Some(tick.size),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(feed.ingest(input("08:59:00", 0)).unwrap().is_empty());
+        feed.ingest(input("09:00:00", 100)).unwrap();
+        assert_eq!(trade_sizes(&feed.ingest(input("09:00:10", 105)).unwrap()), vec![Quantity::from(5)]);
+        assert!(feed.next_deadline().is_some());
+
+        client.stop().unwrap();
+        assert!(client.is_disconnected());
+        assert!(feed.next_deadline().is_none());
+        assert!(feed.ingest(input("09:00:20", 120)).is_err());
+        client.start().unwrap();
+        // No repeated subscription command. An idempotent start must not
+        // replace the already admitted endpoints.
+        assert!(feed.ingest(input("09:00:30", 130)).unwrap().is_empty());
+        client.start().unwrap();
+        assert_eq!(trade_sizes(&feed.ingest(input("09:00:50", 138)).unwrap()), vec![Quantity::from(8)]);
+        assert_eq!(trade_sizes(&feed.ingest(input("09:01:03", 140)).unwrap()), vec![Quantity::from(2)]);
+        clock.borrow_mut().advance_time(at("09:02:02"), true);
+        let output = feed.close_due().unwrap();
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected recovered minute"); };
+        assert_eq!(bar.bar_type, kind);
+        assert_eq!(bar.ts_event, at("09:02:00"));
+        assert_eq!(bar.volume, Quantity::from(2));
+        assert!(feed.next_deadline().is_none());
+        client.reset().unwrap();
+        client.start().unwrap();
+        assert!(feed.ingest(input("09:02:03", 142)).unwrap().is_empty());
+    }
+
+    #[test]
     fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();

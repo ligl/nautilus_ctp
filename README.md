@@ -22,6 +22,12 @@ The two SDK features are mutually exclusive; do not use `--all-features`. Actual
 
 `CtpFrontConfig.addresses` is an ordered, nonempty list of distinct `tcp://host:port` endpoints for the same logical service. MD starts with the first address; an evidenced front failure advances to the next address. A failed sweep is bounded by the candidate count, and runtime recovery uses exponential backoff between sweeps. Local or unknown failures retry the current endpoint; fatal failures stop. There is one native session at a time, no automatic failback, no parallel feed, and no dynamic ranking. `connect_timeout` is per candidate, not the total sweep deadline. TD and instrument-query configurations must contain exactly one address until TD failover is implemented. In `node_data_tester`, `CTP_MD_FRONT` accepts comma-separated endpoints; `CTP_TRADER_FRONT` remains single-address.
 
+## Market data status
+
+The Data module supports configured futures instruments, native MD and production historical replay. The supported data projections are CtpTick, QuoteTick, snapshot-derived TradeTick, OrderBookDepth, OrderBookDeltas and external Bar. The exchange/product trading calendar is required. TradeTick represents admitted cumulative-volume differences sampled at LastPrice, not exchange tick-by-tick executions. Live Bar aggregation follows CTP trading sessions and uses an explicit publication deadline; historical test fronts cannot subscribe to live Bars. Replay uses the same projection logic and a virtual clock.
+
+For the current acceptance evidence, limitations and data-only regression entry points, see [Data module acceptance](docs/validation/design/ctp-data-acceptance.md). Controlled dual-ABI recovery, JSON roundtrip and production replay tests have passed. The paired release benchmark shows no consistent material throughput or median service-time regression. This is not a claim of production certification, true independent upstream failover, exchange-wire latency, or full execution support. Parquet/Redis storage and execution are outside this data acceptance.
+
 ## Test
 
 Use the test-only launcher to keep Nautilus logs at WARN by default, including lazy logger initialization. It forwards Cargo and test-harness arguments unchanged:

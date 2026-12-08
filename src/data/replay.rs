@@ -144,7 +144,17 @@ impl DataClient for CtpReplayDataClient {
     fn client_id(&self) -> ClientId { self.client_id }
     fn venue(&self) -> Option<Venue> { None }
     fn start(&mut self) -> Result<()> {
-        self.state.borrow_mut().started = true;
+        let mut state = self.state.borrow_mut();
+        if !state.started {
+            // stop() interrupts coverage and clears admission, but retains
+            // subscription intent and the source watermark. Re-adopt the
+            // intent at the current ordinal, just as a new MD generation does.
+            let sequence = state.sequence;
+            for market in state.markets.values_mut() {
+                market.configure(market.desired.clone(), sequence);
+            }
+            state.started = true;
+        }
         Ok(())
     }
     fn stop(&mut self) -> Result<()> {

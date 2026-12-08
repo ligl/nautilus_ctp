@@ -219,3 +219,22 @@ Live fixture 可选 Strategy callback delivery 观测：source event、Adapter t
 实际读取用户上传 data-closeout-evidence.tar.gz，两轮 I7kOfG / BsdsSo，122 个文件，四份 SHA256SUMS 所列 176 项（含嵌套重复）全部匹配。两轮 data-regression 各 25 项 EXIT_0（含 storage-write/read），固定 native RB capture 未提供；storage-read 六投影、生产回放及损坏数据检查 PASS；multi-load 43212 frames/948 bars、66125/66180 frames/s；独立 data-projection-soak 864240 frames、pending<=2、capacity=240、RSS 7372→7680 / 7596→7848 KiB；subscription soak 240 cycles/960 frames/14 interruptions、pending<=1。RSS 仅辅助证据。CTP live fixture 两轮各 11 raw/9 quote/9 depth/9 deltas/6 trade/1 bar、3 clears/3 ACK、退避 [1080,1048] / [1017,1240] ms；Bar 截止后超额等待 2.019177 / 0.666530 ms，实际事件到发布时间约 2s。init-to-actor 各类观察值最大不超过 2.924ms；小样本合成时钟与探针开销，不作为部署 SLA。
 
 A/B 两轮 **INVALID_ARTIFACT_REUSE**：baseline-build.jsonl 为 fresh=false，candidate-build.jsonl 为 fresh=true；相同 executable 路径且四个二进制摘要均为 efe038470dfafdaca7091abad739fabbce3e8ea66cb1b919c77f737f16217a93。两个版本的实际对照未建立，不能用 12 对结果判断退化，也不能将其 A/B soak 标为候选版本证据。独立 regression 的 soak 与 native fixture 证据不受该 A/B 拒绝直接影响。修正 A/B：每版本新建隔离 Cargo target/build dir，记录并强制 fresh=false、正确 manifest/src path、release profile、artifact 路径归属及不同 binary SHA256；拷贝后清理临时 target；新增反例单测。只需重新执行 A/B，不重复已通过的其他批次。待本地运行。
+
+
+### 最终性能审查（用户报告 10b601c）
+
+隔离构建后的验证器 4/4 PASS；12 对配对测量，CPU 2。Baseline ec241be，Candidate 10b601c，证据目录 target/validation/data-projection-ab.eg051bhc。脚本成功完成，依据其门禁确认不再复用相同二进制；原始新 environment.json/report.json/编译日志尚未单独复核。
+
+| Profile | Candidate frames/s 中位数 | Candidate P50 ns | 吞吐配对退化% | P50 配对退化% | P95 配对退化% | P99 配对退化% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| raw | 686718.5 | 1286.2 | +0.17 | +1.47 | -0.08 | -21.75 |
+| quote-book-trade | 193316.0 | 4803.5 | -1.25 | +0.58 | -12.99 | -7.51 |
+| bars-5-periods | 473011.5 | 1845.2 | -0.33 | -1.83 | -2.27 | -13.40 |
+| all-projections | 151430.2 | 6055.2 | -0.99 | +0.28 | -1.44 | -0.56 |
+
+吞吐配对中位数绝对变化 <=1.25%，P50 <=1.83%，没有观察到一致的实质性退化；尾部波动很大（raw P99 单对 -81.38% 至 +337.43%），不声称统计等效或已优化尾延迟。阶段性能接受，不因微基准噪声改生产热路径。
+
+### 最终工程审查：Replay 生命周期
+
+当前源码的 stop 保留订阅意图但 ActiveMarket::disconnected 清空准入坐标；旧 start 仅设 started=true，保留订阅的同一 client 再启动会静默丢弃标准投影。修复为仅在 stopped→started 时按当前虚拟序号重新 adopt 既有意图；保留 source watermark、重定基与退休窗口，不桥接停止期间增量；reset 仍彻底清除状态。新增 replay_restart_readopts_retained_subscriptions_without_bridging_gap，覆盖无重新订阅的恢复、重复 start、已退休窗口、稀疏恢复和 reset 后无旧订阅。待本地回归；未改 native 热路径，不要求重做既有 A/B。README 新增当前 Data 能力与验收入口，历史文档仍作为历史实验而非全部能力已通过的声明。
+
