@@ -6145,8 +6145,12 @@ valid_until = 2027-01-01
 
     // The same market object survives native generation replacement in run_md.
     // Exercise actual disconnect/adoption and every standard projection together.
-    #[test]
-    fn worker_recovery_isolates_gap_quantity_and_retires_interrupted_bars() {
+    #[rstest]
+    #[case::exact_open(true)]
+    #[case::sparse_open(false)]
+    fn worker_recovery_isolates_gap_quantity_and_retires_interrupted_bars(
+        #[case] exact_open: bool,
+    ) {
         let calendar = test_calendar();
         let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
         let instrument = instrument();
@@ -6213,16 +6217,18 @@ valid_until = 2027-01-01
 
         // The first entirely covered later window can publish; neither the
         // disconnected quantity nor the retired minute may reappear in it.
-        // The retired window cannot supply subscription coverage progress.
-        // Establish the next window at its exact opening, then observe
-        // the positive increment entirely within that window.
-        assert!(trades(&frame(&mut market, "09:01:00", 138, 10)).is_empty());
+        // A direct same-phase delta can use a newly admitted endpoint
+        // in the retired minute; no exact opening snapshot is required.
+        if exact_open {
+            assert!(trades(&frame(&mut market, "09:01:00", 138, 10)).is_empty());
+        }
         assert!(close(&mut market, "09:01:02").is_empty());
         assert_eq!(trades(&frame(&mut market, "09:01:03", 140, 11)), vec![Quantity::from(2)]);
         let output = close(&mut market, "09:02:02");
         let [Data::Bar(bar)] = output.as_slice() else { panic!("expected one recovered Bar"); };
         assert_eq!(bar.ts_event, at("09:02:00"));
         assert_eq!(bar.volume, Quantity::from(2));
+        assert!(close(&mut market, "09:03:02").is_empty());
     }
 
     #[rstest]

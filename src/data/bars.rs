@@ -358,8 +358,34 @@ impl BarSeries {
             // earlier, not-yet-retired affected windows are incomplete.
             if !rejected {
                 self.ingest_window(observation, window, true);
+            } else {
+                self.observe_retired_intraday(&observation, window);
             }
         }
+    }
+
+    /// A retired publication window can still contain newly admitted source
+    /// endpoints after a discontinuity. Keep only coverage coordinates, never
+    /// OHLCV, reference prices or a timer. Do not replace newer live progress.
+    fn observe_retired_intraday(&mut self, observation: &Observation, window: Window) {
+        if !self.source_primed
+            || window.end > self.closed_through
+            || matches!(observation.activity, Activity::Unallocated { .. })
+            || self.progress.as_ref().is_some_and(|prior| {
+                !prior.incomplete || prior.end > self.closed_through
+                    || window.end < prior.end
+                    || observation.timestamp < prior.timestamp
+            })
+        {
+            return;
+        }
+        self.progress = Some(CoverageProgress {
+            end: window.end,
+            elapsed: window.elapsed,
+            session: observation.session,
+            timestamp: observation.timestamp,
+            incomplete: true,
+        });
     }
 
     pub(super) fn ingest_planned(
@@ -572,6 +598,10 @@ impl BarSeries {
             && matches!(self.period, BarPeriod::Intraday(_))
             && previous.as_ref().is_some_and(|prior| {
                 prior.end < end && prior.session == session && prior.timestamp <= timestamp
+                    // A retired incomplete window supplies only a source
+                    // endpoint, not coverage of the window itself. Require
+                    // the direct admitted counter interval to use that endpoint.
+                    && (!(prior.incomplete && prior.end <= self.closed_through) || direct_bridge)
             });
         let missing_start = if planned {
             same_window.is_none()
