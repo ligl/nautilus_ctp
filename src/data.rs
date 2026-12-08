@@ -6231,6 +6231,118 @@ valid_until = 2027-01-01
         assert!(close(&mut market, "09:03:02").is_empty());
     }
 
+    // A recovered minute must not rehabilitate a longer interrupted window.
+    // The same observation and counter drive all subscribed periods.
+    #[test]
+    fn worker_recovery_keeps_period_retirement_independent() {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let instrument = instrument();
+        let kinds = ["1-MINUTE", "5-MINUTE", "15-MINUTE", "1-DAY"]
+            .map(|period| test_bar_type(instrument.id, period));
+        let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Borrowed(exchange));
+        let mut desired = Subscriptions::default();
+        desired.set_trades(true).unwrap();
+        for kind in kinds {
+            let period = bars::period(kind, market.instrument.id).unwrap();
+            desired.set_bar(kind, period, true).unwrap();
+        }
+        market.configure(desired.clone(), 0);
+        let frame = |market: &mut ActiveMarket<'_, u64>, clock, volume, sequence| {
+            let mut raw = worker_test_frame("20261008", clock, volume, sequence);
+            raw.last_price = Some(3100.0);
+            let mut output = Vec::new();
+            assert!(market.process_frame(raw, |data| {
+                output.push(data);
+                Ok(true)
+            }).unwrap());
+            output
+        };
+        let close = |market: &mut ActiveMarket<'_, u64>, clock| {
+            let at = trade_snapshot("20261008", "20261008", clock, 0, 3100).received;
+            let mut output = Vec::new();
+            assert!(market.close_due(at, at, |data| {
+                output.push(data);
+                Ok(true)
+            }).unwrap());
+            output
+        };
+        frame(&mut market, "08:59:00", 0, 1);
+        frame(&mut market, "09:00:00", 100, 2);
+        frame(&mut market, "09:00:20", 110, 3);
+        assert!(market.streams.bars.values().all(|(_, series)| series.deadline().is_some()));
+        market.disconnected();
+        assert!(market.next_deadline().is_none());
+        market.configure(desired, 4);
+        assert!(frame(&mut market, "09:00:30", 130, 5).is_empty());
+        frame(&mut market, "09:00:50", 138, 6);
+        frame(&mut market, "09:01:03", 140, 7);
+        let output = close(&mut market, "09:02:02");
+        let [Data::Bar(bar)] = output.as_slice() else { panic!("expected only recovered minute"); };
+        assert_eq!(bar.bar_type, kinds[0]);
+        assert_eq!(bar.volume, Quantity::from(2));
+
+        // 5m and 15m retain independent retirement boundaries.
+        frame(&mut market, "09:04:50", 140, 8);
+        assert!(close(&mut market, "09:05:02").is_empty());
+        frame(&mut market, "09:05:03", 143, 9);
+        let output = close(&mut market, "09:10:02");
+        assert_eq!(output.len(), 2);
+        for kind in &kinds[..2] {
+            assert!(output.iter().any(|data| matches!(data, Data::Bar(bar)
+                if bar.bar_type == *kind && bar.volume == Quantity::from(3))));
+        }
+        frame(&mut market, "09:14:50", 143, 10);
+        assert!(close(&mut market, "09:15:02").is_empty());
+        frame(&mut market, "09:15:03", 147, 11);
+        let output = close(&mut market, "09:30:02");
+        assert_eq!(output.len(), 3);
+        for kind in &kinds[..3] {
+            assert!(output.iter().any(|data| matches!(data, Data::Bar(bar)
+                if bar.bar_type == *kind && bar.volume == Quantity::from(4))));
+        }
+        assert!(market.streams.bars[&kinds[3]].1.deadline().is_none());
+        assert!(close(&mut market, "15:00:02").is_empty());
+    }
+
+    // Crossing a scheduled recess or a business-day reset never turns an
+    // interrupted cumulative difference into a newly observed trade.
+    #[rstest]
+    #[case::recess("20261008", "10:14:00", "20261008", "10:30:03", "10:30:04", 130)]
+    #[case::new_day("20261008", "14:59:00", "20261009", "09:00:03", "09:00:04", 7)]
+    fn worker_recovery_rebases_across_market_boundaries(
+        #[case] old_day: &str,
+        #[case] old_clock: &str,
+        #[case] new_day: &str,
+        #[case] new_clock: &str,
+        #[case] next_clock: &str,
+        #[case] resumed_volume: i32,
+    ) {
+        let calendar = test_calendar();
+        let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+        let mut market = ActiveMarket::<u64>::new(instrument(), MarketCalendar::Borrowed(exchange));
+        let mut desired = Subscriptions::default();
+        desired.set_trades(true).unwrap();
+        market.configure(desired.clone(), 0);
+        let frame = |market: &mut ActiveMarket<'_, u64>, day, clock, volume, sequence| {
+            let mut raw = worker_test_frame(day, clock, volume, sequence);
+            raw.last_price = Some(3100.0);
+            let mut output = Vec::new();
+            assert!(market.process_frame(raw, |data| {
+                output.push(data);
+                Ok(true)
+            }).unwrap());
+            output
+        };
+        assert!(frame(&mut market, old_day, old_clock, 100, 1).is_empty());
+        market.disconnected();
+        market.configure(desired, 2);
+        assert!(frame(&mut market, new_day, new_clock, resumed_volume, 3).is_empty());
+        let output = frame(&mut market, new_day, next_clock, resumed_volume + 3, 4);
+        let [Data::Trade(tick)] = output.as_slice() else { panic!("expected only post-baseline trade"); };
+        assert_eq!(tick.size, Quantity::from(3));
+    }
+
     #[rstest]
     #[case::near_receipt("09:00:09")]
     #[case::ahead_of_receipt("09:00:30")]
