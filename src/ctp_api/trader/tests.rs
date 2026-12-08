@@ -383,3 +383,127 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     );
     assert!(matches!(events.next().await.unwrap(), Event::PrivateUpdate));
 }
+
+
+/// Real read-only all-instrument query, deliberately excluded from normal
+/// cargo test. Measures the existing owned-event transport with a test-only
+/// larger bounded queue; does not implement or publish Provider load_all.
+#[tokio::test]
+#[ignore = "requires configured real CTP test front and trusted SDK"]
+async fn instrument_discovery_native_probe() -> Result<()> {
+    use std::{collections::{BTreeMap, BTreeSet}, env, time::Instant};
+    use crate::config::CtpAuthentication;
+    use serde_json::json;
+
+    let setting = |name: &str| env::var(name).with_context(|| format!("Missing {name}"));
+    let authentication = match (env::var("CTP_APP_ID"), env::var("CTP_AUTH_CODE")) {
+        (Ok(app_id), Ok(auth_code)) if !app_id.is_empty() && !auth_code.is_empty() =>
+            Some(CtpAuthentication { app_id, auth_code: auth_code.into() }),
+        (Err(env::VarError::NotPresent), Err(env::VarError::NotPresent)) => None,
+        _ => anyhow::bail!("Provide both authentication fields or neither"),
+    };
+    let config = CtpTraderConfig {
+        front: CtpFrontConfig {
+            library: setting("CTP_TRADER_LIBRARY")?.into(),
+            addresses: vec![setting("CTP_TRADER_FRONT")?],
+            production_mode: setting("CTP_PRODUCTION_MODE")?.parse()?,
+        },
+        credentials: CtpCredentials {
+            broker_id: setting("CTP_BROKER_ID")?,
+            user_id: setting("CTP_USER_ID")?,
+            password: setting("CTP_PASSWORD")?.into(),
+        },
+        authentication,
+    };
+    let slot = NativeFrontSlot::default();
+    let mut session = TraderSession::connect_for(
+        &config, Duration::from_secs(12), &slot,
+        TraderSessionPurpose::InstrumentDiscoveryProbe,
+    ).await?;
+    let exchange_filter = env::var("CTP_DISCOVERY_EXCHANGE").unwrap_or_default();
+    if !exchange_filter.is_empty() {
+        let _: CtpExchange = exchange_filter.parse()?;
+    }
+    let result = time::timeout(Duration::from_secs(60), async {
+        let mut request = CThostFtdcQryInstrumentField::default();
+        if !exchange_filter.is_empty() {
+            put(&mut request.ExchangeID, &exchange_filter, "ExchangeID")?;
+        }
+        let guard = QueryGuard::new(&session.session_valid);
+        let start = Instant::now();
+        let api: &TraderApi = &session.api;
+        let request_id = session.queries.send(&mut session.events, "instrument discovery probe",
+            |id| api.req_qry_instrument(&mut request, id)).await?;
+        let mut rows = 0usize;
+        let mut responses = 0usize;
+        let mut unknown_exchange = 0usize;
+        let mut outside_filter = 0usize;
+        let mut duplicates = 0usize;
+        let mut ids = BTreeSet::new();
+        let mut classes = BTreeMap::<String, usize>::new();
+        let mut exchanges = BTreeMap::<String, usize>::new();
+        let mut futures_by_exchange = BTreeMap::<String, usize>::new();
+        let mut observed_queue_peak = session.events.outstanding();
+        let mut first_ms = None;
+        let mut last_ms = 0u128;
+        let mut max_observed_gap_ms = 0u128;
+        let mut first_128 = None;
+        let mut null_rows = 0usize;
+        loop {
+            observed_queue_peak = observed_queue_peak.max(session.events.outstanding());
+            if let Event::Instrument(response, row) = session.next(request_id).await?
+                && response.request_id == request_id
+            {
+                response.check("instrument discovery probe")?;
+                responses += 1;
+                let elapsed = start.elapsed().as_millis();
+                if first_ms.is_some() {
+                    max_observed_gap_ms = max_observed_gap_ms.max(elapsed - last_ms);
+                }
+                first_ms.get_or_insert(elapsed);
+                last_ms = elapsed;
+                if responses == 128 { first_128 = Some(elapsed); }
+                // Count every payload, including unsupported classes and bad
+                // exchanges. Never claim the returned set is valid from count alone.
+                match row {
+                    Some(Ok(row)) => {
+                        rows += 1;
+                        let exchange = row.exchange.as_str().to_owned();
+                        let class = char::from(row.product_class as u8).to_string();
+                        if !exchange_filter.is_empty() && exchange != exchange_filter {
+                            outside_filter += 1;
+                        }
+                        *classes.entry(class.clone()).or_default() += 1;
+                        *exchanges.entry(exchange.clone()).or_default() += 1;
+                        if class == "1" {
+                            *futures_by_exchange.entry(exchange.clone()).or_default() += 1;
+                        }
+                        if !ids.insert((exchange, row.instrument_id)) { duplicates += 1; }
+                    }
+                    Some(Err(_)) => { rows += 1; unknown_exchange += 1; }
+                    None => { null_rows += 1; }
+                }
+                ensure!(responses <= 65_536, "Discovery research response limit exceeded");
+                if response.last { break; }
+            }
+        }
+        guard.complete()?;
+        Ok::<_, anyhow::Error>(json!({
+            "exchange_filter": exchange_filter, "responses": responses, "rows": rows,
+            "null_rows": null_rows, "unknown_exchange": unknown_exchange,
+            "outside_filter": outside_filter, "duplicate_ids": duplicates,
+            "classes_known_exchange": classes, "exchanges": exchanges,
+            "futures_by_exchange": futures_by_exchange,
+            "first_response_ms": first_ms, "response_128_ms": first_128,
+            "last_response_ms": last_ms, "max_observed_gap_ms": max_observed_gap_ms,
+            "observed_queue_peak_lower_bound": observed_queue_peak,
+            "queue_capacity": 65_536, "event_inline_bytes": std::mem::size_of::<Event>(),
+            "terminal": true
+        }))
+    }).await.context("Instrument discovery research timed out").and_then(|result| result);
+    session.close().await?;
+    slot.wait_idle(Duration::from_secs(2)).await?;
+    let summary = result?;
+    println!("INSTRUMENT_DISCOVERY {summary}");
+    Ok(())
+}

@@ -63,3 +63,10 @@ I5：Execution metadata readiness 另立专项；真实账户未订阅合约覆�
 用户报告 4389e4e 默认 ctp / openctp 两个受控 fixture PASS：单合约、整批失败、超时、信号取消、release 阻塞与重试均成功，最终 flow 目录检查通过。两条 shell header 查找命令出现 EOF 警告；实际编译和 fixture family 签名检查成功，精确 header 来源尚需对已有 JSON SHA256 复核，不能据此宣称真实 SDK ABI 已通过。
 
 锁定 ctp2rs 2bad971d 的 6.7.11 和 6.7.13 Trader header 均明确不调用 SubscribePrivateTopic/SubscribePublicTopic 即不接收对应流。新增内部 TraderSessionPurpose，InstrumentQuery 不订阅两流，Execution 默认 connect 原有订阅行为不变。query-only fixture 对任一 topic 调用直接 abort，新增 header_path 证据。此候选待两 feature fixture 回归与实际 TTS 合约查询验收；SimNow 暂停，生产行为不能仅由 header 推断。无 MD Hot Path 改动，无执行业务改动。
+
+
+### I2 实测关闭（原厂在线例外）与 I3 研究入口
+
+b465422 用户报告默认 ctp / openctp query-only fixture PASS；真实 TTS rb2701 在线 Provider 初始化及 MD runtime failover PASS（2 ACK，33 quotes，raw/quote/book baseline/resumed，66.302s，child exit 0，same upstream relay，log SHA256 6e7f0ff4e075ae9513ecb2f090ab24618aa555e4ea5431f28042c851f47f0b74）。两条 topic 订阅已去除且 fixture 断言未调用；原厂实际在线仍 BLOCKED，不能由 fixture 外推。
+
+I3：两套锁定 SDK QryInstrumentField 均支持 ExchangeID、InstrumentID、ExchangeInstID、ProductID，无 ProductClass filter；ProductClass 1/2/3/4/5/6/7/I 分别为 Futures/Options/Combination/Spot/EFP/SpotOption/TAS/MI。新增 ignored native research probe，仅测试构建的 InstrumentDiscoveryProbe 使用 65536 容量及 65536 response limit，生产 queue=128 不变。请求为空字段或指定一个 ExchangeID，捕捉实际终止、类别/交易所分布、重复、未知交易所、过滤外回包、接收侧观察延迟和队列深度下界；时间是 consumer observation 不是 callback 精确间隔，未保存完整合约定义，不能证明远端 universe 完整。60s deadline、Native Release 后输出唯一 JSON。研究容量不是生产默认；生产 load_all 尚未实现。根据实际返回研究专用有界 query transport、过滤语义、完整性门禁及原厂验收，不修改 MD/execution 热路径。

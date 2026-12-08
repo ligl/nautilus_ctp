@@ -237,6 +237,8 @@ impl TraderHealth {
 enum TraderSessionPurpose {
     InstrumentQuery,
     Execution,
+    #[cfg(test)]
+    InstrumentDiscoveryProbe,
 }
 
 pub(crate) struct TraderSession {
@@ -275,7 +277,12 @@ impl TraderSession {
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
         let path = sdk_path(&front.library)?;
-        let (sender, events) = callback_queue(128);
+        let capacity = match purpose {
+            #[cfg(test)]
+            TraderSessionPurpose::InstrumentDiscoveryProbe => 65_536,
+            _ => 128,
+        };
+        let (sender, events) = callback_queue(capacity);
         let private_update = Arc::new(AtomicBool::new(false));
         let session_valid = sender.validity();
         let quiet = sender.openctp_quiet();
