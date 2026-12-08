@@ -26,6 +26,8 @@ def compile_fixture(headers, directory, family):
             continue
         result = re.sub(r"\s*\*\s*", "*", result.strip())
         value = {"void": "", "int": "return -1;", "const char*": 'return "";'}[result]
+        if name in {"SubscribePrivateTopic", "SubscribePublicTopic"}:
+            value = f'std::puts("FIXTURE unexpected {name}"); std::fflush(stdout); std::abort();'
         stubs.append(f"{result} {name}({args}) override {{ {value} }}")
     (directory / "provider-unimplemented.inc").write_text("\n".join(stubs))
     library = directory / "fixture-provider.so"
@@ -71,6 +73,7 @@ async def run(args):
                 result = {"family": args.family, "head": subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], text=True).strip(), "events": events,
                     "binary_sha256": digest(args.binary), "fixture_sha256": digest(library),
+                    "header_path": str((args.headers / "ThostFtdcTraderApi.h").resolve()),
                     "header_sha256": digest(args.headers / "ThostFtdcTraderApi.h"),
                     "log_sha256": digest(args.log), "child_exit": code}
                 with args.log.with_suffix(args.log.suffix + ".json").open("x") as out:

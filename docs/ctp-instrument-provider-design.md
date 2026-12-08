@@ -56,3 +56,10 @@ I5：Execution metadata readiness 另立专项；真实账户未订阅合约覆�
 ### I2：受控 Native Provider 生命周期
 
 用户在 c0beb35 报告 test ok，I1 回归阶段接受。新增独立 query-only C++ fixture，分别用绑定版本对应 Linux 6.7.13/6.7.11 headers 构建；不加载真实 SDK、无需前置及账户、不发订单。通过公开 InstrumentProvider 加载单合约、批量第二项转换失败、无终止回报 timeout、明确外部信号取消、阻塞 Native Release 后重试；要求原 Store 不被部分提交，下一代 Native open 严格在 Release 后，最终 flow 目录清理。fixture stdin 仅测试 release gate，生产路径无新增等待或开销。证据记录 binary/fixture/header/log SHA256。真实 TTS/SimNow query-only topics 行为及在线 load_ids 仍待验收；fixture 不证明真实 SDK ABI 或柜台行为。待本地执行。
+
+
+### I2：fixture 实测及查询 Session 职责收敛
+
+用户报告 4389e4e 默认 ctp / openctp 两个受控 fixture PASS：单合约、整批失败、超时、信号取消、release 阻塞与重试均成功，最终 flow 目录检查通过。两条 shell header 查找命令出现 EOF 警告；实际编译和 fixture family 签名检查成功，精确 header 来源尚需对已有 JSON SHA256 复核，不能据此宣称真实 SDK ABI 已通过。
+
+锁定 ctp2rs 2bad971d 的 6.7.11 和 6.7.13 Trader header 均明确不调用 SubscribePrivateTopic/SubscribePublicTopic 即不接收对应流。新增内部 TraderSessionPurpose，InstrumentQuery 不订阅两流，Execution 默认 connect 原有订阅行为不变。query-only fixture 对任一 topic 调用直接 abort，新增 header_path 证据。此候选待两 feature fixture 回归与实际 TTS 合约查询验收；SimNow 暂停，生产行为不能仅由 header 推断。无 MD Hot Path 改动，无执行业务改动。

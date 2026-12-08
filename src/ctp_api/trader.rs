@@ -233,6 +233,12 @@ impl TraderHealth {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraderSessionPurpose {
+    InstrumentQuery,
+    Execution,
+}
+
 pub(crate) struct TraderSession {
     api: NativeFront<TraderApi, dyn TraderSpi>,
     events: CallbackStream<Event>,
@@ -262,7 +268,8 @@ impl TraderSession {
         self.api.close().await
     }
 
-    fn open(front: &CtpFrontConfig, slot: &NativeFrontSlot) -> Result<Self> {
+    fn open(front: &CtpFrontConfig, slot: &NativeFrontSlot,
+            purpose: TraderSessionPurpose) -> Result<Self> {
         let address = front.single_address()?;
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-td-")
@@ -300,12 +307,17 @@ impl TraderSession {
             keep_sdk_loaded(path, api.dynlib.take());
             api.register_spi(std::ptr::from_mut(spi));
             api.register_front(address);
-            let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
-            #[cfg(feature = "openctp")]
-            api.subscribe_private_topic(quick);
-            #[cfg(feature = "ctp")]
-            api.subscribe_private_topic(quick, 1);
-            api.subscribe_public_topic(quick);
+            // Both pinned SDK headers document that omitting these calls
+            // disables the corresponding unsolicited stream. Instrument
+            // discovery uses request/response only, not execution streams.
+            if purpose == TraderSessionPurpose::Execution {
+                let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
+                #[cfg(feature = "openctp")]
+                api.subscribe_private_topic(quick);
+                #[cfg(feature = "ctp")]
+                api.subscribe_private_topic(quick, 1);
+                api.subscribe_public_topic(quick);
+            }
             api.init();
         })?;
         Ok(Self {
@@ -324,7 +336,16 @@ impl TraderSession {
         timeout: Duration,
         slot: &NativeFrontSlot,
     ) -> Result<Self> {
-        let mut session = Self::open(&config.front, slot)?;
+        Self::connect_for(config, timeout, slot, TraderSessionPurpose::Execution).await
+    }
+
+    async fn connect_for(
+        config: &CtpTraderConfig,
+        timeout: Duration,
+        slot: &NativeFrontSlot,
+        purpose: TraderSessionPurpose,
+    ) -> Result<Self> {
+        let mut session = Self::open(&config.front, slot, purpose)?;
         let result = time::timeout(timeout, session.login(config))
             .await
             .context("CTP Trader login timed out")
@@ -659,7 +680,9 @@ pub(crate) async fn query_instruments(
     timeout: Duration,
     slot: &NativeFrontSlot,
 ) -> Result<Vec<InstrumentDefinition>> {
-    let mut session = TraderSession::connect(config, timeout, slot).await?;
+    let mut session = TraderSession::connect_for(
+        config, timeout, slot, TraderSessionPurpose::InstrumentQuery,
+    ).await?;
     let result = async {
         let mut definitions = Vec::with_capacity(instrument_ids.len());
         for &id in instrument_ids {

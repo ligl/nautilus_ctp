@@ -181,3 +181,5 @@ Data 模块最终验收暂停于合约定义来源与职责重构，见 [CTP Ins
 
 
 I1 `c0beb35` 用户报告 test ok（此前要求两 SDK feature 回归）。I2 新增独立 Provider fixture 生命周期工具，待本地执行，参见 [Provider 设计](../../ctp-instrument-provider-design.md)。
+
+I2 4389e4e 用户报告双 feature fixture PASS，header provenance 待 SHA256 复核。查询 Session 不订阅私有/公共流的新候选须重新执行 fixture 和真实 TTS；原厂在线 SimNow 仍 BLOCKED。
