@@ -5,7 +5,7 @@ mod callback;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -291,6 +291,12 @@ fn validate_login_reply(
     Ok(false)
 }
 
+/// Local monotonic measurements of bootstrap progress, not network RTT.
+pub(crate) struct MdBootstrapTiming {
+    pub(crate) front_wait: Duration,
+    pub(crate) login_wait: Duration,
+}
+
 pub(crate) struct MdSession {
     api: NativeFront<MdApi, dyn MdSpi>,
     events: CallbackStream<Event>,
@@ -317,7 +323,7 @@ impl MdSession {
         credentials: &CtpCredentials,
         timeout: Duration,
         slot: &NativeFrontSlot,
-    ) -> Result<Self> {
+    ) -> Result<(Self, MdBootstrapTiming)> {
         let mut session = (|| -> Result<Self> {
             let flow = tempfile::Builder::new()
                 .prefix("nautilus-ctp-md-")
@@ -358,12 +364,13 @@ impl MdSession {
                 validity,
             })
         })().context(MdBootstrapFailure::LocalSetup)?;
-        let mut waiting_for_front = true;
-        let result = match time::timeout(timeout, session.login(credentials, &mut waiting_for_front)).await {
+        let waiting_started = Instant::now();
+        let mut connected_at = None;
+        let result = match time::timeout(timeout, session.login(credentials, &mut connected_at)).await {
             Ok(result) => result,
             Err(_) => Err(match session.validity.failure() {
                 failure @ (NativeSessionFailure::Disconnected(_) | NativeSessionFailure::CallbackOverflow) => failure.into(),
-                NativeSessionFailure::Invalid if waiting_for_front => MdBootstrapFailure::ConnectTimeout.into(),
+                NativeSessionFailure::Invalid if connected_at.is_none() && !session.validity.is_connecting() => MdBootstrapFailure::ConnectTimeout.into(),
                 NativeSessionFailure::Invalid => MdBootstrapFailure::LoginTimeout.into(),
             }),
         };
@@ -374,19 +381,24 @@ impl MdSession {
                 .with_context(|| format!("CTP MD bootstrap failed: {error:#}"))?;
             return Err(error);
         }
-        Ok(session)
+        let connected_at = connected_at.expect("successful login requires front confirmation");
+        let timing = MdBootstrapTiming {
+            front_wait: connected_at.duration_since(waiting_started),
+            login_wait: connected_at.elapsed(),
+        };
+        Ok((session, timing))
     }
 
     /// Bootstrap once; no login request state survives a successful connect.
     async fn login(
         &mut self,
         credentials: &CtpCredentials,
-        waiting_for_front: &mut bool,
+        connected_at: &mut Option<Instant>,
     ) -> Result<()> {
         loop {
             match self.events.next().await? {
                 Event::Connected => {
-                    *waiting_for_front = false;
+                    *connected_at = Some(Instant::now());
                     break;
                 }
                 Event::Disconnected(reason) => return Err(NativeSessionFailure::Disconnected(reason).into()),

@@ -974,15 +974,24 @@ async fn connect_md_round(
     client_id: ClientId,
 ) -> Result<MdSession> {
     try_md_fronts(fronts, |index| async move {
+        let started = std::time::Instant::now();
+        log::info!("CTP MD front attempt for {client_id}: front_index={index}");
         let result = MdSession::connect(
             &config.front, &config.front.addresses[index], &config.credentials,
             config.connect_timeout, native_slot,
         ).await;
-        match &result {
-            Ok(_) => log::info!("CTP MD login confirmed for {client_id}: front_index={index}"),
-            Err(error) => log::warn!("CTP MD connection failed for {client_id}: front_index={index} action={:?}: {error:#}", MdRecoveryAction::for_error(error)),
+        let elapsed_ms = started.elapsed().as_millis();
+        match result {
+            Ok((session, timing)) => {
+                log::info!("CTP MD login confirmed for {client_id}: front_index={index} bootstrap_ms={elapsed_ms} front_wait_ms={} login_wait_ms={}",
+                    timing.front_wait.as_millis(), timing.login_wait.as_millis());
+                Ok(session)
+            }
+            Err(error) => {
+                log::warn!("CTP MD connection failed for {client_id}: front_index={index} attempt_ms={elapsed_ms} action={:?}: {error:#}", MdRecoveryAction::for_error(&error));
+                Err(error)
+            }
         }
-        result
     }, MdRecoveryAction::for_error).await
 }
 
@@ -1026,19 +1035,28 @@ async fn run_md(
                 &mut egress, &shutdown_ack,
             ) => result,
         };
-        let session_uptime = session_started.elapsed();
+        let session_ended = std::time::Instant::now();
+        let session_uptime = session_ended.duration_since(session_started);
         connected.store(false, Ordering::Release);
         status.update(false);
         for market in markets.values_mut() {
             market.disconnected();
         }
-        session.close().await?;
+        let release_started = std::time::Instant::now();
+        let release = session.close().await;
+        let release_ms = release_started.elapsed().as_millis();
+        let uptime_ms = session_uptime.as_millis();
+        match &release {
+            Ok(()) => log::info!("CTP MD session released for {client_id}: front_index={} uptime_ms={uptime_ms} release_ms={release_ms}", fronts.index()),
+            Err(error) => log::error!("CTP MD session release failed for {client_id}: front_index={} uptime_ms={uptime_ms} release_ms={release_ms}: {error:#}", fronts.index()),
+        }
+        release?;
         if requests.borrow().is_none() {
             return Ok(());
         }
         let Err(error) = result else { return Ok(()) };
         let action = MdRecoveryAction::for_error(&error);
-        log::warn!("CTP MD session lost for {client_id} front_index={} ({action:?}): {error:#}", fronts.index());
+        log::warn!("CTP MD session lost for {client_id}: front_index={} uptime_ms={uptime_ms} action={action:?}: {error:#}", fronts.index());
         // At least one maximum-backoff interval without a detected session
         // failure is required before clearing accumulated reconnect pacing.
         if session_uptime >= Duration::from_secs(30) {
@@ -1078,7 +1096,7 @@ async fn run_md(
                 Ok(new_session) => {
                     session = new_session;
                     connected.store(true, Ordering::Release);
-                    log::info!("CTP MD login recovered for {client_id}");
+                    log::info!("CTP MD login recovered for {client_id}: front_index={} recovery_ms={}", fronts.index(), session_ended.elapsed().as_millis());
                     break;
                 }
                 Err(error) => {
