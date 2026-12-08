@@ -561,7 +561,12 @@ mod native {
             trader_id: "CTP-001".into(),
             environment: Environment::Sandbox,
             delay_post_stop: Duration::ZERO,
-            timeout_connection: Duration::from_secs(28),
+            // Each MD candidate has its own bootstrap budget; retain the
+            // original minimum and leave room for instrument queries/releases.
+            timeout_connection: Duration::from_secs(28).max(
+                ctp.connect_timeout.saturating_mul(u32::try_from(ctp.front.addresses.len())?.saturating_add(1))
+                    .saturating_add(Duration::from_secs(12)),
+            ),
             ..Default::default()
         };
         config.exec_engine.reconciliation = env::var("CTP_TEST_RECONCILE").as_deref() == Ok("1");

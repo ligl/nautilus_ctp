@@ -3,8 +3,10 @@
 import argparse
 import asyncio
 from datetime import datetime
+import hashlib
 import json
 import os
+import time
 from pathlib import Path
 import re
 import shlex
@@ -264,6 +266,202 @@ async def run(args):
     print(f"{args.fault}: passed, {relay.connections} local front connections ({relay.forwarded} forwarded)")
 
 
+MD_FAILOVER_CASES = ("md-failover-startup", "md-failover-runtime")
+
+
+def md_lifecycle(lines):
+    """Extract adapter lifecycle records in logger FIFO order.
+
+    Strategy stdout and the logger use distinct delivery paths; do not infer
+    callback ordering by comparing their interleaved output line numbers.
+    """
+    events = []
+    markers = {
+        "front attempt": "attempt",
+        "login confirmed": "confirmed",
+        "connection failed": "failed",
+        "session lost": "lost",
+        "session released": "released",
+        "login recovered": "recovered",
+        "session release failed": "release_failed",
+    }
+    for line in lines:
+        for marker, kind in markers.items():
+            if f"CTP MD {marker} for " not in line:
+                continue
+            match = re.search(r"front_index=(\d+)", line)
+            if match:
+                events.append((kind, int(match.group(1))))
+            break
+    return events
+
+
+def verify_md_failover(case, lines, symbol):
+    events = md_lifecycle(lines)
+    required = (
+        [("attempt", 0), ("failed", 0), ("attempt", 1), ("confirmed", 1)]
+        if case == "md-failover-startup" else
+        [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
+         ("attempt", 1), ("confirmed", 1), ("recovered", 1)]
+    )
+    cursor = 0
+    for event in events:
+        if cursor < len(required) and event == required[cursor]:
+            cursor += 1
+    assert cursor == len(required), f"Missing ordered lifecycle evidence: {events}"
+    assert ("release_failed", 0) not in events and ("release_failed", 1) not in events
+    # The production worker logs the recovery decision before opening the
+    # successor. A native transport failure must actually select it.
+    failures = [line for line in lines if "front_index=0" in line
+                and ("CTP MD connection failed for " in line or "CTP MD session lost for " in line)]
+    assert any("action=TryNextFront" in line for line in failures), "No front-failure decision"
+    first_backup = events.index(("confirmed", 1))
+    assert not any(kind == "attempt" for kind, _ in events[first_backup + 1:]), "Unexpected reconnect after backup login"
+    assert sum(kind == "attempt" for kind, _ in events) == 2, events
+    assert ("released", 1) in events, "Missing final Native Release confirmation"
+
+    acknowledgements = [line for line in lines if f"CTP MD subscription confirmed for {symbol}: true" in line]
+    expected_acks = 1 if case == "md-failover-startup" else 2
+    assert len(acknowledgements) >= expected_acks, "Missing native subscription recovery"
+    quote_re = re.compile(rf"^{re.escape(symbol)} bid=.*event_ns=(\d+)")
+    timestamps = [int(m.group(1)) for line in lines if (m := quote_re.search(line))]
+    assert timestamps and timestamps == sorted(timestamps), "Quote source watermark regressed"
+    if case == "md-failover-runtime":
+        states = [state for line in lines
+                  if (m := re.search(r"^CTP socket ctp-md (Connected|Disconnected)", line))
+                  for state in [m.group(1)]]
+        assert any(a == "Disconnected" and b == "Connected"
+                   for a, b in zip(states, states[1:])), f"No logical socket recovery: {states}"
+    return {"lifecycle": events, "subscription_acks": len(acknowledgements),
+            "quote_count": len(timestamps)}
+
+
+async def run_md_failover(args):
+    # Keep the same logical client, credentials and market semantics across
+    # both relay endpoints. Distinct upstreams require explicit operator input.
+    env, front = config(args.environment)
+    market_mode = env.get("CTP_TEST_MARKET_DATA_MODE", "live")
+    for key in list(env):
+        if key.startswith("CTP_TEST_") or key in ("CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS"):
+            env.pop(key)
+    symbol = args.instrument
+    env.update(
+        CTP_INSTRUMENT=symbol,
+        CTP_TRADER_FRONT=front["trader_front"],
+        CTP_TEST_MARKET_DATA_MODE=market_mode,
+        CTP_TEST_RAW="1",
+        CTP_TEST_BOOK_DEPTH="1",
+        CTP_TEST_OBSERVE_SECS=str(args.observe_secs),
+        NAUTILUS_LOG="stdout=Info;is_colored=false",
+    )
+    primary = FrontRelay(front["md_front"])
+    backup = FrontRelay(args.backup_md_front or front["md_front"])
+    startup = args.fault == "md-failover-startup"
+    # Bound but not listening: the primary address is reserved and cannot
+    # inadvertently point at another local service during startup injection.
+    server_a = await asyncio.start_server(primary.serve, "127.0.0.1", 0,
+                                          start_serving=not startup)
+    server_b = None
+    child = None
+    lines = []
+    injected = startup
+    restored_at = None
+    baseline = set()
+    resumed = set()
+    after_restore_quote = False
+    restored_counts = None
+    confirmed_backup = False
+    ack_count = 0
+    started = time.monotonic()
+    code = None
+    try:
+        server_b = await asyncio.start_server(backup.serve, "127.0.0.1", 0)
+        address = lambda server: f"tcp://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        env["CTP_MD_FRONT"] = f"{address(server_a)},{address(server_b)}"
+        with args.log.open("x", encoding="utf-8") as record:
+            child = await asyncio.create_subprocess_exec(
+                args.binary, env=env, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            async with asyncio.timeout(args.observe_secs + 20):
+                async for data in child.stdout:
+                    line = data.decode(errors="replace")
+                    record.write(line)
+                    record.flush()
+                    lines.append(line)
+                    kind = next((kind for prefix, kind in [
+                        (f"{symbol} bid=", "quote"), (f"CTP raw {symbol} ", "raw"),
+                        (f"CTP book {symbol} ", "book"),
+                    ] if line.startswith(prefix)), None)
+                    if ("confirmed", 1) in md_lifecycle([line]):
+                        confirmed_backup = True
+                    if f"CTP MD subscription confirmed for {symbol}: true" in line:
+                        ack_count += 1
+                    if not injected:
+                        if kind:
+                            baseline.add(kind)
+                        if baseline == {"quote", "raw", "book"}:
+                            assert primary.forwarded > 0 and backup.forwarded == 0, "Baseline did not use primary relay"
+                            primary.cut()
+                            injected = True
+                            record.write("PROBE primary_cut\n")
+                        continue
+                    # Only count data after backup login/ACK evidence, not
+                    # the possibly queued tail of the old generation.
+                    if confirmed_backup and kind and ack_count >= (1 if startup else 2):
+                        resumed.add(kind)
+                    if restored_at is None and resumed == {"quote", "raw", "book"}:
+                        assert backup.forwarded > 0, "No data transport through backup relay"
+                        if startup:
+                            await server_a.start_serving()
+                        primary.mode = "forward"
+                        restored_at = time.monotonic()
+                        restored_counts = (primary.forwarded, backup.forwarded)
+                        record.write("PROBE primary_restored\n")
+                    elif restored_at is not None and kind == "quote":
+                        after_restore_quote = True
+                code = await child.wait()
+        assert code == 0, f"Read-only node exited {code}"
+        assert injected and restored_at is not None, "Incomplete failover observation (market may be inactive)"
+        assert time.monotonic() - restored_at >= 5, "Insufficient no-failback observation window"
+        assert after_restore_quote, "No quote after restoring primary"
+        assert primary.forwarded == restored_counts[0], "Primary was used again after restoration"
+        assert backup.forwarded == restored_counts[1], "Backup reconnected during stability observation"
+        result = verify_md_failover(args.fault, lines, symbol)
+        def sha256(path):
+            with Path(path).open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+
+        result.update(case=args.fault, environment=args.environment, instrument=symbol,
+                      head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                      binary_sha256=sha256(args.binary),
+                      md_library_sha256=sha256(env["CTP_MD_LIBRARY"]),
+                      log_sha256=sha256(args.log),
+                      distinct_upstreams=primary.peer != backup.peer,
+                      primary_connections=primary.connections, primary_forwarded=primary.forwarded,
+                      backup_connections=backup.connections, backup_forwarded=backup.forwarded,
+                      baseline=sorted(baseline), resumed=sorted(resumed),
+                      elapsed_seconds=round(time.monotonic() - started, 3),
+                      child_exit=code)
+        with args.log.with_suffix(args.log.suffix + ".json").open("x") as evidence:
+            json.dump(result, evidence, indent=2)
+        print(f"{args.fault}: passed, {result}")
+    finally:
+        if child is not None and child.returncode is None:
+            child.terminate()
+            try:
+                await asyncio.wait_for(child.wait(), timeout=5)
+            except TimeoutError:
+                child.kill()
+                await child.wait()
+        primary.cut()
+        backup.cut()
+        for server in (server_a, server_b):
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+
+
 def compile_trader_fixture(headers, directory):
     header = (headers / "ThostFtdcTraderApi.h").read_text(errors="replace")
     source = Path(__file__).with_name("ctp-session-fixture.cpp")
@@ -521,6 +719,7 @@ if __name__ == "__main__":
     parser.add_argument("fault", choices=[
         "md", "trader", "md-timeout", "md-subscription-timeout", "trader-timeout",
         "trader-query-timeout", "trader-query-disconnect", *TRADER_FIXTURES, "shutdown-loop",
+        *MD_FAILOVER_CASES,
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
@@ -528,8 +727,20 @@ if __name__ == "__main__":
     parser.add_argument("--headers", type=Path, help="Linux CTP header directory matching the Trader fixture ABI")
     parser.add_argument("--repeats", type=int, default=40, help="Number of shutdown-loop runs")
     parser.add_argument("--peer-instrument", "--same-venue-peer", help="Also subscribe and recover another CTP instrument on the same MD front")
+    parser.add_argument("--instrument", default="rb2701.SHFE", help="Instrument for MD failover acceptance")
+    parser.add_argument("--observe-secs", type=int, default=65, help="Node observation window for MD failover")
+    parser.add_argument("--backup-md-front", help="Optional distinct MD endpoint of the same logical service")
     options = parser.parse_args()
-    if options.peer_instrument and options.fault != "md":
+    if options.fault in MD_FAILOVER_CASES:
+        if options.observe_secs < 35:
+            parser.error("MD failover requires at least 35 observation seconds")
+        if options.peer_instrument:
+            parser.error("MD failover currently accepts one instrument")
+        asyncio.run(run_md_failover(options))
+        raise SystemExit(0)
+    elif options.backup_md_front:
+        parser.error("--backup-md-front requires an MD failover case")
+    elif options.peer_instrument and options.fault != "md":
         parser.error("--peer-instrument requires the md fault test")
     if options.fault in TRADER_FIXTURES:
         if options.headers is None:

@@ -1,0 +1,63 @@
+"""Offline acceptance-verifier tests; no CTP SDK or accounts."""
+import importlib.util
+from pathlib import Path
+import unittest
+
+spec = importlib.util.spec_from_file_location(
+    "front_faults", Path(__file__).with_name("tts-front-faults.py"))
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+SYMBOL = "rb2701.SHFE"
+
+
+def md(kind, index, extra=""):
+    return f"CTP MD {kind} for CTP: front_index={index} {extra}"
+
+
+ACK = f"CTP MD subscription confirmed for {SYMBOL}: true"
+QUOTE = f"{SYMBOL} bid=3100 ask=3101 event_ns=100"
+
+
+class TestFailoverEvidence(unittest.TestCase):
+    def startup(self):
+        return [md("front attempt", 0), md("connection failed", 0, "action=TryNextFront"),
+                md("front attempt", 1), md("login confirmed", 1), ACK, QUOTE,
+                md("session released", 1)]
+
+    def runtime(self):
+        return [md("front attempt", 0), md("login confirmed", 0), ACK, QUOTE,
+                "CTP socket ctp-md Disconnected", md("session released", 0),
+                md("session lost", 0, "action=TryNextFront"), md("front attempt", 1),
+                md("login confirmed", 1), md("login recovered", 1), ACK,
+                "CTP socket ctp-md Connected", QUOTE, md("session released", 1)]
+
+    def test_startup_and_runtime(self):
+        probe.verify_md_failover("md-failover-startup", self.startup(), SYMBOL)
+        probe.verify_md_failover("md-failover-runtime", self.runtime(), SYMBOL)
+
+    def test_release_must_precede_next_attempt(self):
+        lines = self.runtime()
+        lines.remove(md("session released", 0))
+        lines.insert(-1, md("session released", 0))
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-runtime", lines, SYMBOL)
+
+    def test_no_failback_or_wrong_classification(self):
+        lines = self.startup()
+        lines.insert(-1, md("front attempt", 0))
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-startup", lines, SYMBOL)
+        lines = [line.replace("TryNextFront", "RetryCurrent") for line in self.startup()]
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-startup", lines, SYMBOL)
+
+    def test_regressed_quote(self):
+        lines = self.runtime()
+        lines.insert(-1, QUOTE.replace("100", "99"))
+        with self.assertRaises(AssertionError):
+            probe.verify_md_failover("md-failover-runtime", lines, SYMBOL)
+
+
+if __name__ == "__main__":
+    unittest.main()

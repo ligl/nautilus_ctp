@@ -102,3 +102,18 @@ cargo test --locked --release --lib 'data::tests::soak_data_projection_state' --
 - 连续性：断线前后核查 Quote/Trade/Book/Bar，缺口不补造，累计量重定基、Book Clear 重建、已发布 Bar 不重开，动态订阅仍正确。既有 replay/soak 回归、新增 `soak_data_subscription_lifecycle`（合成会话边界与消费者反复变更）加真实切换证据。
 - 性能：同机器、同 release profile、同输入、多次对照 P1 基线 `ec241be` 与实施版本。覆盖 raw、quote/book/trade、bar 和 all-projections 及长期内存有界；不得以日志统计替代性能测量。源码约束：逐行情不新增时钟、分配、锁、原子操作、统计更新、日志或消息复制。无可测量退化方可接受 P4。
 - 基础观测：INFO 下核对前置索引、attempt/成功/失败、bootstrap、front_wait/login_wait、uptime/release/recovery 时长；WARN 下故障仍可诊断。首个有效行情受交易时段与品种活跃度影响，不用作网络故障判据。Source Age、分位数及动态排名留待非侵入式消费者/离线研究。
+
+
+Native MD failover 入口（仅行情，Trader 仅用于合约定义查询）：
+
+```bash
+cargo build --locked --example node_data_tester --no-default-features --features openctp
+python3 validation-probes/tts-front-faults.py md-failover-startup target/md-failover-tts-startup.log --environment tts
+python3 validation-probes/tts-front-faults.py md-failover-runtime target/md-failover-tts-runtime.log --environment tts
+
+cargo build --locked --example node_data_tester
+python3 validation-probes/tts-front-faults.py md-failover-startup target/md-failover-simnow-startup.log --environment simnow
+python3 validation-probes/tts-front-faults.py md-failover-runtime target/md-failover-simnow-runtime.log --environment simnow
+```
+
+默认使用两个独立本地 TCP relay 连接同一测试柜台；显式提供 `--backup-md-front` 才测试另一个经核对属于同一逻辑服务的实际远端地址。启动场景主 relay 绑定但不监听，运行场景等待主路 raw/quote/book 后切断；备用登录、订阅及数据恢复后重新启用主 relay，观察无主动 failback、正常关闭及 Release 证据。测试需要有可用行情及本地测试凭据，使用独立日志和成功 JSON 证据，不记录网络负载或凭据；同上游 relay 仅证明 SDK/Adapter 路径切换，不证明真实双远端冗余。TTS 历史测试不作实时 Bar 验收；交易增量、Bar 及完整盘口重建仍需独立实际样本或合成证据。若服务窗口/行情不满足，保留日志，不认定通过。
