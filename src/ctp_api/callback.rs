@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use tokio::sync::{Notify, mpsc};
 
-use super::native::{NativeSessionValidity, OpenCtpCallbackQuiet};
+use super::native::{NativeSessionFailure, NativeSessionValidity, OpenCtpCallbackQuiet};
 
 pub(super) struct CallbackSink<T> {
     sender: mpsc::Sender<T>,
@@ -45,8 +45,8 @@ impl<T> CallbackSink<T> {
         self.validity.front_connected();
     }
 
-    pub(super) fn front_disconnected(&self) {
-        self.validity.invalidate();
+    pub(super) fn front_disconnected(&self, reason: i32) {
+        self.validity.front_disconnected(reason);
     }
 
     pub(super) fn openctp_quiet(&self) -> OpenCtpCallbackQuiet {
@@ -107,13 +107,17 @@ impl<T> CallbackStream<T> {
     }
 
     pub(super) async fn next(&mut self) -> Result<T> {
-        ensure!(!self.validity.is_overflowed(), "CTP callback queue overflowed");
+        if self.validity.is_overflowed() {
+            return Err(NativeSessionFailure::CallbackOverflow.into());
+        }
         let event = tokio::select! {
             biased;
             () = self.overflow_notify.notified() => None,
             event = self.receiver.recv() => event,
         };
-        ensure!(!self.validity.is_overflowed(), "CTP callback queue overflowed");
+        if self.validity.is_overflowed() {
+            return Err(NativeSessionFailure::CallbackOverflow.into());
+        }
         event.context("CTP callback queue closed")
     }
 }
@@ -138,7 +142,7 @@ mod tests {
         sink.emit(1);
         sink.emit(2);
         assert!(!validity.is_valid());
-        sink.front_disconnected();
+        sink.front_disconnected(0x1001);
         assert!(validity.is_overflowed());
         assert!(stream.next().await.is_err());
         sink.front_connected();
