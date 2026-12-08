@@ -264,7 +264,7 @@ fn capture_market_data(
             tx,
             failed: failed.clone(),
             execution_ingress: None,
-            expected_identity: None,
+            expected_identity: Some(Arc::new((credentials.broker.clone(), credentials.user.clone()))),
         },
     )?;
     let mut collector = Collector {
