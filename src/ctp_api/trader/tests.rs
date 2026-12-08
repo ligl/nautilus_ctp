@@ -395,29 +395,9 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
 #[ignore = "requires configured real CTP test front and trusted SDK"]
 async fn instrument_discovery_native_probe() -> Result<()> {
     use std::{collections::{BTreeMap, BTreeSet}, env, hash::{DefaultHasher, Hash, Hasher}, time::Instant};
-    use crate::config::CtpAuthentication;
     use serde_json::json;
 
-    let setting = |name: &str| env::var(name).with_context(|| format!("Missing {name}"));
-    let authentication = match (env::var("CTP_APP_ID"), env::var("CTP_AUTH_CODE")) {
-        (Ok(app_id), Ok(auth_code)) if !app_id.is_empty() && !auth_code.is_empty() =>
-            Some(CtpAuthentication { app_id, auth_code: auth_code.into() }),
-        (Err(env::VarError::NotPresent), Err(env::VarError::NotPresent)) => None,
-        _ => anyhow::bail!("Provide both authentication fields or neither"),
-    };
-    let config = CtpTraderConfig {
-        front: CtpFrontConfig {
-            library: setting("CTP_TRADER_LIBRARY")?.into(),
-            addresses: vec![setting("CTP_TRADER_FRONT")?],
-            production_mode: setting("CTP_PRODUCTION_MODE")?.parse()?,
-        },
-        credentials: CtpCredentials {
-            broker_id: setting("CTP_BROKER_ID")?,
-            user_id: setting("CTP_USER_ID")?,
-            password: setting("CTP_PASSWORD")?.into(),
-        },
-        authentication,
-    };
+    let config = discovery_probe_config()?;
     let slot = NativeFrontSlot::default();
     let mut session = TraderSession::connect_for(
         &config, Duration::from_secs(12), &slot,
@@ -591,4 +571,61 @@ async fn discovery_filters_payloads_but_preserves_error_and_terminal() {
     row.ProductClass = b'?' as i8;
     callbacks.on_rsp_qry_instrument(Some(&row), None, 3, false);
     assert!(matches!(events.next().await.unwrap(), Event::Instrument(_, Some(Ok(row))) if row.product_class == b'?' as i8));
+}
+
+fn discovery_probe_config() -> Result<CtpTraderConfig> {
+    use std::env;
+    use crate::config::CtpAuthentication;
+    let setting = |name: &str| env::var(name).with_context(|| format!("Missing {name}"));
+    let authentication = match (env::var("CTP_APP_ID"), env::var("CTP_AUTH_CODE")) {
+        (Ok(app_id), Ok(auth_code)) if !app_id.is_empty() && !auth_code.is_empty() =>
+            Some(CtpAuthentication { app_id, auth_code: auth_code.into() }),
+        (Err(env::VarError::NotPresent), Err(env::VarError::NotPresent)) => None,
+        _ => anyhow::bail!("Provide both authentication fields or neither"),
+    };
+    Ok(CtpTraderConfig {
+        front: CtpFrontConfig {
+            library: setting("CTP_TRADER_LIBRARY")?.into(),
+            addresses: vec![setting("CTP_TRADER_FRONT")?],
+            production_mode: setting("CTP_PRODUCTION_MODE")?.parse()?,
+        },
+        credentials: CtpCredentials {
+            broker_id: setting("CTP_BROKER_ID")?,
+            user_id: setting("CTP_USER_ID")?,
+            password: setting("CTP_PASSWORD")?.into(),
+        },
+        authentication,
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires configured real CTP test front and trusted SDK"]
+async fn instrument_provider_discovery_native_probe() -> Result<()> {
+    use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
+    use nautilus_common::{clock::VirtualClock, providers::InstrumentProvider};
+    use nautilus_model::instruments::InstrumentAny;
+    use crate::provider::CtpInstrumentProvider;
+    let mut provider = CtpInstrumentProvider::new(
+        discovery_probe_config()?, Duration::from_secs(60),
+        Rc::new(RefCell::new(VirtualClock::new())),
+    )?;
+    let start = Instant::now();
+    provider.load_all(None).await?;
+    provider.wait_idle().await?;
+    ensure!(provider.store().is_initialized());
+    let mut futures_by_exchange = BTreeMap::<String, usize>::new();
+    for (id, instrument) in provider.store().get_all() {
+        let InstrumentAny::FuturesContract(future) = instrument else {
+            anyhow::bail!("Unexpected non-futures instrument {id}");
+        };
+        crate::provider::validate_definition(*id, future)?;
+        let _: CtpExchange = id.venue.try_into()?;
+        *futures_by_exchange.entry(id.venue.as_str().to_owned()).or_default() += 1;
+    }
+    println!("INSTRUMENT_DISCOVERY {}", serde_json::json!({
+        "mode": "provider_load_all", "initialized": true,
+        "futures": provider.store().count(), "futures_by_exchange": futures_by_exchange,
+        "elapsed_ms": start.elapsed().as_millis()
+    }));
+    Ok(())
 }

@@ -84,3 +84,5 @@ I3：两套锁定 SDK QryInstrumentField 均支持 ExchangeID、InstrumentID、E
 fe0eec3 TTS 全量28,904：六所880期货全部通过转换、26,584期权；其余1,440为SSE/SZSE期权1,424、五个证券市场股票15、TTS/TEST期货1。SHFE独立238期货，指纹451fe3096237196f与全量一致；全量21.608s，SHFE4.023s，队列观测峰值下界76/37。不是远端全集证明。
 
 正式 load_all 使用一次无字段 ReqQryInstrument，范围是六家已支持国内期货交易所 ProductClass Futures；明确非本范围的非空 ASCII 字母数字 ExchangeID 排除，不特判 TTS，空/非法 ExchangeID 保留并验证；国内已知非支持类别2/3/4/5/6/7/I排除，国内未知类别保留并在转换时失败。Native discovery 独立 purpose，回调先按范围过滤，保留所有错误与终止响应；既有 overflow fail-closed。普通精确查询与 Execution 仍用128队列；全量专用4096队列（安全裕量，不是实测最大），16,384期货总数上限，超过拒绝。使用调用方 timeout（全量建议60s以上），不隐式改变配置。成功要求终止、有效 generation、非空、ID唯一、全部转换、Release确认；原子替换整个 Store 并 set_initialized，旧合约不会留存。失败/取消保留先前 Store，initialized 表示曾完成全量快照而非持续实时同步。非空 filters 仍明确拒绝，按 ID 查找不变，DataClient 不隐式全量加载；尚待 fixture及实际 TTS验收，SimNow在线保留BLOCKED。
+
+I3 验收入口：fixture --discovery 执行512期货+10000期权+末条TTS外部产品的同步突发，验证旧Store替换；后续四次全量重复ID、被排除期权携带错误、4097期货队列溢出、空结果均失败并保留旧Store，检查每次Release及最终flow清理。真实 TTS 入口 research-instrument-discovery.py --provider 使用公开 load_all，验证初始化、合约模型及六所分布，不使用研究专用65536队列。待两feature本地执行。

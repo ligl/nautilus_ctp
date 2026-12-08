@@ -17,7 +17,10 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("--environment", choices=["tts", "simnow"], default="tts")
     parser.add_argument("--exchange", choices=["SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX"])
+    parser.add_argument("--provider", action="store_true", help="Exercise production load_all instead of raw research")
     args = parser.parse_args()
+    if args.provider and args.exchange:
+        parser.error("Provider load_all is unfiltered")
     os.chdir(root)
     env, front = front_faults.config(args.environment)
     env["CTP_TRADER_FRONT"] = front["trader_front"]
@@ -28,7 +31,8 @@ def main():
     cmd = ["cargo", "test", "--locked", "--lib"]
     if args.environment == "tts":
         cmd += ["--no-default-features", "--features", "openctp"]
-    cmd += ["ctp_api::trader::tests::instrument_discovery_native_probe",
+    test = "instrument_provider_discovery_native_probe" if args.provider else "instrument_discovery_native_probe"
+    cmd += [f"ctp_api::trader::tests::{test}",
             "--", "--ignored", "--exact", "--nocapture"]
     summaries = []
     with args.log.open("x") as log:

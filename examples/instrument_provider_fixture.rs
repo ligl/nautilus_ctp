@@ -34,6 +34,29 @@ async fn main() -> anyhow::Result<()> {
     provider.load(&rb, None).await?;
     ensure!(provider.store().count() == 1 && provider.store().contains(&rb));
     println!("PROVIDER initial loaded");
+    if std::env::args().any(|arg| arg == "--discovery") {
+        provider.load_all(None).await?;
+        let expected: Vec<_> = (0..512).map(|i| format!("rb{i:04}.SHFE").parse::<InstrumentId>())
+            .collect::<Result<_, _>>()?;
+        ensure!(provider.store().is_initialized() && provider.store().count() == 512
+            && !provider.store().contains(&rb)
+            && expected.iter().all(|id| provider.store().contains(id)));
+        println!("PROVIDER discovery loaded");
+        for (marker, diagnostic) in [
+            ("duplicate", "Duplicate CTP instrument query ID"),
+            ("error", "instrument discovery error 42"),
+            ("overflow", "overflowed"),
+            ("empty", "no supported futures"),
+        ] {
+            let error = provider.load_all(None).await.unwrap_err();
+            ensure!(format!("{error:#}").contains(diagnostic), "{error:#}");
+            provider.wait_idle().await?;
+            ensure!(provider.store().is_initialized() && provider.store().count() == 512
+                && expected.iter().all(|id| provider.store().contains(id)));
+            println!("PROVIDER discovery {marker} rollback");
+        }
+        return Ok(());
+    }
     let error = provider.load_ids(&[hc, bad], None).await.unwrap_err();
     ensure!(format!("{error:#}").contains("Invalid contract metadata"), "{error:#}");
     ensure!(provider.store().count() == 1 && provider.store().contains(&rb));

@@ -5,6 +5,7 @@
 #include <cstring>
 
 namespace {
+unsigned discovery_requests = 0;
 class ProviderFixture final : public CThostFtdcTraderApi {
 public:
     void RegisterSpi(CThostFtdcTraderSpi* spi) override { spi_ = spi; }
@@ -32,6 +33,50 @@ public:
     int ReqQryInstrument(CThostFtdcQryInstrumentField* request, int id) override {
         std::printf("FIXTURE query %s id=%d\n", request->InstrumentID, id);
         std::fflush(stdout);
+        if (request->InstrumentID[0] == '\0') {
+            ++discovery_requests;
+            CThostFtdcInstrumentField row{};
+            std::strcpy(row.ExchangeID, "SHFE");
+            std::strcpy(row.ProductID, "rb");
+            std::strcpy(row.OpenDate, "20260116");
+            std::strcpy(row.ExpireDate, "20270115");
+            row.VolumeMultiple = 10;
+            row.PriceTick = 1.0;
+            row.ProductClass = THOST_FTDC_PC_Futures;
+            const auto emit_futures = [&](unsigned count, bool duplicate) {
+                for (unsigned i = 0; i < count; ++i) {
+                    std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "rb%04u", duplicate ? 0 : i);
+                    spi_->OnRspQryInstrument(&row, nullptr, id, false);
+                }
+            };
+            switch (discovery_requests) {
+            case 1:
+                emit_futures(512, false);
+                row.ProductClass = THOST_FTDC_PC_Options;
+                for (unsigned i = 0; i < 10000; ++i) {
+                    spi_->OnRspQryInstrument(&row, nullptr, id, false);
+                }
+                std::strcpy(row.ExchangeID, "TTS");
+                std::strcpy(row.InstrumentID, "TEST");
+                row.ProductClass = THOST_FTDC_PC_Futures;
+                spi_->OnRspQryInstrument(&row, nullptr, id, true);
+                return 0;
+            case 2: emit_futures(2, true); break;
+            case 3: {
+                emit_futures(1, false);
+                row.ProductClass = THOST_FTDC_PC_Options;
+                CThostFtdcRspInfoField error{};
+                error.ErrorID = 42;
+                spi_->OnRspQryInstrument(&row, &error, id, true);
+                return 0;
+            }
+            case 4: emit_futures(4097, false); break;
+            case 5: break;
+            default: std::abort();
+            }
+            spi_->OnRspQryInstrument(nullptr, nullptr, id, true);
+            return 0;
+        }
         if (std::strcmp(request->InstrumentID, "cancel2701") == 0) {
             hold_release_ = true;
             return 0;

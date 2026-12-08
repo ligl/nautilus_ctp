@@ -48,7 +48,8 @@ async def run(args):
         events = []
         with args.log.open("x") as log:
             child = await asyncio.create_subprocess_exec(
-                args.binary, str(library), env=env, stdin=asyncio.subprocess.PIPE,
+                args.binary, str(library), *(["--discovery"] if args.discovery else []),
+                env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
             try:
                 async with asyncio.timeout(35):
@@ -66,11 +67,14 @@ async def run(args):
                             await child.stdin.drain()
                     code = await child.wait()
                 assert code == 0, f"fixture child failed: {code}"
-                verify(events)
+                if args.discovery:
+                    verify_discovery(events)
+                else:
+                    verify(events)
                 assert not list(flow.glob("nautilus-ctp-td-*")), "Leaked TD flow directories"
                 def digest(path):
                     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-                result = {"family": args.family, "head": subprocess.check_output(
+                result = {"family": args.family, "discovery": args.discovery, "head": subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], text=True).strip(), "events": events,
                     "binary_sha256": digest(args.binary), "fixture_sha256": digest(library),
                     "header_path": str((args.headers / "ThostFtdcTraderApi.h").resolve()),
@@ -105,10 +109,20 @@ def verify(events):
                         "FIXTURE released", "PROVIDER retry loaded"], tail
 
 
+def verify_discovery(events):
+    expected = ["FIXTURE open", "FIXTURE query rb2701 id=3", "FIXTURE released",
+                "PROVIDER initial loaded"]
+    for marker in ("loaded", "duplicate rollback", "error rollback", "overflow rollback", "empty rollback"):
+        expected += ["FIXTURE open", "FIXTURE query  id=3", "FIXTURE released",
+                     f"PROVIDER discovery {marker}"]
+    assert events == expected, events
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--headers", type=Path, required=True)
     parser.add_argument("--family", choices=["ctp", "openctp"], required=True)
+    parser.add_argument("--discovery", action="store_true")
     parser.add_argument("--binary", default="./target/debug/examples/instrument_provider_fixture")
     asyncio.run(run(parser.parse_args()))
