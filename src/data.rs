@@ -6209,11 +6209,16 @@ valid_until = 2027-01-01
         assert!(trades(&resumed).is_empty());
         assert_eq!(trades(&frame(&mut market, "09:00:40", 133, 8)), vec![Quantity::from(3)]);
         assert_eq!(trades(&frame(&mut market, "09:00:50", 138, 9)), vec![Quantity::from(5)]);
-        assert!(close(&mut market, "09:01:02").is_empty());
+        assert!(close(&mut market, "09:00:59").is_empty());
 
         // The first entirely covered later window can publish; neither the
         // disconnected quantity nor the retired minute may reappear in it.
-        assert_eq!(trades(&frame(&mut market, "09:01:03", 140, 10)), vec![Quantity::from(2)]);
+        // The retired window cannot supply subscription coverage progress.
+        // Establish the next window at its exact opening, then observe
+        // the positive increment entirely within that window.
+        assert!(trades(&frame(&mut market, "09:01:00", 138, 10)).is_empty());
+        assert!(close(&mut market, "09:01:02").is_empty());
+        assert_eq!(trades(&frame(&mut market, "09:01:03", 140, 11)), vec![Quantity::from(2)]);
         let output = close(&mut market, "09:02:02");
         let [Data::Bar(bar)] = output.as_slice() else { panic!("expected one recovered Bar"); };
         assert_eq!(bar.ts_event, at("09:02:00"));
