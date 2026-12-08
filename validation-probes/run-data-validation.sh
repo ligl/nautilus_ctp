@@ -21,6 +21,8 @@ mkdir -p target/validation || exit 1
 out="$(mktemp -d "$root/target/validation/data-validation.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
+# Default to quiet diagnostics; an explicit caller setting takes precedence.
+export NAUTILUS_LOG="${NAUTILUS_LOG:-stdout=Warn}"
 semantic="$root/validation-probes/semantic-probe/Cargo.toml"
 replay="$root/validation-probes/market-replay/Cargo.toml"
 {
@@ -30,6 +32,7 @@ replay="$root/validation-probes/market-replay/Cargo.toml"
     uname -sm
     command -v lscpu >/dev/null && lscpu
     printf 'CARGO_TARGET_DIR=%s\n' "$CARGO_TARGET_DIR"
+    printf 'NAUTILUS_LOG=%s\n' "$NAUTILUS_LOG"
     git status --porcelain
 } > "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
