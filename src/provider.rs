@@ -77,7 +77,7 @@ fn reject_filters(filters: Option<&HashMap<String, String>>) -> Result<()> {
     Ok(())
 }
 
-fn checked_batch(
+pub(crate) fn checked_batch(
     ids: &[InstrumentId],
     rows: Vec<InstrumentDefinition>,
     timestamp: UnixNanos,

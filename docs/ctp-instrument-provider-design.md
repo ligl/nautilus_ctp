@@ -70,3 +70,10 @@ I5：Execution metadata readiness 另立专项；真实账户未订阅合约覆�
 b465422 用户报告默认 ctp / openctp query-only fixture PASS；真实 TTS rb2701 在线 Provider 初始化及 MD runtime failover PASS（2 ACK，33 quotes，raw/quote/book baseline/resumed，66.302s，child exit 0，same upstream relay，log SHA256 6e7f0ff4e075ae9513ecb2f090ab24618aa555e4ea5431f28042c851f47f0b74）。两条 topic 订阅已去除且 fixture 断言未调用；原厂实际在线仍 BLOCKED，不能由 fixture 外推。
 
 I3：两套锁定 SDK QryInstrumentField 均支持 ExchangeID、InstrumentID、ExchangeInstID、ProductID，无 ProductClass filter；ProductClass 1/2/3/4/5/6/7/I 分别为 Futures/Options/Combination/Spot/EFP/SpotOption/TAS/MI。新增 ignored native research probe，仅测试构建的 InstrumentDiscoveryProbe 使用 65536 容量及 65536 response limit，生产 queue=128 不变。请求为空字段或指定一个 ExchangeID，捕捉实际终止、类别/交易所分布、重复、未知交易所、过滤外回包、接收侧观察延迟和队列深度下界；时间是 consumer observation 不是 callback 精确间隔，未保存完整合约定义，不能证明远端 universe 完整。60s deadline、Native Release 后输出唯一 JSON。研究容量不是生产默认；生产 load_all 尚未实现。根据实际返回研究专用有界 query transport、过滤语义、完整性门禁及原厂验收，不修改 MD/execution 热路径。
+
+
+### I3 第一轮 TTS 实测（6915f5d）
+
+无过滤 ReqQryInstrument 终止成功，28,904 条：六所已识别 27,464（普通期货 880、期权 26,584），未知 ExchangeID 1,440（原回调先解析交易所，无法确定类别）；已识别 ID 重复 0。首条 394ms，末条 23,915ms，消费观测积压峰值下界50。SHFE 过滤 6,326 条（期货238、期权6,088），未知/范围外/重复均0，末条6,884ms，峰值下界27。数量一致不等于完整字段一致。两次测试都成功，尚不证明生产128队列可靠，也不证明所有880期货能转换。
+
+第二轮研究：未知交易所错误保留原始 ExchangeID/InstrumentID/ProductID/ProductClass，不改变精确查询拒绝未知交易所的契约；测试按原始交易所和类别汇总、采样，使用现有 checked_batch 逐条验证所有受支持期货，并输出按交易所的期货定义指纹（同一 Rust 构建内比较，非加密哈希）。继续保持生产 load_all 未实现。优先选择六个明确交易所过滤查询或单次全量查询并严格分类，需要依据未知交易所语义、字段转换结果及完整性判断；不可静默跳过未知普通期货。生产专用回包机制应避免为大量不支持期权分配完整 Event，不放大普通 Trader 队列；测试数据不足以直接确定容量及 deadline。

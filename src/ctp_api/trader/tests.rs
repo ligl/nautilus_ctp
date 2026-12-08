@@ -391,7 +391,7 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
 #[tokio::test]
 #[ignore = "requires configured real CTP test front and trusted SDK"]
 async fn instrument_discovery_native_probe() -> Result<()> {
-    use std::{collections::{BTreeMap, BTreeSet}, env, time::Instant};
+    use std::{collections::{BTreeMap, BTreeSet}, env, hash::{DefaultHasher, Hash, Hasher}, time::Instant};
     use crate::config::CtpAuthentication;
     use serde_json::json;
 
@@ -437,6 +437,11 @@ async fn instrument_discovery_native_probe() -> Result<()> {
         let mut rows = 0usize;
         let mut responses = 0usize;
         let mut unknown_exchange = 0usize;
+        let mut unknown_by_exchange_class = BTreeMap::<String, usize>::new();
+        let mut unknown_samples = BTreeMap::<String, Vec<serde_json::Value>>::new();
+        let mut future_conversion_errors = 0usize;
+        let mut conversion_samples = Vec::new();
+        let mut future_facts = BTreeMap::<String, BTreeMap<String, String>>::new();
         let mut outside_filter = 0usize;
         let mut duplicates = 0usize;
         let mut ids = BTreeSet::new();
@@ -475,12 +480,40 @@ async fn instrument_discovery_native_probe() -> Result<()> {
                         }
                         *classes.entry(class.clone()).or_default() += 1;
                         *exchanges.entry(exchange.clone()).or_default() += 1;
+                        if !ids.insert((exchange.clone(), row.instrument_id.clone())) { duplicates += 1; }
                         if class == "1" {
                             *futures_by_exchange.entry(exchange.clone()).or_default() += 1;
+                            let symbol = row.instrument_id.clone();
+                            let facts = json!([row.product_id, row.open_date, row.expire_date,
+                                row.volume_multiple, row.price_tick.map(|v| v.normalize().to_string())]).to_string();
+                            future_facts.entry(exchange.clone()).or_default().insert(symbol.clone(), facts);
+                            let converted = (|| -> Result<()> {
+                                ensure!(!symbol.is_empty() && symbol.bytes().all(|b| b.is_ascii_alphanumeric()),
+                                    "Invalid CTP futures instrument code");
+                                let id: InstrumentId = format!("{symbol}.{exchange}").parse()?;
+                                crate::provider::checked_batch(&[id], vec![row], 0.into())?;
+                                Ok(())
+                            })();
+                            if let Err(error) = converted {
+                                future_conversion_errors += 1;
+                                if conversion_samples.len() < 16 {
+                                    conversion_samples.push(json!({"symbol":symbol,"exchange":exchange,"error":format!("{error:#}")}));
+                                }
+                            }
                         }
-                        if !ids.insert((exchange, row.instrument_id)) { duplicates += 1; }
                     }
-                    Some(Err(_)) => { rows += 1; unknown_exchange += 1; }
+                    Some(Err(row)) => {
+                        rows += 1;
+                        unknown_exchange += 1;
+                        let class = char::from(row.product_class as u8).to_string();
+                        let group = format!("{:?}/{}", row.exchange_id, class);
+                        *unknown_by_exchange_class.entry(group.clone()).or_default() += 1;
+                        let samples = unknown_samples.entry(group).or_default();
+                        if samples.len() < 5 {
+                            samples.push(json!({"exchange":row.exchange_id,"class":class,
+                                "instrument":row.instrument_id,"product":row.product_id}));
+                        }
+                    }
                     None => { null_rows += 1; }
                 }
                 ensure!(responses <= 65_536, "Discovery research response limit exceeded");
@@ -488,7 +521,19 @@ async fn instrument_discovery_native_probe() -> Result<()> {
             }
         }
         guard.complete()?;
+        // Deterministic within the same Rust build; comparison aid, not a
+        // cryptographic hash or evidence of server-side completeness.
+        let fingerprints: BTreeMap<_, _> = future_facts.iter().map(|(exchange, facts)| {
+            let mut hasher = DefaultHasher::new();
+            facts.hash(&mut hasher);
+            (exchange.clone(), format!("{:016x}", hasher.finish()))
+        }).collect();
         Ok::<_, anyhow::Error>(json!({
+            "unknown_by_exchange_class": unknown_by_exchange_class,
+            "unknown_samples": unknown_samples,
+            "future_conversion_errors": future_conversion_errors,
+            "conversion_samples": conversion_samples,
+            "future_fingerprints": fingerprints,
             "exchange_filter": exchange_filter, "responses": responses, "rows": rows,
             "null_rows": null_rows, "unknown_exchange": unknown_exchange,
             "outside_filter": outside_filter, "duplicate_ids": duplicates,

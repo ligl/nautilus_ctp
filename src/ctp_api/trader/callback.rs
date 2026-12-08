@@ -6,7 +6,7 @@ use ctp2rs::v1alpha1::*;
 
 use super::{
     AccountReply, AccountSnapshot, AuthenticationReply, Event, InstrumentDefinition,
-    InvestorRow, OrderSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin,
+    InvestorRow, OrderSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
 };
 use super::super::{
     callback::CallbackSink,
@@ -74,9 +74,16 @@ impl TraderSpi for Callbacks {
         last: bool,
     ) {
         let definition = row.map(|row| {
+            let exchange_id = text(&row.ExchangeID);
+            let exchange = exchange_id.parse().map_err(|_| UnknownInstrumentExchange {
+                exchange_id,
+                instrument_id: text(&row.InstrumentID),
+                product_id: text(&row.ProductID),
+                product_class: row.ProductClass,
+            })?;
             Ok(InstrumentDefinition {
                 instrument_id: text(&row.InstrumentID),
-                exchange: text(&row.ExchangeID).parse()?,
+                exchange,
                 product_id: text(&row.ProductID),
                 product_class: row.ProductClass,
                 open_date: text(&row.OpenDate),

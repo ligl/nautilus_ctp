@@ -31,7 +31,7 @@ use super::{
 use crate::{
     common::{
         credential::CtpCredentials,
-        enums::{CtpExchange, UnknownCtpExchange},
+        enums::CtpExchange,
     },
     config::{CtpFrontConfig, CtpTraderConfig},
 };
@@ -60,6 +60,26 @@ pub(crate) struct InstrumentDefinition {
     pub volume_multiple: i32,
     pub price_tick: Option<Decimal>,
 }
+
+/// Retain the original identity when exchange decoding fails. Discovery
+/// must distinguish unsupported product classes from malformed futures.
+#[derive(Debug)]
+struct UnknownInstrumentExchange {
+    exchange_id: String,
+    instrument_id: String,
+    product_id: String,
+    product_class: i8,
+}
+
+impl std::fmt::Display for UnknownInstrumentExchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Unknown CTP futures exchange {:?} for instrument {:?}, product {:?}, class {:?}",
+            self.exchange_id, self.instrument_id, self.product_id,
+            char::from(self.product_class as u8))
+    }
+}
+
+impl std::error::Error for UnknownInstrumentExchange {}
 
 struct AuthenticationReply {
     broker_id: String,
@@ -194,7 +214,7 @@ enum Event {
     Login(Response, Option<TraderLogin>),
     Instrument(
         Response,
-        Option<Result<InstrumentDefinition, UnknownCtpExchange>>,
+        Option<Result<InstrumentDefinition, UnknownInstrumentExchange>>,
     ),
     Account(Response, Option<AccountReply>),
     Order(Response, Option<InvestorRow<OrderSnapshot>>),
