@@ -9,11 +9,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use nautilus_common::{live::dst::time, messages::execution::ExecutionReport};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_live::execution::emitter::ExecutionEventEmitter;
-use nautilus_model::{identifiers::ClientId, reports::ExecutionMassStatus, types::AccountBalance};
+use nautilus_model::{identifiers::ClientId, reports::ExecutionMassStatus};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    parse_balance,
+    account::{self, AccountProjection},
     reconciliation::{RecoveryBaseline, ensure_order_only},
 };
 use crate::{
@@ -42,7 +42,7 @@ pub(super) struct TraderWorker {
 pub(super) async fn open_account(
     config: &CtpExecutionClientConfig,
     native_slot: &NativeFrontSlot,
-) -> Result<(TraderSession, AccountBalance)> {
+) -> Result<(TraderSession, AccountProjection)> {
     let mut session =
         TraderSession::connect(&config.trader, config.connect_timeout, native_slot).await?;
     match session
@@ -52,9 +52,9 @@ pub(super) async fn open_account(
             config.connect_timeout,
         )
         .await
-        .and_then(parse_balance)
+        .and_then(account::project)
     {
-        Ok(balance) => Ok((session, balance)),
+        Ok(account) => Ok((session, account)),
         Err(error) => {
             session
                 .close()
@@ -179,7 +179,7 @@ impl TraderWorker {
     }
 
     async fn reopen(&self) -> Result<(TraderSession, bool)> {
-        let (mut session, balance) = open_account(&self.config, &self.native_slot).await?;
+        let (mut session, account) = open_account(&self.config, &self.native_slot).await?;
         let result: Result<bool> = async {
             let coverage = session
                 .execution_coverage(self.config.connect_timeout)
@@ -224,7 +224,9 @@ impl TraderWorker {
                 "CTP Trader account changed during recovery"
             );
             self.emitter
-                .try_emit_account_state(vec![balance], Vec::new(), true, now, None)?;
+                .try_emit_account_state(
+                    vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
+                )?;
             self.emitter
                 .try_send_execution_report(ExecutionReport::MassStatus(Box::new(report)))?;
             Ok(true)

@@ -1,5 +1,6 @@
 //! Nautilus execution client and Trader session lifecycle.
 
+mod account;
 mod reconciliation;
 mod session;
 
@@ -29,14 +30,14 @@ use nautilus_model::{
     enums::{AccountType, OmsType},
     identifiers::{AccountId, ClientId, TraderId, Venue},
     reports::ExecutionMassStatus,
-    types::{AccountBalance, Currency, MarginBalance, Money},
+    types::{AccountBalance, Currency, MarginBalance},
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     common::reconnect::FrontStatus,
     config::CtpExecutionClientConfig,
-    ctp_api::{AccountSnapshot, NativeFrontSlot, TraderHealth},
+    ctp_api::{NativeFrontSlot, TraderHealth},
 };
 
 use reconciliation::RecoveryBaseline;
@@ -219,7 +220,7 @@ impl ExecutionClient for CtpExecutionClient {
         }
         self.native_slot.ensure_idle()?;
         let config = &self.config;
-        let (session, balance) = session::open_account(config, &self.native_slot).await?;
+        let (session, account) = session::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
             let health = session.health();
             ensure!(
@@ -230,8 +231,9 @@ impl ExecutionClient for CtpExecutionClient {
                 .health
                 .lock()
                 .map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = Some(health);
-            let ts_event = get_atomic_clock_realtime().get_time_ns();
-            self.generate_account_state(vec![balance], Vec::new(), true, ts_event, None)?;
+            self.generate_account_state(
+                vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
+            )?;
 
             let may_recover_empty = self
                 .cache
@@ -386,34 +388,6 @@ impl ExecutionClient for CtpExecutionClient {
     }
 }
 
-fn parse_balance(snapshot: AccountSnapshot) -> Result<AccountBalance> {
-    ensure!(
-        snapshot.currency_id == "CNY",
-        "CTP reported an unsupported currency"
-    );
-    let currency = Currency::CNY();
-    let total = snapshot
-        .balance
-        .context("invalid CTP Balance")?
-        .checked_sub(
-            snapshot
-                .position_profit
-                .context("invalid CTP PositionProfit")?,
-        )
-        .context("CTP cash total is outside Decimal bounds")?;
-    let free = snapshot.available.context("invalid CTP Available")?;
-    ensure!(
-        !free.is_sign_negative() && total >= free,
-        "CTP cash and available funds cannot form a consistent account balance"
-    );
-    let locked = total - free;
-    Ok(AccountBalance::new_checked(
-        Money::from_decimal_exact(total, currency)?,
-        Money::from_decimal_exact(locked, currency)?,
-        Money::from_decimal_exact(free, currency)?,
-    )?)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc};
@@ -433,42 +407,6 @@ mod tests {
         config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig},
         ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState},
     };
-
-    #[rstest]
-    fn projects_cny_available_and_excludes_floating_pnl() {
-        let balance = parse_balance(AccountSnapshot {
-            currency_id: "CNY".to_owned(),
-            balance: "21999970.747".parse().ok(),
-            available: "21995041.233000003".parse().ok(),
-            position_profit: "-10".parse().ok(),
-        })
-        .unwrap();
-        assert_eq!(
-            balance.total.as_decimal(),
-            "21999980.747".parse::<Decimal>().unwrap()
-        );
-        assert_eq!(
-            balance.free.as_decimal(),
-            "21995041.233000003".parse::<Decimal>().unwrap()
-        );
-        assert_eq!(
-            balance.locked.as_decimal(),
-            "4939.513999997".parse::<Decimal>().unwrap()
-        );
-    }
-
-    #[rstest]
-    fn rejects_inconsistent_cash() {
-        assert!(
-            parse_balance(AccountSnapshot {
-                currency_id: "CNY".to_owned(),
-                balance: "100".parse().ok(),
-                available: "99".parse().ok(),
-                position_profit: "10".parse().ok(),
-            })
-            .is_err()
-        );
-    }
 
     #[rstest]
     #[case::empty(0, 0, CtpExchange::Dce, false, true)]

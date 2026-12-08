@@ -59,3 +59,14 @@ bash validation-probes/run-execution-evidence.sh /path/to/run-1 /path/to/run-2
 每个输入必须具有 events.jsonl、summary.json，验证器会检查采集结构及资金候选；保留每个输入哈希、日志、JSON、退出状态与版本。输入不足或拒绝同样保留证据。输出为本机私密证据，可能含账户信息；分享前脱敏，禁止上传原始账号或密码、未经授权的原始文件到仓库。JSON 中 projection_proven=false 的含义必须保留，不能据数值候选冻结真实资金公式。
 
 E1 具体 Rust 类型及资金映射依据真实数据复核后冻结；当前未修改生产代码，没有开放命令，现有 Data 基线不变。后续集中提交可证明的生产实现和对应回归，而非逐个字段小批提交。
+
+
+## 6. E1.1 原生资金事实迁移（实现候选）
+
+实际审查 semantic-probe/v3-evidence 的 funds、native_balance、margin_observation、fee_observation，以及 tts-node/read_only::with_risk_cash。结合 [SIMNOW-POSITION-FUNDS-043](../results/simnow-position-funds.md) 有仓实际样本：Balance 21999970.747、PositionProfit -10、Available 约21995041.233，标记价与开仓成本对齐时 Balance-PositionProfit 的 Core 权益与柜台按分一致。保留原有生产 cash projection 和 Money::from_decimal_exact（既有精度测试直接保留 21995041.233000003），不把历史按分展示或 flat/scoped probe 的保守 cash 特例移植为生产公式。[UNKNOWN-SUBMIT-027](../results/tts-native-unknown-submit.md) 的 7%/16% 开仓保证金与实际一手核对支持有限费率计算，不证明账户级 initial/maintenance 映射。
+
+本切片补齐 AccountSnapshot 的 TradingDay、本地 row receipt、PreBalance/PreMargin、Deposit/Withdraw、CloseProfit/CashIn、Commission、CurrMargin、FrozenMargin/Cash/Commission。保持 broker/account/day/currency 验证，TradingDay 单一来源。SDK double 经既有 sdk_decimal；不可表达或 sentinel 保留 None；SDK 返回的零保留零，不能证明字段有无赋值。使用 execution/account.rs 集中只读资金映射，AccountState.info 的 ctp_account v1 以十进制字符串/null 保留规范化原始金额及时间、交易日，显式标记 valuation_basis_verified=false、margin_projection=unmapped。info 不含原生账户身份或凭据，不代表附加标准风险余额。启动与重连同一路径；ts_event 改为原生账户行本机接收时间，而不是完成后续仓位/委托/成交查询后的发布时刻；并非柜台原子快照时间。依然发布空标准 margins（只读原型，不能当保证金已为零），资金/库存切面及安全放行未证。
+
+新增 SPI 字段/无效 sentinel 检查及 metadata 精度/缺失/时间专项单测，保留既有余额用例。未修改报撤单、MD、Provider、Core 或依赖；本地双 ABI 编译回归待执行。下一批围绕 [CTP-FEE-SOURCE-038](../results/ctp-fee-sources.md)、[SIMNOW-MULTI-RESERVE-048](../results/simnow-multi-reserve.md)、[双进程接管](../results/tts-native-cold-takeover.md)、[查询竞态](../results/tts-query-race.md)、[双存储](../results/tts-dual-store.md) 提取正式费率/身份/库存及恢复契约，不重跑已有证明；真实权限及发送门禁关闭。
+
+E1.1 本地批量入口：`bash validation-probes/run-execution-account-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"`。复用已存在的 native Trader empty / fills fixtures（本机合成 SDK，不连接实际柜台），双 ABI 全量 Rust 回归和 example 构建；首条策略报价检查已应用 Core AccountState 的 observation metadata、receipt、币种、标准字段与未映射标记，verifier 要求故障前确有此证据。未证明所有 Core 持久化后端或重连后各次 metadata 的完整消费；不重新执行 MD native fixture 与性能 A/B。

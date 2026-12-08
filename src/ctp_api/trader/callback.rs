@@ -152,12 +152,24 @@ impl TraderSpi for Callbacks {
         let account = row.map(|row| AccountReply {
             broker_id: text(&row.BrokerID),
             account_id: text(&row.AccountID),
-            trading_day: text(&row.TradingDay),
             snapshot: AccountSnapshot {
                 currency_id: text(&row.CurrencyID),
+                trading_day: text(&row.TradingDay),
+                received_at: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
                 balance: sdk_decimal(row.Balance),
                 available: sdk_decimal(row.Available),
                 position_profit: sdk_decimal(row.PositionProfit),
+                pre_balance: sdk_decimal(row.PreBalance),
+                pre_margin: sdk_decimal(row.PreMargin),
+                deposit: sdk_decimal(row.Deposit),
+                withdraw: sdk_decimal(row.Withdraw),
+                close_profit: sdk_decimal(row.CloseProfit),
+                cash_in: sdk_decimal(row.CashIn),
+                commission: sdk_decimal(row.Commission),
+                current_margin: sdk_decimal(row.CurrMargin),
+                frozen_margin: sdk_decimal(row.FrozenMargin),
+                frozen_cash: sdk_decimal(row.FrozenCash),
+                frozen_commission: sdk_decimal(row.FrozenCommission),
             },
         });
         self.events

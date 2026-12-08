@@ -428,10 +428,30 @@ mod native {
                 "Quote for {id} arrived before definition"
             );
             if let Some(account_id) = &self.account_id {
-                ensure!(
-                    self.cache().account(account_id).is_some(),
-                    "Read-only CTP account bootstrap was not visible in Nautilus"
-                );
+                let cache = self.cache();
+                let account = cache.account(account_id)
+                    .context("Read-only CTP account bootstrap was not visible in Nautilus")?;
+                // Validate the actual Core-applied native account event,
+                // not only the adapter's locally constructed projection.
+                if !self.received.borrow().contains(&id) {
+                    let state = account.events().into_iter().rev()
+                        .find(|state| state.info.as_ref().is_some_and(|info| info.get("ctp_account").is_some()))
+                        .context("Missing CTP account observation in Core")?;
+                    let raw = state.info.as_ref().and_then(|info| info.get("ctp_account"))
+                        .context("Missing CTP account metadata")?;
+                    ensure!(
+                        state.is_reported
+                            && raw["schema_version"] == 1
+                            && raw["currency_id"] == "CNY"
+                            && raw["received_at_ns"].as_u64() == Some(state.ts_event.as_u64())
+                            && raw["Balance"].is_string()
+                            && raw["Available"].is_string()
+                            && raw["PositionProfit"].is_string()
+                            && raw["margin_projection"] == "unmapped",
+                        "CTP account observation changed across the Core boundary"
+                    );
+                    println!("CTP account facts visible in Nautilus");
+                }
                 println!("CTP account bootstrap visible in Nautilus");
             }
             if let Some(expected) = self.expected_recovered_position {

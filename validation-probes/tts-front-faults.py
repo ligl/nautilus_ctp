@@ -1361,6 +1361,9 @@ async def run_trader_fixture(args):
         print(f"{args.fault}: refused startup")
         return
     lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)
+    assert any("CTP account facts visible in Nautilus" in line for line in lines[:lost]), (
+        "No Core-applied account observation before fault"
+    )
     auth = next(i for i, line in enumerate(lines) if i > lost and "Fixture Trader authenticated" in line)
     late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
     assert lost < late < auth

@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ctp2rs::v1alpha1::*;
 use jiff::civil::Date;
 use nautilus_common::live::dst::time;
+use nautilus_core::UnixNanos;
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
@@ -45,11 +46,27 @@ const AUTHENTICATE_ID: i32 = 1;
 const LOGIN_ID: i32 = 2;
 const DISCOVERY_QUEUE_CAPACITY: usize = 4096;
 const MAX_DISCOVERED_FUTURES: usize = 16_384;
+/// Owned native account amounts, before interpreting any Core cash or margin semantics.
+/// None represents a value that cannot be represented by sdk_decimal, not zero.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct AccountSnapshot {
     pub currency_id: String,
+    pub trading_day: String,
+    pub received_at: UnixNanos,
     pub balance: Option<Decimal>,
     pub available: Option<Decimal>,
     pub position_profit: Option<Decimal>,
+    pub pre_balance: Option<Decimal>,
+    pub pre_margin: Option<Decimal>,
+    pub deposit: Option<Decimal>,
+    pub withdraw: Option<Decimal>,
+    pub close_profit: Option<Decimal>,
+    pub cash_in: Option<Decimal>,
+    pub commission: Option<Decimal>,
+    pub current_margin: Option<Decimal>,
+    pub frozen_margin: Option<Decimal>,
+    pub frozen_cash: Option<Decimal>,
+    pub frozen_commission: Option<Decimal>,
 }
 
 pub(crate) struct InstrumentDefinition {
@@ -147,7 +164,6 @@ struct AccountBinding {
 struct AccountReply {
     broker_id: String,
     account_id: String,
-    trading_day: String,
     snapshot: AccountSnapshot,
 }
 
@@ -157,7 +173,7 @@ impl AccountReply {
             self.broker_id == login.broker_id
                 && self.account_id == account_id
                 && !self.account_id.is_empty()
-                && self.trading_day == login.trading_day
+                && self.snapshot.trading_day == login.trading_day
                 && self.snapshot.currency_id == "CNY",
             "CTP funds account identity, currency or trading day mismatch"
         );
