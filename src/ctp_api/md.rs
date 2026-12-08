@@ -16,7 +16,7 @@ use nautilus_common::live::dst::time;
 use self::callback::Callbacks;
 use super::{
     callback::{CallbackStream, callback_queue},
-    native::{NativeFront, NativeFrontSlot, NativeSessionValidity, keep_sdk_loaded, sdk_path},
+    native::{NativeFront, NativeFrontSlot, NativeSessionFailure, NativeSessionValidity, keep_sdk_loaded, sdk_path},
     protocol::{Response, check_send, user_login},
 };
 use crate::{
@@ -299,16 +299,15 @@ impl MdSession {
         loop {
             match self.events.next().await? {
                 Event::Connected => break,
-                Event::Disconnected(reason) => bail!("CTP MD disconnected during login ({reason})"),
+                Event::Disconnected(reason) => return Err(NativeSessionFailure::Disconnected(reason).into()),
                 Event::Error(response) => response.check("MD")?,
                 Event::Subscription(..) => bail!("Unexpected CTP MD subscription response during login"),
                 Event::Login(..) | Event::Md(_) => {}
             }
         }
-        ensure!(
-            self.validity.is_connecting(),
-            "CTP MD front changed before login"
-        );
+        if !self.validity.is_connecting() {
+            return Err(self.validity.failure().into());
+        }
         let mut request = user_login(credentials)?;
         let code = self.api.req_user_login(&mut request, LOGIN_ID);
         request.Password.fill(0);
@@ -316,12 +315,12 @@ impl MdSession {
         loop {
             match self.events.next().await? {
                 Event::Connected => bail!("CTP MD front changed during login"),
-                Event::Disconnected(reason) => bail!("CTP MD disconnected during login ({reason})"),
+                Event::Disconnected(reason) => return Err(NativeSessionFailure::Disconnected(reason).into()),
                 Event::Login(response, login) => {
                     if validate_login_reply(
                         response, login.as_ref(), &credentials.broker_id, &credentials.user_id,
                     )? {
-                        self.validity.confirm_login()?;
+                        self.validity.confirm_login().map_err(|_| self.validity.failure())?;
                         return self.ensure_valid();
                     }
                 }
@@ -394,10 +393,9 @@ impl MdSession {
             self.validity.invalidate();
             return Err(error);
         }
-        ensure!(
-            self.validity.is_valid(),
-            "CTP MD session is not valid"
-        );
+        if !self.validity.is_valid() {
+            return Err(self.validity.failure().into());
+        }
         Ok(())
     }
 
@@ -443,7 +441,7 @@ impl MdSession {
     fn handle_callback(&mut self, event: Event) -> Result<Option<MdEvent>> {
         Ok(match event {
             Event::Connected => bail!("CTP MD front changed"),
-            Event::Disconnected(reason) => bail!("CTP MD front disconnected ({reason})"),
+            Event::Disconnected(reason) => return Err(NativeSessionFailure::Disconnected(reason).into()),
             Event::Md(MdEvent::Quote(quote)) => {
                 self.ensure_valid()?;
                 self.subscriptions.accepts(&quote.sdk_instrument_id)
