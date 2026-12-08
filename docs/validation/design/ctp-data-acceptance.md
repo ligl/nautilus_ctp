@@ -188,3 +188,16 @@ I2 b465422 双 feature fixture PASS、TTS online query-only bootstrap + MD runti
 
 
 I3 60418b1 双feature discovery fixture PASS，TTS正式load_all PASS（880期货/23.252s/initialized=true）。I4新增混合Cache发布前一致性测试及双feature Provider/Trader/capture回归命令；MD-only真实TTS及Data全量回归待执行。原厂在线仍BLOCKED。
+
+
+### MD 恢复联合验收（2026-12-08，用户报告与待执行项）
+
+已报告：原厂 CTP / OpenCTP 真实 SDK MD-only failover、12 次连续切换及有限资源检查；原厂 CTP ABI login-timeout fixture `ca7af98` PASS；`1cecf8b` 双 SDK 回归报告通过（30s reset 边界为确定性测试）；`e8794ba` 稀疏 Bar 恢复完整回归报告通过；`422742a` 跨市场边界及 1/5/15m、1D 独立退休测试报告通过。`c63f1b6` 原厂 CTP ABI Native Projection Fixture PASS：raw [100,105,110,108,130,133,138,138]、quotes/depth=6、trade sizes [5,5,3,5]，20 手断线增量未投影。binary SHA256 f687fbeaeb223f84a65f0f0c271269f17ae88576e3e20eecfd7f9afb73973c39，fixture SHA256 46b88125dbf3941377a2b502eebc7f2608b90ef71015d50179a63387833634e3，log SHA256 2a48cc5269862bd3152f6035e3027bfe0d0505ee5199b4ccecdde60bedbfca6a。以上为用户提供的结果，未独立重验原始日志。
+
+本轮新增 delta-managed Cache 对照、独立 L2 重建、首代及每次恢复 Clear/Snapshot、F_LAST 与精确盘口 oracle；新增实时墙钟 Native Fixture，使用临时合成 SHFE 日历（两分钟连续阶段，非真实交易所时段），不绕过 Live Bar 订阅契约。空撮合基线、断线前真实投影、旧源时间、20 手缺口、稀疏恢复、新分钟 2 手、1/5/15m/1D 订阅，预期只发布一根 1m；恢复后超过 30s 再断线，要求两次 backoff 均在 1000–1250ms，证明已累积状态实际 reset。第三代只发送同交易日的非交易阶段快照，确认恢复与退出。所有新增 Native 场景尚待双 ABI 本地执行，不视为通过；测试合成日历不覆盖真实市场时段、源端独立前置、真实 SDK 丢包或全量生产验收。D09 storage roundtrip、实际多产品/周期独立实收、真实独立 MD 前置、native latency 与性能 A/B 仍保留未关闭项；不开展 Trader/Execution 验证。
+
+统一入口（无账户、无网络前置）：
+
+```bash
+bash validation-probes/run-md-recovery-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"
+```

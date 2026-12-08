@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -284,6 +284,7 @@ MD_SHUTDOWN_CASES = ("md-failover-shutdown-backoff", "md-failover-shutdown-conne
 MD_SOAK_CASE = "md-failover-soak"
 MD_LOGIN_FIXTURE_CASE = "md-login-timeout-fixture"
 MD_PROJECTION_FIXTURE_CASE = "md-projection-recovery-fixture"
+MD_LIVE_FIXTURE_CASE = "md-live-recovery-fixture"
 MD_RUNTIME_CASES = ("md-failover-runtime", "md-failover-all-down-recover", *MD_SHUTDOWN_CASES)
 
 
@@ -960,32 +961,112 @@ def verify_md_login_fixture(lines, symbol):
     return result
 
 
-def verify_md_projection_fixture(lines, symbol):
+def verify_md_projection_fixture(lines, symbol, live_base=None):
     lines = [ANSI_CSI.sub("", line) for line in lines]
-    result = verify_md_failover("md-failover-runtime", lines, symbol)
-    assert result["lifecycle"] == [
-        ("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
-        ("attempt", 1), ("confirmed", 1), ("recovered", 1), ("released", 1),
-    ], result
-    assert result["subscription_acks"] == 2, result
-    raw = [int(m.group(1)) for line in lines if
-           (m := re.match(rf"^CTP raw {re.escape(symbol)} volume=(\d+) ", line))]
-    assert raw == [100, 105, 110, 108, 130, 133, 138, 138], raw
-    trades = [(m.group(1), float(m.group(2)), int(m.group(3))) for line in lines if
-              (m := re.match(rf"^CTP trade {re.escape(symbol)} trade_id=(\S+) price=\S+ size=(\S+) event_ns=(\d+)", line))]
-    assert [size for _, size, _ in trades] == [5, 5, 3, 5], trades
-    assert len({trade_id for trade_id, _, _ in trades}) == 4, trades
-    base = int(datetime.fromisoformat("2026-11-30T21:01:00+08:00").timestamp()) * 10**9
-    assert [at for _, _, at in trades] == [base + second * 10**9 for second in (1, 2, 4, 5)], trades
+    live = live_base is not None
+    base = live_base if live else int(datetime.fromisoformat("2026-11-30T21:01:00+08:00").timestamp()) * 10**9
+    expected = [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),
+                ("attempt", 1), ("confirmed", 1), ("recovered", 1)]
+    if live:
+        expected += [("released", 1), ("lost", 1), ("attempt", 0),
+                     ("confirmed", 0), ("recovered", 0), ("released", 0)]
+        events = md_lifecycle(lines)
+        assert events == expected, events
+        acks = sum(f"CTP MD subscription confirmed for {symbol}: true" in line for line in lines)
+        assert acks == 3, acks
+        lost = [line for line in lines if "CTP MD session lost for " in line]
+        assert len(lost) == 2 and all("action=TryNextFront" in line for line in lost), lost
+        uptimes = [int(re.search(r"uptime_ms=(\d+)", line)[1]) for line in lost]
+        # The first retry consumes the initial delay even if the initial
+        # connection waited for the fixture opening. The second retry must
+        # reset the now-accumulated state after a stable backup generation.
+        assert uptimes[1] >= 30_000, uptimes
+        delays = [int(re.search(r"delay_ms=(\d+)", line)[1]) for line in lines
+                  if "CTP MD reconnect backoff for " in line]
+        assert len(delays) == 2 and all(1000 <= delay <= 1250 for delay in delays), delays
+        assert sum(line.strip() == "PROBE fixture_backup_cut" for line in lines) == 1
+        result = dict(lifecycle=events, subscription_acks=acks, uptime_ms=uptimes, backoff_ms=delays)
+    else:
+        result = verify_md_failover("md-failover-runtime", lines, symbol)
+        assert result["lifecycle"] == expected + [("released", 1)], result
+        assert result["subscription_acks"] == 2, result
+
+    raw_rows = [(int(m[1]), int(m[2])) for line in lines if
+                (m := re.match(rf"^CTP raw {re.escape(symbol)} volume=(\d+) .*event_ns=Some\((\d+)\)", line))]
+    expected_raw = [100, 105, 110, 108, 130, 133, 138, 138]
+    raw_offsets = [0, 1, 2, 1, 3, 4, 5, 5]
+    if live:
+        expected_raw = [0] + expected_raw + [140, 150]
+        raw_offsets = [-1] + raw_offsets + [63, 125]
+    assert raw_rows == list(zip(expected_raw, (base + second * 10**9 for second in raw_offsets))), raw_rows
+    raw = [volume for volume, _ in raw_rows]
+    trades = [(m[1], float(m[2]), float(m[3]), int(m[4])) for line in lines if
+              (m := re.match(rf"^CTP trade {re.escape(symbol)} trade_id=(\S+) price=(\S+) size=(\S+) event_ns=(\d+)", line))]
+    sizes = [100, 5, 5, 3, 5, 2] if live else [5, 5, 3, 5]
+    trade_offsets = [0, 1, 2, 4, 5, 63] if live else [1, 2, 4, 5]
+    assert [size for _, _, size, _ in trades] == sizes, trades
+    assert all(price == 3100 for _, price, _, _ in trades), trades
+    assert len({trade_id for trade_id, _, _, _ in trades}) == len(sizes), trades
+    assert [at for _, _, _, at in trades] == [base + second * 10**9 for second in trade_offsets], trades
+    offsets = [-1, 0, 1, 2, 3, 4, 5, 63, 125] if live else [0, 1, 2, 3, 4, 5]
+    timestamps = [base + second * 10**9 for second in offsets]
     for prefix in (f"{symbol} bid=", f"CTP book {symbol} "):
         stamps = [int(m.group(1)) for line in lines if line.startswith(prefix)
                   and (m := re.search(r"event_ns=(\d+)", line))]
-        assert stamps == [base + second * 10**9 for second in (0, 1, 2, 3, 4, 5)], (prefix, stamps)
+        assert stamps == timestamps, (prefix, stamps)
+    deltas = [(int(m[1]), int(m[2]), float(m[3]), float(m[4]), float(m[5]), float(m[6]))
+              for line in lines if (m := re.match(rf"^CTP deltas {re.escape(symbol)} event_ns=(\d+) clear=(\d+) bid=(\S+) ask=(\S+) bid_size=(\S+) ask_size=(\S+)$", line))]
+    volumes = [0, 100, 105, 110, 130, 133, 138, 140, 150] if live else [100, 105, 110, 130, 133, 138]
+    clears = {0, 4, 8} if live else {0, 3}
+    assert deltas == [(at, int(i in clears), 3100, 3101, volume + int(live), 3)
+                      for i, (at, volume) in enumerate(zip(timestamps, volumes))], deltas
+    assert sum(line.strip() == f"CTP delta cache matched {symbol}" for line in lines) == 1
+    bars = [line for line in lines if line.startswith("CTP bar ")]
+    if live:
+        assert len(bars) == 1, bars
+        match = re.fullmatch(rf"CTP bar {re.escape(symbol)}-1-MINUTE-LAST-EXTERNAL event_ns=(\d+) open=(\S+) high=(\S+) low=(\S+) close=(\S+) volume=(\S+)", bars[0])
+        assert match and int(match[1]) == base + 120 * 10**9 and [float(v) for v in match.groups()[1:]] == [3100, 3100, 3100, 3100, 2], bars
+        publications = [(int(m[1]), int(m[2])) for line in lines if
+                        (m := re.fullmatch(rf"CTP probe bar publication {re.escape(symbol)}-1-MINUTE-LAST-EXTERNAL event_ns=(\d+) init_ns=(\d+)", line))]
+        assert len(publications) == 1 and publications[0][0] == base + 120 * 10**9 and publications[0][1] >= base + 122 * 10**9, publications
+        result["bar_publication_ns"] = publications[0][1]
+    else:
+        assert not bars, bars
     assert sum(line.strip() == "PROBE fixture_primary_cut" for line in lines) == 1
     assert any("CTP MD native shutdown confirmed for " in line for line in lines)
     assert any("Event loop stopped" in line for line in lines)
-    return dict(result, raw_volumes=raw, trade_sizes=[size for _, size, _ in trades])
+    return dict(result, quote_count=len(timestamps), raw_volumes=raw, trade_sizes=sizes,
+                delta_batches=len(deltas), clear_batches=len(clears), bars=bars)
 
+
+def prepare_live_fixture_calendar(directory):
+    # A private synthetic exchange schedule, not a claim about the real SHFE
+    # session. Use real wall time and the production live deadline path.
+    tz = timezone(timedelta(hours=8))
+    now = datetime.now(tz)
+    base = (int(now.timestamp()) + 30 + 59) // 60 * 60
+    opening = datetime.fromtimestamp(base, tz)
+    closing = opening + timedelta(minutes=2)
+    assert opening.date() == now.date() == (closing + timedelta(seconds=10)).date(), \
+        "Live fixture requires a single civil date; retry outside the midnight boundary"
+    root = directory / "calendar"
+    exchange = root / "SHFE"
+    exchange.mkdir(parents=True)
+    today = opening.date()
+    tomorrow = today + timedelta(days=1)
+    for year in {today.year, tomorrow.year}:
+        dates = [d for d in (today, tomorrow) if d.year == year]
+        (exchange / f"{year}.toml").write_text(
+            f'schema_version = 1\nexchange = "SHFE"\ncoverage_start = {dates[0]}\ncoverage_end = {dates[-1]}\n'
+            + "days = [" + ", ".join(f"{{ date = {d} }}" for d in dates) + "]\n")
+    (exchange / "schedule.toml").write_text(
+        'schema_version = 1\nexchange = "SHFE"\ntimezone = "Asia/Shanghai"\n'
+        '[schedules.FIXTURE]\nday = [\n'
+        f'  {{ start = {(opening - timedelta(seconds=5)):%H:%M:%S}, end = {opening:%H:%M:%S}, phase = "auction_matching" }},\n'
+        f'  {{ start = {opening:%H:%M:%S}, end = {closing:%H:%M:%S}, phase = "continuous" }},\n]\n'
+        '[[assignments]]\nschedule = "FIXTURE"\nproducts = ["RB"]\n'
+        f'valid_from = {today}\nvalid_until = {tomorrow + timedelta(days=1)}\n')
+    return base, root, today
 
 def run_md_login_fixture(args):
     # No real credentials, online Trader bootstrap or upstream network.
@@ -997,12 +1078,17 @@ def run_md_login_fixture(args):
         directory = Path(name)
         library = compile_trader_fixture(args.headers, directory)
         capture = directory / "instrument.jsonl"
+        live = args.fault == MD_LIVE_FIXTURE_CASE
+        projection = live or args.fault == MD_PROJECTION_FIXTURE_CASE
+        base, calendar, day = prepare_live_fixture_calendar(directory) if live else (None, Path("config/calendar").resolve(), None)
         capture.write_text(json.dumps({
             "kind": "instrument", "domain": "Trader", "connection": "fixture",
             "request_id": 1, "is_last": True, "error_id": 0,
             "received_ns": "1796717273230805297",
             "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE", "ProductID": "rb",
-                     "ProductClass": "1", "OpenDate": "20260116", "ExpireDate": "20270115",
+                     "ProductClass": "1",
+                     "OpenDate": (day - timedelta(days=1)).strftime("%Y%m%d") if live else "20260116",
+                     "ExpireDate": (day + timedelta(days=1)).strftime("%Y%m%d") if live else "20270115",
                      "VolumeMultiple": 10, "PriceTick": "1"}
         }) + "\n")
         env.update(CTP_MD_FRONT="tcp://127.0.0.1:1,tcp://127.0.0.1:2",
@@ -1014,21 +1100,33 @@ def run_md_login_fixture(args):
                    CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:1")
         env.pop("CTP_TRADER_LIBRARY", None)
         env.pop("CTP_TRADER_FRONT", None)
-        projection = args.fault == MD_PROJECTION_FIXTURE_CASE
+        env.update(CTP_CALENDAR_DIR=str(calendar), NAUTILUS_LOG="stdout=Info;is_colored=false")
         cut = directory / "cut-primary"
         if projection:
             env.pop("CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT")
-            env.update(CTP_FIXTURE_MD_CUT_FILE=str(cut), CTP_TEST_TRADE="1")
+            env.update(CTP_FIXTURE_MD_CUT_FILE=str(cut), CTP_TEST_TRADE="1",
+                       CTP_TEST_BOOK_DELTAS="1", CTP_TEST_STOP_SIGNAL="1",
+                       CTP_TEST_OBSERVE_SECS="20")
+        if live:
+            env.update(CTP_FIXTURE_MD_LIVE_BASE=str(base), CTP_TEST_MARKET_DATA_MODE="live",
+                       CTP_TEST_BAR="1", CTP_TEST_BAR_PERIODS="1-MINUTE,5-MINUTE,15-MINUTE,1-DAY",
+                       CTP_TEST_EXPECT_BAR_COUNT="1", CTP_TEST_BAR_PUBLICATION="1",
+                       CTP_TEST_OBSERVE_SECS="240")
         with args.log.open("x", encoding="utf-8") as record:
+            if live:
+                record.write(f"PROBE live_base_ns={base * 10**9}\n")
+                for file in sorted(calendar.rglob("*.toml")):
+                    record.write(f"PROBE calendar {file.relative_to(calendar)} {file.read_text()!r}\n")
+                record.flush()
             if projection:
-                code = asyncio.run(run_projection_fixture_child(args.binary, env, record, cut))
+                code = asyncio.run(run_projection_fixture_child(args.binary, env, record, cut, base))
             else:
                 code = subprocess.run([args.binary], env=env, stdout=record,
                                       stderr=subprocess.STDOUT, timeout=60).returncode
         assert code == 0, f"Fixture node exited {code}"
         lines = args.log.read_text().splitlines()
         verify = verify_md_projection_fixture if projection else verify_md_login_fixture
-        result = verify(lines, "rb2701.SHFE")
+        result = verify(lines, "rb2701.SHFE", base * 10**9 if live else None) if projection else verify(lines, "rb2701.SHFE")
         result.update(case=args.fault, child_exit=code,
                       head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                       binary_sha256=hashlib.sha256(Path(args.binary).read_bytes()).hexdigest(),
@@ -1037,24 +1135,40 @@ def run_md_login_fixture(args):
         print(f"{args.fault}: passed, {result}")
 
 
-async def run_projection_fixture_child(binary, env, record, cut):
-    # Inject only after the Strategy has received the primary's second trade.
-    # This avoids invalidating callbacks still queued inside the native worker.
+async def run_projection_fixture_child(binary, env, record, cut, base):
+    # The primary cut requires delivered Strategy evidence. In the live
+    # scenario the second cut requires the recovered minute's publication.
     child = await asyncio.create_subprocess_exec(
         binary, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    trade_count = 0
+    trade_count = raw_count = delta_count = 0
+    stop_sent = False
     try:
-        async with asyncio.timeout(60):
+        async with asyncio.timeout(260 if base is not None else 40):
             async for data in child.stdout:
                 line = data.decode(errors="replace")
                 record.write(line)
                 record.flush()
                 if line.startswith("CTP trade rb2701.SHFE "):
                     trade_count += 1
-                    if trade_count == 2:
+                    if trade_count == (3 if base is not None else 2):
                         record.write("PROBE fixture_primary_cut\n")
                         record.flush()
                         cut.touch()
+                if line.startswith("CTP raw rb2701.SHFE "):
+                    raw_count += 1
+                if line.startswith("CTP deltas rb2701.SHFE "):
+                    delta_count += 1
+                if base is not None and line.startswith("CTP bar rb2701.SHFE-1-MINUTE-LAST-EXTERNAL "):
+                    if f"event_ns={(base + 120) * 10**9} " in line:
+                        record.write("PROBE fixture_backup_cut\n")
+                        record.flush()
+                        Path(str(cut) + ".second").touch()
+                # Historical observation runs to its bounded deadline so
+                # an unexpected projection of the final duplicate cannot
+                # escape the verifier by racing a stop on raw delivery.
+                if not stop_sent and base is not None and raw_count >= 11 and delta_count >= 9 and trade_count >= 6:
+                    stop_sent = True
+                    child.send_signal(signal.SIGUSR1)
             return await child.wait()
     finally:
         if child.returncode is None:
@@ -1306,7 +1420,7 @@ if __name__ == "__main__":
     parser.add_argument("fault", choices=[
         "md", "trader", "md-timeout", "md-subscription-timeout", "trader-timeout",
         "trader-query-timeout", "trader-query-disconnect", *TRADER_FIXTURES, "shutdown-loop",
-        *MD_FAILOVER_CASES, MD_SOAK_CASE, MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE,
+        *MD_FAILOVER_CASES, MD_SOAK_CASE, MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE, MD_LIVE_FIXTURE_CASE,
     ])
     parser.add_argument("log", type=Path)
     parser.add_argument("--binary", default="./target/debug/examples/node_data_tester")
@@ -1328,7 +1442,7 @@ if __name__ == "__main__":
             parser.error("--instrument-capture requires an MD failover/soak case")
         if not options.instrument_capture.is_file():
             parser.error("--instrument-capture must be an existing JSONL file")
-    if options.fault in (MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE):
+    if options.fault in (MD_LOGIN_FIXTURE_CASE, MD_PROJECTION_FIXTURE_CASE, MD_LIVE_FIXTURE_CASE):
         if options.headers is None or options.peer_instrument or options.backup_md_front:
             parser.error("MD login fixture requires matching --headers and no peer or backup endpoint")
         run_md_login_fixture(options)

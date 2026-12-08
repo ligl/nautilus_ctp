@@ -78,6 +78,66 @@ class TestFailoverEvidence(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 probe.verify_md_login_fixture([line for line in lines if line != marker], SYMBOL)
 
+    def test_projection_fixture_requires_delta_rebuild_and_exact_trade_sequence(self):
+        base = int(probe.datetime.fromisoformat("2026-11-30T21:01:00+08:00").timestamp()) * 10**9
+        lines = [line for line in self.runtime() if line != QUOTE]
+        lines += ["CTP MD native shutdown confirmed for CTP", "Event loop stopped",
+                  "PROBE fixture_primary_cut", f"CTP delta cache matched {SYMBOL}"]
+        for offset, volume in zip([0,1,2,1,3,4,5,5], [100,105,110,108,130,133,138,138]):
+            lines.append(f"CTP raw {SYMBOL} volume={volume} last=Some(3100) event_ns=Some({base+offset*10**9})")
+        for offset, volume in enumerate([100, 105, 110, 130, 133, 138]):
+            at = base + offset * 10**9
+            lines += [f"{SYMBOL} bid=3100 ask=3101 event_ns={at}",
+                      f"CTP book {SYMBOL} bids=[] asks=[] event_ns={at}",
+                      f"CTP deltas {SYMBOL} event_ns={at} clear={int(offset in (0,3))} bid=3100 ask=3101 bid_size={volume} ask_size=3"]
+        for offset, size in [(1,5), (2,5), (4,3), (5,5)]:
+            lines.append(f"CTP trade {SYMBOL} trade_id=t{offset} price=3100 size={size} event_ns={base+offset*10**9}")
+        result = probe.verify_md_projection_fixture(lines, SYMBOL)
+        self.assertEqual(result["clear_batches"], 2)
+        for bad in [
+            [line.replace("clear=1 bid=3100 ask=3101 bid_size=130", "clear=0 bid=3100 ask=3101 bid_size=130") for line in lines],
+            [line.replace("size=3 event_ns=", "size=23 event_ns=") for line in lines],
+            [line for line in lines if not line.startswith("CTP delta cache matched ")],
+        ]:
+            with self.assertRaises(AssertionError):
+                probe.verify_md_projection_fixture(bad, SYMBOL)
+
+    def test_live_fixture_requires_wall_clock_bar_and_reset(self):
+        base = 1800000000000000000
+        lines = [
+            md("front attempt", 0), md("login confirmed", 0), ACK,
+            md("session released", 0), md("session lost", 0, "uptime_ms=50000 action=TryNextFront"),
+            "CTP MD reconnect backoff for CTP: front_index=1 delay_ms=1100",
+            md("front attempt", 1), md("login confirmed", 1), md("login recovered", 1), ACK,
+            md("session released", 1), md("session lost", 1, "uptime_ms=118000 action=TryNextFront"),
+            "CTP MD reconnect backoff for CTP: front_index=0 delay_ms=1200",
+            md("front attempt", 0), md("login confirmed", 0), md("login recovered", 0), ACK,
+            md("session released", 0), "CTP MD native shutdown confirmed for CTP", "Event loop stopped",
+            "PROBE fixture_primary_cut", "PROBE fixture_backup_cut", f"CTP delta cache matched {SYMBOL}",
+        ]
+        for offset, volume in zip([-1,0,1,2,1,3,4,5,5,63,125], [0,100,105,110,108,130,133,138,138,140,150]):
+            lines.append(f"CTP raw {SYMBOL} volume={volume} last=Some(3100) event_ns=Some({base+offset*10**9})")
+        for index, (offset, volume) in enumerate(zip([-1,0,1,2,3,4,5,63,125], [0,100,105,110,130,133,138,140,150])):
+            at = base + offset * 10**9
+            lines += [f"{SYMBOL} bid=3100 ask=3101 event_ns={at}",
+                      f"CTP book {SYMBOL} bids=[] asks=[] event_ns={at}",
+                      f"CTP deltas {SYMBOL} event_ns={at} clear={int(index in (0,4,8))} bid=3100 ask=3101 bid_size={volume+1} ask_size=3"]
+        for offset, size in zip([0,1,2,4,5,63], [100,5,5,3,5,2]):
+            lines.append(f"CTP trade {SYMBOL} trade_id=t{offset} price=3100 size={size} event_ns={base+offset*10**9}")
+        kind = f"{SYMBOL}-1-MINUTE-LAST-EXTERNAL"
+        lines += [f"CTP bar {kind} event_ns={base+120*10**9} open=3100 high=3100 low=3100 close=3100 volume=2",
+                  f"CTP probe bar publication {kind} event_ns={base+120*10**9} init_ns={base+122*10**9}"]
+        result = probe.verify_md_projection_fixture(lines, SYMBOL, base)
+        self.assertEqual(result["backoff_ms"], [1100,1200])
+        for bad in [
+            [line.replace("delay_ms=1200", "delay_ms=2200") for line in lines],
+            [line.replace("uptime_ms=118000", "uptime_ms=29999") for line in lines],
+            [line.replace(f"init_ns={base+122*10**9}", f"init_ns={base+121*10**9}") for line in lines],
+            lines + [f"CTP bar {SYMBOL}-5-MINUTE-LAST-EXTERNAL event_ns={base+120*10**9} open=3100 high=3100 low=3100 close=3100 volume=2"],
+        ]:
+            with self.assertRaises(AssertionError):
+                probe.verify_md_projection_fixture(bad, SYMBOL, base)
+
     def test_fixture_sdk_version_matches_header_family(self):
         self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type, int seq)"), "v6.7.13")
         self.assertEqual(probe.fixture_sdk_version("virtual void SubscribePrivateTopic(int type)"), "openctp-tts v6.7.11")

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <mutex>
 #include <set>
@@ -45,11 +46,22 @@ public:
         if (cut) {
             recovery_file_ = cut;
             recovery_primary_ = std::strcmp(address, "tcp://127.0.0.1:1") == 0;
+            if (const char* base = std::getenv("CTP_FIXTURE_MD_LIVE_BASE")) {
+                live_base_ = std::stoll(base);
+                recovery_stage_ = recovery_primary_
+                    ? (std::filesystem::exists(recovery_file_ + ".second") ? 2 : 0) : 1;
+                const std::time_t day = live_base_ + 8 * 3600;
+                std::tm local{};
+                gmtime_r(&day, &local);
+                char date[9]{};
+                std::strftime(date, sizeof(date), "%Y%m%d", &local);
+                trading_day_ = date;
+            }
         }
     }
     void RegisterNameServer(char*) override {}
     void RegisterFensUserInfo(CThostFtdcFensUserInfoField*) override {}
-    const char* GetTradingDay() override { return "20261201"; }
+    const char* GetTradingDay() override { return trading_day_.c_str(); }
     int Join() override { return 0; }
     void Init() override {
         spi_->OnFrontConnected();
@@ -57,8 +69,13 @@ public:
             int updates = 0;
             int step = 0;
             while (!stop.stop_requested()) {
-                if (!recovery_file_.empty() && recovery_primary_ && step == 3
-                    && std::filesystem::exists(recovery_file_)) {
+                if (!recovery_file_.empty()
+                    && ((live_base_ == 0 && recovery_primary_ && step == 3
+                         && std::filesystem::exists(recovery_file_))
+                        || (live_base_ != 0 && recovery_stage_ == 0 && step == 4
+                            && std::filesystem::exists(recovery_file_))
+                        || (live_base_ != 0 && recovery_stage_ == 1 && step == 6
+                            && std::filesystem::exists(recovery_file_ + ".second")))) {
                     spi_->OnFrontDisconnected(0x1001);
                     return;
                 }
@@ -70,7 +87,23 @@ public:
                         std::strcpy(quote.ExchangeID, "SHFE");
                         std::strcpy(quote.TradingDay, "20261201");
                         std::strcpy(quote.ActionDay, "20261130");
-                        if (!recovery_file_.empty()) {
+                        if (live_base_ != 0) {
+                            constexpr int volumes[][6] = {{0, 100, 105, 110}, {108, 130, 133, 138, 138, 140}, {150}};
+                            constexpr int offsets[][6] = {{-1, 0, 1, 2}, {1, 3, 4, 5, 5, 63}, {125}};
+                            constexpr int counts[] = {4, 6, 1};
+                            if (step >= counts[recovery_stage_]) continue;
+                            const auto source = live_base_ + offsets[recovery_stage_][step];
+                            if (std::chrono::system_clock::now() < std::chrono::system_clock::time_point(std::chrono::seconds(source))) continue;
+                            const std::time_t day = source + 8 * 3600;
+                            std::tm local{};
+                            gmtime_r(&day, &local);
+                            std::strcpy(quote.TradingDay, trading_day_.c_str());
+                            std::strcpy(quote.ActionDay, trading_day_.c_str());
+                            std::strftime(quote.UpdateTime, sizeof(quote.UpdateTime), "%H:%M:%S", &local);
+                            quote.Volume = volumes[recovery_stage_][step++];
+                            quote.LastPrice = 3100;
+                            quote.Turnover = quote.Volume * 31000.0;
+                        } else if (!recovery_file_.empty()) {
                             constexpr int primary_volumes[] = {100, 105, 110};
                             constexpr int backup_volumes[] = {108, 130, 133, 138, 138};
                             constexpr const char* primary_times[] = {"21:01:00", "21:01:01", "21:01:02"};
@@ -88,7 +121,7 @@ public:
                         }
                         quote.BidPrice1 = 3100;
                         quote.AskPrice1 = 3101;
-                        quote.BidVolume1 = recovery_file_.empty() ? 2 : quote.Volume;
+                        quote.BidVolume1 = live_base_ != 0 ? quote.Volume + 1 : recovery_file_.empty() ? 2 : quote.Volume;
                         quote.AskVolume1 = 3;
                         spi_->OnRtnDepthMarketData(&quote);
                     }
@@ -115,6 +148,7 @@ public:
         CThostFtdcRspUserLoginField login{};
         std::strcpy(login.BrokerID, "0000");
         std::strcpy(login.UserID, "fixture");
+        std::strcpy(login.TradingDay, trading_day_.c_str());
         spi_->OnRspUserLogin(&login, nullptr, id, true);
         return 0;
     }
@@ -145,6 +179,9 @@ private:
     bool suppress_login_ = false;
     bool recovery_primary_ = false;
     std::string recovery_file_;
+    std::string trading_day_ = "20261201";
+    long long live_base_ = 0;
+    int recovery_stage_ = 0;
     CThostFtdcMdSpi* spi_ = nullptr;
     std::mutex subscription_;
     std::set<std::string> instruments_;

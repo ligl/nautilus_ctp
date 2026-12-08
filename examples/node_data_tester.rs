@@ -43,8 +43,8 @@ mod native {
         node::{LiveNodeHandle, NodeRunMode},
     };
     use nautilus_model::{
-        data::{Bar, BarType, CustomData, OrderBookDepth, QuoteTick, TradeTick},
-        enums::{BarAggregation, BookType},
+        data::{Bar, BarType, CustomData, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+        enums::{BarAggregation, BookAction, BookType, RecordFlag},
         events::OrderEventAny,
         identifiers::{AccountId, ClientId, InstrumentId},
         instruments::InstrumentAny,
@@ -77,6 +77,9 @@ mod native {
         raw_received: Rc<RefCell<bool>>,
         book_route: Option<(InstrumentId, Option<ClientId>, NonZeroUsize)>,
         book_received: Rc<RefCell<bool>>,
+        delta_route: Option<(InstrumentId, Option<ClientId>, NonZeroUsize)>,
+        delta_received: Rc<RefCell<bool>>,
+        reconstructed_book: Option<OrderBook>,
         book_once: bool,
         book_managed: bool,
         book_interval: Option<NonZeroUsize>,
@@ -108,6 +111,7 @@ mod native {
                 && (self.trade_route.is_none() || *self.trade_received.borrow())
                 && (self.raw_route.is_none() || *self.raw_received.borrow())
                 && (self.book_route.is_none() || *self.book_received.borrow())
+                && (self.delta_route.is_none() || *self.delta_received.borrow())
             {
                 self.handle.stop();
             }
@@ -168,6 +172,9 @@ mod native {
             if let Some((id, client_id)) = self.raw_route {
                 self.subscribe_data(CtpTick::data_type(id), client_id, None);
             }
+            if let Some((id, client_id, depth)) = self.delta_route {
+                self.subscribe_book_deltas(id, BookType::L2_MBP, Some(depth), client_id, true, None);
+            }
             if let Some((id, client_id, depth)) = self.book_route {
                 if let Some(interval) = self.book_interval {
                     self.subscribe_book_at_interval(
@@ -210,7 +217,46 @@ mod native {
             if let Some((id, client_id)) = self.raw_route {
                 self.unsubscribe_data(CtpTick::data_type(id), client_id, None);
             }
+            if let Some((id, client_id, _)) = self.delta_route {
+                let reconstructed = self.reconstructed_book.as_ref().context("Missing reconstructed book")?;
+                {
+                    let cache = self.cache();
+                    let managed = cache.order_book(&id).context("Missing delta-managed CTP book")?;
+                    ensure!(managed.best_bid_price() == reconstructed.best_bid_price()
+                        && managed.best_ask_price() == reconstructed.best_ask_price()
+                        && managed.best_bid_size() == reconstructed.best_bid_size()
+                        && managed.best_ask_size() == reconstructed.best_ask_size(),
+                        "Managed CTP book and delta reconstruction differ");
+                }
+                println!("CTP delta cache matched {id}");
+                self.unsubscribe_book_deltas(id, client_id, None);
+            }
             self.unsubscribe_book();
+            Ok(())
+        }
+
+        fn on_book_deltas(&mut self, batch: &OrderBookDeltas) -> Result<()> {
+            ensure!(self.delta_route.is_some_and(|(id, _, _)| id == batch.instrument_id),
+                "Received unexpected CTP book deltas");
+            ensure!(batch.deltas.last().is_some_and(|delta| RecordFlag::F_LAST.matches(delta.flags)),
+                "Missing CTP delta batch terminator");
+            let clears = batch.deltas.iter().filter(|delta| delta.action == BookAction::Clear).count();
+            ensure!(clears == 0 || (clears == 1 && batch.deltas.first().is_some_and(|d| d.action == BookAction::Clear)),
+                "Misplaced or duplicated CTP Clear");
+            if clears == 1 {
+                ensure!(batch.deltas.iter().skip(1).all(|d| d.action == BookAction::Add
+                    && RecordFlag::F_SNAPSHOT.matches(d.flags)), "Invalid CTP snapshot rebuild");
+            }
+            let book = self.reconstructed_book.as_mut().context("Missing reconstructed CTP book")?;
+            book.apply_deltas(batch)?;
+            println!("CTP deltas {} event_ns={} clear={} bid={} ask={} bid_size={} ask_size={}",
+                batch.instrument_id, batch.ts_event.as_u64(), clears,
+                book.best_bid_price().map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                book.best_ask_price().map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                book.best_bid_size().map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                book.best_ask_size().map(|v| v.to_string()).unwrap_or_else(|| "none".into()));
+            *self.delta_received.borrow_mut() = true;
+            self.stop_after_expected_data();
             Ok(())
         }
 
@@ -337,6 +383,10 @@ mod native {
                 bar.close,
                 bar.volume
             );
+            if env::var("CTP_TEST_BAR_PUBLICATION").as_deref() == Ok("1") {
+                println!("CTP probe bar publication {} event_ns={} init_ns={}",
+                    bar.bar_type, bar.ts_event.as_u64(), bar.ts_init.as_u64());
+            }
             self.bar_received.borrow_mut().insert(bar.bar_type);
             self.stop_after_expected_data();
             Ok(())
@@ -472,6 +522,7 @@ mod native {
         let test_bar = env::var("CTP_TEST_BAR").unwrap_or_default();
         let test_trade = env::var("CTP_TEST_TRADE").as_deref() == Ok("1");
         let test_raw = env::var("CTP_TEST_RAW").as_deref() == Ok("1");
+        let test_deltas = env::var("CTP_TEST_BOOK_DELTAS").as_deref() == Ok("1");
         let test_book = env::var("CTP_TEST_BOOK_DEPTH")
             .ok()
             .map(|value| {
@@ -608,6 +659,10 @@ mod native {
             config.data_engine.emit_quotes_from_book = true;
             config.data_engine.emit_quotes_from_book_depths = true;
         }
+        if test_deltas {
+            config.data_engine.emit_quotes_from_book = false;
+            config.data_engine.emit_quotes_from_book_depths = false;
+        }
         if expected_recovered_position.is_some() || inspect_recovery {
             config.exec_engine.generate_missing_orders = false;
         }
@@ -689,7 +744,10 @@ mod native {
                 }
             }
         }
-        let expected_bars = bar_subscriptions.len();
+        let expected_bars = env::var("CTP_TEST_EXPECT_BAR_COUNT")
+            .ok().map(|count| count.parse::<usize>()).transpose()?
+            .unwrap_or(bar_subscriptions.len());
+        ensure!(expected_bars <= bar_subscriptions.len(), "Invalid expected Bar series count");
         let trade_route = if test_trade {
             Some(
                 *routes
@@ -710,6 +768,8 @@ mod native {
                 Ok::<_, anyhow::Error>((id, route, depth))
             })
             .transpose()?;
+        let delta_route = if test_deltas { Some(book_route.context("CTP_TEST_BOOK_DELTAS requires CTP_TEST_BOOK_DEPTH")?) } else { None };
+        let delta_received = Rc::new(RefCell::new(false));
         let default_observation = bar_subscriptions
             .iter()
             .map(|(bar, _)| bar.spec().timedelta().as_secs() as u64)
@@ -741,6 +801,9 @@ mod native {
             raw_received: Rc::clone(&raw_received),
             book_route,
             book_received: Rc::clone(&book_received),
+            delta_route,
+            delta_received: Rc::clone(&delta_received),
+            reconstructed_book: delta_route.map(|(id, _, _)| OrderBook::new(id, BookType::L2_MBP)),
             book_once: env::var("CTP_TEST_BOOK_ONCE").as_deref() == Ok("1"),
             book_managed: env::var("CTP_TEST_BOOK_MANAGED").as_deref() == Ok("1"),
             book_interval,
@@ -800,6 +863,7 @@ mod native {
             test_book.is_none() || *book_received.borrow(),
             "No CTP book snapshot for {id} reached the strategy"
         );
+        ensure!(!test_deltas || *delta_received.borrow(), "No CTP book deltas reached the strategy");
         Ok(())
     }
 }
