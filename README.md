@@ -32,6 +32,10 @@ Only the six documented streaming projections are supported; instrument metadata
 
 For the current acceptance evidence, limitations and data-only regression entry points, see [Data module acceptance](docs/validation/design/ctp-data-acceptance.md). Controlled dual-ABI recovery, JSON roundtrip and production replay tests have passed. The paired release benchmark shows no consistent material throughput or median service-time regression. This is not a claim of production certification, true independent upstream failover, exchange-wire latency, or full execution support. Parquet/Redis storage and execution are outside this data acceptance.
 
+## Execution development status
+
+Trader / Execution development is now the active workstream. The execution client remains read-only. See [Execution development baseline and acceptance](docs/validation/design/ctp-execution-acceptance.md) for scope, evidence, and gated implementation order.
+
 ## Test
 
 Use the test-only launcher to keep Nautilus logs at WARN by default, including lazy logger initialization. It forwards Cargo and test-harness arguments unchanged:

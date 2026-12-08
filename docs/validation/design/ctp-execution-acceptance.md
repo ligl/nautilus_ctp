@@ -1,0 +1,61 @@
+# CTP Execution Module：开发基线与验收追踪
+
+日期：2026-12-08。基线：main@44c5196974aa249b49024ef65d16d8c326b2bd3c；Data 生产基线 ef1becd。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
+
+状态：DESIGN_AND_DEVELOPMENT；真实报单门禁关闭。本文是工作包实施与证据索引，不是第二份编码设计。领域原则见 [ctp-domain-refactoring](../../ctp-domain-refactoring.md)，编码设计仍以 [ctp-refactoring-implementation §7–9](../../ctp-refactoring-implementation.md#7-账户与执行d13a统一资金账户路由及资金投影) 为准；本轮明确当前源码与历史设计之间的差异。Data 已进入维护，禁止为执行开发改变其已验收契约；共享 SDK/provider/calendar 如确有必要修改，须说明影响并独立回归 Data。不修改 Core、ctp2rs，不引入第二套通用 OMS/账户/Portfolio。
+
+## 1. 现有生产实现（静态源码审查）
+
+| 边界 | 现状 | 缺口 |
+| --- | --- | --- |
+| CtpExecutionClientConfig / routing | 显式 investor_id/native_account_id；issuer=CTP；多真实交易所 route | 部署确保一真实资金账户一权威 owner；路由不是已支持交易能力 |
+| TraderSession::open / bind_account | 独立原生资源、认证/登录、查询绑定、QUICK public/private topic；独立查询节流与终止检查 | 实盘授权、结算确认、真实私有流重放及跨进程恢复未闭合 |
+| AccountSnapshot / parse_balance | 仅币种、Balance、Available、PositionProfit；total=Balance−PositionProfit、free=Available、locked=差；负 free 或 total<free 拒绝 | 原始保证金、冻结、结算口径缺失；候选资金公式未证，不得作为增险依据 |
+| Trader callback / TraderHealth | OnRtnOrder、OnRtnTrade 设置 private_update，当前只读原型据此失效 | 真实私有回报不是异常；须保留完整身份及经济事实，正常消费；不能仅移除 dirty 标志 |
+| ExecutionCoverage | 顺序查询 positions/orders/trades；验证会话和未发生已观察 private_update | 无交易所原子切面证明；资金查询不在同一批；须定义完整覆盖及未反映风险 |
+| build_mass_status | 全账户查询，不按 route 过滤；SHFE 非空成交恢复受限于完整订单/成交、今昨、历史和逐笔费用 | 缺合约、未知费用、其他市场复杂库存明确阻断；本地/交易所 ID 关联、策略归属及非空连续恢复待建 |
+| RecoveryBaseline / TraderWorker::reopen | 仅接受与原基线一致的报告或可证空状态；变更时不可用 | 不能处理断线期间新增成交/撤单；无 durable intent、实际 Core 应用 receipt |
+| generate_mass_status / reopen | 报告构建或入队后即可更新 account status | 此状态不是 Core 已应用、风险已知或 TradingReady；替换为明确证据阶段，不能直接用作交易门禁 |
+| submit/cancel/modify/query methods | 真实命令全部拒绝；账户/订单在线查询未支持 | 保持拒绝，直至各命令能力与发送边界安全验收 |
+
+参考当前实际文件：src/execution.rs、src/execution/session.rs、src/execution/reconciliation.rs、src/execution/reconciliation/history.rs、src/ctp_api/trader.rs、src/ctp_api/trader/callback.rs、src/ctp_api/trader/snapshot.rs。原生 SDK 单地址限制不因 MD 支持 failover 自动取消。
+
+## 2. 已有证据复用，禁止无意义重复实验
+
+[ D1-LOCAL-001 ](../results/d1-local-001.md) 已独立复核原始证据（42 项退出成功、207 文件哈希、29 JSON）。详见编码规范 §10.1.23。已证明限定条件下的 provider route、账户级 snapshot equity、Core inflight reservation、权威成交重试、未知提交保留、显式 claim、报告与 emitter 接口；已确认 stale accepted/free 反例、venue equity 不可求和、报告过滤/关闭/None 可能正常启动却不完整、晚到费用不能自动修正原成交。现有合成 durable intent / close-buckets / submit gate 实验不是实际 Native 实现。无需重跑原 42 项；发生实际变更才针对性回归。
+
+[SIMNOW-READ-ONLY-001](../results/simnow-read-only.md) 真实原厂只读证据包含成功空查询以及手续费率查询；TTS 对照存在终态订单与成交。实际资金身份、非空库存及逐笔费用、跨结算资金等仍须适用新采集契约的权威证据。不得把旧捕获自动当完整 V3。
+
+## 3. 单一账户 owner 与事实边界
+
+目标：每个真实资金账户一个 execution owner，Core 保持 Account/Order/Position/Portfolio 与通用风险生命周期所有权，Adapter 仅保留原生协议、身份关联、不可从 Core 重建的开平与今昨/冻结事实、未确定命令以及对账所需证据。账户 owner 接受命令与查询、Native callbacks，并为宿主提供标准事件/报告；宿主在公开线程入口只读核验 Core 应用情况，禁止跨线程持有 Cache 或直接写 Cache。
+
+- 登录身份、账户绑定、权限、结算、完整原生事实、Core 应用事实、风险/费率证据及允许命令范围分别定义；MD 状态不是 Trader 就绪条件的替代。
+- 订单是意图，SDK 请求返回不是订单确认；交易所订单键与本地订单键不等价。成交是权威经济事实，不能用累计成交量合成真实 fill。
+- Offset/HedgeFlag/InvestUnit/TradingDay 维度须与原生事实一致；Core Position 是策略仓位，CTP inventory 是真实可交割库存，不复制通用仓位账本。
+- Core 已接受订单并不证明 reported Available 已反映冻结。先利用既有 reservation，再以账户 owner 最小未反映风险门禁保护实际发送；不得靠 sleep、延迟真实事件或虚构余额。未知保证金、资金或未决命令阻断增险。
+- 恢复必须区分 transport、原生事实覆盖、报告交付、Core 应用、核对通过；不以一个 connected/ready bool 覆盖多个事实。报告生成阶段不等待其后才可能发生的 Core 应用。核对失败仍可保存真实事实，禁止发单。
+
+## 4. 依赖顺序与批量实施
+
+| 批次 | 内容 | 关闭门禁 |
+| --- | --- | --- |
+| E1 Account / Risk Facts | 账户身份及资金源字段、保证金/费用率范围、结算与时效；核验真实捕获、Core 余额/PnL 与单账户资金安全 | A01–A12 适用用例，特别是 A05–A10；未证资金不放行增险 |
+| E2 Native Order / Trade / Inventory | 原生 ID、指令属性、回报状态、唯一成交、今昨/冻结、策略归属；确认稳定映射与持久最小事实 | 无合成成交、无重复消耗、冲突显式拒绝；保留历史不可变 |
+| E3 Command + Recovery | 真实 order/cancel lifecycle、未知提交、durable intent、私有流、在线/重启对账、Core 应用核验；先离线受控 ABI | 命令门禁、未知不重发、真实回报可重复消费，完整账户风险；不是仅靠队列 ACK |
+| E4 Controlled Integration | 真实 LiveNode / RiskEngine / ExecutionEngine / Portfolio，双 ABI 受控故障与跨交易日 | 可证明实际应用、资金和库存守恒、资源安全；不得用探针退出零代替 verdict |
+| E5 Authorized Simulation / Production Boundary | 经明确授权的模拟环境真实报撤及恢复；最终阶段审查、性能和实际柜台支持清单 | 每项能力独立通过，真实生产环境另行验收 |
+
+首版候选交易范围仍为 §7.7 的 SHFE 普通投机单腿 Futures、限价 Day、明确 Open/CloseToday/CloseYesterday 与撤单。首版不自动拆单、反手、猜测桶或开放所有市场。此为研发优先序，并非删除其他市场真实风险事实。真实订单、撤单、结算确认不得由本阶段自动触发。
+
+## 5. E1 初始证据入口
+
+已有 tts-probe 只读采集及 semantic-probe 的 v3-evidence；本批增加本地多捕获目录的集中入口，不再新建探针模型。优先原厂 SimNow 与 OpenCTP TTS 适用现有记录；需包含 account / positions / orders / trades 及指定合约的 instrument、margin rate、trading params、fee rate，非空库存时补充 position detail。实际采集使用原 [tts-probe README](../../../validation-probes/tts-probe/README.md) 的 --read-only 和 CTP_CAPTURE_MARGIN_RATE / CTP_CAPTURE_TRADING_PARAMS / CTP_CAPTURE_FEE_RATE / CTP_CAPTURE_POSITION_DETAIL 配置。仅当现有采集不足才追加。新脚本不连接任何柜台，不处理凭据，不自动扫描未知目录。
+
+```bash
+bash validation-probes/run-execution-evidence.sh /path/to/run-1 /path/to/run-2
+```
+
+每个输入必须具有 events.jsonl、summary.json，验证器会检查采集结构及资金候选；保留每个输入哈希、日志、JSON、退出状态与版本。输入不足或拒绝同样保留证据。输出为本机私密证据，可能含账户信息；分享前脱敏，禁止上传原始账号或密码、未经授权的原始文件到仓库。JSON 中 projection_proven=false 的含义必须保留，不能据数值候选冻结真实资金公式。
+
+E1 具体 Rust 类型及资金映射依据真实数据复核后冻结；当前未修改生产代码，没有开放命令，现有 Data 基线不变。后续集中提交可证明的生产实现和对应回归，而非逐个字段小批提交。
