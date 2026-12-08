@@ -26,28 +26,29 @@ pub(super) fn project(snapshot: AccountSnapshot) -> Result<AccountProjection> {
     // Decimal strings retain the observed precision without binary64
     // re-conversion. Missing/sentinel observations remain JSON null.
     // Raw account IDs/credentials are intentionally not included.
+    // Adapter-owned keys follow AccountSnapshot (snake_case), not SDK spelling.
     let info = Params::new([("ctp_account".to_owned(), json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "trading_day": snapshot.trading_day,
         "received_at_ns": snapshot.received_at.as_u64(),
         "currency_id": snapshot.currency_id,
         "balance_projection": "balance_minus_position_profit",
         "valuation_basis_verified": false,
         "margin_projection": "unmapped",
-        "Balance": amount(snapshot.balance),
-        "Available": amount(snapshot.available),
-        "PositionProfit": amount(snapshot.position_profit),
-        "PreBalance": amount(snapshot.pre_balance),
-        "PreMargin": amount(snapshot.pre_margin),
-        "Deposit": amount(snapshot.deposit),
-        "Withdraw": amount(snapshot.withdraw),
-        "CloseProfit": amount(snapshot.close_profit),
-        "CashIn": amount(snapshot.cash_in),
-        "Commission": amount(snapshot.commission),
-        "CurrMargin": amount(snapshot.current_margin),
-        "FrozenMargin": amount(snapshot.frozen_margin),
-        "FrozenCash": amount(snapshot.frozen_cash),
-        "FrozenCommission": amount(snapshot.frozen_commission),
+        "balance": amount(snapshot.balance),
+        "available": amount(snapshot.available),
+        "position_profit": amount(snapshot.position_profit),
+        "pre_balance": amount(snapshot.pre_balance),
+        "pre_margin": amount(snapshot.pre_margin),
+        "deposit": amount(snapshot.deposit),
+        "withdraw": amount(snapshot.withdraw),
+        "close_profit": amount(snapshot.close_profit),
+        "cash_in": amount(snapshot.cash_in),
+        "commission": amount(snapshot.commission),
+        "current_margin": amount(snapshot.current_margin),
+        "frozen_margin": amount(snapshot.frozen_margin),
+        "frozen_cash": amount(snapshot.frozen_cash),
+        "frozen_commission": amount(snapshot.frozen_commission),
     }))].into());
     Ok(AccountProjection { balance, info, received_at: snapshot.received_at })
 }
@@ -123,7 +124,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn observation_preserves_unmapped_amounts_and_receipt() {
         let result = project(AccountSnapshot {
@@ -140,13 +140,24 @@ mod tests {
         }).unwrap();
         assert_eq!(result.received_at, UnixNanos::from(123_u64));
         let raw = result.info.get("ctp_account").unwrap();
+        assert_eq!(raw["schema_version"], 2);
+        let keys = [
+            "schema_version", "trading_day", "received_at_ns", "currency_id",
+            "balance_projection", "valuation_basis_verified", "margin_projection",
+            "balance", "available", "position_profit", "pre_balance", "pre_margin",
+            "deposit", "withdraw", "close_profit", "cash_in", "commission",
+            "current_margin", "frozen_margin", "frozen_cash", "frozen_commission",
+        ];
+        let object = raw.as_object().unwrap();
+        assert_eq!(object.len(), keys.len());
+        assert!(keys.iter().all(|key| object.contains_key(*key)));
         assert_eq!(raw["trading_day"], "20261207");
         assert_eq!(raw["received_at_ns"], 123);
-        assert_eq!(raw["Available"], "21995041.233000003");
-        assert_eq!(raw["CurrMargin"], "4926.40");
-        assert_eq!(raw["FrozenCommission"], "3.114");
-        assert_eq!(raw["Commission"], "0");
-        assert!(raw["FrozenCash"].is_null());
+        assert_eq!(raw["available"], "21995041.233000003");
+        assert_eq!(raw["current_margin"], "4926.40");
+        assert_eq!(raw["frozen_commission"], "3.114");
+        assert_eq!(raw["commission"], "0");
+        assert!(raw["frozen_cash"].is_null());
         assert_eq!(raw["valuation_basis_verified"], false);
         assert_eq!(raw["margin_projection"], "unmapped");
     }

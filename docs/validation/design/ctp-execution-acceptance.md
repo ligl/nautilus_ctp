@@ -77,3 +77,10 @@ E1.1 本地批量入口：`bash validation-probes/run-execution-account-validati
 用户本地报告 `target/validation/execution-account.8gwqdC`：verifier、ctp-unit、ctp-build、ctp-trader-empty、ctp-trader-fills、openctp-unit、openctp-build、openctp-trader-empty、openctp-trader-fills 共 9/9 EXIT_0。实现基线 871a650，按本轮执行上下文记录；未独立读取 environment.txt、完整日志及 SHA256SUMS。E1.1 切片回归门禁关闭：账户原生事实及接收时间映射、Core 已应用 metadata 检查、受控空账户及有成交账户恢复，两套 ABI 均无报告失败。不能据此认定真实资金估值、保证金、手续费、在线资金反映、交易放行或生产环境通过。
 
 下一批将 E1.2/E1.3 合并实施：优先复用既有 margin rate / broker trading params / commission rate 原生采集及费率验证研究。原生查询作用域、来源、有效交易日和缺失字段先于任何计算；账户特定费率不能覆盖全局公共 Instrument；按额与按手项并存，不默认零或相对率已经是绝对率；逐笔费用估算与实收严格区分，不把账户累计手续费差额或估算冒充权威逐笔费用。资金反映门禁 E1.4 依赖后续真实订单、成交及权威账户查询的因果证据，不提前开放报单。无需重复 E1.1 批次，下一次有生产代码变更时合并回归。
+
+
+### Adapter 字段命名契约（2026-12-08）
+
+统一 Adapter 自有领域模型、序列化字段及对外 metadata 键为 snake_case，SDK/FFI 字段、原始回报采集和历史研究证据保留原生字段名称。映射在 SDK 边界明确完成；不为命名一致性重写第三方标准类型的字段或历史证据。
+
+`AccountState.info.ctp_account` 从混合命名 v1 迁移为 snake_case v2。全部 14 个金额键与 AccountSnapshot 一致（尤其 CurrMargin → current_margin）；其余七个元数据键不变，schema_version 从 1 增至 2，以免已有持久化事件的 v1 和新契约使用同一版本号。不重复发布旧键，不改旧事件，不改资金算法、Decimal 字符串/null 语义、时间、账户身份或报单权限。现有旧记录仍是历史 v1 证据；外部自定义消费者若直接读取旧 metadata 需按版本适配。生产 Core 的标准 AccountBalance 不受影响。同步 node_data_tester 的消费断言，并增加完整键集合契约测试。待本地双 ABI 批量回归；可与 E1.2/E1.3 下一次代码回归合并。

@@ -441,12 +441,12 @@ mod native {
                         .context("Missing CTP account metadata")?;
                     ensure!(
                         state.is_reported
-                            && raw["schema_version"] == 1
+                            && raw["schema_version"] == 2
                             && raw["currency_id"] == "CNY"
                             && raw["received_at_ns"].as_u64() == Some(state.ts_event.as_u64())
-                            && raw["Balance"].is_string()
-                            && raw["Available"].is_string()
-                            && raw["PositionProfit"].is_string()
+                            && raw["balance"].is_string()
+                            && raw["available"].is_string()
+                            && raw["position_profit"].is_string()
                             && raw["margin_projection"] == "unmapped",
                         "CTP account observation changed across the Core boundary"
                     );
