@@ -24,6 +24,8 @@ The two SDK features are mutually exclusive; do not use `--all-features`. Actual
 
 ## Market data status
 
+**DEVELOPMENT_ACCEPTED** — tested production-code baseline `ef1becd` (2026-12-08); maintenance phase. This status covers the documented data-only development scope, not production certification.
+
 The Data module supports configured futures instruments, native MD and production historical replay. The supported data projections are CtpTick, QuoteTick, snapshot-derived TradeTick, OrderBookDepth, OrderBookDeltas and external Bar. The exchange/product trading calendar is required. TradeTick represents admitted cumulative-volume differences sampled at LastPrice, not exchange tick-by-tick executions. Live Bar aggregation follows CTP trading sessions and uses an explicit publication deadline; historical test fronts cannot subscribe to live Bars. Replay uses the same projection logic and a virtual clock.
 
 Only the six documented streaming projections are supported; instrument metadata bootstrap is not an instrument-update stream. Historical request methods are not supported by the CTP client; supply historical data through the replay feed. Internal MD failover retains subscriptions. A full stop/disconnect that discards active subscriptions requires a host DataEngine reset or a new node before reconnecting; it is not transparent failover. Treat socket/login health, source time, price freshness and trade permission as separate facts. Existing Core cached prices are not invalidated automatically, and snapshot-derived TradeTick must not be treated as exchange execution-by-execution data.

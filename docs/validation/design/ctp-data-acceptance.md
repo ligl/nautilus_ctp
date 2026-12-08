@@ -258,3 +258,28 @@ A/B 两轮 **INVALID_ARTIFACT_REUSE**：baseline-build.jsonl 为 fresh=false，c
 - 性能：有效 A/B 未见系统性实质退化，20日有界状态、受控 Native delivery timing 已验证；真实独立市场 latency/capacity SLA 未验证。
 - 不承诺缓存价格新鲜度、异步 subscription ACK 成功、交易许可或逐笔成交。上游旧 LAST/BID/ASK 缓存可继续触发消费者；既有 ctp_trade_matching tests 刻画限制而非证明交易安全。需在后续 Execution/Strategy 的使用契约独立处理，禁止将 Snapshot-derived TradeTick 当真实逐笔成交或把连接健康当交易许可。
 - 真实独立前置、真实多品种/多周期独立行情对账、真实部署延迟、目标存储后端均保留原 Deferred，不以已有 EXIT_0 代替。Trader/Execution 不在本次放行范围。
+
+
+### 最终开发阶段验收：DEVELOPMENT_ACCEPTED（2026-12-08）
+
+已验收生产代码基线：`ef1becd668af04be6ea98c7200ecc9ae427e11bb`。用户报告最终批量入口 `run-md-recovery-validation.sh` 的证据目录 `target/validation/md-recovery.mWbFkv`，全部 11 项 EXIT_0：
+
+| Case | Exit |
+| --- | ---: |
+| verifier | 0 |
+| ctp-unit | 0 |
+| ctp-build | 0 |
+| ctp-md-login-timeout-fixture | 0 |
+| ctp-md-projection-recovery-fixture | 0 |
+| ctp-md-live-recovery-fixture | 0 |
+| openctp-unit | 0 |
+| openctp-build | 0 |
+| openctp-md-login-timeout-fixture | 0 |
+| openctp-md-projection-recovery-fixture | 0 |
+| openctp-md-live-recovery-fixture | 0 |
+
+证据级别：用户本地执行结果报告，尚未独立核验本轮完整日志、environment.txt 或 SHA256SUMS；不从退出状态推导新的精确测试数量、延迟或资源统计。最后接口边界补丁已完成双 ABI 回归门禁，结合此前已取得的正确性、Replay、Core 集成、持久化、性能与压力证据，关闭本次 D01–D09 定义范围内的开发验收。前文各阶段的待执行描述保留为历史记录，由本节最终结论覆盖；被忽略或 deferred 的测试不计为通过。
+
+状态为 DEVELOPMENT_ACCEPTED，非 PRODUCTION_CERTIFIED。冻结本轮行情领域语义及生产实现，进入维护；仅有实际缺陷、市场规则变化或明确业务需要时重新开启相关工作。真实独立上游前置、实际多产品/多周期独立对账、真实部署延迟及容量仍为生产环境验收开放项；特定存储后端（含 Parquet/Redis）不在本次 Adapter 职责验收内。保持上游 Core 不变。不得由 MD 健康或旧 Cache 价格推导交易许可；Snapshot-derived TradeTick 的逐笔局限和 Core 价格消费者风险进入后续 Execution/Strategy 使用契约。
+
+本节归档提交只改文档，不变更已验收代码。后续 Trader/Execution 属独立领域审查与验收阶段，不因 Data 阶段关闭而取得交易放行。
