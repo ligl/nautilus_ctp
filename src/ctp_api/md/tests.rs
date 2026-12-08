@@ -4,6 +4,38 @@ use super::*;
 use super::callback::raw_snapshot;
 use super::super::protocol::put;
 
+#[test]
+fn md_recovery_classifies_only_supported_failure_facts() {
+    use MdRecoveryAction::*;
+    for reason in [0x1001, 0x1002, 0x2001, 0x2002] {
+        let error = anyhow::Error::new(NativeSessionFailure::Disconnected(reason)).context("outer");
+        assert_eq!(MdRecoveryAction::for_error(&error), TryNextFront);
+    }
+    for failure in [NativeSessionFailure::Invalid, NativeSessionFailure::CallbackOverflow,
+        NativeSessionFailure::Disconnected(0x2003), NativeSessionFailure::Disconnected(-1)] {
+        assert_eq!(MdRecoveryAction::for_error(&failure.into()), RetryCurrent);
+    }
+    for failure in [MdBootstrapFailure::LocalSetup, MdBootstrapFailure::Credentials, MdBootstrapFailure::LoginIdentity] {
+        assert_eq!(MdRecoveryAction::for_error(&failure.into()), Stop);
+    }
+    assert_eq!(MdRecoveryAction::for_error(&MdBootstrapFailure::ConnectTimeout.into()), TryNextFront);
+    assert_eq!(MdRecoveryAction::for_error(&MdBootstrapFailure::LoginTimeout.into()), RetryCurrent);
+    for error_id in [3, 4, 11, 12, 48, 49, 63, 64, 75, 131, 132, 140, 145, 4042, 4043, 4060] {
+        let response = Response { request_id: LOGIN_ID, error_id, last: true };
+        let error = check_login_response(response).unwrap_err();
+        assert_eq!(MdRecoveryAction::for_error(&error), Stop);
+        assert_eq!(MdRecoveryAction::for_error(&response.check("MD subscribe").unwrap_err()), RetryCurrent);
+    }
+    for error_id in [5, 35, 99999] {
+        let error = check_login_response(Response { request_id: LOGIN_ID, error_id, last: true }).unwrap_err();
+        assert_eq!(MdRecoveryAction::for_error(&error), RetryCurrent);
+    }
+    assert_eq!(MdRecoveryAction::for_error(&check_send(-3, "MD login").unwrap_err()), RetryCurrent);
+    let error = anyhow::Error::new(NativeReleaseError::Unconfirmed).context(MdBootstrapFailure::LocalSetup);
+    assert_eq!(MdRecoveryAction::for_error(&error), Stop);
+    assert_eq!(MdRecoveryAction::for_error(&anyhow::anyhow!("CTP MD front connection timed out")), RetryCurrent);
+}
+
 #[tokio::test]
 async fn md_login_requires_matching_identity_and_current_native_session() {
     let (sink, mut events) = callback_queue(4);

@@ -16,8 +16,11 @@ use nautilus_common::live::dst::time;
 use self::callback::Callbacks;
 use super::{
     callback::{CallbackStream, callback_queue},
-    native::{NativeFront, NativeFrontSlot, NativeSessionFailure, NativeSessionValidity, keep_sdk_loaded, sdk_path},
-    protocol::{Response, check_send, user_login},
+    native::{
+        NativeFront, NativeFrontSlot, NativeReleaseError, NativeSessionFailure,
+        NativeSessionValidity, keep_sdk_loaded, sdk_path,
+    },
+    protocol::{ProtocolError, Response, check_send, user_login},
 };
 use crate::{
     common::credential::CtpCredentials,
@@ -44,6 +47,80 @@ enum Event {
 }
 
 const LOGIN_ID: i32 = 1;
+
+/// Recovery policy consumes typed facts only. Unknown failures do not imply
+/// that a different physical front would be healthier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MdRecoveryAction {
+    RetryCurrent,
+    TryNextFront,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdBootstrapFailure {
+    LocalSetup,
+    Credentials,
+    LoginIdentity,
+    ConnectTimeout,
+    LoginTimeout,
+    LoginResponse,
+}
+
+impl std::fmt::Display for MdBootstrapFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LocalSetup => "CTP MD local setup failed",
+            Self::Credentials => "Invalid CTP MD credential fields",
+            Self::LoginIdentity => "CTP MD login identity mismatch",
+            Self::ConnectTimeout => "CTP MD front connection timed out",
+            Self::LoginTimeout => "CTP MD login response timed out",
+            Self::LoginResponse => "CTP MD login rejected",
+        })
+    }
+}
+
+impl std::error::Error for MdBootstrapFailure {}
+
+impl MdRecoveryAction {
+    pub(crate) fn for_error(error: &anyhow::Error) -> Self {
+        if error.downcast_ref::<NativeReleaseError>().is_some() {
+            return Self::Stop;
+        }
+        match error.downcast_ref::<MdBootstrapFailure>() {
+            Some(MdBootstrapFailure::LocalSetup | MdBootstrapFailure::Credentials
+                | MdBootstrapFailure::LoginIdentity) => return Self::Stop,
+            Some(MdBootstrapFailure::ConnectTimeout) => return Self::TryNextFront,
+            Some(MdBootstrapFailure::LoginTimeout) => return Self::RetryCurrent,
+            Some(MdBootstrapFailure::LoginResponse) => {
+                // CTP 6.7.11/6.7.13 error.xml: explicit invalid login,
+                // inactive/missing identity, authentication/permission or
+                // password requirements. Never retry these across fronts.
+                if let Some(ProtocolError::Response { error_id, .. }) =
+                    error.downcast_ref::<ProtocolError>()
+                    && matches!(*error_id, 3 | 4 | 11 | 12 | 48 | 49 | 63 | 64 | 75 | 131 | 132 | 140 | 145 | 4042 | 4043 | 4060)
+                {
+                    return Self::Stop;
+                }
+                return Self::RetryCurrent;
+            }
+            None => {}
+        }
+        match error.downcast_ref::<NativeSessionFailure>() {
+            Some(NativeSessionFailure::Disconnected(0x1001 | 0x1002 | 0x2001 | 0x2002)) => Self::TryNextFront,
+            _ => Self::RetryCurrent,
+        }
+    }
+}
+
+fn check_login_response(response: Response) -> Result<()> {
+    response.check("MD login").context(MdBootstrapFailure::LoginResponse)
+}
+
+fn is_login_reply(response: Response) -> bool {
+    response.request_id == LOGIN_ID || (cfg!(feature = "ctp") && response.request_id == 0)
+}
+
 
 /// One native subscription request, retained until its terminal response.
 /// The MD SDK does not expose a caller-assigned subscription request ID.
@@ -186,20 +263,18 @@ fn validate_login_reply(
     broker_id: &str,
     user_id: &str,
 ) -> Result<bool> {
-    if response.request_id != LOGIN_ID
-        && !(cfg!(feature = "ctp") && response.request_id == 0)
-    {
+    if !is_login_reply(response) {
         return Ok(false);
     }
-    response.check("MD login")?;
+    check_login_response(response)?;
     if let Some(login) = login {
-        ensure!(
-            !login.broker_id.is_empty()
-                && !login.user_id.is_empty()
-                && login.broker_id == broker_id
-                && login.user_id == user_id,
-            "CTP MD login identity mismatch"
-        );
+        if login.broker_id.is_empty()
+            || login.user_id.is_empty()
+            || login.broker_id != broker_id
+            || login.user_id != user_id
+        {
+            return Err(MdBootstrapFailure::LoginIdentity.into());
+        }
         // A missing MD login date is not a market event date.
         ensure!(
             login.trading_day.is_empty()
@@ -242,48 +317,55 @@ impl MdSession {
         timeout: Duration,
         slot: &NativeFrontSlot,
     ) -> Result<Self> {
-        let flow = tempfile::Builder::new()
-            .prefix("nautilus-ctp-md-")
-            .tempdir()?;
-        let path = sdk_path(&front.library)?;
-        let (sender, events) = callback_queue(1024);
-        let quiet = sender.openctp_quiet();
-        let validity = sender.validity();
-        let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
-            events: sender,
-        });
-        let lease = slot.acquire()?;
-        let api = std::panic::catch_unwind(|| {
-            MdApiBuilder::new()
-                .with_dynlib(&path)
-                .flow_path(format!("{}/", flow.path().display()))
-                .production_mode(front.production_mode)
-                .build()
-        })
-        .map_err(|_| anyhow::anyhow!("Could not initialize CTP Md SDK from {}", path.display()))?
-        .map_err(anyhow::Error::msg)?;
-        ensure!(
-            !api.api_ptr.is_null(),
-            "CTP Md API constructor returned null"
-        );
-        let mut api = NativeFront::new(api, callbacks, flow, quiet, MdApi::release, lease);
-        api.initialize(|api, spi| {
-            keep_sdk_loaded(path, api.dynlib.take());
-            api.register_spi(std::ptr::from_mut(spi));
-            api.register_front(&front.address);
-            api.init();
-        })?;
-        let mut session = Self {
-            api,
-            events,
-            subscriptions: MdSubscriptions::default(),
-            subscription_timeout: timeout,
-            validity,
+        let mut session = (|| -> Result<Self> {
+            let flow = tempfile::Builder::new()
+                .prefix("nautilus-ctp-md-")
+                .tempdir()?;
+            let path = sdk_path(&front.library)?;
+            let (sender, events) = callback_queue(1024);
+            let quiet = sender.openctp_quiet();
+            let validity = sender.validity();
+            let callbacks: Box<dyn MdSpi> = Box::new(Callbacks {
+                events: sender,
+            });
+            let lease = slot.acquire()?;
+            let api = std::panic::catch_unwind(|| {
+                MdApiBuilder::new()
+                    .with_dynlib(&path)
+                    .flow_path(format!("{}/", flow.path().display()))
+                    .production_mode(front.production_mode)
+                    .build()
+            })
+            .map_err(|_| anyhow::anyhow!("Could not initialize CTP Md SDK from {}", path.display()))?
+            .map_err(anyhow::Error::msg)?;
+            ensure!(
+                !api.api_ptr.is_null(),
+                "CTP Md API constructor returned null"
+            );
+            let mut api = NativeFront::new(api, callbacks, flow, quiet, MdApi::release, lease);
+            api.initialize(|api, spi| {
+                keep_sdk_loaded(path, api.dynlib.take());
+                api.register_spi(std::ptr::from_mut(spi));
+                api.register_front(&front.address);
+                api.init();
+            })?;
+            Ok(Self {
+                api,
+                events,
+                subscriptions: MdSubscriptions::default(),
+                subscription_timeout: timeout,
+                validity,
+            })
+        })().context(MdBootstrapFailure::LocalSetup)?;
+        let mut waiting_for_front = true;
+        let result = match time::timeout(timeout, session.login(credentials, &mut waiting_for_front)).await {
+            Ok(result) => result,
+            Err(_) => Err(match session.validity.failure() {
+                failure @ (NativeSessionFailure::Disconnected(_) | NativeSessionFailure::CallbackOverflow) => failure.into(),
+                NativeSessionFailure::Invalid if waiting_for_front => MdBootstrapFailure::ConnectTimeout.into(),
+                NativeSessionFailure::Invalid => MdBootstrapFailure::LoginTimeout.into(),
+            }),
         };
-        let result = time::timeout(timeout, session.login(credentials))
-            .await
-            .context("CTP MD bootstrap timed out")
-            .and_then(|login| login);
         if let Err(error) = result {
             session
                 .close()
@@ -295,10 +377,17 @@ impl MdSession {
     }
 
     /// Bootstrap once; no login request state survives a successful connect.
-    async fn login(&mut self, credentials: &CtpCredentials) -> Result<()> {
+    async fn login(
+        &mut self,
+        credentials: &CtpCredentials,
+        waiting_for_front: &mut bool,
+    ) -> Result<()> {
         loop {
             match self.events.next().await? {
-                Event::Connected => break,
+                Event::Connected => {
+                    *waiting_for_front = false;
+                    break;
+                }
                 Event::Disconnected(reason) => return Err(NativeSessionFailure::Disconnected(reason).into()),
                 Event::Error(response) => response.check("MD")?,
                 Event::Subscription(..) => bail!("Unexpected CTP MD subscription response during login"),
@@ -308,7 +397,7 @@ impl MdSession {
         if !self.validity.is_connecting() {
             return Err(self.validity.failure().into());
         }
-        let mut request = user_login(credentials)?;
+        let mut request = user_login(credentials).context(MdBootstrapFailure::Credentials)?;
         let code = self.api.req_user_login(&mut request, LOGIN_ID);
         request.Password.fill(0);
         check_send(code, "MD login")?;
@@ -324,7 +413,13 @@ impl MdSession {
                         return self.ensure_valid();
                     }
                 }
-                Event::Error(response) => response.check("MD")?,
+                Event::Error(response) => {
+                    if is_login_reply(response) {
+                        check_login_response(response)?;
+                    } else {
+                        response.check("MD")?;
+                    }
+                }
                 Event::Subscription(..) => bail!("Unexpected CTP MD subscription response during login"),
                 Event::Md(_) => {}
             }
@@ -391,7 +486,10 @@ impl MdSession {
             && let Err(error) = pending.ensure_not_expired()
         {
             self.validity.invalidate();
-            return Err(error);
+            return Err(match self.validity.failure() {
+                NativeSessionFailure::Invalid => error,
+                failure => failure.into(),
+            });
         }
         if !self.validity.is_valid() {
             return Err(self.validity.failure().into());

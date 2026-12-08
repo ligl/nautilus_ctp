@@ -65,7 +65,7 @@ use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::{CtpDataClientConfig, CtpMarketDataMode},
     ctp_api::{
-        MdEvent, MdSession, NativeFrontSlot, NativeReleaseError, query_instruments,
+        MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot, query_instruments,
     },
     market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData},
 };
@@ -990,7 +990,8 @@ async fn run_md(
             return Ok(());
         }
         let Err(error) = result else { return Ok(()) };
-        log::warn!("CTP MD session lost for {client_id}: {error:#}");
+        let action = MdRecoveryAction::for_error(&error);
+        log::warn!("CTP MD session lost for {client_id} ({action:?}): {error:#}");
         // A new native generation must not overtake an unmarked tail from
         // the previous one. A stalled dispatcher is not a recoverable feed
         // until the FIFO boundary has actually been observed.
@@ -1000,6 +1001,9 @@ async fn run_md(
             result = time::timeout(EGRESS_RECOVERY_DRAIN_TIMEOUT, egress.drain()) => {
                 result.context("CTP dispatcher recovery drain timed out")??;
             }
+        }
+        if action == MdRecoveryAction::Stop {
+            return Err(error);
         }
         loop {
             tokio::select! {
@@ -1023,10 +1027,11 @@ async fn run_md(
                     break;
                 }
                 Err(error) => {
-                    if error.downcast_ref::<NativeReleaseError>().is_some() {
+                    let action = MdRecoveryAction::for_error(&error);
+                    if action == MdRecoveryAction::Stop {
                         return Err(error);
                     }
-                    log::warn!("CTP MD reconnect failed for {client_id}: {error:#}");
+                    log::warn!("CTP MD reconnect failed for {client_id} ({action:?}): {error:#}");
                 }
             }
         }
