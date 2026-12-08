@@ -18,6 +18,20 @@ The default feature `ctp` selects the original CTP SDK (currently 6.7.13). The `
 
 The two SDK features are mutually exclusive; do not use `--all-features`. Actual production trading remains subject to the documented implementation and acceptance gates.
 
+## Test
+
+Use the test-only launcher to keep Nautilus logs at WARN by default, including lazy logger initialization. It forwards Cargo and test-harness arguments unchanged:
+
+```bash
+bash test.sh
+bash test.sh --no-default-features --features openctp
+bash test.sh --no-default-features
+bash test.sh --lib data::tests -- --nocapture
+NAUTILUS_LOG="stdout=Info" bash test.sh
+```
+
+The existing validation launchers also default to `NAUTILUS_LOG=stdout=Warn`. A caller-supplied setting takes precedence. Explicit logger configurations in standalone probes may still override the environment. Plain `cargo test` does not set this environment variable automatically; use the launcher or supply it directly. Production `cargo run` and the adapter configuration are unchanged.
+
 ## 文档入口
 
 - [CTP adapter crate 开发原则](docs/ctp-adapter-development.md)记录领域驱动重构、按业务语义选择上游参照、单 Cargo 包结构与整个 crate 的工程约束。
