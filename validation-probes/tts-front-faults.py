@@ -1362,8 +1362,24 @@ async def run_trader_fixture(args):
                 child.terminate()
                 await child.wait()
     if startup_failure:
-        assert any(startup_failure in line for line in lines)
+        assert any(startup_failure in line for line in lines), (
+            f"Missing expected rejection: {startup_failure}; see {args.log}"
+        )
         assert not any(line.startswith(("CTP restored", "CTP recovery ")) for line in lines)
+        if args.fault == "trader-rates-wrong-scope":
+            margin = next(i for i, line in enumerate(lines)
+                          if "Fixture Trader rate query margin completed" in line)
+            rejected = next(i for i, line in enumerate(lines)
+                            if "CTP account bootstrap failed: CTP rate investor mismatch" in line)
+            released = next(i for i, line in enumerate(lines)
+                            if i > rejected and "Fixture Trader released" in line)
+            assert margin < rejected < released
+            assert not any("Fixture Trader rate query commission completed" in line for line in lines)
+            assert not any("CTP account facts visible in Nautilus" in line
+                           or "CTP rate facts visible in Nautilus" in line
+                           or "Updated AccountState" in line
+                           or "Mass status reconciliation complete" in line
+                           or "CTP socket ctp-trader Connected" in line for line in lines)
         print(f"{args.fault}: refused startup")
         return
     lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)

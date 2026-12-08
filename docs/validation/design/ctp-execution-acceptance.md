@@ -95,3 +95,7 @@ E1.1 本地批量入口：`bash validation-probes/run-execution-account-validati
 AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向、按金额/按手项、相对模式、开/平/平今费率、原生参数代码及 scope/receipt；不存原生账号凭据，不改 ctp_account v2。已知零与不可解析 null 不同；relative/未知参数/缺失金额可被观测而不成为有效风险输入。RateTerms 的纯 Decimal 算术候选为 quantity × (price × multiplier × by_money + by_volume)，不取分、不推断未知为零；只供后续按正确价格基准/方向/offset/有效性校验后的估算使用，目前没有命令/成交消费，禁止把估算作为 settled fee 或自动替换 Core margin/commission。原有 AccountBalance/Instrument 保持不变，当前只读。
 
 使用现有受控 C++ fixture 验证实际查询参数、两种返回结束形式、空 ExchangeID、全体/个人范围、缺失保证金项、RMB 参数及错误 investor 的拒绝；Core 策略检查首条已应用 ctp_rates。双 ABI 批量入口沿用 run-execution-account-validation.sh，新增 trader-rates / trader-rates-wrong-scope。真实柜台新增查询兼容性、费率生效/刷新、相对率转绝对、权威逐笔费、资金反映因果/实际命令安全仍未证。当前不开放任何交易命令；不修改 Data Module、Core 或依赖。
+
+### E1.2/E1.3 首轮本地回归与拒绝诊断
+
+用户本地报告 b47ea12 的 `target/validation/execution-account.QyTbeZ`：13 项中 11 EXIT_0，两套 ABI 的 trader-rates-wrong-scope 均 EXIT_1；unit/build/empty/fills/rates 及 verifier 成功。完整失败日志未取得，故不认定负向用例已通过。锁定 Nautilus `crates/execution/src/engine/mod.rs::connect` 聚合失败时只记录 connection failed，不保留客户端错误原因；Adapter 的 ContractRateRow::bind 已精确拒绝 Single investor mismatch，且 open_account 在发布前失败，但原脚本要求日志包含具体原因。补丁在 account bootstrap 失败路径记录错误链后关闭 session，保留原 Err，不改变准入条件或上游。负例要求实际 margin 查询、明确拒绝、之后 native release，且无 commission 查询、账户发布/对账/Trader connected 的日志证据；不能仅凭非零子进程退出判为成功。下一次仅重跑两套 ABI 的 wrong-scope fixture（需分别重建 binary），其余通过项保留。若仍失败，读取对应 native.log 与脚本 log 定位，不能放宽判据。

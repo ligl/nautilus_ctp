@@ -59,6 +59,10 @@ pub(super) async fn open_account(
     match result {
         Ok(account) => Ok((session, account)),
         Err(error) => {
+            // The host ExecutionEngine aggregates connection failures without
+            // their causes. Preserve the adapter's rejection before releasing
+            // the session; no native account rows or credentials are logged.
+            log::error!("CTP account bootstrap failed: {error:#}");
             session
                 .close()
                 .await
