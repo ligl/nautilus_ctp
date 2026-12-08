@@ -54,7 +54,6 @@ use nautilus_model::{
     instruments::{FuturesContract, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
-use nautilus_network::backoff::ExponentialBackoff;
 use rust_decimal::Decimal;
 use tokio::sync::watch;
 
@@ -62,7 +61,7 @@ use crate::{
     calendar::ExchangeCalendar,
     common::enums::CtpExchange,
     common::parse::{CtpInstrument, parse_future, sdk_decimal},
-    common::reconnect::{FrontStatus, front_backoff},
+    common::reconnect::{FrontSelection, FrontStatus, front_backoff},
     config::{CtpDataClientConfig, CtpMarketDataMode},
     ctp_api::{
         MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot, query_instruments,
@@ -334,7 +333,7 @@ impl CtpDataClient {
         }
         config.front.validate()?;
         if let Some(trader) = &config.instrument_query {
-            trader.front.validate()?;
+            trader.front.single_address()?;
         }
         ensure!(
             !config.connect_timeout.is_zero(),
@@ -658,11 +657,9 @@ impl DataClient for CtpDataClient {
             }
         }
         let sender = get_data_event_sender();
-        let session = MdSession::connect(
-            &self.config.front,
-            &self.config.credentials,
-            self.config.connect_timeout,
-            &self.native_slot,
+        let mut fronts = FrontSelection::new(self.config.front.addresses.len())?;
+        let session = connect_md_round(
+            &mut fronts, &self.config, &self.native_slot, self.client_id,
         )
         .await
         .inspect_err(|error| {
@@ -704,6 +701,7 @@ impl DataClient for CtpDataClient {
         let result = self.tasks.spawn(async move {
             let result = run_md(
                 session,
+                fronts,
                 requests,
                 definitions,
                 &config,
@@ -944,9 +942,54 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
     }
 }
 
+/// Try each eligible endpoint at most once. Only evidence of a front
+/// failure advances the cursor. Local/unknown failures return to the caller
+/// with the cursor unchanged; fatal failures stop the entire recovery.
+async fn try_md_fronts<T, F: Future<Output = Result<T>>>(
+    fronts: &mut FrontSelection,
+    mut attempt: impl FnMut(usize) -> F,
+    classify: impl Fn(&anyhow::Error) -> MdRecoveryAction,
+) -> Result<T> {
+    for remaining in (1..=fronts.count()).rev() {
+        match attempt(fronts.index()).await {
+            Ok(session) => return Ok(session),
+            Err(error) => {
+                if classify(&error) != MdRecoveryAction::TryNextFront {
+                    return Err(error);
+                }
+                fronts.advance();
+                if remaining == 1 {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    unreachable!("validated nonempty front selection")
+}
+
+async fn connect_md_round(
+    fronts: &mut FrontSelection,
+    config: &CtpDataClientConfig,
+    native_slot: &NativeFrontSlot,
+    client_id: ClientId,
+) -> Result<MdSession> {
+    try_md_fronts(fronts, |index| async move {
+        let result = MdSession::connect(
+            &config.front, &config.front.addresses[index], &config.credentials,
+            config.connect_timeout, native_slot,
+        ).await;
+        match &result {
+            Ok(_) => log::info!("CTP MD login confirmed for {client_id}: front_index={index}"),
+            Err(error) => log::warn!("CTP MD connection failed for {client_id}: front_index={index} action={:?}: {error:#}", MdRecoveryAction::for_error(error)),
+        }
+        result
+    }, MdRecoveryAction::for_error).await
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn run_md(
     mut session: MdSession,
+    mut fronts: FrontSelection,
     mut requests: watch::Receiver<Option<SubscriptionSet>>,
     definitions: BTreeMap<InstrumentId, FuturesContract>,
     config: &CtpDataClientConfig,
@@ -972,14 +1015,18 @@ async fn run_md(
     tokio::pin!(shutdown);
     loop {
         status.update(true);
+        // Reset only after a stable logged-in interval, including idle markets.
+        // A subscription ACK alone cannot establish durable recovery.
+        let session_started = std::time::Instant::now();
         let result = tokio::select! {
             biased;
             _ = &mut shutdown => Ok(()),
             result = run_md_session(
                 &mut session, &mut requests, &mut markets,
-                &mut egress, &mut backoff, &shutdown_ack,
+                &mut egress, &shutdown_ack,
             ) => result,
         };
+        let session_uptime = session_started.elapsed();
         connected.store(false, Ordering::Release);
         status.update(false);
         for market in markets.values_mut() {
@@ -991,7 +1038,15 @@ async fn run_md(
         }
         let Err(error) = result else { return Ok(()) };
         let action = MdRecoveryAction::for_error(&error);
-        log::warn!("CTP MD session lost for {client_id} ({action:?}): {error:#}");
+        log::warn!("CTP MD session lost for {client_id} front_index={} ({action:?}): {error:#}", fronts.index());
+        // At least one maximum-backoff interval without a detected session
+        // failure is required before clearing accumulated reconnect pacing.
+        if session_uptime >= Duration::from_secs(30) {
+            backoff.reset();
+        }
+        if action == MdRecoveryAction::TryNextFront {
+            fronts.advance();
+        }
         // A new native generation must not overtake an unmarked tail from
         // the previous one. A stalled dispatcher is not a recoverable feed
         // until the FIFO boundary has actually been observed.
@@ -1017,7 +1072,7 @@ async fn run_md(
             let attempt = tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
-                result = MdSession::connect(&config.front, &config.credentials, config.connect_timeout, native_slot) => result,
+                result = connect_md_round(&mut fronts, config, native_slot, client_id) => result,
             };
             match attempt {
                 Ok(new_session) => {
@@ -1043,7 +1098,6 @@ async fn run_md_session(
     requests: &mut watch::Receiver<Option<SubscriptionSet>>,
     markets: &mut BTreeMap<String, ActiveMarket<'_>>,
     egress: &mut Egress,
-    backoff: &mut ExponentialBackoff,
     shutdown_ack: &watch::Sender<bool>,
 ) -> Result<()> {
     // MdSession owns the one in-flight native subscription and its reply.
@@ -1131,7 +1185,6 @@ async fn run_md_session(
                             market.interrupt_streams();
                         }
                         if error_id == 0 {
-                            backoff.reset();
                             log::info!("CTP MD subscription confirmed for {}: {subscribe}", market.instrument.id);
                         } else {
                             log::warn!("CTP MD subscription rejected for {}: {error_id}", market.instrument.id);
@@ -1569,6 +1622,67 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    fn scripted_recovery_action(error: &anyhow::Error) -> MdRecoveryAction {
+        use std::io::ErrorKind;
+        match error.downcast_ref::<std::io::Error>().unwrap().kind() {
+            ErrorKind::ConnectionRefused => MdRecoveryAction::TryNextFront,
+            ErrorKind::PermissionDenied => MdRecoveryAction::Stop,
+            _ => MdRecoveryAction::RetryCurrent,
+        }
+    }
+
+    #[tokio::test]
+    async fn md_front_sweep_is_bounded_sticky_and_wraps() {
+        use std::{future::ready, io::ErrorKind};
+        let mut fronts = FrontSelection::new(3).unwrap();
+        let mut visited = Vec::new();
+        let session = try_md_fronts(&mut fronts, |index| {
+            visited.push(index);
+            ready(if index == 1 { Ok(index) } else { Err(std::io::Error::from(ErrorKind::ConnectionRefused).into()) })
+        }, scripted_recovery_action).await.unwrap();
+        assert_eq!(session, 1);
+        assert_eq!(visited, [0, 1]);
+        assert_eq!(fronts.index(), 1);
+
+        // Active endpoint fails: start from its successor, not the primary.
+        fronts.advance();
+        visited.clear();
+        let result = try_md_fronts::<(), _>(&mut fronts, |index| {
+            visited.push(index);
+            ready(Err(std::io::Error::from(ErrorKind::ConnectionRefused).into()))
+        }, scripted_recovery_action).await;
+        assert!(result.is_err());
+        assert_eq!(visited, [2, 0, 1]);
+        assert_eq!(fronts.index(), 2);
+    }
+
+    #[tokio::test]
+    async fn md_front_sweep_does_not_rotate_on_local_or_fatal_failure() {
+        use std::{future::ready, io::ErrorKind};
+        for kind in [ErrorKind::Other, ErrorKind::PermissionDenied] {
+            let mut fronts = FrontSelection::new(3).unwrap();
+            fronts.advance();
+            let mut visited = Vec::new();
+            let result = try_md_fronts::<(), _>(&mut fronts, |index| {
+                visited.push(index);
+                ready(Err(std::io::Error::from(kind).into()))
+            }, scripted_recovery_action).await;
+            assert!(result.is_err());
+            assert_eq!(visited, [1]);
+            assert_eq!(fronts.index(), 1);
+        }
+        let mut fronts = FrontSelection::new(1).unwrap();
+        let mut visited = Vec::new();
+        assert!(try_md_fronts::<(), _>(&mut fronts, |index| {
+            visited.push(index);
+            ready(Err(std::io::Error::from(ErrorKind::ConnectionRefused).into()))
+        }, scripted_recovery_action).await.is_err());
+        assert_eq!(visited, [0]);
+        assert_eq!(fronts.index(), 0);
+        assert!(FrontSelection::new(0).is_err());
+    }
+
     use crate::calendar::TradingCalendar;
 
     fn test_calendar() -> TradingCalendar {
@@ -1608,7 +1722,7 @@ mod tests {
         let mut config = CtpDataClientConfig {
             front: crate::config::CtpFrontConfig {
                 library: "unused".into(),
-                address: "tcp://127.0.0.1:1".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false,
             },
             credentials: crate::config::CtpCredentials {
@@ -1677,7 +1791,7 @@ mod tests {
             let config = CtpDataClientConfig {
                 front: crate::config::CtpFrontConfig {
                     library: "unused".into(),
-                    address: "tcp://127.0.0.1:1".into(),
+                    addresses: vec!["tcp://127.0.0.1:1".into()],
                     production_mode: false,
                 },
                 credentials: crate::config::CtpCredentials {
@@ -6208,7 +6322,7 @@ day_without_night = [
         let config = CtpDataClientConfig {
             front: crate::config::CtpFrontConfig {
                 library: "unused".into(),
-                address: "tcp://127.0.0.1:1".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false,
             },
             credentials: crate::config::CtpCredentials {
@@ -6236,7 +6350,7 @@ day_without_night = [
         let config = CtpDataClientConfig {
             front: crate::config::CtpFrontConfig {
                 library: "unused".into(),
-                address: "tcp://127.0.0.1:1".into(),
+                addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false,
             },
             credentials: crate::config::CtpCredentials {

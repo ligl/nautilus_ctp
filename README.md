@@ -18,6 +18,10 @@ The default feature `ctp` selects the original CTP SDK (currently 6.7.13). The `
 
 The two SDK features are mutually exclusive; do not use `--all-features`. Actual production trading remains subject to the documented implementation and acceptance gates.
 
+## MD front failover
+
+`CtpFrontConfig.addresses` is an ordered, nonempty list of distinct `tcp://host:port` endpoints for the same logical service. MD starts with the first address; an evidenced front failure advances to the next address. A failed sweep is bounded by the candidate count, and runtime recovery uses exponential backoff between sweeps. Local or unknown failures retry the current endpoint; fatal failures stop. There is one native session at a time, no automatic failback, no parallel feed, and no dynamic ranking. `connect_timeout` is per candidate, not the total sweep deadline. TD and instrument-query configurations must contain exactly one address until TD failover is implemented. In `node_data_tester`, `CTP_MD_FRONT` accepts comma-separated endpoints; `CTP_TRADER_FRONT` remains single-address.
+
 ## Test
 
 Use the test-only launcher to keep Nautilus logs at WARN by default, including lazy logger initialization. It forwards Cargo and test-harness arguments unchanged:

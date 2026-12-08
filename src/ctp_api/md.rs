@@ -313,6 +313,7 @@ impl MdSession {
 
     pub(crate) async fn connect(
         front: &CtpFrontConfig,
+        address: &str,
         credentials: &CtpCredentials,
         timeout: Duration,
         slot: &NativeFrontSlot,
@@ -346,7 +347,7 @@ impl MdSession {
             api.initialize(|api, spi| {
                 keep_sdk_loaded(path, api.dynlib.take());
                 api.register_spi(std::ptr::from_mut(spi));
-                api.register_front(&front.address);
+                api.register_front(address);
                 api.init();
             })?;
             Ok(Self {

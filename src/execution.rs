@@ -64,7 +64,7 @@ impl CtpExecutionClient {
         cache: CacheView,
         config: CtpExecutionClientConfig,
     ) -> Result<Self> {
-        config.trader.front.validate()?;
+        config.trader.front.single_address()?;
         for identity in [&config.investor_id, &config.native_account_id] {
             ensure!(
                 !identity.is_empty() && identity.bytes().all(|b| b.is_ascii_graphic()),
@@ -528,7 +528,7 @@ mod tests {
                 trader: CtpTraderConfig {
                     front: CtpFrontConfig {
                         library: "unused".into(),
-                        address: "tcp://127.0.0.1:1".to_owned(),
+                        addresses: vec!["tcp://127.0.0.1:1".to_owned()],
                         production_mode: false,
                     },
                     credentials: CtpCredentials {

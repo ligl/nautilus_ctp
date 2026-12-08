@@ -263,6 +263,7 @@ impl TraderSession {
     }
 
     fn open(front: &CtpFrontConfig, slot: &NativeFrontSlot) -> Result<Self> {
+        let address = front.single_address()?;
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
@@ -298,7 +299,7 @@ impl TraderSession {
         api.initialize(|api, spi| {
             keep_sdk_loaded(path, api.dynlib.take());
             api.register_spi(std::ptr::from_mut(spi));
-            api.register_front(&front.address);
+            api.register_front(address);
             let quick = THOST_TE_RESUME_TYPE::THOST_TERT_QUICK;
             #[cfg(feature = "openctp")]
             api.subscribe_private_topic(quick);

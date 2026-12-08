@@ -22,6 +22,32 @@ pub(crate) fn front_backoff() -> anyhow::Result<ExponentialBackoff> {
     )
 }
 
+/// Cursor over the immutable, validated front list. Never reprioritizes a
+/// healthy active front. A complete failed sweep returns to its start.
+pub(crate) struct FrontSelection {
+    index: usize,
+    count: usize,
+}
+
+impl FrontSelection {
+    pub(crate) fn new(count: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(count > 0, "CTP front addresses are empty");
+        Ok(Self { index: 0, count })
+    }
+
+    pub(crate) fn index(&self) -> usize {
+        self.index
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.index = (self.index + 1) % self.count;
+    }
+}
+
 /// Publishes native front availability through the Nautilus system event path.
 pub(crate) struct FrontStatus {
     client: ClientId,

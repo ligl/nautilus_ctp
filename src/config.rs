@@ -15,21 +15,40 @@ use crate::calendar::TradingCalendar;
 pub use crate::common::credential::{CtpAuthentication, CtpCredentials};
 use crate::common::enums::CtpExchange;
 
-/// Connection parameters for one native CTP front.
+/// Ordered endpoints of one logical CTP service. MD supports failover; TD currently requires one endpoint.
 #[derive(Debug, Clone)]
 pub struct CtpFrontConfig {
     pub library: PathBuf,
-    pub address: String,
+    pub addresses: Vec<String>,
     pub production_mode: bool,
 }
 
 impl CtpFrontConfig {
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.address.starts_with("tcp://") && !self.address.as_bytes().contains(&0),
-            "Invalid CTP front address"
-        );
+        anyhow::ensure!(!self.addresses.is_empty(), "CTP front addresses are empty");
+        let mut unique = std::collections::HashSet::new();
+        for address in &self.addresses {
+            let valid = address.strip_prefix("tcp://")
+                .and_then(|endpoint| endpoint.rsplit_once(':'))
+                .is_some_and(|(host, port)| {
+                    let host_valid = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                        ip.parse::<std::net::Ipv6Addr>().is_ok()
+                    } else {
+                        !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                    };
+                    host_valid && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        && port.parse::<u16>().is_ok_and(|p| p != 0)
+                });
+            anyhow::ensure!(valid, "Invalid CTP front address");
+            anyhow::ensure!(unique.insert(address), "Duplicate CTP front address");
+        }
         Ok(())
+    }
+
+    pub(crate) fn single_address(&self) -> anyhow::Result<&str> {
+        self.validate()?;
+        anyhow::ensure!(self.addresses.len() == 1, "CTP Trader requires exactly one front address");
+        Ok(&self.addresses[0])
     }
 }
 
@@ -53,7 +72,7 @@ pub enum CtpMarketDataMode {
     HistoricalTest,
 }
 
-/// One CTP market-data client for instruments served by the same MD front.
+/// One CTP market-data client for instruments served by the same logical MD service.
 #[derive(Debug, Clone)]
 pub struct CtpDataClientConfig {
     pub front: CtpFrontConfig,
@@ -62,6 +81,7 @@ pub struct CtpDataClientConfig {
     /// Required only when configured instruments are missing from the host cache.
     pub instrument_query: Option<CtpTraderConfig>,
     pub instrument_ids: Vec<InstrumentId>,
+    /// Per-candidate bootstrap timeout; an initial sweep can take longer.
     pub connect_timeout: Duration,
     pub market_data_mode: CtpMarketDataMode,
     /// Mandatory exchange/product trading rules for the configured market data.
@@ -158,5 +178,32 @@ impl CtpExecutionClientConfig {
 impl ClientConfig for CtpExecutionClientConfig {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_addresses_are_ordered_nonempty_valid_and_unique() {
+        let mut front = CtpFrontConfig {
+            library: "unused".into(),
+            addresses: vec!["tcp://127.0.0.1:1".into(), "tcp://md.example.com:65535".into()],
+            production_mode: false,
+        };
+        assert!(front.validate().is_ok());
+        assert!(front.single_address().is_err());
+        front.addresses.pop();
+        assert_eq!(front.single_address().unwrap(), "tcp://127.0.0.1:1");
+        front.addresses.push(front.addresses[0].clone());
+        assert!(front.validate().is_err());
+        for invalid in ["", "tcp://", "tcp://:1", "tcp://host:0", "tcp://host:65536",
+            "tcp://host:1/path", "tcp://host:1\0", " tcp://host:1", "udp://host:1"] {
+            front.addresses = vec![invalid.into()];
+            assert!(front.validate().is_err(), "{invalid:?}");
+        }
+        front.addresses.clear();
+        assert!(front.validate().is_err());
     }
 }

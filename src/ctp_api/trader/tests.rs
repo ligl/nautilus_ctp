@@ -124,7 +124,7 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
     let config = CtpTraderConfig {
         front: CtpFrontConfig {
             library: "unused".into(),
-            address: "tcp://127.0.0.1:1".into(),
+            addresses: vec!["tcp://127.0.0.1:1".into()],
             production_mode: false,
         },
         credentials: CtpCredentials {

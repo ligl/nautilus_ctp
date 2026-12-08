@@ -48,7 +48,7 @@ fn data_config(instrument: &str) -> CtpDataClientConfig {
         market_data_mode: Default::default(),
         front: CtpFrontConfig {
             library: "unused".into(),
-            address: "tcp://127.0.0.1:1".to_owned(),
+            addresses: vec!["tcp://127.0.0.1:1".to_owned()],
             production_mode: false,
         },
         credentials: CtpCredentials {
@@ -177,7 +177,7 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         trader: CtpTraderConfig {
             front: CtpFrontConfig {
                 library: "unused".into(),
-                address: "tcp://127.0.0.1:2".to_owned(),
+                addresses: vec!["tcp://127.0.0.1:2".to_owned()],
                 production_mode: false,
             },
             credentials: data.credentials,
@@ -206,6 +206,9 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
     empty.exchanges.clear();
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &empty, cache.clone(), clock.clone()).is_err());
 
+    let mut invalid = config.clone();
+    invalid.trader.front.addresses.push("tcp://127.0.0.1:3".into());
+    assert!(CtpExecutionClientFactory.create(trader, "CTP", &invalid, cache.clone(), clock.clone()).is_err());
     let mut invalid = config.clone();
     invalid.investor_id.clear();
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &invalid, cache.clone(), clock.clone()).err().unwrap().to_string().contains("account binding identity"));

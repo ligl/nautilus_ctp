@@ -531,7 +531,7 @@ mod native {
         let trader = CtpTraderConfig {
             front: CtpFrontConfig {
                 library: setting("CTP_TRADER_LIBRARY")?.into(),
-                address: setting("CTP_TRADER_FRONT")?,
+                addresses: vec![setting("CTP_TRADER_FRONT")?],
                 production_mode,
             },
             credentials: credentials.clone(),
@@ -547,7 +547,7 @@ mod native {
         let ctp = CtpDataClientConfig {
             front: CtpFrontConfig {
                 library: setting("CTP_MD_LIBRARY")?.into(),
-                address: setting("CTP_MD_FRONT")?,
+                addresses: setting("CTP_MD_FRONT")?.split(',').map(|s| s.trim().to_owned()).collect(),
                 production_mode,
             },
             credentials,
