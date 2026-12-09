@@ -20,3 +20,5 @@ pub(crate) use trader::{
 pub(crate) use trader::InvestorRow;
 #[cfg(test)]
 pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot, ReplyEvidence};
+#[cfg(all(test, unix))]
+pub(crate) use trader::FixtureInsert;

@@ -1209,14 +1209,14 @@ mod tests {
             let facts = facts();
             let prepared = session.prepare_fixture_insert(&coverage, facts.instrument_id, CtpOrderSide::Buy,
                 Offset::Open, facts.quantity, facts.limit_price.as_decimal())?;
-            let identity = NativeOrderIdentity { trading_day: prepared.trading_day.clone(),
-                local: prepared.local.clone(), client_order_id: facts.client_order_id };
+            let identity = NativeOrderIdentity { trading_day: prepared.trading_day().to_owned(),
+                local: prepared.local().clone(), client_order_id: facts.client_order_id };
             assert_eq!(identity.local.order_ref, "101");
             // Allocation is monotonic even if the preparation is abandoned.
             // Do not consume a second native send from the same query cut.
             let unused = session.prepare_fixture_insert(&coverage, facts.instrument_id, CtpOrderSide::Buy,
                 Offset::Open, facts.quantity, facts.limit_price.as_decimal())?;
-            assert_eq!(unused.local.order_ref, "102");
+            assert_eq!(unused.local().order_ref, "102");
             // The actual durable identity exists before the first SDK call.
             store.prepare(identity.clone(), &facts)?;
             drop(store);

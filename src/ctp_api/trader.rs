@@ -45,6 +45,8 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use commands::ReplyEvidence;
+#[cfg(all(test, unix))]
+pub(crate) use commands::FixtureInsert;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 

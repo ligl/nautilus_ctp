@@ -41,6 +41,23 @@ impl CoverageCut {
         Ok(cut)
     }
 
+    pub(super) fn claim(&self, health: &TraderHealth) -> Result<()> {
+        self.ensure_current(health)?;
+        let next = self.command_revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("CTP command revision exhausted"))?;
+        ensure!(health.command_revision.compare_exchange(self.command_revision, next, Ordering::AcqRel, Ordering::Acquire).is_ok(),
+            "CTP execution cut already consumed");
+        self.ensure_claimed(health)
+    }
+
+    pub(super) fn ensure_claimed(&self, health: &TraderHealth) -> Result<()> {
+        ensure!(health.is_transport_valid()
+            && health.private_revision() == self.private_revision
+            && health.resolved_revision.load(Ordering::Acquire) == self.private_revision
+            && self.command_revision.checked_add(1) == Some(health.command_revision.load(Ordering::Acquire)),
+            "CTP claimed execution cut expired");
+        Ok(())
+    }
+
     fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
         ensure!(health.is_transport_valid()
             && health.private_revision() == self.private_revision

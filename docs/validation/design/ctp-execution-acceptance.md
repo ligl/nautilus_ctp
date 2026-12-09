@@ -626,3 +626,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.11 连续切面真实 Native fixture 正反验收候选（2026-12-09）
 
 扩展现有 insert-unknown-accepted（SDK立即返回-1但原生接受）场景：实际 Core acceptance、持久 binding、原 attempt 和回报完整 ack 后，C++ fixture 新一轮四类查询返回原 active order；要求 VirtualRecovery::build/verify_applied 通过而旧 coverage 与 legacy health 仍失效。第二轮在 ReqQryOrder row 与 terminal response 之间插入原生重复 OnRtnOrder，虽经济字段完全相同仍使旧 proof 及新 cut 失效，保留 callback、transport 不退役；经 Core 原历史确认 Unchanged 后精确 ack，再进行第三轮完整查询可构建新的有效 proof。原 no-response 空 order set 负例及未知无回报拒绝刷新保留。不增加真实 SDK send 次数，仍每 ABI 十三个 Native 子场景、29个集中命令，不将此测试用切面当成资金授权或正式连续交易。未在当前环境编译/运行。
+
+### 16.12 同一切面的一次性 native prepare/send 交接候选（2026-12-09）
+
+将初次 SDK CAS 泛化为 CoverageCut::claim：严格核对同代已解决 private count 和 command revision，CAS 原版本到下一版本，注册 attempt 后 SDK 前核对 claimed cut。prepared fixture 绑定原 cut、唯一 request ID 和不可修改的 native local/day/wire，不能用新 cut 替代旧准备；初始与刷新切面使用同一消耗契约。VirtualRecovery 以 Arc 共享原只读 ExecutionCoverage 给 Worker，不共享 Core Cache、报告和策略状态。受控 WorkerRequest 增 refresh/prepare explicit close/send，核对 generation，实际 SDK前仍检查 original cut 和未决 attempt；已丢弃 receiver 的待发送请求不调用 SDK，不能自动清除持久意图。该路径仍 cfg(test)，后续以真实 SDK+Core close fixture 闭合 host 持久化及刷新验证；当前仅为未编译候选，不开放生产发送或资金准入。

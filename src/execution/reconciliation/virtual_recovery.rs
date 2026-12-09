@@ -26,7 +26,7 @@ use crate::{
 
 pub(in crate::execution) struct VirtualRecovery {
     // Retain the original query's monotonic invalidation witness across Core apply.
-    coverage: ExecutionCoverage,
+    coverage: std::sync::Arc<ExecutionCoverage>,
     physical: ExecutionMassStatus,
     projected: ExecutionMassStatus,
 }
@@ -98,7 +98,7 @@ impl VirtualRecovery {
     pub(in crate::execution) fn verify_new_close(
         &self, cache: &Cache, store: &IntentStore, command: &nautilus_common::messages::execution::SubmitOrder,
         trader: nautilus_model::identifiers::TraderId, exchanges: &[CtpExchange],
-    ) -> Result<()> {
+    ) -> Result<SubmitIntent> {
         use crate::ctp_api::Offset;
         use nautilus_model::enums::OrderSide;
         let account = self.physical.account_id;
@@ -135,7 +135,13 @@ impl VirtualRecovery {
         ensure!(demand <= position.quantity.as_decimal(), "CTP new close exceeds unreserved Core target");
         ensure!(i64::from(intent.quantity) <= self.observed_close_capacity(intent.instrument_id, side, bucket)?,
             "CTP new close exceeds observed date-bucket capacity");
-        self.coverage.ensure_current()
+        self.coverage.ensure_current()?;
+        Ok(intent)
+    }
+
+    #[cfg(test)]
+    pub(in crate::execution) fn fixture_coverage(&self) -> std::sync::Arc<ExecutionCoverage> {
+        std::sync::Arc::clone(&self.coverage)
     }
 }
 
@@ -167,7 +173,7 @@ pub(in crate::execution) fn build(
     projected.add_order_reports(orders);
     projected.add_fill_reports(fills);
     coverage.ensure_current()?;
-    Ok(VirtualRecovery { coverage, physical, projected })
+    Ok(VirtualRecovery { coverage: std::sync::Arc::new(coverage), physical, projected })
 }
 
 pub(in crate::execution) fn same_fill(event: &OrderFilled, fill: &FillReport, client: ClientOrderId) -> bool {

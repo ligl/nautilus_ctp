@@ -33,6 +33,21 @@ use crate::ctp_api::PrivateBatch;
 #[allow(dead_code)]
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
+    #[cfg(all(test, unix))]
+    FixtureRefresh(CoverageRequest),
+    #[cfg(all(test, unix))]
+    FixturePrepareClose {
+        generation: u64,
+        coverage: Arc<ExecutionCoverage>,
+        facts: super::intent::SubmitIntent,
+        response: oneshot::Sender<Result<crate::ctp_api::FixtureInsert>>,
+    },
+    #[cfg(all(test, unix))]
+    FixtureSendClose {
+        generation: u64,
+        prepared: crate::ctp_api::FixtureInsert,
+        response: oneshot::Sender<Result<i32>>,
+    },
     #[cfg(unix)]
     PrivateSnapshot {
         generation: u64,
@@ -227,6 +242,54 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
+                        #[cfg(all(test, unix))]
+                        WorkerRequest::FixtureRefresh(request) => {
+                            let result = if !queryable || request.generation != epoch {
+                                Err(anyhow!("CTP refresh belongs to an expired session"))
+                            } else {
+                                session.refresh_fixture_coverage(self.config.connect_timeout).await
+                            };
+                            let _ = request.response.send(result);
+                            if !session.health().is_transport_valid() {
+                                return Err(anyhow!("CTP refresh query lost transport"));
+                            }
+                            continue;
+                        }
+                        #[cfg(all(test, unix))]
+                        WorkerRequest::FixturePrepareClose { generation, coverage, facts, response } => {
+                            use crate::ctp_api::{CtpOrderSide, Offset};
+                            use nautilus_model::enums::OrderSide;
+                            let result = (|| {
+                                ensure!(queryable && generation == epoch, "CTP prepare belongs to an expired session");
+                                ensure!(matches!(facts.offset, Offset::CloseToday | Offset::CloseYesterday),
+                                    "Fixture worker only prepares explicit closes");
+                                facts.validate()?;
+                                let side = match facts.side {
+                                    OrderSide::Buy => CtpOrderSide::Buy,
+                                    OrderSide::Sell => CtpOrderSide::Sell,
+                                };
+                                session.prepare_fixture_insert(&coverage, facts.instrument_id, side, facts.offset,
+                                    facts.quantity, facts.limit_price.as_decimal())
+                            })();
+                            let _ = response.send(result);
+                            continue;
+                        }
+                        #[cfg(all(test, unix))]
+                        WorkerRequest::FixtureSendClose { generation, prepared, response } => {
+                            let result = if !queryable || generation != epoch {
+                                Err(anyhow!("CTP send belongs to an expired session"))
+                            } else if response.is_closed() {
+                                // No live host awaits this attempt. The durable
+                                // intent remains unresolved, never auto-retry.
+                                Err(anyhow!("CTP fixture send receiver dropped"))
+                            } else {
+                                let result = session.send_fixture_insert(prepared).map(|receipt| receipt.code);
+                                if !session.health().is_current() { self.mark_account(false); }
+                                result
+                            };
+                            let _ = response.send(result);
+                            continue;
+                        }
                         #[cfg(unix)]
                         WorkerRequest::PrivateSnapshot { generation, wait_for_activity, after_revision, response } => {
                             if !queryable || generation != epoch {
