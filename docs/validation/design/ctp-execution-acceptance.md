@@ -715,3 +715,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.31 动态费用与真实 Native Worker 消费联合候选（2026-12-09）
 
 原双次实际 SDK fixture close 不再预配置两笔平仓手续费，只保留 seed 开仓费；各次 Native Filled order + Trade 先触发 AwaitingFees，原 Core Submitted/仓位保持、原 private group retained。受控 Host 导入逐笔权威 fixture fee，先校验原组/原 trade economics，错数量/TradeID 拒绝，幂等和金额冲突验证；不产生新 private revision，由同一 retained group 经真实 AsyncRunner/Engine 应用一次 fill、ACK，后续完整 refresh 从持久证据加载，再进入第二次命令；重开 owner 验证两笔费和日作用域。测试费非实际柜台实时来源。完整 proof/重用 proof/归档验证检查应覆盖业务日已提交 fee evidence 必须存在唯一原 FillReport 且量价金额一致，缺失/冲突拒绝。默认 strict gate 不变、无新 warning 豁免、无真实柜台操作；未编译运行。
+
+### 16.32 动态费用离线导入与证明重用复审（2026-12-09）
+
+补真实公开 config offline import/账户锁/关闭重开、无业务日 identity、负费、空来源、静态配置相同/冲突/重复、已提交原费不可改写、完整报告缺原 trade/金额冲突/精确匹配、历史跨日覆盖范围、删除 identity、残留 fee.pending 的集中单元对照。Prepared close 发布后第二次完整验证也核对 committed fees；open 时用临时交易日集合避免逐费扫描全部 intent 的二次复杂度。费用来源仍为外部已确认输入；标准实时 Trade 缺金额、Core 不支持原位逐笔补录的事实不变。现有 alias strict 不能直接放宽：CommandAttempt::resolved_by 及 PrivateBatch retirement 都拒 raw Close，且 quiescent refresh 要求 retained=0，不能通过提前 ACK 制造一致性。下一切片需要区分只读 observation cut（允许保留已核对 private group、不可 claim/发送）与 admission cut，再以完整查询守恒和 exact raw group/attempt 证明核对后应用，或经实际柜台 profile 证据另建专门规则；当前活动别名和混仓实时冻结仍缺权威样本。禁止根据 SDK family 或原请求猜实际桶。当前待验证基线包含三次 fee 代码提交；无 Rust/SDK 本地环境，需集中回归，未关闭 Batch 3。

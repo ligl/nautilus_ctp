@@ -378,9 +378,12 @@ impl IntentStore {
         }
         ensure!(!has_history || !store.identities.is_empty(),
             "CTP settled archive without retained identities requires recovery");
-        ensure!(store.fees.values().all(|record| store.identities.values()
-            .any(|identity| identity.trading_day == record.fee.trading_day)),
-            "CTP settled fee without retained trading day identities requires recovery");
+        {
+            let days: std::collections::HashSet<_> = store.identities.values()
+                .map(|identity| identity.trading_day.as_str()).collect();
+            ensure!(store.fees.values().all(|record| days.contains(record.fee.trading_day.as_str())),
+                "CTP settled fee without retained trading day identities requires recovery");
+        }
         for path in binding_paths {
             let record: BindingRecord = serde_json::from_slice(&fs::read(&path)?)?;
             let client = record.intent.client_order_id;
@@ -2004,6 +2007,93 @@ mod tests {
             }
             assert!(IntentStore::open(&path, scope()).is_err());
         }
+    }
+
+    #[test]
+    fn offline_fee_import_is_scoped_immutable_and_reconciled_against_original_trade() {
+        use crate::{common::enums::CtpExchange, config::{
+            CtpCredentials, CtpExecutionClientConfig, CtpFrontConfig, CtpIntentStoreConfig,
+            CtpSettledTradeFee, CtpTraderConfig,
+        }};
+        use nautilus_model::{enums::{LiquiditySide, OrderSide}, identifiers::{TradeId, Venue},
+            reports::{ExecutionMassStatus, FillReport}, types::{Currency, Money, Price, Quantity}};
+        use rust_decimal::Decimal;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let config = CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig { library: "unused".into(),
+                    addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                credentials: CtpCredentials { broker_id: "0000".into(), user_id: "investor".into(), password: "test".into() },
+                authentication: None,
+            },
+            exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: std::time::Duration::from_secs(2), rate_instruments: vec![],
+            settled_trade_fees: vec![], settled_execution_history: None,
+            intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: path.clone() }),
+        };
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let fee = CtpSettledTradeFee {
+            instrument_id: facts().instrument_id, trading_day: intent().trading_day,
+            trade_id: "73".into(), order_system_id: "123".into(),
+            quantity: 1, price: Decimal::from(3100), commission_cny: Decimal::new(318, 2),
+        };
+        assert!(store.import_settled_fee(&fee, "settlement-fixture", &[]).is_err());
+        store.prepare(intent(), &facts()).unwrap();
+        assert!(config.import_settled_trade_fee(scope().trader_id, scope().client_id, &fee, "settlement-fixture").is_err());
+        let mut invalid = fee.clone();
+        invalid.trading_day = "20261202".into();
+        assert!(store.import_settled_fee(&invalid, "settlement-fixture", &[]).is_err());
+        invalid = fee.clone();
+        invalid.commission_cny = -Decimal::ONE;
+        assert!(store.import_settled_fee(&invalid, "settlement-fixture", &[]).is_err());
+        assert!(store.import_settled_fee(&fee, "", &[]).is_err());
+        drop(store);
+        config.import_settled_trade_fee(scope().trader_id, scope().client_id, &fee, "settlement-fixture").unwrap();
+        config.import_settled_trade_fee(scope().trader_id, scope().client_id, &fee, "settlement-fixture").unwrap();
+        let mut store = IntentStore::open(&path, scope()).unwrap();
+        assert_eq!(store.settled_fees(&fee.trading_day, &[]).unwrap(), vec![fee.clone()]);
+        assert_eq!(store.settled_fees(&fee.trading_day, std::slice::from_ref(&fee)).unwrap(), vec![fee.clone()]);
+        let mut wrong = fee.clone();
+        wrong.commission_cny += Decimal::ONE;
+        assert!(store.settled_fees(&fee.trading_day, &[wrong.clone()]).is_err());
+        assert!(store.import_settled_fee(&wrong, "conflicting", &[]).is_err());
+        assert!(store.settled_fees(&fee.trading_day, &[fee.clone(), fee.clone()]).is_err());
+        let mut report = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), 0.into(), None);
+        assert!(store.verify_report_fees(&report, &fee.trading_day, false).is_ok());
+        assert!(store.verify_report_fees(&report, &fee.trading_day, true).is_err());
+        let fill = FillReport::new(scope().account_id, fee.instrument_id,
+            order_id(fee.instrument_id, &fee.trading_day, &fee.order_system_id).unwrap(),
+            TradeId::new_checked(format!("{}:{}:{}", fee.instrument_id, fee.trading_day, fee.trade_id)).unwrap(),
+            OrderSide::Buy, Quantity::from(1), Price::from("3100"),
+            Money::from_decimal_exact(wrong.commission_cny, Currency::CNY()).unwrap(),
+            LiquiditySide::NoLiquiditySide, Some(intent().client_order_id), None, 0.into(), 0.into(), None);
+        report.add_fill_reports(vec![fill.clone()]);
+        assert!(store.verify_report_fees(&report, &fee.trading_day, true).is_err());
+        let mut report = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), 0.into(), None);
+        let mut fill = fill;
+        fill.commission = Money::from_decimal_exact(fee.commission_cny, Currency::CNY()).unwrap();
+        report.add_fill_reports(vec![fill]);
+        assert!(store.verify_report_fees(&report, &fee.trading_day, true).is_ok());
+        assert!(store.verify_report_fees(&report, "20261202", false).is_ok());
+        let record = store.fees.get(&fee_key(&fee)).unwrap();
+        let filename = record.filename().unwrap();
+        drop(store);
+        // A missing identity must not downgrade a fee-bearing owner to
+        // empty recovery; a partial write must never become committed.
+        let identity_path = path.join(intent().filename("intent").unwrap());
+        let bytes = fs::read(&identity_path).unwrap();
+        fs::remove_file(&identity_path).unwrap();
+        assert!(IntentStore::open(&path, scope()).is_err());
+        let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&identity_path).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::rename(path.join(filename), path.join(FEE_PENDING)).unwrap();
+        assert!(IntentStore::open(&path, scope()).is_err());
     }
 
     #[test]

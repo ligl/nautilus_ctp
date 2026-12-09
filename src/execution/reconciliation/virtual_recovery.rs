@@ -165,6 +165,7 @@ impl VirtualRecovery {
         ensure!(associations.len() == rows.len() && rows.values().all(|row|
             associations.get(&row.venue_order_id).copied() == row.client_order_id),
             "CTP prepared close recovery identity set changed");
+        store.verify_report_fees(&self.physical, &self.coverage.login_trading_day, true)?;
         self.verify_close_capacity(cache, facts, Some(id))
     }
 
