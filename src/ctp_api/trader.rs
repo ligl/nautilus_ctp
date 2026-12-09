@@ -41,10 +41,8 @@ use crate::{
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
-#[cfg(test)]
-pub(crate) use snapshot::LocalOrderIdentity;
 pub(crate) use snapshot::{
-    ExecutionCoverage, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
+    ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
     PositionDetailSnapshot, PositionSnapshot, TradeSnapshot,
 };
 

@@ -141,3 +141,13 @@ PrivateUpdate 无载荷事件替换为每次有行的 PrivateOrder/PrivateTrade�
 ### E2.3/E2.4 双 ABI 集中回归通过（2026-12-09）
 
 用户报告实现基线 7d06a59 的 `target/validation/execution-account.9nmWNe`：verifier、CTP/OpenCTP 各 11 项（unit、build、trader-empty、trader-fills、trader-fills-overnight、trader-fills-multi、trader-fills-detail-mismatch、trader-fills-private-trade、trader-fills-stop-during-recovery、trader-rates、trader-rates-wrong-scope），共 23/23 EXIT_0。关闭 E2.3/E2.4 当前切片的集中回归门禁；两套 ABI 的新增明细核验、正负向恢复及重连查询中途取消后的 native shutdown confirmation 均获得通过报告。未独立读取本机 HEAD、environment.txt、完整日志或 SHA256SUMS，不将报告扩大为全部生产验收。当前私有回报仅有界 owned-event 传输，尚无 durable journal、幂等应用、实际报撤单、权威逐笔费用和风险资金反映证明；不能据此授权交易。下一阶段 E3 与 E1.4 联合设计和实施，首先明确账户执行 owner、原生意图及持久身份、命令提交不确定性、Core 应用与柜台资金反映的因果契约。MD 关闭阶段 residual unsubscribe 诊断单独保留，不因本批 EXIT_0 宣告已解决。
+
+
+## 10. E3.1：显式委托意图与提交前持久化（候选，2026-12-09）
+
+以 d7bde77（E2 双 ABI 23/23 用户报告）为基线；复用 order-intent、durable-intent、TTS cold takeover/dual-store 原有实验。实际复核 663695d 的 SubmitOrder、OrderInitialized、FuturesContract 和 RiskEngine::Reservation::is_released：上游仍在 open/closed 时释放 reservation，不能把真实柜台资金已反映视为必然。E1.4 仍采取 §7.5 的单账户保守门禁优先，不复制 Core 风险引擎。
+
+- `execution/intent.rs` 从标准 SubmitOrder 提取最小明确意图：Core trader/strategy/client order/instrument/position 身份、方向、offset、整数手数、限价。验证命令与 init 身份及 client route，明确配置的 SHFE 期货合约、Limit Day、价格/数量网格、原生 i32 手数范围，拒绝未支持属性及 ctp.* 扩展。沿用已研究的唯一 `ctp.offset=OPEN|CLOSE_TODAY|CLOSE_YESTERDAY` tag；平仓必须 reduce_only=true 且明确 PositionId，开仓不指定已有 PositionId。本候选不自动拆单、不推断开平；不认可尚未核对的策略归属、实时涨跌停、交易日历、资金或库存，不是完整发送许可。
+- `execution/intent_store.rs` 是 Unix 本地文件系统的最小提交前记录候选，明确部署 namespace+broker+investor+funds account+Core account/client/trader，私有目录/文件，独占非阻塞 OS file lock，显式 initialize 与 open 分离；不自动新建丢失账本，不以 SDK flow 代替持久化，不记录密码。持有 lock 的单 owner 将当前业务日、原生本地键和意图以版本化 snake_case 文档 create_new 写入 pending，同步文件、用不覆盖已有目标的 hard_link 发布、删除 pending、同步目录。任何提交写入失败使 owner 不可继续 prepare；启动检测残留 pending、损坏文件、scope 不同均拒绝。合法 committed 即 unresolved，重开不重发；即使尚未调用 SDK 也不推断已发/未发，保守阻断后续命令。仅一个未决意图；没有删除或标记反映接口，更不发布 Submitted/Accepted。后续真实命令生命周期再引入可证的 resolution/history，不把本次一个记录文件宣称为完整日志。
+- 选用已有 std/serde/tempfile，不增加依赖。共享既有 LocalOrderIdentity 和 Offset，不另建 Core 状态机。原生 OrderRef 分配、账户级唯一 owner 配置接入、venue key 全局碰撞边界、真实 submit/cancel、回报 durable consumer、Core apply receipt、反映证据均待下一切片；本批模块刻意不接入实际 submit_order（保持 read-only），也不启用自动报撤或创建生产文件。Unix 文件锁仅覆盖同一受控目录的合作进程，非柜台全局排他；不保证网络文件系统、恶意外部写入或断电语义。
+- 双 ABI 单测候选验证显式意图组合及拒绝、独占、scope、重新打开、未决不重写、错误原生 ID、损坏/中断/失败保护。实际 crash-cut、SDK 命令及资金反映不是本批已证，必须在后续同一 owner 的集成试验验证。

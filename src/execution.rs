@@ -1,6 +1,13 @@
 //! Nautilus execution client and Trader session lifecycle.
 
 mod account;
+// E3 preparation only: no native command is admitted until the remaining
+// account reflection and recovery contracts are implemented.
+#[allow(dead_code)]
+mod intent;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod intent_store;
 mod reconciliation;
 mod session;
 

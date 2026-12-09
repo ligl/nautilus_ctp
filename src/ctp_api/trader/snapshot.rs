@@ -69,7 +69,8 @@ pub(crate) enum OrderState {
     Canceled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Offset {
     Open,
     Close,
@@ -91,7 +92,8 @@ pub(crate) enum PositionBucket {
 
 /// Native submit-side correlation. A query can omit this identity; a future
 /// command may not substitute an exchange ID or a request ID for it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LocalOrderIdentity {
     pub front_id: i32,
     pub session_id: i32,

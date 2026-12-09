@@ -1,0 +1,254 @@
+//! Explicit SHFE command intent. This is preparation, not authorization.
+//! Core owns order lifecycle and strategy positions; the native intent only
+//! retains the information required to correlate a potential SDK side effect.
+
+use anyhow::{Context, Result, bail, ensure};
+use nautilus_common::messages::execution::SubmitOrder;
+use nautilus_model::{
+    enums::{OrderSide, OrderType, TimeInForce},
+    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, Venue},
+    instruments::InstrumentAny,
+    types::Price,
+};
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use serde::{Deserialize, Serialize};
+
+use crate::{common::enums::CtpExchange, ctp_api::Offset};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SubmitIntent {
+    pub trader_id: TraderId,
+    pub strategy_id: StrategyId,
+    pub client_order_id: ClientOrderId,
+    pub instrument_id: InstrumentId,
+    pub position_id: Option<PositionId>,
+    pub side: OrderSide,
+    pub offset: Offset,
+    pub quantity: i32,
+    pub limit_price: Price,
+}
+
+fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Offset> {
+    let mut offset = None;
+    for tag in tags {
+        if let Some(value) = tag.strip_prefix("ctp.offset=") {
+            ensure!(offset.is_none(), "Duplicate CTP offset tag");
+            offset = Some(match value {
+                "OPEN" => Offset::Open,
+                "CLOSE_TODAY" => Offset::CloseToday,
+                "CLOSE_YESTERDAY" => Offset::CloseYesterday,
+                _ => bail!("Unsupported CTP offset"),
+            });
+        } else {
+            ensure!(!tag.starts_with("ctp."), "Unsupported CTP order tag");
+        }
+    }
+    offset.context("Explicit CTP offset tag required")
+}
+
+impl SubmitIntent {
+    pub(super) fn from_command(
+        command: &SubmitOrder,
+        trader: TraderId,
+        client: ClientId,
+        exchanges: &[CtpExchange],
+        instrument: &InstrumentAny,
+    ) -> Result<Self> {
+        let init = &command.order_init;
+        ensure!(
+            command.trader_id == trader && init.trader_id == trader
+                && command.strategy_id == init.strategy_id
+                && command.instrument_id == init.instrument_id
+                && command.client_order_id == init.client_order_id
+                && command.client_id.is_none_or(|id| id == client),
+            "CTP command identity or client route mismatch"
+        );
+        let InstrumentAny::FuturesContract(contract) = instrument else {
+            bail!("CTP command requires a futures contract");
+        };
+        ensure!(
+            contract.id == command.instrument_id
+                && contract.id.venue == Venue::from(CtpExchange::Shfe)
+                && exchanges.contains(&CtpExchange::Shfe),
+            "CTP command is outside the supported SHFE route"
+        );
+        ensure!(
+            init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Day
+                && !init.post_only && !init.quote_quantity && !init.reconciliation
+                && init.activation_price.is_none() && init.trigger_price.is_none()
+                && init.trigger_type.is_none() && init.limit_offset.is_none()
+                && init.trailing_offset.is_none() && init.trailing_offset_type.is_none()
+                && init.expire_time.is_none() && init.display_qty.is_none()
+                && init.emulation_trigger.is_none() && init.trigger_instrument_id.is_none()
+                && init.contingency_type.is_none() && init.order_list_id.is_none()
+                && init.linked_order_ids.is_none() && init.parent_order_id.is_none()
+                && init.exec_algorithm_id.is_none() && init.exec_algorithm_params.is_none()
+                && init.exec_spawn_id.is_none() && command.exec_algorithm_id.is_none()
+                && command.params.is_none(),
+            "Unsupported CTP command attributes"
+        );
+        let offset = offset_from_tags(
+            init.tags.iter().flatten().map(|tag| tag.as_str()),
+        )?;
+        let quantity = init.quantity.as_decimal();
+        let increment = contract.size_increment.as_decimal();
+        ensure!(
+            quantity > Decimal::ZERO && quantity.fract().is_zero()
+                && increment > Decimal::ZERO && quantity % increment == Decimal::ZERO
+                && contract.min_quantity.is_none_or(|min| init.quantity >= min)
+                && contract.max_quantity.is_none_or(|max| init.quantity <= max),
+            "Invalid CTP order quantity"
+        );
+        let quantity = quantity.to_i32().context("CTP order quantity exceeds native range")?;
+        let price = init.price.context("CTP limit price required")?;
+        let decimal = price.as_decimal();
+        let tick = contract.price_increment.as_decimal();
+        ensure!(
+            decimal > Decimal::ZERO && tick > Decimal::ZERO && decimal % tick == Decimal::ZERO
+                && contract.min_price.is_none_or(|min| price >= min)
+                && contract.max_price.is_none_or(|max| price <= max),
+            "CTP order price is outside the instrument grid or limits"
+        );
+        ensure!(
+            init.reduce_only == (offset != Offset::Open),
+            "CTP offset conflicts with reduce_only"
+        );
+        let result = Self {
+            trader_id: trader,
+            strategy_id: command.strategy_id,
+            client_order_id: command.client_order_id,
+            instrument_id: command.instrument_id,
+            position_id: command.position_id,
+            side: init.order_side,
+            offset,
+            quantity,
+            limit_price: price,
+        };
+        result.validate()?;
+        Ok(result)
+    }
+
+    // The persisted record must remain structurally valid without a live Cache.
+    // Current contract, strategy ownership, close availability and funds are
+    // separately verified at the future actual send boundary.
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.instrument_id.venue == Venue::from(CtpExchange::Shfe)
+                && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO,
+            "Invalid persisted CTP order intent"
+        );
+        ensure!(
+            match self.offset {
+                Offset::Open => self.position_id.is_none(),
+                Offset::CloseToday | Offset::CloseYesterday => self.position_id.is_some(),
+                Offset::Close => false,
+            },
+            "CTP position identity and offset disagree"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::common::parse::{CtpInstrument, parse_future};
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_model::{events::OrderInitialized, types::Quantity};
+    use rstest::rstest;
+
+    pub(super) fn contract() -> InstrumentAny {
+        parse_future(CtpInstrument {
+            instrument_id: "rb2701", exchange_id: "SHFE", product_id: "rb",
+            product_class: "1", open_date: "20260102", expire_date: "20270115",
+            volume_multiple: 10, price_tick: Decimal::ONE,
+        }, UnixNanos::default(), UnixNanos::default()).unwrap().into()
+    }
+
+    pub(super) fn command() -> SubmitOrder {
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let instrument = "rb2701.SHFE".parse().unwrap();
+        let id = ClientOrderId::new_checked("CTP-ORDER-1").unwrap();
+        let init = OrderInitialized {
+            trader_id: trader, strategy_id: strategy, instrument_id: instrument, client_order_id: id,
+            order_side: OrderSide::Buy, order_type: OrderType::Limit, quantity: Quantity::from(1),
+            time_in_force: TimeInForce::Day, post_only: false, reduce_only: false,
+            quote_quantity: false, reconciliation: false, event_id: UUID4::new(),
+            ts_event: 0.into(), ts_init: 0.into(), price: Some(Price::from("3100")),
+            activation_price: None, trigger_price: None, trigger_type: None,
+            limit_offset: None, trailing_offset: None, trailing_offset_type: None,
+            expire_time: None, display_qty: None, emulation_trigger: None,
+            trigger_instrument_id: None, contingency_type: None, order_list_id: None,
+            linked_order_ids: None, parent_order_id: None, exec_algorithm_id: None,
+            exec_algorithm_params: None, exec_spawn_id: None,
+            tags: Some(vec!["ctp.offset=OPEN".into()]), causation_id: None,
+        };
+        SubmitOrder::new(trader, Some(ClientId::from("CTP")), strategy, instrument, id,
+            init, None, None, None, UUID4::new(), 0.into(), None)
+    }
+
+    pub(super) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
+        SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
+            &[CtpExchange::Shfe], &contract())
+    }
+
+    #[rstest]
+    #[case::open("OPEN", false, false, true)]
+    #[case::close_today("CLOSE_TODAY", true, true, true)]
+    #[case::close_yesterday("CLOSE_YESTERDAY", true, true, true)]
+    #[case::ambiguous("CLOSE", true, true, false)]
+    #[case::open_reduce("OPEN", true, false, false)]
+    #[case::close_not_reduce("CLOSE_TODAY", false, true, false)]
+    #[case::close_unassigned("CLOSE_TODAY", true, false, false)]
+    #[case::open_position("OPEN", false, true, false)]
+    fn explicit_offset_and_position_contract(
+        #[case] offset: &str, #[case] reduce: bool, #[case] position: bool, #[case] valid: bool,
+    ) {
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let mut cmd = command();
+            cmd.order_init.order_side = side;
+            cmd.order_init.tags = Some(vec![format!("ctp.offset={offset}").as_str().into()]);
+            cmd.order_init.reduce_only = reduce;
+            cmd.position_id = position.then(|| PositionId::new_checked("P-1").unwrap());
+            let result = prepare(&cmd);
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            if let Ok(intent) = result { assert_eq!(intent.side, side); }
+        }
+    }
+
+    #[rstest]
+    #[case::missing("missing")]
+    #[case::duplicate("duplicate")]
+    #[case::unsupported_tag("tag")]
+    #[case::wrong_client("client")]
+    #[case::wrong_strategy("strategy")]
+    #[case::wrong_route("route")]
+    #[case::fraction("fraction")]
+    #[case::overflow("overflow")]
+    #[case::off_tick("price")]
+    #[case::gtc("gtc")]
+    #[case::post_only("post")]
+    #[case::market("market")]
+    fn unsupported_command_is_not_an_intent(#[case] mutation: &str) {
+        let mut cmd = command();
+        match mutation {
+            "missing" => cmd.order_init.tags = None,
+            "duplicate" => cmd.order_init.tags.as_mut().unwrap().push("ctp.offset=OPEN".into()),
+            "tag" => cmd.order_init.tags.as_mut().unwrap().push("ctp.hedge=HEDGE".into()),
+            "client" => cmd.client_id = Some(ClientId::from("OTHER")),
+            "strategy" => cmd.strategy_id = StrategyId::from("OTHER-001"),
+            "route" => return assert!(SubmitIntent::from_command(&cmd, cmd.trader_id, ClientId::from("CTP"),
+                &[CtpExchange::Dce], &contract()).is_err()),
+            "fraction" => cmd.order_init.quantity = Quantity::from("1.5"),
+            "overflow" => cmd.order_init.quantity = Quantity::from(i32::MAX as u64 + 1),
+            "price" => cmd.order_init.price = Some(Price::from("3100.5")),
+            "gtc" => cmd.order_init.time_in_force = TimeInForce::Gtc,
+            "post" => cmd.order_init.post_only = true,
+            "market" => cmd.order_init.order_type = OrderType::Market,
+            _ => unreachable!(),
+        }
+        assert!(prepare(&cmd).is_err());
+    }
+}
