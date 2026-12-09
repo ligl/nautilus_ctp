@@ -384,7 +384,8 @@ public:
                 spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
             }
         }
-        std::cout << "Fixture Trader position detail query completed" << std::endl;
+        std::printf("Fixture Trader position detail query completed\n");
+        std::fflush(stdout);
         spi_->OnRspQryInvestorPositionDetail(nullptr, nullptr, id, true);
         return 0;
     }

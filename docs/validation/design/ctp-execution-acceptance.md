@@ -129,3 +129,7 @@ AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向�
 PrivateUpdate 无载荷事件替换为每次有行的 PrivateOrder/PrivateTrade（接收时间、与查询共用 owned scoped snapshot）。立即置原有 dirty 标志，沿用同一有界队列，保留重复和顺序，溢出失效代次；不在 SPI 回调内生成 Core 事件。只读 session 的 next_event 显式观察载荷，但仍不持久化或应用交易状态，查询 pacing 仍会消费已观察事件、失效代退役时可丢弃，不能称为 durable 私有流或完整在线 owner。后续 E3 将统一命令与事件处理，保留更多原生错误/请求属性、身份绑定、幂等及恢复；当前只证明传输边界不再压缩成首个布尔信号。
 
 增加持仓明细相关完整 MassStatus 单测、SPI 多回报顺序及 owned copy 测试；native fixture 实际查询及重连 marker，新增 overnight、multi、detail mismatch、private-trade 进入双 ABI 集中回归，共 21 项（含 verifier）。未连接真实柜台或开放报单，待本地编译及 native 测试。E1.4 尚无实际命令/资金反映因果证明，维持门禁。
+
+### E2.3/E2.4 首轮双 ABI 回归及共同构建缺陷（2026-12-09）
+
+用户报告 173eba2 的 execution-account.xhxzI4 共 5/21 EXIT_0（verifier、两套 unit、两套 build），所有 16 个 native Trader fixture 均 EXIT_1，连不进入持仓明细查询的费率作用域负例也失败。完整本机 fixture 编译 stderr 和 native.log 未提供，不能确认唯一根因。审查共同 C++ fixture 发现新增 ReqQryInvestorPositionDetail 输出使用 std::cout/std::endl，却未包含 <iostream>。改为文件已有的 std::printf/std::fflush(stdout) 约定（已有 <cstdio>），保留原 marker、查询、回报和所有验收断言；不修改生产 Rust、SDK 或测试准入。该缺陷可解释共同 C++ 编译失败，待实际双 ABI fixture 复验确认。先分别构建并运行 trader-empty，再运行剩余 native 用例；已通过的 Rust unit/build 不必为仅 C++ 日志修复重复执行。
