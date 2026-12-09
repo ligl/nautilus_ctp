@@ -713,21 +713,27 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     put(&mut trade.TradeID, "71", "TradeID").unwrap();
     callbacks.on_rtn_trade(Some(&trade));
     callbacks.on_rtn_trade(Some(&trade)); // retain repeat; no economic emission
+    trade.Volume = 2;
+    callbacks.on_rtn_trade(Some(&trade)); // conflicting same raw TradeID
     assert!(health.is_transport_valid());
     assert!(!health.is_current()); // callback invalidates before dequeue
     let id = pacing.send(&mut events, "next query", |_| 0).await.unwrap();
-    assert_eq!(events.private_observations().len(), 3);
+    assert_eq!(events.private_observations().len(), 4);
     order.VolumeTotal = 1;
     callbacks.on_rtn_order(Some(&order));
     callbacks.on_rsp_qry_order(None, None, id, true);
     assert!(matches!(events.next(id).await.unwrap(), Event::PrivateActivity));
     assert!(matches!(events.next(id).await.unwrap(), Event::Order(response, None) if response.request_id == id && response.last));
-    let [Event::PrivateOrder(_, first), Event::PrivateTrade(_, trade1), Event::PrivateTrade(_, trade2), Event::PrivateOrder(_, last)] =
+    let [Event::PrivateOrder(_, first), Event::PrivateTrade(_, trade1), Event::PrivateTrade(_, trade2), Event::PrivateTrade(_, conflict), Event::PrivateOrder(_, last)] =
         events.private_observations() else { panic!("private observations lost or reordered") };
     assert_eq!(first.row.remaining, 2);
     assert_eq!(last.row.remaining, 1);
     assert_eq!(trade1.row.trade_id, "71");
     assert_eq!(trade2.row.trade_id, "71");
+    assert_eq!(trade1.row.quantity, 1);
+    assert_eq!(trade2.row.quantity, 1);
+    assert_eq!(conflict.row.trade_id, "71");
+    assert_eq!(conflict.row.quantity, 2);
     assert!(health.is_transport_valid());
     assert!(!health.is_current());
 }

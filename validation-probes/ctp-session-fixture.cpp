@@ -202,8 +202,17 @@ public:
         worker_ = std::jthread([this](std::stop_token stop) {
             spi_->OnFrontConnected();
             const char* trigger = std::getenv("CTP_FIXTURE_DISCONNECT_FILE");
+            const char* private_trigger = std::getenv("CTP_FIXTURE_PRIVATE_FILE");
             while (!stop.stop_requested()) {
                 std::error_code error;
+                if (private_trigger && std::filesystem::remove(private_trigger, error)) {
+                    // Replay one previously queried native economic fact
+                    // while the Trader front remains connected.
+                    auto row = trade_row(single_trade[0]);
+                    std::puts("Fixture Trader live private trade");
+                    std::fflush(stdout);
+                    spi_->OnRtnTrade(&row);
+                }
                 if (trigger && std::filesystem::remove(trigger, error)) {
                     disconnected_ = true;
                     spi_->OnFrontDisconnected(4097);
@@ -445,22 +454,7 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         for (const auto& trade : trades()) {
-            CThostFtdcTradeField row{};
-            std::strcpy(row.BrokerID, "0000");
-            std::strcpy(row.InvestorID, "investor");
-            std::strcpy(row.ExchangeID, "SHFE");
-            std::strcpy(row.InstrumentID, trade.instrument);
-            std::strcpy(row.OrderSysID, trade.order_id);
-            std::strcpy(row.TradeID, trade.trade_id);
-            std::strcpy(row.OrderRef, trade.order_id);
-            std::strcpy(row.TradingDay, "20261201");
-            std::strcpy(row.TradeDate, "20261130");
-            std::strcpy(row.TradeTime, "21:00:48");
-            row.Direction = trade.direction;
-            row.OffsetFlag = THOST_FTDC_OF_Open;
-            row.HedgeFlag = THOST_FTDC_HF_Speculation;
-            row.Price = trade.price;
-            row.Volume = 1;
+            auto row = trade_row(trade);
             spi_->OnRspQryTrade(&row, nullptr, id, false);
             if (recovery_fault_ == RecoveryFault::PrivateTrade) {
                 spi_->OnRtnTrade(&row);
@@ -472,6 +466,26 @@ public:
 #include "ctp-unimplemented.inc"
 
 private:
+    static CThostFtdcTradeField trade_row(const OpeningTrade& trade) {
+        CThostFtdcTradeField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.InvestorID, "investor");
+        std::strcpy(row.ExchangeID, "SHFE");
+        std::strcpy(row.InstrumentID, trade.instrument);
+        std::strcpy(row.OrderSysID, trade.order_id);
+        std::strcpy(row.TradeID, trade.trade_id);
+        std::strcpy(row.OrderRef, trade.order_id);
+        std::strcpy(row.TradingDay, "20261201");
+        std::strcpy(row.TradeDate, "20261130");
+        std::strcpy(row.TradeTime, "21:00:48");
+        row.Direction = trade.direction;
+        row.OffsetFlag = THOST_FTDC_OF_Open;
+        row.HedgeFlag = THOST_FTDC_HF_Speculation;
+        row.Price = trade.price;
+        row.Volume = 1;
+        return row;
+    }
+
     static bool with_settled_trade() { return std::getenv("CTP_FIXTURE_SETTLED_TRADE") != nullptr; }
     static bool overnight() { return std::getenv("CTP_FIXTURE_OVERNIGHT") != nullptr; }
     static bool multiple() { return std::getenv("CTP_FIXTURE_MULTIPLE_TRADES") != nullptr; }

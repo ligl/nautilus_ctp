@@ -36,11 +36,11 @@ for family in ctp openctp; do
     [[ "$family" != openctp ]] || headers="$openctp"
     run "$family-unit" cargo test --locked --no-default-features --features "$family"
     if run "$family-build" cargo build --locked --example node_data_tester --no-default-features --features "$family"; then
-        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-trade trader-fills-stop-during-recovery trader-rates trader-rates-wrong-scope; do
+        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-trade trader-fills-private-live trader-fills-stop-during-recovery trader-rates trader-rates-wrong-scope; do
             run "$family-$case" python3 validation-probes/tts-front-faults.py "$case" "$out/$family-$case.native.log" --headers "$headers"
         done
     else
-        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-trade trader-fills-stop-during-recovery trader-rates trader-rates-wrong-scope; do
+        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-trade trader-fills-private-live trader-fills-stop-during-recovery trader-rates trader-rates-wrong-scope; do
             printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
         done
     fi

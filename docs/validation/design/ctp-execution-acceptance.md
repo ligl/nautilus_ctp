@@ -456,3 +456,6 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 TraderHealth::is_transport_valid 与 is_current 分离；CtpExecutionClient::is_connected 观察 generation 与 transport，get_account、完整报告请求及其发布仍要求当前账户证据。worker idle activity 和查询期间收到私有事实只撤销 account status，继续保持正常 transport；原有查询失败、gap、overflow 仍按不可信 generation 处理。遗留恢复分支在私有回报发生期间仍不能发布陈旧报告。该设计不重置 private_update，因尚无权威私有经济事实应用与确认机制，不能令新报告自动恢复当前性。保留 session 内观察，不宣称跨断线/停止持久化；释放时记录未处理数量，实际完整恢复依赖后续工作。真实命令仍全部拒绝。
 
 测试候选覆盖真实 SPI 回调、查询 pacing 和 response collection 中的到达顺序及重复保留、证据在 dequeue 前失效、容量溢出、null gap、Core client 的连接/账户证据分离；现有双 ABI native recovery private-trade、stop-during-recovery 等回归继续复用。没有真正 Core 私有订单/成交应用，经济身份去重/冲突裁决和资金库存更新尚需与 E3.6/E3.7 联合完成；正常运行 SDK 私有回报至 Worker/Core 的完整 native 端到端证据未取得。不能把此候选标为整个 E3.5 完成。下一次本地集中验收沿用 run-execution-account-validation.sh；未在当前环境编译、执行。
+
+
+Batch 1 同一批交付补充 native live fixture：ctp-session-fixture 增加独立私有回报触发文件，在 Core 已恢复原一手 hc2701、已收到首条 quote 后，以实际 OnRtnTrade 发送与查询完全相同的原成交行（复用 row builder），不触发断线。双 ABI 脚本新增 trader-fills-private-live：要求 private callback 后 account status 失效、停止前 front 与 logical Trader 不断线，后续 quote 上原 Core order/position/trade/fee 完全保持，未发布新的 mass/account 事实，正常停止且释放原两个 Trader handle，退休时明确记录一条未处理私有观察。该用例是正常私有回报入站及保守阻断验收，不是新成交应用验收；后者仍须 E3.6/E3.7 的权威身份/费用/事件映射。原 pacing 单测同时保留同 TradeID 冲突数量，不以原始字段猜测经济唯一性。新 native fixture 未实际编译运行。
