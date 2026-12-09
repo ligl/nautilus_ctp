@@ -44,7 +44,7 @@ def main():
         env["CTP_FIXTURE_PRIVATE_ORDER_FILE"] = str(Path(directory) / "private-order")
         env["CTP_FIXTURE_PRIVATE_CANCEL_FILE"] = str(Path(directory) / "private-cancel")
         env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "private-trade")
-        for scenario in ("private-worker-handoff", "private-worker-first-canceled", "private-worker-fill", "private-worker-multi-order", "private-worker-close"):
+        for scenario in ("private-worker-handoff", "private-worker-first-canceled", "private-worker-fill", "private-worker-multi-order", "private-worker-close", "private-worker-close-core-conflict"):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
@@ -59,7 +59,7 @@ def main():
             accepted = 2 if scenario == "private-worker-handoff" else 1 if scenario == "private-worker-multi-order" else 0
             assert result.stdout.count("Fixture Trader isolated accepted order") == accepted, scenario
             filled_scenario = scenario in ("private-worker-fill", "private-worker-multi-order")
-            canceled = 0 if filled_scenario or scenario == "private-worker-close" else 1
+            canceled = 0 if filled_scenario or scenario.startswith("private-worker-close") else 1
             fills = 1 if filled_scenario else 0
             assert result.stdout.count("Fixture Trader isolated canceled order") == canceled, scenario
             assert result.stdout.count("Fixture Trader isolated filled order") == fills, scenario

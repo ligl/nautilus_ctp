@@ -293,7 +293,7 @@ impl CtpExecutionClient {
     async fn fixture_submit_close(&mut self, command: &SubmitOrder,
         dispatch: impl FnOnce(nautilus_model::events::OrderEventAny),
     ) -> Result<i32> {
-        use nautilus_model::{enums::OrderStatus, events::{OrderEventAny, OrderSubmitted}, orders::Order};
+        use nautilus_model::events::{OrderEventAny, OrderSubmitted};
         let (epoch, proof) = self.pending_recovery.get_mut().take().context("Missing CTP close proof")?;
         let current = |client: &Self| -> Result<()> {
             ensure!(epoch != 0 && client.generation.load(Ordering::Acquire) == epoch && client.is_connected()
@@ -325,18 +325,16 @@ impl CtpExecutionClient {
         current(self)?;
         proof.report()?;
         let now = get_atomic_clock_realtime().get_time_ns();
-        dispatch(OrderEventAny::Submitted(OrderSubmitted::new(facts.trader_id, facts.strategy_id,
-            facts.instrument_id, facts.client_order_id, self.config.account_id, nautilus_core::UUID4::new(), now, now)));
+        let event = OrderEventAny::Submitted(OrderSubmitted::new(facts.trader_id, facts.strategy_id,
+            facts.instrument_id, facts.client_order_id, self.config.account_id, nautilus_core::UUID4::new(), now, now));
+        let mut witness = application::OrderApplication::watch(&event);
+        dispatch(event);
+        witness.ensure_published()?;
         current(self)?;
         {
             let cache = self.cache.try_borrow().context("CTP Core cache unavailable")?;
-            let order = cache.order(&facts.client_order_id).context("Missing CTP submitted close")?;
-            ensure!(order.status() == OrderStatus::Submitted
-                && intent::SubmitIntent::from_live_order(&cache, facts.client_order_id, self.trader_id,
-                    self.client_id, self.config.account_id, &self.config.exchanges)? == facts,
-                "CTP close submission was not applied as prepared");
-            ensure!(self.intent_owner.as_ref().context("Missing CTP intent owner")?.identity(facts.client_order_id) == Some(&identity),
-                "CTP durable close identity changed");
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            proof.verify_prepared_close(&cache, owner, &identity, &facts, &self.config.exchanges)?;
         }
         proof.report()?;
         let (response, receiver) = oneshot::channel();

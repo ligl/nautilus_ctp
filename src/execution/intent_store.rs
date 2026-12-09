@@ -637,11 +637,20 @@ impl IntentStore {
     pub(super) fn verified_orders(&self, coverage: &ExecutionCoverage, cache: &Cache,
         client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange])
         -> Result<HashMap<VenueOrderId, ClientOrderId>> {
+        self.verified_orders_except(coverage, cache, client, account, exchanges, None)
+    }
+
+    // All normal recovery callers use None. The controlled pre-send caller
+    // must independently establish the one exact newly persisted intent.
+    pub(super) fn verified_orders_except(&self, coverage: &ExecutionCoverage, cache: &Cache,
+        client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange],
+        prepared: Option<ClientOrderId>,
+    ) -> Result<HashMap<VenueOrderId, ClientOrderId>> {
         ensure!(!self.poisoned && self.scope.client_id == client && self.scope.account_id == account,
             "CTP identity recovery scope or owner mismatch");
         coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id, &self.scope.funds_account_id)?;
         let mut matches = HashMap::with_capacity(self.identities.len());
-        for id in self.identities.keys().copied() {
+        for id in self.identities.keys().copied().filter(|id| Some(*id) != prepared) {
             let record = self.verify_binding(id, coverage, cache, exchanges)?
                 .context("CTP recorded submission has no current verified venue identity")?;
             ensure!(matches.insert(record.venue_id()?, id).is_none(),
@@ -992,7 +1001,8 @@ mod tests {
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let mixed_fill = scenario == "private-worker-fill";
         let multi_order = scenario == "private-worker-multi-order";
-        let close_handoff = scenario == "private-worker-close";
+        let close_conflict = scenario == "private-worker-close-core-conflict";
+        let close_handoff = scenario == "private-worker-close" || close_conflict;
         let second = ClientOrderId::from("O-SECOND");
         let parent = tempfile::tempdir()?;
         let directory = parent.path().join("account");
@@ -1095,6 +1105,29 @@ mod tests {
                     cmd.position_id = Some(pid);
                     let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init.clone())])?;
                     cache.borrow_mut().add_order(order, Some(pid), Some(scope().client_id), false)?;
+                    if close_conflict {
+                        // The real Submitted publication occurs, but another
+                        // unattributed Core order appears inside the callback.
+                        let Err(error) = client.fixture_submit_close(&cmd, |event| {
+                            use nautilus_model::events::OrderSubmitted;
+                            engine.borrow_mut().process(&event);
+                            let mut other = command();
+                            other.client_order_id = ClientOrderId::from("CTP-UNATTRIBUTED");
+                            other.order_init.client_order_id = other.client_order_id;
+                            let event = OrderSubmitted::new(other.trader_id, other.strategy_id, other.instrument_id,
+                                other.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+                            let order = OrderAny::from_events(vec![OrderEventAny::Initialized(other.order_init),
+                                OrderEventAny::Submitted(event)]).unwrap();
+                            cache.borrow_mut().add_order(order, None, Some(scope().client_id), false).unwrap();
+                        }).await else { panic!("Unattributed Core order admitted a native close"); };
+                        assert!(error.to_string().contains("outside complete CTP day recovery"), "{error:#}");
+                        assert!(client.pending_recovery.borrow().is_none());
+                        assert!(client.intent_owner.as_ref().unwrap().identity(cmd.client_order_id).is_some());
+                        assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from(2));
+                        assert_eq!(client.request_private_batch().await?.1.len(), 0);
+                        assert!(client.fixture_refresh_recovery().await.is_err());
+                        return Ok(());
+                    }
                     // The second close uses a new query cut in the SAME
                     // native generation, never a reset of initial health.
                     let code = client.fixture_submit_close(&cmd, |event| engine.borrow_mut().process(&event)).await?;
@@ -1228,10 +1261,15 @@ mod tests {
         if close_handoff {
             // The seed recovery was query based; only the two real private
             // close applications require durable binding in this fixture.
-            for (index, label) in ["CTP-WORKER-CLOSE-1", "CTP-WORKER-CLOSE-2"].into_iter().enumerate() {
-                let id = ClientOrderId::from(label);
-                assert_eq!(store.identity(id).unwrap().local.order_ref, (101 + index).to_string());
-                assert!(store.bound_venue_id(id)?.is_some());
+            let first = ClientOrderId::from("CTP-WORKER-CLOSE-1");
+            let second_close = ClientOrderId::from("CTP-WORKER-CLOSE-2");
+            assert_eq!(store.identity(first).unwrap().local.order_ref, "101");
+            assert_eq!(store.bound_venue_id(first)?.is_some(), !close_conflict);
+            if close_conflict {
+                assert!(store.identity(second_close).is_none());
+            } else {
+                assert_eq!(store.identity(second_close).unwrap().local.order_ref, "102");
+                assert!(store.bound_venue_id(second_close)?.is_some());
             }
         } else {
             assert!(store.bound_venue_id(intent().client_order_id)?.is_some());

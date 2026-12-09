@@ -78,7 +78,7 @@ impl VirtualRecovery {
         &self, cache: &Cache, store: &IntentStore, exchanges: &[CtpExchange],
     ) -> Result<()> {
         self.verify_identities(cache, store, exchanges)?;
-        verify_core(cache, &self.physical, false)?;
+        verify_core(cache, &self.physical, false, None)?;
         self.coverage.ensure_current()
     }
 
@@ -86,7 +86,7 @@ impl VirtualRecovery {
     /// actual events, order state, indexes and independent physical totals.
     pub(in crate::execution) fn verify_applied(&self, cache: &Cache) -> Result<()> {
         self.coverage.ensure_current()?;
-        verify_core(cache, &self.physical, true)?;
+        verify_core(cache, &self.physical, true, None)?;
         verify_directional_inventory(cache, &self.physical)?;
         self.coverage.ensure_current()
     }
@@ -99,21 +99,10 @@ impl VirtualRecovery {
         &self, cache: &Cache, store: &IntentStore, command: &nautilus_common::messages::execution::SubmitOrder,
         trader: nautilus_model::identifiers::TraderId, exchanges: &[CtpExchange],
     ) -> Result<SubmitIntent> {
-        use crate::ctp_api::Offset;
-        use nautilus_model::enums::OrderSide;
         let account = self.physical.account_id;
         let client = self.physical.client_id;
         let instrument = cache.instrument(&command.instrument_id).context("Missing CTP contract")?;
         let intent = SubmitIntent::from_command(command, trader, client, exchanges, instrument)?;
-        let bucket = match intent.offset {
-            Offset::CloseToday => PositionBucket::Today,
-            Offset::CloseYesterday => PositionBucket::Yesterday,
-            _ => anyhow::bail!("CTP close candidate requires explicit bucket"),
-        };
-        let side = match intent.side {
-            OrderSide::Sell => CtpPositionSide::Long,
-            OrderSide::Buy => CtpPositionSide::Short,
-        };
         let id = intent.client_order_id;
         ensure!(store.identity(id).is_none(), "CTP candidate has an existing durable intent");
         let order = cache.order(&id).context("Missing Core close initialization")?;
@@ -125,9 +114,56 @@ impl VirtualRecovery {
             && matches!(events.first().copied(), Some(OrderEventAny::Initialized(init)) if init == &command.order_init),
             "CTP candidate is not an undispatched Core initialization");
         self.verify_identities(cache, store, exchanges)?;
-        let reserved = verify_core(cache, &self.physical, true)?;
+        self.verify_close_capacity(cache, &intent, None)?;
+        Ok(intent)
+    }
+
+    #[cfg(test)]
+    pub(in crate::execution) fn verify_prepared_close(
+        &self, cache: &Cache, store: &IntentStore,
+        identity: &crate::execution::intent_store::NativeOrderIdentity,
+        facts: &SubmitIntent, exchanges: &[CtpExchange],
+    ) -> Result<()> {
+        let id = facts.client_order_id;
+        ensure!(identity.client_order_id == id && store.identity(id) == Some(identity)
+            && store.bound_venue_id(id)?.is_none(), "CTP prepared close durable identity mismatch");
+        ensure!(identity.trading_day == self.coverage.login_trading_day
+            && !self.coverage.orders.iter().any(|row| row.local == identity.local),
+            "CTP prepared close must be absent from the original native cut");
+        let order = cache.order(&id).context("Missing CTP prepared Core order")?;
+        ensure!(order.status() == OrderStatus::Submitted && !cache.is_order_dispatched(&id)
+            && order.events().len() == 2
+            && SubmitIntent::from_live_order(cache, id, facts.trader_id, self.physical.client_id,
+                self.physical.account_id, exchanges)? == *facts,
+            "CTP prepared Core close changed before send");
+        // Compare ALL other persisted identities with the original coverage.
+        let associations = store.verified_orders_except(&self.coverage, cache,
+            self.physical.client_id, self.physical.account_id, exchanges, Some(id))?;
+        let rows = self.physical.order_reports();
+        ensure!(associations.len() == rows.len() && rows.values().all(|row|
+            associations.get(&row.venue_order_id).copied() == row.client_order_id),
+            "CTP prepared close recovery identity set changed");
+        self.verify_close_capacity(cache, facts, Some(id))
+    }
+
+    #[cfg(test)]
+    fn verify_close_capacity(&self, cache: &Cache, intent: &SubmitIntent,
+        prepared: Option<ClientOrderId>,
+    ) -> Result<()> {
+        use crate::ctp_api::Offset;
+        use nautilus_model::enums::OrderSide;
+        let bucket = match intent.offset {
+            Offset::CloseToday => PositionBucket::Today,
+            Offset::CloseYesterday => PositionBucket::Yesterday,
+            _ => anyhow::bail!("CTP close candidate requires explicit bucket"),
+        };
+        let side = match intent.side {
+            OrderSide::Sell => CtpPositionSide::Long,
+            OrderSide::Buy => CtpPositionSide::Short,
+        };
+        let reserved = verify_core(cache, &self.physical, true, prepared)?;
         verify_directional_inventory(cache, &self.physical)?;
-        verify_close_target(cache, &intent, account, client)?;
+        verify_close_target(cache, intent, self.physical.account_id, self.physical.client_id)?;
         let pid = intent.position_id.context("Missing Core close candidate position")?;
         let position = cache.position(&pid).context("Missing Core close candidate position")?;
         let existing = reserved.get(&pid).copied().unwrap_or_default();
@@ -135,8 +171,7 @@ impl VirtualRecovery {
         ensure!(demand <= position.quantity.as_decimal(), "CTP new close exceeds unreserved Core target");
         ensure!(i64::from(intent.quantity) <= self.observed_close_capacity(intent.instrument_id, side, bucket)?,
             "CTP new close exceeds observed date-bucket capacity");
-        self.coverage.ensure_current()?;
-        Ok(intent)
+        self.coverage.ensure_current()
     }
 
     #[cfg(test)]
@@ -157,7 +192,7 @@ pub(in crate::execution) fn build(
     let associations = store.verified_orders(&coverage, cache, client, account, exchanges)?;
     let physical = build_mass_status_inner(&coverage, cache, client, account,
         Venue::from("CTP"), fees, None, &associations)?;
-    verify_core(cache, &physical, false)?;
+    verify_core(cache, &physical, false, None)?;
 
     let mut projected = ExecutionMassStatus::new(client, account, physical.venue,
         physical.ts_init, None);
@@ -184,7 +219,9 @@ pub(in crate::execution) fn same_fill(event: &OrderFilled, fill: &FillReport, cl
         && event.commission == Some(fill.commission) && event.ts_event == fill.ts_event
 }
 
-fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> Result<HashMap<PositionId, Decimal>> {
+fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool,
+    prepared: Option<ClientOrderId>,
+) -> Result<HashMap<PositionId, Decimal>> {
     let account = physical.account_id;
     let client = physical.client_id;
     ensure_order_ownership(cache, account, client)?;
@@ -195,7 +232,7 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
     let mut pending_close = HashMap::<PositionId, Decimal>::new();
     for row in orders.values() {
         let id = row.client_order_id.context("Unattributed CTP order in virtual recovery")?;
-        ensure!(attributed.insert(id), "Duplicate CTP logical order identity");
+        ensure!(Some(id) != prepared && attributed.insert(id), "Duplicate CTP logical order identity or prepared order already covered");
         let order = cache.order(&id).context("Missing CTP virtual recovery Core order")?;
         ensure!(order.account_id() == Some(account) && cache.client_id(&id) == Some(&client)
             && !order.strategy_id().is_external()
@@ -278,7 +315,7 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
     // This intentionally bounded candidate requires a complete account-day
     // order set, not merely coverage of a convenient subset of active orders.
     for id in cache.client_order_ids(None, None, None, Some(&account)) {
-        ensure!(attributed.contains(&id), "Core order outside complete CTP day recovery");
+        ensure!(Some(id) == prepared || attributed.contains(&id), "Core order outside complete CTP day recovery");
     }
     // Closed positions also carry execution history. A duplicate or foreign
     // event must not disappear from the proof simply because exposure is zero.

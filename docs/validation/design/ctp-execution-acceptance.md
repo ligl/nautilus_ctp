@@ -634,3 +634,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.13 双次真实 Native Worker 平仓闭环候选（2026-12-09）
 
 新增同代连续两次受控平今场景：原始两手开仓通过四类 native 查询、持久身份及 Core recovery 获得正确的策略 PositionId；Host 用完整联合容量证明发起 Worker prepare（只读原 cut+不可变 facts），收到 native prepared 后重新检查 Core 与 owner，持久化精确身份，应用真实 Submitted 并核对；Worker 核对同代 cut、CAS 消耗、登记 attempt、实际 ReqOrderInsert。C++ fixture 每次返回-1并通过真实 SPI 发出 Filled order 与独立 trade；通过既有 AsyncRunner/Core/Portfolio/持久 binding/ack 完成每笔成交，旧 proof 在 host 消耗，不能重复提交；刷新四类完整查询并验证原开仓及全部平仓历史、物理明细2→1→0、Core 同一策略仓位2→1→0，再使用同一 session 新 cut 进行下一次平仓。断线/回报/未知命令/存储错误不导致自动重发。测试结束重开 store 校验两笔原生引用101、102与各自 binding。每 ABI Native Commands 增至十四子场景，仍29个集中命令。此为 test-only 显式 host future，尚非同步 ExecutionClient::submit_order/LiveNode 自动任务，也不提供实时费用或资金授权；无真实柜台交易，无新增 lint 豁免，未编译运行。
+
+### 16.14 发送前 Core 发布边界再次验证（2026-12-09）
+
+Submitted 真实发布可同步触发策略回调，不能仅核对新单状态或 native cut。复用 OrderApplication witness 确认真实事件发布；在其后再次验证完整旧订单/成交/仓位/逻辑占用/物理容量、全部持久身份，只允许精确已持久化、无 venue binding、原查询不存在、Core 仅两事件且 Submitted、未 dispatched 的本次新 close 作为单一临时例外。正常 recovery 调用永不排除身份或 Core order。若其他 Core 订单出现、目标变化或任何 cut 失效，拒绝 SDK send，保留不可重发持久意图。新增同样真实 Worker/Core/C++ fixture 的 private-worker-close-core-conflict：真实 Submitted 发布期间加入另一无 native 覆盖 Core Submitted，要求拒绝，原仓位2手、原切面不能再获得完整恢复、重开 store 保留第一新意图无 venue binding，实际 SDK insert count=0。每 ABI Native Commands 十五子场景；未编译运行。
