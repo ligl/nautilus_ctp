@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-**当前 Trader 覆盖性裁定（2026-12-10）：** R0 文档设计已收敛；[§13 Trader 重构最终编码规范](#13-trader-重构最终编码规范2026-12-10r0-设计收敛) 是 Trader 后续实现唯一现行编码入口，取代旧 E/Batch、独立经济恢复及通用证明等相冲突候选；历史研究及证据保留。Data/Calendar/Provider 规范不变，真实交易门禁仍关闭。下一步 R1a 受控标准执行闭环。
+**当前 Trader 覆盖性裁定（2026-12-10，终审修订）：** R0 架构已收敛，但发现实际依赖基线变更，R1 暂缓至 §13.12 终审退出条件满足；[§13 Trader 重构最终编码规范](#13-trader-重构最终编码规范2026-12-10r0-设计收敛) 是 Trader 后续实现唯一现行编码入口，取代旧 E/Batch、独立经济恢复及通用证明等相冲突候选；历史研究及证据保留。Data/Calendar/Provider 规范不变，真实交易门禁仍关闭。下一步完成 §13.12 当前锁定版本的有限 R0 复核，再进入 R1a。
 
 日期：2026-12-07；修订：MD 源时间语义收敛
 
@@ -1875,7 +1875,7 @@ D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1
 
 ## 13. Trader 重构最终编码规范（2026-12-10，R0 设计收敛）
 
-**状态：R0 文档设计完成，可进入受控实现与验证；非生产执行授权。** 本节统一收束 [Trader 重新设计研究](ctp-trader-redesign.md) §1–21 的已确认原则与候选，取代本文件旧 Trader/Execution/Recovery 编码目标及相冲突的旧 E/Batch 实施顺序。历史代码、实验及验收记录不更改，Data/Calendar/Provider 已有契约和验收范围不改变。领域权威仍为 [领域重构设计](ctp-domain-refactoring.md)。锁定 Nautilus `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，现有 Trader 代码以 2026-12-09 的已验基线及其后仅文档提交为研究基础。**不修改 Nautilus Core 或 ctp2rs，不建立平行 OMS/Portfolio/Reconciliation。** 未经过独立运行证据的兼容性、费用、市场规则不得宣称支持。
+**状态：架构已收敛，R0 终审发现版本基线偏差；R1 暂缓至 §13.12 退出条件满足，非生产执行授权。** 本节统一收束 [Trader 重新设计研究](ctp-trader-redesign.md) §1–21 的已确认原则与候选，取代本文件旧 Trader/Execution/Recovery 编码目标及相冲突的旧 E/Batch 实施顺序。历史代码、实验及验收记录不更改，Data/Calendar/Provider 已有契约和验收范围不改变。领域权威仍为 [领域重构设计](ctp-domain-refactoring.md)。实施锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`；此前研究与历史实验引用 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，仅 §13.12 所列接口已按实际版本重新核实。**不修改 Nautilus Core 或 ctp2rs，不建立平行 OMS/Portfolio/Reconciliation。** 未经过独立运行证据的兼容性、费用、市场规则不得宣称支持。
 
 ### 13.1 设计目标与范围
 
@@ -1981,7 +1981,7 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 
 ### 13.11 设计收敛裁定及剩余门禁
 
-已确定：架构所有权、provider/venue、标准命令事件及报告、原生层边界、最小身份、原生数量投影、实时可用量公共消费、自动平仓标准独立 Order/OrderList、标准 Reconciliation、费用未裁定、分阶段测试与失败语义。R0 **完成文档设计**；R1–R5 尚未完成。不可证明的事项不当成待继续无限架构研究，直接作为下阶段运行验证/能力门禁：
+已确定：架构所有权、provider/venue、标准命令事件及报告、原生层边界、最小身份、原生数量投影、实时可用量公共消费、自动平仓标准独立 Order/OrderList、标准 Reconciliation、费用未裁定、分阶段测试与失败语义。R0 架构设计已完成，终审基线复核尚未闭合（§13.12）；R1–R5 尚未开始。不可证明的事项不当成待继续无限架构研究，直接作为下阶段运行验证/能力门禁：
 
 - Core 双向聚合且多个逻辑 Hedging ID 的启动与持续对账；标准零方向报告及有限历史/冷恢复。
 - 原生持仓 query 与私有 trade 的精确覆盖、跨日、市场规则，实时自动平仓可用量。
@@ -1992,3 +1992,38 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 旧架构保留证据而非保留普遍机制：以新标准路径替代旧 IntentStore（只保留不可重建身份）、InventoryJournal（只保留必要物理数量和占用约束）、VirtualPositions/VirtualRecovery、RecoveryBaseline、ObservationCut/AdmissionCut、PrivateBatch/ApplicationProof、SettledHistory 的通用经济历史职责；不得直接删除仍承担有效故障保护的代码，必须有对应替代验收。旧生产只读门禁在重构中持续有效。
 
 主要源码与证据：[完整 Trader 研究 §1–21](ctp-trader-redesign.md)、[双向恢复](validation/results/position-recovery.md)、[可平量策略消费](validation/results/close-availability.md)、[真实未知提交](validation/results/tts-native-unknown-submit.md)、[双进程接管](validation/results/tts-native-cold-takeover.md)、[查询竞态](validation/results/tts-query-race.md)、[资金费用](validation/results/funds-fees.md)、[SimNow 有仓资金](validation/results/simnow-position-funds.md)、[费用来源](validation/results/ctp-fee-sources.md)、[既有执行验收](validation/design/ctp-execution-acceptance.md)。补充上游锁定证据：[Redis insert](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/redis/cache.rs#L515-L523)、[Redis add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/redis/cache.rs#L1828-L1831)、[Postgres add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/sql/cache.rs#L1180-L1185)、[event-store capture](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/event_store/src/capture/adapter.rs#L225-L266)、[durable watermark/anchor](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/event_store/src/writer/mod.rs#L270-L329)、[Portfolio equity & account snapshot](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L851-L952)。本次为静态源码、既有运行证据和规范收敛；未运行新编译/柜台试验、未修改生产代码，不声称所有门禁解决。
+
+
+### 13.12 R0 编码前终审（2026-12-10）
+
+**审查裁定：架构原则通过；R1 暂缓。** 原 §13 的旧版本研究依据不等于当前构建版本；先完成一次有限的基线复核和 R1 契约收敛，不重开全套架构研究。审查仓库基线 main@39216dd373c08cda62122d3149ba58778f4661a7。根 Cargo.toml 与 semantic-probe/Cargo.toml 实际锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`（2026-12-08 升级提交 507f81a），不是此前研究版本 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。上游 compare 为 ahead 472、behind 0。历史实验保留各自版本；禁止只替换链接 SHA 就宣称全部已复核。当前实际 ABI feature 与 ctp2rs revision f5d1e3244bb1e8831742e0efbe7a707780e39261 保持不变。
+
+#### 终审发现与裁定
+
+| ID | 等级 | 问题 | 修订/门禁 |
+| --- | --- | --- | --- |
+| TA-01 | P0 | 设计源码基线错误 | 当前 pin 为唯一实施依据。已重新核实本文列出的关键接口；其他引用仍是历史依据。R1 前有限复核当前 Order/Position event、emitter、标准启动/恢复、IB/OKX 对应入口和实际 fixture 版本，建立当前版最小测试清单；不升级依赖、不修改 Core |
+| TA-02 | P0 | 启动与生产能力门禁未区分清晰 | R1a 只能用隔离 fixture 的明确已知费、标准 AccountState、完整空仓或受控真实种子报告和真实 LiveNode startup/command/event 路径；不能关闭 reconciliation 或虚构 mass status 使测试通过。真实 SDK 发送继续被原有门禁阻止。没有合法资金/库存/费用和恢复能力不得开放 |
+| TA-03 | P1 | 已确认未知提交被旧版本通用逻辑重新设计 | 当前 retain_unresolved_submissions=true 已由 LiveNode/manager 自动登记；保留现有 true，非候选。当前 Core validate_submission 阻止已 dispatch/非 INITIALIZED 或 RELEASED 的重复提交，Adapter 只保证原生身份耐久、无盲重发和实际 SDK 发送结果；不再建设通用提交注册表 |
+| TA-04 | P1 | 标准报告查询契约过于粗略 | 按当前 adapter guide：open_only 含 open/inflight，时间窗只过滤闭合单；活跃订单完整覆盖强制；查无订单 Ok(None) 与失败 Err 区分，历史不全与缺失权威费用不同（后者 required fill request Err，不以 incomplete 掩盖）。未实现的默认 empty/Ok(None) 不能当成功；根据实际能力声明 supports_order_status_query / provides_bulk_position_coverage |
+| TA-05 | P1 | 逻辑持仓与物理今昨库存混淆风险 | 自动分配在上层、一个 Order 一笔原生委托。原生实时量是基于已观察事实的可用候选而非远端瞬时权威；不得在快照覆盖未确定时开放自动平仓。物理数量正确不证明策略 PnL、跨日结算或具体 lot 归属正确 |
+| TA-06 | P1 | 原生身份存储可能过早固定 | 当前 Cache::add 仍异步且普通持久化错误只记录日志；仍需必要耐久关联。当前 flush_db/CacheDatabaseAdapter::flush 是删除持久数据，绝不能用作 fsync/barrier。先验证真实标准耐久接口，否则保留现有最小身份写入；Core Order/PositionId 耐久另验 |
+| TA-07 | P1 | 双向聚合对账缺口仍存在 | 当前 manager 的无 ID/Hedging startup 分支仍按逐报告净量比较；gross side compare 仍要求 Long/Short 两侧。不得强制 Netting、伪造 ID、过滤报告绕过。显式零方向只在真实覆盖证明且标准实验通过后采用；必须验证空仓但 retained cache 非空。R3 实际能力门禁，不用 Adapter 恢复引擎规避 |
+| TA-08 | P1 | 撤单 Err 与未支持命令默认返回语义 | 当前 Engine handle_cancel_order 对 Err 仅 log，并非自动生成 CancelDenied；必须走正确标准事件及 causation_id，保留未知状态。未支持 list/modify/batch 等入口明确拒绝且验证 Core 消费，不依赖 trait 默认 log/Ok |
+| TA-09 | P1 | 期货合约到期语义尚未纳入 | 当前 ExecutionClient::settles_contract_expirations 钩子（默认 false）关系 Core InstrumentClose settlement。需验证 CTP 实际交割/到期柜台行为与标准 hook，禁止既由交易所结算又由 Core 合成一次；未验证到期交割不开放该能力，不新建到期引擎 |
+| TA-10 | P2 | R1/R2/R3 顺序可能导致 fixture-only 或提前冻结库存模型 | 按纵向最小切片：先标准 LiveNode 配置与最小报告/账户入口、已知费显式 Order；再正常执行/取消/身份；R2 原生数量与公共消费者，R3 扩展标准查询和恢复。R1 不依赖 R2 全量库存投影，仍检查明确逻辑目标；R1 的 fixture 不作真实柜台授权。只有实际反例才新增数据结构 |
+| TA-11 | P2 | 标准公共 CustomData 是已验证候选但不应成为额外消息系统 | 复用现有 probe/标准订阅，定义私有账户作用域、初始快照、失效和更新顺序；不承诺所有策略可见账户数据、不跨账户广播、不另建发布调度器 |
+| TA-12 | P2 | 旧规范历史条款与现行条款冲突 | §13 与本节仅覆盖 Trader；旧 E/Batch 与旧通用证明不作为现行实施目标，历史验收保留。领域原则不变，Data/Calendar/Provider 不变 |
+
+#### 当前源码复核的具体结果
+
+- [ExecutionClient hooks](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L107-L197)：retain_unresolved_submissions、requires_authoritative_fills、handles_order_venue、supports_order_status_query、provides_bulk_position_coverage、settles_contract_expirations 均存在。authoritative fills 不阻止 position-only synthetic。retain 由 [manager](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L2199-L2238) 自动登记。
+- [Engine submission eligibility](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L2346-L2405)、[submit](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L2556-L2656)、[list](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L2658-L2810)、[cancel](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L2895-L2912)：同步 submit Err -> Denied、成功后 dispatch 标记；list Err 会否决列表；cancel Err 仅日志。Core 现有重复保护不能代替跨进程身份耐久。
+- [Startup](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L927-L1075)：Ok(None) 只警告，Err 中止；callbacks drain/检查新增保护；unresolved positions 阻断启动。 [Startup gross gap](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L1689-L1810) 与 [runtime comparison](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L4006-L4050) 已核实；[runtime activity and coverage](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L3336-L3479) 仍存在；[no-ID repair](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L4386-L4412) 已引入 source_client/OMS 解析，但净量比较缺口未消失（L4567 起）。
+- [官方 Adapter 报告契约](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L1244-L1299)、[费用与 bounded history](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L1326-L1438) 作为当前标准接口优先依据。该文档的费用失败处理不授权 CTP 新费用计算政策。
+- [OrderContext](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/context.rs#L23-L92)、[ExecutionReportTask](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L60-L98) 仍存在，后者禁止 collection/finish 应用 execution events；[Portfolio::build_snapshot](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L968-L1005) 仍按账户汇总。
+- [Cache add/flush](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/mod.rs#L2805-L2853)、[普通 persistence error](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/mod.rs#L8993-L9006)、[Redis insert](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/infrastructure/src/redis/cache.rs#L565-L579)、[SQL write_general](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/infrastructure/src/sql/cache.rs#L512-L516)、[flush 删除契约](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/database.rs#L155-L166)。
+
+终审另行明确：原生 RequestID/OrderRef 的唯一性以原生事实所需作用域为准，不能将本地 generation 代替柜台原始交易日/前置/会话，也不能要求不同 generation 永不重复数字；必须隔离旧代事件且不混淆 identity。交易日历/时段是计划规则，不代表柜台已结算或当下所有命令可接受；不新增交易时钟或 blanket cancel prohibition。保证金/结算/PnL、默认平仓优先级和手续费的未决门禁保持不变。
+
+**R0 终审退出条件：** 当前 pin 的 R1 关键 source/event/emitter/official adapter 接口逐项复核、真实标准 fixture/test 清单（明确启动与账户输入、拒绝/未知/真实成交/取消、双 ABI/no production send）、文档基线一致，之后再进入 R1。R2–R5 的实际兼容性和生产门禁不提前宣布通过。此次仅静态审查与文档修订；未完整审计 472 个上游提交、未执行编译或新柜台测试、未修改生产代码。
