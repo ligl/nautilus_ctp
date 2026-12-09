@@ -862,6 +862,98 @@ mod tests {
     }
 
     #[test]
+    fn recovered_working_orders_are_applied_by_actual_core_manager_once() {
+        use std::{cell::RefCell, rc::Rc};
+        use nautilus_common::clock::{Clock, VirtualClock};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
+        use nautilus_model::{enums::{OmsType, OrderStatus}, events::OrderEventAny,
+            identifiers::{StrategyId, Venue}, orders::Order};
+        use crate::common::enums::CtpExchange;
+        use super::super::reconciliation::{build_recovered_mass_status, ensure_cache_covered};
+
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        let (second, mut second_facts) = second_identity();
+        second_facts.strategy_id = StrategyId::from("OTHER-002");
+        store.prepare(first.clone(), &facts()).unwrap();
+        store.prepare(second.clone(), &second_facts).unwrap();
+        drop(store);
+        let store = IntentStore::open(&path, scope()).unwrap();
+
+        let mut cache = cache_with_orders(scope().client_id, scope().account_id, &[first.client_order_id]);
+        let mut cmd = command();
+        cmd.client_order_id = second.client_order_id;
+        cmd.order_init.client_order_id = second.client_order_id;
+        cmd.strategy_id = second_facts.strategy_id;
+        cmd.order_init.strategy_id = second_facts.strategy_id;
+        let submitted = nautilus_model::events::OrderSubmitted::new(cmd.trader_id, cmd.strategy_id,
+            cmd.instrument_id, cmd.client_order_id, scope().account_id, nautilus_core::UUID4::new(), 0.into(), 0.into());
+        let order = nautilus_model::orders::OrderAny::from_events(vec![
+            OrderEventAny::Initialized(cmd.order_init), OrderEventAny::Submitted(submitted)]).unwrap();
+        cache.add_order(order, None, Some(scope().client_id), false).unwrap();
+        cache.build_index();
+
+        let mut batch = coverage("124");
+        batch.orders[0].local = second.local.clone();
+        batch.orders.extend(coverage("123").orders);
+        let mut foreign = coverage("125");
+        foreign.orders[0].local.order_ref = "29".into();
+        batch.orders.extend(foreign.orders);
+        let report = build_recovered_mass_status(batch, &cache, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &[], None, &store, &[CtpExchange::Shfe]).unwrap();
+
+        // Real upstream manager and engine; stub transport only, no SDK or
+        // live commands. Deliberately disable synthetic position recovery and
+        // unclaimed external materialization for this bounded working-order test.
+        let cache = Rc::new(RefCell::new(cache));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        let client = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        let submitted_ids = client.submitted_order_ids();
+        engine.borrow_mut().register_client(Box::new(client)).unwrap();
+        let config = ExecutionManagerConfig {
+            trader_id: scope().trader_id,
+            generate_missing_orders: false,
+            filter_unclaimed_external: true,
+            ..Default::default()
+        };
+        let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
+        let result = manager.reconcile_execution_mass_status(&report, &engine);
+        assert_eq!(result.events.iter().filter(|event| matches!(event, OrderEventAny::Accepted(_))).count(), 2);
+        assert!(result.external_orders.is_empty());
+        let verify = || {
+            let cache = cache.borrow();
+            for (identity, system, strategy) in [
+                (&first, "123", facts().strategy_id), (&second, "124", second_facts.strategy_id)
+            ] {
+                let venue = order_id(facts().instrument_id, "20261201", system).unwrap();
+                let order = cache.order(&identity.client_order_id).unwrap();
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert_eq!(order.venue_order_id(), Some(venue));
+                assert_eq!(order.strategy_id(), strategy);
+                assert_eq!(order.event_count(), 3);
+                assert_eq!(cache.client_order_id(&venue), Some(&identity.client_order_id));
+                assert_eq!(cache.client_id(&identity.client_order_id), Some(&scope().client_id));
+            }
+            assert_eq!(cache.client_order_ids(None, None, None, Some(&scope().account_id)).len(), 2);
+            assert!(ensure_cache_covered(&cache, &report).is_ok());
+        };
+        verify();
+        // Fresh manager loses its in-memory de-dup state. The Core order
+        // events/index, not the old manager, must prevent repeated acceptance.
+        let mut fresh_manager = ExecutionManager::new(clock, cache.clone(), config).unwrap();
+        let replay = fresh_manager.reconcile_execution_mass_status(&report, &engine);
+        assert!(replay.events.is_empty());
+        assert!(replay.external_orders.is_empty());
+        verify();
+        assert!(submitted_ids.borrow().is_empty());
+    }
+
+    #[test]
     fn invalid_native_identity_never_creates_intent() {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("account");
