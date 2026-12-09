@@ -18,7 +18,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 use super::{Inventory, build_mass_status_inner, ensure_order_ownership, instrument_id, inventory::observed_close_capacity};
 use crate::{
     common::enums::CtpExchange,
-    config::CtpSettledTradeFee,
+    config::{CtpSettledExecutionHistory, CtpSettledTradeFee},
     ctp_api::{CtpPositionSide, ExecutionCoverage, PositionBucket},
     execution::{intent::SubmitIntent, intent_store::IntentStore,
         virtual_positions::{verify_close_target, verify_directional_inventory}},
@@ -63,8 +63,8 @@ impl VirtualRecovery {
         &self, cache: &Cache, store: &IntentStore, exchanges: &[CtpExchange],
     ) -> Result<()> {
         self.coverage.ensure_current()?;
-        let associations = store.verified_orders(&self.coverage, cache,
-            self.physical.client_id, self.physical.account_id, exchanges)?;
+        let associations = store.verified_orders_with_history(&self.coverage, cache,
+            self.physical.client_id, self.physical.account_id, exchanges, Some(&self.physical), None)?;
         let rows = self.physical.order_reports();
         ensure!(associations.len() == rows.len() && rows.values().all(|row|
             associations.get(&row.venue_order_id).copied() == row.client_order_id),
@@ -137,8 +137,8 @@ impl VirtualRecovery {
                 self.physical.account_id, exchanges)? == *facts,
             "CTP prepared Core close changed before send");
         // Compare ALL other persisted identities with the original coverage.
-        let associations = store.verified_orders_except(&self.coverage, cache,
-            self.physical.client_id, self.physical.account_id, exchanges, Some(id))?;
+        let associations = store.verified_orders_with_history(&self.coverage, cache,
+            self.physical.client_id, self.physical.account_id, exchanges, Some(&self.physical), Some(id))?;
         let rows = self.physical.order_reports();
         ensure!(associations.len() == rows.len() && rows.values().all(|row|
             associations.get(&row.venue_order_id).copied() == row.client_order_id),
@@ -180,6 +180,7 @@ impl VirtualRecovery {
     }
 }
 
+#[cfg(test)]
 pub(in crate::execution) fn build(
     coverage: ExecutionCoverage,
     cache: &Cache,
@@ -189,9 +190,18 @@ pub(in crate::execution) fn build(
     store: &IntentStore,
     exchanges: &[CtpExchange],
 ) -> Result<VirtualRecovery> {
-    let associations = store.verified_orders(&coverage, cache, client, account, exchanges)?;
+    build_with_history(coverage, cache, client, account, fees, store, exchanges, None)
+}
+
+pub(in crate::execution) fn build_with_history(
+    coverage: ExecutionCoverage, cache: &Cache, client: ClientId, account: AccountId,
+    fees: &[CtpSettledTradeFee], store: &IntentStore, exchanges: &[CtpExchange],
+    history: Option<&CtpSettledExecutionHistory>,
+) -> Result<VirtualRecovery> {
+    let associations = store.verified_orders_with_history(&coverage, cache, client, account, exchanges,
+        history.map(|history| &history.report), None)?;
     let physical = build_mass_status_inner(&coverage, cache, client, account,
-        Venue::from("CTP"), fees, None, &associations)?;
+        Venue::from("CTP"), fees, history, &associations)?;
     verify_core(cache, &physical, false, None)?;
 
     let mut projected = ExecutionMassStatus::new(client, account, physical.venue,

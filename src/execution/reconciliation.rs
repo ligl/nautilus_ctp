@@ -71,7 +71,8 @@ pub(super) fn build_recovered_mass_status(
     store: &super::intent_store::IntentStore,
     exchanges: &[CtpExchange],
 ) -> Result<ExecutionMassStatus> {
-    let associations = store.verified_orders(&coverage, cache, client_id, account, exchanges)?;
+    let associations = store.verified_orders_with_history(&coverage, cache, client_id, account, exchanges,
+        settled_history.map(|history| &history.report), None)?;
     let report = build_mass_status_inner(&coverage, cache, client_id, account, venue,
         settled_fees, settled_history, &associations)?;
     ensure_cache_covered_inner(cache, &report, &associations)?;
@@ -96,10 +97,27 @@ fn build_mass_status_inner(
     coverage.ensure_current()?;
     let day = ensure_single_trading_day(coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
-    let archive = settled_history
-        .map(|report| history::read(report, cache, account, venue, day, observed))
+    let mut archive = settled_history
+        .map(|history| {
+            ensure!(history.report.client_id == client_id, "CTP settled history belongs to another client");
+            history::read(history, cache, account, venue, day, observed)
+        })
         .transpose()?
         .unwrap_or_default();
+    if !associations.is_empty() {
+        for order in &mut archive.orders {
+            let id = associations.get(&order.venue_order_id).copied()
+                .context("Unattributed prior-day CTP order")?;
+            ensure!(order.client_order_id.is_none_or(|owner| owner == id), "Historical CTP order owner conflict");
+            order.client_order_id = Some(id);
+        }
+        for fill in &mut archive.fills {
+            let id = associations.get(&fill.venue_order_id).copied()
+                .context("Unattributed prior-day CTP fill")?;
+            ensure!(fill.client_order_id.is_none_or(|owner| owner == id), "Historical CTP fill owner conflict");
+            fill.client_order_id = Some(id);
+        }
+    }
     let mut orders = HashMap::new();
     let mut local_ids = HashSet::new();
     let mut order_reports = Vec::with_capacity(coverage.orders.len());

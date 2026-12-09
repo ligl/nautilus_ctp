@@ -631,30 +631,62 @@ impl IntentStore {
         ))))
     }
 
-    /// Every retained record must match the current same-day broker batch,
-    /// whether awaiting acceptance or already confirmed in Core.
-    /// Across-day archive coverage and purged Core orders are not supported.
+    /// Every retained record must match the current broker batch or a
+    /// verified prior-day terminal history. No purged Core order, unresolved
+    /// prior-day submission, or synthesized rollover position is admitted.
     pub(super) fn verified_orders(&self, coverage: &ExecutionCoverage, cache: &Cache,
         client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange])
         -> Result<HashMap<VenueOrderId, ClientOrderId>> {
-        self.verified_orders_except(coverage, cache, client, account, exchanges, None)
+        self.verified_orders_with_history(coverage, cache, client, account, exchanges, None, None)
     }
 
     // All normal recovery callers use None. The controlled pre-send caller
     // must independently establish the one exact newly persisted intent.
-    pub(super) fn verified_orders_except(&self, coverage: &ExecutionCoverage, cache: &Cache,
+    pub(super) fn verified_orders_with_history(&self, coverage: &ExecutionCoverage, cache: &Cache,
         client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange],
-        prepared: Option<ClientOrderId>,
+        history: Option<&nautilus_model::reports::ExecutionMassStatus>, prepared: Option<ClientOrderId>,
     ) -> Result<HashMap<VenueOrderId, ClientOrderId>> {
         ensure!(!self.poisoned && self.scope.client_id == client && self.scope.account_id == account,
             "CTP identity recovery scope or owner mismatch");
         coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id, &self.scope.funds_account_id)?;
+        use nautilus_model::{enums::{OrderStatus, OrderType, TimeInForce}, orders::Order};
+        let day = Date::strptime("%Y%m%d", &coverage.login_trading_day)?;
+        let historical_orders = history.map(|report| {
+            ensure!(report.client_id == client && report.account_id == account
+                && report.venue == nautilus_model::identifiers::Venue::from("CTP"),
+                "CTP historical identity recovery scope mismatch");
+            Ok::<_, anyhow::Error>(report.order_reports())
+        }).transpose()?;
         let mut matches = HashMap::with_capacity(self.identities.len());
         for id in self.identities.keys().copied().filter(|id| Some(*id) != prepared) {
-            let record = self.verify_binding(id, coverage, cache, exchanges)?
-                .context("CTP recorded submission has no current verified venue identity")?;
-            ensure!(matches.insert(record.venue_id()?, id).is_none(),
-                "CTP duplicate recovered venue identity");
+            let identity = self.identities.get(&id).context("Missing CTP recorded identity")?;
+            let identity_day = Date::strptime("%Y%m%d", &identity.trading_day)?;
+            let venue = if identity_day == day {
+                self.verify_binding(id, coverage, cache, exchanges)?
+                    .context("CTP recorded submission has no current verified venue identity")?.venue_id()?
+            } else {
+                ensure!(identity_day < day, "CTP recorded submission is from a future trading day");
+                let binding = self.bindings.get(&id).context("CTP prior-day intent lacks durable venue binding")?;
+                let venue = binding.venue_id()?;
+                let historical = historical_orders.as_ref().and_then(|rows| rows.get(&venue))
+                    .context("CTP prior-day intent lacks complete settled order history")?;
+                let facts = SubmitIntent::from_recovered_order(cache, id, self.scope.trader_id, client, account, exchanges)?;
+                let order = cache.order(&id).context("Missing prior-day CTP Core order")?;
+                ensure!(binding.intent == *identity && binding.instrument_id == facts.instrument_id
+                    && self.venue_keys.get(&venue) == Some(&id)
+                    && historical.venue_order_id == venue && historical.account_id == account
+                    && historical.client_order_id.is_none_or(|owner| owner == id)
+                    && historical.instrument_id == facts.instrument_id && historical.order_side == Some(facts.side)
+                    && historical.order_type == OrderType::Limit && historical.time_in_force == TimeInForce::Day
+                    && historical.reduce_only == (facts.offset != crate::ctp_api::Offset::Open)
+                    && historical.quantity == order.quantity() && historical.price == Some(facts.limit_price)
+                    && matches!(historical.order_status, OrderStatus::Filled | OrderStatus::Canceled)
+                    && order.status() == historical.order_status && order.filled_qty() == historical.filled_qty
+                    && order.venue_order_id() == Some(venue),
+                    "CTP prior-day terminal identity or Core order conflicts with settled history");
+                venue
+            };
+            ensure!(matches.insert(venue, id).is_none(), "CTP duplicate recovered venue identity");
         }
         coverage.ensure_current()?;
         Ok(matches)

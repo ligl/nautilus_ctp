@@ -642,3 +642,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.15 累计候选最终边界复审（2026-12-09）
 
 上游 Cache::mark_orders_dispatched 明确可早于首个状态转换；Initialized/Emulated/Released 属 active-local，不在 Submitted/inflight account index 中。完整 Core recovery 使用既有 orders_active_local_refs 索引，若已派发且属本 CTP client/account 或国内期货归属不明，则必须具有原 query attribution；不能忽略无 AccountId 的已派发 Initialized。新增第三个 close worker 分支 private-worker-close-dispatched-conflict：Submitted publication 后加入另一个 Initialized、已 claimed client 且 mark_orders_dispatched 的订单（未绑定账户），必须拒绝 native send，持久意图保留。Worker prepare/send 另核对外部公布 generation 仍等于自身 epoch；不宣称本地检查与远端交易所状态原子。每 ABI 十六 Native 子场景，仍29个集中命令。累计自 f3f16d8 的新 code 尚未执行 Rust/双 SDK fixture 编译，本环境无 cargo/rustc，须取得集中回归证据再继续扩展生产调用链；实时权威费用、资金及跨日未宣称闭合。禁止通过 suppress warning 或重置 revision 推进验收。
+
+### 16.16 跨交易日的完整身份恢复候选（2026-12-09）
+
+原 Batch 3 未闭合项继续追踪。复用已验证的 settled history 物理结转及真实 Core virtual recovery，移除有身份 owner 的 mass status 一律拒绝 settled history 的限制。当前日仍由同代 native 查询核对； prior-day durable intent 必须有精确持久 venue binding、原始 Core order 及 terminal archive row，且同账户/client/instrument/方向/原限价/数量/归属/终态及已成交数量一致。未知旧委托、旧活动单、未来日、缺 binding、缺历史或缺 Core 均拒绝。历史报告必须通过现有经济验证与完整库存/明细验证，历史订单及成交 client ID 只能来自已核实 identity map，已有归属冲突拒绝；合并后 verify_core 核对原始成交与策略 PositionId，历史未应用的终态不能以新仓位替代。每次重新使用 proof 核对同一完整身份集合（直接复用已验证 physical report 中历史，不保留第二份 archive），包括单一受控 prepared exception。保持原 V3 store、配置历史证据及旧 legacy 路径；不声称解决归档生成、未知旧单或历史清理、实际结算 rollover。未编译，下一步补两策略实际 Core 跨日正反例。

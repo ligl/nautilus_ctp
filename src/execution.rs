@@ -361,8 +361,8 @@ impl CtpExecutionClient {
         ensure!(self.generation.load(Ordering::Acquire) == epoch && self.is_connected(), "CTP refresh generation changed");
         let cache = self.cache.try_borrow().context("CTP Core cache unavailable")?;
         let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
-        let proof = reconciliation::virtual_recovery::build(coverage, &cache, self.client_id, self.config.account_id,
-            &self.config.settled_trade_fees, owner, &self.config.exchanges)?;
+        let proof = reconciliation::virtual_recovery::build_with_history(coverage, &cache, self.client_id, self.config.account_id,
+            &self.config.settled_trade_fees, owner, &self.config.exchanges, self.config.settled_execution_history.as_ref())?;
         proof.verify_applied(&cache)?;
         *self.pending_recovery.get_mut() = Some((epoch, proof));
         Ok(())
@@ -957,12 +957,11 @@ impl ExecutionClient for CtpExecutionClient {
             .context("Nautilus execution cache is unavailable")?;
         #[cfg(unix)]
         if self.needs_identity_recovery() {
-            ensure!(self.config.settled_execution_history.is_none(),
-                "CTP virtual recovery does not yet support settled history");
             let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
-            let proof = reconciliation::virtual_recovery::build(
+            let proof = reconciliation::virtual_recovery::build_with_history(
                 coverage, &cache, self.client_id, self.account_id(),
                 &self.config.settled_trade_fees, owner, &self.config.exchanges,
+                self.config.settled_execution_history.as_ref(),
             )?;
             ensure!(self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
                 "CTP Trader session or evidence changed before identity reconciliation");
