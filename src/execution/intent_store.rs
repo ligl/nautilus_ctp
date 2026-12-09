@@ -1103,7 +1103,7 @@ mod tests {
         assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots + 1));
         let aggregate_id = aggregate.venue_position_id.unwrap();
         assert!(recovery.verify_applied(&cache).is_err());
-        let projected = recovery.report();
+        let projected = recovery.report().unwrap();
 
         let cache = Rc::new(RefCell::new(cache));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -1264,7 +1264,7 @@ mod tests {
         let native_positions = native.position_reports();
         let aggregate = &native_positions[&instrument][0];
         assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots));
-        let projected = recovery.report();
+        let projected = recovery.report().unwrap();
         assert_eq!(projected.order_reports().len(), 3);
         assert_eq!(projected.fill_reports().values().flatten().count(), 3);
 
@@ -1312,6 +1312,72 @@ mod tests {
         recovery.verify_applied(&cache.borrow()).unwrap();
         assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         assert!(submitted_ids.borrow().is_empty());
+    }
+
+    #[test]
+    fn virtual_recovery_rejects_stale_coverage_even_after_successful_core_apply() {
+        use std::{cell::RefCell, rc::Rc};
+        use nautilus_common::clock::{Clock, VirtualClock};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
+        use nautilus_model::{enums::OmsType, identifiers::Venue};
+        use crate::{common::enums::CtpExchange, ctp_api::TraderHealth};
+        use super::super::reconciliation::virtual_recovery;
+
+        for disconnect in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("account");
+            let mut store = IntentStore::initialize(&path, scope()).unwrap();
+            store.prepare(intent(), &facts()).unwrap();
+            let health = TraderHealth::for_test();
+            let batch = || ExecutionCoverage::for_test("20261201".into(), vec![],
+                coverage("123").orders, vec![], health.clone())
+                .with_account_for_test("0000", "investor", "funds");
+            let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+            let recovery = virtual_recovery::build(batch(), &cache.borrow(), scope().client_id,
+                scope().account_id, &[], &store, &[CtpExchange::Shfe]).unwrap();
+            assert!(recovery.verify_applied(&cache.borrow()).is_err());
+            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+            let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+            let client = StubExecutionClient::new(scope().client_id, scope().account_id,
+                Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+            let submitted = client.submitted_order_ids();
+            engine.borrow_mut().register_client(Box::new(client)).unwrap();
+            let config = ExecutionManagerConfig {
+                trader_id: scope().trader_id, filter_unclaimed_external: true,
+                generate_missing_orders: false, ..Default::default()
+            };
+            let mut manager = ExecutionManager::new(clock, cache.clone(), config).unwrap();
+            manager.reconcile_execution_mass_status(recovery.report().unwrap(), &engine);
+            recovery.verify_applied(&cache.borrow()).unwrap();
+            // Same unchanged Core, but private callback or disconnection
+            // invalidates the native evidence. No recovery receipt is valid.
+            if disconnect { health.invalidate_for_test(); }
+            else { health.mark_private_update_for_test(); }
+            assert!(recovery.report().is_err());
+            assert!(recovery.verify_applied(&cache.borrow()).is_err());
+            assert!(virtual_recovery::build(batch(), &cache.borrow(), scope().client_id,
+                scope().account_id, &[], &store, &[CtpExchange::Shfe]).is_err());
+            assert!(submitted.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn virtual_recovery_refuses_unattributed_native_order() {
+        use crate::common::enums::CtpExchange;
+        use super::super::reconciliation::virtual_recovery;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        store.prepare(intent(), &facts()).unwrap();
+        let cache = core_cache(scope().client_id, scope().account_id, true);
+        let mut batch = coverage("123");
+        let mut foreign = coverage("124");
+        foreign.orders[0].local.order_ref = "28".into();
+        batch.orders.extend(foreign.orders);
+        let error = virtual_recovery::build(batch, &cache, scope().client_id,
+            scope().account_id, &[], &store, &[CtpExchange::Shfe]).err().unwrap();
+        assert!(error.to_string().contains("Unattributed CTP order"));
     }
 
     #[test]

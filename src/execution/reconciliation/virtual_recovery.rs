@@ -25,19 +25,26 @@ use crate::{
 };
 
 pub(in crate::execution) struct VirtualRecovery {
+    // Retain the original query's monotonic invalidation witness across Core apply.
+    coverage: ExecutionCoverage,
     physical: ExecutionMassStatus,
     projected: ExecutionMassStatus,
 }
 
 impl VirtualRecovery {
     pub(in crate::execution) fn physical(&self) -> &ExecutionMassStatus { &self.physical }
-    pub(in crate::execution) fn report(&self) -> &ExecutionMassStatus { &self.projected }
+    pub(in crate::execution) fn report(&self) -> Result<&ExecutionMassStatus> {
+        self.coverage.ensure_current()?;
+        Ok(&self.projected)
+    }
 
     /// A successful report return is not a successful Core apply. Recheck
     /// actual events, order state, indexes and independent physical totals.
     pub(in crate::execution) fn verify_applied(&self, cache: &Cache) -> Result<()> {
+        self.coverage.ensure_current()?;
         verify_core(cache, &self.physical, true)?;
-        verify_directional_inventory(cache, &self.physical)
+        verify_directional_inventory(cache, &self.physical)?;
+        self.coverage.ensure_current()
     }
 }
 
@@ -69,7 +76,7 @@ pub(in crate::execution) fn build(
     projected.add_order_reports(orders);
     projected.add_fill_reports(fills);
     coverage.ensure_current()?;
-    Ok(VirtualRecovery { physical, projected })
+    Ok(VirtualRecovery { coverage, physical, projected })
 }
 
 fn same_fill(event: &OrderFilled, fill: &FillReport, client: ClientOrderId) -> bool {
@@ -130,7 +137,8 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
                 ensure!(position.account_id == account && position.instrument_id == order.instrument_id()
                     && position.strategy_id == order.strategy_id() && position.trader_id == order.trader_id()
                     && cache.oms_type(pid) == Some(OmsType::Hedging)
-                    && position.events.iter().filter(|e| same_fill(e, fill, id)).count() == 1,
+                    && position.events.iter().filter(|e| same_fill(e, fill, id)
+                        && e.strategy_id == order.strategy_id() && e.trader_id == order.trader_id()).count() == 1,
                     "Applied CTP fill missing from its original Core position");
             }
         }
@@ -161,13 +169,22 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
     for id in cache.client_order_ids(None, None, None, Some(&account)) {
         ensure!(attributed.contains(&id), "Core order outside complete CTP day recovery");
     }
-    for position in cache.positions_open_refs(None, None, None, Some(&account), None) {
+    // Closed positions also carry execution history. A duplicate or foreign
+    // event must not disappear from the proof simply because exposure is zero.
+    let mut position_trades = HashSet::new();
+    for position in cache.positions_refs(None, None, None, Some(&account), None) {
         ensure!(!position.strategy_id.is_external() && cache.oms_type(&position.id) == Some(OmsType::Hedging),
             "Unsupported Core position ownership in CTP virtual recovery");
+        ensure!(!position.events.is_empty(), "Core position lacks verified CTP executions");
         for event in &position.events {
             let (fill, id) = known_trades.get(&event.trade_id)
                 .context("Core position history absent from verified CTP day")?;
-            ensure!(same_fill(event, fill, *id) && cache.position_id(id) == Some(&position.id),
+            let order = cache.order(id).context("Core position has no original order")?;
+            ensure!(position_trades.insert(event.trade_id)
+                && same_fill(event, fill, *id) && cache.position_id(id) == Some(&position.id)
+                && event.strategy_id == position.strategy_id && event.trader_id == position.trader_id
+                && order.strategy_id() == position.strategy_id && order.trader_id() == position.trader_id
+                && order.events().iter().any(|e| matches!(e, OrderEventAny::Filled(e) if same_fill(e, fill, *id))),
                 "Core position history conflicts with CTP identity");
         }
     }

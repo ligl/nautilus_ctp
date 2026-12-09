@@ -361,3 +361,9 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 ### 15.21 E3.4c-3b 同日全归属虚拟仓位恢复投影候选（2026-12-09）
 
 用户报告 a576ebc test ok，未提供完整 warning 输出。新增 reconciliation/virtual_recovery.rs，限定无跨日 archive、全账户同日订单均由保留身份及当前 Coverage 证明、Hedging 策略、SHFE 成交。构造完整已核验 physical report，保留账户聚合库存作独立证据；投影全体订单及成交（含已应用历史），去除并非柜台真实策略 PositionId 的合成字段，不把聚合仓位报告交给 Core。独立 VirtualRecovery::verify_applied 不以 manager 返回成功为准：核验每笔订单状态/数量/双向 venue index，已应用成交 ID/账户/合约/方向/数量/价格/佣金/事件时间和原策略、原 position index/position event，最后核验多空方向库存。前置检查拒绝外部未归属、Core 订单/历史缺失、既有成交差异、错归属，按目标仓位累加尚未应用的 close 数量拒绝超量；不重新计算策略 PnL 或物理批次分配。当前要求已存在目标仓位，不支持同一批从零恢复开仓再平仓，亦不支持跨日、Core purge、历史修正/flip、真实费用缺失或外部账户活动；在途可用量/资金/实际 Core 持久化、Coverage freshness across apply 尚未建立。此候选未接生产 connect/generate_mass_status，不删除旧 gate、不开放交易。将此前两组开/平实验从手工筛选改为完整报告投影，平仓批次同时含两笔既有开仓，应用前 verify_applied 失败，应用及新 manager 重放后要求通过；未本地编译运行。后续独立负例、完整恢复后观察边界与生命周期验证。
+
+### 15.22 E3.4c-3c 恢复证据有效期及双向仓位历史审查（2026-12-09）
+
+用户报告 b4d4e33 test ok。审查发现 VirtualRecovery 原仅在 build 末尾检查 Coverage freshness，此后丢弃原始 session/private update witness；即使 Core 完全符合旧快照，期间 native private update 或 disconnect 也可能使其过期。本切片保留原 ExecutionCoverage，report() 返回 Result 并重新检查 freshness，verify_applied 在实际 Core 事实核验前后检查同一 witness。不是新增计时器/轮询/状态账本；当前 TraderHealth 的 invalidation 单向性沿用。不能防止调用方保存已经取得的 report 后继续应用旧证据，也不保证最后检查之后无竞态；后续 runtime 必须结合实际 generation/命令准入原子边界，禁止以一次 verify 返回作为永久授权。没有把原生分批查询变成全局原子快照，仍以既有 Coverage 语义为前提。
+
+补齐双向 Core position history 验证：不只 open position，也检查 closed position；每个 position event 必须对应当前已证实的 order fill，原 order/position/strategy/trader/index 一致，全账户同一 TradeId 不可重复出现在 position 历史；不能只凭 broker report 中存在同名 trade 即认为 Core order 已应用。此仍为完整同日、已归属、无 correction/flip/purge 的受限候选，并不验证完整的 PnL/资金计算，也不覆盖历史 position snapshots。新增两类负例：真实 Core 已成功应用 working report 后，分别标记 private update / session invalidation，原对象 report/verify_applied 以及重新 build 均拒绝；同经济属性不同 native key 外部委托不能进入 fully attributed virtual recovery。原开平仓测试改为 report().unwrap()。尚未本地编译/运行，生产路径不变。
