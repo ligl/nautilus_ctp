@@ -243,3 +243,50 @@ git pull --ff-only origin main
 - [Strategy::close_position](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/trading/src/strategy/mod.rs#L1167-L1207)
 
 验收待办：真实 LiveNode 测两单共享 PositionId、正常及逆序成交、部分拒绝/未发/未知、活动订单竞争、外部冻结、撤单与跨日、重启后标准 reports；验证 list error 不否决已发单。不得把静态源码推演当作实际通过。没有编译或柜台测试，无代码变更。下一步 R0 研究原生 TraderSession 的最小接口及回报契约；同时保留上述集成验证矩阵，待实现后执行。默认平仓优先级、自动拆单生产授权、手续费政策仍未裁定。
+
+
+## 14. R0 研究续记：TraderSession 最小协议接口（2026-12-10）
+
+### 14.1 现有代码事实与边界
+
+当前 trader.rs::open 创建每代 NativeFront、临时 flow 路径及回调队列；execution 用途在 Init 前订阅 QUICK 私有/公共流，instrument query/discovery 不订阅执行流。两个 ABI 的 subscribe_private_topic 签名不同。login 通过 Connected、Authenticate（按配置）、Login 回调完成；bind_account 使用真实账户查询校验作用域。登录不等于交易就绪；当前代码未展示完整结算确认流程。真实生产柜台是否要求及如何确认结算、QUICK/RESTART/RESUME 的范围与 flow 文件策略、跨日会话行为仍需证据验证，不擅自改订阅模式。
+
+NativeFront 保留 API/SPI/flow/library 生命周期、ABI 检查与 release lease，Release 在专门线程执行，只有确认结束才释放旧资源和允许新代；OpenCTP 存在 250ms quiet-period 的既有 SDK 安全规避，不是业务等待，需保留或经专项实验证明可以移除，不在 Trader 重构中顺带改共享 Data 底层。其有效性仍不等于全部 FFI 安全已证明。
+
+现有 TraderEvents::next 将 PrivateOrder/PrivateTrade/PrivateCommand 留存在 private Vec，再返回 PrivateActivity；WorkerRequest 主要提供四查询 ExecutionCoverage、private snapshot/retire、fixture prepare/send 等；运行期标准粒度查询及正常命令缺少直达接口。旧 reopen 会核对 RecoveryBaseline，或进入 identity-recovery queryable；与目标的标准 Execution/Reconciliation 不一致。正常交易活动也会使 account 标记不 current；不应把正常成交等同连接失效。
+
+### 14.2 目标接口（候选职责，不冻结 Rust 类型）
+
+单个 native session owner 序列化 SDK 调用、请求号分配、OrderRef 分配、查询进度及回调路由；Core 客户端仍在其所属线程。若现有 worker 边界适用则复用，无需为各交易所分别创建 worker；不因 ctp2rs 的 Send/Sync 声明推导 SDK 任意并发调用安全。NativeFront 与 CallbackSink/Stream 保留共有安全机制。
+
+- connect(config) -> LoginFacts（Broker/User/TradingDay/Front/Session/MaxOrderRef），按需要确认账户及结算；disconnect/close。
+- allocate_order_ref() -> 带交易日/会话作用域的原生本地订单标识。原生层只负责分配不重复编号，不负责 ClientOrderId、策略或经济状态。执行层在 SDK 发送前完成必要身份持久化；分配不是发送授权。保留现有 order_ref.rs 的高水位、范围、不复用、不跨代；登录 MaxOrderRef 只是初值证据，额外观察范围和多会话行为需验证。
+- insert_order(native request) / cancel_order(native target) -> 原生 dispatch fact（request_id、原生返回码、关联目标、代次）；不等待 Accepted/Filled/Canceled。原始 OrderSysID 拼写、FrontID/SessionID/OrderRef、ExchangeID 必要时完整保留。身份登记在 SDK 调用前，兼容 reentrant callback；本地未发送、SDK 返回码、异步错误及未知结果分开，不自动重发交易命令。
+- query_account / query_orders / query_trades / query_positions / query_position_details / query_rates 等粒度方法。typed Result 返回原生 rows 与必要作用域/采集信息，不把四类查询固定绑定到每笔报单。支持必要过滤，不能声称超出柜台覆盖的历史；明细/费率按需查询。
+- push NativeEvent（Order / Trade / InsertResponse / InsertError / ActionResponse / ActionError / GeneralError / Connection 状态等）。保留原生错误信息、RequestID、payload、时间及代次；空响应与空数据不同，异常缺失的私有回报须明确故障，不静默丢弃。
+
+查询可异步等待 typed oneshot；原生事件持续向 execution 消费方送达。一个会话内可有一个 active query，查询流控与其排队独立于交易回报；采用 event-driven pump / select，处理回调、查询响应、原生命令、pacing deadline、shutdown。是否允许查询在途时发送交易请求，按两 ABI 协议/柜台实验确定；至少查询过程中不能等待整批查询完毕才交付私有成交。无必要不引入多线程、多 Actor 或通用请求框架。
+
+### 14.3 请求、回报、查询失败
+
+RequestID 是单代请求关联，不是 ClientOrderId 或 OrderRef；使用唯一不回绕命名空间，匹配回报种类和 request id；OnErrRtn 可能无 API RequestID，需要完整原生目标关联。请求返回 0 仅说明 SDK 接受调用（非交易所受理），OnRsp/OnErrRtn/OnRtn 不能相互替代。具体命令状态映射留下一阶段研究。先登记 pending context，再发 SDK；查询/命令返回码保持原始事实，不由原生层猜测 Core 终态。
+
+现有 QueryPacing 串行、1100ms 间隔、-2/-3 即时流控返回时最多重试一次；这是现有保守参数，不宣称通用于所有生产柜台，也不自动用于报撤单。保留 monotonic clock deadline、实际流控和查询超时；不添加业务 sleep。bIsLast + 对应请求且无错误才表示单次查询完成；空结果允许但缺失/失败不能转换为零。查询之间不是原子远端快照；现有 TTS query-race/retry 实验已证明混合时点的危险。必要查询时序和 scope 事实交给标准 Reconciliation；对今昨可用量的局部一致性另验证，不恢复全局 admission cut。
+
+QueryGuard 当前未成功完成即 invalidate 整个代次。新方案分开：明确未发送或完整终止的业务错误可只失败该请求（验证 SDK 语义后）；超时/取消时 SDK 已接受请求，不能假设取消已生效，必须继续消费并隔离直到匹配终态，或退役代次。回调断线、缺失/overflow、协议失去关联等导致不可信传输必须显式失败。先采用保守 fail-closed，只有证据支持才缩小故障范围。
+
+### 14.4 连续事件与连接恢复
+
+回调只复制拥有所有权的事实到有界队列，不调用 Core，不持有 SDK 借用跨线程，不在 FFI 内等待业务处理或 panic 展开。保留 overflow 立即标记失效与唤醒机制；下游队列同样不能静默丢弃执行回报。区分排队成功、消费成功、Core 应用及持久化；不重新引入通用 PrivateBatch/retire/application-proof。真实异常未交付通过标准报告收敛。交易回报与查询响应通过统一 ingress 分类路由，不能被 query consumer 吞掉。代次内有序消费；跨代迟到事实不直接当作新代响应，但不能忽略可能实际发生的成交，交由标准 reconciliation。
+
+连接层只有 native lifecycle（等待前置/认证登录/有效/失效释放），执行层另有命令可用性判断；正常私有回报不是断线。失效后停止新发送，保留未知命令身份，退役旧代、确认释放、按实际 retry/backoff 重连，重新核对登录交易日及账户。避免旧请求跨代发送或盲目重发。启动由 LiveNode 原生 mass status；运行期恢复优先标准 order/fill/position query 和 report 路径。Betfair 已有 post-reconnect MassStatus 标准 emitter 提交示例；提交 report 不证明 Core 已完成恢复，需研究公开就绪/收敛边界及必要 CTP 可平桶事实，不能复制 RecoveryBaseline 或 Core 应用证明框架。原生层不判定 Nautilus 是否恢复成功。外部未决/无法确认的库存按实际受影响范围限制命令，现有生产 gate 不开放。
+
+### 14.5 保留、移除与验证
+
+保留：原生 SDK/ABI、两 feature 差异、NativeFront/lease/validity、有界 SPI queue、字段编码、scope、request correlation、query pacing、native order ref 和真实错误。简化：QueryGuard、原生 command reply context、worker request 类型。移除通用职责：ExecutionCoverage 作为必经接口、ObservationCut/AdmissionCut、PrivateBatch/retire/逐组应用证明、reopen baseline 验证。先建立替代路径再删除；现有 fixtures/证据不删除；不影响 Data/Calendar/Provider。
+
+验收矩阵：两 ABI 的登录/结算行为、回调重入、正常报撤单返回与多路异步回复、空查询终态/非终态/错误/错号/迟到、查询期间成交及时交付、流控时保持回报通道、取消/超时后的关联隔离、overflow 唤醒、断线中未知提交与迟到回报、重连旧代释放/队列失效、跨交易日、真实 broker 私有流覆盖、标准 LiveNode reports。先使用 native fixture 与真实 Core 受控已知经济事实，再经授权柜台；不以静态源码或 EXIT_0 宣称生产可用。
+
+源码依据（本轮代码仍与旧基线一致）：[TraderSession](../src/ctp_api/trader.rs#L717-L930)、[queries](../src/ctp_api/trader.rs#L951-L1180)、[TraderEvents / QueryPacing](../src/ctp_api/trader/query.rs#L231-L388)、[SPI callbacks](../src/ctp_api/trader/callback.rs)、[native commands](../src/ctp_api/trader/commands.rs#L721-L807)、[OrderRefAllocator](../src/ctp_api/trader/order_ref.rs)、[protocol](../src/ctp_api/protocol.rs)、[callback queue](../src/ctp_api/callback.rs)、[native resource lifetime](../src/ctp_api/native.rs)、[TraderWorker](../src/execution/session.rs)。证据：[TTS query retry](validation/results/tts-native-query-retry.md)、[query race](validation/results/tts-query-race.md)、[binding](ctp-binding-selection.md)。上游：[ExecutionReport emitter](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/emitter.rs#L623-L644)、[Betfair reconnect recovery](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/betfair/src/execution.rs#L3919-L3955)。
+
+下一步：R0 标准命令与事件映射，逐项审核 CTP OrderStatus / OrderSubmitStatus、OnRsp/OnErrRtn、OnRtnTrade 与 Core Submitted/Accepted/Rejected/Filled/Canceled/CancelRejected 的映射，特别是先成交后委托、部分成交后撤单、非终态回报、重复回报和未知发送。继续保留手续费未裁定门禁。本轮仅文档与静态研究，无编译、无新柜台测试、无生产代码修改。
