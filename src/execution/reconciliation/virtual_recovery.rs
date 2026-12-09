@@ -91,6 +91,28 @@ impl VirtualRecovery {
         self.coverage.ensure_current()
     }
 
+    /// A complete candidate for external day-final confirmation. This is
+    /// not itself proof of finality or a request to commit settled history.
+    #[cfg(test)]
+    pub(in crate::execution) fn archive_candidate(&self, cache: &Cache, store: &mut IntentStore,
+        exchanges: &[CtpExchange], for_day: &str,
+    ) -> Result<CtpSettledExecutionHistory> {
+        ensure!(super::trading_date(for_day)? > super::trading_date(&self.coverage.login_trading_day)?,
+            "CTP archive target must follow the observed trading day");
+        self.verify_identities(cache, store, exchanges)?;
+        self.verify_applied(cache)?;
+        ensure!(self.coverage.positions.iter().all(|row| row.long_frozen == 0 && row.short_frozen == 0),
+            "CTP archive candidate contains outstanding native freezes");
+        let candidate = CtpSettledExecutionHistory { for_trading_day: for_day.to_owned(), report: self.physical.clone() };
+        super::history::read(&candidate, cache, self.physical.account_id, self.physical.venue,
+            for_day, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
+        store.persist_archive_bindings(&self.coverage, cache, exchanges, &self.physical)?;
+        verify_archive(cache, store, &candidate, exchanges)?;
+        self.verify_identities(cache, store, exchanges)?;
+        self.coverage.ensure_current()?;
+        Ok(candidate)
+    }
+
     /// Exercise the pre-send proof against the real Core initialization
     /// boundary. Not a permit: no atomic handoff to the native owner yet.
     /// Keep the candidate test-only until that handoff exists.

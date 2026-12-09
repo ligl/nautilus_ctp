@@ -158,32 +158,32 @@ pub(super) fn read(
     let mut carried = Inventory::new();
     for (instrument, rows) in report.position_reports() {
         for row in rows {
-        ensure!(row.instrument_id == instrument && row.account_id == account
-            && row.ts_last <= observed && row.ts_init <= observed,
-            "Historical CTP position report scope or time mismatch");
-        if row.quantity.is_zero() {
-            ensure!(row.signed_decimal_qty.is_zero(), "Historical zero position has nonzero signed quantity");
-            continue;
-        }
-        let side = match row.position_side {
-            PositionSide::Long => CtpPositionSide::Long,
-            PositionSide::Short => CtpPositionSide::Short,
-            PositionSide::Flat => anyhow::bail!("Historical CTP position has no direction"),
-        };
-        let key = (row.instrument_id, side);
-        let qty = lots(row.quantity)?;
-        ensure!(
-            row.account_id == account
-                && row.instrument_id.venue == Venue::from(CtpExchange::Shfe)
-                && row.venue_position_id == Some(position_id(account, key)?)
-                && row.signed_decimal_qty == match side {
-                    CtpPositionSide::Long => row.quantity.as_decimal(),
-                    CtpPositionSide::Short => -row.quantity.as_decimal(),
-                }
-                && reconstructed.remove(&key) == Some(qty),
-            "Historical CTP position is inconsistent with verified fills"
-        );
-        carried.insert((key, PositionBucket::Yesterday), qty);
+            ensure!(row.instrument_id == instrument && row.account_id == account
+                && row.ts_last <= observed && row.ts_init <= observed,
+                "Historical CTP position report scope or time mismatch");
+            if row.quantity.is_zero() {
+                ensure!(row.signed_decimal_qty.is_zero(), "Historical zero position has nonzero signed quantity");
+                continue;
+            }
+            let side = match row.position_side {
+                PositionSide::Long => CtpPositionSide::Long,
+                PositionSide::Short => CtpPositionSide::Short,
+                PositionSide::Flat => anyhow::bail!("Historical CTP position has no direction"),
+            };
+            let key = (row.instrument_id, side);
+            let qty = lots(row.quantity)?;
+            ensure!(
+                row.account_id == account
+                    && row.instrument_id.venue == Venue::from(CtpExchange::Shfe)
+                    && row.venue_position_id == Some(position_id(account, key)?)
+                    && row.signed_decimal_qty == match side {
+                        CtpPositionSide::Long => row.quantity.as_decimal(),
+                        CtpPositionSide::Short => -row.quantity.as_decimal(),
+                    }
+                    && reconstructed.remove(&key) == Some(qty),
+                "Historical CTP position is inconsistent with verified fills"
+            );
+            carried.insert((key, PositionBucket::Yesterday), qty);
         }
     }
     ensure!(

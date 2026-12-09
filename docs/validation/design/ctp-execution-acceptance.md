@@ -691,3 +691,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.25 权威历史显式导入及按原生业务日加载候选（2026-12-09）
 
 交易日内 terminal 全量查询及 Core apply 不等于柜台日终最终性；不自动生成“权威结算”标记。增加显式 offline import_settled_execution_history：外部已确认的完整日终证据为输入，要求 account/client/namespace 原有 owner lock、所有 retained durable identities 的精确 venue binding、原 terminal Core 订单、全部真实 fills 与方向仓位一致；不允许导入覆盖新交易日意图或 purged Core。复用原私有目录的 create_new/fsync/hard_link/dir sync 协议，独立 HISTORY_VERSION=1，不改 identity schema，history.YYYYMMDD.json 按适用交易日唯一不可覆写；相同内容重放幂等，冲突、错误作用域、不完整/有 lookback/option delivery、残留 history.pending 失败闭合。实际恢复按 native login day 加载当前报告，静态配置兼容但与同日持久报告冲突则拒绝；不猜日历、不创建新交易账本、不修改已应用 Core。旧归档 read 补 report map key、signed qty、position time/scope。当前未编译、未提供自动柜台结算最终性 oracle；下一步以真实 Core 双策略对照生成待确认候选、持久化及重开验证。
+
+### 16.26 连续三业务日归档候选与持久回归（2026-12-09）
+
+受控 archive_candidate 从同一完整 Native query cut、真实 Core apply、无 native freeze 及全 terminal history 生成待外部确认的报告，目标业务日由外部明确给出且晚于实际观测日。先校验完整历史经济及 Core 状态，再持久化当前 day 经原 proof 关联的 binding；包括已经完整解析并验证的 normalized terminal Close，仍不绕过 private strict offset。生成候选本身不写 history file，不宣称结算完成；独立显式 import 后才产生不可变 scope-bound 文件。扩展现有实际双策略 Core rollover 4 个对照，覆盖缺绑定拒绝、非推进日、bounded archive、幂等、同日冲突、路径非法、账号 owner lock、关闭重开并反序列化、配置/磁盘冲突、T+1 平昨后生成 T+2 完整累计历史（含 normalized close 的 durable binding）、T+2 原策略 PositionId 与原成交继续一致、旧报告不能覆盖后来意图、残留 history.pending 拒绝重开。候选生成/绑定仍 cfg(test)，导入和按真实 native login day 加载为实际 read-only path。未获得本地编译证据，无自动日终最终性、资金或真实交易放行。

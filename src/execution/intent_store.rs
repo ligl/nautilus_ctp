@@ -743,6 +743,31 @@ impl IntentStore {
         Ok(venue)
     }
 
+    /// Called only after the full query and actual Core state have been
+    /// independently verified. Persist original identities, never a new
+    /// venue or logical position. A normalized close is allowed only when
+    /// that same verified report already resolved it.
+    #[cfg(test)]
+    pub(super) fn persist_archive_bindings(&mut self, coverage: &ExecutionCoverage, cache: &Cache,
+        exchanges: &[crate::common::enums::CtpExchange],
+        physical: &nautilus_model::reports::ExecutionMassStatus,
+    ) -> Result<()> {
+        let current: Vec<_> = self.identities.values()
+            .filter(|identity| identity.trading_day == coverage.login_trading_day)
+            .map(|identity| identity.client_order_id).collect();
+        let orders = physical.order_reports();
+        for id in current {
+            coverage.ensure_current()?;
+            let record = self.verify_binding(id, coverage, cache, exchanges, true)?
+                .context("CTP archive candidate lacks verified current-day binding")?;
+            let venue = record.venue_id()?;
+            ensure!(orders.get(&venue).is_some_and(|row| row.client_order_id == Some(id)),
+                "CTP archive binding is absent from the verified report");
+            self.persist_binding(record)?;
+        }
+        coverage.ensure_current()
+    }
+
     /// At explicit import the Core must still contain the complete terminal
     /// state represented by the archive. No newer intent may be ignored.
     pub(super) fn verify_archive_identities(&self, cache: &Cache,
@@ -2488,11 +2513,32 @@ mod tests {
             // A prior-day Core order is not sufficient proof of its native
             // association. Verify and persist the original day binding.
             assert!(check(carried(), &store, Some(&archive)).is_err());
-            let (prior, _) = open_batch();
-            for identity in [&first, &second] {
-                assert!(store.bind_from_coverage(identity.client_order_id, &prior, &cache.borrow(),
-                    &[CtpExchange::Shfe]).unwrap().is_some());
-            }
+            assert!(store.import_settled_history(&cache.borrow(), &archive, &[CtpExchange::Shfe]).is_err());
+            assert!(store.load_settled_history(day).unwrap().is_none());
+            assert!(recovery.archive_candidate(&cache.borrow(), &mut store, &[CtpExchange::Shfe], "20261201").is_err());
+            let archive = recovery.archive_candidate(&cache.borrow(), &mut store, &[CtpExchange::Shfe], day).unwrap();
+            // Candidate production does not commit settlement. A distinct
+            // explicitly confirmed import is the trust boundary.
+            assert!(store.load_settled_history(day).unwrap().is_none());
+            assert_eq!(archive.report, *native);
+            let mut bounded = archive.clone();
+            bounded.report.set_report_window(Some(0.into()), true);
+            assert!(store.import_settled_history(&cache.borrow(), &bounded, &[CtpExchange::Shfe]).is_err());
+            store.import_settled_history(&cache.borrow(), &archive, &[CtpExchange::Shfe]).unwrap();
+            store.import_settled_history(&cache.borrow(), &archive, &[CtpExchange::Shfe]).unwrap();
+            let mut different = archive.clone();
+            different.report.report_id = UUID4::new();
+            assert!(store.import_settled_history(&cache.borrow(), &different, &[CtpExchange::Shfe]).is_err());
+            assert!(store.load_settled_history("20261203").unwrap().is_none());
+            assert!(store.load_settled_history("../invalid").is_err());
+            assert!(IntentStore::open(&path, scope()).is_err()); // same account lock
+            drop(store);
+            store = IntentStore::open(&path, scope()).unwrap();
+            let loaded = store.load_settled_history(day).unwrap().unwrap();
+            assert_eq!(loaded.report, archive.report);
+            assert!(crate::execution::select_settled_history(Some(&loaded), Some(&different)).is_err());
+            assert_eq!(crate::execution::select_settled_history(Some(&loaded), Some(&archive)).unwrap().unwrap().report, archive.report);
+            let archive = loaded;
             assert!(check(carried(), &store, None).is_err());
             let mut wrong_bucket = carried();
             wrong_bucket.positions[0].bucket = Some(PositionBucket::Today);
@@ -2535,7 +2581,7 @@ mod tests {
         let close_facts = prepare(&cmd).unwrap();
         store.prepare(close.clone(), &close_facts).unwrap();
         drop(store);
-        let store = IntentStore::open(&path, scope()).unwrap();
+        let mut store = IntentStore::open(&path, scope()).unwrap();
         let submitted = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
             cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
         let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
@@ -2795,6 +2841,42 @@ mod tests {
         assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots));
         recovery.verify_applied(&cache.borrow()).unwrap();
         assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
+        if rollover {
+            let next = recovery.archive_candidate(&cache.borrow(), &mut store, &[CtpExchange::Shfe], "20261203").unwrap();
+            assert_eq!(next.report.order_reports().len(), 3);
+            assert_eq!(next.report.fill_reports().values().flatten().count(), 3);
+            assert_eq!(store.bound_venue_id(close.client_order_id).unwrap(), Some(venue_id));
+            assert!(store.load_settled_history("20261203").unwrap().is_none());
+            // A previously accepted archive cannot be re-imported over
+            // later activity, even if the earlier content is identical.
+            assert!(store.import_settled_history(&cache.borrow(), archive.as_ref().unwrap(), &[CtpExchange::Shfe]).is_err());
+            store.import_settled_history(&cache.borrow(), &next, &[CtpExchange::Shfe]).unwrap();
+            drop(store);
+            let store = IntentStore::open(&path, scope()).unwrap();
+            let next = store.load_settled_history("20261203").unwrap().unwrap();
+            let (mut following, _) = open_batch();
+            following.login_trading_day = "20261203".into();
+            following.orders.clear();
+            following.trades.clear();
+            following.positions[0].trading_day = "20261203".into();
+            following.positions[0].bucket = Some(PositionBucket::Yesterday);
+            following.positions[0].today = 0;
+            following.positions[0].quantity = first_lots as i32;
+            for detail in &mut following.position_details {
+                detail.trading_day = "20261203".into();
+                if detail.trade_id == "74" { detail.remaining = 0; detail.closed = 1; }
+            }
+            let proof = virtual_recovery::build_with_history(following, &cache.borrow(), scope().client_id,
+                scope().account_id, &[], &store, &[CtpExchange::Shfe], Some(&next)).unwrap();
+            proof.verify_identities(&cache.borrow(), &store, &[CtpExchange::Shfe]).unwrap();
+            proof.verify_applied(&cache.borrow()).unwrap();
+            verify_close();
+            // An interrupted archive write is not a committed report and
+            // must never be ignored on reopening the account owner.
+            drop(store);
+            sync_document(&path.join(HISTORY_PENDING), &serde_json::json!({"incomplete":true})).unwrap();
+            assert!(IntentStore::open(&path, scope()).is_err());
+        }
         assert!(submitted_ids.as_ref().is_none_or(|ids| ids.borrow().is_empty()));
     }
 
