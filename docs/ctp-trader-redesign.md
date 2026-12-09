@@ -1,5 +1,7 @@
 # CTP Trader 重构设计：基于 Nautilus 的最小适配
 
+**2026-12-10 更新：R0 文档设计已完成。** 本文为研究记录，后续实施以 [重构编码设计规范 §13](ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛) 为唯一现行 Trader 编码入口；下一阶段 R1a。历史候选与最终规范冲突时以最终规范为准。
+
 日期：2026-12-09  
 状态：架构方向已确认；详细接口与兼容性验证待完成；暂停旧 Trader 增量开发。  
 代码基线：`fd51c9b15809d0cc64513f884aa39a9876975745`；验收记录提交 `0a9155944ac35eda114515114d7d62a9c7a24f35`。  
@@ -518,3 +520,12 @@ requires_authoritative_fills=true 只禁止由 order status 推断成交，不�
 优先建立最小反例矩阵，复用已有 semantic-probe：单侧多个策略、双向多个 Hedging PositionId、全部 Netting 策略（不作为规避方案）、真实方向 ID 与逻辑 ID 不同、单侧报告净额相同但 gross 不同、完整空仓/查询错误、retained cache 缺少真实 fill、冷 cache 有限历史、外部单与无归属 fill。检查启动是否失败且无错误新增合成成交、运行期是否识别两侧差异、真实成交恰好一次、策略归属/经济语义不损失。必要时原生两侧数量核对仅作为 capability/事实校验，而非第二套 reconciliation；不以全账户证明作为正常发送前置。下一步先研究现有 probe 及标准配置能否解决上述明确缺口，再研究 identity 持久化和账户映射；自动平仓及实时可用量要求不变。没有新运行/编译测试和生产代码修改。
 
 源码：[startup](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs#L914-L1065)、[mass manager](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L750-L890)、[startup unresolved](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L1515-L1710)、[position repair](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L4136-L4376)、[continuous node](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/reconciliation.rs#L233-L480)、[quantity comparison](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/reconciliation.rs#L209-L240)、[position side predicates](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/position.rs#L130-L151)、[OKX flat reports](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src/execution.rs#L2996-L3108)、[mass fill adjustment](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L5136-L5245)、[ExecutionReportTask and standard mass helper](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs).
+
+
+## 22. R0 文档设计完成与实施交接（2026-12-10）
+
+最终现行编码入口：[重构编码设计规范 §13](ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛)，提交 [b903267](https://github.com/ligl/nautilus_ctp/commit/b903267f1e5cf1034013115c3f42951af13893ea)。本文件 §1–21 保留为研究轨迹和源码证据；冲突的候选以最终规范为准。不再逐轮追加相同问题的架构研究。
+
+补充已核实事实：锁定 Redis/Postgres Cache 通用 add 是异步后台队列发送，返回成功不代表耐久；event-store 的 submit 与 durable watermark/anchor 不同。故以 Core persistence 恢复通用状态，报单前原生身份保留最小耐久机制直至有标准替代证据（TTS 027/028）；同时验证原 Core Order/PositionId 耐久，身份记录不代替 Core。报告型 MarginAccount 的 Balance-PositionProfit/Available 投影已有 SimNow 043 限定实证，非所有账户模式；Portfolio::build_snapshot(account_id) 支持多 venue 汇总，不重复相加每 venue equity。CustomData 消费路径已有 5 个 LiveNode 人工场景证明可行，实时原生数量算法尚未验收。以上与最终规范统一，不擅自解决手续费。
+
+下一步 **R1a 标准最小执行闭环**，遵照最终规范 §13.10：复用 native session/wire/identity 正确部分，接通标准 SubmitOrder/CancelOrder 与真实已知费用 fixture 的事件交付，用真正 LiveNode 公共入口验收。R1–R5 是实际实施及验证阶段；双向聚合兼容性、原生快照覆盖、账户口径、崩溃耐久、费用及生产柜台均为明确门禁，不是已解决结论。默认平仓优先级不擅设，自动平仓与实时可用量均为必需目标。Data/Calendar/Provider 不变；真实生产交易保持关闭。仅文档修改，无新 Rust 编译或柜台试验。换机后先 git pull --ff-only origin main，再读最终规范，不从本文件旧候选恢复编码。
