@@ -517,12 +517,12 @@ impl IntentStore {
         order_projection: OrderProjection,
     ) -> Result<OrderProjection> {
         use nautilus_model::{
-            enums::{OmsType, OrderStatus, OrderType},
+            enums::{LiquiditySide, OmsType, OrderStatus, OrderType},
             events::{OrderEventAny, OrderFilled},
             orders::Order, types::Currency,
         };
         use rust_decimal::{Decimal, prelude::ToPrimitive};
-        use super::reconciliation::{order_report, trade_report, virtual_recovery::same_fill};
+        use super::reconciliation::{order_report, trade_economics};
 
         let row = observation.order();
         let mut trades = HashMap::new();
@@ -574,25 +574,24 @@ impl IntentStore {
         let mut missing_fee = false;
         for (at, fact) in ordered {
             let trade = fact.trade();
+            let fill = trade_economics(trade, row, &report, cache, at)?;
+            ensure!(candidate_ids.insert(fill.trade_id), "CTP private trade ID alias conflict");
             let mut matching = fees.iter().filter(|fee| fee.instrument_id == report.instrument_id
                 && fee.trading_day == trade.trading_day && fee.trade_id == trade.trade_id);
-            let Some(fee) = matching.next() else {
-                missing_fee = true;
-                continue;
-            };
+            let commission = matching.next().map(|fee| fill.settled_commission(trade, fee)).transpose()?;
             ensure!(matching.next().is_none(), "Duplicate CTP settlement trade fee");
-            let fill = trade_report(trade, row, &report, fee, cache, at)?;
-            ensure!(candidate_ids.insert(fill.trade_id), "CTP private trade ID alias conflict");
+            missing_fee |= commission.is_none();
             if let Some(previous) = seen.get(&fill.trade_id) {
-                ensure!(same_fill(previous, &fill, client)
+                ensure!(fill.matches_applied(previous, client)
                     && previous.strategy_id == order.strategy_id() && previous.trader_id == order.trader_id(),
                     "CTP private trade conflicts with applied Core fill");
+                if let Some(commission) = commission {
+                    ensure!(previous.commission == Some(commission),
+                        "CTP settled fee differs from applied Core fill; authoritative correction required");
+                }
             } else {
-                fills.push(fill);
+                fills.push((fill, commission));
             }
-        }
-        if missing_fee {
-            return Ok(OrderProjection::AwaitingFees);
         }
         // A trade ID may not be attributed to another Core order in this
         // account/instrument. Scan once, never maintain a duplicate OMS index.
@@ -603,7 +602,7 @@ impl IntentStore {
                     "CTP trade identity belongs to another Core order");
             }
         }
-        let total = fills.iter().try_fold(recorded, |sum, fill|
+        let total = fills.iter().try_fold(recorded, |sum, (fill, _)|
             sum.checked_add(fill.last_qty.as_decimal()).context("CTP fill sum overflow"))?;
         ensure!(total <= order.quantity().as_decimal(), "CTP private trades exceed original order quantity");
         if total != report.filled_qty.as_decimal() {
@@ -611,12 +610,7 @@ impl IntentStore {
             // is overwritten or converted into a fabricated economic fill.
             return Ok(OrderProjection::AwaitingTrades);
         }
-        if fills.is_empty() {
-            // A duplicate terminal close can target an already closed
-            // position. Its exact applied history was checked above.
-            return Ok(order_projection);
-        }
-        if offset != crate::ctp_api::Offset::Open {
+        if !fills.is_empty() && offset != crate::ctp_api::Offset::Open {
             let mut intent = SubmitIntent::from_live_order(cache, client, self.scope.trader_id,
                 self.scope.client_id, self.scope.account_id, &[crate::common::enums::CtpExchange::Shfe])?;
             // Check ALL unapplied fills before emitting the first one, not
@@ -625,7 +619,14 @@ impl IntentStore {
             super::virtual_positions::verify_close_target(cache, &intent, self.scope.account_id,
                 self.scope.client_id)?;
         }
-        if order.status() == OrderStatus::Submitted {
+        // Missing fees do not waive validation of any economic fact,
+        // duplicate identity, complete quantity or logical close target.
+        if missing_fee {
+            return Ok(OrderProjection::AwaitingFees);
+        }
+        if fills.is_empty() || order.status() == OrderStatus::Submitted {
+            // A duplicate terminal close can target an already closed
+            // position. Its exact applied history was checked above.
             return Ok(order_projection);
         }
         // The pinned Nautilus FSM preserves PendingCancel across partial
@@ -634,14 +635,15 @@ impl IntentStore {
         ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel)
             && order.venue_order_id() == Some(report.venue_order_id),
             "CTP private fill conflicts with Core lifecycle");
-        fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
-        let fill = &fills[0];
+        fills.sort_by_key(|(fill, _)| (fill.ts_event, fill.trade_id));
+        let (fill, commission) = &fills[0];
+        let commission = commission.context("Missing authoritative CTP commission")?;
         Ok(OrderProjection::Event(OrderEventAny::Filled(OrderFilled::new(
             order.trader_id(), order.strategy_id(), fill.instrument_id, client,
             fill.venue_order_id, fill.account_id, fill.trade_id, fill.order_side,
             OrderType::Limit, fill.last_qty, fill.last_px, Currency::CNY(),
-            fill.liquidity_side, UUID4::new(), fill.ts_event, fill.ts_init, false,
-            cache.position_id(&client).copied(), Some(fill.commission), None,
+            LiquiditySide::NoLiquiditySide, UUID4::new(), fill.ts_event, fill.ts_init, false,
+            cache.position_id(&client).copied(), Some(commission), None,
         ))))
     }
 

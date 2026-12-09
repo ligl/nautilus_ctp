@@ -722,6 +722,61 @@ fn trade_report_with_offset(
     row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
     fee: &CtpSettledTradeFee, cache: &Cache, observed: UnixNanos, offset: Offset,
 ) -> Result<FillReport> {
+    let trade = trade_economics_with_offset(row, order, report, cache, observed, offset)?;
+    let commission = trade.settled_commission(row, fee)?;
+    Ok(FillReport::new(trade.account_id, trade.instrument_id, trade.venue_order_id, trade.trade_id,
+        trade.order_side, trade.last_qty, trade.last_px, commission,
+        LiquiditySide::NoLiquiditySide, report.client_order_id, Some(trade.physical_position_id),
+        trade.ts_event, trade.ts_init, None))
+}
+
+/// Transient validated economic facts, independent of fee availability.
+/// FillReport requires a Money; do not construct one with a fake zero.
+pub(super) struct TradeEconomics {
+    pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
+    pub venue_order_id: VenueOrderId,
+    pub trade_id: TradeId,
+    pub order_side: OrderSide,
+    pub last_qty: Quantity,
+    pub last_px: Price,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+    physical_position_id: PositionId,
+}
+
+impl TradeEconomics {
+    pub(super) fn settled_commission(&self, row: &TradeSnapshot, fee: &CtpSettledTradeFee) -> Result<Money> {
+        ensure!(fee.instrument_id == self.instrument_id && fee.trading_day == row.trading_day
+            && fee.trade_id == row.trade_id && fee.order_system_id == row.system_id
+            && fee.quantity == row.quantity as u32 && fee.price == self.last_px.as_decimal()
+            && fee.commission_cny >= Decimal::ZERO, "CTP settlement row disagrees with the trade");
+        Money::from_decimal_exact(fee.commission_cny, Currency::CNY())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn matches_applied(&self, event: &nautilus_model::events::OrderFilled, client: ClientOrderId) -> bool {
+        event.client_order_id == client && event.account_id == self.account_id
+            && event.instrument_id == self.instrument_id && event.venue_order_id == self.venue_order_id
+            && event.trade_id == self.trade_id && event.order_side == self.order_side
+            && event.last_qty == self.last_qty && event.last_px == self.last_px
+            && event.ts_event == self.ts_event
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn trade_economics(
+    row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
+    cache: &Cache, observed: UnixNanos,
+) -> Result<TradeEconomics> {
+    let offset = row.offset.context("Unsupported CTP fill offset")?;
+    trade_economics_with_offset(row, order, report, cache, observed, offset)
+}
+
+fn trade_economics_with_offset(
+    row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
+    cache: &Cache, observed: UnixNanos, offset: Offset,
+) -> Result<TradeEconomics> {
     ensure!(row.speculative && row.quantity > 0, "Invalid CTP trade volume or hedge flag");
     let instrument = instrument_id(&row.instrument, &row.exchange)?;
     let venue_order_id = order_id(instrument, &row.trading_day, &row.system_id)?;
@@ -741,10 +796,6 @@ fn trade_report_with_offset(
     let limit = report.price.context("Missing CTP order limit price")?;
     ensure!(matches!(side, CtpOrderSide::Buy) && price <= limit
         || matches!(side, CtpOrderSide::Sell) && price >= limit, "CTP fill violates the order limit");
-    ensure!(fee.instrument_id == instrument && fee.trading_day == row.trading_day
-        && fee.trade_id == row.trade_id && fee.order_system_id == row.system_id
-        && fee.quantity == row.quantity as u32 && fee.price == price.as_decimal()
-        && fee.commission_cny >= Decimal::ZERO, "CTP settlement row disagrees with the trade");
     valid_native_id(&row.trade_id, "TradeID")?;
     let trade_id = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
     let event = event_time(&row.date, &row.time)?;
@@ -752,12 +803,12 @@ fn trade_report_with_offset(
     if report.order_status == OrderStatus::Canceled {
         ensure!(event <= report.ts_last, "CTP fill time is after cancellation");
     }
-    Ok(FillReport::new(report.account_id, instrument, venue_order_id, trade_id,
-        nautilus_side(side), Quantity::from(row.quantity as u64), price,
-        Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?,
-        LiquiditySide::NoLiquiditySide, report.client_order_id,
-        Some(position_id(report.account_id, (instrument, position_side(side, offset)))?),
-        event, observed, None))
+    Ok(TradeEconomics {
+        account_id: report.account_id, instrument_id: instrument, venue_order_id, trade_id,
+        order_side: nautilus_side(side), last_qty: Quantity::from(row.quantity as u64), last_px: price,
+        ts_event: event, ts_init: observed,
+        physical_position_id: position_id(report.account_id, (instrument, position_side(side, offset)))?,
+    })
 }
 
 fn position_reports(

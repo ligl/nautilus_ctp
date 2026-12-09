@@ -658,3 +658,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.19 TTS raw Close 与显式 CloseYesterday 对照测试（2026-12-09）
 
 在 §16.17 双策略实际 Core 跨日完整/部分平昨场景增加两个原始回报码均为 Close 的对照，原 Core tags 仍为 CloseYesterday，raw rows 在验证过程中保持不变，必须与明确 4 的对照保持同一物理/逻辑数量、费用、原 PositionId、成交时间和身份。额外拒绝历史缺失、同方向当日开仓成交（即便最终 Today=0）、当前 Today 暴露、活动 Partial、未经完整归档解释的普通实时 trade_report。显式 offset 回归仍走原共享 trade_report。未编译执行；live mixed-bucket profile、归一化 command reply、归档来源和后续持久 binding 仍为独立待验收项。
+
+### 16.20 成交经济事实与权威费用分离（2026-12-09）
+
+复审 private trade projection：原缺 fee 时在 trade_report 验证前 continue，可能将错误的原生量价/时间/重复身份/超逻辑平仓误标 AwaitingFees。抽取临时 TradeEconomics（不拥有长期账本、不伪造 FillReport 的 mandatory Money）统一恢复与实时路径的成交事实校验，独立 settled_commission 验证原成交键/价格/数量及精确 CNY。实时即使缺任何 fee 仍核对所有原始身份、经济字段、已应用 Core 历史、累计量与逻辑 close target；只对经济事实无冲突但费用缺失的完整批次返回 AwaitingFees。迟到实收费与既有 Core fill 的费用不一致时显式要求权威 correction，禁止重新投影同 TradeID。保持当前首次发布 strict gate，未把未知改成零/估算，也未擅自启用 None 首发。锁定 663695d Position::apply_adjustment_state（1477–1522）只调整 quantity/cost/PnL、记 adjustment/replay，不修改原 OrderFilled.commission 或逐笔手续费；Engine::publish_position_events（4394起）仅发布已建立的事件，不能据此假定 Adapter 有逐笔补费入口。纯 fee void 仍受 4751–4755 拒绝。待增加 missing fee+经济冲突负例及锁定版本 None 首发受控对照；该数据源/核心语义约束仍开放，不能宣称实时逐笔权威费可取得。未编译运行。
