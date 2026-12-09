@@ -1359,7 +1359,12 @@ async def run_trader_fixture(args):
                                 recovery_fault_file.touch()
                             trigger.touch()
                             trigger_index = len(lines)
-                assert await child.wait() == (1 if startup_failure else 0), "Fixture node returned the wrong status"
+                actual = await child.wait()
+                expected = 1 if startup_failure else 0
+                assert actual == expected, (
+                    f"Fixture node returned {actual}, expected {expected}; log: {args.log}\n"
+                    + "".join(lines[-60:])
+                )
         finally:
             if child.returncode is None:
                 child.terminate()
