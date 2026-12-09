@@ -261,3 +261,11 @@ CTP ReqOrderInsert 文档对 payload RequestID 仅定义请求编号、非必填
 下一样本 zero-min 在同一原始会话使用 0 与 i32::MIN，保留清仓正常值与 API 参数；失败时可用 zero-only/min-only 分离变量，避免将联合失败误归因。分析脚本增加 --expect-case 验证实际提交值，避免误读历史证据。尚未编译运行该新增样本。完成后用同一账户、同交易日的一次全新只读采集，分别对 duplicate-max 与 zero-min 原始证据比较；仍不等同跨日、正式 CTP 或完整 i32 值域认证。
 
 RequestID 重复值实测说明其不能单独作为订单键。优先研究作为原生身份关联的辅助证据；一般 ClientOrderId 与有限回传字段间不存在任意无损编码。任何可选短 ID 约定都须显式约束生成域、持久唯一性及账户/策略/终端边界。现有 IntentStore 暂不扩展，生产代码不变。
+
+### 15.8 TTS 零值/负整数实测及确定性身份关联边界（2026-12-09）
+
+用户本机证据 target/test-environment-state/tts-7x24/run-1796788489422011462-426219；inspect-order-identity.py --expect-case zero-min 确认正确样本。原生实验 PASS、3 次提交、撤单及清仓完成，OrderRef 119/150/151，payload RequestID 0/-2147483648/100，API 参数 50/70/100。19 条委托观测的 RequestID、27 条委托与成交观测的 OrderRef 均匹配；前两笔同原始会话，证明该样本允许同会话下降及零/最小有符号整数原样回显。结合 15.7 的正整数上限、重复值与 15.6 的普通值冷查询，可将 RequestID 作为当前 TTS 经实测的附加标记候选；仍不保证所有 2^32 值、正式 CTP、跨日、柜台重启。用户提供结构化输出，未独立读取原始日志。边界值冷查询合并为一次新的同账户同日 --read-only + CTP_CAPTURE_ORDER_IDENTITY=1，分别对 15.7 和 15.8 两源目录调用 compare-order-identity-recovery.py，无需新报单或改代码。
+
+重新核查锁定 Nautilus 663695d 的 Betfair 实现：crates/adapters/betfair/src/common/parse.rs:129 的 make_customer_order_ref 保留 <=32 字节字符串，否则取末 32 字节；legacy 取首 32 字节。execution.rs:323 起从 Core 缓存恢复 OCM，2377 起注册提交并在已追踪 ref 冲突时 Denied，1933 起按 customer ref 查询，5514 起避免将单个异合约候选误认成原单。这是有限外部 ID 与 Core 关联的可参考模式，并非任意截断无碰撞或柜台归属证明；CTP 的 i32 标记空间更小，且缺少同等完整字符串通道。引用 https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/adapters/betfair/src/common/parse.rs#L125-L152 与同 revision execution.rs。不能直接照搬截断策略。
+
+设计研究应区分：(1) 已有 Core VenueOrderId 时使用经验证的原生交易所身份恢复，无需为了 RequestID 强制额外文件；(2) 未取得 VenueOrderId 时需要可靠关联原始提交，原生 OrderRef 仍须遵守单调分配，RequestID 可独立承载可重算标记，不能因短指纹命中即认领；(3) Core 缺失时，有限标记不能重建任意 ClientOrderId、StrategyId 等事实，保留未知且禁止重发。即便碰撞概率很低，另一个终端相同标记和同属性委托仍是确定性反例。候选算法必须分别证明已知集合内可判别性和原单来源；不将账户级锁、完整意图、单未决限制或独立存储直接定为必须，也不先承诺删除。若考虑受控可逆 ID，须另有明确上层约定，而非强制通用 adapter。研究阶段生产代码不变。
