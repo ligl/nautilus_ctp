@@ -307,6 +307,11 @@ impl IntentStore {
         !self.poisoned && self.identities.is_empty()
     }
 
+    pub(super) fn ensure_healthy(&self) -> Result<()> {
+        ensure!(!self.poisoned, "CTP identity store owner is poisoned");
+        Ok(())
+    }
+
     pub(super) fn identity(&self, client: ClientOrderId) -> Option<&NativeOrderIdentity> {
         self.identities.get(&client)
     }
@@ -1378,6 +1383,89 @@ mod tests {
         let error = virtual_recovery::build(batch, &cache, scope().client_id,
             scope().account_id, &[], &store, &[CtpExchange::Shfe]).err().unwrap();
         assert!(error.to_string().contains("Unattributed CTP order"));
+    }
+
+    #[tokio::test]
+    async fn nonempty_owner_runtime_report_requires_observed_core_apply() {
+        use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
+        use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
+        use nautilus_model::{enums::OmsType, identifiers::Venue};
+        use crate::{common::enums::CtpExchange,
+            config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig, CtpIntentStoreConfig},
+            ctp_api::TraderHealth, execution::CtpExecutionClient};
+
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("account");
+        let config = CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig {
+                    library: "unused".into(), addresses: vec!["tcp://127.0.0.1:1".into()],
+                    production_mode: false,
+                },
+                credentials: CtpCredentials {
+                    broker_id: "0000".into(), user_id: "investor".into(), password: "test".into(),
+                },
+                authentication: None,
+            },
+            exchanges: vec![CtpExchange::Shfe],
+            account_id: scope().account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(1), rate_instruments: vec![],
+            settled_trade_fees: vec![], settled_execution_history: None,
+            intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: directory.clone() }),
+        };
+        let mut store = IntentStore::initialize(&directory, scope()).unwrap();
+        store.prepare(intent(), &facts()).unwrap();
+        drop(store);
+        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let mut client = CtpExecutionClient::new(scope().trader_id, scope().client_id,
+            CacheView::new(cache.clone()), config).unwrap();
+        client.acquire_intent_owner().unwrap();
+        assert!(client.needs_identity_recovery());
+        assert!(client.verify_current_recovery().is_err());
+        // Simulate the native query channel, not connect/login or SDK.
+        let (queries, mut requests) = tokio::sync::mpsc::channel(1);
+        client.coverage_requests = Some(queries);
+        client.generation.store(1, Ordering::Release);
+        let health = TraderHealth::for_test();
+        *client.health.lock().unwrap() = Some(health.clone());
+        assert!(client.is_connected());
+        let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.generation, 1);
+            assert!(request.response.send(Ok(ExecutionCoverage::for_test("20261201".into(),
+                vec![], coverage("123").orders, vec![], health.clone())
+                .with_account_for_test("0000", "investor", "funds"))).is_ok());
+        });
+        let report = report.unwrap().unwrap();
+        assert!(client.recovery_baseline.lock().unwrap().is_none());
+        assert!(client.verify_current_recovery().is_err());
+        assert!(client.submit_order(command()).is_err());
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        engine.borrow_mut().register_client(Box::new(stub)).unwrap();
+        let mut manager = ExecutionManager::new(clock, cache, ExecutionManagerConfig {
+            trader_id: scope().trader_id, generate_missing_orders: false,
+            filter_unclaimed_external: true, ..Default::default()
+        }).unwrap();
+        manager.reconcile_execution_mass_status(&report, &engine);
+        client.verify_current_recovery().unwrap();
+        assert!(client.submit_order(command()).is_err());
+        client.generation.store(2, Ordering::Release);
+        assert!(client.verify_current_recovery().is_err());
+        client.generation.store(1, Ordering::Release);
+        health.mark_private_update_for_test();
+        assert!(client.verify_current_recovery().is_err());
+        client.begin_shutdown();
+        assert!(client.pending_recovery.borrow().is_none());
+        assert!(client.intent_owner.is_some());
+        client.disconnect().await.unwrap();
+        assert!(client.intent_owner.is_none());
     }
 
     #[test]

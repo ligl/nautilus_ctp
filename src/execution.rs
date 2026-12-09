@@ -107,6 +107,9 @@ pub(crate) struct CtpExecutionClient {
     // Held across every TraderWorker generation, not owned by the SDK session.
     #[cfg(unix)]
     intent_owner: Option<IntentStore>,
+    // Local to the Core thread. Never share Cache or apply proof with the SDK worker.
+    #[cfg(unix)]
+    pending_recovery: std::cell::RefCell<Option<(u64, reconciliation::virtual_recovery::VirtualRecovery)>>,
 }
 
 impl CtpExecutionClient {
@@ -179,6 +182,8 @@ impl CtpExecutionClient {
             coverage_requests: None,
             #[cfg(unix)]
             intent_owner: None,
+            #[cfg(unix)]
+            pending_recovery: std::cell::RefCell::new(None),
         })
     }
 
@@ -188,20 +193,42 @@ impl CtpExecutionClient {
             if self.intent_owner.is_none() {
                 let scope = intent_scope(&self.config, self.trader_id, self.client_id)?;
                 let owner = IntentStore::open(&config.directory, scope)?;
-                // No recovery consumer yet: do not start an account whose
-                // previous command could have produced a native side effect.
-                ensure!(owner.is_empty_and_healthy(),
-                    "CTP unresolved intent requires recovery before connection");
+                // Valid retained identities require query/reconciliation,
+                // not rejection at the transport boundary. No send permission.
                 self.intent_owner = Some(owner);
             }
-            ensure!(self.intent_owner.as_ref().is_some_and(IntentStore::is_empty_and_healthy),
-                "CTP intent owner is not clean");
+            self.intent_owner.as_ref().context("Missing CTP intent owner")?.ensure_healthy()?;
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn needs_identity_recovery(&self) -> bool {
+        self.intent_owner.as_ref().is_some_and(|owner| !owner.is_empty_and_healthy())
+    }
+
+    /// Recheck Core and native evidence at a caller's actual observation boundary.
+    /// No startup-complete hook exists on ExecutionClient. This is not durable
+    /// acknowledgement, an SDK command permit or an atomic check-and-send.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn verify_current_recovery(&self) -> Result<()> {
+        let pending = self.pending_recovery.try_borrow().context("CTP recovery proof is busy")?;
+        let (epoch, proof) = pending.as_ref().context("No CTP identity recovery proof")?;
+        ensure!(self.generation.load(Ordering::Acquire) == *epoch && self.is_connected(),
+            "CTP identity recovery generation changed");
+        self.intent_owner.as_ref().context("Missing CTP intent owner")?.ensure_healthy()?;
+        let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+        proof.verify_applied(&cache)?;
+        ensure!(self.generation.load(Ordering::Acquire) == *epoch && self.is_connected(),
+            "CTP identity recovery generation changed");
         Ok(())
     }
 
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
+        #[cfg(unix)]
+        { self.pending_recovery.get_mut().take(); }
         if let Ok(mut status) = self.account_status.lock() {
             status.take();
         }
@@ -346,6 +373,10 @@ impl ExecutionClient for CtpExecutionClient {
                 .cache
                 .try_borrow()
                 .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.account_id(), self.client_id).is_ok());
+            // A retained identity is not evidence of an empty account even
+            // if Core is currently flat. Do not use the legacy auto-reopen path.
+            #[cfg(unix)]
+            let may_recover_empty = may_recover_empty && !self.needs_identity_recovery();
             self.empty_recovery_allowed
                 .store(may_recover_empty, Ordering::Release);
             *self
@@ -418,6 +449,8 @@ impl ExecutionClient for CtpExecutionClient {
             lookback.is_none(),
             "CTP does not yet support bounded execution history"
         );
+        #[cfg(unix)]
+        { self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")?.take(); }
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(
             generation != 0 && self.is_connected(),
@@ -438,6 +471,25 @@ impl ExecutionClient for CtpExecutionClient {
             .cache
             .try_borrow()
             .context("Nautilus execution cache is unavailable")?;
+        #[cfg(unix)]
+        if self.needs_identity_recovery() {
+            ensure!(self.config.settled_execution_history.is_none(),
+                "CTP virtual recovery does not yet support settled history");
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            let proof = reconciliation::virtual_recovery::build(
+                coverage, &cache, self.client_id, self.account_id(),
+                &self.config.settled_trade_fees, owner, &self.config.exchanges,
+            )?;
+            ensure!(self.generation.load(Ordering::Acquire) == generation && self.is_connected(),
+                "CTP Trader session changed before identity reconciliation");
+            let report = proof.report()?.clone();
+            *self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")? =
+                Some((generation, proof));
+            // Do not publish a legacy RecoveryBaseline or mark account
+            // reconciled just because a report was generated. The worker
+            // cannot observe Core apply. All command methods remain read-only.
+            return Ok(Some(report));
+        }
         let report = reconciliation::build_mass_status(
             coverage,
             &cache,
