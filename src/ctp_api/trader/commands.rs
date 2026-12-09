@@ -722,7 +722,7 @@ impl super::TraderSession {
         instrument: InstrumentId, side: OrderSide, offset: Offset, quantity: i32,
         price: Decimal,
     ) -> Result<FixtureInsert> {
-        coverage.ensure_current()?;
+        coverage.ensure_admission()?;
         let health = self.health();
         ensure!(health.same_generation(&coverage.health), "Foreign fixture coverage");
         let cut = self.events.quiescent_cut(&health)?;

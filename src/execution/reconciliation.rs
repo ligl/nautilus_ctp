@@ -52,6 +52,7 @@ pub(super) fn build_mass_status(
     settled_fees: &[CtpSettledTradeFee],
     settled_history: Option<&CtpSettledExecutionHistory>,
 ) -> Result<ExecutionMassStatus> {
+    coverage.ensure_admission()?;
     build_mass_status_inner(&coverage, cache, client_id, account, venue, settled_fees,
         settled_history, &HashMap::new())
 }
@@ -71,6 +72,7 @@ pub(super) fn build_recovered_mass_status(
     store: &super::intent_store::IntentStore,
     exchanges: &[CtpExchange],
 ) -> Result<ExecutionMassStatus> {
+    coverage.ensure_admission()?;
     let associations = store.verified_orders_with_history(&coverage, cache, client_id, account, exchanges,
         settled_history.map(|history| &history.report), None)?;
     let report = build_mass_status_inner(&coverage, cache, client_id, account, venue,
@@ -479,7 +481,7 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
 }
 
 pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
-    coverage.ensure_current()?;
+    coverage.ensure_admission()?;
     ensure!(coverage.position_details.iter().all(|row| row.remaining == 0 && row.closed >= 0), "CTP empty recovery contains active or invalid position details");
     let positions = coverage
         .positions

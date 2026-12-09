@@ -112,11 +112,12 @@ pub(crate) struct ObservationCoverage {
 
 #[cfg(test)]
 impl ObservationCoverage {
-    pub(super) fn new(coverage: ExecutionCoverage, cut: ObservationCut,
+    pub(super) fn new(mut coverage: ExecutionCoverage, cut: ObservationCut,
         batch: super::PrivateBatch,
     ) -> Result<Self> {
         ensure!(ObservationCut::capture(&coverage.health, &batch)? == cut,
             "CTP observation cut changed before construction");
+        coverage.observation_cut = Some(cut);
         let observed = Self { coverage, cut, batch };
         observed.verify_group(&observed.batch)?;
         Ok(observed)
@@ -156,6 +157,17 @@ impl ObservationCoverage {
         ensure!(retained.is_empty(), "CTP observation query omitted retained trade");
         self.cut.ensure_current(&self.coverage.health)
     }
+
+    /// Borrow the stable observation for economic validation only.
+    /// The view carries a distinct non-admission marker.
+    pub(crate) fn inspect<T>(&self, batch: &super::PrivateBatch,
+        f: impl FnOnce(&ExecutionCoverage) -> Result<T>,
+    ) -> Result<T> {
+        self.verify_group(batch)?;
+        let result = f(&self.coverage)?;
+        self.verify_group(batch)?;
+        Ok(result)
+    }
 }
 
 pub(crate) struct ExecutionCoverage {
@@ -168,6 +180,8 @@ pub(crate) struct ExecutionCoverage {
     pub(super) health: TraderHealth,
     #[cfg(test)]
     pub(super) refreshed_cut: Option<CoverageCut>,
+    #[cfg(test)]
+    pub(super) observation_cut: Option<ObservationCut>,
 }
 
 impl ExecutionCoverage {
@@ -179,6 +193,10 @@ impl ExecutionCoverage {
             "CTP Trader disconnected before reconciliation"
         );
         #[cfg(test)]
+        if let Some(cut) = self.observation_cut {
+            return cut.ensure_current(&self.health);
+        }
+        #[cfg(test)]
         if let Some(cut) = self.refreshed_cut {
             return cut.ensure_current(&self.health);
         }
@@ -187,6 +205,13 @@ impl ExecutionCoverage {
             "CTP private execution state changed before reconciliation"
         );
         Ok(())
+    }
+
+    /// Stable observation does not establish quiescent execution evidence.
+    pub(crate) fn ensure_admission(&self) -> Result<()> {
+        #[cfg(test)]
+        ensure!(self.observation_cut.is_none(), "CTP observation coverage cannot authorize admission");
+        self.ensure_current()
     }
 
     /// The account must be checked even if all four query collections are empty.
@@ -230,6 +255,7 @@ impl ExecutionCoverage {
             trades,
             health,
             refreshed_cut: None,
+            observation_cut: None,
         }
     }
 }

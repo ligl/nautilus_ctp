@@ -119,7 +119,7 @@ fn close_reservations(coverage: &ExecutionCoverage, inventory: &Inventory) -> Re
 pub(super) fn observed_close_capacity(
     coverage: &ExecutionCoverage, inventory: &Inventory, position: PositionKey, bucket: PositionBucket,
 ) -> Result<i64> {
-    coverage.ensure_current()?;
+    coverage.ensure_admission()?;
     let reservations = close_reservations(coverage, inventory)?;
     // Opening orders can contribute to native freeze fields. Do not infer
     // their attribution (even with an apparently matching aggregate).

@@ -1042,6 +1042,8 @@ impl TraderSession {
                 health: self.health(),
                 #[cfg(test)]
                 refreshed_cut: None,
+                #[cfg(test)]
+                observation_cut: None,
             })
         })
         .await
