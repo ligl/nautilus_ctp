@@ -381,6 +381,60 @@ impl PrivateBatch {
         Ok((received, first))
     }
 
+    /// Resolve only a monotone sequence of one already exchange-identified
+    /// order. Receipt order is not an exchange sequence guarantee: regressions,
+    /// changing immutable fields, and conflicting terminal rows remain unresolved.
+    pub(crate) fn order_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
+        if let Ok(repeated) = self.repeated_order() {
+            return Ok(repeated);
+        }
+        let mut latest = self.order_at(0).context("CTP private batch does not start with an order")?;
+        for index in 1..self.events.len() {
+            let next = self.order_at(index).context("CTP mixed private batch requires joint resolution")?;
+            let previous = latest.1;
+            let current = next.1;
+            if previous == current {
+                continue;
+            }
+            let a = previous.order();
+            let b = current.order();
+            ensure!(previous.broker_id == current.broker_id
+                && previous.investor_id == current.investor_id
+                && previous.invest_unit_id == current.invest_unit_id
+                && previous.account_id == current.account_id
+                && previous.currency_id == current.currency_id
+                && previous.raw_system_id == current.raw_system_id
+                && !a.system_id.is_empty() && a.system_id == b.system_id
+                && a.local == b.local && a.exchange == b.exchange
+                && a.instrument == b.instrument && a.trading_day == b.trading_day
+                && a.side == b.side && a.offset == b.offset
+                && a.is_speculative_limit_day && b.is_speculative_limit_day
+                && a.quantity == b.quantity && a.price == b.price
+                && a.insert_date == b.insert_date && a.insert_time == b.insert_time
+                && a.order_submit_status == b'3' as i8 && b.order_submit_status == b'3' as i8,
+                "CTP private progression has conflicting immutable order facts");
+            ensure!(a.traded <= b.traded
+                && match (a.state, b.state) {
+                    (Some(OrderState::Resting), Some(OrderState::Partial | OrderState::Filled | OrderState::Canceled)) => true,
+                    (Some(OrderState::Partial), Some(OrderState::Filled | OrderState::Canceled)) => true,
+                    (Some(OrderState::Partial), Some(OrderState::Partial)) => a.traded < b.traded,
+                    _ => false,
+                }, "CTP private order progression regresses or conflicts");
+            latest = next;
+        }
+        Ok(latest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_orders_test(health: TraderHealth, rows: Vec<(UnixNanos, InvestorRow<OrderSnapshot>)>) -> Self {
+        let events = rows.into_iter().map(|(received, row)| {
+            health.mark_private_update_for_test();
+            Event::PrivateOrder(received, Arc::new(row))
+        }).collect();
+        Self { revision: health.private_revision(),
+            resolved_revision: health.resolved_revision.load(Ordering::Acquire), health, events }
+    }
+
     pub(crate) fn order_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
         match self.events.get(index)? {
             Event::PrivateOrder(received, row) => Some((*received, row.as_ref())),

@@ -783,6 +783,38 @@ mod tests {
         assert!(project(&resting).is_err());
     }
 
+    #[test]
+    fn order_progression_checks_all_rows_before_projecting_terminal_fact() -> Result<()> {
+        use crate::{common::enums::CtpExchange, ctp_api::{OrderState, PrivateBatch}};
+        let parent = tempfile::tempdir()?;
+        let mut store = IntentStore::initialize(&parent.path().join("account"), scope())?;
+        store.prepare(intent(), &facts())?;
+        let health = TraderHealth::for_test();
+        let now: UnixNanos = 1_800_000_000_000_000_000_u64.into();
+        let make = |canceled: bool, system: &str| {
+            let mut row = coverage(system).orders.remove(0);
+            if canceled {
+                row.state = Some(OrderState::Canceled);
+                row.order_status = b'5' as i8;
+                row.cancel_time = "09:01:00".into();
+            }
+            InvestorRow::order_for_test(row, "0000", "investor", "funds", system)
+        };
+        let batch = PrivateBatch::for_orders_test(health.clone(), vec![
+            (now, make(false, "123")), (now, make(true, "123"))]);
+        let (received, row) = batch.order_progression()?;
+        let cache = core_cache(scope().client_id, scope().account_id, true);
+        assert!(matches!(store.project_private_order(row, received, &health, &cache, &[CtpExchange::Shfe])?,
+            OrderProjection::Event(nautilus_model::events::OrderEventAny::Accepted(_))));
+        let bad = PrivateBatch::for_orders_test(health.clone(), vec![
+            (now, make(false, "123")), (now, make(true, "124"))]);
+        assert!(bad.order_progression().is_err());
+        let reverse = PrivateBatch::for_orders_test(health, vec![
+            (now, make(true, "123")), (now, make(false, "123"))]);
+        assert!(reverse.order_progression().is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires the local C++ SDK fixture compiled by run-native-command-fixture.py"]
     async fn native_fixture_private_worker_handoff() -> Result<()> {

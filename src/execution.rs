@@ -329,10 +329,19 @@ impl CtpExecutionClient {
         use nautilus_model::events::OrderEventAny;
         ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
         let health = self.ensure_private_batch(epoch, batch)?;
-        let (received, row) = batch.repeated_order()?;
+        let (received, row) = batch.order_progression()?;
         let projection = {
             let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            // Check every distinct predecessor, not just the latest row.
+            // Its immutable identity/scope was matched by order_progression;
+            // validate native state, price, quantity and calendar timestamps.
+            for index in 0..batch.len() {
+                let (at, previous) = batch.order_at(index).context("Unexpected non-order fact")?;
+                if previous != row {
+                    reconciliation::order_report(previous.order(), self.config.account_id, at, &cache)?;
+                }
+            }
             let projection = owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?;
             if matches!(&projection, OrderProjection::Event(OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)))
                 || (matches!(&projection, OrderProjection::Unchanged) && !row.order().system_id.is_empty())

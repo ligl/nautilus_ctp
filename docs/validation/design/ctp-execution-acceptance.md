@@ -523,3 +523,7 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 扩展同一事实的成批重复处理：InvestorRow/OrderSnapshot 全部已保留投影字段精确相等（包含 scope 与 raw system ID），使用首条 receipt；retire 核对同代快照和所有原始 Arc/receipt，不按经济键静默去重或丢弃不同 row。不同订单/不同状态/不同成交量/command/trade 等混合组仍需联合解析，明确保留。单元测试覆盖双重复、数量冲突，已保留旧 mixed/stale/异代约束。ack 等待加 deadline，timeout 不推导未应用或重发。未改变 production send gate、Core、Data、依赖。当前新增候选尚未本地执行，完整混合消费与自动 host integration 仍未闭合。
 
 集中脚本新增 -Dwarnings（保留调用者 CARGO_ENCODED_RUSTFLAGS/RUSTFLAGS），Cargo 关闭彩色输出，unit/build/native-commands 日志额外扫描 Cargo/build-script/C++ warning 格式，实际 command rc 原样保留；warning-only 状态 WARNINGS 令验收失败，不将 runtime WARN 当编译警告。首次严格 flags 可能重新编译依赖。未实际运行脚本及 Rust 构建。
+
+### 15.42 有序订单事实联合解析候选（2026-12-09）
+
+扩展重复回报至同一已建立交易所身份的单调状态序列，严格比对原始 account scope、local/raw/normalized venue identity、交易日/合约/方向/offset/数量/价格/原始时间与投机限价条件；仅允许 Accepted submit status 下 Resting→Partial/Filled/Canceled、Partial→更大累计量的 Partial/Filled/Canceled，以及完全相同的重复。终态后不同 row、累计量回退、身份变化、command/trade 混合保守拒绝。对所有不同 predecessor 复用 order_report 量价时间等静态校验后才投影 latest；不借 receipt 顺序推断远端顺序或伪造成交。retire 仍对完整原始 Arc 序列确认，不新增 OMS。新增 callback sequence 和 identity conflict 测试。此前 86b79fb 未本地编译，当前候选亦未执行。

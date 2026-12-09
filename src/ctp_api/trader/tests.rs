@@ -1003,3 +1003,56 @@ async fn duplicate_order_batch_is_exactly_resolved_but_conflicts_are_retained() 
     assert!(events.retire_private_order(&conflict, &health).is_err());
     assert_eq!(events.private_observations().len(), 2);
 }
+
+
+#[tokio::test]
+async fn native_order_progression_preserves_terminal_conflicts() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth { session_valid: Arc::clone(&validity),
+        private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)) };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    let mut row = CThostFtdcOrderField::default();
+    put(&mut row.OrderSysID, "  123", "OrderSysID").unwrap();
+    put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
+    put(&mut row.InstrumentID, "rb2701", "InstrumentID").unwrap();
+    row.OrderStatus = b'3' as i8;
+    row.OrderSubmitStatus = b'3' as i8;
+    row.OrderPriceType = b'2' as i8;
+    row.TimeCondition = b'3' as i8;
+    row.VolumeCondition = b'1' as i8;
+    row.ContingentCondition = b'1' as i8;
+    row.ForceCloseReason = b'0' as i8;
+    row.CombOffsetFlag[0] = b'0' as i8;
+    row.CombHedgeFlag[0] = b'1' as i8;
+    row.VolumeTotalOriginal = 1;
+    row.VolumeTotal = 1;
+    row.LimitPrice = 3100.0;
+    callbacks.on_rtn_order(Some(&row));
+    row.OrderStatus = b'5' as i8;
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let batch = events.private_batch(health.clone()).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert!(batch.repeated_order().is_err());
+    assert_eq!(batch.order_progression().unwrap().1.order().state, Some(OrderState::Canceled));
+    events.retire_private_order(&batch, &health).unwrap();
+    assert!(events.private_observations().is_empty());
+    callbacks.on_rtn_order(Some(&row));
+    row.OrderStatus = b'3' as i8;
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let regression = events.private_batch(health.clone()).unwrap();
+    assert!(regression.order_progression().is_err());
+    assert!(events.retire_private_order(&regression, &health).is_err());
+    assert_eq!(events.private_observations().len(), 2);
+}
