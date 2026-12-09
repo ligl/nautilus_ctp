@@ -237,3 +237,11 @@ E3.3a cfbc8f0 用户报告 test ok；未独立读取完整测试结果。增加�
 新增隔离 --order-identity-test 模式及 inspect-order-identity.py：两非连续 OrderRef、区分 payload RequestID 与函数 nRequestID，采集回报/查询/替换会话/撤单后和成交引用。诊断字段不作为原交易清仓比较条件；只分析观测，不能推导跨日、全局唯一、拒单、断电。待本地编译及实际 TTS 实验；SimNow 仍 BLOCKED_TRANSPORT。
 
 锁定 Nautilus 663695d 的 common/cache/database.rs 和 cache/mod.rs：通用 Cache::add(key, Bytes)、actor/strategy state、CacheDatabaseFactory 是可扩展基础设施，但 CacheView 只读，普通 Cache::add 持久化失败可仅记录日志；没有 adapter 可用的逐单 durable receipt。CacheDatabaseAdapter::flush 明确为清除持久数据（Redis flushdb，Postgres 删除 trader rows），绝非同步落盘，禁止用作报单前 barrier。不能绕过 Core 借用 mutable Cache、伪造订单事件或挪用策略 save/load。若证据最终要求最小独立映射，优先评估注入小型 identity persistence 接口、复用部署数据库连接/事务能力，而非必然维护独立 JSON 账本；暂未选定后端，不修改生产代码或 Core。
+
+### 15.5 TTS OrderRef / RequestID 同日实测（2026-12-09）
+
+用户本机运行 cee608b，证据 target/test-environment-state/tts-7x24/run-1796787646905836278-425258。原生实验 PASS，提交 3 笔，撤单及清仓成功。inspect-order-identity.py 用户输出：OrderRef=21/52/53（原始字节一致），对应 payload RequestID=100050/100070/100、API nRequestID=50/70/100。19 条委托观测均返回 payload RequestID，其中前两笔 15 条明确区分 INPUT 与 API；另外 8 条成交回报/查询观测均原样返回 OrderRef（共 27 条引用观测，含重复查询，并非 27 笔独立委托）。原会话、替换会话、终态及撤单后查询均一致。结论为当前 TTS 实测支持独立的结构体 RequestID 回显及同日新 handle 查询保留，不证明正式 CTP、唯一性、任意取值、跨进程或跨日契约。用户输出未独立核验完整原始日志。
+
+下一步无须新报单：复用 --read-only + CTP_CAPTURE_ORDER_IDENTITY=1，以同一模拟账户、全新进程与独立 flow 目录进行委托查询，compare-order-identity-recovery.py 比对原始三笔 test_insert、旧最终 query 112 与新 query 12；核验完整原生身份、字节、payload RequestID、OrderSysID、终态，要求两次 PASS、相同 ABI/环境、零新报单、相同交易日及新 session，不根据新登录身份替换旧订单的原始身份。日志脱敏不能证明两次配置为同一真实账户，操作者必须保证。跨日或查询缺行不推导字段被清空，也不授权重发。
+
+候选方向：OrderRef 是原生委托关联键，RequestID 是可验证的附加标记，不将其擅自作为全局唯一 ID。若采用完整 ClientOrderId 的确定性短指纹，须明确 i32 容量、碰撞、多策略/多终端作用域、外部委托及 Core 数据缺失；单一哈希匹配或有限候选集合唯一不证明真实归属。OrderRef 数字递增也限制其任意编码空间；不得把两字段的理论位宽简单等同可用无损编码空间。不默认更改 Nautilus 通用 ID 或承诺零独立持久化。先完成冷查询证据，再审查边界、重复值、真实柜台语义及最小映射方案。生产 adapter 不变。
