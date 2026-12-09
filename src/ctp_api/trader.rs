@@ -1,6 +1,8 @@
 //! Native Trader session, authentication, account binding and read-only queries.
 
 mod callback;
+#[allow(dead_code)]
+mod order_ref;
 mod query;
 mod rates;
 mod snapshot;

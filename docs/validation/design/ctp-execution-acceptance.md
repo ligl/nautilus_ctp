@@ -151,3 +151,11 @@ PrivateUpdate 无载荷事件替换为每次有行的 PrivateOrder/PrivateTrade�
 - `execution/intent_store.rs` 是 Unix 本地文件系统的最小提交前记录候选，明确部署 namespace+broker+investor+funds account+Core account/client/trader，私有目录/文件，独占非阻塞 OS file lock，显式 initialize 与 open 分离；不自动新建丢失账本，不以 SDK flow 代替持久化，不记录密码。持有 lock 的单 owner 将当前业务日、原生本地键和意图以版本化 snake_case 文档 create_new 写入 pending，同步文件、用不覆盖已有目标的 hard_link 发布、删除 pending、同步目录。任何提交写入失败使 owner 不可继续 prepare；启动检测残留 pending、损坏文件、scope 不同均拒绝。合法 committed 即 unresolved，重开不重发；即使尚未调用 SDK 也不推断已发/未发，保守阻断后续命令。仅一个未决意图；没有删除或标记反映接口，更不发布 Submitted/Accepted。后续真实命令生命周期再引入可证的 resolution/history，不把本次一个记录文件宣称为完整日志。
 - 选用已有 std/serde/tempfile，不增加依赖。共享既有 LocalOrderIdentity 和 Offset，不另建 Core 状态机。原生 OrderRef 分配、账户级唯一 owner 配置接入、venue key 全局碰撞边界、真实 submit/cancel、回报 durable consumer、Core apply receipt、反映证据均待下一切片；本批模块刻意不接入实际 submit_order（保持 read-only），也不启用自动报撤或创建生产文件。Unix 文件锁仅覆盖同一受控目录的合作进程，非柜台全局排他；不保证网络文件系统、恶意外部写入或断电语义。
 - 双 ABI 单测候选验证显式意图组合及拒绝、独占、scope、重新打开、未决不重写、错误原生 ID、损坏/中断/失败保护。实际 crash-cut、SDK 命令及资金反映不是本批已证，必须在后续同一 owner 的集成试验验证。
+
+## 11. E3.2a：原生 OrderRef 分配候选（2026-12-09）
+
+E3.1 测试辅助函数可见性修复 7c3e2ef 后用户报告 `cargo test --locked` 通过；未提供完整输出、另一 ABI 或 native 回归结果，不宣称双 ABI 验收。
+
+- 在 Trader 层增加独立的原生 OrderRef 分配候选，复用已有 TraderLogin 与 LocalOrderIdentity。仅支持非空 ASCII 十进制 MaxOrderRef（允许零、前导零），以其数值作为初始 high-water；同一 FrontID/SessionID 的已观察委托只抬高该值，业务日不符、非法同会话引用拒绝。负 SessionID 保留；输出单调递增的正十进制引用，12 位耗尽拒绝，不回绕、不复用。其他会话的本地键不等于本会话键；本候选不证明跨会话或账户级唯一性。
+- 保持 read-only：不在登录或查询阶段自动创建 allocator，不接入 submit_order，不调用 SDK。真实 owner 必须在已绑定账户、当前 generation、完整且未失效 coverage、持久 store 门禁下恰好初始化一次；任何观察冲突必须阻断命令，重连必须重建并核对未决记录，不允许通过重建 allocator 复用引用。空白 MaxOrderRef 目前保守拒绝，不推断为零，实际柜台兼容性待证。
+- 单测覆盖前导零、观察抬升、其他会话隔离、负 SessionID、非法值、日切冲突、起始零及上限耗尽。未执行本地 Rust 编译、双 ABI fixture 或真实柜台发送；订单身份 durable binding、venue key、私有回报和 E1.4 资金反映仍待实施。
