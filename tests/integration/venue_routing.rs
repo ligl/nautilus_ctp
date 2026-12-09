@@ -211,6 +211,11 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         .create(trader, "CTP", &config, cache.clone(), clock.clone())
         .unwrap();
     assert_eq!(client.venue(), Venue::from("CTP"));
+    assert!(client.handles_order_venue(Venue::from("SHFE")));
+    assert!(client.handles_order_venue(Venue::from("DCE")));
+    assert!(!client.handles_order_venue(Venue::from("CFFEX")));
+    assert!(!client.handles_order_venue(Venue::from("CTP")));
+    assert!(!client.handles_order_venue(Venue::from("BINANCE")));
     assert_eq!(config.routing().venues.as_deref().unwrap(), ["DCE", "SHFE"]);
     let mut duplicate = config.clone();
     duplicate.exchanges.push(CtpExchange::Dce);

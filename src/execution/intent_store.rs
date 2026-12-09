@@ -1017,11 +1017,17 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::startup_full_target_close(1, false)]
-    #[case::startup_partial_target_close(2, false)]
-    #[case::runtime_full_target_close(1, true)]
-    #[case::runtime_partial_target_close(2, true)]
-    fn core_virtual_positions_preserve_two_strategy_open_fills(#[case] first_lots: u32, #[case] runtime: bool) {
+    #[case::startup_full_target_close(1, false, false)]
+    #[case::startup_partial_target_close(2, false, false)]
+    #[case::runtime_full_target_close(1, true, false)]
+    #[case::runtime_partial_target_close(2, true, false)]
+    #[case::ctp_startup_full_target_close(1, false, true)]
+    #[case::ctp_startup_partial_target_close(2, false, true)]
+    #[case::ctp_runtime_full_target_close(1, true, true)]
+    #[case::ctp_runtime_partial_target_close(2, true, true)]
+    fn core_virtual_positions_preserve_two_strategy_open_fills(
+        #[case] first_lots: u32, #[case] runtime: bool, #[case] actual_client: bool,
+    ) {
         use std::{cell::RefCell, rc::Rc};
         use nautilus_common::clock::{Clock, VirtualClock};
         use nautilus_core::{UUID4, UnixNanos};
@@ -1150,15 +1156,67 @@ mod tests {
             nautilus_live::runner::AsyncRunner::handle_exec_event(ExecutionEvent::Report(
                 ExecutionReport::MassStatus(Box::new(report.clone()))));
         };
-        let client = StubExecutionClient::new(scope().client_id, scope().account_id,
-            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
-        let submitted_ids = client.submitted_order_ids();
-        engine.borrow_mut().register_client(Box::new(client)).unwrap();
+        let submitted_ids = if actual_client {
+            use nautilus_common::{cache::CacheView, clients::ExecutionClient};
+            use crate::{
+                config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig},
+                execution::CtpExecutionClient,
+            };
+            let client = CtpExecutionClient::new(scope().trader_id, scope().client_id,
+                CacheView::new(cache.clone()), CtpExecutionClientConfig {
+                    trader: CtpTraderConfig {
+                        front: CtpFrontConfig { library: "unused".into(),
+                            addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                        credentials: CtpCredentials { broker_id: "0000".into(),
+                            user_id: "investor".into(), password: "test".into() },
+                        authentication: None,
+                    },
+                    exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
+                    investor_id: "investor".into(), native_account_id: "funds".into(),
+                    connect_timeout: std::time::Duration::from_secs(1), rate_instruments: vec![],
+                    settled_trade_fees: vec![], settled_execution_history: None, intent_store: None,
+                }).unwrap();
+            assert!(client.requires_authoritative_fills());
+            assert!(client.retain_unresolved_submissions());
+            assert!(!client.provides_bulk_position_coverage(instrument));
+            assert!(client.handles_order_venue(instrument.venue));
+            assert!(client.submit_order(command()).is_err());
+            // No native connection. Register actual capability declarations,
+            // not a mock of the authoritative-fill policy.
+            engine.borrow_mut().register_client(Box::new(client)).unwrap();
+            None
+        } else {
+            let client = StubExecutionClient::new(scope().client_id, scope().account_id,
+                Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+            let submitted_ids = client.submitted_order_ids();
+            engine.borrow_mut().register_client(Box::new(client)).unwrap();
+            Some(submitted_ids)
+        };
         let config = ExecutionManagerConfig {
             trader_id: scope().trader_id, generate_missing_orders: false,
             filter_unclaimed_external: true, ..Default::default()
         };
         let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
+        if runtime && actual_client {
+            // Negative control bypasses the adapter's full-report builder
+            // intentionally: test the upstream runtime authoritative policy.
+            let mut incomplete = ExecutionMassStatus::new(scope().client_id,
+                scope().account_id, Venue::from("CTP"), projected.ts_init, None);
+            incomplete.add_order_reports(projected.order_reports().into_values().collect());
+            dispatch_runtime(&incomplete);
+            {
+                let cache = cache.borrow();
+                for identity in [&first, &second] {
+                    let order = cache.order(&identity.client_order_id).unwrap();
+                    assert_eq!(order.status(), OrderStatus::Accepted);
+                    assert!(order.filled_qty().as_decimal().is_zero());
+                    assert!(order.trade_ids().is_empty());
+                    assert!(cache.position_id(&identity.client_order_id).is_none());
+                }
+            }
+            assert!(portfolio.net_position(&instrument).is_zero());
+            assert!(recovery.verify_applied(&cache.borrow()).is_err());
+        }
         if runtime {
             dispatch_runtime(projected);
         } else {
@@ -1229,7 +1287,7 @@ mod tests {
         }
         assert_eq!(verify(), ids);
         assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots + 1));
-        assert!(submitted_ids.borrow().is_empty());
+        assert!(submitted_ids.as_ref().is_none_or(|ids| ids.borrow().is_empty()));
 
         // A real Core position index, not the broker aggregate ID, assigns
         // this close. Deliberately make the physical close consume B's lot.
@@ -1373,7 +1431,7 @@ mod tests {
         assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots));
         recovery.verify_applied(&cache.borrow()).unwrap();
         assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
-        assert!(submitted_ids.borrow().is_empty());
+        assert!(submitted_ids.as_ref().is_none_or(|ids| ids.borrow().is_empty()));
     }
 
     #[test]
@@ -1610,6 +1668,12 @@ mod tests {
             fn retain_unresolved_submissions(&self) -> bool { self.inner.borrow().retain_unresolved_submissions() }
             fn supports_order_status_query(&self, id: InstrumentId) -> bool {
                 self.inner.borrow().supports_order_status_query(id)
+            }
+            fn handles_order_venue(&self, venue: Venue) -> bool {
+                self.inner.borrow().handles_order_venue(venue)
+            }
+            fn provides_bulk_position_coverage(&self, id: InstrumentId) -> bool {
+                self.inner.borrow().provides_bulk_position_coverage(id)
             }
             fn generate_account_state(&self, balances: Vec<AccountBalance>, margins: Vec<MarginBalance>,
                 reported: bool, ts: UnixNanos, info: Option<Params>) -> Result<()> {
