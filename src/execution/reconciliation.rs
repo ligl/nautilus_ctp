@@ -3,6 +3,9 @@
 mod history;
 mod inventory;
 mod position_detail;
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(super) mod virtual_recovery;
 
 use std::collections::{HashMap, HashSet};
 

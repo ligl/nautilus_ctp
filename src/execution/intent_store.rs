@@ -1008,7 +1008,7 @@ mod tests {
             ctp_api::{CtpOrderSide, CtpPositionSide, Offset, OrderState, PositionBucket,
                 PositionDetailSnapshot, PositionSnapshot, TradeSnapshot},
         };
-        use super::super::{reconciliation::{build_mass_status, build_recovered_mass_status, ensure_cache_covered},
+        use super::super::{reconciliation::{virtual_recovery, ensure_cache_covered},
             virtual_positions::{verify_close_target, verify_directional_inventory}};
 
         let parent = tempfile::tempdir().unwrap();
@@ -1094,39 +1094,16 @@ mod tests {
         };
         let (batch, fees) = open_batch();
 
-        // First validate the real adapter report builder, including all native
-        // order/trade, fee, inventory and position-detail invariants.
-        let native = build_recovered_mass_status(batch, &cache, scope().client_id, scope().account_id,
-            Venue::from("CTP"), &fees, None, &store, &[CtpExchange::Shfe]).unwrap();
+        let recovery = virtual_recovery::build(batch, &cache, scope().client_id,
+            scope().account_id, &fees, &store, &[CtpExchange::Shfe]).unwrap();
+        let native = recovery.physical();
         let positions = native.position_reports();
         assert_eq!(positions[&instrument].len(), 1);
         let aggregate = &positions[&instrument][0];
         assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots + 1));
         let aggregate_id = aggregate.venue_position_id.unwrap();
-
-        // Experimental projection only: these are fully attributed opening
-        // fills, with no existing Core position assignment. CTP does not
-        // supply a strategy-level position ID. Do not pass the account-side
-        // aggregate as a hedge position report. Keep it as an independent
-        // oracle, not as permission for synthetic Core orders.
-        let mut projected = ExecutionMassStatus::new(scope().client_id, scope().account_id,
-            Venue::from("CTP"), native.ts_init, None);
-        let mut orders: Vec<_> = native.order_reports().into_values().collect();
-        let mut fills: Vec<_> = native.fill_reports().into_values().flatten().collect();
-        assert_eq!(orders.len(), 2);
-        assert_eq!(fills.len(), 2);
-        for row in &mut orders {
-            assert!(row.client_order_id.is_some());
-            assert_eq!(row.venue_position_id, Some(aggregate_id));
-            row.venue_position_id = None;
-        }
-        for fill in &mut fills {
-            assert!(fill.client_order_id.is_some());
-            assert_eq!(fill.venue_position_id, Some(aggregate_id));
-            fill.venue_position_id = None;
-        }
-        projected.add_order_reports(orders);
-        projected.add_fill_reports(fills);
+        assert!(recovery.verify_applied(&cache).is_err());
+        let projected = recovery.report();
 
         let cache = Rc::new(RefCell::new(cache));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -1140,7 +1117,7 @@ mod tests {
             filter_unclaimed_external: true, ..Default::default()
         };
         let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
-        let result = manager.reconcile_execution_mass_status(&projected, &engine);
+        let result = manager.reconcile_execution_mass_status(projected, &engine);
         assert!(result.external_orders.is_empty());
         assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 2);
 
@@ -1179,7 +1156,8 @@ mod tests {
             ids
         };
         let ids = verify();
-        assert!(verify_directional_inventory(&cache.borrow(), &native).is_ok());
+        recovery.verify_applied(&cache.borrow()).unwrap();
+        assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         // Equal net quantity is not equal physical inventory: add one long
         // and one short to the broker side, leaving net exposure unchanged.
         let mut net_equal = ExecutionMassStatus::new(scope().client_id, scope().account_id,
@@ -1195,7 +1173,7 @@ mod tests {
             Venue::from("CTP"), native.ts_init, None);
         assert!(verify_directional_inventory(&cache.borrow(), &absent).is_err());
         let mut fresh = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
-        let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
+        let replay = fresh.reconcile_execution_mass_status(projected, &engine);
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         assert_eq!(verify(), ids);
@@ -1275,46 +1253,22 @@ mod tests {
         assert_eq!(batch.position_details.iter().find(|row| row.trade_id == "73").unwrap().remaining,
             first_lots as i32);
 
-        // The current query includes both already Filled openings and the
-        // still-Submitted close. Verify the whole retained identity set;
-        // no historical order is required to revert to Submitted.
-        let (native, venue_id) = {
-            let cache = cache.borrow();
-            let verified = store.verified_orders(&batch, &cache, scope().client_id,
-                scope().account_id, &[CtpExchange::Shfe]).unwrap();
-            assert_eq!(verified.len(), 3);
-            for (identity, system) in [(&first, "123"), (&second, "124"), (&close, "125")] {
-                assert_eq!(verified.get(&order_id(instrument, "20261201", system).unwrap()),
-                    Some(&identity.client_order_id));
-            }
-            let venue_id = order_id(instrument, "20261201", "125").unwrap();
-            assert_eq!(cache.position_id(&close.client_order_id), Some(&ids[0]));
-            let native = build_mass_status(batch, &cache, scope().client_id, scope().account_id,
-                Venue::from("CTP"), &fees, None).unwrap();
-            assert!(ensure_cache_covered(&cache, &native).is_err(),
-                "Existing production aggregate-position gate is not a virtual-position gate");
-            (native, venue_id)
-        };
+        // Rebuild a full report, including already applied openings and
+        // the newly attributed close. The previous manual selection is gone.
+        let recovery = virtual_recovery::build(batch, &cache.borrow(), scope().client_id,
+            scope().account_id, &fees, &store, &[CtpExchange::Shfe]).unwrap();
+        let native = recovery.physical();
+        let venue_id = order_id(instrument, "20261201", "125").unwrap();
+        assert!(ensure_cache_covered(&cache.borrow(), native).is_err());
+        assert!(recovery.verify_applied(&cache.borrow()).is_err());
         let native_positions = native.position_reports();
         let aggregate = &native_positions[&instrument][0];
         assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots));
-        let mut order = native.order_reports().shift_remove(&venue_id).unwrap();
-        let mut fills = native.fill_reports().shift_remove(&venue_id).unwrap();
-        assert!(order.reduce_only && fills.len() == 1);
-        assert_eq!(order.venue_position_id, Some(aggregate_id));
-        assert_eq!(fills[0].venue_position_id, Some(aggregate_id));
-        // Test only: use the proven order identity and actual Core position
-        // index. Leave full broker history and aggregate as the oracle.
-        order.client_order_id = Some(close.client_order_id);
-        order.venue_position_id = None;
-        fills[0].client_order_id = Some(close.client_order_id);
-        fills[0].venue_position_id = None;
-        let mut projected = ExecutionMassStatus::new(scope().client_id, scope().account_id,
-            Venue::from("CTP"), native.ts_init, None);
-        projected.add_order_reports(vec![order]);
-        projected.add_fill_reports(fills);
+        let projected = recovery.report();
+        assert_eq!(projected.order_reports().len(), 3);
+        assert_eq!(projected.fill_reports().values().flatten().count(), 3);
 
-        let result = fresh.reconcile_execution_mass_status(&projected, &engine);
+        let result = fresh.reconcile_execution_mass_status(projected, &engine);
         assert!(result.external_orders.is_empty());
         assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 1);
         let verify_close = || {
@@ -1345,16 +1299,18 @@ mod tests {
                 aggregate.signed_decimal_qty);
         };
         verify_close();
-        assert!(verify_directional_inventory(&cache.borrow(), &native).is_ok());
+        recovery.verify_applied(&cache.borrow()).unwrap();
+        assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         if first_lots == 1 {
             assert!(verify_close_target(&cache.borrow(), &close_facts, scope().account_id, scope().client_id).is_err());
         }
         let mut fresh = ExecutionManager::new(clock, cache.clone(), config).unwrap();
-        let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
+        let replay = fresh.reconcile_execution_mass_status(projected, &engine);
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         verify_close();
-        assert!(verify_directional_inventory(&cache.borrow(), &native).is_ok());
+        recovery.verify_applied(&cache.borrow()).unwrap();
+        assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         assert!(submitted_ids.borrow().is_empty());
     }
 
