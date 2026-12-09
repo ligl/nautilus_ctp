@@ -125,10 +125,15 @@ impl BindingRecord {
 
 /// Both live and query paths validate the same original order attributes.
 fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> Result<()> {
+    ensure_order_facts_with_offset(row, facts, row.offset)
+}
+
+fn ensure_order_facts_with_offset(row: &OrderSnapshot, facts: &SubmitIntent,
+    offset: Option<crate::ctp_api::Offset>) -> Result<()> {
     ensure!(
         instrument_id(&row.instrument, &row.exchange)? == facts.instrument_id
             && row.side.map(nautilus_side) == Some(facts.side)
-            && row.offset == Some(facts.offset)
+            && offset == Some(facts.offset)
             && row.is_speculative_limit_day
             && row.quantity == facts.quantity
             && row.price == Some(facts.limit_price.as_decimal()),
@@ -138,7 +143,9 @@ fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> Result<()> {
 }
 
 /// Correlation only: no conclusion about order lifecycle, fills or funds.
-fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, coverage: &'a ExecutionCoverage) -> Result<Option<&'a str>> {
+fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, coverage: &'a ExecutionCoverage,
+    allow_settled_close_resolution: bool,
+) -> Result<Option<&'a str>> {
     coverage.ensure_current()?;
     ensure!(coverage.login_trading_day == intent.trading_day,
         "CTP intent requires historical recovery across trading days");
@@ -158,7 +165,12 @@ fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, cover
             continue;
         }
         ensure!(matched.is_none(), "Duplicate CTP intent local order identity");
-        ensure_order_facts(row, facts)?;
+        if row.offset == Some(crate::ctp_api::Offset::Close) && allow_settled_close_resolution {
+            let offset = super::reconciliation::resolve_terminal_close_yesterday(coverage, row)?;
+            ensure_order_facts_with_offset(row, facts, Some(offset))?;
+        } else {
+            ensure_order_facts(row, facts)?;
+        }
         matched = Some(row);
     }
     let result = if let Some(row) = matched {
@@ -341,14 +353,16 @@ impl IntentStore {
 
     /// Current broker evidence, original Core facts and stored identity must
     /// agree. No write, Core event, retry or release of command admission.
-    fn verify_binding(&self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<BindingRecord>> {
+    fn verify_binding(&self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache,
+        exchanges: &[crate::common::enums::CtpExchange], allow_settled_close_resolution: bool,
+    ) -> Result<Option<BindingRecord>> {
         ensure!(!self.poisoned, "CTP intent store owner is poisoned");
         coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id,
             &self.scope.funds_account_id)?;
         let intent = self.identities.get(&client).context("No recorded CTP identity to bind")?;
         let facts = SubmitIntent::from_recovered_order(cache, intent.client_order_id,
             self.scope.trader_id, self.scope.client_id, self.scope.account_id, exchanges)?;
-        let Some(system_id) = match_system_id(intent, &facts, coverage)? else {
+        let Some(system_id) = match_system_id(intent, &facts, coverage, allow_settled_close_resolution)? else {
             return Ok(None);
         };
         let record = BindingRecord {
@@ -663,7 +677,7 @@ impl IntentStore {
             let identity = self.identities.get(&id).context("Missing CTP recorded identity")?;
             let identity_day = Date::strptime("%Y%m%d", &identity.trading_day)?;
             let venue = if identity_day == day {
-                self.verify_binding(id, coverage, cache, exchanges)?
+                self.verify_binding(id, coverage, cache, exchanges, history.is_some())?
                     .context("CTP recorded submission has no current verified venue identity")?.venue_id()?
             } else {
                 ensure!(identity_day < day, "CTP recorded submission is from a future trading day");
@@ -696,7 +710,7 @@ impl IntentStore {
     /// Optional durable binding candidate; the report path itself requires
     /// fresh proof and does not require a second disk write.
     pub(super) fn bind_from_coverage(&mut self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<VenueOrderId>> {
-        let Some(record) = self.verify_binding(client, coverage, cache, exchanges)? else {
+        let Some(record) = self.verify_binding(client, coverage, cache, exchanges, false)? else {
             return Ok(None);
         };
         Ok(Some(self.persist_binding(record)?))

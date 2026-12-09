@@ -177,12 +177,18 @@ fn build_mass_status_inner(
         let fee = fees.get(&(instrument, row.trading_day.as_str(), row.trade_id.as_str()))
             .with_context(|| format!("Missing settled per-trade CTP commission for {instrument} on {} trade {}",
                 row.trading_day, row.trade_id))?;
-        let fill = trade_report(row, order, report, fee, cache, observed)?;
+        let offset = if order.offset == Some(Offset::Close) {
+            ensure!(settled_history.is_some() && associations.contains_key(&order_id),
+                "Ambiguous CTP close requires attributed settled history");
+            resolve_terminal_close_yesterday(coverage, order)?
+        } else {
+            order.offset.context("Unsupported CTP fill offset")?
+        };
+        let fill = trade_report_with_offset(row, order, report, fee, cache, observed, offset)?;
         ensure!(seen.insert(fill.trade_id), "CTP returned a duplicate trade identity");
         if report.order_status != OrderStatus::Canceled {
             report.ts_last = report.ts_last.max(fill.ts_event);
         }
-        let offset = row.offset.context("Unsupported CTP fill offset")?;
         let bucket = match offset {
             Offset::Open | Offset::CloseToday => PositionBucket::Today,
             Offset::CloseYesterday => PositionBucket::Yesterday,
@@ -661,12 +667,56 @@ pub(super) fn order_report(
     Ok(report)
 }
 
+/// Resolve only a terminal ambiguous Close for which the complete current
+/// trading day admits no Today inventory on the consumed side. The caller
+/// must separately prove the original explicit CloseYesterday intent, exact
+/// native identities, archived opening balance, fills, and current inventory.
+pub(super) fn resolve_terminal_close_yesterday(coverage: &ExecutionCoverage, row: &OrderSnapshot) -> Result<Offset> {
+    coverage.ensure_current()?;
+    ensure!(row.offset == Some(Offset::Close) && row.traded > 0
+        && matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)),
+        "Ambiguous CTP close lacks a terminal executed offset proof");
+    let instrument = instrument_id(&row.instrument, &row.exchange)?;
+    ensure!(instrument.venue == Venue::from(CtpExchange::Shfe), "Ambiguous CTP close is outside SHFE");
+    let side = row.side.context("Missing ambiguous CTP close direction")?;
+    let opened_side = match side { CtpOrderSide::Sell => CtpOrderSide::Buy, CtpOrderSide::Buy => CtpOrderSide::Sell };
+    let position = position_side(side, Offset::CloseYesterday);
+    for trade in &coverage.trades {
+        if instrument_id(&trade.instrument, &trade.exchange)? == instrument && trade.side == Some(opened_side) {
+            ensure!(trade.offset != Some(Offset::Open), "Ambiguous CTP close has competing same-day opening trade");
+        }
+    }
+    for order in &coverage.orders {
+        if instrument_id(&order.instrument, &order.exchange)? == instrument && order.side == Some(opened_side) {
+            ensure!(order.offset != Some(Offset::Open) || order.traded == 0,
+                "Ambiguous CTP close has competing same-day opening order");
+        }
+    }
+    for holding in &coverage.positions {
+        if holding.has_exposure() && instrument_id(&holding.instrument, &holding.exchange)? == instrument
+            && holding.side == Some(position) {
+            ensure!(holding.bucket == Some(PositionBucket::Yesterday) && holding.today == 0,
+                "Ambiguous CTP close has competing today inventory");
+        }
+    }
+    coverage.ensure_current()?;
+    Ok(Offset::CloseYesterday)
+}
+
 /// Shared economic mapping for recovery and private execution. The caller
 /// supplies an independently established original order and settled fee row;
 /// a rate, cumulative VolumeTraded or an estimated commission is not a fill.
 pub(super) fn trade_report(
     row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
     fee: &CtpSettledTradeFee, cache: &Cache, observed: UnixNanos,
+) -> Result<FillReport> {
+    let offset = row.offset.context("Unsupported CTP fill offset")?;
+    trade_report_with_offset(row, order, report, fee, cache, observed, offset)
+}
+
+fn trade_report_with_offset(
+    row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
+    fee: &CtpSettledTradeFee, cache: &Cache, observed: UnixNanos, offset: Offset,
 ) -> Result<FillReport> {
     ensure!(row.speculative && row.quantity > 0, "Invalid CTP trade volume or hedge flag");
     let instrument = instrument_id(&row.instrument, &row.exchange)?;
@@ -678,8 +728,10 @@ pub(super) fn trade_report(
     if !row.order_ref.is_empty() && !order.local.order_ref.is_empty() {
         ensure!(row.order_ref == order.local.order_ref, "CTP order and trade OrderRef disagree");
     }
-    let offset = row.offset.context("Unsupported CTP fill offset")?;
-    ensure!(offset != Offset::Close, "SHFE close requires an explicit position date bucket");
+    ensure!(offset != Offset::Close
+        && (row.offset == Some(offset)
+            || (row.offset == Some(Offset::Close) && offset == Offset::CloseYesterday)),
+        "SHFE close requires an explicit or independently resolved position date bucket");
     let side = row.side.context("Unknown CTP fill direction")?;
     let price = checked_price(row.price, contract(cache, instrument)?)?;
     let limit = report.price.context("Missing CTP order limit price")?;

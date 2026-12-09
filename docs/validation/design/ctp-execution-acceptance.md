@@ -650,3 +650,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.17 双策略真实 Core 跨日平昨验收候选（2026-12-09）
 
 扩展 core_virtual_positions_preserve_two_strategy_open_fills 的 startup 全平与 runtime 部分平两条原有实际 Core 路径：先恢复两策略原开仓，真实应用后独立核对并持久化原 native binding；新交易日不再返回旧订单和成交，仅返回原开仓明细及全部昨仓，完整 settled history 接入同一 virtual proof。验证今可平0、昨等于原方向总仓、原 PositionId 及历史不变；缺持久 binding、缺 archive、错误今昨桶、历史 client ownership 冲突均拒绝。再以新交易日显式 CloseYesterday 委托及成交，物理耗用 B 的原始开仓明细，Core 仅减 A 指定逻辑仓位，原两个策略身份与费用保留，原样报告重复应用不得重发成交。保持 legacy history 规则及非增量严格 warning 验收。受控数据并非新增真实柜台跨日证据；仍不支持旧未终结意图、purged Core、完整归档自动生成或 TTS normalized offset。尚未编译运行。
+
+### 16.18 TTS 终态平昨的无歧义查询解释候选（2026-12-09）
+
+复用实收 TTS-ROLLOVER-046、MULTI-ROLLOVER-047、FOLLOWUP-054：不能从 SDK family、环境名、单个 raw Close 或原策略 tags 单独推导实际桶。先实现无需全局 profile 假设的窄域 read-only 解释：有原持久身份和原明确 CloseYesterday 意图，原 order/trade raw offset 必须相等（均 Close）；原生订单必须是有实际成交的 terminal Filled/Canceled；完整当天目标合约及被平方向无开仓成交/有成交开仓委托、无 Today 持仓暴露；已独立验证 prior-day archive 及 direction/date-bucket inventory journal 能覆盖全部实际平昨，最终原持仓及开仓明细一致。仅此情况下以有效 offset CloseYesterday 进行库存/成交投影，原 row 未修改，不能由不同 raw order/trade 码相互补齐。普通 legacy 无 identity/settled history、活动 Close、今昨混仓、当天同方向曾开仓、零成交终态归一化均继续阻断；private callback/SDK command reply 的 strict 原 offset 规则不改。后续需独立验证 TTS live alias 与混仓归因，不能将这一终态解释称为全部 TTS 支持。未编译运行。
