@@ -45,9 +45,8 @@ impl OrderApplication {
         Ok(())
     }
 
-    // This is the receipt channel for a future asynchronous dispatcher.
-    // No retry, timeout policy, or interpretation of missing publication.
-    #[cfg(test)]
+    /// Await the actual publication on the host thread. The caller supplies
+    /// a bounded deadline; a timeout is uncertainty, never order rejection.
     pub(super) async fn wait(&mut self) -> Result<()> {
         (&mut self.receiver).await?;
         ensure!(self.bus.upgrade().is_some_and(|bus| Rc::ptr_eq(&bus, &msgbus::get_message_bus())),

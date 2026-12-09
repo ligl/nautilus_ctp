@@ -304,34 +304,41 @@ impl CtpExecutionClient {
         Ok(health)
     }
 
-    /// Restricted synchronous host candidate: one isolated order fact, no
-    /// trade or command reply to reconcile. No automatic runner hook exists.
-    /// No queue eviction or claim of account freshness follows application.
-    /// A failed postcheck does not roll back an event already applied.
+    /// Shared pre-dispatch boundary for the synchronous and queued host
+    /// paths. Never holds a Cache borrow across dispatch or await.
     #[cfg(unix)]
     #[allow(dead_code)]
-    fn apply_private_order_batch(
-        &self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
-        dispatch: impl FnOnce(nautilus_model::events::OrderEventAny),
-    ) -> Result<PrivateOrderOutcome> {
+    fn prepare_private_order_batch(
+        &mut self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+    ) -> Result<intent_store::OrderProjection> {
         use intent_store::OrderProjection;
-        use nautilus_model::{enums::OrderStatus, events::OrderEventAny, orders::Order};
+        use nautilus_model::events::OrderEventAny;
         let health = self.ensure_private_batch(epoch, batch)?;
         ensure!(batch.len() == 1, "CTP private batch requires joint fact resolution");
         let (received, row) = batch.order_at(0).context("CTP private batch is not an isolated order")?;
         let projection = {
-            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?
+            let projection = owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?;
+            if matches!(&projection, OrderProjection::Event(OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_))) {
+                // Preserve the original durable identity even if event
+                // dispatch fails or the generation becomes stale.
+                owner.bind_private_order(row, received, &health, &cache, &self.config.exchanges)?;
+            }
+            projection
         };
         self.ensure_private_batch(epoch, batch)?;
-        let event = match projection {
-            OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
-            OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
-            OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
-            OrderProjection::Event(event) => event,
-        };
-        let (client, venue, id, status) = match &event {
+        Ok(projection)
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn verify_private_order_application(
+        &self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+        event: &nautilus_model::events::OrderEventAny,
+    ) -> Result<()> {
+        use nautilus_model::{enums::OrderStatus, events::OrderEventAny, orders::Order};
+        let (client, venue, id, status) = match event {
             OrderEventAny::Accepted(e) => (e.client_order_id, Some(e.venue_order_id), e.event_id, OrderStatus::Accepted),
             OrderEventAny::Canceled(e) => (e.client_order_id,
                 Some(e.venue_order_id.context("CTP cancel proposal has no venue identity")?),
@@ -339,14 +346,7 @@ impl CtpExecutionClient {
             OrderEventAny::Rejected(e) => (e.client_order_id, None, e.event_id, OrderStatus::Rejected),
             _ => bail!("Unexpected CTP private order proposal"),
         };
-        // Subscribe before dispatch: the real ExecutionEngine publishes
-        // only after updating its order. A no-op or queue-only dispatch
-        // cannot satisfy the synchronous application contract.
-        let mut witness = application::OrderApplication::watch(&event);
-        // No cache borrow across synchronous Core dispatch.
-        dispatch(event);
         self.ensure_private_batch(epoch, batch)?;
-        witness.ensure_published()?;
         {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let order = cache.order(&client).context("CTP private order was not applied")?;
@@ -360,7 +360,58 @@ impl CtpExecutionClient {
                     _ => false,
                 }), "CTP private order proposal has no matching Core application receipt");
         }
+        let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+        ensure!(owner.bound_venue_id(client)? == venue, "CTP durable binding differs from applied event");
         self.ensure_private_batch(epoch, batch)?;
+        Ok(())
+    }
+
+    /// Restricted synchronous host candidate: one isolated order fact, no
+    /// trade or command reply to reconcile. No queue eviction or restoration
+    /// of account freshness. Failed postcheck cannot roll back Core.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn apply_private_order_batch(
+        &mut self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+        dispatch: impl FnOnce(nautilus_model::events::OrderEventAny),
+    ) -> Result<PrivateOrderOutcome> {
+        use intent_store::OrderProjection;
+        let event = match self.prepare_private_order_batch(epoch, batch)? {
+            OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
+            OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
+            OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
+            OrderProjection::Event(event) => event,
+        };
+        let mut witness = application::OrderApplication::watch(&event);
+        dispatch(event.clone());
+        witness.ensure_published()?;
+        self.verify_private_order_application(epoch, batch, &event)?;
+        Ok(PrivateOrderOutcome::Applied)
+    }
+
+    /// Queue an event through the standard Nautilus emitter and await its
+    /// actual publication. This future must be driven on the same host
+    /// thread while the runner processes events. Do not await it from inside
+    /// an ExecutionEngine callback or another runner-blocking operation.
+    /// A timeout/stale result is uncertain application, never a retry.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    async fn enqueue_private_order_batch(
+        &mut self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+    ) -> Result<PrivateOrderOutcome> {
+        use intent_store::OrderProjection;
+        let event = match self.prepare_private_order_batch(epoch, batch)? {
+            OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
+            OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
+            OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
+            OrderProjection::Event(event) => event,
+        };
+        let mut witness = application::OrderApplication::watch(&event);
+        self.ensure_private_batch(epoch, batch)?;
+        self.emitter.try_send_order_event(event.clone())?;
+        nautilus_common::live::dst::time::timeout(self.config.connect_timeout, witness.wait())
+            .await.context("CTP Core order application is uncertain after timeout")??;
+        self.verify_private_order_application(epoch, batch, &event)?;
         Ok(PrivateOrderOutcome::Applied)
     }
 

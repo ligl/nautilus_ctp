@@ -1926,10 +1926,14 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(false)]
-    #[case(true)]
+    #[case(false, false)]
+    #[case(true, false)]
+    #[case(false, true)]
+    #[case(true, true)]
     #[tokio::test]
-    async fn private_snapshot_handoff_requires_real_core_application(#[case] invalidate_during_apply: bool) {
+    async fn private_snapshot_handoff_requires_real_core_application(
+        #[case] invalidate_during_apply: bool, #[case] queued: bool,
+    ) {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
         use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
         use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
@@ -1963,6 +1967,9 @@ mod tests {
         store.prepare(intent(), &facts()).unwrap();
         drop(store);
         let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let runner = nautilus_live::runner::AsyncRunner::new();
+        runner.bind_senders();
+        let mut channels = runner.take_channels();
         let mut client = CtpExecutionClient::new(scope().trader_id, scope().client_id,
             CacheView::new(cache.clone()), config).unwrap();
         client.acquire_intent_owner().unwrap();
@@ -1994,17 +2001,36 @@ mod tests {
         assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Submitted);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let _portfolio = test_portfolio(clock.clone(), cache.clone());
-        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+        let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
+        ExecutionEngine::register_msgbus_handlers(&engine);
         let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
         let submitted = stub.submitted_order_ids();
-        engine.register_client(Box::new(stub)).unwrap();
-        let applied = client.apply_private_order_batch(epoch, &batch, |event| {
-            engine.process(&event);
-            if invalidate_during_apply {
-                health.mark_private_update_for_test();
-            }
-        });
+        engine.borrow_mut().register_client(Box::new(stub)).unwrap();
+        let applied = if queued {
+            // Drive the actual upstream execution queue on the Core thread.
+            // The event may have been enqueued but has not been applied yet.
+            let (result, ()) = tokio::join!(
+                client.enqueue_private_order_batch(epoch, &batch),
+                async {
+                    let message = channels.exec_evt_rx.recv().await.expect("queued order event");
+                    assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Submitted);
+                    nautilus_live::runner::AsyncRunner::dispatch_exec_event(message);
+                    assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
+                    if invalidate_during_apply {
+                        health.mark_private_update_for_test();
+                    }
+                }
+            );
+            result
+        } else {
+            client.apply_private_order_batch(epoch, &batch, |event| {
+                engine.borrow_mut().process(&event);
+                if invalidate_during_apply {
+                    health.mark_private_update_for_test();
+                }
+            })
+        };
         assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
         if invalidate_during_apply {
             assert!(applied.is_err());
