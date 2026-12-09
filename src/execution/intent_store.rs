@@ -492,10 +492,11 @@ impl IntentStore {
         Ok(result)
     }
 
-    /// Resolve an attributed opening order's private trades. All observed
-    /// economics must agree with the latest native cumulative quantity and
-    /// authoritative per-trade fees. No rate-based fee or synthetic fill.
-    /// Existing Core histories are the deduplication source, not a new OMS.
+    /// Resolve attributed private trades. All observed economics must agree
+    /// with the latest native cumulative quantity and authoritative fees.
+    /// An executed close is not a new command: prove the logical target,
+    /// never infer physical availability or refresh account evidence.
+    /// Core histories are the deduplication source, not a new OMS.
     pub(super) fn project_private_trades(
         &self, batch: &crate::ctp_api::PrivateBatch, observation: &InvestorRow<OrderSnapshot>,
         received: UnixNanos, cache: &Cache, fees: &[crate::config::CtpSettledTradeFee],
@@ -506,7 +507,7 @@ impl IntentStore {
             events::{OrderEventAny, OrderFilled},
             orders::Order, types::Currency,
         };
-        use rust_decimal::Decimal;
+        use rust_decimal::{Decimal, prelude::ToPrimitive};
         use super::reconciliation::{order_report, trade_report, virtual_recovery::same_fill};
 
         let row = observation.order();
@@ -526,8 +527,9 @@ impl IntentStore {
         }
         // The surrounding order_trade_progression and project_private_order
         // checks established the exact native identities and scope.
-        ensure!(row.offset == Some(crate::ctp_api::Offset::Open),
-            "CTP live close fills require a verified physical date-bucket allocation");
+        let offset = row.offset.context("Missing CTP private trade offset")?;
+        ensure!(matches!(offset, crate::ctp_api::Offset::Open | crate::ctp_api::Offset::CloseToday
+            | crate::ctp_api::Offset::CloseYesterday), "Unsupported CTP private trade offset");
         let key = (row.trading_day.clone(), row.local.front_id, row.local.session_id,
             row.local.order_ref.parse::<u64>()?);
         let client = *self.native_keys.get(&key).context("Unattributed CTP private trade")?;
@@ -595,7 +597,21 @@ impl IntentStore {
             // is overwritten or converted into a fabricated economic fill.
             return Ok(OrderProjection::AwaitingTrades);
         }
-        if fills.is_empty() || order.status() == OrderStatus::Submitted {
+        if fills.is_empty() {
+            // A duplicate terminal close can target an already closed
+            // position. Its exact applied history was checked above.
+            return Ok(order_projection);
+        }
+        if offset != crate::ctp_api::Offset::Open {
+            let mut intent = SubmitIntent::from_live_order(cache, client, self.scope.trader_id,
+                self.scope.client_id, self.scope.account_id, &[crate::common::enums::CtpExchange::Shfe])?;
+            // Check ALL unapplied fills before emitting the first one, not
+            // the original order quantity or already applied fills.
+            intent.quantity = (total - recorded).to_i32().context("Invalid CTP unapplied close quantity")?;
+            super::virtual_positions::verify_close_target(cache, &intent, self.scope.account_id,
+                self.scope.client_id)?;
+        }
+        if order.status() == OrderStatus::Submitted {
             return Ok(order_projection);
         }
         // The pinned Nautilus FSM preserves PendingCancel across partial
@@ -2516,23 +2532,30 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::exact_fee(true, false, false, false)]
-    #[case::missing_fee(false, false, false, false)]
-    #[case::conflicting_duplicate(true, true, false, false)]
-    #[case::full_fill_overtakes_cancel(true, false, true, false)]
-    #[case::partial_fill_before_cancel(true, false, true, true)]
+    #[case::exact_fee(true, false, false, false, 0, false)]
+    #[case::missing_fee(false, false, false, false, 0, false)]
+    #[case::conflicting_duplicate(true, true, false, false, 0, false)]
+    #[case::full_fill_overtakes_cancel(true, false, true, false, 0, false)]
+    #[case::partial_fill_before_cancel(true, false, true, true, 0, false)]
+    #[case::close_today_full(true, false, false, false, 1, false)]
+    #[case::close_yesterday_full(true, false, false, false, 1, true)]
+    #[case::close_fill_overtakes_cancel(true, false, true, false, 1, false)]
+    #[case::close_partial_before_cancel(true, false, true, true, 2, false)]
+    #[case::close_missing_fee(false, false, false, false, 1, false)]
+    #[case::close_wrong_target_side(true, false, false, false, -1, false)]
     #[tokio::test]
-    async fn mixed_private_open_fill_uses_actual_core_order_and_position(
+    async fn mixed_private_fill_uses_actual_core_order_and_position(
         #[case] has_fee: bool, #[case] conflict: bool,
         #[case] pending_cancel: bool, #[case] partial_cancel: bool,
+        #[case] seed_lots: i32, #[case] yesterday: bool,
     ) -> Result<()> {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
         use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
         use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
         use nautilus_live::runner::AsyncRunner;
-        use nautilus_model::{enums::{OmsType, OrderStatus},
-            events::{OrderEventAny, OrderPendingCancel, OrderSubmitted},
-            identifiers::Venue, orders::{Order, OrderAny}, types::Quantity};
+        use nautilus_model::{enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType},
+            events::{OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel, OrderSubmitted},
+            identifiers::{TradeId, Venue}, orders::{Order, OrderAny}, types::{Currency, Money, Price, Quantity}};
         use rust_decimal::Decimal;
         use crate::{common::enums::CtpExchange,
             config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig,
@@ -2544,8 +2567,15 @@ mod tests {
         let mut store = IntentStore::initialize(&directory, scope())?;
         let mut cmd = command();
         if partial_cancel { cmd.order_init.quantity = Quantity::from(2_u64); }
-        store.prepare(intent(), &prepare(&cmd)?)?;
-        drop(store);
+        let closing = seed_lots != 0;
+        let offset = if !closing { Offset::Open } else if yesterday { Offset::CloseYesterday }
+            else { Offset::CloseToday };
+        if closing {
+            cmd.order_init.order_side = OrderSide::Sell;
+            cmd.order_init.reduce_only = true;
+            cmd.order_init.tags = Some(vec![if yesterday { "ctp.offset=CLOSE_YESTERDAY".into() }
+                else { "ctp.offset=CLOSE_TODAY".into() }]);
+        }
         let fee = CtpSettledTradeFee {
             instrument_id: facts().instrument_id, trading_day: "20261201".into(),
             trade_id: "73".into(), order_system_id: "123".into(),
@@ -2564,14 +2594,7 @@ mod tests {
             settled_trade_fees: if has_fee { vec![fee] } else { vec![] }, settled_execution_history: None,
             intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory }),
         };
-        let mut initial = core_cache(scope().client_id, scope().account_id, false);
-        let submitted_event = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
-            cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
-        let original = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
-            OrderEventAny::Submitted(submitted_event)])?;
-        initial.add_order(original, None, Some(scope().client_id), false)?;
-        initial.build_index();
-        let cache = Rc::new(RefCell::new(initial));
+        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, false)));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let _portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
@@ -2580,6 +2603,45 @@ mod tests {
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
         let submitted = stub.submitted_order_ids();
         engine.borrow_mut().register_client(Box::new(stub))?;
+        if closing {
+            // Establish the original strategy position through actual Core
+            // events. No synthetic physical bucket or account freshness.
+            let mut seed = command();
+            seed.client_order_id = ClientOrderId::from("CTP-SEED-OPEN");
+            seed.order_init.client_order_id = seed.client_order_id;
+            seed.order_init.quantity = Quantity::from(seed_lots.unsigned_abs() as u64);
+            if seed_lots < 0 { seed.order_init.order_side = OrderSide::Sell; }
+            let side = seed.order_init.order_side;
+            let qty = seed.order_init.quantity;
+            let accepted_at: UnixNanos = 1.into();
+            let filled_at: UnixNanos = 2.into();
+            let venue = order_id(seed.instrument_id, "20261201", "122")?;
+            let seed_order = OrderAny::from_events(vec![
+                OrderEventAny::Initialized(seed.order_init),
+                OrderEventAny::Submitted(OrderSubmitted::new(seed.trader_id, seed.strategy_id,
+                    seed.instrument_id, seed.client_order_id, scope().account_id,
+                    UUID4::new(), 0.into(), 0.into()))])?;
+            cache.borrow_mut().add_order(seed_order, None, Some(scope().client_id), false)?;
+            engine.borrow_mut().process(&OrderEventAny::Accepted(OrderAccepted::new(
+                seed.trader_id, seed.strategy_id, seed.instrument_id, seed.client_order_id,
+                venue, scope().account_id, UUID4::new(), accepted_at, accepted_at, false)));
+            engine.borrow_mut().process(&OrderEventAny::Filled(OrderFilled::new(
+                seed.trader_id, seed.strategy_id, seed.instrument_id, seed.client_order_id,
+                venue, scope().account_id, TradeId::from("CTP-SEED-TRADE"), side,
+                OrderType::Limit, qty, Price::from("3100"), Currency::CNY(),
+                LiquiditySide::NoLiquiditySide, UUID4::new(), filled_at, filled_at, false,
+                None, Some(Money::zero(Currency::CNY())), None)));
+            cmd.position_id = Some(*cache.borrow().position_id(&seed.client_order_id)
+                .context("Missing seed Core position")?);
+        }
+        store.prepare(intent(), &prepare(&cmd)?)?;
+        drop(store);
+        let target = cmd.position_id;
+        let submitted_event = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+            cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+        let original = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
+            OrderEventAny::Submitted(submitted_event)])?;
+        cache.borrow_mut().add_order(original, target, Some(scope().client_id), false)?;
         let runner = AsyncRunner::new();
         runner.bind_senders();
         let mut channels = runner.take_channels();
@@ -2594,13 +2656,16 @@ mod tests {
         native.order_status = if partial_cancel { b'5' as i8 } else { b'0' as i8 };
         native.quantity = if partial_cancel { 2 } else { 1 };
         native.traded = 1;
+        native.side = Some(if closing { CtpOrderSide::Sell } else { CtpOrderSide::Buy });
+        native.offset = Some(offset);
         native.remaining = if partial_cancel { 1 } else { 0 };
         if partial_cancel { native.cancel_time = "09:01:00".into(); }
         let order = InvestorRow::order_for_test(native, "0000", "investor", "funds", "   123");
         let trade = |price| InvestorRow::trade_for_test(TradeSnapshot {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
-            trade_id: "73".into(), order_ref: intent().local.order_ref, side: Some(CtpOrderSide::Buy),
-            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(price),
+            trade_id: "73".into(), order_ref: intent().local.order_ref,
+            side: Some(if closing { CtpOrderSide::Sell } else { CtpOrderSide::Buy }),
+            offset: Some(offset), speculative: true, quantity: 1, price: Some(price),
             date: "20261201".into(), time: "09:00:01".into(), trading_day: "20261201".into(),
         }, "0000", "investor");
         let batch = PrivateBatch::for_order_trades_test(health.clone(), vec![(now, order)],
@@ -2608,9 +2673,9 @@ mod tests {
                 (now, trade(Decimal::from(if conflict { 3099 } else { 3100 })))]);
         let status = || cache.borrow().order(&intent().client_order_id).unwrap().status();
         assert_eq!(status(), OrderStatus::Submitted);
-        if conflict || !has_fee {
+        if conflict || !has_fee || seed_lots < 0 {
             let result = client.enqueue_private_order_batch(1, &batch).await;
-            if conflict {
+            if conflict || seed_lots < 0 {
                 assert!(result.is_err());
             } else {
                 assert_eq!(result?, PrivateOrderOutcome::AwaitingFees);
@@ -2647,9 +2712,16 @@ mod tests {
             let order = cache.order(&intent().client_order_id).unwrap();
             assert_eq!(order.filled_qty().as_decimal(), Decimal::ONE);
             let position = cache.position(cache.position_id(&intent().client_order_id).unwrap()).unwrap();
-            assert_eq!(position.quantity.as_decimal(), Decimal::ONE);
-            assert_eq!(position.events.len(), 1);
-            assert_eq!(position.events[0].commission.unwrap().as_decimal(), Decimal::new(318, 2));
+            if closing {
+                assert_eq!(Some(position.id), target);
+                assert_eq!(position.quantity.as_decimal(), Decimal::from(seed_lots - 1));
+                assert_eq!(position.events.len(), 2);
+                assert_eq!(position.is_closed(), seed_lots == 1);
+            } else {
+                assert_eq!(position.quantity.as_decimal(), Decimal::ONE);
+                assert_eq!(position.events.len(), 1);
+            }
+            assert_eq!(position.events.last().unwrap().commission.unwrap().as_decimal(), Decimal::new(318, 2));
         }
         assert!(submitted.borrow().is_empty());
         assert!(!client.has_current_account_evidence());

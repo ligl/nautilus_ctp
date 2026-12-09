@@ -572,3 +572,9 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 复核现有 reconciliation/inventory.rs 的 InventoryJournal、verify_close_reservations、position_reports、position_detail::verify，及 virtual_recovery::verify_core。已有查询切面可按明确今昨桶重放物理成交、检查活动平仓的原生数量和方向冻结；不能将 LongFrozen/ShortFrozen 直接当精确桶冻结或可交易额度。Core 策略仓位不等同于物理开仓明细归属。发现逻辑仓位检查原先只累计尚未应用的平仓成交，不包含活动平仓剩余委托。账户物理库存足够时，多个委托仍可能超占同一个策略仓位。
 
 本切片在既有完整归属同日恢复 proof 中按 PositionId 累计未应用的 native fills + 已验证活动委托 leaves，已经应用的 fills 不重复扣减，终态取消不再占用 leaves，全部成交不再占用 leaves。报告应用前和应用后均校验，复用 verify_close_target；不维护第二套订单/仓位状态，不推导新订单准入。扩展真实 Core 两策略仓位 fixture：A 持有 1 手、B 持有 1 手，两笔各 1 手平今委托都指定 A，物理库存与冻结充足但必须拒绝；A 持有 2 手的边界正例必须接受恢复报告。现有已成交与部分/完整策略平仓用例保留。未在当前环境编译运行；下一轮集中验证前继续审查实时 close、权威费用、取消竞态及跨日证据；不开放真实发送，不改变 Data/Core/依赖。
+
+### 16.1 实时已发生的平仓事实与准入分离（2026-12-09）
+
+重新审视 project_private_trades 的 Open-only 限制：交易所已执行的明确 offset 成交是经济事实，不是下一次报单前的物理库存可用性证明。要求此前查询 snapshot 在私有回报后依然 current 才允许消费会造成因果循环。受控 host consumer 复用同一个 trade_report（SHFE、投机、限价、明确 CloseToday/CloseYesterday、精确原始 order identity、权威 fee、累计量及 Core 历史）；仅对所有本批尚未应用的平仓成交总量调用 verify_close_target，验证目标、方向、归属、数量，全部通过才开始事件投影。已应用的重复成交仍按实际历史验证；全平后目标已关闭不妨碍精确重复回放退休。逻辑冲突保留事实、不 dispatch、不反手、不改归属；原有 application receipt、uncertainty fence、Core/Worker ack 与账户 freshness 保持。没有新增 physical inventory projection 或授权逻辑。
+
+扩展实际 Core AsyncRunner/Engine/Portfolio 的混合私有回报测试，先经真实 Core opening events 建立策略仓位，覆盖平今/平昨全平、平仓成交超越 pending cancel、部分平仓后撤单、缺 fee、目标反向拒绝及重复终态。平昨用例只证明明确 native offset 的消费/逻辑仓位映射，不证明实际历史跨日库存；物理库存仍需独立完整查询/历史证据及后续 admission。尚未编译运行；保留真实发送、自动 host integration、真实费用来源及跨日恢复门禁。此前 6603ac4 的恢复逻辑累计约束也尚未取得本地编译证据。
