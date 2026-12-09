@@ -290,3 +290,46 @@ QueryGuard 当前未成功完成即 invalidate 整个代次。新方案分开：
 源码依据（本轮代码仍与旧基线一致）：[TraderSession](../src/ctp_api/trader.rs#L717-L930)、[queries](../src/ctp_api/trader.rs#L951-L1180)、[TraderEvents / QueryPacing](../src/ctp_api/trader/query.rs#L231-L388)、[SPI callbacks](../src/ctp_api/trader/callback.rs)、[native commands](../src/ctp_api/trader/commands.rs#L721-L807)、[OrderRefAllocator](../src/ctp_api/trader/order_ref.rs)、[protocol](../src/ctp_api/protocol.rs)、[callback queue](../src/ctp_api/callback.rs)、[native resource lifetime](../src/ctp_api/native.rs)、[TraderWorker](../src/execution/session.rs)。证据：[TTS query retry](validation/results/tts-native-query-retry.md)、[query race](validation/results/tts-query-race.md)、[binding](ctp-binding-selection.md)。上游：[ExecutionReport emitter](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/emitter.rs#L623-L644)、[Betfair reconnect recovery](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/betfair/src/execution.rs#L3919-L3955)。
 
 下一步：R0 标准命令与事件映射，逐项审核 CTP OrderStatus / OrderSubmitStatus、OnRsp/OnErrRtn、OnRtnTrade 与 Core Submitted/Accepted/Rejected/Filled/Canceled/CancelRejected 的映射，特别是先成交后委托、部分成交后撤单、非终态回报、重复回报和未知发送。继续保留手续费未裁定门禁。本轮仅文档与静态研究，无编译、无新柜台测试、无生产代码修改。
+
+
+## 15. R0 研究续记：标准命令与事件映射（2026-12-10）
+
+### 15.1 标准命令与原生发送
+
+首期仍限 SHFE 普通投机单腿期货 limit Day + explicit Open/CloseToday/CloseYesterday、cancel、标准粒度查询；不开放生产命令。SubmitOrderList、batch cancel、cancel all 后续复用标准逐笔命令，ModifyOrder 未验证不支持，不将撤单重报冒充修改。保留 commands.rs::insert_request/cancel_request 的字段长度、Decimal/double 保真、身份/作用域、Direction/Offset/Hedge/Limit/GFD 等原生校验；上层读取 Core Order，使用已确认的 PositionId 及持久化 ctp.offset tag 候选。现有 intent.rs 禁止 list/algo/普通 Close 等是旧受限 profile；按阶段拓展，不误认为目前已有支持。
+
+ExecutionEngine::handle_submit_order 在调用 client.submit_order 后，Err 会 Denied，Ok 才 mark_orders_dispatched。故只有确认尚未接管且未发送、无不确定副作用的失败才可用同步 Err；接管成功后由标准事件表达逐笔明确失败或未决，不能因 SDK/队列后续错误返回 Err 否决可能真实存在的订单。Submitted 是已开始对外提交的本地事件，不是受理；在身份登记与发送边界定义事件顺序，确保 reentrant callback 不早于本地提交事件被消费。异步接管但确定未发且尚未 Submitted 用 Denied；已 Submitted 后确认报单失败用 Rejected，具体边界经 fixture 验证。保持原生返回码，不将负值一概认定安全重发；查询流控 retry 不用于交易命令。
+
+CancelOrder：使用原始本地身份或交易所系统号（原始 padding 保留），关联 Core command_id/causation_id 与原生 request_id/action_ref。当前 cancel_request 仅支持当前交易日，允许原会话 ID，不代表所有跨日撤单已支持。Core/Strategy 管理 PendingCancel，Adapter 不重复构造；本地拒绝发送用 CancelDenied，已送柜台的明确拒绝用 CancelRejected，成功的 action 响应不是 Canceled。撤单超时保持未知，由标准 query；只在已确认失效或终态时解除相关未完成保留，且考虑未交付成交。终态已确认后的迟到 action error 不应把订单重新打开或制造虚假拒绝事件。
+
+### 15.2 原生状态投影
+
+OrderStatus 描述委托状态；OrderSubmitStatus 描述报/撤/改请求提交状态；二者不是一一对应。当前 snapshot.rs::order_state 仅识别 NoTradeQueueing/Accepted、PartTradedQueueing/Accepted、AllTraded/Accepted、Canceled/Accepted，以及实测 SHFE SimNow AllTraded/InsertSubmitted 的例外。旧 CommandOutcome 还识别 Canceled + InsertRejected + 无 system_id + traded=0。现有状态分类不是完整 CTP 状态机。
+
+候选事件契约：
+- Unknown、InsertSubmitted、CancelSubmitted 等仅表示相应原生事实；不凭单一状态码推断受理、拒绝或撤销。
+- NoTradeQueueing / PartTradedQueueing 且确切关联、有效 VenueOrderId、已受理证据：尚未发布 Accepted 时发布一次；成交只由真实 trade 生成。
+- AllTraded：累计成交量用于发现缺失 trade，不以差量合成 Filled；实际成交齐全后由 Core 达到 Filled。SimNow 例外保留证据，不扩展为所有 InsertSubmitted 即受理。
+- Canceled + InsertRejected（明确初始报单拒绝、无成交冲突）：Rejected，不是 Canceled。已受理订单的 Canceled 则表达真实剩余撤销；累计 traded 大于已知成交时，记录缺口，通过标准 FillReport/QueryOrder 收敛；不可释放仍不明的实际库存或虚构成交。
+- PartTradedNotQueueing / NoTradeNotQueueing / NotTouched / Touched 及其他组合：初期不贸然映射；按订单类型、TIF、真实样本确定终态/触发语义，未支持明确报告。原生非排队不等于明确拒绝或撤销。
+- InsertRejected、CancelRejected、ModifyRejected 分属不同请求；通过已关联的 OnRsp/OnErrRtn 错误或明确状态证据处理，不能将撤单拒绝转换成 OrderRejected。成功 OnRsp 不等于交易所受理或撤销。匹配 request_id/原生目标、回调 source、错误及终止属性；缺字段/冲突为未决或协议异常，而非终态。现有 snapshot 未保存完整 StatusMsg 等诊断字段，需补充必要原始事实，不依赖文本判定状态。
+
+### 15.3 Core 已支持的真实竞态
+
+锁定 Core OrderStatus::transition 与 OrderCore::filled 已允许 Submitted→Filled、PendingCancel→Filled、Canceled→Filled；partial fill 在 PendingCancel 时保持 PendingCancel 并更新 previous_status，在 Canceled 时保留 Canceled（若全部成交则 Filled）。CancelRejected 使用 causation_id 恢复正确先前状态。OrderAccepted 设置 venue/account/time；重复 Accepted 不应重复发送，尤其 PendingCancel + Accepted 可能改变状态。不能自行复制 Core 生命周期。
+
+正常 fill 路径：验证 account/instrument/side/quantity/price/offset、原生订单/成交身份及费用证据，使用标准 OrderFilled（开仓 PositionId 由 Core 关联或生成，平仓关联指定目标）；TradeId 需按原生有效作用域稳定映射，重复同一成交不重复经济影响，冲突记录异常。Native order cumulative VolumeTraded 不是逐笔 trade、不可凭累计量生成 fill。时间使用真实 TradeDate/TradeTime 与日历语义（夜盘自然日与交易日不同），接收时间与 ts_init 不混同；精度不足保留实际分辨率。
+
+Trade-first：若真实成交已经足以唯一确认本地订单/原生 venue identity，允许基于其受理事实补发尚缺 Accepted（或验证 Core Submitted→Filled 的标准直接路径）；不要求等待全账户查询或 OnRtnOrder。必须验证标准事件顺序、Cache 路由、费用与持仓归属。若 Trade 的 OrderRef 无 FrontID/SessionID 且无法唯一归属，不按 OrderRef 猜策略；以短期未关联事实等待身份回报或标准 targeted queries，不能直接发送成外部订单而错误夺走原归属。原生层不构造策略 PositionId。FillReport 也是标准路径，但其未知订单可能被 Core materialize external order，故已知本地未决身份不可误报为无主外部成交。
+
+部分成交后撤销：真实 Trade 2 of 5 + Canceled 剩余3，Core Position 仅变化2；若先收到 Canceled 再收到真实 Trade 2，Core 仍保持 Canceled 并更新真实成交。此能力不意味着所有晚到场景均可不加区分，特别是 native inventory 不能按未核对的累计量解除保留。重复/乱序非终态快照不得覆盖终态。成交与撤单拒绝独立；取消错误不否定先前实际成交。采用按订单必要的事件投影、稳定身份及短期关联事实，不建设第二套 order state machine/PrivateBatch/Core ACK。
+
+费用维持未裁定：OrderFilled commission Optional，FillReport commission required Money；本轮不决定 None 首发、零、估算或补偿。正常事件路径使用已知费用 fixture 验证，实际生产门禁仍关闭。
+
+### 15.4 验收与下一步
+
+验收：普通开仓/显式两种平仓、预检未发、SDK 立即拒绝/未知、callback 重入、真实受理、首个 trade 先到、重复 accepted/trade、状态累计超前、部分成交→撤单及相反到达顺序、撤单拒绝并发成交、已 Filled 后迟到 action error、断线未知提交、外部订单与未关联 trade；每项通过真正标准 ExecutionClient + LiveNode 入口，验证 Core Order/Position/TradeId 与原生事实，不能凭静态状态表宣布成功。暂不扩大费用/市场/订单类型政策。
+
+源码：[native snapshot](../src/ctp_api/trader/snapshot.rs#L285-L520)、[native command wire/echo](../src/ctp_api/trader/commands.rs)、[old submit intent](../src/execution/intent.rs)。上游锁定版 [OrderStatus transition](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/mod.rs#L207-L289)、[OrderCore::filled](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/mod.rs#L1519-L1569)、[ExecutionEngine submit](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L2507-L2608)、[reconcile_fill_report](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L1558-L1638)、[emitter](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/emitter.rs)。
+
+下一步：R0 今昨仓的最小增量维护，研究以 native Position snapshot + OnRtnTrade + 活动订单/未反映请求推导实际可平量，区分真实持仓与保留、查询与回报重叠、部分成交、外部委托、跨日；优先复用已有证据，不重建 VirtualPositions/InventoryJournal 全历史。之后研究标准报告、持久化、账户映射及最终统一编码规范。本轮仅静态源码审查与文档更新，无编译、无新柜台实验、无生产代码变更。
