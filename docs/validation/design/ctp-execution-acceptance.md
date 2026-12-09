@@ -735,3 +735,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.36 Observation 只读边界最终复审（2026-12-09）
 
 移除 ObservationCoverage 与内部 ExecutionCoverage 重复持有的 cut，唯一 immutable 版本见证；构造拒绝已有其他 cut 的 coverage。只读 view 还显式拒绝 bind_from_coverage/persist_archive_bindings（保留纯 verify_binding/verified_orders_with_history 给经济解释），normalized 组合测试确认不会写入新 binding。查询的 scope 验证发生在 SDK collector，当前订单/成交比较是领域快照精确相等，private group 是原始 retained Arc/receipt/attempt 精确相等；不宣称比较未投影 SDK 字段、query OrderSysID 原始 padding 或真实远端原子性。已累计五个代码提交，尚需双 ABI 集中回归；实时 normalized terminal 的 Core publication 与 command attempt/ACK 仍未实现，活动委托冻结及自动日终仍待证据，手续费领域策略按用户要求保持 §16.33，不自行裁定。Batch 3 未关闭。
+
+### 16.37 Observation Cut 累计回归通过（2026-12-09）
+
+用户报告 git pull 1e606f8→fd51c9b 后执行双 ABI run-execution-account-validation.sh，证据目录 target/validation/execution-account.eBOGEa，全部29/29 EXIT_0（verifier、双侧各14命令），登记 fd51c9b 为最近集中通过代码基线。覆盖 §16.34–16.36 已纳入验证矩阵的 Observation/Admission 独立边界、retained group 与 query 一致性、并发失效、只读经济验证、禁止持久绑定及发送、ACK 后重新取得 admission cut，以及 normalized terminal 的受控经济解释。依据用户终端输出登记，未独立核对完整子场景日志、environment.txt、SHA256SUMS；不宣称真实远端原子性或实时 alias application 已通过。下一切片优先审查 normalized terminal 从只读经济证明到精确 command attempt retirement、真实 Core publication/application 核验及 private group ACK 的安全转换；不得提前 ACK 或将 observation view 直接提升为 admission。活动委托及实时冻结、自动日终最终性、生产事件消费仍待验；未知手续费策略严格保持原值，未经用户裁定不改为估算、None 首发或补偿。Batch 3 未关闭，真实交易发送门禁保持关闭。
