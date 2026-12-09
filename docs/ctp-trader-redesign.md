@@ -1,0 +1,212 @@
+# CTP Trader 重构设计：基于 Nautilus 的最小适配
+
+日期：2026-12-09  
+状态：架构方向已确认；详细接口与兼容性验证待完成；暂停旧 Trader 增量开发。  
+代码基线：`fd51c9b15809d0cc64513f884aa39a9876975745`；验收记录提交 `0a9155944ac35eda114515114d7d62a9c7a24f35`。  
+Nautilus 锁定版本：`4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。
+
+本文汇总 2026-12-09 Trader（Execution / Reconciliation）重新审查及后续讨论，作为接续研究入口。本文中已确认的 Trader 架构原则优先于旧 Trader 设计中与之冲突的目标；不修改历史验证记录，不宣称新设计已实现或验收。Data、Calendar、Instrument Provider 的现有研发基线不在本次重构范围内；如需跨模块修改，先说明必要性。不得修改 Nautilus Core 或 ctp2rs，不开放未经验证的生产交易。
+
+## 1. 已确认的架构原则
+
+- Nautilus 是交易系统主体，CTP 是领域适配层。默认采用官方 Adapter 的通用机制，只有明确领域证据证明存在缺口时才增加最小扩展。
+- 以 Interactive Brokers（IB）为主要架构参考：一个接入主体、一个真实资金账户对应一个执行客户端；多个交易所只是合约的市场归属和规则属性，不是独立的资金、连接、执行或对账主体。
+- Account、Order、Position、Portfolio、RiskEngine、ExecutionEngine、Cache、ExecutionManager 均使用 Nautilus 标准模型；禁止建设第二套通用 OMS、账户账本、策略持仓账本或 Reconciliation Engine。
+- Reconciliation **必须**基于 Nautilus 提供的接口、报告模型、任务调度和状态收敛机制设计；Adapter 只负责原生查询、身份关联、语义转换及必要的事实覆盖验证。明确缺口并验证，不因特殊场景自行重建对账系统。
+- CTP 主要特殊性为交易日历、交易时段、开平仓及今昨仓。原生订单 ID、异步回报、未知提交、断线重连等是一般适配问题，不作为特殊执行架构的理由。
+- 正常事件处理与异常恢复分离。真实回报不应普遍等待全账户一致性证明；命令准入只检查与命令相关的必要能力、原生规则及风险事实。查询完成、消息入队、Core 收敛、持久化与交易就绪不能混同。
+- 优先 Rust、单一事实来源、清晰所有权、简单类型和明确错误语义；不使用任意 sleep 等待业务响应（协议流控、超时和重连退避按真实用途设计）。
+- 手续费策略未裁定，不擅自使用零、估算、未知首发或事后补偿；不因手续费问题改变整个 Trader 架构。
+
+## 2. 当前代码为何需要重新设计
+
+在代码基线，`CtpExecutionClient` 支持连接、有限账户投影和受限 mass status；标准 submit/cancel/modify/list 等命令仍拒绝执行，粒度化订单、成交、持仓报告和运行期账户查询未实现。近期的 fixture_submit_close、FixtureObserve、FixtureRefresh 等是受控测试路径，不等同生产调用链。
+
+旧方案过度集中于证明、归档、身份恢复与完整经济状态，容易使正常成交、账户、库存及异常恢复耦合。过去的实验和测试是有价值的证据，而不是继续沿用旧架构的理由。最新用户报告为 29/29 命令 EXIT_0，见 [执行验收记录](validation/design/ctp-execution-acceptance.md)；不是生产可用声明。
+
+## 3. 目标职责与数据流
+
+```text
+Strategy / RiskEngine / ExecutionEngine / ExecutionManager / Portfolio / Cache
+                       | standard Command / Event / Report
+                 CtpExecutionClient
+                 |               |
+              Execution      Reconciliation
+           command/event     query/report
+                 |               |
+    native identity / offset / position buckets / account mapping
+                       |
+                 TraderSession
+         session / requests / callbacks / query pacing
+                       |
+                 ctp2rs / CTP or OpenCTP
+```
+
+TraderSession 是原生协议层：连接、认证、登录、结算确认（必要时）、原生报撤单、查询和响应收集、请求关联、流控、回调、SDK 资源释放。不得依赖 StrategyId、PositionId、Core Cache、Portfolio 或 Core 应用证明。允许协议层维护必要的会话代次、请求关联、回报连续性和资源状态。
+
+CtpExecutionClient：遵循标准 ExecutionClient；读取 Core 订单及账户信息，转换命令和事件，处理 CTP 的最小必要领域差异。Reconciliation 子模块只负责查询和报告投影，不调度第二套恢复生命周期，不直接写 Core Order/Position/Account。
+
+候选文件划分（不要求为抽象而建文件）：
+`ctp_api/trader.rs`（及必要子模块）、`execution.rs`、`execution/commands.rs`、`execution/events.rs`、`execution/identity.rs`、`execution/positions.rs`、`execution/reconciliation.rs`。既有模块有正确语义的部分可以复用。
+
+## 4. Account、Exchange 与 OMS
+
+Account 使用 Nautilus 标准 Account；柜台为资金事实来源。AccountId issuer 表示 provider，InstrumentId.venue 保留真实交易所，按实际能力实现 handles_order_venue。不能按 Exchange 复制资金账户，也不能因仅支持部分市场而忽略账户其他真实风险敞口。
+
+IB 的 handles_order_venue 与 AccountId 查询证明上游支持 provider 与 instrument venue 分离。Exchange 用于合约身份、市场规则、交易时段、原生 ExchangeID 和订单/成交 ID 作用域；不建立独立 Exchange 管理子系统。
+
+默认 OMS 为 Hedging（候选设计裁定，尚需集成验证）；尊重 Nautilus 策略级 OMS override 与实际支持范围。Netting 的默认逻辑 PositionId 由 Instrument + Strategy 生成，Hedging 允许独立 PositionId；均由 Core 管理。原生双向持仓与策略 OMS 不是同一概念。Netting 策略不能将原生反向开仓造成的双向敞口误认为平仓或反手。多策略、多账户及 PositionId 作用域须验证。
+
+CTP 的账户方向库存与 Core 策略 Position 是两个视角，而非两套策略持仓。不要引入 VirtualPosition 对象。对相同账户与合约的多空数量分别核对，不能仅比较净数量。今昨仓转换不应关闭并重新创建 Core Position。
+
+账户资金字段映射仍需验证：现有 balance - position_profit / available / locked 公式仅为候选，不代表所有保证金、浮盈与资金口径均已验证。保留权威柜台事实，避免重复实现 Portfolio/RiskEngine。
+
+## 5. 原生订单身份与持久化
+
+IB 可以直接在 order_ref 中携带 ClientOrderId。CTP OrderRef 受字段长度及原生编号规则约束，当前实现使用数字引用，不能直接保存通用 ClientOrderId。
+
+最小关联候选：
+- 账户/环境作用域内 ClientOrderId ↔ (TradingDay, FrontID, SessionID, OrderRef)。
+- 交易所受理后关联稳定 VenueOrderId；如撤单需要原始 OrderSysID（含原始填充），保留该字段。
+- Offset 优先利用 Core 可持久化的订单属性（现有 ctp.offset tag 是候选）；不重复保存完整 Order、Strategy、Position 或历史经济账本。
+
+Nautilus CacheDatabaseAdapter 已提供账户、订单、持仓、Order-Position、Order-Client 索引加载与持久化。优先使用 Core 自身持久化及通用 Cache 键值接口保存不可重建的 CTP 身份（需验证写入确认、重启加载、作用域与崩溃窗口）。若标准接口不能保证报单前必要持久化，则只实现最小身份记录，而非旧 IntentStore 全部职责。
+
+未知提交不能因超时盲目重发；确定未发、明确拒绝、已受理、未知结果分别处理。Core 内存已应用不等于数据库已可靠落盘；需实际后端及崩溃实验。
+
+## 6. 今昨仓：参考 WH6、博易大师及量化软件
+
+### 6.1 使用语义
+
+文华 WH6、博易大师提供普通平仓、指定平今/平昨及平仓优先级（具体功能随市场/下单模式而异）。普通平仓可以依据优先顺序选择可用库存；显式指定不应擅自改用另一桶。博易大师的持仓列表区分数量、可用数量与适用市场的今昨属性。快期有费用优先方式；vn.py OffsetConverter 与 TqSdk offset_priority 提供上层转换/执行辅助参考。
+
+公开资料仅支持操作语义，不证明这些软件内部缓存、冻结或拆单的具体实现：
+- [WH6 三键下单](https://www.wenhua.com.cn/new_guide/Wh6/sanjianxiadan.html)
+- [博易大师三键下单](https://www.pobo.net.cn/helponline7/byds/help_10-2.html)
+- [博易大师持仓信息栏](https://www.pobo.net.cn/helponline7/byds/help_14-1.html)
+- 后续若研究 vn.py、TqSdk、快期实现，重新定位版本化源码或官方文档。
+
+区分三种概念：
+1. Position Bucket：真实账户持仓的今/昨数量属性。
+2. Close Priority：平仓分配策略（TodayFirst、YesterdayFirst、显式指定）。
+3. Offset：一笔具体原生委托的开平性质（Open、Close、CloseToday、CloseYesterday）。
+
+### 6.2 市场规则
+
+SHFE/INE 普通单腿期货是客户端需要主动选择平今/平昨的主要市场；DCE/CZCE/CFFEX/GFEX 普通平仓原则上使用 Close，由市场/柜台规则处理。具体 SDK 请求码、回报标准化（包括 Close 与 CloseYesterday）、实际库存扣减和手续费口径需按交易所、品种、柜台证据验证，不可用一套 FIFO 或费率规则推断所有市场。当前代码验收主要限 SHFE，不等于其他市场已经支持。
+
+### 6.3 最小数量模型
+
+候选按 (InstrumentId, PositionSide) 记录 today/yesterday（单账户、普通投机单腿期货范围）；暂不决定是否必须长期维护独立对象。优先利用原生查询、真实成交、Core 已有订单与成交事实。真实多仓 = 今多 + 昨多，真实空仓 = 今空 + 昨空。套保、投资单元等额外维度不得误并入普通范围。
+
+原生开仓增加当前交易日桶；显式平今/平昨扣减相应桶；普通 Close 按已验证市场规则处理。交易日转换以 Trader 交易日与真实持仓事实确认，不按自然日零点假定结算；Calendar 是计划规则，不是结算完成证明。
+
+可用量 = 对应桶实际持仓 - 有效平仓保留量。保留量包括活动平仓单及尚未被柜台反映的未决请求，避免重复扣减；不得直接将 LongFrozen/ShortFrozen 当成平仓冻结。原生样本表明开仓单也可贡献该字段。外部单亦须纳入实际库存判断。
+
+同时满足逻辑 Position 可平数量与原生对应桶可平数量。逻辑 Position 默认由 Core 维护，不预设策略独占原生开仓批次；若批次归属影响费用、结算或业务核算，需独立验证。避免复制 Position、PnL、均价及历史。既有研究 [simnow-multi-reserve](validation/results/simnow-multi-reserve.md) 可作为反例来源。
+
+### 6.4 普通平仓和自动分配候选
+
+对于 SHFE/INE，假定对应桶可用量已经正确确定：
+- 平今优先：today_qty = min(request_qty, available_today)，yesterday_qty = request_qty - today_qty。
+- 平昨优先：反向分配。
+- 显式平今/平昨仅允许对应桶；数量不足拒绝计划，不自动转换。
+- 总量不足不偷偷部分提交；费用优先、自动反手、自动锁仓暂不纳入基础设计。
+
+例如今仓 5 手、有效冻结 2 手；昨仓 3 手、有效冻结 1 手。请求平 4 手，平今优先得到平今 3 + 平昨 1，平昨优先得到平昨 2 + 平今 2。
+
+**重要：分配计划不是发送授权。** 若需要两笔原生订单，不允许 Adapter 将普通 Nautilus Order 隐蔽拆成两笔 CTP Order 后自行维护聚合生命周期。优先研究 Nautilus 原生 OrderList / ExecutionAlgorithm / spawn 子订单机制，或在提交前由策略/Capitus/交易 UI 构造独立标准订单。具体接口、分配状态、共享 PositionId、部分拒绝/成交、撤单、保留量竞争、重启恢复及配置归属尚待验证。未批准新的自动拆单生产政策；默认优先级亦尚未裁定。
+
+Offset Resolution 可以是纯计算函数，不预设 Actor、服务或复杂状态机；层次上应在原生请求发送之前，不进入 TraderSession。
+
+## 7. 标准 Execution 与 Reconciliation
+
+正常报单：Strategy → RiskEngine → ExecutionEngine → CtpExecutionClient → 原生身份登记 → ReqOrderInsert。按真实事实发布 Submitted、Accepted、Rejected、Filled、Canceled、CancelRejected 等。SDK 调用成功不是交易所受理；撤单等待不应隐藏独立的真实成交。未知提交保留未决，不重发。使用 Core 标准事件队列，不绕过 Core 状态所有权。
+
+标准报告映射：
+
+| Nautilus | CTP |
+| --- | --- |
+| generate_order_status_report / reports | ReqQryOrder |
+| generate_fill_reports | ReqQryTrade |
+| generate_position_status_reports | ReqQryInvestorPosition；必要时 PositionDetail |
+| query_account / AccountState | ReqQryTradingAccount |
+| generate_mass_status | 上述标准报告组合及真实历史覆盖 |
+| register_external_order | 关联 Core 已识别外部订单的原生身份 |
+
+优先利用默认 mass status 组合；如查询流控、历史作用域需要覆盖，则只做组合和覆盖声明。参考 IB 对有限历史的 report_window 处理；报告覆盖标记不等于证明恢复成功。查询失败或缺失不得伪装为空结果。
+
+使用 ExecutionReportTask<T> 等上游标准任务接口，将 worker-safe 查询与 Core-thread 必要关联分离。启动由 LiveNode 调用 generate_mass_status，再由 ExecutionManager 收敛状态；运行期利用 targeted order queries、fill queries、position checks、activity revision、coverage、retry、grace window 等标准机制。
+
+保留 requires_authoritative_fills、retain_unresolved_submissions 等有明确适用性的上游 hooks；前者不能自动禁止所有 position-only synthetic corrections。对于无法从真实历史恢复的场景，禁止用虚构成交或策略归属掩盖缺失；具体配置及公开机制需验证。正常成交不得普遍依赖全账户 MassStatus、ObservationCut、Core application proof；协议查询必要完整性与原生未反映风险仍需正确处理。
+
+## 8. 未解决的兼容性问题
+
+1. 聚合持仓：CTP 账户多空方向数量没有 Core 策略 PositionId。锁定 Core 运行期支持部分聚合比较，启动 Hedging report 有不同分支。通过最小真实 LiveNode 实验验证单/多策略 Netting、Hedging、多空同时持有、已有 Cache 缺失少量成交、空 Cache 有限历史、外部单。不虚构 venue_position_id，不建设 VirtualRecovery 作为默认路径；若公开接口不能正确表达则明确限制。
+2. 手续费：原生 Trade 无逐笔费用字段；费率、累计账户金额、结算明细的权威性及时间不同。已观察逐笔/累计取整差异，部分柜台结算可按成交号配对，实时权威费用仍未证明。OrderFilled commission 可选但重复相同 TradeId 不能补费；FillReport commission 必须 Money。保留既有严格门禁，不擅自选择估算、None 首发、填零或补偿。见 [fee-source](validation/results/ctp-fee-sources.md)、[fee-first-publication](validation/results/fee-first-publication.md)。
+3. 持久身份：Cache 通用写入是否满足报单前崩溃恢复，需验证具体后端；不能只凭 add() 成功判断可靠落盘。
+4. 原生交易日转换、私有流重传范围、活动单及冻结、账户余额/保证金语义需要真实样本与标准 Core 消费验证。
+5. 多订单平仓的 Nautilus 标准机制是下一阶段重点（见第 11 节）。
+
+## 9. 现有实现的处理方向
+
+| 机制 | 目标裁定 |
+| --- | --- |
+| TraderSession / Callback / QueryGuard / QueryPacing | 保留正确原生协议功能，清除上层业务耦合 |
+| IntentStore | 缩减到最小不可重建原生身份；优先 Core 持久化 |
+| Inventory | 仅保留必要今昨数量及真实可平约束；不另建策略持仓账本 |
+| VirtualPositions / VirtualRecovery | 不引入独立对象或恢复引擎；必要兼容核对局部解决 |
+| RecoveryBaseline / ObservationCut / AdmissionCut | 不保留为普遍执行架构；保留必要原生查询一致性与命令安全约束 |
+| PrivateBatch / ACK / OrderApplication | 不作为通用成交处理契约；保留可靠回报交付及必要故障恢复 |
+| SettledHistory / FeeRecords | 不继续扩展；先研究 Core 持久化和真实手续费能力 |
+| AccountProjection / RateFacts | 保留正确事实转换，验证标准模型经济语义 |
+| Reconciliation | 改为 Nautilus 标准接口及报告生成 |
+| Fixture / 实验 | 保留证据和有价值的测试；新增实际生产调用链接入测试 |
+
+以上是架构重构裁定，不是立即删除代码的指令。先验证替代路径，避免丢失已证实的领域不变量。
+
+## 10. 实施与验收路线
+
+暂停旧 E1–E5 / Batch 3 的增量扩展，保留历史验收记录。
+- R0：完成从零设计与上游接口验证，明确生产路径和最小职责。
+- R1：通过标准 ExecutionClient 完成最小报单、成交、撤单闭环；候选先限定 SHFE 普通投机单腿期货限价 Day、明确开平。费用等未决问题使用受控已知事实测试，不开放真实生产命令。
+- R2：今昨仓、实际可平数量、身份关联、账户及市场规则；根据证据拓展支持。
+- R3：实现标准粒度报告与 MassStatus，使用真实 LiveNode/ExecutionManager 验证。
+- R4：未知提交、断线期间新增成交、跨交易日、进程崩溃和标准恢复。
+- R5：双 ABI、授权仿真柜台、完整调用链、故障注入、压力/长期运行、资源释放与独立验收。
+
+各阶段以实际 Core 订单、持仓、账户、Portfolio 与真实柜台事实为判据，不能以 EXIT_0 代替能力验收；不得直接写 Core Cache 的业务模型或用 fixture 专用命令代替正式接口。未验证功能明确拒绝或声明能力限制。
+
+## 11. 接续工作入口（换电脑后从这里开始）
+
+**下一步不是编码，而是研究 Nautilus 的 ExecutionAlgorithm / OrderList / exec_spawn 子订单机制，决定如何实现类似 WH6 的普通平仓及今昨优先分配，同时不在 Adapter 内隐藏拆单。**
+
+具体顺序：
+1. 查阅锁定上游 ExecutionAlgorithm、OrderFactory、SubmitOrderList、exec_spawn_id、PositionId 关联、RiskEngine/ExecutionEngine 路由与撤单规则的真实源码。
+2. 比较提交前独立订单、OrderList、ExecutionAlgorithm 三种方案；用同一 Position 平今 3 + 平昨 2 的实际路径验证每笔订单身份、两笔共享逻辑目标、部分成交/拒绝、并发库存占用、撤单、重启及标准 reconciliation。
+3. 明确 Offset Resolution 应位于何处、上层调用形式、是否需要 Adapter 暴露最小可用库存视图、持仓桶竞争处理；不得提前增加模块或状态机。
+4. 再继续原生 TraderSession 最小接口、标准命令事件映射、今昨仓增量维护、标准报告兼容性、身份持久化和账户映射研究，最后形成统一编码规范。
+5. 自主推进能够从事实推导的内容；真正的业务取舍（特别是手续费政策、默认平仓优先级、是否允许自动拆单）有冲突时再请求用户裁定。未确认政策不得擅自用于生产。
+
+换机后：
+```bash
+git pull --ff-only origin main
+```
+阅读本文件，按第 11 节继续。当前阶段无生产代码修改，不需要因本文单独重跑编译测试。
+
+## 12. 主要源码依据与历史证据
+
+上游全部以锁定 commit 为准：
+- [ExecutionClient trait / ExecutionReportTask](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs)
+- [ExecutionEngine / OMS resolution](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3635-L4014)
+- [ExecutionManager](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs)
+- [LiveNode startup reconciliation](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/node/mod.rs#L914-L1065)
+- [CacheDatabaseAdapter](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/database.rs)
+- [Cache](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs)
+- [MassStatus](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/mass_status.rs) / [FillReport](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/fill.rs)
+- [IB Execution Core](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/core.rs) / [Commands](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/commands.rs) / [Reports](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/reports.rs)
+- [OKX](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src/execution.rs)、[Binance Futures](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/binance/src/futures/execution.rs)、[Bybit](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/bybit/src/execution.rs)、[Betfair](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/betfair/src/execution.rs)。
+
+历史资料：[领域重构原则](ctp-domain-refactoring.md)、[旧编码设计](ctp-refactoring-implementation.md)、[双向持仓恢复](validation/results/position-recovery.md)、[未知提交](validation/results/tts-native-unknown-submit.md)、[活动平今恢复](validation/results/tts-working-close-recovery.md)、[执行验收](validation/design/ctp-execution-acceptance.md)。
+
+证据边界：本轮是已讨论方案的文档化，不是新运行实验；未重新编译、连接柜台、核验所有本地原始日志，未对所有上游 Adapter 逐行审计。已确认架构原则与待验证候选须分开。文档不意味着新生产能力已经开放。
