@@ -2076,21 +2076,23 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::startup_full_target_close(1, false, false, false, false)]
-    #[case::startup_partial_target_close(2, false, false, false, false)]
-    #[case::runtime_full_target_close(1, true, false, false, false)]
-    #[case::runtime_partial_target_close(2, true, false, false, false)]
-    #[case::ctp_startup_full_target_close(1, false, true, false, false)]
-    #[case::ctp_startup_partial_target_close(2, false, true, false, false)]
-    #[case::ctp_runtime_full_target_close(1, true, true, false, false)]
-    #[case::ctp_runtime_partial_target_close(2, true, true, false, false)]
-    #[case::overbook_logical_close(1, false, false, true, false)]
-    #[case::exact_logical_close_capacity(2, false, false, true, false)]
-    #[case::rollover_full_close(1, false, true, false, true)]
-    #[case::rollover_partial_close(2, true, true, false, true)]
+    #[case::startup_full_target_close(1, false, false, false, false, false)]
+    #[case::startup_partial_target_close(2, false, false, false, false, false)]
+    #[case::runtime_full_target_close(1, true, false, false, false, false)]
+    #[case::runtime_partial_target_close(2, true, false, false, false, false)]
+    #[case::ctp_startup_full_target_close(1, false, true, false, false, false)]
+    #[case::ctp_startup_partial_target_close(2, false, true, false, false, false)]
+    #[case::ctp_runtime_full_target_close(1, true, true, false, false, false)]
+    #[case::ctp_runtime_partial_target_close(2, true, true, false, false, false)]
+    #[case::overbook_logical_close(1, false, false, true, false, false)]
+    #[case::exact_logical_close_capacity(2, false, false, true, false, false)]
+    #[case::rollover_full_close(1, false, true, false, true, false)]
+    #[case::rollover_partial_close(2, true, true, false, true, false)]
+    #[case::rollover_normalized_full_close(1, false, true, false, true, true)]
+    #[case::rollover_normalized_partial_close(2, true, true, false, true, true)]
     fn core_virtual_positions_preserve_two_strategy_open_fills(
         #[case] first_lots: u32, #[case] runtime: bool, #[case] actual_client: bool, #[case] reservation_check: bool,
-        #[case] rollover: bool,
+        #[case] rollover: bool, #[case] normalized: bool,
     ) {
         use std::{cell::RefCell, rc::Rc};
         use nautilus_common::clock::{Clock, VirtualClock};
@@ -2355,6 +2357,7 @@ mod tests {
 
         let day = if rollover { "20261202" } else { "20261201" };
         let offset = if rollover { Offset::CloseYesterday } else { Offset::CloseToday };
+        let raw_offset = if normalized { Offset::Close } else { offset };
         let archive = if rollover {
             use crate::config::CtpSettledExecutionHistory;
             let archive = CtpSettledExecutionHistory { for_trading_day: day.into(), report: native.clone() };
@@ -2553,7 +2556,7 @@ mod tests {
         closing.insert_date = day.into();
         closing.local = close.local.clone();
         closing.side = Some(CtpOrderSide::Sell);
-        closing.offset = Some(offset);
+        closing.offset = Some(raw_offset);
         closing.state = Some(OrderState::Filled);
         closing.order_status = b'0' as i8;
         closing.traded = 1;
@@ -2565,7 +2568,7 @@ mod tests {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             system_id: "125".into(), trade_id: "75".into(),
             order_ref: close.local.order_ref.clone(), side: Some(CtpOrderSide::Sell),
-            offset: Some(offset), speculative: true, quantity: 1,
+            offset: Some(raw_offset), speculative: true, quantity: 1,
             price: Some(Decimal::from(3101)), date: day.into(),
             time: "09:01:01".into(), trading_day: day.into(),
         });
@@ -2582,6 +2585,38 @@ mod tests {
         assert_eq!(batch.position_details.iter().find(|row| row.trade_id == "73").unwrap().remaining,
             first_lots as i32);
 
+        if normalized {
+            use super::super::reconciliation::{resolve_terminal_close_yesterday, trade_report, order_report};
+            let check = |batch: &ExecutionCoverage| store.verified_orders_with_history(
+                batch, &cache.borrow(), scope().client_id, scope().account_id,
+                &[CtpExchange::Shfe], archive.as_ref().map(|h| &h.report), None);
+            assert!(check(&batch).is_ok());
+            assert!(store.verified_orders(&batch, &cache.borrow(), scope().client_id,
+                scope().account_id, &[CtpExchange::Shfe]).is_err());
+            // A same-day opening that was subsequently closed can be hidden
+            // by the final position. Complete history, not current Today=0,
+            // is what excludes the competing economic interpretation.
+            let (mut opening, _) = open_batch();
+            let mut extra = opening.trades.pop().unwrap();
+            extra.trading_day = day.into();
+            extra.date = day.into();
+            batch.trades.push(extra);
+            assert!(check(&batch).is_err());
+            batch.trades.pop();
+            batch.positions[0].bucket = Some(PositionBucket::Today);
+            batch.positions[0].today = batch.positions[0].quantity;
+            assert!(check(&batch).is_err());
+            batch.positions[0].bucket = Some(PositionBucket::Yesterday);
+            batch.positions[0].today = 0;
+            batch.orders[0].state = Some(OrderState::Partial);
+            assert!(resolve_terminal_close_yesterday(&batch, &batch.orders[0]).is_err());
+            batch.orders[0].state = Some(OrderState::Filled);
+            let observed = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+            let report = order_report(&batch.orders[0], scope().account_id, observed, &cache.borrow()).unwrap();
+            assert!(trade_report(&batch.trades[0], &batch.orders[0], &report, &fees[0], &cache.borrow(), observed).is_err());
+            assert_eq!(batch.orders[0].offset, Some(Offset::Close));
+            assert_eq!(batch.trades[0].offset, Some(Offset::Close));
+        }
         // Rebuild a full report, including already applied openings and
         // the newly attributed close. The previous manual selection is gone.
         let recovery = virtual_recovery::build_with_history(batch, &cache.borrow(), scope().client_id,

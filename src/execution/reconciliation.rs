@@ -184,7 +184,11 @@ fn build_mass_status_inner(
         } else {
             order.offset.context("Unsupported CTP fill offset")?
         };
-        let fill = trade_report_with_offset(row, order, report, fee, cache, observed, offset)?;
+        let fill = if order.offset == Some(Offset::Close) {
+            trade_report_with_offset(row, order, report, fee, cache, observed, offset)?
+        } else {
+            trade_report(row, order, report, fee, cache, observed)?
+        };
         ensure!(seen.insert(fill.trade_id), "CTP returned a duplicate trade identity");
         if report.order_status != OrderStatus::Canceled {
             report.ts_last = report.ts_last.max(fill.ts_event);

@@ -654,3 +654,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.18 TTS 终态平昨的无歧义查询解释候选（2026-12-09）
 
 复用实收 TTS-ROLLOVER-046、MULTI-ROLLOVER-047、FOLLOWUP-054：不能从 SDK family、环境名、单个 raw Close 或原策略 tags 单独推导实际桶。先实现无需全局 profile 假设的窄域 read-only 解释：有原持久身份和原明确 CloseYesterday 意图，原 order/trade raw offset 必须相等（均 Close）；原生订单必须是有实际成交的 terminal Filled/Canceled；完整当天目标合约及被平方向无开仓成交/有成交开仓委托、无 Today 持仓暴露；已独立验证 prior-day archive 及 direction/date-bucket inventory journal 能覆盖全部实际平昨，最终原持仓及开仓明细一致。仅此情况下以有效 offset CloseYesterday 进行库存/成交投影，原 row 未修改，不能由不同 raw order/trade 码相互补齐。普通 legacy 无 identity/settled history、活动 Close、今昨混仓、当天同方向曾开仓、零成交终态归一化均继续阻断；private callback/SDK command reply 的 strict 原 offset 规则不改。后续需独立验证 TTS live alias 与混仓归因，不能将这一终态解释称为全部 TTS 支持。未编译运行。
+
+### 16.19 TTS raw Close 与显式 CloseYesterday 对照测试（2026-12-09）
+
+在 §16.17 双策略实际 Core 跨日完整/部分平昨场景增加两个原始回报码均为 Close 的对照，原 Core tags 仍为 CloseYesterday，raw rows 在验证过程中保持不变，必须与明确 4 的对照保持同一物理/逻辑数量、费用、原 PositionId、成交时间和身份。额外拒绝历史缺失、同方向当日开仓成交（即便最终 Today=0）、当前 Today 暴露、活动 Partial、未经完整归档解释的普通实时 trade_report。显式 offset 回归仍走原共享 trade_report。未编译执行；live mixed-bucket profile、归一化 command reply、归档来源和后续持久 binding 仍为独立待验收项。
