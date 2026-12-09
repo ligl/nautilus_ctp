@@ -184,3 +184,20 @@ E3.3a cfbc8f0 用户报告 test ok；未独立读取完整测试结果。增加�
 - CtpExecutionClient 在 native session connect 前打开已初始化 store，持有单一 owner 跨 worker reconnect；同步 stop/reset/dispose 只撤销连接资格和启动关闭，不提前释放 owner；显式 disconnect 完成 task drain 和 native slot release 后释放，失败保留。重复 acquire 不重复打开。缺失/损坏/错 scope/锁冲突/未决意图直接拒绝连接；无恢复 consumer 前，不将既有未决意图发布为 external order 或当成空账户。本切片未接入 allocator、持久 prepare 或 binding 的运行期消费，不允许真实报撤单。
 - 客户端直接 Drop 与异步 native release 的严格所有权交接尚未实现；当前仍无 native command 副作用，进入真实报单前必须补齐 drop/cancel/shutdown 故障契约。OS lock 不是柜台全局排他；不同目录的重复配置仍须由部署禁止。暂不增加 Arc/Mutex 包装持久 store，worker 不持有该 store。
 - 新增受控 unit test 验证未初始化不创建、显式初始化/重复拒绝、双 client 锁排他、同步 shutdown 不释放、成功 disconnect 后 peer 可获取。实际 SDK 重连/关闭故障与未决启动拒绝的 native fixture 待验证；当前没有执行本地 Rust 编译。
+
+## 15. 持久化职责重新审查与设计约束（2026-12-09，用户确认）
+
+以 Nautilus 为订单、成交、持仓、账户、策略归属、风险及其持久化的唯一系统内权威；柜台是外部实际执行事实来源。Adapter 仅承担原生协议、身份关联、回报转换及确实无法从 Core 和柜台重建的事实。不得复制 Core 状态机、风险引擎或完整持久化系统。优先采用原生可恢复身份，其次可验证的确定性映射，最后才是最小独立持久化。未决提交保留使用 Core 的 retain_unresolved_submissions 等标准契约。上述原则经用户确认。§10–14 保留为候选实现的历史证据，不等于已确定最终持久化架构；暂停继续扩大 IntentStore 与账户文件锁设计，直至本节研究完成。所有真实报撤单入口仍关闭。
+
+### 上游参照
+
+- Nautilus develop 4eea276dcf805d854f112839a7ffbb4ddaecff02：common/src/cache/database.rs、cache/view.rs，execution/src/engine/mod.rs handle_submit_order；Redis/Postgres writer 普通写入异步，不等于报单前 durable commit。Binance Futures new_client_order_id、Bybit order_link_id、IB order_ref、Betfair customerOrderRef 均利用原生回显与 Core Cache 重建身份；IB 同时核验 raw order id、PermId、OrderRef，Betfair 处理引用碰撞；Polymarket retain_unresolved_submissions。检查范围为代表性路径，不宣称全部官方 adapter 都没有独立持久化。正式实现需对项目锁定的 Nautilus revision 663695d39621a249858e2e05c64b1e2035d5b803 复核。
+- ctp2rs 锁定 f5d1e3244bb1e8831742e0efbe7a707780e39261，Linux CTP 6.7.11 与 6.7.13 头文件均定义 TThostFtdcOrderMemoType[13]，InputOrderField、OrderField、InputOrderActionField、OrderActionField 等含 OrderMemo；TradeField 不含该字段。CTP 6.7.7 更新说明及 6.7.11 ReqOrderInsert 文档明确其终端订单标记及回显用途。参考 https://ctp.madongdong.com/6.7.11_API/6.7.7BBGXSM.html 、https://ctp.madongdong.com/6.7.11_API/JYJK/CTHOSTFTDCTRADERAPI/REQORDERINSERT.html 、https://ctp.madongdong.com/6.7.11_API/JYJK/CTHOSTFTDCTRADERSPI/ONRSPQRYORDER.html 。BusinessUnit 为内部用途，不挪用；InvestUnitID 为真实投资单元，不挪用。
+- OrderMemo 的 C 字符串有效容量通常为 12 字节；锁定 Nautilus client_order_id generator 默认格式包含日期、时间、trader/strategy tag、计数（亦支持 UUID），不能无损通用地压缩到 12 字节。短 hash/token 仅是候选关联线索，不是无碰撞唯一标识；必须检查归属、碰撞和恢复覆盖完整性。不得为 adapter 强制改变 Core 通用 ID 契约。OrderRef 的 12 字符容量不等于柜台接受全部 12 位数值，实际数值上限另验。
+
+### 研究门禁（先证据、后选择架构）
+
+1. 在受控非生产环境独立验证双 ABI OrderMemo 写入与原样回显：OnRtnOrder、OnRspQryOrder、重登录、新 SDK handle/进程、委托撤销后的原标记、拒绝回报，以及交易日切后的可查询覆盖。检查空值、12 字节边界、不同标记、截断/覆盖、其他终端订单；不能用 stub 回显证明实际柜台能力。成交通过已核验订单关联，而非假定 TradeField 自带 memo。真实生产账户不得用于该实验。
+2. 检查 Core Cache 恢复的完整订单及归属、通用持久化写入的时序和 crash 窗口；如果短标记仅能在已持久化 Core 订单集合中查找，必须明确 Core 记录缺失时只能保留未知、不能归属或重发。
+3. 仅在原生回显/确定性映射不满足要求时，论证最小持久记录、同步边界、账户锁及生命周期；完整 SubmitIntent、单未决命令限制和独立 binding 文件均需重新证明必要性。原生身份匹配成功不代表 Accepted、终态或资金反映。
+4. 验收要求包括身份一致性、冷启动、异常中断、重复/乱序回报、跨会话冲突、跨日覆盖、Core 记录缺失、外部委托与禁止无证据重发。当前只验证了文档与头文件层面的字段存在性；没有实际柜台回显或冷启动证据，本次仅更新设计文档，不改变实现。
