@@ -1,6 +1,6 @@
 //! Verifies caller-supplied settled history before using it as an SHFE opening balance.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
 use nautilus_common::cache::Cache;
@@ -13,7 +13,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use super::{Inventory, PositionKey, contract, position_id, trading_date, valid_native_id};
+use super::{Inventory, PositionKey, contract, position_id, trading_date, valid_native_id, inventory::InventoryJournal};
 use crate::{
     common::enums::CtpExchange,
     config::CtpSettledExecutionHistory,
@@ -54,7 +54,7 @@ pub(super) fn read(
     let orders = report.order_reports();
     let fills = report.fill_reports();
     let mut seen = HashSet::new();
-    let mut journal = Vec::new();
+    let mut journal = InventoryJournal::<PositionKey>::new(Default::default());
     for (id, rows) in &fills {
         let order = orders
             .get(id)
@@ -99,12 +99,7 @@ pub(super) fn read(
             let qty = lots(fill.last_qty)?;
             ensure!(qty > 0, "Historical CTP trade has zero quantity");
             filled += qty;
-            journal.push((
-                fill.ts_event,
-                fill.trade_id,
-                key,
-                if order.reduce_only { -qty } else { qty },
-            ));
+            journal.record(fill.ts_event, key, if order.reduce_only { -qty } else { qty })?;
         }
         ensure!(
             filled == lots(order.filled_qty)?,
@@ -137,16 +132,10 @@ pub(super) fn read(
         );
     }
 
-    journal.sort_by_key(|entry| (entry.0, entry.1));
-    let mut reconstructed: HashMap<PositionKey, i64> = HashMap::new();
-    for (_, _, key, delta) in journal {
-        let quantity = reconstructed.entry(key).or_default();
-        *quantity += delta;
-        ensure!(
-            *quantity >= 0,
-            "CTP archive has a close with no opening history"
-        );
-    }
+    // Historical reports no longer contain exact native close buckets.
+    // Prove only the aggregate side's nonnegative prefix, not the old
+    // day's exact bucket allocation or same-second execution ordering.
+    let mut reconstructed = journal.finish()?;
     reconstructed.retain(|_, quantity| *quantity > 0);
     let mut carried = Inventory::new();
     for row in report.position_reports().into_values().flatten() {

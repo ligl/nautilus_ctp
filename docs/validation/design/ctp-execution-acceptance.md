@@ -103,3 +103,13 @@ AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向�
 ### E1.2/E1.3 双 ABI 专项复验（2026-12-08）
 
 用户报告 269d7e0 两套 SDK 的 trader-rates-wrong-scope 均输出 refused startup，且 build 成功。与 b47ea12 已有 11 项 EXIT_0 组合，13 项验收门禁全部取得通过报告；并非同一提交的完整 13 项运行。完整 native.log 与哈希尚未独立复核。确认错误作用域负例的新增严格判据通过，关闭本轮费率观测切片回归门禁（不等于实盘费率有效性、风险模型、实收费用或交易安全已验证）。本次编译报告 SDK InvestorRange 混合大小写常量在 match pattern 的两项 non_upper_case_globals 警告；仅用 Rust 局部 import alias 修正，不更改常量值、分支、SDK、全局 lint 或经济语义。警告清除效果待下一轮本地编译合并验证。
+
+
+## 8. E2.1/E2.2：只读执行事实及库存不变量（2026-12-09）
+
+本批基线 d5dec38，Nautilus 0.70.0、ctp2rs 0.1.11。复用 §7.7–7.9、SIMNOW-MULTI-RESERVE-048、TTS-FREEZE-016，而非新增柜台交易。原有只读四态映射不扩大支持范围。
+
+- OrderSnapshot 保留 FrontID、SessionID、OrderRef（LocalOrderIdentity）及原生 OrderStatus/OrderSubmitStatus；TradeSnapshot 保留 OrderRef。原生系统号及现有 Core ID 编码不变。当前查询已绑定账户及业务日，同一完整本地键不能关联两个交易所订单；交易与委托都回显 OrderRef 时须一致。缺失本地键仅容许既有只读、交易所号恢复，绝不作为可发送或可撤单依据。负 SessionID 保留；未验证跨账户/前置/日切身份唯一性，未实施持久绑定及私有流消费。
+- 以真实成交时间按 (instrument, side, bucket) 进行数量守恒证明。Archive 提供已核验 opening；当前日同一秒的关闭总量必须不超过该秒开始前库存，随后增加本秒开仓量。即所有允许秒内顺序均不产生负库存。不用 TradeID 字符串假造实际先后；歧义保守拒绝。历史 Archive 只保留 Core reduce_only，因此同样检查历史 side 聚合前缀，不声称历史每个今昨桶或同秒成本/策略归属已证明。
+- Resting/Partial 明确平今/平昨的原生余量按 side+bucket 汇总，不能超过已证当前桶；其合计必须有同持仓方向对应原生 LongFrozen（空仓买平）/ShortFrozen（多仓卖平）的跨桶下限证据。取消单的 remaining 不属于活动预留；开仓不占可平权利。由于 SimNow 同一 LongFrozen 可来自买开或买平，原生冻结只作必要条件，不将其等同已证同桶冻结，不自动发布可平量或据此授权命令。其他属性/市场仍由原有对账限制拒绝。最终 position_reports 继续逐桶核验。
+- 单测覆盖先平后开、同秒不确定、合法承接、活动平今、错误桶/方向、超量、撤单余量与开仓冻结；已有受控双 ABI fixture 补实际本地键、成交 OrderRef，并有冲突反例。未证明柜台原子快照、position detail、实时私有流、跨会话持久意图、权威逐笔费用和资金反映。E1.4 必须等待真实订单/资金因果证据；继续保持全部命令关闭。现阶段不引入第二套 Core 状态机，不修改 MD 或上游。

@@ -379,11 +379,14 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
         LimitPrice: 3238.0,
         VolumeTotalOriginal: 2,
         VolumeTotal: 2,
+        FrontID: 7,
+        SessionID: -42,
         ..Default::default()
     };
     put(&mut raw.InstrumentID, "m2701", "InstrumentID").unwrap();
     put(&mut raw.ExchangeID, "DCE", "ExchangeID").unwrap();
     put(&mut raw.OrderSysID, "     123", "OrderSysID").unwrap();
+    put(&mut raw.OrderRef, "27", "OrderRef").unwrap();
     put(&mut raw.CombOffsetFlag, "0", "CombOffsetFlag").unwrap();
     put(&mut raw.CombHedgeFlag, "1", "CombHedgeFlag").unwrap();
     callbacks.on_rsp_qry_order(Some(&raw), None, 8, false);
@@ -400,6 +403,12 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     let order = scoped.row;
     assert_eq!(order.exchange.unwrap(), CtpExchange::Dce);
     assert_eq!(order.system_id, "123");
+    assert_eq!(order.local.front_id, 7);
+    assert_eq!(order.local.session_id, -42);
+    assert_eq!(order.local.order_ref, "27");
+    assert!(order.local.is_complete());
+    assert_eq!(order.order_status, THOST_FTDC_OST_NoTradeQueueing as i8);
+    assert_eq!(order.order_submit_status, THOST_FTDC_OSS_Accepted as i8);
     assert_eq!(order.instrument, "m2701");
     assert_eq!(order.state, Some(OrderState::Resting));
     assert!(order.is_speculative_limit_day);

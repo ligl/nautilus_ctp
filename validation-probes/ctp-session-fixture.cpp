@@ -371,6 +371,9 @@ public:
             std::strcpy(row.ExchangeID, "SHFE");
             std::strcpy(row.InstrumentID, trade.instrument);
             std::strcpy(row.OrderSysID, trade.order_id);
+            std::strcpy(row.OrderRef, trade.order_id);
+            row.FrontID = 1;
+            row.SessionID = 2;
             std::strcpy(row.TradingDay, "20261201");
             std::strcpy(row.InsertDate, "20261130");
             std::strcpy(row.InsertTime, "21:00:47");
@@ -390,6 +393,7 @@ public:
             spi_->OnRspQryOrder(&row, nullptr, id, false);
             if (recovery_fault_ == RecoveryFault::NewOrder) {
                 std::strcpy(row.OrderSysID, "43");
+                std::strcpy(row.OrderRef, "43");
                 std::strcpy(row.InsertTime, "21:00:49");
                 row.OrderStatus = THOST_FTDC_OST_NoTradeQueueing;
                 row.OrderSubmitStatus = THOST_FTDC_OSS_Accepted;
@@ -412,6 +416,7 @@ public:
             std::strcpy(row.InstrumentID, trade.instrument);
             std::strcpy(row.OrderSysID, trade.order_id);
             std::strcpy(row.TradeID, trade.trade_id);
+            std::strcpy(row.OrderRef, trade.order_id);
             std::strcpy(row.TradingDay, "20261201");
             std::strcpy(row.TradeDate, "20261130");
             std::strcpy(row.TradeTime, "21:00:48");

@@ -1,8 +1,11 @@
 //! Projects complete CTP query batches into Nautilus execution reports.
 
 mod history;
+mod inventory;
 
 use std::collections::{HashMap, HashSet};
+
+use inventory::InventoryJournal;
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime, Time};
@@ -57,9 +60,17 @@ pub(super) fn build_mass_status(
         .transpose()?
         .unwrap_or_default();
     let mut orders = HashMap::new();
+    let mut local_ids = HashSet::new();
     let mut order_reports = Vec::with_capacity(coverage.orders.len());
     for row in &coverage.orders {
         let report = order_report(row, account, observed, cache)?;
+        // Scoped to the already bound account and current trading day.
+        // A missing local identity is permissible only for this read-only
+        // venue-ID recovery path; it cannot authorize future commands.
+        if row.local.is_complete() {
+            valid_native_id(&row.local.order_ref, "OrderRef")?;
+            ensure!(local_ids.insert(&row.local), "CTP local order identity maps to multiple venue orders");
+        }
         ensure!(
             orders
                 .insert(report.venue_order_id, (row, order_reports.len()))
@@ -86,7 +97,7 @@ pub(super) fn build_mass_status(
 
     let mut filled: HashMap<VenueOrderId, i64> = HashMap::new();
     let mut seen = HashSet::new();
-    let mut changes = archive.carried;
+    let mut journal = InventoryJournal::new(archive.carried);
     let mut fill_reports = Vec::with_capacity(coverage.trades.len());
     for row in &coverage.trades {
         ensure!(
@@ -106,6 +117,9 @@ pub(super) fn build_mass_status(
             order.side == row.side && order.offset == row.offset,
             "CTP order and trade direction or offset disagree"
         );
+        if !row.order_ref.is_empty() && !order.local.order_ref.is_empty() {
+            ensure!(row.order_ref == order.local.order_ref, "CTP order and trade OrderRef disagree");
+        }
         let offset = row.offset.context("Unsupported CTP fill offset")?;
         let bucket = match offset {
             Offset::Open | Offset::CloseToday => PositionBucket::Today,
@@ -163,7 +177,7 @@ pub(super) fn build_mass_status(
         } else {
             -row.quantity
         };
-        *changes.entry((position, bucket)).or_default() += i64::from(delta);
+        journal.record(event, (position, bucket), i64::from(delta))?;
         fill_reports.push(FillReport::new(
             account,
             instrument,
@@ -188,6 +202,8 @@ pub(super) fn build_mass_status(
         );
     }
 
+    let changes = journal.finish()?;
+    inventory::verify_close_reservations(&coverage, &changes)?;
     let position_reports = position_reports(&coverage, &changes, cache, account, observed)?;
     coverage.ensure_current()?;
     order_reports.extend(archive.orders);
@@ -573,7 +589,10 @@ fn order_report(
         {
             OrderStatus::Canceled
         }
-        _ => anyhow::bail!("Unsupported or inconsistent CTP order status"),
+        _ => anyhow::bail!(
+            "Unsupported or inconsistent CTP order status (native status={}, submit_status={})",
+            row.order_status, row.order_submit_status
+        ),
     };
     let shfe = instrument_id.venue == Venue::from(CtpExchange::Shfe);
     ensure!(
@@ -716,6 +735,9 @@ mod tests {
             day.into(),
             vec![],
             vec![OrderSnapshot {
+                local: crate::ctp_api::LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: row.into() },
+                order_status: b'0' as i8,
+                order_submit_status: b'3' as i8,
                 exchange: Ok(CtpExchange::Shfe),
                 instrument: "hc2701".into(),
                 system_id: row.into(),
@@ -737,6 +759,7 @@ mod tests {
                 instrument: "hc2701".into(),
                 system_id: row.into(),
                 trade_id: "73".into(),
+                order_ref: row.into(),
                 side: Some(side),
                 offset: Some(offset),
                 speculative: true,
@@ -987,6 +1010,64 @@ mod tests {
         assert_eq!(cache.orders_open_refs(None, None, None, Some(&account), None).len(), 1);
         assert!(ensure_cache_flat(&cache, account, client).is_err());
         assert!(ensure_cache_covered(&cache, &empty).is_err());
+    }
+
+    #[rstest]
+    #[case::verified(1, Offset::CloseToday, OrderState::Resting, true)]
+    #[case::missing_freeze(0, Offset::CloseToday, OrderState::Resting, false)]
+    #[case::wrong_bucket(1, Offset::CloseYesterday, OrderState::Resting, false)]
+    #[case::canceled(0, Offset::CloseToday, OrderState::Canceled, true)]
+    fn active_close_checks_apply_to_the_whole_mass_status(
+        #[case] frozen: i32,
+        #[case] offset: Offset,
+        #[case] state: OrderState,
+        #[case] accepted: bool,
+    ) {
+        let (cache, _, account, fees) = fixture();
+        let mut coverage = carried_open();
+        // Current short inventory is one lot, opened by a verified fill.
+        coverage.positions[0].long_frozen = frozen;
+        let mut close = carried_open().orders.remove(0);
+        close.system_id = "99".into();
+        close.local.order_ref = "99".into();
+        close.side = Some(CtpOrderSide::Buy);
+        close.offset = Some(offset);
+        close.state = Some(state);
+        close.traded = 0;
+        close.remaining = 1;
+        close.insert_time = "21:00:49".into();
+        if state == OrderState::Canceled {
+            close.cancel_time = "21:00:50".into();
+        }
+        coverage.orders.push(close);
+        let result = build_mass_status(
+            coverage, &cache, ClientId::from("CTP"), account, Venue::from("CTP"), &fees, None,
+        );
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
+
+    #[test]
+    fn trade_with_conflicting_local_reference_rejects_reconciliation() {
+        let (cache, _, account, fees) = fixture();
+        let mut coverage = carried_open();
+        coverage.trades[0].order_ref = "other".into();
+        let error = build_mass_status(
+            coverage, &cache, ClientId::from("CTP"), account, Venue::from("CTP"), &fees, None,
+        ).unwrap_err();
+        assert!(error.to_string().contains("OrderRef disagree"));
+    }
+
+    #[test]
+    fn one_native_local_key_cannot_identify_two_venue_orders() {
+        let (cache, _, account, fees) = fixture();
+        let mut coverage = carried_open();
+        let mut second = carried_open().orders.remove(0);
+        second.system_id = "99".into();
+        coverage.orders.push(second);
+        let error = build_mass_status(
+            coverage, &cache, ClientId::from("CTP"), account, Venue::from("CTP"), &fees, None,
+        ).unwrap_err();
+        assert!(error.to_string().contains("local order identity"));
     }
 
     #[test]

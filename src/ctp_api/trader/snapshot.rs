@@ -87,7 +87,25 @@ pub(crate) enum PositionBucket {
     Yesterday,
 }
 
+/// Native submit-side correlation. A query can omit this identity; a future
+/// command may not substitute an exchange ID or a request ID for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LocalOrderIdentity {
+    pub front_id: i32,
+    pub session_id: i32,
+    pub order_ref: String,
+}
+
+impl LocalOrderIdentity {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.front_id != 0 && self.session_id != 0 && !self.order_ref.is_empty()
+    }
+}
+
 pub(crate) struct OrderSnapshot {
+    pub local: LocalOrderIdentity,
+    pub order_status: i8,
+    pub order_submit_status: i8,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,
     pub system_id: String,
@@ -106,6 +124,7 @@ pub(crate) struct OrderSnapshot {
 }
 
 pub(crate) struct TradeSnapshot {
+    pub order_ref: String,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,
     pub system_id: String,
@@ -190,6 +209,13 @@ impl From<&CThostFtdcOrderField> for OrderSnapshot {
         let exchange = text(&row.ExchangeID).parse();
         let state = order_state(row, exchange.as_ref().ok());
         Self {
+            local: LocalOrderIdentity {
+                front_id: row.FrontID,
+                session_id: row.SessionID,
+                order_ref: text(&row.OrderRef).trim().to_owned(),
+            },
+            order_status: row.OrderStatus,
+            order_submit_status: row.OrderSubmitStatus,
             exchange,
             instrument: text(&row.InstrumentID),
             system_id: text(&row.OrderSysID).trim().to_owned(),
@@ -225,6 +251,7 @@ impl From<&CThostFtdcTradeField> for TradeSnapshot {
             instrument: text(&row.InstrumentID),
             system_id: text(&row.OrderSysID).trim().to_owned(),
             trade_id: text(&row.TradeID).trim().to_owned(),
+            order_ref: text(&row.OrderRef).trim().to_owned(),
             side: order_side(row.Direction),
             offset: offset(row.OffsetFlag),
             speculative: row.HedgeFlag as u8 == THOST_FTDC_HF_Speculation,

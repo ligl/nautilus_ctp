@@ -509,6 +509,9 @@ mod tests {
             let reply = requests.recv().await.unwrap();
             let orders = (0..rows)
                 .map(|index| OrderSnapshot {
+                    local: crate::ctp_api::LocalOrderIdentity::default(),
+                    order_status: b'3' as i8,
+                    order_submit_status: b'3' as i8,
                     exchange: Ok(if with_peer && index == 1 { CtpExchange::Shfe } else { exchange }),
                     instrument: if with_peer && index == 1 { "rb2701" } else { "m2701" }.into(),
                     system_id: "123".into(),
