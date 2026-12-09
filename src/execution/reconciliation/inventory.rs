@@ -136,6 +136,30 @@ pub(super) fn observed_close_capacity(
     let frozen = reservations.frozen.get(&position).copied().unwrap_or_default();
     let known = reservations.totals.get(&position).copied().unwrap_or_default();
     ensure!(frozen == known, "CTP close capacity has unattributed directional freeze");
+    // The conservative read-only proof deliberately accepts an aggregate
+    // freeze lower bound. A capacity candidate is stricter: a freeze in the
+    // wrong reported bucket is not evidence for either bucket's availability.
+    let mut bucket_freezes = Inventory::new();
+    for row in coverage.positions.iter().filter(|row| row.has_exposure()) {
+        let id = instrument_id(&row.instrument, &row.exchange)?;
+        let side = row.side.context("Missing CTP position direction")?;
+        if (id, side) != position {
+            continue;
+        }
+        let date = row.bucket.context("Missing CTP close capacity date bucket")?;
+        let freeze = match side {
+            CtpPositionSide::Long => row.short_frozen,
+            CtpPositionSide::Short => row.long_frozen,
+        };
+        ensure!(bucket_freezes.insert((position, date), i64::from(freeze)).is_none(),
+            "Duplicate CTP close capacity freeze bucket");
+    }
+    for date in [PositionBucket::Today, PositionBucket::Yesterday] {
+        let key = (position, date);
+        ensure!(bucket_freezes.get(&key).copied().unwrap_or_default()
+            == reservations.closing.get(&key).copied().unwrap_or_default(),
+            "CTP close capacity has inconsistent date-bucket freeze");
+    }
     let quantity = inventory.get(&(position, bucket)).copied().unwrap_or_default();
     let closing = reservations.closing.get(&(position, bucket)).copied().unwrap_or_default();
     let remaining = quantity.checked_sub(closing).context("CTP close capacity overflow")?;
@@ -173,6 +197,7 @@ mod tests {
     #[case::both_buckets(1, 1, false, false, Some((2, 1)))]
     #[case::unattributed_freeze(2, 1, false, false, None)]
     #[case::insufficient_freeze(0, 1, false, false, None)]
+    #[case::misplaced_freeze(2, 0, false, false, None)]
     #[case::opening_ambiguity(1, 1, true, false, None)]
     #[case::canceled_leaves(0, 0, false, true, Some((3, 2)))]
     fn capacity_requires_attributed_freeze(

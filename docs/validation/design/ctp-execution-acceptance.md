@@ -588,3 +588,9 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.3 物理库存查询切面候选容量（2026-12-09）
 
 复用真实 TTS-FREEZE-016 单手平今挂单/撤单证据及 CLOSE-AVAILABILITY-013 的人工双桶样本。原 verify_close_reservations 只证明已观察活动平仓余量不超过对应桶和方向冻结下界；允许多余冻结用于只读恢复，不可直接作为下一次发送的可平额度。抽取同一计算，在已完整核对 history/position/detail 的 VirtualRecovery 原始 coverage 上按需计算 observed_close_capacity，不保留第二套库存状态。候选仅在目标合约不存在活动 opening（冻结来源可能混杂）、目标方向原生冻结总额等于全部已知活动 close leaves 时，返回该桶 quantity−leaves；方向/桶不可互借。额外冻结不猜归属、缺冻结拒绝、终态取消不因旧 remaining 字段占用；私有回报/断线令 coverage 过期即拒绝。完整 Core 策略逻辑约束、在途未知发送、外部活动和实际资金门禁仍独立；该接口仅是观察切面候选，不声称真实各市场/双侧冻结语义已充分验收，禁止直接据此发送。新增双桶、额外/缺少冻结、opening ambiguity、cancel 和快照失效单测，并在实际 Core 两策略恢复正例核对剩余今仓1、昨仓0。未本地编译运行。
+
+### 16.4 容量候选逐桶冻结及实际跨日差异复核（2026-12-09）
+
+参考 CLOSE-RECONSTRUCTION-014 独立算例，方向总冻结正确但实际逐桶错配不能作为可平证明。加强 16.3 observed_close_capacity：两桶各自的已知活动平仓 leaves 必须与相应持仓行的方向冻结严格一致，即使总额相等也拒绝错桶。原只读 recovery 的方向冻结下界保持，不把未经证明的归属用于报单。新增今冻结2/昨冻结0、两桶分别挂1手的负例。该规则是保守候选，只支持原始行确实表达对应桶的 profile；若柜台按另一种口径汇总，需独立证据而非放宽检查。
+
+复用 [MULTI-ROLLOVER-047](../results/multi-product-rollover.md) 及 [FOLLOWUP-054](../results/ctp-final-followup.md#ctp-followup-054-夜盘跨日与结算续验) 已有真实 TTS 和 SimNow 的跨日两品种证据：两者旧日 Day 委托在新日不可见、冻结归零、原开仓成交保留为昨仓；TTS 请求 CloseYesterday(4) 的委托和成交均回报 Close(1)，SimNow 保留4。LocalCTP 对照曾出现旧单仍活动而冻结已归零。不得据 SDK family、自然日或旧单状态推断统一滚动规则，不把普通 Close 全局转换成 CloseYesterday。当前生产映射仍拒绝缺少明确桶的普通 Close，TTS 归一化和平昨的完整持久归属恢复仍待目标 profile 与独立证据，不能宣称双 ABI 均已支持实际平昨。后续跨代恢复必须处理旧日活动单及身份和归档覆盖，不将旧日仓位当成新 Core Position。无需重复已有在线实验。
