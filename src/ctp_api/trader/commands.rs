@@ -720,7 +720,12 @@ impl super::TraderSession {
         ensure!(health.same_generation(&coverage.health), "Foreign fixture coverage");
         let (login, binding) = self.query_identity()?;
         coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
-        let mut allocator = super::order_ref::OrderRefAllocator::from_login(login)?;
+        if self.fixture_order_refs.is_none() {
+            self.fixture_order_refs = Some(super::order_ref::OrderRefAllocator::from_login(login)?);
+        }
+        let allocator = self.fixture_order_refs.as_mut().context("Missing fixture reference allocator")?;
+        ensure!(allocator.trading_day() == coverage.login_trading_day,
+            "Fixture reference allocator day changed");
         for row in &coverage.orders {
             allocator.observe(&row.trading_day, &row.local)?;
         }
@@ -740,12 +745,17 @@ impl super::TraderSession {
     pub(crate) fn send_fixture_insert(&mut self, prepared: FixtureInsert) -> Result<FixtureInsertReceipt> {
         ensure!(self.health().same_generation(&prepared.health) && prepared.health.is_current(),
             "Fixture submit generation or evidence changed before send");
+        // Consume even if attempt registration or the SDK returns an error.
+        // Retain the durable intent; never reuse the previous query evidence.
+        prepared.health.claim_initial_command()?;
         let mut request = prepared.request;
         let before = InsertEcho::from(&request);
         self.events.register_attempt(CommandAttempt {
             id: prepared.id, trading_day: prepared.trading_day, local: prepared.local,
             payload: CommandPayload::Insert(InsertEcho::from(&request)),
         })?;
+        ensure!(prepared.health.is_transport_valid() && prepared.health.private_revision() == 0,
+            "Fixture submit evidence changed before SDK call");
         let code = self.api.req_order_insert(&mut request, prepared.id);
         ensure!(InsertEcho::from(&request) == before, "Fixture mutated the original insert request");
         Ok(FixtureInsertReceipt { code, request, id: prepared.id })

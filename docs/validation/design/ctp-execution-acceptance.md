@@ -606,3 +606,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.7 联合平仓容量与实际 Core 初始化边界（2026-12-09）
 
 复核锁定 Nautilus 663695d ExecutionEngine::handle_submit_order（2556–2656）、add_order_from_init（2832–2857）及 Cache::add_order：标准 submit_order 调用前 Core 已建立 Initialized order、目标 PositionId index 并 claim client；尚未发布 Submitted，account_id 可以为空。不能要求新单先成为柜台已覆盖订单，也不能将所有未归属已发送订单作为新单例外。受控候选 verify_new_close 仅在 cfg(test) 启用，使用真实 Core 初始化及完整 command，要求单一精确 Initialized event、无 account/venue、无已有 durable intent；复用 verify_identities、verify_core 的 pending_close 结果、directional inventory、verify_close_target 和 observed_close_capacity。新平仓量 + 已验证逻辑活动余量不得超过指定策略仓位，且新量不超过指定物理桶可平。两者同时成立仅证明当前观察切面，不提供发送许可。复用实际 Core 两策略正例：A两手均被活动单占用，物理仍有一手（B），A新平今拒绝、B新平今通过、B平昨拒绝；持久化 B 新意图后同一证明不得用于任何下一单。未引入 lint 豁免、第二套预留账本、SDK send 或真实柜台操作。待编译回归；实际 host→Worker 原子发送边界及资金证据仍开放。
+
+### 16.8 初始发送证据的一次性消耗与原生引用分配（2026-12-09）
+
+复审现有真实 SDK fixture prepare/send 边界：每次准备重新从 MaxOrderRef 创建分配器会复用已分配但未发送的引用；SDK 即时返回未知且无回报时，原 health.is_current 仍可为真。fixture 使用 session 内唯一 allocator（cfg(test)），分配从不回退，复用原始查询行提高水位。TraderHealth 增独立 command_attempted witness，与同代 Arc 一起传递，首次 SDK attempt 前以原子 compare_exchange 消耗初始查询证据；与 private_revision/resolved_revision 完全分离，不伪造回调计数。即使注册失败、SDK 非零或无回报，旧 coverage 不恢复；SDK 前再次检查 transport 与真实 private revision。仍只证明本地已观察边界，不声称与远端事件原子。实际 native fixture 增第二次准备引用102（原101），第一次 attempt 后旧 coverage 和第二 prepared send 均拒绝，原 SDK insert count 仍1；增加无回报情况下 witness 消耗而 callback count 不变的单测。现有取消 fixture 仍仅为受控测试，不开放生产 send 或资金准入。此保守 latch 整代不重置，连续交易必须后续以权威新查询切面重建证据，不能清零旧回报计数。未编译执行，不增加 lint 豁免、不修改 Core/Data/依赖。
