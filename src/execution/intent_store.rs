@@ -1743,6 +1743,8 @@ mod tests {
                 assert_eq!(session.private_batch()?.len(), 0);
                 assert_eq!(session.fixture_command_attempt_count(), 1);
                 assert!(session.refresh_fixture_coverage(timeout).await.is_err());
+                assert!(session.observe_fixture_coverage(timeout).await.is_err());
+                assert_eq!(session.fixture_command_attempt_count(), 1);
             } else if scenario == "insert-error" {
                 let batch = session.fixture_private_batch(1, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
@@ -1833,10 +1835,30 @@ mod tests {
                     assert!(proof.report().is_err());
                     let duplicate = session.private_batch()?;
                     assert_eq!(duplicate.len(), 1);
+                    // The third query inserts a duplicate again, now during
+                    // observation rather than admission refresh. It must not
+                    // be ignored just because the latest order is identical.
+                    let Err(error) = session.observe_fixture_coverage(timeout).await else {
+                        panic!("Concurrent callback admitted observation coverage");
+                    };
+                    assert!(error.to_string().contains("retained facts changed"), "{error:#}");
+                    assert!(session.health().is_transport_valid());
+                    assert!(duplicate.ensure_current(&health).is_err());
+                    let duplicate = session.private_batch()?;
+                    assert_eq!(duplicate.len(), 2);
+                    let observed = session.observe_fixture_coverage(timeout).await?;
+                    observed.verify_group(&duplicate)?;
+                    observed.inspect(&duplicate, |coverage| {
+                        assert!(coverage.ensure_admission().is_err());
+                        assert!(session.prepare_fixture_insert(coverage, facts.instrument_id,
+                            CtpOrderSide::Buy, Offset::Open, 1, Decimal::from(3100)).is_err());
+                        Ok(())
+                    })?;
                     let (received, row) = duplicate.order_at(0).context("Missing retained refresh callback")?;
                     assert!(matches!(store.project_private_order(row, received, &health, &cache.borrow(),
                         &[CtpExchange::Shfe])?, OrderProjection::Unchanged));
                     session.retire_private_order(&duplicate)?;
+                    assert!(observed.verify_group(&duplicate).is_err());
                     assert_eq!(session.private_batch()?.len(), 0);
                     let renewed = session.refresh_fixture_coverage(timeout).await?;
                     let proof = virtual_recovery::build(renewed, &cache.borrow(), scope().client_id,
@@ -3072,6 +3094,53 @@ mod tests {
             assert!(trade_report(&batch.trades[0], &batch.orders[0], &report, &fees[0], &cache.borrow(), observed).is_err());
             assert_eq!(batch.orders[0].offset, Some(Offset::Close));
             assert_eq!(batch.trades[0].offset, Some(Offset::Close));
+
+            // Observe exactly the raw normalized terminal group while it
+            // remains unacknowledged. Reuse the original archive, logical
+            // positions and independent inventory proof. No admission or
+            // raw callback rewrite follows from the successful inspection.
+            use crate::ctp_api::{ObservationCoverage, PrivateBatch};
+            let health = TraderHealth::for_test();
+            let retained = PrivateBatch::for_order_trades_test(health.clone(),
+                vec![(observed, InvestorRow::order_for_test(batch.orders[0].clone(),
+                    "0000", "investor", "funds", "125"))],
+                vec![(observed, InvestorRow::trade_for_test(batch.trades[0].clone(),
+                    "0000", "investor"))]);
+            let make_coverage = || {
+                let mut coverage = ExecutionCoverage::for_test(day.into(), batch.positions.clone(),
+                    batch.orders.clone(), batch.trades.clone(), health.clone())
+                    .with_account_for_test("0000", "investor", "funds");
+                coverage.position_details = batch.position_details.clone();
+                coverage
+            };
+            let mut omitted = make_coverage();
+            omitted.trades.clear();
+            assert!(ObservationCoverage::from_retained_for_test(omitted, &retained).is_err());
+            let mut mismatch = make_coverage();
+            mismatch.orders[0].price = Some(Decimal::from(3102));
+            assert!(ObservationCoverage::from_retained_for_test(mismatch, &retained).is_err());
+            let mut duplicate = make_coverage();
+            duplicate.trades.push(duplicate.trades[0].clone());
+            assert!(ObservationCoverage::from_retained_for_test(duplicate, &retained).is_err());
+            let verify = |coverage: &ExecutionCoverage| {
+                assert!(coverage.ensure_admission().is_err());
+                virtual_recovery::verify_observation(coverage, &cache.borrow(), scope().client_id,
+                    scope().account_id, &fees, &store, &[CtpExchange::Shfe], archive.as_ref())
+            };
+            let mut wrong_bucket = make_coverage();
+            wrong_bucket.positions[0].bucket = Some(PositionBucket::Today);
+            wrong_bucket.positions[0].today = wrong_bucket.positions[0].quantity;
+            let bad = ObservationCoverage::from_retained_for_test(wrong_bucket, &retained).unwrap();
+            assert!(bad.inspect(&retained, verify).is_err());
+            let observation = ObservationCoverage::from_retained_for_test(make_coverage(), &retained).unwrap();
+            observation.inspect(&retained, verify).unwrap();
+            let (at, row) = retained.order_trade_progression().unwrap();
+            assert!(store.project_private_order(row, at, &health, &cache.borrow(), &[CtpExchange::Shfe]).is_err());
+            assert_eq!(row.order().offset, Some(Offset::Close));
+            assert_eq!(cache.borrow().order(&close.client_order_id).unwrap().status(), OrderStatus::Submitted);
+            assert!(store.bound_venue_id(close.client_order_id).unwrap().is_none());
+            health.mark_private_update_for_test();
+            assert!(observation.verify_group(&retained).is_err());
         }
         // Rebuild a full report, including already applied openings and
         // the newly attributed close. The previous manual selection is gone.

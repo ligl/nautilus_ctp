@@ -526,7 +526,7 @@ public:
             spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
             // Inject a real SPI observation between query rows and the
             // terminal response. Even identical economics invalidate a cut.
-            if (refresh_order_queries_ == 2) spi_->OnRtnOrder(&active_order_);
+            if (refresh_order_queries_ == 2 || refresh_order_queries_ == 3) spi_->OnRtnOrder(&active_order_);
         }
         spi_->OnRspQryOrder(nullptr, nullptr, id, true);
         return 0;

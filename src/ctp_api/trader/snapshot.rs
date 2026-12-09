@@ -123,6 +123,22 @@ impl ObservationCoverage {
         Ok(observed)
     }
 
+    /// Synthetic query construction for domain tests only. The actual SDK
+    /// path captures all attempts and raw observations around the queries.
+    #[cfg(unix)]
+    pub(crate) fn from_retained_for_test(coverage: ExecutionCoverage, batch: &super::PrivateBatch) -> Result<Self> {
+        let cut = ObservationCut::capture(&coverage.health, batch)?;
+        let groups = batch.order_groups()?;
+        ensure!(groups.len() == 1 && groups[0].same_events(batch),
+            "CTP observation test requires complete group");
+        let retained = super::PrivateBatch {
+            health: batch.health.clone(), resolved_revision: batch.resolved_revision,
+            revision: batch.revision, events: batch.events.iter().map(super::Event::clone_private).collect(),
+            attempts: batch.attempts.clone(),
+        };
+        Self::new(coverage, cut, retained)
+    }
+
     /// Deliberately restricted to one complete order group. Query-only
     /// fills or different raw latest rows cannot resolve it.
     pub(crate) fn verify_group(&self, batch: &super::PrivateBatch) -> Result<()> {
@@ -312,6 +328,7 @@ impl LocalOrderIdentity {
 }
 
 #[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct OrderSnapshot {
     pub local: LocalOrderIdentity,
     pub order_status: i8,
@@ -334,6 +351,7 @@ pub(crate) struct OrderSnapshot {
 }
 
 #[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct TradeSnapshot {
     pub order_ref: String,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
@@ -350,6 +368,7 @@ pub(crate) struct TradeSnapshot {
     pub trading_day: String,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct PositionSnapshot {
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,
@@ -365,6 +384,7 @@ pub(crate) struct PositionSnapshot {
 
 /// Native opening-lot observation. Volume is current remaining quantity,
 /// not original fill size; a closed historical lot can still be returned.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct PositionDetailSnapshot {
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,
