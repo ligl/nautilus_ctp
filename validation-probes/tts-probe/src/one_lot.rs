@@ -28,7 +28,7 @@ struct Test<'a> {
     recovered_client: Option<String>,
     memo_test: bool,
     identity_test: bool,
-    duplicate_max_request_id: bool,
+    identity_request_ids: [i32; 2],
 }
 
 struct Snapshot {
@@ -418,9 +418,11 @@ impl Test<'_> {
         order.ForceCloseReason = b'0' as i8;
         // The payload request ID is deliberately different from the API argument.
         // Cleanup keeps the established request numbering.
-        order.RequestID = if self.identity_test && matches!(id, 50 | 70) {
-            if self.duplicate_max_request_id { i32::MAX } else { id + 100_000 }
-        } else { id };
+        order.RequestID = match (self.identity_test, id) {
+            (true, 50) => self.identity_request_ids[0],
+            (true, 70) => self.identity_request_ids[1],
+            _ => id,
+        };
         let mut sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
             "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE,"OrderRef":reference,
                 "Direction":char::from(direction as u8),"CombOffsetFlag":char::from(offset as u8),
@@ -1170,10 +1172,16 @@ pub(super) fn run(
             });
             rx
         });
-    let duplicate_max_request_id = match env::var("CTP_IDENTITY_REQUEST_CASE") {
-        Ok(case) if mode == "--order-identity-test" && case == "duplicate-max" => true,
-        Err(env::VarError::NotPresent) => false,
-        _ => bail!("CTP_IDENTITY_REQUEST_CASE only supports duplicate-max in --order-identity-test"),
+    let identity_request_ids = match env::var("CTP_IDENTITY_REQUEST_CASE") {
+        Err(env::VarError::NotPresent) => [100_050, 100_070],
+        Ok(case) if mode == "--order-identity-test" => match case.as_str() {
+            "duplicate-max" => [i32::MAX, i32::MAX],
+            "zero-min" => [0, i32::MIN],
+            "zero-only" => [0, 100_070],
+            "min-only" => [100_050, i32::MIN],
+            _ => bail!("Unknown CTP_IDENTITY_REQUEST_CASE"),
+        },
+        _ => bail!("CTP_IDENTITY_REQUEST_CASE requires --order-identity-test"),
     };
     let mut test = Test {
         symbol: SYMBOL,
@@ -1191,7 +1199,7 @@ pub(super) fn run(
         recovered_client: None,
         memo_test: mode == "--order-memo-test",
         identity_test: mode == "--order-identity-test",
-        duplicate_max_request_id,
+        identity_request_ids,
     };
     if mode == "--strategy-bridge-restart" {
         let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")

@@ -253,3 +253,11 @@ E3.3a cfbc8f0 用户报告 test ok；未独立读取完整测试结果。增加�
 CTP ReqOrderInsert 文档对 payload RequestID 仅定义请求编号、非必填；nRequestID 无递增规则的说明不能直接推广到 payload RequestID。下一样本在现有受控 --order-identity-test 下设置 CTP_IDENTITY_REQUEST_CASE=duplicate-max，前两笔使用相同 i32::MAX，API 参数保持不同，OrderRef 保持各自递增，清仓保持普通值；由实际回报、同日查询、替换 session、撤单后查询与独立只读冷查询验证。失败必须拆分重复与上限两个变量；负数、零另验。inspect-order-identity.py 现要求已观测的 payload RequestID 原样匹配才返回 0，不声称唯一性。未执行 Rust 编译或柜台实验。
 
 锁定 Nautilus 663695d39621a249858e2e05c64b1e2035d5b803 crates/common/src/factories/order.rs 的 market/limit 等接口接受 Option<ClientOrderId>，允许部署层显式自定义 ID；并非默认生成器不可变。crates/model/src/identifiers/client_order_id.rs 为 Ustr 身份，默认生成器支持完整日期/时间/tag/计数或 UUID。因而两条路线应区分：通用 adapter 必须接受合法 Core ID 并保留身份，不能假定有限字段组合可无损编码所有合法值；受控部署可自愿采用具有可逆编码的有限 ID 域，但必须证明持久唯一性、递增约束、多策略及外部委托隔离，并明确不属于通用默认契约。对任意 Core ID 的短 hash 即使当前缓存仅找到一个候选也不构成来源证明，尤其不能把外部委托碰撞误认成策略原单。RequestID 不是天然唯一的订单键，原生标记可作辅助证据，尚不能据此取消所有独立持久化。生产代码不变。
+
+### 15.7 TTS 最大正整数与重复 RequestID 实测（2026-12-09）
+
+用户本机证据 target/test-environment-state/tts-7x24/run-1796788149054235168-425789，inspect-order-identity.py 输出原生实验 PASS、3 次提交，OrderRef 70/101/102 分别携带 payload RequestID 2147483647/2147483647/100，API nRequestID 50/70/100。19 条委托观测与 8 条成交观测（重复查询非独立订单）中 OrderRef 均原样返回；19 条委托 payload RequestID 全部匹配，前两笔 15 条证明最大正整数且不同委托可复用相同值。第三笔在 replacement session 使用较小值 100，证明本样本跨会话不要求全局递增，不单凭此证明同会话允许下降。新 handle 查询与撤单后保留最大值；该最大值样本尚未独立新进程查询。用户提供结构化输出，未独立读取原始日志。
+
+下一样本 zero-min 在同一原始会话使用 0 与 i32::MIN，保留清仓正常值与 API 参数；失败时可用 zero-only/min-only 分离变量，避免将联合失败误归因。分析脚本增加 --expect-case 验证实际提交值，避免误读历史证据。尚未编译运行该新增样本。完成后用同一账户、同交易日的一次全新只读采集，分别对 duplicate-max 与 zero-min 原始证据比较；仍不等同跨日、正式 CTP 或完整 i32 值域认证。
+
+RequestID 重复值实测说明其不能单独作为订单键。优先研究作为原生身份关联的辅助证据；一般 ClientOrderId 与有限回传字段间不存在任意无损编码。任何可选短 ID 约定都须显式约束生成域、持久唯一性及账户/策略/终端边界。现有 IntentStore 暂不扩展，生产代码不变。

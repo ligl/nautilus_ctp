@@ -4,7 +4,15 @@ import argparse
 import json
 from pathlib import Path
 
-def run(directory):
+EXPECTED_CASES = {
+    "default": [100050, 100070, 100],
+    "duplicate-max": [2147483647, 2147483647, 100],
+    "zero-min": [0, -2147483648, 100],
+    "zero-only": [0, 100070, 100],
+    "min-only": [100050, -2147483648, 100],
+}
+
+def run(directory, expect_case=None):
     summary = json.loads((directory / "summary.json").read_text())
     events = [json.loads(line) for line in (directory / "events.jsonl").read_text().splitlines()]
     if summary.get("mode") != "--order-identity-test":
@@ -14,6 +22,13 @@ def run(directory):
     def key(row):
         return tuple(str(row.get(f, "")).strip() for f in fields)
     inserts = [e for e in events if e.get("kind") == "test_insert"]
+    print("Evidence directory:", directory)
+    if expect_case is not None:
+        actual = [e["data"]["InputRequestID"] for e in inserts]
+        expected = EXPECTED_CASES[expect_case]
+        if actual != expected:
+            raise ValueError(f"wrong/incomplete experiment {expect_case}: expected {expected}, got {actual}")
+        print("Expected experiment:", expect_case)
     all_refs_match = True
     all_request_ids_match = True
     all_scopes_covered = True
@@ -74,8 +89,10 @@ def run(directory):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory", type=Path)
+    p.add_argument("--expect-case", choices=EXPECTED_CASES)
+    args = p.parse_args()
     try:
-        ok = run(p.parse_args().directory)
+        ok = run(args.directory, args.expect_case)
     except (ValueError, KeyError, OSError, TypeError) as error:
         p.exit(1, f"FAIL: {error}\n")
     raise SystemExit(0 if ok else 1)

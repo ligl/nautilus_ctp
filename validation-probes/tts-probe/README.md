@@ -185,3 +185,15 @@ python3 validation-probes/inspect-order-identity.py "$RUN_DIR"
 ### RequestID 重复值与正整数边界
 
 同一 `--order-identity-test` 模式可显式设置 `CTP_IDENTITY_REQUEST_CASE=duplicate-max`，仅将开仓请求 50 与挂平今请求 70 的结构体 RequestID 同时设为 i32::MAX (2147483647)，两笔 OrderRef 仍各自递增，函数 nRequestID 仍为 50/70，清仓保持标准 RequestID=100。先复验本机模拟账户空仓无活动委托，重新编译探针，然后按前述命令增加该环境变量。若异常，先核验模拟账户残余委托与持仓，不能直接重跑。该样本同时测试正整数上限与重复值；若失败，需独立分离两项变量，不推导失败原因。负数与零留待独立实验。检查脚本现将 RequestID 原样匹配纳入退出码；跨进程可复用 compare-order-identity-recovery.py 与新一次只读查询。不要将有限样本视为正式 CTP 柜台契约。
+
+### RequestID 零值与负整数边界
+
+`CTP_IDENTITY_REQUEST_CASE=zero-min` 使用开仓 RequestID=0、挂平今 RequestID=i32::MIN (-2147483648)，清仓仍为 100。API nRequestID 不变；同一原始会话内两个测试值递减。若联合实验失败，可用 `zero-only` 或 `min-only` 单独定位（先人工检查模拟账户是否有残留）。即使通过也仅证明所测值，不能保证所有 32 位模式或正式柜台均接受。不要在生产账户运行。
+
+分析脚本增加 `--expect-case`，可直接防止误读旧证据目录：
+
+```bash
+python3 validation-probes/inspect-order-identity.py "$RUN_DIR" --expect-case zero-min
+```
+
+可用值 default、duplicate-max、zero-min、zero-only、min-only；未指定时保持原行为。相同交易日内，完成一次新的只读查询后，可分别对多个原始实验目录使用 compare-order-identity-recovery.py 核对冷恢复，不必为每个样本重新登录。
