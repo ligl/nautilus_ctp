@@ -594,3 +594,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 参考 CLOSE-RECONSTRUCTION-014 独立算例，方向总冻结正确但实际逐桶错配不能作为可平证明。加强 16.3 observed_close_capacity：两桶各自的已知活动平仓 leaves 必须与相应持仓行的方向冻结严格一致，即使总额相等也拒绝错桶。原只读 recovery 的方向冻结下界保持，不把未经证明的归属用于报单。新增今冻结2/昨冻结0、两桶分别挂1手的负例。该规则是保守候选，只支持原始行确实表达对应桶的 profile；若柜台按另一种口径汇总，需独立证据而非放宽检查。
 
 复用 [MULTI-ROLLOVER-047](../results/multi-product-rollover.md) 及 [FOLLOWUP-054](../results/ctp-final-followup.md#ctp-followup-054-夜盘跨日与结算续验) 已有真实 TTS 和 SimNow 的跨日两品种证据：两者旧日 Day 委托在新日不可见、冻结归零、原开仓成交保留为昨仓；TTS 请求 CloseYesterday(4) 的委托和成交均回报 Close(1)，SimNow 保留4。LocalCTP 对照曾出现旧单仍活动而冻结已归零。不得据 SDK family、自然日或旧单状态推断统一滚动规则，不把普通 Close 全局转换成 CloseYesterday。当前生产映射仍拒绝缺少明确桶的普通 Close，TTS 归一化和平昨的完整持久归属恢复仍待目标 profile 与独立证据，不能宣称双 ABI 均已支持实际平昨。后续跨代恢复必须处理旧日活动单及身份和归档覆盖，不将旧日仓位当成新 Core Position。无需重复已有在线实验。
+
+### 16.5 Batch 3 集中回归基线（2026-12-09）
+
+用户本地报告 main@cc047d9e2cf31507893564188e1d7d341d4f0f68，证据目录 target/validation/execution-account.eJWjZj：verifier 1/1、CTP 14/14、OpenCTP 14/14，合计29/29 EXIT_0。覆盖 6603ac4、f69fd93、d8e386c、566c6c8、cc047d9 五个累计代码提交；两 ABI 全量单元测试、十三 Native Commands 子场景及严格编译 warning 门禁。未独立取得 environment.txt、完整日志和 SHA256SUMS；按用户报告登记，不将退出码扩展为未运行的原生市场行为或生产验收结论。替代 1d59b52 为当前集中回归基线。§16–16.4 的候选实现取得本地测试证据；实时费用、在途准入、自动 LiveNode 消费、TTS Close 归一化及完整跨代恢复仍开放。继续按 §15.31 自主批量推进，不要求重复本基线测试。
