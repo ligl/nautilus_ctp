@@ -563,6 +563,42 @@ mod tests {
     }
 
     #[test]
+    fn matched_cancel_reply_resolution_depends_on_actual_terminal_order() {
+        let local = local();
+        let target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
+            trading_day: "20261209", local: &local, raw_system_id: Some("  42") };
+        let request = cancel_request(&login(), &binding(), &target, 71, 4).unwrap();
+        let attempt = CommandAttempt { id: 71, trading_day: target.trading_day.into(),
+            local: local.clone(), payload: CommandPayload::Cancel(CancelEcho::from(&request)) };
+        let observation = |state, traded| {
+            super::super::InvestorRow::order_for_test(super::super::OrderSnapshot {
+                local: local.clone(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+                system_id: "42".into(), side: Some(OrderSide::Buy), state,
+                offset: Some(Offset::Open), is_speculative_limit_day: true,
+                order_status: match state {
+                    Some(super::super::OrderState::Filled) => b'0' as i8,
+                    Some(super::super::OrderState::Canceled) => b'5' as i8,
+                    _ => b'3' as i8,
+                },
+                order_submit_status: b'3' as i8, quantity: 1, traded, remaining: 1 - traded,
+                price: Some(Decimal::from(3100)), insert_date: "20261209".into(),
+                insert_time: "09:00:00".into(), cancel_time: "09:01:00".into(),
+                trading_day: "20261209".into(),
+            }, "0000", "investor", "funds", "  42")
+        };
+        let resting = observation(Some(super::super::OrderState::Resting), 0);
+        let canceled = observation(Some(super::super::OrderState::Canceled), 0);
+        let filled = observation(Some(super::super::OrderState::Filled), 1);
+        assert!(!attempt.resolved_by(&resting, ReplyEvidence::ResponseOk).unwrap());
+        assert!(!attempt.resolved_by(&resting, ReplyEvidence::ReportedError(32)).unwrap());
+        assert!(attempt.resolved_by(&canceled, ReplyEvidence::ResponseOk).unwrap());
+        assert!(!attempt.resolved_by(&canceled, ReplyEvidence::ReportedError(32)).unwrap());
+        assert!(attempt.resolved_by(&filled, ReplyEvidence::ResponseOk).unwrap());
+        assert!(attempt.resolved_by(&filled, ReplyEvidence::ReportedError(32)).unwrap());
+        assert!(!attempt.resolved_by(&filled, ReplyEvidence::Incomplete).unwrap());
+    }
+
+    #[test]
     fn cancel_uses_original_session_and_unmodified_system_id() {
         let mut original = local();
         original.session_id = -31;

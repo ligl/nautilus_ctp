@@ -1117,7 +1117,8 @@ mod tests {
             "This test requires the compiled local fixture library");
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         ensure!(matches!(scenario.as_str(), "success" | "insert-error" | "insert-unknown-no-reply"
-            | "insert-unknown-accepted" | "cancel-unknown" | "insert-rejected" | "cancel-error"), "Unknown fixture scenario");
+            | "insert-unknown-accepted" | "cancel-unknown" | "insert-rejected" | "cancel-error"
+            | "insert-conflicting-reply"), "Unknown fixture scenario");
         let config = CtpTraderConfig {
             front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false },
@@ -1173,6 +1174,15 @@ mod tests {
                 assert_eq!(status(), OrderStatus::Submitted);
                 assert!(batch.order_trade_progression().is_err());
                 assert!(session.retire_private_order(&batch).is_err());
+            } else if scenario == "insert-conflicting-reply" {
+                let batch = session.fixture_private_batch(2, timeout).await?;
+                assert!(receipt.reply(&batch, 0).is_err());
+                let (_, row) = batch.order_trade_progression()?;
+                assert!(batch.commands_resolved(row).is_err());
+                assert!(session.retire_private_order(&batch).is_err());
+                assert_eq!(session.private_batch()?.len(), 2);
+                assert_eq!(status(), OrderStatus::Submitted);
+                assert!(store.bound_venue_id(facts.client_order_id)?.is_none());
             } else if scenario == "insert-rejected" {
                 let batch = session.fixture_private_batch(2, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);

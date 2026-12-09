@@ -411,9 +411,9 @@ impl PrivateBatch {
         self.progression(false)
     }
 
-    /// The only mixed shape supported by this candidate: one attributed
-    /// order plus its trades. Commands still require an original request
-    /// owner; unrelated trades, missing order rows and ambiguous scope fail.
+    /// One attributed order and its trades, plus command observations
+    /// whose independent original-attempt proof is checked by
+    /// commands_resolved. Unrelated facts and ambiguous scope fail.
     pub(crate) fn order_trade_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
         if (0..self.len()).all(|index| self.trade_at(index).is_none() && self.command_at(index).is_none()) {
             return self.order_progression();

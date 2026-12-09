@@ -545,7 +545,13 @@ public:
             return 0;
         }
         CThostFtdcRspInfoField info{};
-        spi_->OnRspOrderInsert(request, &info, id, true);
+        if (std::strcmp(scenario, "insert-conflicting-reply") == 0) {
+            // A different response argument ID cannot become the original
+            // attempt simply because the payload has a matching OrderRef.
+            spi_->OnRspOrderInsert(request, &info, id + 1, true);
+        } else {
+            spi_->OnRspOrderInsert(request, &info, id, true);
+        }
         auto& row = active_order_;
         std::strcpy(row.BrokerID, request->BrokerID);
         std::strcpy(row.InvestorID, request->InvestorID);

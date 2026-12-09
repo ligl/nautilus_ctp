@@ -305,6 +305,7 @@ impl From<&CThostFtdcOrderField> for OrderSnapshot {
                 && row.ForceCloseReason as u8 == THOST_FTDC_FCC_NotForceClose
                 && row.IsAutoSuspend == 0
                 && row.UserForceClose == 0
+                && row.IsSwapOrder == 0
                 && row.CombHedgeFlag[0] as u8 == THOST_FTDC_HF_Speculation
                 && row.CombOffsetFlag[1..].iter().all(|flag| *flag == 0)
                 && row.CombHedgeFlag[1..].iter().all(|flag| *flag == 0),
