@@ -714,6 +714,124 @@ mod tests {
         assert!(project(&resting).is_err());
     }
 
+    #[tokio::test]
+    #[ignore = "requires the local C++ SDK fixture compiled by run-native-command-fixture.py"]
+    async fn native_fixture_command_lifecycle() -> Result<()> {
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+        use nautilus_common::clock::{Clock, VirtualClock};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_model::{enums::{OmsType, OrderStatus}, identifiers::Venue, orders::Order};
+        use crate::{common::enums::CtpExchange,
+            config::{CtpAuthentication, CtpCredentials, CtpFrontConfig, CtpTraderConfig},
+            ctp_api::{CtpOrderSide, NativeFrontSlot, Offset, ReplyEvidence, TraderSession}};
+        use rust_decimal::Decimal;
+
+        let library = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+        ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+            "This test requires the compiled local fixture library");
+        let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
+        ensure!(matches!(scenario.as_str(), "success" | "insert-error" | "insert-unknown-no-reply"
+            | "insert-unknown-accepted" | "cancel-unknown"), "Unknown fixture scenario");
+        let config = CtpTraderConfig {
+            front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()],
+                production_mode: false },
+            credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(),
+                password: "fixture".into() },
+            authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+        };
+        let timeout = Duration::from_secs(15);
+        let slot = NativeFrontSlot::default();
+        let mut session = TraderSession::connect(&config, timeout, &slot).await?;
+        let result: Result<()> = async {
+            session.bind_account("investor", "funds", timeout).await?;
+            let coverage = session.execution_coverage(timeout).await?;
+            coverage.ensure_current()?;
+            assert!(coverage.orders.is_empty() && coverage.trades.is_empty() && coverage.positions.is_empty());
+            let parent = tempfile::tempdir()?;
+            let directory = parent.path().join("account");
+            let mut store = IntentStore::initialize(&directory, scope())?;
+            let facts = facts();
+            let prepared = session.prepare_fixture_insert(&coverage, facts.instrument_id, CtpOrderSide::Buy,
+                Offset::Open, facts.quantity, facts.limit_price.as_decimal())?;
+            let identity = NativeOrderIdentity { trading_day: prepared.trading_day.clone(),
+                local: prepared.local.clone(), client_order_id: facts.client_order_id };
+            assert_eq!(identity.local.order_ref, "101");
+            // The actual durable identity exists before the first SDK call.
+            store.prepare(identity.clone(), &facts)?;
+            drop(store);
+            let store = IntentStore::open(&directory, scope())?;
+            assert_eq!(store.identity(facts.client_order_id), Some(&identity));
+            let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+            let _portfolio = test_portfolio(clock.clone(), cache.clone());
+            let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+            let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
+                Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+            let submitted = stub.submitted_order_ids();
+            engine.register_client(Box::new(stub))?;
+            let status = || cache.borrow().order(&facts.client_order_id).unwrap().status();
+            assert_eq!(status(), OrderStatus::Submitted);
+            let receipt = session.send_fixture_insert(prepared)?;
+            if scenario.starts_with("insert-unknown") {
+                assert_eq!(receipt.code, -1);
+            } else {
+                assert_eq!(receipt.code, 0);
+            }
+            // Immediate return, including success, is never a Core terminal event.
+            assert_eq!(status(), OrderStatus::Submitted);
+            if scenario == "insert-unknown-no-reply" {
+                assert_eq!(session.private_batch()?.len(), 0);
+            } else if scenario == "insert-error" {
+                let batch = session.fixture_private_batch(1, timeout).await?;
+                assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
+                assert_eq!(status(), OrderStatus::Submitted);
+            } else {
+                let batch = session.fixture_private_batch(2, timeout).await?;
+                assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
+                let health = session.health();
+                assert!(!health.is_current() && health.is_transport_valid());
+                let (received, order) = batch.order_at(1).context("Missing native order acceptance")?;
+                let project = || store.project_private_order(order, received, &health, &cache.borrow(), &[CtpExchange::Shfe]);
+                batch.ensure_current(&health)?;
+                let OrderProjection::Event(event) = project()? else { anyhow::bail!("Missing acceptance event") };
+                engine.process(&event);
+                assert_eq!(status(), OrderStatus::Accepted);
+                assert!(matches!(project()?, OrderProjection::Unchanged));
+                if scenario != "insert-unknown-accepted" {
+                    let cancel = session.send_fixture_cancel(order, facts.instrument_id)?;
+                    assert_eq!(status(), OrderStatus::Accepted);
+                    if scenario == "cancel-unknown" {
+                        assert_eq!(cancel.code, -1);
+                        assert_eq!(session.private_batch()?.len(), 2);
+                    } else {
+                        assert_eq!(cancel.code, 0);
+                        let after = session.fixture_private_batch(4, timeout).await?;
+                        assert!(batch.ensure_current(&health).is_err());
+                        assert_eq!(cancel.reply(&after, 2)?, ReplyEvidence::ResponseOk);
+                        let (received, row) = after.order_at(3).context("Missing native cancellation")?;
+                        after.ensure_current(&health)?;
+                        let project = || store.project_private_order(row, received, &health, &cache.borrow(), &[CtpExchange::Shfe]);
+                        let OrderProjection::Event(event) = project()? else { anyhow::bail!("Missing cancellation event") };
+                        engine.process(&event);
+                        assert_eq!(status(), OrderStatus::Canceled);
+                        assert!(matches!(project()?, OrderProjection::Unchanged));
+                    }
+                }
+            }
+            assert_eq!(cache.borrow().order(&facts.client_order_id).unwrap().filled_qty().as_decimal(), Decimal::ZERO);
+            assert!(submitted.borrow().is_empty());
+            drop(store);
+            let mut reopened = IntentStore::open(&directory, scope())?;
+            assert_eq!(reopened.identity(facts.client_order_id), Some(&identity));
+            assert!(reopened.prepare(identity, &facts).is_err(), "Existing intent must never be resent");
+            Ok(())
+        }.await;
+        session.close().await?;
+        result?;
+        println!("native fixture command lifecycle: {scenario} PASS");
+        Ok(())
+    }
+
     #[test]
     fn binding_is_durable_idempotent_and_never_releases_intent() {
         let parent = tempfile::tempdir().unwrap();

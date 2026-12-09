@@ -281,6 +281,11 @@ public:
         std::strcpy(response.UserID, "fixture");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
         std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : "20261201");
+        if (std::getenv("CTP_FIXTURE_SEND_SCENARIO")) {
+            response.FrontID = 7;
+            response.SessionID = -42;
+            std::strcpy(response.MaxOrderRef, "100");
+        }
         spi_->OnRspUserLogin(&response, nullptr, id, true);
         return 0;
     }
@@ -489,9 +494,108 @@ public:
         spi_->OnRspQryTrade(nullptr, nullptr, id, true);
         return 0;
     }
+    int ReqOrderInsert(CThostFtdcInputOrderField* request, int id) override {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (!scenario) {
+            std::puts("ERROR: unexpected fixture order insert");
+            std::fflush(stdout);
+            return -99;
+        }
+        if (inserted_ || id <= 2 || id != request->RequestID ||
+            std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->UserID, "fixture") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->AccountID, "funds") != 0 ||
+            std::strcmp(request->CurrencyID, "CNY") != 0 ||
+            std::strcmp(request->InstrumentID, "rb2701") != 0 ||
+            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            std::strcmp(request->OrderRef, "101") != 0 ||
+            request->Direction != THOST_FTDC_D_Buy ||
+            request->CombOffsetFlag[0] != THOST_FTDC_OF_Open ||
+            request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
+            request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
+            request->TimeCondition != THOST_FTDC_TC_GFD ||
+            request->VolumeCondition != THOST_FTDC_VC_AV ||
+            request->ContingentCondition != THOST_FTDC_CC_Immediately ||
+            request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose ||
+            request->LimitPrice != 3100 || request->VolumeTotalOriginal != 1) return -98;
+        inserted_ = true;
+        insert_id_ = id;
+        std::puts("Fixture Trader received one order insert");
+        std::fflush(stdout);
+        if (std::strcmp(scenario, "insert-unknown-no-reply") == 0) return -1;
+        if (std::strcmp(scenario, "insert-error") == 0) {
+            CThostFtdcRspInfoField info{};
+            info.ErrorID = 31;
+            spi_->OnErrRtnOrderInsert(request, &info);
+            return 0;
+        }
+        CThostFtdcRspInfoField info{};
+        spi_->OnRspOrderInsert(request, &info, id, true);
+        auto& row = active_order_;
+        std::strcpy(row.BrokerID, request->BrokerID);
+        std::strcpy(row.InvestorID, request->InvestorID);
+        std::strcpy(row.UserID, request->UserID);
+        std::strcpy(row.AccountID, request->AccountID);
+        std::strcpy(row.CurrencyID, request->CurrencyID);
+        std::strcpy(row.InstrumentID, request->InstrumentID);
+        std::strcpy(row.ExchangeID, request->ExchangeID);
+        std::strcpy(row.OrderRef, request->OrderRef);
+        std::strcpy(row.OrderSysID, "     42");
+        std::strcpy(row.TradingDay, "20261201");
+        std::strcpy(row.InsertDate, "20261201");
+        std::strcpy(row.InsertTime, "09:00:00");
+        row.FrontID = 7;
+        row.SessionID = -42;
+        row.OrderStatus = THOST_FTDC_OST_NoTradeQueueing;
+        row.OrderSubmitStatus = THOST_FTDC_OSS_Accepted;
+        row.Direction = request->Direction;
+        row.OrderPriceType = request->OrderPriceType;
+        row.TimeCondition = request->TimeCondition;
+        row.VolumeCondition = request->VolumeCondition;
+        row.ContingentCondition = request->ContingentCondition;
+        row.ForceCloseReason = request->ForceCloseReason;
+        std::memcpy(row.CombOffsetFlag, request->CombOffsetFlag, sizeof(row.CombOffsetFlag));
+        std::memcpy(row.CombHedgeFlag, request->CombHedgeFlag, sizeof(row.CombHedgeFlag));
+        row.LimitPrice = request->LimitPrice;
+        row.VolumeTotalOriginal = request->VolumeTotalOriginal;
+        row.VolumeTotal = request->VolumeTotalOriginal;
+        spi_->OnRtnOrder(&row);
+        return std::strcmp(scenario, "insert-unknown-accepted") == 0 ? -1 : 0;
+    }
+
+    int ReqOrderAction(CThostFtdcInputOrderActionField* request, int id) override {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (!scenario || !inserted_ || canceled_ || id <= insert_id_ ||
+            id != request->RequestID || id != request->OrderActionRef ||
+            request->ActionFlag != THOST_FTDC_AF_Delete ||
+            request->FrontID != 7 || request->SessionID != -42 ||
+            std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->UserID, "fixture") != 0 ||
+            std::strcmp(request->InstrumentID, "rb2701") != 0 ||
+            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            std::strcmp(request->OrderRef, "101") != 0 ||
+            std::strcmp(request->OrderSysID, "     42") != 0) return -98;
+        canceled_ = true; // attempted, not proof of venue cancellation
+        std::puts("Fixture Trader received one order action");
+        std::fflush(stdout);
+        if (std::strcmp(scenario, "cancel-unknown") == 0) return -1;
+        CThostFtdcRspInfoField info{};
+        spi_->OnRspOrderAction(request, &info, id, true);
+        active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
+        std::strcpy(active_order_.CancelTime, "09:01:00");
+        spi_->OnRtnOrder(&active_order_);
+        return 0;
+    }
 #include "ctp-unimplemented.inc"
 
 private:
+    bool inserted_ = false;
+    bool canceled_ = false;
+    int insert_id_ = 0;
+    CThostFtdcOrderField active_order_{};
+
     static CThostFtdcTradeField trade_row(const OpeningTrade& trade) {
         CThostFtdcTradeField row{};
         std::strcpy(row.BrokerID, "0000");

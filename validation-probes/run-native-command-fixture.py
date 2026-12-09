@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Compile our loopback-only SDK fixture and run the ignored native command test."""
+import argparse
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--headers", required=True, type=Path)
+    parser.add_argument("--family", required=True, choices=("ctp", "openctp"))
+    args = parser.parse_args()
+    path = Path(__file__).with_name("tts-front-faults.py")
+    spec = importlib.util.spec_from_file_location("ctp_fixture_helpers", path)
+    helpers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+    # Do not inherit any real broker configuration or fixture fault settings.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("CTP_")}
+    with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
+        library = helpers.compile_trader_fixture(args.headers.resolve(), Path(directory))
+        env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        for scenario in ("success", "insert-error", "insert-unknown-no-reply",
+                         "insert-unknown-accepted", "cancel-unknown"):
+            env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
+            result = subprocess.run(
+                ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                 "--lib", "execution::intent_store::tests::native_fixture_command_lifecycle",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, check=False,
+            )
+            print(result.stdout, flush=True)
+            assert result.returncode == 0, (scenario, result.returncode)
+            assert "1 passed; 0 failed" in result.stdout, scenario
+            assert result.stdout.count("Fixture Trader received one order insert") == 1, scenario
+            actions = 1 if scenario in ("success", "cancel-unknown") else 0
+            assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
+            assert result.stdout.count("Fixture Trader released") == 1, scenario
+            assert f"native fixture command lifecycle: {scenario} PASS" in result.stdout, scenario
+
+if __name__ == "__main__":
+    main()
