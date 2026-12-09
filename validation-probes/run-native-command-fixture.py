@@ -22,7 +22,7 @@ def main():
         library = helpers.compile_trader_fixture(args.headers.resolve(), Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "cancel-unknown"):
+                         "insert-unknown-accepted", "cancel-unknown", "cancel-error"):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
@@ -35,7 +35,7 @@ def main():
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
             assert result.stdout.count("Fixture Trader received one order insert") == 1, scenario
-            actions = 1 if scenario in ("success", "cancel-unknown") else 0
+            actions = 1 if scenario in ("success", "cancel-unknown", "cancel-error") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             assert f"native fixture command lifecycle: {scenario} PASS" in result.stdout, scenario

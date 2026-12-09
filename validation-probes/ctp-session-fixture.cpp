@@ -587,6 +587,11 @@ public:
         std::fflush(stdout);
         if (std::strcmp(scenario, "cancel-unknown") == 0) return -1;
         CThostFtdcRspInfoField info{};
+        if (std::strcmp(scenario, "cancel-error") == 0) {
+            info.ErrorID = 32;
+            spi_->OnRspOrderAction(request, &info, id, true);
+            return 0;
+        }
         spi_->OnRspOrderAction(request, &info, id, true);
         active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
         std::strcpy(active_order_.CancelTime, "09:01:00");

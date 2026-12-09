@@ -756,7 +756,7 @@ mod tests {
             "This test requires the compiled local fixture library");
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         ensure!(matches!(scenario.as_str(), "success" | "insert-error" | "insert-unknown-no-reply"
-            | "insert-unknown-accepted" | "cancel-unknown" | "insert-rejected"), "Unknown fixture scenario");
+            | "insert-unknown-accepted" | "cancel-unknown" | "insert-rejected" | "cancel-error"), "Unknown fixture scenario");
         let config = CtpTraderConfig {
             front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false },
@@ -835,11 +835,39 @@ mod tests {
                 assert_eq!(status(), OrderStatus::Accepted);
                 assert!(matches!(project()?, OrderProjection::Unchanged));
                 if scenario != "insert-unknown-accepted" {
+                    use nautilus_model::events::{OrderEventAny, OrderPendingCancel, OrderCancelRejected};
+                    let venue = cache.borrow().order(&facts.client_order_id).unwrap().venue_order_id().unwrap();
+                    let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+                    // Exercise the real Core pending-cancel transition first.
+                    // The fixture is a synchronous host, not a second FSM.
+                    engine.process(&OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                        facts.trader_id, facts.strategy_id, facts.instrument_id, facts.client_order_id,
+                        Some(scope().account_id), UUID4::new(), now, now, false, Some(venue),
+                    )));
+                    assert_eq!(status(), OrderStatus::PendingCancel);
+                    assert!(matches!(project()?, OrderProjection::Unchanged));
                     let cancel = session.send_fixture_cancel(order, facts.instrument_id)?;
-                    assert_eq!(status(), OrderStatus::Accepted);
+                    assert_eq!(status(), OrderStatus::PendingCancel);
                     if scenario == "cancel-unknown" {
                         assert_eq!(cancel.code, -1);
                         assert_eq!(session.private_batch()?.len(), 2);
+                        assert_eq!(status(), OrderStatus::PendingCancel);
+                    } else if scenario == "cancel-error" {
+                        assert_eq!(cancel.code, 0);
+                        let after = session.fixture_private_batch(3, timeout).await?;
+                        after.ensure_current(&health)?;
+                        assert_eq!(cancel.reply(&after, 2)?, ReplyEvidence::ReportedError(32));
+                        assert_eq!(status(), OrderStatus::PendingCancel);
+                        // This fixture guarantees one matched action and no
+                        // competing fill or cancellation. Production must
+                        // establish those conditions before projecting.
+                        let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+                        engine.process(&OrderEventAny::CancelRejected(OrderCancelRejected::new(
+                            facts.trader_id, facts.strategy_id, facts.instrument_id, facts.client_order_id,
+                            "CTP fixture cancel error 32".into(), UUID4::new(), now, now, false,
+                            Some(venue), Some(scope().account_id),
+                        )));
+                        assert_eq!(status(), OrderStatus::Accepted);
                     } else {
                         assert_eq!(cancel.code, 0);
                         let after = session.fixture_private_batch(4, timeout).await?;
