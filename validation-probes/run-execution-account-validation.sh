@@ -4,7 +4,10 @@
 set -u -o pipefail
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
-if (( $# != 2 )); then echo "Usage: bash validation-probes/run-execution-account-validation.sh CTP_HEADERS OPENCTP_HEADERS" >&2; exit 2; fi
+if (( $# != 2 )) || [[ -z "$1" || -z "$2" ]]; then
+    echo "Usage: bash validation-probes/run-execution-account-validation.sh CTP_HEADERS OPENCTP_HEADERS (both paths must be nonempty)" >&2
+    exit 2
+fi
 ctp="$(realpath "$1")" || exit 2
 openctp="$(realpath "$2")" || exit 2
 for headers in "$ctp" "$openctp"; do
@@ -19,6 +22,9 @@ export NAUTILUS_LOG="stdout=Info;is_colored=false"
 # Treat rustc warnings as errors without discarding caller flags.
 # Cargo gives encoded flags precedence over RUSTFLAGS.
 export CARGO_TERM_COLOR=never
+# Validation must not depend on a potentially corrupt incremental dep graph.
+# Keep normal Cargo dependency caching; do not change development profiles.
+export CARGO_INCREMENTAL=0
 if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
     if [[ -n "$CARGO_ENCODED_RUSTFLAGS" ]]; then
         export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS"$'\x1f'"-Dwarnings"
@@ -30,7 +36,7 @@ else
 fi
 printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$head" "$ctp" "$openctp" > "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
-printf 'RUST_WARNING_POLICY=-Dwarnings\n' >> "$out/environment.txt"
+printf 'RUST_WARNING_POLICY=-Dwarnings\nCARGO_INCREMENTAL=%s\n' "$CARGO_INCREMENTAL" >> "$out/environment.txt"
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
 failed=0
 run() {
