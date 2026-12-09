@@ -138,6 +138,7 @@ impl LocalOrderIdentity {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct OrderSnapshot {
     pub local: LocalOrderIdentity,
     pub order_status: i8,

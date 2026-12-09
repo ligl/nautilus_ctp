@@ -513,3 +513,11 @@ Batch 2 指令响应候选增加严格 same-generation original request echo cor
 ### 15.40 Batch 2 显式 host 私有订单消费链路集中候选（2026-12-09）
 
 WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 oneshot waiter，在真实 idle callback 或 query 消费后尝试交付完整非空快照；没有 host polling/sleep，等待有 timeout，掉线/停止使请求失效，不阻塞其它查询请求。不保证连续多事实场景 liveness；若新增回报使快照陈旧，保留待解析事实。native-commands 每 ABI 追加第八个子场景 native_fixture_private_worker_handoff（原命令数仍 29）：真实 CtpExecutionClient::connect/TraderWorker/本地 C++ SDK callback 线程触发原持久 orderref=27 的孤立 accepted、重复 accepted、canceled；使用真实 AsyncRunner exec channel/ExecutionEngine/Portfolio，显式同线程 host future await application receipt + durable binding 后向实际 Worker 发送 retire ack，验证每次缓冲归零、事件历史仅增加 2、重复不 dispatch、native handle 只释放一次、store reopen 持久 venue 绑定、账户证据不恢复及 production submit 拒绝。fixture 不发送任何订单或连接真实柜台。测试脚本检查原生 callback 次数及无 req_order_insert/action。此前七个场景仍实际 SDK sends（cfg(test) only）。这是有限的可闭合消费链路，尚非 LiveNode 自动任务；Worker 与 Core 应用的标准接口已证明有候选路径，后续应将 immutable admission context 与 Core publication receipts 联合，实现不跨线程访问 Cache 的常态 command/trade consumer。完整 mixed stream、真实资金库存准入及恢复仍未通过，不宣布 Batch 2 生产完结。当前累计修改需本地双 ABI 集中验证；未在当前环境编译或执行。
+
+### 15.41 同基线集中验收与私有订单完整解决约束（2026-12-09）
+
+用户提交 main@695c863 完整集中状态：target/validation/execution-account.U78J6A，29/29 EXIT_0（verifier 1，两 ABI 各 14），native-commands 每 ABI 八子场景通过。包括 Worker/真实 SDK SPI/标准 AsyncRunner/Core 应用见证/持久 binding/retire ack。没有独立读取完整编译日志，不能以终端摘要断言零 Warning。
+
+复审发现已通过孤立订单用例不足以覆盖 first terminal row：原 consume_isolated_private_order 对第一条 Canceled/Filled 且 Core Submitted 的观察产生 Accepted 后立即 ack，可能丢掉取消/待成交事实。修正为同一 observation 在每次真实 Core application 后重新 projection，至 Unchanged 才允许 retire；AwaitingIdentity/AwaitingTrades 返回且保留观察。限制三次投影（支持 Accepted、Canceled/Rejected、最终 Unchanged），超过显式失败。不从累计成交生成 fill。新增实际 Worker first-canceled 场景（无先前 acceptance），验证同一 native row 导致 Core 两个事件 Accepted/Canceled 后才 ack，native-commands 每 ABI 九个子场景，命令数仍 29。
+
+扩展同一事实的成批重复处理：InvestorRow/OrderSnapshot 全部已保留投影字段精确相等（包含 scope 与 raw system ID），使用首条 receipt；retire 核对同代快照和所有原始 Arc/receipt，不按经济键静默去重或丢弃不同 row。不同订单/不同状态/不同成交量/command/trade 等混合组仍需联合解析，明确保留。单元测试覆盖双重复、数量冲突，已保留旧 mixed/stale/异代约束。ack 等待加 deadline，timeout 不推导未应用或重发。未改变 production send gate、Core、Data、依赖。当前新增候选尚未本地执行，完整混合消费与自动 host integration 仍未闭合。

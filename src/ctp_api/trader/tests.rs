@@ -965,3 +965,41 @@ async fn private_acknowledgement_retires_only_the_exact_resolved_order() {
     assert!(events.retire_private_order(&mixed, &health).is_err());
     assert_eq!(events.private_observations().len(), 2);
 }
+
+
+#[tokio::test]
+async fn duplicate_order_batch_is_exactly_resolved_but_conflicts_are_retained() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth { session_valid: Arc::clone(&validity),
+        private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)) };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    let mut row = CThostFtdcOrderField::default();
+    put(&mut row.OrderSysID, "  123", "OrderSysID").unwrap();
+    callbacks.on_rtn_order(Some(&row));
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let batch = events.private_batch(health.clone()).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert!(batch.repeated_order().is_ok());
+    events.retire_private_order(&batch, &health).unwrap();
+    assert_eq!(events.private_batch(health.clone()).unwrap().len(), 0);
+    assert!(!health.is_current());
+    callbacks.on_rtn_order(Some(&row));
+    row.VolumeTraded = 1;
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let conflict = events.private_batch(health.clone()).unwrap();
+    assert!(conflict.repeated_order().is_err());
+    assert!(events.retire_private_order(&conflict, &health).is_err());
+    assert_eq!(events.private_observations().len(), 2);
+}

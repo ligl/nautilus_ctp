@@ -860,6 +860,18 @@ mod tests {
             let original_events = events();
             // Real TraderWorker -> native retained observation -> host
             // projection -> actual runner -> Core -> receipt -> worker ack.
+            if std::env::var("CTP_FIXTURE_SEND_SCENARIO").as_deref() == Ok("private-worker-first-canceled") {
+                std::fs::write(&canceled_trigger, "")?;
+                assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
+                assert_eq!(status(), OrderStatus::Canceled);
+                assert_eq!(events(), original_events + 2);
+                assert_eq!(client.request_private_batch().await?.1.len(), 0);
+                assert!(client.is_connected() && !client.has_current_account_evidence());
+                assert!(client.pending_order_application.is_none());
+                assert!(submitted.borrow().is_empty());
+                assert!(client.submit_order(command()).is_err());
+                return Ok(());
+            }
             std::fs::write(&accepted_trigger, "")?;
             assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
             assert_eq!(status(), OrderStatus::Accepted);

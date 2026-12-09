@@ -63,12 +63,15 @@ impl TraderEvents {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP private acknowledgement belongs to another consumer");
         batch.ensure_current(health)?;
-        let ([Event::PrivateOrder(retained_at, retained)], [Event::PrivateOrder(observed_at, observed)])
-            = (self.private.as_slice(), batch.events.as_slice()) else {
-            bail!("CTP private acknowledgement does not cover one isolated order");
-        };
-        ensure!(retained_at == observed_at && Arc::ptr_eq(retained, observed),
-            "CTP private acknowledgement does not match retained observation");
+        batch.repeated_order()?;
+        ensure!(self.private.len() == batch.events.len()
+            && self.private.iter().zip(&batch.events).all(|(retained, observed)| {
+                match (retained, observed) {
+                    (Event::PrivateOrder(retained_at, retained), Event::PrivateOrder(observed_at, observed)) =>
+                        retained_at == observed_at && Arc::ptr_eq(retained, observed),
+                    _ => false,
+                }
+            }), "CTP private acknowledgement does not match retained observations");
         // Only this serialized consumer advances the retired frontier.
         // If a callback arrives concurrently after the precheck, its next
         // revision remains unresolved; no newer payload is removed.

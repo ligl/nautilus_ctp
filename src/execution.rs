@@ -329,8 +329,7 @@ impl CtpExecutionClient {
         use nautilus_model::events::OrderEventAny;
         ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
         let health = self.ensure_private_batch(epoch, batch)?;
-        ensure!(batch.len() == 1, "CTP private batch requires joint fact resolution");
-        let (received, row) = batch.order_at(0).context("CTP private batch is not an isolated order")?;
+        let (received, row) = batch.repeated_order()?;
         let projection = {
             let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
@@ -448,18 +447,33 @@ impl CtpExecutionClient {
     #[allow(dead_code)]
     async fn consume_isolated_private_order(&mut self) -> Result<PrivateOrderOutcome> {
         let (epoch, batch) = self.request_private_batch_mode(true).await?;
-        let outcome = self.enqueue_private_order_batch(epoch, &batch).await?;
-        if !matches!(outcome, PrivateOrderOutcome::Applied | PrivateOrderOutcome::Unchanged) {
-            return Ok(outcome);
+        let mut applied = false;
+        // Accepted can be only the first step in interpreting a terminal
+        // order row. Re-read Core and project the SAME observation until
+        // it is resolved. A fill-dependent observation must remain retained.
+        // At most two events for one fact, then a final Unchanged pass.
+        let mut resolved = false;
+        for _ in 0..3 {
+            match self.enqueue_private_order_batch(epoch, &batch).await? {
+                PrivateOrderOutcome::Applied => applied = true,
+                PrivateOrderOutcome::Unchanged => {
+                    resolved = true;
+                    break;
+                }
+                waiting => return Ok(waiting),
+            }
         }
+        ensure!(resolved, "CTP private order did not reach a resolved projection");
         self.ensure_private_batch(epoch, &batch)?;
         let (response, receiver) = oneshot::channel();
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::RetirePrivateOrder { generation: epoch, batch, response })?;
-        receiver.await.context("CTP Trader stopped during private acknowledgement")??;
+        nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
+            .await.context("CTP private acknowledgement timed out")?
+            .context("CTP Trader stopped during private acknowledgement")??;
         ensure!(self.generation.load(Ordering::Acquire) == epoch,
             "CTP private acknowledgement generation changed");
-        Ok(outcome)
+        Ok(if applied { PrivateOrderOutcome::Applied } else { PrivateOrderOutcome::Unchanged })
     }
 
     fn has_current_account_evidence(&self) -> bool {

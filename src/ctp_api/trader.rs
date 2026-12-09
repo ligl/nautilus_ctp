@@ -193,6 +193,7 @@ impl AccountReply {
 }
 
 /// Identity is checked before projecting a native query row into business data.
+#[derive(PartialEq, Eq)]
 pub(crate) struct InvestorRow<T> {
     broker_id: String,
     investor_id: String,
@@ -367,6 +368,17 @@ impl PrivateBatch {
         Self { revision: health.private_revision(),
             resolved_revision: health.resolved_revision.load(Ordering::Acquire), health,
             events: vec![Event::PrivateOrder(received, Arc::new(row))] }
+    }
+
+    /// One order fact, possibly repeated with different receipt times.
+    /// Compare all retained projected fields, including scope and raw ID.
+    /// Distinct rows require joint resolution, never silent coalescence.
+    pub(crate) fn repeated_order(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
+        let (received, first) = self.order_at(0).context("CTP private batch does not start with an order")?;
+        ensure!((1..self.events.len()).all(|index| self.order_at(index)
+            .is_some_and(|(_, row)| row == first)),
+            "CTP private batch contains distinct or mixed facts requiring joint resolution");
+        Ok((received, first))
     }
 
     pub(crate) fn order_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
