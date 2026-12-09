@@ -1,6 +1,6 @@
 # CTP Adapter 重构编码设计规范
 
-**当前 Trader 覆盖性裁定（2026-12-10，终审修订）：** R0 架构已收敛，但发现实际依赖基线变更，R1 暂缓至 §13.12 终审退出条件满足；[§13 Trader 重构最终编码规范](#13-trader-重构最终编码规范2026-12-10r0-设计收敛) 是 Trader 后续实现唯一现行编码入口，取代旧 E/Batch、独立经济恢复及通用证明等相冲突候选；历史研究及证据保留。Data/Calendar/Provider 规范不变，真实交易门禁仍关闭。下一步完成 §13.12 当前锁定版本的有限 R0 复核，再进入 R1a。
+**当前 Trader 覆盖性裁定（2026-12-10，最新 develop 复审）：** R0 静态终审完成，§13.13 为最新裁定；[§13 Trader 重构最终编码规范](#13-trader-重构最终编码规范2026-12-10r0-设计收敛) 是 Trader 后续实现唯一现行编码入口，取代旧 E/Batch、独立经济恢复及通用证明等相冲突候选；历史研究及证据保留。Data/Calendar/Provider 规范不变，真实交易门禁仍关闭。下一步按 §13.13 最小验收清单进入隔离 R1a；依赖未升级，真实交易门禁保持关闭。
 
 日期：2026-12-07；修订：MD 源时间语义收敛
 
@@ -1875,7 +1875,7 @@ D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1
 
 ## 13. Trader 重构最终编码规范（2026-12-10，R0 设计收敛）
 
-**状态：架构已收敛，R0 终审发现版本基线偏差；R1 暂缓至 §13.12 退出条件满足，非生产执行授权。** 本节统一收束 [Trader 重新设计研究](ctp-trader-redesign.md) §1–21 的已确认原则与候选，取代本文件旧 Trader/Execution/Recovery 编码目标及相冲突的旧 E/Batch 实施顺序。历史代码、实验及验收记录不更改，Data/Calendar/Provider 已有契约和验收范围不改变。领域权威仍为 [领域重构设计](ctp-domain-refactoring.md)。实施锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`；此前研究与历史实验引用 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，仅 §13.12 所列接口已按实际版本重新核实。**不修改 Nautilus Core 或 ctp2rs，不建立平行 OMS/Portfolio/Reconciliation。** 未经过独立运行证据的兼容性、费用、市场规则不得宣称支持。
+**状态：R0 已按当前 pin 与最新 develop 完成静态终审（§13.13），可进入隔离 R1a 编码和验证；非生产执行授权。** 本节统一收束 [Trader 重新设计研究](ctp-trader-redesign.md) §1–21 的已确认原则与候选，取代本文件旧 Trader/Execution/Recovery 编码目标及相冲突的旧 E/Batch 实施顺序。历史代码、实验及验收记录不更改，Data/Calendar/Provider 已有契约和验收范围不改变。领域权威仍为 [领域重构设计](ctp-domain-refactoring.md)。实施锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`；此前研究与历史实验引用 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，仅 §13.12 所列接口已按实际版本重新核实。**不修改 Nautilus Core 或 ctp2rs，不建立平行 OMS/Portfolio/Reconciliation。** 未经过独立运行证据的兼容性、费用、市场规则不得宣称支持。
 
 ### 13.1 设计目标与范围
 
@@ -1981,7 +1981,7 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 
 ### 13.11 设计收敛裁定及剩余门禁
 
-已确定：架构所有权、provider/venue、标准命令事件及报告、原生层边界、最小身份、原生数量投影、实时可用量公共消费、自动平仓标准独立 Order/OrderList、标准 Reconciliation、费用未裁定、分阶段测试与失败语义。R0 架构设计已完成，终审基线复核尚未闭合（§13.12）；R1–R5 尚未开始。不可证明的事项不当成待继续无限架构研究，直接作为下阶段运行验证/能力门禁：
+已确定：架构所有权、provider/venue、标准命令事件及报告、原生层边界、最小身份、原生数量投影、实时可用量公共消费、自动平仓标准独立 Order/OrderList、标准 Reconciliation、费用未裁定、分阶段测试与失败语义。R0 架构设计和静态终审已完成（§13.13）；R1–R5 尚未开始。不可证明的事项不当成待继续无限架构研究，直接作为下阶段运行验证/能力门禁：
 
 - Core 双向聚合且多个逻辑 Hedging ID 的启动与持续对账；标准零方向报告及有限历史/冷恢复。
 - 原生持仓 query 与私有 trade 的精确覆盖、跨日、市场规则，实时自动平仓可用量。
@@ -2027,3 +2027,35 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 终审另行明确：原生 RequestID/OrderRef 的唯一性以原生事实所需作用域为准，不能将本地 generation 代替柜台原始交易日/前置/会话，也不能要求不同 generation 永不重复数字；必须隔离旧代事件且不混淆 identity。交易日历/时段是计划规则，不代表柜台已结算或当下所有命令可接受；不新增交易时钟或 blanket cancel prohibition。保证金/结算/PnL、默认平仓优先级和手续费的未决门禁保持不变。
 
 **R0 终审退出条件：** 当前 pin 的 R1 关键 source/event/emitter/official adapter 接口逐项复核、真实标准 fixture/test 清单（明确启动与账户输入、拒绝/未知/真实成交/取消、双 ABI/no production send）、文档基线一致，之后再进入 R1。R2–R5 的实际兼容性和生产门禁不提前宣布通过。此次仅静态审查与文档修订；未完整审计 472 个上游提交、未执行编译或新柜台测试、未修改生产代码。
+
+
+### 13.13 最新 develop 复审及 R0 退出裁定（2026-12-10）
+
+复审依据：GitHub develop HEAD `9e0595419fdf9287423d304f73a85bdd5369bb3a`，commit committer 时间 2026-12-09 10:02:08 UTC。实际工程 pin 仍为 `663695d39621a249858e2e05c64b1e2035d5b803`；[compare](https://github.com/nautechsystems/nautilus_trader/compare/663695d39621a249858e2e05c64b1e2035d5b803...9e0595419fdf9287423d304f73a85bdd5369bb3a) ahead 19 / behind 0。**最新源码审查基线不等于构建基线，不修改 Cargo.toml、Cargo.lock 或依赖。** 若后续用户要求升级，应先同步根工程及 semantic-probe 的统一 pin 与 lockfile 并运行兼容回归，不顺带升级 ctp2rs 或改动 Data。
+
+#### 最新变化与裁定
+
+- 88034776b：LiveExecutionClient::collect_report_or_inline 统一四种粒度报告的 worker 选择及 inline admission，reserve_report_task 防止同 client 重叠采集；worker 结束才取得 CollectedReport 的 finish。Core 同时封装 missing_order_query_clients 对覆盖/失败的判断，project_order_fills 先按 ts_event 排序并对 working Order 应用、去重，再交付标准事件。保留标准 ExecutionReportTask；无需 Adapter 复制通用 report worker、采集 admission、缺单调度或成交回放排序。CTP 原生查询串行、RequestID、pacing 和真实数据覆盖仍属 SDK 适配，不能与 Core report admission 混为一谈。默认 generate_mass_status 仍 try_join 且未 set_report_window，CTP 可薄组合粒度查询。
+- 34c0259f3：新增 test_emitted_command_failure_resolves_only_matching_inflight_commands 验证 modify/cancel denied/rejected 精确按 causation_id 解析，新增 mapped hedge leg 归属测试及单边时间窗测试。CTP 直接使用 ExecutionEventEmitter::emit_order_cancel_denied/rejected 并传对应 command_id；不自建 Core 撤单命令状态机。保留必要 RequestID/ActionRef/原生目标对应关系。
+- 50cd35e85：LiveNode config 校验 timeout_reconciliation deadline 溢出；37bf8838f：构造、启动及 dispatch/shutdown 重构。复用标准 node 生命周期与 timeout，不另设通用恢复时钟；SDK 自身超时/退役属于原生通信。
+- aa327f4bb、f89d1fb9e 分别处理 Architect AX replacement ID 与 Lighter nonce supersession，属于各市场身份/协议差异，不能直接移植 CTP。
+- 对当前 pin 与最新 HEAD 文件实际比较：ExecutionEngine、ExecutionEventEmitter、Portfolio、IB execution/core.rs 与 updates.rs、OKX execution.rs、Polymarket lifecycle.rs blob 相同；ExecutionClient trait、Order 状态实现、Cache mod.rs、live node/reconciliation.rs 文本去空白后相同。仅将此视为相关文件比较，不宣称全部上游代码无语义变化。已重新读取最新 Order transition 与 filled（Submitted/PendingCancel/Canceled 允许真实迟到成交）、emitter cancel、IB submit、OKX submit、LiveExecutionClient report collection、startup 与 gross 比较源码；原 §13/13.12 架构裁定继续成立。
+- 最新 startup unresolved 仍对无 venue_position_id 的非全 Netting 仓位按单条报告比较 signed sum；runtime gross compare 仍要求同时 Long/Short。双向聚合缺口未消失；不能以最新 commit 自动宣称支持。保留 R3 的标准接口反例及明确失败边界。
+- Cache add / flush_db 语义、账户级 PortfolioSnapshot、retain_unresolved_submissions、requires_authoritative_fills、settles_contract_expirations、OrderContext 及标准报告接口仍沿用 §13.12。无证据支持新增通用 OMS/recovery/ACK。费用未裁定，真实发送仍关闭。TA-01 的版本混淆已修正；TA-02 的实施条件明确如下，不再要求 R0 预先完成 R1 运行测试。
+
+#### R1a 最小纵向实施及独立验收清单（适用于当前 pin；如升级先回归）
+
+| 检验 | 通过条件 |
+| --- | --- |
+| 固定依赖 | 根工程/semantic-probe 同一 Nautilus rev；cargo --locked，分别 ctp 与 openctp；不混合 SDK feature |
+| 受控启动 | 标准 LiveNode + 正常配置 reconciliation=true、generate_missing_orders=false，受控原生 fixture 的 AccountState 和完整真实 scope 报告，空账户可为空报告但必须来自成功 fixture 查询；种子非空账户用真实标准事件/持久化输入和相应报告；无直接改 Core 业务 Cache、无伪造空 mass；错误及覆盖未知明确失败 |
+| 发送边界 | fixture transport/受控原生 SDK fixture 与真实生产前置隔离，验证生产门禁仍关闭；先登记必要原生关联；一条 standard SubmitOrder 对应一条 native insert；重复 command 无第二次 insert |
+| 开仓/明确平仓 | SHFE 投机单腿 limit Day、明确 offset，真实已知费的 fixture trades；检查 Core Order、PositionId、数量、成交次数、费用及标准账户消费者；不要求先完成 R2 自动平仓算法 |
+| 异步回报 | 确定未发/已发拒绝/未知三类，标准 Denied/Rejected/保留未决；先成交后委托、重复、累计超前、部分成交及迟到 trade；无虚构 fill；真实事实不被终态旧回报覆盖 |
+| 撤单 | standard CancelOrder 经原生 action，确定本地拒绝与柜台拒绝使用对应 emitter 并保留 causation_id；成功 action 响应不等同 Canceled；部分成交后撤余/逆序、未知、迟到 error；不重复释放 |
+| 查询 | 标准 query_order 与 generate_order_status_report 区分，order absence 与 error 不同；open/inflight filter、完整活跃覆盖、真实 bounded window、必需成交费用失败 Err；不使用未实现 trait 默认返回充数 |
+| 回归与证据 | 现有 Data/Calendar/Provider baseline 不变；用户本地双 ABI 编译/测试，保留 native capture 与 Core 断言及命令结果；无实际运行不得标记通过 |
+
+**最终复审结论：R0 静态架构和实施契约审查完成，可进入隔离的 R1a 编码与本地验证。** 不需要再次扩展文档设计；R1–R5 的运行门禁不因此关闭。当前构建依赖保持实际 pin；最新 HEAD 的研究用于确认设计方向而非自动批准升级。若发现真实反例，依上游优先原则最小调整。未执行新 Rust/SDK/真实柜台测试、未完整审计所有最新上游改动、未修改生产代码或用户未裁定政策。
+
+最新源码：[report collection](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/client.rs#L103-L211)、[missing-order coverage](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L2676-L2740)、[fill projection](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L4969-L5000)、[startup gross gap](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L1689-L1810)、[runtime gross](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L4025-L4069)、[startup](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/node/mod.rs#L933-L1084)、[Order transitions](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/model/src/orders/mod.rs#L242-L307)、[cancel emitter](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/emitter.rs#L267-L305)、[IB submit](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/adapters/interactive_brokers/src/execution/core.rs#L1115-L1168)、[OKX submit](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/adapters/okx/src/execution.rs#L2420-L2474)。
