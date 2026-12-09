@@ -683,3 +683,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.23 集中回归编译阻断修复（2026-12-09）
 
 用户报告 023c303 集中验收 evidence execution-account.hiAFfd：25/29 EXIT_0，双 ABI unit EXIT_101、native-commands EXIT_1；正常 build 及两侧各11 Trader 集成命令均 EXIT_0。CTP 两个失败日志确认 test build 因 -Dwarnings 阻断：trader.rs record_followup_command 使用已弃用 fetch_update，按实际 rustc 建议替换 try_update（保持 AcqRel/Acquire、checked_add 及失败语义）；virtual_recovery.rs verify_new_close 重构遗留未使用 account 局部变量，直接移除。无 lint 豁免、无断言放宽、无业务策略变化。Native Commands 首场 success 仍未执行其断言；不能从 rc 推断运行期失败。OpenCTP 失败分布相同，具体日志未独立核验。修复后须集中重跑；f3f16d8 仍是最近通过基线，Batch 3 尚未关闭，生产发送仍关闭。
+
+### 16.24 累计集中回归通过（2026-12-09）
+
+用户报告 git pull 023c303→10a8e0c 后执行双 ABI run-execution-account-validation.sh，target/validation/execution-account.aFLRw5 全部29/29 EXIT_0；无 WARNINGS、DEFERRED、非零项。按脚本契约覆盖双侧严格编译、Native Commands（每 ABI 16 子场景）、Trader 各11集成命令及 verifier。确认 §16.10–16.23 累计候选在锁定环境的现有测试通过，包括连续 cut/Host→Worker、双次平今、两策略跨日显式与 normalized terminal 平昨、缺费经济校验及 None 首发/重复迟到费拒绝的 Core 对照。登记 10a8e0c 为新最近集中通过代码基线；证据依据用户提供终端输出，未独立检查完整日志及 SHA256SUMS。当前 pin 的受控未知费用首发可正确改变真实开/平仓数量，但已应用原 TradeID 的迟到权威费不能通过重报修正原成交。仍未验证实际柜台实时逐笔费用或生产事件消费。§16.22 开放事项保持原范围，不将受控候选通过等同 Batch 3 或生产放行。后续先推进可独立证明的权威历史归档与归属；手续费涉及消费者/风险语义取舍时保留明确决策边界，不擅自改变默认 strict gate。
