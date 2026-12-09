@@ -1468,6 +1468,196 @@ mod tests {
         assert!(client.intent_owner.is_none());
     }
 
+    // Test-only transport substitution. The actual CTP client constructs the
+    // report, retains the proof and owns shutdown. LiveNode drives the trait.
+    #[tokio::test]
+    async fn live_node_identity_recovery_startup_boundary() {
+        use std::{cell::{Cell, RefCell}, rc::Rc, time::Duration, sync::atomic::Ordering};
+        use nautilus_common::{
+            cache::CacheView, clients::ExecutionClient, clock::Clock, enums::Environment,
+            factories::{ClientConfig, ExecutionClientFactory}, messages::execution::SubmitOrder,
+        };
+        use nautilus_core::{Params, UnixNanos};
+        use nautilus_live::node::{LiveNodeBuilder, config::LiveNodeConfig};
+        use nautilus_model::{
+            accounts::AccountAny, enums::{OmsType, OrderStatus}, identifiers::{InstrumentId, Venue},
+            orders::Order, reports::ExecutionMassStatus, types::{AccountBalance, Currency, MarginBalance, Money},
+        };
+        use rust_decimal::Decimal;
+        use crate::{common::enums::CtpExchange,
+            config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig, CtpIntentStoreConfig},
+            ctp_api::TraderHealth, execution::CtpExecutionClient};
+
+        #[derive(Default)]
+        struct Fixture {
+            client: RefCell<Option<Rc<RefCell<CtpExecutionClient>>>>,
+            queries: Cell<usize>,
+        }
+        struct Factory(Rc<Fixture>);
+        impl std::fmt::Debug for Factory {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("IdentityRecoveryFixture")
+            }
+        }
+        struct Transport {
+            inner: Rc<RefCell<CtpExecutionClient>>,
+            fixture: Rc<Fixture>,
+        }
+        impl ExecutionClientFactory for Factory {
+            fn create(&self, trader: TraderId, name: &str, config: &dyn ClientConfig,
+                cache: CacheView, _: Rc<RefCell<dyn Clock>>) -> Result<Box<dyn ExecutionClient>> {
+                let config = config.as_any().downcast_ref::<CtpExecutionClientConfig>()
+                    .context("Fixture CTP config missing")?;
+                let inner = Rc::new(RefCell::new(CtpExecutionClient::new(trader,
+                    ClientId::new_checked(name)?, cache, config.clone())?));
+                *self.0.client.borrow_mut() = Some(inner.clone());
+                Ok(Box::new(Transport { inner, fixture: self.0.clone() }))
+            }
+            fn name(&self) -> &str { "CTP" }
+            fn config_type(&self) -> &str { "CtpExecutionClientConfig" }
+        }
+
+        #[async_trait::async_trait(?Send)]
+        impl ExecutionClient for Transport {
+            fn is_connected(&self) -> bool { self.inner.borrow().is_connected() }
+            fn client_id(&self) -> ClientId { self.inner.borrow().client_id() }
+            fn account_id(&self) -> AccountId { self.inner.borrow().account_id() }
+            fn venue(&self) -> Venue { self.inner.borrow().venue() }
+            fn oms_type(&self) -> OmsType { self.inner.borrow().oms_type() }
+            fn get_account(&self) -> Option<AccountAny> { self.inner.borrow().get_account() }
+            fn requires_authoritative_fills(&self) -> bool { self.inner.borrow().requires_authoritative_fills() }
+            fn retain_unresolved_submissions(&self) -> bool { self.inner.borrow().retain_unresolved_submissions() }
+            fn supports_order_status_query(&self, id: InstrumentId) -> bool {
+                self.inner.borrow().supports_order_status_query(id)
+            }
+            fn generate_account_state(&self, balances: Vec<AccountBalance>, margins: Vec<MarginBalance>,
+                reported: bool, ts: UnixNanos, info: Option<Params>) -> Result<()> {
+                self.inner.borrow().generate_account_state(balances, margins, reported, ts, info)
+            }
+            fn start(&mut self) -> Result<()> { self.inner.borrow_mut().start() }
+            fn stop(&mut self) -> Result<()> { self.inner.borrow_mut().stop() }
+            fn reset(&mut self) -> Result<()> { self.inner.borrow_mut().reset() }
+            fn dispose(&mut self) -> Result<()> { self.inner.borrow_mut().dispose() }
+            fn submit_order(&self, cmd: SubmitOrder) -> Result<()> { self.inner.borrow().submit_order(cmd) }
+            async fn disconnect(&mut self) -> Result<()> { self.inner.borrow_mut().disconnect().await }
+            async fn connect(&mut self) -> Result<()> {
+                let mut inner = self.inner.borrow_mut();
+                inner.acquire_intent_owner()?;
+                let health = TraderHealth::for_test();
+                let (sender, mut requests) = tokio::sync::mpsc::channel::<super::super::session::CoverageRequest>(1);
+                let witness = health.clone();
+                let cancellation = inner.tasks.cancellation_token();
+                inner.tasks.spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => break,
+                            request = requests.recv() => {
+                                let Some(request) = request else { break };
+                                let batch = ExecutionCoverage::for_test("20261201".into(), vec![],
+                                    coverage("123").orders, vec![], witness.clone())
+                                    .with_account_for_test("0000", "investor", "funds");
+                                let _ = request.response.send(Ok(batch));
+                            }
+                        }
+                    }
+                })?;
+                inner.coverage_requests = Some(sender);
+                *inner.health.lock().unwrap() = Some(health);
+                inner.generation.store(1, Ordering::Release);
+                let currency = Currency::CNY();
+                let total = Money::from_decimal_exact(Decimal::from(100000), currency)?;
+                inner.generate_account_state(vec![AccountBalance::new(total, Money::zero(currency), total)],
+                    vec![], true, nautilus_core::time::get_atomic_clock_realtime().get_time_ns(), None)?;
+                Ok(())
+            }
+            async fn generate_mass_status(&self, lookback: Option<u64>) -> Result<Option<ExecutionMassStatus>> {
+                self.fixture.queries.set(self.fixture.queries.get() + 1);
+                self.inner.borrow().generate_mass_status(lookback).await
+            }
+        }
+
+        // Run sequentially: LiveNode owns process-wide runtime registration.
+        for reconciliation in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let directory = parent.path().join("account");
+            let mut store = IntentStore::initialize(&directory, scope()).unwrap();
+            store.prepare(intent(), &facts()).unwrap();
+            drop(store);
+            let config = CtpExecutionClientConfig {
+                trader: CtpTraderConfig {
+                    front: CtpFrontConfig { library: "unused".into(),
+                        addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                    credentials: CtpCredentials { broker_id: "0000".into(), user_id: "investor".into(), password: "test".into() },
+                    authentication: None,
+                },
+                exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
+                investor_id: "investor".into(), native_account_id: "funds".into(),
+                connect_timeout: Duration::from_secs(2), rate_instruments: vec![],
+                settled_trade_fees: vec![], settled_execution_history: None,
+                intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: directory.clone() }),
+            };
+            let fixture = Rc::new(Fixture::default());
+            let mut cfg = LiveNodeConfig {
+                trader_id: scope().trader_id, environment: Environment::Sandbox,
+                delay_post_stop: Duration::ZERO, timeout_connection: Duration::from_secs(3),
+                timeout_reconciliation: Duration::from_secs(3), timeout_portfolio: Duration::from_secs(3),
+                timeout_disconnection: Duration::from_secs(3), ..Default::default()
+            };
+            cfg.exec_engine.reconciliation = reconciliation;
+            cfg.exec_engine.reconciliation_lookback_mins = None;
+            cfg.exec_engine.generate_missing_orders = false;
+            let mut node = LiveNodeBuilder::from_config(cfg).unwrap()
+                .with_name("CTPIdentityRecoveryFixture")
+                .add_exec_client(Some(scope().client_id.to_string()), Box::new(Factory(fixture.clone())),
+                    Box::new(config)).unwrap().build().unwrap();
+            let cache = node.kernel().cache();
+            {
+                let mut cache = cache.borrow_mut();
+                cache.add_instrument(crate::execution::intent::tests::contract()).unwrap();
+                let cmd = command();
+                let submitted = nautilus_model::events::OrderSubmitted::new(cmd.trader_id, cmd.strategy_id,
+                    cmd.instrument_id, cmd.client_order_id, scope().account_id, nautilus_core::UUID4::new(), 0.into(), 0.into());
+                let order = nautilus_model::orders::OrderAny::from_events(vec![
+                    nautilus_model::events::OrderEventAny::Initialized(cmd.order_init),
+                    nautilus_model::events::OrderEventAny::Submitted(submitted)]).unwrap();
+                cache.add_order(order, None, Some(scope().client_id), false).unwrap();
+                cache.build_index();
+            }
+            tokio::time::timeout(Duration::from_secs(10), node.start()).await.unwrap().unwrap();
+            assert!(node.is_running());
+            assert_eq!(fixture.queries.get(), usize::from(reconciliation));
+            let inner = fixture.client.borrow().as_ref().unwrap().clone();
+            {
+                let client = inner.borrow();
+                assert!(client.is_connected());
+                assert_eq!(client.verify_current_recovery().is_ok(), reconciliation);
+                assert!(client.submit_order(command()).is_err());
+                assert!(client.recovery_baseline.lock().unwrap().is_none());
+                assert!(IntentStore::open(&directory, scope()).is_err());
+                let cache = cache.borrow();
+                let order = cache.order(&intent().client_order_id).unwrap();
+                assert_eq!(order.status(), if reconciliation { OrderStatus::Accepted } else { OrderStatus::Submitted });
+                assert_eq!(order.event_count(), if reconciliation { 3 } else { 2 });
+                assert_eq!(order.venue_order_id(), reconciliation.then(|| order_id(facts().instrument_id, "20261201", "123").unwrap()));
+            }
+            // With reconciliation disabled the retained Submitted order may
+            // make Core report an unresolved-shutdown error; teardown must
+            // still complete and release the file owner.
+            let stopped = tokio::time::timeout(Duration::from_secs(10), node.stop()).await.unwrap();
+            if reconciliation { stopped.unwrap(); }
+            assert!(!node.is_running());
+            assert!(!inner.borrow().is_connected());
+            assert!(inner.borrow().verify_current_recovery().is_err());
+            assert!(inner.borrow().intent_owner.is_none());
+            assert!(IntentStore::open(&directory, scope()).is_ok());
+            node.dispose();
+            drop(node);
+            fixture.client.borrow_mut().take();
+            drop(inner);
+        }
+    }
+
     #[test]
     fn invalid_native_identity_never_creates_intent() {
         let parent = tempfile::tempdir().unwrap();
