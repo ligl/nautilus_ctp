@@ -38,6 +38,12 @@ pub(super) enum WorkerRequest {
         generation: u64,
         response: oneshot::Sender<Result<PrivateBatch>>,
     },
+    #[cfg(unix)]
+    RetirePrivateOrder {
+        generation: u64,
+        batch: PrivateBatch,
+        response: oneshot::Sender<Result<()>>,
+    },
 }
 
 pub(super) struct TraderWorker {
@@ -207,6 +213,16 @@ impl TraderWorker {
                             };
                             // A callback can be in flight; snapshot failure
                             // alone is not a reason to reconnect.
+                            let _ = response.send(result);
+                            continue;
+                        }
+                        #[cfg(unix)]
+                        WorkerRequest::RetirePrivateOrder { generation, batch, response } => {
+                            let result = if !queryable || generation != epoch {
+                                Err(anyhow!("CTP private acknowledgement belongs to an expired session"))
+                            } else {
+                                session.retire_private_order(&batch)
+                            };
                             let _ = response.send(result);
                             continue;
                         }

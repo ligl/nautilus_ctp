@@ -700,6 +700,7 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     let health = TraderHealth {
         session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
@@ -771,6 +772,7 @@ async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
@@ -792,6 +794,7 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
@@ -862,6 +865,7 @@ async fn private_batch_covers_only_retained_callbacks_of_the_same_generation() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -902,6 +906,7 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -921,5 +926,42 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
     assert!(batch.ensure_current(&health).is_err());
     let Err(error) = events.next(88).await else { panic!("expected generic query error") };
     assert!(error.to_string().contains("CTP Trader error"));
+    assert_eq!(events.private_observations().len(), 2);
+}
+
+
+#[tokio::test]
+async fn private_acknowledgement_retires_only_the_exact_resolved_order() {
+    let (sink, stream) = callback_queue(4);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth { session_valid: Arc::clone(&validity),
+        private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)) };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    callbacks.on_rtn_order(Some(&CThostFtdcOrderField::default()));
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let batch = events.private_batch(health.clone()).unwrap();
+    let another_snapshot = events.private_batch(health.clone()).unwrap();
+    assert!(events.retire_private_order(&batch, &TraderHealth::for_test()).is_err());
+    events.retire_private_order(&batch, &health).unwrap();
+    assert!(!health.is_current()); // no restoration of account evidence
+    assert!(health.is_transport_valid());
+    assert!(batch.ensure_current(&health).is_err());
+    assert!(another_snapshot.ensure_current(&health).is_err());
+    assert!(events.retire_private_order(&batch, &health).is_err());
+    assert_eq!(events.private_batch(health.clone()).unwrap().len(), 0);
+    callbacks.on_rtn_order(Some(&CThostFtdcOrderField::default()));
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let next = events.private_batch(health.clone()).unwrap();
+    callbacks.on_rtn_trade(Some(&CThostFtdcTradeField::default()));
+    assert!(events.retire_private_order(&next, &health).is_err());
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let mixed = events.private_batch(health.clone()).unwrap();
+    assert_eq!(mixed.len(), 2);
+    assert!(events.retire_private_order(&mixed, &health).is_err());
     assert_eq!(events.private_observations().len(), 2);
 }

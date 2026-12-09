@@ -43,8 +43,9 @@ impl TraderEvents {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP observation consumer belongs to another generation");
         self.ensure_session_valid()?;
+        let resolved_revision = health.resolved_revision.load(std::sync::atomic::Ordering::Acquire);
         let revision = health.private_revision();
-        ensure!(u64::try_from(self.private.len())? == revision,
+        ensure!(revision.checked_sub(resolved_revision) == Some(u64::try_from(self.private.len())?),
             "CTP private callbacks are not fully retained at this boundary");
         let events = self.private.iter().map(|event| match event {
             Event::PrivateOrder(received, row) => Event::PrivateOrder(*received, Arc::clone(row)),
@@ -52,9 +53,30 @@ impl TraderEvents {
             Event::PrivateCommand(received, row) => Event::PrivateCommand(*received, Arc::clone(row)),
             _ => unreachable!("TraderEvents retains only private facts"),
         }).collect();
-        let batch = PrivateBatch { health: health.clone(), revision, events };
+        let batch = PrivateBatch { health: health.clone(), resolved_revision, revision, events };
         batch.ensure_current(&health)?;
         Ok(batch)
+    }
+
+    pub(super) fn retire_private_order(&mut self, batch: &PrivateBatch, health: &TraderHealth) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
+            "CTP private acknowledgement belongs to another consumer");
+        batch.ensure_current(health)?;
+        let ([Event::PrivateOrder(retained_at, retained)], [Event::PrivateOrder(observed_at, observed)])
+            = (self.private.as_slice(), batch.events.as_slice()) else {
+            bail!("CTP private acknowledgement does not cover one isolated order");
+        };
+        ensure!(retained_at == observed_at && Arc::ptr_eq(retained, observed),
+            "CTP private acknowledgement does not match retained observation");
+        // Only this serialized consumer advances the retired frontier.
+        // If a callback arrives concurrently after the precheck, its next
+        // revision remains unresolved; no newer payload is removed.
+        ensure!(health.resolved_revision.compare_exchange(
+            batch.resolved_revision, batch.revision, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok(), "CTP private acknowledgement frontier changed");
+        self.private.clear();
+        Ok(())
     }
 
     pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {

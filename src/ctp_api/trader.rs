@@ -289,6 +289,7 @@ enum Event {
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
     private_revision: Arc<AtomicU64>,
+    resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
 
@@ -311,12 +312,14 @@ impl TraderHealth {
     fn same_generation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.session_valid, &other.session_valid)
             && Arc::ptr_eq(&self.private_revision, &other.private_revision)
+            && Arc::ptr_eq(&self.resolved_revision, &other.resolved_revision)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
             private_revision: Arc::new(AtomicU64::new(0)),
+            resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         }
     }
@@ -337,6 +340,7 @@ impl TraderHealth {
 /// This is local ingress coverage only, never a proof of remote completeness.
 pub(crate) struct PrivateBatch {
     health: TraderHealth,
+    resolved_revision: u64,
     revision: u64,
     events: Vec<Event>,
 }
@@ -346,7 +350,8 @@ impl PrivateBatch {
     pub(crate) fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
         ensure!(self.health.same_generation(health)
             && self.health.is_transport_valid()
-            && self.health.private_revision() == self.revision,
+            && self.health.private_revision() == self.revision
+            && self.health.resolved_revision.load(Ordering::Acquire) == self.resolved_revision,
             "CTP private observation snapshot is stale or from another generation");
         Ok(())
     }
@@ -359,7 +364,8 @@ impl PrivateBatch {
     pub(crate) fn for_order_test(health: TraderHealth, received: UnixNanos,
         row: InvestorRow<OrderSnapshot>) -> Self {
         health.mark_private_update_for_test();
-        Self { revision: health.private_revision(), health,
+        Self { revision: health.private_revision(),
+            resolved_revision: health.resolved_revision.load(Ordering::Acquire), health,
             events: vec![Event::PrivateOrder(received, Arc::new(row))] }
     }
 
@@ -387,6 +393,7 @@ pub(crate) struct TraderSession {
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
     private_revision: Arc<AtomicU64>,
+    resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
 
@@ -400,6 +407,7 @@ impl TraderSession {
     pub(crate) fn health(&self) -> TraderHealth {
         TraderHealth {
             private_revision: Arc::clone(&self.private_revision),
+            resolved_revision: Arc::clone(&self.resolved_revision),
             session_valid: Arc::clone(&self.session_valid),
         }
     }
@@ -475,6 +483,7 @@ impl TraderSession {
             login: None,
             account_binding: None,
             private_revision,
+            resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid,
         })
     }
@@ -797,6 +806,15 @@ impl TraderSession {
     #[allow(dead_code)]
     pub(crate) fn private_batch(&self) -> Result<PrivateBatch> {
         self.events.private_batch(self.health())
+    }
+
+    /// Called only after an explicit Core application resolution. This
+    /// discards an exact isolated observation, not the account freshness
+    /// barrier, identity store, or a later callback.
+    #[allow(dead_code)]
+    pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {
+        let health = self.health();
+        self.events.retire_private_order(batch, &health)
     }
 
     /// Return on newly retained private activity; transport failures are

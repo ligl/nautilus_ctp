@@ -1926,13 +1926,14 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(false, false)]
-    #[case(true, false)]
-    #[case(false, true)]
-    #[case(true, true)]
+    #[case(false, false, false)]
+    #[case(true, false, false)]
+    #[case(false, true, false)]
+    #[case(true, true, false)]
+    #[case(false, true, true)]
     #[tokio::test]
     async fn private_snapshot_handoff_requires_real_core_application(
-        #[case] invalidate_during_apply: bool, #[case] queued: bool,
+        #[case] invalidate_during_apply: bool, #[case] queued: bool, #[case] timeout: bool,
     ) {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
         use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
@@ -2007,6 +2008,22 @@ mod tests {
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
         let submitted = stub.submitted_order_ids();
         engine.borrow_mut().register_client(Box::new(stub)).unwrap();
+        if timeout {
+            let result = client.enqueue_private_order_batch(epoch, &batch).await;
+            assert!(result.is_err());
+            assert!(client.pending_order_application.is_some());
+            assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Submitted);
+            // The original queued event still exists. A timeout is not
+            // permission to enqueue another event with a new ID.
+            assert!(client.enqueue_private_order_batch(epoch, &batch).await.is_err());
+            let message = channels.exec_evt_rx.try_recv().expect("late order event");
+            nautilus_live::runner::AsyncRunner::dispatch_exec_event(message);
+            assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
+            assert!(client.pending_order_application.is_some());
+            assert!(matches!(channels.exec_evt_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+            client.disconnect().await.unwrap();
+            return;
+        }
         let applied = if queued {
             // Drive the actual upstream execution queue on the Core thread.
             // The event may have been enqueued but has not been applied yet.
