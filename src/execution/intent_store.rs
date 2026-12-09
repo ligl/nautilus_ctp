@@ -1687,6 +1687,103 @@ mod tests {
         assert!(error.to_string().contains("Unattributed CTP order"));
     }
 
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn private_snapshot_handoff_requires_real_core_application(#[case] invalidate_during_apply: bool) {
+        use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
+        use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_model::{enums::{OmsType, OrderStatus}, identifiers::Venue, orders::Order};
+        use crate::{common::enums::CtpExchange,
+            config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig, CtpIntentStoreConfig},
+            ctp_api::PrivateBatch,
+            execution::{CtpExecutionClient, PrivateOrderOutcome, session::WorkerRequest}};
+
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("account");
+        let config = CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig {
+                    library: "unused".into(), addresses: vec!["tcp://127.0.0.1:1".into()],
+                    production_mode: false,
+                },
+                credentials: CtpCredentials {
+                    broker_id: "0000".into(), user_id: "investor".into(), password: "test".into(),
+                },
+                authentication: None,
+            },
+            exchanges: vec![CtpExchange::Shfe],
+            account_id: scope().account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(1), rate_instruments: vec![],
+            settled_trade_fees: vec![], settled_execution_history: None,
+            intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: directory.clone() }),
+        };
+        let mut store = IntentStore::initialize(&directory, scope()).unwrap();
+        store.prepare(intent(), &facts()).unwrap();
+        drop(store);
+        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let mut client = CtpExecutionClient::new(scope().trader_id, scope().client_id,
+            CacheView::new(cache.clone()), config).unwrap();
+        client.acquire_intent_owner().unwrap();
+        let health = TraderHealth::for_test();
+        *client.health.lock().unwrap() = Some(health.clone());
+        client.generation.store(1, Ordering::Release);
+        let (sender, mut requests) = tokio::sync::mpsc::channel(1);
+        client.worker_requests = Some(sender);
+        let row = InvestorRow::order_for_test(coverage("123").orders.remove(0),
+            "0000", "investor", "funds", "   123");
+        let batch = PrivateBatch::for_order_test(health.clone(),
+            1_800_000_000_000_000_000_u64.into(), row);
+
+        // The SDK/TraderEvents path has its own callback-ingress tests.
+        // Substitute only the bounded request responder here; actual Core
+        // lifecycle processing, cache and Portfolio are used below.
+        let (result, ()) = tokio::join!(client.request_private_batch(), async {
+            let WorkerRequest::PrivateSnapshot { generation, response } = requests.recv().await.unwrap()
+                else { panic!("unexpected coverage request") };
+            assert_eq!(generation, 1);
+            assert!(response.send(Ok(batch)).is_ok());
+        });
+        let (epoch, batch) = result.unwrap();
+        assert!(client.is_connected());
+        assert!(!client.has_current_account_evidence());
+        assert!(client.apply_private_order_batch(2, &batch, |_| panic!("wrong epoch dispatched")).is_err());
+        // Dispatch success with no application must not become a receipt.
+        assert!(client.apply_private_order_batch(epoch, &batch, |_| {}).is_err());
+        assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Submitted);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let _portfolio = test_portfolio(clock.clone(), cache.clone());
+        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+        let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        let submitted = stub.submitted_order_ids();
+        engine.register_client(Box::new(stub)).unwrap();
+        let applied = client.apply_private_order_batch(epoch, &batch, |event| {
+            engine.process(&event);
+            if invalidate_during_apply {
+                health.mark_private_update_for_test();
+            }
+        });
+        assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
+        if invalidate_during_apply {
+            assert!(applied.is_err());
+            assert!(client.apply_private_order_batch(epoch, &batch, |_| panic!("stale batch dispatched")).is_err());
+        } else {
+            assert_eq!(applied.unwrap(), PrivateOrderOutcome::Applied);
+            assert_eq!(client.apply_private_order_batch(epoch, &batch, |_| panic!("duplicate event dispatched")).unwrap(),
+                PrivateOrderOutcome::Unchanged);
+        }
+        assert!(submitted.borrow().is_empty());
+        assert!(client.submit_order(command()).is_err());
+        assert!(!client.has_current_account_evidence());
+        health.invalidate_for_test();
+        assert!(client.apply_private_order_batch(epoch, &batch, |_| panic!("invalid generation dispatched")).is_err());
+        client.disconnect().await.unwrap();
+    }
+
     #[tokio::test]
     async fn nonempty_owner_runtime_report_requires_observed_core_apply() {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};

@@ -890,7 +890,8 @@ mod tests {
             uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
         assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
-            let reply = requests.recv().await.unwrap();
+            let WorkerRequest::Coverage(reply) = requests.recv().await.unwrap()
+                else { panic!("unexpected private snapshot request") };
             let orders = (0..rows)
                 .map(|index| OrderSnapshot {
                     local: crate::ctp_api::LocalOrderIdentity::default(),
