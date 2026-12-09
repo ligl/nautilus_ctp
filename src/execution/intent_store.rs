@@ -1017,9 +1017,11 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::full_target_close(1)]
-    #[case::partial_target_close(2)]
-    fn core_virtual_positions_preserve_two_strategy_open_fills(#[case] first_lots: u32) {
+    #[case::startup_full_target_close(1, false)]
+    #[case::startup_partial_target_close(2, false)]
+    #[case::runtime_full_target_close(1, true)]
+    #[case::runtime_partial_target_close(2, true)]
+    fn core_virtual_positions_preserve_two_strategy_open_fills(#[case] first_lots: u32, #[case] runtime: bool) {
         use std::{cell::RefCell, rc::Rc};
         use nautilus_common::clock::{Clock, VirtualClock};
         use nautilus_core::{UUID4, UnixNanos};
@@ -1141,7 +1143,13 @@ mod tests {
         let cache = Rc::new(RefCell::new(cache));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let portfolio = test_portfolio(clock.clone(), cache.clone());
-        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
+        ExecutionEngine::register_msgbus_handlers(&engine);
+        let dispatch_runtime = |report: &ExecutionMassStatus| {
+            use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+            nautilus_live::runner::AsyncRunner::handle_exec_event(ExecutionEvent::Report(
+                ExecutionReport::MassStatus(Box::new(report.clone()))));
+        };
         let client = StubExecutionClient::new(scope().client_id, scope().account_id,
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
         let submitted_ids = client.submitted_order_ids();
@@ -1151,9 +1159,13 @@ mod tests {
             filter_unclaimed_external: true, ..Default::default()
         };
         let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
-        let result = manager.reconcile_execution_mass_status(projected, &engine);
-        assert!(result.external_orders.is_empty());
-        assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 2);
+        if runtime {
+            dispatch_runtime(projected);
+        } else {
+            let result = manager.reconcile_execution_mass_status(projected, &engine);
+            assert!(result.external_orders.is_empty());
+            assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 2);
+        }
 
         let verify = || {
             let cache = cache.borrow();
@@ -1208,9 +1220,13 @@ mod tests {
             Venue::from("CTP"), native.ts_init, None);
         assert!(verify_directional_inventory(&cache.borrow(), &absent).is_err());
         let mut fresh = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
-        let replay = fresh.reconcile_execution_mass_status(projected, &engine);
-        assert!(replay.events.is_empty());
-        assert!(replay.external_orders.is_empty());
+        if runtime {
+            dispatch_runtime(projected);
+        } else {
+            let replay = fresh.reconcile_execution_mass_status(projected, &engine);
+            assert!(replay.events.is_empty());
+            assert!(replay.external_orders.is_empty());
+        }
         assert_eq!(verify(), ids);
         assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots + 1));
         assert!(submitted_ids.borrow().is_empty());
@@ -1304,9 +1320,13 @@ mod tests {
         assert_eq!(projected.order_reports().len(), 3);
         assert_eq!(projected.fill_reports().values().flatten().count(), 3);
 
-        let result = fresh.reconcile_execution_mass_status(projected, &engine);
-        assert!(result.external_orders.is_empty());
-        assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 1);
+        if runtime {
+            dispatch_runtime(projected);
+        } else {
+            let result = fresh.reconcile_execution_mass_status(projected, &engine);
+            assert!(result.external_orders.is_empty());
+            assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 1);
+        }
         let verify_close = || {
             let cache = cache.borrow();
             let order = cache.order(&close.client_order_id).unwrap();
@@ -1342,9 +1362,13 @@ mod tests {
             assert!(verify_close_target(&cache.borrow(), &close_facts, scope().account_id, scope().client_id).is_err());
         }
         let mut fresh = ExecutionManager::new(clock, cache.clone(), config).unwrap();
-        let replay = fresh.reconcile_execution_mass_status(projected, &engine);
-        assert!(replay.events.is_empty());
-        assert!(replay.external_orders.is_empty());
+        if runtime {
+            dispatch_runtime(projected);
+        } else {
+            let replay = fresh.reconcile_execution_mass_status(projected, &engine);
+            assert!(replay.events.is_empty());
+            assert!(replay.external_orders.is_empty());
+        }
         verify_close();
         assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots));
         recovery.verify_applied(&cache.borrow()).unwrap();

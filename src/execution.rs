@@ -30,7 +30,8 @@ use nautilus_common::{
     live::runner::{get_exec_event_sender, try_get_exec_event_sender},
     messages::execution::{
         BatchCancelOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder,
-        SubmitOrder, SubmitOrderList,
+        SubmitOrder, SubmitOrderList, GenerateOrderStatusReport, GenerateOrderStatusReports,
+        GenerateFillReports, GeneratePositionStatusReports,
     },
 };
 use nautilus_core::{Params, UnixNanos, time::get_atomic_clock_realtime};
@@ -39,7 +40,7 @@ use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, OmsType},
     identifiers::{AccountId, ClientId, TraderId, Venue},
-    reports::ExecutionMassStatus,
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -281,6 +282,31 @@ impl ExecutionClient for CtpExecutionClient {
         // The current read-only client implements mass reconciliation, not
         // targeted native order queries. Do not advertise unsupported queries.
         false
+    }
+
+    fn provides_bulk_position_coverage(&self, _: nautilus_model::identifiers::InstrumentId) -> bool {
+        // No strategy-level granular position snapshot is available. An
+        // absent report must not be interpreted as a flat position.
+        false
+    }
+
+    async fn generate_order_status_report(&self, _: &GenerateOrderStatusReport)
+        -> Result<Option<OrderStatusReport>> {
+        bail!("CTP targeted order status reports are not implemented")
+    }
+
+    async fn generate_order_status_reports(&self, _: &GenerateOrderStatusReports)
+        -> Result<Vec<OrderStatusReport>> {
+        bail!("CTP bulk order status reports are not implemented; full reconciliation required")
+    }
+
+    async fn generate_fill_reports(&self, _: GenerateFillReports) -> Result<Vec<FillReport>> {
+        bail!("CTP granular fill reports are not implemented; full reconciliation required")
+    }
+
+    async fn generate_position_status_reports(&self, _: &GeneratePositionStatusReports)
+        -> Result<Vec<PositionStatusReport>> {
+        bail!("CTP granular position reports are not implemented; full reconciliation required")
     }
 
     fn oms_type(&self) -> OmsType {
@@ -704,6 +730,23 @@ mod tests {
         client.coverage_requests = Some(queries);
         client.generation.store(1, Ordering::Release);
         *client.health.lock().unwrap() = Some(TraderHealth::for_test());
+        // Even a queryable session cannot provide independent granular
+        // reports. Verify the public trait contract before using the native
+        // request channel: unsupported is not a successful empty snapshot.
+        let instrument = "m2701.DCE".parse().unwrap();
+        let uuid = nautilus_core::UUID4::new();
+        let ts = UnixNanos::default();
+        assert!(!client.supports_order_status_query(instrument));
+        assert!(!client.provides_bulk_position_coverage(instrument));
+        assert!(client.generate_order_status_report(&GenerateOrderStatusReport::new(
+            uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
+        assert!(client.generate_order_status_reports(&GenerateOrderStatusReports::new(
+            uuid, ts, true, Some(instrument), None, None, None, None)).await.is_err());
+        assert!(client.generate_fill_reports(GenerateFillReports::new(
+            uuid, ts, Some(instrument), None, None, None, None, None)).await.is_err());
+        assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
+            uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
+        assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
             let reply = requests.recv().await.unwrap();
             let orders = (0..rows)
