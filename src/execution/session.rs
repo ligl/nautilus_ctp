@@ -177,7 +177,10 @@ impl TraderWorker {
         loop {
             tokio::select! {
                 biased;
-                result = session.wait_for_invalidation(queryable) => return result,
+                result = session.wait_for_private_activity() => {
+                    result?;
+                    self.mark_account(false);
+                },
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     if !queryable || request.generation != epoch {
@@ -185,6 +188,11 @@ impl TraderWorker {
                         continue;
                     }
                     let result = session.execution_coverage(self.config.connect_timeout).await;
+                    // Pacing and response collection use the same private
+                    // observation consumer as the idle worker.
+                    if !session.health().is_current() {
+                        self.mark_account(false);
+                    }
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                     if failure.is_some() {
                         self.generation.store(0, Ordering::Release);

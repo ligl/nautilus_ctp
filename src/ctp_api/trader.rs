@@ -25,10 +25,10 @@ use rust_decimal::Decimal;
 
 use self::{
     callback::Callbacks,
-    query::{QueryGuard, QueryPacing, next_event},
+    query::{QueryGuard, QueryPacing, TraderEvents},
 };
 use super::{
-    callback::{CallbackStream, callback_queue},
+    callback::callback_queue,
     native::{NativeFront, NativeFrontSlot, NativeSessionValidity, keep_sdk_loaded, sdk_path},
     protocol::{Response, check_send, put, text, user_login},
 };
@@ -235,6 +235,8 @@ enum Event {
     Disconnected(i32),
     PrivateOrder(UnixNanos, InvestorRow<OrderSnapshot>),
     PrivateTrade(UnixNanos, InvestorRow<TradeSnapshot>),
+    PrivateGap,
+    PrivateActivity,
     Authentication(Response, Option<AuthenticationReply>),
     Login(Response, Option<TraderLogin>),
     Instrument(
@@ -259,8 +261,15 @@ pub(crate) struct TraderHealth {
 }
 
 impl TraderHealth {
+    /// The native session can remain valid after normal execution callbacks.
+    pub(crate) fn is_transport_valid(&self) -> bool {
+        self.session_valid.is_valid()
+    }
+
+    /// Conservative freshness gate until private facts have an authoritative
+    /// consumer. This latch is not reset or treated as a transport failure.
     pub(crate) fn is_current(&self) -> bool {
-        self.session_valid.is_valid() && !self.private_update.load(Ordering::Acquire)
+        self.is_transport_valid() && !self.private_update.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -293,7 +302,7 @@ enum TraderSessionPurpose {
 
 pub(crate) struct TraderSession {
     api: NativeFront<TraderApi, dyn TraderSpi>,
-    events: CallbackStream<Event>,
+    events: TraderEvents,
     queries: QueryPacing,
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
@@ -381,7 +390,7 @@ impl TraderSession {
         })?;
         Ok(Self {
             api,
-            events,
+            events: TraderEvents::new(events, Arc::clone(&session_valid)),
             queries: QueryPacing::new(),
             login: None,
             account_binding: None,
@@ -420,7 +429,7 @@ impl TraderSession {
     }
 
     async fn next(&mut self, request_id: i32) -> Result<Event> {
-        next_event(&mut self.events, request_id).await
+        self.events.next(request_id).await
     }
 
     async fn login(&mut self, config: &CtpTraderConfig) -> Result<()> {
@@ -703,19 +712,14 @@ impl TraderSession {
         }
     }
 
-    /// Fail when the transport changes, or when monitored private state changes.
-    pub(crate) async fn wait_for_invalidation(&mut self, watch_private_updates: bool) -> Result<()> {
+    /// Return on newly retained private activity; transport failures are
+    /// errors. A normal callback does not retire the session.
+    pub(crate) async fn wait_for_private_activity(&mut self) -> Result<()> {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
-        ensure!(
-            !watch_private_updates || self.health().is_current(),
-            "CTP Trader account snapshot is stale"
-        );
         loop {
             match self.next(0).await? {
                 Event::Connected => bail!("CTP Trader reconnected without an account bootstrap"),
-                Event::PrivateOrder(..) | Event::PrivateTrade(..) if watch_private_updates => {
-                    bail!("CTP Trader account snapshot is stale")
-                }
+                Event::PrivateActivity => return Ok(()),
                 _ => {}
             }
         }

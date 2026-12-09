@@ -273,26 +273,28 @@ impl TraderSpi for Callbacks {
     }
 
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
+        // Invalidate evidence before copying/enqueueing any private fact.
+        self.private_update.store(true, Ordering::Release);
         if let Some(row) = row {
-            self.private_update.store(true, Ordering::Release);
             self.events.emit_with(|| Event::PrivateOrder(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
                 scoped_order(row),
             ));
         } else {
-            self.events.mark_callback();
+            self.events.emit(Event::PrivateGap);
         }
     }
 
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
+        // Invalidate evidence before copying/enqueueing any private fact.
+        self.private_update.store(true, Ordering::Release);
         if let Some(row) = row {
-            self.private_update.store(true, Ordering::Release);
             self.events.emit_with(|| Event::PrivateTrade(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
                 scoped_trade(row),
             ));
         } else {
-            self.events.mark_callback();
+            self.events.emit(Event::PrivateGap);
         }
     }
 }

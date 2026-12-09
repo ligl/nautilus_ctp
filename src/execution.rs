@@ -264,6 +264,11 @@ impl CtpExecutionClient {
         Ok(())
     }
 
+    fn has_current_account_evidence(&self) -> bool {
+        self.generation.load(Ordering::Acquire) != 0
+            && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
+    }
+
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
         #[cfg(unix)]
@@ -301,7 +306,7 @@ impl ExecutionClient for CtpExecutionClient {
             && self
                 .health
                 .lock()
-                .is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
+                .is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_transport_valid))
     }
 
     fn client_id(&self) -> ClientId {
@@ -358,7 +363,7 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn get_account(&self) -> Option<AccountAny> {
-        if !self.is_connected() {
+        if !self.has_current_account_evidence() {
             return None;
         }
         self.cache
@@ -530,6 +535,8 @@ impl ExecutionClient for CtpExecutionClient {
             generation != 0 && self.is_connected(),
             "CTP Trader is disconnected or recovering"
         );
+        ensure!(self.has_current_account_evidence(),
+            "CTP private execution state changed before reconciliation");
         let (sender, receiver) = oneshot::channel();
         self.coverage_requests
             .as_ref()
@@ -554,8 +561,8 @@ impl ExecutionClient for CtpExecutionClient {
                 coverage, &cache, self.client_id, self.account_id(),
                 &self.config.settled_trade_fees, owner, &self.config.exchanges,
             )?;
-            ensure!(self.generation.load(Ordering::Acquire) == generation && self.is_connected(),
-                "CTP Trader session changed before identity reconciliation");
+            ensure!(self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
+                "CTP Trader session or evidence changed before identity reconciliation");
             let report = proof.report()?.clone();
             *self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")? =
                 Some((generation, proof));
@@ -575,8 +582,8 @@ impl ExecutionClient for CtpExecutionClient {
         )?;
         reconciliation::ensure_cache_covered(&cache, &report)?;
         ensure!(
-            self.generation.load(Ordering::Acquire) == generation && self.is_connected(),
-            "CTP Trader session changed before reconciliation"
+            self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
+            "CTP Trader session or evidence changed before reconciliation"
         );
         let baseline = RecoveryBaseline::new(&report, &cache)?;
         *self
@@ -584,7 +591,7 @@ impl ExecutionClient for CtpExecutionClient {
             .lock()
             .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = Some(baseline);
         if let Ok(mut status) = self.account_status.lock()
-            && self.is_connected()
+            && self.has_current_account_evidence()
             && let Some(status) = status.as_mut()
         {
             status.update(true);
@@ -857,7 +864,8 @@ mod tests {
         let callback_health = client.health.lock().unwrap().clone().unwrap();
         assert!(client.is_connected());
         callback_health.mark_private_update_for_test();
-        assert!(!client.is_connected());
+        assert!(client.is_connected());
+        assert!(!client.has_current_account_evidence());
         assert!(client.get_account().is_none());
         assert!(client.generate_mass_status(None).await.is_err());
     }

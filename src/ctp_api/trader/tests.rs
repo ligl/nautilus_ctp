@@ -1,5 +1,5 @@
 use super::*;
-use super::query::{FIRST_QUERY_ID, QUERY_INTERVAL};
+use super::query::{FIRST_QUERY_ID, MAX_PRIVATE_OBSERVATIONS, QUERY_INTERVAL};
 
 #[tokio::test]
 async fn funds_and_investor_rows_require_the_explicit_native_binding() {
@@ -214,10 +214,11 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
 #[case(-3)]
 #[tokio::test(start_paused = true)]
 async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_control: i32) {
-    let (sink, mut events) = callback_queue(2);
+    let (sink, events) = callback_queue(2);
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
+    let mut events = TraderEvents::new(events, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     let started = time::Instant::now();
 
@@ -257,10 +258,11 @@ async fn query_retry_is_bounded_and_excludes_other_errors(
     #[case] code: i32,
     #[case] expected: u32,
 ) {
-    let (sink, mut events) = callback_queue(2);
+    let (sink, events) = callback_queue(2);
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
+    let mut events = TraderEvents::new(events, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = pacing
@@ -278,10 +280,11 @@ async fn query_retry_is_bounded_and_excludes_other_errors(
 
 #[tokio::test(start_paused = true)]
 async fn a_disconnect_during_flow_control_wait_prevents_resend() {
-    let (sink, mut events) = callback_queue(2);
+    let (sink, events) = callback_queue(2);
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
+    let mut events = TraderEvents::new(events, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = pacing
@@ -300,10 +303,11 @@ async fn a_disconnect_during_flow_control_wait_prevents_resend() {
 
 #[tokio::test(start_paused = true)]
 async fn query_timeout_cancels_the_scheduled_resend() {
-    let (sink, mut events) = callback_queue(2);
+    let (sink, events) = callback_queue(2);
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
+    let mut events = TraderEvents::new(events, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = time::timeout(
@@ -342,10 +346,11 @@ async fn cancelled_query_scope_invalidates_previously_issued_health() {
 
 #[tokio::test(start_paused = true)]
 async fn pacing_does_not_submit_after_generation_is_invalidated() {
-    let (sink, mut events) = callback_queue(2);
+    let (sink, events) = callback_queue(2);
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
+    let mut events = TraderEvents::new(events, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "initial query", |_| 0).await.unwrap();
     let (result, ()) = tokio::join!(
@@ -682,4 +687,90 @@ async fn instrument_provider_discovery_native_probe() -> Result<()> {
         "elapsed_ms": start.elapsed().as_millis()
     }));
     Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn private_observations_survive_pacing_and_query_collection_in_order() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_update = Arc::new(AtomicBool::new(false));
+    let health = TraderHealth {
+        session_valid: Arc::clone(&validity),
+        private_update: Arc::clone(&private_update),
+    };
+    let mut callbacks = Callbacks { events: sink, private_update, discovery: false };
+    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut pacing = QueryPacing::new();
+    pacing.send(&mut events, "first query", |_| 0).await.unwrap();
+    let mut order = CThostFtdcOrderField::default();
+    put(&mut order.OrderRef, "27", "OrderRef").unwrap();
+    order.VolumeTotal = 2;
+    callbacks.on_rtn_order(Some(&order));
+    let mut trade = CThostFtdcTradeField { Volume: 1, ..Default::default() };
+    put(&mut trade.TradeID, "71", "TradeID").unwrap();
+    callbacks.on_rtn_trade(Some(&trade));
+    callbacks.on_rtn_trade(Some(&trade)); // retain repeat; no economic emission
+    assert!(health.is_transport_valid());
+    assert!(!health.is_current()); // callback invalidates before dequeue
+    let id = pacing.send(&mut events, "next query", |_| 0).await.unwrap();
+    assert_eq!(events.private_observations().len(), 3);
+    order.VolumeTotal = 1;
+    callbacks.on_rtn_order(Some(&order));
+    callbacks.on_rsp_qry_order(None, None, id, true);
+    assert!(matches!(events.next(id).await.unwrap(), Event::PrivateActivity));
+    assert!(matches!(events.next(id).await.unwrap(), Event::Order(response, None) if response.request_id == id && response.last));
+    let [Event::PrivateOrder(_, first), Event::PrivateTrade(_, trade1), Event::PrivateTrade(_, trade2), Event::PrivateOrder(_, last)] =
+        events.private_observations() else { panic!("private observations lost or reordered") };
+    assert_eq!(first.row.remaining, 2);
+    assert_eq!(last.row.remaining, 1);
+    assert_eq!(trade1.row.trade_id, "71");
+    assert_eq!(trade2.row.trade_id, "71");
+    assert!(health.is_transport_valid());
+    assert!(!health.is_current());
+}
+
+#[tokio::test]
+async fn unresolved_private_observations_are_bounded_without_silent_eviction() {
+    let (sink, stream) = callback_queue(1);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let mut callbacks = Callbacks {
+        events: sink, private_update: Arc::new(AtomicBool::new(false)), discovery: false,
+    };
+    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut trade = CThostFtdcTradeField::default();
+    for i in 0..MAX_PRIVATE_OBSERVATIONS {
+        trade.Volume = i as i32 + 1;
+        callbacks.on_rtn_trade(Some(&trade));
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    callbacks.on_rtn_trade(Some(&trade));
+    let Err(error) = events.next(0).await else { panic!("expected explicit private overflow") };
+    assert!(error.to_string().contains("capacity exceeded"));
+    assert!(!validity.is_valid());
+    assert_eq!(events.private_observations().len(), MAX_PRIVATE_OBSERVATIONS);
+    assert!(matches!(events.private_observations().first(), Some(Event::PrivateTrade(_, row)) if row.row.quantity == 1));
+}
+
+#[tokio::test]
+async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
+    let (sink, stream) = callback_queue(1);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_update = Arc::new(AtomicBool::new(false));
+    let health = TraderHealth {
+        session_valid: Arc::clone(&validity), private_update: Arc::clone(&private_update),
+    };
+    let mut callbacks = Callbacks { events: sink, private_update, discovery: false };
+    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    callbacks.on_rtn_trade(None);
+    assert!(!health.is_current());
+    let Err(error) = events.next(0).await else { panic!("expected explicit private gap") };
+    assert!(error.to_string().contains("omitted its row"));
+    assert!(!health.is_transport_valid());
 }

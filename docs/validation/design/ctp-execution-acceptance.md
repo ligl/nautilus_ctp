@@ -447,3 +447,12 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 依赖交叉的工作可合并设计、实施或调整顺序；不可把前一批的候选验收当作后一批真实交易授权。E6 将原 E5 中生产边界单独列为阶段。首版真实命令范围仍以既有 §4 与编码设计为准，其他市场/指令列入研究或支持矩阵，不默认扩大实际准入。自动运行时完整对账、真实费用、资金反映和跨日等未闭合项必须明确保留。禁止修改 Nautilus Core、复制通用 OMS/Portfolio/Account、跨线程访问 Core Cache，或破坏已验收 Data 契约；不使用 sleep/轮询掩盖协议语义。真实报撤单门禁继续关闭，直到适用能力及授权条件满足。
 
 当前下一批为 Batch 1 / E3.5，按 §15.30 的研究门禁与完整工作包推进。
+
+
+### 15.32 Batch 1 / E3.5 私有事实入站及证据失效边界（实施候选，2026-12-09）
+
+基线 db2dad6。审查发现原 query::next_event 返回完整 PrivateOrder/Trade，QueryPacing::send 却在流控等待直接丢弃返回值，collect_query 的 response extractor 同样丢弃非查询回报，idle worker 又把正常私有回报当连接失效。此次统一 TraderEvents 消费入口：保留原始 owned 私有观察（含 receipt 和账户 scope），对查询调用方只返回 PrivateActivity；无新增线程、第二条原生队列或等待。保留重复和冲突候选原始观察，不在传输层擅自推断同一经济事实。4096 条未处理观察为暂定明确上界；达到上界后的下一条显式失效当代并报错，不静默覆盖历史。空私有回调为显式 gap，先失效证据再通过正常 callback queue 报错；正常回报不使 NativeSessionValidity 失效。SDK callback queue 原有 overflow/断线/关闭门禁保留。
+
+TraderHealth::is_transport_valid 与 is_current 分离；CtpExecutionClient::is_connected 观察 generation 与 transport，get_account、完整报告请求及其发布仍要求当前账户证据。worker idle activity 和查询期间收到私有事实只撤销 account status，继续保持正常 transport；原有查询失败、gap、overflow 仍按不可信 generation 处理。遗留恢复分支在私有回报发生期间仍不能发布陈旧报告。该设计不重置 private_update，因尚无权威私有经济事实应用与确认机制，不能令新报告自动恢复当前性。保留 session 内观察，不宣称跨断线/停止持久化；释放时记录未处理数量，实际完整恢复依赖后续工作。真实命令仍全部拒绝。
+
+测试候选覆盖真实 SPI 回调、查询 pacing 和 response collection 中的到达顺序及重复保留、证据在 dequeue 前失效、容量溢出、null gap、Core client 的连接/账户证据分离；现有双 ABI native recovery private-trade、stop-during-recovery 等回归继续复用。没有真正 Core 私有订单/成交应用，经济身份去重/冲突裁决和资金库存更新尚需与 E3.6/E3.7 联合完成；正常运行 SDK 私有回报至 Worker/Core 的完整 native 端到端证据未取得。不能把此候选标为整个 E3.5 完成。下一次本地集中验收沿用 run-execution-account-validation.sh；未在当前环境编译、执行。

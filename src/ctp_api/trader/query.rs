@@ -8,6 +8,66 @@ use nautilus_common::live::dst::time;
 use super::Event;
 use super::super::{callback::CallbackStream, native::NativeSessionValidity, protocol::check_send};
 
+// Bound unresolved observations until a downstream economic consumer exists.
+// Do not silently evict, conflate, or synthesize execution facts.
+pub(super) const MAX_PRIVATE_OBSERVATIONS: usize = 4096;
+
+/// One consumer for the native queue, including during request pacing.
+/// Private payloads are retained, not passed to response extractors.
+pub(super) struct TraderEvents {
+    stream: CallbackStream<Event>,
+    validity: Arc<NativeSessionValidity>,
+    private: Vec<Event>,
+}
+
+impl TraderEvents {
+    pub(super) fn new(stream: CallbackStream<Event>, validity: Arc<NativeSessionValidity>) -> Self {
+        Self { stream, validity, private: Vec::new() }
+    }
+
+    fn ensure_session_valid(&self) -> Result<()> {
+        self.stream.ensure_session_valid()
+    }
+
+    #[cfg(test)]
+    pub(super) fn outstanding(&self) -> usize {
+        self.stream.outstanding()
+    }
+
+    #[cfg(test)]
+    pub(super) fn private_observations(&self) -> &[Event] {
+        &self.private
+    }
+
+    pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {
+        match next_event(&mut self.stream, request_id).await? {
+            event @ (Event::PrivateOrder(..) | Event::PrivateTrade(..)) => {
+                if self.private.len() >= MAX_PRIVATE_OBSERVATIONS {
+                    self.validity.invalidate();
+                    bail!("CTP unresolved private observation capacity exceeded");
+                }
+                self.private.push(event);
+                Ok(Event::PrivateActivity)
+            }
+            Event::PrivateGap => {
+                self.validity.invalidate();
+                bail!("CTP private callback omitted its row");
+            }
+            event => Ok(event),
+        }
+    }
+}
+
+impl Drop for TraderEvents {
+    fn drop(&mut self) {
+        if !self.private.is_empty() {
+            // This buffer is session-local, not a durable receipt. Releasing
+            // the generation requires reconciliation before any future send.
+            log::warn!("CTP Trader retired with {} unresolved private observations", self.private.len());
+        }
+    }
+}
+
 pub(super) const FIRST_QUERY_ID: i32 = 3;
 pub(super) const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
 const QUERY_FLOW_CONTROL_RETRIES: usize = 1;
@@ -28,10 +88,8 @@ pub(super) async fn next_event(
                 response.check("Trader")?;
             }
             Event::Error(_) => {}
-            // Read-only sessions cannot apply private execution events yet.
-            // Keep the payload through the SPI boundary and explicitly
-            // observe it here; the callback already invalidated account
-            // freshness even when a pacing/query caller consumes this event.
+            // Observe sanitized diagnostics here; TraderEvents retains
+            // the owned payload before a request consumer sees activity.
             event @ Event::PrivateOrder(..) => {
                 if let Event::PrivateOrder(received_at, row) = &event {
                     log::debug!("CTP private order observed at {received_at}: native status={}, submit_status={}",
@@ -93,7 +151,7 @@ impl QueryPacing {
 
     pub(super) async fn send(
         &mut self,
-        events: &mut CallbackStream<Event>,
+        events: &mut TraderEvents,
         operation: &str,
         mut submit: impl FnMut(i32) -> i32,
     ) -> Result<i32> {
@@ -104,7 +162,7 @@ impl QueryPacing {
             loop {
                 tokio::select! {
                     biased;
-                    event = next_event(events, id) => { event?; }
+                    event = events.next(id) => { event?; }
                     () = time::sleep_until(self.next_at) => break,
                 }
             }
