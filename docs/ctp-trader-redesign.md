@@ -333,3 +333,34 @@ Trade-first：若真实成交已经足以唯一确认本地订单/原生 venue i
 源码：[native snapshot](../src/ctp_api/trader/snapshot.rs#L285-L520)、[native command wire/echo](../src/ctp_api/trader/commands.rs)、[old submit intent](../src/execution/intent.rs)。上游锁定版 [OrderStatus transition](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/mod.rs#L207-L289)、[OrderCore::filled](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/mod.rs#L1519-L1569)、[ExecutionEngine submit](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L2507-L2608)、[reconcile_fill_report](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L1558-L1638)、[emitter](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/emitter.rs)。
 
 下一步：R0 今昨仓的最小增量维护，研究以 native Position snapshot + OnRtnTrade + 活动订单/未反映请求推导实际可平量，区分真实持仓与保留、查询与回报重叠、部分成交、外部委托、跨日；优先复用已有证据，不重建 VirtualPositions/InventoryJournal 全历史。之后研究标准报告、持久化、账户映射及最终统一编码规范。本轮仅静态源码审查与文档更新，无编译、无新柜台实验、无生产代码变更。
+
+
+## 16. R0 研究续记：先证明今昨仓增量维护的必要性（2026-12-10）
+
+本节修正第 6、13、15 节中预设的“Adapter 需要维护今昨仓、冻结与可平数量”方向。必须区分 CTP 专属信息不可丢失、功能需要查询该信息、是否需要本地长期增量维护三个命题。前两个不推出第三个。
+
+### 16.1 基础执行不以本地今昨仓账本为必要条件
+
+明确 Offset 的 Open / CloseToday / CloseYesterday（及以后经过验证的市场 Close）可直接转换原生请求。真正的账户物理库存、冻结、市场限制由柜台/交易所最终校验。可将明确的柜台拒绝映射为标准 OrderRejected，不需要为避免所有正常拒绝而在本地复制柜台的库存判定。查询、撤单、真实成交事件和标准持仓报告也不要求常驻 PositionBuckets。首期 R1 取消预设的本地 bucket capacity 准入前置条件，改为验证标准命令、真实柜台拒绝及 Core 状态正确性；仍不开放生产 gate。已知不合法的 offset、市场规则、账户/策略归属及逻辑平仓约束必须检查，不能因柜台存在而放弃。
+
+须区分实际账户可平数量与策略逻辑 Position 可平数量。柜台只知道真实账户，不知道策略 PositionId。例如 P1 long2、P2 long3，P1 同时发两个各2手平仓，真实账户可能接受，但会越过 P1 的逻辑目标。上游 RiskEngine 单笔 reduce-only + PositionId 检查当前 side/quantity；不能据此证明并发订单的具体 PositionId 累计保护。优先验证 Core 已有活动/在途订单与保留机制、Cache::orders_for_position 等能否保证逻辑目标；若存在缺口，仅补充最小逻辑数量检查和必要的尚未反映请求关联，不把它误当作今昨仓账本必要性。不得屏蔽真实成交或伪造经济状态。
+
+### 16.2 何时需要今昨仓信息
+
+WH6 类自动平仓分配、展示可用今昨仓、发送前主动减少因库存不足导致的拒绝，确实需要取得原生持仓属性及相应可用量。仅要求传递显式 Offset、正常执行和标准 reconciliation 不需要常驻状态。是否要提供自动分配/实时展示、要求何种时效，是额外功能要求；不得未经用户确认变成所有基础执行命令的强制依赖。
+
+比较顺序：
+A. 不维护：明确 Offset，柜台最终验证；查询报告直接从原生获取。R1 首选。
+B. 按需查询：原生持仓、必要活动订单，生成带交易日/采集时间/覆盖的可平量候选；保留查询间竞态和请求流控限制。允许结果过时或未知，不声称原子/保证受理。无需全账户历史重建。
+C. 按需从 Core 推导：Core Position.events / Order.events、订单 tags、Cache::orders_for_position 已存在。仅在完整成交与显式 offset、初始真实持仓/日界、账户范围、外部活动、活动/未决订单等事实可证时可推导；Position.ts_opened 或总量不能直接区分今昨；Core events 不包含原生 Offset，闭仓历史/清理/外部订单/无费成交缺失均可能破坏推导。优先复用事实但不虚构完整性。
+D. 最小增量投影：只有 B/C 无法满足已明确的查询时延/频率、策略实时可用量需求，或本地安全规则确实无法用现有事实实现，才考虑 native snapshot + authoritative trade deltas + necessary reservations。不是独立策略账本，不是通用恢复系统。即使本地实时投影也不能保证远端未发生尚未送达的活动，柜台仍为最终权威。
+
+旧 [字段差异实验](ctp-position-offset-differences.md) 证明通用报告丢失今昨与冻结属性，并不证明必须维护账本。[close-availability](validation/results/close-availability.md) 五个 LiveNode 人工场景证明 CustomData 能表达、策略能使用可平量，并不证明常驻账本必要。[SimNow multi reserve](validation/results/simnow-multi-reserve.md) 证明 LongFrozen 同时可见于开仓/平仓，以及 TTS 零余量昨仓行 YdPosition=1；不能直接把原始冻结或 YdPosition 当可用昨仓。今昨正确取值仍需保留原生查询语义，不因取消增量机制而省略必要字段。
+
+### 16.3 当前裁定与下一步
+
+不预设 PositionBuckets、InventoryJournal、ReservationStore、VirtualPositions 或 CtpCloseAvailability 常驻发布。第 6/13/15 节涉及增量维护/发送前 bucket 准入的表述均改为条件性候选，而非必需实现。保留明确 Offset 以及原生事实的正确查询、原生身份、真实回报、逻辑 Position 防超平和标准 Reconciliation；费用政策不变。既有库存相关测试/证据保留，不为设计裁定立即删代码。
+
+优先下一阶段研究标准 Reconciliation 报告的实际兼容性与启动/运行期收敛，验证显式 Offset 基础路径不依赖库存账本；另外在 R1 测试中纳入两个逻辑 Position 共享实际库存、同一 Position 并发 reduce-only、明确桶不足由柜台拒绝、部分成交和撤单、未知提交、跨日显式平仓，以及柜台/SDK 真实拒绝语义。若未来自动分配明确要求低延迟实时信息，再用实际查询成本/策略需求决定是否采用 B/C/D。此处未批准默认平仓优先级或自动拆单。
+
+上游源码：[Position](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/position.rs#L105-L142)、[Cache](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L5825-L5859)、[RiskEngine 单笔 reduce-only](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L584-L631)。本轮为需求反推、静态源码及历史证据审查；未执行新柜台/编译测试。显式桶不足的实际柜台拒绝、Core 并发逻辑平仓边界需验证，不宣称生产已经满足。
