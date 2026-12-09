@@ -113,7 +113,7 @@ def clean_environment():
         "CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
         "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_FIXTURE_SETTLED_TRADE",
         "CTP_FIXTURE_RECOVERY_FAULT", "CTP_FIXTURE_RECOVERY_FAULT_FILE", "CTP_FIXTURE_PRIVATE_FILE",
-        "CTP_FIXTURE_COMMAND_REPLIES",
+        "CTP_FIXTURE_COMMAND_REPLIES", "CTP_FIXTURE_SEND_SCENARIO", "CTP_FIXTURE_COMMAND_LIBRARY",
         "CTP_FIXTURE_LOGIN_DAY", "CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT", "CTP_FIXTURE_MD_CUT_FILE",
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
@@ -1446,7 +1446,10 @@ async def run_trader_fixture(args):
             assert not any("Mass status reconciliation complete" in line for line in lines)
         print(f"{args.fault}: refused startup")
         return
-    assert stop_sent, f"Trader fixture did not reach its witnessed stop boundary; see {args.log}"
+    assert stop_sent, (
+        f"Trader fixture did not reach its witnessed stop boundary; "
+        f"blocked={blocked}, private_live={private_live}, command_sources={command_sources}; see {args.log}"
+    )
     if private_live:
         fixture_marker = "Fixture Trader live command replies" if command_replies else "Fixture Trader live private trade"
         emitted = next(i for i, line in enumerate(lines) if fixture_marker in line)

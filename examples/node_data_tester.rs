@@ -727,6 +727,12 @@ mod native {
             ),
             ..Default::default()
         };
+        // The Rust LiveNode initializes logging from its config, not
+        // implicitly from NAUTILUS_LOG. Respect the probe's explicit spec
+        // so Debug-only retained-callback witnesses can actually be observed.
+        if env::var_os("NAUTILUS_LOG").is_some() {
+            config.logging = nautilus_common::logging::logger::LoggerConfig::from_env()?;
+        }
         config.exec_engine.reconciliation = env::var("CTP_TEST_RECONCILE").as_deref() == Ok("1");
         if env::var("CTP_TEST_DERIVED_QUOTES").as_deref() == Ok("1") {
             config.data_engine.emit_quotes_from_book = true;
