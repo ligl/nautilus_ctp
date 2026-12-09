@@ -392,3 +392,40 @@ WH6 按品种配置平今/平昨优先，普通平仓可跨桶分配；博易大
 自动分配沿用第13节：明确优先级，单桶单 Order，跨桶两笔标准 Order（同 PositionId，可用 OrderList），不隐藏拆单、不新增 OMS、不自动开仓、不自动撤销他单。尚未确认默认平仓优先级、自动拆单失败重试及配置范围；仅确定需求和候选实现。
 
 下一步：从已有真实回报与 fixtures 提炼最小今昨仓数量投影/冻结推导验收矩阵，先验证 (1) 是否能仅靠 Core 活动/在途订单计算冻结，(2) 原生成交/查询覆盖重叠和缺失，(3) 外部委托与手续费延迟差异，(4) 同一逻辑 Position 并发平仓约束；再确定最小额外字段，避免独立通用 OMS。随后继续标准 reconciliation。没有新运行测试、未修改生产代码及手续费政策。商业软件内部实现与 TqSdk 中继未核实，不将其作为源码证据。
+
+
+## 18. R0 研究续记：Cache 与最小冻结事实（2026-12-10）
+
+### 18.1 已确认的上游能力与缺口
+
+锁定 Nautilus 版本：
+- Order::is_open 为 Accepted/Triggered/PendingCancel/PendingUpdate/PartiallyFilled（非 emulated），is_inflight 为 Submitted/PendingCancel/PendingUpdate；二者相交，不能直接相加。Initialized/Emulated/Released 为 active-local，不一定已发送。
+- Cache::orders_open_refs、orders_inflight_refs、orders_for_position、orders_refs 与 client_id 索引可提供普通订单事实。is_order_dispatched 记录客户端交付至首次状态转换的本地窗口，非柜台已受理证据，且 process-local。ExecutionEngine 在 client.submit_order 成功返回后才标记 dispatch；本次当前命令和同批列表内部仍须正确处理，不可将该标记当成发送前原子预留。
+- Cache account_orders 索引在 account_id 已知才加入（add_order/refresh_order）；仅按 AccountId 过滤会有遗漏尚未获得账户 ID 的订单的风险。初期候选按 instrument 索引读取，结合明确 client 路由/当前账户及 native identity；不得将别的账户或本地 emulated/未发送订单误计为柜台冻结。当前准备发送的 order 不重复计算。
+- RiskEngine::available_position_quantity 汇总同账户同合约同侧 Core Position，并减同方向 open orders leaves 和内部 position reservation；该通用算法没有 Offset/bucket/具体 PositionId 维度，也未按开平区分同方向订单。Reservation 是 RiskEngine 内部风险机制，不作为 Adapter 原生冻结接口。不能复制它或把其结果直接视为今昨可平量。
+- 外部订单标准 OrderStatusReport 只有 reduce_only，没有 Offset/tag；ExecutionManager 创建外部订单时按 VENUE/RECONCILIATION 或 claim 设置标签；filter_unclaimed_external 可使外部订单不进入 Cache。register_external_order 提供标准身份关联，但不自动恢复原生 offset。因此 Cache 并非账户物理活动订单全集。原生外部平仓委托即使未被 Core 接管也必须计入；保留必要的原生订单事实而不是伪造策略订单。未明确桶时标记该侧分配未知，不能默认为零。
+
+### 18.2 最小投影的数学契约（SHFE/INE 明确 offset 候选）
+
+P_b 是当前物理库存投影（已计入真实原生成交），不是 Core 逻辑 Position。对每个影响该桶的平仓订单，Q=请求数量（首期不修改），F=已经计入该物理库存基准的该订单累计成交量，C=已确认终态的原生累计成交量。计算本地占用 R：
+- 已接管且可能发送/仍活动：Q-F。
+- 已确认撤销或其他不再成交终态：C-F，待已经发生但尚未计入库存的成交补齐；确认未发/明确拒绝且无成交为0。
+- 已完全成交：等价 C=Q；真实成交未全部计入前不可将占用直接置零。
+
+A_b=P_b-sum(R)。Q/F/C 仅在已验证同一交易日、订单关联、初始基准覆盖及合法数量时成立；0<=F<=C<=Q 只对已确认终态成立（活动状态可能 trade-first，当前累计 order snapshot 落后于 F）。负值/冲突不是截断为零后继续声称准确，应标记受影响范围 unknown 并查询/对账。新本地请求的占用是保守 reservation，非柜台冻结；对外区分物理 position、有效占用、可用候选，不声称与远端瞬时完全相同。
+
+示例：初始今5，平今Q=3；已见订单累计2、trade 尚未到，P=5,F=0,R=3,A=2；真实成交2计入后 P=3,F=2,R=1,A=2。若撤单终态先到且 C=2、F=0，P=5,R=2,A=3；随后成交2到 P=3,R=0,A=3。若此时 Core 仍未收到 fee-gated fill，则 Core leaves 不能直接代表 R。反向到达时也必须相同。完整交易流缺失、基准不明不能用 order cumulative 构造成交。
+
+### 18.3 状态最小化裁定
+
+正常同步时直接使用 Core Order + ctp.offset tag + 原生 identity，按需计算占用；当 Core leaves 与物理投影基准一致，R=leaves_qty，不需要重复维护活动订单对象。只有不一致的具体反例才需要额外原生事实：已接管尚未被 Core 反映的命令、外部订单的 offset/必要未完成数量、真实累计成交与物理已计入量差异、终态未交付成交缺口。可复用身份/回报上下文，优先仅维护未收敛部分或原生专属字段；不可预先断言只要四个桶就足够，也不预建独立完整 NativeOrderBook/ReservationStore。必要的 dedup/基准覆盖信息必须明确；不能在 Core 未同步时丢掉唯一事实。若最终测得按需 merge 比薄原生数量视图更复杂，再据证据选择，不以减少字段数量牺牲正确性。
+
+单一序列化准入路径：验证具体 PositionId 的逻辑可平数量（同 Position 已接管未终结平仓），验证账户桶候选可用数量，登记本次占用再发送。逻辑与物理两约束独立。不能借用其他策略逻辑持仓；账户原生桶可以共享，但是否允许具体 lot 归属涉及业务另议。读取 Cache 必须留 Core 所属线程、释放 OrderRef 借用后再写或发事件；不将 Rc/RefCell 跨 worker。物理数量独立于手续费发布，逻辑状态若不可靠则限制相关新命令，不擅自补费。柜台仍最终校验。
+
+### 18.4 后续验证
+
+先用静态独立数量反例和真实回报 fixture 验证：本地未发/已接管、list 中两笔、Accepted/Submitted/PendingCancel 去重、account_id 尚未建立、trade-first/order-first、部分成交后撤销及反序、手续费未发布、外部 close 与 open、filter unclaimed external、未知提交、断线、跨日和查询覆盖重叠。要求物理数量及占用守恒，正常成交不改变原先已保留的可用量；撤单只释放确证未成交部分；真实成交不能重复扣；同 Position 并发平仓不得侵占其他逻辑仓位。不为每次交易重查全账户，不建立另一套 Reconciliation。
+
+源码：[Order predicates](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/mod.rs#L438-L522)、[Cache queries/dispatch](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L5625-L5883)、[Cache add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L3253-L3350)、[RiskEngine available_position_quantity](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L1477-L1538)、[OrderStatusReport](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/order.rs#L40-L117)、[external order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L4759-L4871)。
+
+本轮为静态源码和守恒推导，无新编译/柜台试验，非最终数据结构裁定。下一步集中解决初始持仓查询与原生成交覆盖边界：优先实证已有 position query 的覆盖与回报交错，确定何时可用、何时局部 unknown、如何标准对账；之后进入报告兼容性。费用政策、生产 gate 不变。
