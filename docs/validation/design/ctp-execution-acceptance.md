@@ -167,3 +167,12 @@ E3.2a e7e65b9 用户报告 test ok；未独立核验完整测试输出。复用�
 - 仅针对同一已绑定账户、当前有效 coverage、同一 TradingDay，使用完整 FrontID/SessionID/OrderRef 精确定位持久意图；核对合约、方向、offset、投机 Limit Day、原始手数及限价。拒绝重复本地键、数字别名、属性冲突及同一既有 VenueOrderId 对应多个本地键。其他会话相同引用不构成匹配；无匹配、空 OrderSysID 均不证明未发送或可重试；日切需历史恢复。
 - 单 owner 将 scope、完整原意图与 OrderSysID 写入独立版本化 binding 文件，复用 create_new、fsync、hard_link、目录 fsync；不改写原意图。相同绑定幂等，冲突不覆盖，重启校验 scope/意图及 ID；残留 pending、孤立 binding 拒绝。绑定不是订单接受、终态、Core apply 或资金反映证据，仍阻断后续命令。调用方必须证明 coverage 与 store 对应同一账户，当前没有运行期接入；全局 venue key 碰撞边界、跨日历史证明、真正报撤单和回报应用仍待实施。
 - 单测候选覆盖持久重开、幂等、冲突、缺失、跨日及中断/孤立记录。未执行 Rust 编译或双 ABI 验证，仍保持 read-only。
+
+## 13. E3.3a：账户证据与 owner 生命周期边界（2026-12-09）
+
+E3.2b 7e50c24 用户报告 test ok；未独立核验本机完整输出。
+
+- 复核真实链路：CtpExecutionClient 启动并持有 native slot、generation 与 task group；TraderWorker 持有并替换具体 TraderSession。账户级持久 owner 不能随 TraderSession 重连而重建；应由单一 execution client 生命周期持有，在第一次可产生副作用前获取已显式初始化的 store，跨 generation 保留，停止时先撤销命令资格、完成 worker/native release，再释放 owner。Core cache、订单生命周期及 risk engine 仍归 Nautilus。当前不接入真实报单。
+- 先消除 E3.2b 的隐式原生账户前提：ExecutionCoverage 由实际登录 BrokerID 与已完成资金账户核验的 AccountBinding（InvestorID、funds account）携带原生作用域；不是根据订单行猜测，空查询也携带。IntentStore 的身份绑定入口强制比对这三项并检查 session health；无身份、错 broker/investor/funds、已断开或私有事件改变后的 coverage 拒绝，即使其订单字段完全匹配。现有只读测试 constructor 仍可建立无账户证据的合成 coverage，但不能用于持久绑定。
+- 原生三元组并不证明部署 namespace、Core account/client/trader、同柜台多客户端排他或当前 worker epoch；后续显式 owner 配置与运行期门禁仍需核验。不得从 endpoint、SDK family 或账户字符串推导全局唯一性。不能用本机锁证明柜台独占。暂不增加公共 config 字段，不改变现有连接行为，不自动创建生产账本。
+- 增加错账户、缺身份、失效及私有更新后的拒绝测试；合法匹配仍可绑定。待本地 Rust/双 ABI 验证。

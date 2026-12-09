@@ -12,7 +12,16 @@ use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 use super::TraderHealth;
 use super::super::protocol::{sdk_decimal, text};
 
+/// Identity of the native account actually bound by this Trader generation.
+/// Not a deployment namespace or a Nautilus account identifier.
+pub(super) struct CoverageAccount {
+    pub(super) broker_id: String,
+    pub(super) investor_id: String,
+    pub(super) funds_account_id: String,
+}
+
 pub(crate) struct ExecutionCoverage {
+    pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,
     pub positions: Vec<PositionSnapshot>,
     pub position_details: Vec<PositionDetailSnapshot>,
@@ -36,6 +45,30 @@ impl ExecutionCoverage {
         Ok(())
     }
 
+    /// The account must be checked even if all four query collections are empty.
+    pub(crate) fn ensure_account(&self, broker: &str, investor: &str, funds: &str) -> Result<()> {
+        self.ensure_current()?;
+        ensure!(
+            self.account.as_ref().is_some_and(|account|
+                account.broker_id == broker
+                    && account.investor_id == investor
+                    && account.funds_account_id == funds
+            ),
+            "CTP execution coverage native account mismatch or missing identity"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_account_for_test(mut self, broker: &str, investor: &str, funds: &str) -> Self {
+        self.account = Some(CoverageAccount {
+            broker_id: broker.into(),
+            investor_id: investor.into(),
+            funds_account_id: funds.into(),
+        });
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         login_trading_day: String,
@@ -45,6 +78,7 @@ impl ExecutionCoverage {
         health: TraderHealth,
     ) -> Self {
         Self {
+            account: None,
             login_trading_day,
             positions,
             position_details: Vec::new(),

@@ -265,11 +265,14 @@ impl IntentStore {
         self.binding.as_ref().map(BindingRecord::venue_id).transpose()
     }
 
-    /// Caller must establish coverage from this exact bound account and current
-    /// generation. A match is correlation evidence only; absence never resolves
-    /// an intent. No Core event, retry or release of the command gate occurs.
+    /// Native account and session health are checked against the stored scope.
+    /// The runtime owner must additionally establish the deployment namespace,
+    /// Core route and current generation. A match is correlation evidence only.
+    /// No Core event, retry or release of the command gate occurs.
     pub(super) fn bind_from_coverage(&mut self, coverage: &ExecutionCoverage) -> Result<Option<VenueOrderId>> {
         ensure!(!self.poisoned, "CTP intent store owner is poisoned");
+        coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id,
+            &self.scope.funds_account_id)?;
         let intent = self.unresolved.as_ref().context("No unresolved CTP intent to bind")?;
         let Some(system_id) = match_system_id(intent, coverage)? else {
             return Ok(None);
@@ -354,6 +357,7 @@ mod tests {
             insert_time: "09:00:00".into(), cancel_time: String::new(),
             trading_day: "20261201".into(),
         }], vec![], TraderHealth::for_test())
+            .with_account_for_test("0000", "investor", "funds")
     }
 
     #[test]
@@ -405,6 +409,41 @@ mod tests {
         assert!(store.bind_from_coverage(&batch).is_err());
         assert!(!path.join(BINDING).exists());
         assert!(!store.has_no_pending_intent());
+    }
+
+    #[test]
+    fn binding_requires_current_native_account_evidence() {
+        use crate::ctp_api::TraderHealth;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        store.prepare(intent()).unwrap();
+        for (broker, investor, funds) in [
+            ("other", "investor", "funds"),
+            ("0000", "other", "funds"),
+            ("0000", "investor", "other"),
+        ] {
+            let batch = coverage("123").with_account_for_test(broker, investor, funds);
+            assert!(store.bind_from_coverage(&batch).is_err());
+        }
+        let missing = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![],
+            TraderHealth::for_test());
+        assert!(store.bind_from_coverage(&missing).is_err());
+        let health = TraderHealth::for_test();
+        let mut expired = ExecutionCoverage::for_test("20261201".into(), vec![], coverage("123").orders,
+            vec![], health.clone()).with_account_for_test("0000", "investor", "funds");
+        health.invalidate_for_test();
+        assert!(store.bind_from_coverage(&expired).is_err());
+        expired.orders.clear();
+        assert!(store.bind_from_coverage(&expired).is_err());
+        let health = TraderHealth::for_test();
+        let changed = ExecutionCoverage::for_test("20261201".into(), vec![], coverage("123").orders,
+            vec![], health.clone()).with_account_for_test("0000", "investor", "funds");
+        health.mark_private_update_for_test();
+        assert!(store.bind_from_coverage(&changed).is_err());
+        assert!(!path.join(BINDING).exists());
+        assert!(!store.has_no_pending_intent());
+        assert!(store.bind_from_coverage(&coverage("123")).unwrap().is_some());
     }
 
     #[test]
