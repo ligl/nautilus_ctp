@@ -527,3 +527,7 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 ### 15.42 有序订单事实联合解析候选（2026-12-09）
 
 扩展重复回报至同一已建立交易所身份的单调状态序列，严格比对原始 account scope、local/raw/normalized venue identity、交易日/合约/方向/offset/数量/价格/原始时间与投机限价条件；仅允许 Accepted submit status 下 Resting→Partial/Filled/Canceled、Partial→更大累计量的 Partial/Filled/Canceled，以及完全相同的重复。终态后不同 row、累计量回退、身份变化、command/trade 混合保守拒绝。对所有不同 predecessor 复用 order_report 量价时间等静态校验后才投影 latest；不借 receipt 顺序推断远端顺序或伪造成交。retire 仍对完整原始 Arc 序列确认，不新增 OMS。新增 callback sequence 和 identity conflict 测试。此前 86b79fb 未本地编译，当前候选亦未执行。
+
+### 15.43 私有 Order/Trade 联合消费候选（2026-12-09）
+
+将 recovery 的单笔 TradeSnapshot→FillReport 经济映射提取为共享 trade_report，保留真实 per-trade settled fee、量价/限价/时间/offset/身份校验，回收路径仍独立验证 inventory journal、累计成交及 position details。私有 consumer 支持同一订单单调状态及同 scope/交易日/系统号/OrderRef/方向/offset 的 trade 混合；命令回报、不同订单、身份冲突保留。首版只允许 SHFE opening、Hedging、已配置权威结算费用，不支持 pending cancel 交叉 fill 或 close bucket；缺费用返回 AwaitingFees，缺少相匹配的累计成交返回 AwaitingTrades，不生成估算/合成成交。相同 TradeID 仅在全部保留字段相同可合并；Core 历史核验已应用成交、其他订单身份冲突、累计量；实际 OrderFilled 经过原 AsyncRunner/Engine，由 Core 分配策略 PositionId，应用见证允许仅原未指定 position_id 由 Core 补足，核验实际订单和仓位历史、持久 binding。完整消费至最终 Unchanged 才向 Worker 确认确切观察序列；不恢复账户证据。新增真实 Core/Portfolio 的 queued mixed fill 单元测试：重复成交仅一手且费用 3.18、缺 fee 不 dispatch、同 TradeID 冲突不 dispatch。当前仍是显式 host consumer 和测试候选，并非实际 LiveNode 自动交易。未在当前环境编译测试；此前通过基线仍为 695c863，后续需集中双 ABI + 严格 warnings 验收。

@@ -191,6 +191,7 @@ pub(super) enum OrderProjection {
     Event(nautilus_model::events::OrderEventAny),
     AwaitingIdentity,
     AwaitingTrades,
+    AwaitingFees,
     Unchanged,
 }
 
@@ -488,6 +489,129 @@ impl IntentStore {
         };
         ensure!(health.is_transport_valid(), "CTP private order generation changed during projection");
         Ok(result)
+    }
+
+    /// Resolve an attributed opening order's private trades. All observed
+    /// economics must agree with the latest native cumulative quantity and
+    /// authoritative per-trade fees. No rate-based fee or synthetic fill.
+    /// Existing Core histories are the deduplication source, not a new OMS.
+    pub(super) fn project_private_trades(
+        &self, batch: &crate::ctp_api::PrivateBatch, observation: &InvestorRow<OrderSnapshot>,
+        received: UnixNanos, cache: &Cache, fees: &[crate::config::CtpSettledTradeFee],
+        order_projection: OrderProjection,
+    ) -> Result<OrderProjection> {
+        use nautilus_model::{
+            enums::{OmsType, OrderStatus, OrderType},
+            events::{OrderEventAny, OrderFilled},
+            orders::Order, types::Currency,
+        };
+        use rust_decimal::Decimal;
+        use super::reconciliation::{order_report, trade_report, virtual_recovery::same_fill};
+
+        let row = observation.order();
+        let mut trades = HashMap::new();
+        let mut ordered = Vec::new();
+        for index in 0..batch.len() {
+            let Some((at, fact)) = batch.trade_at(index) else { continue };
+            let trade = fact.trade();
+            if let Some(previous) = trades.insert(trade.trade_id.as_str(), fact) {
+                ensure!(previous == fact, "CTP private trade identity has conflicting observations");
+            } else {
+                ordered.push((at, fact));
+            }
+        }
+        if ordered.is_empty() {
+            return Ok(order_projection);
+        }
+        // The surrounding order_trade_progression and project_private_order
+        // checks established the exact native identities and scope.
+        ensure!(row.offset == Some(crate::ctp_api::Offset::Open),
+            "CTP live close fills require a verified physical date-bucket allocation");
+        let key = (row.trading_day.clone(), row.local.front_id, row.local.session_id,
+            row.local.order_ref.parse::<u64>()?);
+        let client = *self.native_keys.get(&key).context("Unattributed CTP private trade")?;
+        let order = cache.order(&client).context("Missing CTP Core trade order")?;
+        ensure!(cache.resolve_oms_type_with_fallback(order.strategy_id(), || OmsType::Hedging)
+            == OmsType::Hedging, "CTP live fills require hedging OMS");
+        let mut report = order_report(row, self.scope.account_id, received, cache)?;
+        report.client_order_id = Some(client);
+
+        let mut seen = HashMap::new();
+        let mut recorded = Decimal::ZERO;
+        for event in order.events() {
+            match event {
+                OrderEventAny::Filled(fill) => {
+                    ensure!(seen.insert(fill.trade_id, fill).is_none(),
+                        "Duplicate trade in CTP Core order history");
+                    recorded = recorded.checked_add(fill.last_qty.as_decimal()).context("CTP fill sum overflow")?;
+                    super::application::verify_fill_history(cache, fill)?;
+                }
+                OrderEventAny::FillVoided(_) => anyhow::bail!("CTP fill corrections require recovery"),
+                _ => {}
+            }
+        }
+        ensure!(recorded == order.filled_qty().as_decimal(), "CTP Core fill accounting mismatch");
+
+        let mut fills = Vec::new();
+        let mut missing_fee = false;
+        for (at, fact) in ordered {
+            let trade = fact.trade();
+            let mut matching = fees.iter().filter(|fee| fee.instrument_id == report.instrument_id
+                && fee.trading_day == trade.trading_day && fee.trade_id == trade.trade_id);
+            let Some(fee) = matching.next() else {
+                missing_fee = true;
+                continue;
+            };
+            ensure!(matching.next().is_none(), "Duplicate CTP settlement trade fee");
+            let fill = trade_report(trade, row, &report, fee, cache, at)?;
+            if let Some(previous) = seen.get(&fill.trade_id) {
+                ensure!(same_fill(previous, &fill, client)
+                    && previous.strategy_id == order.strategy_id() && previous.trader_id == order.trader_id(),
+                    "CTP private trade conflicts with applied Core fill");
+            } else {
+                fills.push(fill);
+            }
+        }
+        if missing_fee {
+            return Ok(OrderProjection::AwaitingFees);
+        }
+        // A trade ID may not be attributed to another Core order in this
+        // account/instrument. Scan once, never maintain a duplicate OMS index.
+        let candidate_ids: std::collections::HashSet<_> = fills.iter().map(|fill| fill.trade_id).collect();
+        for other in cache.orders_refs(None, Some(&report.instrument_id), None, Some(&self.scope.account_id), None) {
+            if other.client_order_id() != client {
+                ensure!(!other.events().iter().any(|event| matches!(event,
+                    OrderEventAny::Filled(fill) if candidate_ids.contains(&fill.trade_id))),
+                    "CTP trade identity belongs to another Core order");
+            }
+        }
+        let total = fills.iter().try_fold(recorded, |sum, fill|
+            sum.checked_add(fill.last_qty.as_decimal()).context("CTP fill sum overflow"))?;
+        ensure!(total <= order.quantity().as_decimal(), "CTP private trades exceed original order quantity");
+        if total != report.filled_qty.as_decimal() {
+            // Trade and order callbacks can arrive in either order. Neither
+            // is overwritten or converted into a fabricated economic fill.
+            return Ok(OrderProjection::AwaitingTrades);
+        }
+        if fills.is_empty() || order.status() == OrderStatus::Submitted {
+            return Ok(order_projection);
+        }
+        if order.status() == OrderStatus::PendingCancel {
+            // Until cancel/fill arbitration is validated, keep both facts.
+            return Ok(OrderProjection::AwaitingTrades);
+        }
+        ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+            && order.venue_order_id() == Some(report.venue_order_id),
+            "CTP private fill conflicts with Core lifecycle");
+        fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
+        let fill = &fills[0];
+        Ok(OrderProjection::Event(OrderEventAny::Filled(OrderFilled::new(
+            order.trader_id(), order.strategy_id(), fill.instrument_id, client,
+            fill.venue_order_id, fill.account_id, fill.trade_id, fill.order_side,
+            OrderType::Limit, fill.last_qty, fill.last_px, Currency::CNY(),
+            fill.liquidity_side, UUID4::new(), fill.ts_event, fill.ts_init, false,
+            cache.position_id(&client).copied(), Some(fill.commission), None,
+        ))))
     }
 
     /// Every retained record must match the current same-day broker batch,
@@ -2214,6 +2338,120 @@ mod tests {
         health.invalidate_for_test();
         assert!(client.apply_private_order_batch(epoch, &batch, |_| panic!("invalid generation dispatched")).is_err());
         client.disconnect().await.unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::exact_fee(true, false)]
+    #[case::missing_fee(false, false)]
+    #[case::conflicting_duplicate(true, true)]
+    #[tokio::test]
+    async fn mixed_private_open_fill_uses_actual_core_order_and_position(
+        #[case] has_fee: bool, #[case] conflict: bool,
+    ) -> Result<()> {
+        use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
+        use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_live::runner::AsyncRunner;
+        use nautilus_model::{enums::{OmsType, OrderStatus}, identifiers::Venue, orders::Order};
+        use rust_decimal::Decimal;
+        use crate::{common::enums::CtpExchange,
+            config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig,
+                CtpIntentStoreConfig, CtpSettledTradeFee},
+            ctp_api::{CtpOrderSide, Offset, OrderState, PrivateBatch, TradeSnapshot},
+            execution::{CtpExecutionClient, PrivateOrderOutcome}};
+        let parent = tempfile::tempdir()?;
+        let directory = parent.path().join("account");
+        let mut store = IntentStore::initialize(&directory, scope())?;
+        store.prepare(intent(), &facts())?;
+        drop(store);
+        let fee = CtpSettledTradeFee {
+            instrument_id: facts().instrument_id, trading_day: "20261201".into(),
+            trade_id: "73".into(), order_system_id: "123".into(),
+            quantity: 1, price: Decimal::from(3100), commission_cny: Decimal::new(318, 2),
+        };
+        let config = CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig { library: "unused".into(), addresses: vec!["tcp://127.0.0.1:1".into()],
+                    production_mode: false },
+                credentials: CtpCredentials { broker_id: "0000".into(), user_id: "investor".into(), password: "test".into() },
+                authentication: None,
+            },
+            exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(2), rate_instruments: vec![],
+            settled_trade_fees: if has_fee { vec![fee] } else { vec![] }, settled_execution_history: None,
+            intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory }),
+        };
+        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let _portfolio = test_portfolio(clock.clone(), cache.clone());
+        let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
+        ExecutionEngine::register_msgbus_handlers(&engine);
+        let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        let submitted = stub.submitted_order_ids();
+        engine.borrow_mut().register_client(Box::new(stub))?;
+        let runner = AsyncRunner::new();
+        runner.bind_senders();
+        let mut channels = runner.take_channels();
+        let mut client = CtpExecutionClient::new(scope().trader_id, scope().client_id, CacheView::new(cache.clone()), config)?;
+        client.acquire_intent_owner()?;
+        let health = TraderHealth::for_test();
+        *client.health.lock().unwrap() = Some(health.clone());
+        client.generation.store(1, Ordering::Release);
+        let now: UnixNanos = 1_800_000_000_000_000_000_u64.into();
+        let mut native = coverage("123").orders.remove(0);
+        native.state = Some(OrderState::Filled);
+        native.order_status = b'0' as i8;
+        native.traded = 1;
+        native.remaining = 0;
+        let order = InvestorRow::order_for_test(native, "0000", "investor", "funds", "   123");
+        let trade = |price| InvestorRow::trade_for_test(TradeSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
+            trade_id: "73".into(), order_ref: intent().local.order_ref, side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(price),
+            date: "20261201".into(), time: "09:00:01".into(), trading_day: "20261201".into(),
+        }, "0000", "investor");
+        let batch = PrivateBatch::for_order_trades_test(health.clone(), vec![(now, order)],
+            vec![(now, trade(Decimal::from(3100))),
+                (now, trade(Decimal::from(if conflict { 3099 } else { 3100 })))]);
+        let status = || cache.borrow().order(&intent().client_order_id).unwrap().status();
+        assert_eq!(status(), OrderStatus::Submitted);
+        if conflict || !has_fee {
+            let result = client.enqueue_private_order_batch(1, &batch).await;
+            if conflict {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?, PrivateOrderOutcome::AwaitingFees);
+            }
+            assert_eq!(status(), OrderStatus::Submitted);
+            assert!(matches!(channels.exec_evt_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        } else {
+            for expected in [OrderStatus::Accepted, OrderStatus::Filled] {
+                let (result, processed) = tokio::join!(client.enqueue_private_order_batch(1, &batch), async {
+                    let event = tokio::time::timeout(Duration::from_secs(2), channels.exec_evt_rx.recv())
+                        .await?.context("Missing queued private event")?;
+                    AsyncRunner::dispatch_exec_event(event);
+                    Ok::<(), anyhow::Error>(())
+                });
+                processed?;
+                assert_eq!(result?, PrivateOrderOutcome::Applied);
+                assert_eq!(status(), expected);
+            }
+            assert_eq!(client.enqueue_private_order_batch(1, &batch).await?, PrivateOrderOutcome::Unchanged);
+            let cache = cache.borrow();
+            let order = cache.order(&intent().client_order_id).unwrap();
+            assert_eq!(order.filled_qty().as_decimal(), Decimal::ONE);
+            let position = cache.position(cache.position_id(&intent().client_order_id).unwrap()).unwrap();
+            assert_eq!(position.quantity.as_decimal(), Decimal::ONE);
+            assert_eq!(position.events.len(), 1);
+            assert_eq!(position.events[0].commission.unwrap().as_decimal(), Decimal::new(318, 2));
+        }
+        assert!(submitted.borrow().is_empty());
+        assert!(!client.has_current_account_evidence());
+        assert!(client.submit_order(command()).is_err());
+        client.disconnect().await?;
+        Ok(())
     }
 
     #[tokio::test]

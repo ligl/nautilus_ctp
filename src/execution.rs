@@ -100,6 +100,7 @@ enum PrivateOrderOutcome {
     Unchanged,
     AwaitingIdentity,
     AwaitingTrades,
+    AwaitingFees,
 }
 
 pub(crate) struct CtpExecutionClient {
@@ -329,7 +330,7 @@ impl CtpExecutionClient {
         use nautilus_model::events::OrderEventAny;
         ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
         let health = self.ensure_private_batch(epoch, batch)?;
-        let (received, row) = batch.order_progression()?;
+        let (received, row) = batch.order_trade_progression()?;
         let projection = {
             let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
@@ -337,12 +338,15 @@ impl CtpExecutionClient {
             // Its immutable identity/scope was matched by order_progression;
             // validate native state, price, quantity and calendar timestamps.
             for index in 0..batch.len() {
-                let (at, previous) = batch.order_at(index).context("Unexpected non-order fact")?;
-                if previous != row {
+                if let Some((at, previous)) = batch.order_at(index)
+                    && previous != row
+                {
                     reconciliation::order_report(previous.order(), self.config.account_id, at, &cache)?;
                 }
             }
             let projection = owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?;
+            let projection = owner.project_private_trades(batch, row, received, &cache,
+                &self.config.settled_trade_fees, projection)?;
             if matches!(&projection, OrderProjection::Event(OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)))
                 || (matches!(&projection, OrderProjection::Unchanged) && !row.order().system_id.is_empty())
             {
@@ -363,6 +367,18 @@ impl CtpExecutionClient {
         event: &nautilus_model::events::OrderEventAny,
     ) -> Result<()> {
         use nautilus_model::{enums::OrderStatus, events::OrderEventAny, orders::Order};
+        if let OrderEventAny::Filled(fill) = event {
+            self.ensure_private_batch(epoch, batch)?;
+            {
+                let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+                application::verify_fill_history(&cache, fill)?;
+            }
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            ensure!(owner.bound_venue_id(fill.client_order_id)? == Some(fill.venue_order_id),
+                "CTP fill durable binding differs from applied event");
+            self.ensure_private_batch(epoch, batch)?;
+            return Ok(());
+        }
         let (client, venue, id, status) = match event {
             OrderEventAny::Accepted(e) => (e.client_order_id, Some(e.venue_order_id), e.event_id, OrderStatus::Accepted),
             OrderEventAny::Canceled(e) => (e.client_order_id,
@@ -404,6 +420,7 @@ impl CtpExecutionClient {
         let event = match self.prepare_private_order_batch(epoch, batch)? {
             OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
             OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
+            OrderProjection::AwaitingFees => return Ok(PrivateOrderOutcome::AwaitingFees),
             OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
             OrderProjection::Event(event) => event,
         };
@@ -428,6 +445,7 @@ impl CtpExecutionClient {
         let event = match self.prepare_private_order_batch(epoch, batch)? {
             OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
             OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
+            OrderProjection::AwaitingFees => return Ok(PrivateOrderOutcome::AwaitingFees),
             OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
             OrderProjection::Event(event) => event,
         };
@@ -439,6 +457,7 @@ impl CtpExecutionClient {
             nautilus_model::events::OrderEventAny::Accepted(e) => e.event_id,
             nautilus_model::events::OrderEventAny::Canceled(e) => e.event_id,
             nautilus_model::events::OrderEventAny::Rejected(e) => e.event_id,
+            nautilus_model::events::OrderEventAny::Filled(e) => e.event_id,
             _ => bail!("Unexpected CTP order proposal"),
         });
         self.emitter.try_send_order_event(event.clone())?;
@@ -460,9 +479,10 @@ impl CtpExecutionClient {
         // Accepted can be only the first step in interpreting a terminal
         // order row. Re-read Core and project the SAME observation until
         // it is resolved. A fill-dependent observation must remain retained.
-        // At most two events for one fact, then a final Unchanged pass.
+        // At most one event per trade, acceptance, terminal cancellation,
+        // and a final Unchanged pass. Duplicate callbacks do not add fills.
         let mut resolved = false;
-        for _ in 0..3 {
+        for _ in 0..batch.len() + 3 {
             match self.enqueue_private_order_batch(epoch, &batch).await? {
                 PrivateOrderOutcome::Applied => applied = true,
                 PrivateOrderOutcome::Unchanged => {
