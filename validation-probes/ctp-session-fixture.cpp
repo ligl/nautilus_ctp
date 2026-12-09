@@ -560,6 +560,11 @@ public:
         row.LimitPrice = request->LimitPrice;
         row.VolumeTotalOriginal = request->VolumeTotalOriginal;
         row.VolumeTotal = request->VolumeTotalOriginal;
+        if (std::strcmp(scenario, "insert-rejected") == 0) {
+            row.OrderSysID[0] = '\0';
+            row.OrderStatus = THOST_FTDC_OST_Canceled;
+            row.OrderSubmitStatus = THOST_FTDC_OSS_InsertRejected;
+        }
         spi_->OnRtnOrder(&row);
         return std::strcmp(scenario, "insert-unknown-accepted") == 0 ? -1 : 0;
     }

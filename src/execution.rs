@@ -330,10 +330,11 @@ impl CtpExecutionClient {
             OrderProjection::Event(event) => event,
         };
         let (client, venue, id, status) = match &event {
-            OrderEventAny::Accepted(e) => (e.client_order_id, e.venue_order_id, e.event_id, OrderStatus::Accepted),
+            OrderEventAny::Accepted(e) => (e.client_order_id, Some(e.venue_order_id), e.event_id, OrderStatus::Accepted),
             OrderEventAny::Canceled(e) => (e.client_order_id,
-                e.venue_order_id.context("CTP cancel proposal has no venue identity")?,
+                Some(e.venue_order_id.context("CTP cancel proposal has no venue identity")?),
                 e.event_id, OrderStatus::Canceled),
+            OrderEventAny::Rejected(e) => (e.client_order_id, None, e.event_id, OrderStatus::Rejected),
             _ => bail!("Unexpected CTP private order proposal"),
         };
         // No cache borrow across synchronous Core dispatch.
@@ -342,12 +343,13 @@ impl CtpExecutionClient {
         {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let order = cache.order(&client).context("CTP private order was not applied")?;
-            ensure!(order.status() == status && order.venue_order_id() == Some(venue)
-                && cache.venue_order_id(&client) == Some(&venue)
-                && cache.client_order_id(&venue) == Some(&client)
+            ensure!(order.status() == status && order.venue_order_id() == venue
+                && cache.venue_order_id(&client).copied() == venue
+                && venue.is_none_or(|id| cache.client_order_id(&id) == Some(&client))
                 && order.events().iter().any(|event| match event {
                     OrderEventAny::Accepted(e) if status == OrderStatus::Accepted => e.event_id == id,
                     OrderEventAny::Canceled(e) if status == OrderStatus::Canceled => e.event_id == id,
+                    OrderEventAny::Rejected(e) if status == OrderStatus::Rejected => e.event_id == id,
                     _ => false,
                 }), "CTP private order proposal has no matching Core application receipt");
         }

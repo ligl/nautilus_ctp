@@ -105,9 +105,10 @@ impl SubmitIntent {
             "CTP recovered Core identity or route mismatch"
         );
         match order.status() {
-            OrderStatus::Submitted => ensure!(order.venue_order_id().is_none()
-                && cache.venue_order_id(&client_order_id).is_none(),
-                "CTP Submitted order has conflicting venue identity"),
+            status if status == OrderStatus::Submitted || (live && status == OrderStatus::Rejected) =>
+                ensure!(order.venue_order_id().is_none() && cache.venue_order_id(&client_order_id).is_none()
+                    && order.filled_qty().as_decimal() == Decimal::ZERO,
+                    "CTP unaccepted order has conflicting venue identity or fills"),
             status if matches!(status, OrderStatus::Accepted | OrderStatus::PartiallyFilled
                 | OrderStatus::Filled | OrderStatus::Canceled)
                 || (live && status == OrderStatus::PendingCancel) => {

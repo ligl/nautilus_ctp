@@ -393,7 +393,7 @@ impl IntentStore {
         health: &TraderHealth, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange],
     ) -> Result<OrderProjection> {
         use nautilus_model::{
-            enums::OrderStatus, events::{OrderAccepted, OrderCanceled, OrderEventAny}, orders::Order,
+            enums::OrderStatus, events::{OrderAccepted, OrderCanceled, OrderRejected, OrderEventAny}, orders::Order,
         };
         use rust_decimal::Decimal;
         self.ensure_healthy()?;
@@ -412,12 +412,37 @@ impl IntentStore {
         ensure_order_facts(row, &facts)?;
         let order = cache.order(&client).context("Missing CTP Core order")?;
         let core_status = order.status();
+        // Explicit insert-rejected + canceled, without venue identity or
+        // fills, is the narrow native terminal shape supported here. A mere
+        // error response or negative SDK return is not this observation.
+        let insert_rejected = row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8;
         let result = if row.system_id.is_empty() {
-            ensure!(core_status == OrderStatus::Submitted && self.bound_venue_id(client)?.is_none()
+            ensure!(matches!(core_status, OrderStatus::Submitted | OrderStatus::Rejected)
+                && self.bound_venue_id(client)?.is_none()
+                && observation.raw_system_id().is_some_and(|raw| raw.trim().is_empty())
                 && order.filled_qty().as_decimal() == Decimal::ZERO && row.traded == 0,
                 "CTP private order without venue identity conflicts with Core");
-            OrderProjection::AwaitingIdentity
+            if insert_rejected {
+                ensure!(row.remaining == 0 || row.remaining == row.quantity,
+                    "CTP rejected order has inconsistent remaining quantity");
+                if core_status == OrderStatus::Rejected {
+                    OrderProjection::Unchanged
+                } else {
+                    // Rejection time is the actual local observation time,
+                    // not an invented exchange acceptance/cancel timestamp.
+                    OrderProjection::Event(OrderEventAny::Rejected(OrderRejected::new(
+                        facts.trader_id, facts.strategy_id, facts.instrument_id, client,
+                        self.scope.account_id, "CTP native insert rejected".into(), UUID4::new(),
+                        received, received, false, false,
+                    )))
+                }
+            } else {
+                ensure!(core_status == OrderStatus::Submitted, "CTP rejected order conflicts with new native observation");
+                OrderProjection::AwaitingIdentity
+            }
         } else {
+            ensure!(core_status != OrderStatus::Rejected && !insert_rejected,
+                "CTP rejected order conflicts with exchange identity");
             let raw = observation.raw_system_id().context("Missing original CTP OrderSysID")?;
             ensure!(raw.trim() == row.system_id, "CTP raw and normalized venue identity disagree");
             // Reuse status/quantity/price/time validation; never dispatch
@@ -731,7 +756,7 @@ mod tests {
             "This test requires the compiled local fixture library");
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         ensure!(matches!(scenario.as_str(), "success" | "insert-error" | "insert-unknown-no-reply"
-            | "insert-unknown-accepted" | "cancel-unknown"), "Unknown fixture scenario");
+            | "insert-unknown-accepted" | "cancel-unknown" | "insert-rejected"), "Unknown fixture scenario");
         let config = CtpTraderConfig {
             front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false },
@@ -785,6 +810,18 @@ mod tests {
                 let batch = session.fixture_private_batch(1, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
                 assert_eq!(status(), OrderStatus::Submitted);
+            } else if scenario == "insert-rejected" {
+                let batch = session.fixture_private_batch(2, timeout).await?;
+                assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
+                let health = session.health();
+                let (received, row) = batch.order_at(1).context("Missing native rejected order")?;
+                batch.ensure_current(&health)?;
+                let project = || store.project_private_order(row, received, &health, &cache.borrow(), &[CtpExchange::Shfe]);
+                let OrderProjection::Event(event) = project()? else { anyhow::bail!("Missing explicit rejection event") };
+                assert!(matches!(&event, nautilus_model::events::OrderEventAny::Rejected(_)));
+                engine.process(&event);
+                assert_eq!(status(), OrderStatus::Rejected);
+                assert!(matches!(project()?, OrderProjection::Unchanged));
             } else {
                 let batch = session.fixture_private_batch(2, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
