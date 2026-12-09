@@ -699,3 +699,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.27 今昨混仓的终态归一化守恒证明（2026-12-09）
 
 替代 §16.18 “被平方向全天无开仓”的过严充分条件：以完整当日相同合约/方向/投机成交及日期桶，Today_end = explicit_Open - explicit_CloseToday - ambiguous_Close_from_Today。所有实际成交量为正；若 Today_end 精确等于显式净流量且完整 query/order/trade 匹配成立，则所有 ambiguous Close 的 Today 消耗合计必为0，因此每笔只能是 Yesterday。还须原明确 CloseYesterday durable intent、已验证 carried history、逐时点不负库存、原 order/trade raw 一致、terminal 有成交、原持仓和开仓 detail 双重匹配。该证明不依赖 TTS/ABI 全局假设，保留 raw offset，允许有同日开仓的混仓终态；不适用于活动委托、冻结别名、部分观察、缺历史、实时 command reply。新增真实物理 builder 对照：原昨空1、当日开空1、raw Close 买平1，最终总仓均1；保留当日 lot 成立，保留昨 lot（实际平今）拒绝，缺开仓明细拒绝；同日显式和双策略原 Core tests 保持。未编译运行。
+
+### 16.28 归档持久化与实际 host 加载复审（2026-12-09）
+
+防止 history file 存在但 durable identities 全部丢失时误入 legacy empty recovery：空 owner 不导入无意义历史，含归档却无身份的 owner 在 open 时失败闭合。提交前从已 fsync pending 反序列化并逐字段核对 schema/scope/day/report，防止序列化精度变化发布为正式归档。扩展三日实际 Core 对照：T+2 使用公开 config.import_settled_execution_history（验证原 owner lock 必须释放）、无静态 history/fee 配置的实际 CtpExecutionClient::generate_mass_status，受控 Native coverage request 提供实际登录日，必须从磁盘加载完整历史、verify_current_recovery，通过后原策略 PositionId/成交均不变且无 synthetic position；仍为只读及受控 query channel，不宣称真实柜台日切自动运行。空身份/归档冲突单测新增。未编译，严格 warning 不变。

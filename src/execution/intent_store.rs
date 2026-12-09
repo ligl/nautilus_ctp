@@ -295,6 +295,7 @@ impl IntentStore {
         ensure!(!exists(&directory.join(HISTORY_PENDING))?, "Interrupted CTP settled history write requires recovery");
         let mut store = Self::empty(directory, scope, lock);
         let mut binding_paths = Vec::new();
+        let mut has_history = false;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let filename = entry.file_name();
@@ -320,10 +321,13 @@ impl IntentStore {
                 // Validate naming and private-file requirements at open.
                 // Read only the exact day requested by the native login.
                 ensure!(history_filename(day)? == filename, "Invalid CTP settled history filename");
+                has_history = true;
             } else {
                 anyhow::bail!("Unexpected CTP identity store entry");
             }
         }
+        ensure!(!has_history || !store.identities.is_empty(),
+            "CTP settled archive without retained identities requires recovery");
         for path in binding_paths {
             let record: BindingRecord = serde_json::from_slice(&fs::read(&path)?)?;
             let client = record.intent.client_order_id;
@@ -805,6 +809,7 @@ impl IntentStore {
         history: &crate::config::CtpSettledExecutionHistory,
         exchanges: &[crate::common::enums::CtpExchange],
     ) -> Result<()> {
+        ensure!(!self.identities.is_empty(), "CTP empty identity store does not require settled history");
         super::reconciliation::virtual_recovery::verify_archive(cache, self, history, exchanges)?;
         let filename = history_filename(&history.for_trading_day)?;
         if let Some(previous) = self.load_settled_history(&history.for_trading_day)? {
@@ -818,6 +823,12 @@ impl IntentStore {
             version: HISTORY_VERSION, scope: self.scope.clone(),
             for_trading_day: history.for_trading_day.clone(), report: history.report.clone(),
         })?;
+        // Validate lossless persistence before publishing the immutable name.
+        // Any serialization/IO failure leaves the account owner poisoned.
+        let written: HistoryRecord = serde_json::from_slice(&fs::read(&pending)?)?;
+        ensure!(written.version == HISTORY_VERSION && written.scope == self.scope
+            && written.for_trading_day == history.for_trading_day && written.report == history.report,
+            "CTP settled archive serialization changed verified evidence");
         fs::hard_link(&pending, &committed)?;
         fs::remove_file(&pending)?;
         File::open(&self.directory)?.sync_all()?;
@@ -1834,6 +1845,27 @@ mod tests {
     }
 
     #[test]
+    fn archive_without_retained_identity_cannot_enter_legacy_empty_recovery() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let history = crate::config::CtpSettledExecutionHistory {
+            for_trading_day: "20261202".into(),
+            report: nautilus_model::reports::ExecutionMassStatus::new(scope().client_id, scope().account_id,
+                nautilus_model::identifiers::Venue::from("CTP"), 0.into(), None),
+        };
+        let cache = cache_with_orders(scope().client_id, scope().account_id, &[]);
+        assert!(store.import_settled_history(&cache, &history, &[crate::common::enums::CtpExchange::Shfe]).is_err());
+        drop(store);
+        // Even an apparently valid historical envelope cannot make a
+        // damaged owner with missing identity records appear empty.
+        sync_document(&path.join(history_filename("20261202").unwrap()), &HistoryRecord {
+            version: HISTORY_VERSION, scope: scope(), for_trading_day: history.for_trading_day, report: history.report,
+        }).unwrap();
+        assert!(IntentStore::open(&path, scope()).is_err());
+    }
+
+    #[test]
     fn single_owner_and_committed_intent_survive_reopen_without_resend() {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("account");
@@ -2225,7 +2257,8 @@ mod tests {
     #[case::rollover_partial_close(2, true, true, false, true, false)]
     #[case::rollover_normalized_full_close(1, false, true, false, true, true)]
     #[case::rollover_normalized_partial_close(2, true, true, false, true, true)]
-    fn core_virtual_positions_preserve_two_strategy_open_fills(
+    #[tokio::test]
+    async fn core_virtual_positions_preserve_two_strategy_open_fills(
         #[case] first_lots: u32, #[case] runtime: bool, #[case] actual_client: bool, #[case] reservation_check: bool,
         #[case] rollover: bool, #[case] normalized: bool,
     ) {
@@ -2850,8 +2883,30 @@ mod tests {
             // A previously accepted archive cannot be re-imported over
             // later activity, even if the earlier content is identical.
             assert!(store.import_settled_history(&cache.borrow(), archive.as_ref().unwrap(), &[CtpExchange::Shfe]).is_err());
-            store.import_settled_history(&cache.borrow(), &next, &[CtpExchange::Shfe]).unwrap();
+            // Exercise the actual explicit offline import API, not just the
+            // internal persistence helper. The account lock is released.
+            use crate::config::{CtpCredentials, CtpExecutionClientConfig, CtpFrontConfig,
+                CtpIntentStoreConfig, CtpTraderConfig};
+            use crate::execution::CtpExecutionClient;
+            use nautilus_common::{cache::CacheView, clients::ExecutionClient};
+            use std::{sync::atomic::Ordering, time::Duration};
+            let config = CtpExecutionClientConfig {
+                trader: CtpTraderConfig {
+                    front: CtpFrontConfig { library: "unused".into(),
+                        addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                    credentials: CtpCredentials { broker_id: "0000".into(), user_id: "investor".into(), password: "test".into() },
+                    authentication: None,
+                },
+                exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
+                investor_id: "investor".into(), native_account_id: "funds".into(),
+                connect_timeout: Duration::from_secs(2), rate_instruments: vec![],
+                settled_trade_fees: vec![], settled_execution_history: None,
+                intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: path.clone() }),
+            };
+            assert!(config.import_settled_execution_history(scope().trader_id, scope().client_id,
+                &cache.borrow(), &next).is_err()); // lock still held
             drop(store);
+            config.import_settled_execution_history(scope().trader_id, scope().client_id, &cache.borrow(), &next).unwrap();
             let store = IntentStore::open(&path, scope()).unwrap();
             let next = store.load_settled_history("20261203").unwrap().unwrap();
             let (mut following, _) = open_batch();
@@ -2866,14 +2921,38 @@ mod tests {
                 detail.trading_day = "20261203".into();
                 if detail.trade_id == "74" { detail.remaining = 0; detail.closed = 1; }
             }
-            let proof = virtual_recovery::build_with_history(following, &cache.borrow(), scope().client_id,
-                scope().account_id, &[], &store, &[CtpExchange::Shfe], Some(&next)).unwrap();
-            proof.verify_identities(&cache.borrow(), &store, &[CtpExchange::Shfe]).unwrap();
-            proof.verify_applied(&cache.borrow()).unwrap();
+            assert_eq!(next.report.order_reports().len(), 3);
+            drop(store);
+            // The actual CtpExecutionClient must load the archive from the
+            // owner directory on native TradingDay; static config is empty.
+            // Only the native query channel is simulated here.
+            let mut client = CtpExecutionClient::new(scope().trader_id, scope().client_id,
+                CacheView::new(cache.clone()), config).unwrap();
+            client.acquire_intent_owner().unwrap();
+            let (queries, mut requests) = tokio::sync::mpsc::channel(1);
+            client.worker_requests = Some(queries);
+            client.generation.store(1, Ordering::Release);
+            let health = TraderHealth::for_test();
+            *client.health.lock().unwrap() = Some(health.clone());
+            let mut coverage = ExecutionCoverage::for_test("20261203".into(), following.positions,
+                following.orders, following.trades, health).with_account_for_test("0000", "investor", "funds");
+            coverage.position_details = following.position_details;
+            let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
+                let super::super::session::WorkerRequest::Coverage(request) = requests.recv().await.unwrap()
+                    else { panic!("unexpected archive recovery request") };
+                assert_eq!(request.generation, 1);
+                assert!(request.response.send(Ok(coverage)).is_ok());
+            });
+            let report = report.unwrap().unwrap();
+            assert_eq!(report.order_reports().len(), 3);
+            assert_eq!(report.fill_reports().values().flatten().count(), 3);
+            assert!(report.position_reports().is_empty()); // no synthetic Core positions
+            client.verify_current_recovery().unwrap();
             verify_close();
+            assert!(client.submit_order(command()).is_err());
+            client.disconnect().await.unwrap();
             // An interrupted archive write is not a committed report and
             // must never be ignored on reopening the account owner.
-            drop(store);
             sync_document(&path.join(HISTORY_PENDING), &serde_json::json!({"incomplete":true})).unwrap();
             assert!(IntentStore::open(&path, scope()).is_err());
         }
