@@ -43,6 +43,8 @@ use crate::{
     config::{CtpFrontConfig, CtpTraderConfig},
 };
 
+#[cfg(test)]
+pub(crate) use commands::ReplyEvidence;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 

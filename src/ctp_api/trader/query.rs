@@ -171,6 +171,13 @@ impl QueryPacing {
         }
     }
 
+    /// Single request ID namespace for query and command attempts.
+    pub(super) fn reserve_id(&mut self) -> Result<i32> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).context("CTP Trader request IDs exhausted")?;
+        Ok(id)
+    }
+
     pub(super) async fn send(
         &mut self,
         events: &mut TraderEvents,
@@ -189,9 +196,7 @@ impl QueryPacing {
                 }
             }
             events.ensure_session_valid()?;
-            self.next_id = id
-                .checked_add(1)
-                .context("CTP Trader request IDs exhausted")?;
+            let id = self.reserve_id()?;
             self.next_at = time::Instant::now() + QUERY_INTERVAL;
             let code = submit(id);
             log::debug!("CTP Trader {operation} request {id} returned {code}");

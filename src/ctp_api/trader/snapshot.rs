@@ -1,7 +1,5 @@
 //! Owned snapshots at the Trader SPI boundary.
 
-use std::sync::atomic::Ordering;
-
 use anyhow::{Result, ensure};
 
 use ctp2rs::v1alpha1::*;
@@ -39,7 +37,7 @@ impl ExecutionCoverage {
             "CTP Trader disconnected before reconciliation"
         );
         ensure!(
-            !self.health.private_update.load(Ordering::Acquire),
+            self.health.is_current(),
             "CTP private execution state changed before reconciliation"
         );
         Ok(())

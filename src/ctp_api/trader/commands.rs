@@ -259,7 +259,7 @@ impl From<&CThostFtdcOrderActionField> for CancelEcho {
 /// Classification is limited to command protocol evidence. No variant
 /// proves exchange acceptance, a canceled order, or absence of a fill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReplyEvidence {
+pub(crate) enum ReplyEvidence {
     Incomplete,
     ResponseOk,
     ReportedError(i32),
@@ -497,5 +497,135 @@ mod tests {
         target.raw_system_id = None;
         target.trading_day = "20261208";
         assert!(cancel_request(&login(), &binding(), &target, 83, 7).is_err());
+    }
+}
+
+
+// These SDK calls are compiled ONLY into the test binary. The production
+// client still denies commands; a fixture is not a trading admission policy.
+#[cfg(test)]
+pub(crate) struct FixtureInsert {
+    pub local: LocalOrderIdentity,
+    pub trading_day: String,
+    health: super::TraderHealth,
+    request: CThostFtdcInputOrderField,
+    id: i32,
+}
+
+#[cfg(test)]
+pub(crate) struct FixtureInsertReceipt {
+    pub code: i32,
+    request: CThostFtdcInputOrderField,
+    id: i32,
+}
+
+#[cfg(test)]
+pub(crate) struct FixtureCancelReceipt {
+    pub code: i32,
+    request: CThostFtdcInputOrderActionField,
+    id: i32,
+}
+
+#[cfg(test)]
+impl FixtureInsertReceipt {
+    pub(crate) fn reply(&self, batch: &super::PrivateBatch, index: usize) -> Result<ReplyEvidence> {
+        match batch.events.get(index) {
+            Some(super::Event::PrivateCommand(_, row)) => row.verify_insert_reply(&self.request, self.id),
+            _ => anyhow::bail!("Expected native insert reply"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl FixtureCancelReceipt {
+    pub(crate) fn reply(&self, batch: &super::PrivateBatch, index: usize) -> Result<ReplyEvidence> {
+        match batch.events.get(index) {
+            Some(super::Event::PrivateCommand(_, row)) => row.verify_cancel_reply(&self.request, self.id),
+            _ => anyhow::bail!("Expected native cancel reply"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl super::TraderSession {
+    /// One controlled fixture preparation. The fixture test commits the
+    /// returned native identity to the actual IntentStore before calling send.
+    /// A real admission owner must retain the allocator across all commands.
+    pub(crate) fn prepare_fixture_insert(&mut self, coverage: &super::ExecutionCoverage,
+        instrument: InstrumentId, side: OrderSide, offset: Offset, quantity: i32,
+        price: Decimal,
+    ) -> Result<FixtureInsert> {
+        coverage.ensure_current()?;
+        let health = self.health();
+        ensure!(health.same_generation(&coverage.health), "Foreign fixture coverage");
+        let (login, binding) = self.query_identity()?;
+        coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
+        let mut allocator = super::order_ref::OrderRefAllocator::from_login(login)?;
+        for row in &coverage.orders {
+            allocator.observe(&row.trading_day, &row.local)?;
+        }
+        let local = allocator.allocate()?;
+        let trading_day = allocator.trading_day().to_owned();
+        // Query IDs and native command IDs cannot alias in a single session.
+        let id = self.queries.reserve_id()?;
+        let (login, binding) = self.query_identity()?;
+        let request = insert_request(login, binding, &LimitOrder {
+            instrument, local: &local, side, offset, quantity, price,
+        }, id)?;
+        Ok(FixtureInsert { local, trading_day, health, request, id })
+    }
+
+    /// One SDK attempt. Return the raw code even when negative: do not emit a
+    /// terminal event or retry merely because the immediate return failed.
+    pub(crate) fn send_fixture_insert(&mut self, prepared: FixtureInsert) -> Result<FixtureInsertReceipt> {
+        ensure!(self.health().same_generation(&prepared.health) && prepared.health.is_current(),
+            "Fixture submit generation or evidence changed before send");
+        let mut request = prepared.request;
+        let before = InsertEcho::from(&request);
+        let code = self.api.req_order_insert(&mut request, prepared.id);
+        ensure!(InsertEcho::from(&request) == before, "Fixture mutated the original insert request");
+        Ok(FixtureInsertReceipt { code, request, id: prepared.id })
+    }
+
+    /// Fixture-only cancellation using the exact raw order observation.
+    /// Real inventory/funds/recovery admission remains intentionally closed.
+    pub(crate) fn send_fixture_cancel(&mut self, observation: &super::InvestorRow<super::OrderSnapshot>,
+        instrument: InstrumentId,
+    ) -> Result<FixtureCancelReceipt> {
+        let (login, binding) = self.query_identity()?;
+        observation.validate(login, binding)?;
+        let row = observation.order();
+        ensure!(row.instrument == instrument.symbol.as_str()
+            && row.exchange.as_ref().ok() == Some(&CtpExchange::Shfe)
+            && row.state == Some(super::OrderState::Resting)
+            && row.traded == 0 && row.remaining == row.quantity,
+            "Fixture cancellation target mismatch");
+        let raw = observation.raw_system_id().context("Missing raw fixture OrderSysID")?;
+        ensure!(!row.system_id.is_empty() && raw.trim() == row.system_id, "Fixture venue identity mismatch");
+        let id = self.queries.reserve_id()?;
+        let (login, binding) = self.query_identity()?;
+        let mut request = cancel_request(login, binding, &CancelTarget {
+            instrument, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw),
+        }, id, id)?;
+        let code = self.api.req_order_action(&mut request, id);
+        Ok(FixtureCancelReceipt { code, request, id })
+    }
+
+    /// Wait on actual callback delivery, not a fixed delay. Fixture asserts
+    /// the exact number of responses it generates, including reentrant ones.
+    pub(crate) async fn fixture_private_batch(&mut self, expected: usize,
+        timeout: std::time::Duration,
+    ) -> Result<super::PrivateBatch> {
+        nautilus_common::live::dst::time::timeout(timeout, async {
+            loop {
+                if let Ok(batch) = self.private_batch() {
+                    ensure!(batch.len() <= expected, "Unexpected extra fixture private callbacks");
+                    if batch.len() == expected {
+                        return Ok(batch);
+                    }
+                }
+                self.wait_for_private_activity().await?;
+            }
+        }).await.context("Fixture private callback delivery timed out")?
     }
 }

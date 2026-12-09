@@ -19,4 +19,4 @@ pub(crate) use trader::{
 #[cfg(unix)]
 pub(crate) use trader::InvestorRow;
 #[cfg(test)]
-pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot, TradeSnapshot};
+pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot, TradeSnapshot, ReplyEvidence};
