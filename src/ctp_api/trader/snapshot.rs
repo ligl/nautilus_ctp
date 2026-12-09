@@ -68,6 +68,96 @@ impl CoverageCut {
     }
 }
 
+/// Read-only observation witness. Pending observations and attempts are
+/// expected. There is deliberately no claim operation.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ObservationCut {
+    private_revision: u64,
+    resolved_revision: u64,
+    command_revision: u64,
+}
+
+#[cfg(test)]
+impl ObservationCut {
+    pub(super) fn capture(health: &TraderHealth, batch: &super::PrivateBatch) -> Result<Self> {
+        batch.ensure_current(health)?;
+        let cut = Self { private_revision: batch.revision,
+            resolved_revision: batch.resolved_revision,
+            command_revision: health.command_revision.load(Ordering::Acquire) };
+        ensure!(cut.private_revision.checked_sub(cut.resolved_revision) == Some(u64::try_from(batch.len())?)
+            && batch.len() > 0, "CTP observation cut requires complete retained facts");
+        cut.ensure_current(health)?;
+        Ok(cut)
+    }
+
+    fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
+        ensure!(health.is_transport_valid()
+            && health.private_revision() == self.private_revision
+            && health.resolved_revision.load(Ordering::Acquire) == self.resolved_revision
+            && health.command_revision.load(Ordering::Acquire) == self.command_revision,
+            "CTP observation cut expired");
+        Ok(())
+    }
+}
+
+/// Owns the raw query and exact retained group. No owned execution coverage
+/// or command permission is obtainable from this read-only witness.
+#[cfg(test)]
+pub(crate) struct ObservationCoverage {
+    coverage: ExecutionCoverage,
+    cut: ObservationCut,
+    batch: super::PrivateBatch,
+}
+
+#[cfg(test)]
+impl ObservationCoverage {
+    pub(super) fn new(coverage: ExecutionCoverage, cut: ObservationCut,
+        batch: super::PrivateBatch,
+    ) -> Result<Self> {
+        ensure!(ObservationCut::capture(&coverage.health, &batch)? == cut,
+            "CTP observation cut changed before construction");
+        let observed = Self { coverage, cut, batch };
+        observed.verify_group(&observed.batch)?;
+        Ok(observed)
+    }
+
+    /// Deliberately restricted to one complete order group. Query-only
+    /// fills or different raw latest rows cannot resolve it.
+    pub(crate) fn verify_group(&self, batch: &super::PrivateBatch) -> Result<()> {
+        self.cut.ensure_current(&self.coverage.health)?;
+        batch.ensure_current(&self.coverage.health)?;
+        ensure!(self.batch.same_events(batch), "CTP observation group changed");
+        let (_, observation) = batch.order_trade_progression()?;
+        let row = observation.order();
+        let account = self.coverage.account.as_ref().ok_or_else(|| anyhow::anyhow!("Missing CTP observation account"))?;
+        observation.ensure_scope(&account.broker_id, &account.investor_id, &account.funds_account_id)?;
+        ensure!(row.trading_day == self.coverage.login_trading_day && !row.system_id.is_empty(),
+            "CTP observation order not exchange identified on login day");
+        let mut orders = self.coverage.orders.iter().filter(|query|
+            query.local == row.local || (query.exchange == row.exchange && query.instrument == row.instrument
+                && query.system_id == row.system_id));
+        ensure!(orders.next() == Some(row) && orders.next().is_none(),
+            "CTP observation query order differs from retained latest order");
+        let mut retained = std::collections::HashMap::new();
+        for index in 0..batch.len() {
+            let Some((_, fact)) = batch.trade_at(index) else { continue };
+            let trade = fact.trade();
+            if let Some(previous) = retained.insert(trade.trade_id.as_str(), trade) {
+                ensure!(previous == trade, "CTP retained trade conflict");
+            }
+        }
+        for trade in self.coverage.trades.iter().filter(|trade| trade.exchange == row.exchange
+            && trade.instrument == row.instrument && trade.system_id == row.system_id)
+        {
+            ensure!(retained.remove(trade.trade_id.as_str()) == Some(trade),
+                "CTP observation query contains unmatched or duplicate trade");
+        }
+        ensure!(retained.is_empty(), "CTP observation query omitted retained trade");
+        self.cut.ensure_current(&self.coverage.health)
+    }
+}
+
 pub(crate) struct ExecutionCoverage {
     pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,

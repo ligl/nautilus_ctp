@@ -75,6 +75,21 @@ impl TraderEvents {
         super::snapshot::CoverageCut::capture(health)
     }
 
+    /// Bind the full retained buffer and all unresolved attempts. Do not
+    /// acknowledge anything simply to obtain a read-only query.
+    #[cfg(test)]
+    pub(super) fn observation_cut(&self, health: &TraderHealth) -> Result<(super::snapshot::ObservationCut, PrivateBatch)> {
+        let batch = self.private_batch(health.clone())?;
+        ensure!(batch.attempts.len() == self.attempts.len()
+            && batch.attempts.iter().all(|attempt| self.attempts.get(&attempt.id)
+                .is_some_and(|owned| Arc::ptr_eq(owned, attempt))),
+            "CTP observation cut contains unrepresented command attempts");
+        let groups = batch.order_groups()?;
+        ensure!(groups.len() == 1 && groups[0].same_events(&batch),
+            "CTP observation cut requires one complete retained group");
+        Ok((super::snapshot::ObservationCut::capture(health, &batch)?, batch))
+    }
+
     pub(super) fn private_batch(&self, health: TraderHealth) -> Result<PrivateBatch> {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP observation consumer belongs to another generation");

@@ -47,6 +47,8 @@ use crate::{
 pub(crate) use commands::ReplyEvidence;
 #[cfg(all(test, unix))]
 pub(crate) use commands::FixtureInsert;
+#[cfg(test)]
+pub(crate) use snapshot::ObservationCoverage;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
@@ -1060,6 +1062,19 @@ impl TraderSession {
         coverage.refreshed_cut = Some(cut);
         coverage.ensure_current()?;
         Ok(coverage)
+    }
+
+    /// Read-only four-query observation while facts remain retained.
+    /// QueryGuard continues to retire transport on actual query failures;
+    /// a successfully collected but changed cut is only a proof failure.
+    #[cfg(test)]
+    pub(crate) async fn observe_fixture_coverage(&mut self, timeout: Duration) -> Result<ObservationCoverage> {
+        let health = self.health();
+        let (cut, batch) = self.events.observation_cut(&health)?;
+        let coverage = self.execution_coverage(timeout).await?;
+        let (after, current) = self.events.observation_cut(&health)?;
+        ensure!(after == cut && current.same_events(&batch), "CTP retained facts changed during observation query");
+        ObservationCoverage::new(coverage, cut, batch)
     }
 
     async fn query_positions(&mut self) -> Result<Vec<PositionSnapshot>> {
