@@ -666,3 +666,16 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.21 锁定 Core 首次未知费用的正反对照及缺费错误检测（2026-12-09）
 
 新增 missing_fee_wrong_price/quantity/time/close_target：缺 fee 不能掩盖可拒绝经济冲突。新增 unknown_open_then_authoritative_fee、unknown_close_then_authoritative_fee：先确认现有 strict host 拒绝缺权威 fee；受控测试以同一已验证真实原生经济 facts、原 identity 和公开 Core Accepted/Filled(None) 应用，核对一笔真实 fill、原 position history，开仓数量1或平仓数量0、commission=None；随后传入独立人工权威 fee，adapter 拒绝作为普通重复；直接受控测试 Core 同 TradeID+新 UUID 的补费重报，期望原成交仍一次、数量与费用不变。与历史 FEE-FIRST-PUBLICATION-037 相比，增加当前 pin、实际 adapter economics、真实平仓对照，不将测试输入费用当柜台来源。未修改默认运行策略或真实交易许可。修复 Money::from_decimal_exact 返回 CorrectnessResult 与 anyhow Result 的适配。当前环境无 cargo/rustc/SDK headers，以上仍为未执行候选。
+
+### 16.22 Batch 3 原始领域范围追踪及下一次集中验收（2026-12-09）
+
+不得以最近代码切片替代 §15.31 原始 Batch 定义。上次用户集中通过 f3f16d8（29/29）；连续 cut/Worker handoff 的 27e6934、b0fa7ad、5d08eff、9adb0ca、a78b9ae、3117ab7，及本轮 1983ba1、f9fab36、8c19a13、c0d163e、f60b27a、a0e0862，合计十二个代码提交尚未获得新本地 Rust/SDK 证据。两 ABI 集中仍29个命令，每 ABI native-commands 各16子场景，新增跨日及费用 Core 单元对照。需集中运行后按失败证据修复，不重复已通过旧基线、不取消严格 warning 门禁。
+
+| E3.7 原始范围 | 当前可核验裁定 | 尚未关闭 |
+|---|---|---|
+| 权威成交与策略仓位 | f3f16d8 已验证同日明确 offset、已知权威费用；连续 cut/Worker 新链路待验收 | 生产自动事件消费和未知手续费首次发布策略 |
+| 今昨、冻结与平仓 | 同日联合容量候选已验证；§16.16–16.19 已实现终态旧日归属和排他库存解释候选 | TTS 实时回报/混仓归因、profile 专项冻结证明 |
+| 跨交易日 | 利用已有完整 settled history、原持久 binding 与原 Core terminal state 的恢复候选 | 权威归档生成/加载、未决旧日委托、跨日账户资金及真实切换自动运行 |
+| 权威逐笔手续费 | 原来源限制及旧 pin 重复补费实验有实际证据；当前 pin 经济与 fee 分离、None 首发正反对照待验证 | 目标柜台实时逐笔金额来源、Core 原位费用修正、动态 fee evidence、未知期间策略/PnL/risk 语义 |
+
+费用真实领域约束：标准实时 Trade 无逐笔费用金额，已实测累计取分与逐笔取分可不同；没有新的权威来源就不能同时承诺即时成交和首次精确逐笔净损益。现有 strict AwaitingFees 是保护性候选，永久推迟实际成交不符合完整生产目标。优先研究真实 fill(None) 即时可见、按原 Core fill history 明确 fee completeness，账户权威事实独立投影，风险相关新命令不以未完整净损益证明放行。必须明确 Core 当前 realized PnL 不是已扣除未知费用的净损益；迟到 fee 不重发/不 void 真实 fill/不直接修改 Cache。若选择估算费用首发，必须显式区分 estimate 与实收，且 Core 无已证明的逐笔纠正路径仍是限制。不能由 adapter 单方承诺完整手续费纠正。实际首次发布与恢复策略裁定须以本轮锁定 Core 正反对照结果及用户明确的经济语义取舍为依据；在此之前不改默认 strict 门禁，不把缺证标为完成。Batch 3 整体未关闭，实际生产命令仍拒绝。
