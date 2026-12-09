@@ -695,3 +695,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.26 连续三业务日归档候选与持久回归（2026-12-09）
 
 受控 archive_candidate 从同一完整 Native query cut、真实 Core apply、无 native freeze 及全 terminal history 生成待外部确认的报告，目标业务日由外部明确给出且晚于实际观测日。先校验完整历史经济及 Core 状态，再持久化当前 day 经原 proof 关联的 binding；包括已经完整解析并验证的 normalized terminal Close，仍不绕过 private strict offset。生成候选本身不写 history file，不宣称结算完成；独立显式 import 后才产生不可变 scope-bound 文件。扩展现有实际双策略 Core rollover 4 个对照，覆盖缺绑定拒绝、非推进日、bounded archive、幂等、同日冲突、路径非法、账号 owner lock、关闭重开并反序列化、配置/磁盘冲突、T+1 平昨后生成 T+2 完整累计历史（含 normalized close 的 durable binding）、T+2 原策略 PositionId 与原成交继续一致、旧报告不能覆盖后来意图、残留 history.pending 拒绝重开。候选生成/绑定仍 cfg(test)，导入和按真实 native login day 加载为实际 read-only path。未获得本地编译证据，无自动日终最终性、资金或真实交易放行。
+
+### 16.27 今昨混仓的终态归一化守恒证明（2026-12-09）
+
+替代 §16.18 “被平方向全天无开仓”的过严充分条件：以完整当日相同合约/方向/投机成交及日期桶，Today_end = explicit_Open - explicit_CloseToday - ambiguous_Close_from_Today。所有实际成交量为正；若 Today_end 精确等于显式净流量且完整 query/order/trade 匹配成立，则所有 ambiguous Close 的 Today 消耗合计必为0，因此每笔只能是 Yesterday。还须原明确 CloseYesterday durable intent、已验证 carried history、逐时点不负库存、原 order/trade raw 一致、terminal 有成交、原持仓和开仓 detail 双重匹配。该证明不依赖 TTS/ABI 全局假设，保留 raw offset，允许有同日开仓的混仓终态；不适用于活动委托、冻结别名、部分观察、缺历史、实时 command reply。新增真实物理 builder 对照：原昨空1、当日开空1、raw Close 买平1，最终总仓均1；保留当日 lot 成立，保留昨 lot（实际平今）拒绝，缺开仓明细拒绝；同日显式和双策略原 Core tests 保持。未编译运行。

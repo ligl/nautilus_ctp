@@ -671,10 +671,13 @@ pub(super) fn order_report(
     Ok(report)
 }
 
-/// Resolve only a terminal ambiguous Close for which the complete current
-/// trading day admits no Today inventory on the consumed side. The caller
-/// must separately prove the original explicit CloseYesterday intent, exact
-/// native identities, archived opening balance, fills, and current inventory.
+/// Resolve only a terminal ambiguous Close when conservation excludes
+/// ANY ambiguous close quantity from today's inventory on its consumed side:
+/// observed_today = explicit_opens - explicit_close_today - ambiguous_today.
+/// All lots are positive, so equality to the explicit net implies every
+/// ambiguous close on this side consumed Yesterday. The caller must still
+/// prove original CloseYesterday intents, complete matched trades, archived
+/// opening balance, nonnegative chronological inventory and opening details.
 pub(super) fn resolve_terminal_close_yesterday(coverage: &ExecutionCoverage, row: &OrderSnapshot) -> Result<Offset> {
     coverage.ensure_current()?;
     ensure!(row.offset == Some(Offset::Close) && row.traded > 0
@@ -683,26 +686,39 @@ pub(super) fn resolve_terminal_close_yesterday(coverage: &ExecutionCoverage, row
     let instrument = instrument_id(&row.instrument, &row.exchange)?;
     ensure!(instrument.venue == Venue::from(CtpExchange::Shfe), "Ambiguous CTP close is outside SHFE");
     let side = row.side.context("Missing ambiguous CTP close direction")?;
-    let opened_side = match side { CtpOrderSide::Sell => CtpOrderSide::Buy, CtpOrderSide::Buy => CtpOrderSide::Sell };
     let position = position_side(side, Offset::CloseYesterday);
+    let mut explicit_today = 0_i64;
     for trade in &coverage.trades {
-        if instrument_id(&trade.instrument, &trade.exchange)? == instrument && trade.side == Some(opened_side) {
-            ensure!(trade.offset != Some(Offset::Open), "Ambiguous CTP close has competing same-day opening trade");
-        }
+        if instrument_id(&trade.instrument, &trade.exchange)? != instrument { continue; }
+        let direction = trade.side.context("Missing direction in CTP close bucket proof")?;
+        let offset = trade.offset.context("Missing offset in CTP close bucket proof")?;
+        if position_side(direction, offset) != position { continue; }
+        ensure!(trade.speculative && trade.quantity > 0 && trade.trading_day == coverage.login_trading_day,
+            "Invalid CTP trade in close bucket proof");
+        let delta = match offset {
+            Offset::Open => i64::from(trade.quantity),
+            Offset::CloseToday => -i64::from(trade.quantity),
+            Offset::CloseYesterday | Offset::Close => 0,
+        };
+        explicit_today = explicit_today.checked_add(delta).context("CTP today bucket overflow")?;
     }
-    for order in &coverage.orders {
-        if instrument_id(&order.instrument, &order.exchange)? == instrument && order.side == Some(opened_side) {
-            ensure!(order.offset != Some(Offset::Open) || order.traded == 0,
-                "Ambiguous CTP close has competing same-day opening order");
-        }
-    }
+    let mut actual_today = None;
     for holding in &coverage.positions {
-        if holding.has_exposure() && instrument_id(&holding.instrument, &holding.exchange)? == instrument
-            && holding.side == Some(position) {
-            ensure!(holding.bucket == Some(PositionBucket::Yesterday) && holding.today == 0,
-                "Ambiguous CTP close has competing today inventory");
+        if !holding.has_exposure() || instrument_id(&holding.instrument, &holding.exchange)? != instrument
+            || holding.side != Some(position) { continue; }
+        ensure!(holding.speculative && holding.quantity >= 0
+            && holding.trading_day == coverage.login_trading_day, "Invalid CTP holding in close bucket proof");
+        match holding.bucket {
+            Some(PositionBucket::Today) => {
+                ensure!(holding.today == holding.quantity && actual_today.replace(i64::from(holding.quantity)).is_none(),
+                    "Duplicate or inconsistent CTP today bucket");
+            }
+            Some(PositionBucket::Yesterday) => ensure!(holding.today == 0, "Inconsistent CTP carried bucket"),
+            None => anyhow::bail!("Missing CTP close position date bucket"),
         }
     }
+    ensure!(explicit_today >= 0 && explicit_today == actual_today.unwrap_or_default(),
+        "Ambiguous CTP close cannot exclude consumption of today's inventory");
     coverage.ensure_current()?;
     Ok(Offset::CloseYesterday)
 }
@@ -1007,6 +1023,65 @@ mod tests {
             remaining: 1, closed: 0, open_price: Some(Decimal::from(3179)),
         });
         coverage
+    }
+
+    #[rstest]
+    #[case::carried_only_close(false, false, true)]
+    #[case::same_net_wrong_bucket(true, false, false)]
+    #[case::missing_opening_detail(false, true, false)]
+    fn normalized_terminal_close_with_mixed_date_inventory(
+        #[case] wrong_bucket: bool, #[case] missing_detail: bool, #[case] valid: bool,
+    ) {
+        let (cache, instrument, account, mut fees) = fixture();
+        let client = ClientId::from("CTP");
+        let venue = Venue::from("CTP");
+        let day = "20261201";
+        let history = CtpSettledExecutionHistory {
+            for_trading_day: day.into(),
+            report: build_mass_status(carried_open(), &cache, client, account, venue, &fees, None).unwrap(),
+        };
+        let mut batch = snapshot(day, "20261130", "42", CtpOrderSide::Buy, Offset::Close);
+        let mut opening = snapshot(day, "20261130", "43", CtpOrderSide::Sell, Offset::Open);
+        opening.trades[0].trade_id = "74".into();
+        opening.orders[0].insert_time = "21:00:45".into();
+        opening.trades[0].time = "21:00:46".into();
+        batch.orders.extend(opening.orders);
+        batch.trades.extend(opening.trades);
+        let mut opening_fee = fees[1].clone();
+        opening_fee.trade_id = "74".into();
+        opening_fee.order_system_id = "43".into();
+        fees.push(opening_fee);
+
+        // Both old and new short inventory existed before the close. With
+        // equal final aggregate quantity, only the date bucket and lot detail
+        // can distinguish consuming the new opening from the carried lot.
+        let mut retained = carried_open();
+        retained.positions[0].trading_day = day.into();
+        if wrong_bucket {
+            retained.positions[0].bucket = Some(PositionBucket::Yesterday);
+            retained.positions[0].today = 0;
+        } else {
+            retained.position_details[0].open_date = day.into();
+            retained.position_details[0].trade_id = "74".into();
+        }
+        retained.position_details[0].trading_day = day.into();
+        batch.positions.extend(retained.positions);
+        if !missing_detail { batch.position_details.extend(retained.position_details); }
+        // Direct physical-builder test: the real IntentStore association
+        // boundary is exercised by the two-strategy rollover tests.
+        let associations = HashMap::from([
+            (order_id(instrument, "20261130", "41").unwrap(), ClientOrderId::from("OLD-OPEN")),
+            (order_id(instrument, day, "42").unwrap(), ClientOrderId::from("CLOSE-YESTERDAY")),
+            (order_id(instrument, day, "43").unwrap(), ClientOrderId::from("NEW-OPEN")),
+        ]);
+        let result = build_mass_status_inner(&batch, &cache, client, account, venue, &fees, Some(&history), &associations);
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        if let Ok(report) = result {
+            assert_eq!(report.fill_reports().values().flatten().count(), 3);
+            assert_eq!(report.position_reports()[&instrument][0].signed_decimal_qty, -Decimal::ONE);
+            assert_eq!(batch.orders[0].offset, Some(Offset::Close));
+            assert_eq!(batch.trades[0].offset, Some(Offset::Close));
+        }
     }
 
     #[rstest]
