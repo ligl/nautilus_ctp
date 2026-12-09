@@ -10,6 +10,9 @@ mod intent;
 mod intent_store;
 mod reconciliation;
 mod session;
+// Candidate verification helpers; not yet wired to production admission.
+#[allow(dead_code)]
+mod virtual_positions;
 
 use std::{
     sync::{

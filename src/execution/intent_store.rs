@@ -968,7 +968,7 @@ mod tests {
             events::{AccountState, OrderEventAny, OrderSubmitted},
             identifiers::{StrategyId, TradeId, Venue},
             orders::{Order, OrderAny},
-            reports::ExecutionMassStatus,
+            reports::{ExecutionMassStatus, PositionStatusReport},
             types::{AccountBalance, Currency, Money, Price, Quantity},
         };
         use rust_decimal::Decimal;
@@ -978,7 +978,8 @@ mod tests {
             ctp_api::{CtpOrderSide, CtpPositionSide, Offset, OrderState, PositionBucket,
                 PositionDetailSnapshot, PositionSnapshot, TradeSnapshot},
         };
-        use super::super::reconciliation::{build_mass_status, build_recovered_mass_status, ensure_cache_covered};
+        use super::super::{reconciliation::{build_mass_status, build_recovered_mass_status, ensure_cache_covered},
+            virtual_positions::{verify_close_target, verify_directional_inventory}};
 
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("account");
@@ -1148,6 +1149,21 @@ mod tests {
             ids
         };
         let ids = verify();
+        assert!(verify_directional_inventory(&cache.borrow(), &native).is_ok());
+        // Equal net quantity is not equal physical inventory: add one long
+        // and one short to the broker side, leaving net exposure unchanged.
+        let mut net_equal = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), native.ts_init, None);
+        net_equal.add_position_reports(vec![
+            PositionStatusReport::new(scope().account_id, instrument, PositionSide::Long,
+                Quantity::from(first_lots as u64 + 2), native.ts_init, native.ts_init, None, None, None),
+            PositionStatusReport::new(scope().account_id, instrument, PositionSide::Short,
+                Quantity::from(1), native.ts_init, native.ts_init, None, None, None),
+        ]);
+        assert!(verify_directional_inventory(&cache.borrow(), &net_equal).is_err());
+        let absent = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), native.ts_init, None);
+        assert!(verify_directional_inventory(&cache.borrow(), &absent).is_err());
         let mut fresh = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
         let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
         assert!(replay.events.is_empty());
@@ -1178,6 +1194,24 @@ mod tests {
             OrderEventAny::Submitted(submitted)]).unwrap();
         cache.borrow_mut().add_order(order, Some(ids[0]), Some(scope().client_id), false).unwrap();
 
+        {
+            let cache = cache.borrow();
+            assert!(verify_close_target(&cache, &close_facts, scope().account_id, scope().client_id).is_ok());
+            assert!(verify_close_target(&cache, &close_facts, AccountId::from("CTP-OTHER"), scope().client_id).is_err());
+            assert!(verify_close_target(&cache, &close_facts, scope().account_id, ClientId::from("OTHER")).is_err());
+            let mut wrong = close_facts.clone();
+            wrong.strategy_id = second_facts.strategy_id;
+            assert!(verify_close_target(&cache, &wrong, scope().account_id, scope().client_id).is_err());
+            let mut wrong = close_facts.clone();
+            wrong.position_id = Some(ids[1]);
+            assert!(verify_close_target(&cache, &wrong, scope().account_id, scope().client_id).is_err());
+            let mut wrong = close_facts.clone();
+            wrong.side = OrderSide::Buy;
+            assert!(verify_close_target(&cache, &wrong, scope().account_id, scope().client_id).is_err());
+            let mut wrong = close_facts.clone();
+            wrong.quantity = first_lots as i32 + 1;
+            assert!(verify_close_target(&cache, &wrong, scope().account_id, scope().client_id).is_err());
+        }
         let (mut batch, mut fees) = open_batch();
         let mut closing = coverage("125").orders.remove(0);
         closing.local = close.local.clone();
@@ -1276,11 +1310,16 @@ mod tests {
                 aggregate.signed_decimal_qty);
         };
         verify_close();
+        assert!(verify_directional_inventory(&cache.borrow(), &native).is_ok());
+        if first_lots == 1 {
+            assert!(verify_close_target(&cache.borrow(), &close_facts, scope().account_id, scope().client_id).is_err());
+        }
         let mut fresh = ExecutionManager::new(clock, cache.clone(), config).unwrap();
         let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         verify_close();
+        assert!(verify_directional_inventory(&cache.borrow(), &native).is_ok());
         assert!(submitted_ids.borrow().is_empty());
     }
 
