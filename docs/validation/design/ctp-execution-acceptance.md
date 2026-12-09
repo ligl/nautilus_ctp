@@ -602,3 +602,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.6 在途身份变更使恢复证明失效（2026-12-09）
 
 复审 verify_current_recovery 发现仅检查 owner 健康、Core 状态及 native freshness；若完成持久 prepare 后尚未发生 SDK 调用或 Core order 记录，旧完整覆盖仍可能被接受。提取 VirtualRecovery::verify_identities，复用 verified_orders 的完整身份集合与原查询事实校验，在实际 dispatch 前、dispatch 后及每次当前恢复验证均核对。新增真实 Core recovery fixture 分支：成功应用并确认原报告后，仅持久写入另一委托身份（无 SDK 调用/新 callback/Core order），native account evidence 仍 current，但旧恢复证明和再 dispatch 均必须拒绝。未知发送不因无回报而当无占用；此为在途保护的必要约束，不是 check-and-send permit，不新增账本或释放机制，尚未编译运行。生产发送仍关闭。
+
+### 16.7 联合平仓容量与实际 Core 初始化边界（2026-12-09）
+
+复核锁定 Nautilus 663695d ExecutionEngine::handle_submit_order（2556–2656）、add_order_from_init（2832–2857）及 Cache::add_order：标准 submit_order 调用前 Core 已建立 Initialized order、目标 PositionId index 并 claim client；尚未发布 Submitted，account_id 可以为空。不能要求新单先成为柜台已覆盖订单，也不能将所有未归属已发送订单作为新单例外。受控候选 verify_new_close 仅在 cfg(test) 启用，使用真实 Core 初始化及完整 command，要求单一精确 Initialized event、无 account/venue、无已有 durable intent；复用 verify_identities、verify_core 的 pending_close 结果、directional inventory、verify_close_target 和 observed_close_capacity。新平仓量 + 已验证逻辑活动余量不得超过指定策略仓位，且新量不超过指定物理桶可平。两者同时成立仅证明当前观察切面，不提供发送许可。复用实际 Core 两策略正例：A两手均被活动单占用，物理仍有一手（B），A新平今拒绝、B新平今通过、B平昨拒绝；持久化 B 新意图后同一证明不得用于任何下一单。未引入 lint 豁免、第二套预留账本、SDK send 或真实柜台操作。待编译回归；实际 host→Worker 原子发送边界及资金证据仍开放。

@@ -90,6 +90,52 @@ impl VirtualRecovery {
         verify_directional_inventory(cache, &self.physical)?;
         self.coverage.ensure_current()
     }
+
+    /// Exercise the pre-send proof against the real Core initialization
+    /// boundary. Not a permit: no atomic handoff to the native owner yet.
+    /// Keep the candidate test-only until that handoff exists.
+    #[cfg(test)]
+    pub(in crate::execution) fn verify_new_close(
+        &self, cache: &Cache, store: &IntentStore, command: &nautilus_common::messages::execution::SubmitOrder,
+        trader: nautilus_model::identifiers::TraderId, exchanges: &[CtpExchange],
+    ) -> Result<()> {
+        use crate::ctp_api::Offset;
+        use nautilus_model::enums::OrderSide;
+        let account = self.physical.account_id;
+        let client = self.physical.client_id;
+        let instrument = cache.instrument(&command.instrument_id).context("Missing CTP contract")?;
+        let intent = SubmitIntent::from_command(command, trader, client, exchanges, instrument)?;
+        let bucket = match intent.offset {
+            Offset::CloseToday => PositionBucket::Today,
+            Offset::CloseYesterday => PositionBucket::Yesterday,
+            _ => anyhow::bail!("CTP close candidate requires explicit bucket"),
+        };
+        let side = match intent.side {
+            OrderSide::Sell => CtpPositionSide::Long,
+            OrderSide::Buy => CtpPositionSide::Short,
+        };
+        let id = intent.client_order_id;
+        ensure!(store.identity(id).is_none(), "CTP candidate has an existing durable intent");
+        let order = cache.order(&id).context("Missing Core close initialization")?;
+        let events = order.events();
+        ensure!(order.status() == OrderStatus::Initialized && order.account_id().is_none()
+            && order.venue_order_id().is_none() && cache.venue_order_id(&id).is_none()
+            && events.len() == 1
+            && matches!(events.first().copied(), Some(OrderEventAny::Initialized(init)) if init == &command.order_init),
+            "CTP candidate is not an undispatched Core initialization");
+        self.verify_identities(cache, store, exchanges)?;
+        let reserved = verify_core(cache, &self.physical, true)?;
+        verify_directional_inventory(cache, &self.physical)?;
+        verify_close_target(cache, &intent, account, client)?;
+        let pid = intent.position_id.context("Missing Core close candidate position")?;
+        let position = cache.position(&pid).context("Missing Core close candidate position")?;
+        let existing = reserved.get(&pid).copied().unwrap_or_default();
+        let demand = existing.checked_add(Decimal::from(intent.quantity)).context("CTP candidate demand overflow")?;
+        ensure!(demand <= position.quantity.as_decimal(), "CTP new close exceeds unreserved Core target");
+        ensure!(i64::from(intent.quantity) <= self.observed_close_capacity(intent.instrument_id, side, bucket)?,
+            "CTP new close exceeds observed date-bucket capacity");
+        self.coverage.ensure_current()
+    }
 }
 
 pub(in crate::execution) fn build(
@@ -131,7 +177,7 @@ pub(in crate::execution) fn same_fill(event: &OrderFilled, fill: &FillReport, cl
         && event.commission == Some(fill.commission) && event.ts_event == fill.ts_event
 }
 
-fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> Result<()> {
+fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> Result<HashMap<PositionId, Decimal>> {
     let account = physical.account_id;
     let client = physical.client_id;
     ensure_order_ownership(cache, account, client)?;
@@ -217,9 +263,9 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
             }
         }
     }
-    for (pid, qty) in pending_close {
-        let position = cache.position(&pid).context("Missing pending close target")?;
-        ensure!(qty <= position.quantity.as_decimal(),
+    for (pid, qty) in &pending_close {
+        let position = cache.position(pid).context("Missing pending close target")?;
+        ensure!(*qty <= position.quantity.as_decimal(),
             "CTP aggregate close demand exceeds Core target");
     }
     // This intentionally bounded candidate requires a complete account-day
@@ -246,5 +292,5 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
                 "Core position history conflicts with CTP identity");
         }
     }
-    Ok(())
+    Ok(pending_close)
 }

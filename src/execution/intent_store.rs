@@ -2211,6 +2211,43 @@ mod tests {
                     PositionBucket::Today).unwrap(), 1);
                 assert_eq!(recovery.observed_close_capacity(instrument, CtpPositionSide::Long,
                     PositionBucket::Yesterday).unwrap(), 0);
+                // Capacity before Core applies the native working orders is
+                // not yet a candidate for another submission.
+                manager.reconcile_execution_mass_status(recovery.report().unwrap(), &engine);
+                recovery.verify_applied(&cache.borrow()).unwrap();
+                let candidate = |label: &str, target, strategy, yesterday: bool, qty: u64| {
+                    let mut cmd = command();
+                    cmd.client_order_id = ClientOrderId::from(label);
+                    cmd.order_init.client_order_id = cmd.client_order_id;
+                    cmd.strategy_id = strategy;
+                    cmd.order_init.strategy_id = strategy;
+                    cmd.position_id = Some(target);
+                    cmd.order_init.order_side = OrderSide::Sell;
+                    cmd.order_init.reduce_only = true;
+                    cmd.order_init.quantity = Quantity::from(qty);
+                    cmd.order_init.tags = Some(vec![if yesterday { "ctp.offset=CLOSE_YESTERDAY".into() }
+                        else { "ctp.offset=CLOSE_TODAY".into() }]);
+                    let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init.clone())]).unwrap();
+                    cache.borrow_mut().add_order(order, Some(target), Some(scope().client_id), false).unwrap();
+                    cmd
+                };
+                let a = candidate("CTP-NEXT-A", ids[0], facts().strategy_id, false, 1);
+                let b = candidate("CTP-NEXT-B", ids[1], second_facts.strategy_id, false, 1);
+                let wrong_bucket = candidate("CTP-NEXT-YD", ids[1], second_facts.strategy_id, true, 1);
+                let check = |cmd| recovery.verify_new_close(&cache.borrow(), &store, cmd, scope().trader_id, &[CtpExchange::Shfe]);
+                assert!(matches!(check(&a), Err(err) if err.to_string().contains("unreserved Core target")));
+                assert!(check(&b).is_ok());
+                assert!(matches!(check(&wrong_bucket), Err(err) if err.to_string().contains("date-bucket capacity")));
+                // A durable identity for B invalidates this cut, even before
+                // any native send. No second candidate may reuse the proof.
+                let mut identity = intent();
+                identity.client_order_id = b.client_order_id;
+                identity.local.order_ref = "31".into();
+                store.prepare(identity, &prepare(&b).unwrap()).unwrap();
+                assert!(recovery.verify_new_close(&cache.borrow(), &store, &b,
+                    scope().trader_id, &[CtpExchange::Shfe]).is_err());
+                assert!(recovery.verify_new_close(&cache.borrow(), &store, &wrong_bucket,
+                    scope().trader_id, &[CtpExchange::Shfe]).is_err());
             }
             return;
         }
