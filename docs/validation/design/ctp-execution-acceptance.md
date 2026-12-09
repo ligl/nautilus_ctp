@@ -560,3 +560,9 @@ Host consumer 迭代当前完整 snapshot 的 independent group，正常 Awaitin
 Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attempt 经完整 Core 应用/组 ack 后才建立 immutable protocol receipt（原 request echo、已解决 outcome 与已有 reply evidence），FIFO 上限 4096；未决 attempt 另有原有容量约束，已解决见证被淘汰不等于删除未决事实。后续 reply 必须严格匹配原始 envelope/payload、结果兼容、与已保留回复一致；同批一个 attempt 有任何冲突则均保留；无 receipt、缺字段、不完整或错误保持未决，不产生 Core event，不恢复 account freshness。精确增加 resolved observation count，旧 snapshot 失效。另修正快照命令 attempt 引用同时考虑独立 API ID 与 payload ID（不能因 payload 不匹配而忽略可归属的错误）。新增原生 SPI 单元测试：无普通回复的 accepted 先解决；迟到正确 reply 可退休且不恢复账户证据；同批正确+错误 API ID 均保留。尚未执行 Rust 编译，真实自动发送和完整跨代恢复仍关闭。
 
 集中复审避免每次 Worker loop 在没有已解决迟到响应时复制全部缓冲；仅对实际已验证的迟到回复按精确 count 原地 retain。多组退休测试改为 A/B/A 交错序列，验证非连续组精确释放且其他组保留。此次候选尚未本地运行，上一完整通过基线仍为 737399c；集中验证包含 8777e34 后及本轮全部提交，两 ABI 各十三 Native 子场景，strict warnings 保持。
+
+### 15.48 Batch 2 同基线集中验收（2026-12-09）
+
+用户本地报告 main@1d59b526e92e4864a036f30e680b9083ba106dec，证据目录 target/validation/execution-account.3W9rx0：verifier 及 CTP/OpenCTP 各 14 项，共 29/29 EXIT_0；按本基线验收脚本及 §15.47，含每 ABI 十三个 Native 子场景和严格编译 warning 门禁。未独立读取 environment.txt、完整日志及 SHA256SUMS；按用户报告记录，不把命令退出码作为独立领域 verdict 或生产可用声明。替代 737399c 作为当前完整通过的集中回归基线。受控订单生命周期切片的本轮回归门禁通过；自动 LiveNode 消费、真实发送、权威实时费用、close bucket、完整跨代恢复和资金准入仍未闭合。
+
+后续按 §15.31 转入 Batch 3 / E3.7 成交及库存，优先复审现有 recovery inventory journal、Core 虚拟仓位归属与实时 private fill 的共有领域契约，区分真实物理库存与策略仓位，明确平今/平昨、冻结及成交/撤单竞态，不从累计成交量或估算费用生成权威事实。自动 runtime 与实际发送门禁仍关闭，保持 Data、Core 与依赖不变；不重复执行已通过基线。
