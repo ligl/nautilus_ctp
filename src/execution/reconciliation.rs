@@ -36,7 +36,7 @@ use crate::{
     config::{CtpSettledExecutionHistory, CtpSettledTradeFee},
     ctp_api::{
         CtpOrderSide, CtpPositionSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState,
-        PositionBucket,
+        PositionBucket, TradeSnapshot,
     },
 };
 
@@ -155,12 +155,14 @@ fn build_mass_status_inner(
         let (order, index) = orders
             .get(&order_id)
             .context("CTP trade has no matched order in the query batch")?;
-        ensure!(
-            order.side == row.side && order.offset == row.offset,
-            "CTP order and trade direction or offset disagree"
-        );
-        if !row.order_ref.is_empty() && !order.local.order_ref.is_empty() {
-            ensure!(row.order_ref == order.local.order_ref, "CTP order and trade OrderRef disagree");
+        let report = &mut order_reports[*index];
+        let fee = fees.get(&(instrument, row.trading_day.as_str(), row.trade_id.as_str()))
+            .with_context(|| format!("Missing settled per-trade CTP commission for {instrument} on {} trade {}",
+                row.trading_day, row.trade_id))?;
+        let fill = trade_report(row, order, report, fee, cache, observed)?;
+        ensure!(seen.insert(fill.trade_id), "CTP returned a duplicate trade identity");
+        if report.order_status != OrderStatus::Canceled {
+            report.ts_last = report.ts_last.max(fill.ts_event);
         }
         let offset = row.offset.context("Unsupported CTP fill offset")?;
         let bucket = match offset {
@@ -170,72 +172,10 @@ fn build_mass_status_inner(
         };
         let side = row.side.context("Unknown CTP fill direction")?;
         let position = (instrument, position_side(side, offset));
-        let report = &mut order_reports[*index];
-        let price = checked_price(row.price, contract(cache, instrument)?)?;
-        let limit = report.price.context("Missing CTP order limit price")?;
-        ensure!(
-            matches!(side, CtpOrderSide::Buy) && price <= limit
-                || matches!(side, CtpOrderSide::Sell) && price >= limit,
-            "CTP fill violates the order limit"
-        );
-        let fee = fees
-            .get(&(instrument, row.trading_day.as_str(), row.trade_id.as_str()))
-            .with_context(|| {
-                format!(
-                    "Missing settled per-trade CTP commission for {instrument} on {} trade {}",
-                    row.trading_day, row.trade_id
-                )
-            })?;
-        ensure!(
-            fee.order_system_id == row.system_id
-                && fee.quantity == row.quantity as u32
-                && fee.price == price.as_decimal()
-                && fee.commission_cny >= Decimal::ZERO,
-            "CTP settlement row disagrees with the trade"
-        );
-        valid_native_id(&row.trade_id, "TradeID")?;
-        let trade_id =
-            TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
-        ensure!(
-            seen.insert(trade_id),
-            "CTP returned a duplicate trade identity"
-        );
-        let event = event_time(&row.date, &row.time)?;
-        ensure!(
-            event >= report.ts_accepted && event <= observed,
-            "CTP trade time is outside the order lifetime"
-        );
-        if report.order_status == OrderStatus::Canceled {
-            ensure!(
-                event <= report.ts_last,
-                "CTP fill time is after cancellation"
-            );
-        } else {
-            report.ts_last = report.ts_last.max(event);
-        }
         *filled.entry(order_id).or_default() += i64::from(row.quantity);
-        let delta = if offset == Offset::Open {
-            row.quantity
-        } else {
-            -row.quantity
-        };
-        journal.record(event, (position, bucket), i64::from(delta))?;
-        fill_reports.push(FillReport::new(
-            account,
-            instrument,
-            order_id,
-            trade_id,
-            nautilus_side(side),
-            Quantity::from(row.quantity as u64),
-            price,
-            Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?,
-            LiquiditySide::NoLiquiditySide,
-            report.client_order_id,
-            Some(position_id(account, position)?),
-            event,
-            observed,
-            None,
-        ));
+        let delta = if offset == Offset::Open { row.quantity } else { -row.quantity };
+        journal.record(fill.ts_event, (position, bucket), i64::from(delta))?;
+        fill_reports.push(fill);
     }
     for (order_id, (row, _)) in orders {
         ensure!(
@@ -701,6 +641,49 @@ pub(super) fn order_report(
         report.reduce_only = offset != Offset::Open;
     }
     Ok(report)
+}
+
+/// Shared economic mapping for recovery and private execution. The caller
+/// supplies an independently established original order and settled fee row;
+/// a rate, cumulative VolumeTraded or an estimated commission is not a fill.
+pub(super) fn trade_report(
+    row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
+    fee: &CtpSettledTradeFee, cache: &Cache, observed: UnixNanos,
+) -> Result<FillReport> {
+    ensure!(row.speculative && row.quantity > 0, "Invalid CTP trade volume or hedge flag");
+    let instrument = instrument_id(&row.instrument, &row.exchange)?;
+    let venue_order_id = order_id(instrument, &row.trading_day, &row.system_id)?;
+    ensure!(instrument.venue == Venue::from(CtpExchange::Shfe)
+        && instrument == report.instrument_id && venue_order_id == report.venue_order_id
+        && order.side == row.side && order.offset == row.offset,
+        "CTP order and trade identity, direction or offset disagree");
+    if !row.order_ref.is_empty() && !order.local.order_ref.is_empty() {
+        ensure!(row.order_ref == order.local.order_ref, "CTP order and trade OrderRef disagree");
+    }
+    let offset = row.offset.context("Unsupported CTP fill offset")?;
+    ensure!(offset != Offset::Close, "SHFE close requires an explicit position date bucket");
+    let side = row.side.context("Unknown CTP fill direction")?;
+    let price = checked_price(row.price, contract(cache, instrument)?)?;
+    let limit = report.price.context("Missing CTP order limit price")?;
+    ensure!(matches!(side, CtpOrderSide::Buy) && price <= limit
+        || matches!(side, CtpOrderSide::Sell) && price >= limit, "CTP fill violates the order limit");
+    ensure!(fee.instrument_id == instrument && fee.trading_day == row.trading_day
+        && fee.trade_id == row.trade_id && fee.order_system_id == row.system_id
+        && fee.quantity == row.quantity as u32 && fee.price == price.as_decimal()
+        && fee.commission_cny >= Decimal::ZERO, "CTP settlement row disagrees with the trade");
+    valid_native_id(&row.trade_id, "TradeID")?;
+    let trade_id = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+    let event = event_time(&row.date, &row.time)?;
+    ensure!(event >= report.ts_accepted && event <= observed, "CTP trade time is outside the order lifetime");
+    if report.order_status == OrderStatus::Canceled {
+        ensure!(event <= report.ts_last, "CTP fill time is after cancellation");
+    }
+    Ok(FillReport::new(report.account_id, instrument, venue_order_id, trade_id,
+        nautilus_side(side), Quantity::from(row.quantity as u64), price,
+        Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?,
+        LiquiditySide::NoLiquiditySide, report.client_order_id,
+        Some(position_id(report.account_id, (instrument, position_side(side, offset)))?),
+        event, observed, None))
 }
 
 fn position_reports(

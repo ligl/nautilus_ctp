@@ -13,10 +13,10 @@ pub(crate) use md::{MdEvent, MdRecoveryAction, MdSession};
 pub(crate) use native::{NativeFrontSlot, NativeReleaseError};
 pub(crate) use trader::{
     AccountSnapshot, ExecutionCoverage, InstrumentDefinition, LocalOrderIdentity, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
-    OrderState, PrivateBatch, RateFacts, PositionBucket, PositionSide as CtpPositionSide, TraderHealth, TraderSession,
+    OrderState, PrivateBatch, RateFacts, PositionBucket, PositionSide as CtpPositionSide, TraderHealth, TraderSession, TradeSnapshot,
     discover_instruments, query_instruments,
 };
 #[cfg(unix)]
 pub(crate) use trader::InvestorRow;
 #[cfg(test)]
-pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot, TradeSnapshot, ReplyEvidence};
+pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot, ReplyEvidence};

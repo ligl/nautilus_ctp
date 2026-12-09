@@ -63,11 +63,13 @@ impl TraderEvents {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP private acknowledgement belongs to another consumer");
         batch.ensure_current(health)?;
-        batch.order_progression()?;
+        batch.order_trade_progression()?;
         ensure!(self.private.len() == batch.events.len()
             && self.private.iter().zip(&batch.events).all(|(retained, observed)| {
                 match (retained, observed) {
                     (Event::PrivateOrder(retained_at, retained), Event::PrivateOrder(observed_at, observed)) =>
+                        retained_at == observed_at && Arc::ptr_eq(retained, observed),
+                    (Event::PrivateTrade(retained_at, retained), Event::PrivateTrade(observed_at, observed)) =>
                         retained_at == observed_at && Arc::ptr_eq(retained, observed),
                     _ => false,
                 }

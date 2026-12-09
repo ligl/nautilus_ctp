@@ -160,6 +160,7 @@ pub(crate) struct OrderSnapshot {
     pub trading_day: String,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct TradeSnapshot {
     pub order_ref: String,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,

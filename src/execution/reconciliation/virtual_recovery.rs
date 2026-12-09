@@ -95,7 +95,7 @@ pub(in crate::execution) fn build(
     Ok(VirtualRecovery { coverage, physical, projected })
 }
 
-fn same_fill(event: &OrderFilled, fill: &FillReport, client: ClientOrderId) -> bool {
+pub(in crate::execution) fn same_fill(event: &OrderFilled, fill: &FillReport, client: ClientOrderId) -> bool {
     event.client_order_id == client && event.account_id == fill.account_id
         && event.instrument_id == fill.instrument_id && event.venue_order_id == fill.venue_order_id
         && event.trade_id == fill.trade_id && event.order_side == fill.order_side

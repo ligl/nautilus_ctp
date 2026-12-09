@@ -243,6 +243,17 @@ impl<T> InvestorRow<T> {
 }
 
 #[allow(dead_code)]
+impl InvestorRow<TradeSnapshot> {
+    pub(crate) fn trade(&self) -> &TradeSnapshot { &self.row }
+
+    #[cfg(test)]
+    pub(crate) fn trade_for_test(row: TradeSnapshot, broker: &str, investor: &str) -> Self {
+        Self { broker_id: broker.into(), investor_id: investor.into(), invest_unit_id: String::new(),
+            account_id: None, currency_id: None, raw_system_id: None, row }
+    }
+}
+
+#[allow(dead_code)]
 impl InvestorRow<OrderSnapshot> {
     pub(crate) fn order(&self) -> &OrderSnapshot {
         &self.row
@@ -385,12 +396,47 @@ impl PrivateBatch {
     /// order. Receipt order is not an exchange sequence guarantee: regressions,
     /// changing immutable fields, and conflicting terminal rows remain unresolved.
     pub(crate) fn order_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
+        self.progression(false)
+    }
+
+    /// The only mixed shape supported by this candidate: one attributed
+    /// order plus its trades. Commands still require an original request
+    /// owner; unrelated trades, missing order rows and ambiguous scope fail.
+    pub(crate) fn order_trade_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
+        if (0..self.len()).all(|index| self.trade_at(index).is_none()) {
+            return self.order_progression();
+        }
+        let latest = self.progression(true)?;
+        let order = latest.1;
+        let row = order.order();
+        ensure!(!row.system_id.is_empty(), "CTP trade has no exchange-identified order");
+        for index in 0..self.len() {
+            if let Some((_, observation)) = self.trade_at(index) {
+                let trade = observation.trade();
+                ensure!(observation.broker_id == order.broker_id
+                    && observation.investor_id == order.investor_id
+                    && observation.invest_unit_id == order.invest_unit_id
+                    && trade.exchange == row.exchange && trade.instrument == row.instrument
+                    && trade.trading_day == row.trading_day && trade.system_id == row.system_id
+                    && !trade.order_ref.is_empty() && trade.order_ref == row.local.order_ref
+                    && trade.side == row.side && trade.offset == row.offset
+                    && trade.speculative && trade.quantity > 0,
+                    "CTP mixed trade identity or scope conflicts with order");
+            }
+        }
+        Ok(latest)
+    }
+
+    fn progression(&self, allow_trades: bool) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
         if let Ok(repeated) = self.repeated_order() {
             return Ok(repeated);
         }
-        let mut latest = self.order_at(0).context("CTP private batch does not start with an order")?;
-        for index in 1..self.events.len() {
-            let next = self.order_at(index).context("CTP mixed private batch requires joint resolution")?;
+        let mut orders = (0..self.len()).filter_map(|index| self.order_at(index));
+        let mut latest = orders.next().context("CTP private batch has no order observation")?;
+        ensure!((0..self.len()).all(|index| self.order_at(index).is_some()
+            || (allow_trades && self.trade_at(index).is_some())),
+            "CTP mixed private batch requires joint resolution");
+        for next in orders {
             let previous = latest.1;
             let current = next.1;
             if previous == current {
@@ -433,6 +479,27 @@ impl PrivateBatch {
         }).collect();
         Self { revision: health.private_revision(),
             resolved_revision: health.resolved_revision.load(Ordering::Acquire), health, events }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_order_trades_test(health: TraderHealth,
+        orders: Vec<(UnixNanos, InvestorRow<OrderSnapshot>)>,
+        trades: Vec<(UnixNanos, InvestorRow<TradeSnapshot>)>,
+    ) -> Self {
+        let mut batch = Self::for_orders_test(health.clone(), orders);
+        for (received, row) in trades {
+            health.mark_private_update_for_test();
+            batch.events.push(Event::PrivateTrade(received, Arc::new(row)));
+        }
+        batch.revision = health.private_revision();
+        batch
+    }
+
+    pub(crate) fn trade_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<TradeSnapshot>)> {
+        match self.events.get(index)? {
+            Event::PrivateTrade(received, row) => Some((*received, row.as_ref())),
+            _ => None,
+        }
     }
 
     pub(crate) fn order_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
