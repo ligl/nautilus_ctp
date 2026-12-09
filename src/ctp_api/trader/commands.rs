@@ -153,6 +153,7 @@ pub(super) enum CommandPayload {
     Cancel(CancelEcho),
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct InsertEcho {
     pub broker: String,
     pub investor: String,
@@ -255,6 +256,72 @@ impl From<&CThostFtdcOrderActionField> for CancelEcho {
     }
 }
 
+/// Classification is limited to command protocol evidence. No variant
+/// proves exchange acceptance, a canceled order, or absence of a fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplyEvidence {
+    Incomplete,
+    ResponseOk,
+    ReportedError(i32),
+}
+
+impl CommandObservation {
+    fn verify_envelope(&self, response: CommandSource, error: CommandSource,
+        expected_api_id: i32) -> Result<ReplyEvidence> {
+        ensure!(expected_api_id > 0, "Invalid expected CTP command request ID");
+        if self.source == response {
+            ensure!(self.api_request_id == Some(expected_api_id) && self.last.is_some(),
+                "CTP command callback argument identity mismatch");
+        } else {
+            ensure!(self.source == error && self.api_request_id.is_none() && self.last.is_none(),
+                "CTP command callback source or envelope mismatch");
+        }
+        // An asynchronous error with missing/zero info is not a success.
+        // A non-terminal response must not finalize the request.
+        if self.source == response && self.last != Some(true) {
+            return Ok(ReplyEvidence::Incomplete);
+        }
+        Ok(match self.error_id {
+            Some(id) if id != 0 => ReplyEvidence::ReportedError(id),
+            Some(0) if self.source == response => ReplyEvidence::ResponseOk,
+            _ => ReplyEvidence::Incomplete,
+        })
+    }
+
+    /// Strict echo correlation for the initially supported wire profile.
+    /// The original SDK request must be retained by the same session owner.
+    /// Do not infer identity from request ID alone or normalize mismatches.
+    pub(super) fn verify_insert_reply(&self, request: &CThostFtdcInputOrderField,
+        api_request_id: i32) -> Result<ReplyEvidence> {
+        let evidence = self.verify_envelope(CommandSource::InsertResponse,
+            CommandSource::InsertError, api_request_id)?;
+        let Some(CommandPayload::Insert(echo)) = &self.payload else {
+            anyhow::bail!("Missing CTP insert response identity");
+        };
+        ensure!(*echo == InsertEcho::from(request), "CTP insert response payload conflicts with request");
+        Ok(evidence)
+    }
+
+    pub(super) fn verify_cancel_reply(&self, request: &CThostFtdcInputOrderActionField,
+        api_request_id: i32) -> Result<ReplyEvidence> {
+        let evidence = self.verify_envelope(CommandSource::CancelResponse,
+            CommandSource::CancelError, api_request_id)?;
+        let Some(CommandPayload::Cancel(echo)) = &self.payload else {
+            anyhow::bail!("Missing CTP cancel response identity");
+        };
+        let expected = CancelEcho::from(request);
+        ensure!(echo.broker == expected.broker && echo.investor == expected.investor
+            && echo.user == expected.user && echo.invest_unit == expected.invest_unit
+            && echo.instrument == expected.instrument && echo.exchange == expected.exchange
+            && echo.local == expected.local && echo.system_id == expected.system_id
+            && echo.request_id == expected.request_id && echo.action_ref == expected.action_ref
+            && echo.action_flag == expected.action_flag && echo.limit_price == expected.limit_price
+            && echo.volume_change == expected.volume_change,
+            "CTP cancel response payload conflicts with request");
+        Ok(evidence)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +403,72 @@ mod tests {
         let mut changed_login = login();
         changed_login.session_id = 99;
         assert!(insert_request(&changed_login, &binding(), &order, 1).is_err());
+    }
+
+    #[test]
+    fn insert_reply_requires_exact_payload_and_separate_api_identity() {
+        let local = local();
+        let order = LimitOrder { instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+            side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::from(3100) };
+        let request = insert_request(&login(), &binding(), &order, 71).unwrap();
+        // Explicitly distinct IDs, as observed in the historical SDK probe.
+        let mut reply = CommandObservation {
+            source: CommandSource::InsertResponse, api_request_id: Some(81), last: Some(true),
+            error_id: None, error_message: None,
+            payload: Some(CommandPayload::Insert(InsertEcho::from(&request))),
+        };
+        assert_eq!(reply.verify_insert_reply(&request, 81).unwrap(), ReplyEvidence::Incomplete);
+        reply.error_id = Some(0);
+        assert_eq!(reply.verify_insert_reply(&request, 81).unwrap(), ReplyEvidence::ResponseOk);
+        assert!(reply.verify_insert_reply(&request, 71).is_err());
+        reply.last = Some(false);
+        assert_eq!(reply.verify_insert_reply(&request, 81).unwrap(), ReplyEvidence::Incomplete);
+        reply.source = CommandSource::InsertError;
+        reply.api_request_id = None;
+        reply.last = None;
+        assert_eq!(reply.verify_insert_reply(&request, 81).unwrap(), ReplyEvidence::Incomplete);
+        reply.error_id = Some(31);
+        assert_eq!(reply.verify_insert_reply(&request, 81).unwrap(), ReplyEvidence::ReportedError(31));
+        if let Some(CommandPayload::Insert(echo)) = &mut reply.payload { echo.request_id = 81; }
+        assert!(reply.verify_insert_reply(&request, 81).is_err());
+        if let Some(CommandPayload::Insert(echo)) = &mut reply.payload {
+            echo.request_id = 71;
+            echo.quantity = 2;
+        }
+        assert!(reply.verify_insert_reply(&request, 81).is_err());
+        reply.payload = None;
+        assert!(reply.verify_insert_reply(&request, 81).is_err());
+    }
+
+    #[test]
+    fn cancel_reply_does_not_prove_canceled_and_must_match_original_target() {
+        let local = local();
+        let target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
+            trading_day: "20261209", local: &local, raw_system_id: Some("  42") };
+        let request = cancel_request(&login(), &binding(), &target, 71, 4).unwrap();
+        let mut reply = CommandObservation {
+            source: CommandSource::CancelResponse, api_request_id: Some(81), last: Some(true),
+            error_id: Some(0), error_message: None,
+            payload: Some(CommandPayload::Cancel(CancelEcho::from(&request))),
+        };
+        assert_eq!(reply.verify_cancel_reply(&request, 81).unwrap(), ReplyEvidence::ResponseOk);
+        reply.source = CommandSource::CancelError;
+        reply.api_request_id = None;
+        reply.last = None;
+        reply.error_id = Some(32);
+        assert_eq!(reply.verify_cancel_reply(&request, 81).unwrap(), ReplyEvidence::ReportedError(32));
+        if let Some(CommandPayload::Cancel(echo)) = &mut reply.payload { echo.action_ref = 5; }
+        assert!(reply.verify_cancel_reply(&request, 81).is_err());
+        if let Some(CommandPayload::Cancel(echo)) = &mut reply.payload {
+            echo.action_ref = 4;
+            echo.local.session_id = 9;
+        }
+        assert!(reply.verify_cancel_reply(&request, 81).is_err());
+        if let Some(CommandPayload::Cancel(echo)) = &mut reply.payload {
+            echo.local.session_id = local.session_id;
+            echo.system_id = "42".into();
+        }
+        assert!(reply.verify_cancel_reply(&request, 81).is_err());
     }
 
     #[test]
