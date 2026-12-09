@@ -1,6 +1,8 @@
 //! Nautilus execution client and Trader session lifecycle.
 
 mod account;
+#[cfg(unix)]
+mod application;
 // E3 preparation only: no native command is admitted until the remaining
 // account reflection and recovery contracts are implemented.
 #[allow(dead_code)]
@@ -337,9 +339,14 @@ impl CtpExecutionClient {
             OrderEventAny::Rejected(e) => (e.client_order_id, None, e.event_id, OrderStatus::Rejected),
             _ => bail!("Unexpected CTP private order proposal"),
         };
+        // Subscribe before dispatch: the real ExecutionEngine publishes
+        // only after updating its order. A no-op or queue-only dispatch
+        // cannot satisfy the synchronous application contract.
+        let mut witness = application::OrderApplication::watch(&event);
         // No cache borrow across synchronous Core dispatch.
         dispatch(event);
         self.ensure_private_batch(epoch, batch)?;
+        witness.ensure_published()?;
         {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let order = cache.order(&client).context("CTP private order was not applied")?;

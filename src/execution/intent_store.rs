@@ -516,10 +516,25 @@ impl IntentStore {
         let Some(record) = self.verify_binding(client, coverage, cache, exchanges)? else {
             return Ok(None);
         };
+        Ok(Some(self.persist_binding(record)?))
+    }
+
+    /// Persist only the verified binding. Same file format and lock as the
+    /// query path; never add a parallel identity store or release an intent.
+    fn persist_binding(&mut self, record: BindingRecord) -> Result<VenueOrderId> {
+        self.ensure_healthy()?;
+        let client = record.intent.client_order_id;
         let id = record.venue_id()?;
-        if self.bindings.contains_key(&client) {
-            return Ok(Some(id));
+        ensure!(self.identities.get(&client) == Some(&record.intent),
+            "CTP binding has no matching durable intent");
+        if let Some(previous) = self.bindings.get(&client) {
+            ensure!(previous.venue_id()? == id && previous.system_id == record.system_id
+                && previous.instrument_id == record.instrument_id,
+                "CTP persisted identity binding conflict");
+            return Ok(id);
         }
+        ensure!(self.venue_keys.get(&id).is_none_or(|owner| *owner == client),
+            "CTP venue identity already bound to another client order");
         self.poisoned = true;
         let pending = self.directory.join(BINDING_PENDING);
         let committed = self.directory.join(record.intent.filename("binding")?);
@@ -531,7 +546,36 @@ impl IntentStore {
         self.venue_keys.insert(id, client);
         self.bindings.insert(client, record);
         self.poisoned = false;
-        Ok(Some(id))
+        Ok(id)
+    }
+
+    /// Same-generation order observation and already-validated Core intent.
+    /// The full batch consumer must resolve competing facts first. Persist
+    /// before emitting Accepted, not after; a failed Core application then
+    /// remains an unresolved but attributed native order.
+    pub(super) fn bind_private_order(&mut self, observation: &InvestorRow<OrderSnapshot>,
+        received: UnixNanos, health: &TraderHealth, cache: &Cache,
+        exchanges: &[crate::common::enums::CtpExchange],
+    ) -> Result<VenueOrderId> {
+        self.project_private_order(observation, received, health, cache, exchanges)?;
+        let row = observation.order();
+        ensure!(!row.system_id.is_empty(), "CTP private order has no venue identity");
+        let key = (row.trading_day.clone(), row.local.front_id, row.local.session_id,
+            row.local.order_ref.parse::<u64>()?);
+        let client = *self.native_keys.get(&key).context("Unattributed CTP private order")?;
+        let intent = self.identities.get(&client).context("Missing CTP persisted identity")?.clone();
+        let order = cache.order(&client).context("Missing CTP Core order")?;
+        use nautilus_model::orders::Order;
+        let record = BindingRecord {
+            version: VERSION, scope: self.scope.clone(), intent,
+            instrument_id: order.instrument_id(), system_id: row.system_id.clone(),
+        };
+        ensure!(health.is_transport_valid(), "CTP private order generation changed before binding");
+        let id = self.persist_binding(record)?;
+        // A durable write cannot be undone if the transport changes during
+        // fsync. Retain it, block application and recover independently.
+        ensure!(health.is_transport_valid(), "CTP private order generation changed during binding");
+        Ok(id)
     }
 
     /// Commit before a future SDK call. Even success is NOT proof of send.
@@ -784,7 +828,7 @@ mod tests {
             // The actual durable identity exists before the first SDK call.
             store.prepare(identity.clone(), &facts)?;
             drop(store);
-            let store = IntentStore::open(&directory, scope())?;
+            let mut store = IntentStore::open(&directory, scope())?;
             assert_eq!(store.identity(facts.client_order_id), Some(&identity));
             let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
             let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -828,10 +872,16 @@ mod tests {
                 let health = session.health();
                 assert!(!health.is_current() && health.is_transport_valid());
                 let (received, order) = batch.order_at(1).context("Missing native order acceptance")?;
+                batch.ensure_current(&health)?;
+                let venue = store.bind_private_order(order, received, &health, &cache.borrow(), &[CtpExchange::Shfe])?;
+                batch.ensure_current(&health)?;
+                assert_eq!(store.bound_venue_id(facts.client_order_id)?, Some(venue));
                 let project = || store.project_private_order(order, received, &health, &cache.borrow(), &[CtpExchange::Shfe]);
                 batch.ensure_current(&health)?;
                 let OrderProjection::Event(event) = project()? else { anyhow::bail!("Missing acceptance event") };
+                let mut witness = super::super::application::OrderApplication::watch(&event);
                 engine.process(&event);
+                witness.ensure_published()?;
                 assert_eq!(status(), OrderStatus::Accepted);
                 assert!(matches!(project()?, OrderProjection::Unchanged));
                 if scenario != "insert-unknown-accepted" {
@@ -888,6 +938,11 @@ mod tests {
             drop(store);
             let mut reopened = IntentStore::open(&directory, scope())?;
             assert_eq!(reopened.identity(facts.client_order_id), Some(&identity));
+            if matches!(scenario.as_str(), "success" | "insert-unknown-accepted" | "cancel-unknown" | "cancel-error") {
+                assert!(reopened.bound_venue_id(facts.client_order_id)?.is_some());
+            } else {
+                assert!(reopened.bound_venue_id(facts.client_order_id)?.is_none());
+            }
             assert!(reopened.prepare(identity, &facts).is_err(), "Existing intent must never be resent");
             Ok(())
         }.await;

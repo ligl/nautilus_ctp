@@ -64,9 +64,18 @@ impl Callbacks {
     /// Increment before reserving/copying any private payload. A snapshot
     /// cannot confuse an in-flight callback with fully retained coverage.
     fn begin_private_observation(&self) {
-        if self.private_revision.fetch_update(Ordering::AcqRel, Ordering::Acquire,
-            |revision| revision.checked_add(1)).is_err() {
-            self.events.validity().invalidate();
+        let mut revision = self.private_revision.load(Ordering::Acquire);
+        loop {
+            let Some(next) = revision.checked_add(1) else {
+                self.events.validity().invalidate();
+                return;
+            };
+            match self.private_revision.compare_exchange_weak(
+                revision, next, Ordering::AcqRel, Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => revision = current,
+            }
         }
     }
 

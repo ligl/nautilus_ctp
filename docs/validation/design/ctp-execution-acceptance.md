@@ -497,3 +497,11 @@ Batch 2 指令响应候选增加严格 same-generation original request echo cor
 用户报告 main@3e37267 本地双 ABI 集中结果：target/validation/execution-account.ULsGb1，27/29 EXIT_0；ctp/openctp unit、build、native-commands（各七个子场景）及其余账户/恢复用例均通过；两套 ABI 的 trader-fills-command-replies 均 EXIT_1。该轮尚未整体通过，未独立读取失败 native.log 或完整测试日志，不从命令结果推导生产可交易。
 
 源码核对定位一个确定的 observation configuration 缺陷：tts-front-faults.py command-replies 设置 NAUTILUS_LOG=stdout=Debug;is_colored=false，依赖 TraderEvents 成功保留后发出的四条 debug witness；node_data_tester 仅用 LiveNodeConfig::default，锁定上游 663695d 的 LoggerConfig 默认 Info，kernel 从 config.logging 初始化而非隐式读取 NAUTILUS_LOG。修复示例显式使用 LoggerConfig::from_env（仅当环境变量存在），不提高生产日志等级，不移除或放宽原有四条来源/错误码/顺序、Core 仓位、连接、资源释放断言。失败信息补充已观察 command_sources 与 blocked 状态；clean_environment 清除新增 send-fixture 环境项，避免测试相互污染。该缺陷可以解释两套 ABI 同场景失败，但因未取得原失败 traceback，尚不能确认唯一原因。先集中复验两项失败场景；此前通过的 native 命令证据仍按原基线记录，不视为新 commit 全量回归。无生产 Rust 执行逻辑、Core、Data、依赖或真实柜台变更。
+
+### 15.39 Batch 2 定向复验与 Core 应用见证修正（2026-12-09）
+
+用户报告 main@f98ad14 两 ABI node_data_tester build 与 trader-fills-command-replies 定向复验通过。前次 3e37267 的 27 项通过 + 当前两项定向通过，所有 29 个计划命令均已有通过记录；不是同一 commit 全量 29/29。两 build 均报告 AtomicU64::fetch_update deprecated，改用兼容的 checked_add + compare_exchange_weak 循环，仍在 SPI 复制前递增、溢出显式失效，不要求引入新 Rust API 或修改 MSRV。
+
+重新审视锁定 Nautilus 663695d，发现前述“无应用确认接口”的结论需收窄：ExecutionEngine::apply_order_event 普通非 fill 分支 update_cached_order 成功后才 publish_order_event；publish_order_event 先向 events.order.<strategy> 发布原 event；fill 还有 events.order_fill_declined.<instrument> 否定通知。无需改 Core，正常单订单事件可以订阅既有 typed MessageBus 作为 application witness，但不等于所有报告的完整恢复 receipt。新增局部 OrderApplication handler（单 event、原 bus、oneshot、RAII 取消订阅）并接入受控同步 apply_private_order_batch，在原 Cache history/venue 索引校验前额外要求真实发布。未发送实际 event 的 dispatch 不能获得见证。后续异步路径应在 dispatch 之前订阅，将 receipt 作为事实应用确认，不在 Worker 读取 Cache 或复制 OMS。当前尚无通用 runtime trigger，不将发布冒充持久化/经济事实完整性证明。
+
+私有订单绑定复用 IntentStore 持久化 BindingRecord 与文件事务，在原生 fixture 明确关联 acceptance 之后、Core apply 前持久化，检查重新打开后 venue 绑定仍在；失败/未知无权威 venue identity 不生成 binding。新的 binding 可能已 fsync 后才发现 generation 变化，保留事实并拒绝继续应用；不允许回滚/重发。当前绑定由受控 fixture 调用，自动生产路径尚未接入。所有变更未执行本地测试。
