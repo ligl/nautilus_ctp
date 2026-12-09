@@ -1316,6 +1316,41 @@ mod tests {
                     assert!(store.verified_orders(&refreshed, &cache.borrow(), scope().client_id,
                         scope().account_id, &[CtpExchange::Shfe]).is_err());
                 }
+                if scenario == "insert-unknown-accepted" {
+                    use crate::execution::reconciliation::virtual_recovery;
+                    // The negative immediate SDK code did not mean no order.
+                    // Only the actual Core application and exact ack allowed
+                    // the new queries, which now cover the original order.
+                    let refreshed = session.refresh_fixture_coverage(timeout).await?;
+                    assert_eq!(refreshed.orders.len(), 1);
+                    let proof = virtual_recovery::build(refreshed, &cache.borrow(), scope().client_id,
+                        scope().account_id, &[], &store, &[CtpExchange::Shfe])?;
+                    proof.verify_applied(&cache.borrow())?;
+                    assert!(coverage.ensure_current().is_err());
+                    assert!(!health.is_current());
+
+                    // The second query injects a duplicate private observation
+                    // during ReqQryOrder, without changing economic state.
+                    let Err(error) = session.refresh_fixture_coverage(timeout).await else {
+                        panic!("Concurrent private callback admitted a query cut");
+                    };
+                    assert!(error.to_string().contains("coverage refresh"), "{error:#}");
+                    assert!(session.health().is_transport_valid());
+                    assert!(proof.report().is_err());
+                    let duplicate = session.private_batch()?;
+                    assert_eq!(duplicate.len(), 1);
+                    let (received, row) = duplicate.order_at(0).context("Missing retained refresh callback")?;
+                    assert!(matches!(store.project_private_order(row, received, &health, &cache.borrow(),
+                        &[CtpExchange::Shfe])?, OrderProjection::Unchanged));
+                    session.retire_private_order(&duplicate)?;
+                    assert_eq!(session.private_batch()?.len(), 0);
+                    let renewed = session.refresh_fixture_coverage(timeout).await?;
+                    let proof = virtual_recovery::build(renewed, &cache.borrow(), scope().client_id,
+                        scope().account_id, &[], &store, &[CtpExchange::Shfe])?;
+                    proof.verify_applied(&cache.borrow())?;
+                    assert!(coverage.ensure_current().is_err());
+                    assert!(!health.is_current());
+                }
                 if !matches!(scenario.as_str(), "insert-unknown-accepted" | "insert-accepted-no-response") {
                     use nautilus_model::events::{OrderEventAny, OrderPendingCancel, OrderCancelRejected};
                     let venue = cache.borrow().order(&facts.client_order_id).unwrap().venue_order_id().unwrap();

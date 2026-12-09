@@ -494,6 +494,14 @@ public:
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
         }
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (inserted_ && scenario && std::strcmp(scenario, "insert-unknown-accepted") == 0) {
+            ++refresh_order_queries_;
+            spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            // Inject a real SPI observation between query rows and the
+            // terminal response. Even identical economics invalidate a cut.
+            if (refresh_order_queries_ == 2) spi_->OnRtnOrder(&active_order_);
+        }
         spi_->OnRspQryOrder(nullptr, nullptr, id, true);
         return 0;
     }
@@ -626,6 +634,7 @@ private:
     bool inserted_ = false;
     bool canceled_ = false;
     int insert_id_ = 0;
+    unsigned refresh_order_queries_ = 0;
     CThostFtdcOrderField active_order_{};
 
     // The isolated-order fixture represents a previously persisted intent,
