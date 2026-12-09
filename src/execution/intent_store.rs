@@ -1729,13 +1729,14 @@ mod tests {
         assert!(client.verify_current_recovery().is_err());
         // Simulate the native query channel, not connect/login or SDK.
         let (queries, mut requests) = tokio::sync::mpsc::channel(1);
-        client.coverage_requests = Some(queries);
+        client.worker_requests = Some(queries);
         client.generation.store(1, Ordering::Release);
         let health = TraderHealth::for_test();
         *client.health.lock().unwrap() = Some(health.clone());
         assert!(client.is_connected());
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
-            let request = requests.recv().await.unwrap();
+            let super::super::session::WorkerRequest::Coverage(request) = requests.recv().await.unwrap()
+                else { panic!("unexpected private snapshot request") };
             assert_eq!(request.generation, 1);
             assert!(request.response.send(Ok(ExecutionCoverage::for_test("20261201".into(),
                 vec![], coverage("123").orders, vec![], health.clone())
@@ -1773,7 +1774,8 @@ mod tests {
         assert!(client.verify_current_recovery().is_err());
         assert!(client.submit_order(command()).is_err());
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
-            let request = requests.recv().await.unwrap();
+            let super::super::session::WorkerRequest::Coverage(request) = requests.recv().await.unwrap()
+                else { panic!("unexpected private snapshot request") };
             assert_eq!(request.generation, 2);
             assert!(request.response.send(Ok(ExecutionCoverage::for_test("20261201".into(),
                 vec![], coverage("123").orders, vec![], fresh_health.clone())
@@ -1801,7 +1803,8 @@ mod tests {
         *client.health.lock().unwrap() = Some(third_health.clone());
         client.generation.store(3, Ordering::Release);
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
-            let request = requests.recv().await.unwrap();
+            let super::super::session::WorkerRequest::Coverage(request) = requests.recv().await.unwrap()
+                else { panic!("unexpected private snapshot request") };
             assert_eq!(request.generation, 3);
             assert!(request.response.send(Ok(ExecutionCoverage::for_test("20261201".into(),
                 vec![], coverage("123").orders, vec![], third_health.clone())
@@ -1907,7 +1910,7 @@ mod tests {
                 let mut inner = self.inner.borrow_mut();
                 inner.acquire_intent_owner()?;
                 let health = TraderHealth::for_test();
-                let (sender, mut requests) = tokio::sync::mpsc::channel::<super::super::session::CoverageRequest>(1);
+                let (sender, mut requests) = tokio::sync::mpsc::channel::<super::super::session::WorkerRequest>(1);
                 let witness = health.clone();
                 let cancellation = inner.tasks.cancellation_token();
                 inner.tasks.spawn(async move {
@@ -1916,7 +1919,7 @@ mod tests {
                             biased;
                             _ = cancellation.cancelled() => break,
                             request = requests.recv() => {
-                                let Some(request) = request else { break };
+                                let Some(super::super::session::WorkerRequest::Coverage(request)) = request else { break };
                                 let batch = ExecutionCoverage::for_test("20261201".into(), vec![],
                                     coverage("123").orders, vec![], witness.clone())
                                     .with_account_for_test("0000", "investor", "funds");
@@ -1925,7 +1928,7 @@ mod tests {
                         }
                     }
                 })?;
-                inner.coverage_requests = Some(sender);
+                inner.worker_requests = Some(sender);
                 *inner.health.lock().unwrap() = Some(health);
                 inner.generation.store(1, Ordering::Release);
                 let currency = Currency::CNY();

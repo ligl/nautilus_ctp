@@ -27,6 +27,19 @@ pub(super) struct CoverageRequest {
     pub response: oneshot::Sender<Result<ExecutionCoverage>>,
 }
 
+#[cfg(unix)]
+use crate::ctp_api::PrivateBatch;
+
+#[allow(dead_code)]
+pub(super) enum WorkerRequest {
+    Coverage(CoverageRequest),
+    #[cfg(unix)]
+    PrivateSnapshot {
+        generation: u64,
+        response: oneshot::Sender<Result<PrivateBatch>>,
+    },
+}
+
 pub(super) struct TraderWorker {
     pub config: CtpExecutionClientConfig,
     pub native_slot: NativeFrontSlot,
@@ -85,7 +98,7 @@ impl TraderWorker {
     pub async fn run(
         &self,
         mut session: TraderSession,
-        mut requests: mpsc::Receiver<CoverageRequest>,
+        mut requests: mpsc::Receiver<WorkerRequest>,
         status: &mut FrontStatus,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
@@ -170,7 +183,7 @@ impl TraderWorker {
     async fn serve(
         &self,
         session: &mut TraderSession,
-        requests: &mut mpsc::Receiver<CoverageRequest>,
+        requests: &mut mpsc::Receiver<WorkerRequest>,
         epoch: u64,
         queryable: bool,
     ) -> Result<()> {
@@ -183,6 +196,21 @@ impl TraderWorker {
                 },
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
+                    let request = match request {
+                        WorkerRequest::Coverage(request) => request,
+                        #[cfg(unix)]
+                        WorkerRequest::PrivateSnapshot { generation, response } => {
+                            let result = if !queryable || generation != epoch {
+                                Err(anyhow!("CTP private snapshot belongs to an unavailable or expired session"))
+                            } else {
+                                session.private_batch()
+                            };
+                            // A callback can be in flight; snapshot failure
+                            // alone is not a reason to reconnect.
+                            let _ = response.send(result);
+                            continue;
+                        }
+                    };
                     if !queryable || request.generation != epoch {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;

@@ -354,6 +354,14 @@ impl PrivateBatch {
         self.events.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_order_test(health: TraderHealth, received: UnixNanos,
+        row: InvestorRow<OrderSnapshot>) -> Self {
+        health.mark_private_update_for_test();
+        Self { revision: health.private_revision(), health,
+            events: vec![Event::PrivateOrder(received, Arc::new(row))] }
+    }
+
     pub(crate) fn order_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
         match self.events.get(index)? {
             Event::PrivateOrder(received, row) => Some((*received, row.as_ref())),

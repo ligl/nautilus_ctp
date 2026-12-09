@@ -88,7 +88,17 @@ impl CtpExecutionClientConfig {
         }
     }
 }
-use session::{CoverageRequest, TraderWorker};
+use session::{CoverageRequest, TraderWorker, WorkerRequest};
+
+#[cfg(unix)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateOrderOutcome {
+    Applied,
+    Unchanged,
+    AwaitingIdentity,
+    AwaitingTrades,
+}
 
 pub(crate) struct CtpExecutionClient {
     client_id: ClientId,
@@ -104,7 +114,7 @@ pub(crate) struct CtpExecutionClient {
     recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
-    coverage_requests: Option<mpsc::Sender<CoverageRequest>>,
+    worker_requests: Option<mpsc::Sender<WorkerRequest>>,
     // Held across every TraderWorker generation, not owned by the SDK session.
     #[cfg(unix)]
     intent_owner: Option<IntentStore>,
@@ -180,7 +190,7 @@ impl CtpExecutionClient {
             recovery_baseline: Arc::new(Mutex::new(None)),
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
-            coverage_requests: None,
+            worker_requests: None,
             #[cfg(unix)]
             intent_owner: None,
             #[cfg(unix)]
@@ -264,6 +274,87 @@ impl CtpExecutionClient {
         Ok(())
     }
 
+    /// Explicit host-thread observation request, not a polling task. The
+    /// worker retains ownership of its observations even if the caller drops
+    /// the response. An in-flight callback can make the snapshot unavailable.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    async fn request_private_batch(&self) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
+        let epoch = self.generation.load(Ordering::Acquire);
+        ensure!(epoch != 0 && self.is_connected(), "CTP Trader is not queryable");
+        let (response, receiver) = oneshot::channel();
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::PrivateSnapshot { generation: epoch, response })?;
+        let batch = receiver.await.context("CTP Trader stopped during private snapshot")??;
+        self.ensure_private_batch(epoch, &batch)?;
+        Ok((epoch, batch))
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn ensure_private_batch(&self, epoch: u64, batch: &crate::ctp_api::PrivateBatch) -> Result<TraderHealth> {
+        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch,
+            "CTP private snapshot generation changed");
+        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+            .clone().context("Missing CTP Trader health")?;
+        batch.ensure_current(&health)?;
+        ensure!(self.generation.load(Ordering::Acquire) == epoch, "CTP private snapshot generation changed");
+        Ok(health)
+    }
+
+    /// Restricted synchronous host candidate: one isolated order fact, no
+    /// trade or command reply to reconcile. No automatic runner hook exists.
+    /// No queue eviction or claim of account freshness follows application.
+    /// A failed postcheck does not roll back an event already applied.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn apply_private_order_batch(
+        &self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+        dispatch: impl FnOnce(nautilus_model::events::OrderEventAny),
+    ) -> Result<PrivateOrderOutcome> {
+        use intent_store::OrderProjection;
+        use nautilus_model::{enums::OrderStatus, events::OrderEventAny, orders::Order};
+        let health = self.ensure_private_batch(epoch, batch)?;
+        ensure!(batch.len() == 1, "CTP private batch requires joint fact resolution");
+        let (received, row) = batch.order_at(0).context("CTP private batch is not an isolated order")?;
+        let projection = {
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?
+        };
+        self.ensure_private_batch(epoch, batch)?;
+        let event = match projection {
+            OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
+            OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
+            OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
+            OrderProjection::Event(event) => event,
+        };
+        let (client, venue, id, status) = match &event {
+            OrderEventAny::Accepted(e) => (e.client_order_id, e.venue_order_id, e.event_id, OrderStatus::Accepted),
+            OrderEventAny::Canceled(e) => (e.client_order_id,
+                e.venue_order_id.context("CTP cancel proposal has no venue identity")?,
+                e.event_id, OrderStatus::Canceled),
+            _ => bail!("Unexpected CTP private order proposal"),
+        };
+        // No cache borrow across synchronous Core dispatch.
+        dispatch(event);
+        self.ensure_private_batch(epoch, batch)?;
+        {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            let order = cache.order(&client).context("CTP private order was not applied")?;
+            ensure!(order.status() == status && order.venue_order_id() == Some(venue)
+                && cache.venue_order_id(&client) == Some(&venue)
+                && cache.client_order_id(&venue) == Some(&client)
+                && order.events().iter().any(|event| match event {
+                    OrderEventAny::Accepted(e) if status == OrderStatus::Accepted => e.event_id == id,
+                    OrderEventAny::Canceled(e) if status == OrderStatus::Canceled => e.event_id == id,
+                    _ => false,
+                }), "CTP private order proposal has no matching Core application receipt");
+        }
+        self.ensure_private_batch(epoch, batch)?;
+        Ok(PrivateOrderOutcome::Applied)
+    }
+
     fn has_current_account_evidence(&self) -> bool {
         self.generation.load(Ordering::Acquire) != 0
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
@@ -276,7 +367,7 @@ impl CtpExecutionClient {
         if let Ok(mut status) = self.account_status.lock() {
             status.take();
         }
-        self.coverage_requests = None;
+        self.worker_requests = None;
         self.tasks.begin_shutdown();
     }
 
@@ -414,7 +505,7 @@ impl ExecutionClient for CtpExecutionClient {
 
     async fn connect(&mut self) -> Result<()> {
         if self
-            .coverage_requests
+            .worker_requests
             .as_ref()
             .is_some_and(|requests| !requests.is_closed())
         {
@@ -489,7 +580,7 @@ impl ExecutionClient for CtpExecutionClient {
                 return Err(error);
             }
         };
-        let (coverage_requests, requests) = mpsc::channel(1);
+        let (worker_requests, requests) = mpsc::channel(1);
         let generation = Arc::clone(&self.generation);
         let cancellation = self.tasks.cancellation_token();
         self.generation.store(1, Ordering::Release);
@@ -507,7 +598,7 @@ impl ExecutionClient for CtpExecutionClient {
             self.generation.store(0, Ordering::Release);
         }
         result?;
-        self.coverage_requests = Some(coverage_requests);
+        self.worker_requests = Some(worker_requests);
         Ok(())
     }
 
@@ -538,13 +629,13 @@ impl ExecutionClient for CtpExecutionClient {
         ensure!(self.has_current_account_evidence(),
             "CTP private execution state changed before reconciliation");
         let (sender, receiver) = oneshot::channel();
-        self.coverage_requests
+        self.worker_requests
             .as_ref()
             .context("CTP Trader is not connected")?
-            .try_send(CoverageRequest {
+            .try_send(WorkerRequest::Coverage(CoverageRequest {
                 generation,
                 response: sender,
-            })?;
+            }))?;
         let coverage = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
@@ -778,7 +869,7 @@ mod tests {
         assert!(client.generate_mass_status(None).await.is_err());
 
         let (queries, mut requests) = mpsc::channel(1);
-        client.coverage_requests = Some(queries);
+        client.worker_requests = Some(queries);
         client.generation.store(1, Ordering::Release);
         *client.health.lock().unwrap() = Some(TraderHealth::for_test());
         // Even a queryable session cannot provide independent granular
