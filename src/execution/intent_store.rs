@@ -486,6 +486,33 @@ mod tests {
         cache
     }
 
+    // Standalone Core tests must supply the real Portfolio endpoint, not a
+    // no-op handler or filtered logs. Match the venue-reported margin account
+    // used by the adapter; do not synthesize locally calculated account cash.
+    fn test_portfolio(
+        clock: std::rc::Rc<std::cell::RefCell<dyn nautilus_common::clock::Clock>>,
+        cache: std::rc::Rc<std::cell::RefCell<Cache>>,
+    ) -> nautilus_portfolio::portfolio::Portfolio {
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::{
+            accounts::{AccountAny, MarginAccount}, enums::AccountType, events::AccountState,
+            types::{AccountBalance, Currency, Money},
+        };
+        use rust_decimal::Decimal;
+        {
+            let mut cache = cache.borrow_mut();
+            if cache.account(&scope().account_id).is_none() {
+                let currency = Currency::CNY();
+                let balance = Money::from_decimal_exact(Decimal::from(100000), currency).unwrap();
+                let state = AccountState::new(scope().account_id, AccountType::Margin,
+                    vec![AccountBalance::new(balance, Money::zero(currency), balance)], vec![], true,
+                    UUID4::new(), UnixNanos::default(), UnixNanos::default(), Some(currency));
+                cache.add_account(AccountAny::Margin(MarginAccount::new(state, false))).unwrap();
+            }
+        }
+        nautilus_portfolio::portfolio::Portfolio::new(clock, cache, None)
+    }
+
     fn bind(store: &mut IntentStore, coverage: &ExecutionCoverage) -> Result<Option<VenueOrderId>> {
         store.bind_from_coverage(intent().client_order_id, coverage, &core_cache(scope().client_id, scope().account_id, true),
             &[crate::common::enums::CtpExchange::Shfe])
@@ -931,6 +958,7 @@ mod tests {
         // unclaimed external materialization for this bounded working-order test.
         let cache = Rc::new(RefCell::new(cache));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let _portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
         let client = StubExecutionClient::new(scope().client_id, scope().account_id,
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
@@ -1112,6 +1140,7 @@ mod tests {
 
         let cache = Rc::new(RefCell::new(cache));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
         let client = StubExecutionClient::new(scope().client_id, scope().account_id,
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
@@ -1161,6 +1190,7 @@ mod tests {
             ids
         };
         let ids = verify();
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots + 1));
         recovery.verify_applied(&cache.borrow()).unwrap();
         assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         // Equal net quantity is not equal physical inventory: add one long
@@ -1182,6 +1212,7 @@ mod tests {
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         assert_eq!(verify(), ids);
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots + 1));
         assert!(submitted_ids.borrow().is_empty());
 
         // A real Core position index, not the broker aggregate ID, assigns
@@ -1304,6 +1335,7 @@ mod tests {
                 aggregate.signed_decimal_qty);
         };
         verify_close();
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots));
         recovery.verify_applied(&cache.borrow()).unwrap();
         assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         if first_lots == 1 {
@@ -1314,6 +1346,7 @@ mod tests {
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         verify_close();
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots));
         recovery.verify_applied(&cache.borrow()).unwrap();
         assert!(verify_directional_inventory(&cache.borrow(), native).is_ok());
         assert!(submitted_ids.borrow().is_empty());
@@ -1343,6 +1376,7 @@ mod tests {
                 scope().account_id, &[], &store, &[CtpExchange::Shfe]).unwrap();
             assert!(recovery.verify_applied(&cache.borrow()).is_err());
             let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+            let _portfolio = test_portfolio(clock.clone(), cache.clone());
             let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
             let client = StubExecutionClient::new(scope().client_id, scope().account_id,
                 Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
@@ -1445,6 +1479,7 @@ mod tests {
         assert!(client.submit_order(command()).is_err());
 
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let _portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
         let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
             Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));

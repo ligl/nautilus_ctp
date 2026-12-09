@@ -37,6 +37,7 @@ tokio = { version = "1", features = ["macros", "sync"], optional = true }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
+nautilus-portfolio = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 
