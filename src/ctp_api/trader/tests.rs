@@ -700,7 +700,7 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     let health = TraderHealth {
         session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
@@ -773,7 +773,7 @@ async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
@@ -796,7 +796,7 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
@@ -868,7 +868,7 @@ async fn private_batch_covers_only_retained_callbacks_of_the_same_generation() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
@@ -910,7 +910,7 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
@@ -944,7 +944,7 @@ async fn private_acknowledgement_retires_only_the_exact_resolved_order() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth { session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)) };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -984,7 +984,7 @@ async fn duplicate_order_batch_is_exactly_resolved_but_conflicts_are_retained() 
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth { session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)) };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -1025,7 +1025,7 @@ async fn native_order_progression_preserves_terminal_conflicts() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth { session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)) };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -1080,7 +1080,7 @@ async fn independent_private_groups_retire_without_losing_unresolved_orders() {
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth { session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)) };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -1140,7 +1140,7 @@ async fn late_command_replies_require_the_retired_attempt_and_consistent_outcome
     let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth { session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
-        command_attempted: Arc::new(AtomicBool::new(false)),
+        command_revision: Arc::new(AtomicU64::new(0)),
         resolved_revision: Arc::new(AtomicU64::new(0)) };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
@@ -1219,4 +1219,33 @@ fn command_attempt_consumes_current_evidence_without_fabricating_private_callbac
     assert!(!copy.same_generation(&foreign));
     foreign.mark_private_update_for_test();
     assert!(foreign.claim_initial_command().is_err());
+}
+
+#[test]
+fn refreshed_cut_requires_resolved_observations_and_never_revives_old_coverage() {
+    use super::snapshot::CoverageCut;
+    let health = TraderHealth::for_test();
+    let old = CoverageCut::capture(&health).unwrap();
+    health.claim_initial_command().unwrap();
+    let after_command = CoverageCut::capture(&health).unwrap();
+    assert_ne!(old, after_command);
+    health.mark_private_update_for_test();
+    assert!(CoverageCut::capture(&health).is_err());
+    // Simulate the exact consumer's acknowledgement count, not a reset.
+    health.resolved_revision.store(1, Ordering::Release);
+    let refreshed = CoverageCut::capture(&health).unwrap();
+    assert_ne!(refreshed, after_command);
+    assert!(!health.is_current());
+    let mut coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], health.clone());
+    coverage.refreshed_cut = Some(old);
+    assert!(coverage.ensure_current().is_err());
+    coverage.refreshed_cut = Some(after_command);
+    assert!(coverage.ensure_current().is_err());
+    coverage.refreshed_cut = Some(refreshed);
+    assert!(coverage.ensure_current().is_ok());
+    health.record_followup_command().unwrap();
+    assert!(coverage.ensure_current().is_err());
+    assert_ne!(CoverageCut::capture(&health).unwrap(), refreshed);
+    health.invalidate_for_test();
+    assert!(CoverageCut::capture(&health).is_err());
 }

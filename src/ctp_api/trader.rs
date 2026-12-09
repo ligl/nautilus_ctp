@@ -13,7 +13,7 @@ mod snapshot;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -322,7 +322,7 @@ impl Event {
 pub(crate) struct TraderHealth {
     // Separate from callback counts: an attempt can consume evidence before
     // the first native callback (including when no callback ever arrives).
-    command_attempted: Arc<AtomicBool>,
+    command_revision: Arc<AtomicU64>,
     private_revision: Arc<AtomicU64>,
     resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
@@ -337,7 +337,7 @@ impl TraderHealth {
     /// Conservative freshness gate until private facts have an authoritative
     /// consumer. This latch is not reset or treated as a transport failure.
     pub(crate) fn is_current(&self) -> bool {
-        self.is_transport_valid() && !self.command_attempted.load(Ordering::Acquire)
+        self.is_transport_valid() && self.command_revision.load(Ordering::Acquire) == 0
             && self.private_revision.load(Ordering::Acquire) == 0
     }
 
@@ -347,10 +347,18 @@ impl TraderHealth {
     #[cfg(test)]
     fn claim_initial_command(&self) -> Result<()> {
         ensure!(self.is_current(), "CTP command evidence is no longer current");
-        ensure!(self.command_attempted.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok(),
+        ensure!(self.command_revision.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok(),
             "CTP command evidence already consumed");
         ensure!(self.is_transport_valid() && self.private_revision() == 0,
             "CTP native evidence changed while claiming command");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn record_followup_command(&self) -> Result<()> {
+        ensure!(self.is_transport_valid(), "CTP command session is invalid");
+        self.command_revision.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |revision| revision.checked_add(1)).map_err(|_| anyhow::anyhow!("CTP command revision exhausted"))?;
         Ok(())
     }
 
@@ -360,7 +368,7 @@ impl TraderHealth {
 
     fn same_generation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.session_valid, &other.session_valid)
-            && Arc::ptr_eq(&self.command_attempted, &other.command_attempted)
+            && Arc::ptr_eq(&self.command_revision, &other.command_revision)
             && Arc::ptr_eq(&self.private_revision, &other.private_revision)
             && Arc::ptr_eq(&self.resolved_revision, &other.resolved_revision)
     }
@@ -368,7 +376,7 @@ impl TraderHealth {
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
-            command_attempted: Arc::new(AtomicBool::new(false)),
+            command_revision: Arc::new(AtomicU64::new(0)),
             private_revision: Arc::new(AtomicU64::new(0)),
             resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
@@ -716,7 +724,7 @@ pub(crate) struct TraderSession {
     queries: QueryPacing,
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
-    command_attempted: Arc<AtomicBool>,
+    command_revision: Arc<AtomicU64>,
     #[cfg(test)]
     fixture_order_refs: Option<order_ref::OrderRefAllocator>,
     private_revision: Arc<AtomicU64>,
@@ -733,7 +741,7 @@ impl Drop for TraderSession {
 impl TraderSession {
     pub(crate) fn health(&self) -> TraderHealth {
         TraderHealth {
-            command_attempted: Arc::clone(&self.command_attempted),
+            command_revision: Arc::clone(&self.command_revision),
             private_revision: Arc::clone(&self.private_revision),
             resolved_revision: Arc::clone(&self.resolved_revision),
             session_valid: Arc::clone(&self.session_valid),
@@ -810,7 +818,7 @@ impl TraderSession {
             queries: QueryPacing::new(),
             login: None,
             account_binding: None,
-            command_attempted: Arc::new(AtomicBool::new(false)),
+            command_revision: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             fixture_order_refs: None,
             private_revision,
@@ -1028,11 +1036,27 @@ impl TraderSession {
                 orders,
                 trades,
                 health: self.health(),
+                #[cfg(test)]
+                refreshed_cut: None,
             })
         })
         .await
         .context("CTP execution queries timed out")??;
         guard.complete()?;
+        Ok(coverage)
+    }
+
+    /// Controlled evidence refresh, not restoration of legacy account health.
+    /// Query failures retain the usual QueryGuard semantics; a changed cut
+    /// after successful queries is rejected without retiring transport.
+    #[cfg(test)]
+    pub(crate) async fn refresh_fixture_coverage(&mut self, timeout: Duration) -> Result<ExecutionCoverage> {
+        let health = self.health();
+        let cut = self.events.quiescent_cut(&health)?;
+        let mut coverage = self.execution_coverage(timeout).await?;
+        ensure!(self.events.quiescent_cut(&health)? == cut, "CTP execution facts changed during coverage refresh");
+        coverage.refreshed_cut = Some(cut);
+        coverage.ensure_current()?;
         Ok(coverage)
     }
 

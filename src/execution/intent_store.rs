@@ -1248,6 +1248,7 @@ mod tests {
             if scenario == "insert-unknown-no-reply" {
                 assert_eq!(session.private_batch()?.len(), 0);
                 assert_eq!(session.fixture_command_attempt_count(), 1);
+                assert!(session.refresh_fixture_coverage(timeout).await.is_err());
             } else if scenario == "insert-error" {
                 let batch = session.fixture_private_batch(1, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
@@ -1304,6 +1305,17 @@ mod tests {
                 assert_eq!(session.private_batch()?.len(), 0);
                 assert!(batch.ensure_current(&health).is_err());
                 assert_eq!(session.fixture_command_attempt_count(), 0);
+                if scenario == "insert-accepted-no-response" {
+                    // The existing SDK fixture returns an empty query order
+                    // set even after acceptance. A quiet cut is necessary
+                    // but not sufficient for complete identity recovery.
+                    let refreshed = session.refresh_fixture_coverage(timeout).await?;
+                    refreshed.ensure_current()?;
+                    assert!(coverage.ensure_current().is_err());
+                    assert!(!health.is_current());
+                    assert!(store.verified_orders(&refreshed, &cache.borrow(), scope().client_id,
+                        scope().account_id, &[CtpExchange::Shfe]).is_err());
+                }
                 if !matches!(scenario.as_str(), "insert-unknown-accepted" | "insert-accepted-no-response") {
                     use nautilus_model::events::{OrderEventAny, OrderPendingCancel, OrderCancelRejected};
                     let venue = cache.borrow().order(&facts.client_order_id).unwrap().venue_order_id().unwrap();

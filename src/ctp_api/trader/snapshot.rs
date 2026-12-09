@@ -8,6 +8,8 @@ use rust_decimal::Decimal;
 use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 
 use super::TraderHealth;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use super::super::protocol::{sdk_decimal, text};
 
 /// Identity of the native account actually bound by this Trader generation.
@@ -18,6 +20,37 @@ pub(super) struct CoverageAccount {
     pub(super) funds_account_id: String,
 }
 
+/// A local, quiescent execution cut. Counters never reset; a new cut
+/// cannot resurrect an older one. Not a remote atomic snapshot.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CoverageCut {
+    private_revision: u64,
+    command_revision: u64,
+}
+
+#[cfg(test)]
+impl CoverageCut {
+    pub(super) fn capture(health: &TraderHealth) -> Result<Self> {
+        ensure!(health.is_transport_valid(), "CTP coverage session invalid");
+        let private_revision = health.private_revision();
+        ensure!(private_revision == health.resolved_revision.load(Ordering::Acquire),
+            "CTP unresolved private observations prevent coverage refresh");
+        let cut = Self { private_revision, command_revision: health.command_revision.load(Ordering::Acquire) };
+        cut.ensure_current(health)?;
+        Ok(cut)
+    }
+
+    fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
+        ensure!(health.is_transport_valid()
+            && health.private_revision() == self.private_revision
+            && health.resolved_revision.load(Ordering::Acquire) == self.private_revision
+            && health.command_revision.load(Ordering::Acquire) == self.command_revision,
+            "CTP execution cut expired");
+        Ok(())
+    }
+}
+
 pub(crate) struct ExecutionCoverage {
     pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,
@@ -26,6 +59,8 @@ pub(crate) struct ExecutionCoverage {
     pub orders: Vec<OrderSnapshot>,
     pub trades: Vec<TradeSnapshot>,
     pub(super) health: TraderHealth,
+    #[cfg(test)]
+    pub(super) refreshed_cut: Option<CoverageCut>,
 }
 
 impl ExecutionCoverage {
@@ -36,6 +71,10 @@ impl ExecutionCoverage {
             self.health.session_valid.is_valid(),
             "CTP Trader disconnected before reconciliation"
         );
+        #[cfg(test)]
+        if let Some(cut) = self.refreshed_cut {
+            return cut.ensure_current(&self.health);
+        }
         ensure!(
             self.health.is_current(),
             "CTP private execution state changed before reconciliation"
@@ -83,6 +122,7 @@ impl ExecutionCoverage {
             orders,
             trades,
             health,
+            refreshed_cut: None,
         }
     }
 }

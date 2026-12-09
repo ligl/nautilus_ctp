@@ -616,3 +616,9 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.9 Batch 3 集中回归及非增量验收（2026-12-09）
 
 用户报告 f3f16d8 开发基线首次验收 target/validation/execution-account.aU1rOT：16/29 EXIT_0，openctp-unit/openctp-build 两项 WARNINGS（实际命令 rc=0），其余11项 DEFERRED_BUILD_FAILED。用户提供两份 warnings，均为 rustc corrupt incremental compilation artifact（dep-graph.bin）与汇总 warning；不得据 rc=0 判整体验收通过，不增加 lint 豁免。清除 target/debug/incremental 并以 CARGO_INCREMENTAL=0 重跑后，用户报告 target/validation/execution-account.mrPmgO 全部29/29 EXIT_0。覆盖 §16.6–16.8 与 Core dispatched 边界，替代 cc047d9 为当前集中通过基线；未独立检查该目录 HEAD、完整日志及 SHA256SUMS，按对话中的基线与用户报告登记。损坏根因未确定，清理与关闭增量同时进行，不声称单因素因果已证实。集中脚本固定 CARGO_INCREMENTAL=0 并记录至 environment.txt，保留 -Dwarnings 及额外编译日志扫描；空 SDK header 路径直接给出用法错误，不自动删除用户缓存，不修改开发 Cargo profile。脚本改动本身尚未运行完整回归；其非增量模式已由本次用户运行验证。仍无真实交易放行，未闭合的 host→Worker handoff、连续证据更新、费用与资金准入继续推进。
+
+### 16.10 连续证据更新：本地 quiescent query cut 候选（2026-12-09）
+
+区分初始 account freshness 与新完整执行查询切面。原 command_attempted 改为单代单调 command_revision：初次 insert 仍 CAS 0→1，受控 cancel 在实际 SDK 前 checked increment，不以 callback counter 代替命令尝试；旧初始 gate 仍要求两个计数为0。受控 CoverageCut 在开始四类查询前捕获已全部 resolved 的 private_revision 与 command_revision，且 Worker consumer 无 retained observations、无未决 attempt；成功查询后重新核对完全同一切面。新回报、命令尝试、未退休事实、未知发送无回报、断线均不能获得或继续使用该证明。新 cut 不清零计数、不恢复旧 coverage、不恢复 legacy account health，不把查询时间一致性当作远端原子快照。成功查询但切面变化不单独 retire transport；实际查询失败仍按 QueryGuard 处理。
+
+候选刷新路径仅 cfg(test)，不改生产 generate_mass_status 和发送门禁。真实 Native Commands fixture 的 insert-unknown-no-reply（零 callbacks、有未决 attempt）拒绝刷新；insert-accepted-no-response（真实 Core acceptance、持久绑定、完整 ack 后）重新执行四类 SDK 查询，能够取得局部新切面，但 fixture 返回空 order set，verified_orders 必须拒绝缺失原身份，证明 quiescence 不等于完整权威恢复。额外单测验证旧 cut、新私有回报、已确认退休、新命令与断线。当前未编译运行，需继续加入查询中途回报与真实一致刷新正例；后续独立处理完整资金查询切面、跨代与 fees，不启用生产 send、不新增 lint 豁免或第二账本。

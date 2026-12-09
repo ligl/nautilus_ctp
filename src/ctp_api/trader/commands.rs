@@ -785,6 +785,9 @@ impl super::TraderSession {
             id, trading_day: row.trading_day.clone(), local: row.local.clone(),
             payload: CommandPayload::Cancel(CancelEcho::from(&request)),
         })?;
+        // A cancellation can also invalidate a refreshed inventory cut
+        // before its first callback (including an unknown immediate return).
+        self.health().record_followup_command()?;
         let code = self.api.req_order_action(&mut request, id);
         Ok(FixtureCancelReceipt { code, request, id })
     }

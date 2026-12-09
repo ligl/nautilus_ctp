@@ -65,6 +65,16 @@ impl TraderEvents {
         &self.private
     }
 
+    /// A quiet callback queue alone does not prove no command is in flight.
+    #[cfg(test)]
+    pub(super) fn quiescent_cut(&self, health: &TraderHealth) -> Result<super::snapshot::CoverageCut> {
+        ensure!(Arc::ptr_eq(&self.validity, &health.session_valid), "Foreign CTP coverage generation");
+        self.ensure_session_valid()?;
+        ensure!(self.private.is_empty() && self.attempts.is_empty(),
+            "CTP unresolved observations or command attempts prevent coverage refresh");
+        super::snapshot::CoverageCut::capture(health)
+    }
+
     pub(super) fn private_batch(&self, health: TraderHealth) -> Result<PrivateBatch> {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP observation consumer belongs to another generation");
