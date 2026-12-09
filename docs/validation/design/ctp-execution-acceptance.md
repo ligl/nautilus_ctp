@@ -598,3 +598,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.5 Batch 3 集中回归基线（2026-12-09）
 
 用户本地报告 main@cc047d9e2cf31507893564188e1d7d341d4f0f68，证据目录 target/validation/execution-account.eJWjZj：verifier 1/1、CTP 14/14、OpenCTP 14/14，合计29/29 EXIT_0。覆盖 6603ac4、f69fd93、d8e386c、566c6c8、cc047d9 五个累计代码提交；两 ABI 全量单元测试、十三 Native Commands 子场景及严格编译 warning 门禁。未独立取得 environment.txt、完整日志和 SHA256SUMS；按用户报告登记，不将退出码扩展为未运行的原生市场行为或生产验收结论。替代 1d59b52 为当前集中回归基线。§16–16.4 的候选实现取得本地测试证据；实时费用、在途准入、自动 LiveNode 消费、TTS Close 归一化及完整跨代恢复仍开放。继续按 §15.31 自主批量推进，不要求重复本基线测试。
+
+### 16.6 在途身份变更使恢复证明失效（2026-12-09）
+
+复审 verify_current_recovery 发现仅检查 owner 健康、Core 状态及 native freshness；若完成持久 prepare 后尚未发生 SDK 调用或 Core order 记录，旧完整覆盖仍可能被接受。提取 VirtualRecovery::verify_identities，复用 verified_orders 的完整身份集合与原查询事实校验，在实际 dispatch 前、dispatch 后及每次当前恢复验证均核对。新增真实 Core recovery fixture 分支：成功应用并确认原报告后，仅持久写入另一委托身份（无 SDK 调用/新 callback/Core order），native account evidence 仍 current，但旧恢复证明和再 dispatch 均必须拒绝。未知发送不因无回报而当无占用；此为在途保护的必要约束，不是 check-and-send permit，不新增账本或释放机制，尚未编译运行。生产发送仍关闭。

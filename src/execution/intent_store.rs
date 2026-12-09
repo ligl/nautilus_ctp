@@ -2734,8 +2734,11 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::generation_and_dispatch(false)]
+    #[case::unreflected_durable_intent(true)]
     #[tokio::test]
-    async fn nonempty_owner_runtime_report_requires_observed_core_apply() {
+    async fn nonempty_owner_runtime_report_requires_observed_core_apply(#[case] new_intent: bool) {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
         use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
         use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
@@ -2834,6 +2837,21 @@ mod tests {
         }).unwrap();
         client.verify_current_recovery().unwrap();
         assert!(client.recovery_baseline.lock().unwrap().is_none());
+
+        if new_intent {
+            // The persisted preparation precedes any native call. No Core
+            // order or callback yet exists for this identity, but the old
+            // complete query proof must no longer be accepted.
+            let (identity, facts) = second_identity();
+            client.intent_owner.as_mut().unwrap().prepare(identity, &facts).unwrap();
+            assert!(client.has_current_account_evidence());
+            assert!(client.verify_current_recovery().is_err());
+            assert!(client.apply_current_recovery(|_| panic!("incomplete identity set dispatched")).is_err());
+            assert!(client.pending_recovery.borrow().is_none());
+            assert!(client.submit_order(command()).is_err());
+            client.disconnect().await.unwrap();
+            return;
+        }
 
         // A report was already prepared, but native evidence expires before
         // actual dispatch. The consumer must not be invoked.

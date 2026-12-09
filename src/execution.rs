@@ -238,8 +238,9 @@ impl CtpExecutionClient {
         let (epoch, proof) = pending.as_ref().context("No CTP identity recovery proof")?;
         ensure!(self.generation.load(Ordering::Acquire) == *epoch && self.is_connected(),
             "CTP identity recovery generation changed");
-        self.intent_owner.as_ref().context("Missing CTP intent owner")?.ensure_healthy()?;
+        let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+        proof.verify_identities(&cache, owner, &self.config.exchanges)?;
         proof.verify_applied(&cache)?;
         ensure!(self.generation.load(Ordering::Acquire) == *epoch && self.is_connected(),
             "CTP identity recovery generation changed");
@@ -274,7 +275,9 @@ impl CtpExecutionClient {
         dispatch(proof.report()?.clone());
         current()?;
         {
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            proof.verify_identities(&cache, owner, &self.config.exchanges)?;
             proof.verify_applied(&cache)?;
         }
         current()?;

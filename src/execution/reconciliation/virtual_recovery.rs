@@ -57,9 +57,9 @@ impl VirtualRecovery {
         observed_close_capacity(&self.coverage, &inventory, (instrument, side), bucket)
     }
 
-    /// Revalidate the original native identities and current Core facts at the
-    /// actual dispatch boundary, not only at initial report construction.
-    pub(in crate::execution) fn verify_before_apply(
+    /// A new durable intent can invalidate coverage before any SDK callback.
+    /// Recheck the complete identity set, not merely store health.
+    pub(in crate::execution) fn verify_identities(
         &self, cache: &Cache, store: &IntentStore, exchanges: &[CtpExchange],
     ) -> Result<()> {
         self.coverage.ensure_current()?;
@@ -68,7 +68,16 @@ impl VirtualRecovery {
         let rows = self.physical.order_reports();
         ensure!(associations.len() == rows.len() && rows.values().all(|row|
             associations.get(&row.venue_order_id).copied() == row.client_order_id),
-            "CTP recovery identity set changed before dispatch");
+            "CTP recovery identity set changed");
+        self.coverage.ensure_current()
+    }
+
+    /// Revalidate the original native identities and current Core facts at the
+    /// actual dispatch boundary, not only at initial report construction.
+    pub(in crate::execution) fn verify_before_apply(
+        &self, cache: &Cache, store: &IntentStore, exchanges: &[CtpExchange],
+    ) -> Result<()> {
+        self.verify_identities(cache, store, exchanges)?;
         verify_core(cache, &self.physical, false)?;
         self.coverage.ensure_current()
     }
