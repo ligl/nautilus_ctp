@@ -27,6 +27,7 @@ struct Test<'a> {
     crash_dir: Option<PathBuf>,
     recovered_client: Option<String>,
     memo_test: bool,
+    identity_test: bool,
 }
 
 struct Snapshot {
@@ -386,7 +387,8 @@ impl Test<'_> {
         let ctp_intent = json!({"operation":"insert","side":char::from(direction as u8),
             "offset":char::from(offset as u8),"price":price,"quantity":quantity});
         let client_order = self.command(id, ctp_intent)?;
-        self.next_ref = self.next_ref.checked_add(1).context("OrderRef overflow")?;
+        let increment = if self.identity_test { match id { 50 => 17, 70 => 31, _ => 1 } } else { 1 };
+        self.next_ref = self.next_ref.checked_add(increment).context("OrderRef overflow")?;
         let reference = self.next_ref.to_string();
         let mut order = CThostFtdcInputOrderField::default();
         put(&mut order.BrokerID, &self.login.broker, "BrokerID")?;
@@ -413,7 +415,9 @@ impl Test<'_> {
         order.MinVolume = 1;
         order.ContingentCondition = b'1' as i8; // Immediately
         order.ForceCloseReason = b'0' as i8;
-        order.RequestID = id;
+        // The payload request ID is deliberately different from the API argument.
+        // Cleanup keeps the established request numbering.
+        order.RequestID = if self.identity_test && matches!(id, 50 | 70) { id + 100_000 } else { id };
         let mut sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
             "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE,"OrderRef":reference,
                 "Direction":char::from(direction as u8),"CombOffsetFlag":char::from(offset as u8),
@@ -422,6 +426,11 @@ impl Test<'_> {
                 "SessionID":self.session["SessionID"]}});
         if self.memo_test {
             sending["data"]["OrderMemoBytes"] = json!(memo.as_bytes());
+        }
+        if self.identity_test {
+            sending["data"]["OrderRefBytes"] = json!(reference.as_bytes());
+            sending["data"]["InputRequestID"] = json!(order.RequestID);
+            sending["data"]["ApiRequestID"] = json!(id);
         }
         if id == 70
             && let Some(dir) = &self.crash_dir
@@ -1109,6 +1118,19 @@ fn real_fill(trades: &[Value], reference: &str, offset: &str) -> bool {
     matches!(matched.as_slice(), [t] if t["OffsetFlag"] == offset && t["Volume"] == 1)
 }
 
+// Diagnostic fields may differ across callbacks; collect them rather than
+// interrupting the bounded cleanup because the experiment found a difference.
+fn same_order_observation(left: &Value, right: &Value, identity_test: bool) -> bool {
+    if !identity_test { return left == right; }
+    let mut left = left.clone();
+    let mut right = right.clone();
+    for key in ["OrderRefBytes", "OriginalRequestID"] {
+        if let Some(row) = left.as_object_mut() { row.remove(key); }
+        if let Some(row) = right.as_object_mut() { row.remove(key); }
+    }
+    left == right
+}
+
 pub(super) fn run(
     md: &MdApi,
     trader: TraderConnection,
@@ -1160,6 +1182,7 @@ pub(super) fn run(
         crash_dir: crash_dir.map(Path::to_path_buf),
         recovered_client: None,
         memo_test: mode == "--order-memo-test",
+        identity_test: mode == "--order-identity-test",
     };
     if mode == "--strategy-bridge-restart" {
         let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")
@@ -1341,7 +1364,7 @@ pub(super) fn run(
                     .filter(|row| !terminal(row))
                     .collect();
                 ensure!(
-                    matches!(active.as_slice(), [row] if *row == original
+                    matches!(active.as_slice(), [row] if same_order_observation(row, original, test.identity_test)
                         && row["CombOffsetFlag"] == "3" && row["VolumeTotal"] == 1)
                         && today_long(&recovered_positions)? == 1
                         && inventory_evidence(&recovered_positions) == inventory_evidence(&position)

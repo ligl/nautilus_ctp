@@ -169,3 +169,15 @@ python3 validation-probes/verify-order-memo.py "$RUN_DIR"
 ```
 
 验证脚本要求原生实验 PASS、恰好三次提交、原始回报与委托查询以及新会话、撤单后查询的本地身份和 OrderSysID 一致，且两种非空备注逐字节匹配。失败不等价于字段不可用；先区分原生链路、行情、清仓与回显失败。新进程、日切、拒单及空值完整验证后续独立开展。若实验异常，先人工核验并处理模拟账户残余委托和持仓，不直接重跑。
+
+## OrderRef / RequestID 身份通道实验
+
+`--order-identity-test` 复用同一受控一手模拟开仓、活动平今、独立 Trader 会话、撤单清仓流程。必须显式设置 CTP_CAPTURE_ORDER_IDENTITY=1（不用 CTP_CAPTURE_ORDER_MEMO）。测试两笔委托的 OrderRef 分别在既有 high water 上增加 17、31；结构体 RequestID=100050/100070，API nRequestID=50/70，清仓仍保持正常编号。采集原生 OrderRef 字节和结构体 RequestID；查询回调 nRequestID 单独记录，成交只采集其存在的 OrderRef，不假定成交含 RequestID。对比器输出每条实际回显并标记 INPUT/API/ZERO/OTHER；不把 RequestID 差异当成模拟交易失败或作为删除持久化的依据。
+
+按上节重新编译相应 ABI 探针、使用相同受控模拟配置与合约，将 CTP_CAPTURE_ORDER_MEMO=1 替换为 CTP_CAPTURE_ORDER_IDENTITY=1，模式改为 --order-identity-test。完成后：
+
+```bash
+python3 validation-probes/inspect-order-identity.py "$RUN_DIR"
+```
+
+仅同日实验；不证明新进程、跨日、负数或整数上限、请求编号是否可复用、跨账户唯一性。若报单/清仓异常，先人工处理模拟账户残留，不重跑。

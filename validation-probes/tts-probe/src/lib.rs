@@ -486,6 +486,7 @@ impl TraderSpi for TraderCallbacks {
                 let mut data = json!({"OrderRef":text(&o.OrderRef)});
                 #[cfg(not(feature = "localctp"))]
                 capture_memo(&mut data, &o.OrderMemo);
+                capture_order_request(&mut data, &o.OrderRef, o.RequestID);
                 data
             }),
         );
@@ -505,6 +506,7 @@ impl TraderSpi for TraderCallbacks {
                 let mut data = json!({"OrderRef":text(&o.OrderRef)});
                 #[cfg(not(feature = "localctp"))]
                 capture_memo(&mut data, &o.OrderMemo);
+                capture_order_request(&mut data, &o.OrderRef, o.RequestID);
                 data
             }),
         );
@@ -670,6 +672,18 @@ fn capture_memo(data: &mut Value, memo: &[i8]) {
         data["OrderMemoBytes"] = json!(bytes);
     }
 }
+fn capture_order_reference(data: &mut Value, reference: &[i8]) {
+    if env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1") {
+        let bytes: Vec<u8> = reference.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect();
+        data["OrderRefBytes"] = json!(bytes);
+    }
+}
+fn capture_order_request(data: &mut Value, reference: &[i8], request: i32) {
+    capture_order_reference(data, reference);
+    if env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1") {
+        data["OriginalRequestID"] = json!(request);
+    }
+}
 fn order_data(r: &CThostFtdcOrderField) -> Value {
     #[allow(unused_mut)]
     let mut data = json!({"account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
@@ -684,14 +698,17 @@ fn order_data(r: &CThostFtdcOrderField) -> Value {
         "VolumeTotalOriginal":r.VolumeTotalOriginal,"VolumeTraded":r.VolumeTraded,"VolumeTotal":r.VolumeTotal,"LimitPrice":r.LimitPrice.to_string()});
     #[cfg(not(feature = "localctp"))]
     capture_memo(&mut data, &r.OrderMemo);
+    capture_order_request(&mut data, &r.OrderRef, r.RequestID);
     data
 }
 fn trade_data(r: &CThostFtdcTradeField) -> Value {
-    json!({"account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
+    let mut data = json!({"account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
         "TradingDay":text(&r.TradingDay),"TradeID":text(&r.TradeID),"OrderRef":text(&r.OrderRef),"OrderSysID":text(&r.OrderSysID),
         "Direction":flag(r.Direction),"OffsetFlag":flag(r.OffsetFlag),"HedgeFlag":flag(r.HedgeFlag),
         "Volume":r.Volume,"Price":r.Price.to_string(),"TradeDate":text(&r.TradeDate),"TradeTime":text(&r.TradeTime),
-        "commission_source":"ABSENT_FROM_CTP_TRADE"})
+        "commission_source":"ABSENT_FROM_CTP_TRADE"});
+    capture_order_reference(&mut data, &r.OrderRef);
+    data
 }
 
 // Field drop order is intentional: API Drop unregisters/releases before the trait box is freed.
@@ -1028,7 +1045,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     ensure!(
         args.len() == 2 && matches!(args[1].as_str(), "--connect-only" | "--read-only")
             || args.len() == 2 && order_experiment(&args[1]),
-        "Usage: nautilus-ctp-tts-probe <profile.toml> <--connect-only|--read-only|--one-lot-test|--order-memo-test|--working-close-recovery|--working-close-query-retry|--working-close-fill-retry|--strategy-bridge-test|--strategy-bridge-restart|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--rollover-open|--rollover-resume|--multi-rollover-open|--multi-rollover-resume>"
+        "Usage: nautilus-ctp-tts-probe <profile.toml> <--connect-only|--read-only|--one-lot-test|--order-memo-test|--order-identity-test|--working-close-recovery|--working-close-query-retry|--working-close-fill-retry|--strategy-bridge-test|--strategy-bridge-restart|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--rollover-open|--rollover-resume|--multi-rollover-open|--multi-rollover-resume>"
     );
     let order_test = order_experiment(&args[1]);
     let profile = load_profile_for(&args[0], order_test)?;
@@ -1115,6 +1132,7 @@ fn order_experiment(mode: &str) -> bool {
             | "--one-lot-test"
             | "--working-close-recovery"
             | "--order-memo-test"
+            | "--order-identity-test"
             | "--working-close-query-retry"
             | "--working-close-fill-retry"
             | "--partial-close-test"
@@ -1136,6 +1154,10 @@ fn run_collector(
     quote_count: usize,
     mode: &str,
 ) -> Result<()> {
+    if mode == "--order-identity-test" {
+        ensure!(env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1"),
+            "Order identity test requires explicit CTP_CAPTURE_ORDER_IDENTITY=1");
+    }
     if mode == "--order-memo-test" {
         ensure!(env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1"),
             "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1");
@@ -1190,6 +1212,7 @@ fn run_collector(
             mode,
             "--working-close-recovery"
                 | "--order-memo-test"
+                | "--order-identity-test"
                 | "--working-close-query-retry"
                 | "--working-close-fill-retry"
                 | "--partial-close-test"
