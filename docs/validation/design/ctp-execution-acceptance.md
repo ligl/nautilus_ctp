@@ -638,3 +638,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.14 发送前 Core 发布边界再次验证（2026-12-09）
 
 Submitted 真实发布可同步触发策略回调，不能仅核对新单状态或 native cut。复用 OrderApplication witness 确认真实事件发布；在其后再次验证完整旧订单/成交/仓位/逻辑占用/物理容量、全部持久身份，只允许精确已持久化、无 venue binding、原查询不存在、Core 仅两事件且 Submitted、未 dispatched 的本次新 close 作为单一临时例外。正常 recovery 调用永不排除身份或 Core order。若其他 Core 订单出现、目标变化或任何 cut 失效，拒绝 SDK send，保留不可重发持久意图。新增同样真实 Worker/Core/C++ fixture 的 private-worker-close-core-conflict：真实 Submitted 发布期间加入另一无 native 覆盖 Core Submitted，要求拒绝，原仓位2手、原切面不能再获得完整恢复、重开 store 保留第一新意图无 venue binding，实际 SDK insert count=0。每 ABI Native Commands 十五子场景；未编译运行。
+
+### 16.15 累计候选最终边界复审（2026-12-09）
+
+上游 Cache::mark_orders_dispatched 明确可早于首个状态转换；Initialized/Emulated/Released 属 active-local，不在 Submitted/inflight account index 中。完整 Core recovery 使用既有 orders_active_local_refs 索引，若已派发且属本 CTP client/account 或国内期货归属不明，则必须具有原 query attribution；不能忽略无 AccountId 的已派发 Initialized。新增第三个 close worker 分支 private-worker-close-dispatched-conflict：Submitted publication 后加入另一个 Initialized、已 claimed client 且 mark_orders_dispatched 的订单（未绑定账户），必须拒绝 native send，持久意图保留。Worker prepare/send 另核对外部公布 generation 仍等于自身 epoch；不宣称本地检查与远端交易所状态原子。每 ABI 十六 Native 子场景，仍29个集中命令。累计自 f3f16d8 的新 code 尚未执行 Rust/双 SDK fixture 编译，本环境无 cargo/rustc，须取得集中回归证据再继续扩展生产调用链；实时权威费用、资金及跨日未宣称闭合。禁止通过 suppress warning 或重置 revision 推进验收。

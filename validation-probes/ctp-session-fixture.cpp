@@ -676,7 +676,8 @@ private:
     static bool worker_close() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && (std::strcmp(scenario, "private-worker-close") == 0 ||
-                            std::strcmp(scenario, "private-worker-close-core-conflict") == 0);
+                            std::strcmp(scenario, "private-worker-close-core-conflict") == 0 ||
+                            std::strcmp(scenario, "private-worker-close-dispatched-conflict") == 0);
     }
 
     int worker_close_insert(CThostFtdcInputOrderField* request, int id) {

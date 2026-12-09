@@ -44,7 +44,7 @@ def main():
         env["CTP_FIXTURE_PRIVATE_ORDER_FILE"] = str(Path(directory) / "private-order")
         env["CTP_FIXTURE_PRIVATE_CANCEL_FILE"] = str(Path(directory) / "private-cancel")
         env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "private-trade")
-        for scenario in ("private-worker-handoff", "private-worker-first-canceled", "private-worker-fill", "private-worker-multi-order", "private-worker-close", "private-worker-close-core-conflict"):
+        for scenario in ("private-worker-handoff", "private-worker-first-canceled", "private-worker-fill", "private-worker-multi-order", "private-worker-close", "private-worker-close-core-conflict", "private-worker-close-dispatched-conflict"):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,

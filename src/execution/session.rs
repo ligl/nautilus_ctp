@@ -260,7 +260,8 @@ impl TraderWorker {
                             use crate::ctp_api::{CtpOrderSide, Offset};
                             use nautilus_model::enums::OrderSide;
                             let result = (|| {
-                                ensure!(queryable && generation == epoch, "CTP prepare belongs to an expired session");
+                                ensure!(queryable && generation == epoch && self.generation.load(Ordering::Acquire) == epoch,
+                                    "CTP prepare belongs to an expired session");
                                 ensure!(matches!(facts.offset, Offset::CloseToday | Offset::CloseYesterday),
                                     "Fixture worker only prepares explicit closes");
                                 facts.validate()?;
@@ -276,7 +277,7 @@ impl TraderWorker {
                         }
                         #[cfg(all(test, unix))]
                         WorkerRequest::FixtureSendClose { generation, prepared, response } => {
-                            let result = if !queryable || generation != epoch {
+                            let result = if !queryable || generation != epoch || self.generation.load(Ordering::Acquire) != epoch {
                                 Err(anyhow!("CTP send belongs to an expired session"))
                             } else if response.is_closed() {
                                 // No live host awaits this attempt. The durable

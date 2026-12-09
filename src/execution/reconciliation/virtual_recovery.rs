@@ -317,6 +317,21 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool,
     for id in cache.client_order_ids(None, None, None, Some(&account)) {
         ensure!(Some(id) == prepared || attributed.contains(&id), "Core order outside complete CTP day recovery");
     }
+    // A locally active order can already have been dispatched before its
+    // Submitted event is applied; it may not yet be in the account index.
+    // Use the existing Core active-local index, not a second dispatch table.
+    for order in cache.orders_active_local_refs(None, None, None, None, None) {
+        let id = order.client_order_id();
+        if !cache.is_order_dispatched(&id) { continue; }
+        let owner = cache.client_id(&id);
+        let bound = order.account_id();
+        let owner_account = owner.and_then(|id| cache.account_id_for_client(id));
+        if owner == Some(&client) || bound == Some(account)
+            || (bound.is_none() && owner_account.is_none() && CtpExchange::try_from(order.instrument_id().venue).is_ok())
+        {
+            ensure!(attributed.contains(&id), "Dispatched Core order outside complete CTP day recovery");
+        }
+    }
     // Closed positions also carry execution history. A duplicate or foreign
     // event must not disappear from the proof simply because exposure is zero.
     let mut position_trades = HashSet::new();

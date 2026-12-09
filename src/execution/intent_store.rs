@@ -1001,7 +1001,8 @@ mod tests {
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let mixed_fill = scenario == "private-worker-fill";
         let multi_order = scenario == "private-worker-multi-order";
-        let close_conflict = scenario == "private-worker-close-core-conflict";
+        let dispatched_conflict = scenario == "private-worker-close-dispatched-conflict";
+        let close_conflict = scenario == "private-worker-close-core-conflict" || dispatched_conflict;
         let close_handoff = scenario == "private-worker-close" || close_conflict;
         let second = ClientOrderId::from("O-SECOND");
         let parent = tempfile::tempdir()?;
@@ -1114,11 +1115,18 @@ mod tests {
                             let mut other = command();
                             other.client_order_id = ClientOrderId::from("CTP-UNATTRIBUTED");
                             other.order_init.client_order_id = other.client_order_id;
-                            let event = OrderSubmitted::new(other.trader_id, other.strategy_id, other.instrument_id,
-                                other.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
-                            let order = OrderAny::from_events(vec![OrderEventAny::Initialized(other.order_init),
-                                OrderEventAny::Submitted(event)]).unwrap();
-                            cache.borrow_mut().add_order(order, None, Some(scope().client_id), false).unwrap();
+                            let mut events = vec![OrderEventAny::Initialized(other.order_init)];
+                            if !dispatched_conflict {
+                                events.push(OrderEventAny::Submitted(OrderSubmitted::new(other.trader_id, other.strategy_id,
+                                    other.instrument_id, other.client_order_id, scope().account_id,
+                                    UUID4::new(), 0.into(), 0.into())));
+                            }
+                            let order = OrderAny::from_events(events).unwrap();
+                            let mut cache = cache.borrow_mut();
+                            cache.add_order(order, None, Some(scope().client_id), false).unwrap();
+                            if dispatched_conflict {
+                                cache.mark_orders_dispatched([other.client_order_id]);
+                            }
                         }).await else { panic!("Unattributed Core order admitted a native close"); };
                         assert!(error.to_string().contains("outside complete CTP day recovery"), "{error:#}");
                         assert!(client.pending_recovery.borrow().is_none());
