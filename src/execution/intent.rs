@@ -1,22 +1,22 @@
 //! Explicit SHFE command intent. This is preparation, not authorization.
 //! Core owns order lifecycle and strategy positions; the native intent only
-//! retains the information required to correlate a potential SDK side effect.
+//! supplies transient native command attributes; persistence owns only identity.
 
 use anyhow::{Context, Result, bail, ensure};
-use nautilus_common::messages::execution::SubmitOrder;
+use nautilus_common::{cache::Cache, messages::execution::SubmitOrder};
 use nautilus_model::{
-    enums::{OrderSide, OrderType, TimeInForce},
-    identifiers::{ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, Venue},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    events::{OrderEventAny, OrderInitialized},
+    orders::Order,
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, Venue},
     instruments::InstrumentAny,
     types::Price,
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use serde::{Deserialize, Serialize};
 
 use crate::{common::enums::CtpExchange, ctp_api::Offset};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmitIntent {
     pub trader_id: TraderId,
     pub strategy_id: StrategyId,
@@ -64,11 +64,57 @@ impl SubmitIntent {
                 && command.client_id.is_none_or(|id| id == client),
             "CTP command identity or client route mismatch"
         );
+        ensure!(command.exec_algorithm_id.is_none() && command.params.is_none(),
+            "Unsupported CTP command attributes");
+        Self::from_initialization(init, command.position_id, exchanges, instrument)
+    }
+
+    /// Only a recovered, still-unacknowledged Core order can supply attributes
+    /// for an already persisted native identity. This is not permission to send.
+    /// Original command-only attributes were checked before identity preparation.
+    pub(super) fn from_recovered_order(
+        cache: &Cache,
+        client_order_id: ClientOrderId,
+        trader: TraderId,
+        client: ClientId,
+        account: AccountId,
+        exchanges: &[CtpExchange],
+    ) -> Result<Self> {
+        let order = cache.order(&client_order_id).context("Missing CTP Core order")?;
+        ensure!(
+            order.client_order_id() == client_order_id && order.trader_id() == trader
+                && order.account_id() == Some(account) && cache.client_id(&client_order_id) == Some(&client)
+                && order.status() == OrderStatus::Submitted && order.venue_order_id().is_none(),
+            "CTP recovered Core identity, route or state mismatch"
+        );
+        let events = order.events();
+        let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
+            bail!("Missing CTP Core initialization");
+        };
+        ensure!(init.client_order_id == client_order_id && init.trader_id == trader
+            && init.strategy_id == order.strategy_id() && init.instrument_id == order.instrument_id()
+            && init.order_side == order.order_side() && init.quantity == order.quantity()
+            && init.price == order.price() && init.order_type == order.order_type()
+            && init.time_in_force == order.time_in_force() && init.reduce_only == order.is_reduce_only(),
+            "CTP recovered Core attributes differ from initialization");
+        let position_id = cache.position_id(&client_order_id).copied();
+        ensure!(order.position_id().is_none_or(|id| Some(id) == position_id),
+            "CTP recovered Core position index mismatch");
+        let instrument = cache.instrument(&init.instrument_id).context("Missing CTP Core contract")?;
+        Self::from_initialization(init, position_id, exchanges, instrument)
+    }
+
+    fn from_initialization(
+        init: &OrderInitialized,
+        position_id: Option<PositionId>,
+        exchanges: &[CtpExchange],
+        instrument: &InstrumentAny,
+    ) -> Result<Self> {
         let InstrumentAny::FuturesContract(contract) = instrument else {
             bail!("CTP command requires a futures contract");
         };
         ensure!(
-            contract.id == command.instrument_id
+            contract.id == init.instrument_id
                 && contract.id.venue == Venue::from(CtpExchange::Shfe)
                 && exchanges.contains(&CtpExchange::Shfe),
             "CTP command is outside the supported SHFE route"
@@ -84,8 +130,7 @@ impl SubmitIntent {
                 && init.contingency_type.is_none() && init.order_list_id.is_none()
                 && init.linked_order_ids.is_none() && init.parent_order_id.is_none()
                 && init.exec_algorithm_id.is_none() && init.exec_algorithm_params.is_none()
-                && init.exec_spawn_id.is_none() && command.exec_algorithm_id.is_none()
-                && command.params.is_none(),
+                && init.exec_spawn_id.is_none(),
             "Unsupported CTP command attributes"
         );
         let offset = offset_from_tags(
@@ -115,11 +160,11 @@ impl SubmitIntent {
             "CTP offset conflicts with reduce_only"
         );
         let result = Self {
-            trader_id: trader,
-            strategy_id: command.strategy_id,
-            client_order_id: command.client_order_id,
-            instrument_id: command.instrument_id,
-            position_id: command.position_id,
+            trader_id: init.trader_id,
+            strategy_id: init.strategy_id,
+            client_order_id: init.client_order_id,
+            instrument_id: init.instrument_id,
+            position_id,
             side: init.order_side,
             offset,
             quantity,
@@ -129,14 +174,13 @@ impl SubmitIntent {
         Ok(result)
     }
 
-    // The persisted record must remain structurally valid without a live Cache.
-    // Current contract, strategy ownership, close availability and funds are
-    // separately verified at the future actual send boundary.
+    // Structural facts alone do not authorize an SDK call.
+    // Current strategy ownership, close availability and funds remain separate.
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.instrument_id.venue == Venue::from(CtpExchange::Shfe)
                 && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO,
-            "Invalid persisted CTP order intent"
+            "Invalid CTP order intent"
         );
         ensure!(
             match self.offset {
@@ -158,7 +202,7 @@ pub(super) mod tests {
     use nautilus_model::{events::OrderInitialized, types::Quantity};
     use rstest::rstest;
 
-    pub(super) fn contract() -> InstrumentAny {
+    pub(in crate::execution) fn contract() -> InstrumentAny {
         parse_future(CtpInstrument {
             instrument_id: "rb2701", exchange_id: "SHFE", product_id: "rb",
             product_class: "1", open_date: "20260102", expire_date: "20270115",
