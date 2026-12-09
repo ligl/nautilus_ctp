@@ -1836,16 +1836,18 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::startup_full_target_close(1, false, false)]
-    #[case::startup_partial_target_close(2, false, false)]
-    #[case::runtime_full_target_close(1, true, false)]
-    #[case::runtime_partial_target_close(2, true, false)]
-    #[case::ctp_startup_full_target_close(1, false, true)]
-    #[case::ctp_startup_partial_target_close(2, false, true)]
-    #[case::ctp_runtime_full_target_close(1, true, true)]
-    #[case::ctp_runtime_partial_target_close(2, true, true)]
+    #[case::startup_full_target_close(1, false, false, false)]
+    #[case::startup_partial_target_close(2, false, false, false)]
+    #[case::runtime_full_target_close(1, true, false, false)]
+    #[case::runtime_partial_target_close(2, true, false, false)]
+    #[case::ctp_startup_full_target_close(1, false, true, false)]
+    #[case::ctp_startup_partial_target_close(2, false, true, false)]
+    #[case::ctp_runtime_full_target_close(1, true, true, false)]
+    #[case::ctp_runtime_partial_target_close(2, true, true, false)]
+    #[case::overbook_logical_close(1, false, false, true)]
+    #[case::exact_logical_close_capacity(2, false, false, true)]
     fn core_virtual_positions_preserve_two_strategy_open_fills(
-        #[case] first_lots: u32, #[case] runtime: bool, #[case] actual_client: bool,
+        #[case] first_lots: u32, #[case] runtime: bool, #[case] actual_client: bool, #[case] reservation_check: bool,
     ) {
         use std::{cell::RefCell, rc::Rc};
         use nautilus_common::clock::{Clock, VirtualClock};
@@ -2148,6 +2150,49 @@ mod tests {
             let mut wrong = close_facts.clone();
             wrong.quantity = first_lots as i32 + 1;
             assert!(verify_close_target(&cache, &wrong, scope().account_id, scope().client_id).is_err());
+        }
+        if reservation_check {
+            // Two independent active close orders, one lot each, target A.
+            // The physical account can cover both, including B's lot, but
+            // B's logical quantity cannot authorize an extra close of A.
+            let mut store = store;
+            let mut other = close.clone();
+            other.client_order_id = ClientOrderId::from("CTP-CLOSE-4");
+            other.local.order_ref = "30".into();
+            let mut cmd = command();
+            cmd.client_order_id = other.client_order_id;
+            cmd.order_init.client_order_id = other.client_order_id;
+            cmd.order_init.order_side = OrderSide::Sell;
+            cmd.order_init.reduce_only = true;
+            cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
+            cmd.order_init.price = Some(Price::from("3101"));
+            cmd.position_id = Some(ids[0]);
+            store.prepare(other.clone(), &prepare(&cmd).unwrap()).unwrap();
+            let submitted = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+                cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+            let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
+                OrderEventAny::Submitted(submitted)]).unwrap();
+            cache.borrow_mut().add_order(order, Some(ids[0]), Some(scope().client_id), false).unwrap();
+            let (mut batch, fees) = open_batch();
+            batch.positions[0].short_frozen = 2;
+            for (identity, sys) in [(&close, "125"), (&other, "126")] {
+                let mut row = coverage(sys).orders.remove(0);
+                row.local = identity.local.clone();
+                row.side = Some(CtpOrderSide::Sell);
+                row.offset = Some(Offset::CloseToday);
+                row.price = Some(Decimal::from(3101));
+                batch.orders.push(row);
+            }
+            let result = virtual_recovery::build(batch, &cache.borrow(), scope().client_id,
+                scope().account_id, &fees, &store, &[CtpExchange::Shfe]);
+            if first_lots == 1 {
+                assert!(matches!(result, Err(err) if err.to_string().contains(
+                    "CTP aggregate close demand exceeds Core target")));
+            } else {
+                let recovery = result.unwrap();
+                assert!(recovery.verify_before_apply(&cache.borrow(), &store, &[CtpExchange::Shfe]).is_ok());
+            }
+            return;
         }
         let (mut batch, mut fees) = open_batch();
         let mut closing = coverage("125").orders.remove(0);

@@ -566,3 +566,9 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 用户本地报告 main@1d59b526e92e4864a036f30e680b9083ba106dec，证据目录 target/validation/execution-account.3W9rx0：verifier 及 CTP/OpenCTP 各 14 项，共 29/29 EXIT_0；按本基线验收脚本及 §15.47，含每 ABI 十三个 Native 子场景和严格编译 warning 门禁。未独立读取 environment.txt、完整日志及 SHA256SUMS；按用户报告记录，不把命令退出码作为独立领域 verdict 或生产可用声明。替代 737399c 作为当前完整通过的集中回归基线。受控订单生命周期切片的本轮回归门禁通过；自动 LiveNode 消费、真实发送、权威实时费用、close bucket、完整跨代恢复和资金准入仍未闭合。
 
 后续按 §15.31 转入 Batch 3 / E3.7 成交及库存，优先复审现有 recovery inventory journal、Core 虚拟仓位归属与实时 private fill 的共有领域契约，区分真实物理库存与策略仓位，明确平今/平昨、冻结及成交/撤单竞态，不从累计成交量或估算费用生成权威事实。自动 runtime 与实际发送门禁仍关闭，保持 Data、Core 与依赖不变；不重复执行已通过基线。
+
+### 16. Batch 3 / E3.7：成交与库存（2026-12-09）
+
+复核现有 reconciliation/inventory.rs 的 InventoryJournal、verify_close_reservations、position_reports、position_detail::verify，及 virtual_recovery::verify_core。已有查询切面可按明确今昨桶重放物理成交、检查活动平仓的原生数量和方向冻结；不能将 LongFrozen/ShortFrozen 直接当精确桶冻结或可交易额度。Core 策略仓位不等同于物理开仓明细归属。发现逻辑仓位检查原先只累计尚未应用的平仓成交，不包含活动平仓剩余委托。账户物理库存足够时，多个委托仍可能超占同一个策略仓位。
+
+本切片在既有完整归属同日恢复 proof 中按 PositionId 累计未应用的 native fills + 已验证活动委托 leaves，已经应用的 fills 不重复扣减，终态取消不再占用 leaves，全部成交不再占用 leaves。报告应用前和应用后均校验，复用 verify_close_target；不维护第二套订单/仓位状态，不推导新订单准入。扩展真实 Core 两策略仓位 fixture：A 持有 1 手、B 持有 1 手，两笔各 1 手平今委托都指定 A，物理库存与冻结充足但必须拒绝；A 持有 2 手的边界正例必须接受恢复报告。现有已成交与部分/完整策略平仓用例保留。未在当前环境编译运行；下一轮集中验证前继续审查实时 close、权威费用、取消竞态及跨日证据；不开放真实发送，不改变 Data/Core/依赖。

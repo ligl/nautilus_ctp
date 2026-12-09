@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    enums::OmsType,
+    enums::{OmsType, OrderStatus},
     events::{OrderEventAny, OrderFilled},
     identifiers::{AccountId, ClientId, ClientOrderId, PositionId, TradeId, Venue},
     orders::Order,
@@ -165,20 +165,34 @@ fn verify_core(cache: &Cache, physical: &ExecutionMassStatus, applied: bool) -> 
         if applied {
             ensure!(missing.is_zero() && observed.len() == rows.len(),
                 "CTP virtual recovery fills not fully applied");
-        } else if row.reduce_only && missing > Decimal::ZERO {
-            let mut intent = SubmitIntent::from_recovered_order(cache, id, order.trader_id(),
-                client, account, &[CtpExchange::Shfe])?;
-            intent.quantity = missing.to_i32().context("Invalid pending CTP close quantity")?;
-            verify_close_target(cache, &intent, account, client)?;
-            let pid = intent.position_id.context("Missing CTP close position")?;
-            let total = pending_close.entry(pid).or_default();
-            *total = total.checked_add(missing).context("CTP pending close overflow")?;
+        }
+        // The current Core position has already consumed recorded fills.
+        // Missing native fills and still-working leaves both claim its
+        // remaining quantity; terminal cancellation releases only leaves.
+        if row.reduce_only {
+            let leaves = match row.order_status {
+                OrderStatus::Accepted | OrderStatus::PartiallyFilled =>
+                    row.quantity.as_decimal() - row.filled_qty.as_decimal(),
+                OrderStatus::Filled | OrderStatus::Canceled => Decimal::ZERO,
+                _ => anyhow::bail!("Unsupported CTP close reservation status"),
+            };
+            ensure!(leaves >= Decimal::ZERO, "Negative CTP close leaves");
+            let required = missing.checked_add(leaves).context("CTP close demand overflow")?;
+            if required > Decimal::ZERO {
+                let mut intent = SubmitIntent::from_recovered_order(cache, id, order.trader_id(),
+                    client, account, &[CtpExchange::Shfe])?;
+                intent.quantity = required.to_i32().context("Invalid pending CTP close quantity")?;
+                verify_close_target(cache, &intent, account, client)?;
+                let pid = intent.position_id.context("Missing CTP close position")?;
+                let total = pending_close.entry(pid).or_default();
+                *total = total.checked_add(required).context("CTP pending close overflow")?;
+            }
         }
     }
     for (pid, qty) in pending_close {
         let position = cache.position(&pid).context("Missing pending close target")?;
         ensure!(qty <= position.quantity.as_decimal(),
-            "Multiple CTP missing closes exceed Core target");
+            "CTP aggregate close demand exceeds Core target");
     }
     // This intentionally bounded candidate requires a complete account-day
     // order set, not merely coverage of a convenient subset of active orders.
