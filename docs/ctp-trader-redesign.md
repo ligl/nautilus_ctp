@@ -364,3 +364,31 @@ D. 最小增量投影：只有 B/C 无法满足已明确的查询时延/频率�
 优先下一阶段研究标准 Reconciliation 报告的实际兼容性与启动/运行期收敛，验证显式 Offset 基础路径不依赖库存账本；另外在 R1 测试中纳入两个逻辑 Position 共享实际库存、同一 Position 并发 reduce-only、明确桶不足由柜台拒绝、部分成交和撤单、未知提交、跨日显式平仓，以及柜台/SDK 真实拒绝语义。若未来自动分配明确要求低延迟实时信息，再用实际查询成本/策略需求决定是否采用 B/C/D。此处未批准默认平仓优先级或自动拆单。
 
 上游源码：[Position](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/position.rs#L105-L142)、[Cache](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L5825-L5859)、[RiskEngine 单笔 reduce-only](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L584-L631)。本轮为需求反推、静态源码及历史证据审查；未执行新柜台/编译测试。显式桶不足的实际柜台拒绝、Core 并发逻辑平仓边界需验证，不宣称生产已经满足。
+
+
+## 17. R0 研究续记：实时可平量与自动平仓（2026-12-10）
+
+用户明确确认：**自动平仓与实时可用量是需要的功能。** 本节修正第16节中将两项视为可选需求的表述；仍保留第16节“先证明必要性、不得预设完整账本”的原则。基础显式 Offset 可由柜台最终校验，但完整目标还需要低延迟、可消费的原生可平量。自动平仓仅指关闭指定逻辑 Position/数量时选择合法 offset，不等于自动开仓、反手、锁仓或费用优化。
+
+### 17.1 商业软件操作证据
+
+WH6 按品种配置平今/平昨优先，普通平仓可跨桶分配；博易大师区分持仓数量、冻结、可用数量，三键下单显示可平今昨总量，指定持仓行带入对应可用量；快期专业版支持平今平昨、自动开平、条件触发时实时刷新数量。公开手册证明功能语义，不证明商业软件内部算法、查询频率或状态结构。参考：[WH6](https://www.wenhua.com.cn/new_guide/Wh6/sanjianxiadan.html)、[博易持仓栏](https://www.pobo.net.cn/helponline7/byds/help_14-1.html)、[博易三键](https://www.pobo.net.cn/helponline7/byds/help_10-2.html)、[快期自动开平](https://publish2.shinnytech.com/doc/qpro/latest/autotrade/auto_open.html)、[快期条件单](https://publish2.shinnytech.com/doc/qpro/latest/autotrade/how-conditional-insert-order.html)。不照搬商业软件自动撤原单、反手、锁仓和费率优先等额外政策。
+
+### 17.2 开源实际实现（固定源码）
+
+- vn.py commit c6e231caf32b7fc97e6459817fff66458cf7e7c4：[PositionHolding / OffsetConverter](https://github.com/vnpy/vnpy/blob/c6e231caf32b7fc97e6459817fff66458cf7e7c4/vnpy/trader/converter.py#L27-L225)。持仓快照覆盖 long/short today/yesterday；真实 trade 增量改变数量；active_orders 按 offset、direction、volume-traded 重算冻结；update_order_request 在原生回报前登记请求；SHFE/INE 普通平仓按今优先拆分。冻结截断与其他市场普通 Close 扣减算法是该实现选择，不能视作全部市场规则。vnpy_ctp commit 1be9bfb5292208e5c258cc769c90be4abe83f9a9：[定时轮询](https://github.com/vnpy/vnpy_ctp/blob/1be9bfb5292208e5c258cc769c90be4abe83f9a9/vnpy_ctp/gateway/ctp_gateway.py#L235-L253)、[持仓解析](https://github.com/vnpy/vnpy_ctp/blob/1be9bfb5292208e5c258cc769c90be4abe83f9a9/vnpy_ctp/gateway/ctp_gateway.py#L552-L610)。轮流查询账户、持仓，配合实时事件；SHFE/INE 昨仓使用对应 Position，不直接用 YdPosition 数值。不能照搬其快照覆盖/空回报处理，必须验证与交易增量重叠。
+- WonderTrader commit 08b230dd05facf6d650d949bfe51054115a2ecb1：[onRspPosition](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/TraderAdapter.cpp#L1537-L1581)、[onPushOrder](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/TraderAdapter.cpp#L1950-L2068)、[onPushTrade](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/TraderAdapter.cpp#L2134-L2230)。四个持仓量和四个 available 量；快照初始化，首次委托回报占用，撤单返还未成交余量，真实成交更新持仓；开仓增加可用量，已有平仓冻结的成交不重复扣可用量。普通 Close 实现中先昨后今，与 vn.py 非 SHFE/INE 普通 Close 不同；必须以真实市场规则为准。不要照搬 available 与 frozen 的双重可变计数或截断掩盖差异。
+- TqSdk commit 4ca1760a9d5908d4ff4e55606ed98ad27be829a1：[TargetPosTask::_get_order](https://github.com/shinnytech/tqsdk-python/blob/4ca1760a9d5908d4ff4e55606ed98ad27be829a1/tqsdk/lib/target_pos_task.py#L349-L405)。消费持续更新的 pos_long/short_today/his，按未结束订单的 direction/offset/volume_left 计算可用量，非分桶市场计 pending_frozen，offset_priority 由上层定义。证明消费端可以按需计算冻结/分配，不需要再持有完整库存副本。未审到其交易中继/柜台源端内部状态维护，不能把 SDK 数据引用更新误当作柜台原生推送 position。
+- 共性：需要持续更新的物理持仓事实 + 活动/未决平仓订单数量 + 分配规则。不是第二个策略 Position、PnL 或 Reconciliation。vn.py 和 WonderTrader 明确存在成交驱动数量投影；TqSdk 从已更新的持仓数据按需扣未成交委托。不同实现之间没有一致的普通 Close 扣桶规则。
+
+### 17.3 对本项目的最小候选设计
+
+实时量需求使“每次平仓前查询/仅依赖柜台拒绝”不适合作为完整功能的默认路径（首期显式报单实验仍可不依赖账本）。CTP OnRtnTrade 是真实成交增量而非更新后持仓快照，查询又有流控。优先候选为 account-scoped native position quantity projection：每个 instrument 的 long/short today/yesterday 四个非负整数数量，必要交易日和有效性元数据；初始化使用真实 position query，后续真实原生成交增减，按需要查询校准，交易日变化重新取得权威快照；无需持久化第二份策略仓位或历史流水。物理数量不依赖手续费是否可发布给 Core，不能因此改变手续费政策。初期聚焦 SHFE/INE 普通投机单腿；其他市场若不能显式选择今昨，只需按相应市场的真实规则支持普通 Close，可平总量与今昨展示分开验证。
+
+优先从 Core Cache 已存在的活动/在途 Order、原生 Offset、PositionId、成交事实导出冻结，只补充尚未由 Core 反映、外部活动、原生已成交未发布等必要差异。不得同时把柜台冻结与同批活动单重复扣除。按需计算 available，而不是保存可平量、冻结量、总量三套独立可变状态。原生投影应有单一更新所有者；查询及下单规划读取同一执行事实，不能跨线程不安全访问 Cache。对外只读可用量视图/标准 CustomData 候选，历史 close-availability.md 已证明消费通道可行；具体 API 待定。
+
+需要证明冻结与成交错序不会重复/遗漏扣量。对于显式桶的单笔订单，若基准库存已计入该单 F 手真实成交、请求数量 Q，且仍活动或结果未知，则其占用候选为 Q-F（包含尚未交付的真实成交）。若已确证终态撤销，累计实际成交 C 大于 F，则只保留 C-F 等待缺失成交，不能马上将全部未在本地处理的余量释放。上述仅为同一库存基准下的守恒推导，需验证基准覆盖、身份、终态累计数量、Core/原生错序，不能直接用作未经测试的生产算法。查询覆盖时间不明确时，不能盲目覆盖当前数量后再次累加同一成交；局部不可信则标记受影响桶 unknown 并用原生查询与标准 reconciliation 恢复；不要重新引入全账户 ObservationCut/AdmissionCut。柜台仍是最终权威。
+
+自动分配沿用第13节：明确优先级，单桶单 Order，跨桶两笔标准 Order（同 PositionId，可用 OrderList），不隐藏拆单、不新增 OMS、不自动开仓、不自动撤销他单。尚未确认默认平仓优先级、自动拆单失败重试及配置范围；仅确定需求和候选实现。
+
+下一步：从已有真实回报与 fixtures 提炼最小今昨仓数量投影/冻结推导验收矩阵，先验证 (1) 是否能仅靠 Core 活动/在途订单计算冻结，(2) 原生成交/查询覆盖重叠和缺失，(3) 外部委托与手续费延迟差异，(4) 同一逻辑 Position 并发平仓约束；再确定最小额外字段，避免独立通用 OMS。随后继续标准 reconciliation。没有新运行测试、未修改生产代码及手续费政策。商业软件内部实现与 TqSdk 中继未核实，不将其作为源码证据。
