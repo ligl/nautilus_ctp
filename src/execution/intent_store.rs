@@ -954,6 +954,191 @@ mod tests {
     }
 
     #[test]
+    fn core_virtual_positions_preserve_two_strategy_open_fills() {
+        use std::{cell::RefCell, rc::Rc};
+        use nautilus_common::clock::{Clock, VirtualClock};
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
+        use nautilus_model::{
+            accounts::{AccountAny, MarginAccount},
+            enums::{AccountType, OmsType, OrderStatus, PositionSide},
+            events::{AccountState, OrderEventAny, OrderSubmitted},
+            identifiers::{StrategyId, TradeId, Venue},
+            orders::{Order, OrderAny},
+            reports::ExecutionMassStatus,
+            types::{AccountBalance, Currency, Money, Quantity},
+        };
+        use rust_decimal::Decimal;
+        use crate::{
+            common::enums::CtpExchange,
+            config::CtpSettledTradeFee,
+            ctp_api::{CtpOrderSide, CtpPositionSide, Offset, OrderState, PositionBucket,
+                PositionDetailSnapshot, PositionSnapshot, TradeSnapshot},
+        };
+        use super::super::reconciliation::build_recovered_mass_status;
+
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        let (second, mut second_facts) = second_identity();
+        second_facts.strategy_id = StrategyId::from("OTHER-002");
+        store.prepare(first.clone(), &facts()).unwrap();
+        store.prepare(second.clone(), &second_facts).unwrap();
+        drop(store);
+        let store = IntentStore::open(&path, scope()).unwrap();
+
+        let mut cache = cache_with_orders(scope().client_id, scope().account_id, &[first.client_order_id]);
+        let mut cmd = command();
+        cmd.client_order_id = second.client_order_id;
+        cmd.order_init.client_order_id = second.client_order_id;
+        cmd.strategy_id = second_facts.strategy_id;
+        cmd.order_init.strategy_id = second_facts.strategy_id;
+        let submitted = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+            cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+        let order = OrderAny::from_events(vec![
+            OrderEventAny::Initialized(cmd.order_init), OrderEventAny::Submitted(submitted)]).unwrap();
+        cache.add_order(order, None, Some(scope().client_id), false).unwrap();
+        let currency = Currency::CNY();
+        let balance = Money::from_decimal_exact(Decimal::from(100000), currency).unwrap();
+        let account = AccountState::new(scope().account_id, AccountType::Margin,
+            vec![AccountBalance::new(balance, Money::zero(currency), balance)], vec![], true,
+            UUID4::new(), UnixNanos::default(), UnixNanos::default(), Some(currency));
+        cache.add_account(AccountAny::Margin(MarginAccount::new(account, false))).unwrap();
+        cache.build_index();
+
+        let instrument = facts().instrument_id;
+        let mut batch = coverage("124");
+        batch.orders[0].local = second.local.clone();
+        batch.orders.extend(coverage("123").orders);
+        let mut fees = Vec::new();
+        for (row, trade) in batch.orders.iter_mut().zip(["74", "73"]) {
+            row.state = Some(OrderState::Filled);
+            row.order_status = b'0' as i8;
+            row.traded = 1;
+            row.remaining = 0;
+            batch.trades.push(TradeSnapshot {
+                exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+                system_id: row.system_id.clone(), trade_id: trade.into(),
+                order_ref: row.local.order_ref.clone(), side: Some(CtpOrderSide::Buy),
+                offset: Some(Offset::Open), speculative: true, quantity: 1,
+                price: Some(Decimal::from(3100)), date: "20261201".into(),
+                time: "09:00:01".into(), trading_day: "20261201".into(),
+            });
+            batch.position_details.push(PositionDetailSnapshot {
+                exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+                side: Some(CtpOrderSide::Buy), speculative: true, trade_type: b'0' as i8,
+                spec_posi_type: b'#' as i8, combination: String::new(), trade_id: trade.into(),
+                open_date: "20261201".into(), trading_day: "20261201".into(),
+                remaining: 1, closed: 0, open_price: Some(Decimal::from(3100)),
+            });
+            fees.push(CtpSettledTradeFee {
+                instrument_id: instrument, trading_day: "20261201".into(), trade_id: trade.into(),
+                order_system_id: row.system_id.clone(), quantity: 1, price: Decimal::from(3100),
+                commission_cny: Decimal::new(318, 2),
+            });
+        }
+        batch.positions.push(PositionSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            side: Some(CtpPositionSide::Long), bucket: Some(PositionBucket::Today),
+            speculative: true, quantity: 2, today: 2, long_frozen: 0, short_frozen: 0,
+            trading_day: "20261201".into(),
+        });
+
+        // First validate the real adapter report builder, including all native
+        // order/trade, fee, inventory and position-detail invariants.
+        let native = build_recovered_mass_status(batch, &cache, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &fees, None, &store, &[CtpExchange::Shfe]).unwrap();
+        let positions = native.position_reports();
+        assert_eq!(positions[&instrument].len(), 1);
+        let aggregate = &positions[&instrument][0];
+        assert_eq!(aggregate.signed_decimal_qty, Decimal::from(2));
+        let aggregate_id = aggregate.venue_position_id.unwrap();
+
+        // Experimental projection only: these are fully attributed opening
+        // fills, with no existing Core position assignment. CTP does not
+        // supply a strategy-level position ID. Do not pass the account-side
+        // aggregate as a hedge position report. Keep it as an independent
+        // oracle, not as permission for synthetic Core orders.
+        let mut projected = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), native.ts_init, None);
+        let mut orders: Vec<_> = native.order_reports().into_values().collect();
+        let mut fills: Vec<_> = native.fill_reports().into_values().flatten().collect();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(fills.len(), 2);
+        for row in &mut orders {
+            assert!(row.client_order_id.is_some());
+            assert_eq!(row.venue_position_id, Some(aggregate_id));
+            row.venue_position_id = None;
+        }
+        for fill in &mut fills {
+            assert!(fill.client_order_id.is_some());
+            assert_eq!(fill.venue_position_id, Some(aggregate_id));
+            fill.venue_position_id = None;
+        }
+        projected.add_order_reports(orders);
+        projected.add_fill_reports(fills);
+
+        let cache = Rc::new(RefCell::new(cache));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        let client = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        let submitted_ids = client.submitted_order_ids();
+        engine.borrow_mut().register_client(Box::new(client)).unwrap();
+        let config = ExecutionManagerConfig {
+            trader_id: scope().trader_id, generate_missing_orders: false,
+            filter_unclaimed_external: true, ..Default::default()
+        };
+        let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
+        let result = manager.reconcile_execution_mass_status(&projected, &engine);
+        assert!(result.external_orders.is_empty());
+        assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 2);
+
+        let verify = || {
+            let cache = cache.borrow();
+            let mut ids = Vec::new();
+            for (identity, strategy, trade) in [(&first, facts().strategy_id, "73"),
+                (&second, second_facts.strategy_id, "74")] {
+                let order = cache.order(&identity.client_order_id).unwrap();
+                let trade_id = TradeId::new_checked(format!("{instrument}:20261201:{trade}")).unwrap();
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert_eq!(order.strategy_id(), strategy);
+                assert_eq!(order.filled_qty(), Quantity::from(1));
+                assert_eq!(order.trade_ids(), vec![&trade_id]);
+                let id = *cache.position_id(&identity.client_order_id).unwrap();
+                assert_ne!(id, aggregate_id);
+                let position = cache.position(&id).unwrap();
+                assert_eq!(position.strategy_id, strategy);
+                assert_eq!(position.account_id, scope().account_id);
+                assert_eq!(position.opening_order_id, identity.client_order_id);
+                assert_eq!(position.quantity, Quantity::from(1));
+                assert_eq!(position.side, PositionSide::Long);
+                assert_eq!(position.events.len(), 1);
+                assert_eq!(position.events[0].trade_id, trade_id);
+                assert_eq!(position.events[0].commission,
+                    Some(Money::from_decimal_exact(Decimal::new(318, 2), currency).unwrap()));
+                ids.push(id);
+            }
+            assert_ne!(ids[0], ids[1]);
+            let open = cache.positions_open_refs(None, Some(&instrument), None,
+                Some(&scope().account_id), None);
+            assert_eq!(open.len(), 2);
+            assert_eq!(open.iter().map(|p| p.signed_decimal_qty()).sum::<Decimal>(),
+                aggregate.signed_decimal_qty);
+            ids
+        };
+        let ids = verify();
+        let mut fresh = ExecutionManager::new(clock, cache.clone(), config).unwrap();
+        let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
+        assert!(replay.events.is_empty());
+        assert!(replay.external_orders.is_empty());
+        assert_eq!(verify(), ids);
+        assert!(submitted_ids.borrow().is_empty());
+    }
+
+    #[test]
     fn invalid_native_identity_never_creates_intent() {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("account");
