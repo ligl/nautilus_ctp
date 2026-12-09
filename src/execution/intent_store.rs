@@ -30,6 +30,47 @@ const PENDING: &str = "intent.pending";
 const BINDING_PENDING: &str = "binding.pending";
 const HISTORY_PENDING: &str = "history.pending";
 const HISTORY_VERSION: u32 = 1;
+const FEE_PENDING: &str = "fee.pending";
+const FEE_VERSION: u32 = 1;
+
+type FeeKey = (InstrumentId, String, String);
+
+fn fee_key(fee: &crate::config::CtpSettledTradeFee) -> FeeKey {
+    (fee.instrument_id, fee.trading_day.clone(), fee.trade_id.clone())
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeeRecord {
+    version: u32,
+    scope: AccountScope,
+    source: String,
+    fee: crate::config::CtpSettledTradeFee,
+}
+
+impl FeeRecord {
+    fn filename(&self) -> Result<String> {
+        use nautilus_model::{identifiers::{TradeId, Venue}, types::{Currency, Money}};
+        use rust_decimal::Decimal;
+        let fee = &self.fee;
+        let _ = history_filename(&fee.trading_day)?;
+        ensure!(self.version == FEE_VERSION && !self.source.trim().is_empty()
+            && self.source.len() <= 256 && !self.source.chars().any(char::is_control)
+            && fee.instrument_id.venue == Venue::from("SHFE")
+            && fee.quantity > 0 && fee.quantity <= i32::MAX as u32 && fee.price > Decimal::ZERO
+            && fee.commission_cny >= Decimal::ZERO
+            && !fee.trade_id.is_empty()
+            && fee.trade_id.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
+            "Invalid CTP settled fee evidence");
+        let _ = order_id(fee.instrument_id, &fee.trading_day, &fee.order_system_id)?;
+        let id = TradeId::new_checked(format!("{}:{}:{}", fee.instrument_id, fee.trading_day, fee.trade_id))?;
+        let _ = Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?;
+        // Encode the exact native identity, never put untrusted symbols or
+        // IDs directly into filesystem paths.
+        let encoded: String = id.as_str().bytes().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("fee.{encoded}.json"))
+    }
+}
 
 /// Namespace is explicitly assigned by deployment; an endpoint or SDK family
 /// alone cannot establish whether two connections refer to the same account.
@@ -234,6 +275,7 @@ pub(super) struct IntentStore {
     native_keys: HashMap<NativeKey, ClientOrderId>,
     bindings: HashMap<ClientOrderId, BindingRecord>,
     venue_keys: HashMap<VenueOrderId, ClientOrderId>,
+    fees: HashMap<FeeKey, FeeRecord>,
     poisoned: bool,
 }
 
@@ -293,6 +335,7 @@ impl IntentStore {
         ensure!(!exists(&directory.join(PENDING))?, "Interrupted CTP intent write requires recovery");
         ensure!(!exists(&directory.join(BINDING_PENDING))?, "Interrupted CTP identity binding requires recovery");
         ensure!(!exists(&directory.join(HISTORY_PENDING))?, "Interrupted CTP settled history write requires recovery");
+        ensure!(!exists(&directory.join(FEE_PENDING))?, "Interrupted CTP settled fee write requires recovery");
         let mut store = Self::empty(directory, scope, lock);
         let mut binding_paths = Vec::new();
         let mut has_history = false;
@@ -317,6 +360,12 @@ impl IntentStore {
                 store.identities.insert(record.intent.client_order_id, record.intent);
             } else if filename.starts_with("binding.") && filename.ends_with(".json") {
                 binding_paths.push(path);
+            } else if filename.starts_with("fee.") && filename.ends_with(".json") {
+                let record: FeeRecord = serde_json::from_slice(&fs::read(&path)?)?;
+                ensure!(record.scope == store.scope && record.filename()? == filename,
+                    "CTP settled fee schema, scope or filename mismatch");
+                ensure!(store.fees.insert(fee_key(&record.fee), record).is_none(),
+                    "Duplicate committed CTP settled fee");
             } else if let Some(day) = filename.strip_prefix("history.").and_then(|name| name.strip_suffix(".json")) {
                 // Validate naming and private-file requirements at open.
                 // Read only the exact day requested by the native login.
@@ -328,6 +377,9 @@ impl IntentStore {
         }
         ensure!(!has_history || !store.identities.is_empty(),
             "CTP settled archive without retained identities requires recovery");
+        ensure!(store.fees.values().all(|record| store.identities.values()
+            .any(|identity| identity.trading_day == record.fee.trading_day)),
+            "CTP settled fee without retained trading day identities requires recovery");
         for path in binding_paths {
             let record: BindingRecord = serde_json::from_slice(&fs::read(&path)?)?;
             let client = record.intent.client_order_id;
@@ -347,7 +399,7 @@ impl IntentStore {
     fn empty(directory: &Path, scope: AccountScope, lock: File) -> Self {
         Self { directory: directory.to_owned(), scope, _lock: lock,
             identities: HashMap::new(), native_keys: HashMap::new(),
-            bindings: HashMap::new(), venue_keys: HashMap::new(), poisoned: false }
+            bindings: HashMap::new(), venue_keys: HashMap::new(), fees: HashMap::new(), poisoned: false }
     }
 
     fn new_key(&self, identity: &NativeOrderIdentity) -> Result<NativeKey> {
@@ -800,6 +852,60 @@ impl IntentStore {
                 "CTP settled archive fill ownership mismatch");
         }
         Ok(())
+    }
+
+    /// Import an externally verified fee, not a rate-derived estimate.
+    /// The source reference is provenance, not authentication of a broker.
+    /// Consumption independently matches the complete native trade.
+    pub(super) fn import_settled_fee(&mut self, fee: &crate::config::CtpSettledTradeFee,
+        source: &str, configured: &[crate::config::CtpSettledTradeFee],
+    ) -> Result<()> {
+        self.ensure_healthy()?;
+        ensure!(self.identities.values().any(|identity| identity.trading_day == fee.trading_day),
+            "CTP settled fee has no retained trading day identity");
+        let record = FeeRecord { version: FEE_VERSION, scope: self.scope.clone(),
+            source: source.to_owned(), fee: fee.clone() };
+        let filename = record.filename()?;
+        let key = fee_key(fee);
+        let mut matching = configured.iter().filter(|row| fee_key(row) == key);
+        if let Some(row) = matching.next() {
+            ensure!(row == fee && matching.next().is_none(), "CTP configured settled fee conflicts with import");
+        }
+        if let Some(previous) = self.fees.get(&key) {
+            ensure!(previous.fee == *fee, "CTP immutable settled fee differs");
+            return Ok(());
+        }
+        let pending = self.directory.join(FEE_PENDING);
+        let committed = self.directory.join(filename);
+        self.poisoned = true;
+        sync_document(&pending, &record)?;
+        let written: FeeRecord = serde_json::from_slice(&fs::read(&pending)?)?;
+        ensure!(written == record, "CTP settled fee serialization changed verified evidence");
+        fs::hard_link(&pending, &committed)?;
+        fs::remove_file(&pending)?;
+        File::open(&self.directory)?.sync_all()?;
+        self.fees.insert(key, record);
+        self.poisoned = false;
+        Ok(())
+    }
+
+    /// Use exact-day fee evidence, preserving compatibility with legacy
+    /// configured rows. Equal cross-source duplicates collapse; conflicting
+    /// rows fail closed, never choose the most recent value.
+    pub(super) fn settled_fees(&self, day: &str, configured: &[crate::config::CtpSettledTradeFee])
+        -> Result<Vec<crate::config::CtpSettledTradeFee>> {
+        self.ensure_healthy()?;
+        let _ = history_filename(day)?;
+        let mut rows = HashMap::new();
+        for fee in configured.iter().filter(|fee| fee.trading_day == day) {
+            ensure!(rows.insert(fee_key(fee), fee).is_none(), "Duplicate configured CTP settled fee");
+        }
+        for (key, record) in self.fees.iter().filter(|(_, record)| record.fee.trading_day == day) {
+            if let Some(previous) = rows.insert(key.clone(), &record.fee) {
+                ensure!(*previous == record.fee, "CTP configured and committed settled fees conflict");
+            }
+        }
+        Ok(rows.into_values().cloned().collect())
     }
 
     /// Explicitly supplied settled evidence. The caller is responsible for

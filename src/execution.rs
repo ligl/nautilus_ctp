@@ -104,6 +104,25 @@ impl CtpExecutionClientConfig {
         }
     }
 
+    /// Import externally verified per-trade commission into the account's
+    /// owner-private store while the live owner is stopped. The source is
+    /// an operator supplied provenance reference; no fee is estimated here.
+    pub fn import_settled_trade_fee(&self, trader_id: TraderId, client_id: ClientId,
+        fee: &crate::config::CtpSettledTradeFee, source: &str,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let scope = intent_scope(self, trader_id, client_id)?;
+            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
+            IntentStore::open(directory, scope)?.import_settled_fee(fee, source, &self.settled_trade_fees)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (trader_id, client_id, fee, source);
+            bail!("CTP settled fee import is supported only on Unix")
+        }
+    }
+
     /// Explicit offline initialization, never invoked implicitly by connect.
     /// The operator must establish deployment/account identity before calling.
     pub fn initialize_intent_store(&self, trader_id: TraderId, client_id: ClientId) -> Result<()> {
@@ -394,8 +413,9 @@ impl CtpExecutionClient {
         let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
         let stored = owner.load_settled_history(&coverage.login_trading_day)?;
         let history = select_settled_history(stored.as_ref(), self.config.settled_execution_history.as_ref())?;
+        let fees = owner.settled_fees(&coverage.login_trading_day, &self.config.settled_trade_fees)?;
         let proof = reconciliation::virtual_recovery::build_with_history(coverage, &cache, self.client_id, self.config.account_id,
-            &self.config.settled_trade_fees, owner, &self.config.exchanges, history)?;
+            &fees, owner, &self.config.exchanges, history)?;
         proof.verify_applied(&cache)?;
         *self.pending_recovery.get_mut() = Some((epoch, proof));
         Ok(())
@@ -483,8 +503,9 @@ impl CtpExecutionClient {
                 }
             }
             let projection = owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?;
+            let fees = owner.settled_fees(&row.order().trading_day, &self.config.settled_trade_fees)?;
             let projection = owner.project_private_trades(batch, row, received, &cache,
-                &self.config.settled_trade_fees, projection)?;
+                &fees, projection)?;
             if matches!(&projection, OrderProjection::Event(OrderEventAny::Accepted(_) | OrderEventAny::Canceled(_)))
                 || (matches!(&projection, OrderProjection::Unchanged) && !row.order().system_id.is_empty())
             {
@@ -993,9 +1014,10 @@ impl ExecutionClient for CtpExecutionClient {
             let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
             let stored = owner.load_settled_history(&coverage.login_trading_day)?;
             let history = select_settled_history(stored.as_ref(), self.config.settled_execution_history.as_ref())?;
+            let fees = owner.settled_fees(&coverage.login_trading_day, &self.config.settled_trade_fees)?;
             let proof = reconciliation::virtual_recovery::build_with_history(
                 coverage, &cache, self.client_id, self.account_id(),
-                &self.config.settled_trade_fees, owner, &self.config.exchanges, history,
+                &fees, owner, &self.config.exchanges, history,
             )?;
             ensure!(self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
                 "CTP Trader session or evidence changed before identity reconciliation");

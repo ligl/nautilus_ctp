@@ -707,3 +707,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.29 历史归档及混仓终态累计回归通过（2026-12-09）
 
 用户报告 git pull 10a8e0c→fb79b76 后执行 run-execution-account-validation.sh，证据目录 target/validation/execution-account.AM4nAk，全部29/29 EXIT_0，双 ABI unit、native commands、build、各11 Trader 集成命令及 verifier 均通过，无 WARNINGS/DEFERRED。登记 fb79b76 为最近集中通过基线，覆盖 §16.25–16.28：显式 settled history import、同账户 owner 下不可变持久化与反序列化验证、三业务日累计归档及实际只读 host 按登录日加载、缺身份/中断/冲突保护、混仓终态日期桶守恒正反例。依据用户终端输出登记，未独立核对全部日志、environment.txt 和 SHA256SUMS。受控查询通道与外部确认归档不是实际柜台自动日终最终性；普通 Close 的实时回报/活动委托及冻结解释、动态权威费用、未知费用首次发布策略与生产事件消费/执行调用链仍未闭合。保持 §16.22 的原始范围、严格警告门禁和真实交易关闭，不因29/29而宣称 Batch 3 完成。
+
+### 16.30 动态权威逐笔费用证据持久化候选（2026-12-09）
+
+在现有 account owner 私有目录中新增逐笔 fee record（独立版本、scope、外部来源引用、原 CtpSettledTradeFee），不改变 V3 identity schema、不引入手续费估算或第二账本。以原 instrument:TradingDay:TradeID 无损编码文件名，复用 create_new/fsync/readback/hard_link/dir sync 与 owner poison；同成交相同金额与经济字段幂等，冲突或中断保留证据并拒绝，不覆盖历史，不自动纠正已发布 fill。显式 offline config.import_settled_trade_fee 要求同一账户 owner 停止，外部来源引用并非 broker 身份认证；消费仍独立验证原 trade 全部经济字段。owned host 查询/受控 refresh/私有消费按实际业务日合并 legacy config 与 committed rows，跨来源相同折叠、不同拒绝。无 owner 的 legacy path 不变。当前仅是结构/持久化候选，尚需实际 Native Worker AwaitingFees→外部证据输入→同批次首次真实 fill→ACK→fresh query 测试，以及历史/全查询费用冲突复审。未编译运行、不开放交易、不改变 unknown fee 首发策略。

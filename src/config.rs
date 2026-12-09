@@ -150,7 +150,8 @@ pub struct CtpSettledExecutionHistory {
 }
 
 /// Authoritative per-trade CNY commission from the account's settlement evidence.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CtpSettledTradeFee {
     pub instrument_id: InstrumentId,
     pub trading_day: String,
