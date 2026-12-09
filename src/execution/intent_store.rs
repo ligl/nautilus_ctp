@@ -2207,6 +2207,10 @@ mod tests {
             } else {
                 let recovery = result.unwrap();
                 assert!(recovery.verify_before_apply(&cache.borrow(), &store, &[CtpExchange::Shfe]).is_ok());
+                assert_eq!(recovery.observed_close_capacity(instrument, CtpPositionSide::Long,
+                    PositionBucket::Today).unwrap(), 1);
+                assert_eq!(recovery.observed_close_capacity(instrument, CtpPositionSide::Long,
+                    PositionBucket::Yesterday).unwrap(), 0);
             }
             return;
         }

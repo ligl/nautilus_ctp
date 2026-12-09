@@ -56,6 +56,16 @@ impl<K: Copy + Eq + Hash> InventoryJournal<K> {
 /// the raw freeze. Require enough aggregate directional freeze across
 /// the observed side's rows, and enough inventory in each explicit bucket.
 pub(super) fn verify_close_reservations(coverage: &ExecutionCoverage, inventory: &Inventory) -> Result<()> {
+    close_reservations(coverage, inventory).map(|_| ())
+}
+
+struct CloseReservations {
+    closing: Inventory,
+    frozen: HashMap<PositionKey, i64>,
+    totals: HashMap<PositionKey, i64>,
+}
+
+fn close_reservations(coverage: &ExecutionCoverage, inventory: &Inventory) -> Result<CloseReservations> {
     let mut closing = Inventory::new();
     let mut frozen = HashMap::<PositionKey, i64>::new();
     for row in coverage.positions.iter().filter(|row| row.has_exposure()) {
@@ -88,17 +98,50 @@ pub(super) fn verify_close_reservations(coverage: &ExecutionCoverage, inventory:
         *qty = qty.checked_add(i64::from(row.remaining)).context("CTP close reservation overflow")?;
     }
     let mut totals = HashMap::<PositionKey, i64>::new();
-    for ((position, bucket), qty) in closing {
+    for (&(position, bucket), &qty) in &closing {
         ensure!(qty <= inventory.get(&(position, bucket)).copied().unwrap_or_default(),
             "CTP active close exceeds its date bucket inventory");
         let total = totals.entry(position).or_default();
         *total = total.checked_add(qty).context("CTP close reservation overflow")?;
     }
-    for (position, qty) in totals {
+    for (&position, &qty) in &totals {
         ensure!(qty <= frozen.get(&position).copied().unwrap_or_default(),
             "CTP active close exceeds reported directional freeze");
     }
-    Ok(())
+    Ok(CloseReservations { closing, frozen, totals })
+}
+
+/// Query-cut candidate, NOT a send authorization. Call only after the
+/// complete native history, position rows and details were independently
+/// matched by build_mass_status_inner. The snapshot must remain current.
+/// Even matching freezes cannot prove absence of undelivered remote
+/// activity or local unreflected commands. Those belong to admission.
+pub(super) fn observed_close_capacity(
+    coverage: &ExecutionCoverage, inventory: &Inventory, position: PositionKey, bucket: PositionBucket,
+) -> Result<i64> {
+    coverage.ensure_current()?;
+    let reservations = close_reservations(coverage, inventory)?;
+    // Opening orders can contribute to native freeze fields. Do not infer
+    // their attribution (even with an apparently matching aggregate).
+    for row in &coverage.orders {
+        if matches!(row.state, Some(OrderState::Resting | OrderState::Partial))
+            && row.offset == Some(Offset::Open)
+            && instrument_id(&row.instrument, &row.exchange)? == position.0
+        {
+            anyhow::bail!("CTP close capacity has ambiguous opening freezes");
+        }
+    }
+    // A greater directional freeze is permitted in read-only recovery,
+    // but cannot be silently assigned to the other bucket for admission.
+    let frozen = reservations.frozen.get(&position).copied().unwrap_or_default();
+    let known = reservations.totals.get(&position).copied().unwrap_or_default();
+    ensure!(frozen == known, "CTP close capacity has unattributed directional freeze");
+    let quantity = inventory.get(&(position, bucket)).copied().unwrap_or_default();
+    let closing = reservations.closing.get(&(position, bucket)).copied().unwrap_or_default();
+    let remaining = quantity.checked_sub(closing).context("CTP close capacity overflow")?;
+    ensure!(remaining >= 0, "CTP close capacity has negative remaining quantity");
+    coverage.ensure_current()?;
+    Ok(remaining)
 }
 
 #[cfg(test)]
@@ -124,6 +167,50 @@ mod tests {
         journal.record(2.into(), "today", -1).unwrap();
         journal.record(2.into(), "today", 2).unwrap();
         assert_eq!(journal.finish().unwrap()["today"], 2);
+    }
+
+    #[rstest]
+    #[case::both_buckets(1, 1, false, false, Some((2, 1)))]
+    #[case::unattributed_freeze(2, 1, false, false, None)]
+    #[case::insufficient_freeze(0, 1, false, false, None)]
+    #[case::opening_ambiguity(1, 1, true, false, None)]
+    #[case::canceled_leaves(0, 0, false, true, Some((3, 2)))]
+    fn capacity_requires_attributed_freeze(
+        #[case] today_freeze: i32, #[case] yesterday_freeze: i32,
+        #[case] opening: bool, #[case] canceled: bool, #[case] expected: Option<(i64, i64)>,
+    ) {
+        let id = "rb2701.SHFE".parse().unwrap();
+        let position = (id, CtpPositionSide::Long);
+        let inventory = HashMap::from([
+            ((position, PositionBucket::Today), 3),
+            ((position, PositionBucket::Yesterday), 2),
+        ]);
+        let positions = [(PositionBucket::Today, 3, today_freeze), (PositionBucket::Yesterday, 2, yesterday_freeze)]
+            .into_iter().map(|(bucket, quantity, short_frozen)| PositionSnapshot {
+                exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+                side: Some(CtpPositionSide::Long), bucket: Some(bucket), speculative: true,
+                quantity, today: if bucket == PositionBucket::Today { quantity } else { 0 },
+                long_frozen: 0, short_frozen, trading_day: "20261201".into(),
+            }).collect();
+        let order = |offset, state, system: &str| OrderSnapshot {
+            local: LocalOrderIdentity::default(), order_status: 0, order_submit_status: 0,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: system.into(),
+            side: Some(if offset == Offset::Open { CtpOrderSide::Buy } else { CtpOrderSide::Sell }),
+            state: Some(state), offset: Some(offset), is_speculative_limit_day: true,
+            quantity: 1, traded: 0, remaining: 1, price: None, insert_date: String::new(),
+            insert_time: String::new(), cancel_time: String::new(), trading_day: "20261201".into(),
+        };
+        let state = if canceled { OrderState::Canceled } else { OrderState::Resting };
+        let mut orders = vec![order(Offset::CloseToday, state, "1"), order(Offset::CloseYesterday, state, "2")];
+        if opening { orders.push(order(Offset::Open, OrderState::Resting, "3")); }
+        let health = TraderHealth::for_test();
+        let coverage = ExecutionCoverage::for_test("20261201".into(), positions, orders, vec![], health.clone());
+        let check = || observed_close_capacity(&coverage, &inventory, position, PositionBucket::Today)
+            .and_then(|today| observed_close_capacity(&coverage, &inventory, position, PositionBucket::Yesterday)
+                .map(|yesterday| (today, yesterday)));
+        assert_eq!(check().ok(), expected);
+        health.mark_private_update_for_test();
+        assert!(check().is_err());
     }
 
     #[rstest]

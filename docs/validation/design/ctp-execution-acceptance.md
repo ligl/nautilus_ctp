@@ -584,3 +584,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 复用真实柜台 [CTP-FEE-SOURCE-038](../results/ctp-fee-sources.md) 和 [CTP-FEE-FIRST-PUBLICATION-037](../results/fee-first-publication.md)：标准 Trade/PositionDetail 无逐笔手续费金额；账户累计及费率复算不能唯一确定每笔分摊；SimNow 第一套已有按成交号匹配的结算正文（非实时），第二套/TTS 存在空正文。复核当前锁定 Nautilus 663695d 的 crates/model/src/events/order/filled.rs（commission: Option<Money>）、position.rs（1126–1137，None 的净损益计算使用零）、execution/src/engine/mod.rs（4176–4212 duplicate fill 检查；4751–4755 明确拒绝 commission-only position correction）。不能把 OrderFillVoided 当仅补手续费事件，或把估算当实收；原权威 fee 门禁仍保留。即时成交与迟到真实费用的兼容机制仍待独立验证，先继续不依赖该问题的库存工作。
 
 跨日归档 history::read 复审发现仅核对历史累计数量与方向库存不足以验证历史经济事实。复用 checked_price 校验历史委托和成交 tick/限价；要求历史成交不晚于终态时间，订单必须为受支持限价 Day 且终态数量一致，使用 checked_add 累计历史成交。扩展原有真实恢复报告的变异负例：Filled 的委托数量与成交不符、卖出成交低于限价、成交晚于终态，均须在归档库存可用前被拒绝。保留既有跨日昨仓与清仓正例。此为 caller-supplied 历史报告的额外一致性证明，不声称历史确切今昨分配、归档真实性或实际跨代恢复已经证明。尚未本地编译及运行；仍集中验收，不修改 Core/Data/依赖、不开放交易。
+
+### 16.3 物理库存查询切面候选容量（2026-12-09）
+
+复用真实 TTS-FREEZE-016 单手平今挂单/撤单证据及 CLOSE-AVAILABILITY-013 的人工双桶样本。原 verify_close_reservations 只证明已观察活动平仓余量不超过对应桶和方向冻结下界；允许多余冻结用于只读恢复，不可直接作为下一次发送的可平额度。抽取同一计算，在已完整核对 history/position/detail 的 VirtualRecovery 原始 coverage 上按需计算 observed_close_capacity，不保留第二套库存状态。候选仅在目标合约不存在活动 opening（冻结来源可能混杂）、目标方向原生冻结总额等于全部已知活动 close leaves 时，返回该桶 quantity−leaves；方向/桶不可互借。额外冻结不猜归属、缺冻结拒绝、终态取消不因旧 remaining 字段占用；私有回报/断线令 coverage 过期即拒绝。完整 Core 策略逻辑约束、在途未知发送、外部活动和实际资金门禁仍独立；该接口仅是观察切面候选，不声称真实各市场/双侧冻结语义已充分验收，禁止直接据此发送。新增双桶、额外/缺少冻结、opening ambiguity、cancel 和快照失效单测，并在实际 Core 两策略恢复正例核对剩余今仓1、昨仓0。未本地编译运行。

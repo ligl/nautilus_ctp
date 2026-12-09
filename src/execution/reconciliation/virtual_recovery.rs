@@ -9,17 +9,17 @@ use nautilus_common::cache::Cache;
 use nautilus_model::{
     enums::{OmsType, OrderStatus},
     events::{OrderEventAny, OrderFilled},
-    identifiers::{AccountId, ClientId, ClientOrderId, PositionId, TradeId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, Venue},
     orders::Order,
     reports::{ExecutionMassStatus, FillReport},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use super::{build_mass_status_inner, ensure_order_ownership};
+use super::{Inventory, build_mass_status_inner, ensure_order_ownership, instrument_id, inventory::observed_close_capacity};
 use crate::{
     common::enums::CtpExchange,
     config::CtpSettledTradeFee,
-    ctp_api::ExecutionCoverage,
+    ctp_api::{CtpPositionSide, ExecutionCoverage, PositionBucket},
     execution::{intent::SubmitIntent, intent_store::IntentStore,
         virtual_positions::{verify_close_target, verify_directional_inventory}},
 };
@@ -36,6 +36,25 @@ impl VirtualRecovery {
     pub(in crate::execution) fn report(&self) -> Result<&ExecutionMassStatus> {
         self.coverage.ensure_current()?;
         Ok(&self.projected)
+    }
+
+    /// Physical query-cut candidate only; not Core logical availability,
+    /// not a reservation, and not permission to send a native command.
+    /// The original coverage was verified in build; retain no second ledger.
+    #[allow(dead_code)]
+    pub(in crate::execution) fn observed_close_capacity(
+        &self, instrument: InstrumentId, side: CtpPositionSide, bucket: PositionBucket,
+    ) -> Result<i64> {
+        self.coverage.ensure_current()?;
+        let mut inventory = Inventory::new();
+        for row in self.coverage.positions.iter().filter(|row| row.has_exposure()) {
+            let id = instrument_id(&row.instrument, &row.exchange)?;
+            let side = row.side.context("Missing CTP position direction")?;
+            let bucket = row.bucket.context("Missing CTP position date bucket")?;
+            ensure!(inventory.insert(((id, side), bucket), i64::from(row.quantity)).is_none(),
+                "Duplicate CTP close capacity bucket");
+        }
+        observed_close_capacity(&self.coverage, &inventory, (instrument, side), bucket)
     }
 
     /// Revalidate the original native identities and current Core facts at the
