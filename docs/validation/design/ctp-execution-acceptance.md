@@ -719,3 +719,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.32 动态费用离线导入与证明重用复审（2026-12-09）
 
 补真实公开 config offline import/账户锁/关闭重开、无业务日 identity、负费、空来源、静态配置相同/冲突/重复、已提交原费不可改写、完整报告缺原 trade/金额冲突/精确匹配、历史跨日覆盖范围、删除 identity、残留 fee.pending 的集中单元对照。Prepared close 发布后第二次完整验证也核对 committed fees；open 时用临时交易日集合避免逐费扫描全部 intent 的二次复杂度。费用来源仍为外部已确认输入；标准实时 Trade 缺金额、Core 不支持原位逐笔补录的事实不变。现有 alias strict 不能直接放宽：CommandAttempt::resolved_by 及 PrivateBatch retirement 都拒 raw Close，且 quiescent refresh 要求 retained=0，不能通过提前 ACK 制造一致性。下一切片需要区分只读 observation cut（允许保留已核对 private group、不可 claim/发送）与 admission cut，再以完整查询守恒和 exact raw group/attempt 证明核对后应用，或经实际柜台 profile 证据另建专门规则；当前活动别名和混仓实时冻结仍缺权威样本。禁止根据 SDK family 或原请求猜实际桶。当前待验证基线包含三次 fee 代码提交；无 Rust/SDK 本地环境，需集中回归，未关闭 Batch 3。
+
+### 16.33 动态权威费用证据累计回归通过（2026-12-09）
+
+用户报告 git pull fb79b76→1e606f8 后执行双 ABI run-execution-account-validation.sh，证据目录 target/validation/execution-account.FxQ0uW，29/29 EXIT_0，无 WARNINGS/DEFERRED。登记 1e606f8 为最近集中通过代码基线，覆盖 §16.30–16.32：账户作用域的不可变 fee records、外部动态费用输入、原双次 Native close fixture 在缺费等待后按原 private group 重新消费、Core 唯一应用与 ACK、完整查询切面恢复、owner 重开、归档及发送前证明一致性。依据用户终端输出登记，未独立核对完整日志、environment.txt 或 SHA256SUMS。fixture fee 为外部受控权威输入，不证明标准实时柜台提供逐笔金额；默认 strict gate 不变。Batch 3 原始范围继续开放：只读 Observation Cut、实时 normalized close 与活动委托冻结、自动日终最终性及归档、未知费用即时成交语义、生产事件消费与发送调用链。禁止以本次通过替代上述领域验收，不开放真实交易。
