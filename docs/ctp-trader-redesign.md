@@ -429,3 +429,28 @@ A_b=P_b-sum(R)。Q/F/C 仅在已验证同一交易日、订单关联、初始基
 源码：[Order predicates](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/mod.rs#L438-L522)、[Cache queries/dispatch](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L5625-L5883)、[Cache add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/cache/mod.rs#L3253-L3350)、[RiskEngine available_position_quantity](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L1477-L1538)、[OrderStatusReport](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/order.rs#L40-L117)、[external order](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L4759-L4871)。
 
 本轮为静态源码和守恒推导，无新编译/柜台试验，非最终数据结构裁定。下一步集中解决初始持仓查询与原生成交覆盖边界：优先实证已有 position query 的覆盖与回报交错，确定何时可用、何时局部 unknown、如何标准对账；之后进入报告兼容性。费用政策、生产 gate 不变。
+
+
+## 19. R0 研究续记：上游能力优先（2026-12-10）
+
+用户进一步明确研究方法：提出任何问题，首先审查 Nautilus 是否已实现相应机制，再研究官方 Adapter 的接入方式，最后才证明 CTP 特有缺口。此为强制设计审查原则，适用于第14–18节的候选机制。不得从国内软件拥有某机制直接推导 Nautilus Adapter 也需要独立实现它。
+
+### 19.1 锁定上游源码确认
+
+- ExecutionManager::prepare_position_report_check 保存 instrument/account 的 activity_revisions 与 client_coverage；reconcile_position_reports 遇到查询期间新增本地持仓活动即 defer；空报告只有在责任 client 覆盖及查询成功等条件满足时才进入核对；查询开始后新开的 position 也有保护。test_position_report_check_defers_activity_recorded_during_delayed_request 已存在（本轮读取，未执行）。observe_order_event 在 Filled 时记录 position activity。
+- ExecutionEngine::is_order_snapshot_stale 检查 order fill/void 的 ts_init 与快照时点；不可误认为覆盖所有原生回报排序。
+- fill_precedes_snapshot_reconciled_position / fill_precedes_reconciled_position 对有 RECONCILIATION_ORDER_TAG 的后续修正及未持有的 TradeId 判定历史成交覆盖，避免重复作用于 Core Position。handle_event 对 reconciliation fill 按 OMS/position 关联判断，普通实时 fill 不使用该特殊路径；不可把任意原生实时成交标记 reconciliation 来利用它。此机制针对 Core 合成修正，不证明 CTP 查询 row 的确切成交覆盖。
+- ExecutionEngine::handle_event_with_position_application 已发布 order_fill_declined topic，作为等待应用的客户端在 fill/void 未被应用时的标准负确认；不得重建通用 ACK 协议。后续查证其官方消费者、成功应用通知与生命周期适用范围。
+- ExecutionManager 已处理 in-flight checks、命令 causation_id、retained fill、position comparison、recent activity grace、retry 与缺失订单/成交查询。无需另建全局恢复状态机。注意 generate_missing_orders 和 aggregate multi-side limitations 尚需按真实 CTP 场景验证，不能以机制存在等同满足全部场景。
+- IB generate_position_status_reports 从 positions stream 收集至 PositionEnd，账户/合约过滤及报告映射，venue_position_id None。Binance Futures 从 query_positions 生成报告，按 hedge side 构造可验证身份；OKX collect_position_status_reports 负责查询 scope、completeness 与 report 汇总。这些是标准报告适配证据，不代表三个官方 Adapter 的全部状态处理已逐行审核。
+- PositionStatusReport 无今昨属性/原生交易日/冻结/成交覆盖序号；OrderStatusReport 无 native offset。标准 Core 通用状态不会自动包含这些事实。不要因专属字段缺失就提前设计新管理器。
+
+### 19.2 对第18节的修正
+
+优先让标准 Core Cache、Order/Position lifecycle、RiskEngine reservation、ExecutionManager 查询/对账调度、报告覆盖和活动保护承担已有职责。第18节 R=Q-F/C-F 只是原生数量一致性条件，不能直接视为新增 ReservationStore/独立 native order lifecycle 的设计决定。原生今昨可用量为已确认需求，但其最小实现仍待比较官方扩展与 Cache 可利用事实。首先验证能否随标准 position query/report 采集与 Core 事件消费补充原生属性；只有 Core 不可见的 Offset、外部物理委托、原生数量更新与查询覆盖等具体事实确实无法通过标准机制表达时，才允许局部补充。不要直接复用 Core 私有 activity revision 或创建一套同名版本机制；先查公开接入边界。无需在每笔交易前建立全账户 observation/admission proof。初始快照与成交包含关系不明确时不能伪造精确覆盖或假装空仓；Core 已有 defer 不自动证明原生桶快照有效。
+
+### 19.3 接续研究
+
+下一步先完成官方 Adapter 针对 account/position 更新、venue-specific state、订单/成交到 Core 的消费与恢复、query completeness 的实际源码对照，再列出 CTP 各项需求→现有机制→真实缺口→最小扩展的矩阵。重点区分 Core 的逻辑持仓对账与 CTP 专属原生属性投影，明确公开可复用接口及测试反例后才冻结数据结构。既有设计文档的候选条款不代表已批准独立实现；用户要求自动平仓及实时可用量不变，手续费不裁定，生产 gate 不开放。未修改生产代码、未运行新测试。
+
+源码：[position report check prepare](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L2727-L2764)、[reconcile position reports](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L3137-L3258)、[activity test](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L7876-L7953)、[observe order event](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/live/src/execution/manager.rs#L3313-L3350)、[fill coverage](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/reconciliation/positions.rs#L420-L449)、[stale order snapshot](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L2019-L2039)、[fill application and decline](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3121-L3201)、[PositionStatusReport](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/position.rs#L32-L101)、[IB position reports](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/reports.rs#L421-L505)、[Binance Futures position reports](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/binance/src/futures/execution.rs#L2901-L2980)、[OKX position reports](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx/src/execution.rs#L3623-L3680)。
