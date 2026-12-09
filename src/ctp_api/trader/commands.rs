@@ -1,0 +1,362 @@
+//! Native command wire preparation and owned reply facts.
+//! No SDK send, Core event or order state transition occurs here.
+
+use anyhow::{Context, Result, ensure};
+use ctp2rs::v1alpha1::*;
+use nautilus_model::identifiers::InstrumentId;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+
+use super::{AccountBinding, LocalOrderIdentity, Offset, OrderSide, TraderLogin};
+use super::super::protocol::{put, sdk_decimal, text};
+use crate::common::enums::CtpExchange;
+
+/// A transient encoding input, not an additional OMS or persistent intent.
+pub(super) struct LimitOrder<'a> {
+    pub instrument: InstrumentId,
+    pub local: &'a LocalOrderIdentity,
+    pub side: OrderSide,
+    pub offset: Offset,
+    pub quantity: i32,
+    pub price: Decimal,
+}
+
+/// The caller must supply previously verified association, original spelling,
+/// current day and native account. This type alone is not that proof.
+pub(super) struct CancelTarget<'a> {
+    pub instrument: InstrumentId,
+    pub trading_day: &'a str,
+    pub local: &'a LocalOrderIdentity,
+    /// Original native spelling (including leading padding), not VenueOrderId.
+    pub raw_system_id: Option<&'a str>,
+}
+
+fn scope(login: &TraderLogin, binding: &AccountBinding) -> Result<()> {
+    ensure!([&login.broker_id, &login.user_id, &binding.investor_id, &binding.account_id]
+        .iter().all(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())),
+        "Incomplete CTP command account identity");
+    Ok(())
+}
+
+fn reference(local: &LocalOrderIdentity) -> Result<()> {
+    ensure!(local.is_complete() && local.order_ref.len() <= 12
+        && local.order_ref.bytes().all(|byte| byte.is_ascii_digit())
+        && local.order_ref.parse::<u64>().is_ok_and(|value| value > 0),
+        "Invalid CTP command local order identity");
+    Ok(())
+}
+
+fn shfe(instrument: InstrumentId) -> Result<()> {
+    ensure!(CtpExchange::try_from(instrument.venue)? == CtpExchange::Shfe
+        && !instrument.symbol.as_str().is_empty()
+        && instrument.symbol.as_str().bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        "Unsupported CTP command contract");
+    Ok(())
+}
+
+/// Validate the decimal to SDK double conversion at the wire boundary.
+/// Tick/grid, position ownership, funds and durable intent belong upstream.
+pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
+    order: &LimitOrder<'_>, request_id: i32,
+) -> Result<CThostFtdcInputOrderField> {
+    scope(login, binding)?;
+    shfe(order.instrument)?;
+    reference(order.local)?;
+    ensure!(order.local.front_id == login.front_id && order.local.session_id == login.session_id,
+        "CTP submit identity is not from the current native session");
+    ensure!(request_id > 0 && order.quantity > 0 && order.price > Decimal::ZERO,
+        "Invalid CTP submit request values");
+    let price = order.price.to_f64().context("CTP price cannot be encoded")?;
+    ensure!(sdk_decimal(price) == Some(order.price), "CTP price loses precision at the SDK boundary");
+    let offset = match order.offset {
+        Offset::Open => THOST_FTDC_OF_Open,
+        Offset::CloseToday => THOST_FTDC_OF_CloseToday,
+        Offset::CloseYesterday => THOST_FTDC_OF_CloseYesterday,
+        Offset::Close => anyhow::bail!("CTP command requires an explicit close bucket"),
+    };
+    let mut row = CThostFtdcInputOrderField::default();
+    put(&mut row.BrokerID, &login.broker_id, "BrokerID")?;
+    put(&mut row.UserID, &login.user_id, "UserID")?;
+    put(&mut row.InvestorID, &binding.investor_id, "InvestorID")?;
+    put(&mut row.AccountID, &binding.account_id, "AccountID")?;
+    put(&mut row.CurrencyID, "CNY", "CurrencyID")?;
+    put(&mut row.ExchangeID, CtpExchange::Shfe.as_str(), "ExchangeID")?;
+    put(&mut row.InstrumentID, order.instrument.symbol.as_str(), "InstrumentID")?;
+    put(&mut row.OrderRef, &order.local.order_ref, "OrderRef")?;
+    row.Direction = match order.side {
+        OrderSide::Buy => THOST_FTDC_D_Buy as i8,
+        OrderSide::Sell => THOST_FTDC_D_Sell as i8,
+    };
+    row.OrderPriceType = THOST_FTDC_OPT_LimitPrice as i8;
+    row.CombOffsetFlag[0] = offset as i8;
+    row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation as i8;
+    row.LimitPrice = price;
+    row.VolumeTotalOriginal = order.quantity;
+    row.TimeCondition = THOST_FTDC_TC_GFD as i8;
+    row.VolumeCondition = THOST_FTDC_VC_AV as i8;
+    row.MinVolume = 1;
+    row.ContingentCondition = THOST_FTDC_CC_Immediately as i8;
+    row.ForceCloseReason = THOST_FTDC_FCC_NotForceClose as i8;
+    row.RequestID = request_id;
+    Ok(row)
+}
+
+/// Cancel by original order identity, never by a newly allocated reference.
+/// A prior session on the same trading day is allowed; actual authorization,
+/// identity lookup and supported broker routes are separate.
+pub(super) fn cancel_request(login: &TraderLogin, binding: &AccountBinding,
+    target: &CancelTarget<'_>, request_id: i32, action_ref: i32,
+) -> Result<CThostFtdcInputOrderActionField> {
+    scope(login, binding)?;
+    shfe(target.instrument)?;
+    reference(target.local)?;
+    ensure!(target.trading_day == login.trading_day && request_id > 0 && action_ref > 0,
+        "Invalid CTP cancel day or request identity");
+    let mut row = CThostFtdcInputOrderActionField::default();
+    put(&mut row.BrokerID, &login.broker_id, "BrokerID")?;
+    put(&mut row.UserID, &login.user_id, "UserID")?;
+    put(&mut row.InvestorID, &binding.investor_id, "InvestorID")?;
+    put(&mut row.ExchangeID, CtpExchange::Shfe.as_str(), "ExchangeID")?;
+    put(&mut row.InstrumentID, target.instrument.symbol.as_str(), "InstrumentID")?;
+    put(&mut row.OrderRef, &target.local.order_ref, "OrderRef")?;
+    if let Some(raw) = target.raw_system_id {
+        ensure!(!raw.trim().is_empty() && raw.trim().bytes().all(|byte| byte.is_ascii_graphic() && byte != b':'),
+            "Invalid original CTP OrderSysID");
+        put(&mut row.OrderSysID, raw, "OrderSysID")?;
+    }
+    row.FrontID = target.local.front_id;
+    row.SessionID = target.local.session_id;
+    row.RequestID = request_id;
+    row.OrderActionRef = action_ref;
+    row.ActionFlag = THOST_FTDC_AF_Delete as i8;
+    Ok(row)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandSource {
+    InsertResponse, InsertError, CancelResponse, CancelError,
+}
+
+/// Callback argument ID, payload ID, terminal flag and error are independent.
+/// Missing info is not an authoritative zero. No accepted/filled/canceled
+/// event can be derived from this observation alone.
+pub(super) struct CommandObservation {
+    pub source: CommandSource,
+    pub api_request_id: Option<i32>,
+    pub last: Option<bool>,
+    pub error_id: Option<i32>,
+    pub error_message: Option<Vec<i8>>,
+    pub payload: Option<CommandPayload>,
+}
+
+pub(super) enum CommandPayload {
+    Insert(InsertEcho),
+    Cancel(CancelEcho),
+}
+
+pub(super) struct InsertEcho {
+    pub broker: String,
+    pub investor: String,
+    pub user: String,
+    pub account: String,
+    pub currency: String,
+    pub invest_unit: String,
+    pub instrument: String,
+    pub exchange: String,
+    pub order_ref: String,
+    pub request_id: i32,
+    pub direction: i8,
+    pub offsets: Vec<i8>,
+    pub hedges: Vec<i8>,
+    pub quantity: i32,
+    pub price: Option<Decimal>,
+    pub price_type: i8,
+    pub time_condition: i8,
+    pub volume_condition: i8,
+    pub contingent_condition: i8,
+    pub force_close_reason: i8,
+    pub min_volume: i32,
+    pub is_auto_suspend: i32,
+    pub user_force_close: i32,
+    pub is_swap_order: i32,
+}
+
+impl From<&CThostFtdcInputOrderField> for InsertEcho {
+    fn from(row: &CThostFtdcInputOrderField) -> Self {
+        Self {
+            broker: text(&row.BrokerID), investor: text(&row.InvestorID), user: text(&row.UserID),
+            account: text(&row.AccountID), currency: text(&row.CurrencyID),
+            invest_unit: text(&row.InvestUnitID),
+            instrument: text(&row.InstrumentID), exchange: text(&row.ExchangeID),
+            order_ref: text(&row.OrderRef), request_id: row.RequestID,
+            direction: row.Direction, offsets: row.CombOffsetFlag.to_vec(), hedges: row.CombHedgeFlag.to_vec(),
+            quantity: row.VolumeTotalOriginal, price: sdk_decimal(row.LimitPrice),
+            price_type: row.OrderPriceType, time_condition: row.TimeCondition,
+            volume_condition: row.VolumeCondition, contingent_condition: row.ContingentCondition,
+            force_close_reason: row.ForceCloseReason, min_volume: row.MinVolume,
+            is_auto_suspend: row.IsAutoSuspend, user_force_close: row.UserForceClose, is_swap_order: row.IsSwapOrder,
+        }
+    }
+}
+
+pub(super) struct CancelEcho {
+    pub broker: String,
+    pub investor: String,
+    pub user: String,
+    pub invest_unit: String,
+    pub instrument: String,
+    pub exchange: String,
+    pub local: LocalOrderIdentity,
+    pub system_id: String,
+    pub request_id: i32,
+    pub action_ref: i32,
+    pub action_flag: i8,
+    pub limit_price: Option<Decimal>,
+    pub volume_change: i32,
+    pub action_status: Option<i8>,
+    pub action_date: Option<String>,
+    pub action_time: Option<String>,
+    pub status_message: Option<Vec<i8>>,
+}
+
+macro_rules! cancel_fields {
+    ($row:ident, $status:expr, $date:expr, $time:expr, $message:expr) => {
+        CancelEcho {
+            broker: text(&$row.BrokerID), investor: text(&$row.InvestorID), user: text(&$row.UserID),
+            invest_unit: text(&$row.InvestUnitID),
+            instrument: text(&$row.InstrumentID), exchange: text(&$row.ExchangeID),
+            local: LocalOrderIdentity {
+                front_id: $row.FrontID, session_id: $row.SessionID, order_ref: text(&$row.OrderRef),
+            },
+            system_id: text(&$row.OrderSysID),
+            request_id: $row.RequestID, action_ref: $row.OrderActionRef,
+            action_flag: $row.ActionFlag, limit_price: sdk_decimal($row.LimitPrice),
+            volume_change: $row.VolumeChange,
+            action_status: $status, action_date: $date, action_time: $time, status_message: $message,
+        }
+    }
+}
+
+impl From<&CThostFtdcInputOrderActionField> for CancelEcho {
+    fn from(row: &CThostFtdcInputOrderActionField) -> Self {
+        cancel_fields!(row, None, None, None, None)
+    }
+}
+
+impl From<&CThostFtdcOrderActionField> for CancelEcho {
+    fn from(row: &CThostFtdcOrderActionField) -> Self {
+        cancel_fields!(row, Some(row.OrderActionStatus), Some(text(&row.ActionDate)),
+            Some(text(&row.ActionTime)), Some(row.StatusMsg.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login() -> TraderLogin {
+        TraderLogin { broker_id: "0000".into(), user_id: "login".into(),
+            trading_day: "20261209".into(), front_id: 7, session_id: -42,
+            max_order_ref: "99".into() }
+    }
+
+    fn binding() -> AccountBinding {
+        AccountBinding { investor_id: "investor".into(), account_id: "funds".into() }
+    }
+
+    fn local() -> LocalOrderIdentity {
+        LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "100".into() }
+    }
+
+    #[test]
+    fn explicit_shfe_wire_mapping_preserves_scope_and_all_six_side_offsets() {
+        let local = local();
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            for (offset, code) in [(Offset::Open, b'0'), (Offset::CloseToday, b'3'), (Offset::CloseYesterday, b'4')] {
+                let order = LimitOrder { instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+                    side, offset, quantity: 2, price: Decimal::new(31005, 1) };
+                let row = insert_request(&login(), &binding(), &order, 71).unwrap();
+                let echo = InsertEcho::from(&row);
+                assert_eq!(echo.broker, "0000");
+                assert_eq!(echo.user, "login");
+                assert_eq!(echo.investor, "investor");
+                assert_eq!(echo.account, "funds");
+                assert_eq!(echo.currency, "CNY");
+                assert_eq!(echo.exchange, "SHFE");
+                assert_eq!(echo.instrument, "rb2701");
+                assert_eq!(echo.order_ref, "100");
+                assert_eq!(echo.request_id, 71);
+                assert_eq!(echo.direction as u8, if side == OrderSide::Buy { b'0' } else { b'1' });
+                assert_eq!(echo.offsets[0] as u8, code);
+                assert!(echo.offsets[1..].iter().all(|byte| *byte == 0));
+                assert_eq!(echo.hedges[0] as u8, b'1');
+                assert!(echo.hedges[1..].iter().all(|byte| *byte == 0));
+                assert_eq!(echo.quantity, 2);
+                assert_eq!(echo.price, Some(order.price));
+                assert_eq!(echo.price_type as u8, b'2');
+                assert_eq!(echo.time_condition as u8, b'3');
+                assert_eq!(echo.volume_condition as u8, b'1');
+                assert_eq!(echo.contingent_condition as u8, b'1');
+                assert_eq!(echo.force_close_reason as u8, b'0');
+                assert_eq!(echo.min_volume, 1);
+                assert_eq!(echo.is_auto_suspend, 0);
+                assert_eq!(echo.user_force_close, 0);
+                assert_eq!(echo.is_swap_order, 0);
+                assert!(echo.invest_unit.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_wire_values_are_rejected_before_any_send() {
+        let local = local();
+        let mut order = LimitOrder { instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+            side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::ONE };
+        assert!(insert_request(&login(), &binding(), &order, 1).is_ok());
+        assert!(insert_request(&login(), &binding(), &order, 0).is_err());
+        order.offset = Offset::Close;
+        assert!(insert_request(&login(), &binding(), &order, 1).is_err());
+        order.offset = Offset::Open;
+        order.quantity = 0;
+        assert!(insert_request(&login(), &binding(), &order, 1).is_err());
+        order.quantity = 1;
+        order.price = Decimal::ZERO;
+        assert!(insert_request(&login(), &binding(), &order, 1).is_err());
+        order.price = Decimal::from(9_007_199_254_740_993_i64);
+        assert!(insert_request(&login(), &binding(), &order, 1).is_err());
+        order.price = Decimal::ONE;
+        order.instrument = "rb2701.DCE".parse().unwrap();
+        assert!(insert_request(&login(), &binding(), &order, 1).is_err());
+        order.instrument = "rb2701.SHFE".parse().unwrap();
+        let mut changed_login = login();
+        changed_login.session_id = 99;
+        assert!(insert_request(&changed_login, &binding(), &order, 1).is_err());
+    }
+
+    #[test]
+    fn cancel_uses_original_session_and_unmodified_system_id() {
+        let mut original = local();
+        original.session_id = -31;
+        let mut target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
+            trading_day: "20261209", local: &original, raw_system_id: Some("       42") };
+        let row = cancel_request(&login(), &binding(), &target, 81, 5).unwrap();
+        let echo = CancelEcho::from(&row);
+        assert_eq!(echo.local, original);
+        assert_eq!(echo.system_id, "       42");
+        assert_eq!(echo.request_id, 81);
+        assert_eq!(echo.action_ref, 5);
+        assert_eq!(echo.action_flag as u8, b'0');
+        assert_eq!(echo.limit_price, Some(Decimal::ZERO));
+        assert_eq!(echo.volume_change, 0);
+        assert!(echo.action_status.is_none());
+        target.raw_system_id = None;
+        let row = cancel_request(&login(), &binding(), &target, 82, 6).unwrap();
+        assert!(text(&row.OrderSysID).is_empty());
+        target.raw_system_id = Some("rb2701.SHFE:20261209:42");
+        assert!(cancel_request(&login(), &binding(), &target, 83, 7).is_err());
+        target.raw_system_id = Some("   ");
+        assert!(cancel_request(&login(), &binding(), &target, 83, 7).is_err());
+        target.raw_system_id = None;
+        target.trading_day = "20261208";
+        assert!(cancel_request(&login(), &binding(), &target, 83, 7).is_err());
+    }
+}

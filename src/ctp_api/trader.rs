@@ -1,6 +1,9 @@
 //! Native Trader session, authentication, account binding and read-only queries.
 
 mod callback;
+// Protocol preparation only: no command sends are admitted yet.
+#[allow(dead_code)]
+mod commands;
 #[allow(dead_code)]
 mod order_ref;
 mod query;
@@ -235,6 +238,7 @@ enum Event {
     Disconnected(i32),
     PrivateOrder(UnixNanos, InvestorRow<OrderSnapshot>),
     PrivateTrade(UnixNanos, InvestorRow<TradeSnapshot>),
+    PrivateCommand(UnixNanos, commands::CommandObservation),
     PrivateGap,
     PrivateActivity,
     Authentication(Response, Option<AuthenticationReply>),

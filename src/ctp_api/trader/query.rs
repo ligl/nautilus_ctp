@@ -41,7 +41,7 @@ impl TraderEvents {
 
     pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {
         match next_event(&mut self.stream, request_id).await? {
-            event @ (Event::PrivateOrder(..) | Event::PrivateTrade(..)) => {
+            event @ (Event::PrivateOrder(..) | Event::PrivateTrade(..) | Event::PrivateCommand(..)) => {
                 if self.private.len() >= MAX_PRIVATE_OBSERVATIONS {
                     self.validity.invalidate();
                     bail!("CTP unresolved private observation capacity exceeded");
@@ -100,6 +100,13 @@ pub(super) async fn next_event(
             event @ Event::PrivateTrade(..) => {
                 if let Event::PrivateTrade(received_at, row) = &event {
                     log::debug!("CTP private trade observed at {received_at}: quantity={}", row.row.quantity);
+                }
+                return Ok(event);
+            }
+            event @ Event::PrivateCommand(..) => {
+                if let Event::PrivateCommand(received_at, observation) = &event {
+                    log::debug!("CTP private command observed at {received_at}: {:?}, error_id={:?}",
+                        observation.source, observation.error_id);
                 }
                 return Ok(event);
             }

@@ -780,3 +780,74 @@ async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
     assert!(error.to_string().contains("omitted its row"));
     assert!(!health.is_transport_valid());
 }
+
+
+#[tokio::test(start_paused = true)]
+async fn native_command_replies_survive_query_pacing_without_claiming_execution() {
+    use super::commands::{CommandSource, CommandPayload};
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_update = Arc::new(AtomicBool::new(false));
+    let health = TraderHealth {
+        session_valid: Arc::clone(&validity), private_update: Arc::clone(&private_update),
+    };
+    let mut callbacks = Callbacks { events: sink, private_update, discovery: false };
+    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut pacing = QueryPacing::new();
+    pacing.send(&mut events, "first query", |_| 0).await.unwrap();
+    let mut order = CThostFtdcInputOrderField::default();
+    put(&mut order.OrderRef, "27", "OrderRef").unwrap();
+    order.RequestID = -9; // distinct from callback argument, never normalize
+    let info = CThostFtdcRspInfoField { ErrorID: 31, ..Default::default() };
+    callbacks.on_rsp_order_insert(Some(&order), None, 55, false);
+    callbacks.on_err_rtn_order_insert(Some(&order), Some(&info));
+    let mut action = CThostFtdcInputOrderActionField::default();
+    action.RequestID = 42;
+    action.OrderActionRef = 3;
+    action.FrontID = 7;
+    action.SessionID = -12;
+    put(&mut action.OrderSysID, "    71", "OrderSysID").unwrap();
+    callbacks.on_rsp_order_action(Some(&action), None, 56, true);
+    let mut err_action = CThostFtdcOrderActionField::default();
+    err_action.RequestID = 42;
+    err_action.OrderActionRef = 3;
+    err_action.OrderActionStatus = b'c' as i8;
+    callbacks.on_err_rtn_order_action(Some(&err_action), Some(&info));
+    callbacks.on_rsp_order_insert(None, None, 57, true);
+    assert!(!health.is_current());
+    assert!(health.is_transport_valid());
+    pacing.send(&mut events, "next query", |_| 0).await.unwrap();
+    let [Event::PrivateCommand(_, response), Event::PrivateCommand(_, insert_error),
+        Event::PrivateCommand(_, cancel_response), Event::PrivateCommand(_, cancel_error),
+        Event::PrivateCommand(_, no_row)] = events.private_observations()
+        else { panic!("command observations were lost or reordered") };
+    assert_eq!(response.source, CommandSource::InsertResponse);
+    assert_eq!(response.api_request_id, Some(55));
+    assert_eq!(response.last, Some(false));
+    assert_eq!(response.error_id, None);
+    let Some(CommandPayload::Insert(insert)) = &response.payload else { panic!("missing insert echo") };
+    assert_eq!(insert.order_ref, "27");
+    assert_eq!(insert.request_id, -9);
+    assert_eq!(insert_error.source, CommandSource::InsertError);
+    assert_eq!(insert_error.api_request_id, None);
+    assert_eq!(insert_error.last, None);
+    assert_eq!(insert_error.error_id, Some(31));
+    assert_eq!(cancel_response.source, CommandSource::CancelResponse);
+    assert_eq!(cancel_response.api_request_id, Some(56));
+    assert_eq!(cancel_response.last, Some(true));
+    let Some(CommandPayload::Cancel(cancel)) = &cancel_response.payload else { panic!("missing cancel echo") };
+    assert_eq!(cancel.request_id, 42);
+    assert_eq!(cancel.action_ref, 3);
+    assert_eq!(cancel.local.session_id, -12);
+    assert_eq!(cancel.system_id, "    71");
+    assert_eq!(cancel_error.source, CommandSource::CancelError);
+    assert_eq!(cancel_error.error_id, Some(31));
+    let Some(CommandPayload::Cancel(cancel)) = &cancel_error.payload else { panic!("missing cancel error echo") };
+    assert_eq!(cancel.action_status, Some(b'c' as i8));
+    assert_eq!(no_row.api_request_id, Some(57));
+    assert!(no_row.payload.is_none());
+    assert!(health.is_transport_valid());
+    assert!(!health.is_current());
+}

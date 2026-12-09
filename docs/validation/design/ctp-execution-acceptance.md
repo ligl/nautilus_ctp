@@ -459,3 +459,15 @@ TraderHealth::is_transport_valid 与 is_current 分离；CtpExecutionClient::is_
 
 
 Batch 1 同一批交付补充 native live fixture：ctp-session-fixture 增加独立私有回报触发文件，在 Core 已恢复原一手 hc2701、已收到首条 quote 后，以实际 OnRtnTrade 发送与查询完全相同的原成交行（复用 row builder），不触发断线。双 ABI 脚本新增 trader-fills-private-live：要求 private callback 后 account status 失效、停止前 front 与 logical Trader 不断线，后续 quote 上原 Core order/position/trade/fee 完全保持，未发布新的 mass/account 事实，正常停止且释放原两个 Trader handle，退休时明确记录一条未处理私有观察。该用例是正常私有回报入站及保守阻断验收，不是新成交应用验收；后者仍须 E3.6/E3.7 的权威身份/费用/事件映射。原 pacing 单测同时保留同 TradeID 冲突数量，不以原始字段猜测经济唯一性。新 native fixture 未实际编译运行。
+
+### 15.33 Batch 1 双 ABI 集中回归（2026-12-09）
+
+用户提供 main@88721c6 的完整 status.tsv 输出：target/validation/execution-account.EE8MAN，25/25 EXIT_0（verifier 1，CTP/OpenCTP 各 12）。两套 ABI 的 trader-fills-private-live、private-trade、stop-during-recovery 均通过严格脚本断言。按用户输出确认本轮私有回报入站、保守证据失效及原有恢复回归通过；未独立读取 native.log、完整单元测试日志与 SHA256SUMS，不从 EXIT_0 推导生产可交易。E3.5 剩余权威经济事实应用、去重/冲突及跨会话恢复与后续批次联合闭合。
+
+### 15.34 Batch 2 / E3.6 原生命令协议边界（实施候选，2026-12-09）
+
+按 §7.7–7.8 及已有 one_lot 探针复用当前 SubmitIntent / OrderRefAllocator / IntentStore，不重建持久 OMS。实际核对 Cargo.toml 当前 ctp2rs=f5d1e32 两套 Linux SDK ThostFtdcUserApiStruct.h：InputOrderField、InputOrderActionField、OrderActionField 涉及字段一致；四种 Rust SPI callback 签名沿用已存在 tts-probe/src/lib.rs。
+
+新增 trader/commands.rs：纯 wire encoder，SHFE 单腿投机 Limit/GFD、显式三种 offset，原生 login user 与绑定 investor/account 分别填写，手数/正价格、Decimal 到 SDK double 可逆、native reference/会话/交易所/字段容量检查；撤单沿用原始本地键（允许同日之前 session）、可选原始 OrderSysID 拼写，不从 Core venue ID 构造柜台号。该构造器不自行证明目标归属、真实资金、持久 intent、库存及 settlement；也不意味着实际柜台接受显式 AccountID/CurrencyID 或仅 local-key 撤单。真实命令仍不开放。批内候选类型暂未接 SDK send；不把同步 return=0 或 action response=0 解释为交易所接受、撤单成功。后续需结合 native admission 与已证 raw key 绑定接入。
+
+新增实际 SPI OnRspOrderInsert/OnErrRtnOrderInsert/OnRspOrderAction/OnErrRtnOrderAction 捕获：保留 callback argument request ID、payload RequestID、终止标志、原生 ErrorID/字节消息（缺失 != 零）、原始关联与关键指令字段；走统一 TraderEvents、有界 private observations 与证据失效路径，不把未关联回报送 Core、不重试、不合成 Rejected/Canceled/Filled。一般 OnRspError 与命令请求的 correlation 尚须实际 command owner 接管。单元测试覆盖六组方向/offset 映射、异常价格/数量/路由/会话、跨 session 撤单及 raw padding、四类 SPI 响应跨 pacing 保存、不同 request IDs 与空 payload/缺失 info。无新依赖、线程、Core/Data 改动。尚未本地编译或 Native command fixture 验证，不能宣称 E3.6 订单生命周期闭环。

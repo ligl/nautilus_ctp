@@ -7,6 +7,7 @@ use ctp2rs::v1alpha1::*;
 use super::{
     AccountReply, AccountSnapshot, AuthenticationReply, Event, InstrumentDefinition,
     InvestorRow, OrderSnapshot, PositionDetailSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
+    commands::{CommandObservation, CommandPayload, CommandSource, InsertEcho, CancelEcho},
 };
 use super::super::{
     callback::CallbackSink,
@@ -58,7 +59,59 @@ fn scoped_trade(row: &CThostFtdcTradeField) -> InvestorRow<TradeSnapshot> {
     )
 }
 
+impl Callbacks {
+    fn command_observation(&self, source: CommandSource, api_request_id: Option<i32>,
+        last: Option<bool>, info: Option<&CThostFtdcRspInfoField>,
+        payload: impl FnOnce() -> Option<CommandPayload>,
+    ) {
+        // A reply is an observation, not exchange acceptance or terminality.
+        // Even missing/contradictory replies must survive the query consumer.
+        self.private_update.store(true, Ordering::Release);
+        self.events.emit_with(|| Event::PrivateCommand(
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+            CommandObservation {
+                source, api_request_id, last,
+                error_id: info.map(|row| row.ErrorID),
+                error_message: info.map(|row| row.ErrorMsg.to_vec()),
+                payload: payload(),
+            },
+        ));
+    }
+}
+
 impl TraderSpi for Callbacks {
+    fn on_rsp_order_insert(
+        &mut self, row: Option<&CThostFtdcInputOrderField>,
+        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool,
+    ) {
+        self.command_observation(CommandSource::InsertResponse, Some(id), Some(last), info,
+            || row.map(|row| CommandPayload::Insert(InsertEcho::from(row))));
+    }
+
+    fn on_err_rtn_order_insert(
+        &mut self, row: Option<&CThostFtdcInputOrderField>,
+        info: Option<&CThostFtdcRspInfoField>,
+    ) {
+        self.command_observation(CommandSource::InsertError, None, None, info,
+            || row.map(|row| CommandPayload::Insert(InsertEcho::from(row))));
+    }
+
+    fn on_rsp_order_action(
+        &mut self, row: Option<&CThostFtdcInputOrderActionField>,
+        info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool,
+    ) {
+        self.command_observation(CommandSource::CancelResponse, Some(id), Some(last), info,
+            || row.map(|row| CommandPayload::Cancel(CancelEcho::from(row))));
+    }
+
+    fn on_err_rtn_order_action(
+        &mut self, row: Option<&CThostFtdcOrderActionField>,
+        info: Option<&CThostFtdcRspInfoField>,
+    ) {
+        self.command_observation(CommandSource::CancelError, None, None, info,
+            || row.map(|row| CommandPayload::Cancel(CancelEcho::from(row))));
+    }
+
     fn on_front_connected(&mut self) {
         self.events.front_connected();
         self.events.emit(Event::Connected);
