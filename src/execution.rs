@@ -226,6 +226,44 @@ impl CtpExecutionClient {
         Ok(())
     }
 
+    /// Candidate synchronous host boundary. The caller must be on the Core
+    /// thread, outside an engine/cache borrow, and dispatch synchronously via
+    /// the normal execution report consumer. Do not enqueue in the callback.
+    /// No runtime caller exists yet. A failed postcheck cannot roll back Core.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn apply_current_recovery(
+        &self, dispatch: impl FnOnce(ExecutionMassStatus),
+    ) -> Result<()> {
+        let (epoch, proof) = self.pending_recovery.try_borrow_mut()
+            .context("CTP recovery proof is busy")?.take()
+            .context("No CTP identity recovery proof")?;
+        let current = || -> Result<()> {
+            ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch
+                && self.is_connected(), "CTP identity recovery generation changed");
+            Ok(())
+        };
+        current()?;
+        {
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            proof.verify_before_apply(&cache, owner, &self.config.exchanges)?;
+        }
+        // Release all cache and pending proof borrows before Core callbacks.
+        current()?;
+        dispatch(proof.report()?.clone());
+        current()?;
+        {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            proof.verify_applied(&cache)?;
+        }
+        current()?;
+        let mut pending = self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")?;
+        ensure!(pending.is_none(), "CTP recovery proof changed during dispatch");
+        *pending = Some((epoch, proof));
+        Ok(())
+    }
+
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
         #[cfg(unix)]

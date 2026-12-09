@@ -38,6 +38,22 @@ impl VirtualRecovery {
         Ok(&self.projected)
     }
 
+    /// Revalidate the original native identities and current Core facts at the
+    /// actual dispatch boundary, not only at initial report construction.
+    pub(in crate::execution) fn verify_before_apply(
+        &self, cache: &Cache, store: &IntentStore, exchanges: &[CtpExchange],
+    ) -> Result<()> {
+        self.coverage.ensure_current()?;
+        let associations = store.verified_orders(&self.coverage, cache,
+            self.physical.client_id, self.physical.account_id, exchanges)?;
+        let rows = self.physical.order_reports();
+        ensure!(associations.len() == rows.len() && rows.values().all(|row|
+            associations.get(&row.venue_order_id).copied() == row.client_order_id),
+            "CTP recovery identity set changed before dispatch");
+        verify_core(cache, &self.physical, false)?;
+        self.coverage.ensure_current()
+    }
+
     /// A successful report return is not a successful Core apply. Recheck
     /// actual events, order state, indexes and independent physical totals.
     pub(in crate::execution) fn verify_applied(&self, cache: &Cache) -> Result<()> {

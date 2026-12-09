@@ -1457,6 +1457,13 @@ mod tests {
             let recovery = virtual_recovery::build(batch(), &cache.borrow(), scope().client_id,
                 scope().account_id, &[], &store, &[CtpExchange::Shfe]).unwrap();
             assert!(recovery.verify_applied(&cache.borrow()).is_err());
+            recovery.verify_before_apply(&cache.borrow(), &store, &[CtpExchange::Shfe]).unwrap();
+            // Even with unchanged native evidence, current Core strategy
+            // routing may no longer support the proposed virtual projection.
+            cache.borrow_mut().set_strategy_oms_type(facts().strategy_id, OmsType::Netting);
+            assert!(recovery.verify_before_apply(&cache.borrow(), &store, &[CtpExchange::Shfe]).is_err());
+            cache.borrow_mut().set_strategy_oms_type(facts().strategy_id, OmsType::Hedging);
+            recovery.verify_before_apply(&cache.borrow(), &store, &[CtpExchange::Shfe]).unwrap();
             let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
             let _portfolio = test_portfolio(clock.clone(), cache.clone());
             let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
@@ -1593,11 +1600,43 @@ mod tests {
                 vec![], coverage("123").orders, vec![], fresh_health.clone())
                 .with_account_for_test("0000", "investor", "funds"))).is_ok());
         });
-        let report = report.unwrap().unwrap();
-        assert!(manager.reconcile_execution_mass_status(&report, &engine).events.is_empty());
+        assert!(report.unwrap().is_some());
+        client.apply_current_recovery(|report| {
+            assert!(manager.reconcile_execution_mass_status(&report, &engine).events.is_empty());
+        }).unwrap();
         client.verify_current_recovery().unwrap();
         assert!(client.recovery_baseline.lock().unwrap().is_none());
+
+        // A report was already prepared, but native evidence expires before
+        // actual dispatch. The consumer must not be invoked.
         fresh_health.mark_private_update_for_test();
+        assert!(client.apply_current_recovery(|_| panic!("stale recovery dispatched")).is_err());
+        assert!(client.pending_recovery.borrow().is_none());
+        assert!(client.verify_current_recovery().is_err());
+        assert!(client.submit_order(command()).is_err());
+
+        // A new generation with valid facts can be consumed, but a native
+        // update during synchronous application must prevent confirmation.
+        fresh_health.invalidate_for_test();
+        let third_health = TraderHealth::for_test();
+        *client.health.lock().unwrap() = Some(third_health.clone());
+        client.generation.store(3, Ordering::Release);
+        let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.generation, 3);
+            assert!(request.response.send(Ok(ExecutionCoverage::for_test("20261201".into(),
+                vec![], coverage("123").orders, vec![], third_health.clone())
+                .with_account_for_test("0000", "investor", "funds"))).is_ok());
+        });
+        assert!(report.unwrap().is_some());
+        let mut dispatched = false;
+        assert!(client.apply_current_recovery(|report| {
+            dispatched = true;
+            assert!(manager.reconcile_execution_mass_status(&report, &engine).events.is_empty());
+            third_health.mark_private_update_for_test();
+        }).is_err());
+        assert!(dispatched);
+        assert!(client.pending_recovery.borrow().is_none());
         assert!(client.verify_current_recovery().is_err());
         assert!(client.submit_order(command()).is_err());
         client.begin_shutdown();
