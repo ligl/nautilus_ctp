@@ -209,13 +209,15 @@ public:
             const char* trade_trigger = std::getenv("CTP_FIXTURE_PRIVATE_TRADE_FILE");
             const char* send_scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             const bool mixed_fill = send_scenario && std::strcmp(send_scenario, "private-worker-fill") == 0;
+            const bool multi_order = send_scenario && std::strcmp(send_scenario, "private-worker-multi-order") == 0;
             while (!stop.stop_requested()) {
                 std::error_code error;
                 if (trade_trigger && std::filesystem::remove(trade_trigger, error)) {
                     emit_private_trade();
                 }
                 if (order_trigger && std::filesystem::remove(order_trigger, error)) {
-                    emit_private_order(false, mixed_fill);
+                    emit_private_order(false, mixed_fill || multi_order);
+                    if (multi_order) emit_private_order(false, false, "28", "   124");
                 }
                 if (cancel_trigger && std::filesystem::remove(cancel_trigger, error)) {
                     emit_private_order(true);
@@ -651,7 +653,8 @@ private:
         spi_->OnRtnTrade(&row);
     }
 
-    void emit_private_order(bool canceled, bool filled = false) {
+    void emit_private_order(bool canceled, bool filled = false,
+                            const char* order_ref = "27", const char* system_id = "   123") {
         CThostFtdcOrderField row{};
         std::strcpy(row.BrokerID, "0000");
         std::strcpy(row.InvestorID, "investor");
@@ -660,8 +663,8 @@ private:
         std::strcpy(row.CurrencyID, "CNY");
         std::strcpy(row.ExchangeID, "SHFE");
         std::strcpy(row.InstrumentID, "rb2701");
-        std::strcpy(row.OrderSysID, "   123");
-        std::strcpy(row.OrderRef, "27");
+        std::strcpy(row.OrderSysID, system_id);
+        std::strcpy(row.OrderRef, order_ref);
         row.FrontID = 7;
         row.SessionID = -42;
         std::strcpy(row.TradingDay, "20261201");

@@ -510,7 +510,49 @@ impl CtpExecutionClient {
 
     #[cfg(unix)]
     #[allow(dead_code)]
-    async fn consume_private_batch(&mut self, epoch: u64, batch: crate::ctp_api::PrivateBatch) -> Result<PrivateOrderOutcome> {
+    async fn consume_private_batch(&mut self, epoch: u64, mut batch: crate::ctp_api::PrivateBatch) -> Result<PrivateOrderOutcome> {
+        self.ensure_private_batch(epoch, &batch)?;
+        let limit = batch.len();
+        let mut applied = false;
+        // A resolved group changes the retained count, so never use another
+        // group from that old snapshot for application or acknowledgement.
+        // Each refresh follows actual retirement, not timer-based polling.
+        for _ in 0..limit {
+            let mut retired = false;
+            let mut waiting = None;
+            for group in batch.order_groups()? {
+                match self.consume_private_group(epoch, group).await? {
+                    PrivateOrderOutcome::Applied => {
+                        applied = true;
+                        retired = true;
+                        break;
+                    }
+                    PrivateOrderOutcome::Unchanged => {
+                        retired = true;
+                        break;
+                    }
+                    outcome => { waiting.get_or_insert(outcome); }
+                }
+            }
+            if !retired {
+                return Ok(if applied { PrivateOrderOutcome::Applied }
+                    else { waiting.unwrap_or(PrivateOrderOutcome::AwaitingIdentity) });
+            }
+            let (current_epoch, current) = self.request_private_batch().await?;
+            ensure!(current_epoch == epoch, "CTP private group consumer generation changed");
+            if current.len() == 0 {
+                return Ok(if applied { PrivateOrderOutcome::Applied } else { PrivateOrderOutcome::Unchanged });
+            }
+            batch = current;
+        }
+        // Bound work to the original snapshot; newer callbacks will be
+        // considered by the next explicit host invocation.
+        Ok(if applied { PrivateOrderOutcome::Applied } else { PrivateOrderOutcome::AwaitingIdentity })
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    async fn consume_private_group(&mut self, epoch: u64, batch: crate::ctp_api::PrivateBatch) -> Result<PrivateOrderOutcome> {
         let mut applied = false;
         // Accepted can be only the first step in interpreting a terminal
         // order row. Re-read Core and project the SAME observation until

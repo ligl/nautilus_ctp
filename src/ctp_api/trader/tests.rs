@@ -942,7 +942,9 @@ async fn private_acknowledgement_retires_only_the_exact_resolved_order() {
         resolved_revision: Arc::new(AtomicU64::new(0)) };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
-    callbacks.on_rtn_order(Some(&CThostFtdcOrderField::default()));
+    let mut row = CThostFtdcOrderField::default();
+    put(&mut row.OrderRef, "27", "OrderRef").unwrap();
+    callbacks.on_rtn_order(Some(&row));
     assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
     let batch = events.private_batch(health.clone()).unwrap();
     let another_snapshot = events.private_batch(health.clone()).unwrap();
@@ -954,7 +956,7 @@ async fn private_acknowledgement_retires_only_the_exact_resolved_order() {
     assert!(another_snapshot.ensure_current(&health).is_err());
     assert!(events.retire_private_order(&batch, &health).is_err());
     assert_eq!(events.private_batch(health.clone()).unwrap().len(), 0);
-    callbacks.on_rtn_order(Some(&CThostFtdcOrderField::default()));
+    callbacks.on_rtn_order(Some(&row));
     assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
     let next = events.private_batch(health.clone()).unwrap();
     callbacks.on_rtn_trade(Some(&CThostFtdcTradeField::default()));
@@ -980,6 +982,8 @@ async fn duplicate_order_batch_is_exactly_resolved_but_conflicts_are_retained() 
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
     let mut row = CThostFtdcOrderField::default();
+    put(&mut row.OrderRef, "27", "OrderRef").unwrap();
+    put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
     put(&mut row.OrderSysID, "  123", "OrderSysID").unwrap();
     callbacks.on_rtn_order(Some(&row));
     callbacks.on_rtn_order(Some(&row));
@@ -1018,6 +1022,7 @@ async fn native_order_progression_preserves_terminal_conflicts() {
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, validity);
     let mut row = CThostFtdcOrderField::default();
+    put(&mut row.OrderRef, "27", "OrderRef").unwrap();
     put(&mut row.OrderSysID, "  123", "OrderSysID").unwrap();
     put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
     put(&mut row.InstrumentID, "rb2701", "InstrumentID").unwrap();

@@ -973,11 +973,23 @@ mod tests {
             "This test requires the compiled local fixture library");
         let accepted_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_ORDER_FILE")?);
         let canceled_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_CANCEL_FILE")?);
-        let mixed_fill = std::env::var("CTP_FIXTURE_SEND_SCENARIO").as_deref() == Ok("private-worker-fill");
+        let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
+        let mixed_fill = scenario == "private-worker-fill";
+        let multi_order = scenario == "private-worker-multi-order";
+        let second = ClientOrderId::from("O-SECOND");
         let parent = tempfile::tempdir()?;
         let directory = parent.path().join("account");
         let mut store = IntentStore::initialize(&directory, scope())?;
         store.prepare(intent(), &facts())?;
+        if multi_order {
+            let mut identity = intent();
+            identity.local.order_ref = "28".into();
+            identity.client_order_id = second;
+            let mut cmd = command();
+            cmd.client_order_id = second;
+            cmd.order_init.client_order_id = second;
+            store.prepare(identity, &prepare(&cmd)?)?;
+        }
         drop(store);
         let config = CtpExecutionClientConfig {
             trader: CtpTraderConfig {
@@ -990,7 +1002,7 @@ mod tests {
             exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(15), rate_instruments: vec![],
-            settled_trade_fees: if mixed_fill { vec![crate::config::CtpSettledTradeFee {
+            settled_trade_fees: if mixed_fill || multi_order { vec![crate::config::CtpSettledTradeFee {
                 instrument_id: facts().instrument_id, trading_day: "20261201".into(),
                 trade_id: "73".into(), order_system_id: "123".into(), quantity: 1,
                 price: rust_decimal::Decimal::from(3100),
@@ -999,7 +1011,9 @@ mod tests {
             settled_execution_history: None,
             intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: directory.clone() }),
         };
-        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let mut ids = vec![intent().client_order_id];
+        if multi_order { ids.push(second); }
+        let cache = Rc::new(RefCell::new(cache_with_orders(scope().client_id, scope().account_id, &ids)));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let _portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
@@ -1022,6 +1036,41 @@ mod tests {
             let events = || cache.borrow().order(&intent().client_order_id).unwrap().events().len();
             assert_eq!(status(), OrderStatus::Submitted);
             let original_events = events();
+            if multi_order {
+                // First order reports Filled but lacks its authoritative
+                // trade; the second order is independently accepted.
+                std::fs::write(&accepted_trigger, "")?;
+                let (epoch, mut batch) = client.request_private_batch_mode(true, None).await?;
+                if batch.len() == 1 {
+                    let (next_epoch, next) = client.request_private_batch_mode(true, Some((epoch, batch.revision()))).await?;
+                    assert_eq!(next_epoch, epoch);
+                    batch = next;
+                }
+                assert_eq!(batch.len(), 2);
+                assert_eq!(batch.order_groups()?.len(), 2);
+                assert_eq!(drive(client.consume_private_batch(epoch, batch), &mut channels).await?, PrivateOrderOutcome::Applied);
+                assert_eq!(status(), OrderStatus::Accepted);
+                assert_eq!(cache.borrow().order(&second).unwrap().status(), OrderStatus::Accepted);
+                assert_eq!(events(), original_events + 1);
+                let (_, remaining) = client.request_private_batch().await?;
+                assert_eq!(remaining.len(), 1);
+                assert_eq!(remaining.order_at(0).unwrap().1.order().local.order_ref, "27");
+                let trade_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_TRADE_FILE")?);
+                std::fs::write(trade_trigger, "")?;
+                let (next_epoch, batch) = client.request_private_batch_mode(true, Some((epoch, remaining.revision()))).await?;
+                assert_eq!(next_epoch, epoch);
+                assert_eq!(batch.len(), 2);
+                assert_eq!(drive(client.consume_private_batch(epoch, batch), &mut channels).await?, PrivateOrderOutcome::Applied);
+                assert_eq!(status(), OrderStatus::Filled);
+                assert_eq!(cache.borrow().order(&second).unwrap().status(), OrderStatus::Accepted);
+                assert_eq!(events(), original_events + 2);
+                assert_eq!(client.request_private_batch().await?.1.len(), 0);
+                assert!(!client.has_current_account_evidence() && client.is_connected());
+                assert!(client.pending_order_application.is_none());
+                assert!(submitted.borrow().is_empty());
+                assert!(client.submit_order(command()).is_err());
+                return Ok(());
+            }
             if mixed_fill {
                 // Deliberately receive the trade first, and only then the
                 // order observation. Wait on a newer revision, not a delay.
@@ -1096,6 +1145,10 @@ mod tests {
         result?;
         let store = IntentStore::open(&directory, scope())?;
         assert!(store.bound_venue_id(intent().client_order_id)?.is_some());
+        if multi_order {
+            assert!(store.bound_venue_id(second)?.is_some());
+            assert_ne!(store.bound_venue_id(second)?, store.bound_venue_id(intent().client_order_id)?);
+        }
         println!("native fixture private worker handoff PASS");
         Ok(())
     }

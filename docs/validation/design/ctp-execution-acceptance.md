@@ -552,3 +552,5 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 ### 15.46 多订单私有事实分组候选（2026-12-09）
 
 PrivateBatch 按同一 native day/front/session/numeric OrderRef 分组，严格 spelling 在组内校验；venue identity 冲突、跨组相同 TradeID 经济冲突和回复双 ID 关联冲突在任何组应用前拒绝。只按精确 venue key 关联 trade，按原始 attempt 关联 command；无订单身份的事实保留原缓冲。分组是临时索引，无新增 OMS。Worker ack 必须重新从当前完整快照计算组，核对原始 Arc/timestamp/attempt 集合，不允许任意挑选子集。resolved_revision 从全量退休边界泛化为已解决观察数量，增量与实际删除数一致，其它组及并发新增事实保留；所有旧快照失效，账户证据不恢复。新增双订单分组、独立退休、旧快照、venue 冲突测试。仍未本地编译；后续接入 host 多组消费，不改变生产门禁。
+
+Host consumer 迭代当前完整 snapshot 的 independent group，正常 AwaitingIdentity/Trades/Fees/Command 只保留该组，尝试其他组；任何真实应用或关联错误仍停止，不静默忽略。每个已解决组 ack 后必须重新取得当前快照（非轮询，受原始观察数限制），不能重用已失效组；无可退休组即结束，不循环等待。新增真实 SDK Worker 多订单 scenario：先发 A=Filled（缺 trade），B=Accepted；A 只允许先 Accepted，B 独立应用并释放；再发 A 的真实 trade，核对费用和 Core，最终两组分别持久绑定、缓冲归零。复用实际 Runner/Portfolio、无报单发送。每 ABI 十三个 Native 子场景，仍 29 个命令。调整既有退休单元测试为合法可分组 OrderRef/ExchangeID，不弱化 stale/mixed/conflict 断言。当前候选未本地编译。
