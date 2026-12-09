@@ -40,5 +40,26 @@ def main():
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             assert f"native fixture command lifecycle: {scenario} PASS" in result.stdout, scenario
 
+        env["CTP_FIXTURE_SEND_SCENARIO"] = "private-worker-handoff"
+        env["CTP_FIXTURE_PRIVATE_ORDER_FILE"] = str(Path(directory) / "private-order")
+        env["CTP_FIXTURE_PRIVATE_CANCEL_FILE"] = str(Path(directory) / "private-cancel")
+        result = subprocess.run(
+            ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+             "--lib", "execution::intent_store::tests::native_fixture_private_worker_handoff",
+             "--", "--exact", "--ignored", "--nocapture"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, check=False,
+        )
+        print(result.stdout, flush=True)
+        assert result.returncode == 0, result.returncode
+        assert "1 passed; 0 failed" in result.stdout
+        assert result.stdout.count("Fixture Trader isolated accepted order") == 2
+        assert result.stdout.count("Fixture Trader isolated canceled order") == 1
+        assert result.stdout.count("Fixture Trader released") == 1
+        assert "Fixture Trader received one order insert" not in result.stdout
+        assert "Fixture Trader received one order action" not in result.stdout
+        assert "retired with" not in result.stdout or "unresolved private observations" not in result.stdout
+        assert "native fixture private worker handoff PASS" in result.stdout
+
 if __name__ == "__main__":
     main()

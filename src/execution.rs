@@ -288,12 +288,20 @@ impl CtpExecutionClient {
     #[cfg(unix)]
     #[allow(dead_code)]
     async fn request_private_batch(&self) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
+        self.request_private_batch_mode(false).await
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    async fn request_private_batch_mode(&self, wait_for_activity: bool) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
         let epoch = self.generation.load(Ordering::Acquire);
         ensure!(epoch != 0 && self.is_connected(), "CTP Trader is not queryable");
         let (response, receiver) = oneshot::channel();
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
-            .try_send(WorkerRequest::PrivateSnapshot { generation: epoch, response })?;
-        let batch = receiver.await.context("CTP Trader stopped during private snapshot")??;
+            .try_send(WorkerRequest::PrivateSnapshot { generation: epoch, wait_for_activity, response })?;
+        let batch = nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
+            .await.context("CTP private snapshot timed out")?
+            .context("CTP Trader stopped during private snapshot")??;
         self.ensure_private_batch(epoch, &batch)?;
         Ok((epoch, batch))
     }
@@ -439,7 +447,7 @@ impl CtpExecutionClient {
     #[cfg(unix)]
     #[allow(dead_code)]
     async fn consume_isolated_private_order(&mut self) -> Result<PrivateOrderOutcome> {
-        let (epoch, batch) = self.request_private_batch().await?;
+        let (epoch, batch) = self.request_private_batch_mode(true).await?;
         let outcome = self.enqueue_private_order_batch(epoch, &batch).await?;
         if !matches!(outcome, PrivateOrderOutcome::Applied | PrivateOrderOutcome::Unchanged) {
             return Ok(outcome);

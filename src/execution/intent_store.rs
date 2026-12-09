@@ -785,6 +785,112 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the local C++ SDK fixture compiled by run-native-command-fixture.py"]
+    async fn native_fixture_private_worker_handoff() -> Result<()> {
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+        use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_live::runner::{AsyncRunner, AsyncRunnerChannels};
+        use nautilus_model::{enums::{OmsType, OrderStatus}, identifiers::Venue, orders::Order};
+        use crate::{common::enums::CtpExchange, config::{CtpAuthentication, CtpCredentials,
+            CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig, CtpIntentStoreConfig},
+            execution::{CtpExecutionClient, PrivateOrderOutcome}};
+
+        async fn consume(client: &mut CtpExecutionClient, channels: &mut AsyncRunnerChannels) -> Result<PrivateOrderOutcome> {
+            let future = client.consume_isolated_private_order();
+            tokio::pin!(future);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut future => return result,
+                        message = channels.exec_evt_rx.recv() => {
+                            AsyncRunner::dispatch_exec_event(message.context("Core execution channel closed")?);
+                        }
+                    }
+                }
+            }).await.context("Native private worker handoff timed out")?
+        }
+
+        let library = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+        ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+            "This test requires the compiled local fixture library");
+        let accepted_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_ORDER_FILE")?);
+        let canceled_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_CANCEL_FILE")?);
+        let parent = tempfile::tempdir()?;
+        let directory = parent.path().join("account");
+        let mut store = IntentStore::initialize(&directory, scope())?;
+        store.prepare(intent(), &facts())?;
+        drop(store);
+        let config = CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()],
+                    production_mode: false },
+                credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(),
+                    password: "fixture".into() },
+                authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+            },
+            exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(15), rate_instruments: vec![], settled_trade_fees: vec![],
+            settled_execution_history: None,
+            intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: directory.clone() }),
+        };
+        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let _portfolio = test_portfolio(clock.clone(), cache.clone());
+        let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
+        ExecutionEngine::register_msgbus_handlers(&engine);
+        let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        let submitted = stub.submitted_order_ids();
+        engine.borrow_mut().register_client(Box::new(stub))?;
+        let runner = AsyncRunner::new();
+        runner.bind_senders();
+        let mut channels = runner.take_channels();
+        let mut client = CtpExecutionClient::new(scope().trader_id, scope().client_id,
+            CacheView::new(cache.clone()), config)?;
+        client.connect().await?;
+        let result: Result<()> = async {
+            let account = tokio::time::timeout(Duration::from_secs(5), channels.exec_evt_rx.recv())
+                .await?.context("Missing native account event")?;
+            AsyncRunner::dispatch_exec_event(account);
+            let status = || cache.borrow().order(&intent().client_order_id).unwrap().status();
+            let events = || cache.borrow().order(&intent().client_order_id).unwrap().events().len();
+            assert_eq!(status(), OrderStatus::Submitted);
+            let original_events = events();
+            // Real TraderWorker -> native retained observation -> host
+            // projection -> actual runner -> Core -> receipt -> worker ack.
+            std::fs::write(&accepted_trigger, "")?;
+            assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
+            assert_eq!(status(), OrderStatus::Accepted);
+            assert_eq!(events(), original_events + 1);
+            assert_eq!(client.request_private_batch().await?.1.len(), 0);
+            assert!(client.is_connected() && !client.has_current_account_evidence());
+            std::fs::write(&accepted_trigger, "")?;
+            assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Unchanged);
+            assert_eq!(events(), original_events + 1);
+            assert_eq!(client.request_private_batch().await?.1.len(), 0);
+            std::fs::write(&canceled_trigger, "")?;
+            assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
+            assert_eq!(status(), OrderStatus::Canceled);
+            assert_eq!(events(), original_events + 2);
+            assert_eq!(client.request_private_batch().await?.1.len(), 0);
+            assert!(client.is_connected() && !client.has_current_account_evidence());
+            assert!(client.pending_order_application.is_none());
+            assert!(submitted.borrow().is_empty());
+            assert!(client.submit_order(command()).is_err());
+            Ok(())
+        }.await;
+        client.disconnect().await?;
+        result?;
+        let store = IntentStore::open(&directory, scope())?;
+        assert!(store.bound_venue_id(intent().client_order_id)?.is_some());
+        println!("native fixture private worker handoff PASS");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the local C++ SDK fixture compiled by run-native-command-fixture.py"]
     async fn native_fixture_command_lifecycle() -> Result<()> {
         use std::{cell::RefCell, rc::Rc, time::Duration};
         use nautilus_common::clock::{Clock, VirtualClock};
@@ -1988,8 +2094,9 @@ mod tests {
         // Substitute only the bounded request responder here; actual Core
         // lifecycle processing, cache and Portfolio are used below.
         let (result, ()) = tokio::join!(client.request_private_batch(), async {
-            let WorkerRequest::PrivateSnapshot { generation, response } = requests.recv().await.unwrap()
+            let WorkerRequest::PrivateSnapshot { generation, wait_for_activity, response } = requests.recv().await.unwrap()
                 else { panic!("unexpected coverage request") };
+            assert!(!wait_for_activity);
             assert_eq!(generation, 1);
             assert!(response.send(Ok(batch)).is_ok());
         });

@@ -204,8 +204,16 @@ public:
             const char* trigger = std::getenv("CTP_FIXTURE_DISCONNECT_FILE");
             const char* private_trigger = std::getenv("CTP_FIXTURE_PRIVATE_FILE");
             const bool command_replies = std::getenv("CTP_FIXTURE_COMMAND_REPLIES") != nullptr;
+            const char* order_trigger = std::getenv("CTP_FIXTURE_PRIVATE_ORDER_FILE");
+            const char* cancel_trigger = std::getenv("CTP_FIXTURE_PRIVATE_CANCEL_FILE");
             while (!stop.stop_requested()) {
                 std::error_code error;
+                if (order_trigger && std::filesystem::remove(order_trigger, error)) {
+                    emit_private_order(false);
+                }
+                if (cancel_trigger && std::filesystem::remove(cancel_trigger, error)) {
+                    emit_private_order(true);
+                }
                 if (private_trigger && std::filesystem::remove(private_trigger, error)) {
                     if (command_replies) {
                         // Unsolicited command replies are intentionally not
@@ -605,6 +613,44 @@ private:
     bool canceled_ = false;
     int insert_id_ = 0;
     CThostFtdcOrderField active_order_{};
+
+    // The isolated-order fixture represents a previously persisted intent,
+    // with no request being sent by this test. Real SPI callback on the
+    // native worker thread, not an injected Core order event.
+    void emit_private_order(bool canceled) {
+        CThostFtdcOrderField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.InvestorID, "investor");
+        std::strcpy(row.UserID, "fixture");
+        std::strcpy(row.AccountID, "funds");
+        std::strcpy(row.CurrencyID, "CNY");
+        std::strcpy(row.ExchangeID, "SHFE");
+        std::strcpy(row.InstrumentID, "rb2701");
+        std::strcpy(row.OrderSysID, "   123");
+        std::strcpy(row.OrderRef, "27");
+        row.FrontID = 7;
+        row.SessionID = -42;
+        std::strcpy(row.TradingDay, "20261201");
+        std::strcpy(row.InsertDate, "20261201");
+        std::strcpy(row.InsertTime, "09:00:00");
+        if (canceled) std::strcpy(row.CancelTime, "09:01:00");
+        row.Direction = THOST_FTDC_D_Buy;
+        row.OrderStatus = canceled ? THOST_FTDC_OST_Canceled : THOST_FTDC_OST_NoTradeQueueing;
+        row.OrderSubmitStatus = THOST_FTDC_OSS_Accepted;
+        row.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+        row.TimeCondition = THOST_FTDC_TC_GFD;
+        row.VolumeCondition = THOST_FTDC_VC_AV;
+        row.ContingentCondition = THOST_FTDC_CC_Immediately;
+        row.ForceCloseReason = THOST_FTDC_FCC_NotForceClose;
+        row.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+        row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation;
+        row.LimitPrice = 3100;
+        row.VolumeTotalOriginal = 1;
+        row.VolumeTotal = 1;
+        std::puts(canceled ? "Fixture Trader isolated canceled order" : "Fixture Trader isolated accepted order");
+        std::fflush(stdout);
+        spi_->OnRtnOrder(&row);
+    }
 
     static CThostFtdcTradeField trade_row(const OpeningTrade& trade) {
         CThostFtdcTradeField row{};

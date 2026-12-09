@@ -36,6 +36,7 @@ pub(super) enum WorkerRequest {
     #[cfg(unix)]
     PrivateSnapshot {
         generation: u64,
+        wait_for_activity: bool,
         response: oneshot::Sender<Result<PrivateBatch>>,
     },
     #[cfg(unix)]
@@ -193,7 +194,22 @@ impl TraderWorker {
         epoch: u64,
         queryable: bool,
     ) -> Result<()> {
+        // One explicit host waiter, not a polling task. It is fulfilled
+        // after either idle or query processing retains private callbacks.
+        #[cfg(unix)]
+        let mut private_waiter: Option<oneshot::Sender<Result<PrivateBatch>>> = None;
         loop {
+            #[cfg(unix)]
+            if let Some(waiter) = private_waiter.take() {
+                if !waiter.is_closed() {
+                    match session.private_batch() {
+                        Ok(batch) if batch.len() > 0 => { let _ = waiter.send(Ok(batch)); }
+                        // Empty or an in-flight callback: wait for the next
+                        // actual event, not a timer or repeated snapshot call.
+                        _ => private_waiter = Some(waiter),
+                    }
+                }
+            }
             tokio::select! {
                 biased;
                 result = session.wait_for_private_activity() => {
@@ -205,15 +221,19 @@ impl TraderWorker {
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
                         #[cfg(unix)]
-                        WorkerRequest::PrivateSnapshot { generation, response } => {
-                            let result = if !queryable || generation != epoch {
-                                Err(anyhow!("CTP private snapshot belongs to an unavailable or expired session"))
+                        WorkerRequest::PrivateSnapshot { generation, wait_for_activity, response } => {
+                            if !queryable || generation != epoch {
+                                let _ = response.send(Err(anyhow!("CTP private snapshot belongs to an unavailable or expired session")));
+                            } else if wait_for_activity {
+                                if private_waiter.as_ref().is_some_and(|waiter| !waiter.is_closed()) {
+                                    let _ = response.send(Err(anyhow!("CTP private snapshot waiter already exists")));
+                                } else {
+                                    private_waiter = Some(response);
+                                }
                             } else {
-                                session.private_batch()
-                            };
-                            // A callback can be in flight; snapshot failure
-                            // alone is not a reason to reconnect.
-                            let _ = response.send(result);
+                                // Snapshot failure alone does not retire transport.
+                                let _ = response.send(session.private_batch());
+                            }
                             continue;
                         }
                         #[cfg(unix)]
