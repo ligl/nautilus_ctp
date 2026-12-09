@@ -37,6 +37,8 @@ pub(super) struct TraderWorker {
     pub account_status: Arc<Mutex<Option<FrontStatus>>>,
     pub empty_recovery_allowed: Arc<AtomicBool>,
     pub recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
+    // Fixed for this read-only worker lifetime. No native sends can add identities.
+    pub identity_recovery: bool,
 }
 
 pub(super) async fn open_account(
@@ -72,6 +74,13 @@ pub(super) async fn open_account(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReopenState {
+    Blocked,
+    Queryable,
+    LegacyReconciled,
+}
+
 impl TraderWorker {
     pub async fn run(
         &self,
@@ -81,7 +90,7 @@ impl TraderWorker {
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
         let mut epoch = 1_u64;
-        let mut account_current = true;
+        let mut queryable = true;
         let mut backoff = front_backoff()?;
         let mut transport = status.child("ctp-trader-front".into());
         transport.update(true);
@@ -91,7 +100,7 @@ impl TraderWorker {
             let result = tokio::select! {
                 biased;
                 _ = &mut shutdown => Ok(()),
-                result = self.serve(&mut session, &mut requests, epoch, account_current) => result,
+                result = self.serve(&mut session, &mut requests, epoch, queryable) => result,
             };
             self.generation.store(0, Ordering::Release);
             self.mark_account(false);
@@ -114,24 +123,28 @@ impl TraderWorker {
                     result = self.reopen() => result,
                 };
                 match attempt {
-                    Ok((new_session, reconciled)) => {
+                    Ok((new_session, state)) => {
                         session = new_session;
-                        account_current = reconciled;
+                        queryable = state != ReopenState::Blocked;
                         transport.update(true);
                         epoch = epoch
                             .checked_add(1)
                             .context("CTP Trader session generations exhausted")?;
-                        if reconciled {
+                        if queryable {
                             *self
                                 .health
                                 .lock()
                                 .map_err(|_| anyhow!("CTP Trader health unavailable"))? =
                                 Some(session.health());
                             self.generation.store(epoch, Ordering::Release);
-                            self.mark_account(session.health().is_current());
+                            self.mark_account(state == ReopenState::LegacyReconciled && session.health().is_current());
                             status.update(true);
                             backoff.reset();
-                            log::info!("CTP Trader account reconciled after reconnect");
+                            if state == ReopenState::LegacyReconciled {
+                                log::info!("CTP Trader account reconciled after reconnect");
+                            } else {
+                                log::info!("CTP Trader reconnected for queries; identity reconciliation required");
+                            }
                         }
                         break;
                     }
@@ -159,16 +172,16 @@ impl TraderWorker {
         session: &mut TraderSession,
         requests: &mut mpsc::Receiver<CoverageRequest>,
         epoch: u64,
-        account_current: bool,
+        queryable: bool,
     ) -> Result<()> {
         loop {
             tokio::select! {
                 biased;
-                result = session.wait_for_invalidation(account_current) => return result,
+                result = session.wait_for_invalidation(queryable) => return result,
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
-                    if request.generation != epoch {
-                        let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an expired session")));
+                    if !queryable || request.generation != epoch {
+                        let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;
                     }
                     let result = session.execution_coverage(self.config.connect_timeout).await;
@@ -185,9 +198,18 @@ impl TraderWorker {
         }
     }
 
-    async fn reopen(&self) -> Result<(TraderSession, bool)> {
+    async fn reopen(&self) -> Result<(TraderSession, ReopenState)> {
         let (mut session, account) = open_account(&self.config, &self.native_slot).await?;
-        let result: Result<bool> = async {
+        let result: Result<ReopenState> = async {
+            if self.identity_recovery {
+                ensure!(session.health().is_current(), "CTP Trader account changed during recovery bootstrap");
+                // Refresh account facts only. The worker lacks the Core
+                // order cache and identity owner needed to project a report.
+                self.emitter.try_emit_account_state(
+                    vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
+                )?;
+                return Ok(ReopenState::Queryable);
+            }
             let coverage = session
                 .execution_coverage(self.config.connect_timeout)
                 .await?;
@@ -223,7 +245,7 @@ impl TraderWorker {
                 Ok(report) => report,
                 Err(error) => {
                     log::warn!("CTP Trader reconnected but account remains unavailable: {error:#}");
-                    return Ok(false);
+                    return Ok(ReopenState::Blocked);
                 }
             };
             ensure!(
@@ -236,11 +258,11 @@ impl TraderWorker {
                 )?;
             self.emitter
                 .try_send_execution_report(ExecutionReport::MassStatus(Box::new(report)))?;
-            Ok(true)
+            Ok(ReopenState::LegacyReconciled)
         }
         .await;
         match result {
-            Ok(reconciled) => Ok((session, reconciled)),
+            Ok(state) => Ok((session, state)),
             Err(error) => {
                 session
                     .close()

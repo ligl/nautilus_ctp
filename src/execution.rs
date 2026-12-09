@@ -393,6 +393,10 @@ impl ExecutionClient for CtpExecutionClient {
                 account_status: Arc::clone(&self.account_status),
                 empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
                 recovery_baseline: Arc::clone(&self.recovery_baseline),
+                #[cfg(unix)]
+                identity_recovery: self.needs_identity_recovery(),
+                #[cfg(not(unix))]
+                identity_recovery: false,
             };
             let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
             *self

@@ -1456,11 +1456,33 @@ mod tests {
         manager.reconcile_execution_mass_status(&report, &engine);
         client.verify_current_recovery().unwrap();
         assert!(client.submit_order(command()).is_err());
+        // Invalidate generation 1, then simulate the worker publishing a
+        // queryable generation 2. Core is already Accepted but that alone
+        // cannot certify a different native session.
+        health.invalidate_for_test();
+        client.generation.store(0, Ordering::Release);
+        assert!(client.verify_current_recovery().is_err());
+        assert!(client.generate_mass_status(None).await.is_err());
+        let fresh_health = TraderHealth::for_test();
+        *client.health.lock().unwrap() = Some(fresh_health.clone());
         client.generation.store(2, Ordering::Release);
+        assert!(client.is_connected());
         assert!(client.verify_current_recovery().is_err());
-        client.generation.store(1, Ordering::Release);
-        health.mark_private_update_for_test();
+        assert!(client.submit_order(command()).is_err());
+        let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.generation, 2);
+            assert!(request.response.send(Ok(ExecutionCoverage::for_test("20261201".into(),
+                vec![], coverage("123").orders, vec![], fresh_health.clone())
+                .with_account_for_test("0000", "investor", "funds"))).is_ok());
+        });
+        let report = report.unwrap().unwrap();
+        assert!(manager.reconcile_execution_mass_status(&report, &engine).events.is_empty());
+        client.verify_current_recovery().unwrap();
+        assert!(client.recovery_baseline.lock().unwrap().is_none());
+        fresh_health.mark_private_update_for_test();
         assert!(client.verify_current_recovery().is_err());
+        assert!(client.submit_order(command()).is_err());
         client.begin_shutdown();
         assert!(client.pending_recovery.borrow().is_none());
         assert!(client.intent_owner.is_some());

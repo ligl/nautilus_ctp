@@ -379,3 +379,11 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 ### 15.24 E3.4d-2 LiveNode 启动/关闭边界实验（2026-12-09）
 
 用户报告 6a2165b 本地 test ok。新增真实 LiveNodeBuilder/LiveNode::start/stop 生命周期实验，使用测试专用 ExecutionClientFactory 和 Transport 转发实际 CtpExecutionClient 的生命周期、报告、账户及报单方法；仅替代 native connect/login/query worker，以 task group + synthetic Coverage 和实际 account emitter 模拟柜台，生产代码不改。预置 Core Submitted order 与冷开 identity store，使用 Sandbox、明确无 lookback/无 synthetic missing orders，两种配置顺序执行：reconciliation=true 由 Node 自行发起一次 mass query/apply，进入 running 后检查原 order Accepted、venue id、三事件及实际 verify_current_recovery；false 不查询，Core 保留 Submitted、恢复证明不存在，即使 Node running 仍拒绝报单。两种均要求 owner 在连接期间排他、关闭后不可用且释放。关闭对账的场景允许 Core 因 retained Submitted 报 unresolved shutdown error，但仍要求 teardown，不能通过跳过对账开启交易。没有安装实际策略或验证 on_start 回调，观察点是 Node::start 返回后的 running 边界；未用实际 SDK、跨进程持久化或 reconnect。尚未本机编译运行。下一步审查 reconnect 的 queryability 与真实准入证据，不以 Node running 当交易许可。
+
+### 15.25 E3.4d-3a 身份恢复模式重连查询边界（2026-12-09）
+
+收到用户完整 3756 行双 ABI 日志：9d7f786 各 431 passed/0 failed/8 ignored，6a2165b 各 432/0/8，70a9ab7 各 433/0/8；每次每 ABI calendar 12、ctp_trade_matching 5、integration 26 passed，calendar_performance 1 ignored；最新双 ABI 合计 952 passed、0 failed、18 ignored，无编译 warning。live_node_identity_recovery_startup_boundary 两 ABI 均通过。此为本地自动测试验收，不等于生产交易。
+
+非空身份模式 worker 之前在 reopen 中只能走 legacy baseline / empty recovery；两者均禁止时即使 native 重新登录也不会发布 generation，导致无法请求完整对账。新增内部 ReopenState 三种结果 Blocked / Queryable / LegacyReconciled，identity_recovery 为只读 worker 创建时固定属性（当前无报单，不会改变 identity 集合）。身份模式成功登录并绑定账户后仅发布 account state 事实，不发送未经 Core/identity 验证的 mass report、不建立旧 baseline。run 对 Queryable 发布新 health/epoch，恢复 queryability，account status 不标为 reconciled；监控 private invalidation，拒绝不可查询或过期 epoch 的请求。legacy 分支保持原有比较语义。实际 Core thread generate_mass_status 仍须重新获取 Coverage / 校验身份；此前 pending proof 不可跨 generation。没有修改上游，无新计时器或轮询；没有实现自动请求/应用新 mass report，LiveNode 的 periodic granular report 接口不能被假定等价于完整恢复。身份模式目前仅能在显式完整报告调用边界完成核验，所有报单撤单仍禁止。
+
+扩展已通过的 CtpExecutionClient + actual manager/engine 测试：gen1 恢复后 native health 失效、gen0 拒绝；模拟 worker 发布 gen2，新连接可查询但旧 proof 拒绝；重新调用真实 adapter mass builder、Core 重复同一订单零事件、verify_current_recovery 通过；私有更新再次拒绝，owner 生命周期保持。该测试模拟 generation 交接而非实际 SDK worker reconnect；尚未本地编译运行。后续验证真实 worker/native 重连、runtime 完整对账触发路径、资金及在途约束。不得从 queryable 或成功返回 report 推导 trading ready。
