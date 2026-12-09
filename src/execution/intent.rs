@@ -81,6 +81,22 @@ impl SubmitIntent {
         account: AccountId,
         exchanges: &[CtpExchange],
     ) -> Result<Self> {
+        Self::from_owned_order(cache, client_order_id, trader, client, account, exchanges, false)
+    }
+
+    /// Live projection may observe a Core cancellation in flight. Recovery
+    /// remains restricted to the previously verified status subset.
+    pub(super) fn from_live_order(
+        cache: &Cache, client_order_id: ClientOrderId, trader: TraderId, client: ClientId,
+        account: AccountId, exchanges: &[CtpExchange],
+    ) -> Result<Self> {
+        Self::from_owned_order(cache, client_order_id, trader, client, account, exchanges, true)
+    }
+
+    fn from_owned_order(
+        cache: &Cache, client_order_id: ClientOrderId, trader: TraderId, client: ClientId,
+        account: AccountId, exchanges: &[CtpExchange], live: bool,
+    ) -> Result<Self> {
         let order = cache.order(&client_order_id).context("Missing CTP Core order")?;
         ensure!(
             order.client_order_id() == client_order_id && order.trader_id() == trader
@@ -92,7 +108,9 @@ impl SubmitIntent {
             OrderStatus::Submitted => ensure!(order.venue_order_id().is_none()
                 && cache.venue_order_id(&client_order_id).is_none(),
                 "CTP Submitted order has conflicting venue identity"),
-            OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled | OrderStatus::Canceled => {
+            status if matches!(status, OrderStatus::Accepted | OrderStatus::PartiallyFilled
+                | OrderStatus::Filled | OrderStatus::Canceled)
+                || (live && status == OrderStatus::PendingCancel) => {
                 let venue = order.venue_order_id().context("Missing confirmed Core venue identity")?;
                 ensure!(cache.venue_order_id(&client_order_id) == Some(&venue)
                     && cache.client_order_id(&venue) == Some(&client_order_id),

@@ -623,7 +623,7 @@ fn position_id(account: AccountId, (id, side): PositionKey) -> Result<PositionId
     Ok(PositionId::new_checked(format!("{account}:{id}:{side}"))?)
 }
 
-fn order_report(
+pub(super) fn order_report(
     row: &OrderSnapshot,
     account: AccountId,
     observed: UnixNanos,

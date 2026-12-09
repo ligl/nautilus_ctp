@@ -14,12 +14,13 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use jiff::civil::Date;
 use nautilus_common::cache::Cache;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, VenueOrderId};
 use serde::{Deserialize, Serialize};
 
 use super::intent::SubmitIntent;
 use super::reconciliation::{instrument_id, nautilus_side, order_id};
-use crate::ctp_api::{ExecutionCoverage, LocalOrderIdentity};
+use crate::ctp_api::{ExecutionCoverage, InvestorRow, LocalOrderIdentity, OrderSnapshot, TraderHealth};
 
 // V1 stored full intent, V2 stored one identity. Never reinterpret either.
 const VERSION: u32 = 3;
@@ -122,6 +123,20 @@ impl BindingRecord {
     }
 }
 
+/// Both live and query paths validate the same original order attributes.
+fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> Result<()> {
+    ensure!(
+        instrument_id(&row.instrument, &row.exchange)? == facts.instrument_id
+            && row.side.map(nautilus_side) == Some(facts.side)
+            && row.offset == Some(facts.offset)
+            && row.is_speculative_limit_day
+            && row.quantity == facts.quantity
+            && row.price == Some(facts.limit_price.as_decimal()),
+        "CTP order facts conflict with persisted intent"
+    );
+    Ok(())
+}
+
 /// Correlation only: no conclusion about order lifecycle, fills or funds.
 fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, coverage: &'a ExecutionCoverage) -> Result<Option<&'a str>> {
     coverage.ensure_current()?;
@@ -143,15 +158,7 @@ fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, cover
             continue;
         }
         ensure!(matched.is_none(), "Duplicate CTP intent local order identity");
-        ensure!(
-            instrument_id(&row.instrument, &row.exchange)? == facts.instrument_id
-                && row.side.map(nautilus_side) == Some(facts.side)
-                && row.offset == Some(facts.offset)
-                && row.is_speculative_limit_day
-                && row.quantity == facts.quantity
-                && row.price == Some(facts.limit_price.as_decimal()),
-            "CTP order facts conflict with persisted intent"
-        );
+        ensure_order_facts(row, facts)?;
         matched = Some(row);
     }
     let result = if let Some(row) = matched {
@@ -175,6 +182,16 @@ fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, cover
     };
     coverage.ensure_current()?;
     Ok(result)
+}
+
+/// One proposed Core event, or a reason why none can yet be produced.
+/// A proposal is not an application receipt; re-read Core before the next
+/// step. No persistent order state machine is kept by the adapter.
+pub(super) enum OrderProjection {
+    Event(nautilus_model::events::OrderEventAny),
+    AwaitingIdentity,
+    AwaitingTrades,
+    Unchanged,
 }
 
 pub(super) struct IntentStore {
@@ -366,6 +383,88 @@ impl IntentStore {
         Ok(Some(record))
     }
 
+    /// Candidate synchronous projection on the Core thread. The caller
+    /// must prove the observation belongs to this Trader generation and
+    /// resolve conflicts among retained observations before dispatch.
+    /// Current account coverage need not be fresh merely to interpret an
+    /// actual private observation. This does not authorize a new command.
+    pub(super) fn project_private_order(
+        &self, observation: &InvestorRow<OrderSnapshot>, received: UnixNanos,
+        health: &TraderHealth, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange],
+    ) -> Result<OrderProjection> {
+        use nautilus_model::{
+            enums::OrderStatus, events::{OrderAccepted, OrderCanceled, OrderEventAny}, orders::Order,
+        };
+        use rust_decimal::Decimal;
+        self.ensure_healthy()?;
+        ensure!(health.is_transport_valid(), "CTP private order generation is not valid");
+        observation.ensure_scope(&self.scope.broker_id, &self.scope.investor_id,
+            &self.scope.funds_account_id)?;
+        let row = observation.order();
+        let key = (row.trading_day.clone(), row.local.front_id, row.local.session_id,
+            row.local.order_ref.parse::<u64>().context("Invalid CTP private OrderRef")?);
+        let client = *self.native_keys.get(&key).context("Unattributed CTP private order")?;
+        let identity = self.identities.get(&client).context("Missing CTP persisted identity")?;
+        ensure!(identity.local == row.local && identity.trading_day == row.trading_day,
+            "CTP private order local identity spelling conflict");
+        let facts = SubmitIntent::from_live_order(cache, client, self.scope.trader_id,
+            self.scope.client_id, self.scope.account_id, exchanges)?;
+        ensure_order_facts(row, &facts)?;
+        let order = cache.order(&client).context("Missing CTP Core order")?;
+        let core_status = order.status();
+        let result = if row.system_id.is_empty() {
+            ensure!(core_status == OrderStatus::Submitted && self.bound_venue_id(client)?.is_none()
+                && order.filled_qty().as_decimal() == Decimal::ZERO && row.traded == 0,
+                "CTP private order without venue identity conflicts with Core");
+            OrderProjection::AwaitingIdentity
+        } else {
+            let raw = observation.raw_system_id().context("Missing original CTP OrderSysID")?;
+            ensure!(raw.trim() == row.system_id, "CTP raw and normalized venue identity disagree");
+            // Reuse status/quantity/price/time validation; never dispatch
+            // this recovery report or its aggregate position ID.
+            let report = super::reconciliation::order_report(row, self.scope.account_id, received, cache)?;
+            let venue = report.venue_order_id;
+            ensure!(self.bound_venue_id(client)?.is_none_or(|id| id == venue)
+                && self.venue_keys.get(&venue).is_none_or(|owner| *owner == client)
+                && order.venue_order_id().is_none_or(|id| id == venue)
+                && cache.client_order_id(&venue).is_none_or(|owner| *owner == client)
+                && cache.venue_order_id(&client).is_none_or(|id| *id == venue),
+                "CTP private order venue identity conflict");
+            let native_filled = report.filled_qty.as_decimal();
+            let core_filled = order.filled_qty().as_decimal();
+            ensure!(native_filled >= core_filled, "CTP private order cumulative quantity regresses Core");
+            if matches!(core_status, OrderStatus::Filled | OrderStatus::Canceled) {
+                ensure!(report.order_status == core_status && native_filled == core_filled,
+                    "CTP private order conflicts with Core terminal facts");
+                OrderProjection::Unchanged
+            } else if core_status == OrderStatus::Submitted {
+                // One event at a time: establish venue identity before
+                // downstream authoritative trades or a cancellation.
+                OrderProjection::Event(OrderEventAny::Accepted(OrderAccepted::new(
+                    facts.trader_id, facts.strategy_id, facts.instrument_id, client, venue,
+                    self.scope.account_id, UUID4::new(), report.ts_accepted, received, false,
+                )))
+            } else if native_filled > core_filled {
+                // Cumulative volume is a cross-check, never an execution.
+                OrderProjection::AwaitingTrades
+            } else if report.order_status == OrderStatus::Canceled {
+                OrderProjection::Event(OrderEventAny::Canceled(OrderCanceled::new(
+                    facts.trader_id, facts.strategy_id, facts.instrument_id, client,
+                    UUID4::new(), report.ts_last, received, false, Some(venue),
+                    Some(self.scope.account_id), None,
+                )))
+            } else {
+                ensure!(report.order_status != OrderStatus::Filled,
+                    "CTP filled order lacks matching Core terminal execution");
+                // Do not emit another Accepted: Core would regress
+                // PartiallyFilled/PendingCancel on an acceptance replay.
+                OrderProjection::Unchanged
+            }
+        };
+        ensure!(health.is_transport_valid(), "CTP private order generation changed during projection");
+        Ok(result)
+    }
+
     /// Every retained record must match the current same-day broker batch,
     /// whether awaiting acceptance or already confirmed in Core.
     /// Across-day archive coverage and purged Core orders are not supported.
@@ -533,6 +632,86 @@ mod tests {
             trading_day: "20261201".into(),
         }], vec![], TraderHealth::for_test())
             .with_account_for_test("0000", "investor", "funds")
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn private_order_projection_uses_real_core_engine_and_is_idempotent(#[case] filled: bool) {
+        use std::{cell::RefCell, rc::Rc};
+        use nautilus_common::clock::{Clock, VirtualClock};
+        use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
+        use nautilus_model::{enums::{OmsType, OrderStatus}, events::OrderEventAny,
+            identifiers::Venue, orders::Order};
+        use crate::{common::enums::CtpExchange, ctp_api::OrderState};
+
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        store.prepare(intent(), &facts()).unwrap();
+        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let _portfolio = test_portfolio(clock.clone(), cache.clone());
+        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+        let stub = StubExecutionClient::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), OmsType::Hedging, Some(clock.clone()));
+        let submitted = stub.submitted_order_ids();
+        engine.register_client(Box::new(stub)).unwrap();
+        let health = TraderHealth::for_test();
+        health.mark_private_update_for_test();
+        assert!(!health.is_current());
+        let received: UnixNanos = 1_800_000_000_000_000_000_u64.into();
+        let project = |row: &InvestorRow<OrderSnapshot>| store.project_private_order(
+            row, received, &health, &cache.borrow(), &[CtpExchange::Shfe]);
+        let obs = |system_id: &str, raw: &str, state: OrderState, traded: i32| {
+            let mut row = coverage(system_id).orders.remove(0);
+            row.state = Some(state);
+            row.traded = traded;
+            row.remaining = row.quantity - traded;
+            if state == OrderState::Canceled {
+                row.order_status = b'5' as i8;
+                row.cancel_time = "09:01:00".into();
+            } else if state == OrderState::Filled {
+                row.order_status = b'0' as i8;
+            }
+            InvestorRow::order_for_test(row, "0000", "investor", "funds", raw)
+        };
+        let no_id = obs("", "", OrderState::Resting, 0);
+        assert!(matches!(project(&no_id).unwrap(), OrderProjection::AwaitingIdentity));
+        let resting = obs("123", "  123", OrderState::Resting, 0);
+        let conflict = obs("124", "  124", OrderState::Resting, 0);
+        let wrong_scope = InvestorRow::order_for_test(coverage("123").orders.remove(0),
+            "0000", "foreign", "funds", "123");
+        assert!(project(&wrong_scope).is_err());
+        let wrong_raw = obs("123", "  124", OrderState::Resting, 0);
+        assert!(project(&wrong_raw).is_err());
+        let OrderProjection::Event(accepted) = project(&resting).unwrap()
+            else { panic!("expected acceptance") };
+        assert!(matches!(&accepted, OrderEventAny::Accepted(_)));
+        engine.process(&accepted);
+        assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
+        assert!(matches!(project(&resting).unwrap(), OrderProjection::Unchanged));
+        assert!(project(&conflict).is_err());
+        if filled {
+            let terminal = obs("123", "  123", OrderState::Filled, 1);
+            assert!(matches!(project(&terminal).unwrap(), OrderProjection::AwaitingTrades));
+            assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().filled_qty().as_decimal(),
+                rust_decimal::Decimal::ZERO);
+            assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
+        } else {
+            let canceled = obs("123", "  123", OrderState::Canceled, 0);
+            let OrderProjection::Event(event) = project(&canceled).unwrap()
+                else { panic!("expected cancellation") };
+            assert!(matches!(&event, OrderEventAny::Canceled(_)));
+            engine.process(&event);
+            assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Canceled);
+            assert!(matches!(project(&canceled).unwrap(), OrderProjection::Unchanged));
+            assert!(project(&obs("123", "  123", OrderState::Filled, 1)).is_err());
+            assert!(project(&resting).is_err());
+        }
+        assert!(submitted.borrow().is_empty());
+        health.invalidate_for_test();
+        assert!(project(&resting).is_err());
     }
 
     #[test]
