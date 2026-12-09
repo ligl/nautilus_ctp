@@ -610,3 +610,5 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.8 初始发送证据的一次性消耗与原生引用分配（2026-12-09）
 
 复审现有真实 SDK fixture prepare/send 边界：每次准备重新从 MaxOrderRef 创建分配器会复用已分配但未发送的引用；SDK 即时返回未知且无回报时，原 health.is_current 仍可为真。fixture 使用 session 内唯一 allocator（cfg(test)），分配从不回退，复用原始查询行提高水位。TraderHealth 增独立 command_attempted witness，与同代 Arc 一起传递，首次 SDK attempt 前以原子 compare_exchange 消耗初始查询证据；与 private_revision/resolved_revision 完全分离，不伪造回调计数。即使注册失败、SDK 非零或无回报，旧 coverage 不恢复；SDK 前再次检查 transport 与真实 private revision。仍只证明本地已观察边界，不声称与远端事件原子。实际 native fixture 增第二次准备引用102（原101），第一次 attempt 后旧 coverage 和第二 prepared send 均拒绝，原 SDK insert count 仍1；增加无回报情况下 witness 消耗而 callback count 不变的单测。现有取消 fixture 仍仅为受控测试，不开放生产 send 或资金准入。此保守 latch 整代不重置，连续交易必须后续以权威新查询切面重建证据，不能清零旧回报计数。未编译执行，不增加 lint 豁免、不修改 Core/Data/依赖。
+
+补充 Core dispatch 边界：锁定 Cache::mark_orders_dispatched/is_order_dispatched（6496–6512）记录标准 ExecutionEngine::handle_submit_order 在 client.submit_order 返回 Ok 后的事实，即使 Submitted 尚未应用，Initialized 本身也不证明未发送。联合 close candidate 显式拒绝已标记 dispatched 的 Core 订单，测试在原容量正例 B 注入该标记后必须拒绝，仅在受控测试清除此标记恢复原对照；生产不得以清标记重试未知发送。仍待集中双 ABI 编译验证。

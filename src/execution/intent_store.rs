@@ -2246,6 +2246,12 @@ mod tests {
                 let check = |cmd| recovery.verify_new_close(&cache.borrow(), &store, cmd, scope().trader_id, &[CtpExchange::Shfe]);
                 assert!(matches!(check(&a), Err(err) if err.to_string().contains("unreserved Core target")));
                 assert!(check(&b).is_ok());
+                // Core may have dispatched an Initialized order while
+                // Submitted is still queued. Never re-use it as a new command.
+                cache.borrow_mut().mark_orders_dispatched([b.client_order_id]);
+                assert!(matches!(check(&b), Err(err) if err.to_string().contains("undispatched Core initialization")));
+                cache.borrow_mut().clear_order_dispatch(&b.client_order_id);
+                assert!(check(&b).is_ok());
                 assert!(matches!(check(&wrong_bucket), Err(err) if err.to_string().contains("date-bucket capacity")));
                 // A durable identity for B invalidates this cut, even before
                 // any native send. No second candidate may reuse the proof.

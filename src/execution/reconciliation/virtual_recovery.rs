@@ -119,6 +119,7 @@ impl VirtualRecovery {
         let order = cache.order(&id).context("Missing Core close initialization")?;
         let events = order.events();
         ensure!(order.status() == OrderStatus::Initialized && order.account_id().is_none()
+            && !cache.is_order_dispatched(&id)
             && order.venue_order_id().is_none() && cache.venue_order_id(&id).is_none()
             && events.len() == 1
             && matches!(events.first().copied(), Some(OrderEventAny::Initialized(init)) if init == &command.order_init),
