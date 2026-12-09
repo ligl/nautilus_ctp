@@ -216,8 +216,9 @@ impl TraderSpi for Callbacks {
     }
 
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
-        self.events
-            .emit(Event::Error(Response::new(info, id, last)));
+        // Generic errors may refer to commands, queries or the session.
+        // Preserve the actual envelope even when no query is awaiting it.
+        self.command_observation(CommandSource::GeneralError, Some(id), Some(last), info, || None);
     }
 
     fn on_rsp_qry_trading_account(

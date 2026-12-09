@@ -284,7 +284,6 @@ enum Event {
     Position(Response, Option<InvestorRow<PositionSnapshot>>),
     PositionDetail(Response, Option<InvestorRow<PositionDetailSnapshot>>),
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),
-    Error(Response),
 }
 
 #[derive(Clone)]

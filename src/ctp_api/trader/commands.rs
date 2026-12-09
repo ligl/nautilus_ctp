@@ -133,7 +133,7 @@ pub(super) fn cancel_request(login: &TraderLogin, binding: &AccountBinding,
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommandSource {
-    InsertResponse, InsertError, CancelResponse, CancelError,
+    InsertResponse, InsertError, CancelResponse, CancelError, GeneralError,
 }
 
 /// Callback argument ID, payload ID, terminal flag and error are independent.

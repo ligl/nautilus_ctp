@@ -68,6 +68,13 @@ impl TraderEvents {
                 if let Some(Event::PrivateCommand(received_at, observation)) = self.private.last() {
                     log::debug!("CTP private command retained at {received_at}: {:?}, error_id={:?}",
                         observation.source, observation.error_id);
+                    if observation.source == super::commands::CommandSource::GeneralError
+                        && (observation.api_request_id == Some(request_id) || observation.api_request_id == Some(0))
+                    {
+                        // A generic error is not a successful query response.
+                        // Keep the observation before retiring the query.
+                        bail!("CTP Trader error {:?}", observation.error_id);
+                    }
                 }
                 Ok(Event::PrivateActivity)
             }
@@ -104,12 +111,6 @@ pub(super) async fn next_event(
             Event::Connected if request_id != 0 => {
                 bail!("CTP Trader connection changed during a request");
             }
-            Event::Error(response)
-                if response.request_id == request_id || response.request_id == 0 =>
-            {
-                response.check("Trader")?;
-            }
-            Event::Error(_) => {}
             // Observe sanitized diagnostics here; TraderEvents retains
             // the owned payload before a request consumer sees activity.
             event @ Event::PrivateOrder(..) => {

@@ -890,3 +890,36 @@ async fn private_batch_covers_only_retained_callbacks_of_the_same_generation() {
     assert!(next.ensure_current(&health).is_err());
     assert!(events.private_batch(health).is_err());
 }
+
+
+#[tokio::test]
+async fn generic_trader_errors_preserve_unmatched_request_evidence() {
+    use super::commands::CommandSource;
+    let (sink, stream) = callback_queue(4);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth {
+        session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
+    };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    let info = CThostFtdcRspInfoField { ErrorID: 42, ..Default::default() };
+    callbacks.on_rsp_error(Some(&info), 77, true);
+    assert!(!health.is_current());
+    assert!(matches!(events.next(88).await.unwrap(), Event::PrivateActivity));
+    let batch = events.private_batch(health.clone()).unwrap();
+    assert_eq!(batch.len(), 1);
+    let [Event::PrivateCommand(_, observation)] = events.private_observations()
+        else { panic!("unmatched error was lost") };
+    assert_eq!(observation.source, CommandSource::GeneralError);
+    assert_eq!(observation.api_request_id, Some(77));
+    assert_eq!(observation.error_id, Some(42));
+    assert!(observation.payload.is_none());
+    callbacks.on_rsp_error(None, 88, true);
+    assert!(batch.ensure_current(&health).is_err());
+    let Err(error) = events.next(88).await else { panic!("expected generic query error") };
+    assert!(error.to_string().contains("CTP Trader error"));
+    assert_eq!(events.private_observations().len(), 2);
+}
