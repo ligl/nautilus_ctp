@@ -45,7 +45,6 @@ pub(super) fn verify_close_target(
     let expected = match intent.side {
         OrderSide::Sell => PositionSide::Long,
         OrderSide::Buy => PositionSide::Short,
-        _ => anyhow::bail!("Invalid CTP close direction"),
     };
     ensure!(position.side == expected, "CTP close direction conflicts with Core position");
     ensure!(position.quantity.as_decimal() >= Decimal::from(intent.quantity),

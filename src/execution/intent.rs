@@ -69,8 +69,9 @@ impl SubmitIntent {
         Self::from_initialization(init, command.position_id, exchanges, instrument)
     }
 
-    /// Only a recovered, still-unacknowledged Core order can supply attributes
-    /// for an already persisted native identity. This is not permission to send.
+    /// Recover original command attributes from a retained Core order.
+    /// A previously confirmed order must retain its exact venue identity.
+    /// This is not permission to send.
     /// Original command-only attributes were checked before identity preparation.
     pub(super) fn from_recovered_order(
         cache: &Cache,
@@ -84,9 +85,21 @@ impl SubmitIntent {
         ensure!(
             order.client_order_id() == client_order_id && order.trader_id() == trader
                 && order.account_id() == Some(account) && cache.client_id(&client_order_id) == Some(&client)
-                && order.status() == OrderStatus::Submitted && order.venue_order_id().is_none(),
-            "CTP recovered Core identity, route or state mismatch"
+                && !order.strategy_id().is_external(),
+            "CTP recovered Core identity or route mismatch"
         );
+        match order.status() {
+            OrderStatus::Submitted => ensure!(order.venue_order_id().is_none()
+                && cache.venue_order_id(&client_order_id).is_none(),
+                "CTP Submitted order has conflicting venue identity"),
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled | OrderStatus::Canceled => {
+                let venue = order.venue_order_id().context("Missing confirmed Core venue identity")?;
+                ensure!(cache.venue_order_id(&client_order_id) == Some(&venue)
+                    && cache.client_order_id(&venue) == Some(&client_order_id),
+                    "CTP confirmed Core venue index mismatch");
+            }
+            _ => bail!("Unsupported CTP recovered Core order state"),
+        }
         let events = order.events();
         let Some(OrderEventAny::Initialized(init)) = events.first().copied() else {
             bail!("Missing CTP Core initialization");
@@ -100,8 +113,14 @@ impl SubmitIntent {
         let position_id = cache.position_id(&client_order_id).copied();
         ensure!(order.position_id().is_none_or(|id| Some(id) == position_id),
             "CTP recovered Core position index mismatch");
+        // An opening order may acquire a Core position after its first fill.
+        // That is not an original close target or a persisted command attribute.
+        if !init.reduce_only {
+            ensure!(position_id.is_some() == (order.filled_qty().as_decimal() > Decimal::ZERO),
+                "CTP recovered opening order position assignment mismatch");
+        }
         let instrument = cache.instrument(&init.instrument_id).context("Missing CTP Core contract")?;
-        Self::from_initialization(init, position_id, exchanges, instrument)
+        Self::from_initialization(init, if init.reduce_only { position_id } else { None }, exchanges, instrument)
     }
 
     fn from_initialization(

@@ -333,6 +333,22 @@ impl IntentStore {
             system_id: system_id.to_owned(),
         };
         let id = record.venue_id()?;
+        let order = cache.order(&client).context("Missing CTP Core order")?;
+        ensure!(order.venue_order_id().is_none_or(|venue| venue == id),
+            "CTP current venue identity differs from Core order");
+        let row = coverage.orders.iter().find(|row| row.local == intent.local)
+            .context("Missing verified CTP order row")?;
+        use nautilus_model::{enums::OrderStatus, orders::Order};
+        let native_filled = rust_decimal::Decimal::from(row.traded);
+        let core_filled = order.filled_qty().as_decimal();
+        ensure!(native_filled >= core_filled, "CTP native filled quantity regresses Core");
+        match order.status() {
+            OrderStatus::Filled => ensure!(row.state == Some(crate::ctp_api::OrderState::Filled)
+                && native_filled == core_filled, "CTP confirmed Filled order conflicts with native terminal facts"),
+            OrderStatus::Canceled => ensure!(row.state == Some(crate::ctp_api::OrderState::Canceled)
+                && native_filled == core_filled, "CTP confirmed Canceled order conflicts with native terminal facts"),
+            _ => {}
+        }
         ensure!(cache.client_order_id(&id).is_none_or(|owner| *owner == client)
             && cache.venue_order_id(&client).is_none_or(|venue| *venue == id),
             "CTP identity conflicts with Core venue index");
@@ -345,10 +361,10 @@ impl IntentStore {
         Ok(Some(record))
     }
 
-    /// Bounded first recovery slice: every retained record must identify a
-    /// still-Submitted Core order and have current same-day broker evidence.
-    /// This is not yet the consumer for historical/confirmed retained records.
-    pub(super) fn verified_submissions(&self, coverage: &ExecutionCoverage, cache: &Cache,
+    /// Every retained record must match the current same-day broker batch,
+    /// whether awaiting acceptance or already confirmed in Core.
+    /// Across-day archive coverage and purged Core orders are not supported.
+    pub(super) fn verified_orders(&self, coverage: &ExecutionCoverage, cache: &Cache,
         client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange])
         -> Result<HashMap<VenueOrderId, ClientOrderId>> {
         ensure!(!self.poisoned && self.scope.client_id == client && self.scope.account_id == account,
@@ -950,6 +966,20 @@ mod tests {
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         verify();
+        // Build again from retained identities and now Accepted Core orders.
+        let mut current = coverage("124");
+        current.orders[0].local = second.local.clone();
+        current.orders.extend(coverage("123").orders);
+        let fresh_report = build_recovered_mass_status(current, &cache.borrow(),
+            scope().client_id, scope().account_id, Venue::from("CTP"), &[], None,
+            &store, &[CtpExchange::Shfe]).unwrap();
+        assert_eq!(fresh_report.order_reports().len(), 2);
+        assert!(fresh_manager.reconcile_execution_mass_status(&fresh_report, &engine).events.is_empty());
+        let mut changed = coverage("999");
+        changed.orders[0].local = second.local.clone();
+        changed.orders.extend(coverage("123").orders);
+        assert!(store.verified_orders(&changed, &cache.borrow(), scope().client_id,
+            scope().account_id, &[CtpExchange::Shfe]).is_err());
         assert!(submitted_ids.borrow().is_empty());
     }
 
@@ -1245,14 +1275,19 @@ mod tests {
         assert_eq!(batch.position_details.iter().find(|row| row.trade_id == "73").unwrap().remaining,
             first_lots as i32);
 
-        // The bounded submission verifier handles the new Submitted order.
-        // Earlier identity records are now Filled, so the all-Submitted
-        // recovered builder is intentionally not used for this second batch.
+        // The current query includes both already Filled openings and the
+        // still-Submitted close. Verify the whole retained identity set;
+        // no historical order is required to revert to Submitted.
         let (native, venue_id) = {
             let cache = cache.borrow();
-            let binding = store.verify_binding(close.client_order_id, &batch, &cache, &[CtpExchange::Shfe])
-                .unwrap().unwrap();
-            let venue_id = binding.venue_id().unwrap();
+            let verified = store.verified_orders(&batch, &cache, scope().client_id,
+                scope().account_id, &[CtpExchange::Shfe]).unwrap();
+            assert_eq!(verified.len(), 3);
+            for (identity, system) in [(&first, "123"), (&second, "124"), (&close, "125")] {
+                assert_eq!(verified.get(&order_id(instrument, "20261201", system).unwrap()),
+                    Some(&identity.client_order_id));
+            }
+            let venue_id = order_id(instrument, "20261201", "125").unwrap();
             assert_eq!(cache.position_id(&close.client_order_id), Some(&ids[0]));
             let native = build_mass_status(batch, &cache, scope().client_id, scope().account_id,
                 Venue::from("CTP"), &fees, None).unwrap();
@@ -1263,8 +1298,8 @@ mod tests {
         let native_positions = native.position_reports();
         let aggregate = &native_positions[&instrument][0];
         assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots));
-        let mut order = native.order_reports().remove(&venue_id).unwrap();
-        let mut fills = native.fill_reports().remove(&venue_id).unwrap();
+        let mut order = native.order_reports().shift_remove(&venue_id).unwrap();
+        let mut fills = native.fill_reports().shift_remove(&venue_id).unwrap();
         assert!(order.reduce_only && fills.len() == 1);
         assert_eq!(order.venue_position_id, Some(aggregate_id));
         assert_eq!(fills[0].venue_position_id, Some(aggregate_id));

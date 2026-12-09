@@ -349,3 +349,11 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 用户报告 8ad81fb 本地 test ok，完全/部分策略平仓合成反例通过。新增 execution/virtual_positions.rs 两个无状态候选证明函数，暂未进入生产路径。verify_close_target 对已明确归属且有 Core index 的 close 校验 offset、client route、position index、Core position id/account/trader/strategy/instrument、非 EXTERNAL、open/Hedging、相反方向、足量；不根据物理 opening detail 决定逻辑归属。当前输入为完整尚未应用的 close 量，仅是单笔目标仓位证明，不是可平可用量、不扣其他在途单、不判断 funds/native bucket、不作为通用历史成交重放（已关闭目标不能用它重复证明历史成交）。verify_directional_inventory 对已独立验证的 SHFE physical mass report 与 Core 当前 open position 按 instrument+Long/Short 汇总正整数手数，检查报告账户/合约/符号/重复方向、Core 正确符号与数量、精确双向 map 相等；不需要匹配合成聚合 PositionId，也不净额抵消。它只证明数量，不证明所有权、费用、时间覆盖、Core apply 或恢复完成；不接受任意 report 作为原生权威，最终调用者必须维持同一有效 Coverage 和完整事实链。当前没有把函数接入 runtime，保留原 ensure_cache_covered 门禁。
 
 测试在两个已通过的真实 Core 开平仓参数化实验加入：开仓及平仓后方向数量一致，fresh manager 重放后再核验；模拟柜台多+1/空+1（净值相同）及缺仓位报告，均拒绝；目标仓位正确则通过，错 account/client/strategy/position/side/超量及完全关闭后新平仓拒绝。均为受控合成事实和真实 Core，尚未编译运行。下一切片须对已确认/历史 identity 的生命周期及原 Core order/venue 双向索引进行一致性检查，构建完整归属投影而非仅挑选新成交；随后研究 Core post-apply 观察边界与已应用事件、余额及物理库存的核验。真实多空、今昨桶与跨日、外部未归属、在途预留均另行验收。禁止把两个无状态证明当完整交易准入或另建策略仓位账本。
+
+### 15.20 E3.4c-3a 同日已确认订单身份恢复（2026-12-09）
+
+用户报告 cebaa57 test ok，并报告三个编译 warning。删除 OrderSide 两枚举值已穷尽后的 unreachable wildcard；测试 IndexMap remove 改为显式 shift_remove，不改变其他行为。
+
+当前切片扩展同日保留记录消费者：Submitted 必须无 venue identity/index；Accepted、PartiallyFilled、Filled、Canceled 必须有 Core order 自身 venue ID 及双向一致 index，且原 Initialized 的经济属性仍与当前 order 一致；不支持其他状态、改单、跨日或淘汰 Core order。已成交的开仓订单可以拥有 Core 生成的 position index，该 ID 不作为原始命令 close target；无成交的开仓必须未分配 position，close 仍保留原 index。新鲜原生 local key/原始属性/venue ID/已有 binding 一致性全部保留。Core 已成交数量不能超过柜台事实，已 Filled/Canceled 的终态及累计量必须一致；不以新 query 自动撤销终态或推断缺失成交。verified_submissions 改名 verified_orders，仍要求全部保留记录被当前同日证据覆盖；没有自动删除、跳过或认领缺失记录。报告构建入口使用新验证集合，原仓位覆盖门禁不变。
+
+测试增加实际 Core working order 已 Accepted 后重建恢复报告、重复对账零事件、柜台 sysid 冲突拒绝；已有两策略平仓实验在第二批查询中同时核验两笔已 Filled 开仓及 Submitted 平仓的三条身份。仍使用旧测试投影消费平仓报告；未接入生产完整投影或运行时。已知终态身份匹配并不证明 Core 已持久化、完整 fill/position 事实一致或跨日安全。未本地编译，warning 清理亦待回归确认。下一步独立完整报告投影及 post-apply 证明。

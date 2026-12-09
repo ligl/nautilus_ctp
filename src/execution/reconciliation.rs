@@ -68,7 +68,7 @@ pub(super) fn build_recovered_mass_status(
     store: &super::intent_store::IntentStore,
     exchanges: &[CtpExchange],
 ) -> Result<ExecutionMassStatus> {
-    let associations = store.verified_submissions(&coverage, cache, client_id, account, exchanges)?;
+    let associations = store.verified_orders(&coverage, cache, client_id, account, exchanges)?;
     let report = build_mass_status_inner(&coverage, cache, client_id, account, venue,
         settled_fees, settled_history, &associations)?;
     ensure_cache_covered_inner(cache, &report, &associations)?;
