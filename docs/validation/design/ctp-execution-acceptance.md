@@ -415,3 +415,12 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 新增内部同步 apply_current_recovery 候选（未接 production caller）：take pending (epoch, proof) 后在真实消费前重新验证 native witness、全身份集合、当前 Core facts（verify_before_apply），确认 generation，释放 Cache/RefCell borrow 后同步调用 consumer；应用后校验 Core facts、库存和 native witness/generation，成功才保留 proof。调用方必须在 Core owner thread、无 engine/cache borrow、同步消费，不允许 callback 仅 enqueue；不具备类型层面强制 callback 同步应用能力，因此不得将其作为公共交易 permit。失败丢弃本次 proof；不能回滚已发生的 Core mutation。原 startup trait generate_mass_status 返回 clone 的路径不改变。仍存在 native callback 与实际 dispatch 之间的不可完全消除窗口，最终交易准入必须另有 command boundary；没有永久 readiness 标志。
 
 扩展已有 runtime generation fixture：gen2 经同步 consumer 成功、随后 private update 使 proof 在分发前失效（consumer 不得执行）；gen3 有效 proof 同步消费期间 private update 导致 postcheck 拒绝，已执行 consumer 不回滚、proof 丢弃、报单仍拒绝；额外在真实 Core cache 切换 strategy OMS 为 Netting 后 verify_before_apply 拒绝，恢复 Hedging 后通过。测试未执行实际 SDK 或自动 LiveNode 重连，尚未本地编译。后续先完成当前受限恢复阶段验收，再研究 host 官方可支持的运行时恢复请求（必要时独立 upstream proposal，不修改本项目依赖源码）；不将自动重连交易作为本轮可用能力。
+
+
+### 15.30 E3.4d 受限恢复回归检查点与 E3.5 私有流转入条件（2026-12-09）
+
+用户报告 67e9d80 test ok；本次未取得完整双 ABI 日志、测试数量或 ERROR 诊断清单，按用户报告记录当前切片回归通过，不独立宣称完整 native/LiveNode 验收。E3.4d 受限同日、全归属、已存在目标策略仓位的恢复候选结束本轮单元/受控 Core 实验；实际 SDK worker reconnect、运行时自动触发、持久化后端重启及跨日/外部活动等保留为未关闭事项。apply_current_recovery 未接生产 caller，不能视作交易许可。生产 gate 继续关闭，不修改 Core、Data 或现有依赖。
+
+下一阶段 E3.5 先研究私有流正常消费与事实有效期，而非直接开启报撤单。重新核对当前 src/ctp_api/trader/callback.rs:275–299（OnRtnOrder/OnRtnTrade 同时设置 private_update 并转移 owned row）、src/ctp_api/trader.rs:256–281（TraderHealth::is_current 将 session validity 与单向 private_update 合并）、src/execution/session.rs:171–198（serve 优先等待 invalidation，失败撤销 generation）与 :201–215（身份恢复只发布新账户事实、恢复 queryability）。现有任何非空私有回报都使该代恢复 witness 不再 current，在只读候选中是保守失效策略；正常交易回报则是经济事实而非 transport 故障。直接取消该失效检查、清零 dirty 标志、只把回报交给 Core 或反复重连，均无法证明完整性。
+
+下一切片设计先区分三类事实：transport generation（断线/终止/回调丢失时不可信）、private stream observation（同代有序接收、重复/冲突与明确缺口）、recovery coverage witness（相对于一次查询/应用边界的有效性）。这不是三个并行状态账本，也不假定 native 多查询原子性。先审查现有 bounded callback ingress、查询等待期间的私有事件处理及溢出/停止路径；以受控原生 SDK fixture 验证正常私有回报无需使 transport generation 失效、查询期间回报不丢弃、重复经济事实不重复应用、不可证缺口或陈旧 witness 阻断准入。具体序号/缓冲和应用机制必须依照现有实现与上游消费边界选择，尚未冻结。恢复证明过期与 transport 失效不可再混用；未知身份、费用、资金反映、在途预留仍各自 fail closed。继续不发送真实报撤单、不引入轮询/sleep、不增加第二套 OMS/Portfolio 或跨线程 Core Cache。
