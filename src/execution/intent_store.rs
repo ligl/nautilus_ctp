@@ -953,8 +953,10 @@ mod tests {
         assert!(submitted_ids.borrow().is_empty());
     }
 
-    #[test]
-    fn core_virtual_positions_preserve_two_strategy_open_fills() {
+    #[rstest::rstest]
+    #[case::full_target_close(1)]
+    #[case::partial_target_close(2)]
+    fn core_virtual_positions_preserve_two_strategy_open_fills(#[case] first_lots: u32) {
         use std::{cell::RefCell, rc::Rc};
         use nautilus_common::clock::{Clock, VirtualClock};
         use nautilus_core::{UUID4, UnixNanos};
@@ -962,12 +964,12 @@ mod tests {
         use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
         use nautilus_model::{
             accounts::{AccountAny, MarginAccount},
-            enums::{AccountType, OmsType, OrderStatus, PositionSide},
+            enums::{AccountType, OmsType, OrderSide, OrderStatus, PositionSide},
             events::{AccountState, OrderEventAny, OrderSubmitted},
             identifiers::{StrategyId, TradeId, Venue},
             orders::{Order, OrderAny},
             reports::ExecutionMassStatus,
-            types::{AccountBalance, Currency, Money, Quantity},
+            types::{AccountBalance, Currency, Money, Price, Quantity},
         };
         use rust_decimal::Decimal;
         use crate::{
@@ -976,7 +978,7 @@ mod tests {
             ctp_api::{CtpOrderSide, CtpPositionSide, Offset, OrderState, PositionBucket,
                 PositionDetailSnapshot, PositionSnapshot, TradeSnapshot},
         };
-        use super::super::reconciliation::build_recovered_mass_status;
+        use super::super::reconciliation::{build_mass_status, build_recovered_mass_status, ensure_cache_covered};
 
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("account");
@@ -984,12 +986,20 @@ mod tests {
         let first = intent();
         let (second, mut second_facts) = second_identity();
         second_facts.strategy_id = StrategyId::from("OTHER-002");
-        store.prepare(first.clone(), &facts()).unwrap();
+        let mut first_cmd = command();
+        first_cmd.order_init.quantity = Quantity::from(first_lots as u64);
+        let first_facts = prepare(&first_cmd).unwrap();
+        store.prepare(first.clone(), &first_facts).unwrap();
         store.prepare(second.clone(), &second_facts).unwrap();
         drop(store);
-        let store = IntentStore::open(&path, scope()).unwrap();
+        let mut store = IntentStore::open(&path, scope()).unwrap();
 
-        let mut cache = cache_with_orders(scope().client_id, scope().account_id, &[first.client_order_id]);
+        let mut cache = cache_with_orders(scope().client_id, scope().account_id, &[]);
+        let submitted = OrderSubmitted::new(first_cmd.trader_id, first_cmd.strategy_id, first_cmd.instrument_id,
+            first_cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+        let order = OrderAny::from_events(vec![OrderEventAny::Initialized(first_cmd.order_init),
+            OrderEventAny::Submitted(submitted)]).unwrap();
+        cache.add_order(order, None, Some(scope().client_id), false).unwrap();
         let mut cmd = command();
         cmd.client_order_id = second.client_order_id;
         cmd.order_init.client_order_id = second.client_order_id;
@@ -1009,6 +1019,7 @@ mod tests {
         cache.build_index();
 
         let instrument = facts().instrument_id;
+        let open_batch = || {
         let mut batch = coverage("124");
         batch.orders[0].local = second.local.clone();
         batch.orders.extend(coverage("123").orders);
@@ -1016,13 +1027,15 @@ mod tests {
         for (row, trade) in batch.orders.iter_mut().zip(["74", "73"]) {
             row.state = Some(OrderState::Filled);
             row.order_status = b'0' as i8;
-            row.traded = 1;
+            let lots = if trade == "73" { first_lots } else { 1 };
+            row.quantity = lots as i32;
+            row.traded = lots as i32;
             row.remaining = 0;
             batch.trades.push(TradeSnapshot {
                 exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
                 system_id: row.system_id.clone(), trade_id: trade.into(),
                 order_ref: row.local.order_ref.clone(), side: Some(CtpOrderSide::Buy),
-                offset: Some(Offset::Open), speculative: true, quantity: 1,
+                offset: Some(Offset::Open), speculative: true, quantity: lots as i32,
                 price: Some(Decimal::from(3100)), date: "20261201".into(),
                 time: "09:00:01".into(), trading_day: "20261201".into(),
             });
@@ -1031,20 +1044,24 @@ mod tests {
                 side: Some(CtpOrderSide::Buy), speculative: true, trade_type: b'0' as i8,
                 spec_posi_type: b'#' as i8, combination: String::new(), trade_id: trade.into(),
                 open_date: "20261201".into(), trading_day: "20261201".into(),
-                remaining: 1, closed: 0, open_price: Some(Decimal::from(3100)),
+                remaining: lots as i32, closed: 0, open_price: Some(Decimal::from(3100)),
             });
             fees.push(CtpSettledTradeFee {
                 instrument_id: instrument, trading_day: "20261201".into(), trade_id: trade.into(),
-                order_system_id: row.system_id.clone(), quantity: 1, price: Decimal::from(3100),
+                order_system_id: row.system_id.clone(), quantity: lots, price: Decimal::from(3100),
                 commission_cny: Decimal::new(318, 2),
             });
         }
         batch.positions.push(PositionSnapshot {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             side: Some(CtpPositionSide::Long), bucket: Some(PositionBucket::Today),
-            speculative: true, quantity: 2, today: 2, long_frozen: 0, short_frozen: 0,
+            speculative: true, quantity: first_lots as i32 + 1, today: first_lots as i32 + 1, long_frozen: 0, short_frozen: 0,
             trading_day: "20261201".into(),
         });
+
+        (batch, fees)
+        };
+        let (batch, fees) = open_batch();
 
         // First validate the real adapter report builder, including all native
         // order/trade, fee, inventory and position-detail invariants.
@@ -1053,7 +1070,7 @@ mod tests {
         let positions = native.position_reports();
         assert_eq!(positions[&instrument].len(), 1);
         let aggregate = &positions[&instrument][0];
-        assert_eq!(aggregate.signed_decimal_qty, Decimal::from(2));
+        assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots + 1));
         let aggregate_id = aggregate.venue_position_id.unwrap();
 
         // Experimental projection only: these are fully attributed opening
@@ -1105,7 +1122,8 @@ mod tests {
                 let trade_id = TradeId::new_checked(format!("{instrument}:20261201:{trade}")).unwrap();
                 assert_eq!(order.status(), OrderStatus::Filled);
                 assert_eq!(order.strategy_id(), strategy);
-                assert_eq!(order.filled_qty(), Quantity::from(1));
+                let lots = if trade == "73" { first_lots } else { 1 };
+                assert_eq!(order.filled_qty(), Quantity::from(lots as u64));
                 assert_eq!(order.trade_ids(), vec![&trade_id]);
                 let id = *cache.position_id(&identity.client_order_id).unwrap();
                 assert_ne!(id, aggregate_id);
@@ -1113,7 +1131,7 @@ mod tests {
                 assert_eq!(position.strategy_id, strategy);
                 assert_eq!(position.account_id, scope().account_id);
                 assert_eq!(position.opening_order_id, identity.client_order_id);
-                assert_eq!(position.quantity, Quantity::from(1));
+                assert_eq!(position.quantity, Quantity::from(lots as u64));
                 assert_eq!(position.side, PositionSide::Long);
                 assert_eq!(position.events.len(), 1);
                 assert_eq!(position.events[0].trade_id, trade_id);
@@ -1130,11 +1148,139 @@ mod tests {
             ids
         };
         let ids = verify();
-        let mut fresh = ExecutionManager::new(clock, cache.clone(), config).unwrap();
+        let mut fresh = ExecutionManager::new(clock.clone(), cache.clone(), config.clone()).unwrap();
         let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
         assert!(replay.events.is_empty());
         assert!(replay.external_orders.is_empty());
         assert_eq!(verify(), ids);
+        assert!(submitted_ids.borrow().is_empty());
+
+        // A real Core position index, not the broker aggregate ID, assigns
+        // this close. Deliberately make the physical close consume B's lot.
+        let mut close = intent();
+        close.client_order_id = ClientOrderId::from("CTP-CLOSE-3");
+        close.local.order_ref = "29".into();
+        let mut cmd = command();
+        cmd.client_order_id = close.client_order_id;
+        cmd.order_init.client_order_id = close.client_order_id;
+        cmd.order_init.order_side = OrderSide::Sell;
+        cmd.order_init.reduce_only = true;
+        cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
+        cmd.order_init.price = Some(Price::from("3101"));
+        cmd.position_id = Some(ids[0]);
+        let close_facts = prepare(&cmd).unwrap();
+        store.prepare(close.clone(), &close_facts).unwrap();
+        drop(store);
+        let store = IntentStore::open(&path, scope()).unwrap();
+        let submitted = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+            cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+        let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
+            OrderEventAny::Submitted(submitted)]).unwrap();
+        cache.borrow_mut().add_order(order, Some(ids[0]), Some(scope().client_id), false).unwrap();
+
+        let (mut batch, mut fees) = open_batch();
+        let mut closing = coverage("125").orders.remove(0);
+        closing.local = close.local.clone();
+        closing.side = Some(CtpOrderSide::Sell);
+        closing.offset = Some(Offset::CloseToday);
+        closing.state = Some(OrderState::Filled);
+        closing.order_status = b'0' as i8;
+        closing.traded = 1;
+        closing.remaining = 0;
+        closing.price = Some(Decimal::from(3101));
+        closing.insert_time = "09:01:00".into();
+        batch.orders.push(closing);
+        batch.trades.push(TradeSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "125".into(), trade_id: "75".into(),
+            order_ref: close.local.order_ref.clone(), side: Some(CtpOrderSide::Sell),
+            offset: Some(Offset::CloseToday), speculative: true, quantity: 1,
+            price: Some(Decimal::from(3101)), date: "20261201".into(),
+            time: "09:01:01".into(), trading_day: "20261201".into(),
+        });
+        fees.push(CtpSettledTradeFee {
+            instrument_id: instrument, trading_day: "20261201".into(), trade_id: "75".into(),
+            order_system_id: "125".into(), quantity: 1, price: Decimal::from(3101),
+            commission_cny: Decimal::new(318, 2),
+        });
+        batch.positions[0].quantity -= 1;
+        batch.positions[0].today -= 1;
+        let physical_closed = batch.position_details.iter_mut().find(|row| row.trade_id == "74").unwrap();
+        physical_closed.remaining = 0;
+        physical_closed.closed = 1;
+        assert_eq!(batch.position_details.iter().find(|row| row.trade_id == "73").unwrap().remaining,
+            first_lots as i32);
+
+        // The bounded submission verifier handles the new Submitted order.
+        // Earlier identity records are now Filled, so the all-Submitted
+        // recovered builder is intentionally not used for this second batch.
+        let (native, venue_id) = {
+            let cache = cache.borrow();
+            let binding = store.verify_binding(close.client_order_id, &batch, &cache, &[CtpExchange::Shfe])
+                .unwrap().unwrap();
+            let venue_id = binding.venue_id().unwrap();
+            assert_eq!(cache.position_id(&close.client_order_id), Some(&ids[0]));
+            let native = build_mass_status(batch, &cache, scope().client_id, scope().account_id,
+                Venue::from("CTP"), &fees, None).unwrap();
+            assert!(ensure_cache_covered(&cache, &native).is_err(),
+                "Existing production aggregate-position gate is not a virtual-position gate");
+            (native, venue_id)
+        };
+        let native_positions = native.position_reports();
+        let aggregate = &native_positions[&instrument][0];
+        assert_eq!(aggregate.signed_decimal_qty, Decimal::from(first_lots));
+        let mut order = native.order_reports().remove(&venue_id).unwrap();
+        let mut fills = native.fill_reports().remove(&venue_id).unwrap();
+        assert!(order.reduce_only && fills.len() == 1);
+        assert_eq!(order.venue_position_id, Some(aggregate_id));
+        assert_eq!(fills[0].venue_position_id, Some(aggregate_id));
+        // Test only: use the proven order identity and actual Core position
+        // index. Leave full broker history and aggregate as the oracle.
+        order.client_order_id = Some(close.client_order_id);
+        order.venue_position_id = None;
+        fills[0].client_order_id = Some(close.client_order_id);
+        fills[0].venue_position_id = None;
+        let mut projected = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+            Venue::from("CTP"), native.ts_init, None);
+        projected.add_order_reports(vec![order]);
+        projected.add_fill_reports(fills);
+
+        let result = fresh.reconcile_execution_mass_status(&projected, &engine);
+        assert!(result.external_orders.is_empty());
+        assert_eq!(result.events.iter().filter(|e| matches!(e, OrderEventAny::Filled(_))).count(), 1);
+        let verify_close = || {
+            let cache = cache.borrow();
+            let order = cache.order(&close.client_order_id).unwrap();
+            let trade_id = TradeId::new_checked(format!("{instrument}:20261201:75")).unwrap();
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.strategy_id(), first_facts.strategy_id);
+            assert_eq!(order.venue_order_id(), Some(venue_id));
+            assert_eq!(order.trade_ids(), vec![&trade_id]);
+            assert_eq!(cache.position_id(&close.client_order_id), Some(&ids[0]));
+            let target = cache.position(&ids[0]).unwrap();
+            let untouched = cache.position(&ids[1]).unwrap();
+            assert_eq!(target.strategy_id, first_facts.strategy_id);
+            assert_eq!(target.quantity, Quantity::from((first_lots - 1) as u64));
+            assert_eq!(target.is_closed(), first_lots == 1);
+            assert_eq!(target.events.len(), 2);
+            assert_eq!(target.events[1].trade_id, trade_id);
+            assert_eq!(target.events[1].commission,
+                Some(Money::from_decimal_exact(Decimal::new(318, 2), currency).unwrap()));
+            assert_eq!(untouched.strategy_id, second_facts.strategy_id);
+            assert_eq!(untouched.quantity, Quantity::from(1));
+            assert_eq!(untouched.events.len(), 1);
+            assert_eq!(untouched.events[0].trade_id, TradeId::new_checked(format!("{instrument}:20261201:74")).unwrap());
+            let open = cache.positions_open_refs(None, Some(&instrument), None, Some(&scope().account_id), None);
+            assert_eq!(open.len(), if first_lots == 1 { 1 } else { 2 });
+            assert_eq!(open.iter().map(|p| p.signed_decimal_qty()).sum::<Decimal>(),
+                aggregate.signed_decimal_qty);
+        };
+        verify_close();
+        let mut fresh = ExecutionManager::new(clock, cache.clone(), config).unwrap();
+        let replay = fresh.reconcile_execution_mass_status(&projected, &engine);
+        assert!(replay.events.is_empty());
+        assert!(replay.external_orders.is_empty());
+        verify_close();
         assert!(submitted_ids.borrow().is_empty());
     }
 
