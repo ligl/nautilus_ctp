@@ -45,7 +45,7 @@ use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 pub(crate) use snapshot::LocalOrderIdentity;
 pub(crate) use snapshot::{
     ExecutionCoverage, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
-    PositionSnapshot, TradeSnapshot,
+    PositionDetailSnapshot, PositionSnapshot, TradeSnapshot,
 };
 
 const AUTHENTICATE_ID: i32 = 1;
@@ -233,7 +233,8 @@ impl<T> InvestorRow<T> {
 enum Event {
     Connected,
     Disconnected(i32),
-    PrivateUpdate,
+    PrivateOrder(UnixNanos, InvestorRow<OrderSnapshot>),
+    PrivateTrade(UnixNanos, InvestorRow<TradeSnapshot>),
     Authentication(Response, Option<AuthenticationReply>),
     Login(Response, Option<TraderLogin>),
     Instrument(
@@ -246,6 +247,7 @@ enum Event {
     CommissionRate(Response, Option<ContractRateRow<CommissionRate>>),
     Order(Response, Option<InvestorRow<OrderSnapshot>>),
     Position(Response, Option<InvestorRow<PositionSnapshot>>),
+    PositionDetail(Response, Option<InvestorRow<PositionDetailSnapshot>>),
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),
     Error(Response),
 }
@@ -582,10 +584,12 @@ impl TraderSession {
             let positions = self.query_positions().await?;
             let orders = self.query_orders().await?;
             let trades = self.query_trades().await?;
+            let position_details = self.query_position_details().await?;
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok::<_, anyhow::Error>(ExecutionCoverage {
                 login_trading_day,
                 positions,
+                position_details,
                 orders,
                 trades,
                 health: self.health(),
@@ -614,6 +618,21 @@ impl TraderSession {
             _ => None,
         })
         .await
+    }
+
+    async fn query_position_details(&mut self) -> Result<Vec<PositionDetailSnapshot>> {
+        let mut request = CThostFtdcQryInvestorPositionDetailField::default();
+        let (login, binding) = self.query_identity()?;
+        put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
+        put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
+        let api: &TraderApi = &self.api;
+        let id = self.queries.send(&mut self.events, "position detail query", |id| {
+            api.req_qry_investor_position_detail(&mut request, id)
+        }).await?;
+        self.collect_query(id, "position detail query", |event| match event {
+            Event::PositionDetail(response, row) => Some((response, row)),
+            _ => None,
+        }).await
     }
 
     async fn query_trades(&mut self) -> Result<Vec<TradeSnapshot>> {
@@ -688,7 +707,7 @@ impl TraderSession {
         loop {
             match self.next(0).await? {
                 Event::Connected => bail!("CTP Trader reconnected without an account bootstrap"),
-                Event::PrivateUpdate if watch_private_updates => {
+                Event::PrivateOrder(..) | Event::PrivateTrade(..) if watch_private_updates => {
                     bail!("CTP Trader account snapshot is stale")
                 }
                 _ => {}

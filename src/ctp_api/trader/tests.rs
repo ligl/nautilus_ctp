@@ -360,7 +360,7 @@ async fn pacing_does_not_submit_after_generation_is_invalidated() {
 
 #[tokio::test]
 async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates() {
-    let (sink, mut events) = callback_queue(3);
+    let (sink, mut events) = callback_queue(5);
     let private_update = Arc::new(AtomicBool::new(false));
     let mut callbacks = Callbacks {
         events: sink,
@@ -393,6 +393,12 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     callbacks.on_rsp_qry_order(None, None, 8, true);
     assert!(!private_update.load(Ordering::Acquire));
     callbacks.on_rtn_order(Some(&raw));
+    raw.VolumeTotal = 1;
+    callbacks.on_rtn_order(Some(&raw));
+    let mut trade = CThostFtdcTradeField { Volume: 1, ..Default::default() };
+    put(&mut trade.OrderRef, "27", "OrderRef").unwrap();
+    put(&mut trade.TradeID, "71", "TradeID").unwrap();
+    callbacks.on_rtn_trade(Some(&trade));
     assert!(private_update.load(Ordering::Acquire));
 
     let Event::Order(response, Some(scoped)) = events.next().await.unwrap() else {
@@ -417,7 +423,22 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     assert!(
         matches!(events.next().await.unwrap(), Event::Order(response, None) if response.last)
     );
-    assert!(matches!(events.next().await.unwrap(), Event::PrivateUpdate));
+    let Event::PrivateOrder(receipt, first) = events.next().await.unwrap() else {
+        panic!("Missing first private order");
+    };
+    assert!(receipt.as_u64() > 0);
+    assert_eq!(first.row.remaining, 2);
+    assert_eq!(first.row.local.order_ref, "27");
+    let Event::PrivateOrder(_, second) = events.next().await.unwrap() else {
+        panic!("Missing second private order");
+    };
+    assert_eq!(second.row.remaining, 1);
+    let Event::PrivateTrade(_, trade) = events.next().await.unwrap() else {
+        panic!("Missing private trade");
+    };
+    assert_eq!(trade.row.trade_id, "71");
+    assert_eq!(trade.row.order_ref, "27");
+    assert_eq!(trade.row.quantity, 1);
 }
 
 

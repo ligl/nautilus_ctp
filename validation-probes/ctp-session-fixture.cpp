@@ -359,6 +359,35 @@ public:
         spi_->OnRspQryInvestorPosition(nullptr, nullptr, id, true);
         return 0;
     }
+    int ReqQryInvestorPositionDetail(CThostFtdcQryInvestorPositionDetailField* request, int id) override {
+        if (std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (with_settled_trade()) {
+            const std::span<const OpeningTrade> lots = multiple()
+                ? std::span<const OpeningTrade>(multiple_trades)
+                : std::span<const OpeningTrade>(single_trade);
+            for (const auto& trade : lots) {
+                CThostFtdcInvestorPositionDetailField row{};
+                std::strcpy(row.BrokerID, "0000");
+                std::strcpy(row.InvestorID, "investor");
+                std::strcpy(row.InstrumentID, trade.instrument);
+                std::strcpy(row.ExchangeID, "SHFE");
+                std::strcpy(row.TradingDay, overnight() ? "20261202" : "20261201");
+                std::strcpy(row.OpenDate, "20261201");
+                std::strcpy(row.TradeID, trade.trade_id);
+                row.HedgeFlag = THOST_FTDC_HF_Speculation;
+                row.Direction = trade.direction;
+                row.TradeType = '0';
+                row.SpecPosiType = '#';
+                row.Volume = std::getenv("CTP_FIXTURE_WRONG_POSITION_DETAIL") ? 2 : 1;
+                row.OpenPrice = trade.price;
+                spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
+            }
+        }
+        std::cout << "Fixture Trader position detail query completed" << std::endl;
+        spi_->OnRspQryInvestorPositionDetail(nullptr, nullptr, id, true);
+        return 0;
+    }
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;

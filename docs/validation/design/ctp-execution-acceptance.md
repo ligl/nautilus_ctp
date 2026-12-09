@@ -118,3 +118,14 @@ AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向�
 ### E2.1/E2.2 双 ABI 集中回归（2026-12-09）
 
 用户报告实现基线 5a7244c 的 execution-account.XqhLpZ：verifier、ctp-unit、ctp-build、ctp-trader-empty、ctp-trader-fills、ctp-trader-rates、ctp-trader-rates-wrong-scope 及 OpenCTP 对应六项共 13/13 EXIT_0。关闭本切片已执行回归门禁；同时取得 Nautilus 0.70.0 / ctp2rs 0.1.11 的 Execution 集中回归通过报告。未独立复核本机 HEAD、完整日志、environment.txt 或 SHA256SUMS。通过范围限于实际执行的单测、构建、受控 native fixture 及 verifier；不证明全部 Data/Execution 行为、真实柜台持仓明细、冻结的完整因果归属、可交易资金或生产就绪。下一切片继续原生 position detail 查询与聚合仓位交叉核验，随后私有事件流；保持所有实际报撤单关闭。
+
+
+## 9. E2.3/E2.4：持仓明细及私有回报传输（实施候选，2026-12-09）
+
+核对 ctp2rs f5d1e32 的 CTP 6.7.11 / 6.7.13 Linux 头文件，InvestorPositionDetail 与查询字段一致。复用 close-reconstruction、TTS cold takeover、SimNow multi-reserve 的既有证据。全账户 execution_coverage 增加第四个串行 query，沿用同一 InvestorRow scope、QueryPacing、整体 timeout 和 QueryGuard；空成功终止和非空均经 native fixture。不能把跨查询当作柜台原子快照。
+
+正余量 Volume 为当前仍持有的开仓明细，不用 YdPosition 或原开仓量代替。零余量历史明细仅不计入当前库存，负 Volume/CloseVolume 拒绝。SHFE 普通投机、非组合、TradeType=0，当前 TradingDay 一致，OpenDate 作为已观察业务开仓日期，不晚于当前交易日；每条正余量以 instrument/open date/TradeID 匹配已核验当前或归档真实开仓 fill，并核验方向、开仓价、剩余量不超开仓量。SpecPosiType=# 或已匹配普通开仓证据下的空字段；非普通拒绝。正余量键不得重复。按开仓日今昨分桶与成交守恒及汇总仓位三方一致。未证明每条 CloseVolume 跨日累计含义，不用它重构原始数量或 FIFO 分配；不增加策略归属或逐笔费用推断。
+
+PrivateUpdate 无载荷事件替换为每次有行的 PrivateOrder/PrivateTrade（接收时间、与查询共用 owned scoped snapshot）。立即置原有 dirty 标志，沿用同一有界队列，保留重复和顺序，溢出失效代次；不在 SPI 回调内生成 Core 事件。只读 session 的 next_event 显式观察载荷，但仍不持久化或应用交易状态，查询 pacing 仍会消费已观察事件、失效代退役时可丢弃，不能称为 durable 私有流或完整在线 owner。后续 E3 将统一命令与事件处理，保留更多原生错误/请求属性、身份绑定、幂等及恢复；当前只证明传输边界不再压缩成首个布尔信号。
+
+增加持仓明细相关完整 MassStatus 单测、SPI 多回报顺序及 owned copy 测试；native fixture 实际查询及重连 marker，新增 overnight、multi、detail mismatch、private-trade 进入双 ABI 集中回归，共 21 项（含 verifier）。未连接真实柜台或开放报单，待本地编译及 native 测试。E1.4 尚无实际命令/资金反映因果证明，维持门禁。

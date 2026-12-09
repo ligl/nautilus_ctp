@@ -17,4 +17,4 @@ pub(crate) use trader::{
     discover_instruments, query_instruments,
 };
 #[cfg(test)]
-pub(crate) use trader::{LocalOrderIdentity, PositionSnapshot, TradeSnapshot};
+pub(crate) use trader::{LocalOrderIdentity, PositionDetailSnapshot, PositionSnapshot, TradeSnapshot};

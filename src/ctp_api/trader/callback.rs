@@ -1,4 +1,4 @@
-//! Native Trader SPI callbacks: own response rows and signal private updates.
+//! Native Trader SPI callbacks: transfer owned response and private-event facts.
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -6,7 +6,7 @@ use ctp2rs::v1alpha1::*;
 
 use super::{
     AccountReply, AccountSnapshot, AuthenticationReply, Event, InstrumentDefinition,
-    InvestorRow, OrderSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
+    InvestorRow, OrderSnapshot, PositionDetailSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
 };
 use super::super::{
     callback::CallbackSink,
@@ -41,6 +41,21 @@ fn excluded_from_discovery(row: &CThostFtdcInstrumentField) -> bool {
     }
     // Recognized unsupported product classes from the pinned SDKs.
     matches!(row.ProductClass as u8, b'2' | b'3' | b'4' | b'5' | b'6' | b'7' | b'I')
+}
+
+fn scoped_order(row: &CThostFtdcOrderField) -> InvestorRow<OrderSnapshot> {
+    let mut scoped = InvestorRow::new(
+        &row.BrokerID, &row.InvestorID, &row.InvestUnitID, OrderSnapshot::from(row),
+    );
+    scoped.account_id = Some(text(&row.AccountID));
+    scoped.currency_id = Some(text(&row.CurrencyID));
+    scoped
+}
+
+fn scoped_trade(row: &CThostFtdcTradeField) -> InvestorRow<TradeSnapshot> {
+    InvestorRow::new(
+        &row.BrokerID, &row.InvestorID, &row.InvestUnitID, TradeSnapshot::from(row),
+    )
 }
 
 impl TraderSpi for Callbacks {
@@ -215,6 +230,22 @@ impl TraderSpi for Callbacks {
         ));
     }
 
+    fn on_rsp_qry_investor_position_detail(
+        &mut self,
+        row: Option<&CThostFtdcInvestorPositionDetailField>,
+        info: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        self.events.emit_with(|| Event::PositionDetail(
+            Response::new(info, id, last),
+            row.map(|row| InvestorRow::new(
+                &row.BrokerID, &row.InvestorID, &row.InvestUnitID,
+                PositionDetailSnapshot::from(row),
+            )),
+        ));
+    }
+
     fn on_rsp_qry_order(
         &mut self,
         row: Option<&CThostFtdcOrderField>,
@@ -224,17 +255,7 @@ impl TraderSpi for Callbacks {
     ) {
         self.events.emit(Event::Order(
             Response::new(info, id, last),
-            row.map(|row| {
-                let mut scoped = InvestorRow::new(
-                    &row.BrokerID,
-                    &row.InvestorID,
-                    &row.InvestUnitID,
-                    OrderSnapshot::from(row),
-                );
-                scoped.account_id = Some(text(&row.AccountID));
-                scoped.currency_id = Some(text(&row.CurrencyID));
-                scoped
-            }),
+            row.map(scoped_order),
         ));
     }
 
@@ -247,30 +268,31 @@ impl TraderSpi for Callbacks {
     ) {
         self.events.emit(Event::Trade(
             Response::new(info, id, last),
-            row.map(|row| InvestorRow::new(
-                &row.BrokerID,
-                &row.InvestorID,
-                &row.InvestUnitID,
-                TradeSnapshot::from(row),
-            )),
+            row.map(scoped_trade),
         ));
     }
 
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
-        if row.is_some() {
+        if let Some(row) = row {
+            self.private_update.store(true, Ordering::Release);
+            self.events.emit_with(|| Event::PrivateOrder(
+                nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+                scoped_order(row),
+            ));
+        } else {
             self.events.mark_callback();
-            if !self.private_update.swap(true, Ordering::AcqRel) {
-                self.events.emit(Event::PrivateUpdate);
-            }
         }
     }
 
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
-        if row.is_some() {
+        if let Some(row) = row {
+            self.private_update.store(true, Ordering::Release);
+            self.events.emit_with(|| Event::PrivateTrade(
+                nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+                scoped_trade(row),
+            ));
+        } else {
             self.events.mark_callback();
-            if !self.private_update.swap(true, Ordering::AcqRel) {
-                self.events.emit(Event::PrivateUpdate);
-            }
         }
     }
 }

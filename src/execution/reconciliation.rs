@@ -2,6 +2,7 @@
 
 mod history;
 mod inventory;
+mod position_detail;
 
 use std::collections::{HashMap, HashSet};
 
@@ -205,6 +206,7 @@ pub(super) fn build_mass_status(
     let changes = journal.finish()?;
     inventory::verify_close_reservations(&coverage, &changes)?;
     let position_reports = position_reports(&coverage, &changes, cache, account, observed)?;
+    position_detail::verify(&coverage, &changes, &order_reports, &fill_reports, &archive.orders, &archive.fills)?;
     coverage.ensure_current()?;
     order_reports.extend(archive.orders);
     fill_reports.extend(archive.fills);
@@ -449,6 +451,7 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
 
 pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
     coverage.ensure_current()?;
+    ensure!(coverage.position_details.iter().all(|row| row.remaining == 0 && row.closed >= 0), "CTP empty recovery contains active or invalid position details");
     let positions = coverage
         .positions
         .iter()
@@ -720,7 +723,7 @@ mod tests {
     use super::*;
     use crate::{
         common::parse::{CtpInstrument, parse_future},
-        ctp_api::{PositionSnapshot, TradeSnapshot, TraderHealth},
+        ctp_api::{PositionDetailSnapshot, PositionSnapshot, TradeSnapshot, TraderHealth},
     };
 
     fn snapshot(
@@ -827,6 +830,13 @@ mod tests {
             short_frozen: 0,
             trading_day: "20261130".into(),
         });
+        coverage.position_details.push(PositionDetailSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "hc2701".into(),
+            side: Some(CtpOrderSide::Sell), speculative: true, trade_type: b'0' as i8,
+            spec_posi_type: b'#' as i8, combination: String::new(), trade_id: "73".into(),
+            open_date: "20261130".into(), trading_day: "20261130".into(),
+            remaining: 1, closed: 0, open_price: Some(Decimal::from(3179)),
+        });
         coverage
     }
 
@@ -875,6 +885,7 @@ mod tests {
         carried.orders.clear();
         carried.trades.clear();
         carried.positions[0].trading_day = day.into();
+        carried.position_details[0].trading_day = day.into();
         carried.positions[0].bucket = Some(PositionBucket::Yesterday);
         carried.positions[0].today = 0;
         let carried_report = build_mass_status(
@@ -1010,6 +1021,51 @@ mod tests {
         assert_eq!(cache.orders_open_refs(None, None, None, Some(&account), None).len(), 1);
         assert!(ensure_cache_flat(&cache, account, client).is_err());
         assert!(ensure_cache_covered(&cache, &empty).is_err());
+    }
+
+    #[rstest]
+    #[case::correct("correct", true)]
+    #[case::blank_spec_confirmed("blank_spec", true)]
+    #[case::zero_historical_row("zero", true)]
+    #[case::missing("missing", false)]
+    #[case::wrong_trade("trade", false)]
+    #[case::wrong_price("price", false)]
+    #[case::wrong_day("day", false)]
+    #[case::wrong_bucket("open_date", false)]
+    #[case::wrong_direction("side", false)]
+    #[case::duplicate("duplicate", false)]
+    #[case::over_volume("volume", false)]
+    #[case::special("special", false)]
+    fn position_details_are_matched_to_opening_fills(
+        #[case] mutation: &str, #[case] accepted: bool,
+    ) {
+        let (cache, _, account, fees) = fixture();
+        let mut coverage = carried_open();
+        match mutation {
+            "correct" => {},
+            "blank_spec" => coverage.position_details[0].spec_posi_type = 0,
+            "zero" => {
+                let mut row = carried_open().position_details.remove(0);
+                row.remaining = 0;
+                row.closed = 1;
+                row.trade_id = "old".into();
+                coverage.position_details.push(row);
+            },
+            "missing" => coverage.position_details.clear(),
+            "trade" => coverage.position_details[0].trade_id = "unknown".into(),
+            "price" => coverage.position_details[0].open_price = Some(Decimal::from(3178)),
+            "day" => coverage.position_details[0].trading_day = "20261201".into(),
+            "open_date" => coverage.position_details[0].open_date = "20261129".into(),
+            "side" => coverage.position_details[0].side = Some(CtpOrderSide::Buy),
+            "duplicate" => coverage.position_details.push(carried_open().position_details.remove(0)),
+            "volume" => coverage.position_details[0].remaining = 2,
+            "special" => coverage.position_details[0].spec_posi_type = b'1' as i8,
+            _ => unreachable!(),
+        }
+        let result = build_mass_status(
+            coverage, &cache, ClientId::from("CTP"), account, Venue::from("CTP"), &fees, None,
+        );
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
     }
 
     #[rstest]

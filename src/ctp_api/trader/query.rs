@@ -28,6 +28,23 @@ pub(super) async fn next_event(
                 response.check("Trader")?;
             }
             Event::Error(_) => {}
+            // Read-only sessions cannot apply private execution events yet.
+            // Keep the payload through the SPI boundary and explicitly
+            // observe it here; the callback already invalidated account
+            // freshness even when a pacing/query caller consumes this event.
+            event @ Event::PrivateOrder(..) => {
+                if let Event::PrivateOrder(received_at, row) = &event {
+                    log::debug!("CTP private order observed at {received_at}: native status={}, submit_status={}",
+                        row.row.order_status, row.row.order_submit_status);
+                }
+                return Ok(event);
+            }
+            event @ Event::PrivateTrade(..) => {
+                if let Event::PrivateTrade(received_at, row) = &event {
+                    log::debug!("CTP private trade observed at {received_at}: quantity={}", row.row.quantity);
+                }
+                return Ok(event);
+            }
             event => return Ok(event),
         }
     }

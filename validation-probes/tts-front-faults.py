@@ -25,6 +25,7 @@ RECOVERY_FAULTS = {
 STARTUP_FAILURES = {
     "trader-rates-wrong-scope": "CTP rate investor mismatch",
     "trader-fills-missing-fee": "Missing settled per-trade CTP commission",
+    "trader-fills-detail-mismatch": "CTP position detail disagrees with verified opening fill",
     "trader-fills-overnight-no-history": "CTP position has no verified opening history",
     "trader-fills-overnight-no-fee": "missing field `commission`",
     "trader-fills-multi-no-fee": "Missing settled per-trade CTP commission for bu2701.SHFE on 20261201 trade 74",
@@ -1301,6 +1302,8 @@ async def run_trader_fixture(args):
             env.update(CTP_TEST_RATE_FACTS="1", CTP_FIXTURE_VERIFY_RATE_VALUES="1", CTP_TEST_OBSERVE_SECS="19")
         if args.fault == "trader-rates-wrong-scope":
             env["CTP_FIXTURE_WRONG_RATE_SCOPE"] = "1"
+        if fault == "detail-mismatch":
+            env["CTP_FIXTURE_WRONG_POSITION_DETAIL"] = "1"
         if fault in RECOVERY_FAULTS:
             env.update(CTP_FIXTURE_RECOVERY_FAULT=fault,
                        CTP_FIXTURE_RECOVERY_FAULT_FILE=str(recovery_fault_file))
@@ -1380,6 +1383,11 @@ async def run_trader_fixture(args):
                            or "Updated AccountState" in line
                            or "Mass status reconciliation complete" in line
                            or "CTP socket ctp-trader Connected" in line for line in lines)
+        if fault == "detail-mismatch":
+            queried = next(i for i, line in enumerate(lines) if "Fixture Trader position detail query completed" in line)
+            rejected = next(i for i, line in enumerate(lines) if startup_failure in line)
+            assert queried < rejected
+            assert not any("Mass status reconciliation complete" in line for line in lines)
         print(f"{args.fault}: refused startup")
         return
     lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)
@@ -1415,6 +1423,9 @@ async def run_trader_fixture(args):
         print(f"{args.fault}: blocked execution recovery and kept the original cache and quotes")
         return
     recovered = next(i for i, line in enumerate(lines) if i > auth and reconnect_message in line)
+    detail_marker = "Fixture Trader position detail query completed"
+    assert sum(detail_marker in line for line in lines[:lost]) == 1
+    assert sum(detail_marker in line for line in lines[auth:recovered]) == 1
     if with_rates:
         for kind in ("broker params", "margin", "commission"):
             marker = f"Fixture Trader rate query {kind} completed"
