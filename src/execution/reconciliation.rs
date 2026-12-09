@@ -751,7 +751,7 @@ impl TradeEconomics {
             && fee.trade_id == row.trade_id && fee.order_system_id == row.system_id
             && fee.quantity == row.quantity as u32 && fee.price == self.last_px.as_decimal()
             && fee.commission_cny >= Decimal::ZERO, "CTP settlement row disagrees with the trade");
-        Money::from_decimal_exact(fee.commission_cny, Currency::CNY())
+        Ok(Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?)
     }
 
     #[cfg(unix)]

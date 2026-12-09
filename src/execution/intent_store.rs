@@ -2908,22 +2908,28 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::exact_fee(true, false, false, false, 0, false)]
-    #[case::missing_fee(false, false, false, false, 0, false)]
-    #[case::conflicting_duplicate(true, true, false, false, 0, false)]
-    #[case::full_fill_overtakes_cancel(true, false, true, false, 0, false)]
-    #[case::partial_fill_before_cancel(true, false, true, true, 0, false)]
-    #[case::close_today_full(true, false, false, false, 1, false)]
-    #[case::close_yesterday_full(true, false, false, false, 1, true)]
-    #[case::close_fill_overtakes_cancel(true, false, true, false, 1, false)]
-    #[case::close_partial_before_cancel(true, false, true, true, 2, false)]
-    #[case::close_missing_fee(false, false, false, false, 1, false)]
-    #[case::close_wrong_target_side(true, false, false, false, -1, false)]
+    #[case::exact_fee(true, false, false, false, 0, false, "")]
+    #[case::missing_fee(false, false, false, false, 0, false, "")]
+    #[case::conflicting_duplicate(true, true, false, false, 0, false, "")]
+    #[case::full_fill_overtakes_cancel(true, false, true, false, 0, false, "")]
+    #[case::partial_fill_before_cancel(true, false, true, true, 0, false, "")]
+    #[case::close_today_full(true, false, false, false, 1, false, "")]
+    #[case::close_yesterday_full(true, false, false, false, 1, true, "")]
+    #[case::close_fill_overtakes_cancel(true, false, true, false, 1, false, "")]
+    #[case::close_partial_before_cancel(true, false, true, true, 2, false, "")]
+    #[case::close_missing_fee(false, false, false, false, 1, false, "")]
+    #[case::close_wrong_target_side(true, false, false, false, -1, false, "")]
+    #[case::missing_fee_wrong_price(false, false, false, false, 0, false, "price")]
+    #[case::missing_fee_wrong_quantity(false, false, false, false, 0, false, "quantity")]
+    #[case::missing_fee_wrong_time(false, false, false, false, 0, false, "time")]
+    #[case::missing_fee_wrong_close_target(false, false, false, false, -1, false, "")]
+    #[case::unknown_open_then_authoritative_fee(false, false, false, false, 0, false, "none-first")]
+    #[case::unknown_close_then_authoritative_fee(false, false, false, false, 1, false, "none-first")]
     #[tokio::test]
     async fn mixed_private_fill_uses_actual_core_order_and_position(
         #[case] has_fee: bool, #[case] conflict: bool,
         #[case] pending_cancel: bool, #[case] partial_cancel: bool,
-        #[case] seed_lots: i32, #[case] yesterday: bool,
+        #[case] seed_lots: i32, #[case] yesterday: bool, #[case] fee_fault: &str,
     ) -> Result<()> {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
         use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
@@ -2967,7 +2973,7 @@ mod tests {
             exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(2), rate_instruments: vec![],
-            settled_trade_fees: if has_fee { vec![fee] } else { vec![] }, settled_execution_history: None,
+            settled_trade_fees: if has_fee { vec![fee.clone()] } else { vec![] }, settled_execution_history: None,
             intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory }),
         };
         let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, false)));
@@ -3041,23 +3047,75 @@ mod tests {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
             trade_id: "73".into(), order_ref: intent().local.order_ref,
             side: Some(if closing { CtpOrderSide::Sell } else { CtpOrderSide::Buy }),
-            offset: Some(offset), speculative: true, quantity: 1, price: Some(price),
-            date: "20261201".into(), time: "09:00:01".into(), trading_day: "20261201".into(),
+            offset: Some(offset), speculative: true, quantity: if fee_fault == "quantity" { 2 } else { 1 }, price: Some(price),
+            date: "20261201".into(), time: if fee_fault == "time" { "08:59:59".into() } else { "09:00:01".into() },
+            trading_day: "20261201".into(),
         }, "0000", "investor");
+        let trade_price = if fee_fault == "price" { 3101 } else { 3100 };
         let batch = PrivateBatch::for_order_trades_test(health.clone(), vec![(now, order)],
-            vec![(now, trade(Decimal::from(3100))),
-                (now, trade(Decimal::from(if conflict { 3099 } else { 3100 })))]);
+            vec![(now, trade(Decimal::from(trade_price))),
+                (now, trade(Decimal::from(if conflict { 3099 } else { trade_price })))]);
         let status = || cache.borrow().order(&intent().client_order_id).unwrap().status();
         assert_eq!(status(), OrderStatus::Submitted);
         if conflict || !has_fee || seed_lots < 0 {
             let result = client.enqueue_private_order_batch(1, &batch).await;
-            if conflict || seed_lots < 0 {
+            if conflict || seed_lots < 0 || matches!(fee_fault, "price" | "quantity" | "time") {
                 assert!(result.is_err());
             } else {
                 assert_eq!(result?, PrivateOrderOutcome::AwaitingFees);
             }
             assert_eq!(status(), OrderStatus::Submitted);
             assert!(matches!(channels.exec_evt_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+            if fee_fault == "none-first" {
+                // Explicit controlled comparison, not the strict production
+                // policy. Use the validated actual economics and public Core
+                // events to test the currently pinned upstream behavior.
+                use super::super::reconciliation::{order_report, trade_economics};
+                let (received, row) = batch.order_trade_progression()?;
+                let owner = client.intent_owner.as_mut().context("Missing intent owner")?;
+                let proposal = owner.project_private_order(row, received, &health, &cache.borrow(), &[CtpExchange::Shfe])?;
+                let OrderProjection::Event(event @ OrderEventAny::Accepted(_)) = proposal else {
+                    anyhow::bail!("Missing private acceptance for unknown-fee comparison");
+                };
+                owner.bind_private_order(row, received, &health, &cache.borrow(), &[CtpExchange::Shfe])?;
+                engine.borrow_mut().process(&event);
+                let (at, fact) = batch.trade_at(1).context("Missing actual private trade")?;
+                let report = order_report(row.order(), scope().account_id, received, &cache.borrow())?;
+                let fill = trade_economics(fact.trade(), row.order(), &report, &cache.borrow(), at)?;
+                let event = OrderFilled::new(facts().trader_id, facts().strategy_id, fill.instrument_id,
+                    intent().client_order_id, fill.venue_order_id, fill.account_id, fill.trade_id, fill.order_side,
+                    OrderType::Limit, fill.last_qty, fill.last_px, Currency::CNY(), LiquiditySide::NoLiquiditySide,
+                    UUID4::new(), fill.ts_event, fill.ts_init, false, target, None, None);
+                engine.borrow_mut().process(&OrderEventAny::Filled(event.clone()));
+                assert_eq!(status(), OrderStatus::Filled);
+                super::super::application::verify_fill_history(&cache.borrow(), &event)?;
+                let position_id = *cache.borrow().position_id(&intent().client_order_id).context("Missing Core fill position")?;
+                let verify = || {
+                    let cache = cache.borrow();
+                    let order = cache.order(&intent().client_order_id).unwrap();
+                    assert_eq!(order.filled_qty(), Quantity::from(1));
+                    assert_eq!(order.events().iter().filter(|event| matches!(event, OrderEventAny::Filled(_))).count(), 1);
+                    let position = cache.position(&position_id).unwrap();
+                    assert_eq!(position.quantity, Quantity::from(if closing { 0 } else { 1 }));
+                    assert_eq!(position.events.len(), if closing { 2 } else { 1 });
+                    assert_eq!(position.events.last().unwrap().commission, None);
+                };
+                verify();
+                if closing { assert_eq!(Some(position_id), target); }
+                // A newly authoritative fee cannot be silently interpreted
+                // as a replay of the earlier fee-less fill.
+                let projection = owner.project_private_order(row, received, &health, &cache.borrow(), &[CtpExchange::Shfe])?;
+                let result = owner.project_private_trades(&batch, row, received, &cache.borrow(), &[fee.clone()], projection);
+                assert!(matches!(result, Err(error) if error.to_string().contains("authoritative correction required")));
+                let mut late = event;
+                late.event_id = UUID4::new();
+                late.position_id = Some(position_id);
+                late.commission = Some(Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?);
+                // Deliberately exercise the actual duplicate-fill Core
+                // boundary; this is never a production correction route.
+                engine.borrow_mut().process(&OrderEventAny::Filled(late));
+                verify();
+            }
         } else {
             let expected_states = if partial_cancel {
                 vec![OrderStatus::Accepted, OrderStatus::PendingCancel, OrderStatus::Canceled]

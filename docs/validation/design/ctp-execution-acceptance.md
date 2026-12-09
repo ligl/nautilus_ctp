@@ -662,3 +662,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.20 成交经济事实与权威费用分离（2026-12-09）
 
 复审 private trade projection：原缺 fee 时在 trade_report 验证前 continue，可能将错误的原生量价/时间/重复身份/超逻辑平仓误标 AwaitingFees。抽取临时 TradeEconomics（不拥有长期账本、不伪造 FillReport 的 mandatory Money）统一恢复与实时路径的成交事实校验，独立 settled_commission 验证原成交键/价格/数量及精确 CNY。实时即使缺任何 fee 仍核对所有原始身份、经济字段、已应用 Core 历史、累计量与逻辑 close target；只对经济事实无冲突但费用缺失的完整批次返回 AwaitingFees。迟到实收费与既有 Core fill 的费用不一致时显式要求权威 correction，禁止重新投影同 TradeID。保持当前首次发布 strict gate，未把未知改成零/估算，也未擅自启用 None 首发。锁定 663695d Position::apply_adjustment_state（1477–1522）只调整 quantity/cost/PnL、记 adjustment/replay，不修改原 OrderFilled.commission 或逐笔手续费；Engine::publish_position_events（4394起）仅发布已建立的事件，不能据此假定 Adapter 有逐笔补费入口。纯 fee void 仍受 4751–4755 拒绝。待增加 missing fee+经济冲突负例及锁定版本 None 首发受控对照；该数据源/核心语义约束仍开放，不能宣称实时逐笔权威费可取得。未编译运行。
+
+### 16.21 锁定 Core 首次未知费用的正反对照及缺费错误检测（2026-12-09）
+
+新增 missing_fee_wrong_price/quantity/time/close_target：缺 fee 不能掩盖可拒绝经济冲突。新增 unknown_open_then_authoritative_fee、unknown_close_then_authoritative_fee：先确认现有 strict host 拒绝缺权威 fee；受控测试以同一已验证真实原生经济 facts、原 identity 和公开 Core Accepted/Filled(None) 应用，核对一笔真实 fill、原 position history，开仓数量1或平仓数量0、commission=None；随后传入独立人工权威 fee，adapter 拒绝作为普通重复；直接受控测试 Core 同 TradeID+新 UUID 的补费重报，期望原成交仍一次、数量与费用不变。与历史 FEE-FIRST-PUBLICATION-037 相比，增加当前 pin、实际 adapter economics、真实平仓对照，不将测试输入费用当柜台来源。未修改默认运行策略或真实交易许可。修复 Money::from_decimal_exact 返回 CorrectnessResult 与 anyhow Result 的适配。当前环境无 cargo/rustc/SDK headers，以上仍为未执行候选。
