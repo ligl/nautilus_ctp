@@ -537,7 +537,12 @@ impl PrivateBatch {
             if let Some(previous) = replies.insert(id, evidence) {
                 ensure!(previous == evidence, "CTP conflicting command reply evidence");
             }
-            resolved &= attempt.resolved_by(order, evidence)?;
+        }
+        // CTP success may have no ordinary response. Resolve a registered
+        // attempt against the authoritative order, never against SDK code.
+        // If an actual reply exists it must be accounted for as well.
+        for attempt in &self.attempts {
+            resolved &= attempt.resolved_by(order, replies.get(&attempt.id).copied())?;
         }
         Ok(resolved)
     }
@@ -996,8 +1001,13 @@ impl TraderSession {
         self.events.private_batch(self.health())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_command_attempt_count(&self) -> usize {
+        self.events.command_attempt_count()
+    }
+
     /// Called only after an explicit Core application resolution. This
-    /// discards an exact isolated observation, not the account freshness
+    /// discards an exact observation batch, not the account freshness
     /// barrier, identity store, or a later callback.
     #[allow(dead_code)]
     pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {

@@ -1118,7 +1118,7 @@ mod tests {
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         ensure!(matches!(scenario.as_str(), "success" | "insert-error" | "insert-unknown-no-reply"
             | "insert-unknown-accepted" | "cancel-unknown" | "insert-rejected" | "cancel-error"
-            | "insert-conflicting-reply"), "Unknown fixture scenario");
+            | "insert-conflicting-reply" | "insert-accepted-no-response"), "Unknown fixture scenario");
         let config = CtpTraderConfig {
             front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()],
                 production_mode: false },
@@ -1159,6 +1159,7 @@ mod tests {
             let status = || cache.borrow().order(&facts.client_order_id).unwrap().status();
             assert_eq!(status(), OrderStatus::Submitted);
             let receipt = session.send_fixture_insert(prepared)?;
+            assert_eq!(session.fixture_command_attempt_count(), 1);
             if scenario.starts_with("insert-unknown") {
                 assert_eq!(receipt.code, -1);
             } else {
@@ -1168,6 +1169,7 @@ mod tests {
             assert_eq!(status(), OrderStatus::Submitted);
             if scenario == "insert-unknown-no-reply" {
                 assert_eq!(session.private_batch()?.len(), 0);
+                assert_eq!(session.fixture_command_attempt_count(), 1);
             } else if scenario == "insert-error" {
                 let batch = session.fixture_private_batch(1, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
@@ -1199,11 +1201,14 @@ mod tests {
                 session.retire_private_order(&batch)?;
                 assert_eq!(session.private_batch()?.len(), 0);
             } else {
-                let batch = session.fixture_private_batch(2, timeout).await?;
-                assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
+                let has_reply = scenario != "insert-accepted-no-response";
+                let batch = session.fixture_private_batch(if has_reply { 2 } else { 1 }, timeout).await?;
+                if has_reply {
+                    assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
+                }
                 let health = session.health();
                 assert!(!health.is_current() && health.is_transport_valid());
-                let (received, order) = batch.order_at(1).context("Missing native order acceptance")?;
+                let (received, order) = batch.order_at(usize::from(has_reply)).context("Missing native order acceptance")?;
                 batch.ensure_current(&health)?;
                 let venue = store.bind_private_order(order, received, &health, &cache.borrow(), &[CtpExchange::Shfe])?;
                 batch.ensure_current(&health)?;
@@ -1220,7 +1225,8 @@ mod tests {
                 session.retire_private_order(&batch)?;
                 assert_eq!(session.private_batch()?.len(), 0);
                 assert!(batch.ensure_current(&health).is_err());
-                if scenario != "insert-unknown-accepted" {
+                assert_eq!(session.fixture_command_attempt_count(), 0);
+                if !matches!(scenario.as_str(), "insert-unknown-accepted" | "insert-accepted-no-response") {
                     use nautilus_model::events::{OrderEventAny, OrderPendingCancel, OrderCancelRejected};
                     let venue = cache.borrow().order(&facts.client_order_id).unwrap().venue_order_id().unwrap();
                     let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
@@ -1237,6 +1243,7 @@ mod tests {
                     if scenario == "cancel-unknown" {
                         assert_eq!(cancel.code, -1);
                         assert_eq!(session.private_batch()?.len(), 0);
+                        assert_eq!(session.fixture_command_attempt_count(), 1);
                         assert_eq!(status(), OrderStatus::PendingCancel);
                     } else if scenario == "cancel-error" {
                         assert_eq!(cancel.code, 0);
@@ -1270,6 +1277,7 @@ mod tests {
                         assert!(after.commands_resolved(after.order_trade_progression()?.1)?);
                         session.retire_private_order(&after)?;
                         assert_eq!(session.private_batch()?.len(), 0);
+                        assert_eq!(session.fixture_command_attempt_count(), 0);
                     }
                 }
             }
@@ -1278,7 +1286,8 @@ mod tests {
             drop(store);
             let mut reopened = IntentStore::open(&directory, scope())?;
             assert_eq!(reopened.identity(facts.client_order_id), Some(&identity));
-            if matches!(scenario.as_str(), "success" | "insert-unknown-accepted" | "cancel-unknown" | "cancel-error") {
+            if matches!(scenario.as_str(), "success" | "insert-unknown-accepted" | "cancel-unknown" | "cancel-error"
+                | "insert-accepted-no-response") {
                 assert!(reopened.bound_venue_id(facts.client_order_id)?.is_some());
             } else {
                 assert!(reopened.bound_venue_id(facts.client_order_id)?.is_none());

@@ -359,7 +359,7 @@ impl CommandAttempt {
     /// A matched response may be retired only with an independently
     /// confirmed native order outcome. It never creates that outcome.
     pub(super) fn resolved_by(&self, observation: &super::InvestorRow<super::OrderSnapshot>,
-        evidence: ReplyEvidence,
+        evidence: Option<ReplyEvidence>,
     ) -> Result<bool> {
         let row = observation.order();
         ensure!(self.local == row.local && self.trading_day == row.trading_day,
@@ -384,9 +384,10 @@ impl CommandAttempt {
                     }) && row.is_speculative_limit_day,
                     "CTP command attempt economics conflict with native order");
                 Ok(match evidence {
-                    ReplyEvidence::ResponseOk => rejected || (!row.system_id.is_empty() && row.state.is_some()),
-                    ReplyEvidence::ReportedError(_) => rejected,
-                    ReplyEvidence::Incomplete => false,
+                    None | Some(ReplyEvidence::ResponseOk) =>
+                        rejected || (!row.system_id.is_empty() && row.state.is_some()),
+                    Some(ReplyEvidence::ReportedError(_)) => rejected,
+                    Some(ReplyEvidence::Incomplete) => false,
                 })
             }
             CommandPayload::Cancel(echo) => {
@@ -404,9 +405,10 @@ impl CommandAttempt {
                 // returned an error. No synthetic CancelRejected follows a
                 // Filled terminal. A cancel error plus Canceled is ambiguous.
                 Ok(match evidence {
-                    ReplyEvidence::ResponseOk => matches!(row.state, Some(super::OrderState::Canceled | super::OrderState::Filled)),
-                    ReplyEvidence::ReportedError(_) => row.state == Some(super::OrderState::Filled),
-                    ReplyEvidence::Incomplete => false,
+                    None | Some(ReplyEvidence::ResponseOk) =>
+                        matches!(row.state, Some(super::OrderState::Canceled | super::OrderState::Filled)),
+                    Some(ReplyEvidence::ReportedError(_)) => row.state == Some(super::OrderState::Filled),
+                    Some(ReplyEvidence::Incomplete) => false,
                 })
             }
         }
@@ -589,13 +591,16 @@ mod tests {
         let resting = observation(Some(super::super::OrderState::Resting), 0);
         let canceled = observation(Some(super::super::OrderState::Canceled), 0);
         let filled = observation(Some(super::super::OrderState::Filled), 1);
-        assert!(!attempt.resolved_by(&resting, ReplyEvidence::ResponseOk).unwrap());
-        assert!(!attempt.resolved_by(&resting, ReplyEvidence::ReportedError(32)).unwrap());
-        assert!(attempt.resolved_by(&canceled, ReplyEvidence::ResponseOk).unwrap());
-        assert!(!attempt.resolved_by(&canceled, ReplyEvidence::ReportedError(32)).unwrap());
-        assert!(attempt.resolved_by(&filled, ReplyEvidence::ResponseOk).unwrap());
-        assert!(attempt.resolved_by(&filled, ReplyEvidence::ReportedError(32)).unwrap());
-        assert!(!attempt.resolved_by(&filled, ReplyEvidence::Incomplete).unwrap());
+        assert!(!attempt.resolved_by(&resting, None).unwrap());
+        assert!(attempt.resolved_by(&canceled, None).unwrap());
+        assert!(attempt.resolved_by(&filled, None).unwrap());
+        assert!(!attempt.resolved_by(&resting, Some(ReplyEvidence::ResponseOk)).unwrap());
+        assert!(!attempt.resolved_by(&resting, Some(ReplyEvidence::ReportedError(32))).unwrap());
+        assert!(attempt.resolved_by(&canceled, Some(ReplyEvidence::ResponseOk)).unwrap());
+        assert!(!attempt.resolved_by(&canceled, Some(ReplyEvidence::ReportedError(32))).unwrap());
+        assert!(attempt.resolved_by(&filled, Some(ReplyEvidence::ResponseOk)).unwrap());
+        assert!(attempt.resolved_by(&filled, Some(ReplyEvidence::ReportedError(32))).unwrap());
+        assert!(!attempt.resolved_by(&filled, Some(ReplyEvidence::Incomplete)).unwrap());
     }
 
     #[test]

@@ -22,7 +22,8 @@ def main():
         library = helpers.compile_trader_fixture(args.headers.resolve(), Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply"):
+                         "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
+                         "insert-accepted-no-response"):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,

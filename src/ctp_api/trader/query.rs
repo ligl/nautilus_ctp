@@ -42,6 +42,9 @@ impl TraderEvents {
     }
 
     #[cfg(test)]
+    pub(super) fn command_attempt_count(&self) -> usize { self.attempts.len() }
+
+    #[cfg(test)]
     pub(super) fn outstanding(&self) -> usize {
         self.stream.outstanding()
     }
@@ -65,14 +68,28 @@ impl TraderEvents {
             Event::PrivateCommand(received, row) => Event::PrivateCommand(*received, Arc::clone(row)),
             _ => unreachable!("TraderEvents retains only private facts"),
         }).collect();
-        // Only copy the attempts referenced by this exact snapshot.
+        // Copy attempts referenced by replies or by exact native order
+        // identity. OnRtnOrder can be the only successful command outcome.
         let mut attempts = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let order_keys: std::collections::HashSet<_> = self.private.iter().filter_map(|event| {
+            match event {
+                Event::PrivateOrder(_, row) => Some((row.order().trading_day.as_str(), &row.order().local)),
+                _ => None,
+            }
+        }).collect();
         for event in &self.private {
             if let Event::PrivateCommand(_, row) = event
                 && let Some(id) = row.payload_id()
                 && seen.insert(id)
                 && let Some(attempt) = self.attempts.get(&id)
+            {
+                attempts.push(Arc::clone(attempt));
+            }
+        }
+        for attempt in self.attempts.values() {
+            if order_keys.contains(&(attempt.trading_day.as_str(), &attempt.local))
+                && seen.insert(attempt.id)
             {
                 attempts.push(Arc::clone(attempt));
             }
@@ -153,6 +170,9 @@ impl Drop for TraderEvents {
             // This buffer is session-local, not a durable receipt. Releasing
             // the generation requires reconciliation before any future send.
             log::warn!("CTP Trader retired with {} unresolved private observations", self.private.len());
+        }
+        if !self.attempts.is_empty() {
+            log::warn!("CTP Trader retired with {} unresolved command attempts", self.attempts.len());
         }
     }
 }

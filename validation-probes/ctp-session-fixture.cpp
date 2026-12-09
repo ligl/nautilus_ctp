@@ -549,7 +549,7 @@ public:
             // A different response argument ID cannot become the original
             // attempt simply because the payload has a matching OrderRef.
             spi_->OnRspOrderInsert(request, &info, id + 1, true);
-        } else {
+        } else if (std::strcmp(scenario, "insert-accepted-no-response") != 0) {
             spi_->OnRspOrderInsert(request, &info, id, true);
         }
         auto& row = active_order_;
