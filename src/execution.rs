@@ -128,10 +128,21 @@ impl CtpExecutionClient {
     }
 
     async fn drain(&self) -> Result<()> {
-        self.tasks
-            .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
-            .await?;
-        self.native_slot.ensure_idle()
+        let result: Result<()> = async {
+            self.tasks
+                .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
+                .await?;
+            // Cancellation during reconnect can transfer native ownership
+            // to the release thread. Joining the task is not a release proof.
+            // Use the same bounded completion notification as the MD client.
+            self.native_slot.wait_idle(Duration::from_secs(2)).await?;
+            Ok(())
+        }.await;
+        match &result {
+            Ok(()) => log::info!("CTP Trader native shutdown confirmed for {}", self.client_id),
+            Err(error) => log::error!("CTP Trader shutdown failed for {}: {error:#}", self.client_id),
+        }
+        result
     }
 }
 

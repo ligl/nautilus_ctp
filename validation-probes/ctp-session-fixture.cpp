@@ -15,7 +15,7 @@
 #include <thread>
 
 namespace {
-enum class RecoveryFault { None, NewOrder, PrivateTrade };
+enum class RecoveryFault { None, NewOrder, PrivateTrade, PendingDetail };
 
 struct OpeningTrade {
     const char* instrument;
@@ -197,6 +197,7 @@ public:
         if (marker && fault && std::filesystem::exists(marker)) {
             if (std::strcmp(fault, "new-order") == 0) recovery_fault_ = RecoveryFault::NewOrder;
             if (std::strcmp(fault, "private-trade") == 0) recovery_fault_ = RecoveryFault::PrivateTrade;
+            if (std::strcmp(fault, "stop-during-recovery") == 0) recovery_fault_ = RecoveryFault::PendingDetail;
         }
         worker_ = std::jthread([this](std::stop_token stop) {
             spi_->OnFrontConnected();
@@ -362,6 +363,11 @@ public:
     int ReqQryInvestorPositionDetail(CThostFtdcQryInvestorPositionDetailField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (recovery_fault_ == RecoveryFault::PendingDetail) {
+            std::puts("Fixture Trader recovery detail query pending");
+            std::fflush(stdout);
+            return 0; // Accepted query with deliberately withheld response.
+        }
         if (with_settled_trade()) {
             const std::span<const OpeningTrade> lots = multiple()
                 ? std::span<const OpeningTrade>(multiple_trades)

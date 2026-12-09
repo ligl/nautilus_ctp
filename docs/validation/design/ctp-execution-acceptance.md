@@ -133,3 +133,7 @@ PrivateUpdate 无载荷事件替换为每次有行的 PrivateOrder/PrivateTrade�
 ### E2.3/E2.4 首轮双 ABI 回归及共同构建缺陷（2026-12-09）
 
 用户报告 173eba2 的 execution-account.xhxzI4 共 5/21 EXIT_0（verifier、两套 unit、两套 build），所有 16 个 native Trader fixture 均 EXIT_1，连不进入持仓明细查询的费率作用域负例也失败。完整本机 fixture 编译 stderr 和 native.log 未提供，不能确认唯一根因。审查共同 C++ fixture 发现新增 ReqQryInvestorPositionDetail 输出使用 std::cout/std::endl，却未包含 <iostream>。改为文件已有的 std::printf/std::fflush(stdout) 约定（已有 <cstdio>），保留原 marker、查询、回报和所有验收断言；不修改生产 Rust、SDK 或测试准入。该缺陷可解释共同 C++ 编译失败，待实际双 ABI fixture 复验确认。先分别构建并运行 trader-empty，再运行剩余 native 用例；已通过的 Rust unit/build 不必为仅 C++ 日志修复重复执行。
+
+### E2.3/E2.4 多合约恢复及关闭竞态（2026-12-09）
+
+6aac972 后用户报告 CTP empty/fills/overnight 通过；multi 子进程非零。实际日志末100行显示 Core 已恢复 hc -1/1 fill/3.18 CNY、rb +2/2 fills/6.03 CNY、bu +1/1 fill/4.40 CNY，并连续收到三合约 quote；最终失败为 Failed to disconnect execution clients: CTP。末段未提供重连开始/完成日志，无法独立确认本次停在哪个重连子阶段。源码确认 Execution drain 在任务组结束后只立即 ensure_idle；重连 future 被取消时 NativeFront Drop 会启动独立 release worker，故存在已 join 但 native slot 未释放的竞态，且 fixture 旧 11s 总观察时间包含多合约启动和第四项对账查询。沿用已在 MD 使用的 native_slot.wait_idle(2s) 完成通知及实际 lease 证明，不清除失败 slot，不放宽任何对账或退出判据；明确 Trader 关闭成功/失败诊断。测试改为有证重连、Core 对账完成及各合约后续报价（或预期拒绝后报价）驱动 SIGUSR1 停止，35s timer 仅 watchdog，未达到边界仍失败；新增 accepted-but-unanswered position detail query 中断重连用例，须见 pending→stop→release→shutdown confirmed，禁止再次发布 account/mass 或认作已重连。双 ABI runner 增至23项。此修复待本地编译及 native 回归；MD shutdown residual unsubscribe 诊断与生产 Data 契约另行研究，本次不改 MD 或 Core。
