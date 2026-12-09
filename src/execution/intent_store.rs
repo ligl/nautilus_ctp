@@ -1,9 +1,10 @@
-//! One unresolved native order identity, durably recorded before any future SDK send.
+//! Immutable native order identities, durably recorded before any future SDK send.
 //! This slice deliberately has no send, retry, resolution or deletion method.
 //! A committed or interrupted intent requires reconciliation, never resubmission.
 //! The trusted local filesystem directory is account-scoped and owner-private.
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -20,14 +21,12 @@ use super::intent::SubmitIntent;
 use super::reconciliation::{instrument_id, nautilus_side, order_id};
 use crate::ctp_api::{ExecutionCoverage, LocalOrderIdentity};
 
-// V1 stored full intent; never silently reinterpret or discard it.
-const VERSION: u32 = 2;
+// V1 stored full intent, V2 stored one identity. Never reinterpret either.
+const VERSION: u32 = 3;
 const SCOPE: &str = "scope.json";
 const LOCK: &str = "owner.lock";
 const PENDING: &str = "intent.pending";
-const COMMITTED: &str = "intent.json";
 const BINDING_PENDING: &str = "binding.pending";
-const BINDING: &str = "binding.json";
 
 /// Namespace is explicitly assigned by deployment; an endpoint or SDK family
 /// alone cannot establish whether two connections refer to the same account.
@@ -70,7 +69,20 @@ pub(super) struct NativeOrderIdentity {
     pub client_order_id: ClientOrderId,
 }
 
+type NativeKey = (String, i32, i32, u64);
+
 impl NativeOrderIdentity {
+    fn key(&self) -> Result<NativeKey> {
+        self.validate()?;
+        Ok((self.trading_day.clone(), self.local.front_id, self.local.session_id,
+            self.local.order_ref.parse()?))
+    }
+
+    fn filename(&self, prefix: &str) -> Result<String> {
+        let (day, front, session, reference) = self.key()?;
+        Ok(format!("{prefix}.{day}.{front}.{session}.{reference}.json"))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.trading_day.len() == 8
@@ -169,8 +181,10 @@ pub(super) struct IntentStore {
     directory: PathBuf,
     scope: AccountScope,
     _lock: File,
-    unresolved: Option<NativeOrderIdentity>,
-    binding: Option<BindingRecord>,
+    identities: HashMap<ClientOrderId, NativeOrderIdentity>,
+    native_keys: HashMap<NativeKey, ClientOrderId>,
+    bindings: HashMap<ClientOrderId, BindingRecord>,
+    venue_keys: HashMap<VenueOrderId, ClientOrderId>,
     poisoned: bool,
 }
 
@@ -212,7 +226,7 @@ impl IntentStore {
         let parent = directory.parent().filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         File::open(parent)?.sync_all()?;
-        Ok(Self { directory: directory.to_owned(), scope, _lock: lock, unresolved: None, binding: None, poisoned: false })
+        Ok(Self::empty(directory, scope, lock))
     }
 
     pub(super) fn open(directory: &Path, scope: AccountScope) -> Result<Self> {
@@ -228,53 +242,88 @@ impl IntentStore {
         ensure!(manifest.version == VERSION && manifest.scope == scope,
             "CTP intent store schema or account scope mismatch");
         ensure!(!exists(&directory.join(PENDING))?, "Interrupted CTP intent write requires recovery");
-        let path = directory.join(COMMITTED);
-        let unresolved = if exists(&path)? {
-            private_file(&path)?;
-            let record: Record = serde_json::from_slice(&fs::read(&path)?)
-                .context("Invalid committed CTP intent")?;
-            ensure!(record.version == VERSION && record.scope == scope,
-                "CTP committed intent schema or scope mismatch");
-            record.intent.validate()?;
-            Some(record.intent)
-        } else { None };
         ensure!(!exists(&directory.join(BINDING_PENDING))?, "Interrupted CTP identity binding requires recovery");
-        let path = directory.join(BINDING);
-        let binding = if exists(&path)? {
+        let mut store = Self::empty(directory, scope, lock);
+        let mut binding_paths = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let filename = entry.file_name();
+            let filename = filename.to_str().context("Invalid CTP identity filename")?;
+            match filename {
+                SCOPE | LOCK => continue,
+                _ => {}
+            }
+            let path = entry.path();
             private_file(&path)?;
+            if filename.starts_with("intent.") && filename.ends_with(".json") {
+                let record: Record = serde_json::from_slice(&fs::read(&path)?)
+                    .context("Invalid committed CTP identity")?;
+                ensure!(record.version == VERSION && record.scope == store.scope
+                    && filename == record.intent.filename("intent")?,
+                    "CTP identity schema, scope or filename mismatch");
+                let key = store.new_key(&record.intent)?;
+                store.native_keys.insert(key, record.intent.client_order_id);
+                store.identities.insert(record.intent.client_order_id, record.intent);
+            } else if filename.starts_with("binding.") && filename.ends_with(".json") {
+                binding_paths.push(path);
+            } else {
+                anyhow::bail!("Unexpected CTP identity store entry");
+            }
+        }
+        for path in binding_paths {
             let record: BindingRecord = serde_json::from_slice(&fs::read(&path)?)?;
-            ensure!(record.version == VERSION && record.scope == scope
-                && unresolved.as_ref() == Some(&record.intent),
+            let client = record.intent.client_order_id;
+            ensure!(record.version == VERSION && record.scope == store.scope
+                && store.identities.get(&client) == Some(&record.intent)
+                && path.file_name().and_then(|name| name.to_str()) == Some(record.intent.filename("binding")?.as_str()),
                 "CTP identity binding schema, scope or intent mismatch");
-            record.venue_id()?;
-            Some(record)
-        } else { None };
-        Ok(Self { directory: directory.to_owned(), scope, _lock: lock, unresolved, binding, poisoned: false })
+            let venue = record.venue_id()?;
+            ensure!(!store.bindings.contains_key(&client) && !store.venue_keys.contains_key(&venue),
+                "Duplicate CTP persisted venue binding");
+            store.venue_keys.insert(venue, client);
+            store.bindings.insert(client, record);
+        }
+        Ok(store)
     }
 
-    /// True only for a clean empty local intent store. This is a necessary,
-    /// never sufficient, condition for account command admission.
-    pub(super) fn has_no_pending_intent(&self) -> bool {
-        !self.poisoned && self.unresolved.is_none()
+    fn empty(directory: &Path, scope: AccountScope, lock: File) -> Self {
+        Self { directory: directory.to_owned(), scope, _lock: lock,
+            identities: HashMap::new(), native_keys: HashMap::new(),
+            bindings: HashMap::new(), venue_keys: HashMap::new(), poisoned: false }
     }
 
-    pub(super) fn unresolved(&self) -> Option<&NativeOrderIdentity> {
-        self.unresolved.as_ref()
+    fn new_key(&self, identity: &NativeOrderIdentity) -> Result<NativeKey> {
+        let key = identity.key()?;
+        ensure!(!self.identities.contains_key(&identity.client_order_id),
+            "CTP ClientOrderId already recorded");
+        ensure!(!self.native_keys.contains_key(&key),
+            "CTP native order identity already recorded");
+        Ok(key)
     }
 
-    pub(super) fn bound_venue_id(&self) -> Result<Option<VenueOrderId>> {
-        self.binding.as_ref().map(BindingRecord::venue_id).transpose()
+    /// The existing connection gate is deliberately conservative until a
+    /// recovery consumer exists. Nonempty does not mean all orders are unresolved.
+    pub(super) fn is_empty_and_healthy(&self) -> bool {
+        !self.poisoned && self.identities.is_empty()
+    }
+
+    pub(super) fn identity(&self, client: ClientOrderId) -> Option<&NativeOrderIdentity> {
+        self.identities.get(&client)
+    }
+
+    pub(super) fn bound_venue_id(&self, client: ClientOrderId) -> Result<Option<VenueOrderId>> {
+        self.bindings.get(&client).map(BindingRecord::venue_id).transpose()
     }
 
     /// Native account and session health are checked against the stored scope.
     /// The runtime owner must additionally establish the deployment namespace,
     /// Core route and current generation. A match is correlation evidence only.
     /// No Core event, retry or release of the command gate occurs.
-    pub(super) fn bind_from_coverage(&mut self, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<VenueOrderId>> {
+    pub(super) fn bind_from_coverage(&mut self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<VenueOrderId>> {
         ensure!(!self.poisoned, "CTP intent store owner is poisoned");
         coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id,
             &self.scope.funds_account_id)?;
-        let intent = self.unresolved.as_ref().context("No unresolved CTP intent to bind")?;
+        let intent = self.identities.get(&client).context("No recorded CTP identity to bind")?;
         let facts = SubmitIntent::from_recovered_order(cache, intent.client_order_id,
             self.scope.trader_id, self.scope.client_id, self.scope.account_id, exchanges)?;
         let Some(system_id) = match_system_id(intent, &facts, coverage)? else {
@@ -286,19 +335,21 @@ impl IntentStore {
             system_id: system_id.to_owned(),
         };
         let id = record.venue_id()?;
-        if let Some(previous) = &self.binding {
+        if let Some(previous) = self.bindings.get(&client) {
             ensure!(previous.instrument_id == record.instrument_id && previous.system_id == record.system_id, "CTP persisted identity binding conflict");
             return Ok(Some(id));
         }
+        ensure!(!self.venue_keys.contains_key(&id), "CTP venue identity already bound to another client order");
         self.poisoned = true;
         let pending = self.directory.join(BINDING_PENDING);
-        let committed = self.directory.join(BINDING);
+        let committed = self.directory.join(record.intent.filename("binding")?);
         ensure!(!exists(&committed)?, "CTP identity binding already exists");
         sync_document(&pending, &record)?;
         fs::hard_link(&pending, &committed)?;
         fs::remove_file(&pending)?;
         File::open(&self.directory)?.sync_all()?;
-        self.binding = Some(record);
+        self.venue_keys.insert(id, client);
+        self.bindings.insert(client, record);
         self.poisoned = false;
         Ok(Some(id))
     }
@@ -306,15 +357,15 @@ impl IntentStore {
     /// Commit before a future SDK call. Even success is NOT proof of send.
     /// Any write error poisons this owner; pending evidence is preserved.
     pub(super) fn prepare(&mut self, intent: NativeOrderIdentity, facts: &SubmitIntent) -> Result<()> {
-        ensure!(self.has_no_pending_intent(), "CTP unresolved intent blocks another command");
-        intent.validate()?;
+        ensure!(!self.poisoned, "CTP identity store owner is poisoned");
+        let key = self.new_key(&intent)?;
         facts.validate()?;
         ensure!(facts.trader_id == self.scope.trader_id && facts.client_order_id == intent.client_order_id,
             "CTP native identity and command disagree");
         self.poisoned = true;
         let record = Record { version: VERSION, scope: self.scope.clone(), intent };
         let pending = self.directory.join(PENDING);
-        let committed = self.directory.join(COMMITTED);
+        let committed = self.directory.join(record.intent.filename("intent")?);
         ensure!(!exists(&committed)?, "CTP committed intent already exists");
         sync_document(&pending, &record)?;
         // Single cooperative owner holds the lock throughout. No overwrite
@@ -322,7 +373,8 @@ impl IntentStore {
         fs::hard_link(&pending, &committed)?;
         fs::remove_file(&pending)?;
         File::open(&self.directory)?.sync_all()?;
-        self.unresolved = Some(record.intent);
+        self.native_keys.insert(key, record.intent.client_order_id);
+        self.identities.insert(record.intent.client_order_id, record.intent);
         self.poisoned = false;
         Ok(())
     }
@@ -355,24 +407,31 @@ mod tests {
     }
 
     fn core_cache(client: ClientId, account: AccountId, include_order: bool) -> Cache {
+        let ids = [intent().client_order_id];
+        cache_with_orders(client, account, if include_order { &ids } else { &[] })
+    }
+
+    fn cache_with_orders(client: ClientId, account: AccountId, orders: &[ClientOrderId]) -> Cache {
         use nautilus_core::UUID4;
         use nautilus_model::{events::{OrderEventAny, OrderSubmitted}, orders::OrderAny};
         let mut cache = Cache::default();
-        let cmd = command();
         cache.add_instrument(crate::execution::intent::tests::contract()).unwrap();
-        if include_order {
+        for &id in orders {
+            let mut cmd = command();
+            cmd.client_order_id = id;
+            cmd.order_init.client_order_id = id;
             let submitted = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id,
                 cmd.instrument_id, cmd.client_order_id, account, UUID4::new(), 0.into(), 0.into());
             let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
                 OrderEventAny::Submitted(submitted)]).unwrap();
             cache.add_order(order, None, Some(client), false).unwrap();
-            cache.build_index();
         }
+        cache.build_index();
         cache
     }
 
     fn bind(store: &mut IntentStore, coverage: &ExecutionCoverage) -> Result<Option<VenueOrderId>> {
-        store.bind_from_coverage(coverage, &core_cache(scope().client_id, scope().account_id, true),
+        store.bind_from_coverage(intent().client_order_id, coverage, &core_cache(scope().client_id, scope().account_id, true),
             &[crate::common::enums::CtpExchange::Shfe])
     }
 
@@ -402,16 +461,16 @@ mod tests {
         assert!(bind(&mut store, &coverage("")).unwrap().is_none());
         let id = bind(&mut store, &coverage("123")).unwrap().unwrap();
         assert_eq!(id, order_id(facts().instrument_id, "20261201", "123").unwrap());
-        let bytes = fs::read(path.join(BINDING)).unwrap();
+        let bytes = fs::read(path.join(intent().filename("binding").unwrap())).unwrap();
         assert_eq!(bind(&mut store, &coverage("123")).unwrap(), Some(id));
         assert!(bind(&mut store, &coverage("124")).is_err());
-        assert!(!store.has_no_pending_intent());
+        assert!(!store.is_empty_and_healthy());
         drop(store);
         let mut restored = IntentStore::open(&path, scope()).unwrap();
-        assert_eq!(restored.bound_venue_id().unwrap(), Some(id));
-        assert!(!restored.has_no_pending_intent());
+        assert_eq!(restored.bound_venue_id(intent().client_order_id).unwrap(), Some(id));
+        assert!(!restored.is_empty_and_healthy());
         assert!(restored.prepare(intent(), &facts()).is_err());
-        assert_eq!(fs::read(path.join(BINDING)).unwrap(), bytes);
+        assert_eq!(fs::read(path.join(intent().filename("binding").unwrap())).unwrap(), bytes);
     }
 
     #[test]
@@ -440,8 +499,8 @@ mod tests {
         let mut batch = coverage("123");
         batch.login_trading_day = "20261202".into();
         assert!(bind(&mut store, &batch).is_err());
-        assert!(!path.join(BINDING).exists());
-        assert!(!store.has_no_pending_intent());
+        assert!(!path.join(intent().filename("binding").unwrap()).exists());
+        assert!(!store.is_empty_and_healthy());
     }
 
     #[test]
@@ -474,24 +533,24 @@ mod tests {
             vec![], health.clone()).with_account_for_test("0000", "investor", "funds");
         health.mark_private_update_for_test();
         assert!(bind(&mut store, &changed).is_err());
-        assert!(!path.join(BINDING).exists());
-        assert!(!store.has_no_pending_intent());
+        assert!(!path.join(intent().filename("binding").unwrap()).exists());
+        assert!(!store.is_empty_and_healthy());
         assert!(bind(&mut store, &coverage("123")).unwrap().is_some());
     }
 
     #[test]
     fn interrupted_or_orphaned_binding_blocks_reopen() {
-        for name in [BINDING_PENDING, BINDING] {
+        for interrupted in [true, false] {
             let parent = tempfile::tempdir().unwrap();
             let path = parent.path().join("account");
             let mut store = IntentStore::initialize(&path, scope()).unwrap();
             store.prepare(intent(), &facts()).unwrap();
             bind(&mut store, &coverage("123")).unwrap();
             drop(store);
-            if name == BINDING_PENDING {
-                fs::rename(path.join(BINDING), path.join(BINDING_PENDING)).unwrap();
+            if interrupted {
+                fs::rename(path.join(intent().filename("binding").unwrap()), path.join(BINDING_PENDING)).unwrap();
             } else {
-                fs::remove_file(path.join(COMMITTED)).unwrap();
+                fs::remove_file(path.join(intent().filename("intent").unwrap())).unwrap();
             }
             assert!(IntentStore::open(&path, scope()).is_err());
         }
@@ -505,29 +564,29 @@ mod tests {
         let mut store = IntentStore::initialize(&path, scope()).unwrap();
         assert!(IntentStore::open(&path, scope()).is_err());
         assert!(IntentStore::initialize(&path, scope()).is_err());
-        assert!(store.has_no_pending_intent());
+        assert!(store.is_empty_and_healthy());
         store.prepare(intent(), &facts()).unwrap();
-        assert!(!store.has_no_pending_intent());
-        let bytes = fs::read(path.join(COMMITTED)).unwrap();
+        assert!(!store.is_empty_and_healthy());
+        let bytes = fs::read(path.join(intent().filename("intent").unwrap())).unwrap();
         assert!(store.prepare(intent(), &facts()).is_err());
         drop(store);
         let mut wrong = scope();
         wrong.namespace = "other".into();
         assert!(IntentStore::open(&path, wrong).is_err());
         let mut restored = IntentStore::open(&path, scope()).unwrap();
-        assert_eq!(restored.unresolved(), Some(&intent()));
-        assert!(!restored.has_no_pending_intent());
+        assert_eq!(restored.identity(intent().client_order_id), Some(&intent()));
+        assert!(!restored.is_empty_and_healthy());
         assert!(restored.prepare(intent(), &facts()).is_err());
-        assert_eq!(fs::read(path.join(COMMITTED)).unwrap(), bytes);
+        assert_eq!(fs::read(path.join(intent().filename("intent").unwrap())).unwrap(), bytes);
     }
 
     #[test]
     fn interrupted_and_corrupt_records_are_not_reinitialized() {
-        for filename in [PENDING, COMMITTED] {
+        for filename in [PENDING.to_owned(), intent().filename("intent").unwrap()] {
             let parent = tempfile::tempdir().unwrap();
             let path = parent.path().join("account");
             drop(IntentStore::initialize(&path, scope()).unwrap());
-            let file = path.join(filename);
+            let file = path.join(&filename);
             OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file)
                 .unwrap().write_all(b"{").unwrap();
             assert!(IntentStore::open(&path, scope()).is_err());
@@ -542,9 +601,9 @@ mod tests {
         let mut store = IntentStore::initialize(&path, scope()).unwrap();
         fs::write(path.join(PENDING), b"interrupted").unwrap();
         assert!(store.prepare(intent(), &facts()).is_err());
-        assert!(!store.has_no_pending_intent());
+        assert!(!store.is_empty_and_healthy());
         assert_eq!(fs::read(path.join(PENDING)).unwrap(), b"interrupted");
-        assert!(!path.join(COMMITTED).exists());
+        assert!(!path.join(intent().filename("intent").unwrap()).exists());
     }
 
     #[test]
@@ -556,7 +615,7 @@ mod tests {
         wrong.client_order_id = ClientOrderId::from("OTHER");
         assert!(store.prepare(wrong, &facts()).is_err());
         store.prepare(intent(), &facts()).unwrap();
-        let record: serde_json::Value = serde_json::from_slice(&fs::read(path.join(COMMITTED)).unwrap()).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(path.join(intent().filename("intent").unwrap())).unwrap()).unwrap();
         let keys = record["intent"].as_object().unwrap();
         assert_eq!(keys.len(), 3);
         assert!(keys.contains_key("client_order_id") && keys.contains_key("local") && keys.contains_key("trading_day"));
@@ -565,9 +624,9 @@ mod tests {
             core_cache(ClientId::from("OTHER"), scope().account_id, true),
             core_cache(scope().client_id, AccountId::from("CTP-OTHER"), true),
         ] {
-            assert!(store.bind_from_coverage(&coverage("123"), &cache,
+            assert!(store.bind_from_coverage(intent().client_order_id, &coverage("123"), &cache,
                 &[crate::common::enums::CtpExchange::Shfe]).is_err());
-            assert!(!path.join(BINDING).exists());
+            assert!(!path.join(intent().filename("binding").unwrap()).exists());
         }
         assert!(bind(&mut store, &coverage("123")).unwrap().is_some());
     }
@@ -585,6 +644,131 @@ mod tests {
         assert_eq!(fs::read(path.join(SCOPE)).unwrap(), bytes);
     }
 
+    fn second_identity() -> (NativeOrderIdentity, SubmitIntent) {
+        let mut second = intent();
+        second.client_order_id = ClientOrderId::from("CTP-ORDER-2");
+        second.local.order_ref = "28".into();
+        let mut facts = facts();
+        facts.client_order_id = second.client_order_id;
+        (second, facts)
+    }
+
+    #[test]
+    fn multiple_same_economics_orders_reopen_and_bind_in_reverse_query_order() {
+        use crate::common::enums::CtpExchange;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        let (mut second, second_facts) = second_identity();
+        // Equal ref values are valid in distinct sessions.
+        second.local.order_ref = first.local.order_ref.clone();
+        second.local.session_id -= 1;
+        store.prepare(first.clone(), &facts()).unwrap();
+        store.prepare(second.clone(), &second_facts).unwrap();
+        drop(store);
+        let mut store = IntentStore::open(&path, scope()).unwrap();
+        assert_eq!(store.identity(first.client_order_id), Some(&first));
+        assert_eq!(store.identity(second.client_order_id), Some(&second));
+        assert!(!store.is_empty_and_healthy());
+        let cache = cache_with_orders(scope().client_id, scope().account_id,
+            &[first.client_order_id, second.client_order_id]);
+        let mut batch = coverage("124");
+        batch.orders[0].local = second.local.clone();
+        batch.orders.extend(coverage("123").orders);
+        for (identity, system) in [(&second, "124"), (&first, "123")] {
+            let id = store.bind_from_coverage(identity.client_order_id, &batch, &cache, &[CtpExchange::Shfe]).unwrap();
+            assert_eq!(id, Some(order_id(facts().instrument_id, "20261201", system).unwrap()));
+        }
+        drop(store);
+        let store = IntentStore::open(&path, scope()).unwrap();
+        for (identity, system) in [(&first, "123"), (&second, "124")] {
+            assert_eq!(store.bound_venue_id(identity.client_order_id).unwrap(),
+                Some(order_id(facts().instrument_id, "20261201", system).unwrap()));
+        }
+    }
+
+    #[test]
+    fn duplicate_client_native_and_numeric_alias_are_rejected() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        store.prepare(first.clone(), &facts()).unwrap();
+        assert!(store.prepare(first.clone(), &facts()).is_err());
+        let mut changed = first.clone();
+        changed.local.order_ref = "29".into();
+        assert!(store.prepare(changed, &facts()).is_err());
+        let (mut second, second_facts) = second_identity();
+        second.local = first.local.clone();
+        assert!(store.prepare(second.clone(), &second_facts).is_err());
+        second.local.order_ref = "027".into();
+        assert!(store.prepare(second.clone(), &second_facts).is_err());
+        second.local.order_ref = "28".into();
+        store.prepare(second, &second_facts).unwrap();
+        assert_eq!(store.identities.len(), 2);
+    }
+
+    #[test]
+    fn second_write_failure_preserves_first_and_poison_blocks_further_writes() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        store.prepare(first.clone(), &facts()).unwrap();
+        let first_path = path.join(first.filename("intent").unwrap());
+        let bytes = fs::read(&first_path).unwrap();
+        let (second, second_facts) = second_identity();
+        fs::write(path.join(PENDING), b"interrupted second").unwrap();
+        assert!(store.prepare(second.clone(), &second_facts).is_err());
+        assert!(store.poisoned);
+        assert!(store.prepare(second.clone(), &second_facts).is_err());
+        assert_eq!(fs::read(&first_path).unwrap(), bytes);
+        assert!(!path.join(second.filename("intent").unwrap()).exists());
+        drop(store);
+        assert!(IntentStore::open(&path, scope()).is_err());
+        assert_eq!(fs::read(&first_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn venue_binding_conflict_across_separate_batches_is_rejected() {
+        use crate::common::enums::CtpExchange;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        let (second, second_facts) = second_identity();
+        store.prepare(first.clone(), &facts()).unwrap();
+        store.prepare(second.clone(), &second_facts).unwrap();
+        bind(&mut store, &coverage("123")).unwrap().unwrap();
+        let cache = cache_with_orders(scope().client_id, scope().account_id,
+            &[first.client_order_id, second.client_order_id]);
+        let mut batch = coverage("123");
+        batch.orders[0].local = second.local.clone();
+        assert!(store.bind_from_coverage(second.client_order_id, &batch, &cache, &[CtpExchange::Shfe]).is_err());
+        assert_eq!(store.bound_venue_id(second.client_order_id).unwrap(), None);
+    }
+
+    #[test]
+    fn damaged_or_misnamed_second_record_blocks_reopen() {
+        for corrupt in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("account");
+            let mut store = IntentStore::initialize(&path, scope()).unwrap();
+            let (second, second_facts) = second_identity();
+            store.prepare(intent(), &facts()).unwrap();
+            store.prepare(second.clone(), &second_facts).unwrap();
+            drop(store);
+            let second_path = path.join(second.filename("intent").unwrap());
+            if corrupt {
+                fs::write(&second_path, b"{").unwrap();
+            } else {
+                fs::rename(&second_path, path.join("intent.duplicate.json")).unwrap();
+            }
+            assert!(IntentStore::open(&path, scope()).is_err());
+        }
+    }
+
     #[test]
     fn invalid_native_identity_never_creates_intent() {
         let parent = tempfile::tempdir().unwrap();
@@ -593,7 +777,7 @@ mod tests {
         let mut row = intent();
         row.local.order_ref = "1000000000000".into();
         assert!(store.prepare(row, &facts()).is_err());
-        assert!(store.has_no_pending_intent());
+        assert!(store.is_empty_and_healthy());
         assert!(!path.join(PENDING).exists());
     }
 }

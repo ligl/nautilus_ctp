@@ -311,3 +311,9 @@ RequestID 重复值实测说明其不能单独作为订单键。优先研究作�
 **后端候选。** 最小数据契约为独立账户作用域下的 load/insert_new，成功返回必须是可恢复的持久提交，两方向唯一性在同一原子边界检查。当前仅候选本地可信文件后端，可用多个独立不可覆盖记录与原有目录/文件同步约束做首个实验；无需先新增通用数据库框架、异步 writer 或依赖。部署可后续注入具备事务与明确提交保证的数据库实现（例如同一数据库的独立命名空间），不复用 Cache::add 的无逐单确认语义。存储接口不接受完整 SubmitIntent，不提供 Core 订单状态更新或自动 resend。单 owner 的范围须覆盖 native send/release，现有文件锁只能证明同路径协作排他，不能证明账户全局唯一；未修复 Drop 与 native release 之间的缺口前不放开报单。后端性能目标应由实测 fsync/并发提交/恢复量决定，不提前选型。
 
 下一切片（待 4d3733c 本地回归）：纯身份集合不变量 + 既有文件后端最小多记录实现，先不改变生产连接门禁/不发送订单。验收：两笔同属性不同 ClientOrderId/原生 key 可保存并冷恢复；同 ref 异 session 可区分；相同 RequestID 不影响关联；双向冲突、数值别名拒绝；重复 prepare 不授权再次发送；第二笔写失败不损坏第一笔且关闭当前写入准入；多记录 reopen 检测损坏；不同顺序查询正确关联，无 system ID、缺 Core 或缺查询覆盖不能解锁。随后标准 report 接入、状态门禁与资金反映单独验证；不将合成集合测试等同生产执行验收。
+
+### 15.14 E3.4b 多身份集合候选（2026-12-09）
+
+用户报告 4d3733c 回归 test ok（未提供完整双 ABI 日志）。此前 E0061 经取消 TTS header/target 环境覆盖后消失，不更改两 SDK ABI 调用。当前切片改造现有候选文件存储为多记录：HashMap 按 ClientOrderId 和 canonical (TradingDay, FrontID, SessionID, numeric OrderRef) 双向索引，原始字符串保留用于精确匹配；同数值别名不产生新键，异会话同 ref 可分别保存。绑定按 ClientOrderId 索引并以 VenueOrderId 反向拒绝跨批次冲突。每条不可覆盖记录使用规范原生键文件名（不使用任意 ClientOrderId 作路径），单同步 owner 复用固定 pending 文件，原有 sync/hardlink/dir sync 不变。open 在同一锁内验证全部记录/文件名/作用域/重复键，先加载 identity 再加载 binding；残留 pending、非法文件或孤立绑定阻断；schema 3 拒绝 1/2，不自动迁移。可信本地文件系统假设不变，不能检测人为删除所有证据或保证不同目录账户全局排他。正常多条记录的 prepare 不再依赖空存储，仅检查 poison 和唯一性，不允许重复 prepare；它仅表示身份持久化，不授权 native send。已有 execution connect 保守空存储门禁仅改名 is_empty_and_healthy，不放开实际恢复或交易；submit/cancel 仍 read-only。绑定单条从 Core 取经济事实，不改变状态，不释放门禁。
+
+新增测试：同经济属性/同 ref 异 session 两单冷恢复及反序查询绑定；双向重复/数字别名；第二次写入失败保留第一笔并 poison；不同查询批次 venue 冲突；损坏/错名第二记录阻断。原有保护测试改为新文件名/按 client 查询。RequestID 不在现有 OrderSnapshot 中，本切片没有伪造字段或宣称重复 marker 专项测试；其不参与键和匹配，之前 TTS 证据保持有效。单同步文件后端仍是待性能验证候选，不新增数据库依赖；未建立真正 runtime 并发、资金准入、跨日覆盖、durable receipt 或自动清理。新增代码待本机编译/单元测试。

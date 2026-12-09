@@ -187,11 +187,11 @@ impl CtpExecutionClient {
                 let owner = IntentStore::open(&config.directory, scope)?;
                 // No recovery consumer yet: do not start an account whose
                 // previous command could have produced a native side effect.
-                ensure!(owner.has_no_pending_intent(),
+                ensure!(owner.is_empty_and_healthy(),
                     "CTP unresolved intent requires recovery before connection");
                 self.intent_owner = Some(owner);
             }
-            ensure!(self.intent_owner.as_ref().is_some_and(IntentStore::has_no_pending_intent),
+            ensure!(self.intent_owner.as_ref().is_some_and(IntentStore::is_empty_and_healthy),
                 "CTP intent owner is not clean");
         }
         Ok(())
