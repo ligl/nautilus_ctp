@@ -468,6 +468,44 @@ impl CtpExecutionClient {
         Ok(health)
     }
 
+    /// Controlled input for a retained trade. Does not dispatch Core events.
+    #[cfg(all(test, unix))]
+    fn fixture_import_private_fee(&mut self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+        fee: &crate::config::CtpSettledTradeFee, source: &str,
+    ) -> Result<()> {
+        ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
+        let health = self.ensure_private_batch(epoch, batch)?;
+        let (received, row) = batch.order_trade_progression()?;
+        batch.commands_resolved(row)?;
+        {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
+            let proposal = owner.project_private_order(row, received, &health, &cache, &self.config.exchanges)?;
+            let report = reconciliation::order_report(row.order(), self.config.account_id, received, &cache)?;
+            let mut matched = false;
+            for index in 0..batch.len() {
+                let Some((at, observation)) = batch.trade_at(index) else { continue };
+                let trade = observation.trade();
+                if trade.trading_day == fee.trading_day && trade.trade_id == fee.trade_id {
+                    let economics = reconciliation::trade_economics(trade, row.order(), &report, &cache, at)?;
+                    economics.settled_commission(trade, fee)?;
+                    matched = true;
+                }
+            }
+            ensure!(matched, "CTP fee evidence has no retained matching trade");
+            let mut fees = owner.settled_fees(&fee.trading_day, &self.config.settled_trade_fees)?;
+            if let Some(previous) = fees.iter().find(|row| row.instrument_id == fee.instrument_id
+                && row.trade_id == fee.trade_id)
+            {
+                ensure!(previous == fee, "CTP fee evidence conflicts with previous amount or economics");
+            } else { fees.push(fee.clone()); }
+            let _ = owner.project_private_trades(batch, row, received, &cache, &fees, proposal)?;
+            owner.import_settled_fee(fee, source, &self.config.settled_trade_fees)?;
+        }
+        self.ensure_private_batch(epoch, batch)?;
+        Ok(())
+    }
+
     /// Shared pre-dispatch boundary for the synchronous and queued host
     /// paths. Never holds a Cache borrow across dispatch or await.
     #[cfg(unix)]

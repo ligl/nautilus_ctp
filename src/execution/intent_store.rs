@@ -67,6 +67,7 @@ impl FeeRecord {
         let _ = Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?;
         // Encode the exact native identity, never put untrusted symbols or
         // IDs directly into filesystem paths.
+        ensure!(id.as_str().len() <= 120, "CTP fee identity exceeds private file key bounds");
         let encoded: String = id.as_str().bytes().map(|b| format!("{b:02x}")).collect();
         Ok(format!("fee.{encoded}.json"))
     }
@@ -908,6 +909,33 @@ impl IntentStore {
         Ok(rows.into_values().cloned().collect())
     }
 
+    /// Every committed fee in a complete report's day scope must match
+    /// exactly one original execution. No correction or second ledger.
+    pub(super) fn verify_report_fees(&self, report: &nautilus_model::reports::ExecutionMassStatus,
+        through_day: &str, include_day: bool,
+    ) -> Result<()> {
+        use nautilus_model::{identifiers::TradeId, types::{Currency, Money}};
+        self.ensure_healthy()?;
+        let day = Date::strptime("%Y%m%d", through_day)?;
+        let fills = report.fill_reports();
+        for record in self.fees.values() {
+            let fee = &record.fee;
+            let fee_day = Date::strptime("%Y%m%d", &fee.trading_day)?;
+            if fee_day > day || (!include_day && fee_day == day) { continue; }
+            let venue = order_id(fee.instrument_id, &fee.trading_day, &fee.order_system_id)?;
+            let id = TradeId::new_checked(format!("{}:{}:{}", fee.instrument_id, fee.trading_day, fee.trade_id))?;
+            let mut matched = fills.get(&venue).into_iter().flatten().filter(|fill| fill.trade_id == id);
+            let fill = matched.next().context("CTP complete report omitted committed fee trade")?;
+            ensure!(matched.next().is_none() && fill.instrument_id == fee.instrument_id
+                && fill.account_id == self.scope.account_id && fill.venue_order_id == venue
+                && fill.last_qty.as_decimal() == rust_decimal::Decimal::from(fee.quantity)
+                && fill.last_px.as_decimal() == fee.price
+                && fill.commission == Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?,
+                "CTP committed fee conflicts with complete report");
+        }
+        Ok(())
+    }
+
     /// Explicitly supplied settled evidence. The caller is responsible for
     /// proving day-finality from the broker; a terminal query cut alone
     /// cannot prove that. The existing account lock protects this import.
@@ -1332,7 +1360,7 @@ mod tests {
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(15), rate_instruments: vec![],
             settled_trade_fees: if close_handoff {
-                [("73", "123", 2), ("75", "42", 1), ("76", "43", 1)].into_iter().map(|(trade, order, quantity)|
+                [("73", "123", 2)].into_iter().map(|(trade, order, quantity)|
                     crate::config::CtpSettledTradeFee {
                         instrument_id: facts().instrument_id, trading_day: "20261201".into(), trade_id: trade.into(),
                         order_system_id: order.into(), quantity, price: rust_decimal::Decimal::from(3100),
@@ -1442,7 +1470,31 @@ mod tests {
                     assert!(client.pending_recovery.borrow().is_none());
                     assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Submitted);
                     assert!(client.fixture_submit_close(&cmd, |_| panic!("duplicate close dispatched")).await.is_err());
-                    assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::Applied);
+                    assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::AwaitingFees);
+                    let (epoch, batch) = client.request_private_batch().await?;
+                    assert_eq!(batch.len(), 2);
+                    assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Submitted);
+                    assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from((2 - index) as u64));
+                    let fee = crate::config::CtpSettledTradeFee {
+                        instrument_id: cmd.instrument_id, trading_day: "20261201".into(),
+                        trade_id: (75 + index).to_string(), order_system_id: (42 + index).to_string(),
+                        quantity: 1, price: rust_decimal::Decimal::from(3100),
+                        commission_cny: rust_decimal::Decimal::new(318, 2),
+                    };
+                    let mut wrong = fee.clone();
+                    wrong.quantity = 2;
+                    assert!(client.fixture_import_private_fee(epoch, &batch, &wrong, "fixture-bad").is_err());
+                    wrong = fee.clone();
+                    wrong.trade_id = "999".into();
+                    assert!(client.fixture_import_private_fee(epoch, &batch, &wrong, "fixture-bad").is_err());
+                    client.fixture_import_private_fee(epoch, &batch, &fee, "fixture-authoritative-commission")?;
+                    client.fixture_import_private_fee(epoch, &batch, &fee, "fixture-authoritative-commission")?;
+                    wrong = fee.clone();
+                    wrong.commission_cny += rust_decimal::Decimal::ONE;
+                    assert!(client.fixture_import_private_fee(epoch, &batch, &wrong, "fixture-conflict").is_err());
+                    let (_, retained) = client.request_private_batch().await?;
+                    assert_eq!(retained.revision(), batch.revision());
+                    assert_eq!(drive(client.consume_private_batch(epoch, retained), &mut channels).await?, PrivateOrderOutcome::Applied);
                     assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Filled);
                     assert_eq!(cache.borrow().position_id(&cmd.client_order_id), Some(&pid));
                     assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from((1 - index) as u64));
@@ -1577,6 +1629,10 @@ mod tests {
             } else {
                 assert_eq!(store.identity(second_close).unwrap().local.order_ref, "102");
                 assert!(store.bound_venue_id(second_close)?.is_some());
+                let fees = store.settled_fees("20261201", &[])?;
+                assert_eq!(fees.len(), 2);
+                assert!(fees.iter().all(|fee| fee.commission_cny == rust_decimal::Decimal::new(318, 2)));
+                assert!(store.settled_fees("20261202", &[])?.is_empty());
             }
         } else {
             assert!(store.bound_venue_id(intent().client_order_id)?.is_some());

@@ -69,6 +69,7 @@ impl VirtualRecovery {
         ensure!(associations.len() == rows.len() && rows.values().all(|row|
             associations.get(&row.venue_order_id).copied() == row.client_order_id),
             "CTP recovery identity set changed");
+        store.verify_report_fees(&self.physical, &self.coverage.login_trading_day, true)?;
         self.coverage.ensure_current()
     }
 
@@ -223,6 +224,7 @@ pub(in crate::execution) fn build_with_history(
         history.map(|history| &history.report), None)?;
     let physical = build_mass_status_inner(&coverage, cache, client, account,
         Venue::from("CTP"), fees, history, &associations)?;
+    store.verify_report_fees(&physical, &coverage.login_trading_day, true)?;
     verify_core(cache, &physical, false, None)?;
 
     let mut projected = ExecutionMassStatus::new(client, account, physical.venue,
@@ -249,6 +251,7 @@ pub(in crate::execution) fn verify_archive(cache: &Cache, store: &IntentStore,
 ) -> Result<()> {
     store.verify_archive_identities(cache, history, exchanges)?;
     let report = &history.report;
+    store.verify_report_fees(report, &history.for_trading_day, false)?;
     super::history::read(history, cache, report.account_id, report.venue,
         &history.for_trading_day, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
     verify_core(cache, report, true, None)?;

@@ -711,3 +711,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.30 动态权威逐笔费用证据持久化候选（2026-12-09）
 
 在现有 account owner 私有目录中新增逐笔 fee record（独立版本、scope、外部来源引用、原 CtpSettledTradeFee），不改变 V3 identity schema、不引入手续费估算或第二账本。以原 instrument:TradingDay:TradeID 无损编码文件名，复用 create_new/fsync/readback/hard_link/dir sync 与 owner poison；同成交相同金额与经济字段幂等，冲突或中断保留证据并拒绝，不覆盖历史，不自动纠正已发布 fill。显式 offline config.import_settled_trade_fee 要求同一账户 owner 停止，外部来源引用并非 broker 身份认证；消费仍独立验证原 trade 全部经济字段。owned host 查询/受控 refresh/私有消费按实际业务日合并 legacy config 与 committed rows，跨来源相同折叠、不同拒绝。无 owner 的 legacy path 不变。当前仅是结构/持久化候选，尚需实际 Native Worker AwaitingFees→外部证据输入→同批次首次真实 fill→ACK→fresh query 测试，以及历史/全查询费用冲突复审。未编译运行、不开放交易、不改变 unknown fee 首发策略。
+
+### 16.31 动态费用与真实 Native Worker 消费联合候选（2026-12-09）
+
+原双次实际 SDK fixture close 不再预配置两笔平仓手续费，只保留 seed 开仓费；各次 Native Filled order + Trade 先触发 AwaitingFees，原 Core Submitted/仓位保持、原 private group retained。受控 Host 导入逐笔权威 fixture fee，先校验原组/原 trade economics，错数量/TradeID 拒绝，幂等和金额冲突验证；不产生新 private revision，由同一 retained group 经真实 AsyncRunner/Engine 应用一次 fill、ACK，后续完整 refresh 从持久证据加载，再进入第二次命令；重开 owner 验证两笔费和日作用域。测试费非实际柜台实时来源。完整 proof/重用 proof/归档验证检查应覆盖业务日已提交 fee evidence 必须存在唯一原 FillReport 且量价金额一致，缺失/冲突拒绝。默认 strict gate 不变、无新 warning 豁免、无真实柜台操作；未编译运行。
