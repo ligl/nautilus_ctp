@@ -99,7 +99,6 @@ impl VirtualRecovery {
         &self, cache: &Cache, store: &IntentStore, command: &nautilus_common::messages::execution::SubmitOrder,
         trader: nautilus_model::identifiers::TraderId, exchanges: &[CtpExchange],
     ) -> Result<SubmitIntent> {
-        let account = self.physical.account_id;
         let client = self.physical.client_id;
         let instrument = cache.instrument(&command.instrument_id).context("Missing CTP contract")?;
         let intent = SubmitIntent::from_command(command, trader, client, exchanges, instrument)?;

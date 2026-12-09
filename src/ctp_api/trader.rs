@@ -359,7 +359,7 @@ impl TraderHealth {
     #[cfg(test)]
     fn record_followup_command(&self) -> Result<()> {
         ensure!(self.is_transport_valid(), "CTP command session is invalid");
-        self.command_revision.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+        self.command_revision.try_update(Ordering::AcqRel, Ordering::Acquire,
             |revision| revision.checked_add(1)).map_err(|_| anyhow::anyhow!("CTP command revision exhausted"))?;
         Ok(())
     }

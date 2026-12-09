@@ -679,3 +679,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 | 权威逐笔手续费 | 原来源限制及旧 pin 重复补费实验有实际证据；当前 pin 经济与 fee 分离、None 首发正反对照待验证 | 目标柜台实时逐笔金额来源、Core 原位费用修正、动态 fee evidence、未知期间策略/PnL/risk 语义 |
 
 费用真实领域约束：标准实时 Trade 无逐笔费用金额，已实测累计取分与逐笔取分可不同；没有新的权威来源就不能同时承诺即时成交和首次精确逐笔净损益。现有 strict AwaitingFees 是保护性候选，永久推迟实际成交不符合完整生产目标。优先研究真实 fill(None) 即时可见、按原 Core fill history 明确 fee completeness，账户权威事实独立投影，风险相关新命令不以未完整净损益证明放行。必须明确 Core 当前 realized PnL 不是已扣除未知费用的净损益；迟到 fee 不重发/不 void 真实 fill/不直接修改 Cache。若选择估算费用首发，必须显式区分 estimate 与实收，且 Core 无已证明的逐笔纠正路径仍是限制。不能由 adapter 单方承诺完整手续费纠正。实际首次发布与恢复策略裁定须以本轮锁定 Core 正反对照结果及用户明确的经济语义取舍为依据；在此之前不改默认 strict 门禁，不把缺证标为完成。Batch 3 整体未关闭，实际生产命令仍拒绝。
+
+### 16.23 集中回归编译阻断修复（2026-12-09）
+
+用户报告 023c303 集中验收 evidence execution-account.hiAFfd：25/29 EXIT_0，双 ABI unit EXIT_101、native-commands EXIT_1；正常 build 及两侧各11 Trader 集成命令均 EXIT_0。CTP 两个失败日志确认 test build 因 -Dwarnings 阻断：trader.rs record_followup_command 使用已弃用 fetch_update，按实际 rustc 建议替换 try_update（保持 AcqRel/Acquire、checked_add 及失败语义）；virtual_recovery.rs verify_new_close 重构遗留未使用 account 局部变量，直接移除。无 lint 豁免、无断言放宽、无业务策略变化。Native Commands 首场 success 仍未执行其断言；不能从 rc 推断运行期失败。OpenCTP 失败分布相同，具体日志未独立核验。修复后须集中重跑；f3f16d8 仍是最近通过基线，Batch 3 尚未关闭，生产发送仍关闭。
