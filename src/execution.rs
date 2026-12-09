@@ -468,6 +468,41 @@ impl CtpExecutionClient {
         Ok(health)
     }
 
+    /// Inspect native facts while an unresolved complete group is retained.
+    /// This never sets pending_recovery or creates any send permission.
+    #[cfg(all(test, unix))]
+    async fn fixture_observe(&self, epoch: u64, batch: &crate::ctp_api::PrivateBatch)
+        -> Result<crate::ctp_api::ObservationCoverage> {
+        self.ensure_private_batch(epoch, batch)?;
+        let (response, receiver) = oneshot::channel();
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::FixtureObserve { generation: epoch, response })?;
+        let observation = nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
+            .await.context("CTP observation timed out")?.context("CTP observation lost worker")??;
+        self.ensure_private_batch(epoch, batch)?;
+        observation.verify_group(batch)?;
+        Ok(observation)
+    }
+
+    #[cfg(all(test, unix))]
+    fn fixture_verify_observation(&self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,
+        observation: &crate::ctp_api::ObservationCoverage,
+    ) -> Result<()> {
+        self.ensure_private_batch(epoch, batch)?;
+        ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
+        observation.inspect(batch, |coverage| {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            let stored = owner.load_settled_history(&coverage.login_trading_day)?;
+            let history = select_settled_history(stored.as_ref(), self.config.settled_execution_history.as_ref())?;
+            let fees = owner.settled_fees(&coverage.login_trading_day, &self.config.settled_trade_fees)?;
+            reconciliation::virtual_recovery::verify_observation(coverage, &cache,
+                self.client_id, self.config.account_id, &fees, owner, &self.config.exchanges, history)
+        })?;
+        self.ensure_private_batch(epoch, batch)?;
+        Ok(())
+    }
+
     /// Controlled input for a retained trade. Does not dispatch Core events.
     #[cfg(all(test, unix))]
     fn fixture_import_private_fee(&mut self, epoch: u64, batch: &crate::ctp_api::PrivateBatch,

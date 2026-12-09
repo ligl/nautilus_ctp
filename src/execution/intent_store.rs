@@ -1476,6 +1476,17 @@ mod tests {
                     assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::AwaitingFees);
                     let (epoch, batch) = client.request_private_batch().await?;
                     assert_eq!(batch.len(), 2);
+                    // A stable observation may query the actual broker state
+                    // without resolving the retained command or economic facts.
+                    assert!(client.fixture_refresh_recovery().await.is_err());
+                    let observed = client.fixture_observe(epoch, &batch).await?;
+                    observed.inspect(&batch, |coverage| {
+                        coverage.ensure_current()?;
+                        assert!(coverage.ensure_admission().is_err());
+                        assert!(super::super::reconciliation::ensure_order_only(coverage).is_err());
+                        Ok(())
+                    })?;
+                    assert!(client.fixture_verify_observation(epoch, &batch, &observed).is_err()); // missing fee
                     assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Submitted);
                     assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from((2 - index) as u64));
                     let fee = crate::config::CtpSettledTradeFee {
@@ -1497,7 +1508,11 @@ mod tests {
                     assert!(client.fixture_import_private_fee(epoch, &batch, &wrong, "fixture-conflict").is_err());
                     let (_, retained) = client.request_private_batch().await?;
                     assert_eq!(retained.revision(), batch.revision());
+                    client.fixture_verify_observation(epoch, &retained, &observed)?;
+                    assert!(client.pending_recovery.borrow().is_none());
+                    assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from((2 - index) as u64));
                     assert_eq!(drive(client.consume_private_batch(epoch, retained), &mut channels).await?, PrivateOrderOutcome::Applied);
+                    assert!(observed.verify_group(&batch).is_err()); // retirement invalidates observation
                     assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Filled);
                     assert_eq!(cache.borrow().position_id(&cmd.client_order_id), Some(&pid));
                     assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from((1 - index) as u64));

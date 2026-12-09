@@ -221,6 +221,7 @@ pub(in crate::execution) fn build_with_history(
     fees: &[CtpSettledTradeFee], store: &IntentStore, exchanges: &[CtpExchange],
     history: Option<&CtpSettledExecutionHistory>,
 ) -> Result<VirtualRecovery> {
+    coverage.ensure_admission()?;
     let associations = store.verified_orders_with_history(&coverage, cache, client, account, exchanges,
         history.map(|history| &history.report), None)?;
     let physical = build_mass_status_inner(&coverage, cache, client, account,
@@ -243,6 +244,24 @@ pub(in crate::execution) fn build_with_history(
     projected.add_fill_reports(fills);
     coverage.ensure_current()?;
     Ok(VirtualRecovery { coverage: std::sync::Arc::new(coverage), physical, projected })
+}
+
+/// The same complete economic/ownership/fee/inventory checks as recovery,
+/// but no projected report or VirtualRecovery can leave this function.
+#[cfg(test)]
+pub(in crate::execution) fn verify_observation(
+    coverage: &ExecutionCoverage, cache: &Cache, client: ClientId, account: AccountId,
+    fees: &[CtpSettledTradeFee], store: &IntentStore, exchanges: &[CtpExchange],
+    history: Option<&CtpSettledExecutionHistory>,
+) -> Result<()> {
+    coverage.ensure_current()?;
+    let associations = store.verified_orders_with_history(coverage, cache, client, account, exchanges,
+        history.map(|history| &history.report), None)?;
+    let physical = build_mass_status_inner(coverage, cache, client, account,
+        Venue::from("CTP"), fees, history, &associations)?;
+    store.verify_report_fees(&physical, &coverage.login_trading_day, true)?;
+    verify_core(cache, &physical, false, None)?;
+    coverage.ensure_current()
 }
 
 /// Explicit import validation; the input's day-finality remains an external

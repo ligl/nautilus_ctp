@@ -36,6 +36,11 @@ pub(super) enum WorkerRequest {
     #[cfg(all(test, unix))]
     FixtureRefresh(CoverageRequest),
     #[cfg(all(test, unix))]
+    FixtureObserve {
+        generation: u64,
+        response: oneshot::Sender<Result<crate::ctp_api::ObservationCoverage>>,
+    },
+    #[cfg(all(test, unix))]
     FixturePrepareClose {
         generation: u64,
         coverage: Arc<ExecutionCoverage>,
@@ -252,6 +257,20 @@ impl TraderWorker {
                             let _ = request.response.send(result);
                             if !session.health().is_transport_valid() {
                                 return Err(anyhow!("CTP refresh query lost transport"));
+                            }
+                            continue;
+                        }
+                        #[cfg(all(test, unix))]
+                        WorkerRequest::FixtureObserve { generation, response } => {
+                            let result = if !queryable || generation != epoch
+                                || self.generation.load(Ordering::Acquire) != epoch {
+                                Err(anyhow!("CTP observation belongs to an expired session"))
+                            } else {
+                                session.observe_fixture_coverage(self.config.connect_timeout).await
+                            };
+                            let _ = response.send(result);
+                            if !session.health().is_transport_valid() {
+                                return Err(anyhow!("CTP observation query lost transport"));
                             }
                             continue;
                         }
