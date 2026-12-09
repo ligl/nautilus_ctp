@@ -159,3 +159,11 @@ E3.1 测试辅助函数可见性修复 7c3e2ef 后用户报告 `cargo test --loc
 - 在 Trader 层增加独立的原生 OrderRef 分配候选，复用已有 TraderLogin 与 LocalOrderIdentity。仅支持非空 ASCII 十进制 MaxOrderRef（允许零、前导零），以其数值作为初始 high-water；同一 FrontID/SessionID 的已观察委托只抬高该值，业务日不符、非法同会话引用拒绝。负 SessionID 保留；输出单调递增的正十进制引用，12 位耗尽拒绝，不回绕、不复用。其他会话的本地键不等于本会话键；本候选不证明跨会话或账户级唯一性。
 - 保持 read-only：不在登录或查询阶段自动创建 allocator，不接入 submit_order，不调用 SDK。真实 owner 必须在已绑定账户、当前 generation、完整且未失效 coverage、持久 store 门禁下恰好初始化一次；任何观察冲突必须阻断命令，重连必须重建并核对未决记录，不允许通过重建 allocator 复用引用。空白 MaxOrderRef 目前保守拒绝，不推断为零，实际柜台兼容性待证。
 - 单测覆盖前导零、观察抬升、其他会话隔离、负 SessionID、非法值、日切冲突、起始零及上限耗尽。未执行本地 Rust 编译、双 ABI fixture 或真实柜台发送；订单身份 durable binding、venue key、私有回报和 E1.4 资金反映仍待实施。
+
+## 12. E3.2b：持久意图与交易所身份绑定候选（2026-12-09）
+
+E3.2a e7e65b9 用户报告 test ok；未独立核验完整测试输出。复用现有 reconciliation 的 InstrumentId、方向及 VenueOrderId 编码，不创建第二套 Core ID。
+
+- 仅针对同一已绑定账户、当前有效 coverage、同一 TradingDay，使用完整 FrontID/SessionID/OrderRef 精确定位持久意图；核对合约、方向、offset、投机 Limit Day、原始手数及限价。拒绝重复本地键、数字别名、属性冲突及同一既有 VenueOrderId 对应多个本地键。其他会话相同引用不构成匹配；无匹配、空 OrderSysID 均不证明未发送或可重试；日切需历史恢复。
+- 单 owner 将 scope、完整原意图与 OrderSysID 写入独立版本化 binding 文件，复用 create_new、fsync、hard_link、目录 fsync；不改写原意图。相同绑定幂等，冲突不覆盖，重启校验 scope/意图及 ID；残留 pending、孤立 binding 拒绝。绑定不是订单接受、终态、Core apply 或资金反映证据，仍阻断后续命令。调用方必须证明 coverage 与 store 对应同一账户，当前没有运行期接入；全局 venue key 碰撞边界、跨日历史证明、真正报撤单和回报应用仍待实施。
+- 单测候选覆盖持久重开、幂等、冲突、缺失、跨日及中断/孤立记录。未执行 Rust 编译或双 ABI 验证，仍保持 read-only。

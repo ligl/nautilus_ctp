@@ -466,7 +466,7 @@ pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
     Ok(())
 }
 
-fn instrument_id(
+pub(super) fn instrument_id(
     symbol: &str,
     exchange: &Result<CtpExchange, UnknownCtpExchange>,
 ) -> Result<InstrumentId> {
@@ -512,7 +512,7 @@ fn trading_date(value: &str) -> Result<Date> {
     Ok(Date::strptime("%Y%m%d", value)?)
 }
 
-fn order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<VenueOrderId> {
+pub(super) fn order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<VenueOrderId> {
     trading_date(day)?;
     valid_native_id(id, "OrderSysID")?;
     Ok(VenueOrderId::new_checked(format!(
@@ -537,7 +537,7 @@ fn checked_price(value: Option<Decimal>, instrument: &InstrumentAny) -> Result<P
     Ok(Price::from_decimal_dp(value, instrument.price_precision())?)
 }
 
-fn nautilus_side(side: CtpOrderSide) -> OrderSide {
+pub(super) fn nautilus_side(side: CtpOrderSide) -> OrderSide {
     match side {
         CtpOrderSide::Buy => OrderSide::Buy,
         CtpOrderSide::Sell => OrderSide::Sell,

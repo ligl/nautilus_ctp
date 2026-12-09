@@ -12,17 +12,20 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::Date;
-use nautilus_model::identifiers::{AccountId, ClientId, TraderId};
+use nautilus_model::identifiers::{AccountId, ClientId, TraderId, VenueOrderId};
 use serde::{Deserialize, Serialize};
 
 use super::intent::SubmitIntent;
-use crate::ctp_api::LocalOrderIdentity;
+use super::reconciliation::{instrument_id, nautilus_side, order_id};
+use crate::ctp_api::{ExecutionCoverage, LocalOrderIdentity};
 
 const VERSION: u32 = 1;
 const SCOPE: &str = "scope.json";
 const LOCK: &str = "owner.lock";
 const PENDING: &str = "intent.pending";
 const COMMITTED: &str = "intent.json";
+const BINDING_PENDING: &str = "binding.pending";
+const BINDING: &str = "binding.json";
 
 /// Namespace is explicitly assigned by deployment; an endpoint or SDK family
 /// alone cannot establish whether two connections refer to the same account.
@@ -91,11 +94,82 @@ struct Record {
     intent: NativeIntent,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingRecord {
+    version: u32,
+    scope: AccountScope,
+    intent: NativeIntent,
+    system_id: String,
+}
+
+impl BindingRecord {
+    fn venue_id(&self) -> Result<VenueOrderId> {
+        order_id(self.intent.order.instrument_id, &self.intent.trading_day, &self.system_id)
+    }
+}
+
+/// Correlation only: no conclusion about order lifecycle, fills or funds.
+fn match_system_id<'a>(intent: &NativeIntent, coverage: &'a ExecutionCoverage) -> Result<Option<&'a str>> {
+    coverage.ensure_current()?;
+    ensure!(coverage.login_trading_day == intent.trading_day,
+        "CTP intent requires historical recovery across trading days");
+    let mut matched = None;
+    for row in &coverage.orders {
+        ensure!(row.trading_day == intent.trading_day, "CTP order coverage trading day mismatch");
+        if row.local.front_id != intent.local.front_id || row.local.session_id != intent.local.session_id {
+            continue;
+        }
+        if row.local.order_ref != intent.local.order_ref {
+            // Numeric aliases must not become independent correlation identities.
+            if row.local.order_ref.bytes().all(|b| b.is_ascii_digit())
+                && row.local.order_ref.parse::<u64>().ok() == intent.local.order_ref.parse::<u64>().ok()
+            {
+                anyhow::bail!("CTP OrderRef spelling conflict");
+            }
+            continue;
+        }
+        ensure!(matched.is_none(), "Duplicate CTP intent local order identity");
+        ensure!(
+            instrument_id(&row.instrument, &row.exchange)? == intent.order.instrument_id
+                && row.side.map(nautilus_side) == Some(intent.order.side)
+                && row.offset == Some(intent.order.offset)
+                && row.is_speculative_limit_day
+                && row.quantity == intent.order.quantity
+                && row.price == Some(intent.order.limit_price.as_decimal()),
+            "CTP order facts conflict with persisted intent"
+        );
+        matched = Some(row);
+    }
+    let result = if let Some(row) = matched {
+        if row.system_id.is_empty() {
+            // A local echo alone does not establish an exchange identity.
+            None
+        } else {
+            let id = order_id(intent.order.instrument_id, &intent.trading_day, &row.system_id)?;
+            for other in &coverage.orders {
+                if std::ptr::eq(other, row) || other.system_id.is_empty() {
+                    continue;
+                }
+                let other_id = order_id(instrument_id(&other.instrument, &other.exchange)?,
+                    &other.trading_day, &other.system_id)?;
+                ensure!(other_id != id, "CTP venue order identity maps to multiple local orders");
+            }
+            Some(row.system_id.as_str())
+        }
+    } else {
+        None
+    };
+    coverage.ensure_current()?;
+    Ok(result)
+}
+
 pub(super) struct IntentStore {
     directory: PathBuf,
     scope: AccountScope,
     _lock: File,
     unresolved: Option<NativeIntent>,
+    binding: Option<BindingRecord>,
     poisoned: bool,
 }
 
@@ -137,7 +211,7 @@ impl IntentStore {
         let parent = directory.parent().filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         File::open(parent)?.sync_all()?;
-        Ok(Self { directory: directory.to_owned(), scope, _lock: lock, unresolved: None, poisoned: false })
+        Ok(Self { directory: directory.to_owned(), scope, _lock: lock, unresolved: None, binding: None, poisoned: false })
     }
 
     pub(super) fn open(directory: &Path, scope: AccountScope) -> Result<Self> {
@@ -163,7 +237,18 @@ impl IntentStore {
             record.intent.validate(&scope)?;
             Some(record.intent)
         } else { None };
-        Ok(Self { directory: directory.to_owned(), scope, _lock: lock, unresolved, poisoned: false })
+        ensure!(!exists(&directory.join(BINDING_PENDING))?, "Interrupted CTP identity binding requires recovery");
+        let path = directory.join(BINDING);
+        let binding = if exists(&path)? {
+            private_file(&path)?;
+            let record: BindingRecord = serde_json::from_slice(&fs::read(&path)?)?;
+            ensure!(record.version == VERSION && record.scope == scope
+                && unresolved.as_ref() == Some(&record.intent),
+                "CTP identity binding schema, scope or intent mismatch");
+            record.venue_id()?;
+            Some(record)
+        } else { None };
+        Ok(Self { directory: directory.to_owned(), scope, _lock: lock, unresolved, binding, poisoned: false })
     }
 
     /// True only for a clean empty local intent store. This is a necessary,
@@ -174,6 +259,41 @@ impl IntentStore {
 
     pub(super) fn unresolved(&self) -> Option<&NativeIntent> {
         self.unresolved.as_ref()
+    }
+
+    pub(super) fn bound_venue_id(&self) -> Result<Option<VenueOrderId>> {
+        self.binding.as_ref().map(BindingRecord::venue_id).transpose()
+    }
+
+    /// Caller must establish coverage from this exact bound account and current
+    /// generation. A match is correlation evidence only; absence never resolves
+    /// an intent. No Core event, retry or release of the command gate occurs.
+    pub(super) fn bind_from_coverage(&mut self, coverage: &ExecutionCoverage) -> Result<Option<VenueOrderId>> {
+        ensure!(!self.poisoned, "CTP intent store owner is poisoned");
+        let intent = self.unresolved.as_ref().context("No unresolved CTP intent to bind")?;
+        let Some(system_id) = match_system_id(intent, coverage)? else {
+            return Ok(None);
+        };
+        let record = BindingRecord {
+            version: VERSION, scope: self.scope.clone(), intent: intent.clone(),
+            system_id: system_id.to_owned(),
+        };
+        let id = record.venue_id()?;
+        if let Some(previous) = &self.binding {
+            ensure!(previous.system_id == record.system_id, "CTP persisted identity binding conflict");
+            return Ok(Some(id));
+        }
+        self.poisoned = true;
+        let pending = self.directory.join(BINDING_PENDING);
+        let committed = self.directory.join(BINDING);
+        ensure!(!exists(&committed)?, "CTP identity binding already exists");
+        sync_document(&pending, &record)?;
+        fs::hard_link(&pending, &committed)?;
+        fs::remove_file(&pending)?;
+        File::open(&self.directory)?.sync_all()?;
+        self.binding = Some(record);
+        self.poisoned = false;
+        Ok(Some(id))
     }
 
     /// Commit before a future SDK call. Even success is NOT proof of send.
@@ -217,6 +337,91 @@ mod tests {
             trading_day: "20261201".into(),
             local: LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "27".into() },
             order: prepare(&command()).unwrap(),
+        }
+    }
+
+    fn coverage(system_id: &str) -> ExecutionCoverage {
+        use crate::{common::enums::CtpExchange, ctp_api::{CtpOrderSide, Offset, OrderSnapshot, OrderState, TraderHealth}};
+        use rust_decimal::Decimal;
+        ExecutionCoverage::for_test("20261201".into(), vec![], vec![OrderSnapshot {
+            local: intent().local,
+            order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: system_id.into(), side: Some(CtpOrderSide::Buy),
+            state: Some(OrderState::Resting), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
+            insert_time: "09:00:00".into(), cancel_time: String::new(),
+            trading_day: "20261201".into(),
+        }], vec![], TraderHealth::for_test())
+    }
+
+    #[test]
+    fn binding_is_durable_idempotent_and_never_releases_intent() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        store.prepare(intent()).unwrap();
+        assert!(store.bind_from_coverage(&coverage("")).unwrap().is_none());
+        let id = store.bind_from_coverage(&coverage("123")).unwrap().unwrap();
+        assert_eq!(id, order_id(intent().order.instrument_id, "20261201", "123").unwrap());
+        let bytes = fs::read(path.join(BINDING)).unwrap();
+        assert_eq!(store.bind_from_coverage(&coverage("123")).unwrap(), Some(id));
+        assert!(store.bind_from_coverage(&coverage("124")).is_err());
+        assert!(!store.has_no_pending_intent());
+        drop(store);
+        let mut restored = IntentStore::open(&path, scope()).unwrap();
+        assert_eq!(restored.bound_venue_id().unwrap(), Some(id));
+        assert!(!restored.has_no_pending_intent());
+        assert!(restored.prepare(intent()).is_err());
+        assert_eq!(fs::read(path.join(BINDING)).unwrap(), bytes);
+    }
+
+    #[test]
+    fn conflicts_and_absence_never_establish_binding() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        store.prepare(intent()).unwrap();
+        let mut batch = coverage("123");
+        batch.orders[0].local.session_id = -43;
+        assert!(store.bind_from_coverage(&batch).unwrap().is_none());
+        let mut batch = coverage("123");
+        batch.orders[0].local.order_ref = "027".into();
+        assert!(store.bind_from_coverage(&batch).is_err());
+        let mut batch = coverage("123");
+        batch.orders[0].quantity = 2;
+        assert!(store.bind_from_coverage(&batch).is_err());
+        let mut batch = coverage("123");
+        batch.orders.extend(coverage("124").orders);
+        assert!(store.bind_from_coverage(&batch).is_err());
+        let mut batch = coverage("123");
+        let mut other = coverage("123");
+        other.orders[0].local.order_ref = "28".into();
+        batch.orders.extend(other.orders);
+        assert!(store.bind_from_coverage(&batch).is_err());
+        let mut batch = coverage("123");
+        batch.login_trading_day = "20261202".into();
+        assert!(store.bind_from_coverage(&batch).is_err());
+        assert!(!path.join(BINDING).exists());
+        assert!(!store.has_no_pending_intent());
+    }
+
+    #[test]
+    fn interrupted_or_orphaned_binding_blocks_reopen() {
+        for name in [BINDING_PENDING, BINDING] {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("account");
+            let mut store = IntentStore::initialize(&path, scope()).unwrap();
+            store.prepare(intent()).unwrap();
+            store.bind_from_coverage(&coverage("123")).unwrap();
+            drop(store);
+            if name == BINDING_PENDING {
+                fs::rename(path.join(BINDING), path.join(BINDING_PENDING)).unwrap();
+            } else {
+                fs::remove_file(path.join(COMMITTED)).unwrap();
+            }
+            assert!(IntentStore::open(&path, scope()).is_err());
         }
     }
 
