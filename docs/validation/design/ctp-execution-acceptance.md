@@ -113,3 +113,8 @@ AccountState.info 增加独立 ctp_rates v1，全部 snake_case，保留方向�
 - 以真实成交时间按 (instrument, side, bucket) 进行数量守恒证明。Archive 提供已核验 opening；当前日同一秒的关闭总量必须不超过该秒开始前库存，随后增加本秒开仓量。即所有允许秒内顺序均不产生负库存。不用 TradeID 字符串假造实际先后；歧义保守拒绝。历史 Archive 只保留 Core reduce_only，因此同样检查历史 side 聚合前缀，不声称历史每个今昨桶或同秒成本/策略归属已证明。
 - Resting/Partial 明确平今/平昨的原生余量按 side+bucket 汇总，不能超过已证当前桶；其合计必须有同持仓方向对应原生 LongFrozen（空仓买平）/ShortFrozen（多仓卖平）的跨桶下限证据。取消单的 remaining 不属于活动预留；开仓不占可平权利。由于 SimNow 同一 LongFrozen 可来自买开或买平，原生冻结只作必要条件，不将其等同已证同桶冻结，不自动发布可平量或据此授权命令。其他属性/市场仍由原有对账限制拒绝。最终 position_reports 继续逐桶核验。
 - 单测覆盖先平后开、同秒不确定、合法承接、活动平今、错误桶/方向、超量、撤单余量与开仓冻结；已有受控双 ABI fixture 补实际本地键、成交 OrderRef，并有冲突反例。未证明柜台原子快照、position detail、实时私有流、跨会话持久意图、权威逐笔费用和资金反映。E1.4 必须等待真实订单/资金因果证据；继续保持全部命令关闭。现阶段不引入第二套 Core 状态机，不修改 MD 或上游。
+
+
+### E2.1/E2.2 双 ABI 集中回归（2026-12-09）
+
+用户报告实现基线 5a7244c 的 execution-account.XqhLpZ：verifier、ctp-unit、ctp-build、ctp-trader-empty、ctp-trader-fills、ctp-trader-rates、ctp-trader-rates-wrong-scope 及 OpenCTP 对应六项共 13/13 EXIT_0。关闭本切片已执行回归门禁；同时取得 Nautilus 0.70.0 / ctp2rs 0.1.11 的 Execution 集中回归通过报告。未独立复核本机 HEAD、完整日志、environment.txt 或 SHA256SUMS。通过范围限于实际执行的单测、构建、受控 native fixture 及 verifier；不证明全部 Data/Execution 行为、真实柜台持仓明细、冻结的完整因果归属、可交易资金或生产就绪。下一切片继续原生 position detail 查询与聚合仓位交叉核验，随后私有事件流；保持所有实际报撤单关闭。
