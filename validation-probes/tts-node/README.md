@@ -99,3 +99,5 @@ python3 validation-probes/test-minimal-order-identity.py \
 ```
 
 prepare 从旧 intent 仅投影账户作用域、ClientOrderId、TradingDay/FrontID/SessionID/OrderRef；复制实际 Core 缓存与原生查询/账户快照。恢复进程不读完整 intent、controller-ready 或预期结果。它从实际 OrderAny::from_events 重建方向、开平、数量、价格、合约，核对原生身份后走既有真实 LiveNode reconciliation；正例与旧恢复报告交叉核验。原始目录只读，测试结果及 Core 后端副本写入新私有目录。12 个负例要求特定错误且在加载 Core 前阻断。证据只说明此固定样本信息充分性，不证明 production 持久性、同属性多活动订单、跨日覆盖、并发或费用正确性。RequestID 在旧 027/028 证据中未采集，不能将其伪造为真实输入。
+
+027 用户实测 13/13 PASS：target/validation/minimal-identity.vX4uny/comparison。历史原行情目录未能确认，使用 run-1795860087024755607-3 作为共同替代行情输入，先在当前 Core 重跑完整 intent 对照，再比较最小映射。下一步 028 同样执行；029 已成交样本可传 --expect-status FILLED，复用同一最小恢复入口的终态分支，新增五项成交/冻结负例（共 18 项），正例核验实际 closing 对象与开/平成交计数、未知费用及零新报单。此旧探针通过标准对账绑定后另经 Core process 应用实际 OrderFilled，不声称终态全部由标准 FillReport 路径完成；不证明生产恢复或第二次重启幂等。只读历史文件、全新输出目录；不启动 SDK。新增 Python 检查尚未本地运行。

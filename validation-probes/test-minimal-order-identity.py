@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline minimal identity sufficiency check using a preserved 027/028 checkpoint."""
+"""Offline minimal identity sufficiency check using a preserved 027/028/029 checkpoint."""
 import argparse
 import copy
 import json
@@ -20,8 +20,14 @@ def run(args):
     root = args.output.resolve()
     # Source is only used by the preparation stage and independent oracle.
     expected = read(source / "core-recovery.json")
-    if expected.get("order_status") != "ACCEPTED" or expected.get("new_orders_sent") != 0:
-        raise ValueError("source must be a successful 027/028 working-close checkpoint")
+    if expected.get("order_status") != args.expect_status or expected.get("new_orders_sent") != 0:
+        raise ValueError(f"source must be a successful {args.expect_status} checkpoint with zero new orders")
+    filled = args.expect_status == "FILLED"
+    if filled and (not isinstance(expected.get("closing"), dict)
+                   or expected["closing"].get("order_fill_event_count") != 1
+                   or expected["closing"].get("position_trade_count") != 2
+                   or expected["closing"].get("commission") is not None):
+        raise ValueError("source must contain exactly one verified closing fill with unknown fees")
     root.mkdir(mode=0o700)
     binary = str(args.binary.resolve())
     template = root / "minimal-input"
@@ -82,6 +88,40 @@ def run(args):
         ("wrong-price", lambda d: alter_query(d, "wrong-price"), "native order disagrees with Core attributes"),
         ("missing-order-query", lambda d: alter_query(d, "missing-query"), "Missing native order query"),
     ]
+    if filled:
+        def alter_close(directory, kind):
+            path = directory / "fresh-query.json"
+            query = read(path)
+            order = target(query)
+            matches = [t for t in query["trades"]
+                       if t["ExchangeID"] == order["ExchangeID"] and t["OrderSysID"] == order["OrderSysID"]]
+            if len(matches) != 1:
+                raise ValueError("source must have exactly one actual closing trade")
+            trade = matches[0]
+            if kind == "missing":
+                query["trades"].remove(trade)
+            elif kind == "duplicate":
+                query["trades"].append(copy.deepcopy(trade))
+            elif kind == "offset":
+                trade["OffsetFlag"] = "0"
+            elif kind == "volume":
+                trade["Volume"] = 2
+            elif kind == "freeze":
+                if query["position"]:
+                    query["position"][0]["ShortFrozen"] = 1
+                    query["position"][0]["InstrumentID"] = order["InstrumentID"]
+                else:
+                    query["position"].append({"InstrumentID": order["InstrumentID"],
+                        "Position": 0, "TodayPosition": 0, "YdPosition": 0,
+                        "ShortFrozen": 1, "LongFrozen": 0})
+            write(path, query)
+        cases.extend([
+            ("missing-closing-trade", lambda d: alter_close(d, "missing"), "Missing or ambiguous CTP closing trade"),
+            ("duplicate-closing-trade", lambda d: alter_close(d, "duplicate"), "Missing or ambiguous CTP closing trade"),
+            ("wrong-trade-offset", lambda d: alter_close(d, "offset"), "Actual closing trade does not match"),
+            ("wrong-trade-volume", lambda d: alter_close(d, "volume"), "Actual closing trade does not match"),
+            ("nonzero-broker-freeze", lambda d: alter_close(d, "freeze"), "Wrong native inventory after takeover"),
+        ])
     results = []
     for name, mutate, error in cases:
         directory = root / name
@@ -96,9 +136,12 @@ def run(args):
                 raise ValueError(f"{name}: recovery failed; see {directory / 'restore.log'}")
             actual = read(directory / "core-recovery.json")
             for k in ("client_order_id", "strategy_id", "venue_order_id", "order_status",
-                      "restored_open_trade", "position_lots", "frozen_lots", "new_orders_sent"):
+                      "restored_open_trade", "position_lots", "frozen_lots", "new_orders_sent",
+                      "available_today", "closing"):
                 if actual.get(k) != expected.get(k):
                     raise ValueError(f"positive recovery disagrees with original: {k}")
+            if actual.get("closing_events_dispatched") != int(filled):
+                raise ValueError("unexpected closing event dispatch count")
         else:
             if (result.returncode == 0 or error not in (directory / "restore.log").read_text()
                     or (directory / "restored-core.json").exists() or (directory / "core-recovery.json").exists()):
@@ -106,6 +149,7 @@ def run(args):
         print(f"{name}: PASS", flush=True)
         results.append({"case": name, "status": "PASS", "expected_rejection": error})
     write(root / "result.json", {"status": "PASS", "mode": "OFFLINE_FIXTURE", "source": str(source),
+                                "expected_order_status": args.expect_status,
                                 "cases": results, "native_sdk_started": False, "orders_submitted": 0})
     print(f"Evidence directory: {root}")
 
@@ -115,6 +159,7 @@ if __name__ == "__main__":
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--market", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--expect-status", choices=("ACCEPTED", "FILLED"), default="ACCEPTED")
     try:
         run(p.parse_args())
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
