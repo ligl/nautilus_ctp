@@ -558,3 +558,5 @@ Host consumer 迭代当前完整 snapshot 的 independent group，正常 Awaitin
 ### 15.47 已解决命令迟到响应的有限见证（2026-12-09）
 
 Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attempt 经完整 Core 应用/组 ack 后才建立 immutable protocol receipt（原 request echo、已解决 outcome 与已有 reply evidence），FIFO 上限 4096；未决 attempt 另有原有容量约束，已解决见证被淘汰不等于删除未决事实。后续 reply 必须严格匹配原始 envelope/payload、结果兼容、与已保留回复一致；同批一个 attempt 有任何冲突则均保留；无 receipt、缺字段、不完整或错误保持未决，不产生 Core event，不恢复 account freshness。精确增加 resolved observation count，旧 snapshot 失效。另修正快照命令 attempt 引用同时考虑独立 API ID 与 payload ID（不能因 payload 不匹配而忽略可归属的错误）。新增原生 SPI 单元测试：无普通回复的 accepted 先解决；迟到正确 reply 可退休且不恢复账户证据；同批正确+错误 API ID 均保留。尚未执行 Rust 编译，真实自动发送和完整跨代恢复仍关闭。
+
+集中复审避免每次 Worker loop 在没有已解决迟到响应时复制全部缓冲；仅对实际已验证的迟到回复按精确 count 原地 retain。多组退休测试改为 A/B/A 交错序列，验证非连续组精确释放且其他组保留。此次候选尚未本地运行，上一完整通过基线仍为 737399c；集中验证包含 8777e34 后及本轮全部提交，两 ABI 各十三 Native 子场景，strict warnings 保持。

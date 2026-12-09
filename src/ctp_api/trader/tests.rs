@@ -1087,18 +1087,22 @@ async fn independent_private_groups_retire_without_losing_unresolved_orders() {
     put(&mut row.OrderRef, "28", "OrderRef").unwrap();
     put(&mut row.OrderSysID, " 124", "OrderSysID").unwrap();
     callbacks.on_rtn_order(Some(&row));
-    for _ in 0..2 {
+    // A B A: exact group retirement must support noncontiguous rows.
+    put(&mut row.OrderRef, "27", "OrderRef").unwrap();
+    put(&mut row.OrderSysID, " 123", "OrderSysID").unwrap();
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..3 {
         assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
     }
     let batch = events.private_batch(health.clone()).unwrap();
     let groups = batch.order_groups().unwrap();
     assert_eq!(groups.len(), 2);
     assert!(events.retire_private_order(&batch, &health).is_err());
-    events.retire_private_order(&groups[1], &health).unwrap();
-    assert!(groups[0].ensure_current(&health).is_err());
+    events.retire_private_order(&groups[0], &health).unwrap();
+    assert!(groups[1].ensure_current(&health).is_err());
     let remaining = events.private_batch(health.clone()).unwrap();
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining.order_at(0).unwrap().1.order().local.order_ref, "27");
+    assert_eq!(remaining.order_at(0).unwrap().1.order().local.order_ref, "28");
     assert_eq!(remaining.revision(), batch.revision());
     assert!(!health.is_current());
     events.retire_private_order(&remaining, &health).unwrap();

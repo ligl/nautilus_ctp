@@ -171,6 +171,9 @@ impl TraderEvents {
         use std::sync::atomic::Ordering;
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid), "Foreign CTP command receipt generation");
         self.ensure_session_valid()?;
+        if self.resolved_attempts.is_empty() || self.private.is_empty() {
+            return Ok(0);
+        }
         let mut verified = std::collections::HashMap::<i32, Option<ReplyEvidence>>::new();
         for event in &self.private {
             let Event::PrivateCommand(_, reply) = event else { continue };
@@ -182,23 +185,16 @@ impl TraderEvents {
             let entry = verified.entry(id).or_insert(candidate);
             if *entry != candidate { *entry = None; }
         }
-        let mut removed = 0_usize;
-        let retained: Vec<_> = self.private.iter().filter_map(|event| {
-            if let Event::PrivateCommand(_, reply) = event
-                && let Some(id) = reply.payload_id()
-                && verified.get(&id).is_some_and(Option::is_some)
-            {
-                removed += 1;
-                None
-            } else { Some(event.clone_private()) }
-        }).collect();
-        if removed == 0 { return Ok(0); }
+        if !verified.values().any(Option::is_some) { return Ok(0); }
+        let resolved = |event: &Event| matches!(event, Event::PrivateCommand(_, reply)
+            if reply.payload_id().is_some_and(|id| verified.get(&id).is_some_and(Option::is_some)));
+        let removed = self.private.iter().filter(|event| resolved(event)).count();
         let previous = health.resolved_revision.load(Ordering::Acquire);
         let count = previous.checked_add(u64::try_from(removed)?).context("CTP late reply resolved count overflow")?;
         ensure!(count <= health.private_revision() && health.resolved_revision.compare_exchange(
             previous, count, Ordering::AcqRel, Ordering::Acquire,
         ).is_ok(), "CTP late reply acknowledgement count changed");
-        self.private = retained;
+        self.private.retain(|event| !resolved(event));
         for (id, evidence) in verified {
             if let Some(evidence) = evidence {
                 self.resolved_attempts.get_mut(&id).expect("verified receipt").evidence = Some(evidence);
