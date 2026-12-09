@@ -1,4 +1,4 @@
-//! Same-day, fully attributed recovery candidate. The broker report proves
+//! Fully attributed current-day and settled prior-day recovery candidate. The broker report proves
 //! physical facts; the projected report supplies Core order/fill facts without
 //! claiming a CTP aggregate is a strategy PositionId. No runtime admission.
 

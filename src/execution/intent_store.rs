@@ -634,6 +634,7 @@ impl IntentStore {
     /// Every retained record must match the current broker batch or a
     /// verified prior-day terminal history. No purged Core order, unresolved
     /// prior-day submission, or synthesized rollover position is admitted.
+    #[cfg(test)]
     pub(super) fn verified_orders(&self, coverage: &ExecutionCoverage, cache: &Cache,
         client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange])
         -> Result<HashMap<VenueOrderId, ClientOrderId>> {
@@ -2061,18 +2062,21 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::startup_full_target_close(1, false, false, false)]
-    #[case::startup_partial_target_close(2, false, false, false)]
-    #[case::runtime_full_target_close(1, true, false, false)]
-    #[case::runtime_partial_target_close(2, true, false, false)]
-    #[case::ctp_startup_full_target_close(1, false, true, false)]
-    #[case::ctp_startup_partial_target_close(2, false, true, false)]
-    #[case::ctp_runtime_full_target_close(1, true, true, false)]
-    #[case::ctp_runtime_partial_target_close(2, true, true, false)]
-    #[case::overbook_logical_close(1, false, false, true)]
-    #[case::exact_logical_close_capacity(2, false, false, true)]
+    #[case::startup_full_target_close(1, false, false, false, false)]
+    #[case::startup_partial_target_close(2, false, false, false, false)]
+    #[case::runtime_full_target_close(1, true, false, false, false)]
+    #[case::runtime_partial_target_close(2, true, false, false, false)]
+    #[case::ctp_startup_full_target_close(1, false, true, false, false)]
+    #[case::ctp_startup_partial_target_close(2, false, true, false, false)]
+    #[case::ctp_runtime_full_target_close(1, true, true, false, false)]
+    #[case::ctp_runtime_partial_target_close(2, true, true, false, false)]
+    #[case::overbook_logical_close(1, false, false, true, false)]
+    #[case::exact_logical_close_capacity(2, false, false, true, false)]
+    #[case::rollover_full_close(1, false, true, false, true)]
+    #[case::rollover_partial_close(2, true, true, false, true)]
     fn core_virtual_positions_preserve_two_strategy_open_fills(
         #[case] first_lots: u32, #[case] runtime: bool, #[case] actual_client: bool, #[case] reservation_check: bool,
+        #[case] rollover: bool,
     ) {
         use std::{cell::RefCell, rc::Rc};
         use nautilus_common::clock::{Clock, VirtualClock};
@@ -2335,17 +2339,70 @@ mod tests {
         assert_eq!(portfolio.net_position(&instrument), Decimal::from(first_lots + 1));
         assert!(submitted_ids.as_ref().is_none_or(|ids| ids.borrow().is_empty()));
 
+        let day = if rollover { "20261202" } else { "20261201" };
+        let offset = if rollover { Offset::CloseYesterday } else { Offset::CloseToday };
+        let archive = if rollover {
+            use crate::config::CtpSettledExecutionHistory;
+            let archive = CtpSettledExecutionHistory { for_trading_day: day.into(), report: native.clone() };
+            let carried = || {
+                let (mut batch, _) = open_batch();
+                batch.login_trading_day = day.into();
+                batch.orders.clear();
+                batch.trades.clear();
+                batch.positions[0].trading_day = day.into();
+                batch.positions[0].bucket = Some(PositionBucket::Yesterday);
+                batch.positions[0].today = 0;
+                for row in &mut batch.position_details { row.trading_day = day.into(); }
+                batch
+            };
+            let check = |batch, store: &IntentStore, history| virtual_recovery::build_with_history(
+                batch, &cache.borrow(), scope().client_id, scope().account_id, &[], store,
+                &[CtpExchange::Shfe], history);
+            // A prior-day Core order is not sufficient proof of its native
+            // association. Verify and persist the original day binding.
+            assert!(check(carried(), &store, Some(&archive)).is_err());
+            let (prior, _) = open_batch();
+            for identity in [&first, &second] {
+                assert!(store.bind_from_coverage(identity.client_order_id, &prior, &cache.borrow(),
+                    &[CtpExchange::Shfe]).unwrap().is_some());
+            }
+            assert!(check(carried(), &store, None).is_err());
+            let mut wrong_bucket = carried();
+            wrong_bucket.positions[0].bucket = Some(PositionBucket::Today);
+            wrong_bucket.positions[0].today = wrong_bucket.positions[0].quantity;
+            assert!(check(wrong_bucket, &store, Some(&archive)).is_err());
+            let mut wrong_owner = archive.clone();
+            let mut orders: Vec<_> = native.order_reports().into_values().collect();
+            orders[0].client_order_id = Some(ClientOrderId::from("UNATTRIBUTED"));
+            wrong_owner.report = ExecutionMassStatus::new(scope().client_id, scope().account_id,
+                Venue::from("CTP"), native.ts_init, None);
+            wrong_owner.report.add_order_reports(orders);
+            wrong_owner.report.add_fill_reports(native.fill_reports().into_values().flatten().collect());
+            wrong_owner.report.add_position_reports(native.position_reports().into_values().flatten().collect());
+            assert!(check(carried(), &store, Some(&wrong_owner)).is_err());
+            let carried = check(carried(), &store, Some(&archive)).unwrap();
+            carried.verify_identities(&cache.borrow(), &store, &[CtpExchange::Shfe]).unwrap();
+            carried.verify_applied(&cache.borrow()).unwrap();
+            assert_eq!(carried.observed_close_capacity(instrument, CtpPositionSide::Long, PositionBucket::Today).unwrap(), 0);
+            assert_eq!(carried.observed_close_capacity(instrument, CtpPositionSide::Long, PositionBucket::Yesterday).unwrap(),
+                i64::from(first_lots + 1));
+            assert_eq!(verify(), ids);
+            Some(archive)
+        } else { None };
+
         // A real Core position index, not the broker aggregate ID, assigns
         // this close. Deliberately make the physical close consume B's lot.
         let mut close = intent();
         close.client_order_id = ClientOrderId::from("CTP-CLOSE-3");
         close.local.order_ref = "29".into();
+        close.trading_day = day.into();
         let mut cmd = command();
         cmd.client_order_id = close.client_order_id;
         cmd.order_init.client_order_id = close.client_order_id;
         cmd.order_init.order_side = OrderSide::Sell;
         cmd.order_init.reduce_only = true;
-        cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
+        cmd.order_init.tags = Some(vec![if rollover { "ctp.offset=CLOSE_YESTERDAY".into() }
+            else { "ctp.offset=CLOSE_TODAY".into() }]);
         cmd.order_init.price = Some(Price::from("3101"));
         cmd.position_id = Some(ids[0]);
         let close_facts = prepare(&cmd).unwrap();
@@ -2467,10 +2524,22 @@ mod tests {
             return;
         }
         let (mut batch, mut fees) = open_batch();
+        if rollover {
+            batch.login_trading_day = day.into();
+            batch.orders.clear();
+            batch.trades.clear();
+            fees.clear();
+            batch.positions[0].trading_day = day.into();
+            batch.positions[0].bucket = Some(PositionBucket::Yesterday);
+            batch.positions[0].today = 0;
+            for row in &mut batch.position_details { row.trading_day = day.into(); }
+        }
         let mut closing = coverage("125").orders.remove(0);
+        closing.trading_day = day.into();
+        closing.insert_date = day.into();
         closing.local = close.local.clone();
         closing.side = Some(CtpOrderSide::Sell);
-        closing.offset = Some(Offset::CloseToday);
+        closing.offset = Some(offset);
         closing.state = Some(OrderState::Filled);
         closing.order_status = b'0' as i8;
         closing.traded = 1;
@@ -2482,17 +2551,17 @@ mod tests {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
             system_id: "125".into(), trade_id: "75".into(),
             order_ref: close.local.order_ref.clone(), side: Some(CtpOrderSide::Sell),
-            offset: Some(Offset::CloseToday), speculative: true, quantity: 1,
-            price: Some(Decimal::from(3101)), date: "20261201".into(),
-            time: "09:01:01".into(), trading_day: "20261201".into(),
+            offset: Some(offset), speculative: true, quantity: 1,
+            price: Some(Decimal::from(3101)), date: day.into(),
+            time: "09:01:01".into(), trading_day: day.into(),
         });
         fees.push(CtpSettledTradeFee {
-            instrument_id: instrument, trading_day: "20261201".into(), trade_id: "75".into(),
+            instrument_id: instrument, trading_day: day.into(), trade_id: "75".into(),
             order_system_id: "125".into(), quantity: 1, price: Decimal::from(3101),
             commission_cny: Decimal::new(318, 2),
         });
         batch.positions[0].quantity -= 1;
-        batch.positions[0].today -= 1;
+        if !rollover { batch.positions[0].today -= 1; }
         let physical_closed = batch.position_details.iter_mut().find(|row| row.trade_id == "74").unwrap();
         physical_closed.remaining = 0;
         physical_closed.closed = 1;
@@ -2501,10 +2570,10 @@ mod tests {
 
         // Rebuild a full report, including already applied openings and
         // the newly attributed close. The previous manual selection is gone.
-        let recovery = virtual_recovery::build(batch, &cache.borrow(), scope().client_id,
-            scope().account_id, &fees, &store, &[CtpExchange::Shfe]).unwrap();
+        let recovery = virtual_recovery::build_with_history(batch, &cache.borrow(), scope().client_id,
+            scope().account_id, &fees, &store, &[CtpExchange::Shfe], archive.as_ref()).unwrap();
         let native = recovery.physical();
-        let venue_id = order_id(instrument, "20261201", "125").unwrap();
+        let venue_id = order_id(instrument, day, "125").unwrap();
         assert!(ensure_cache_covered(&cache.borrow(), native).is_err());
         assert!(recovery.verify_applied(&cache.borrow()).is_err());
         let native_positions = native.position_reports();
@@ -2524,7 +2593,7 @@ mod tests {
         let verify_close = || {
             let cache = cache.borrow();
             let order = cache.order(&close.client_order_id).unwrap();
-            let trade_id = TradeId::new_checked(format!("{instrument}:20261201:75")).unwrap();
+            let trade_id = TradeId::new_checked(format!("{instrument}:{day}:75")).unwrap();
             assert_eq!(order.status(), OrderStatus::Filled);
             assert_eq!(order.strategy_id(), first_facts.strategy_id);
             assert_eq!(order.venue_order_id(), Some(venue_id));

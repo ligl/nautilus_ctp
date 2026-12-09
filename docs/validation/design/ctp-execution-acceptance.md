@@ -646,3 +646,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.16 跨交易日的完整身份恢复候选（2026-12-09）
 
 原 Batch 3 未闭合项继续追踪。复用已验证的 settled history 物理结转及真实 Core virtual recovery，移除有身份 owner 的 mass status 一律拒绝 settled history 的限制。当前日仍由同代 native 查询核对； prior-day durable intent 必须有精确持久 venue binding、原始 Core order 及 terminal archive row，且同账户/client/instrument/方向/原限价/数量/归属/终态及已成交数量一致。未知旧委托、旧活动单、未来日、缺 binding、缺历史或缺 Core 均拒绝。历史报告必须通过现有经济验证与完整库存/明细验证，历史订单及成交 client ID 只能来自已核实 identity map，已有归属冲突拒绝；合并后 verify_core 核对原始成交与策略 PositionId，历史未应用的终态不能以新仓位替代。每次重新使用 proof 核对同一完整身份集合（直接复用已验证 physical report 中历史，不保留第二份 archive），包括单一受控 prepared exception。保持原 V3 store、配置历史证据及旧 legacy 路径；不声称解决归档生成、未知旧单或历史清理、实际结算 rollover。未编译，下一步补两策略实际 Core 跨日正反例。
+
+### 16.17 双策略真实 Core 跨日平昨验收候选（2026-12-09）
+
+扩展 core_virtual_positions_preserve_two_strategy_open_fills 的 startup 全平与 runtime 部分平两条原有实际 Core 路径：先恢复两策略原开仓，真实应用后独立核对并持久化原 native binding；新交易日不再返回旧订单和成交，仅返回原开仓明细及全部昨仓，完整 settled history 接入同一 virtual proof。验证今可平0、昨等于原方向总仓、原 PositionId 及历史不变；缺持久 binding、缺 archive、错误今昨桶、历史 client ownership 冲突均拒绝。再以新交易日显式 CloseYesterday 委托及成交，物理耗用 B 的原始开仓明细，Core 仅减 A 指定逻辑仓位，原两个策略身份与费用保留，原样报告重复应用不得重发成交。保持 legacy history 规则及非增量严格 warning 验收。受控数据并非新增真实柜台跨日证据；仍不支持旧未终结意图、purged Core、完整归档自动生成或 TTS normalized offset。尚未编译运行。
