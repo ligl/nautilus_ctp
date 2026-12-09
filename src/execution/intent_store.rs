@@ -553,6 +553,7 @@ impl IntentStore {
         ensure!(recorded == order.filled_qty().as_decimal(), "CTP Core fill accounting mismatch");
 
         let mut fills = Vec::new();
+        let mut candidate_ids = std::collections::HashSet::new();
         let mut missing_fee = false;
         for (at, fact) in ordered {
             let trade = fact.trade();
@@ -564,6 +565,7 @@ impl IntentStore {
             };
             ensure!(matching.next().is_none(), "Duplicate CTP settlement trade fee");
             let fill = trade_report(trade, row, &report, fee, cache, at)?;
+            ensure!(candidate_ids.insert(fill.trade_id), "CTP private trade ID alias conflict");
             if let Some(previous) = seen.get(&fill.trade_id) {
                 ensure!(same_fill(previous, &fill, client)
                     && previous.strategy_id == order.strategy_id() && previous.trader_id == order.trader_id(),
@@ -577,7 +579,6 @@ impl IntentStore {
         }
         // A trade ID may not be attributed to another Core order in this
         // account/instrument. Scan once, never maintain a duplicate OMS index.
-        let candidate_ids: std::collections::HashSet<_> = fills.iter().map(|fill| fill.trade_id).collect();
         for other in cache.orders_refs(None, Some(&report.instrument_id), None, Some(&self.scope.account_id), None) {
             if other.client_order_id() != client {
                 ensure!(!other.events().iter().any(|event| matches!(event,
@@ -1029,11 +1030,12 @@ mod tests {
                 let (epoch, trade_only) = client.request_private_batch_mode(true, None).await?;
                 assert_eq!(trade_only.len(), 1);
                 assert!(trade_only.trade_at(0).is_some());
+                assert_eq!(client.enqueue_private_order_batch(epoch, &trade_only).await?, PrivateOrderOutcome::AwaitingIdentity);
                 assert_eq!(status(), OrderStatus::Submitted);
                 assert!(!client.has_current_account_evidence());
                 let revision = trade_only.revision();
                 std::fs::write(&accepted_trigger, "")?;
-                let (next_epoch, batch) = client.request_private_batch_mode(true, Some(revision)).await?;
+                let (next_epoch, batch) = client.request_private_batch_mode(true, Some((epoch, revision))).await?;
                 assert_eq!(next_epoch, epoch);
                 assert_eq!(batch.len(), 2);
                 assert_eq!(drive(client.consume_private_batch(epoch, batch), &mut channels).await?, PrivateOrderOutcome::Applied);

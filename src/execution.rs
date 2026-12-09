@@ -294,9 +294,12 @@ impl CtpExecutionClient {
 
     #[cfg(unix)]
     #[allow(dead_code)]
-    async fn request_private_batch_mode(&self, wait_for_activity: bool, after_revision: Option<u64>) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
+    async fn request_private_batch_mode(&self, wait_for_activity: bool, after: Option<(u64, u64)>) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
         let epoch = self.generation.load(Ordering::Acquire);
         ensure!(epoch != 0 && self.is_connected(), "CTP Trader is not queryable");
+        ensure!(after.is_none_or(|(generation, _)| wait_for_activity && generation == epoch),
+            "CTP private observation waiter belongs to an expired generation");
+        let after_revision = after.map(|(_, revision)| revision);
         let (response, receiver) = oneshot::channel();
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::PrivateSnapshot { generation: epoch, wait_for_activity, after_revision, response })?;
@@ -338,6 +341,11 @@ impl CtpExecutionClient {
         use nautilus_model::events::OrderEventAny;
         ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
         let health = self.ensure_private_batch(epoch, batch)?;
+        if batch.trade_only() {
+            // Trade-first is a normal callback order, not a transport
+            // failure. Retain the facts until the order identity is proved.
+            return Ok(OrderProjection::AwaitingIdentity);
+        }
         let (received, row) = batch.order_trade_progression()?;
         let projection = {
             let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;

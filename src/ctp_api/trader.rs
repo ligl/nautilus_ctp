@@ -468,7 +468,13 @@ impl PrivateBatch {
                 && a.is_speculative_limit_day && b.is_speculative_limit_day
                 && a.quantity == b.quantity && a.price == b.price
                 && a.insert_date == b.insert_date && a.insert_time == b.insert_time
-                && a.order_submit_status == b'3' as i8 && b.order_submit_status == b'3' as i8,
+                && a.order_submit_status == b'3' as i8
+                && (b.order_submit_status == b'3' as i8
+                    // SimNow has actually returned AllTraded with InsertSubmitted.
+                    // The economic consumer still requires all matched fills.
+                    || (b.order_submit_status == b'0' as i8
+                        && b.state == Some(OrderState::Filled)
+                        && b.exchange.as_ref().ok() == Some(&CtpExchange::Shfe))),
                 "CTP private progression has conflicting immutable order facts");
             ensure!(a.traded <= b.traded
                 && match (a.state, b.state) {
@@ -504,6 +510,10 @@ impl PrivateBatch {
         }
         batch.revision = health.private_revision();
         batch
+    }
+
+    pub(crate) fn trade_only(&self) -> bool {
+        self.len() > 0 && (0..self.len()).all(|index| self.trade_at(index).is_some())
     }
 
     pub(crate) fn trade_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<TradeSnapshot>)> {
