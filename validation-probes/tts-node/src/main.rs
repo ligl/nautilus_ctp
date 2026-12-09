@@ -651,6 +651,20 @@ async fn main() -> Result<()> {
         )
         .await;
     }
+    if let [mode, source, directory] = args.as_slice()
+        && mode == "--tts-native-minimal-identity-prepare"
+    {
+        return read_only::strategy_bridge::crash::prepare_minimal(
+            std::path::Path::new(source), std::path::Path::new(directory),
+        );
+    }
+    if let [mode, market, directory] = args.as_slice()
+        && mode == "--tts-native-minimal-identity-restore"
+    {
+        return read_only::strategy_bridge::crash::restore_minimal(
+            market, std::path::Path::new(directory),
+        ).await;
+    }
     if let [mode, market, directory] = args.as_slice()
         && mode == "--tts-native-crash-core-restore"
     {

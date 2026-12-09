@@ -20,6 +20,7 @@ use nautilus_trading::strategy::{StrategyConfig, StrategyCore};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
+    os::unix::fs::DirBuilderExt,
     os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
     process::{Command, Stdio},
@@ -196,7 +197,7 @@ pub(crate) async fn restore(market: &str, dir: &Path, restart: Option<(&str, &st
                 .spawn()
         })
         .transpose()?;
-    let result = restore_core(market, dir, native.as_mut(), false).await;
+    let result = restore_core(market, dir, native.as_mut(), false, false).await;
     if let Some(child) = native.as_mut() {
         child.stdin.take();
         let status = child.wait()?;
@@ -212,7 +213,126 @@ pub(crate) async fn restore(market: &str, dir: &Path, restart: Option<(&str, &st
 }
 
 pub(crate) async fn recheck_filled(market: &str, dir: &Path) -> Result<()> {
-    restore_core(market, dir, None, true).await
+    restore_core(market, dir, None, true, false).await
+}
+
+
+const IDENTITY_FIELDS: [&str; 8] = [
+    "schema", "account_id", "client_id", "client_order_id",
+    "TradingDay", "FrontID", "SessionID", "OrderRef",
+];
+
+fn validate_identity(identity: &Value) -> Result<()> {
+    let fields = identity.as_object().context("Identity must be an object")?;
+    ensure!(fields.len() == IDENTITY_FIELDS.len()
+        && IDENTITY_FIELDS.iter().all(|key| fields.contains_key(*key))
+        && identity["schema"] == 1, "Unexpected minimal identity fields");
+    for field in ["account_id", "client_id", "client_order_id"] {
+        ensure!(!text(identity, field)?.is_empty(), "Empty identity {field}");
+    }
+    let day = text(identity, "TradingDay")?;
+    ensure!(day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit())
+        && jiff::civil::Date::strptime("%Y%m%d", day).is_ok(), "Invalid identity day");
+    for field in ["FrontID", "SessionID"] {
+        ensure!(identity[field].as_i64().and_then(|v| i32::try_from(v).ok())
+            .is_some_and(|v| v != 0), "Invalid identity {field}");
+    }
+    let reference = text(identity, "OrderRef")?;
+    ensure!(!reference.is_empty() && reference.len() <= 12
+        && reference.bytes().all(|b| b.is_ascii_digit())
+        && reference.parse::<u64>().is_ok_and(|v| v > 0), "Invalid identity OrderRef");
+    Ok(())
+}
+
+// Only the preparation side is permitted to read the original full outbound
+// event. The recovery workspace contains no intent or controller checkpoint.
+pub(crate) fn prepare_minimal(source: &Path, target: &Path) -> Result<()> {
+    let full = read(&source.join("intent.json"))?;
+    let data = &full["data"];
+    let client = text(data, "nautilus_client_order_id")?;
+    let cache = read(&source.join("core-cache.json"))?;
+    let original = OrderAny::from_events(serde_json::from_value(cache["orders"][client].clone())?)?;
+    let account = original.account_id().context("Original Core account missing")?;
+    let before = read(&source.join("controller-ready.json"))?;
+    ensure!(original.client_order_id().as_str() == client
+        && before["client_order_id"] == client
+        && before["strategy_id"] == original.strategy_id().as_str()
+        && before["state"] == "SUBMITTED" && before["venue_order_id"].is_null()
+        && original.status() == OrderStatus::Submitted && original.venue_order_id().is_none(),
+        "Source is not an original unknown-submit checkpoint");
+    let identity = json!({
+        "schema": 1, "account_id": account, "client_id": cache["index_client"][client],
+        "client_order_id": client, "TradingDay": data["TradingDay"],
+        "FrontID": data["FrontID"], "SessionID": data["SessionID"], "OrderRef": data["OrderRef"],
+    });
+    validate_identity(&identity)?;
+    fs::DirBuilder::new().mode(0o700).create(target)?;
+    for file in ["core-cache.json", "fresh-query.json", "preflight-account.json"] {
+        fs::copy(source.join(file), target.join(file))?;
+    }
+    fs::write(target.join("identity.json"), serde_json::to_vec_pretty(&identity)?)?;
+    Ok(())
+}
+
+// Rebuild the native order attributes from actual persisted Core order events,
+// not from a copy of the original outbound command. This is a bounded SHFE
+// one-lot fixture, not a general adapter mapping implementation.
+fn minimal_intent(dir: &Path) -> Result<Value> {
+    ensure!(!dir.join("intent.json").exists() && !dir.join("controller-ready.json").exists(),
+        "Minimal recovery must not have access to the full intent or controller checkpoint");
+    let identity = read(&dir.join("identity.json"))?;
+    validate_identity(&identity)?;
+    let client = text(&identity, "client_order_id")?;
+    let cache = read(&dir.join("core-cache.json"))?;
+    ensure!(cache["orders"][client].is_array(), "Minimal identity Core order missing");
+    let original = OrderAny::from_events(serde_json::from_value(cache["orders"][client].clone())?)?;
+    ensure!(original.client_order_id().as_str() == client
+        && original.account_id().is_some_and(|id| id.as_str() == identity["account_id"].as_str().unwrap_or(""))
+        && cache["index_client"][client] == identity["client_id"]
+        && identity["client_id"] == "CTP-PROBE-TRADER", "Minimal identity Core account or client route mismatch");
+    ensure!(original.status() == OrderStatus::Submitted && original.venue_order_id().is_none()
+        && original.is_reduce_only() && original.order_side() == OrderSide::Sell
+        && original.order_type() == OrderType::Limit && original.time_in_force() == TimeInForce::Day
+        && original.quantity() == Quantity::from(1)
+        && original.instrument_id().to_string() == "rb2701.SHFE"
+        && original.tags().is_some_and(|tags| tags.len() == 1 && tags[0].as_str() == "ctp.offset=CLOSE_TODAY"),
+        "Minimal recovery Core order shape unsupported");
+    let price = original.price().context("Minimal recovery Core limit price missing")?;
+    let snapshot = read(&dir.join("fresh-query.json"))?;
+    let rows = snapshot["orders"].as_array().context("Missing native order query")?;
+    let fields = ["TradingDay", "FrontID", "SessionID", "OrderRef"];
+    let mut matching = rows.iter().filter(|row| fields.iter().all(|f| row[*f] == identity[*f]));
+    let row = matching.next().context("Minimal native identity not found")?;
+    ensure!(matching.next().is_none(), "Minimal native identity duplicated");
+    let system = text(row, "OrderSysID")?.trim();
+    ensure!(!system.is_empty(), "Minimal native identity has no system ID");
+    ensure!(rows.iter().filter(|other|
+        other["TradingDay"] == row["TradingDay"] && other["ExchangeID"] == row["ExchangeID"]
+        && other["InstrumentID"] == row["InstrumentID"]
+        && other["OrderSysID"].as_str().is_some_and(|v| v.trim() == system)).count() == 1,
+        "Minimal native system identity duplicated");
+    ensure!(row["InstrumentID"] == original.instrument_id().symbol.as_str()
+        && row["ExchangeID"] == original.instrument_id().venue.as_str()
+        && row["Direction"] == "1" && row["CombOffsetFlag"] == "3"
+        && row["VolumeTotalOriginal"] == 1
+        && decimal(row, "LimitPrice")? == price.as_decimal(),
+        "Minimal native order disagrees with Core attributes");
+    // The older offline reconciliation fixture uses a collection timestamp.
+    // Here use the actual persisted Submitted event time; it is not a claim
+    // about exchange acceptance time and not part of the identity record.
+    Ok(json!({"received_ns": original.ts_last().as_u64().to_string(), "data": {
+        "nautilus_client_order_id": client, "TradingDay": identity["TradingDay"],
+        "FrontID": identity["FrontID"], "SessionID": identity["SessionID"], "OrderRef": identity["OrderRef"],
+        "InstrumentID": original.instrument_id().symbol.as_str(),
+        "ExchangeID": original.instrument_id().venue.as_str(),
+        "Direction": "1", "CombOffsetFlag": "3", "VolumeTotalOriginal": 1, "LimitPrice": price.as_f64(),
+    }}))
+}
+
+pub(crate) async fn restore_minimal(market: &str, dir: &Path) -> Result<()> {
+    ensure!(!dir.join("restored-core.json").exists() && !dir.join("core-recovery.json").exists(),
+        "Use a fresh minimal recovery workspace");
+    restore_core(market, dir, None, false, true).await
 }
 
 async fn restore_core(
@@ -220,6 +340,7 @@ async fn restore_core(
     dir: &Path,
     mut native_child: Option<&mut std::process::Child>,
     committed: bool,
+    minimal: bool,
 ) -> Result<()> {
     let rx = native_child.as_deref_mut().map(output_lines).transpose()?;
     if let Some(child) = native_child.as_deref_mut() {
@@ -236,9 +357,9 @@ async fn restore_core(
         .await
         .context("Timed out waiting for fresh broker snapshot")??;
     }
-    let intent_event = read(&dir.join("intent.json"))?;
+    let intent_event = if minimal { minimal_intent(dir)? } else { read(&dir.join("intent.json"))? };
     let intent = &intent_event["data"];
-    let before = read(&dir.join("controller-ready.json"))?;
+    let before = if minimal { Value::Null } else { read(&dir.join("controller-ready.json"))? };
     let snapshot = read(&dir.join("fresh-query.json"))?;
     let filled = snapshot["fill_capture_completed_ns"].is_string();
     ensure!(
@@ -279,9 +400,9 @@ async fn restore_core(
     let client = ClientOrderId::from(text(intent, "nautilus_client_order_id")?);
     let venue = VenueOrderId::from(text(raw, "OrderSysID")?.trim());
     ensure!(
-        before["client_order_id"] == client.as_str()
+        minimal || (before["client_order_id"] == client.as_str()
             && before["state"] == "SUBMITTED"
-            && before["venue_order_id"].is_null(),
+            && before["venue_order_id"].is_null()),
         "Old controller was past the unknown-submit state"
     );
 
@@ -294,7 +415,7 @@ async fn restore_core(
         original.status() == OrderStatus::Submitted
             && original.venue_order_id().is_none()
             && original.is_reduce_only()
-            && original.strategy_id().as_str() == before["strategy_id"],
+            && (minimal || original.strategy_id().as_str() == before["strategy_id"]),
         "Durable closing order is inconsistent with the crash checkpoint"
     );
     let orig_positions = persisted["positions"]
@@ -322,6 +443,12 @@ async fn restore_core(
     let collection = received(&intent_event)?;
     let account = replay.account.account_id;
     let id = replay.instrument.id;
+    if minimal {
+        ensure!(original.account_id() == Some(account) && original.instrument_id() == id,
+            "Minimal recovery replay account or instrument mismatch");
+        ensure!(persisted["index_position"][client.as_str()] == json!(stored.id),
+            "Minimal recovery Core position index missing or inconsistent");
+    }
     let status = if filled {
         OrderStatus::Filled
     } else {

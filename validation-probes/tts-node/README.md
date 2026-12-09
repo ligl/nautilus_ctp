@@ -85,3 +85,17 @@ SDK 采集与节点回放分别执行。证据覆盖已有柜台回报进入 Cor
 `--localctp-flatten-all` 运行绑定单一 LocalCTP 账户的清仓命令。支持成功、拒单、回执丢失和空仓有挂单试验。[联测与复现](../../docs/validation/results/account-flatten.md)
 
 `--localctp-flatten-socket` 用本地 Unix socket 分离清仓节点和 LocalCTP 柜台。以 `start` 创建作业，在指定子单的柜台确认被故障注入挡住后强杀节点，再用 `resume` 以新 Trader 会话恢复前序成交、核对中断子单并续作。执行 `python3 validation-probes/tts-node/verify_account_recovery.py` 可运行五笔子单的强杀矩阵。[中断恢复验收](../../docs/validation/results/account-flatten-all-children.md)
+
+### 最小身份映射离线恢复（027/028 的对照）
+
+新入口仅针对既有成功的同日、单手 SHFE working-close 试验（原 Core Submitted、原生 Accepted、后续已撤单清仓）。不启动 SDK，不使用凭据，不提交/撤销任何委托。源目录需保留 intent.json、controller-ready.json、core-cache.json、fresh-query.json、preflight-account.json、core-recovery.json；旧摘要 JSON 不足以替代这些事实。市场输入使用原实验的完整 rb2701 行情采集目录（包含合约及行情）；不使用任意行情或合成替代。当前锁定 Core 与旧实验不同，若历史缓存无法加载则报告 NOT VERIFIED，不能当作最小映射失败。
+
+```bash
+CARGO_TARGET_DIR="$PWD/target" cargo build --locked --manifest-path validation-probes/tts-node/Cargo.toml
+python3 validation-probes/test-minimal-order-identity.py \
+  --binary target/debug/nautilus-ctp-tts-node \
+  --source "$CRASH_DIR" --market "$MARKET_DIR" \
+  --output "target/validation/minimal-identity-$(date +%s)"
+```
+
+prepare 从旧 intent 仅投影账户作用域、ClientOrderId、TradingDay/FrontID/SessionID/OrderRef；复制实际 Core 缓存与原生查询/账户快照。恢复进程不读完整 intent、controller-ready 或预期结果。它从实际 OrderAny::from_events 重建方向、开平、数量、价格、合约，核对原生身份后走既有真实 LiveNode reconciliation；正例与旧恢复报告交叉核验。原始目录只读，测试结果及 Core 后端副本写入新私有目录。12 个负例要求特定错误且在加载 Core 前阻断。证据只说明此固定样本信息充分性，不证明 production 持久性、同属性多活动订单、跨日覆盖、并发或费用正确性。RequestID 在旧 027/028 证据中未采集，不能将其伪造为真实输入。
