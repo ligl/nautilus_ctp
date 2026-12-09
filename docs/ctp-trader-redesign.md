@@ -210,3 +210,36 @@ git pull --ff-only origin main
 历史资料：[领域重构原则](ctp-domain-refactoring.md)、[旧编码设计](ctp-refactoring-implementation.md)、[双向持仓恢复](validation/results/position-recovery.md)、[未知提交](validation/results/tts-native-unknown-submit.md)、[活动平今恢复](validation/results/tts-working-close-recovery.md)、[执行验收](validation/design/ctp-execution-acceptance.md)。
 
 证据边界：本轮是已讨论方案的文档化，不是新运行实验；未重新编译、连接柜台、核验所有本地原始日志，未对所有上游 Adapter 逐行审计。已确认架构原则与待验证候选须分开。文档不意味着新生产能力已经开放。
+
+
+## 13. R0 研究续记：平仓分配与标准 OrderList（2026-12-10）
+
+源码审查结论（锁定 Nautilus commit）：
+
+- Strategy::close_position 构造一个 Market Order，并以 Some(position.id) 提交；不会自动生成今昨仓拆分。不能直接宣称该方法支持 CTP 任意平仓；尤其当前首期只研究限价 Day。
+- Strategy::submit_order_list 接收 Vec<OrderAny>、共同 PositionId、ClientId、Params，校验 INITIALIZED、同 venue、重复 ID，并将每笔标准 Order 以同一 position_id 加入 Cache；非 emulated、非 algorithm 列表走 RiskEngine。OrderList 是订单 ID 集合，不是一个汇总 Order，也不保证交易所原子执行。
+- RiskEngine::handle_submit_order_list 逐笔检查并执行累计风险检查；ExecutionEngine::handle_submit_order_list 验证 route、统一 instrument（有共同 PositionId 时）、OMS、client claim，再调用 client.submit_order_list。Core 对 client.submit_order_list 的 Err 会否决整个列表，因此部分 dispatch/未知结果不能作为全列表 Err 返回。必须先完成可行的本地预检、明确接管列表，再逐笔通过标准事件表达失败/未发/成功/未知。ExecutionClient trait 默认 submit_order_list 仅记录未实现并返回 Ok，不会自动拆成逐笔调用；CTP 必须显式支持或明确拒绝。IB 已实现标准列表入口，参考其逐笔身份及 task admission，而非复制其所有 contingency 特性。
+- ExecutionAlgorithm::spawn_limit 支持独立 ClientOrderId、exec_spawn_id、独立 tags、reduce_primary；还涉及 primary 数量扣减/恢复、子单取消拒绝及 late fill 等预算行为。适合确实需要母单执行语义时使用；对于一次静态今昨分配，不作为默认必需机制。
+- Strategy::cancel_orders 是同合约标准 BatchCancelOrders 路径，对 active-local/emulated 等有限制；Adapter 必须实现其支持的逐笔撤单或明确不支持。列表不是 OCO/OCA，不因其中一笔完成而撤掉另一笔。
+- RiskEngine 有风险保留和累计数量逻辑，但其 margin reduce-only 分支不能证明 CTP bucket 可用或具体逻辑 Position 剩余量已充分保留。不得假设 Core 风控覆盖 CTP 今昨库存竞争。
+
+候选设计裁定：
+1. 保持一个标准 Order ↔ 一个原生委托。单桶分配用一个 Order，跨桶静态分配优先在提交前构造两个独立标准 reduce-only Order，指向同一个逻辑 PositionId。需要组合提交时使用普通 OrderList；不设 contingency，不引入母单。两笔分别提交亦作为首期最小可行路径；OrderList 是候选便利接口而非 R1 必须实现的能力。
+2. Close allocation 为纯函数，输入实际可用桶、目标逻辑可平量、明确数量与优先级；返回最多两个 (Offset, Quantity) 或明确失败。无自动开仓/反手、无费用策略、无隐形重试；不默认选 TodayFirst 或 YesterdayFirst。
+3. 候选上层接口由 Strategy/Capitus/UI 使用 Adapter 提供的只读原生库存信息，生成标准 Order/OrderList。Adapter 仍在实际发送前按当前事实复核。显示或分配时的快照不等于保留或发送授权。具体暴露方式需研究，避免跨线程访问 Cache 或全局单例。
+4. 同一逻辑 Position 的未完成平仓数量（含未决提交）与账户每桶未完成平仓数量须独立受限。优先利用 Core 活动订单、leaves_qty、PositionId 与原生身份事实；仅补充尚未反映的必要保留。外部委托计入原生约束；不能把同一冻结重复扣减，不能以撤单请求/超时提前释放。检查和登记保留需要在单一序列化准入路径完成；不能要求每次报单全账户查询。柜台拒绝仍是正常合法结果。
+5. 无原生原子批量报单保证。第一笔受理、第二笔拒绝时第一笔保持真实状态，第二笔独立拒绝/未发，剩余 Position 由 Core 真实成交更新；不假装整体失败、自动撤回成交或自动补单。未知提交不得重发。标准 reports 仍按每笔订单和成交对账，不增加列表恢复引擎。
+
+静态示例：P long 5，today available 3，yesterday available 2，计划 O1 sell close today 3 / O2 sell close yesterday 2。若 O1 成交 2、O2 成交 1，则 P long 2，两单各 leaves 1；O2 撤销确认后仅释放其 1 手剩余量，P 不因撤单变化。若其他策略占用 today，发送前必须按新事实拒绝超量部分或在尚未 dispatch 时拒绝整个计划；不改变已提交订单 Offset。
+
+源码依据：
+- [Strategy::submit_order_list](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/trading/src/strategy/mod.rs#L175-L337)
+- [OrderList](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/orders/list.rs#L55-L165)
+- [RiskEngine list](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L774-L859) / [reserve_position](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L2905-L2955)
+- [ExecutionEngine list](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L2609-L2780)
+- [ExecutionClient default](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/clients/execution.rs#L280-L285)
+- [spawn_limit / reduce_primary](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/trading/src/algorithm/mod.rs#L535-L758)
+- [IB list submission](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/core.rs#L601-L660)
+- [Strategy::close_position](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/trading/src/strategy/mod.rs#L1167-L1207)
+
+验收待办：真实 LiveNode 测两单共享 PositionId、正常及逆序成交、部分拒绝/未发/未知、活动订单竞争、外部冻结、撤单与跨日、重启后标准 reports；验证 list error 不否决已发单。不得把静态源码推演当作实际通过。没有编译或柜台测试，无代码变更。下一步 R0 研究原生 TraderSession 的最小接口及回报契约；同时保留上述集成验证矩阵，待实现后执行。默认平仓优先级、自动拆单生产授权、手续费政策仍未裁定。
