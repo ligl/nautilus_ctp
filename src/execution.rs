@@ -101,6 +101,7 @@ enum PrivateOrderOutcome {
     AwaitingIdentity,
     AwaitingTrades,
     AwaitingFees,
+    AwaitingCommand,
 }
 
 pub(crate) struct CtpExecutionClient {
@@ -341,12 +342,15 @@ impl CtpExecutionClient {
         use nautilus_model::events::OrderEventAny;
         ensure!(self.pending_order_application.is_none(), "CTP previous order application is uncertain");
         let health = self.ensure_private_batch(epoch, batch)?;
-        if batch.trade_only() {
+        if batch.awaiting_order() {
             // Trade-first is a normal callback order, not a transport
             // failure. Retain the facts until the order identity is proved.
             return Ok(OrderProjection::AwaitingIdentity);
         }
         let (received, row) = batch.order_trade_progression()?;
+        if !batch.commands_resolved(row)? {
+            return Ok(OrderProjection::AwaitingCommand);
+        }
         let projection = {
             let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
@@ -437,6 +441,7 @@ impl CtpExecutionClient {
             OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
             OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
             OrderProjection::AwaitingFees => return Ok(PrivateOrderOutcome::AwaitingFees),
+            OrderProjection::AwaitingCommand => return Ok(PrivateOrderOutcome::AwaitingCommand),
             OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
             OrderProjection::Event(event) => event,
         };
@@ -463,6 +468,7 @@ impl CtpExecutionClient {
             OrderProjection::AwaitingIdentity => return Ok(PrivateOrderOutcome::AwaitingIdentity),
             OrderProjection::AwaitingTrades => return Ok(PrivateOrderOutcome::AwaitingTrades),
             OrderProjection::AwaitingFees => return Ok(PrivateOrderOutcome::AwaitingFees),
+            OrderProjection::AwaitingCommand => return Ok(PrivateOrderOutcome::AwaitingCommand),
             OrderProjection::Unchanged => return Ok(PrivateOrderOutcome::Unchanged),
             OrderProjection::Event(event) => event,
         };

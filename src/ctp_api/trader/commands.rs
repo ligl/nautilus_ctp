@@ -293,23 +293,30 @@ impl CommandObservation {
     /// Do not infer identity from request ID alone or normalize mismatches.
     pub(super) fn verify_insert_reply(&self, request: &CThostFtdcInputOrderField,
         api_request_id: i32) -> Result<ReplyEvidence> {
+        self.verify_insert_echo(&InsertEcho::from(request), api_request_id)
+    }
+
+    fn verify_insert_echo(&self, expected: &InsertEcho, api_request_id: i32) -> Result<ReplyEvidence> {
         let evidence = self.verify_envelope(CommandSource::InsertResponse,
             CommandSource::InsertError, api_request_id)?;
         let Some(CommandPayload::Insert(echo)) = &self.payload else {
             anyhow::bail!("Missing CTP insert response identity");
         };
-        ensure!(*echo == InsertEcho::from(request), "CTP insert response payload conflicts with request");
+        ensure!(echo == expected, "CTP insert response payload conflicts with request");
         Ok(evidence)
     }
 
     pub(super) fn verify_cancel_reply(&self, request: &CThostFtdcInputOrderActionField,
         api_request_id: i32) -> Result<ReplyEvidence> {
+        self.verify_cancel_echo(&CancelEcho::from(request), api_request_id)
+    }
+
+    fn verify_cancel_echo(&self, expected: &CancelEcho, api_request_id: i32) -> Result<ReplyEvidence> {
         let evidence = self.verify_envelope(CommandSource::CancelResponse,
             CommandSource::CancelError, api_request_id)?;
         let Some(CommandPayload::Cancel(echo)) = &self.payload else {
             anyhow::bail!("Missing CTP cancel response identity");
         };
-        let expected = CancelEcho::from(request);
         ensure!(echo.broker == expected.broker && echo.investor == expected.investor
             && echo.user == expected.user && echo.invest_unit == expected.invest_unit
             && echo.instrument == expected.instrument && echo.exchange == expected.exchange
@@ -319,6 +326,83 @@ impl CommandObservation {
             && echo.volume_change == expected.volume_change,
             "CTP cancel response payload conflicts with request");
         Ok(evidence)
+    }
+}
+
+/// Same native session's original attempt. Only owned wire echoes cross
+/// the thread boundary; no native SDK handle or mutable order state.
+pub(super) struct CommandAttempt {
+    pub(super) id: i32,
+    pub(super) trading_day: String,
+    pub(super) local: LocalOrderIdentity,
+    pub(super) payload: CommandPayload,
+}
+
+impl CommandObservation {
+    pub(super) fn payload_id(&self) -> Option<i32> {
+        match self.payload.as_ref()? {
+            CommandPayload::Insert(row) => Some(row.request_id),
+            CommandPayload::Cancel(row) => Some(row.request_id),
+        }
+    }
+}
+
+impl CommandAttempt {
+    /// Confirm protocol attribution independently of the economic result.
+    pub(super) fn verify(&self, reply: &CommandObservation) -> Result<ReplyEvidence> {
+        match &self.payload {
+            CommandPayload::Insert(echo) => reply.verify_insert_echo(echo, self.id),
+            CommandPayload::Cancel(echo) => reply.verify_cancel_echo(echo, self.id),
+        }
+    }
+
+    /// A matched response may be retired only with an independently
+    /// confirmed native order outcome. It never creates that outcome.
+    pub(super) fn resolved_by(&self, observation: &super::InvestorRow<super::OrderSnapshot>,
+        evidence: ReplyEvidence,
+    ) -> Result<bool> {
+        let row = observation.order();
+        ensure!(self.local == row.local && self.trading_day == row.trading_day,
+            "CTP command attempt belongs to a different order");
+        let rejected = row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8
+            && row.system_id.is_empty() && row.traded == 0;
+        match &self.payload {
+            CommandPayload::Insert(echo) => {
+                observation.ensure_scope(&echo.broker, &echo.investor, &echo.account)?;
+                ensure!(echo.exchange == row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP order exchange"))?.as_str()
+                    && echo.instrument == row.instrument && echo.order_ref == row.local.order_ref
+                    && echo.quantity == row.quantity && echo.price == row.price
+                    && row.side.is_some_and(|side| match side {
+                        OrderSide::Buy => echo.direction as u8 == THOST_FTDC_D_Buy,
+                        OrderSide::Sell => echo.direction as u8 == THOST_FTDC_D_Sell,
+                    })
+                    && row.offset.is_some_and(|offset| match offset {
+                        Offset::Open => echo.offsets.first().copied() == Some(THOST_FTDC_OF_Open as i8),
+                        Offset::CloseToday => echo.offsets.first().copied() == Some(THOST_FTDC_OF_CloseToday as i8),
+                        Offset::CloseYesterday => echo.offsets.first().copied() == Some(THOST_FTDC_OF_CloseYesterday as i8),
+                        Offset::Close => false,
+                    }) && row.is_speculative_limit_day,
+                    "CTP command attempt economics conflict with native order");
+                Ok(match evidence {
+                    ReplyEvidence::ResponseOk => rejected || (!row.system_id.is_empty() && row.state.is_some()),
+                    ReplyEvidence::ReportedError(_) => rejected,
+                    ReplyEvidence::Incomplete => false,
+                })
+            }
+            CommandPayload::Cancel(echo) => {
+                // The original order carries the funds account; cancel
+                // payloads do not. Match exact raw venue identity.
+                ensure!(echo.broker == observation.broker_id && echo.investor == observation.investor_id
+                    && echo.invest_unit == observation.invest_unit_id
+                    && echo.exchange == row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP order exchange"))?.as_str()
+                    && echo.instrument == row.instrument && echo.local == row.local
+                    && !row.system_id.is_empty() && observation.raw_system_id() == Some(echo.system_id.as_str()),
+                    "CTP cancellation attempt conflicts with native order");
+                // Cancel errors, pending actions, or fill/cancel races are
+                // intentionally unresolved in this narrow profile.
+                Ok(evidence == ReplyEvidence::ResponseOk && row.state == Some(super::OrderState::Canceled))
+            }
+        }
     }
 }
 
@@ -582,6 +666,10 @@ impl super::TraderSession {
             "Fixture submit generation or evidence changed before send");
         let mut request = prepared.request;
         let before = InsertEcho::from(&request);
+        self.events.register_attempt(CommandAttempt {
+            id: prepared.id, trading_day: prepared.trading_day, local: prepared.local,
+            payload: CommandPayload::Insert(InsertEcho::from(&request)),
+        })?;
         let code = self.api.req_order_insert(&mut request, prepared.id);
         ensure!(InsertEcho::from(&request) == before, "Fixture mutated the original insert request");
         Ok(FixtureInsertReceipt { code, request, id: prepared.id })
@@ -607,6 +695,10 @@ impl super::TraderSession {
         let mut request = cancel_request(login, binding, &CancelTarget {
             instrument, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw),
         }, id, id)?;
+        self.events.register_attempt(CommandAttempt {
+            id, trading_day: row.trading_day.clone(), local: row.local.clone(),
+            payload: CommandPayload::Cancel(CancelEcho::from(&request)),
+        })?;
         let code = self.api.req_order_action(&mut request, id);
         Ok(FixtureCancelReceipt { code, request, id })
     }

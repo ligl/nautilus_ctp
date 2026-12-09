@@ -192,6 +192,7 @@ pub(super) enum OrderProjection {
     AwaitingIdentity,
     AwaitingTrades,
     AwaitingFees,
+    AwaitingCommand,
     Unchanged,
 }
 
@@ -1171,6 +1172,8 @@ mod tests {
                 let batch = session.fixture_private_batch(1, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
                 assert_eq!(status(), OrderStatus::Submitted);
+                assert!(batch.order_trade_progression().is_err());
+                assert!(session.retire_private_order(&batch).is_err());
             } else if scenario == "insert-rejected" {
                 let batch = session.fixture_private_batch(2, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
@@ -1183,6 +1186,9 @@ mod tests {
                 engine.process(&event);
                 assert_eq!(status(), OrderStatus::Rejected);
                 assert!(matches!(project()?, OrderProjection::Unchanged));
+                assert!(batch.commands_resolved(batch.order_trade_progression()?.1)?);
+                session.retire_private_order(&batch)?;
+                assert_eq!(session.private_batch()?.len(), 0);
             } else {
                 let batch = session.fixture_private_batch(2, timeout).await?;
                 assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
@@ -1201,6 +1207,10 @@ mod tests {
                 witness.ensure_published()?;
                 assert_eq!(status(), OrderStatus::Accepted);
                 assert!(matches!(project()?, OrderProjection::Unchanged));
+                assert!(batch.commands_resolved(batch.order_trade_progression()?.1)?);
+                session.retire_private_order(&batch)?;
+                assert_eq!(session.private_batch()?.len(), 0);
+                assert!(batch.ensure_current(&health).is_err());
                 if scenario != "insert-unknown-accepted" {
                     use nautilus_model::events::{OrderEventAny, OrderPendingCancel, OrderCancelRejected};
                     let venue = cache.borrow().order(&facts.client_order_id).unwrap().venue_order_id().unwrap();
@@ -1217,13 +1227,14 @@ mod tests {
                     assert_eq!(status(), OrderStatus::PendingCancel);
                     if scenario == "cancel-unknown" {
                         assert_eq!(cancel.code, -1);
-                        assert_eq!(session.private_batch()?.len(), 2);
+                        assert_eq!(session.private_batch()?.len(), 0);
                         assert_eq!(status(), OrderStatus::PendingCancel);
                     } else if scenario == "cancel-error" {
                         assert_eq!(cancel.code, 0);
-                        let after = session.fixture_private_batch(3, timeout).await?;
+                        let after = session.fixture_private_batch(1, timeout).await?;
                         after.ensure_current(&health)?;
-                        assert_eq!(cancel.reply(&after, 2)?, ReplyEvidence::ReportedError(32));
+                        assert_eq!(cancel.reply(&after, 0)?, ReplyEvidence::ReportedError(32));
+                        assert!(session.retire_private_order(&after).is_err());
                         assert_eq!(status(), OrderStatus::PendingCancel);
                         // This fixture guarantees one matched action and no
                         // competing fill or cancellation. Production must
@@ -1237,16 +1248,19 @@ mod tests {
                         assert_eq!(status(), OrderStatus::Accepted);
                     } else {
                         assert_eq!(cancel.code, 0);
-                        let after = session.fixture_private_batch(4, timeout).await?;
+                        let after = session.fixture_private_batch(2, timeout).await?;
                         assert!(batch.ensure_current(&health).is_err());
-                        assert_eq!(cancel.reply(&after, 2)?, ReplyEvidence::ResponseOk);
-                        let (received, row) = after.order_at(3).context("Missing native cancellation")?;
+                        assert_eq!(cancel.reply(&after, 0)?, ReplyEvidence::ResponseOk);
+                        let (received, row) = after.order_at(1).context("Missing native cancellation")?;
                         after.ensure_current(&health)?;
                         let project = || store.project_private_order(row, received, &health, &cache.borrow(), &[CtpExchange::Shfe]);
                         let OrderProjection::Event(event) = project()? else { anyhow::bail!("Missing cancellation event") };
                         engine.process(&event);
                         assert_eq!(status(), OrderStatus::Canceled);
                         assert!(matches!(project()?, OrderProjection::Unchanged));
+                        assert!(after.commands_resolved(after.order_trade_progression()?.1)?);
+                        session.retire_private_order(&after)?;
+                        assert_eq!(session.private_batch()?.len(), 0);
                     }
                 }
             }

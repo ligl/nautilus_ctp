@@ -355,6 +355,7 @@ pub(crate) struct PrivateBatch {
     resolved_revision: u64,
     revision: u64,
     events: Vec<Event>,
+    attempts: Vec<Arc<commands::CommandAttempt>>,
 }
 
 #[allow(dead_code)]
@@ -389,7 +390,7 @@ impl PrivateBatch {
         health.mark_private_update_for_test();
         Self { revision: health.private_revision(),
             resolved_revision: health.resolved_revision.load(Ordering::Acquire), health,
-            events: vec![Event::PrivateOrder(received, Arc::new(row))] }
+            events: vec![Event::PrivateOrder(received, Arc::new(row))], attempts: vec![] }
     }
 
     /// One order fact, possibly repeated with different receipt times.
@@ -414,10 +415,14 @@ impl PrivateBatch {
     /// order plus its trades. Commands still require an original request
     /// owner; unrelated trades, missing order rows and ambiguous scope fail.
     pub(crate) fn order_trade_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
-        if (0..self.len()).all(|index| self.trade_at(index).is_none()) {
+        if (0..self.len()).all(|index| self.trade_at(index).is_none() && self.command_at(index).is_none()) {
             return self.order_progression();
         }
         let latest = self.progression(true)?;
+        let has_trades = (0..self.len()).any(|index| self.trade_at(index).is_some());
+        if !has_trades {
+            return Ok(latest);
+        }
         let order = latest.1;
         let row = order.order();
         ensure!(!row.system_id.is_empty(), "CTP trade has no exchange-identified order");
@@ -445,7 +450,7 @@ impl PrivateBatch {
         let mut orders = (0..self.len()).filter_map(|index| self.order_at(index));
         let mut latest = orders.next().context("CTP private batch has no order observation")?;
         ensure!((0..self.len()).all(|index| self.order_at(index).is_some()
-            || (allow_trades && self.trade_at(index).is_some())),
+            || (allow_trades && (self.trade_at(index).is_some() || self.command_at(index).is_some()))),
             "CTP mixed private batch requires joint resolution");
         for next in orders {
             let previous = latest.1;
@@ -495,7 +500,7 @@ impl PrivateBatch {
             Event::PrivateOrder(received, Arc::new(row))
         }).collect();
         Self { revision: health.private_revision(),
-            resolved_revision: health.resolved_revision.load(Ordering::Acquire), health, events }
+            resolved_revision: health.resolved_revision.load(Ordering::Acquire), health, events, attempts: vec![] }
     }
 
     #[cfg(test)]
@@ -510,6 +515,35 @@ impl PrivateBatch {
         }
         batch.revision = health.private_revision();
         batch
+    }
+
+    fn command_at(&self, index: usize) -> Option<&commands::CommandObservation> {
+        match self.events.get(index)? {
+            Event::PrivateCommand(_, row) => Some(row.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn commands_resolved(&self, order: &InvestorRow<OrderSnapshot>) -> Result<bool> {
+        use std::collections::HashMap;
+        let mut replies = HashMap::new();
+        let mut resolved = true;
+        for index in 0..self.len() {
+            let Some(reply) = self.command_at(index) else { continue };
+            let id = reply.payload_id().context("CTP command reply lacks original request identity")?;
+            let attempt = self.attempts.iter().find(|attempt| attempt.id == id)
+                .context("CTP command reply has no original session attempt")?;
+            let evidence = attempt.verify(reply)?;
+            if let Some(previous) = replies.insert(id, evidence) {
+                ensure!(previous == evidence, "CTP conflicting command reply evidence");
+            }
+            resolved &= attempt.resolved_by(order, evidence)?;
+        }
+        Ok(resolved)
+    }
+
+    pub(crate) fn awaiting_order(&self) -> bool {
+        self.len() > 0 && (0..self.len()).all(|index| self.trade_at(index).is_some() || self.command_at(index).is_some())
     }
 
     pub(crate) fn trade_only(&self) -> bool {

@@ -537,3 +537,9 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 区分 snapshot completeness 与确切 retained observation/application receipt：新增 callback 使旧 snapshot 不可继续 projection/retire，但若原 event 的真实 publication、Core history 与 durable binding 已核对，且 generation/retired frontier 未变，应清除 pending_order_application fence，再拒绝旧 snapshot。断线、已退休、无应用见证仍不确认。Worker 单 waiter 支持 after_revision，只有真实新 callback 已保留且快照非空才交付，不轮询，不重复返回同一未决 batch；跨代由 host epoch 拒绝。新 Native fixture private-worker-fill 使用真实 TraderWorker 和 SDK 先发独立 trade、确认 trade-only 快照，再发 filled order，按新 revision 等待完整 batch，走同一 Core emitter/runner/持久绑定/position history 验证及 retire ack；原生实际一手、权威 fee 3.18、仅两个 Core 事件、真实策略 position、缓冲归零、账户不可交易。无报单发送。native-commands 每 ABI 十个子场景，命令数仍 29；另有 duplicate/missing fee/conflict 单元测试。当前 strict -Dwarnings 与全部新增候选尚未执行本地编译/运行。命令回报仍需原始 request owner，真实实时手续费来源、pending cancel/close 库存竞态、多订单联合、自动 LiveNode 集成尚未完成；真实 send gate 继续关闭。
 
 最终交叉复审：trade-only snapshot 在 host 明确返回 AwaitingIdentity（保留、不 dispatch）；等待新 revision 必须同时携带原 generation，拒绝跨代复用计数。允许此前实际 SimNow 已观察的 SHFE AllTraded + InsertSubmitted 作为单调序列终态例外，仍由权威成交总量/费用契约控制经济应用。跨 Core order 的 TradeID 冲突检查涵盖本批所有已验证 trade（包括已应用的重复），不只新成交。上述均未取得新增基线编译证据。
+
+### 15.45 同基线严格验收及命令联合消费（2026-12-09）
+
+用户报告 main@737399c 完整集中验收 target/validation/execution-account.LQjgPq，29/29 EXIT_0，含两 ABI 各十个 Native 子场景；首次 strict -Dwarnings/编译日志 warning gate 通过。没有独立读取证据目录，按用户报告记录，不作生产可用声明。
+
+命令回复联合消费候选：同代 TraderEvents 保存原始 owned request echo + day/local/request id，SDK 前登记（现仅 cfg(test) fixture 调用，生产门禁仍关闭）。PrivateBatch 只复制本次回复引用的同代 attempt Arc；验证 API envelope 与 payload 全字段，不以 request ID 独立认定；再与同一原生订单 identity、scope、经济字段/原始系统号及实际终态核对。成功 insert 回复仅在已知订单身份或明确拒单证据下可解决，成功 cancel 回复须有 Canceled row；错误 insert 仅明确原生拒单可解决；cancel error、不完整/缺失/冲突回复不作为终态或 ack。仅在全部 Core 投影解决后允许精确退休原始命令/订单/成交序列，并清除已验证 attempt；迟到孤立命令仍保留，不能据此重发。现有真实 SDK fixture 成功/明确拒单场景追加命令关联及缓冲退休断言，取消未知/错误保持未决。此为受控候选，尚未执行本地测试。真实自动发送、迟到命令的恢复及完整取消竞态仍未闭合。

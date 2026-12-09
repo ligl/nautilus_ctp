@@ -18,11 +18,23 @@ pub(super) struct TraderEvents {
     stream: CallbackStream<Event>,
     validity: Arc<NativeSessionValidity>,
     private: Vec<Event>,
+    attempts: std::collections::HashMap<i32, Arc<super::commands::CommandAttempt>>,
 }
 
 impl TraderEvents {
     pub(super) fn new(stream: CallbackStream<Event>, validity: Arc<NativeSessionValidity>) -> Self {
-        Self { stream, validity, private: Vec::new() }
+        Self { stream, validity, private: Vec::new(), attempts: std::collections::HashMap::new() }
+    }
+
+    /// Register before the SDK call (including reentrant callbacks).
+    /// Only fixture sends are currently admitted.
+    #[cfg(test)]
+    pub(super) fn register_attempt(&mut self, attempt: super::commands::CommandAttempt) -> Result<()> {
+        ensure!(attempt.id > 0 && !self.attempts.contains_key(&attempt.id)
+            && self.attempts.len() < MAX_PRIVATE_OBSERVATIONS,
+            "CTP command attempt identity or capacity conflict");
+        self.attempts.insert(attempt.id, Arc::new(attempt));
+        Ok(())
     }
 
     fn ensure_session_valid(&self) -> Result<()> {
@@ -53,7 +65,19 @@ impl TraderEvents {
             Event::PrivateCommand(received, row) => Event::PrivateCommand(*received, Arc::clone(row)),
             _ => unreachable!("TraderEvents retains only private facts"),
         }).collect();
-        let batch = PrivateBatch { health: health.clone(), resolved_revision, revision, events };
+        // Only copy the attempts referenced by this exact snapshot.
+        let mut attempts = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for event in &self.private {
+            if let Event::PrivateCommand(_, row) = event
+                && let Some(id) = row.payload_id()
+                && seen.insert(id)
+                && let Some(attempt) = self.attempts.get(&id)
+            {
+                attempts.push(Arc::clone(attempt));
+            }
+        }
+        let batch = PrivateBatch { health: health.clone(), resolved_revision, revision, events, attempts };
         batch.ensure_current(&health)?;
         Ok(batch)
     }
@@ -63,13 +87,19 @@ impl TraderEvents {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP private acknowledgement belongs to another consumer");
         batch.ensure_current(health)?;
-        batch.order_trade_progression()?;
+        let (_, order) = batch.order_trade_progression()?;
+        ensure!(batch.commands_resolved(order)?, "CTP command reply remains unresolved");
+        ensure!(batch.attempts.iter().all(|attempt| self.attempts.get(&attempt.id)
+            .is_some_and(|owned| Arc::ptr_eq(owned, attempt))),
+            "CTP command attempt ownership changed");
         ensure!(self.private.len() == batch.events.len()
             && self.private.iter().zip(&batch.events).all(|(retained, observed)| {
                 match (retained, observed) {
                     (Event::PrivateOrder(retained_at, retained), Event::PrivateOrder(observed_at, observed)) =>
                         retained_at == observed_at && Arc::ptr_eq(retained, observed),
                     (Event::PrivateTrade(retained_at, retained), Event::PrivateTrade(observed_at, observed)) =>
+                        retained_at == observed_at && Arc::ptr_eq(retained, observed),
+                    (Event::PrivateCommand(retained_at, retained), Event::PrivateCommand(observed_at, observed)) =>
                         retained_at == observed_at && Arc::ptr_eq(retained, observed),
                     _ => false,
                 }
@@ -81,6 +111,9 @@ impl TraderEvents {
             batch.resolved_revision, batch.revision, Ordering::AcqRel, Ordering::Acquire,
         ).is_ok(), "CTP private acknowledgement frontier changed");
         self.private.clear();
+        for attempt in &batch.attempts {
+            self.attempts.remove(&attempt.id);
+        }
         Ok(())
     }
 
