@@ -598,11 +598,10 @@ impl IntentStore {
         if fills.is_empty() || order.status() == OrderStatus::Submitted {
             return Ok(order_projection);
         }
-        if order.status() == OrderStatus::PendingCancel {
-            // Until cancel/fill arbitration is validated, keep both facts.
-            return Ok(OrderProjection::AwaitingTrades);
-        }
-        ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+        // The pinned Nautilus FSM preserves PendingCancel across partial
+        // fills and makes a full fill terminal, clearing pending commands.
+        // An authoritative trade is independent of cancellation success.
+        ensure!(matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::PendingCancel)
             && order.venue_order_id() == Some(report.venue_order_id),
             "CTP private fill conflicts with Core lifecycle");
         fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
@@ -2400,18 +2399,23 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::exact_fee(true, false)]
-    #[case::missing_fee(false, false)]
-    #[case::conflicting_duplicate(true, true)]
+    #[case::exact_fee(true, false, false, false)]
+    #[case::missing_fee(false, false, false, false)]
+    #[case::conflicting_duplicate(true, true, false, false)]
+    #[case::full_fill_overtakes_cancel(true, false, true, false)]
+    #[case::partial_fill_before_cancel(true, false, true, true)]
     #[tokio::test]
     async fn mixed_private_open_fill_uses_actual_core_order_and_position(
         #[case] has_fee: bool, #[case] conflict: bool,
+        #[case] pending_cancel: bool, #[case] partial_cancel: bool,
     ) -> Result<()> {
         use std::{cell::RefCell, rc::Rc, time::Duration, sync::atomic::Ordering};
         use nautilus_common::{cache::CacheView, clients::ExecutionClient, clock::{Clock, VirtualClock}};
         use nautilus_execution::engine::{ExecutionEngine, stubs::StubExecutionClient};
         use nautilus_live::runner::AsyncRunner;
-        use nautilus_model::{enums::{OmsType, OrderStatus}, identifiers::Venue, orders::Order};
+        use nautilus_model::{enums::{OmsType, OrderStatus},
+            events::{OrderEventAny, OrderPendingCancel, OrderSubmitted},
+            identifiers::Venue, orders::{Order, OrderAny}, types::Quantity};
         use rust_decimal::Decimal;
         use crate::{common::enums::CtpExchange,
             config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig,
@@ -2421,7 +2425,9 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let directory = parent.path().join("account");
         let mut store = IntentStore::initialize(&directory, scope())?;
-        store.prepare(intent(), &facts())?;
+        let mut cmd = command();
+        if partial_cancel { cmd.order_init.quantity = Quantity::from(2_u64); }
+        store.prepare(intent(), &prepare(&cmd)?)?;
         drop(store);
         let fee = CtpSettledTradeFee {
             instrument_id: facts().instrument_id, trading_day: "20261201".into(),
@@ -2441,7 +2447,14 @@ mod tests {
             settled_trade_fees: if has_fee { vec![fee] } else { vec![] }, settled_execution_history: None,
             intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory }),
         };
-        let cache = Rc::new(RefCell::new(core_cache(scope().client_id, scope().account_id, true)));
+        let mut initial = core_cache(scope().client_id, scope().account_id, false);
+        let submitted_event = OrderSubmitted::new(cmd.trader_id, cmd.strategy_id, cmd.instrument_id,
+            cmd.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+        let original = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init),
+            OrderEventAny::Submitted(submitted_event)])?;
+        initial.add_order(original, None, Some(scope().client_id), false)?;
+        initial.build_index();
+        let cache = Rc::new(RefCell::new(initial));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let _portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
@@ -2460,10 +2473,12 @@ mod tests {
         client.generation.store(1, Ordering::Release);
         let now: UnixNanos = 1_800_000_000_000_000_000_u64.into();
         let mut native = coverage("123").orders.remove(0);
-        native.state = Some(OrderState::Filled);
-        native.order_status = b'0' as i8;
+        native.state = Some(if partial_cancel { OrderState::Canceled } else { OrderState::Filled });
+        native.order_status = if partial_cancel { b'5' as i8 } else { b'0' as i8 };
+        native.quantity = if partial_cancel { 2 } else { 1 };
         native.traded = 1;
-        native.remaining = 0;
+        native.remaining = if partial_cancel { 1 } else { 0 };
+        if partial_cancel { native.cancel_time = "09:01:00".into(); }
         let order = InvestorRow::order_for_test(native, "0000", "investor", "funds", "   123");
         let trade = |price| InvestorRow::trade_for_test(TradeSnapshot {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "123".into(),
@@ -2486,7 +2501,12 @@ mod tests {
             assert_eq!(status(), OrderStatus::Submitted);
             assert!(matches!(channels.exec_evt_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
         } else {
-            for expected in [OrderStatus::Accepted, OrderStatus::Filled] {
+            let expected_states = if partial_cancel {
+                vec![OrderStatus::Accepted, OrderStatus::PendingCancel, OrderStatus::Canceled]
+            } else {
+                vec![OrderStatus::Accepted, OrderStatus::Filled]
+            };
+            for expected in expected_states {
                 let (result, processed) = tokio::join!(client.enqueue_private_order_batch(1, &batch), async {
                     let event = tokio::time::timeout(Duration::from_secs(2), channels.exec_evt_rx.recv())
                         .await?.context("Missing queued private event")?;
@@ -2496,6 +2516,14 @@ mod tests {
                 processed?;
                 assert_eq!(result?, PrivateOrderOutcome::Applied);
                 assert_eq!(status(), expected);
+                if pending_cancel && expected == OrderStatus::Accepted {
+                    let venue = cache.borrow().order(&intent().client_order_id).unwrap().venue_order_id().unwrap();
+                    engine.borrow_mut().process(&OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                        facts().trader_id, facts().strategy_id, facts().instrument_id, intent().client_order_id,
+                        Some(scope().account_id), UUID4::new(), now, now, false, Some(venue),
+                    )));
+                    assert_eq!(status(), OrderStatus::PendingCancel);
+                }
             }
             assert_eq!(client.enqueue_private_order_batch(1, &batch).await?, PrivateOrderOutcome::Unchanged);
             let cache = cache.borrow();

@@ -398,9 +398,16 @@ impl CommandAttempt {
                     && echo.instrument == row.instrument && echo.local == row.local
                     && !row.system_id.is_empty() && observation.raw_system_id() == Some(echo.system_id.as_str()),
                     "CTP cancellation attempt conflicts with native order");
-                // Cancel errors, pending actions, or fill/cancel races are
-                // intentionally unresolved in this narrow profile.
-                Ok(evidence == ReplyEvidence::ResponseOk && row.state == Some(super::OrderState::Canceled))
+                // A fully filled order cannot be canceled. Its terminal
+                // economics (checked by the host before acknowledgement)
+                // resolve a matched cancellation attempt even if the action
+                // returned an error. No synthetic CancelRejected follows a
+                // Filled terminal. A cancel error plus Canceled is ambiguous.
+                Ok(match evidence {
+                    ReplyEvidence::ResponseOk => matches!(row.state, Some(super::OrderState::Canceled | super::OrderState::Filled)),
+                    ReplyEvidence::ReportedError(_) => row.state == Some(super::OrderState::Filled),
+                    ReplyEvidence::Incomplete => false,
+                })
             }
         }
     }

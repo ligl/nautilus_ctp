@@ -348,9 +348,10 @@ impl CtpExecutionClient {
             return Ok(OrderProjection::AwaitingIdentity);
         }
         let (received, row) = batch.order_trade_progression()?;
-        if !batch.commands_resolved(row)? {
-            return Ok(OrderProjection::AwaitingCommand);
-        }
+        // Protocol evidence and economic truth have distinct lifetimes.
+        // An exact but still unresolved cancel reply cannot hide an
+        // authoritative fill. Unattributed/conflicting replies still fail.
+        let commands_resolved = batch.commands_resolved(row)?;
         let projection = {
             let owner = self.intent_owner.as_mut().context("Missing CTP intent owner")?;
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
@@ -377,6 +378,9 @@ impl CtpExecutionClient {
             projection
         };
         self.ensure_private_batch(epoch, batch)?;
+        if !commands_resolved && matches!(&projection, OrderProjection::Unchanged) {
+            return Ok(OrderProjection::AwaitingCommand);
+        }
         Ok(projection)
     }
 
