@@ -521,3 +521,5 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 复审发现已通过孤立订单用例不足以覆盖 first terminal row：原 consume_isolated_private_order 对第一条 Canceled/Filled 且 Core Submitted 的观察产生 Accepted 后立即 ack，可能丢掉取消/待成交事实。修正为同一 observation 在每次真实 Core application 后重新 projection，至 Unchanged 才允许 retire；AwaitingIdentity/AwaitingTrades 返回且保留观察。限制三次投影（支持 Accepted、Canceled/Rejected、最终 Unchanged），超过显式失败。不从累计成交生成 fill。新增实际 Worker first-canceled 场景（无先前 acceptance），验证同一 native row 导致 Core 两个事件 Accepted/Canceled 后才 ack，native-commands 每 ABI 九个子场景，命令数仍 29。
 
 扩展同一事实的成批重复处理：InvestorRow/OrderSnapshot 全部已保留投影字段精确相等（包含 scope 与 raw system ID），使用首条 receipt；retire 核对同代快照和所有原始 Arc/receipt，不按经济键静默去重或丢弃不同 row。不同订单/不同状态/不同成交量/command/trade 等混合组仍需联合解析，明确保留。单元测试覆盖双重复、数量冲突，已保留旧 mixed/stale/异代约束。ack 等待加 deadline，timeout 不推导未应用或重发。未改变 production send gate、Core、Data、依赖。当前新增候选尚未本地执行，完整混合消费与自动 host integration 仍未闭合。
+
+集中脚本新增 -Dwarnings（保留调用者 CARGO_ENCODED_RUSTFLAGS/RUSTFLAGS），Cargo 关闭彩色输出，unit/build/native-commands 日志额外扫描 Cargo/build-script/C++ warning 格式，实际 command rc 原样保留；warning-only 状态 WARNINGS 令验收失败，不将 runtime WARN 当编译警告。首次严格 flags 可能重新编译依赖。未实际运行脚本及 Rust 构建。

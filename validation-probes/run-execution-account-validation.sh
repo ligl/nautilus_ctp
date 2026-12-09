@@ -16,19 +16,49 @@ out="$(mktemp -d "$root/target/validation/execution-account.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 export NAUTILUS_LOG="stdout=Info;is_colored=false"
+# Treat rustc warnings as errors without discarding caller flags.
+# Cargo gives encoded flags precedence over RUSTFLAGS.
+export CARGO_TERM_COLOR=never
+if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+    if [[ -n "$CARGO_ENCODED_RUSTFLAGS" ]]; then
+        export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS"$'\x1f'"-Dwarnings"
+    else
+        export CARGO_ENCODED_RUSTFLAGS="-Dwarnings"
+    fi
+else
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Dwarnings"
+fi
 printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$head" "$ctp" "$openctp" > "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
+printf 'RUST_WARNING_POLICY=-Dwarnings\n' >> "$out/environment.txt"
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
 failed=0
 run() {
-    local name="$1" rc
+    local name="$1" rc state
     shift
     "$@" > "$out/$name.log" 2>&1
     rc=$?
-    printf '%s\tEXIT_%s\t%s\n' "$name" "$rc" "$rc" >> "$out/status.tsv"
-    printf '%s exit=%s\n' "$name" "$rc"
+    state="EXIT_$rc"
+    case "$name" in
+        *-unit|*-build|*-native-commands)
+            # Catch Cargo/build-script/C++ diagnostics outside rustc lint
+            # control. Keep actual command exit unchanged in status.tsv.
+            if grep -E '^warning(:|\[)|: warning:' "$out/$name.log" > "$out/$name.warnings"; then
+                if (( rc == 0 )); then state="WARNINGS"; fi
+                failed=1
+            elif [[ $? != 1 ]]; then
+                state="WARNING_CHECK_FAILED"
+                failed=1
+            else
+                rm -f "$out/$name.warnings"
+            fi
+            ;;
+    esac
+    printf '%s\t%s\t%s\n' "$name" "$state" "$rc" >> "$out/status.tsv"
+    printf '%s exit=%s status=%s\n' "$name" "$rc" "$state"
     if (( rc != 0 )); then failed=1; fi
-    return "$rc"
+    # Distinguish validation failure from actual command exit code.
+    [[ "$state" == EXIT_0 ]]
 }
 run verifier python3 validation-probes/test-md-failover-evidence.py
 for family in ctp openctp; do
