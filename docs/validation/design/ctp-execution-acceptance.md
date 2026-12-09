@@ -687,3 +687,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.24 累计集中回归通过（2026-12-09）
 
 用户报告 git pull 023c303→10a8e0c 后执行双 ABI run-execution-account-validation.sh，target/validation/execution-account.aFLRw5 全部29/29 EXIT_0；无 WARNINGS、DEFERRED、非零项。按脚本契约覆盖双侧严格编译、Native Commands（每 ABI 16 子场景）、Trader 各11集成命令及 verifier。确认 §16.10–16.23 累计候选在锁定环境的现有测试通过，包括连续 cut/Host→Worker、双次平今、两策略跨日显式与 normalized terminal 平昨、缺费经济校验及 None 首发/重复迟到费拒绝的 Core 对照。登记 10a8e0c 为新最近集中通过代码基线；证据依据用户提供终端输出，未独立检查完整日志及 SHA256SUMS。当前 pin 的受控未知费用首发可正确改变真实开/平仓数量，但已应用原 TradeID 的迟到权威费不能通过重报修正原成交。仍未验证实际柜台实时逐笔费用或生产事件消费。§16.22 开放事项保持原范围，不将受控候选通过等同 Batch 3 或生产放行。后续先推进可独立证明的权威历史归档与归属；手续费涉及消费者/风险语义取舍时保留明确决策边界，不擅自改变默认 strict gate。
+
+### 16.25 权威历史显式导入及按原生业务日加载候选（2026-12-09）
+
+交易日内 terminal 全量查询及 Core apply 不等于柜台日终最终性；不自动生成“权威结算”标记。增加显式 offline import_settled_execution_history：外部已确认的完整日终证据为输入，要求 account/client/namespace 原有 owner lock、所有 retained durable identities 的精确 venue binding、原 terminal Core 订单、全部真实 fills 与方向仓位一致；不允许导入覆盖新交易日意图或 purged Core。复用原私有目录的 create_new/fsync/hard_link/dir sync 协议，独立 HISTORY_VERSION=1，不改 identity schema，history.YYYYMMDD.json 按适用交易日唯一不可覆写；相同内容重放幂等，冲突、错误作用域、不完整/有 lookback/option delivery、残留 history.pending 失败闭合。实际恢复按 native login day 加载当前报告，静态配置兼容但与同日持久报告冲突则拒绝；不猜日历、不创建新交易账本、不修改已应用 Core。旧归档 read 补 report map key、signed qty、position time/scope。当前未编译、未提供自动柜台结算最终性 oracle；下一步以真实 Core 双策略对照生成待确认候选、持久化及重开验证。

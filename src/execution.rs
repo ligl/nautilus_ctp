@@ -72,7 +72,38 @@ fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_i
     })
 }
 
+#[cfg(unix)]
+fn select_settled_history<'a>(
+    stored: Option<&'a crate::config::CtpSettledExecutionHistory>,
+    configured: Option<&'a crate::config::CtpSettledExecutionHistory>,
+) -> Result<Option<&'a crate::config::CtpSettledExecutionHistory>> {
+    if let (Some(stored), Some(configured)) = (stored, configured) {
+        ensure!(stored.for_trading_day == configured.for_trading_day && stored.report == configured.report,
+            "CTP configured and committed settled histories conflict");
+    }
+    Ok(stored.or(configured))
+}
+
 impl CtpExecutionClientConfig {
+    /// Import an externally verified, complete day-final broker history
+    /// against retained Core state before starting the next session.
+    /// This is not a settlement query/confirmation or permission to trade.
+    pub fn import_settled_execution_history(&self, trader_id: TraderId, client_id: ClientId,
+        cache: &nautilus_common::cache::Cache, history: &crate::config::CtpSettledExecutionHistory,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let scope = intent_scope(self, trader_id, client_id)?;
+            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
+            IntentStore::open(directory, scope)?.import_settled_history(cache, history, &self.exchanges)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (trader_id, client_id, cache, history);
+            bail!("CTP settled history import is supported only on Unix")
+        }
+    }
+
     /// Explicit offline initialization, never invoked implicitly by connect.
     /// The operator must establish deployment/account identity before calling.
     pub fn initialize_intent_store(&self, trader_id: TraderId, client_id: ClientId) -> Result<()> {
@@ -361,8 +392,10 @@ impl CtpExecutionClient {
         ensure!(self.generation.load(Ordering::Acquire) == epoch && self.is_connected(), "CTP refresh generation changed");
         let cache = self.cache.try_borrow().context("CTP Core cache unavailable")?;
         let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+        let stored = owner.load_settled_history(&coverage.login_trading_day)?;
+        let history = select_settled_history(stored.as_ref(), self.config.settled_execution_history.as_ref())?;
         let proof = reconciliation::virtual_recovery::build_with_history(coverage, &cache, self.client_id, self.config.account_id,
-            &self.config.settled_trade_fees, owner, &self.config.exchanges, self.config.settled_execution_history.as_ref())?;
+            &self.config.settled_trade_fees, owner, &self.config.exchanges, history)?;
         proof.verify_applied(&cache)?;
         *self.pending_recovery.get_mut() = Some((epoch, proof));
         Ok(())
@@ -958,10 +991,11 @@ impl ExecutionClient for CtpExecutionClient {
         #[cfg(unix)]
         if self.needs_identity_recovery() {
             let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            let stored = owner.load_settled_history(&coverage.login_trading_day)?;
+            let history = select_settled_history(stored.as_ref(), self.config.settled_execution_history.as_ref())?;
             let proof = reconciliation::virtual_recovery::build_with_history(
                 coverage, &cache, self.client_id, self.account_id(),
-                &self.config.settled_trade_fees, owner, &self.config.exchanges,
-                self.config.settled_execution_history.as_ref(),
+                &self.config.settled_trade_fees, owner, &self.config.exchanges, history,
             )?;
             ensure!(self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
                 "CTP Trader session or evidence changed before identity reconciliation");

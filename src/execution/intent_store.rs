@@ -28,6 +28,8 @@ const SCOPE: &str = "scope.json";
 const LOCK: &str = "owner.lock";
 const PENDING: &str = "intent.pending";
 const BINDING_PENDING: &str = "binding.pending";
+const HISTORY_PENDING: &str = "history.pending";
+const HISTORY_VERSION: u32 = 1;
 
 /// Namespace is explicitly assigned by deployment; an endpoint or SDK family
 /// alone cannot establish whether two connections refer to the same account.
@@ -115,6 +117,22 @@ struct BindingRecord {
     intent: NativeOrderIdentity,
     instrument_id: InstrumentId,
     system_id: String,
+}
+
+/// Explicitly imported settled report, not a second runtime inventory.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRecord {
+    version: u32,
+    scope: AccountScope,
+    for_trading_day: String,
+    report: nautilus_model::reports::ExecutionMassStatus,
+}
+
+fn history_filename(day: &str) -> Result<String> {
+    ensure!(day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit())
+        && Date::strptime("%Y%m%d", day).is_ok(), "Invalid CTP settled history trading day");
+    Ok(format!("history.{day}.json"))
 }
 
 impl BindingRecord {
@@ -274,6 +292,7 @@ impl IntentStore {
             "CTP intent store schema or account scope mismatch");
         ensure!(!exists(&directory.join(PENDING))?, "Interrupted CTP intent write requires recovery");
         ensure!(!exists(&directory.join(BINDING_PENDING))?, "Interrupted CTP identity binding requires recovery");
+        ensure!(!exists(&directory.join(HISTORY_PENDING))?, "Interrupted CTP settled history write requires recovery");
         let mut store = Self::empty(directory, scope, lock);
         let mut binding_paths = Vec::new();
         for entry in fs::read_dir(directory)? {
@@ -297,6 +316,10 @@ impl IntentStore {
                 store.identities.insert(record.intent.client_order_id, record.intent);
             } else if filename.starts_with("binding.") && filename.ends_with(".json") {
                 binding_paths.push(path);
+            } else if let Some(day) = filename.strip_prefix("history.").and_then(|name| name.strip_suffix(".json")) {
+                // Validate naming and private-file requirements at open.
+                // Read only the exact day requested by the native login.
+                ensure!(history_filename(day)? == filename, "Invalid CTP settled history filename");
             } else {
                 anyhow::bail!("Unexpected CTP identity store entry");
             }
@@ -666,7 +689,6 @@ impl IntentStore {
         ensure!(!self.poisoned && self.scope.client_id == client && self.scope.account_id == account,
             "CTP identity recovery scope or owner mismatch");
         coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id, &self.scope.funds_account_id)?;
-        use nautilus_model::{enums::{OrderStatus, OrderType, TimeInForce}, orders::Order};
         let day = Date::strptime("%Y%m%d", &coverage.login_trading_day)?;
         let historical_orders = history.map(|report| {
             ensure!(report.client_id == client && report.account_id == account
@@ -683,30 +705,116 @@ impl IntentStore {
                     .context("CTP recorded submission has no current verified venue identity")?.venue_id()?
             } else {
                 ensure!(identity_day < day, "CTP recorded submission is from a future trading day");
-                let binding = self.bindings.get(&id).context("CTP prior-day intent lacks durable venue binding")?;
-                let venue = binding.venue_id()?;
-                let historical = historical_orders.as_ref().and_then(|rows| rows.get(&venue))
-                    .context("CTP prior-day intent lacks complete settled order history")?;
-                let facts = SubmitIntent::from_recovered_order(cache, id, self.scope.trader_id, client, account, exchanges)?;
-                let order = cache.order(&id).context("Missing prior-day CTP Core order")?;
-                ensure!(binding.intent == *identity && binding.instrument_id == facts.instrument_id
-                    && self.venue_keys.get(&venue) == Some(&id)
-                    && historical.venue_order_id == venue && historical.account_id == account
-                    && historical.client_order_id.is_none_or(|owner| owner == id)
-                    && historical.instrument_id == facts.instrument_id && historical.order_side == Some(facts.side)
-                    && historical.order_type == OrderType::Limit && historical.time_in_force == TimeInForce::Day
-                    && historical.reduce_only == (facts.offset != crate::ctp_api::Offset::Open)
-                    && historical.quantity == order.quantity() && historical.price == Some(facts.limit_price)
-                    && matches!(historical.order_status, OrderStatus::Filled | OrderStatus::Canceled)
-                    && order.status() == historical.order_status && order.filled_qty() == historical.filled_qty
-                    && order.venue_order_id() == Some(venue),
-                    "CTP prior-day terminal identity or Core order conflicts with settled history");
-                venue
+                let rows = historical_orders.as_ref().context("CTP prior-day intent lacks complete settled order history")?;
+                self.verify_prior_order(cache, identity, exchanges, |venue| rows.get(venue))?
             };
             ensure!(matches.insert(venue, id).is_none(), "CTP duplicate recovered venue identity");
         }
         coverage.ensure_current()?;
         Ok(matches)
+    }
+
+    fn verify_prior_order<'a>(&self, cache: &Cache, identity: &NativeOrderIdentity,
+        exchanges: &[crate::common::enums::CtpExchange],
+        find: impl FnOnce(&VenueOrderId) -> Option<&'a nautilus_model::reports::OrderStatusReport>,
+    ) -> Result<VenueOrderId> {
+        use nautilus_model::{enums::{OrderStatus, OrderType, TimeInForce}, orders::Order};
+        let id = identity.client_order_id;
+        let client = self.scope.client_id;
+        let account = self.scope.account_id;
+        let binding = self.bindings.get(&id).context("CTP prior-day intent lacks durable venue binding")?;
+        let venue = binding.venue_id()?;
+        let historical = find(&venue)
+            .context("CTP prior-day intent lacks complete settled order history")?;
+        let facts = SubmitIntent::from_recovered_order(cache, id, self.scope.trader_id, client, account, exchanges)?;
+        let order = cache.order(&id).context("Missing prior-day CTP Core order")?;
+        ensure!(binding.intent == *identity && binding.instrument_id == facts.instrument_id
+            && self.venue_keys.get(&venue) == Some(&id)
+            && historical.venue_order_id == venue && historical.account_id == account
+            && historical.client_order_id.is_none_or(|owner| owner == id)
+            && historical.instrument_id == facts.instrument_id && historical.order_side == Some(facts.side)
+            && historical.order_type == OrderType::Limit && historical.time_in_force == TimeInForce::Day
+            && historical.reduce_only == (facts.offset != crate::ctp_api::Offset::Open)
+            && historical.quantity == order.quantity() && historical.price == Some(facts.limit_price)
+            && matches!(historical.order_status, OrderStatus::Filled | OrderStatus::Canceled)
+            && order.status() == historical.order_status && order.filled_qty() == historical.filled_qty
+            && order.venue_order_id() == Some(venue),
+            "CTP prior-day terminal identity or Core order conflicts with settled history");
+        Ok(venue)
+    }
+
+    /// At explicit import the Core must still contain the complete terminal
+    /// state represented by the archive. No newer intent may be ignored.
+    pub(super) fn verify_archive_identities(&self, cache: &Cache,
+        history: &crate::config::CtpSettledExecutionHistory,
+        exchanges: &[crate::common::enums::CtpExchange],
+    ) -> Result<()> {
+        self.ensure_healthy()?;
+        let _ = history_filename(&history.for_trading_day)?;
+        let day = Date::strptime("%Y%m%d", &history.for_trading_day)?;
+        let report = &history.report;
+        ensure!(report.client_id == self.scope.client_id && report.account_id == self.scope.account_id
+            && report.venue == nautilus_model::identifiers::Venue::from("CTP"),
+            "CTP settled archive scope mismatch");
+        let orders = report.order_reports();
+        ensure!(orders.len() == self.identities.len(), "CTP settled archive identity set incomplete");
+        for identity in self.identities.values() {
+            ensure!(Date::strptime("%Y%m%d", &identity.trading_day)? < day,
+                "CTP settled archive overlaps a newer or unresolved trading day");
+            let venue = self.verify_prior_order(cache, identity, exchanges, |venue| orders.get(venue))?;
+            ensure!(orders[&venue].client_order_id == Some(identity.client_order_id),
+                "CTP settled archive must contain exact Core owner");
+        }
+        for (venue, fills) in report.fill_reports() {
+            let owner = orders.get(&venue).context("CTP settled fill lacks order")?.client_order_id;
+            ensure!(owner.is_some() && fills.iter().all(|fill| fill.client_order_id == owner),
+                "CTP settled archive fill ownership mismatch");
+        }
+        Ok(())
+    }
+
+    /// Explicitly supplied settled evidence. The caller is responsible for
+    /// proving day-finality from the broker; a terminal query cut alone
+    /// cannot prove that. The existing account lock protects this import.
+    pub(super) fn import_settled_history(&mut self, cache: &Cache,
+        history: &crate::config::CtpSettledExecutionHistory,
+        exchanges: &[crate::common::enums::CtpExchange],
+    ) -> Result<()> {
+        super::reconciliation::virtual_recovery::verify_archive(cache, self, history, exchanges)?;
+        let filename = history_filename(&history.for_trading_day)?;
+        if let Some(previous) = self.load_settled_history(&history.for_trading_day)? {
+            ensure!(previous.report == history.report, "CTP immutable settled archive differs");
+            return Ok(());
+        }
+        let pending = self.directory.join(HISTORY_PENDING);
+        let committed = self.directory.join(filename);
+        self.poisoned = true;
+        sync_document(&pending, &HistoryRecord {
+            version: HISTORY_VERSION, scope: self.scope.clone(),
+            for_trading_day: history.for_trading_day.clone(), report: history.report.clone(),
+        })?;
+        fs::hard_link(&pending, &committed)?;
+        fs::remove_file(&pending)?;
+        File::open(&self.directory)?.sync_all()?;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    pub(super) fn load_settled_history(&self, day: &str) -> Result<Option<crate::config::CtpSettledExecutionHistory>> {
+        self.ensure_healthy()?;
+        let path = self.directory.join(history_filename(day)?);
+        if !exists(&path)? { return Ok(None); }
+        private_file(&path)?;
+        let record: HistoryRecord = serde_json::from_slice(&fs::read(&path)?)
+            .context("Invalid CTP committed settled archive")?;
+        ensure!(record.version == HISTORY_VERSION && record.scope == self.scope
+            && record.for_trading_day == day
+            && record.report.account_id == self.scope.account_id && record.report.client_id == self.scope.client_id
+            && record.report.venue == nautilus_model::identifiers::Venue::from("CTP"),
+            "CTP settled archive schema, scope or day mismatch");
+        Ok(Some(crate::config::CtpSettledExecutionHistory {
+            for_trading_day: record.for_trading_day, report: record.report,
+        }))
     }
 
     /// Optional durable binding candidate; the report path itself requires

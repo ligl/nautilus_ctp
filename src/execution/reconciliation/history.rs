@@ -43,8 +43,9 @@ pub(super) fn read(
         "Settled history is outside the configured CTP account"
     );
     ensure!(
-        report.reports_complete(),
-        "CTP settled history is incomplete"
+        report.reports_complete() && report.lookback_start().is_none()
+            && report.option_deliveries().is_empty(),
+        "CTP settled history is incomplete or contains unsupported deliveries"
     );
     ensure!(
         day == history.for_trading_day,
@@ -133,7 +134,8 @@ pub(super) fn read(
             .context("Invalid historical CTP order identity")?;
         valid_native_id(native, "OrderSysID")?;
         ensure!(
-            order.account_id == account
+            order.venue_order_id == *id
+                && order.account_id == account
                 && order.instrument_id.venue == Venue::from(CtpExchange::Shfe)
                 && symbol == order.instrument_id.to_string()
                 && trading_date(date)? < day
@@ -154,8 +156,13 @@ pub(super) fn read(
     let mut reconstructed = journal.finish()?;
     reconstructed.retain(|_, quantity| *quantity > 0);
     let mut carried = Inventory::new();
-    for row in report.position_reports().into_values().flatten() {
+    for (instrument, rows) in report.position_reports() {
+        for row in rows {
+        ensure!(row.instrument_id == instrument && row.account_id == account
+            && row.ts_last <= observed && row.ts_init <= observed,
+            "Historical CTP position report scope or time mismatch");
         if row.quantity.is_zero() {
+            ensure!(row.signed_decimal_qty.is_zero(), "Historical zero position has nonzero signed quantity");
             continue;
         }
         let side = match row.position_side {
@@ -169,10 +176,15 @@ pub(super) fn read(
             row.account_id == account
                 && row.instrument_id.venue == Venue::from(CtpExchange::Shfe)
                 && row.venue_position_id == Some(position_id(account, key)?)
+                && row.signed_decimal_qty == match side {
+                    CtpPositionSide::Long => row.quantity.as_decimal(),
+                    CtpPositionSide::Short => -row.quantity.as_decimal(),
+                }
                 && reconstructed.remove(&key) == Some(qty),
             "Historical CTP position is inconsistent with verified fills"
         );
         carried.insert((key, PositionBucket::Yesterday), qty);
+        }
     }
     ensure!(
         reconstructed.is_empty(),

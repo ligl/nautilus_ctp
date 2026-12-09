@@ -220,6 +220,19 @@ pub(in crate::execution) fn build_with_history(
     Ok(VirtualRecovery { coverage: std::sync::Arc::new(coverage), physical, projected })
 }
 
+/// Explicit import validation; the input's day-finality remains an external
+/// broker-evidence precondition. Never derive it from Core terminal status.
+pub(in crate::execution) fn verify_archive(cache: &Cache, store: &IntentStore,
+    history: &CtpSettledExecutionHistory, exchanges: &[CtpExchange],
+) -> Result<()> {
+    store.verify_archive_identities(cache, history, exchanges)?;
+    let report = &history.report;
+    super::history::read(history, cache, report.account_id, report.venue,
+        &history.for_trading_day, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
+    verify_core(cache, report, true, None)?;
+    verify_directional_inventory(cache, report)
+}
+
 pub(in crate::execution) fn same_fill(event: &OrderFilled, fill: &FillReport, client: ClientOrderId) -> bool {
     event.client_order_id == client && event.account_id == fill.account_id
         && event.instrument_id == fill.instrument_id && event.venue_order_id == fill.venue_order_id
