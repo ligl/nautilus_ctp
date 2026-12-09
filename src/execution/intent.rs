@@ -166,7 +166,7 @@ pub(super) mod tests {
         }, UnixNanos::default(), UnixNanos::default()).unwrap().into()
     }
 
-    pub(super) fn command() -> SubmitOrder {
+    pub(in crate::execution) fn command() -> SubmitOrder {
         let trader = TraderId::from("TESTER-001");
         let strategy = StrategyId::from("CTP-001");
         let instrument = "rb2701.SHFE".parse().unwrap();
@@ -189,7 +189,7 @@ pub(super) mod tests {
             init, None, None, None, UUID4::new(), 0.into(), None)
     }
 
-    pub(super) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
+    pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
     }
