@@ -992,11 +992,14 @@ mod tests {
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let mixed_fill = scenario == "private-worker-fill";
         let multi_order = scenario == "private-worker-multi-order";
+        let close_handoff = scenario == "private-worker-close";
         let second = ClientOrderId::from("O-SECOND");
         let parent = tempfile::tempdir()?;
         let directory = parent.path().join("account");
         let mut store = IntentStore::initialize(&directory, scope())?;
-        store.prepare(intent(), &facts())?;
+        let mut seed = command();
+        if close_handoff { seed.order_init.quantity = nautilus_model::types::Quantity::from(2); }
+        store.prepare(intent(), &prepare(&seed)?)?;
         if multi_order {
             let mut identity = intent();
             identity.local.order_ref = "28".into();
@@ -1018,7 +1021,14 @@ mod tests {
             exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(15), rate_instruments: vec![],
-            settled_trade_fees: if mixed_fill || multi_order { vec![crate::config::CtpSettledTradeFee {
+            settled_trade_fees: if close_handoff {
+                [("73", "123", 2), ("75", "42", 1), ("76", "43", 1)].into_iter().map(|(trade, order, quantity)|
+                    crate::config::CtpSettledTradeFee {
+                        instrument_id: facts().instrument_id, trading_day: "20261201".into(), trade_id: trade.into(),
+                        order_system_id: order.into(), quantity, price: rust_decimal::Decimal::from(3100),
+                        commission_cny: rust_decimal::Decimal::new(318, 2),
+                    }).collect()
+            } else if mixed_fill || multi_order { vec![crate::config::CtpSettledTradeFee {
                 instrument_id: facts().instrument_id, trading_day: "20261201".into(),
                 trade_id: "73".into(), order_system_id: "123".into(), quantity: 1,
                 price: rust_decimal::Decimal::from(3100),
@@ -1029,7 +1039,16 @@ mod tests {
         };
         let mut ids = vec![intent().client_order_id];
         if multi_order { ids.push(second); }
-        let cache = Rc::new(RefCell::new(cache_with_orders(scope().client_id, scope().account_id, &ids)));
+        let cache = Rc::new(RefCell::new(if close_handoff {
+            use nautilus_model::{events::{OrderEventAny, OrderSubmitted}, orders::OrderAny};
+            let mut cache = core_cache(scope().client_id, scope().account_id, false);
+            let submitted = OrderSubmitted::new(seed.trader_id, seed.strategy_id, seed.instrument_id,
+                seed.client_order_id, scope().account_id, UUID4::new(), 0.into(), 0.into());
+            let order = OrderAny::from_events(vec![OrderEventAny::Initialized(seed.order_init),
+                OrderEventAny::Submitted(submitted)])?;
+            cache.add_order(order, None, Some(scope().client_id), false)?;
+            cache
+        } else { cache_with_orders(scope().client_id, scope().account_id, &ids) }));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let _portfolio = test_portfolio(clock.clone(), cache.clone());
         let engine = Rc::new(RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None)));
@@ -1052,6 +1071,52 @@ mod tests {
             let events = || cache.borrow().order(&intent().client_order_id).unwrap().events().len();
             assert_eq!(status(), OrderStatus::Submitted);
             let original_events = events();
+            if close_handoff {
+                use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
+                use nautilus_model::{events::OrderEventAny, orders::OrderAny, types::Quantity};
+                let mut manager = ExecutionManager::new(clock.clone(), cache.clone(), ExecutionManagerConfig {
+                    trader_id: scope().trader_id, generate_missing_orders: false,
+                    filter_unclaimed_external: true, ..Default::default()
+                })?;
+                assert!(client.generate_mass_status(None).await?.is_some());
+                client.apply_current_recovery(|report| {
+                    manager.reconcile_execution_mass_status(&report, &engine);
+                })?;
+                client.verify_current_recovery()?;
+                let pid = *cache.borrow().position_id(&intent().client_order_id).context("Missing seed position")?;
+                assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from(2));
+                for (index, label) in ["CTP-WORKER-CLOSE-1", "CTP-WORKER-CLOSE-2"].into_iter().enumerate() {
+                    let mut cmd = command();
+                    cmd.client_order_id = ClientOrderId::from(label);
+                    cmd.order_init.client_order_id = cmd.client_order_id;
+                    cmd.order_init.order_side = nautilus_model::enums::OrderSide::Sell;
+                    cmd.order_init.reduce_only = true;
+                    cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
+                    cmd.position_id = Some(pid);
+                    let order = OrderAny::from_events(vec![OrderEventAny::Initialized(cmd.order_init.clone())])?;
+                    cache.borrow_mut().add_order(order, Some(pid), Some(scope().client_id), false)?;
+                    // The second close uses a new query cut in the SAME
+                    // native generation, never a reset of initial health.
+                    let code = client.fixture_submit_close(&cmd, |event| engine.borrow_mut().process(&event)).await?;
+                    assert_eq!(code, -1); // native execution despite unknown immediate code
+                    assert!(client.pending_recovery.borrow().is_none());
+                    assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Submitted);
+                    assert!(client.fixture_submit_close(&cmd, |_| panic!("duplicate close dispatched")).await.is_err());
+                    assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::Applied);
+                    assert_eq!(cache.borrow().order(&cmd.client_order_id).unwrap().status(), OrderStatus::Filled);
+                    assert_eq!(cache.borrow().position_id(&cmd.client_order_id), Some(&pid));
+                    assert_eq!(cache.borrow().position(&pid).unwrap().quantity, Quantity::from((1 - index) as u64));
+                    assert_eq!(client.request_private_batch().await?.1.len(), 0);
+                    client.fixture_refresh_recovery().await?;
+                    client.verify_current_recovery()?;
+                    assert!(client.is_connected() && !client.has_current_account_evidence());
+                }
+                assert!(cache.borrow().position(&pid).unwrap().is_closed());
+                assert_eq!(cache.borrow().position(&pid).unwrap().events.len(), 3);
+                assert!(submitted.borrow().is_empty());
+                assert!(client.submit_order(command()).is_err());
+                return Ok(());
+            }
             if multi_order {
                 // First order reports Filled but lacks its authoritative
                 // trade; the second order is independently accepted.
@@ -1160,7 +1225,17 @@ mod tests {
         client.disconnect().await?;
         result?;
         let store = IntentStore::open(&directory, scope())?;
-        assert!(store.bound_venue_id(intent().client_order_id)?.is_some());
+        if close_handoff {
+            // The seed recovery was query based; only the two real private
+            // close applications require durable binding in this fixture.
+            for (index, label) in ["CTP-WORKER-CLOSE-1", "CTP-WORKER-CLOSE-2"].into_iter().enumerate() {
+                let id = ClientOrderId::from(label);
+                assert_eq!(store.identity(id).unwrap().local.order_ref, (101 + index).to_string());
+                assert!(store.bound_venue_id(id)?.is_some());
+            }
+        } else {
+            assert!(store.bound_venue_id(intent().client_order_id)?.is_some());
+        }
         if multi_order {
             assert!(store.bound_venue_id(second)?.is_some());
             assert_ne!(store.bound_venue_id(second)?, store.bound_venue_id(intent().client_order_id)?);

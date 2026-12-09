@@ -287,6 +287,89 @@ impl CtpExecutionClient {
         Ok(())
     }
 
+    /// Controlled host/worker close handoff. Does not implement the synchronous
+    /// ExecutionClient::submit_order contract or authorize real trading.
+    #[cfg(all(test, unix))]
+    async fn fixture_submit_close(&mut self, command: &SubmitOrder,
+        dispatch: impl FnOnce(nautilus_model::events::OrderEventAny),
+    ) -> Result<i32> {
+        use nautilus_model::{enums::OrderStatus, events::{OrderEventAny, OrderSubmitted}, orders::Order};
+        let (epoch, proof) = self.pending_recovery.get_mut().take().context("Missing CTP close proof")?;
+        let current = |client: &Self| -> Result<()> {
+            ensure!(epoch != 0 && client.generation.load(Ordering::Acquire) == epoch && client.is_connected()
+                && client.pending_order_application.is_none(), "CTP close handoff generation or application changed");
+            Ok(())
+        };
+        let verify = |client: &Self| -> Result<intent::SubmitIntent> {
+            current(client)?;
+            let cache = client.cache.try_borrow().context("CTP Core cache unavailable")?;
+            let owner = client.intent_owner.as_ref().context("Missing CTP intent owner")?;
+            proof.verify_new_close(&cache, owner, command, client.trader_id, &client.config.exchanges)
+        };
+        let facts = verify(self)?;
+        let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
+        let (response, receiver) = oneshot::channel();
+        requests.try_send(WorkerRequest::FixturePrepareClose {
+            generation: epoch, coverage: proof.fixture_coverage(), facts: facts.clone(), response,
+        })?;
+        let prepared = nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
+            .await.context("CTP close preparation timed out")?.context("CTP close preparation lost worker")??;
+        // An asynchronous preparation is not an admission receipt. Re-read
+        // Core and durable facts before committing the exact native identity.
+        ensure!(verify(self)? == facts, "CTP close facts changed during preparation");
+        let identity = intent_store::NativeOrderIdentity {
+            trading_day: prepared.trading_day().to_owned(), local: prepared.local().clone(),
+            client_order_id: facts.client_order_id,
+        };
+        self.intent_owner.as_mut().context("Missing CTP intent owner")?.prepare(identity.clone(), &facts)?;
+        current(self)?;
+        proof.report()?;
+        let now = get_atomic_clock_realtime().get_time_ns();
+        dispatch(OrderEventAny::Submitted(OrderSubmitted::new(facts.trader_id, facts.strategy_id,
+            facts.instrument_id, facts.client_order_id, self.config.account_id, nautilus_core::UUID4::new(), now, now)));
+        current(self)?;
+        {
+            let cache = self.cache.try_borrow().context("CTP Core cache unavailable")?;
+            let order = cache.order(&facts.client_order_id).context("Missing CTP submitted close")?;
+            ensure!(order.status() == OrderStatus::Submitted
+                && intent::SubmitIntent::from_live_order(&cache, facts.client_order_id, self.trader_id,
+                    self.client_id, self.config.account_id, &self.config.exchanges)? == facts,
+                "CTP close submission was not applied as prepared");
+            ensure!(self.intent_owner.as_ref().context("Missing CTP intent owner")?.identity(facts.client_order_id) == Some(&identity),
+                "CTP durable close identity changed");
+        }
+        proof.report()?;
+        let (response, receiver) = oneshot::channel();
+        // The old proof has already been removed. Any failure from here
+        // preserves the durable identity; it is never a retry permission.
+        requests.try_send(WorkerRequest::FixtureSendClose { generation: epoch, prepared, response })?;
+        let code = nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
+            .await.context("CTP close send outcome uncertain")?.context("CTP close send lost worker")??;
+        current(self)?;
+        Ok(code)
+    }
+
+    #[cfg(all(test, unix))]
+    async fn fixture_refresh_recovery(&mut self) -> Result<()> {
+        self.pending_recovery.get_mut().take();
+        let epoch = self.generation.load(Ordering::Acquire);
+        ensure!(epoch != 0 && self.is_connected() && self.pending_order_application.is_none(),
+            "CTP refresh requires current session and resolved Core application");
+        let (response, receiver) = oneshot::channel();
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::FixtureRefresh(CoverageRequest { generation: epoch, response }))?;
+        let coverage = nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
+            .await.context("CTP close refresh timed out")?.context("CTP close refresh lost worker")??;
+        ensure!(self.generation.load(Ordering::Acquire) == epoch && self.is_connected(), "CTP refresh generation changed");
+        let cache = self.cache.try_borrow().context("CTP Core cache unavailable")?;
+        let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
+        let proof = reconciliation::virtual_recovery::build(coverage, &cache, self.client_id, self.config.account_id,
+            &self.config.settled_trade_fees, owner, &self.config.exchanges)?;
+        proof.verify_applied(&cache)?;
+        *self.pending_recovery.get_mut() = Some((epoch, proof));
+        Ok(())
+    }
+
     /// Explicit host-thread observation request, not a polling task. The
     /// worker retains ownership of its observations even if the caller drops
     /// the response. An in-flight callback can make the snapshot unavailable.

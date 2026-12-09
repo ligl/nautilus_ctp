@@ -406,6 +406,7 @@ public:
             row.TodayPosition = overnight() ? 0 : quantity;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
+        if (worker_close() && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
             emit("hc2701", THOST_FTDC_PD_Short, 1);
             if (multiple()) {
@@ -423,6 +424,24 @@ public:
             std::puts("Fixture Trader recovery detail query pending");
             std::fflush(stdout);
             return 0; // Accepted query with deliberately withheld response.
+        }
+        if (worker_close()) {
+            CThostFtdcInvestorPositionDetailField row{};
+            std::strcpy(row.BrokerID, "0000");
+            std::strcpy(row.InvestorID, "investor");
+            std::strcpy(row.InstrumentID, "rb2701");
+            std::strcpy(row.ExchangeID, "SHFE");
+            std::strcpy(row.TradingDay, "20261201");
+            std::strcpy(row.OpenDate, "20261201");
+            std::strcpy(row.TradeID, "73");
+            row.HedgeFlag = THOST_FTDC_HF_Speculation;
+            row.Direction = THOST_FTDC_D_Buy;
+            row.TradeType = '0';
+            row.SpecPosiType = '#';
+            row.Volume = 2 - close_count_;
+            row.CloseVolume = close_count_;
+            row.OpenPrice = 3100;
+            spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
         }
         if (with_settled_trade()) {
             const std::span<const OpeningTrade> lots = multiple()
@@ -494,6 +513,13 @@ public:
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
         }
+        if (worker_close()) {
+            auto seed = private_order_row(false, true, "27", "   123");
+            seed.VolumeTotalOriginal = 2;
+            seed.VolumeTraded = 2;
+            spi_->OnRspQryOrder(&seed, nullptr, id, false);
+            for (int i = 0; i < close_count_; ++i) spi_->OnRspQryOrder(&close_orders_[i], nullptr, id, false);
+        }
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         if (inserted_ && scenario && std::strcmp(scenario, "insert-unknown-accepted") == 0) {
             ++refresh_order_queries_;
@@ -515,10 +541,17 @@ public:
                 spi_->OnRtnTrade(&row);
             }
         }
+        if (worker_close()) {
+            auto seed = private_trade_row();
+            seed.Volume = 2;
+            spi_->OnRspQryTrade(&seed, nullptr, id, false);
+            for (int i = 0; i < close_count_; ++i) spi_->OnRspQryTrade(&close_trades_[i], nullptr, id, false);
+        }
         spi_->OnRspQryTrade(nullptr, nullptr, id, true);
         return 0;
     }
     int ReqOrderInsert(CThostFtdcInputOrderField* request, int id) override {
+        if (worker_close()) return worker_close_insert(request, id);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         if (!scenario) {
             std::puts("ERROR: unexpected fixture order insert");
@@ -636,11 +669,62 @@ private:
     int insert_id_ = 0;
     unsigned refresh_order_queries_ = 0;
     CThostFtdcOrderField active_order_{};
+    int close_count_ = 0;
+    CThostFtdcOrderField close_orders_[2]{};
+    CThostFtdcTradeField close_trades_[2]{};
+
+    static bool worker_close() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "private-worker-close") == 0;
+    }
+
+    int worker_close_insert(CThostFtdcInputOrderField* request, int id) {
+        if (close_count_ >= 2 || id <= 2 || id != request->RequestID || id <= insert_id_ ||
+            std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->UserID, "fixture") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->AccountID, "funds") != 0 ||
+            std::strcmp(request->CurrencyID, "CNY") != 0 ||
+            std::strcmp(request->InstrumentID, "rb2701") != 0 ||
+            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            std::strcmp(request->OrderRef, close_count_ == 0 ? "101" : "102") != 0 ||
+            request->Direction != THOST_FTDC_D_Sell ||
+            request->CombOffsetFlag[0] != THOST_FTDC_OF_CloseToday ||
+            request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
+            request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
+            request->TimeCondition != THOST_FTDC_TC_GFD ||
+            request->VolumeCondition != THOST_FTDC_VC_AV ||
+            request->ContingentCondition != THOST_FTDC_CC_Immediately ||
+            request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose ||
+            request->LimitPrice != 3100 || request->VolumeTotalOriginal != 1) return -98;
+        const int index = close_count_++;
+        insert_id_ = id;
+        auto& order = close_orders_[index];
+        auto& trade = close_trades_[index];
+        order = private_order_row(false, true, request->OrderRef, index == 0 ? "     42" : "     43");
+        std::strcpy(order.InsertTime, index == 0 ? "09:01:00" : "09:02:00");
+        order.Direction = THOST_FTDC_D_Sell;
+        order.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+        trade = private_trade_row();
+        std::strcpy(trade.OrderRef, request->OrderRef);
+        std::strcpy(trade.OrderSysID, order.OrderSysID);
+        std::strcpy(trade.TradeID, index == 0 ? "75" : "76");
+        std::strcpy(trade.TradeTime, index == 0 ? "09:01:01" : "09:02:01");
+        trade.Direction = THOST_FTDC_D_Sell;
+        trade.OffsetFlag = THOST_FTDC_OF_CloseToday;
+        std::puts("Fixture Trader received one order insert");
+        std::fflush(stdout);
+        // A filled order is not the trade. Deliver both actual SPI facts
+        // with an unknown immediate return, no synthetic economic event.
+        spi_->OnRtnOrder(&order);
+        spi_->OnRtnTrade(&trade);
+        return -1;
+    }
 
     // The isolated-order fixture represents a previously persisted intent,
     // with no request being sent by this test. Real SPI callback on the
     // native worker thread, not an injected Core order event.
-    void emit_private_trade() {
+    static CThostFtdcTradeField private_trade_row() {
         CThostFtdcTradeField row{};
         std::strcpy(row.BrokerID, "0000");
         std::strcpy(row.InvestorID, "investor");
@@ -657,13 +741,18 @@ private:
         row.HedgeFlag = THOST_FTDC_HF_Speculation;
         row.Price = 3100;
         row.Volume = 1;
+        return row;
+    }
+
+    void emit_private_trade() {
+        auto row = private_trade_row();
         std::puts("Fixture Trader isolated opening trade");
         std::fflush(stdout);
         spi_->OnRtnTrade(&row);
     }
 
-    void emit_private_order(bool canceled, bool filled = false,
-                            const char* order_ref = "27", const char* system_id = "   123") {
+    static CThostFtdcOrderField private_order_row(bool canceled, bool filled,
+                            const char* order_ref, const char* system_id) {
         CThostFtdcOrderField row{};
         std::strcpy(row.BrokerID, "0000");
         std::strcpy(row.InvestorID, "investor");
@@ -695,6 +784,12 @@ private:
         row.VolumeTotalOriginal = 1;
         row.VolumeTraded = filled ? 1 : 0;
         row.VolumeTotal = filled ? 0 : 1;
+        return row;
+    }
+
+    void emit_private_order(bool canceled, bool filled = false,
+                            const char* order_ref = "27", const char* system_id = "   123") {
+        auto row = private_order_row(canceled, filled, order_ref, system_id);
         std::puts(filled ? "Fixture Trader isolated filled order"
             : canceled ? "Fixture Trader isolated canceled order" : "Fixture Trader isolated accepted order");
         std::fflush(stdout);

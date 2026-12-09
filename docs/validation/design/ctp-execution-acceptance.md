@@ -630,3 +630,7 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 ### 16.12 同一切面的一次性 native prepare/send 交接候选（2026-12-09）
 
 将初次 SDK CAS 泛化为 CoverageCut::claim：严格核对同代已解决 private count 和 command revision，CAS 原版本到下一版本，注册 attempt 后 SDK 前核对 claimed cut。prepared fixture 绑定原 cut、唯一 request ID 和不可修改的 native local/day/wire，不能用新 cut 替代旧准备；初始与刷新切面使用同一消耗契约。VirtualRecovery 以 Arc 共享原只读 ExecutionCoverage 给 Worker，不共享 Core Cache、报告和策略状态。受控 WorkerRequest 增 refresh/prepare explicit close/send，核对 generation，实际 SDK前仍检查 original cut 和未决 attempt；已丢弃 receiver 的待发送请求不调用 SDK，不能自动清除持久意图。该路径仍 cfg(test)，后续以真实 SDK+Core close fixture 闭合 host 持久化及刷新验证；当前仅为未编译候选，不开放生产发送或资金准入。
+
+### 16.13 双次真实 Native Worker 平仓闭环候选（2026-12-09）
+
+新增同代连续两次受控平今场景：原始两手开仓通过四类 native 查询、持久身份及 Core recovery 获得正确的策略 PositionId；Host 用完整联合容量证明发起 Worker prepare（只读原 cut+不可变 facts），收到 native prepared 后重新检查 Core 与 owner，持久化精确身份，应用真实 Submitted 并核对；Worker 核对同代 cut、CAS 消耗、登记 attempt、实际 ReqOrderInsert。C++ fixture 每次返回-1并通过真实 SPI 发出 Filled order 与独立 trade；通过既有 AsyncRunner/Core/Portfolio/持久 binding/ack 完成每笔成交，旧 proof 在 host 消耗，不能重复提交；刷新四类完整查询并验证原开仓及全部平仓历史、物理明细2→1→0、Core 同一策略仓位2→1→0，再使用同一 session 新 cut 进行下一次平仓。断线/回报/未知命令/存储错误不导致自动重发。测试结束重开 store 校验两笔原生引用101、102与各自 binding。每 ABI Native Commands 增至十四子场景，仍29个集中命令。此为 test-only 显式 host future，尚非同步 ExecutionClient::submit_order/LiveNode 自动任务，也不提供实时费用或资金授权；无真实柜台交易，无新增 lint 豁免，未编译运行。
