@@ -176,3 +176,11 @@ E3.2b 7e50c24 用户报告 test ok；未独立核验本机完整输出。
 - 先消除 E3.2b 的隐式原生账户前提：ExecutionCoverage 由实际登录 BrokerID 与已完成资金账户核验的 AccountBinding（InvestorID、funds account）携带原生作用域；不是根据订单行猜测，空查询也携带。IntentStore 的身份绑定入口强制比对这三项并检查 session health；无身份、错 broker/investor/funds、已断开或私有事件改变后的 coverage 拒绝，即使其订单字段完全匹配。现有只读测试 constructor 仍可建立无账户证据的合成 coverage，但不能用于持久绑定。
 - 原生三元组并不证明部署 namespace、Core account/client/trader、同柜台多客户端排他或当前 worker epoch；后续显式 owner 配置与运行期门禁仍需核验。不得从 endpoint、SDK family 或账户字符串推导全局唯一性。不能用本机锁证明柜台独占。暂不增加公共 config 字段，不改变现有连接行为，不自动创建生产账本。
 - 增加错账户、缺身份、失效及私有更新后的拒绝测试；合法匹配仍可绑定。待本地 Rust/双 ABI 验证。
+
+## 14. E3.3b：显式账户 owner 生命周期接入候选（2026-12-09）
+
+E3.3a cfbc8f0 用户报告 test ok；未独立读取完整测试结果。增加可选 CtpExecutionClientConfig.intent_store（CtpIntentStoreConfig: namespace + 绝对 directory），由实际配置及 factory trader/client 身份构造完整 AccountScope。显式离线 initialize_intent_store，要求操作者核验部署账户身份，不自动初始化、覆盖、修复或迁移。None 保持现有 read-only 行为；非 Unix 配置拒绝。现有 struct literal 调用者需显式增加 intent_store: None，已更新已查明的仓库主 crate 调用点。
+
+- CtpExecutionClient 在 native session connect 前打开已初始化 store，持有单一 owner 跨 worker reconnect；同步 stop/reset/dispose 只撤销连接资格和启动关闭，不提前释放 owner；显式 disconnect 完成 task drain 和 native slot release 后释放，失败保留。重复 acquire 不重复打开。缺失/损坏/错 scope/锁冲突/未决意图直接拒绝连接；无恢复 consumer 前，不将既有未决意图发布为 external order 或当成空账户。本切片未接入 allocator、持久 prepare 或 binding 的运行期消费，不允许真实报撤单。
+- 客户端直接 Drop 与异步 native release 的严格所有权交接尚未实现；当前仍无 native command 副作用，进入真实报单前必须补齐 drop/cancel/shutdown 故障契约。OS lock 不是柜台全局排他；不同目录的重复配置仍须由部署禁止。暂不增加 Arc/Mutex 包装持久 store，worker 不持有该 store。
+- 新增受控 unit test 验证未初始化不创建、显式初始化/重复拒绝、双 client 锁排他、同步 shutdown 不释放、成功 disconnect 后 peer 可获取。实际 SDK 重连/关闭故障与未决启动拒绝的 native fixture 待验证；当前没有执行本地 Rust 编译。

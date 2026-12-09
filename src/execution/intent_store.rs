@@ -42,7 +42,7 @@ pub(super) struct AccountScope {
 }
 
 impl AccountScope {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             [&self.namespace, &self.broker_id, &self.investor_id, &self.funds_account_id]
                 .iter().all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()))

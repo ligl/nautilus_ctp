@@ -47,11 +47,49 @@ use crate::{
     ctp_api::{NativeFrontSlot, TraderHealth},
 };
 
+#[cfg(unix)]
+use intent_store::{AccountScope, IntentStore};
 use reconciliation::RecoveryBaseline;
+
+#[cfg(unix)]
+fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_id: ClientId) -> Result<AccountScope> {
+    let store = config.intent_store.as_ref().context("CTP intent store is not configured")?;
+    ensure!(store.directory.is_absolute(), "CTP intent store requires an absolute directory");
+    Ok(AccountScope {
+        namespace: store.namespace.clone(),
+        broker_id: config.trader.credentials.broker_id.clone(),
+        investor_id: config.investor_id.clone(),
+        funds_account_id: config.native_account_id.clone(),
+        account_id: config.account_id,
+        client_id,
+        trader_id,
+    })
+}
+
+impl CtpExecutionClientConfig {
+    /// Explicit offline initialization, never invoked implicitly by connect.
+    /// The operator must establish deployment/account identity before calling.
+    pub fn initialize_intent_store(&self, trader_id: TraderId, client_id: ClientId) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let scope = intent_scope(self, trader_id, client_id)?;
+            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
+            drop(IntentStore::initialize(directory, scope)?);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (trader_id, client_id);
+            bail!("CTP intent store is supported only on Unix")
+        }
+    }
+}
 use session::{CoverageRequest, TraderWorker};
 
 pub(crate) struct CtpExecutionClient {
     client_id: ClientId,
+    #[cfg(unix)]
+    trader_id: TraderId,
     config: CtpExecutionClientConfig,
     cache: CacheView,
     emitter: ExecutionEventEmitter,
@@ -63,6 +101,9 @@ pub(crate) struct CtpExecutionClient {
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     coverage_requests: Option<mpsc::Sender<CoverageRequest>>,
+    // Held across every TraderWorker generation, not owned by the SDK session.
+    #[cfg(unix)]
+    intent_owner: Option<IntentStore>,
 }
 
 impl CtpExecutionClient {
@@ -73,6 +114,15 @@ impl CtpExecutionClient {
         config: CtpExecutionClientConfig,
     ) -> Result<Self> {
         config.trader.front.single_address()?;
+        if config.intent_store.is_some() {
+            #[cfg(not(unix))]
+            bail!("CTP intent store is supported only on Unix");
+            #[cfg(unix)]
+            {
+                let scope = intent_scope(&config, trader_id, client_id)?;
+                scope.validate()?;
+            }
+        }
         for identity in [&config.investor_id, &config.native_account_id] {
             ensure!(
                 !identity.is_empty() && identity.bytes().all(|b| b.is_ascii_graphic()),
@@ -111,6 +161,8 @@ impl CtpExecutionClient {
         }
         Ok(Self {
             client_id,
+            #[cfg(unix)]
+            trader_id,
             config,
             cache,
             emitter,
@@ -122,7 +174,27 @@ impl CtpExecutionClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             coverage_requests: None,
+            #[cfg(unix)]
+            intent_owner: None,
         })
+    }
+
+    #[cfg(unix)]
+    fn acquire_intent_owner(&mut self) -> Result<()> {
+        if let Some(config) = self.config.intent_store.as_ref() {
+            if self.intent_owner.is_none() {
+                let scope = intent_scope(&self.config, self.trader_id, self.client_id)?;
+                let owner = IntentStore::open(&config.directory, scope)?;
+                // No recovery consumer yet: do not start an account whose
+                // previous command could have produced a native side effect.
+                ensure!(owner.has_no_pending_intent(),
+                    "CTP unresolved intent requires recovery before connection");
+                self.intent_owner = Some(owner);
+            }
+            ensure!(self.intent_owner.as_ref().is_some_and(IntentStore::has_no_pending_intent),
+                "CTP intent owner is not clean");
+        }
+        Ok(())
     }
 
     fn begin_shutdown(&mut self) {
@@ -249,6 +321,8 @@ impl ExecutionClient for CtpExecutionClient {
             self.tasks.start_generation()?;
         }
         self.native_slot.ensure_idle()?;
+        #[cfg(unix)]
+        self.acquire_intent_owner()?;
         let config = &self.config;
         let (session, account) = session::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
@@ -326,7 +400,11 @@ impl ExecutionClient for CtpExecutionClient {
 
     async fn disconnect(&mut self) -> Result<()> {
         self.begin_shutdown();
-        self.drain().await
+        self.drain().await?;
+        // Never release the owner on an unconfirmed explicit shutdown.
+        #[cfg(unix)]
+        { self.intent_owner.take(); }
+        Ok(())
     }
 
     async fn generate_mass_status(
@@ -438,6 +516,49 @@ mod tests {
         ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState},
     };
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_intent_owner_requires_explicit_initialization_and_excludes_peer() {
+        use crate::config::CtpIntentStoreConfig;
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("account");
+        let config = CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig {
+                    library: "unused".into(), addresses: vec!["tcp://127.0.0.1:1".into()],
+                    production_mode: false,
+                },
+                credentials: CtpCredentials {
+                    broker_id: "0000".into(), user_id: "investor".into(), password: "test".into(),
+                },
+                authentication: None,
+            },
+            exchanges: vec![CtpExchange::Shfe],
+            account_id: AccountId::from("CTP-TEST"),
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(1),
+            rate_instruments: vec![], settled_trade_fees: vec![], settled_execution_history: None,
+            intent_store: Some(CtpIntentStoreConfig { namespace: "fixture".into(), directory: directory.clone() }),
+        };
+        let trader = TraderId::from("TESTER-001");
+        let client_id = ClientId::from("CTP");
+        let build = || CtpExecutionClient::new(trader, client_id,
+            CacheView::new(Rc::new(RefCell::new(Cache::default()))), config.clone()).unwrap();
+        let mut first = build();
+        let mut peer = build();
+        assert!(first.acquire_intent_owner().is_err());
+        assert!(!directory.exists());
+        config.initialize_intent_store(trader, client_id).unwrap();
+        assert!(config.initialize_intent_store(trader, client_id).is_err());
+        first.acquire_intent_owner().unwrap();
+        first.acquire_intent_owner().unwrap();
+        assert!(peer.acquire_intent_owner().is_err());
+        first.begin_shutdown();
+        assert!(peer.acquire_intent_owner().is_err());
+        first.disconnect().await.unwrap();
+        peer.acquire_intent_owner().unwrap();
+    }
+
     #[rstest]
     #[case::empty(0, 0, CtpExchange::Dce, false, true)]
     #[case::one_unfilled_order(1, 0, CtpExchange::Dce, false, true)]
@@ -514,6 +635,7 @@ mod tests {
                 rate_instruments: Vec::new(),
                 settled_trade_fees: Vec::new(),
                 settled_execution_history: None,
+                intent_store: None,
             },
         )
         .unwrap();

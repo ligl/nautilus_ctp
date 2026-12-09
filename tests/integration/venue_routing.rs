@@ -202,6 +202,7 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         rate_instruments: Vec::new(),
         settled_trade_fees: Vec::new(),
         settled_execution_history: None,
+        intent_store: None,
     };
     let trader = TraderId::from("CTPROUTE-002");
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));

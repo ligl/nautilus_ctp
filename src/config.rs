@@ -112,6 +112,14 @@ impl CtpDataClientConfig {
     }
 }
 
+/// Explicit deployment identity and pre-initialized local intent store.
+/// This does not authorize native order submission.
+#[derive(Clone)]
+pub struct CtpIntentStoreConfig {
+    pub namespace: String,
+    pub directory: PathBuf,
+}
+
 /// Configuration of the read-only CTP execution bootstrap.
 #[derive(Clone)]
 pub struct CtpExecutionClientConfig {
@@ -130,6 +138,8 @@ pub struct CtpExecutionClientConfig {
     /// Settlement rows verified for this account. Each row must match a queried trade.
     pub settled_trade_fees: Vec<CtpSettledTradeFee>,
     pub settled_execution_history: Option<CtpSettledExecutionHistory>,
+    /// None preserves the existing read-only mode without a local account owner.
+    pub intent_store: Option<CtpIntentStoreConfig>,
 }
 
 /// A verified archive complete up to the opening of the specified trading day.

@@ -759,6 +759,7 @@ mod native {
                 } else { Vec::new() },
                 settled_trade_fees: read_settled_fees()?,
                 settled_execution_history: read_settled_history()?,
+                intent_store: None,
             };
             let routing = execution.routing();
             builder = builder.add_exec_client_with_routing(
