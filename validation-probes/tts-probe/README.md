@@ -181,3 +181,7 @@ python3 validation-probes/inspect-order-identity.py "$RUN_DIR"
 ```
 
 仅同日实验；不证明新进程、跨日、负数或整数上限、请求编号是否可复用、跨账户唯一性。若报单/清仓异常，先人工处理模拟账户残留，不重跑。
+
+### RequestID 重复值与正整数边界
+
+同一 `--order-identity-test` 模式可显式设置 `CTP_IDENTITY_REQUEST_CASE=duplicate-max`，仅将开仓请求 50 与挂平今请求 70 的结构体 RequestID 同时设为 i32::MAX (2147483647)，两笔 OrderRef 仍各自递增，函数 nRequestID 仍为 50/70，清仓保持标准 RequestID=100。先复验本机模拟账户空仓无活动委托，重新编译探针，然后按前述命令增加该环境变量。若异常，先核验模拟账户残余委托与持仓，不能直接重跑。该样本同时测试正整数上限与重复值；若失败，需独立分离两项变量，不推导失败原因。负数与零留待独立实验。检查脚本现将 RequestID 原样匹配纳入退出码；跨进程可复用 compare-order-identity-recovery.py 与新一次只读查询。不要将有限样本视为正式 CTP 柜台契约。

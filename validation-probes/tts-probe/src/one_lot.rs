@@ -28,6 +28,7 @@ struct Test<'a> {
     recovered_client: Option<String>,
     memo_test: bool,
     identity_test: bool,
+    duplicate_max_request_id: bool,
 }
 
 struct Snapshot {
@@ -417,7 +418,9 @@ impl Test<'_> {
         order.ForceCloseReason = b'0' as i8;
         // The payload request ID is deliberately different from the API argument.
         // Cleanup keeps the established request numbering.
-        order.RequestID = if self.identity_test && matches!(id, 50 | 70) { id + 100_000 } else { id };
+        order.RequestID = if self.identity_test && matches!(id, 50 | 70) {
+            if self.duplicate_max_request_id { i32::MAX } else { id + 100_000 }
+        } else { id };
         let mut sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
             "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE,"OrderRef":reference,
                 "Direction":char::from(direction as u8),"CombOffsetFlag":char::from(offset as u8),
@@ -1167,6 +1170,11 @@ pub(super) fn run(
             });
             rx
         });
+    let duplicate_max_request_id = match env::var("CTP_IDENTITY_REQUEST_CASE") {
+        Ok(case) if mode == "--order-identity-test" && case == "duplicate-max" => true,
+        Err(env::VarError::NotPresent) => false,
+        _ => bail!("CTP_IDENTITY_REQUEST_CASE only supports duplicate-max in --order-identity-test"),
+    };
     let mut test = Test {
         symbol: SYMBOL,
         md,
@@ -1183,6 +1191,7 @@ pub(super) fn run(
         recovered_client: None,
         memo_test: mode == "--order-memo-test",
         identity_test: mode == "--order-identity-test",
+        duplicate_max_request_id,
     };
     if mode == "--strategy-bridge-restart" {
         let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")

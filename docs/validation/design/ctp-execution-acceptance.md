@@ -245,3 +245,11 @@ E3.3a cfbc8f0 用户报告 test ok；未独立读取完整测试结果。增加�
 下一步无须新报单：复用 --read-only + CTP_CAPTURE_ORDER_IDENTITY=1，以同一模拟账户、全新进程与独立 flow 目录进行委托查询，compare-order-identity-recovery.py 比对原始三笔 test_insert、旧最终 query 112 与新 query 12；核验完整原生身份、字节、payload RequestID、OrderSysID、终态，要求两次 PASS、相同 ABI/环境、零新报单、相同交易日及新 session，不根据新登录身份替换旧订单的原始身份。日志脱敏不能证明两次配置为同一真实账户，操作者必须保证。跨日或查询缺行不推导字段被清空，也不授权重发。
 
 候选方向：OrderRef 是原生委托关联键，RequestID 是可验证的附加标记，不将其擅自作为全局唯一 ID。若采用完整 ClientOrderId 的确定性短指纹，须明确 i32 容量、碰撞、多策略/多终端作用域、外部委托及 Core 数据缺失；单一哈希匹配或有限候选集合唯一不证明真实归属。OrderRef 数字递增也限制其任意编码空间；不得把两字段的理论位宽简单等同可用无损编码空间。不默认更改 Nautilus 通用 ID 或承诺零独立持久化。先完成冷查询证据，再审查边界、重复值、真实柜台语义及最小映射方案。生产 adapter 不变。
+
+### 15.6 同日冷进程查询通过与 RequestID 取值研究（2026-12-09）
+
+用户本机运行 ce19e24 的 compare-order-identity-recovery.py：原 run-1796787646905836278-425258，新只读 run-1796787808110149692-425348，均位于 target/test-environment-state/tts-7x24。三笔原 OrderRef=21/52/53、payload RequestID=100050/100070/100、终态 0/5/0 原样匹配，新进程零报单、同日独立 Trader session 与 flow 目录，旧最终查询与新查询的原生身份及 OrderSysID 一致。用户确保使用同一模拟账户；未独立读取日志，未证明跨日、柜台重启、任意取值或正式 CTP 契约。结论：TTS 同日可从柜台冷查询恢复两个原始客户端字段。
+
+CTP ReqOrderInsert 文档对 payload RequestID 仅定义请求编号、非必填；nRequestID 无递增规则的说明不能直接推广到 payload RequestID。下一样本在现有受控 --order-identity-test 下设置 CTP_IDENTITY_REQUEST_CASE=duplicate-max，前两笔使用相同 i32::MAX，API 参数保持不同，OrderRef 保持各自递增，清仓保持普通值；由实际回报、同日查询、替换 session、撤单后查询与独立只读冷查询验证。失败必须拆分重复与上限两个变量；负数、零另验。inspect-order-identity.py 现要求已观测的 payload RequestID 原样匹配才返回 0，不声称唯一性。未执行 Rust 编译或柜台实验。
+
+锁定 Nautilus 663695d39621a249858e2e05c64b1e2035d5b803 crates/common/src/factories/order.rs 的 market/limit 等接口接受 Option<ClientOrderId>，允许部署层显式自定义 ID；并非默认生成器不可变。crates/model/src/identifiers/client_order_id.rs 为 Ustr 身份，默认生成器支持完整日期/时间/tag/计数或 UUID。因而两条路线应区分：通用 adapter 必须接受合法 Core ID 并保留身份，不能假定有限字段组合可无损编码所有合法值；受控部署可自愿采用具有可逆编码的有限 ID 域，但必须证明持久唯一性、递增约束、多策略及外部委托隔离，并明确不属于通用默认契约。对任意 Core ID 的短 hash 即使当前缓存仅找到一个候选也不构成来源证明，尤其不能把外部委托碰撞误认成策略原单。RequestID 不是天然唯一的订单键，原生标记可作辅助证据，尚不能据此取消所有独立持久化。生产代码不变。

@@ -15,6 +15,7 @@ def run(directory):
         return tuple(str(row.get(f, "")).strip() for f in fields)
     inserts = [e for e in events if e.get("kind") == "test_insert"]
     all_refs_match = True
+    all_request_ids_match = True
     all_scopes_covered = True
     for sent in inserts:
         row = sent["data"]
@@ -29,6 +30,7 @@ def run(directory):
             kind = e.get("kind")
             if kind in ("order", "order_update") and key(data) == key(row):
                 observed = data.get("OriginalRequestID")
+                all_request_ids_match &= observed == payload_id
                 classification = ("BOTH" if observed == payload_id == api_id else
                     "INPUT" if observed == payload_id else "API" if observed == api_id else
                     "ZERO" if observed == 0 else "OTHER")
@@ -65,8 +67,9 @@ def run(directory):
                  and [e["request_id"] for e in inserts] == [50, 70, 100])
     print("\nOrderRef exact observed bytes:", "MATCH" if all_refs_match and inserts else "FAIL/NO EVIDENCE")
     print("Native test and expected scopes:", "PASS" if completed and all_scopes_covered else "INCOMPLETE")
+    print("RequestID exact observed values:", "MATCH" if all_request_ids_match and completed and all_scopes_covered else "FAIL/NO EVIDENCE")
     print("RequestID: classifications are observations, not a persistence or uniqueness guarantee")
-    return completed and all_refs_match and all_scopes_covered
+    return completed and all_refs_match and all_scopes_covered and all_request_ids_match
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
