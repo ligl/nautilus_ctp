@@ -6,14 +6,14 @@ use anyhow::{Context, Result, ensure};
 use nautilus_common::cache::Cache;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, PositionSide},
+    enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     identifiers::{AccountId, Venue},
     reports::{FillReport, OrderStatusReport},
     types::{Currency, Quantity},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use super::{Inventory, PositionKey, contract, position_id, trading_date, valid_native_id, inventory::InventoryJournal};
+use super::{Inventory, PositionKey, checked_price, contract, position_id, trading_date, valid_native_id, inventory::InventoryJournal};
 use crate::{
     common::enums::CtpExchange,
     config::CtpSettledExecutionHistory,
@@ -66,6 +66,8 @@ pub(super) fn read(
             (OrderSide::Buy, false) | (OrderSide::Sell, true) => CtpPositionSide::Long,
             _ => CtpPositionSide::Short,
         };
+        let instrument = contract(cache, order.instrument_id)?;
+        let limit = checked_price(order.price.map(|p| p.as_decimal()), instrument)?;
         let key = (order.instrument_id, position);
         let position_id = position_id(account, key)?;
         let mut filled = 0_i64;
@@ -92,13 +94,17 @@ pub(super) fn read(
                     && fill.commission.currency == Currency::CNY()
                     && fill.commission.as_decimal() >= Decimal::ZERO
                     && fill.ts_event >= order.ts_accepted
+                    && fill.ts_event <= order.ts_last
                     && fill.ts_event <= observed,
                 "Historical CTP trade does not match its order, account or position"
             );
             ensure!(seen.insert(fill.trade_id), "Duplicate historical CTP trade");
+            let price = checked_price(Some(fill.last_px.as_decimal()), instrument)?;
+            ensure!(match side { OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit },
+                "Historical CTP fill violates its order limit");
             let qty = lots(fill.last_qty)?;
             ensure!(qty > 0, "Historical CTP trade has zero quantity");
-            filled += qty;
+            filled = filled.checked_add(qty).context("CTP historical fill quantity overflow")?;
             journal.record(fill.ts_event, key, if order.reduce_only { -qty } else { qty })?;
         }
         ensure!(
@@ -107,7 +113,17 @@ pub(super) fn read(
         );
     }
     for (id, order) in &orders {
-        contract(cache, order.instrument_id)?;
+        let instrument = contract(cache, order.instrument_id)?;
+        checked_price(order.price.map(|p| p.as_decimal()), instrument)?;
+        let quantity = lots(order.quantity)?;
+        let filled = lots(order.filled_qty)?;
+        ensure!(quantity > 0 && filled >= 0 && match order.order_status {
+            OrderStatus::Filled => filled == quantity,
+            OrderStatus::Canceled => filled < quantity,
+            _ => false,
+        }, "Historical CTP terminal order quantity is inconsistent");
+        ensure!(order.order_type == OrderType::Limit && order.time_in_force == TimeInForce::Day
+            && order.order_side.is_some(), "Unsupported historical CTP order conditions");
         let (route, native) = id
             .as_str()
             .rsplit_once(':')

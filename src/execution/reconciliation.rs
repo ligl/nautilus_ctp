@@ -920,6 +920,33 @@ mod tests {
             )
             .is_err()
         );
+        // A matching terminal position and trade total are not enough:
+        // historical orders/fills must satisfy the same economic constraints
+        // as current native rows before they can supply carried inventory.
+        for fault in ["terminal_quantity", "fill_price", "fill_time"] {
+            let mut orders: Vec<_> = archived.order_reports().into_values().collect();
+            let mut fills: Vec<_> = archived.fill_reports().into_values().flatten().collect();
+            match fault {
+                "terminal_quantity" => orders[0].quantity = Quantity::from(2_u64),
+                "fill_price" => fills[0].last_px = Price::from("3178"),
+                "fill_time" => orders[0].ts_last = orders[0].ts_accepted,
+                _ => unreachable!(),
+            }
+            let mut invalid = ExecutionMassStatus::new(client, account, Venue::from("CTP"),
+                archived.ts_init, None);
+            invalid.add_order_reports(orders);
+            invalid.add_fill_reports(fills);
+            invalid.add_position_reports(archived.position_reports().into_values().flatten().collect());
+            let invalid = CtpSettledExecutionHistory { for_trading_day: day.into(), report: invalid };
+            let err = build_mass_status(current(), &cache, client, account, Venue::from("CTP"),
+                &fees, Some(&invalid)).unwrap_err();
+            assert!(err.to_string().contains(match fault {
+                "terminal_quantity" => "terminal order quantity",
+                "fill_price" => "violates its order limit",
+                "fill_time" => "Historical CTP trade does not match",
+                _ => unreachable!(),
+            }), "{fault}: {err}");
+        }
         let mut archive = CtpSettledExecutionHistory {
             for_trading_day: day.into(),
             report: archived,

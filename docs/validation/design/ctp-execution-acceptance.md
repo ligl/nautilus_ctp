@@ -578,3 +578,9 @@ Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attem
 重新审视 project_private_trades 的 Open-only 限制：交易所已执行的明确 offset 成交是经济事实，不是下一次报单前的物理库存可用性证明。要求此前查询 snapshot 在私有回报后依然 current 才允许消费会造成因果循环。受控 host consumer 复用同一个 trade_report（SHFE、投机、限价、明确 CloseToday/CloseYesterday、精确原始 order identity、权威 fee、累计量及 Core 历史）；仅对所有本批尚未应用的平仓成交总量调用 verify_close_target，验证目标、方向、归属、数量，全部通过才开始事件投影。已应用的重复成交仍按实际历史验证；全平后目标已关闭不妨碍精确重复回放退休。逻辑冲突保留事实、不 dispatch、不反手、不改归属；原有 application receipt、uncertainty fence、Core/Worker ack 与账户 freshness 保持。没有新增 physical inventory projection 或授权逻辑。
 
 扩展实际 Core AsyncRunner/Engine/Portfolio 的混合私有回报测试，先经真实 Core opening events 建立策略仓位，覆盖平今/平昨全平、平仓成交超越 pending cancel、部分平仓后撤单、缺 fee、目标反向拒绝及重复终态。平昨用例只证明明确 native offset 的消费/逻辑仓位映射，不证明实际历史跨日库存；物理库存仍需独立完整查询/历史证据及后续 admission。尚未编译运行；保留真实发送、自动 host integration、真实费用来源及跨日恢复门禁。此前 6603ac4 的恢复逻辑累计约束也尚未取得本地编译证据。
+
+### 16.2 费用证据复核与跨日归档经济约束（2026-12-09）
+
+复用真实柜台 [CTP-FEE-SOURCE-038](../results/ctp-fee-sources.md) 和 [CTP-FEE-FIRST-PUBLICATION-037](../results/fee-first-publication.md)：标准 Trade/PositionDetail 无逐笔手续费金额；账户累计及费率复算不能唯一确定每笔分摊；SimNow 第一套已有按成交号匹配的结算正文（非实时），第二套/TTS 存在空正文。复核当前锁定 Nautilus 663695d 的 crates/model/src/events/order/filled.rs（commission: Option<Money>）、position.rs（1126–1137，None 的净损益计算使用零）、execution/src/engine/mod.rs（4176–4212 duplicate fill 检查；4751–4755 明确拒绝 commission-only position correction）。不能把 OrderFillVoided 当仅补手续费事件，或把估算当实收；原权威 fee 门禁仍保留。即时成交与迟到真实费用的兼容机制仍待独立验证，先继续不依赖该问题的库存工作。
+
+跨日归档 history::read 复审发现仅核对历史累计数量与方向库存不足以验证历史经济事实。复用 checked_price 校验历史委托和成交 tick/限价；要求历史成交不晚于终态时间，订单必须为受支持限价 Day 且终态数量一致，使用 checked_add 累计历史成交。扩展原有真实恢复报告的变异负例：Filled 的委托数量与成交不符、卖出成交低于限价、成交晚于终态，均须在归档库存可用前被拒绝。保留既有跨日昨仓与清仓正例。此为 caller-supplied 历史报告的额外一致性证明，不声称历史确切今昨分配、归档真实性或实际跨代恢复已经证明。尚未本地编译及运行；仍集中验收，不修改 Core/Data/依赖、不开放交易。
