@@ -315,11 +315,9 @@ impl IntentStore {
         self.bindings.get(&client).map(BindingRecord::venue_id).transpose()
     }
 
-    /// Native account and session health are checked against the stored scope.
-    /// The runtime owner must additionally establish the deployment namespace,
-    /// Core route and current generation. A match is correlation evidence only.
-    /// No Core event, retry or release of the command gate occurs.
-    pub(super) fn bind_from_coverage(&mut self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<VenueOrderId>> {
+    /// Current broker evidence, original Core facts and stored identity must
+    /// agree. No write, Core event, retry or release of command admission.
+    fn verify_binding(&self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<BindingRecord>> {
         ensure!(!self.poisoned, "CTP intent store owner is poisoned");
         coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id,
             &self.scope.funds_account_id)?;
@@ -335,11 +333,48 @@ impl IntentStore {
             system_id: system_id.to_owned(),
         };
         let id = record.venue_id()?;
+        ensure!(cache.client_order_id(&id).is_none_or(|owner| *owner == client)
+            && cache.venue_order_id(&client).is_none_or(|venue| *venue == id),
+            "CTP identity conflicts with Core venue index");
         if let Some(previous) = self.bindings.get(&client) {
             ensure!(previous.instrument_id == record.instrument_id && previous.system_id == record.system_id, "CTP persisted identity binding conflict");
+        }
+        ensure!(self.venue_keys.get(&id).is_none_or(|owner| *owner == client),
+            "CTP venue identity already bound to another client order");
+        coverage.ensure_current()?;
+        Ok(Some(record))
+    }
+
+    /// Bounded first recovery slice: every retained record must identify a
+    /// still-Submitted Core order and have current same-day broker evidence.
+    /// This is not yet the consumer for historical/confirmed retained records.
+    pub(super) fn verified_submissions(&self, coverage: &ExecutionCoverage, cache: &Cache,
+        client: ClientId, account: AccountId, exchanges: &[crate::common::enums::CtpExchange])
+        -> Result<HashMap<VenueOrderId, ClientOrderId>> {
+        ensure!(!self.poisoned && self.scope.client_id == client && self.scope.account_id == account,
+            "CTP identity recovery scope or owner mismatch");
+        coverage.ensure_account(&self.scope.broker_id, &self.scope.investor_id, &self.scope.funds_account_id)?;
+        let mut matches = HashMap::with_capacity(self.identities.len());
+        for id in self.identities.keys().copied() {
+            let record = self.verify_binding(id, coverage, cache, exchanges)?
+                .context("CTP recorded submission has no current verified venue identity")?;
+            ensure!(matches.insert(record.venue_id()?, id).is_none(),
+                "CTP duplicate recovered venue identity");
+        }
+        coverage.ensure_current()?;
+        Ok(matches)
+    }
+
+    /// Optional durable binding candidate; the report path itself requires
+    /// fresh proof and does not require a second disk write.
+    pub(super) fn bind_from_coverage(&mut self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<VenueOrderId>> {
+        let Some(record) = self.verify_binding(client, coverage, cache, exchanges)? else {
+            return Ok(None);
+        };
+        let id = record.venue_id()?;
+        if self.bindings.contains_key(&client) {
             return Ok(Some(id));
         }
-        ensure!(!self.venue_keys.contains_key(&id), "CTP venue identity already bound to another client order");
         self.poisoned = true;
         let pending = self.directory.join(BINDING_PENDING);
         let committed = self.directory.join(record.intent.filename("binding")?);
@@ -767,6 +802,63 @@ mod tests {
             }
             assert!(IntentStore::open(&path, scope()).is_err());
         }
+    }
+
+    #[test]
+    fn recovered_reports_bind_multiple_submissions_without_cache_mutation_or_second_write() {
+        use crate::common::enums::CtpExchange;
+        use nautilus_model::{enums::OrderStatus, identifiers::Venue, orders::Order};
+        use super::super::reconciliation::{build_mass_status, build_recovered_mass_status, ensure_cache_covered};
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("account");
+        let mut store = IntentStore::initialize(&path, scope()).unwrap();
+        let first = intent();
+        let (second, second_facts) = second_identity();
+        store.prepare(first.clone(), &facts()).unwrap();
+        store.prepare(second.clone(), &second_facts).unwrap();
+        drop(store);
+        let store = IntentStore::open(&path, scope()).unwrap();
+        let cache = cache_with_orders(scope().client_id, scope().account_id, &[first.client_order_id, second.client_order_id]);
+        let batch = || {
+            let mut batch = coverage("124");
+            batch.orders[0].local = second.local.clone();
+            batch.orders.extend(coverage("123").orders);
+            // A third, unrelated working order must remain unattributed.
+            let mut foreign = coverage("125");
+            foreign.orders[0].local.order_ref = "29".into();
+            batch.orders.extend(foreign.orders);
+            batch
+        };
+        let unbound = build_mass_status(batch(), &cache, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &[], None).unwrap();
+        assert!(ensure_cache_covered(&cache, &unbound).is_err());
+        let recovered = build_recovered_mass_status(batch(), &cache, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &[], None, &store, &[CtpExchange::Shfe]).unwrap();
+        let reports = recovered.order_reports();
+        for (identity, system) in [(&first, "123"), (&second, "124")] {
+            let id = order_id(facts().instrument_id, "20261201", system).unwrap();
+            assert_eq!(reports[&id].client_order_id, Some(identity.client_order_id));
+            assert_eq!(reports[&id].order_status, OrderStatus::Accepted);
+            let order = cache.order(&identity.client_order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Submitted);
+            assert!(order.venue_order_id().is_none());
+            assert!(store.bound_venue_id(identity.client_order_id).unwrap().is_none());
+        }
+        assert_eq!(reports[&order_id(facts().instrument_id, "20261201", "125").unwrap()].client_order_id, None);
+        assert!(ensure_cache_covered(&cache, &recovered).is_err(), "Untrusted report IDs alone are not proof");
+        let mut incomplete = batch();
+        incomplete.orders.remove(0);
+        assert!(build_recovered_mass_status(incomplete, &cache, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &[], None, &store, &[CtpExchange::Shfe]).is_err());
+        let incomplete_core = core_cache(scope().client_id, scope().account_id, true);
+        assert!(build_recovered_mass_status(batch(), &incomplete_core, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &[], None, &store, &[CtpExchange::Shfe]).is_err());
+        let mut missing_fee = batch();
+        missing_fee.orders[0].state = Some(crate::ctp_api::OrderState::Filled);
+        missing_fee.orders[0].traded = 1;
+        missing_fee.orders[0].remaining = 0;
+        assert!(build_recovered_mass_status(missing_fee, &cache, scope().client_id, scope().account_id,
+            Venue::from("CTP"), &[], None, &store, &[CtpExchange::Shfe]).is_err());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use nautilus_core::{
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     identifiers::{
-        AccountId, ClientId, InstrumentId, PositionId, Symbol, TradeId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Symbol, TradeId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -49,12 +49,49 @@ pub(super) fn build_mass_status(
     settled_fees: &[CtpSettledTradeFee],
     settled_history: Option<&CtpSettledExecutionHistory>,
 ) -> Result<ExecutionMassStatus> {
+    build_mass_status_inner(&coverage, cache, client_id, account, venue, settled_fees,
+        settled_history, &HashMap::new())
+}
+
+/// Only the store can derive associations from the same current coverage and
+/// original Core orders. Do not expose a caller-supplied association map.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(super) fn build_recovered_mass_status(
+    coverage: ExecutionCoverage,
+    cache: &Cache,
+    client_id: ClientId,
+    account: AccountId,
+    venue: Venue,
+    settled_fees: &[CtpSettledTradeFee],
+    settled_history: Option<&CtpSettledExecutionHistory>,
+    store: &super::intent_store::IntentStore,
+    exchanges: &[CtpExchange],
+) -> Result<ExecutionMassStatus> {
+    let associations = store.verified_submissions(&coverage, cache, client_id, account, exchanges)?;
+    let report = build_mass_status_inner(&coverage, cache, client_id, account, venue,
+        settled_fees, settled_history, &associations)?;
+    ensure_cache_covered_inner(cache, &report, &associations)?;
+    coverage.ensure_current()?;
+    Ok(report)
+}
+
+fn build_mass_status_inner(
+    coverage: &ExecutionCoverage,
+    cache: &Cache,
+    client_id: ClientId,
+    account: AccountId,
+    venue: Venue,
+    settled_fees: &[CtpSettledTradeFee],
+    settled_history: Option<&CtpSettledExecutionHistory>,
+    associations: &HashMap<VenueOrderId, ClientOrderId>,
+) -> Result<ExecutionMassStatus> {
     ensure!(
         venue == Venue::from("CTP") && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity"
     );
     coverage.ensure_current()?;
-    let day = ensure_single_trading_day(&coverage)?;
+    let day = ensure_single_trading_day(coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
     let archive = settled_history
         .map(|report| history::read(report, cache, account, venue, day, observed))
@@ -64,7 +101,8 @@ pub(super) fn build_mass_status(
     let mut local_ids = HashSet::new();
     let mut order_reports = Vec::with_capacity(coverage.orders.len());
     for row in &coverage.orders {
-        let report = order_report(row, account, observed, cache)?;
+        let mut report = order_report(row, account, observed, cache)?;
+        report.client_order_id = associations.get(&report.venue_order_id).copied();
         // Scoped to the already bound account and current trading day.
         // A missing local identity is permissible only for this read-only
         // venue-ID recovery path; it cannot authorize future commands.
@@ -189,7 +227,7 @@ pub(super) fn build_mass_status(
             price,
             Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?,
             LiquiditySide::NoLiquiditySide,
-            None,
+            report.client_order_id,
             Some(position_id(account, position)?),
             event,
             observed,
@@ -204,9 +242,9 @@ pub(super) fn build_mass_status(
     }
 
     let changes = journal.finish()?;
-    inventory::verify_close_reservations(&coverage, &changes)?;
-    let position_reports = position_reports(&coverage, &changes, cache, account, observed)?;
-    position_detail::verify(&coverage, &changes, &order_reports, &fill_reports, &archive.orders, &archive.fills)?;
+    inventory::verify_close_reservations(coverage, &changes)?;
+    let position_reports = position_reports(coverage, &changes, cache, account, observed)?;
+    position_detail::verify(coverage, &changes, &order_reports, &fill_reports, &archive.orders, &archive.fills)?;
     coverage.ensure_current()?;
     order_reports.extend(archive.orders);
     fill_reports.extend(archive.fills);
@@ -374,20 +412,40 @@ pub(super) fn ensure_cache_flat(cache: &Cache, account: AccountId, client: Clien
 }
 
 pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
+    ensure_cache_covered_inner(cache, report, &HashMap::new())
+}
+
+fn ensure_cache_covered_inner(cache: &Cache, report: &ExecutionMassStatus,
+    associations: &HashMap<VenueOrderId, ClientOrderId>) -> Result<()> {
     ensure_order_ownership(cache, report.account_id, report.client_id)?;
     let account = Some(&report.account_id);
     let orders = report.order_reports();
     let fills = report.fill_reports();
     let positions = report.position_reports();
+    let recovered: HashMap<_, _> = associations.iter().map(|(venue, client)| (*client, *venue)).collect();
+    ensure!(recovered.len() == associations.len(), "Duplicate recovered CTP client order identity");
+    for (venue, client) in associations {
+        let row = orders.get(venue).context("Verified CTP order absent from mass status")?;
+        ensure!(row.client_order_id == Some(*client)
+            && fills.get(venue).is_none_or(|rows| rows.iter().all(|fill| fill.client_order_id == Some(*client))),
+            "CTP recovered report identity mismatch");
+    }
 
     for order in cache
         .orders_open_refs(None, None, None, account, None)
         .into_iter()
         .chain(cache.orders_inflight_refs(None, None, None, account, None))
     {
-        let venue_id = order
-            .venue_order_id()
-            .context("Cached CTP order has no verified venue identity")?;
+        let venue_id = match order.venue_order_id() {
+            Some(id) => id,
+            None => {
+                ensure!(order.status() == OrderStatus::Submitted
+                    && cache.client_id(&order.client_order_id()) == Some(&report.client_id),
+                    "Cached CTP order has no verified venue identity");
+                recovered.get(&order.client_order_id()).copied()
+                    .context("Cached CTP order has no verified venue identity")?
+            }
+        };
         let row = orders
             .get(&venue_id)
             .context("Cached active CTP order is absent from the query batch")?;
