@@ -203,15 +203,41 @@ public:
             spi_->OnFrontConnected();
             const char* trigger = std::getenv("CTP_FIXTURE_DISCONNECT_FILE");
             const char* private_trigger = std::getenv("CTP_FIXTURE_PRIVATE_FILE");
+            const bool command_replies = std::getenv("CTP_FIXTURE_COMMAND_REPLIES") != nullptr;
             while (!stop.stop_requested()) {
                 std::error_code error;
                 if (private_trigger && std::filesystem::remove(private_trigger, error)) {
-                    // Replay one previously queried native economic fact
-                    // while the Trader front remains connected.
-                    auto row = trade_row(single_trade[0]);
-                    std::puts("Fixture Trader live private trade");
-                    std::fflush(stdout);
-                    spi_->OnRtnTrade(&row);
+                    if (command_replies) {
+                        // Unsolicited command replies are intentionally not
+                        // associated with an admitted order; verify the actual
+                        // SPI ABI and fail-closed consumer, never send an order.
+                        std::puts("Fixture Trader live command replies");
+                        std::fflush(stdout);
+                        CThostFtdcInputOrderField insert{};
+                        std::strcpy(insert.OrderRef, "99");
+                        insert.RequestID = 71;
+                        CThostFtdcRspInfoField error_info{};
+                        error_info.ErrorID = 31;
+                        spi_->OnRspOrderInsert(&insert, nullptr, 81, true);
+                        spi_->OnErrRtnOrderInsert(&insert, &error_info);
+                        CThostFtdcInputOrderActionField action{};
+                        std::strcpy(action.OrderRef, "99");
+                        action.RequestID = 72;
+                        action.OrderActionRef = 3;
+                        spi_->OnRspOrderAction(&action, nullptr, 82, true);
+                        CThostFtdcOrderActionField action_error{};
+                        std::strcpy(action_error.OrderRef, "99");
+                        action_error.RequestID = 72;
+                        action_error.OrderActionRef = 3;
+                        spi_->OnErrRtnOrderAction(&action_error, &error_info);
+                    } else {
+                        // Replay one previously queried native economic fact
+                        // while the Trader front remains connected.
+                        auto row = trade_row(single_trade[0]);
+                        std::puts("Fixture Trader live private trade");
+                        std::fflush(stdout);
+                        spi_->OnRtnTrade(&row);
+                    }
                 }
                 if (trigger && std::filesystem::remove(trigger, error)) {
                     disconnected_ = true;

@@ -33,7 +33,7 @@ STARTUP_FAILURES = {
 }
 TRADER_FIXTURES = (
     "trader-empty", "trader-fills", "trader-rates", "trader-fills-overnight", "trader-fills-multi",
-    "trader-fills-stop-during-recovery", "trader-fills-private-live", *STARTUP_FAILURES,
+    "trader-fills-stop-during-recovery", "trader-fills-private-live", "trader-fills-command-replies", *STARTUP_FAILURES,
     *(f"trader-fills-{fault}" for fault in RECOVERY_FAULTS),
 )
 MULTI_FILLS = (
@@ -113,6 +113,7 @@ def clean_environment():
         "CTP_PEER_INSTRUMENT", "CTP_EXTRA_INSTRUMENTS", "CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
         "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_FIXTURE_SETTLED_TRADE",
         "CTP_FIXTURE_RECOVERY_FAULT", "CTP_FIXTURE_RECOVERY_FAULT_FILE", "CTP_FIXTURE_PRIVATE_FILE",
+        "CTP_FIXTURE_COMMAND_REPLIES",
         "CTP_FIXTURE_LOGIN_DAY", "CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT", "CTP_FIXTURE_MD_CUT_FILE",
         "CTP_FIXTURE_OVERNIGHT",
         "CTP_FIXTURE_MULTIPLE_TRADES", "CTP_TEST_RECOVERY_DETAILS", "CTP_TEST_BAR",
@@ -1272,7 +1273,8 @@ async def run_trader_fixture(args):
     fault = args.fault.removeprefix("trader-fills-")
     overnight = fault.startswith("overnight")
     multi = fault.startswith("multi")
-    private_live = fault == "private-live"
+    command_replies = fault == "command-replies"
+    private_live = fault == "private-live" or command_replies
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:
         directory = Path(name)
         trigger = directory / "disconnect"
@@ -1304,6 +1306,9 @@ async def run_trader_fixture(args):
         )
         if private_live:
             env["CTP_FIXTURE_PRIVATE_FILE"] = str(private_trigger)
+        if command_replies:
+            env["CTP_FIXTURE_COMMAND_REPLIES"] = "1"
+            env["NAUTILUS_LOG"] = "stdout=Debug;is_colored=false"
         with_rates = args.fault.startswith("trader-rates")
         if with_rates:
             env.update(CTP_TEST_RATE_FACTS="1", CTP_FIXTURE_VERIFY_RATE_VALUES="1")
@@ -1357,6 +1362,8 @@ async def run_trader_fixture(args):
         blocked = False
         stop_sent = False
         recovery_quotes = set()
+        command_sources = []
+        required_command_sources = ["InsertResponse", "InsertError", "CancelResponse", "CancelError"]
         required_quotes = set(MULTI_POSITIONS) if multi else {instrument}
         try:
             async with asyncio.timeout(55):
@@ -1378,7 +1385,11 @@ async def run_trader_fixture(args):
                         if trigger_index is not None and not startup_failure and not stop_sent and private_live:
                             if "CTP socket ctp-trader-account Disconnected" in line:
                                 blocked = True
-                            if blocked and line.startswith(f"{instrument} bid="):
+                            if "CTP private command retained at " in line:
+                                command_sources.extend(source for source in required_command_sources
+                                                       if f": {source}," in line)
+                            ready = not command_replies or command_sources == required_command_sources
+                            if blocked and ready and line.startswith(f"{instrument} bid="):
                                 child.send_signal(signal.SIGUSR1)
                                 stop_sent = True
                         if trigger_index is not None and not startup_failure and not stop_sent and not private_live:
@@ -1437,7 +1448,8 @@ async def run_trader_fixture(args):
         return
     assert stop_sent, f"Trader fixture did not reach its witnessed stop boundary; see {args.log}"
     if private_live:
-        emitted = next(i for i, line in enumerate(lines) if "Fixture Trader live private trade" in line)
+        fixture_marker = "Fixture Trader live command replies" if command_replies else "Fixture Trader live private trade"
+        emitted = next(i for i, line in enumerate(lines) if fixture_marker in line)
         stale = next(i for i, line in enumerate(lines) if i > emitted and
                      "CTP socket ctp-trader-account Disconnected" in line)
         stopped = next(i for i, line in enumerate(lines) if i > stale and
@@ -1458,7 +1470,14 @@ async def run_trader_fixture(args):
                        for line in lines[stale:stopped])
         assert sum("Fixture Trader released" in line for line in lines) == 2
         assert sum("Fixture Trader authenticated" in line for line in lines) == 2
-        assert any("retired with 1 unresolved private observations" in line for line in lines[stopped:])
+        count = 4 if command_replies else 1
+        assert any(f"retired with {count} unresolved private observations" in line for line in lines[stopped:])
+        if command_replies:
+            assert command_sources == required_command_sources, command_sources
+            retained = [line for line in lines[emitted:stopped] if "CTP private command retained at " in line]
+            assert len(retained) == 4
+            assert all(value in line for value, line in zip(
+                ("error_id=None", "error_id=Some(31)", "error_id=None", "error_id=Some(31)"), retained))
         assert any("CTP Trader native shutdown confirmed" in line for line in lines[stopped:])
         assert not any("CTP Trader shutdown failed" in line for line in lines)
         print(f"{args.fault}: private activity revoked account evidence without retiring Trader transport")

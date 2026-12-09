@@ -47,6 +47,10 @@ impl TraderEvents {
                     bail!("CTP unresolved private observation capacity exceeded");
                 }
                 self.private.push(event);
+                if let Some(Event::PrivateCommand(received_at, observation)) = self.private.last() {
+                    log::debug!("CTP private command retained at {received_at}: {:?}, error_id={:?}",
+                        observation.source, observation.error_id);
+                }
                 Ok(Event::PrivateActivity)
             }
             Event::PrivateGap => {
@@ -100,13 +104,6 @@ pub(super) async fn next_event(
             event @ Event::PrivateTrade(..) => {
                 if let Event::PrivateTrade(received_at, row) = &event {
                     log::debug!("CTP private trade observed at {received_at}: quantity={}", row.row.quantity);
-                }
-                return Ok(event);
-            }
-            event @ Event::PrivateCommand(..) => {
-                if let Event::PrivateCommand(received_at, observation) = &event {
-                    log::debug!("CTP private command observed at {received_at}: {:?}, error_id={:?}",
-                        observation.source, observation.error_id);
                 }
                 return Ok(event);
             }

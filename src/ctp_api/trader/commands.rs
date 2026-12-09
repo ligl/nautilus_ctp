@@ -198,6 +198,12 @@ impl From<&CThostFtdcInputOrderField> for InsertEcho {
     }
 }
 
+fn raw_system_id(field: &[i8]) -> String {
+    let bytes: Vec<u8> = field.iter().take_while(|byte| **byte != 0)
+        .map(|byte| *byte as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 pub(super) struct CancelEcho {
     pub broker: String,
     pub investor: String,
@@ -227,7 +233,7 @@ macro_rules! cancel_fields {
             local: LocalOrderIdentity {
                 front_id: $row.FrontID, session_id: $row.SessionID, order_ref: text(&$row.OrderRef),
             },
-            system_id: text(&$row.OrderSysID),
+            system_id: raw_system_id(&$row.OrderSysID),
             request_id: $row.RequestID, action_ref: $row.OrderActionRef,
             action_flag: $row.ActionFlag, limit_price: sdk_decimal($row.LimitPrice),
             volume_change: $row.VolumeChange,
@@ -337,11 +343,11 @@ mod tests {
         let mut original = local();
         original.session_id = -31;
         let mut target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
-            trading_day: "20261209", local: &original, raw_system_id: Some("       42") };
+            trading_day: "20261209", local: &original, raw_system_id: Some("       42  ") };
         let row = cancel_request(&login(), &binding(), &target, 81, 5).unwrap();
         let echo = CancelEcho::from(&row);
         assert_eq!(echo.local, original);
-        assert_eq!(echo.system_id, "       42");
+        assert_eq!(echo.system_id, "       42  ");
         assert_eq!(echo.request_id, 81);
         assert_eq!(echo.action_ref, 5);
         assert_eq!(echo.action_flag as u8, b'0');
