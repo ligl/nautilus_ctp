@@ -703,3 +703,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.28 归档持久化与实际 host 加载复审（2026-12-09）
 
 防止 history file 存在但 durable identities 全部丢失时误入 legacy empty recovery：空 owner 不导入无意义历史，含归档却无身份的 owner 在 open 时失败闭合。提交前从已 fsync pending 反序列化并逐字段核对 schema/scope/day/report，防止序列化精度变化发布为正式归档。扩展三日实际 Core 对照：T+2 使用公开 config.import_settled_execution_history（验证原 owner lock 必须释放）、无静态 history/fee 配置的实际 CtpExecutionClient::generate_mass_status，受控 Native coverage request 提供实际登录日，必须从磁盘加载完整历史、verify_current_recovery，通过后原策略 PositionId/成交均不变且无 synthetic position；仍为只读及受控 query channel，不宣称真实柜台日切自动运行。空身份/归档冲突单测新增。未编译，严格 warning 不变。
+
+### 16.29 历史归档及混仓终态累计回归通过（2026-12-09）
+
+用户报告 git pull 10a8e0c→fb79b76 后执行 run-execution-account-validation.sh，证据目录 target/validation/execution-account.AM4nAk，全部29/29 EXIT_0，双 ABI unit、native commands、build、各11 Trader 集成命令及 verifier 均通过，无 WARNINGS/DEFERRED。登记 fb79b76 为最近集中通过基线，覆盖 §16.25–16.28：显式 settled history import、同账户 owner 下不可变持久化与反序列化验证、三业务日累计归档及实际只读 host 按登录日加载、缺身份/中断/冲突保护、混仓终态日期桶守恒正反例。依据用户终端输出登记，未独立核对全部日志、environment.txt 和 SHA256SUMS。受控查询通道与外部确认归档不是实际柜台自动日终最终性；普通 Close 的实时回报/活动委托及冻结解释、动态权威费用、未知费用首次发布策略与生产事件消费/执行调用链仍未闭合。保持 §16.22 的原始范围、严格警告门禁和真实交易关闭，不因29/29而宣称 Batch 3 完成。
