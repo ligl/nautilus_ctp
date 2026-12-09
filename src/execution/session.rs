@@ -200,6 +200,10 @@ impl TraderWorker {
         #[cfg(unix)]
         let mut private_waiter: Option<(Option<u64>, oneshot::Sender<Result<PrivateBatch>>)> = None;
         loop {
+            // Late protocol facts can be acknowledged from an existing
+            // application receipt without creating another economic event.
+            #[cfg(unix)]
+            session.resolve_late_commands()?;
             #[cfg(unix)]
             if let Some((after, waiter)) = private_waiter.take() {
                 if !waiter.is_closed() {

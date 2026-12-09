@@ -347,7 +347,46 @@ impl CommandObservation {
     }
 }
 
+/// Immutable result at the time a native attempt was fully consumed.
+/// This is a protocol witness, not an updatable order state.
+#[derive(Clone, Copy)]
+pub(super) enum CommandOutcome {
+    Accepted, Rejected, Canceled, Filled,
+}
+
+impl CommandOutcome {
+    pub(super) fn from_order(row: &super::OrderSnapshot) -> Option<Self> {
+        if row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8
+            && row.system_id.is_empty() && row.traded == 0
+        {
+            Some(Self::Rejected)
+        } else if !row.system_id.is_empty() {
+            match row.state? {
+                super::OrderState::Resting | super::OrderState::Partial => Some(Self::Accepted),
+                super::OrderState::Canceled => Some(Self::Canceled),
+                super::OrderState::Filled => Some(Self::Filled),
+            }
+        } else { None }
+    }
+}
+
 impl CommandAttempt {
+    pub(super) fn accepts_outcome(&self, outcome: CommandOutcome, evidence: Option<ReplyEvidence>) -> bool {
+        use CommandOutcome::*;
+        match &self.payload {
+            CommandPayload::Insert(_) => match evidence {
+                None | Some(ReplyEvidence::ResponseOk) => true,
+                Some(ReplyEvidence::ReportedError(_)) => matches!(outcome, Rejected),
+                Some(ReplyEvidence::Incomplete) => false,
+            },
+            CommandPayload::Cancel(_) => match evidence {
+                None | Some(ReplyEvidence::ResponseOk) => matches!(outcome, Canceled | Filled),
+                Some(ReplyEvidence::ReportedError(_)) => matches!(outcome, Filled),
+                Some(ReplyEvidence::Incomplete) => false,
+            },
+        }
+    }
+
     /// Confirm protocol attribution independently of the economic result.
     pub(super) fn verify(&self, reply: &CommandObservation) -> Result<ReplyEvidence> {
         match &self.payload {
@@ -364,8 +403,7 @@ impl CommandAttempt {
         let row = observation.order();
         ensure!(self.local == row.local && self.trading_day == row.trading_day,
             "CTP command attempt belongs to a different order");
-        let rejected = row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8
-            && row.system_id.is_empty() && row.traded == 0;
+        let outcome = CommandOutcome::from_order(row);
         match &self.payload {
             CommandPayload::Insert(echo) => {
                 observation.ensure_scope(&echo.broker, &echo.investor, &echo.account)?;
@@ -383,12 +421,7 @@ impl CommandAttempt {
                         Offset::Close => false,
                     }) && row.is_speculative_limit_day,
                     "CTP command attempt economics conflict with native order");
-                Ok(match evidence {
-                    None | Some(ReplyEvidence::ResponseOk) =>
-                        rejected || (!row.system_id.is_empty() && row.state.is_some()),
-                    Some(ReplyEvidence::ReportedError(_)) => rejected,
-                    Some(ReplyEvidence::Incomplete) => false,
-                })
+                Ok(outcome.is_some_and(|outcome| self.accepts_outcome(outcome, evidence)))
             }
             CommandPayload::Cancel(echo) => {
                 // The original order carries the funds account; cancel
@@ -404,12 +437,7 @@ impl CommandAttempt {
                 // resolve a matched cancellation attempt even if the action
                 // returned an error. No synthetic CancelRejected follows a
                 // Filled terminal. A cancel error plus Canceled is ambiguous.
-                Ok(match evidence {
-                    None | Some(ReplyEvidence::ResponseOk) =>
-                        matches!(row.state, Some(super::OrderState::Canceled | super::OrderState::Filled)),
-                    Some(ReplyEvidence::ReportedError(_)) => row.state == Some(super::OrderState::Filled),
-                    Some(ReplyEvidence::Incomplete) => false,
-                })
+                Ok(outcome.is_some_and(|outcome| self.accepts_outcome(outcome, evidence)))
             }
         }
     }

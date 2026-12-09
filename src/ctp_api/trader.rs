@@ -632,10 +632,8 @@ impl PrivateBatch {
         }
     }
 
-    pub(crate) fn commands_resolved(&self, order: &InvestorRow<OrderSnapshot>) -> Result<bool> {
-        use std::collections::HashMap;
-        let mut replies = HashMap::new();
-        let mut resolved = true;
+    fn command_evidence(&self) -> Result<std::collections::HashMap<i32, commands::ReplyEvidence>> {
+        let mut replies = std::collections::HashMap::new();
         for index in 0..self.len() {
             let Some(reply) = self.command_at(index) else { continue };
             let id = reply.payload_id().context("CTP command reply lacks original request identity")?;
@@ -646,6 +644,12 @@ impl PrivateBatch {
                 ensure!(previous == evidence, "CTP conflicting command reply evidence");
             }
         }
+        Ok(replies)
+    }
+
+    pub(crate) fn commands_resolved(&self, order: &InvestorRow<OrderSnapshot>) -> Result<bool> {
+        let replies = self.command_evidence()?;
+        let mut resolved = true;
         // CTP success may have no ordinary response. Resolve a registered
         // attempt against the authoritative order, never against SDK code.
         // If an actual reply exists it must be accounted for as well.
@@ -1121,6 +1125,11 @@ impl TraderSession {
     pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {
         let health = self.health();
         self.events.retire_private_order(batch, &health)
+    }
+
+    pub(crate) fn resolve_late_commands(&mut self) -> Result<usize> {
+        let health = self.health();
+        self.events.resolve_late_commands(&health)
     }
 
     /// Return on newly retained private activity; transport failures are

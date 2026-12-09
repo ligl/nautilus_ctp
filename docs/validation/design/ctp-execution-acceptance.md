@@ -554,3 +554,7 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 PrivateBatch 按同一 native day/front/session/numeric OrderRef 分组，严格 spelling 在组内校验；venue identity 冲突、跨组相同 TradeID 经济冲突和回复双 ID 关联冲突在任何组应用前拒绝。只按精确 venue key 关联 trade，按原始 attempt 关联 command；无订单身份的事实保留原缓冲。分组是临时索引，无新增 OMS。Worker ack 必须重新从当前完整快照计算组，核对原始 Arc/timestamp/attempt 集合，不允许任意挑选子集。resolved_revision 从全量退休边界泛化为已解决观察数量，增量与实际删除数一致，其它组及并发新增事实保留；所有旧快照失效，账户证据不恢复。新增双订单分组、独立退休、旧快照、venue 冲突测试。仍未本地编译；后续接入 host 多组消费，不改变生产门禁。
 
 Host consumer 迭代当前完整 snapshot 的 independent group，正常 AwaitingIdentity/Trades/Fees/Command 只保留该组，尝试其他组；任何真实应用或关联错误仍停止，不静默忽略。每个已解决组 ack 后必须重新取得当前快照（非轮询，受原始观察数限制），不能重用已失效组；无可退休组即结束，不循环等待。新增真实 SDK Worker 多订单 scenario：先发 A=Filled（缺 trade），B=Accepted；A 只允许先 Accepted，B 独立应用并释放；再发 A 的真实 trade，核对费用和 Core，最终两组分别持久绑定、缓冲归零。复用实际 Runner/Portfolio、无报单发送。每 ABI 十三个 Native 子场景，仍 29 个命令。调整既有退休单元测试为合法可分组 OrderRef/ExchangeID，不弱化 stale/mixed/conflict 断言。当前候选未本地编译。
+
+### 15.47 已解决命令迟到响应的有限见证（2026-12-09）
+
+Worker 在实际事件/查询循环边界处理迟到回复。只有原始 attempt 经完整 Core 应用/组 ack 后才建立 immutable protocol receipt（原 request echo、已解决 outcome 与已有 reply evidence），FIFO 上限 4096；未决 attempt 另有原有容量约束，已解决见证被淘汰不等于删除未决事实。后续 reply 必须严格匹配原始 envelope/payload、结果兼容、与已保留回复一致；同批一个 attempt 有任何冲突则均保留；无 receipt、缺字段、不完整或错误保持未决，不产生 Core event，不恢复 account freshness。精确增加 resolved observation count，旧 snapshot 失效。另修正快照命令 attempt 引用同时考虑独立 API ID 与 payload ID（不能因 payload 不匹配而忽略可归属的错误）。新增原生 SPI 单元测试：无普通回复的 accepted 先解决；迟到正确 reply 可退休且不恢复账户证据；同批正确+错误 API ID 均保留。尚未执行 Rust 编译，真实自动发送和完整跨代恢复仍关闭。

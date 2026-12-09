@@ -1115,3 +1115,76 @@ async fn independent_private_groups_retire_without_losing_unresolved_orders() {
     assert!(conflict.order_groups().is_err());
     assert_eq!(events.private_observations().len(), 2);
 }
+
+
+#[tokio::test]
+async fn late_command_replies_require_the_retired_attempt_and_consistent_outcome() {
+    use super::commands::{CommandAttempt, CommandPayload, InsertEcho, LimitOrder, insert_request};
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth { session_valid: Arc::clone(&validity),
+        private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)) };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    let login = TraderLogin { broker_id: "0000".into(), user_id: "fixture".into(),
+        trading_day: "20261201".into(), front_id: 7, session_id: -42, max_order_ref: "26".into() };
+    let binding = AccountBinding { investor_id: "investor".into(), account_id: "funds".into() };
+    let local = LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "27".into() };
+    let request = insert_request(&login, &binding, &LimitOrder {
+        instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+        side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::from(3100),
+    }, 71).unwrap();
+    events.register_attempt(CommandAttempt {
+        id: 71, trading_day: login.trading_day.clone(), local,
+        payload: CommandPayload::Insert(InsertEcho::from(&request)),
+    }).unwrap();
+    let mut row = CThostFtdcOrderField::default();
+    put(&mut row.BrokerID, "0000", "BrokerID").unwrap();
+    put(&mut row.InvestorID, "investor", "InvestorID").unwrap();
+    put(&mut row.AccountID, "funds", "AccountID").unwrap();
+    put(&mut row.CurrencyID, "CNY", "CurrencyID").unwrap();
+    put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
+    put(&mut row.InstrumentID, "rb2701", "InstrumentID").unwrap();
+    put(&mut row.TradingDay, "20261201", "TradingDay").unwrap();
+    put(&mut row.OrderRef, "27", "OrderRef").unwrap();
+    put(&mut row.OrderSysID, " 123", "OrderSysID").unwrap();
+    row.FrontID = 7;
+    row.SessionID = -42;
+    row.Direction = request.Direction;
+    row.OrderStatus = b'3' as i8;
+    row.OrderSubmitStatus = b'3' as i8;
+    row.OrderPriceType = request.OrderPriceType;
+    row.TimeCondition = request.TimeCondition;
+    row.VolumeCondition = request.VolumeCondition;
+    row.ContingentCondition = request.ContingentCondition;
+    row.ForceCloseReason = request.ForceCloseReason;
+    row.CombOffsetFlag = request.CombOffsetFlag;
+    row.CombHedgeFlag = request.CombHedgeFlag;
+    row.VolumeTotalOriginal = 1;
+    row.VolumeTotal = 1;
+    row.LimitPrice = 3100.0;
+    callbacks.on_rtn_order(Some(&row));
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let batch = events.private_batch(health.clone()).unwrap();
+    events.retire_private_order(&batch, &health).unwrap();
+    assert_eq!(events.command_attempt_count(), 0);
+    let info = CThostFtdcRspInfoField::default();
+    callbacks.on_rsp_order_insert(Some(&request), Some(&info), 71, true);
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let before = events.private_batch(health.clone()).unwrap();
+    assert_eq!(events.resolve_late_commands(&health).unwrap(), 1);
+    assert!(before.ensure_current(&health).is_err());
+    assert_eq!(events.private_batch(health.clone()).unwrap().len(), 0);
+    assert!(!health.is_current());
+    callbacks.on_rsp_order_insert(Some(&request), Some(&info), 72, true);
+    callbacks.on_rsp_order_insert(Some(&request), Some(&info), 71, true);
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    assert_eq!(events.resolve_late_commands(&health).unwrap(), 0);
+    assert_eq!(events.private_observations().len(), 2);
+}

@@ -5,12 +5,19 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_common::live::dst::time;
 
-use super::{Event, PrivateBatch, TraderHealth};
+use super::{Event, PrivateBatch, TraderHealth, commands::{CommandAttempt, CommandOutcome, ReplyEvidence}};
 use super::super::{callback::CallbackStream, native::NativeSessionValidity, protocol::check_send};
 
 // Bound unresolved observations until a downstream economic consumer exists.
 // Do not silently evict, conflate, or synthesize execution facts.
 pub(super) const MAX_PRIVATE_OBSERVATIONS: usize = 4096;
+const MAX_RESOLVED_ATTEMPTS: usize = 4096;
+
+struct ResolvedAttempt {
+    attempt: Arc<CommandAttempt>,
+    outcome: CommandOutcome,
+    evidence: Option<ReplyEvidence>,
+}
 
 /// One consumer for the native queue, including during request pacing.
 /// Private payloads are retained, not passed to response extractors.
@@ -18,12 +25,15 @@ pub(super) struct TraderEvents {
     stream: CallbackStream<Event>,
     validity: Arc<NativeSessionValidity>,
     private: Vec<Event>,
-    attempts: std::collections::HashMap<i32, Arc<super::commands::CommandAttempt>>,
+    attempts: std::collections::HashMap<i32, Arc<CommandAttempt>>,
+    resolved_attempts: std::collections::HashMap<i32, ResolvedAttempt>,
+    resolved_order: std::collections::VecDeque<i32>,
 }
 
 impl TraderEvents {
     pub(super) fn new(stream: CallbackStream<Event>, validity: Arc<NativeSessionValidity>) -> Self {
-        Self { stream, validity, private: Vec::new(), attempts: std::collections::HashMap::new() }
+        Self { stream, validity, private: Vec::new(), attempts: std::collections::HashMap::new(),
+            resolved_attempts: std::collections::HashMap::new(), resolved_order: std::collections::VecDeque::new() }
     }
 
     /// Register before the SDK call (including reentrant callbacks).
@@ -31,6 +41,7 @@ impl TraderEvents {
     #[cfg(test)]
     pub(super) fn register_attempt(&mut self, attempt: super::commands::CommandAttempt) -> Result<()> {
         ensure!(attempt.id > 0 && !self.attempts.contains_key(&attempt.id)
+            && !self.resolved_attempts.contains_key(&attempt.id)
             && self.attempts.len() < MAX_PRIVATE_OBSERVATIONS,
             "CTP command attempt identity or capacity conflict");
         self.attempts.insert(attempt.id, Arc::new(attempt));
@@ -74,12 +85,14 @@ impl TraderEvents {
             }
         }).collect();
         for event in &self.private {
-            if let Event::PrivateCommand(_, row) = event
-                && let Some(id) = row.payload_id()
-                && seen.insert(id)
-                && let Some(attempt) = self.attempts.get(&id)
-            {
-                attempts.push(Arc::clone(attempt));
+            if let Event::PrivateCommand(_, row) = event {
+                for id in [row.payload_id(), row.api_request_id].into_iter().flatten() {
+                    if seen.insert(id)
+                        && let Some(attempt) = self.attempts.get(&id)
+                    {
+                        attempts.push(Arc::clone(attempt));
+                    }
+                }
             }
         }
         for attempt in self.attempts.values() {
@@ -109,6 +122,10 @@ impl TraderEvents {
         let current = self.private_batch(health.clone())?;
         ensure!(current.order_groups()?.iter().any(|group| group.same_events(batch)),
             "CTP private acknowledgement does not cover one complete current order group");
+        let replies = batch.command_evidence()?;
+        let outcome = if batch.attempts.is_empty() { None } else {
+            Some(CommandOutcome::from_order(order.order()).context("Missing resolved command outcome")?)
+        };
         let mut next = batch.events.iter().peekable();
         let mut retained = Vec::with_capacity(self.private.len() - batch.events.len());
         for event in &self.private {
@@ -130,8 +147,64 @@ impl TraderEvents {
         self.private = retained;
         for attempt in &batch.attempts {
             self.attempts.remove(&attempt.id);
+            // All facts were resolved before this point. Retain only the
+            // bounded protocol witness; eviction never discards an unresolved
+            // observation, and a later unknown reply remains retained.
+            if self.resolved_order.len() == MAX_RESOLVED_ATTEMPTS
+                && let Some(oldest) = self.resolved_order.pop_front()
+            {
+                self.resolved_attempts.remove(&oldest);
+            }
+            self.resolved_order.push_back(attempt.id);
+            self.resolved_attempts.insert(attempt.id, ResolvedAttempt {
+                attempt: Arc::clone(attempt), outcome: outcome.expect("validated above"),
+                evidence: replies.get(&attempt.id).copied(),
+            });
         }
         Ok(())
+    }
+
+    /// Resolve only late replies covered by an already acknowledged command.
+    /// No Core state is read, no new Core event generated, no freshness reset.
+    /// Unmatched, ambiguous, incomplete or contradictory replies stay owned.
+    pub(super) fn resolve_late_commands(&mut self, health: &TraderHealth) -> Result<usize> {
+        use std::sync::atomic::Ordering;
+        ensure!(Arc::ptr_eq(&self.validity, &health.session_valid), "Foreign CTP command receipt generation");
+        self.ensure_session_valid()?;
+        let mut verified = std::collections::HashMap::<i32, Option<ReplyEvidence>>::new();
+        for event in &self.private {
+            let Event::PrivateCommand(_, reply) = event else { continue };
+            let Some(id) = reply.payload_id() else { continue };
+            let Some(receipt) = self.resolved_attempts.get(&id) else { continue };
+            let candidate = receipt.attempt.verify(reply).ok().filter(|evidence|
+                receipt.attempt.accepts_outcome(receipt.outcome, Some(*evidence))
+                    && receipt.evidence.is_none_or(|previous| previous == *evidence));
+            let entry = verified.entry(id).or_insert(candidate);
+            if *entry != candidate { *entry = None; }
+        }
+        let mut removed = 0_usize;
+        let retained: Vec<_> = self.private.iter().filter_map(|event| {
+            if let Event::PrivateCommand(_, reply) = event
+                && let Some(id) = reply.payload_id()
+                && verified.get(&id).is_some_and(Option::is_some)
+            {
+                removed += 1;
+                None
+            } else { Some(event.clone_private()) }
+        }).collect();
+        if removed == 0 { return Ok(0); }
+        let previous = health.resolved_revision.load(Ordering::Acquire);
+        let count = previous.checked_add(u64::try_from(removed)?).context("CTP late reply resolved count overflow")?;
+        ensure!(count <= health.private_revision() && health.resolved_revision.compare_exchange(
+            previous, count, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok(), "CTP late reply acknowledgement count changed");
+        self.private = retained;
+        for (id, evidence) in verified {
+            if let Some(evidence) = evidence {
+                self.resolved_attempts.get_mut(&id).expect("verified receipt").evidence = Some(evidence);
+            }
+        }
+        Ok(removed)
     }
 
     pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {
