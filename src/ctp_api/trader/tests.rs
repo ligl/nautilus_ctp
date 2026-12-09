@@ -1056,3 +1056,57 @@ async fn native_order_progression_preserves_terminal_conflicts() {
     assert!(events.retire_private_order(&regression, &health).is_err());
     assert_eq!(events.private_observations().len(), 2);
 }
+
+
+#[tokio::test]
+async fn independent_private_groups_retire_without_losing_unresolved_orders() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth { session_valid: Arc::clone(&validity),
+        private_revision: Arc::clone(&private_revision),
+        resolved_revision: Arc::new(AtomicU64::new(0)) };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    let mut row = CThostFtdcOrderField::default();
+    put(&mut row.ExchangeID, "SHFE", "ExchangeID").unwrap();
+    put(&mut row.InstrumentID, "rb2701", "InstrumentID").unwrap();
+    put(&mut row.TradingDay, "20261201", "TradingDay").unwrap();
+    put(&mut row.OrderRef, "27", "OrderRef").unwrap();
+    put(&mut row.OrderSysID, " 123", "OrderSysID").unwrap();
+    row.FrontID = 7;
+    row.SessionID = -42;
+    callbacks.on_rtn_order(Some(&row));
+    put(&mut row.OrderRef, "28", "OrderRef").unwrap();
+    put(&mut row.OrderSysID, " 124", "OrderSysID").unwrap();
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let batch = events.private_batch(health.clone()).unwrap();
+    let groups = batch.order_groups().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(events.retire_private_order(&batch, &health).is_err());
+    events.retire_private_order(&groups[1], &health).unwrap();
+    assert!(groups[0].ensure_current(&health).is_err());
+    let remaining = events.private_batch(health.clone()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining.order_at(0).unwrap().1.order().local.order_ref, "27");
+    assert_eq!(remaining.revision(), batch.revision());
+    assert!(!health.is_current());
+    events.retire_private_order(&remaining, &health).unwrap();
+    assert_eq!(events.private_batch(health.clone()).unwrap().len(), 0);
+
+    // Distinct local identities cannot share an exchange order identity.
+    callbacks.on_rtn_order(Some(&row));
+    put(&mut row.OrderRef, "29", "OrderRef").unwrap();
+    callbacks.on_rtn_order(Some(&row));
+    for _ in 0..2 {
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let conflict = events.private_batch(health).unwrap();
+    assert!(conflict.order_groups().is_err());
+    assert_eq!(events.private_observations().len(), 2);
+}

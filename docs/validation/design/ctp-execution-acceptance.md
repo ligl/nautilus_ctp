@@ -548,3 +548,7 @@ WorkerRequest::PrivateSnapshot 增 wait_for_activity，Worker 保留单一 onesh
 补充验证：实际 native SDK fixture insert-conflicting-reply 故意返回不同 API argument request ID、相同原始 payload 和原生接受 row，要求关联拒绝、retire 拒绝、两条观察保留、Core Submitted、无 binding/重发。native-commands 每 ABI 十一个子场景。新增 matched cancel outcome 组合单测（resting/canceled/filled × success/error/incomplete），不把命令回复当作经济事实。OrderSnapshot 普通投机限价语义增加 IsSwapOrder=0，与已有 insert wire profile 对齐。以上未本地运行；当前仍仅受控 send，未实现生产自动发送或真实资金库存准入。
 
 补足无普通命令响应的正常路径：同代 attempt 既可由实际回复引用，也可由原始 day/local order identity 引用，查询快照仅复制匹配 Arc；没有 OnRspOrderInsert 时，明确原生订单事实经 scope/economics 及实际 Core application 证明后可解决原 attempt，不能以 SDK=0 替代。撤单无回复仅由 Canceled/Filled 终态解决，未决 attempt 不隐式删除；session drop 明确记录尚未解决的命令计数。添加 native insert-accepted-no-response（实际只发送 OnRtnOrder）场景，核验 Core Accepted、持久 binding、观察和命令表均归零；unknown-no-reply 保留 attempt。每 ABI 十二个 Native 子场景，命令数仍 29。迟到的已退休 attempt 回复仍保留未决，需在后续恢复/持续运行设计解决，未宣称正常任意迟到均可退休。未执行本地编译或测试。
+
+### 15.46 多订单私有事实分组候选（2026-12-09）
+
+PrivateBatch 按同一 native day/front/session/numeric OrderRef 分组，严格 spelling 在组内校验；venue identity 冲突、跨组相同 TradeID 经济冲突和回复双 ID 关联冲突在任何组应用前拒绝。只按精确 venue key 关联 trade，按原始 attempt 关联 command；无订单身份的事实保留原缓冲。分组是临时索引，无新增 OMS。Worker ack 必须重新从当前完整快照计算组，核对原始 Arc/timestamp/attempt 集合，不允许任意挑选子集。resolved_revision 从全量退休边界泛化为已解决观察数量，增量与实际删除数一致，其它组及并发新增事实保留；所有旧快照失效，账户证据不恢复。新增双订单分组、独立退休、旧快照、venue 冲突测试。仍未本地编译；后续接入 host 多组消费，不改变生产门禁。

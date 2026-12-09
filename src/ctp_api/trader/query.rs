@@ -62,12 +62,7 @@ impl TraderEvents {
         let revision = health.private_revision();
         ensure!(revision.checked_sub(resolved_revision) == Some(u64::try_from(self.private.len())?),
             "CTP private callbacks are not fully retained at this boundary");
-        let events = self.private.iter().map(|event| match event {
-            Event::PrivateOrder(received, row) => Event::PrivateOrder(*received, Arc::clone(row)),
-            Event::PrivateTrade(received, row) => Event::PrivateTrade(*received, Arc::clone(row)),
-            Event::PrivateCommand(received, row) => Event::PrivateCommand(*received, Arc::clone(row)),
-            _ => unreachable!("TraderEvents retains only private facts"),
-        }).collect();
+        let events = self.private.iter().map(Event::clone_private).collect();
         // Copy attempts referenced by replies or by exact native order
         // identity. OnRtnOrder can be the only successful command outcome.
         let mut attempts = Vec::new();
@@ -109,25 +104,30 @@ impl TraderEvents {
         ensure!(batch.attempts.iter().all(|attempt| self.attempts.get(&attempt.id)
             .is_some_and(|owned| Arc::ptr_eq(owned, attempt))),
             "CTP command attempt ownership changed");
-        ensure!(self.private.len() == batch.events.len()
-            && self.private.iter().zip(&batch.events).all(|(retained, observed)| {
-                match (retained, observed) {
-                    (Event::PrivateOrder(retained_at, retained), Event::PrivateOrder(observed_at, observed)) =>
-                        retained_at == observed_at && Arc::ptr_eq(retained, observed),
-                    (Event::PrivateTrade(retained_at, retained), Event::PrivateTrade(observed_at, observed)) =>
-                        retained_at == observed_at && Arc::ptr_eq(retained, observed),
-                    (Event::PrivateCommand(retained_at, retained), Event::PrivateCommand(observed_at, observed)) =>
-                        retained_at == observed_at && Arc::ptr_eq(retained, observed),
-                    _ => false,
-                }
-            }), "CTP private acknowledgement does not match retained observations");
-        // Only this serialized consumer advances the retired frontier.
-        // If a callback arrives concurrently after the precheck, its next
-        // revision remains unresolved; no newer payload is removed.
+        // Rebuild the complete grouping from the live buffer. A caller
+        // cannot acknowledge a convenient subset of a conflicting group.
+        let current = self.private_batch(health.clone())?;
+        ensure!(current.order_groups()?.iter().any(|group| group.same_events(batch)),
+            "CTP private acknowledgement does not cover one complete current order group");
+        let mut next = batch.events.iter().peekable();
+        let mut retained = Vec::with_capacity(self.private.len() - batch.events.len());
+        for event in &self.private {
+            if next.peek().is_some_and(|observed| event.same_private(observed)) {
+                next.next();
+            } else {
+                retained.push(event.clone_private());
+            }
+        }
+        ensure!(next.peek().is_none(), "CTP private acknowledgement payload mismatch");
+        // resolved_revision is a count of resolved observations, not an
+        // ingress sequence frontier. It increases exactly by the retired
+        // group size; other groups and callbacks racing this ack survive.
+        let resolved = batch.resolved_revision.checked_add(u64::try_from(batch.events.len())?)
+            .context("CTP private resolved count overflow")?;
         ensure!(health.resolved_revision.compare_exchange(
-            batch.resolved_revision, batch.revision, Ordering::AcqRel, Ordering::Acquire,
-        ).is_ok(), "CTP private acknowledgement frontier changed");
-        self.private.clear();
+            batch.resolved_revision, resolved, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok(), "CTP private acknowledgement count changed");
+        self.private = retained;
         for attempt in &batch.attempts {
             self.attempts.remove(&attempt.id);
         }

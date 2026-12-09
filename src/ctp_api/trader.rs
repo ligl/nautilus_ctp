@@ -298,6 +298,26 @@ enum Event {
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),
 }
 
+impl Event {
+    fn clone_private(&self) -> Self {
+        match self {
+            Self::PrivateOrder(at, row) => Self::PrivateOrder(*at, Arc::clone(row)),
+            Self::PrivateTrade(at, row) => Self::PrivateTrade(*at, Arc::clone(row)),
+            Self::PrivateCommand(at, row) => Self::PrivateCommand(*at, Arc::clone(row)),
+            _ => unreachable!("Only private facts are retained"),
+        }
+    }
+
+    fn same_private(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PrivateOrder(a, x), Self::PrivateOrder(b, y)) => a == b && Arc::ptr_eq(x,y),
+            (Self::PrivateTrade(a, x), Self::PrivateTrade(b, y)) => a == b && Arc::ptr_eq(x,y),
+            (Self::PrivateCommand(a, x), Self::PrivateCommand(b, y)) => a == b && Arc::ptr_eq(x,y),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
     private_revision: Arc<AtomicU64>,
@@ -379,6 +399,94 @@ impl PrivateBatch {
     }
 
     pub(crate) fn revision(&self) -> u64 { self.revision }
+
+    /// Partition one current snapshot into independent, complete order
+    /// groups. Unattributed trades/commands stay in the original buffer.
+    /// The grouping is a transient index, never a second order store.
+    pub(crate) fn order_groups(&self) -> Result<Vec<Self>> {
+        use std::collections::HashMap;
+        // Numeric OrderRef aliases must land in the same group and fail
+        // exact spelling validation, rather than become separate orders.
+        type LocalKey<'a> = (&'a str, i32, i32, u64);
+        type VenueKey<'a> = (CtpExchange, &'a str, &'a str, &'a str);
+        fn local_key<'a>(day: &'a str, local: &LocalOrderIdentity) -> Result<LocalKey<'a>> {
+            Ok((day, local.front_id, local.session_id,
+                local.order_ref.parse::<u64>().context("Invalid CTP private OrderRef")?))
+        }
+        let mut locals = HashMap::new();
+        let mut venues: HashMap<VenueKey<'_>, usize> = HashMap::new();
+        let mut group_indices: Vec<Vec<usize>> = Vec::new();
+        let mut assigned = vec![None; self.len()];
+        for index in 0..self.len() {
+            let Some((_, fact)) = self.order_at(index) else { continue };
+            let row = fact.order();
+            let key = local_key(row.trading_day.as_str(), &row.local)?;
+            let group = *locals.entry(key).or_insert_with(|| {
+                group_indices.push(Vec::new());
+                group_indices.len() - 1
+            });
+            assigned[index] = Some(group);
+            if !row.system_id.is_empty() {
+                let exchange = *row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP private exchange"))?;
+                let key = (exchange, row.instrument.as_str(), row.trading_day.as_str(), row.system_id.as_str());
+                if let Some(previous) = venues.insert(key, group) {
+                    ensure!(previous == group, "CTP venue identity attributed to multiple private orders");
+                }
+            }
+        }
+        // Detect conflicting trade facts across the WHOLE snapshot before
+        // processing a group, even if another trade has no order row yet.
+        let mut trades = HashMap::new();
+        let attempt_by_id: HashMap<_, _> = self.attempts.iter().map(|a| (a.id, a)).collect();
+        let mut group_attempts = vec![Vec::new(); group_indices.len()];
+        for attempt in &self.attempts {
+            let key = local_key(attempt.trading_day.as_str(), &attempt.local)?;
+            if let Some(&group) = locals.get(&key) {
+                group_attempts[group].push(Arc::clone(attempt));
+            }
+        }
+        for index in 0..self.len() {
+            if let Some((_, fact)) = self.trade_at(index) {
+                let row = fact.trade();
+                let exchange = *row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP private trade exchange"))?;
+                let trade_key = (exchange, row.instrument.as_str(), row.trading_day.as_str(), row.trade_id.as_str());
+                if let Some(previous) = trades.insert(trade_key, fact) {
+                    ensure!(previous == fact, "CTP private trade identity conflicts across groups");
+                }
+                assigned[index] = venues.get(&(exchange, row.instrument.as_str(),
+                    row.trading_day.as_str(), row.system_id.as_str())).copied();
+            } else if let Some(reply) = self.command_at(index) {
+                // Correlate both independent IDs before deciding ownership.
+                // Unknown replies remain retained, not accepted as evidence.
+                let payload = reply.payload_id().and_then(|id| attempt_by_id.get(&id).copied());
+                let api = reply.api_request_id.and_then(|id| attempt_by_id.get(&id).copied());
+                if let (Some(a), Some(b)) = (payload, api) {
+                    ensure!(a.id == b.id, "CTP reply identifies multiple original command attempts");
+                }
+                if let Some(attempt) = payload.or(api) {
+                    assigned[index] = locals.get(&local_key(attempt.trading_day.as_str(), &attempt.local)?).copied();
+                }
+            }
+        }
+        for (index, group) in assigned.into_iter().enumerate() {
+            if let Some(group) = group {
+                group_indices[group].push(index);
+            }
+        }
+        Ok(group_indices.into_iter().zip(group_attempts).map(|(indices, attempts)| Self {
+            health: self.health.clone(), resolved_revision: self.resolved_revision, revision: self.revision,
+            events: indices.into_iter().map(|index| self.events[index].clone_private()).collect(),
+            attempts,
+        }).collect())
+    }
+
+    /// Exact raw observation equality, not just economic equality.
+    fn same_events(&self, other: &Self) -> bool {
+        self.events.len() == other.events.len()
+            && self.events.iter().zip(&other.events).all(|(a,b)| a.same_private(b))
+            && self.attempts.len() == other.attempts.len()
+            && self.attempts.iter().all(|a| other.attempts.iter().any(|b| Arc::ptr_eq(a,b)))
+    }
 
     pub(crate) fn len(&self) -> usize {
         self.events.len()
