@@ -951,8 +951,8 @@ mod tests {
             CtpFrontConfig, CtpTraderConfig, CtpExecutionClientConfig, CtpIntentStoreConfig},
             execution::{CtpExecutionClient, PrivateOrderOutcome}};
 
-        async fn consume(client: &mut CtpExecutionClient, channels: &mut AsyncRunnerChannels) -> Result<PrivateOrderOutcome> {
-            let future = client.consume_isolated_private_order();
+        async fn drive(future: impl std::future::Future<Output = Result<PrivateOrderOutcome>>,
+            channels: &mut AsyncRunnerChannels) -> Result<PrivateOrderOutcome> {
             tokio::pin!(future);
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
@@ -972,6 +972,7 @@ mod tests {
             "This test requires the compiled local fixture library");
         let accepted_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_ORDER_FILE")?);
         let canceled_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_CANCEL_FILE")?);
+        let mixed_fill = std::env::var("CTP_FIXTURE_SEND_SCENARIO").as_deref() == Ok("private-worker-fill");
         let parent = tempfile::tempdir()?;
         let directory = parent.path().join("account");
         let mut store = IntentStore::initialize(&directory, scope())?;
@@ -987,7 +988,13 @@ mod tests {
             },
             exchanges: vec![CtpExchange::Shfe], account_id: scope().account_id,
             investor_id: "investor".into(), native_account_id: "funds".into(),
-            connect_timeout: Duration::from_secs(15), rate_instruments: vec![], settled_trade_fees: vec![],
+            connect_timeout: Duration::from_secs(15), rate_instruments: vec![],
+            settled_trade_fees: if mixed_fill { vec![crate::config::CtpSettledTradeFee {
+                instrument_id: facts().instrument_id, trading_day: "20261201".into(),
+                trade_id: "73".into(), order_system_id: "123".into(), quantity: 1,
+                price: rust_decimal::Decimal::from(3100),
+                commission_cny: rust_decimal::Decimal::new(318, 2),
+            }] } else { vec![] },
             settled_execution_history: None,
             intent_store: Some(CtpIntentStoreConfig { namespace: scope().namespace, directory: directory.clone() }),
         };
@@ -1014,11 +1021,45 @@ mod tests {
             let events = || cache.borrow().order(&intent().client_order_id).unwrap().events().len();
             assert_eq!(status(), OrderStatus::Submitted);
             let original_events = events();
+            if mixed_fill {
+                // Deliberately receive the trade first, and only then the
+                // order observation. Wait on a newer revision, not a delay.
+                let trade_trigger = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_PRIVATE_TRADE_FILE")?);
+                std::fs::write(trade_trigger, "")?;
+                let (epoch, trade_only) = client.request_private_batch_mode(true, None).await?;
+                assert_eq!(trade_only.len(), 1);
+                assert!(trade_only.trade_at(0).is_some());
+                assert_eq!(status(), OrderStatus::Submitted);
+                assert!(!client.has_current_account_evidence());
+                let revision = trade_only.revision();
+                std::fs::write(&accepted_trigger, "")?;
+                let (next_epoch, batch) = client.request_private_batch_mode(true, Some(revision)).await?;
+                assert_eq!(next_epoch, epoch);
+                assert_eq!(batch.len(), 2);
+                assert_eq!(drive(client.consume_private_batch(epoch, batch), &mut channels).await?, PrivateOrderOutcome::Applied);
+                assert_eq!(status(), OrderStatus::Filled);
+                assert_eq!(events(), original_events + 2);
+                {
+                    let cache = cache.borrow();
+                    let order = cache.order(&intent().client_order_id).unwrap();
+                    assert_eq!(order.filled_qty().as_decimal(), rust_decimal::Decimal::ONE);
+                    let position = cache.position(cache.position_id(&intent().client_order_id).unwrap()).unwrap();
+                    assert_eq!(position.quantity.as_decimal(), rust_decimal::Decimal::ONE);
+                    assert_eq!(position.events.len(), 1);
+                    assert_eq!(position.events[0].commission.unwrap().as_decimal(), rust_decimal::Decimal::new(318, 2));
+                }
+                assert_eq!(client.request_private_batch().await?.1.len(), 0);
+                assert!(client.is_connected() && !client.has_current_account_evidence());
+                assert!(client.pending_order_application.is_none());
+                assert!(submitted.borrow().is_empty());
+                assert!(client.submit_order(command()).is_err());
+                return Ok(());
+            }
             // Real TraderWorker -> native retained observation -> host
             // projection -> actual runner -> Core -> receipt -> worker ack.
             if std::env::var("CTP_FIXTURE_SEND_SCENARIO").as_deref() == Ok("private-worker-first-canceled") {
                 std::fs::write(&canceled_trigger, "")?;
-                assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
+                assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::Applied);
                 assert_eq!(status(), OrderStatus::Canceled);
                 assert_eq!(events(), original_events + 2);
                 assert_eq!(client.request_private_batch().await?.1.len(), 0);
@@ -1029,17 +1070,17 @@ mod tests {
                 return Ok(());
             }
             std::fs::write(&accepted_trigger, "")?;
-            assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
+            assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::Applied);
             assert_eq!(status(), OrderStatus::Accepted);
             assert_eq!(events(), original_events + 1);
             assert_eq!(client.request_private_batch().await?.1.len(), 0);
             assert!(client.is_connected() && !client.has_current_account_evidence());
             std::fs::write(&accepted_trigger, "")?;
-            assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Unchanged);
+            assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::Unchanged);
             assert_eq!(events(), original_events + 1);
             assert_eq!(client.request_private_batch().await?.1.len(), 0);
             std::fs::write(&canceled_trigger, "")?;
-            assert_eq!(consume(&mut client, &mut channels).await?, PrivateOrderOutcome::Applied);
+            assert_eq!(drive(client.consume_isolated_private_order(), &mut channels).await?, PrivateOrderOutcome::Applied);
             assert_eq!(status(), OrderStatus::Canceled);
             assert_eq!(events(), original_events + 2);
             assert_eq!(client.request_private_batch().await?.1.len(), 0);
@@ -2262,9 +2303,9 @@ mod tests {
         // Substitute only the bounded request responder here; actual Core
         // lifecycle processing, cache and Portfolio are used below.
         let (result, ()) = tokio::join!(client.request_private_batch(), async {
-            let WorkerRequest::PrivateSnapshot { generation, wait_for_activity, response } = requests.recv().await.unwrap()
+            let WorkerRequest::PrivateSnapshot { generation, wait_for_activity, after_revision, response } = requests.recv().await.unwrap()
                 else { panic!("unexpected coverage request") };
-            assert!(!wait_for_activity);
+            assert!(!wait_for_activity && after_revision.is_none());
             assert_eq!(generation, 1);
             assert!(response.send(Ok(batch)).is_ok());
         });
@@ -2326,6 +2367,8 @@ mod tests {
         assert_eq!(cache.borrow().order(&intent().client_order_id).unwrap().status(), OrderStatus::Accepted);
         if invalidate_during_apply {
             assert!(applied.is_err());
+            // New native facts make the batch stale, not the confirmed event.
+            assert!(client.pending_order_application.is_none());
             assert!(client.apply_private_order_batch(epoch, &batch, |_| panic!("stale batch dispatched")).is_err());
         } else {
             assert_eq!(applied.unwrap(), PrivateOrderOutcome::Applied);

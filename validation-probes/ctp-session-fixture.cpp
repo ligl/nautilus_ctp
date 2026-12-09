@@ -206,10 +206,16 @@ public:
             const bool command_replies = std::getenv("CTP_FIXTURE_COMMAND_REPLIES") != nullptr;
             const char* order_trigger = std::getenv("CTP_FIXTURE_PRIVATE_ORDER_FILE");
             const char* cancel_trigger = std::getenv("CTP_FIXTURE_PRIVATE_CANCEL_FILE");
+            const char* trade_trigger = std::getenv("CTP_FIXTURE_PRIVATE_TRADE_FILE");
+            const char* send_scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            const bool mixed_fill = send_scenario && std::strcmp(send_scenario, "private-worker-fill") == 0;
             while (!stop.stop_requested()) {
                 std::error_code error;
+                if (trade_trigger && std::filesystem::remove(trade_trigger, error)) {
+                    emit_private_trade();
+                }
                 if (order_trigger && std::filesystem::remove(order_trigger, error)) {
-                    emit_private_order(false);
+                    emit_private_order(false, mixed_fill);
                 }
                 if (cancel_trigger && std::filesystem::remove(cancel_trigger, error)) {
                     emit_private_order(true);
@@ -617,7 +623,29 @@ private:
     // The isolated-order fixture represents a previously persisted intent,
     // with no request being sent by this test. Real SPI callback on the
     // native worker thread, not an injected Core order event.
-    void emit_private_order(bool canceled) {
+    void emit_private_trade() {
+        CThostFtdcTradeField row{};
+        std::strcpy(row.BrokerID, "0000");
+        std::strcpy(row.InvestorID, "investor");
+        std::strcpy(row.ExchangeID, "SHFE");
+        std::strcpy(row.InstrumentID, "rb2701");
+        std::strcpy(row.OrderRef, "27");
+        std::strcpy(row.OrderSysID, "   123");
+        std::strcpy(row.TradeID, "73");
+        std::strcpy(row.TradingDay, "20261201");
+        std::strcpy(row.TradeDate, "20261201");
+        std::strcpy(row.TradeTime, "09:00:01");
+        row.Direction = THOST_FTDC_D_Buy;
+        row.OffsetFlag = THOST_FTDC_OF_Open;
+        row.HedgeFlag = THOST_FTDC_HF_Speculation;
+        row.Price = 3100;
+        row.Volume = 1;
+        std::puts("Fixture Trader isolated opening trade");
+        std::fflush(stdout);
+        spi_->OnRtnTrade(&row);
+    }
+
+    void emit_private_order(bool canceled, bool filled = false) {
         CThostFtdcOrderField row{};
         std::strcpy(row.BrokerID, "0000");
         std::strcpy(row.InvestorID, "investor");
@@ -635,7 +663,8 @@ private:
         std::strcpy(row.InsertTime, "09:00:00");
         if (canceled) std::strcpy(row.CancelTime, "09:01:00");
         row.Direction = THOST_FTDC_D_Buy;
-        row.OrderStatus = canceled ? THOST_FTDC_OST_Canceled : THOST_FTDC_OST_NoTradeQueueing;
+        row.OrderStatus = filled ? THOST_FTDC_OST_AllTraded
+            : canceled ? THOST_FTDC_OST_Canceled : THOST_FTDC_OST_NoTradeQueueing;
         row.OrderSubmitStatus = THOST_FTDC_OSS_Accepted;
         row.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
         row.TimeCondition = THOST_FTDC_TC_GFD;
@@ -646,8 +675,10 @@ private:
         row.CombHedgeFlag[0] = THOST_FTDC_HF_Speculation;
         row.LimitPrice = 3100;
         row.VolumeTotalOriginal = 1;
-        row.VolumeTotal = 1;
-        std::puts(canceled ? "Fixture Trader isolated canceled order" : "Fixture Trader isolated accepted order");
+        row.VolumeTraded = filled ? 1 : 0;
+        row.VolumeTotal = filled ? 0 : 1;
+        std::puts(filled ? "Fixture Trader isolated filled order"
+            : canceled ? "Fixture Trader isolated canceled order" : "Fixture Trader isolated accepted order");
         std::fflush(stdout);
         spi_->OnRtnOrder(&row);
     }

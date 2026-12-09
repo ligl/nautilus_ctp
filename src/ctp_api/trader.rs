@@ -359,14 +359,25 @@ pub(crate) struct PrivateBatch {
 
 #[allow(dead_code)]
 impl PrivateBatch {
-    pub(crate) fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
+    /// Appending a new observation invalidates completeness, not the
+    /// identity of an already retained observation or its application receipt.
+    pub(crate) fn ensure_retained(&self, health: &TraderHealth) -> Result<()> {
         ensure!(self.health.same_generation(health)
             && self.health.is_transport_valid()
-            && self.health.private_revision() == self.revision
+            && self.health.private_revision() >= self.revision
             && self.health.resolved_revision.load(Ordering::Acquire) == self.resolved_revision,
-            "CTP private observation snapshot is stale or from another generation");
+            "CTP private observation no longer belongs to the retained generation");
         Ok(())
     }
+
+    pub(crate) fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
+        self.ensure_retained(health)?;
+        ensure!(self.health.private_revision() == self.revision,
+            "CTP private observation snapshot is stale");
+        Ok(())
+    }
+
+    pub(crate) fn revision(&self) -> u64 { self.revision }
 
     pub(crate) fn len(&self) -> usize {
         self.events.len()

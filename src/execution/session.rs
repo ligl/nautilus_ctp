@@ -37,6 +37,7 @@ pub(super) enum WorkerRequest {
     PrivateSnapshot {
         generation: u64,
         wait_for_activity: bool,
+        after_revision: Option<u64>,
         response: oneshot::Sender<Result<PrivateBatch>>,
     },
     #[cfg(unix)]
@@ -197,16 +198,18 @@ impl TraderWorker {
         // One explicit host waiter, not a polling task. It is fulfilled
         // after either idle or query processing retains private callbacks.
         #[cfg(unix)]
-        let mut private_waiter: Option<oneshot::Sender<Result<PrivateBatch>>> = None;
+        let mut private_waiter: Option<(Option<u64>, oneshot::Sender<Result<PrivateBatch>>)> = None;
         loop {
             #[cfg(unix)]
-            if let Some(waiter) = private_waiter.take() {
+            if let Some((after, waiter)) = private_waiter.take() {
                 if !waiter.is_closed() {
                     match session.private_batch() {
-                        Ok(batch) if batch.len() > 0 => { let _ = waiter.send(Ok(batch)); }
-                        // Empty or an in-flight callback: wait for the next
-                        // actual event, not a timer or repeated snapshot call.
-                        _ => private_waiter = Some(waiter),
+                        Ok(batch) if batch.len() > 0 && after.is_none_or(|revision| batch.revision() > revision) => {
+                            let _ = waiter.send(Ok(batch));
+                        }
+                        // Wait for an actual newly retained observation.
+                        // Never redeliver the same unresolved batch in a loop.
+                        _ => private_waiter = Some((after, waiter)),
                     }
                 }
             }
@@ -221,14 +224,14 @@ impl TraderWorker {
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
                         #[cfg(unix)]
-                        WorkerRequest::PrivateSnapshot { generation, wait_for_activity, response } => {
+                        WorkerRequest::PrivateSnapshot { generation, wait_for_activity, after_revision, response } => {
                             if !queryable || generation != epoch {
                                 let _ = response.send(Err(anyhow!("CTP private snapshot belongs to an unavailable or expired session")));
                             } else if wait_for_activity {
-                                if private_waiter.as_ref().is_some_and(|waiter| !waiter.is_closed()) {
+                                if private_waiter.as_ref().is_some_and(|(_, waiter)| !waiter.is_closed()) {
                                     let _ = response.send(Err(anyhow!("CTP private snapshot waiter already exists")));
                                 } else {
-                                    private_waiter = Some(response);
+                                    private_waiter = Some((after_revision, response));
                                 }
                             } else {
                                 // Snapshot failure alone does not retire transport.

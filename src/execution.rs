@@ -289,17 +289,17 @@ impl CtpExecutionClient {
     #[cfg(unix)]
     #[allow(dead_code)]
     async fn request_private_batch(&self) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
-        self.request_private_batch_mode(false).await
+        self.request_private_batch_mode(false, None).await
     }
 
     #[cfg(unix)]
     #[allow(dead_code)]
-    async fn request_private_batch_mode(&self, wait_for_activity: bool) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
+    async fn request_private_batch_mode(&self, wait_for_activity: bool, after_revision: Option<u64>) -> Result<(u64, crate::ctp_api::PrivateBatch)> {
         let epoch = self.generation.load(Ordering::Acquire);
         ensure!(epoch != 0 && self.is_connected(), "CTP Trader is not queryable");
         let (response, receiver) = oneshot::channel();
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
-            .try_send(WorkerRequest::PrivateSnapshot { generation: epoch, wait_for_activity, response })?;
+            .try_send(WorkerRequest::PrivateSnapshot { generation: epoch, wait_for_activity, after_revision, response })?;
         let batch = nautilus_common::live::dst::time::timeout(self.config.connect_timeout, receiver)
             .await.context("CTP private snapshot timed out")?
             .context("CTP Trader stopped during private snapshot")??;
@@ -310,11 +310,19 @@ impl CtpExecutionClient {
     #[cfg(unix)]
     #[allow(dead_code)]
     fn ensure_private_batch(&self, epoch: u64, batch: &crate::ctp_api::PrivateBatch) -> Result<TraderHealth> {
+        let health = self.ensure_retained_private_batch(epoch, batch)?;
+        batch.ensure_current(&health)?;
+        Ok(health)
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn ensure_retained_private_batch(&self, epoch: u64, batch: &crate::ctp_api::PrivateBatch) -> Result<TraderHealth> {
         ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch,
             "CTP private snapshot generation changed");
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("Missing CTP Trader health")?;
-        batch.ensure_current(&health)?;
+        batch.ensure_retained(&health)?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch, "CTP private snapshot generation changed");
         Ok(health)
     }
@@ -368,7 +376,7 @@ impl CtpExecutionClient {
     ) -> Result<()> {
         use nautilus_model::{enums::OrderStatus, events::OrderEventAny, orders::Order};
         if let OrderEventAny::Filled(fill) = event {
-            self.ensure_private_batch(epoch, batch)?;
+            self.ensure_retained_private_batch(epoch, batch)?;
             {
                 let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
                 application::verify_fill_history(&cache, fill)?;
@@ -376,7 +384,7 @@ impl CtpExecutionClient {
             let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
             ensure!(owner.bound_venue_id(fill.client_order_id)? == Some(fill.venue_order_id),
                 "CTP fill durable binding differs from applied event");
-            self.ensure_private_batch(epoch, batch)?;
+            self.ensure_retained_private_batch(epoch, batch)?;
             return Ok(());
         }
         let (client, venue, id, status) = match event {
@@ -387,7 +395,7 @@ impl CtpExecutionClient {
             OrderEventAny::Rejected(e) => (e.client_order_id, None, e.event_id, OrderStatus::Rejected),
             _ => bail!("Unexpected CTP private order proposal"),
         };
-        self.ensure_private_batch(epoch, batch)?;
+        self.ensure_retained_private_batch(epoch, batch)?;
         {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let order = cache.order(&client).context("CTP private order was not applied")?;
@@ -403,7 +411,7 @@ impl CtpExecutionClient {
         }
         let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
         ensure!(owner.bound_venue_id(client)? == venue, "CTP durable binding differs from applied event");
-        self.ensure_private_batch(epoch, batch)?;
+        self.ensure_retained_private_batch(epoch, batch)?;
         Ok(())
     }
 
@@ -428,6 +436,7 @@ impl CtpExecutionClient {
         dispatch(event.clone());
         witness.ensure_published()?;
         self.verify_private_order_application(epoch, batch, &event)?;
+        self.ensure_private_batch(epoch, batch)?;
         Ok(PrivateOrderOutcome::Applied)
     }
 
@@ -465,6 +474,9 @@ impl CtpExecutionClient {
             .await.context("CTP Core order application is uncertain after timeout")??;
         self.verify_private_order_application(epoch, batch, &event)?;
         self.pending_order_application = None;
+        // A later callback makes the batch stale but does not undo the
+        // just-proved Core application. Do not retire an incomplete batch.
+        self.ensure_private_batch(epoch, batch)?;
         Ok(PrivateOrderOutcome::Applied)
     }
 
@@ -474,7 +486,13 @@ impl CtpExecutionClient {
     #[cfg(unix)]
     #[allow(dead_code)]
     async fn consume_isolated_private_order(&mut self) -> Result<PrivateOrderOutcome> {
-        let (epoch, batch) = self.request_private_batch_mode(true).await?;
+        let (epoch, batch) = self.request_private_batch_mode(true, None).await?;
+        self.consume_private_batch(epoch, batch).await
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    async fn consume_private_batch(&mut self, epoch: u64, batch: crate::ctp_api::PrivateBatch) -> Result<PrivateOrderOutcome> {
         let mut applied = false;
         // Accepted can be only the first step in interpreting a terminal
         // order row. Re-read Core and project the SAME observation until
