@@ -219,3 +219,13 @@ E3.3a cfbc8f0 用户报告 test ok；未独立读取完整测试结果。增加�
 两个非空标记共 15 条匹配记录均返回零长度字节数组，而非缺失 JSON 字段。该实验反证当前 TTS 端到端链路可依赖 OrderMemo，不定位丢失发生于 SDK、协议还是服务端；不能推广至全部 OpenCTP 实例、SimNow 或生产柜台。原生交易成功与身份回显失败须分别记录。证据为用户提供的结构化输出，未独立读取原始日志或实际线报文。
 
 架构约束：不能将 OrderMemo 回显设为跨双 ABI/柜台的唯一基础恢复能力；仍需证明不依赖该字段的身份关联路径。下一步对原始 CTP 6.7.13 SimNow 受控模拟前置执行同一实验，保持输入、核验逻辑和合约一致。若 SimNow 回显成立，亦仅是该测试环境的能力证据，暂不采用依赖该字段的生产设计。未决命令、Core 记录缺失、跨进程/跨日、拒单回显、全局身份唯一性与最小持久化方案仍待研究。本次仅记录结果，无需重复 TTS 报单或修改运行代码。
+
+### 15.3 SimNow 对照受阻及最小身份恢复研究（2026-12-09）
+
+用户本机 evidence target/test-environment-state/simnow/run-1796787008668258346-424614：summary FAIL、orders_submitted=0、event_count=1（仅 test_private_flow_configuration）、settlement_confirmed=false；nc 对指定 182.254.243.31:40001/40011 均 Connection refused。分类 BLOCKED_TRANSPORT，OrderMemo NOT_RUN，而非字段失败。暂缓该前置实验，不修改连接超时、不推断整个 SimNow 或生产能力，不变更指定前置绕过原模拟实验门禁。待服务恢复再独立复验。
+
+复核项目锁定 Nautilus 663695d39621a249858e2e05c64b1e2035d5b803 的 CacheView、CacheDatabaseAdapter、ExecutionEngine::handle_submit_order、ClientOrderIdGenerator 和 ExecutionClient::retain_unresolved_submissions：订单及执行客户端归属在 Core，adapter 只读 Cache；普通 Core 报单接口不提供逐单同步持久化完成凭证。标准 ClientOrderId 空间大于 CTP OrderRef 12 位十进制空间，且 FrontID/SessionID 由柜台分配。不能用截断、取模、hash 或订单属性相等来证明无碰撞身份；自定义短 ID 只可作为单独部署约束研究，不能成为通用 adapter 默认契约。
+
+仓库已有实验证据：docs/validation/results/tts-native-unknown-submit.md（027）、tts-native-cold-takeover.md（028）记录同日真实 TTS 委托，Core 持久缓存仅 Submitted、未有系统号；探针同步落盘原生意图，新进程以旧 FrontID/SessionID/OrderRef 匹配柜台原单，经标准 reconciliation 恢复 Accepted、原策略归属、零重发；028 更验证双进程强杀及新策略撤原单、清仓。旧实验基于完整意图及指定文件 Cache 后端，不证明最小记录足够或任意 Core 后端具备 crash durability。order-intent.md（004）证明订单初始化 tags（含 ctp.offset）能经 Core 订单事件重建；accepted-recovery.md（006）证明订单/归属/位置索引缺失需独立阻断，不得从价格数量猜测。上述旧探针用旧上游 revision，不能直接作为当前生产实现验收。
+
+候选最小模型：在显式账户作用域内记录 ClientOrderId ↔ (TradingDay, FrontID, SessionID, OrderRef)，原生引用分配后、首次可能产生柜台副作用前完成可靠保存；原生订单合约、方向、offset、手数、价格从已恢复 Core 初始事实与查询交叉核验，不默认重复持久化整个 SubmitIntent。若转换依赖未保存的 params、默认值、配置或非一对一拆单，需要额外不可推导事实，不能擅自省略。Core 订单缺失、身份冲突、查询覆盖不足或不确定提交均不能自动认领、重发或视为无副作用；保留原生关联证据，账户命令准入失败，等待权威恢复/操作员处置。已存在 Core VenueOrderId 也须核对原生身份；未证明 Core 已可靠保存可恢复身份前，不删除原关联。独立 binding 文件、单未决限制、账户锁、存储实现暂不定案。候选需以固定旧证据做最小化对照实验：仅身份映射+完整 Core 恢复；缺 Core 订单/索引；相同价格数量的不同委托；同 OrderRef 异会话；跨日/未知提交；冲突及重复回报。先验证信息充分性，再设计存储和生命周期，不扩大生产 IntentStore。当前仅更新设计文档。
