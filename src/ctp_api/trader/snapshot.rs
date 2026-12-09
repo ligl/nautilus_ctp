@@ -106,7 +106,6 @@ impl ObservationCut {
 #[cfg(test)]
 pub(crate) struct ObservationCoverage {
     coverage: ExecutionCoverage,
-    cut: ObservationCut,
     batch: super::PrivateBatch,
 }
 
@@ -115,10 +114,11 @@ impl ObservationCoverage {
     pub(super) fn new(mut coverage: ExecutionCoverage, cut: ObservationCut,
         batch: super::PrivateBatch,
     ) -> Result<Self> {
-        ensure!(ObservationCut::capture(&coverage.health, &batch)? == cut,
+        ensure!(coverage.refreshed_cut.is_none() && coverage.observation_cut.is_none()
+            && ObservationCut::capture(&coverage.health, &batch)? == cut,
             "CTP observation cut changed before construction");
         coverage.observation_cut = Some(cut);
-        let observed = Self { coverage, cut, batch };
+        let observed = Self { coverage, batch };
         observed.verify_group(&observed.batch)?;
         Ok(observed)
     }
@@ -140,9 +140,11 @@ impl ObservationCoverage {
     }
 
     /// Deliberately restricted to one complete order group. Query-only
-    /// fills or different raw latest rows cannot resolve it.
+    /// fills or different latest order projections cannot resolve it.
+    /// Queries were scope-validated before projecting snapshots; equality
+    /// does not claim equality of unprojected SDK fields or raw ID padding.
     pub(crate) fn verify_group(&self, batch: &super::PrivateBatch) -> Result<()> {
-        self.cut.ensure_current(&self.coverage.health)?;
+        self.coverage.ensure_current()?;
         batch.ensure_current(&self.coverage.health)?;
         ensure!(self.batch.same_events(batch), "CTP observation group changed");
         let (_, observation) = batch.order_trade_progression()?;
@@ -171,7 +173,7 @@ impl ObservationCoverage {
                 "CTP observation query contains unmatched or duplicate trade");
         }
         ensure!(retained.is_empty(), "CTP observation query omitted retained trade");
-        self.cut.ensure_current(&self.coverage.health)
+        self.coverage.ensure_current()
     }
 
     /// Borrow the stable observation for economic validation only.

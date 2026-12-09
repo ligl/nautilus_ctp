@@ -731,3 +731,7 @@ Submitted 真实发布可同步触发策略回调，不能仅核对新单状态�
 ### 16.35 Observation 并发与 normalized terminal 经济证据对照（2026-12-09）
 
 扩展真实 native insert-unknown-accepted：第二次 ordinary refresh、第三次 observation query 分别在 ReqQryOrder row/terminal 间注入同一 raw duplicate；均拒绝切面且 transport 仍有效，原 retained batch 失效，重新获取两条原始回报后 observation query 可成功；借用 view 明确拒绝实际 SDK prepare，原 Core 应用/完整 ack 后 observation 不再有效。unknown-no-reply 仅有 attempt 无回报时拒绝 observation，不吞掉 attempt。原双策略跨日 normalized terminal 两对照增加完整 retained raw Order+Trade 和同代 observation query，遗漏/变更 order/重复 query trade 拒绝，错误今昨桶即使 raw 匹配仍拒绝经济解释；正确原归档及 Core facts 允许只读完整经济验证，原 private strict projection 仍拒绝 Close，未生成绑定/成交/发送许可；回报版本变化立即使 proof 失效。此为真实 Native observation 边界与受控跨日经济组合测试，并非已实现实时 alias application/ACK。所有手续费策略保持原值，不新增估算、None 首发或补偿。未编译运行。
+
+### 16.36 Observation 只读边界最终复审（2026-12-09）
+
+移除 ObservationCoverage 与内部 ExecutionCoverage 重复持有的 cut，唯一 immutable 版本见证；构造拒绝已有其他 cut 的 coverage。只读 view 还显式拒绝 bind_from_coverage/persist_archive_bindings（保留纯 verify_binding/verified_orders_with_history 给经济解释），normalized 组合测试确认不会写入新 binding。查询的 scope 验证发生在 SDK collector，当前订单/成交比较是领域快照精确相等，private group 是原始 retained Arc/receipt/attempt 精确相等；不宣称比较未投影 SDK 字段、query OrderSysID 原始 padding 或真实远端原子性。已累计五个代码提交，尚需双 ABI 集中回归；实时 normalized terminal 的 Core publication 与 command attempt/ACK 仍未实现，活动委托冻结及自动日终仍待证据，手续费领域策略按用户要求保持 §16.33，不自行裁定。Batch 3 未关闭。

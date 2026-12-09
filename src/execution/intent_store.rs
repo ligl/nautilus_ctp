@@ -812,6 +812,7 @@ impl IntentStore {
         exchanges: &[crate::common::enums::CtpExchange],
         physical: &nautilus_model::reports::ExecutionMassStatus,
     ) -> Result<()> {
+        coverage.ensure_admission()?;
         let current: Vec<_> = self.identities.values()
             .filter(|identity| identity.trading_day == coverage.login_trading_day)
             .map(|identity| identity.client_order_id).collect();
@@ -993,6 +994,7 @@ impl IntentStore {
     /// Optional durable binding candidate; the report path itself requires
     /// fresh proof and does not require a second disk write.
     pub(super) fn bind_from_coverage(&mut self, client: ClientOrderId, coverage: &ExecutionCoverage, cache: &Cache, exchanges: &[crate::common::enums::CtpExchange]) -> Result<Option<VenueOrderId>> {
+        coverage.ensure_admission()?;
         let Some(record) = self.verify_binding(client, coverage, cache, exchanges, false)? else {
             return Ok(None);
         };
@@ -3134,6 +3136,11 @@ mod tests {
             assert!(bad.inspect(&retained, verify).is_err());
             let observation = ObservationCoverage::from_retained_for_test(make_coverage(), &retained).unwrap();
             observation.inspect(&retained, verify).unwrap();
+            observation.inspect(&retained, |coverage| {
+                assert!(store.bind_from_coverage(close.client_order_id, coverage, &cache.borrow(),
+                    &[CtpExchange::Shfe]).is_err());
+                Ok(())
+            }).unwrap();
             let (at, row) = retained.order_trade_progression().unwrap();
             assert!(store.project_private_order(row, at, &health, &cache.borrow(), &[CtpExchange::Shfe]).is_err());
             assert_eq!(row.order().offset, Some(Offset::Close));
