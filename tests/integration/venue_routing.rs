@@ -1,6 +1,6 @@
 //! Exchange identity through the public Nautilus factory interfaces.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::{Arc, Mutex}, time::Duration};
 
 use nautilus_common::{
     cache::{Cache, CacheView},
@@ -20,6 +20,11 @@ use nautilus_ctp::{
 use nautilus_live::node::LiveNode;
 use nautilus_model::identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue};
 use rstest::rstest;
+
+// Nautilus LiveNode owns process-global runtime state. Serialize only the
+// node-building sections of these tests, retaining the lease until the node
+// is dropped (dispose alone does not release upstream process ownership).
+static LIVE_NODE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // Keep the process-global Nautilus logger quiet in integration tests.
 fn test_logging() -> LoggerConfig {
@@ -86,6 +91,7 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
     assert_eq!(shfe_routing.venues.as_deref().unwrap(), ["SHFE"]);
     assert_eq!(dce_routing.venues.as_deref().unwrap(), ["DCE"]);
 
+    let _node_guard = LIVE_NODE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut node = LiveNode::builder(trader, Environment::Sandbox)
         .unwrap()
         .with_logging(test_logging())
@@ -106,6 +112,8 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
         .build()
         .unwrap();
     node.dispose();
+    drop(node);
+    drop(_node_guard);
 }
 
 #[tokio::test]
@@ -123,6 +131,7 @@ async fn one_ctp_market_data_client_routes_multiple_venues() {
     assert_eq!(client.venue(), None);
     let routing = config.routing();
     assert_eq!(routing.venues.as_deref().unwrap(), ["DCE", "SHFE"]);
+    let _node_guard = LIVE_NODE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut node = LiveNode::builder(TraderId::from("CTPROUTE-003"), Environment::Sandbox)
         .unwrap()
         .with_logging(test_logging())
@@ -136,6 +145,8 @@ async fn one_ctp_market_data_client_routes_multiple_venues() {
         .build()
         .unwrap();
     node.dispose();
+    drop(node);
+    drop(_node_guard);
 
     let mut empty = config.clone();
     empty.instrument_ids.clear();
@@ -222,6 +233,7 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
     invalid.native_account_id.clear();
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &invalid, cache.clone(), clock.clone()).err().unwrap().to_string().contains("account binding identity"));
     let routing = config.routing();
+    let _node_guard = LIVE_NODE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut node = LiveNode::builder(trader, Environment::Sandbox)
         .unwrap()
         .with_logging(test_logging())
@@ -235,6 +247,8 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         .build()
         .unwrap();
     node.dispose();
+    drop(node);
+    drop(_node_guard);
 
     config.account_id = AccountId::from("SHFE-TEST");
     let result = CtpExecutionClientFactory.create(trader, "CTP", &config, cache, clock);

@@ -1,6 +1,6 @@
 # Dependency upgrade candidate — 2026-12-08
 
-Status: LOCK_RESOLUTION_AND_REGRESSION_PENDING. Main baseline 4cb8ba9ee4ef52abf311250999f609977ec4a3a1 retained until local resolution and validation.
+Status: LOCK_RESOLUTION_AND_REGRESSION_PENDING. Previous validated baseline: 4cb8ba9ee4ef52abf311250999f609977ec4a3a1. The candidate was fast-forwarded to main by explicit user request; upgraded acceptance remains pending.
 
 | Dependency | Previous | Candidate |
 | --- | --- | --- |
@@ -11,12 +11,16 @@ The GitHub branch heads were read on 2026-12-08. Nautilus is 472 commits ahead; 
 
 Reviewed old/new trait signatures for DataClient, ExecutionClient, ExecutionEventEmitter, TaskGroup, Money, CacheView. New ExecutionClient::supports_order_status_query defaults true; override false for the read-only CTP client which does not implement targeted order status reports. New DataClient::allows_implicit_default_routing defaults true; preserve the existing routing behavior in this dependency-only candidate. Other upstream changes (including callback scheduling, reconciliation, cache validation and bar warmup) require local compilation and behavioral regressions. No claim of full compatibility based on signature review.
 
-The environment creating this candidate has no Cargo/Rust compiler or direct git network access. Existing Cargo.lock files intentionally remain historical, not hand-edited; this branch is NOT a --locked buildable release until Cargo resolves all six locks. Use local Cargo with Rust >=1.100.1:
+The environment creating this candidate has no Cargo/Rust compiler or direct git network access. Existing Cargo.lock files intentionally remain historical, not hand-edited; the upgrade is NOT a --locked buildable release until Cargo resolves all six locks. Use local Cargo with Rust >=1.100.1:
 
 ```bash
 git ls-files '*Cargo.toml' | while IFS= read -r manifest; do
-    cargo update --workspace --manifest-path "$manifest" || exit 1
+    cargo update --manifest-path "$manifest" || exit 1
 done
 ```
 
-Review all six lock diffs, check pinned revisions and dependency duplication, then run both ABI unit tests and the existing execution-account and MD regression entry points. Compile the independent probes against their own locks. Do not merge this branch into main before resolving locks and checking compatibility. Historical accepted evidence applies to the prior pinned baseline; upgraded dependency evidence is separate. No actual order submission or broker connection required by this upgrade.
+Review all six lock diffs, check pinned revisions and dependency duplication, then run both ABI unit tests and the existing execution-account and MD regression entry points. Compile the independent probes against their own locks. Do not treat main as a validated upgraded release before resolving locks and checking compatibility. Historical accepted evidence applies to the prior pinned baseline; upgraded dependency evidence is separate. No actual order submission or broker connection required by this upgrade.
+
+## Local upgrade regression — 2026-12-09
+
+User reports Cargo resolution progressed to running the integration test binary after an anyhow 1.0.104/1.0.105 lock conflict; the earlier --workspace-only update was insufficient. User reports integration 24 passed, 2 failed, both LiveNode construction failures. Upstream 663695d `crates/live/src/node/mod.rs` and `builder.rs` confirm process ownership is acquired atomically on build and released by ProcessOwner::drop, not LiveNode::dispose. All three node-building sections in tests/integration/venue_routing.rs now share a test-only Mutex, with explicit node drop before releasing the test lease. Other tests remain parallel; no dependency additions or production behavior changes. Rerun the integration test under its normal parallel harness for both SDK families. Lockfiles remain to be synchronized from the user's local resolution; no claim of full regression success yet.
