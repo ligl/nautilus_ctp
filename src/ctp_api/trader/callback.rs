@@ -50,6 +50,7 @@ fn scoped_order(row: &CThostFtdcOrderField) -> InvestorRow<OrderSnapshot> {
     );
     scoped.account_id = Some(text(&row.AccountID));
     scoped.currency_id = Some(text(&row.CurrencyID));
+    scoped.raw_system_id = Some(super::commands::raw_system_id(&row.OrderSysID));
     scoped
 }
 

@@ -16,5 +16,7 @@ pub(crate) use trader::{
     OrderState, RateFacts, PositionBucket, PositionSide as CtpPositionSide, TraderHealth, TraderSession,
     discover_instruments, query_instruments,
 };
+#[cfg(unix)]
+pub(crate) use trader::InvestorRow;
 #[cfg(test)]
 pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot, TradeSnapshot};

@@ -198,7 +198,7 @@ impl From<&CThostFtdcInputOrderField> for InsertEcho {
     }
 }
 
-fn raw_system_id(field: &[i8]) -> String {
+pub(super) fn raw_system_id(field: &[i8]) -> String {
     let bytes: Vec<u8> = field.iter().take_while(|byte| **byte != 0)
         .map(|byte| *byte as u8).collect();
     String::from_utf8_lossy(&bytes).into_owned()

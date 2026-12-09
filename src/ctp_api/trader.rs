@@ -191,13 +191,14 @@ impl AccountReply {
 }
 
 /// Identity is checked before projecting a native query row into business data.
-struct InvestorRow<T> {
+pub(crate) struct InvestorRow<T> {
     broker_id: String,
     investor_id: String,
     invest_unit_id: String,
     // The native order response has these fields; positions and trades do not.
     account_id: Option<String>,
     currency_id: Option<String>,
+    raw_system_id: Option<String>,
     row: T,
 }
 
@@ -209,14 +210,19 @@ impl<T> InvestorRow<T> {
             invest_unit_id: text(invest_unit),
             account_id: None,
             currency_id: None,
+            raw_system_id: None,
             row,
         }
     }
 
     fn validate(&self, login: &TraderLogin, binding: &AccountBinding) -> Result<()> {
+        self.ensure_scope(&login.broker_id, &binding.investor_id, &binding.account_id)
+    }
+
+    pub(crate) fn ensure_scope(&self, broker: &str, investor: &str, account: &str) -> Result<()> {
         ensure!(
-            self.broker_id == login.broker_id
-                && self.investor_id == binding.investor_id
+            self.broker_id == broker
+                && self.investor_id == investor
                 && !self.investor_id.is_empty(),
             "CTP query row belongs to a different investor"
         );
@@ -225,11 +231,32 @@ impl<T> InvestorRow<T> {
             "CTP investment unit scope is not supported"
         );
         ensure!(
-            self.account_id.as_ref().is_none_or(|id| id.is_empty() || id == &binding.account_id)
+            self.account_id.as_ref().is_none_or(|id| id.is_empty() || id == account)
                 && self.currency_id.as_ref().is_none_or(|id| id.is_empty() || id == "CNY"),
             "CTP query row belongs to a different funds account or currency"
         );
         Ok(())
+    }
+}
+
+#[allow(dead_code)]
+impl InvestorRow<OrderSnapshot> {
+    pub(crate) fn order(&self) -> &OrderSnapshot {
+        &self.row
+    }
+
+    pub(crate) fn raw_system_id(&self) -> Option<&str> {
+        self.raw_system_id.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn order_for_test(row: OrderSnapshot, broker: &str, investor: &str,
+        account: &str, raw_system_id: &str) -> Self {
+        Self {
+            broker_id: broker.into(), investor_id: investor.into(), invest_unit_id: String::new(),
+            account_id: Some(account.into()), currency_id: Some("CNY".into()),
+            raw_system_id: Some(raw_system_id.into()), row,
+        }
     }
 }
 
