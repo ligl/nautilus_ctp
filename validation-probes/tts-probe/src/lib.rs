@@ -481,7 +481,13 @@ impl TraderSpi for TraderCallbacks {
             Some(id),
             Some(last),
             info,
-            order.map(|o| json!({"OrderRef":text(&o.OrderRef)})),
+            order.map(|o| {
+                #[allow(unused_mut)]
+                let mut data = json!({"OrderRef":text(&o.OrderRef)});
+                #[cfg(not(feature = "localctp"))]
+                capture_memo(&mut data, &o.OrderMemo);
+                data
+            }),
         );
     }
     fn on_err_rtn_order_insert(
@@ -494,7 +500,13 @@ impl TraderSpi for TraderCallbacks {
             order.map(|o| o.RequestID),
             None,
             info,
-            order.map(|o| json!({"OrderRef":text(&o.OrderRef)})),
+            order.map(|o| {
+                #[allow(unused_mut)]
+                let mut data = json!({"OrderRef":text(&o.OrderRef)});
+                #[cfg(not(feature = "localctp"))]
+                capture_memo(&mut data, &o.OrderMemo);
+                data
+            }),
         );
     }
     fn on_rsp_order_action(
@@ -650,8 +662,17 @@ impl TraderSpi for TraderCallbacks {
         })));
     }
 }
+#[cfg(not(feature = "localctp"))]
+fn capture_memo(data: &mut Value, memo: &[i8]) {
+    if env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1") {
+        // Exact bytes up to the first NUL, without lossy text decoding.
+        let bytes: Vec<u8> = memo.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect();
+        data["OrderMemoBytes"] = json!(bytes);
+    }
+}
 fn order_data(r: &CThostFtdcOrderField) -> Value {
-    json!({"account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
+    #[allow(unused_mut)]
+    let mut data = json!({"account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
         "TradingDay":text(&r.TradingDay),"OrderRef":text(&r.OrderRef),"OrderSysID":text(&r.OrderSysID),
         "FrontID":r.FrontID,"SessionID":r.SessionID,"Direction":flag(r.Direction),
         "CombOffsetFlag":text(&r.CombOffsetFlag),"CombHedgeFlag":text(&r.CombHedgeFlag),"InvestUnitID":text(&r.InvestUnitID),
@@ -660,7 +681,10 @@ fn order_data(r: &CThostFtdcOrderField) -> Value {
         "OrderPriceType":flag(r.OrderPriceType),"TimeCondition":flag(r.TimeCondition),"VolumeCondition":flag(r.VolumeCondition),
         "ContingentCondition":flag(r.ContingentCondition),"ForceCloseReason":flag(r.ForceCloseReason),
         "IsAutoSuspend":r.IsAutoSuspend,"UserForceClose":r.UserForceClose,
-        "VolumeTotalOriginal":r.VolumeTotalOriginal,"VolumeTraded":r.VolumeTraded,"VolumeTotal":r.VolumeTotal,"LimitPrice":r.LimitPrice.to_string()})
+        "VolumeTotalOriginal":r.VolumeTotalOriginal,"VolumeTraded":r.VolumeTraded,"VolumeTotal":r.VolumeTotal,"LimitPrice":r.LimitPrice.to_string()});
+    #[cfg(not(feature = "localctp"))]
+    capture_memo(&mut data, &r.OrderMemo);
+    data
 }
 fn trade_data(r: &CThostFtdcTradeField) -> Value {
     json!({"account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
@@ -1004,7 +1028,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     ensure!(
         args.len() == 2 && matches!(args[1].as_str(), "--connect-only" | "--read-only")
             || args.len() == 2 && order_experiment(&args[1]),
-        "Usage: nautilus-ctp-tts-probe <profile.toml> <--connect-only|--read-only|--one-lot-test|--working-close-recovery|--working-close-query-retry|--working-close-fill-retry|--strategy-bridge-test|--strategy-bridge-restart|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--rollover-open|--rollover-resume|--multi-rollover-open|--multi-rollover-resume>"
+        "Usage: nautilus-ctp-tts-probe <profile.toml> <--connect-only|--read-only|--one-lot-test|--order-memo-test|--working-close-recovery|--working-close-query-retry|--working-close-fill-retry|--strategy-bridge-test|--strategy-bridge-restart|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--rollover-open|--rollover-resume|--multi-rollover-open|--multi-rollover-resume>"
     );
     let order_test = order_experiment(&args[1]);
     let profile = load_profile_for(&args[0], order_test)?;
@@ -1090,6 +1114,7 @@ fn order_experiment(mode: &str) -> bool {
             | "--strategy-bridge-restart"
             | "--one-lot-test"
             | "--working-close-recovery"
+            | "--order-memo-test"
             | "--working-close-query-retry"
             | "--working-close-fill-retry"
             | "--partial-close-test"
@@ -1111,6 +1136,10 @@ fn run_collector(
     quote_count: usize,
     mode: &str,
 ) -> Result<()> {
+    if mode == "--order-memo-test" {
+        ensure!(env::var("CTP_CAPTURE_ORDER_MEMO").as_deref() == Ok("1"),
+            "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1");
+    }
     let run_dir = prepare_run(&profile)?;
     if let Some(path) = env::var_os("CTP_SETTLEMENT_BODY_PATH") {
         ensure!(
@@ -1160,6 +1189,7 @@ fn run_collector(
         || matches!(
             mode,
             "--working-close-recovery"
+                | "--order-memo-test"
                 | "--working-close-query-retry"
                 | "--working-close-fill-retry"
                 | "--partial-close-test"

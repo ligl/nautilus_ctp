@@ -26,6 +26,7 @@ struct Test<'a> {
     bridge_failed: bool,
     crash_dir: Option<PathBuf>,
     recovered_client: Option<String>,
+    memo_test: bool,
 }
 
 struct Snapshot {
@@ -394,6 +395,13 @@ impl Test<'_> {
         put(&mut order.InstrumentID, self.symbol, "InstrumentID")?;
         put(&mut order.ExchangeID, EXCHANGE, "ExchangeID")?;
         put(&mut order.OrderRef, &reference, "OrderRef")?;
+        // Use distinct synthetic values, one at the C string capacity boundary.
+        let memo = if self.memo_test {
+            match id { 50 => "OM-Open", 70 => "OM-Close1234", _ => "" }
+        } else { "" };
+        if self.memo_test {
+            put(&mut order.OrderMemo, memo, "OrderMemo")?;
+        }
         order.OrderPriceType = b'2' as i8; // Limit
         order.Direction = direction;
         order.CombOffsetFlag[0] = offset;
@@ -406,12 +414,15 @@ impl Test<'_> {
         order.ContingentCondition = b'1' as i8; // Immediately
         order.ForceCloseReason = b'0' as i8;
         order.RequestID = id;
-        let sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
+        let mut sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
             "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE,"OrderRef":reference,
                 "Direction":char::from(direction as u8),"CombOffsetFlag":char::from(offset as u8),
                 "VolumeTotalOriginal":quantity,"LimitPrice":price,"nautilus_client_order_id":client_order,
                 "TradingDay":self.session["TradingDay"],"FrontID":self.session["FrontID"],
                 "SessionID":self.session["SessionID"]}});
+        if self.memo_test {
+            sending["data"]["OrderMemoBytes"] = json!(memo.as_bytes());
+        }
         if id == 70
             && let Some(dir) = &self.crash_dir
         {
@@ -1148,6 +1159,7 @@ pub(super) fn run(
         bridge_failed: false,
         crash_dir: crash_dir.map(Path::to_path_buf),
         recovered_client: None,
+        memo_test: mode == "--order-memo-test",
     };
     if mode == "--strategy-bridge-restart" {
         let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")

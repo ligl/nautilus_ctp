@@ -140,3 +140,32 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
   --no-default-features --features simnow --bin nautilus-ctp-simnow-probe -- \\
   "$SIMNOW_SDK_PROFILE" "$SIMNOW_LOCAL_CONFIG" --market-data-only
 ```
+
+## OrderMemo 原生回显实验（E3 研究）
+
+仅使用既有模拟账户及固定仿真前置。新模式 `--order-memo-test` 复用一手开仓、挂平今、换独立 Trader handle、撤单及清仓链路，不接入 Nautilus。开仓标记 OM-Open、挂单标记 OM-Close1234（12 bytes）、清仓空标记。必须显式设置 CTP_CAPTURE_ORDER_MEMO=1；日志会包含原生委托备注字节，可能包含其他订单的备注，按私有账户证据保管，勿提交原始日志。默认其他模式不采集备注。
+
+TTS（先按本文原有 SDK 构建步骤重新编译）：
+
+```bash
+(
+  umask 077
+  mkdir -p target/validation
+  p=$(mktemp -d target/validation/order-memo-tts.XXXXXX)
+  sed 's/^orders_enabled = false$/orders_enabled = true/' \
+    config/test-environments/tts-7x24.example.toml > "$p/profile.toml"
+  source config/test-environments/tts-7x24.local.env || exit 1
+  CTP_CAPTURE_ORDER_MEMO=1 CTP_TTS_INSTRUMENT=rb2701 timeout 210s \
+    target/tts-probe/debug/nautilus-ctp-tts-probe "$p/profile.toml" --order-memo-test
+)
+```
+
+SimNow：按本文 6.7.13 构建命令重编译；将 sdk profile 私有副本 orders_enabled 设为 true，使用既有一手测试指定的 40001/40011 模拟前置和本地凭据；设置 CTP_CAPTURE_ORDER_MEMO=1 CTP_SIMNOW_INSTRUMENT=rb2701，调用二进制 <sdk-profile> <local-profile> --order-memo-test。只在指定模拟环境运行。
+
+用运行输出的 Evidence directory：
+
+```bash
+python3 validation-probes/verify-order-memo.py "$RUN_DIR"
+```
+
+验证脚本要求原生实验 PASS、恰好三次提交、原始回报与委托查询以及新会话、撤单后查询的本地身份和 OrderSysID 一致，且两种非空备注逐字节匹配。失败不等价于字段不可用；先区分原生链路、行情、清仓与回显失败。新进程、日切、拒单及空值完整验证后续独立开展。若实验异常，先人工核验并处理模拟账户残余委托和持仓，不直接重跑。

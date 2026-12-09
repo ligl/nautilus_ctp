@@ -106,6 +106,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 "--connect-only"
                     | "--read-only"
                     | "--market-data-only"
+                    | "--order-memo-test"
                     | "--strategy-bridge-test"
                     | "--partial-close-test"
                     | "--ownership-ordering-test"
@@ -118,7 +119,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             (sdk, Some(local), mode)
         }
         _ => bail!(
-            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
+            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
     let sdk_profile: SdkProfile = read_profile(sdk_path, "SimNow SDK 配置")?;
