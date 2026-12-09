@@ -1,6 +1,6 @@
 //! Native Trader SPI callbacks: transfer owned response and private-event facts.
 
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use ctp2rs::v1alpha1::*;
 
@@ -16,7 +16,7 @@ use super::super::{
 
 pub(super) struct Callbacks {
     pub(super) events: CallbackSink<Event>,
-    pub(super) private_update: Arc<AtomicBool>,
+    pub(super) private_revision: Arc<AtomicU64>,
     pub(super) discovery: bool,
 }
 
@@ -61,21 +61,30 @@ fn scoped_trade(row: &CThostFtdcTradeField) -> InvestorRow<TradeSnapshot> {
 }
 
 impl Callbacks {
+    /// Increment before reserving/copying any private payload. A snapshot
+    /// cannot confuse an in-flight callback with fully retained coverage.
+    fn begin_private_observation(&self) {
+        if self.private_revision.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |revision| revision.checked_add(1)).is_err() {
+            self.events.validity().invalidate();
+        }
+    }
+
     fn command_observation(&self, source: CommandSource, api_request_id: Option<i32>,
         last: Option<bool>, info: Option<&CThostFtdcRspInfoField>,
         payload: impl FnOnce() -> Option<CommandPayload>,
     ) {
         // A reply is an observation, not exchange acceptance or terminality.
         // Even missing/contradictory replies must survive the query consumer.
-        self.private_update.store(true, Ordering::Release);
+        self.begin_private_observation();
         self.events.emit_with(|| Event::PrivateCommand(
             nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-            CommandObservation {
+            Arc::new(CommandObservation {
                 source, api_request_id, last,
                 error_id: info.map(|row| row.ErrorID),
                 error_message: info.map(|row| row.ErrorMsg.to_vec()),
                 payload: payload(),
-            },
+            }),
         ));
     }
 }
@@ -328,11 +337,11 @@ impl TraderSpi for Callbacks {
 
     fn on_rtn_order(&mut self, row: Option<&CThostFtdcOrderField>) {
         // Invalidate evidence before copying/enqueueing any private fact.
-        self.private_update.store(true, Ordering::Release);
+        self.begin_private_observation();
         if let Some(row) = row {
             self.events.emit_with(|| Event::PrivateOrder(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-                scoped_order(row),
+                Arc::new(scoped_order(row)),
             ));
         } else {
             self.events.emit(Event::PrivateGap);
@@ -341,11 +350,11 @@ impl TraderSpi for Callbacks {
 
     fn on_rtn_trade(&mut self, row: Option<&CThostFtdcTradeField>) {
         // Invalidate evidence before copying/enqueueing any private fact.
-        self.private_update.store(true, Ordering::Release);
+        self.begin_private_observation();
         if let Some(row) = row {
             self.events.emit_with(|| Event::PrivateTrade(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-                scoped_trade(row),
+                Arc::new(scoped_trade(row)),
             ));
         } else {
             self.events.emit(Event::PrivateGap);

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_common::live::dst::time;
 
-use super::Event;
+use super::{Event, PrivateBatch, TraderHealth};
 use super::super::{callback::CallbackStream, native::NativeSessionValidity, protocol::check_send};
 
 // Bound unresolved observations until a downstream economic consumer exists.
@@ -37,6 +37,24 @@ impl TraderEvents {
     #[cfg(test)]
     pub(super) fn private_observations(&self) -> &[Event] {
         &self.private
+    }
+
+    pub(super) fn private_batch(&self, health: TraderHealth) -> Result<PrivateBatch> {
+        ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
+            "CTP observation consumer belongs to another generation");
+        self.ensure_session_valid()?;
+        let revision = health.private_revision();
+        ensure!(u64::try_from(self.private.len())? == revision,
+            "CTP private callbacks are not fully retained at this boundary");
+        let events = self.private.iter().map(|event| match event {
+            Event::PrivateOrder(received, row) => Event::PrivateOrder(*received, Arc::clone(row)),
+            Event::PrivateTrade(received, row) => Event::PrivateTrade(*received, Arc::clone(row)),
+            Event::PrivateCommand(received, row) => Event::PrivateCommand(*received, Arc::clone(row)),
+            _ => unreachable!("TraderEvents retains only private facts"),
+        }).collect();
+        let batch = PrivateBatch { health: health.clone(), revision, events };
+        batch.ensure_current(&health)?;
+        Ok(batch)
     }
 
     pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {

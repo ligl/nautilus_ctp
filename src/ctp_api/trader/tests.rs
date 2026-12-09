@@ -6,7 +6,7 @@ async fn funds_and_investor_rows_require_the_explicit_native_binding() {
     let (sink, mut events) = callback_queue(4);
     let mut callbacks = Callbacks {
         events: sink,
-        private_update: Arc::new(AtomicBool::new(false)),
+        private_revision: Arc::new(AtomicU64::new(0)),
         discovery: false,
     };
     let login = TraderLogin {
@@ -144,7 +144,7 @@ async fn trader_callbacks_preserve_authentication_and_login_facts() {
     let validity = sink.validity();
     let mut callbacks = Callbacks {
         events: sink,
-        private_update: Arc::new(AtomicBool::new(false)),
+        private_revision: Arc::new(AtomicU64::new(0)),
         discovery: false,
     };
     let config = CtpTraderConfig {
@@ -364,12 +364,12 @@ async fn pacing_does_not_submit_after_generation_is_invalidated() {
 }
 
 #[tokio::test]
-async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates() {
+async fn order_callbacks_keep_the_exchange_identity_and_signal_private_revisions() {
     let (sink, mut events) = callback_queue(5);
-    let private_update = Arc::new(AtomicBool::new(false));
+    let private_revision = Arc::new(AtomicU64::new(0));
     let mut callbacks = Callbacks {
         events: sink,
-        private_update: Arc::clone(&private_update),
+        private_revision: Arc::clone(&private_revision),
         discovery: false,
     };
     let mut raw = CThostFtdcOrderField {
@@ -396,7 +396,7 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     put(&mut raw.CombHedgeFlag, "1", "CombHedgeFlag").unwrap();
     callbacks.on_rsp_qry_order(Some(&raw), None, 8, false);
     callbacks.on_rsp_qry_order(None, None, 8, true);
-    assert!(!private_update.load(Ordering::Acquire));
+    assert_eq!(private_revision.load(Ordering::Acquire), 0);
     callbacks.on_rtn_order(Some(&raw));
     raw.VolumeTotal = 1;
     callbacks.on_rtn_order(Some(&raw));
@@ -404,7 +404,7 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_updates()
     put(&mut trade.OrderRef, "27", "OrderRef").unwrap();
     put(&mut trade.TradeID, "71", "TradeID").unwrap();
     callbacks.on_rtn_trade(Some(&trade));
-    assert!(private_update.load(Ordering::Acquire));
+    assert_eq!(private_revision.load(Ordering::Acquire), 3);
 
     let Event::Order(response, Some(scoped)) = events.next().await.unwrap() else {
         panic!("Expected an owned order snapshot");
@@ -601,7 +601,7 @@ async fn discovery_filters_payloads_but_preserves_error_and_terminal() {
     let (sink, mut events) = callback_queue(4);
     let mut callbacks = Callbacks {
         events: sink,
-        private_update: Arc::new(AtomicBool::new(false)),
+        private_revision: Arc::new(AtomicU64::new(0)),
         discovery: true,
     };
     let mut row = CThostFtdcInstrumentField::default();
@@ -696,12 +696,12 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let private_update = Arc::new(AtomicBool::new(false));
+    let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
         session_valid: Arc::clone(&validity),
-        private_update: Arc::clone(&private_update),
+        private_revision: Arc::clone(&private_revision),
     };
-    let mut callbacks = Callbacks { events: sink, private_update, discovery: false };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "first query", |_| 0).await.unwrap();
@@ -745,7 +745,7 @@ async fn unresolved_private_observations_are_bounded_without_silent_eviction() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let mut callbacks = Callbacks {
-        events: sink, private_update: Arc::new(AtomicBool::new(false)), discovery: false,
+        events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
     let mut trade = CThostFtdcTradeField::default();
@@ -768,11 +768,11 @@ async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let private_update = Arc::new(AtomicBool::new(false));
+    let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
-        session_valid: Arc::clone(&validity), private_update: Arc::clone(&private_update),
+        session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
     };
-    let mut callbacks = Callbacks { events: sink, private_update, discovery: false };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
     callbacks.on_rtn_trade(None);
     assert!(!health.is_current());
@@ -789,11 +789,11 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let private_update = Arc::new(AtomicBool::new(false));
+    let private_revision = Arc::new(AtomicU64::new(0));
     let health = TraderHealth {
-        session_valid: Arc::clone(&validity), private_update: Arc::clone(&private_update),
+        session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
     };
-    let mut callbacks = Callbacks { events: sink, private_update, discovery: false };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "first query", |_| 0).await.unwrap();
@@ -850,4 +850,43 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     assert!(no_row.payload.is_none());
     assert!(health.is_transport_valid());
     assert!(!health.is_current());
+}
+
+
+#[tokio::test]
+async fn private_batch_covers_only_retained_callbacks_of_the_same_generation() {
+    let (sink, stream) = callback_queue(4);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let private_revision = Arc::new(AtomicU64::new(0));
+    let health = TraderHealth {
+        session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
+    };
+    let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
+    let mut events = TraderEvents::new(stream, validity);
+    let empty = events.private_batch(health.clone()).unwrap();
+    assert_eq!(empty.len(), 0);
+    let mut raw = CThostFtdcOrderField::default();
+    put(&mut raw.OrderSysID, "    123", "OrderSysID").unwrap();
+    callbacks.on_rtn_order(Some(&raw));
+    assert!(empty.ensure_current(&health).is_err());
+    assert!(events.private_batch(health.clone()).is_err()); // not yet dequeued
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let batch = events.private_batch(health.clone()).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch.order_at(0).unwrap().1.raw_system_id(), Some("    123"));
+    assert!(batch.ensure_current(&health).is_ok());
+    assert!(batch.ensure_current(&TraderHealth::for_test()).is_err());
+    callbacks.on_rtn_trade(Some(&CThostFtdcTradeField::default()));
+    assert!(batch.ensure_current(&health).is_err());
+    assert!(events.private_batch(health.clone()).is_err());
+    assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    let next = events.private_batch(health.clone()).unwrap();
+    assert_eq!(next.len(), 2);
+    assert!(next.order_at(1).is_none());
+    assert_eq!(events.private_observations().len(), 2);
+    health.invalidate_for_test();
+    assert!(next.ensure_current(&health).is_err());
+    assert!(events.private_batch(health).is_err());
 }

@@ -13,7 +13,7 @@ mod snapshot;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -263,9 +263,9 @@ impl InvestorRow<OrderSnapshot> {
 enum Event {
     Connected,
     Disconnected(i32),
-    PrivateOrder(UnixNanos, InvestorRow<OrderSnapshot>),
-    PrivateTrade(UnixNanos, InvestorRow<TradeSnapshot>),
-    PrivateCommand(UnixNanos, commands::CommandObservation),
+    PrivateOrder(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
+    PrivateTrade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
+    PrivateCommand(UnixNanos, Arc<commands::CommandObservation>),
     PrivateGap,
     PrivateActivity,
     Authentication(Response, Option<AuthenticationReply>),
@@ -287,7 +287,7 @@ enum Event {
 
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
-    private_update: Arc<AtomicBool>,
+    private_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
 
@@ -300,13 +300,22 @@ impl TraderHealth {
     /// Conservative freshness gate until private facts have an authoritative
     /// consumer. This latch is not reset or treated as a transport failure.
     pub(crate) fn is_current(&self) -> bool {
-        self.is_transport_valid() && !self.private_update.load(Ordering::Acquire)
+        self.is_transport_valid() && self.private_revision.load(Ordering::Acquire) == 0
+    }
+
+    fn private_revision(&self) -> u64 {
+        self.private_revision.load(Ordering::Acquire)
+    }
+
+    fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.session_valid, &other.session_valid)
+            && Arc::ptr_eq(&self.private_revision, &other.private_revision)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
-            private_update: Arc::new(AtomicBool::new(false)),
+            private_revision: Arc::new(AtomicU64::new(0)),
             session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         }
     }
@@ -318,7 +327,38 @@ impl TraderHealth {
 
     #[cfg(test)]
     pub(crate) fn mark_private_update_for_test(&self) {
-        self.private_update.store(true, Ordering::Release);
+        self.private_revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Bounded snapshot of unresolved private callbacks from one native session.
+/// Payload ownership is shared; no Core state or SDK handle crosses threads.
+/// This is local ingress coverage only, never a proof of remote completeness.
+pub(crate) struct PrivateBatch {
+    health: TraderHealth,
+    revision: u64,
+    events: Vec<Event>,
+}
+
+#[allow(dead_code)]
+impl PrivateBatch {
+    pub(crate) fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
+        ensure!(self.health.same_generation(health)
+            && self.health.is_transport_valid()
+            && self.health.private_revision() == self.revision,
+            "CTP private observation snapshot is stale or from another generation");
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub(crate) fn order_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
+        match self.events.get(index)? {
+            Event::PrivateOrder(received, row) => Some((*received, row.as_ref())),
+            _ => None,
+        }
     }
 }
 
@@ -337,7 +377,7 @@ pub(crate) struct TraderSession {
     queries: QueryPacing,
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
-    private_update: Arc<AtomicBool>,
+    private_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
 
@@ -350,7 +390,7 @@ impl Drop for TraderSession {
 impl TraderSession {
     pub(crate) fn health(&self) -> TraderHealth {
         TraderHealth {
-            private_update: Arc::clone(&self.private_update),
+            private_revision: Arc::clone(&self.private_revision),
             session_valid: Arc::clone(&self.session_valid),
         }
     }
@@ -374,12 +414,12 @@ impl TraderSession {
             _ => 128,
         };
         let (sender, events) = callback_queue(capacity);
-        let private_update = Arc::new(AtomicBool::new(false));
+        let private_revision = Arc::new(AtomicU64::new(0));
         let session_valid = sender.validity();
         let quiet = sender.openctp_quiet();
         let callbacks: Box<dyn TraderSpi> = Box::new(Callbacks {
             events: sender,
-            private_update: Arc::clone(&private_update),
+            private_revision: Arc::clone(&private_revision),
             discovery: purpose == TraderSessionPurpose::InstrumentDiscovery,
         });
         let lease = slot.acquire()?;
@@ -425,7 +465,7 @@ impl TraderSession {
             queries: QueryPacing::new(),
             login: None,
             account_binding: None,
-            private_update,
+            private_revision,
             session_valid,
         })
     }
@@ -741,6 +781,13 @@ impl TraderSession {
                 }
             }
         }
+    }
+
+    /// Capture the retained facts only after every callback observed at this
+    /// boundary has reached the session consumer. No destructive drain.
+    #[allow(dead_code)]
+    pub(crate) fn private_batch(&self) -> Result<PrivateBatch> {
+        self.events.private_batch(self.health())
     }
 
     /// Return on newly retained private activity; transport failures are
