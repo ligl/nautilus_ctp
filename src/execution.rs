@@ -660,4 +660,102 @@ mod tests {
         assert!(client.get_account().is_none());
         assert!(client.generate_mass_status(None).await.is_err());
     }
+
+    /// Actual SDK ABI fixture: reported account publication, native query
+    /// coverage, refusal of nonempty recovery, runtime account refresh and
+    /// confirmed native release. No broker or order send.
+    #[tokio::test]
+    #[ignore = "requires the local SDK fixture built by run-trader-r1-cleanup-fixture.py"]
+    async fn native_r1_cleanup_read_only_fixture() -> Result<()> {
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_live::runner::AsyncRunner;
+        use crate::config::CtpAuthentication;
+
+        let library = std::path::PathBuf::from(std::env::var("CTP_R1_CLEANUP_FIXTURE_LIBRARY")?);
+        ensure!(library.is_absolute()
+            && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+            "R1 cleanup test requires the compiled local fixture");
+        let nonempty = std::env::var("CTP_FIXTURE_SETTLED_TRADE").is_ok();
+        let runner = AsyncRunner::new();
+        runner.bind_senders();
+        let mut channels = runner.take_channels();
+        let trader = TraderId::from("TESTER-001");
+        let client_id = ClientId::from("CTP");
+        let account_id = AccountId::from("CTP-TEST");
+        let mut client = CtpExecutionClient::new(trader, client_id,
+            CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+            CtpExecutionClientConfig {
+                trader: CtpTraderConfig {
+                    front: CtpFrontConfig {
+                        library, addresses: vec!["tcp://127.0.0.1:1".into()],
+                        production_mode: false,
+                    },
+                    credentials: CtpCredentials {
+                        broker_id: "0000".into(), user_id: "fixture".into(),
+                        password: "fixture".into(),
+                    },
+                    authentication: Some(CtpAuthentication {
+                        app_id: "fixture".into(), auth_code: "fixture".into(),
+                    }),
+                },
+                exchanges: vec![CtpExchange::Shfe],
+                account_id, investor_id: "investor".into(),
+                native_account_id: "funds".into(),
+                connect_timeout: Duration::from_secs(15),
+                rate_instruments: vec![], settled_trade_fees: vec![],
+                settled_execution_history: None, intent_store: None,
+            },
+        )?;
+        client.connect().await?;
+        let result: Result<()> = async {
+            let first = tokio::time::timeout(Duration::from_secs(5), channels.exec_evt_rx.recv())
+                .await?.context("Missing bootstrap AccountState")?;
+            let first_id = first.dispatch(|event| -> Result<_> {
+                let ExecutionEvent::Account(state) = event else {
+                    bail!("Unexpected bootstrap execution event");
+                };
+                assert_eq!(state.account_id, account_id);
+                assert_eq!(state.account_type, AccountType::Margin);
+                assert!(state.is_reported);
+                assert_eq!(state.balances.len(), 1);
+                assert_eq!(state.balances[0].total.as_decimal(), Decimal::from(1_000_000));
+                assert_eq!(state.balances[0].free.as_decimal(), Decimal::from(1_000_000));
+                Ok(state.event_id)
+            })?;
+            let report = client.generate_mass_status(None).await;
+            if nonempty {
+                let Err(error) = report else { bail!("Nonempty recovery must fail closed"); };
+                ensure!(error.to_string().contains("empty position and trade state")
+                    || error.to_string().contains("position details"),
+                    "Unexpected nonempty rejection: {error:#}");
+            } else {
+                let report = report?.context("Missing mass status")?;
+                assert!(report.order_reports().is_empty());
+                assert!(report.fill_reports().is_empty());
+                assert!(report.position_reports().is_empty());
+                assert_eq!(report.account_id, account_id);
+            }
+            client.query_account(QueryAccount::new(trader, Some(client_id), account_id,
+                nautilus_core::UUID4::new(), UnixNanos::default(), None, None))?;
+            let refreshed = tokio::time::timeout(Duration::from_secs(10), channels.exec_evt_rx.recv())
+                .await?.context("Missing refreshed AccountState")?;
+            refreshed.dispatch(|event| -> Result<()> {
+                let ExecutionEvent::Account(state) = event else {
+                    bail!("Unexpected refresh execution event");
+                };
+                assert_eq!(state.account_id, account_id);
+                assert!(state.is_reported);
+                assert_ne!(state.event_id, first_id);
+                assert_eq!(state.balances[0].total.as_decimal(), Decimal::from(1_000_000));
+                Ok(())
+            })?;
+            assert!(matches!(channels.exec_evt_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+            Ok(())
+        }.await;
+        client.disconnect().await?;
+        assert!(!client.is_connected());
+        result?;
+        println!("R1 cleanup read-only fixture PASS: nonempty={nonempty}");
+        Ok(())
+    }
 }

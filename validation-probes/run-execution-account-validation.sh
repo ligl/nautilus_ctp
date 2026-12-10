@@ -2,6 +2,8 @@
 # Offline dual-ABI account regression and controlled native Trader fixtures.
 # No actual broker connection or settlement confirmation; sends only to the compiled local SDK fixture.
 set -u -o pipefail
+echo "Legacy execution validation retired on R1 refactor. Use run-trader-r1-cleanup-validation.sh; historical baseline: 04dd50e." >&2
+exit 2
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
 if (( $# != 2 )) || [[ -z "$1" || -z "$2" ]]; then

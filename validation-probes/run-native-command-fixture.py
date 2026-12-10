@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 def main():
+    raise SystemExit("Legacy native-command validation retired on R1 refactor; use run-trader-r1-cleanup-fixture.py or the historical baseline 04dd50e.")
     parser = argparse.ArgumentParser()
     parser.add_argument("--headers", required=True, type=Path)
     parser.add_argument("--family", required=True, choices=("ctp", "openctp"))

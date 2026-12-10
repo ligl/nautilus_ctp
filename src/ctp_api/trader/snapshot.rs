@@ -163,6 +163,7 @@ pub(crate) struct OrderSnapshot {
 
 #[derive(PartialEq, Eq)]
 #[cfg_attr(test, derive(Clone))]
+#[allow(dead_code, reason = "Preserve raw native trade facts until standard fill delivery is implemented")]
 pub(crate) struct TradeSnapshot {
     pub order_ref: String,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
