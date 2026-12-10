@@ -32,7 +32,7 @@ mod native {
         common::enums::CtpExchange,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
-            CtpFrontConfig, CtpMarketDataMode, CtpSettledExecutionHistory, CtpSettledTradeFee, CtpTraderConfig,
+            CtpFrontConfig, CtpMarketDataMode, CtpTraderConfig,
         },
         factories::{CtpDataClientFactory, CtpExecutionClientFactory},
         market_data::CtpTick,
@@ -45,19 +45,14 @@ mod native {
     use nautilus_model::{
         data::{Bar, BarType, CustomData, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
         enums::{BarAggregation, BookAction, BookType, RecordFlag},
-        events::OrderEventAny,
         identifiers::{AccountId, ClientId, InstrumentId},
         instruments::InstrumentAny,
         orderbook::OrderBook,
-        orders::Order,
-        reports::ExecutionMassStatus,
     };
     use nautilus_trading::{
         nautilus_strategy,
         strategy::{StrategyConfig, StrategyCore},
     };
-    use rust_decimal::Decimal;
-    use serde_json::Value;
 
     #[derive(Debug)]
     struct QuoteConsumer {
@@ -67,8 +62,6 @@ mod native {
         account_id: Option<AccountId>,
         received: Rc<RefCell<HashSet<InstrumentId>>>,
         observe: bool,
-        expected_recovered_position: Option<Decimal>,
-        inspect_recovery: bool,
         bar_subscriptions: Vec<(BarType, Option<ClientId>)>,
         bar_received: Rc<RefCell<HashSet<BarType>>>,
         trade_route: Option<(InstrumentId, Option<ClientId>)>,
@@ -131,42 +124,6 @@ mod native {
             }
         }
 
-        fn print_recovery(&self, id: InstrumentId) -> Result<()> {
-            let cache = self.cache();
-            let positions =
-                cache.positions_open(None, Some(&id), None, self.account_id.as_ref(), None);
-            let orders = cache.orders(None, Some(&id), None, self.account_id.as_ref(), None);
-            let mut fills = Vec::new();
-            for order in &orders {
-                for event in order.events() {
-                    if let OrderEventAny::Filled(fill) = event {
-                        fills.push(serde_json::json!({
-                            "order_id": fill.venue_order_id.as_str(),
-                            "trade_id": fill.trade_id.as_str(),
-                            "quantity": fill.last_qty.to_string(),
-                            "price": fill.last_px.to_string(),
-                            "commission": fill.commission.context("Recovered fill omitted commission")?.to_string(),
-                        }));
-                    }
-                }
-            }
-            let positions: Vec<_> = positions
-                .iter()
-                .map(|position| serde_json::json!({
-                    "quantity": position.signed_decimal_qty().to_string(),
-                    "trade_count": position.trade_ids.len(),
-                    "commission": position.commissions.values().map(|fee| fee.as_decimal()).sum::<Decimal>().to_string(),
-                }))
-                .collect();
-            println!(
-                "CTP recovery {}",
-                serde_json::json!({
-                    "instrument": id.to_string(), "positions": positions,
-                    "order_count": orders.len(), "fills": fills,
-                })
-            );
-            Ok(())
-        }
     }
 
     impl DataActor for QuoteConsumer {
@@ -485,43 +442,6 @@ mod native {
                 }
                 println!("CTP account bootstrap visible in Nautilus");
             }
-            if let Some(expected) = self.expected_recovered_position {
-                let cache = self.cache();
-                let positions =
-                    cache.positions_open(None, Some(&id), None, self.account_id.as_ref(), None);
-                ensure!(positions.len() == 1, "Expected one recovered position");
-                let position = &positions[0];
-                ensure!(
-                    position.signed_decimal_qty() == expected && position.trade_ids.len() == 1,
-                    "Recovered positions or trades differ from the expected fixture"
-                );
-                let commission: Decimal = position
-                    .commissions
-                    .values()
-                    .map(|value| value.as_decimal())
-                    .sum();
-                let orders = cache.orders(None, Some(&id), None, self.account_id.as_ref(), None);
-                ensure!(orders.len() == 1, "Expected one recovered external order");
-                let venue_order_id = orders[0]
-                    .venue_order_id()
-                    .context("Recovered order has no venue identity")?;
-                let trade_id = position
-                    .trade_ids
-                    .iter()
-                    .next()
-                    .context("Recovered position has no trade identity")?;
-                let fill_price = orders[0]
-                    .avg_px()
-                    .context("Recovered order has no execution price")?;
-                println!(
-                    "CTP restored {} lot(s), 1 trade, 1 external order, commission={commission}, order={venue_order_id}, trade={trade_id}, fill_price={}",
-                    position.quantity,
-                    fill_price.normalize()
-                );
-            }
-            if self.inspect_recovery {
-                self.print_recovery(id)?;
-            }
             println!(
                 "{} bid={} ask={} event_ns={}",
                 id, quote.bid_price, quote.ask_price, quote.ts_event
@@ -543,55 +463,12 @@ mod native {
         Ok(value)
     }
 
-    fn read_settled_fees() -> Result<Vec<CtpSettledTradeFee>> {
-        let Some(file) = env::var_os("CTP_TEST_SETTLED_FEES") else {
-            return Ok(Vec::new());
-        };
-        let rows: Vec<Value> = serde_json::from_slice(&std::fs::read(file)?)?;
-        rows.iter()
-            .map(|row| {
-                let get = |key| {
-                    row.get(key)
-                        .and_then(Value::as_str)
-                        .with_context(|| format!("Missing settlement field {key}"))
-                };
-                Ok(CtpSettledTradeFee {
-                    instrument_id: get("instrument_id")?.parse()?,
-                    trading_day: get("trading_day")?.into(),
-                    trade_id: get("trade_id")?.into(),
-                    order_system_id: get("order_system_id")?.into(),
-                    quantity: get("quantity")?.parse()?,
-                    price: get("price")?.parse()?,
-                    commission_cny: get("commission_cny")?.parse()?,
-                })
-            })
-            .collect()
-    }
-
-    fn read_settled_history() -> Result<Option<CtpSettledExecutionHistory>> {
-        env::var_os("CTP_TEST_SETTLED_HISTORY")
-            .map(|file| {
-                let evidence: Value = serde_json::from_slice(&std::fs::read(file)?)?;
-                let day = evidence
-                    .get("for_trading_day")
-                    .and_then(Value::as_str)
-                    .context("Missing CTP history trading day")?;
-                let report: ExecutionMassStatus = serde_json::from_value(
-                    evidence
-                        .get("report")
-                        .cloned()
-                        .context("Missing settled CTP execution report")?,
-                )?;
-                Ok(CtpSettledExecutionHistory {
-                    for_trading_day: day.into(),
-                    report,
-                })
-            })
-            .transpose()
-    }
-
     pub(super) async fn run() -> Result<()> {
-        let inspect_recovery = env::var("CTP_TEST_RECOVERY_DETAILS").as_deref() == Ok("1");
+        // Reject retired test inputs instead of silently running a different scenario.
+        for key in ["CTP_TEST_SETTLED_FEES", "CTP_TEST_SETTLED_HISTORY",
+                    "CTP_TEST_EXPECT_RECOVERED_POSITION", "CTP_TEST_RECOVERY_DETAILS"] {
+            ensure!(env::var_os(key).is_none(), "Unsupported legacy test input {key}");
+        }
         let test_bar = env::var("CTP_TEST_BAR").unwrap_or_default();
         let test_trade = env::var("CTP_TEST_TRADE").as_deref() == Ok("1");
         let test_raw = env::var("CTP_TEST_RAW").as_deref() == Ok("1");
@@ -611,10 +488,6 @@ mod native {
                     .parse::<NonZeroUsize>()
                     .context("Invalid CTP_TEST_BOOK_INTERVAL_MS")
             })
-            .transpose()?;
-        let expected_recovered_position = env::var("CTP_TEST_EXPECT_RECOVERED_POSITION")
-            .ok()
-            .map(|value| value.parse::<Decimal>())
             .transpose()?;
         let observe = env::var("CTP_TEST_OBSERVE_SECS")
             .ok()
@@ -742,9 +615,6 @@ mod native {
             config.data_engine.emit_quotes_from_book = false;
             config.data_engine.emit_quotes_from_book_depths = false;
         }
-        if expected_recovered_position.is_some() || inspect_recovery {
-            config.exec_engine.generate_missing_orders = false;
-        }
         let mut builder = LiveNodeBuilder::from_config(config)?;
         if let Some(account_id) = account_id {
             let mut exchanges = instruments
@@ -763,8 +633,6 @@ mod native {
                 rate_instruments: if env::var("CTP_TEST_RATE_FACTS").as_deref() == Ok("1") {
                     instruments.clone()
                 } else { Vec::new() },
-                settled_trade_fees: read_settled_fees()?,
-                settled_execution_history: read_settled_history()?,
                 intent_store: None,
             };
             let routing = execution.routing();
@@ -874,8 +742,6 @@ mod native {
             account_id,
             received: Rc::clone(&received),
             observe: observe.is_some(),
-            expected_recovered_position,
-            inspect_recovery,
             bar_subscriptions,
             bar_received: Rc::clone(&bar_received),
             trade_route,

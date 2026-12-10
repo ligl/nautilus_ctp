@@ -43,7 +43,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 | 报单、撤单、改单、在线成交处理 | 尚未开放 |
 | 完整交易恢复及生产验收 | 尚未完成 |
 
-当前不支持有仓、成交历史、保留订单身份的恢复，不生成虚假空仓报告，也不推测逐笔手续费。原生身份文件仍保留；旧历史或费率导入兼容接口仅拒绝调用，不构成可用能力。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
+当前不支持有仓、成交历史、保留订单身份的恢复，不生成虚假空仓报告，也不推测逐笔手续费。原生身份文件仍保留；旧历史及逐笔费用导入配置与接口已移除，现存历史文件不会被自动删除。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
@@ -132,7 +132,7 @@ let builder = builder.add_data_client_with_routing(
 
 - `CtpFrontConfig`：SDK 库路径、前置地址、SDK production mode。
 - `CtpDataClientConfig`：合约列表、行情凭据、可选合约查询配置、连接超时、数据源模式、交易日历。
-- `CtpExecutionClientConfig`：Trader 配置、显式交易所路由、Nautilus AccountId、原生 investor / funds account 身份及可选原生费率查询范围。旧历史/费用导入配置不可用于启动恢复。
+- `CtpExecutionClientConfig`：Trader 配置、显式交易所路由、Nautilus AccountId、原生 investor / funds account 身份及可选原生费率查询范围。不提供旧历史/费用导入配置。
 
 MD 可配置同一逻辑行情服务的有序前置列表，运行中按故障证据切换，保留有效订阅意图；Trader 当前只支持单前置。Native 连接状态不等于行情新鲜度，也不等于可交易状态。
 

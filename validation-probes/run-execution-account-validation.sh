@@ -73,11 +73,11 @@ for family in ctp openctp; do
     run "$family-unit" cargo test --locked --no-default-features --features "$family"
     run "$family-native-commands" python3 validation-probes/run-native-command-fixture.py --headers "$headers" --family "$family"
     if run "$family-build" cargo build --locked --example node_data_tester --no-default-features --features "$family"; then
-        for case in trader-empty trader-rates trader-rates-wrong-scope; do
+        for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
             run "$family-$case" python3 validation-probes/tts-front-faults.py "$case" "$out/$family-$case.native.log" --headers "$headers"
         done
     else
-        for case in trader-empty trader-rates trader-rates-wrong-scope; do
+        for case in trader-empty trader-rates trader-rates-wrong-scope trader-nonempty-rejected; do
             printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
         done
     fi

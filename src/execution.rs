@@ -67,20 +67,6 @@ fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_i
 }
 
 impl CtpExecutionClientConfig {
-    /// Legacy import is disabled until a standard history contract is implemented.
-    pub fn import_settled_execution_history(&self, _trader_id: TraderId, _client_id: ClientId,
-        _cache: &nautilus_common::cache::Cache, _history: &crate::config::CtpSettledExecutionHistory,
-    ) -> Result<()> {
-        bail!("Legacy CTP settled history import is unavailable")
-    }
-
-    /// Legacy fee storage is disabled; no replacement fee policy is implied.
-    pub fn import_settled_trade_fee(&self, _trader_id: TraderId, _client_id: ClientId,
-        _fee: &crate::config::CtpSettledTradeFee, _source: &str,
-    ) -> Result<()> {
-        bail!("Legacy CTP settled fee import is unavailable")
-    }
-
     /// Explicit offline initialization, never invoked implicitly by connect.
     /// The operator must establish deployment/account identity before calling.
     pub fn initialize_intent_store(&self, trader_id: TraderId, client_id: ClientId) -> Result<()> {
@@ -450,9 +436,6 @@ impl ExecutionClient for CtpExecutionClient {
         #[cfg(unix)]
         ensure!(!self.needs_identity_recovery(),
             "Retained CTP native identities require standard reconciliation");
-        ensure!(self.config.settled_execution_history.is_none()
-            && self.config.settled_trade_fees.is_empty(),
-            "Legacy CTP settled history and fee replay are unavailable");
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(
             generation != 0 && self.is_connected(),
@@ -583,7 +566,7 @@ mod tests {
             account_id: AccountId::from("CTP-TEST"),
             investor_id: "investor".into(), native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(1),
-            rate_instruments: vec![], settled_trade_fees: vec![], settled_execution_history: None,
+            rate_instruments: vec![],
             intent_store: Some(CtpIntentStoreConfig { namespace: "fixture".into(), directory: directory.clone() }),
         };
         let trader = TraderId::from("TESTER-001");
@@ -679,8 +662,6 @@ mod tests {
                 native_account_id: "funds".into(),
                 connect_timeout: Duration::from_secs(1),
                 rate_instruments: Vec::new(),
-                settled_trade_fees: Vec::new(),
-                settled_execution_history: None,
                 intent_store: None,
             },
         )

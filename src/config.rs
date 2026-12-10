@@ -4,11 +4,7 @@ use std::{any::Any, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use nautilus_common::factories::ClientConfig;
 use nautilus_live::config::RoutingConfig;
-use nautilus_model::{
-    identifiers::{AccountId, InstrumentId},
-    reports::ExecutionMassStatus,
-};
-use rust_decimal::Decimal;
+use nautilus_model::identifiers::{AccountId, InstrumentId};
 
 use crate::calendar::TradingCalendar;
 
@@ -135,31 +131,8 @@ pub struct CtpExecutionClientConfig {
     /// Explicit instruments for read-only broker rate observations at bootstrap.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
-    /// Settlement rows verified for this account. Each row must match a queried trade.
-    pub settled_trade_fees: Vec<CtpSettledTradeFee>,
-    pub settled_execution_history: Option<CtpSettledExecutionHistory>,
     /// None preserves the existing read-only mode without a local account owner.
     pub intent_store: Option<CtpIntentStoreConfig>,
-}
-
-/// A verified archive complete up to the opening of the specified trading day.
-#[derive(Debug, Clone)]
-pub struct CtpSettledExecutionHistory {
-    pub for_trading_day: String,
-    pub report: ExecutionMassStatus,
-}
-
-/// Authoritative per-trade CNY commission from the account's settlement evidence.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CtpSettledTradeFee {
-    pub instrument_id: InstrumentId,
-    pub trading_day: String,
-    pub trade_id: String,
-    pub order_system_id: String,
-    pub quantity: u32,
-    pub price: Decimal,
-    pub commission_cny: Decimal,
 }
 
 impl fmt::Debug for CtpExecutionClientConfig {

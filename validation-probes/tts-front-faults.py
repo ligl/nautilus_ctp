@@ -15,33 +15,13 @@ import subprocess
 import tempfile
 import tomllib
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 
 STARTUP_FAILURES = {
     "trader-rates-wrong-scope": "CTP rate investor mismatch",
-    "trader-fills-missing-fee": "Missing settled per-trade CTP commission",
-    "trader-fills-detail-mismatch": "CTP position detail disagrees with verified opening fill",
-    "trader-fills-overnight-no-history": "CTP position has no verified opening history",
-    "trader-fills-overnight-no-fee": "missing field `commission`",
-    "trader-fills-multi-no-fee": "Missing settled per-trade CTP commission for bu2701.SHFE on 20261201 trade 74",
-    "trader-fills-stale-day": "CTP reconciliation batch spans trading days",
+    "trader-nonempty-rejected": "CTP empty recovery contains active or invalid position details",
 }
-TRADER_FIXTURES = (
-    "trader-empty", "trader-fills", "trader-rates", "trader-fills-overnight", "trader-fills-multi",
-    "trader-fills-private-live", "trader-fills-command-replies", *STARTUP_FAILURES,
-)
-MULTI_FILLS = (
-    ("rb2701.SHFE", "40", "70", "3098", "3.01"),
-    ("rb2701.SHFE", "41", "71", "3100", "3.02"),
-    ("hc2701.SHFE", "42", "73", "3179", "3.18"),
-    ("bu2701.SHFE", "43", "74", "4399", "4.40"),
-)
-MULTI_POSITIONS = {
-    "rb2701.SHFE": ("2", 2, "6.03"),
-    "hc2701.SHFE": ("-1", 1, "3.18"),
-    "bu2701.SHFE": ("1", 1, "4.40"),
-}
+TRADER_FIXTURES = ("trader-empty", "trader-rates", *STARTUP_FAILURES)
 
 
 class FrontRelay:
@@ -1204,77 +1184,13 @@ async def run_projection_fixture_child(binary, env, record, cut, base):
             await child.wait()
 
 
-def overnight_history(instrument, account, with_fee):
-    accepted = int(datetime.fromisoformat("2026-11-30T21:00:47+08:00").timestamp()) * 10**9
-    filled = accepted + 10**9
-    order_id = f"{instrument}:20261201:42"
-    position_id = f"{account}:{instrument}:SHORT"
-    common = {
-        "instrument_id": instrument, "account_id": account,
-        "venue_position_id": position_id, "ts_init": filled,
-    }
-    order = dict(common, report_id=str(uuid4()), venue_order_id=order_id,
-                 order_side="SELL", order_type="LIMIT", time_in_force="DAY",
-                 order_status="FILLED", quantity="1", filled_qty="1",
-                 ts_accepted=accepted, ts_last=filled, price="3177",
-                 post_only=False, reduce_only=False)
-    fill = dict(common, report_id=str(uuid4()), venue_order_id=order_id,
-                trade_id=f"{instrument}:20261201:73", order_side="SELL",
-                last_qty="1", last_px="3179", liquidity_side="NO_LIQUIDITY_SIDE", ts_event=filled)
-    if with_fee:
-        fill["commission"] = "3.18 CNY"
-    position = dict(common, report_id=str(uuid4()), position_side="SHORT",
-                    quantity="1", signed_decimal_qty="-1", ts_last=filled)
-    return {
-        "for_trading_day": "20261202",
-        "report": {
-            "client_id": "CTP", "account_id": account, "venue": "CTP",
-            "report_id": str(uuid4()), "ts_init": filled,
-            "order_reports": {order_id: order},
-            "fill_reports": {order_id: [fill]},
-            "position_reports": {instrument: [position]},
-        },
-    }
-
-
-def verify_multi_recovery(lines):
-    seen = set()
-    for line in lines:
-        if not line.startswith("CTP recovery "):
-            continue
-        row = json.loads(line.removeprefix("CTP recovery "))
-        instrument = row["instrument"]
-        quantity, count, commission = MULTI_POSITIONS[instrument]
-        assert row["positions"] == [{
-            "quantity": quantity, "trade_count": count, "commission": commission,
-        }], row
-        assert row["order_count"] == count, row
-        expected_fills = [
-            (f"{instrument}:20261201:{order}", f"{instrument}:20261201:{trade}", "1", price, f"{fee} CNY")
-            for symbol, order, trade, price, fee in MULTI_FILLS if symbol == instrument
-        ]
-        actual_fills = [
-            (fill["order_id"], fill["trade_id"], fill["quantity"], fill["price"], fill["commission"])
-            for fill in row["fills"]
-        ]
-        assert sorted(actual_fills) == sorted(expected_fills), row
-        seen.add(instrument)
-    assert seen == MULTI_POSITIONS.keys(), seen
-
-
 async def run_trader_fixture(args):
     env = clean_environment()
-    with_trade = args.fault.startswith("trader-fills")
+    with_trade = args.fault == "trader-nonempty-rejected"
     startup_failure = STARTUP_FAILURES.get(args.fault)
-    fault = args.fault.removeprefix("trader-fills-")
-    overnight = fault.startswith("overnight")
-    multi = fault.startswith("multi")
-    command_replies = fault == "command-replies"
-    private_live = fault == "private-live" or command_replies
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:
         directory = Path(name)
         trigger = directory / "disconnect"
-        private_trigger = directory / "private"
         instrument = "hc2701.SHFE" if with_trade else "rb2701.SHFE"
         library = str(compile_trader_fixture(args.headers, directory))
         env.update(
@@ -1299,49 +1215,13 @@ async def run_trader_fixture(args):
             CTP_FIXTURE_DISCONNECT_FILE=str(trigger),
             CTP_INSTRUMENT=instrument,
         )
-        if private_live:
-            env["CTP_FIXTURE_PRIVATE_FILE"] = str(private_trigger)
-        if command_replies:
-            env["CTP_FIXTURE_COMMAND_REPLIES"] = "1"
-            env["NAUTILUS_LOG"] = "stdout=Debug;is_colored=false"
         with_rates = args.fault.startswith("trader-rates")
         if with_rates:
             env.update(CTP_TEST_RATE_FACTS="1", CTP_FIXTURE_VERIFY_RATE_VALUES="1")
         if args.fault == "trader-rates-wrong-scope":
             env["CTP_FIXTURE_WRONG_RATE_SCOPE"] = "1"
-        if fault == "detail-mismatch":
-            env["CTP_FIXTURE_WRONG_POSITION_DETAIL"] = "1"
-        if overnight or fault == "stale-day":
-            env["CTP_FIXTURE_LOGIN_DAY"] = "20261202"
-        if multi:
-            env.update(CTP_FIXTURE_SETTLED_TRADE="1", CTP_FIXTURE_MULTIPLE_TRADES="1",
-                       CTP_TEST_RECOVERY_DETAILS="1", CTP_EXTRA_INSTRUMENTS="rb2701.SHFE,bu2701.SHFE")
-            fees = directory / "settled-fees.json"
-            rows = MULTI_FILLS[:-1] if fault == "multi-no-fee" else MULTI_FILLS
-            fees.write_text(json.dumps([
-                {"instrument_id": symbol, "trading_day": "20261201", "trade_id": trade,
-                 "order_system_id": order, "quantity": "1", "price": price, "commission_cny": fee}
-                for symbol, order, trade, price, fee in rows
-            ]))
-            env["CTP_TEST_SETTLED_FEES"] = str(fees)
-        elif with_trade:
-            env.update(CTP_FIXTURE_SETTLED_TRADE="1", CTP_TEST_EXPECT_RECOVERED_POSITION="-1")
-        if overnight:
-            env["CTP_FIXTURE_OVERNIGHT"] = "1"
-            if fault != "overnight-no-history":
-                history = directory / "settled-history.json"
-                history.write_text(json.dumps(overnight_history(
-                    instrument, env["CTP_TEST_ACCOUNT_ID"], fault != "overnight-no-fee",
-                )))
-                env["CTP_TEST_SETTLED_HISTORY"] = str(history)
-        elif with_trade and not multi and fault != "missing-fee":
-            fees = directory / "settled-fees.json"
-            fees.write_text(json.dumps([{
-                "instrument_id": instrument, "trading_day": "20261201",
-                "trade_id": "73", "order_system_id": "42", "quantity": "1",
-                "price": "3179", "commission_cny": "3.18",
-            }]))
-            env["CTP_TEST_SETTLED_FEES"] = str(fees)
+        if with_trade:
+            env["CTP_FIXTURE_SETTLED_TRADE"] = "1"
         child = await asyncio.create_subprocess_exec(
             args.binary, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
         )
@@ -1352,9 +1232,7 @@ async def run_trader_fixture(args):
         blocked = False
         stop_sent = False
         recovery_quotes = set()
-        command_sources = []
-        required_command_sources = ["InsertResponse", "InsertError", "CancelResponse", "CancelError"]
-        required_quotes = set(MULTI_POSITIONS) if multi else {instrument}
+        required_quotes = {instrument}
         try:
             async with asyncio.timeout(55):
                 with args.log.open("w") as record:
@@ -1365,22 +1243,9 @@ async def run_trader_fixture(args):
                         if " bid=" in line:
                             quotes.add(line.partition(" bid=")[0])
                         if trigger_index is None and required_quotes <= quotes:
-                            if private_live:
-                                private_trigger.touch()
-                            else:
-                                trigger.touch()
+                            trigger.touch()
                             trigger_index = len(lines)
-                        if trigger_index is not None and not startup_failure and not stop_sent and private_live:
-                            if "CTP socket ctp-trader-account Disconnected" in line:
-                                blocked = True
-                            if "CTP private command retained at " in line:
-                                command_sources.extend(source for source in required_command_sources
-                                                       if f": {source}," in line)
-                            ready = not command_replies or command_sources == required_command_sources
-                            if blocked and ready and line.startswith(f"{instrument} bid="):
-                                child.send_signal(signal.SIGUSR1)
-                                stop_sent = True
-                        if trigger_index is not None and not startup_failure and not stop_sent and not private_live:
+                        if trigger_index is not None and not startup_failure and not stop_sent:
                             if "CTP Trader session lost" in line:
                                 recovery_started = True
                             if recovery_started:
@@ -1420,7 +1285,7 @@ async def run_trader_fixture(args):
                            or "Updated AccountState" in line
                            or "Mass status reconciliation complete" in line
                            or "CTP socket ctp-trader Connected" in line for line in lines)
-        if fault == "detail-mismatch":
+        if with_trade:
             queried = next(i for i, line in enumerate(lines) if "Fixture Trader position detail query completed" in line)
             rejected = next(i for i, line in enumerate(lines) if startup_failure in line)
             assert queried < rejected
@@ -1429,43 +1294,8 @@ async def run_trader_fixture(args):
         return
     assert stop_sent, (
         f"Trader fixture did not reach its witnessed stop boundary; "
-        f"blocked={blocked}, private_live={private_live}, command_sources={command_sources}; see {args.log}"
+        f"blocked={blocked}; see {args.log}"
     )
-    if private_live:
-        fixture_marker = "Fixture Trader live command replies" if command_replies else "Fixture Trader live private trade"
-        emitted = next(i for i, line in enumerate(lines) if fixture_marker in line)
-        stale = next(i for i, line in enumerate(lines) if i > emitted and
-                     "CTP socket ctp-trader-account Disconnected" in line)
-        stopped = next(i for i, line in enumerate(lines) if i > stale and
-                       "CTP probe stop signal received" in line)
-        marker = (
-            f"CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18, "
-            f"order={instrument}:20261201:42, trade={instrument}:20261201:73, fill_price=3179"
-        )
-        assert any(marker in line for line in lines[:emitted])
-        assert any(marker in line for line in lines[stale:stopped]), "No unchanged Core position after private activity"
-        assert any(line.startswith(f"{instrument} bid=") for line in lines[stale:stopped])
-        assert not any("CTP Trader session lost" in line for line in lines[:stopped])
-        assert not any("CTP socket ctp-trader Disconnected" in line or
-                       "CTP socket ctp-trader-front Disconnected" in line
-                       for line in lines[emitted:stopped])
-        assert not any("CTP socket ctp-trader-account Connected" in line or
-                       "Mass status reconciliation complete" in line or "Updated AccountState" in line
-                       for line in lines[stale:stopped])
-        assert sum("Fixture Trader released" in line for line in lines) == 2
-        assert sum("Fixture Trader authenticated" in line for line in lines) == 2
-        count = 4 if command_replies else 1
-        assert any(f"retired with {count} unresolved private observations" in line for line in lines[stopped:])
-        if command_replies:
-            assert command_sources == required_command_sources, command_sources
-            retained = [line for line in lines[emitted:stopped] if "CTP private command retained at " in line]
-            assert len(retained) == 4
-            assert all(value in line for value, line in zip(
-                ("error_id=None", "error_id=Some(31)", "error_id=None", "error_id=Some(31)"), retained))
-        assert any("CTP Trader native shutdown confirmed" in line for line in lines[stopped:])
-        assert not any("CTP Trader shutdown failed" in line for line in lines)
-        print(f"{args.fault}: private activity revoked account evidence without retiring Trader transport")
-        return
     lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)
     assert any("CTP account facts visible in Nautilus" in line for line in lines[:lost]), (
         "No Core-applied account observation before fault"
@@ -1502,17 +1332,6 @@ async def run_trader_fixture(args):
             marker = f"Fixture Trader rate query {kind} completed"
             assert sum(marker in line for line in lines[:lost]) == 1, kind
             assert sum(marker in line for line in lines[auth:blocked_at]) == 1, kind
-    if multi:
-        verify_multi_recovery(lines[:lost])
-        verify_multi_recovery(lines[blocked_at:stopped])
-    elif with_trade:
-        marker = (
-            f"CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18, "
-            f"order={instrument}:20261201:42, trade={instrument}:20261201:73, fill_price=3179"
-        )
-        assert any(marker in line for line in lines[:lost])
-        assert any(marker in line for line in lines[blocked_at:stopped])
-    assert not any("Recovered positions or trades differ" in line for line in lines)
     print(f"{args.fault}: startup verified, reconnect stayed execution-unavailable, native handles released")
 
 
