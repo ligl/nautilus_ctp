@@ -1,6 +1,6 @@
 # nautilus-ctp 开发原则
 
-仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../README.md#project-structure)，早期设计见 [历史归档](validation/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/rust.md)
+仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../README.md#project-structure)，早期设计见 [历史归档](validation/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
 
 ## 领域模型与重构原则
 
@@ -29,7 +29,7 @@
 
 ## 时间、事件与正确性（已确认）
 
-禁止通过任意固定延迟解决事件顺序、状态同步或数据正确性。优先采用协议回调、请求关联、ACK、序列/批次边界、明确状态转换及领域证据。Timer 仅触发时间相关业务；Timeout 只能确定超时，不能产生成功事实；Rate limit/Backoff 仅控制请求或重试频率。允许有独立语义、实际证据及明确截止政策的 Bar 发布宽限，但时间经过不证明数据完整。不同语义的时间参数独立命名与校验，不因数值相同而共享常量。优先复用 Nautilus Clock、Timer、DST 与 TaskGroup，遵守宿主/worker 所有权边界，不机械要求所有定时任务移入 Core 或消除 sleep。实时与确定性回放使用同一业务转换规则；原生 SDK 特殊等待仅作为有证据、限定版本的兼容措施，不能冒充生命周期安全证明。详细执行契约见[编码设计规范 §9.1](ctp-refactoring-implementation.md#91-时间与事件驱动契约)。
+禁止通过任意固定延迟解决事件顺序、状态同步或数据正确性。优先采用协议回调、请求关联、ACK、序列/批次边界、明确状态转换及领域证据。Timer 仅触发时间相关业务；Timeout 只能确定超时，不能产生成功事实；Rate limit/Backoff 仅控制请求或重试频率。允许有独立语义、实际证据及明确截止政策的 Bar 发布宽限，但时间经过不证明数据完整。不同语义的时间参数独立命名与校验，不因数值相同而共享常量。优先复用 Nautilus Clock、Timer、DST 与 TaskGroup，遵守宿主/worker 所有权边界，不机械要求所有定时任务移入 Core 或消除 sleep。实时与确定性回放使用同一业务转换规则；原生 SDK 特殊等待仅作为有证据、限定版本的兼容措施，不能冒充生命周期安全证明。详细执行契约见[编码设计规范 §9.1](https://github.com/ligl/nautilus_ctp/blob/46c9e5c4a147585b48922dec8b357eb091de4722/docs/ctp-refactoring-implementation.md#91-时间与事件驱动契约)。
 
 ## 审查与本地验证
 

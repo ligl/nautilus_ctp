@@ -70,3 +70,7 @@ Retired the independent tts-node prototype, obsolete synthetic economic recovery
 ### S source organization
 
 Separated the large inline unit/fixture modules in data.rs, execution.rs and execution/intent_store.rs into their existing domain directories. Module identity, private visibility, test names and assertions are unchanged; four data include_str paths were adjusted for file location. Multiline raw fixture content is preserved. No production logic change. This distinguishes 1,635 lines of data implementation from about 6,930 lines of tests and isolates the identity fixture from the durable store. Legacy synthetic non-calendar tests still require individual semantic review; moving them is not proof of validity. Local regression pending.
+
+### S active design consolidation
+
+The active implementation specification was reduced from 2062 lines to a compact common-domain and production-data contract plus the retained final Trader §13. Earlier contradictory D/P/E/V implementation candidates and 37-item audit are preserved in the immutable pre-consolidation revision `46c9e5c4a147585b48922dec8b357eb091de4722`; links to old sections are historical links. The final Trader contract keeps its scope, upstream evidence, unresolved fee and priority boundaries, and R1–R5 verification gates. Clarified native identity scope versus local generation using the existing §13.12/13.13 ruling, and that R1 is gated by S. No implementation or dependency change.
