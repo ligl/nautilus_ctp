@@ -455,10 +455,18 @@ R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispa
 - Live/Replay/Backtest 使用同一个 Venue=CTP 与同一套 InstrumentId；真实交易所是合约属性，客户端/账户按 CTP 接入范围组织。账户 ID 的实际 account 部分仍按真实 broker/investor/environment 作用域唯一，不要求 Live 与模拟账户编号相同。
 - 普通期货 Symbol 优先保留原生品种大小写并规范为 product+YYMM；郑商所三位 YMM 依据可信 DeliveryYear/DeliveryMonth 等合约定义规范化（SR701 在2027/2037分别为 SR2701/SR3701），禁止从运行当前日期猜测历史年份。YYMM 只保证明确百年范围内的年份区分；若要求跨世纪历史，需升级身份编码。RawSymbol 保持 SDK 原文；Exchange 使用实际 ISO 10383 MIC，必要时 info 保留 CTP ExchangeID；MIC 与 SDK 枚举不是同一编码，须逐项核对。
 - 外部依据：BigQuant 中国期货代码说明 https://bigquant.com/data/datasources/cn_future_instruments 与 https://v6.bigquant.com/data/datasources/cn_future_adjust_factor 明确郑商所三位代码可能跨十年复用（SR409）；这不是全市场合约唯一性证明。ISO MIC 注册机构 https://www.iso20022.org/market-identifier-codes 为 MIC 核验入口；本轮未核实六市场完整映射。
-- 同一 canonical Symbol 必须唯一映射真实合约；完整合约全集、期权/组合、历史重名、原生回报缺 ExchangeID 等场景待核验。发现冲突应拒绝歧义，不静默合并；只有证实跨市场冲突后才决定统一的限定编码，不动态按当前碰撞添加后缀导致历史 ID 改变。反向报单以缓存原生 Instrument 定义及实际市场为依据，不依赖从 Symbol 逆猜 SDK 字符串。
+- 同一 canonical Symbol 必须唯一映射真实合约；完整合约全集、期权/组合、历史重名、原生回报缺 ExchangeID 等场景待核验。发现冲突应拒绝歧义，不静默合并；按下述用户正式裁定始终附加交易所 MIC，不动态按当前碰撞添加后缀导致历史 ID 改变。反向报单以缓存原生 Instrument 定义及实际市场为依据，不依赖从 Symbol 逆猜 SDK 字符串。
 - Calendar 仍按真实 exchange/product 规则查询；CTP Venue 不替代交易所规则。DataClient/ExecutionClient/Provider/Replay 同源身份转换；BarType、订单/成交/持仓报告、费率作用域及历史目录均依赖完整 ID。旧市场后缀历史数据需要显式离线迁移或源导入时转换，保留原始数据与可追溯映射，不双发两套身份；已有测试证据按原身份版本保留。
 - 终审剩余门禁：实际合约全集及跨历史身份覆盖、六市场 MIC 核验、期权/组合编码边界、原生消费者和历史迁移验证。当前为设计推荐而非正式身份变更，§13.4 尚未覆盖；不修改业务代码，不新增运行验收。若用户批准统一 CTP Venue 的领域选择，后续应一次性修订跨文档旧身份契约，而不是长期保留冲突规范。
 
 #### 用户正式裁定：统一 CTP Venue（2026-12-11）
 
 用户确认前述统一身份设计，现作为正式领域契约，覆盖 §13.4 及历史研究中的真实交易所 Venue、多 venue 路由及共享资金候选。Live、Replay、Backtest 一律采用 Venue=CTP；真实交易所为 Instrument 属性；单一原生模拟 CTP Venue 对应统一模拟资金账户；不增加多 Venue 兼容模式。历史源码、旧 ID 数据和测试证据保持原貌，不视为新契约的运行验收。Symbol 的 YYMM 方案、跨市场/跨历史唯一性、六所 MIC、期权与组合支持边界、历史数据迁移仍为待验证细节，用户确认身份原则不等于确认这些细节。后续统一重构 Provider/Data/Execution/Calendar 集成、报告及 Replay/Backtest 消费，不修改 Nautilus Core。账户经济、结算和风险校验尚未解决的限制不因 Venue 统一而消失。此次仅文档裁定，无代码修改及运行验证。
+
+#### 用户正式裁定：InstrumentId 市场限定编码（2026-12-11）
+
+InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固定为 `<NormalizedContract>-<ExchangeMIC>`；所有合约均携带实际市场 MIC，使用连字符而非内部点，不依赖是否发生重名。Venue=CTP，Exchange 为同一真实 MIC，RawSymbol 保留 SDK 原文。 示例 SR2701-XZCE.CTP，raw_symbol=SR701（2027年1月白糖示例）。本裁定覆盖此前仅在发现重名后才决定市场限定编码的候选，以及不含市场限定的 ID 示例。
+
+锁定源码 [InstrumentId::from_str](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/identifiers/instrument_id.rs#L148-L204) 按最后一个点解析；[Symbol](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/identifiers/symbol.rs#L95-L129) 内部点触发 composite/root/topic 语义， [Switchboard](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/msgbus/switchboard.rs#L629-L678) 的部分 order book 订阅使用 symbol.topic()，同 root 会产生相同通配模式。因此选择连字符，避免主动引入该语义；不是对所有消费者已运行通过的声明。
+
+验收：ID parse/display roundtrip、symbol 非 composite 且 topic 精确、不同 MIC 同名合约不合并、SDK 原生身份反向转换、CZCE 十年周期区分、BarType/行情订阅/订单与报告/历史数据一致性、单 CTP venue 回测资金共享。MIC 全表、NormalizedContract 年份规范化细节、期权/组合、历史迁移仍待验证；不从 ID 字符串猜测原生报单参数。仅同步文档，不修改业务代码，不新增运行验证。
