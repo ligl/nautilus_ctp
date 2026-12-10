@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，使用 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider 及事件接口，实现符合国内期货市场业务规则的行情接入、历史回放与交易执行能力。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态：** Data 模块已完成上一依赖基线下的开发验收；Execution 模块仍在开发，目前仅支持只读账户与有限对账。尚未开放真实报单、撤单或改单，不适用于生产交易。最新依赖升级后的完整回归尚待完成。
+> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线下的全工程回归仍需完成。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前为 S 阶段全工程收敛，不是 R1 功能实施。Execution 仅具有限只读能力，生产交易关闭。
 
 ## Features
 
@@ -36,13 +36,14 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 | Trader 登录、身份认证、CNY 资金账户绑定 | 已实现 |
 | 资金账户初始化、原生经济事实映射 | 已实现 |
 | 保证金率、手续费率及柜台交易参数查询 | 已实现，可选 |
-| 委托、成交、持仓查询及启动对账 | 限定范围内已实现 |
-| Trader 断线重连与只读状态恢复 | 限定范围内已实现 |
-| 完整今昨仓、冻结与风险门禁 | 开发中 |
+| 原生委托、成交、持仓及持仓明细查询 | 保留原生事实采集 |
+| 启动报告 | 仅无成交、无持仓及有限未成交开仓委托 |
+| Trader 断线重连 | 原生传输可重连；执行和账户恢复保持不可用 |
+| 今昨仓、实时可平量与自动平仓 | 待标准执行路径及领域实现 |
 | 报单、撤单、改单、在线成交处理 | 尚未开放 |
 | 完整交易恢复及生产验收 | 尚未完成 |
 
-现有对账对账户覆盖、原生订单和成交身份、费用与历史完整性有严格要求。支持符合契约的空账户、部分订单状态及有真实成交证据的持仓恢复；无法核对时拒绝恢复，而非合成成交或猜测手续费。
+当前不支持有仓、成交历史、保留订单身份的恢复，不生成虚假空仓报告，也不推测逐笔手续费。原生身份文件仍保留；旧历史或费率导入兼容接口仅拒绝调用，不构成可用能力。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
@@ -86,7 +87,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 当前 Manifest 固定 NautilusTrader [0.70.0 / 663695d](https://github.com/nautechsystems/nautilus_trader/commit/663695d39621a249858e2e05c64b1e2035d5b803) 与 ctp2rs [0.1.11 / f5d1e32](https://github.com/pseudocodes/ctp2rs/commit/f5d1e3244bb1e8831742e0efbe7a707780e39261)。主工程及独立验证工程使用一致 revision。
 
-本次依赖升级尚需重新解析锁文件；详见[升级记录](docs/validation/design/dependency-upgrade-20261208.md)。完成锁文件更新后：
+主工程当前锁文件已通过本地双 ABI `--locked` 编译与测试；独立验证工程与全工程回归另行核验。历史[升级记录](docs/validation/design/dependency-upgrade-20261208.md)仅说明升级过程。
 
 ```bash
 # Original CTP
@@ -131,7 +132,7 @@ let builder = builder.add_data_client_with_routing(
 
 - `CtpFrontConfig`：SDK 库路径、前置地址、SDK production mode。
 - `CtpDataClientConfig`：合约列表、行情凭据、可选合约查询配置、连接超时、数据源模式、交易日历。
-- `CtpExecutionClientConfig`：Trader 配置、显式交易所路由、Nautilus AccountId、原生 investor / funds account 身份及可选费率和已核验历史证据。
+- `CtpExecutionClientConfig`：Trader 配置、显式交易所路由、Nautilus AccountId、原生 investor / funds account 身份及可选原生费率查询范围。旧历史/费用导入配置不可用于启动恢复。
 
 MD 可配置同一逻辑行情服务的有序前置列表，运行中按故障证据切换，保留有效订阅意图；Trader 当前只支持单前置。Native 连接状态不等于行情新鲜度，也不等于可交易状态。
 
@@ -164,7 +165,7 @@ docs/                  # Domain contracts, design and evidence
 
 ## Testing
 
-锁文件与当前 Manifest 一致后执行：
+基础回归：
 
 ```bash
 bash test.sh
@@ -184,7 +185,7 @@ bash test.sh --no-default-features
 | `tts-node` | LiveNode 集成、订单及恢复研究 |
 | `persistence-probe` | 数据持久化与恢复机制研究 |
 
-详细命令及验收条件见对应模块文档。带真实模拟报撤单的独立实验必须明确授权执行，不能作为默认回归的一部分。
+当前回归入口为 `validation-probes/run-data-validation.sh`、`run-md-recovery-validation.sh`、`run-execution-account-validation.sh`；历史语义实验不自动构成当前验收。各命令的 EXIT_0 不等同于生产可用声明，DEFERRED 不计为通过。带真实模拟报撤单的独立实验必须明确授权执行，不能作为默认回归的一部分。
 
 ## Documentation
 
@@ -196,7 +197,8 @@ bash test.sh --no-default-features
 | [交易日历](docs/trading-calendar-module.md) | Calendar 模块设计 |
 | [Bar 聚合](docs/ctp-bar-aggregation.md) | K 线聚合语义 |
 | [Data 验收](docs/validation/design/ctp-data-acceptance.md) | 行情能力、回归与证据边界 |
-| [Execution 验收](docs/validation/design/ctp-execution-acceptance.md) | 执行模块工作包及当前验收状态 |
+| [Trader 最终设计](docs/ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛) | R0 目标契约，S 完成后才进入 R1 |
+| [当前清理与验收记录](docs/validation/design/ctp-trader-r1-checkpoint.md) | C 阶段结果及 S 门禁 |
 | [验证索引](docs/validation/index.md) | 历史实验与可复现证据 |
 | [测试环境](docs/test-environments.md) | SimNow / TTS / LocalCTP 的适用范围 |
 

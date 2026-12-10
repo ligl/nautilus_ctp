@@ -1,5 +1,7 @@
 # CTP Execution Module：开发基线与验收追踪
 
+> **历史证据，非现行验收规范（2026-12-10）**：本文记录 C 阶段前旧执行架构的开发过程。已移除的恢复、库存与应用证明机制及其测试不代表当前能力。当前进度及验收边界见 [C/S checkpoint](ctp-trader-r1-checkpoint.md)，未来实现遵循最终 §13。
+
 日期：2026-12-08。基线：main@44c5196974aa249b49024ef65d16d8c326b2bd3c；Data 生产基线 ef1becd。Nautilus 锁定 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
 
 状态：DESIGN_AND_DEVELOPMENT；真实报单门禁关闭。本文是工作包实施与证据索引，不是第二份编码设计。领域原则见 [ctp-domain-refactoring](../../ctp-domain-refactoring.md)，编码设计仍以 [ctp-refactoring-implementation §7–9](../../ctp-refactoring-implementation.md#7-账户与执行d13a统一资金账户路由及资金投影) 为准；本轮明确当前源码与历史设计之间的差异。Data 已进入维护，禁止为执行开发改变其已验收契约；共享 SDK/provider/calendar 如确有必要修改，须说明影响并独立回归 Data。不修改 Core、ctp2rs，不引入第二套通用 OMS/账户/Portfolio。

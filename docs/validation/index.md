@@ -1,5 +1,7 @@
 # 验证用例及证据索引
 
+> **历史实验索引（2026-12-10）**：此处记录各历史基线上的研究证据，不是当前生产能力矩阵。Trader C 阶段回归已通过，标准执行/对账仍暂缓；现行状态见 [C/S checkpoint](design/ctp-trader-r1-checkpoint.md)。历史实验需重新证明适用性后才能进入现行验收。
+
 方法调整：以[CTP与官方adapter差异](../ctp-official-adapter-differences.md)为主线。006/007保留为辅助接入证据，停止无差异依据的通用功能扩展；原运行记录不变。
 
 SHFE 清仓的接口裁定以 032/033 为依据。034–036 记录 `flatten_all` 的流程回归，接入兼容性进度依据 CTP 字段及 Nautilus 公开接口的最小对照。
