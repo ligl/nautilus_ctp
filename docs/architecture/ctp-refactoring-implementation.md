@@ -94,9 +94,9 @@ Core 独占 Order/Position/Account/StrategyId/PositionId 生命周期、资金�
 
 ### 13.4 Account、OMS 与市场属性
 
-一个 provider AccountId（实际 broker/investor/environment scope 明确，issuer=CTP）和一个执行客户端覆盖该账户支持的实际市场；InstrumentId.venue=CTP，真实交易所为合约属性。AccountType Margin、报告型账户为候选标准模式（历史 funds-fees probe 已验证 calculate_account_state=false）。默认 Hedging，尊重 Core strategy OMS override；真实双向敞口与策略逻辑 OMS 不是同一概念。Netting 不能以反向 Open 产生真实双向仓再让 Core 净额抵消；只支持语义匹配的明确操作，不自动反手。多个逻辑 Position 可共享账户原生方向库存，禁止凭柜台方向或今昨桶捏造逻辑 ID/策略归属。
+一个 provider AccountId（实际 broker/investor/environment scope 明确，issuer=CTP）和一个执行客户端覆盖该账户支持的实际市场；InstrumentId.venue=CTP，真实交易所为合约属性。AccountType Margin、报告型账户为正式标准模式（用户于2026-12-11确认；历史 funds-fees probe 已验证 calculate_account_state=false）。默认 Hedging，尊重 Core strategy OMS override；真实双向敞口与策略逻辑 OMS 不是同一概念。Netting 不能以反向 Open 产生真实双向仓再让 Core 净额抵消；只支持语义匹配的明确操作，不自动反手。多个逻辑 Position 可共享账户原生方向库存，禁止凭柜台方向或今昨桶捏造逻辑 ID/策略归属。
 
-资金使用标准 AccountState（Balance/Available/PositionProfit、保证金与费用等原始事实保留在 info，缺失为未知），不建立 AccountLedger。已有 SimNow 043 有仓样本证明在 Balance 含 PositionProfit 且 Core 标记价复现柜台浮亏时：total=Balance-PositionProfit，free=Available，locked=total-free 与 Portfolio 权益及风险可用资金相符；直接把 Balance 当 cash total 会重复计算浮盈。采用此公式仅限已验证口径，不能在未知账户模式或负可用/余额不变量不满足时强制截断；失败明确报告。标准 MarginAccount 可保留 per-instrument 与 per-currency margins，但 CTP CurrMargin/FrozenMargin 不自动等价 maintenance/initial；原始字段、费率、精度及账户级/合约级保证金范围先核实。旧 account.rs projection 可复用为受限候选，正式资金能力门禁需真实非零浮盈/浮亏、开平、撤单、跨日及多市场消费测试。
+资金使用标准 AccountState，采用用户于2026-12-11正式确认的 Reported MarginAccount 契约：calculate_account_state=false、is_reported=true；Free=CTP Available，Locked=真实资金占用，Total=Free+Locked；账户级 MarginBalance(None) initial=FrozenMargin、maintenance=CurrMargin；必要柜台原始经济事实保留在 info，缺失为未知。普通期货 Locked 的 CurrMargin+FrozenMargin+FrozenCommission+FrozenCash 候选公式须核实实际柜台字段互斥及完整性，不能伪造缺失项。使用精确余额不变量及非负 Locked 校验，保留真实负 Free，不以 clamp 或虚假占用适配 Portfolio Equity。原生 Portfolio Equity 与柜台权益的已知口径差异明确保留；柜台权益从权威报告读取。历史 SimNow 043 的 Balance-PositionProfit 有限样本仅为历史证据，不再作为正式余额映射。柜台负责资金、保证金、手续费及日结；不实现独立账本、账户管理器或 Live 结算引擎，不修改 Nautilus Core。具体样本和运行验收见 §13.20。
 
 统一 CTP Venue 下 Portfolio::equity(CTP, account_id) 覆盖该账户的 CTP 合约；账户级 build_snapshot 同样可用。仍需验证报告余额与原生未实现盈亏的口径，不能以身份统一推定权益计算正确；详见 §13.20。账户查询、资金更新经标准 query_account/AccountState；根据实际回报及时更新，不阻塞每笔交易等待全账户查询。费率按真实 scope/version 查询和解释，不推断手续费权威性。
 
@@ -272,7 +272,7 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 
 | 域 | 不变量与失败语义 |
 | --- | --- |
-| Account/route | CTP 是接入边界，真实资金账户唯一。登录凭证、投资者、资金账户和 client ID 通过原生证据绑定；实际交易所仅市场规则/合约属性与原生报单路由，不作为 Nautilus venue 或资金边界。查询全账户风险，未知市场不得静默排除。报告型 MarginAccount 不本地重复扣费；Balance 减 PositionProfit 只在已验证估值口径成立，CurrMargin/FrozenMargin 不冒充 maintenance/initial；资金缺口限制相关命令。 |
+| Account/route | CTP 是统一 Venue 和接入边界，真实资金账户唯一。登录凭证、投资者、资金账户及 client ID 由原生证据绑定；真实交易所为市场规则/合约属性与原生报单路由。查询全账户风险，未知市场不得静默排除。正式 Reported MarginAccount 资金契约见 §13.4：Free=Available、Locked=真实占用、Total=Free+Locked，账户级 initial=FrozenMargin、maintenance=CurrMargin；不重复扣费、不伪造资金，保留柜台权益与原生 Portfolio Equity 口径差异。资金缺口限制相关命令。 |
 | Lifecycle | Transport valid ≠ 可执行 ≠ 账户最新 ≠ Core 收敛 ≠ 经济费用完整。正常私有回报不永久失效 session；查询结束和入队不证明 Core 已消费。各命令按所需证据准入，撤单不要求新开仓费用/资金完整；无原生目标不能发送。恢复权限必须由当前代、权威覆盖、标准 Core 消费及命令约束共同支持。禁止把 fixture profile 当生产绕过。 |
 | Order identity | ClientOrderId 是 Core 逻辑身份；本地原生键含真实 trading day/front/session/ref；交易所键采用原生 exchange/system ID 及实际唯一作用域（当前编码 instrument:day:system）；账户隔离在 client scope 内。不能用进程 generation 或经济属性替代原生身份。已确认 Core 双向索引与柜台一致才关联，未确认订单未知则保留，不能误认 external。 |
 | Command | 未接管且确定未发送可同步 Err；接管后通过真实标准事件处理确定未发送/明确拒绝/未知。Submitted 不是 Accepted，SDK 0 不是交易所受理；撤单请求成功不是 Canceled。重复命令不能否定原单；同一撤单失败按 causation_id 关联。未知发送不盲重试，不承诺 exactly-once。 |
@@ -568,3 +568,7 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 推荐正式采用 Margin/Reported（calculate_account_state=false，AccountState.is_reported=true），F=Available，L=实际资金占用（普通期货候选 CurrMargin+FrozenMargin+FrozenCommission+FrozenCash，须确认互斥完整性），T=F+L，账户级 MarginBalance(None) initial=FrozenMargin、maintenance=CurrMargin，保留必要柜台原始经济字段于 AccountState.info；不得重复报告同一保证金或使用 derived clamp 隐藏真实负 Free。原生 Portfolio equity 与柜台 Balance 的普遍一致性限制见前述反例；不为追求该值而伪造资金占用。此映射优先级及具体字段公式仍待用户确认，不覆盖 §13.4 的历史有限样本验收或冒充已批准最终映射。用户批准后应统一修订 §13.4/13.15 等正式条款，旧证据保持原貌。
 
 报告生命周期复用既有标准 query_account、Native 请求/回调、AccountState 和 ExecutionEventEmitter/Portfolio 入口；启动和重连先获得当前代完整权威账户报告，账户/币种/业务范围/TradingDay/终止回报核验后发布；真实回报触发按现有查询流控及时刷新，合并重复刷新需求，不每笔阻塞查询，不为尚未取得的柜台报告虚构增量。查询返回时间不是柜台原子切面，过期代次/明显较旧报告不覆盖新事实。正常盘间断线不是自然日结算事件。账户报告时效与订单/成交事实分别判断，真实成交不因资金查询失败丢弃；不得以陈旧报告宣称账户资金最新。RiskEngine 使用 reported Free 与原生预留、仍计算新单初始保证金；柜台最终决定受理，原生预留在 open/closed 时释放，报告滞后导致的资金检查缺口须实证并作为新开仓准入边界，不能默认重新建影子资金账本。撤单及真实减仓不因缺少新开仓资金信息一律阻断，仍满足原生身份和数量等必要条件。后续 R1 验收集中核对正/负浮盈、资金不足、冻结/撤销、成交、跨 TradingDay 重连、迟到报告、账户级保证金及风险消费；不继续研究模拟算法。本轮无业务代码修改、无运行测试。
+
+#### 用户正式裁定：Live Account 领域契约结束（2026-12-11）
+
+用户确认上一节账户资金映射原则：优先忠实表达真实资金使用状态，Free=Available、Locked=实际资金占用、Total=Free+Locked；账户级 MarginBalance initial=FrozenMargin、maintenance=CurrMargin，柜台权益及必要原始事实保留在 AccountState.info。已将 §13.4、§13.15 Account/route 正式条款同步，覆盖此前 Balance-PositionProfit 优先映射及保证金映射候选；历史样本与研究记录不改。具体 Locked 字段组成、异常账户范围、负可用资金、报告时效及风险消费属于实施验收，不再重开账户领域设计。原生 Portfolio Equity 的已知限制明确接受为兼容性边界，不宣称全部经济指标已经通过实盘验收。Backtest 具体模拟继续延期至专题，回归 R1–R5 Execution 重构主线。不修改 Core、业务代码或历史测试结果，本次仅文档裁定。
