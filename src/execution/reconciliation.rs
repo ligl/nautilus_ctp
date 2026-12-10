@@ -10,6 +10,7 @@ use nautilus_core::{
     datetime::{get_timezone, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
+use nautilus_live::execution::context::OrderContext;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     identifiers::{
@@ -50,7 +51,8 @@ pub(super) fn build_mass_status(
         ensure!(row.traded == 0 && row.offset == Some(Offset::Open),
             "CTP filled or close order requires standard reconciliation");
         let instrument = contract(cache, instrument_id(&row.instrument, &row.exchange)?)?;
-        let report = order_report(row, account, observed, instrument)?;
+        let mut report = order_report(row, account, observed, instrument)?;
+        correlate_cached_order(cache, client_id, &mut report)?;
         ensure!(report.order_status == OrderStatus::Accepted,
             "CTP non-working order requires standard reconciliation");
         if row.local.is_complete() {
@@ -66,6 +68,45 @@ pub(super) fn build_mass_status(
     let mut mass = ExecutionMassStatus::new(client_id, account, venue, observed, None);
     mass.add_order_reports(reports);
     Ok(mass)
+}
+
+/// Restore an already established order association from the standard Core
+/// cache. Never derive ownership from price, quantity or a native OrderRef.
+fn correlate_cached_order(
+    cache: &Cache,
+    client: ClientId,
+    report: &mut OrderStatusReport,
+) -> Result<()> {
+    let Some(&id) = cache.client_order_id(&report.venue_order_id) else {
+        // No established association. Core reconciliation owns external
+        // order discovery; startup coverage checks still reject unbound
+        // active local orders rather than silently claiming them as external.
+        return Ok(());
+    };
+    let order = cache.order(&id).context("Missing CTP order for Core venue index")?;
+    let context = OrderContext::from(&*order);
+    ensure!(
+        context.identity.client_order_id == id
+            && order.venue_order_id() == Some(report.venue_order_id)
+            && cache.venue_order_id(&id) == Some(&report.venue_order_id)
+            && order.account_id() == Some(report.account_id)
+            && context.identity.instrument_id == report.instrument_id
+            && cache.client_id(&id).is_none_or(|owner| *owner == client),
+        "CTP report conflicts with Core order identity or route"
+    );
+    // These are consistency checks on an established identity, not matching
+    // criteria. Restrict this bootstrap to its existing unfilled order subset.
+    ensure!(
+        report.order_side == Some(context.identity.order_side)
+            && report.order_type == context.identity.order_type
+            && report.time_in_force == context.time_in_force
+            && report.quantity == context.quantity
+            && report.price == context.price
+            && report.reduce_only == context.is_reduce_only,
+        "CTP report conflicts with Core order terms"
+    );
+    report.client_order_id = Some(id);
+    Ok(())
 }
 
 /// Unassigned active orders cannot be silently excluded by an account index.
@@ -352,6 +393,66 @@ mod tests {
         assert!(ensure_cache_covered(&cache, &empty).is_err());
     }
 
+
+    #[test]
+    fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            events::{OrderAccepted, OrderEventAny, OrderSubmitted},
+            identifiers::{ClientOrderId, StrategyId, TraderId},
+            orders::{LimitOrder, OrderAny},
+        };
+
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let instrument: InstrumentId = "rb2701.SHFE".parse().unwrap();
+        let id = ClientOrderId::from("CORE-1");
+        let venue = order_id(instrument, "20261210", "123").unwrap();
+        let price = Price::from("3100");
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, instrument, id, OrderSide::Buy,
+            Quantity::from(1), price, TimeInForce::Day,
+            None, false, false, false, None, None, None, None, None,
+            None, None, None, None, None, None, UUID4::new(), 0.into(),
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, instrument, id, account, UUID4::new(), 0.into(), 0.into(),
+        ))).unwrap();
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, instrument, id, venue,
+            account, UUID4::new(), 0.into(), 0.into(), false,
+        ))).unwrap();
+        let mut cache = Cache::default();
+        cache.add_order(order, None, Some(client), false).unwrap();
+        cache.build_index();
+
+        let report = || OrderStatusReport::new(
+            account, instrument, None, venue, Some(OrderSide::Buy),
+            OrderType::Limit, TimeInForce::Day, OrderStatus::Accepted,
+            Quantity::from(1), Quantity::from(0), 0.into(), 0.into(), 0.into(), None,
+        ).with_price(price);
+
+        let mut known = report();
+        correlate_cached_order(&cache, client, &mut known).unwrap();
+        assert_eq!(known.client_order_id, Some(id));
+
+        let mut external = report();
+        external.venue_order_id = order_id(instrument, "20261210", "124").unwrap();
+        correlate_cached_order(&cache, client, &mut external).unwrap();
+        assert_eq!(external.client_order_id, None);
+
+        let mut foreign = report();
+        foreign.account_id = AccountId::from("CTP-OTHER");
+        assert!(correlate_cached_order(&cache, client, &mut foreign).is_err());
+        assert!(correlate_cached_order(&cache, ClientId::from("OTHER"), &mut report()).is_err());
+
+        let mut mismatch = report();
+        mismatch.quantity = Quantity::from(2);
+        assert!(correlate_cached_order(&cache, client, &mut mismatch).is_err());
+        assert_eq!(mismatch.client_order_id, None);
+    }
 
     #[test]
     fn stale_native_coverage_is_rejected() {
