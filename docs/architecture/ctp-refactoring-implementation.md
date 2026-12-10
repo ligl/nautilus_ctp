@@ -332,3 +332,40 @@ R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非�
 - 关键开放验证：无原生逻辑 PositionId 的 gross startup、无独立 IntentStore 的跨进程未知提交关联、日结与原始成本的经济口径。失败必须明示能力限制，不修改 Core、不补建平行 OMS/ledger/恢复引擎、不硬编码服务窗口。
 
 R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispatch，实际查询六项费率并对同日实际 fill 使用 RateTerms::estimate；fixture 明确保证费率适用性，不将普通柜台观测 effective_time_verified=false 自动升级为生产依据。保留独立已知费 oracle；未知费用交付 None 并记录来源、限制新 Open。修正锁定 Core Order::tags 接口比较。新增同一真实 LiveNode fixture 的按额+按手计算及未知费部分成交验证候选。未运行 Rust/SDK 回归；生产发送仍关闭。R1 还需完成账户/命令/恢复及所有验收，当前不是 R1 exit。
+
+### 13.20 账户经济与交易日适配：设计审查（2026-12-11）
+
+本节是 §13.4 账户经济部分的后续裁定及未决问题记录；其他 OMS、订单、恢复契约不因本节改变。遵循[最高设计原则](../development/ctp-adapter-development.md)：Nautilus 是第一服务对象，CTP SDK 是事实来源及约束。现有实现可以重构，不构成设计约束。以下区分已确认领域原则、已核对源码事实及尚未冻结的候选方案。
+
+**已确认领域原则**
+
+- 保留原生 AccountState、MarginAccount、Position、Portfolio、RiskEngine、Cache 与标准事件路径；不建立第二套账户账本，不修改 Core。CTP 规则首先作为原生状态的生成规则研究，不按 SDK 概念逐一创建对象。
+- 逐日盯市在相同估值价格且无新增费用等经济事件时只改变资金结存、盯市成本及资金使用权，不产生新增经济收益，不改变持仓数量、方向、原始成交或逻辑 Position 生命周期。不通过虚构成交、Funding Payment、PositionAdjusted 或现金注入模拟浮盈结转。
+- Total 为负可表示余额口径的债务；是否实际资不抵债还须判断 Equity。Free 为负表示资金缺口，不等同穿仓或负购买力。Locked 表示资金占用/限制，不应为负；Margin 要求亦非负。不得用负 Locked 表达浮盈、信用或额外购买力。普通期货账户目标不变量：Total = Free + Locked，Locked >= 0，故 Free <= Total。底层构造允许负数不代表领域合理；不能截断负 Free 后宣称保留真实资金缺口。
+- Live 优先接收并转换柜台权威结果；不重新模拟柜台日终结算。柜台休市不可连接时无需人为生成结算事实，重新连接取得新交易日权威状态。Backtest 优先复用原生计算、撮合、订单及持仓，只补充影响经济和交易行为的必要规则；账户计算模式尚未确定。
+- UnixNanos 记录真实事件时间；TradingDay 用于日/周/月/年业务统计，周五夜盘可归属下一交易周；持仓时长与连续权益回撤使用真实时间。日收益与生命周期交易收益是不同统计对象。
+
+**锁定 Nautilus revision 663695d39621a249858e2e05c64b1e2035d5b803 的源码事实**
+
+- [AccountBalance](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/types/balance.rs#L46-L170)：new_checked 校验币种及余额恒等式，便捷构造器对非负 Total 截断 Free/Locked。不得以构造器的宽松性绕过领域语义。
+- [Portfolio equity](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L896-L952)：reported margin equity 为 total 加原生未实现盈亏；同账户跨 venue 不可直接相加 equity，避免重复现金。优先核对账户级快照。
+- [估值价格](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L3298-L3355)：默认 MarkPrice 优先，随后多仓 Bid/空仓 Ask、Last、Bar Close（受配置/数据有效性影响）。[MatchingEngine](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/matching_engine/mod.rs#L2015-L2026) 的 MarkPrice 还触发相应条件单，不能只为权益相等而伪造估值事件。
+- [RiskEngine](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/risk/src/engine/mod.rs#L2133-L2174) 使用 Free 扣除尚未反映的资金预留；保证金校验调用原生 MarginModel。未发现独立通用 Buying Power 接口。
+- [MarginAccount](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/accounts/margin.rs#L808-L820) 接收完整 AccountState 时分别更新余额与保证金，不触发逐项 margin 重算；支持账户级 margin（instrument_id=None）。Calculated Account 的 Initial/Maintenance 分别用于订单/持仓保证金；官方 Binance/Bybit reported margin 保留交易场所报告口径，不能将计算模式分工机械套用于所有报告模式。
+- [Backtest liquidation](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/backtest/src/exchange.rs#L1972-L2076) 消费 maintenance margin，frozen_account 会禁用该路径；SimulationModule 的现金调整不改变原生开仓成本，PositionAdjusted 不提供不改变数量的成本重置。frozen_account 不是已确认的 CTP 回测方案。
+- 官方开发指南要求账户 bootstrap 和 reconciliation 先于开放命令；标准 AccountState.info 可保存扩展经济事实，但不能假设 RiskEngine 自动消费这些字段。
+
+**已排除的通用映射及反例**
+
+若 E 为柜台动态权益、U 为原生生命周期未实现盈亏、A 为柜台可用资金，则 T=E-U、F=A、L=T-F 仅是同时满足原生权益及可用资金的代数条件，并非普遍可行的领域映射。例：E=120000、U=20000、A=110000，产生 T=100000、F=110000、L=-10000，违反 Locked 的经济语义。禁止将该公式作为通用正式契约，禁止用负 Locked 或虚增 Total 掩盖矛盾。§13.4 的历史有限样本证明仅限其原条件；Balance-PositionProfit 在跨交易日的盯市成本与原生生命周期成本不一致时可能重复计入已结转收益。原始柜台字段保留，不把未验证的估值口径标为正确。
+
+**未决设计与验收门禁**
+
+1. 确定原生 Total 的会计确认边界，研究已结转或可使用但尚未结束持仓生命周期的收益；同一估值截面才能比较 E 与 U，禁止用迟到行情差额污染 Total。
+2. 查明 CTP 实际估值价格与账户/持仓明细字段（ByDate/ByTrade）口径；LastPrice 是否适合原生 MarkPrice 尚待验证，并检查触发单等其他消费者。
+3. FrozenMargin/CurrMargin 对应 Initial/Maintenance 仅是有源码用途依据的候选，需核对报告语义及原生强平、汇总和账户占用；不重复计量保证金，不把冻结手续费当保证金。
+4. 账户查询与成交、委托冻结、撤单、行情、跨日、重连的时间覆盖及资金预留协调；不得用任意等待或重复账本代替证据。
+5. Backtest 优先验证 calculated 模式可否最小适配，再审查 reported/frozen 路径及其他原生行为；跨交易日收益输入可复用原生 Statistic，需验证年化参数及 UTC 自然日聚合边界。
+6. 反例覆盖普通开平、浮盈超过保证金、负可用、跨日结算、部分平仓、多策略/多 venue、订单资金预留、重连、估值错位、回测重复运行；同条件对比动态权益、可用资金、保证金、订单及统计。当前只有源码审查与代数推导，无新增 SimNow 或本地运行验证，未授权据此开放生产交易。
+
+每次讨论形成明确领域结论后同步本节；候选、排除、已确认和运行证据分别记录。设计冻结前不以现有实现限制推导，不提前编码。
