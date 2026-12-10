@@ -35,7 +35,7 @@ pub(super) fn build_mass_status(
 ) -> Result<ExecutionMassStatus> {
     ensure!(venue == Venue::from("CTP") && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
-    coverage.ensure_admission()?;
+    coverage.ensure_current()?;
     ensure_single_trading_day(&coverage)?;
     ensure_order_only(&coverage)?;
     // Temporary capability boundary, not a second reconciliation engine.
@@ -124,7 +124,7 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
 }
 
 pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
-    coverage.ensure_admission()?;
+    coverage.ensure_current()?;
     ensure!(coverage.position_details.iter().all(|row| row.remaining == 0 && row.closed >= 0), "CTP empty recovery contains active or invalid position details");
     let positions = coverage
         .positions

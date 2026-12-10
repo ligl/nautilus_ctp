@@ -7,3 +7,7 @@ Removed application proof, old full intent store, virtual positions/recovery, ec
 No real order or cancellation send is enabled. Data, Calendar, Provider, dependencies and fee policy unchanged. Previous historical native validation scripts that depend on removed legacy tests or nonempty recovery do not certify this branch. Use dual ABI compilation and current unit tests first; legacy cases must be replaced by tests of the new standard public path, not counted as passing. Actual runtime and compilation remain unverified here.
 
 Next: remove native-only obsolete proof candidates while retaining request correlation/pacing, implement standard event delivery and controlled fixture-backed command path; restore standard reconnect/reports and nonempty-account capability only through the new verified contracts.
+
+## Native cleanup follow-up
+
+Removed the native `PrivateBatch` / grouped acknowledgement and retired-command registry, `CoverageCut` / `ObservationCut`, and their test-only preparation/send path. The bounded raw native callback retention, gap/overflow invalidation, private activity indication, native query pacing, request IDs, actual SDK request encoding, raw reply matching and reference allocation remain. No command sender is compiled into the adapter at this stage. Tests whose subject was the rejected proof/ACK design were removed, not marked passed; raw callback and protocol tests remain. The standard private-event consumer and new controlled native send fixture will be built in R1.

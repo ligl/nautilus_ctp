@@ -10,7 +10,7 @@ mod protocol;
 mod trader;
 
 pub(crate) use md::{MdEvent, MdRecoveryAction, MdSession};
-pub(crate) use native::{NativeFrontSlot, NativeReleaseError};
+pub(crate) use native::NativeFrontSlot;
 pub(crate) use trader::{
     AccountSnapshot, ExecutionCoverage, InstrumentDefinition, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
     OrderState, RateFacts, TraderHealth, TraderSession,

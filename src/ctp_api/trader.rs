@@ -43,13 +43,11 @@ use crate::{
     config::{CtpFrontConfig, CtpTraderConfig},
 };
 
-#[cfg(test)]
-use snapshot::ObservationCoverage;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
 pub(crate) use snapshot::{
-    ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
+    ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState,
     PositionDetailSnapshot, PositionSnapshot, TradeSnapshot,
 };
 
@@ -298,414 +296,35 @@ enum Event {
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),
 }
 
-impl Event {
-    fn clone_private(&self) -> Self {
-        match self {
-            Self::PrivateOrder(at, row) => Self::PrivateOrder(*at, Arc::clone(row)),
-            Self::PrivateTrade(at, row) => Self::PrivateTrade(*at, Arc::clone(row)),
-            Self::PrivateCommand(at, row) => Self::PrivateCommand(*at, Arc::clone(row)),
-            _ => unreachable!("Only private facts are retained"),
-        }
-    }
-
-    fn same_private(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::PrivateOrder(a, x), Self::PrivateOrder(b, y)) => a == b && Arc::ptr_eq(x,y),
-            (Self::PrivateTrade(a, x), Self::PrivateTrade(b, y)) => a == b && Arc::ptr_eq(x,y),
-            (Self::PrivateCommand(a, x), Self::PrivateCommand(b, y)) => a == b && Arc::ptr_eq(x,y),
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct TraderHealth {
-    // Separate from callback counts: an attempt can consume evidence before
-    // the first native callback (including when no callback ever arrives).
-    command_revision: Arc<AtomicU64>,
     private_revision: Arc<AtomicU64>,
-    resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
 
 impl TraderHealth {
-    /// The native session can remain valid after normal execution callbacks.
     pub(crate) fn is_transport_valid(&self) -> bool {
         self.session_valid.is_valid()
     }
 
-    /// Conservative freshness gate until private facts have an authoritative
-    /// consumer. This latch is not reset or treated as a transport failure.
+    /// Temporary read-only bootstrap guard. Private observations remain
+    /// unconsumed until the standard live execution path is implemented.
+    /// This is neither an economic proof nor a remote atomic snapshot.
     pub(crate) fn is_current(&self) -> bool {
-        self.is_transport_valid() && self.command_revision.load(Ordering::Acquire) == 0
-            && self.private_revision.load(Ordering::Acquire) == 0
-    }
-
-    /// Consume the conservative initial query evidence before an SDK attempt.
-    /// No reset or inference from the immediate return code. This is a local
-    /// witness, not proof that remote activity cannot race the actual call.
-    #[cfg(test)]
-    fn claim_initial_command(&self) -> Result<()> {
-        ensure!(self.is_current(), "CTP command evidence is no longer current");
-        ensure!(self.command_revision.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok(),
-            "CTP command evidence already consumed");
-        ensure!(self.is_transport_valid() && self.private_revision() == 0,
-            "CTP native evidence changed while claiming command");
-        Ok(())
-    }
-
-    #[cfg(test)]
-    fn record_followup_command(&self) -> Result<()> {
-        ensure!(self.is_transport_valid(), "CTP command session is invalid");
-        self.command_revision.try_update(Ordering::AcqRel, Ordering::Acquire,
-            |revision| revision.checked_add(1)).map_err(|_| anyhow::anyhow!("CTP command revision exhausted"))?;
-        Ok(())
-    }
-
-    fn private_revision(&self) -> u64 {
-        self.private_revision.load(Ordering::Acquire)
-    }
-
-    fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.session_valid, &other.session_valid)
-            && Arc::ptr_eq(&self.command_revision, &other.command_revision)
-            && Arc::ptr_eq(&self.private_revision, &other.private_revision)
-            && Arc::ptr_eq(&self.resolved_revision, &other.resolved_revision)
+        self.is_transport_valid() && self.private_revision.load(Ordering::Acquire) == 0
     }
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self {
-            command_revision: Arc::new(AtomicU64::new(0)),
             private_revision: Arc::new(AtomicU64::new(0)),
-            resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn invalidate_for_test(&self) {
-        self.session_valid.invalidate();
-    }
-
-    #[cfg(test)]
     pub(crate) fn mark_private_update_for_test(&self) {
         self.private_revision.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-/// Bounded snapshot of unresolved private callbacks from one native session.
-/// Payload ownership is shared; no Core state or SDK handle crosses threads.
-/// This is local ingress coverage only, never a proof of remote completeness.
-pub(crate) struct PrivateBatch {
-    health: TraderHealth,
-    resolved_revision: u64,
-    revision: u64,
-    events: Vec<Event>,
-    attempts: Vec<Arc<commands::CommandAttempt>>,
-}
-
-#[allow(dead_code)]
-impl PrivateBatch {
-    /// Appending a new observation invalidates completeness, not the
-    /// identity of an already retained observation or its application receipt.
-    pub(crate) fn ensure_retained(&self, health: &TraderHealth) -> Result<()> {
-        ensure!(self.health.same_generation(health)
-            && self.health.is_transport_valid()
-            && self.health.private_revision() >= self.revision
-            && self.health.resolved_revision.load(Ordering::Acquire) == self.resolved_revision,
-            "CTP private observation no longer belongs to the retained generation");
-        Ok(())
-    }
-
-    pub(crate) fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
-        self.ensure_retained(health)?;
-        ensure!(self.health.private_revision() == self.revision,
-            "CTP private observation snapshot is stale");
-        Ok(())
-    }
-
-    pub(crate) fn revision(&self) -> u64 { self.revision }
-
-    /// Partition one current snapshot into independent, complete order
-    /// groups. Unattributed trades/commands stay in the original buffer.
-    /// The grouping is a transient index, never a second order store.
-    pub(crate) fn order_groups(&self) -> Result<Vec<Self>> {
-        use std::collections::HashMap;
-        // Numeric OrderRef aliases must land in the same group and fail
-        // exact spelling validation, rather than become separate orders.
-        type LocalKey<'a> = (&'a str, i32, i32, u64);
-        type VenueKey<'a> = (CtpExchange, &'a str, &'a str, &'a str);
-        fn local_key<'a>(day: &'a str, local: &LocalOrderIdentity) -> Result<LocalKey<'a>> {
-            Ok((day, local.front_id, local.session_id,
-                local.order_ref.parse::<u64>().context("Invalid CTP private OrderRef")?))
-        }
-        let mut locals = HashMap::new();
-        let mut venues: HashMap<VenueKey<'_>, usize> = HashMap::new();
-        let mut group_indices: Vec<Vec<usize>> = Vec::new();
-        let mut assigned = vec![None; self.len()];
-        for index in 0..self.len() {
-            let Some((_, fact)) = self.order_at(index) else { continue };
-            let row = fact.order();
-            let key = local_key(row.trading_day.as_str(), &row.local)?;
-            let group = *locals.entry(key).or_insert_with(|| {
-                group_indices.push(Vec::new());
-                group_indices.len() - 1
-            });
-            assigned[index] = Some(group);
-            if !row.system_id.is_empty() {
-                let exchange = *row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP private exchange"))?;
-                let key = (exchange, row.instrument.as_str(), row.trading_day.as_str(), row.system_id.as_str());
-                if let Some(previous) = venues.insert(key, group) {
-                    ensure!(previous == group, "CTP venue identity attributed to multiple private orders");
-                }
-            }
-        }
-        // Detect conflicting trade facts across the WHOLE snapshot before
-        // processing a group, even if another trade has no order row yet.
-        let mut trades = HashMap::new();
-        let attempt_by_id: HashMap<_, _> = self.attempts.iter().map(|a| (a.id, a)).collect();
-        let mut group_attempts = vec![Vec::new(); group_indices.len()];
-        for attempt in &self.attempts {
-            let key = local_key(attempt.trading_day.as_str(), &attempt.local)?;
-            if let Some(&group) = locals.get(&key) {
-                group_attempts[group].push(Arc::clone(attempt));
-            }
-        }
-        for index in 0..self.len() {
-            if let Some((_, fact)) = self.trade_at(index) {
-                let row = fact.trade();
-                let exchange = *row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP private trade exchange"))?;
-                let trade_key = (exchange, row.instrument.as_str(), row.trading_day.as_str(), row.trade_id.as_str());
-                if let Some(previous) = trades.insert(trade_key, fact) {
-                    ensure!(previous == fact, "CTP private trade identity conflicts across groups");
-                }
-                assigned[index] = venues.get(&(exchange, row.instrument.as_str(),
-                    row.trading_day.as_str(), row.system_id.as_str())).copied();
-            } else if let Some(reply) = self.command_at(index) {
-                // Correlate both independent IDs before deciding ownership.
-                // Unknown replies remain retained, not accepted as evidence.
-                let payload = reply.payload_id().and_then(|id| attempt_by_id.get(&id).copied());
-                let api = reply.api_request_id.and_then(|id| attempt_by_id.get(&id).copied());
-                if let (Some(a), Some(b)) = (payload, api) {
-                    ensure!(a.id == b.id, "CTP reply identifies multiple original command attempts");
-                }
-                if let Some(attempt) = payload.or(api) {
-                    assigned[index] = locals.get(&local_key(attempt.trading_day.as_str(), &attempt.local)?).copied();
-                }
-            }
-        }
-        for (index, group) in assigned.into_iter().enumerate() {
-            if let Some(group) = group {
-                group_indices[group].push(index);
-            }
-        }
-        Ok(group_indices.into_iter().zip(group_attempts).map(|(indices, attempts)| Self {
-            health: self.health.clone(), resolved_revision: self.resolved_revision, revision: self.revision,
-            events: indices.into_iter().map(|index| self.events[index].clone_private()).collect(),
-            attempts,
-        }).collect())
-    }
-
-    /// Exact raw observation equality, not just economic equality.
-    fn same_events(&self, other: &Self) -> bool {
-        self.events.len() == other.events.len()
-            && self.events.iter().zip(&other.events).all(|(a,b)| a.same_private(b))
-            && self.attempts.len() == other.attempts.len()
-            && self.attempts.iter().all(|a| other.attempts.iter().any(|b| Arc::ptr_eq(a,b)))
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.events.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_order_test(health: TraderHealth, received: UnixNanos,
-        row: InvestorRow<OrderSnapshot>) -> Self {
-        health.mark_private_update_for_test();
-        Self { revision: health.private_revision(),
-            resolved_revision: health.resolved_revision.load(Ordering::Acquire), health,
-            events: vec![Event::PrivateOrder(received, Arc::new(row))], attempts: vec![] }
-    }
-
-    /// One order fact, possibly repeated with different receipt times.
-    /// Compare all retained projected fields, including scope and raw ID.
-    /// Distinct rows require joint resolution, never silent coalescence.
-    pub(crate) fn repeated_order(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
-        let (received, first) = self.order_at(0).context("CTP private batch does not start with an order")?;
-        ensure!((1..self.events.len()).all(|index| self.order_at(index)
-            .is_some_and(|(_, row)| row == first)),
-            "CTP private batch contains distinct or mixed facts requiring joint resolution");
-        Ok((received, first))
-    }
-
-    /// Resolve only a monotone sequence of one already exchange-identified
-    /// order. Receipt order is not an exchange sequence guarantee: regressions,
-    /// changing immutable fields, and conflicting terminal rows remain unresolved.
-    pub(crate) fn order_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
-        self.progression(false)
-    }
-
-    /// One attributed order and its trades, plus command observations
-    /// whose independent original-attempt proof is checked by
-    /// commands_resolved. Unrelated facts and ambiguous scope fail.
-    pub(crate) fn order_trade_progression(&self) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
-        if (0..self.len()).all(|index| self.trade_at(index).is_none() && self.command_at(index).is_none()) {
-            return self.order_progression();
-        }
-        let latest = self.progression(true)?;
-        let has_trades = (0..self.len()).any(|index| self.trade_at(index).is_some());
-        if !has_trades {
-            return Ok(latest);
-        }
-        let order = latest.1;
-        let row = order.order();
-        ensure!(!row.system_id.is_empty(), "CTP trade has no exchange-identified order");
-        for index in 0..self.len() {
-            if let Some((_, observation)) = self.trade_at(index) {
-                let trade = observation.trade();
-                ensure!(observation.broker_id == order.broker_id
-                    && observation.investor_id == order.investor_id
-                    && observation.invest_unit_id == order.invest_unit_id
-                    && trade.exchange == row.exchange && trade.instrument == row.instrument
-                    && trade.trading_day == row.trading_day && trade.system_id == row.system_id
-                    && !trade.order_ref.is_empty() && trade.order_ref == row.local.order_ref
-                    && trade.side == row.side && trade.offset == row.offset
-                    && trade.speculative && trade.quantity > 0,
-                    "CTP mixed trade identity or scope conflicts with order");
-            }
-        }
-        Ok(latest)
-    }
-
-    fn progression(&self, allow_trades: bool) -> Result<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
-        if let Ok(repeated) = self.repeated_order() {
-            return Ok(repeated);
-        }
-        let mut orders = (0..self.len()).filter_map(|index| self.order_at(index));
-        let mut latest = orders.next().context("CTP private batch has no order observation")?;
-        ensure!((0..self.len()).all(|index| self.order_at(index).is_some()
-            || (allow_trades && (self.trade_at(index).is_some() || self.command_at(index).is_some()))),
-            "CTP mixed private batch requires joint resolution");
-        for next in orders {
-            let previous = latest.1;
-            let current = next.1;
-            if previous == current {
-                continue;
-            }
-            let a = previous.order();
-            let b = current.order();
-            ensure!(previous.broker_id == current.broker_id
-                && previous.investor_id == current.investor_id
-                && previous.invest_unit_id == current.invest_unit_id
-                && previous.account_id == current.account_id
-                && previous.currency_id == current.currency_id
-                && previous.raw_system_id == current.raw_system_id
-                && !a.system_id.is_empty() && a.system_id == b.system_id
-                && a.local == b.local && a.exchange == b.exchange
-                && a.instrument == b.instrument && a.trading_day == b.trading_day
-                && a.side == b.side && a.offset == b.offset
-                && a.is_speculative_limit_day && b.is_speculative_limit_day
-                && a.quantity == b.quantity && a.price == b.price
-                && a.insert_date == b.insert_date && a.insert_time == b.insert_time
-                && a.order_submit_status == b'3' as i8
-                && (b.order_submit_status == b'3' as i8
-                    // SimNow has actually returned AllTraded with InsertSubmitted.
-                    // The economic consumer still requires all matched fills.
-                    || (b.order_submit_status == b'0' as i8
-                        && b.state == Some(OrderState::Filled)
-                        && b.exchange.as_ref().ok() == Some(&CtpExchange::Shfe))),
-                "CTP private progression has conflicting immutable order facts");
-            ensure!(a.traded <= b.traded
-                && match (a.state, b.state) {
-                    (Some(OrderState::Resting), Some(OrderState::Partial | OrderState::Filled | OrderState::Canceled)) => true,
-                    (Some(OrderState::Partial), Some(OrderState::Filled | OrderState::Canceled)) => true,
-                    (Some(OrderState::Partial), Some(OrderState::Partial)) => a.traded < b.traded,
-                    _ => false,
-                }, "CTP private order progression regresses or conflicts");
-            latest = next;
-        }
-        Ok(latest)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_orders_test(health: TraderHealth, rows: Vec<(UnixNanos, InvestorRow<OrderSnapshot>)>) -> Self {
-        let events = rows.into_iter().map(|(received, row)| {
-            health.mark_private_update_for_test();
-            Event::PrivateOrder(received, Arc::new(row))
-        }).collect();
-        Self { revision: health.private_revision(),
-            resolved_revision: health.resolved_revision.load(Ordering::Acquire), health, events, attempts: vec![] }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_order_trades_test(health: TraderHealth,
-        orders: Vec<(UnixNanos, InvestorRow<OrderSnapshot>)>,
-        trades: Vec<(UnixNanos, InvestorRow<TradeSnapshot>)>,
-    ) -> Self {
-        let mut batch = Self::for_orders_test(health.clone(), orders);
-        for (received, row) in trades {
-            health.mark_private_update_for_test();
-            batch.events.push(Event::PrivateTrade(received, Arc::new(row)));
-        }
-        batch.revision = health.private_revision();
-        batch
-    }
-
-    fn command_at(&self, index: usize) -> Option<&commands::CommandObservation> {
-        match self.events.get(index)? {
-            Event::PrivateCommand(_, row) => Some(row.as_ref()),
-            _ => None,
-        }
-    }
-
-    fn command_evidence(&self) -> Result<std::collections::HashMap<i32, commands::ReplyEvidence>> {
-        let mut replies = std::collections::HashMap::new();
-        for index in 0..self.len() {
-            let Some(reply) = self.command_at(index) else { continue };
-            let id = reply.payload_id().context("CTP command reply lacks original request identity")?;
-            let attempt = self.attempts.iter().find(|attempt| attempt.id == id)
-                .context("CTP command reply has no original session attempt")?;
-            let evidence = attempt.verify(reply)?;
-            if let Some(previous) = replies.insert(id, evidence) {
-                ensure!(previous == evidence, "CTP conflicting command reply evidence");
-            }
-        }
-        Ok(replies)
-    }
-
-    pub(crate) fn commands_resolved(&self, order: &InvestorRow<OrderSnapshot>) -> Result<bool> {
-        let replies = self.command_evidence()?;
-        let mut resolved = true;
-        // CTP success may have no ordinary response. Resolve a registered
-        // attempt against the authoritative order, never against SDK code.
-        // If an actual reply exists it must be accounted for as well.
-        for attempt in &self.attempts {
-            resolved &= attempt.resolved_by(order, replies.get(&attempt.id).copied())?;
-        }
-        Ok(resolved)
-    }
-
-    pub(crate) fn awaiting_order(&self) -> bool {
-        self.len() > 0 && (0..self.len()).all(|index| self.trade_at(index).is_some() || self.command_at(index).is_some())
-    }
-
-    pub(crate) fn trade_only(&self) -> bool {
-        self.len() > 0 && (0..self.len()).all(|index| self.trade_at(index).is_some())
-    }
-
-    pub(crate) fn trade_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<TradeSnapshot>)> {
-        match self.events.get(index)? {
-            Event::PrivateTrade(received, row) => Some((*received, row.as_ref())),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn order_at(&self, index: usize) -> Option<(UnixNanos, &InvestorRow<OrderSnapshot>)> {
-        match self.events.get(index)? {
-            Event::PrivateOrder(received, row) => Some((*received, row.as_ref())),
-            _ => None,
-        }
     }
 }
 
@@ -724,11 +343,7 @@ pub(crate) struct TraderSession {
     queries: QueryPacing,
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
-    command_revision: Arc<AtomicU64>,
-    #[cfg(test)]
-    fixture_order_refs: Option<order_ref::OrderRefAllocator>,
     private_revision: Arc<AtomicU64>,
-    resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
 
@@ -741,9 +356,7 @@ impl Drop for TraderSession {
 impl TraderSession {
     pub(crate) fn health(&self) -> TraderHealth {
         TraderHealth {
-            command_revision: Arc::clone(&self.command_revision),
             private_revision: Arc::clone(&self.private_revision),
-            resolved_revision: Arc::clone(&self.resolved_revision),
             session_valid: Arc::clone(&self.session_valid),
         }
     }
@@ -818,11 +431,7 @@ impl TraderSession {
             queries: QueryPacing::new(),
             login: None,
             account_binding: None,
-            command_revision: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            fixture_order_refs: None,
             private_revision,
-            resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid,
         })
     }
@@ -1050,45 +659,12 @@ impl TraderSession {
                 orders,
                 trades,
                 health: self.health(),
-                #[cfg(test)]
-                refreshed_cut: None,
-                #[cfg(test)]
-                observation_cut: None,
             })
         })
         .await
         .context("CTP execution queries timed out")??;
         guard.complete()?;
         Ok(coverage)
-    }
-
-    /// Controlled evidence refresh, not restoration of legacy account health.
-    /// Query failures retain the usual QueryGuard semantics; a changed cut
-    /// after successful queries is rejected without retiring transport.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) async fn refresh_fixture_coverage(&mut self, timeout: Duration) -> Result<ExecutionCoverage> {
-        let health = self.health();
-        let cut = self.events.quiescent_cut(&health)?;
-        let mut coverage = self.execution_coverage(timeout).await?;
-        ensure!(self.events.quiescent_cut(&health)? == cut, "CTP execution facts changed during coverage refresh");
-        coverage.refreshed_cut = Some(cut);
-        coverage.ensure_current()?;
-        Ok(coverage)
-    }
-
-    /// Read-only four-query observation while facts remain retained.
-    /// QueryGuard continues to retire transport on actual query failures;
-    /// a successfully collected but changed cut is only a proof failure.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) async fn observe_fixture_coverage(&mut self, timeout: Duration) -> Result<ObservationCoverage> {
-        let health = self.health();
-        let (cut, batch) = self.events.observation_cut(&health)?;
-        let coverage = self.execution_coverage(timeout).await?;
-        let (after, current) = self.events.observation_cut(&health)?;
-        ensure!(after == cut && current.same_events(&batch), "CTP retained facts changed during observation query");
-        ObservationCoverage::new(coverage, cut, batch)
     }
 
     async fn query_positions(&mut self) -> Result<Vec<PositionSnapshot>> {
@@ -1185,34 +761,6 @@ impl TraderSession {
                 }
             }
         }
-    }
-
-    /// Capture the retained facts only after every callback observed at this
-    /// boundary has reached the session consumer. No destructive drain.
-    #[allow(dead_code)]
-    pub(crate) fn private_batch(&self) -> Result<PrivateBatch> {
-        self.events.private_batch(self.health())
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn fixture_command_attempt_count(&self) -> usize {
-        self.events.command_attempt_count()
-    }
-
-    /// Called only after an explicit Core application resolution. This
-    /// discards an exact observation batch, not the account freshness
-    /// barrier, identity store, or a later callback.
-    #[allow(dead_code)]
-    pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {
-        let health = self.health();
-        self.events.retire_private_order(batch, &health)
-    }
-
-    #[allow(dead_code, reason = "Legacy native-only candidate; detached from the execution worker in R1.0")]
-    pub(crate) fn resolve_late_commands(&mut self) -> Result<usize> {
-        let health = self.health();
-        self.events.resolve_late_commands(&health)
     }
 
     /// Return on newly retained private activity; transport failures are
