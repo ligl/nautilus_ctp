@@ -83,6 +83,8 @@ pub(crate) struct InstrumentDefinition {
     pub exchange: CtpExchange,
     pub product_id: String,
     pub product_class: i8,
+    pub delivery_year: i32,
+    pub delivery_month: i32,
     pub open_date: String,
     pub expire_date: String,
     pub volume_multiple: i32,

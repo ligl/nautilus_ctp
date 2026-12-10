@@ -214,6 +214,8 @@ impl TraderSpi for Callbacks {
                 exchange,
                 product_id: text(&row.ProductID),
                 product_class: row.ProductClass,
+                delivery_year: row.DeliveryYear,
+                delivery_month: row.DeliveryMonth,
                 open_date: text(&row.OpenDate),
                 expire_date: text(&row.ExpireDate),
                 volume_multiple: row.VolumeMultiple,
