@@ -6,7 +6,7 @@
 
 ## 1. 领域与运行时边界
 
-- [领域原则](ctp-domain-refactoring.md) 和 [开发原则](../development/ctp-adapter-development.md) 为强约束。CTP 是连接/Provider 边界，真实资金账户是风险和资金边界，Exchange 是市场规则属性，Instrument 是交易对象；真实市场身份保留在 InstrumentId。不得拆分或复制同一账户资金，不得忽略未订阅合约的真实风险。
+- [领域原则](ctp-domain-refactoring.md) 和 [开发原则](../development/ctp-adapter-development.md) 为强约束。CTP 是统一 Nautilus Venue 与连接/Provider 边界，真实资金账户是风险和资金边界，Exchange 是真实市场属性，Instrument 是交易对象；Live/Replay/Backtest 共用 Venue=CTP 的 InstrumentId，真实市场保留于合约属性与原生身份。不得拆分或复制同一账户资金，不得忽略未订阅合约的真实风险。
 - 使用 Nautilus 公开 Rust 接口：Core 持有标准 Cache、订单、持仓、资金及通用风险/对账生命周期；Adapter 持有原生协议事实、语义映射及不可由标准模型表达的最小 CTP 属性。不修改 Core/ctp2rs，不建设平行 OMS/Portfolio/通用对账引擎。
 - 一个根 Cargo 包；Native SDK family `ctp` / `openctp` 互斥，实际柜台配置独立。共享日历为不可变领域对象；只在真实跨线程使用时由调用方共享。无全局可变单例。原生 worker 不持有 Core 的 Rc/RefCell；宿主通过标准事件/报告交付及只读 CacheView 协作，不直接写 Core 业务缓存，不跨 await 持有宿主借用或同步锁。
 - 连接状态、原生订阅确认、数据有效性、账户事实和执行放行是不同事实。LiveNode 连接不能依赖尚未进行的 Core 启动对账，传输重连不能自动表示账户/执行就绪。
@@ -23,7 +23,7 @@
 | data / replay | 每合约唯一源观察、标准数据投影、外部 Bar、生产投影回放 | 还原真实逐笔或独立交易风险引擎 |
 | execution | 标准执行客户端、原生账户映射及最小身份；目标命令/报告见 §13 | 自建通用恢复或经济账本 |
 
-Data 配置必须含交易日历，即使仅订阅 Quote/Book；指定实际合约列表并显式真实 venue 路由。重复或有歧义的 wire symbol 拒绝。MD 多前置表示同一逻辑服务的有序候选，Trader 单前置；实际 native SDK 路径和 ABI 校验与生产模式分别配置。认证及凭据不得写入日志或持久化证据。数据与执行独立连接。
+Data 配置必须含交易日历，即使仅订阅 Quote/Book；指定实际合约列表并使用统一 CTP venue 路由；实际市场由合约定义确定。重复或有歧义的 wire symbol 拒绝。MD 多前置表示同一逻辑服务的有序候选，Trader 单前置；实际 native SDK 路径和 ABI 校验与生产模式分别配置。认证及凭据不得写入日志或持久化证据。数据与执行独立连接。
 
 ## 3. Data / Calendar / Bar 现行契约
 
@@ -94,11 +94,11 @@ Core 独占 Order/Position/Account/StrategyId/PositionId 生命周期、资金�
 
 ### 13.4 Account、OMS 与市场属性
 
-一个 provider AccountId（实际 broker/investor/environment scope 明确）和 client 路由覆盖可交易 venues；InstrumentId.venue 保留真实交易所。AccountType Margin、报告型账户为候选标准模式（历史 funds-fees probe 已验证 calculate_account_state=false）。默认 Hedging，尊重 Core strategy OMS override；真实双向敞口与策略逻辑 OMS 不是同一概念。Netting 不能以反向 Open 产生真实双向仓再让 Core 净额抵消；只支持语义匹配的明确操作，不自动反手。多个逻辑 Position 可共享账户原生方向库存，禁止凭柜台方向或今昨桶捏造逻辑 ID/策略归属。
+一个 provider AccountId（实际 broker/investor/environment scope 明确，issuer=CTP）和一个执行客户端覆盖该账户支持的实际市场；InstrumentId.venue=CTP，真实交易所为合约属性。AccountType Margin、报告型账户为候选标准模式（历史 funds-fees probe 已验证 calculate_account_state=false）。默认 Hedging，尊重 Core strategy OMS override；真实双向敞口与策略逻辑 OMS 不是同一概念。Netting 不能以反向 Open 产生真实双向仓再让 Core 净额抵消；只支持语义匹配的明确操作，不自动反手。多个逻辑 Position 可共享账户原生方向库存，禁止凭柜台方向或今昨桶捏造逻辑 ID/策略归属。
 
 资金使用标准 AccountState（Balance/Available/PositionProfit、保证金与费用等原始事实保留在 info，缺失为未知），不建立 AccountLedger。已有 SimNow 043 有仓样本证明在 Balance 含 PositionProfit 且 Core 标记价复现柜台浮亏时：total=Balance-PositionProfit，free=Available，locked=total-free 与 Portfolio 权益及风险可用资金相符；直接把 Balance 当 cash total 会重复计算浮盈。采用此公式仅限已验证口径，不能在未知账户模式或负可用/余额不变量不满足时强制截断；失败明确报告。标准 MarginAccount 可保留 per-instrument 与 per-currency margins，但 CTP CurrMargin/FrozenMargin 不自动等价 maintenance/initial；原始字段、费率、精度及账户级/合约级保证金范围先核实。旧 account.rs projection 可复用为受限候选，正式资金能力门禁需真实非零浮盈/浮亏、开平、撤单、跨日及多市场消费测试。
 
-Portfolio::equity(venue, account_id) 仍具有 venue 估值范围，不能对多个 venue 的 equity 直接求和（现金会重复）。上游 Portfolio::build_snapshot(account_id) 已按账户汇总跨 venue 未实现/已实现；优先使用标准账户级快照，验证其消费者与实际柜台口径。账户查询、资金更新经标准 query_account/AccountState；根据实际回报及时更新，不阻塞每笔交易等待全账户查询。费率按真实 scope/version 查询和解释，不推断手续费权威性。
+统一 CTP Venue 下 Portfolio::equity(CTP, account_id) 覆盖该账户的 CTP 合约；账户级 build_snapshot 同样可用。仍需验证报告余额与原生未实现盈亏的口径，不能以身份统一推定权益计算正确；详见 §13.20。账户查询、资金更新经标准 query_account/AccountState；根据实际回报及时更新，不阻塞每笔交易等待全账户查询。费率按真实 scope/version 查询和解释，不推断手续费权威性。
 
 ### 13.5 原生订单身份与标准恢复（2026-12-10 修订）
 
@@ -157,7 +157,7 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 | 阶段 | 交付 | 独立退出判据 |
 | --- | --- | --- |
 | R1a | 原生 session/命令/事件最小路径，标准 ExecutionClient、§13.9 计算费用 | 双 ABI 编译、真实 LiveNode public submit/cancel、真实已知费 oracle 与六项费率计算开/平、未知费真实成交；未发/立即拒绝/未知/重入/先成交/重复/部分成交撤余/迟到拒绝；不复制 Core 状态机；旧 Data/Calendar 回归 |
-| R1b | 账户标准映射与最小原生身份恢复 | Core Account/Portfolio/Risk 消费，provider 跨 venue 路由；已确认原生身份与 Core Order 恢复、未确认提交各 crash window；未证实恢复必须明确阻断而非新建独立持久化，资金口径未证实不得放开 |
+| R1b | 账户标准映射与最小原生身份恢复 | Core Account/Portfolio/Risk 消费，统一 CTP venue 下跨实际市场交易；已确认原生身份与 Core Order 恢复、未确认提交各 crash window；未证实恢复必须明确阻断而非新建独立持久化，资金口径未证实不得放开 |
 | R2 | 实时可用量与自动平仓辅助 | 原生持仓/成交/订单同基准守恒，外部 open/close、错序与终态缺成交、未知发送、快照交错、跨日、重复、未发布费用；公共策略收到可用/失效视图，显式/自动平今平昨，两个策略与同一 Position 并发不越界；独立订单/OrderList 部分拒绝不否定已发单 |
 | R3 | 标准查询/报告/启动/运行期对账 | 真实 LiveNode 启动及运行期，不用自定义恢复；单侧多策略、双向多 Hedging ID、空仓/失败/缺侧、缺真实成交、retained cache/冷缓存、外部/无归属成交、有限历史、费用已知；匹配 gross 与策略归属/历史盈亏；不能通过则明确支持范围并阻断 |
 | R4 | 标准会话生命周期与有限故障恢复 | 双进程强杀、旧连接 release、断线中成交、private stream 覆盖、重新登录/结算/跨日、unknown submit 零盲重发；标准查询收敛及实时库存失效恢复；逐市场规则与真实账户 scope |
@@ -272,7 +272,7 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 
 | 域 | 不变量与失败语义 |
 | --- | --- |
-| Account/route | CTP 是接入边界，真实资金账户唯一。登录凭证、投资者、资金账户和 client ID 通过原生证据绑定；交易所仅市场规则/合约属性与路由，不复制资金。查询全账户风险，未知市场不得静默排除。报告型 MarginAccount 不本地重复扣费；Balance 减 PositionProfit 只在已验证估值口径成立，CurrMargin/FrozenMargin 不冒充 maintenance/initial；资金缺口限制相关命令。 |
+| Account/route | CTP 是接入边界，真实资金账户唯一。登录凭证、投资者、资金账户和 client ID 通过原生证据绑定；实际交易所仅市场规则/合约属性与原生报单路由，不作为 Nautilus venue 或资金边界。查询全账户风险，未知市场不得静默排除。报告型 MarginAccount 不本地重复扣费；Balance 减 PositionProfit 只在已验证估值口径成立，CurrMargin/FrozenMargin 不冒充 maintenance/initial；资金缺口限制相关命令。 |
 | Lifecycle | Transport valid ≠ 可执行 ≠ 账户最新 ≠ Core 收敛 ≠ 经济费用完整。正常私有回报不永久失效 session；查询结束和入队不证明 Core 已消费。各命令按所需证据准入，撤单不要求新开仓费用/资金完整；无原生目标不能发送。恢复权限必须由当前代、权威覆盖、标准 Core 消费及命令约束共同支持。禁止把 fixture profile 当生产绕过。 |
 | Order identity | ClientOrderId 是 Core 逻辑身份；本地原生键含真实 trading day/front/session/ref；交易所键采用原生 exchange/system ID 及实际唯一作用域（当前编码 instrument:day:system）；账户隔离在 client scope 内。不能用进程 generation 或经济属性替代原生身份。已确认 Core 双向索引与柜台一致才关联，未确认订单未知则保留，不能误认 external。 |
 | Command | 未接管且确定未发送可同步 Err；接管后通过真实标准事件处理确定未发送/明确拒绝/未知。Submitted 不是 Accepted，SDK 0 不是交易所受理；撤单请求成功不是 Canceled。重复命令不能否定原单；同一撤单失败按 causation_id 关联。未知发送不盲重试，不承诺 exactly-once。 |
@@ -458,3 +458,7 @@ R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispa
 - 同一 canonical Symbol 必须唯一映射真实合约；完整合约全集、期权/组合、历史重名、原生回报缺 ExchangeID 等场景待核验。发现冲突应拒绝歧义，不静默合并；只有证实跨市场冲突后才决定统一的限定编码，不动态按当前碰撞添加后缀导致历史 ID 改变。反向报单以缓存原生 Instrument 定义及实际市场为依据，不依赖从 Symbol 逆猜 SDK 字符串。
 - Calendar 仍按真实 exchange/product 规则查询；CTP Venue 不替代交易所规则。DataClient/ExecutionClient/Provider/Replay 同源身份转换；BarType、订单/成交/持仓报告、费率作用域及历史目录均依赖完整 ID。旧市场后缀历史数据需要显式离线迁移或源导入时转换，保留原始数据与可追溯映射，不双发两套身份；已有测试证据按原身份版本保留。
 - 终审剩余门禁：实际合约全集及跨历史身份覆盖、六市场 MIC 核验、期权/组合编码边界、原生消费者和历史迁移验证。当前为设计推荐而非正式身份变更，§13.4 尚未覆盖；不修改业务代码，不新增运行验收。若用户批准统一 CTP Venue 的领域选择，后续应一次性修订跨文档旧身份契约，而不是长期保留冲突规范。
+
+#### 用户正式裁定：统一 CTP Venue（2026-12-11）
+
+用户确认前述统一身份设计，现作为正式领域契约，覆盖 §13.4 及历史研究中的真实交易所 Venue、多 venue 路由及共享资金候选。Live、Replay、Backtest 一律采用 Venue=CTP；真实交易所为 Instrument 属性；单一原生模拟 CTP Venue 对应统一模拟资金账户；不增加多 Venue 兼容模式。历史源码、旧 ID 数据和测试证据保持原貌，不视为新契约的运行验收。Symbol 的 YYMM 方案、跨市场/跨历史唯一性、六所 MIC、期权与组合支持边界、历史数据迁移仍为待验证细节，用户确认身份原则不等于确认这些细节。后续统一重构 Provider/Data/Execution/Calendar 集成、报告及 Replay/Backtest 消费，不修改 Nautilus Core。账户经济、结算和风险校验尚未解决的限制不因 Venue 统一而消失。此次仅文档裁定，无代码修改及运行验证。
