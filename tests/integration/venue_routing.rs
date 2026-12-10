@@ -12,8 +12,10 @@ use nautilus_common::{
 use nautilus_ctp::{
     calendar::TradingCalendar,
     common::enums::CtpExchange,
+    instruments::{CtpInstrument, parse_future},
     config::{
         CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig,
+        CtpMarketDataMode,
     },
     factories::{CtpDataClientFactory, CtpExecutionClientFactory},
 };
@@ -41,7 +43,7 @@ fn routing_calendar() -> Arc<TradingCalendar> {
         let directory = root.path().join(venue);
         std::fs::create_dir(&directory).unwrap();
         let schedule = schedule.replace("SHFE", venue);
-        let schedule = if venue == "DCE" { schedule.replace("\"RB\", \"HC\", \"BU\"", "\"M\"") } else { schedule };
+        let schedule = if venue == "DCE" { schedule.replace("\"RB\", \"HC\", \"BU\"", "\"M\", \"RB\"") } else { schedule };
         std::fs::write(directory.join("schedule.toml"), schedule).unwrap();
         std::fs::write(directory.join("2026.toml"), year.replace("SHFE", venue)).unwrap();
     }
@@ -69,10 +71,9 @@ fn data_config(instrument: &str) -> CtpDataClientConfig {
 }
 
 #[tokio::test]
-async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
-    let trader = TraderId::from("CTPROUTE-001");
-    let shfe = data_config("rb2701.SHFE");
-    let dce = data_config("m2701.DCE");
+async fn distinct_ctp_markets_share_the_gateway_venue() {
+    let shfe = data_config("rb2701-XSGE.CTP");
+    let dce = data_config("m2701-XDCE.CTP");
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
 
@@ -83,54 +84,33 @@ async fn a_node_can_register_data_routes_for_distinct_ctp_exchanges() {
         .create("CTP-DCE", &dce, cache, clock)
         .unwrap();
     assert_eq!(shfe_client.client_id(), ClientId::from("CTP-SHFE"));
-    assert_eq!(shfe_client.venue(), None);
+    assert_eq!(shfe_client.venue(), Some(Venue::from("CTP")));
     assert_eq!(dce_client.client_id(), ClientId::from("CTP-DCE"));
-    assert_eq!(dce_client.venue(), None);
+    assert_eq!(dce_client.venue(), Some(Venue::from("CTP")));
     let shfe_routing = shfe.routing();
     let dce_routing = dce.routing();
-    assert_eq!(shfe_routing.venues.as_deref().unwrap(), ["SHFE"]);
-    assert_eq!(dce_routing.venues.as_deref().unwrap(), ["DCE"]);
+    assert_eq!(shfe_routing.venues.as_deref().unwrap(), ["CTP"]);
+    assert_eq!(dce_routing.venues.as_deref().unwrap(), ["CTP"]);
 
-    let _node_guard = LIVE_NODE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut node = LiveNode::builder(trader, Environment::Sandbox)
-        .unwrap()
-        .with_logging(test_logging())
-        .add_data_client_with_routing(
-            Some("CTP-SHFE".into()),
-            Box::new(CtpDataClientFactory),
-            Box::new(shfe),
-            shfe_routing,
-        )
-        .unwrap()
-        .add_data_client_with_routing(
-            Some("CTP-DCE".into()),
-            Box::new(CtpDataClientFactory),
-            Box::new(dce),
-            dce_routing,
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-    node.dispose();
-    drop(node);
-    drop(_node_guard);
+    // Both clients advertise the same gateway; do not register two competing
+    // default routes for that Venue. The multi-market node below uses one client.
 }
 
 #[tokio::test]
-async fn one_ctp_market_data_client_routes_multiple_venues() {
-    let mut config = data_config("rb2701.SHFE");
+async fn one_ctp_market_data_client_routes_multiple_markets() {
+    let mut config = data_config("rb2701-XSGE.CTP");
     config.instrument_ids.extend([
-        "m2701.DCE".parse::<InstrumentId>().unwrap(),
-        "hc2701.SHFE".parse::<InstrumentId>().unwrap(),
+        "m2701-XDCE.CTP".parse::<InstrumentId>().unwrap(),
+        "hc2701-XSGE.CTP".parse::<InstrumentId>().unwrap(),
     ]);
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let client = CtpDataClientFactory
         .create("CTP", &config, cache.clone(), clock.clone())
         .unwrap();
-    assert_eq!(client.venue(), None);
+    assert_eq!(client.venue(), Some(Venue::from("CTP")));
     let routing = config.routing();
-    assert_eq!(routing.venues.as_deref().unwrap(), ["DCE", "SHFE"]);
+    assert_eq!(routing.venues.as_deref().unwrap(), ["CTP"]);
     let _node_guard = LIVE_NODE_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut node = LiveNode::builder(TraderId::from("CTPROUTE-003"), Environment::Sandbox)
         .unwrap()
@@ -156,21 +136,39 @@ async fn one_ctp_market_data_client_routes_multiple_venues() {
         .unwrap();
     assert!(error.to_string().contains("CTP instruments are empty"));
 
-    config.instrument_ids.push("rb2701.DCE".parse().unwrap());
-    let error = CtpDataClientFactory
-        .create("CTP", &config, cache, clock)
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("Duplicate CTP wire symbol rb2701")
-    );
+    let mut duplicate = config.clone();
+    duplicate.instrument_ids.push("rb2701-XSGE.CTP".parse().unwrap());
+    let error = CtpDataClientFactory.create("CTP", &duplicate, cache, clock)
+        .err().unwrap();
+    assert!(error.to_string().contains("Duplicate CTP instrument"));
+}
+
+#[tokio::test]
+async fn distinct_market_ids_with_same_raw_symbol_are_rejected_before_md_connect() {
+    let mut config = data_config("rb2701-XSGE.CTP");
+    config.instrument_ids.push("rb2701-XDCE.CTP".parse().unwrap());
+    config.market_data_mode = CtpMarketDataMode::HistoricalTest;
+    let mut cache = Cache::default();
+    for exchange in ["SHFE", "DCE"] {
+        let contract = parse_future(CtpInstrument {
+            instrument_id: "rb2701", exchange_id: exchange, product_id: "rb",
+            product_class: "1", delivery_year: 2027, delivery_month: 1,
+            open_date: "20260116", expire_date: "20270115",
+            volume_multiple: 10, price_tick: rust_decimal::Decimal::ONE,
+        }, 0.into(), 0.into()).unwrap();
+        cache.add_instrument(contract.into()).unwrap();
+    }
+    let cache = CacheView::new(Rc::new(RefCell::new(cache)));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut client = CtpDataClientFactory.create("CTP", &config, cache, clock).unwrap();
+    let error = client.connect().await.unwrap_err();
+    assert!(error.to_string().contains("Duplicate CTP wire symbol rb2701"), "{error:#}");
+    assert!(!client.is_connected());
 }
 
 #[tokio::test]
 async fn missing_instrument_query_fails_before_native_connect() {
-    let config = data_config("rb2701.SHFE");
+    let config = data_config("rb2701-XSGE.CTP");
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let mut client = CtpDataClientFactory
@@ -183,7 +181,7 @@ async fn missing_instrument_query_fails_before_native_connect() {
 
 #[rstest]
 fn execution_factory_rejects_a_mismatched_account_issuer() {
-    let data = data_config("m2701.DCE");
+    let data = data_config("m2701-XDCE.CTP");
     let mut config = CtpExecutionClientConfig {
         trader: CtpTraderConfig {
             front: CtpFrontConfig {
@@ -208,19 +206,19 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         .create(trader, "CTP", &config, cache.clone(), clock.clone())
         .unwrap();
     assert_eq!(client.venue(), Venue::from("CTP"));
-    assert!(client.handles_order_venue(Venue::from("SHFE")));
-    assert!(client.handles_order_venue(Venue::from("DCE")));
+    assert!(!client.handles_order_venue(Venue::from("SHFE")));
+    assert!(!client.handles_order_venue(Venue::from("DCE")));
     assert!(!client.handles_order_venue(Venue::from("CFFEX")));
-    assert!(!client.handles_order_venue(Venue::from("CTP")));
+    assert!(client.handles_order_venue(Venue::from("CTP")));
     assert!(!client.handles_order_venue(Venue::from("BINANCE")));
-    assert_eq!(config.routing().venues.as_deref().unwrap(), ["DCE", "SHFE"]);
+    assert_eq!(config.routing().venues.as_deref().unwrap(), ["CTP"]);
     let mut duplicate = config.clone();
     duplicate.exchanges.push(CtpExchange::Dce);
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &duplicate, cache.clone(), clock.clone()).is_err());
     let mut bad_rates = config.clone();
-    bad_rates.rate_instruments = vec!["rb2701.SHFE".parse().unwrap(), "rb2701.SHFE".parse().unwrap()];
+    bad_rates.rate_instruments = vec!["rb2701-XSGE.CTP".parse().unwrap(), "rb2701-XSGE.CTP".parse().unwrap()];
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &bad_rates, cache.clone(), clock.clone()).is_err());
-    bad_rates.rate_instruments = vec!["IF2701.CFFEX".parse().unwrap()];
+    bad_rates.rate_instruments = vec!["IF2701-CCFX.CTP".parse().unwrap()];
     assert!(CtpExecutionClientFactory.create(trader, "CTP", &bad_rates, cache.clone(), clock.clone()).is_err());
     let mut empty = config.clone();
     empty.exchanges.clear();
