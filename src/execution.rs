@@ -64,6 +64,7 @@ pub(crate) struct CtpExecutionClient {
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
+    worker_result: Option<oneshot::Receiver<Result<()>>>,
     // Only the private offline test factory supplies a profile. Public configs
     // and factories cannot enable trading before the R1–R5 gates are met.
     dispatch_profile: Option<dispatch::DispatchProfile>,
@@ -126,6 +127,7 @@ impl CtpExecutionClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
+            worker_result: None,
             dispatch_profile: None,
         })
     }
@@ -144,7 +146,7 @@ impl CtpExecutionClient {
         self.tasks.begin_shutdown();
     }
 
-    async fn drain(&self) -> Result<()> {
+    async fn drain(&mut self) -> Result<()> {
         let result: Result<()> = async {
             self.tasks
                 .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
@@ -153,6 +155,12 @@ impl CtpExecutionClient {
             // to the release thread. Joining the task is not a release proof.
             // Use the same bounded completion notification as the MD client.
             self.native_slot.wait_idle(Duration::from_secs(2)).await?;
+            // TaskGroup joins tasks returning (), not their application Result.
+            // Preserve the Trader worker's actual terminal result, including
+            // a private callback conflict, after native resource release.
+            if let Some(mut outcome) = self.worker_result.take() {
+                outcome.try_recv().context("CTP Trader worker did not report its terminal result")??;
+            }
             Ok(())
         }.await;
         match &result {
@@ -354,6 +362,7 @@ impl ExecutionClient for CtpExecutionClient {
             }
         };
         let (worker_requests, requests) = mpsc::channel(1);
+        let (outcome, worker_result) = oneshot::channel();
         let generation = Arc::clone(&self.generation);
         let cancellation = self.tasks.cancellation_token();
         self.generation.store(1, Ordering::Release);
@@ -363,15 +372,17 @@ impl ExecutionClient for CtpExecutionClient {
                 .await;
             generation.store(0, Ordering::Release);
             status.update(false);
-            if let Err(error) = result {
+            if let Err(error) = &result {
                 log::warn!("CTP Trader worker ended: {error:#}");
             }
+            let _ = outcome.send(result);
         });
         if result.is_err() {
             self.generation.store(0, Ordering::Release);
         }
         result?;
         self.worker_requests = Some(worker_requests);
+        self.worker_result = Some(worker_result);
         Ok(())
     }
 

@@ -112,7 +112,25 @@ impl TraderWorker {
             status.update(false);
             transport.update(false);
             let Err(error) = result else {
-                return session.close().await;
+                // Any request still in the queue was never consumed by the
+                // worker. Close admission before draining, not after SDK release.
+                requests.close();
+                let pending = (|| -> Result<()> {
+                while let Ok(request) = requests.try_recv() {
+                    match request {
+                        WorkerRequest::Submit { prepared, .. } => {
+                            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP stopped before native send")?;
+                        }
+                        WorkerRequest::Cancel { command, .. } => {
+                            dispatch::deny_cancel(&self.emitter, &command, "CTP stopped before native send")?;
+                        }
+                        _ => {} // dropping response channels makes queries fail
+                    }
+                }
+                Ok(())
+                })();
+                session.close().await?;
+                return pending;
             };
             log::warn!("CTP Trader session lost: {error:#}");
             session.close().await?;

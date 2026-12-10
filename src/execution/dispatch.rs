@@ -55,7 +55,13 @@ pub(super) fn prepare_submit(
     let order = cache.order(&command.client_order_id).context("Missing Core order")?;
     let context = OrderContext::from(&*order);
     ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
-        && cache.client_id(&command.client_order_id).is_none_or(|id| *id == client)
+        && cache.client_id(&command.client_order_id) == Some(&client)
+        && !order.strategy_id().is_external()
+        && order.venue_order_id().is_none()
+        && cache.venue_order_id(&command.client_order_id).is_none()
+        && order.filled_qty().as_decimal() == Decimal::ZERO
+        && order.position_id().is_none_or(|id| Some(id) == command.position_id)
+        && cache.position_id(&command.client_order_id).copied() == command.position_id
         && matches!(order.status(), OrderStatus::Initialized | OrderStatus::Released)
         && context.identity.client_order_id == intent.client_order_id
         && context.identity.strategy_id == intent.strategy_id
@@ -65,7 +71,10 @@ pub(super) fn prepare_submit(
         && context.quantity == command.order_init.quantity
         && context.price == command.order_init.price
         && context.time_in_force == command.order_init.time_in_force
-        && context.is_reduce_only == command.order_init.reduce_only,
+        && context.is_reduce_only == command.order_init.reduce_only
+        && context.is_post_only == command.order_init.post_only
+        && context.is_quote_quantity == command.order_init.quote_quantity
+        && order.tags().as_ref().map(|tags| tags.as_slice()) == command.order_init.tags.as_deref(),
         "CTP command differs from Core order");
     // R1 isolated close: verify the actual logical Position. Physical
     // availability, concurrent reservation and automatic split are R2 gates.
@@ -96,7 +105,7 @@ pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId
     let order = cache.order(&cmd.client_order_id).context("Missing Core cancellation order")?;
     ensure!(cmd.trader_id == trader && cmd.client_id.is_none_or(|id| id == client)
         && order.trader_id() == trader && order.account_id() == Some(account)
-        && cache.client_id(&cmd.client_order_id).is_none_or(|id| *id == client)
+        && cache.client_id(&cmd.client_order_id) == Some(&client)
         && order.strategy_id() == cmd.strategy_id && order.instrument_id() == cmd.instrument_id
         && cmd.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id)),
         "CTP cancellation identity mismatch");
@@ -158,9 +167,11 @@ impl Dispatch {
     pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
         let PreparedOrder { context, native, instrument } = prepared;
         let i = context.identity;
-        if !self.ready || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
-            || self.orders.contains_key(&i.client_order_id) {
-            return deny_submit(&self.emitter, &context, "CTP native association unavailable or already registered");
+        // Core normally prevents duplicate dispatch. A duplicate here must
+        // never emit a Denied event against the already-dispatched order.
+        ensure!(!self.orders.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
+        if !self.ready || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS {
+            return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
         let native_quantity = native.quantity;
