@@ -44,11 +44,7 @@ use crate::{
 };
 
 #[cfg(test)]
-pub(crate) use commands::ReplyEvidence;
-#[cfg(all(test, unix))]
-pub(crate) use commands::FixtureInsert;
-#[cfg(test)]
-pub(crate) use snapshot::ObservationCoverage;
+use snapshot::ObservationCoverage;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
@@ -1070,6 +1066,7 @@ impl TraderSession {
     /// Query failures retain the usual QueryGuard semantics; a changed cut
     /// after successful queries is rejected without retiring transport.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn refresh_fixture_coverage(&mut self, timeout: Duration) -> Result<ExecutionCoverage> {
         let health = self.health();
         let cut = self.events.quiescent_cut(&health)?;
@@ -1084,6 +1081,7 @@ impl TraderSession {
     /// QueryGuard continues to retire transport on actual query failures;
     /// a successfully collected but changed cut is only a proof failure.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) async fn observe_fixture_coverage(&mut self, timeout: Duration) -> Result<ObservationCoverage> {
         let health = self.health();
         let (cut, batch) = self.events.observation_cut(&health)?;
@@ -1197,6 +1195,7 @@ impl TraderSession {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn fixture_command_attempt_count(&self) -> usize {
         self.events.command_attempt_count()
     }
@@ -1210,6 +1209,7 @@ impl TraderSession {
         self.events.retire_private_order(batch, &health)
     }
 
+    #[allow(dead_code, reason = "Legacy native-only candidate; detached from the execution worker in R1.0")]
     pub(crate) fn resolve_late_commands(&mut self) -> Result<usize> {
         let health = self.health();
         self.events.resolve_late_commands(&health)

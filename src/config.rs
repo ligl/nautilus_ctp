@@ -112,8 +112,8 @@ impl CtpDataClientConfig {
     }
 }
 
-/// Explicit deployment identity and pre-initialized local intent store.
-/// This does not authorize native order submission.
+/// Legacy configuration shape, retained for source compatibility during R1.
+/// A configured store is rejected until the replacement identity path exists.
 #[derive(Clone)]
 pub struct CtpIntentStoreConfig {
     pub namespace: String,
@@ -135,10 +135,11 @@ pub struct CtpExecutionClientConfig {
     /// Explicit instruments for read-only broker rate observations at bootstrap.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
-    /// Settlement rows verified for this account. Each row must match a queried trade.
+    /// Legacy recovery input. Nonempty values are rejected during R1.0.
     pub settled_trade_fees: Vec<CtpSettledTradeFee>,
+    /// Legacy input, rejected during R1.0.
     pub settled_execution_history: Option<CtpSettledExecutionHistory>,
-    /// None preserves the existing read-only mode without a local account owner.
+    /// Legacy input, rejected during R1.0. No implicit migration or deletion.
     pub intent_store: Option<CtpIntentStoreConfig>,
 }
 

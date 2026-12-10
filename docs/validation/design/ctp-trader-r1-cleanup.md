@@ -1,0 +1,9 @@
+# R1.0 — removal of obsolete Core-side execution architecture
+
+Baseline `04dd50eb1cd958f9f21bbdc22a423a2e8d857500`; isolated branch `refactor/trader-r1`. Main stays unchanged. This is a deliberately restricted intermediate refactor, not a production adapter release.
+
+Removed application proof, old full intent store, virtual positions/recovery, economic history, inventory journal, and legacy recovery baseline from the active execution code. Old source and tests remain reproducible at the baseline commit. The worker owns native SDK communication only, stops/releases on loss; no legacy autonomous reconciliation/reopen. Read-only startup accepts only successful fully scoped native queries with no trade/position exposure and supported unfilled external opening orders, and no retained active Core execution state. Reports use true venue order identities and no manufactured venue position ID. Unsupported state fails explicitly; the old archive/fee/store config fields are temporarily source-compatible but rejected. No migration or deletion of account data. The existing native private callback retention and test-only native proof candidates are left for the next cleanup slice, not used as Core execution admission.
+
+No real order or cancellation send is enabled. Data, Calendar, Provider, dependencies and fee policy unchanged. Previous historical native validation scripts that depend on removed legacy tests or nonempty recovery do not certify this branch. Use dual ABI compilation and current unit tests first; legacy cases must be replaced by tests of the new standard public path, not counted as passing. Actual runtime and compilation remain unverified here.
+
+Next: remove native-only obsolete proof candidates while retaining request correlation/pacing, implement standard event delivery and controlled fixture-backed command path; restore standard reconnect/reports and nonempty-account capability only through the new verified contracts.
