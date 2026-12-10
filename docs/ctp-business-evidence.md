@@ -9,7 +9,7 @@
 | S-HIST | [上期技术《CTP 客户端开发指南》](https://www.eastmoneyfutures.com/software/9809db08-c8cb-4cc4-b631-8a16f0c2dfb9/0f757a06-10a5-48c2-817e-362b42202b51/f3ec4355-a448-45d7-bd51-3124d046092a/CTPcdg_ch.pdf)，封面更新日期 2015-10-16、版本3.1；§2.2.3、§4.4、§4.6、§4.7.2 | 作者为上海期货信息技术有限公司，托管于东方财富期货；取得45页原始 PDF。属于历史原作者资料，不是当前 SDK 的官方发布包 |
 | S-SHFE-RULE | [上海期货交易所交易管理办法](https://www.shfe.com.cn/regulation/exchangerules/otherrules/202609/t20260914_833388.html)，2026-09-14 发布并实施；第32、35、52条 | 交易所官网原文；证明该版本指令类别及属性，不能单凭规则证明某经纪商前置已支持 |
 | S-SHFE-ORDERS | 官网[交易指令业务指引](https://www.shfe.com.cn/services/trading/tas/)链接的[交易指令问答 DOCX](https://www.shfe.com.cn/services/trading/tas/202606/W020261030554763129076.docx)；“市价指令相关问题”及“套利交易指令的开平标识” | 已下载 DOCX、解析 word/document.xml；文件名含20261030但未据此推断法律生效日。资料内容与实际产品上线/前置版本须分别核对 |
-| H-* | ctp2rs 锁定 commit 中的6.7.13头文件副本 | 已登记于[需求映射](ctp-requirements-map.md)；仍未与官方 SDK 原包校验 |
+| H-* | ctp2rs 锁定 commit 中的6.7.13头文件副本 | 已登记于[需求映射](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-requirements-map.md)；仍未与官方 SDK 原包校验 |
 | N-BALANCE | [Nautilus AccountBalance](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/types/balance.rs) | 本机锁定源码只读复核；同币种及 total=locked+free 约束，不等于 CTP 字段同义 |
 | N-FILLREPORT | [Nautilus FillReport](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/reports/fill.rs) | commission 为必填 Money；没有运行恢复测试 |
 | N-ORDERFILLED | [Nautilus OrderFilled](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/model/src/events/order/filled.rs) | commission 可为 None；仅证明事件结构可表达，不证明全链路保真 |
@@ -43,4 +43,4 @@ shfe-orders.docx    24e1d7e41d0b74952f2d77a9da2c071c9d37c70e8890d2e7a36737fe2035
 
 对每个市场/产品应建立独立规则 profile，含版本、生效区间、合法指令组合、持仓行分组、冻结及日切规则。当前只批准“历史指南示例语义”和“交易所指令文档语义”作为文档算例的来源，尚无用于真实报单的完整市场 profile。
 
-具体字段投影与尚待解决的 Core 缺口见[语义映射规格](ctp-semantic-contracts.md)。算例是独立设计的非真实回报，不能标成官方样例或实际行情。
+具体字段投影与尚待解决的 Core 缺口见[语义映射规格](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-semantic-contracts.md)。算例是独立设计的非真实回报，不能标成官方样例或实际行情。

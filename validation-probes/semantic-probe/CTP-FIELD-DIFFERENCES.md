@@ -1,6 +1,6 @@
 # CTP-FIELD-DIFF-008：相对官方持仓侧映射的最小信息损失反例
 
-状态：先行判据已执行，六对反例符合预期；见[差异裁定](../../docs/ctp-position-offset-differences.md)。对应Δ01/Δ02、R01/R02。参照锁定OKX的按合约/多空构造venue_position_id、Bybit的side/reduce_only选择持仓侧、IB的专属订单tags。不会重跑这些官方adapter或验证通用Core功能。
+状态：先行判据已执行，六对反例符合预期；见[差异裁定](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-position-offset-differences.md)。对应Δ01/Δ02、R01/R02。参照锁定OKX的按合约/多空构造venue_position_id、Bybit的side/reduce_only选择持仓侧、IB的专属订单tags。不会重跑这些官方adapter或验证通用Core功能。
 
 输入是6.7.13字段名/字符枚举形状的人工反例，不是柜台回报。持仓行只采用已登记历史指南S-HIST中的汇总口径：Position为当前总量，TodayPosition为当前今仓，当前昨仓为二者之差；YdPosition作为原始昨收盘字段保留。该口径不批准用于任何当前交易所。冻结分配只来自另外显式给定的完整、已接受、未成交平今/平昨订单；不根据LongFrozen/ShortFrozen名称猜分配规则。
 

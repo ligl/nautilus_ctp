@@ -1,6 +1,6 @@
 # G0-REG-001：独立 Rust 工厂注册
 
-日期：2026-11-11；Linux x86_64；Rust/Cargo 1.99.1。Nautilus revision `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。根 manifest/lockfile 沿用[基线](../../validation-baseline.md)，没有改动上游源码。
+日期：2026-11-11；Linux x86_64；Rust/Cargo 1.99.1。Nautilus revision `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。根 manifest/lockfile 沿用[基线](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation-baseline.md)，没有改动上游源码。
 
 执行命令及结果：
 

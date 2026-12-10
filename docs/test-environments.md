@@ -14,7 +14,7 @@
 
 1. **OpenCTP TTS 7x24：主要在线测试环境**。先直接接入TTS，驱动真实Nautilus组件，持续测试行情、查询、订单/成交/持仓/资金与恢复；开发和回归不依赖SimNow开放窗口。结果标记为TTS兼容柜台证据。
 2. **SimNow：最后的原厂验证环境**。TTS上的主要业务通过后，使用匹配环境的上期技术SDK复验原生调用、认证/登录、查询及关键交易/恢复场景，补足TTS不能证明的原厂差异。
-3. **LocalCTP：跨日语义的本地回放环境**。已用隔离的 6.7.2 ABI 进行可控结算、今仓转昨和平昨回归。公共 TTS 与 SimNow 实测保留各自的证据。[LocalCTP 跨日实测](validation/results/localctp-rollover.md)
+3. **LocalCTP：跨日语义的本地回放环境**。已用隔离的 6.7.2 ABI 进行可控结算、今仓转昨和平昨回归。公共 TTS 与 SimNow 实测保留各自的证据。[LocalCTP 跨日实测](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/localctp-rollover.md)
 4. **本仓库 fixtures + 真实 Nautilus Engine：必备的确定性语义实验**。负责重复/乱序/未知提交等故障注入；这些输入是已标记的业务算例或故障假设，不冒充远端实际回报。
 
 SimNow未就绪或不在服务窗口时，不阻塞TTS开发与回归；最终原厂兼容结论仍待SimNow等原厂环境证据。没有必要一开始同时部署所有环境，也不以任何单一模拟环境证明全部市场和生产场景。

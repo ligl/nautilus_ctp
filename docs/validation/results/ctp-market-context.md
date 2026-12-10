@@ -13,4 +13,4 @@ TTS 的 19 个快照间隔中有 3 个累计量不变，最大单间隔增量为
 
 ## 复现
 
-按 [只读回报回放说明](../../../validation-probes/tts-node/README.md#只读回报回放) 构建节点并取得输入。使用 `--read-only-replay <capture-dir> rb2701 <output.json>`，在成功场景的 `observed.market_contexts` 和 `observed.quotes` 核对策略回调。两个环境的四类启动异常对照仍通过，LocalCTP 跨日策略消费也已复验。
+按 [只读回报回放说明](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/tts-node/README.md#只读回报回放) 构建节点并取得输入。使用 `--read-only-replay <capture-dir> rb2701 <output.json>`，在成功场景的 `observed.market_contexts` 和 `observed.quotes` 核对策略回调。两个环境的四类启动异常对照仍通过，LocalCTP 跨日策略消费也已复验。

@@ -1,5 +1,7 @@
 # CTP-REMAINING-041 剩余接入语义的集中复验
 
+> 历史研究记录：原验收编号与实验程序仅对应其记录版本；退役工具使用 [冻结历史版本](../history.md) 复现。现行能力与验证入口见 [当前索引](../index.md)。
+
 日期为 2026-11-29。范围是锁定 Nautilus Core 上的 SHFE 单腿限价单、金额和行情语义。本轮复查在线有仓跨日、逐笔手续费来源、行情跨休市及日切。实际已通过的接口路径与仍缺的柜台观察列在表中。[机器记录与采集哈希](remaining-acceptance.json)
 
 | 项目 | 本轮取得的证据 | 裁定 |
@@ -12,7 +14,7 @@
 
 LocalCTP 的 `ReqQrySettlementInfo` 返回 15 个片段，合计 7,431 字节。按实际回调顺序，用每段的字节长度和 SHA-256 与柜台本地数据库存储的结算正文逐段核对。全部 `SequenceNo` 都为 0，故该实现不能用序号独立重排。最后一个正常回调确认整批结束。对正文成交表里的日期、交易所、合约、成交号、开平、成交价和数量逐项匹配，原开仓成交唯一命中，费用 CNY 1.00。原始正文留在本地模拟数据库，采集日志只保留每片长度和哈希。
 
-该 LocalCTP 样本的费用是在结算后获得。Nautilus 的首次成交携带已知费用路径已有独立通过证据。通过相同成交号事后补费会被去重。两条证据说明，结算后可配对仍需要考虑实时成交与当时可取得的费用口径。[公开成交接口对照](fee-first-publication.md) [TTS、SimNow 柜台字段复核](ctp-fee-sources.md)
+该 LocalCTP 样本的费用是在结算后获得。Nautilus 的首次成交携带已知费用路径已有独立通过证据。通过相同成交号事后补费会被去重。两条证据说明，结算后可配对仍需要考虑实时成交与当时可取得的费用口径。[公开成交接口对照](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/fee-first-publication.md) [TTS、SimNow 柜台字段复核](ctp-fee-sources.md)
 
 ## 行情边界的实际反例
 
@@ -33,4 +35,4 @@ SHFE 单腿限价单的独立 Rust adapter 已有当日交易实测和本地跨�
 | 在线逐笔费用 | TTS 查询 `20261130`，SimNow 第二套查询 `20261127` 和 `20261130`。三个请求均收到正常终止，正文均为 0 条。SimNow 第一套待恢复后查询 | `target/test-environment-state/tts-7x24/run-1796030354731703355-7`，`target/test-environment-state/simnow/run-1796030354925022857-5`、`run-1796030362260658209-27` |
 | TTS 行情累计量 | 60 秒采集等待到 29 条有效快照后超时。回放行情日为 `20261127`，时刻从 13:49:11.500 到 13:49:25.500。快照时序递增，累计量从 628,832 增至 629,195，窗口净增 363。跨休市和切日仍缺连续实收序列 | 同一 TTS 采集 |
 
-当日 TTS 留样仍在原交易日，SimNow 第一套原前置登录超时。两套在线复查零报单。第一套用独立只读前置核对切日和原成交身份后才进入混仓实验。[SimNow 留样与续测](simnow-multi-reserve.md)
+当日 TTS 留样仍在原交易日，SimNow 第一套原前置登录超时。两套在线复查零报单。第一套用独立只读前置核对切日和原成交身份后才进入混仓实验。[SimNow 留样与续测](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/simnow-multi-reserve.md)

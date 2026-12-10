@@ -2,7 +2,7 @@
 
 该工具使用固定版本 ctp2rs 和 TTS 6.7.11 原生库直接连接前置。它为后续 CTP → Nautilus 映射提供真实输入，没有接入 Nautilus Engine，因此结果不能作为 CTP 业务兼容性结论。
 
-原生 API 创建及回调逻辑已抽到 `src/lib.rs`，同时供[节点工具](../tts-node/README.md)使用；本CLI的执行范围不变。旧连接记录保留抽取前源码指纹，新节点记录登记共享库指纹。
+原生 API 创建及回调逻辑已抽到 `src/lib.rs`，此前供[历史节点工具](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/tts-node/README.md)使用；本CLI的执行范围不变。旧连接记录保留抽取前源码指纹，新节点记录登记共享库指纹。
 
 所有命令在仓库根目录执行。先按[环境记录](../../docs/validation/results/environment-preparation.md)准备 SDK；配置中的库 SHA-256 必须匹配。工具独立锁定依赖与 SDK features，避免与 SimNow 6.7.13 混用。
 
@@ -47,11 +47,11 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 
 指定合约时，设置 `CTP_TTS_QUOTE_COUNT=20` 可连续采集20条原始快照。单条等待窗口为25秒，多条为60秒。达到条数或超时即结束，超时保留已收到的快照和实际条数，结果为 `FAIL`。未设置条数时仍采集首条快照。
 
-设置 `CTP_CAPTURE_POSITION_DETAIL=1` 可在只读模式额外查询持仓明细。回调记录包含开仓日期、明细数量、已平数量、套保属性、投资单元、成交和特殊持仓类型。默认保持原查询序列。[今昨重建验证](../../docs/validation/results/close-reconstruction.md)
+设置 `CTP_CAPTURE_POSITION_DETAIL=1` 可在只读模式额外查询持仓明细。回调记录包含开仓日期、明细数量、已平数量、套保属性、投资单元、成交和特殊持仓类型。默认保持原查询序列。[今昨重建验证](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/close-reconstruction.md)
 
-在指定 `CTP_TTS_INSTRUMENT` 的只读采集中，设置 `CTP_CAPTURE_FEE_RATE=1` 会在合约查询后请求该合约的手续费率。回调记录开仓、平仓和平今按成交额及按手费率，以及交易所、投资者范围、投资单元和业务类型。[实收成交恢复与费用验证](../../docs/validation/results/tts-execution-replay.md)
+在指定 `CTP_TTS_INSTRUMENT` 的只读采集中，设置 `CTP_CAPTURE_FEE_RATE=1` 会在合约查询后请求该合约的手续费率。回调记录开仓、平仓和平今按成交额及按手费率，以及交易所、投资者范围、投资单元和业务类型。[实收成交恢复与费用验证](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-execution-replay.md)
 
-两套模拟 SDK 的只读采集均支持 `CTP_CAPTURE_MARGIN_RATE=1` 和 `CTP_CAPTURE_TRADING_PARAMS=1`，分别采集指定合约的投机保证金率及人民币柜台交易参数。保证金率查询需要指定合约。[实际保证金核对](../../docs/validation/results/tts-native-unknown-submit.md)
+两套模拟 SDK 的只读采集均支持 `CTP_CAPTURE_MARGIN_RATE=1` 和 `CTP_CAPTURE_TRADING_PARAMS=1`，分别采集指定合约的投机保证金率及人民币柜台交易参数。保证金率查询需要指定合约。[实际保证金核对](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-unknown-submit.md)
 
 每次运行在 `target/test-environment-state/tts-7x24/run-*/` 创建独立 MD/Trader 流目录、`events.jsonl` 和 `summary.json`。回调数据在返回前复制，保留空数据、错误码、request_id、is_last 以及原始开平/持仓方向字段；队列溢出使运行失败。记录中的资金/价格使用字符串，尚未进行 Nautilus 数值及无效值转换。账户以 A 代称，密码和原始错误文本不写入工具事件；原生 SDK 的流文件仍应按本地账户数据保管。硬超时或进程异常退出可能没有 summary，不能当作通过。
 
@@ -74,17 +74,17 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 )
 ```
 
-运行结果与清仓后的独立核对见[CTP-TTS-FREEZE-016](../../docs/validation/results/tts-close-freeze.md)。
+运行结果与清仓后的独立核对见[CTP-TTS-FREEZE-016](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-close-freeze.md)。
 
-将同一命令的模式改为 `--working-close-recovery` 可复验活动平今单换会话。第二个 Trader API 使用独立流目录，并在原单活动时登录。释放原 API 后，新会话查询原单和库存，再用原有委托标识撤销并清仓。仍使用一手测试配置。[换会话证据](../../docs/validation/results/tts-working-close-recovery.md)
+将同一命令的模式改为 `--working-close-recovery` 可复验活动平今单换会话。第二个 Trader API 使用独立流目录，并在原单活动时登录。释放原 API 后，新会话查询原单和库存，再用原有委托标识撤销并清仓。仍使用一手测试配置。[换会话证据](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-working-close-recovery.md)
 
-`--working-close-query-retry` 在新会话完成持仓查询后、发出持仓明细查询前撤销原平今单。同一批次结束后核对执行变化和冻结冲突，再从头发出五类查询，最终清仓。仍使用一手测试配置。[原生竞态与重查](../../docs/validation/results/tts-native-query-retry.md)
+`--working-close-query-retry` 在新会话完成持仓查询后、发出持仓明细查询前撤销原平今单。同一批次结束后核对执行变化和冻结冲突，再从头发出五类查询，最终清仓。仍使用一手测试配置。[原生竞态与重查](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-query-retry.md)
 
-`--working-close-fill-retry` 在挂单撤销后换会话，在恢复持仓查询与持仓明细查询之间发送用于清仓的一手平今。观察实际成交后废弃混合批次，再重查确认清仓。[原生成交重查](../../docs/validation/results/tts-native-fill-retry.md)
+`--working-close-fill-retry` 在挂单撤销后换会话，在恢复持仓查询与持仓明细查询之间发送用于清仓的一手平今。观察实际成交后废弃混合批次，再重查确认清仓。[原生成交重查](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-fill-retry.md)
 
-`--partial-close-test` 仅使用已授权 TTS 模拟配置，限制 `rb2701`、2–12 手。探针等待部分成交状态，若出现则换 Trader 会话查询，最终核对清仓。可用 `CTP_PARTIAL_LOTS` 设置手数，默认 4。[实测与复现](../../docs/validation/results/tts-partial-close.md)
+`--partial-close-test` 仅使用已授权 TTS 模拟配置，限制 `rb2701`、2–12 手。探针等待部分成交状态，若出现则换 Trader 会话查询，最终核对清仓。可用 `CTP_PARTIAL_LOTS` 设置手数，默认 4。[实测与复现](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-partial-close.md)
 
-`--yesterday-offset-control` 在已授权的 TTS 或 SimNow 模拟配置中，用一手新建今仓测试 `CTP_CONTROL_CLOSE_OFFSET=4` 或 `1` 的柜台反应。TTS 的 `--rollover-open` 和 `--rollover-resume` 另用私有 `CTP_CARRY_DIR` 进行一手跨日试验。[实测与复现](../../docs/validation/results/tts-simnow-yesterday-offset.md)
+`--yesterday-offset-control` 在已授权的 TTS 或 SimNow 模拟配置中，用一手新建今仓测试 `CTP_CONTROL_CLOSE_OFFSET=4` 或 `1` 的柜台反应。TTS 的 `--rollover-open` 和 `--rollover-resume` 另用私有 `CTP_CARRY_DIR` 进行一手跨日试验。[实测与复现](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-simnow-yesterday-offset.md)
 
 ## SimNow 6.7.13 探针
 
@@ -126,9 +126,9 @@ LIBCLANG_PATH=/usr/lib/llvm-18/lib CARGO_TARGET_DIR="$PWD/target/localctp-probe"
     --no-default-features --features localctp
 ```
 
-使用全新的运行目录。探针仅使用本地模拟账户，不需要 TTS 或 SimNow 凭据。[实际过程及复现](../../docs/validation/results/localctp-rollover.md)
+使用全新的运行目录。探针仅使用本地模拟账户，不需要 TTS 或 SimNow 凭据。[实际过程及复现](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/localctp-rollover.md)
 
-`--flatten-case <0..15|frozen|pending-open>` 用独立 LocalCTP 回放数据库验证 SHFE 今昨、多空分桶清仓。[矩阵与复现](../../docs/validation/results/shfe-flatten.md)
+`--flatten-case <0..15|frozen|pending-open>` 用独立 LocalCTP 回放数据库验证 SHFE 今昨、多空分桶清仓。[矩阵与复现](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/shfe-flatten.md)
 
 ### P3.8 同连接静默采样
 

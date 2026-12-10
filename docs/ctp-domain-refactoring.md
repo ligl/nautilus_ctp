@@ -56,4 +56,4 @@ D0：完整领域建模和整体架构审查；D1：分工作包编码设计，�
 
 现有研究探针及静态报告是有限证据。测试基于独立业务事实、反例和原生消费者，拒绝用当前实现输出当 oracle。保留原始审查报告问题编号，记录问题与新设计/测试/commit 的映射；问题关闭必须有适用范围及独立证据。历史验证记录保持原貌。本次仅同步设计裁定，不宣称已重构、编译或运行验收。
 
-相关入口：[开发原则](ctp-adapter-development.md) · [当前实现及设计](ctp-rust-adapter-design.md) · [语义契约](ctp-semantic-contracts.md) · [验证总计划](validation-plan.md)。
+相关入口：[开发原则](ctp-adapter-development.md) · [当前实现及设计](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-rust-adapter-design.md) · [语义契约](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-semantic-contracts.md) · [验证总计划](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation-plan.md)。

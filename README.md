@@ -182,10 +182,9 @@ bash test.sh --no-default-features
 | `semantic-probe` | CTP 与 Nautilus Core 的领域语义验证 |
 | `market-replay` | 历史行情、生产投影与真实 Core 消费 |
 | `tts-probe` | Native SDK、柜台协议与原生数据采集 |
-| `tts-node` | LiveNode 集成、订单及恢复研究 |
 | `persistence-probe` | 数据持久化与恢复机制研究 |
 
-当前回归入口为 `validation-probes/run-data-validation.sh`、`run-md-recovery-validation.sh`、`run-execution-account-validation.sh`；历史语义实验不自动构成当前验收。各命令的 EXIT_0 不等同于生产可用声明，DEFERRED 不计为通过。带真实模拟报撤单的独立实验必须明确授权执行，不能作为默认回归的一部分。
+旧独立 Trader 节点、经济账本实验及早期设计已移出当前工作树，参见 [历史归档](docs/validation/history.md)。当前回归入口为 `validation-probes/run-data-validation.sh`、`run-md-recovery-validation.sh`、`run-execution-account-validation.sh`；历史语义实验不自动构成当前验收。各命令的 EXIT_0 不等同于生产可用声明，DEFERRED 不计为通过。带真实模拟报撤单的独立实验必须明确授权执行，不能作为默认回归的一部分。
 
 ## Documentation
 

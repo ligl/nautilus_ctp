@@ -1,5 +1,7 @@
 # CTP-INITIAL-ACCEPTANCE-025 首个交易切片的四项验收
 
+> 历史研究记录：原验收编号与实验程序仅对应其记录版本；退役工具使用 [冻结历史版本](../history.md) 复现。现行能力与验证入口见 [当前索引](../index.md)。
+
 2026-11-28，锁定 NautilusTrader `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。TTS 6.7.11 和原厂 SimNow 6.7.13 独立构建，使用各自授权的模拟账户。范围为单账户、单策略、`rb2701.SHFE` 投机多头和一手限价订单。整个实验未改 Core。结果与环境原始文件的 SHA-256 收录在[机器记录](initial-acceptance.json)。
 
 | 验收项 | 本批结果 | 仍需的证据 |
@@ -32,11 +34,11 @@ TTS 请求了 `20261128` 与 `20261127` 两个结算日的结算单。SimNow 请
 
 ## 有限历史及未知报单
 
-026 用[018 的实收通知、委托与成交查询](tts-working-close-recovery.md)重放故障。将完整成交流裁到只有平今一笔时，虽然持仓查询报告为0，缺开仓成交时仍拒绝进入运行。当本地保留且已核验的原始两张成交通知补齐历史时，恢复两笔真实成交及零仓。同一成交键的价格产生冲突时拒绝恢复。对未知提交，按原交易日、FrontID、SessionID、OrderRef、合约、方向、开平、数量和价格核对，精确匹配得到原活动单及余量1；查询无匹配或 OrderRef 属于另一 SessionID 时保持未决，启动阻断。原生进程强杀后未知报单的正向路径仍待实测。
+026 用[018 的实收通知、委托与成交查询](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-working-close-recovery.md)重放故障。将完整成交流裁到只有平今一笔时，虽然持仓查询报告为0，缺开仓成交时仍拒绝进入运行。当本地保留且已核验的原始两张成交通知补齐历史时，恢复两笔真实成交及零仓。同一成交键的价格产生冲突时拒绝恢复。对未知提交，按原交易日、FrontID、SessionID、OrderRef、合约、方向、开平、数量和价格核对，精确匹配得到原活动单及余量1；查询无匹配或 OrderRef 属于另一 SessionID 时保持未决，启动阻断。原生进程强杀后未知报单的正向路径仍待实测。
 
 另外在运行中的 TTS 策略试验中为同一笔真实挂单注入确认回报丢失。适配层暂缓把原委托工作态交给 Core，等待本次完整委托查询。用原发单交易日、会话、委托引用及限价和开平匹配后，只用查询结果送出系统号7812的确认。策略随后用该系统号撤销并清仓，原挂单零重发。独立只读账户复核零持仓、零活动委托。该试验覆盖同会话的在线缺回报恢复。复现时给下面的 TTS 策略命令设置 `CTP_BRIDGE_QUERY_ACK=1`。
 
-后续 027 补齐旧 Nautilus 进程被强杀后的未知提交成功分支。新 Trader 会话查回原单和冻结，新 Core 保留原策略归属，原委托零重发。[跨进程实测](tts-native-unknown-submit.md)
+后续 027 补齐旧 Nautilus 进程被强杀后的未知提交成功分支。新 Trader 会话查回原单和冻结，新 Core 保留原策略归属，原委托零重发。[跨进程实测](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-unknown-submit.md)
 
 ```bash
 umask 077

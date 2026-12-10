@@ -57,7 +57,7 @@
 ## 0. 文档组织与设计门禁
 
 - [领域重构设计与验收](ctp-domain-refactoring.md)定义用户已确认的领域原则与工程边界；[开发原则](ctp-adapter-development.md)定义通用工程约束，属于规范性引用。
-- 本文将领域事实逐步推导为可执行的模块职责、接口、数据结构、状态转换、错误与测试契约。专题文档仅在确有独立职责时作为规范性引用；不重复维护同一规则。既有[当前实现与证据](ctp-rust-adapter-design.md)及验证记录是研究资料，不自动成为新代码的标准。
+- 本文将领域事实逐步推导为可执行的模块职责、接口、数据结构、状态转换、错误与测试契约。专题文档仅在确有独立职责时作为规范性引用；不重复维护同一规则。既有[当前实现与证据](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-rust-adapter-design.md)及验证记录是研究资料，不自动成为新代码的标准。
 - 状态：**确定**表示已确认领域原则或由其直接推出的设计约束；**候选**表示待设计审查的工程选择；**待证**表示须通过上游源码或可执行独立探针证明；**冻结**表示具体编码契约已审查、足以实施。不得把候选或待证当生产接口。
 - 每个编码章节最终包含适用范围、职责和非职责、状态所有者、Rust API/类型、输入输出、状态机、错误与回溯、跨模块协作、独立测试及迁移清理。保留未决事项，不以 TODO 式猜测实现填补。
 - 开放生产编码前，D0 整体设计与 D1 各专项契约完成审查；上游可行性及语义阻断项须关闭，未支持能力须有明确范围和门禁。独立验证探针不等于生产实现，也不计作开放报单。编码期间发现新冲突，先修订本规范，再调整实现。
@@ -556,7 +556,7 @@ A01–A12 尚未运行；与 §2 C01–C06、§8 恢复及 §9 时间门禁共�
 
 首版候选能力：SHFE 普通投机单腿 Futures、限价 Day、开仓、显式平今/平昨、撤单、查询与权威原始成交。其他市场、指令、套保/投资单元、组合单分别验证；不支持发送不等于允许忽略已有风险。优先明确合法能力而不是用通用默认值映射未知。整个账户恢复、资金与库存门禁按 §7.1–7.6，不因首版只支持 SHFE 而创建 SHFE 独立账户。上轮 Portfolio 裁定：Provider Venue=CTP（客户端身份），Instrument Venue=真实交易所，AccountId=真实资金所有权；全账户权益使用 build_snapshot(account_id)，equity(venue, account_id) 仍按 venue 过滤持仓，不能用 provider venue 代替市场集合。锁定及 develop 的该行为一致。
 
-**输入与意图。** Core 标准 SubmitOrder 等命令是通用订单来源；CTP 的 Offset/HedgeFlag/InvestUnit 等专用字段在 Adapter 解析且保留明确意图。参考锁定 [IB 专用 tags](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/transform/tags.rs#L30-L53)，以及已有 [CTP 策略可平量探针](validation/results/close-availability.md)，候选继续使用公开订单 tags 表达 ctp.offset 等明确属性；缺省/冲突/重复属性须有唯一规则。reduce_only 不能推导平今、平昨或自动开平；Sell 不等于平多，Buy 不等于平空。首版不自动拆单、切换桶、反手或根据 Core 净仓猜测 offset。订单明确平仓时同时核验标准策略 PositionId/归属与柜台实际库存；禁止用另一策略或套保属性的可用数量掩盖归属冲突。外部平仓对策略持仓的影响按 §8 证据处理。
+**输入与意图。** Core 标准 SubmitOrder 等命令是通用订单来源；CTP 的 Offset/HedgeFlag/InvestUnit 等专用字段在 Adapter 解析且保留明确意图。参考锁定 [IB 专用 tags](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/interactive_brokers/src/execution/transform/tags.rs#L30-L53)，以及已有 [CTP 策略可平量探针](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/close-availability.md)，候选继续使用公开订单 tags 表达 ctp.offset 等明确属性；缺省/冲突/重复属性须有唯一规则。reduce_only 不能推导平今、平昨或自动开平；Sell 不等于平多，Buy 不等于平空。首版不自动拆单、切换桶、反手或根据 Core 净仓猜测 offset。订单明确平仓时同时核验标准策略 PositionId/归属与柜台实际库存；禁止用另一策略或套保属性的可用数量掩盖归属冲突。外部平仓对策略持仓的影响按 §8 证据处理。
 
 | 原生方向 | Offset | 柜台库存变化 |
 |---|---|---|
@@ -612,7 +612,7 @@ struct InventoryBalance {
 
 开仓成交增加今仓；平仓成交减少明确桶及对应未成交冻结/在途；撤单只释放经证实取消的剩余占用，不改变已有仓位；日切由柜台明确业务日与结算事实触发，在旧日活动单、冻结、成交、权威 carry 得到一致证据后将合法今仓迁移为昨仓。不得按自然日午夜机械结转，不改变策略 PositionId 来假装库存迁移。市场支持的普通 Close、历史仓成本及其他特殊属性需独立 profile。对账中的持仓明细、活动单余量、冻结及成交应相互印证；不能仅凭最终净量相等认可曾出现负库存的历史路径。同秒顺序无权威证据时，只能证明该批次在所有允许/已证因果约束下可行；若不同合法顺序导致不同归属或不能排除不合法路径，不声称精确恢复。
 
-已有 [CTP-FIELD-DIFF](ctp-position-offset-differences.md)、[close availability](validation/results/close-availability.md) 与 [TTS close freeze](validation/results/tts-close-freeze.md) 是现有证据：人工探针真实 LiveNode 公开收到 CtpCloseAvailability，使用 ctp.offset 和原 PositionId 提交；TTS 单手多头平今挂单使 ShortFrozen 增1，撤单减1。该结果只证明对应 profile，不能推广空 SpecPosiType/昨仓/平昨/全部市场。优先复用已验证 CustomData 策略读取方式：账户、合约、方向/属性、今昨、冻结、可平、版本及有效性可核验；只在真实使用需求处定义公开类型，变化时发布、不为每次查询创建通用库存总线。无可信库存或状态失效不得发布为可用；消费者可能保留旧值，实际报单仍由 owner 再校验。
+已有 [CTP-FIELD-DIFF](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-position-offset-differences.md)、[close availability](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/close-availability.md) 与 [TTS close freeze](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-close-freeze.md) 是现有证据：人工探针真实 LiveNode 公开收到 CtpCloseAvailability，使用 ctp.offset 和原 PositionId 提交；TTS 单手多头平今挂单使 ShortFrozen 增1，撤单减1。该结果只证明对应 profile，不能推广空 SpecPosiType/昨仓/平昨/全部市场。优先复用已验证 CustomData 策略读取方式：账户、合约、方向/属性、今昨、冻结、可平、版本及有效性可核验；只在真实使用需求处定义公开类型，变化时发布、不为每次查询创建通用库存总线。无可信库存或状态失效不得发布为可用；消费者可能保留旧值，实际报单仍由 owner 再校验。
 
 OMS 选择不等于库存桶选择。CTP 同一合约可以同时有多空实际库存，Netting 可能丢失方向权利；Hedging 是优先研究候选，但 [ExecutionEngine::determine_position_id](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3691-L3725) 优先已有订单 PositionId，Hedging 可接受 fill.position_id，Netting 走自身规则；[cached_hedging_position_id](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L3935-L3973) 在 reduce_only 条件下查找该策略相反方向的唯一仓位。故不能把 account×instrument×side 柜台聚合键直接作为所有策略成交的 Core PositionId，否则可能错误合并策略。真实策略/订单归属优先；权威外部成交只能在已验证外部订单/持仓恢复路径表达，不凭相同方向把它划给某策略。账户聚合库存与 Core 所有相关持仓之和必须按方向及已证属性对齐，而非逐一等同 ID。原生聚合 position report 到多策略仓位的适用路径需 CTP 专项探针；不得靠虚构 PositionId 解决匹配。
 
@@ -851,10 +851,10 @@ D0.1/0.2 领域与整体架构、D1.1 行情、D1.2 Calendar/Bar、D1.3 Account/
 
 | 后续批次 | 现有资产 | 新增重点 |
 |---|---|---|
-| V0 | [环境准备](validation/results/environment-preparation.md)、[SDK version probe](../validation-probes/ctp-sdk-version.rs)、[tts-node](../validation-probes/tts-node/README.md) lifecycle、[tts-probe](../validation-probes/tts-probe/README.md) SDK smoke | 真实两版本构建、Release 完成/超时/Drop/spawn fail 的独立故障证据；旧 smoke 正常退出不证明异常安全 |
+| V0 | [环境准备](validation/results/environment-preparation.md)、[SDK version probe](../validation-probes/ctp-sdk-version.rs)、[tts-node](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/tts-node/README.md) lifecycle、[tts-probe](../validation-probes/tts-probe/README.md) SDK smoke | 真实两版本构建、Release 完成/超时/Drop/spawn fail 的独立故障证据；旧 smoke 正常退出不证明异常安全 |
 | V1 | [semantic-probe](../validation-probes/semantic-probe/README.md)、tests/integration/venue_routing.rs、funds-fees、order-intent、submit-gate、close-buckets | 一个 provider account 跨真实 venue 路由、共享资金、原生报告与 Core 核验；原单交易所 probe 不等价 |
-| V2 | tests/calendar.rs、tests/ctp_trade_matching.rs、session-bars、compare-rb2701-calendar-bars.py、[已有恢复故障](validation/results/ctp-recovery-faults.md) | 观察连续性、单边 Quote/LAST 消费、缺口与独立 WH6 对照、截止竞争 |
-| V3 | tts-probe 只读字段与保证金/手续费率采集、[最终跟进记录](validation/results/ctp-final-followup.md)、[字段差异](ctp-position-offset-differences.md) | 多市场资金/身份、实际费率与结算、同桶冻结及流模式/查询边界，按证据限定能力 |
+| V2 | tests/calendar.rs、tests/ctp_trade_matching.rs、session-bars、compare-rb2701-calendar-bars.py、[已有恢复故障](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/ctp-recovery-faults.md) | 观察连续性、单边 Quote/LAST 消费、缺口与独立 WH6 对照、截止竞争 |
+| V3 | tts-probe 只读字段与保证金/手续费率采集、[最终跟进记录](validation/results/ctp-final-followup.md)、[字段差异](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-position-offset-differences.md) | 多市场资金/身份、实际费率与结算、同桶冻结及流模式/查询边界，按证据限定能力 |
 | V4 | persistence-probe、accepted-recovery、close-reconstruction、tts-node native cold recovery / query race、verify_account_recovery.py | durable intent 崩溃切面、真实应用 receipt、未知提交保护与原生关联；既有局部成功不能替代新架构验证 |
 
 现有人工 fixture 与 results JSON/Markdown 属于可追溯的历史证据；多数原始 SDK 记录仅保存在本地 target，未在本轮重新取得。不能将合成 fixture 当实收记录、旧探针 PASS 当新架构 PASS。补充真实样本时记录来源、SHA-256、实际 SDK/profile、业务日、采样/请求范围、原始数据访问边界及脱敏规则。
@@ -1076,7 +1076,7 @@ cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml -
 
 ### 10.1.15 V4a 耐久意图发布及进程崩溃切面（未运行）
 
-历史 [027](validation/results/tts-native-unknown-submit.md) 已验证 Core SUBMITTED 后强杀并用原生键查回原挂单；[028](validation/results/tts-native-cold-takeover.md) 已验证 Core/SDK 同时强杀后的新策略接管、零旧单重发；029 覆盖原单在恢复时已全成。既有结果仅在当时实测范围有效，不再重造相同测试；未覆盖落盘动作之间的中断、存储故障及实际生产 durable intent。
+历史 [027](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-unknown-submit.md) 已验证 Core SUBMITTED 后强杀并用原生键查回原挂单；[028](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-cold-takeover.md) 已验证 Core/SDK 同时强杀后的新策略接管、零旧单重发；029 覆盖原单在恢复时已全成。既有结果仅在当时实测范围有效，不再重造相同测试；未覆盖落盘动作之间的中断、存储故障及实际生产 durable intent。
 
 提交 d7b1365b51bba38205d3e6c4159cf4ad3fb6b846、afe6afedaf98b70b900e8f0f98129708cc08136a、dd932b4713e77de32f86017c883ba3d4ffe59554 将 tts-probe/one_lot 的原文件发布步骤提取至验证专用 checkpoint.rs，保留 create_new pending → serialize → file sync_all → rename → directory sync_all；增加单写者新目录的已发布文件拒绝，非多写者锁/生产日志。原 SDK 调用仍在 checkpoint 成功返回后。新增 semantic-probe 的 durable-intent，无 SDK/账号/新依赖，父进程经 stdout 精确边界凭证后终止子进程并 wait；不以 sleep 推断持久化完成。子进程使用同一发布函数，模拟发送事实是明确 synthetic 文件，不是 SDK 应用或 Core receipt。
 
@@ -1196,7 +1196,7 @@ target/debug/v3-evidence --private-flow "$run_dir" "$probe_root/private-flow.jso
 
 还核对了 Money/AccountBalance 的精确 Decimal 构造、checked_sub、辅助 clamp，BookUpdater/Cache/BarAggregator 的公开签名、V4 真实 LiveNode 的原生 report/decline/exhaustion/claim 路径，以及三个 SDK 独立 feature 清单；没有 Rust 编译证据，剩余 API/借用/特性/断言问题须以实际诊断处理。此前关于 Python 合成自检的 PASS 已撤销，不重新引入。
 
-新增 [run-d1-local.sh](../validation-probes/run-d1-local.sh)（f16301e4ea53615e06b20675703ef772e166f612、1f972918457ed5d2b68c98f619bbb832414dc500）。仅作 Bash 调度，实际验证全部为现有 Rust 测试或探针。仓库根执行：
+新增 [run-d1-local.sh](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/run-d1-local.sh)（f16301e4ea53615e06b20675703ef772e166f612、1f972918457ed5d2b68c98f619bbb832414dc500）。仅作 Bash 调度，实际验证全部为现有 Rust 测试或探针。仓库根执行：
 
 ```bash
 bash validation-probes/run-d1-local.sh
@@ -1224,7 +1224,7 @@ D1_OFFLINE=1 bash validation-probes/run-d1-local.sh
 
 ### 10.1.23 D1-LOCAL-001 完整证据复核（无 SDK 子阶段完成）
 
-详细审查及87+6追踪状态见 [D1-LOCAL-001](validation/results/d1-local-001.md)。已收到用户原始压缩包，SHA-256=f9fa2ff2018d13e39e07d8fefde7f4f322c9e20906d058353b98daf077bb6484；207/207文件哈希匹配、无清单外普通文件；environment HEAD=87a3796ca77e37e2643df9079b5e848077fe07d6，工作区状态空，rustc/cargo 1.100.1。42/42实际命令exit=0、49项Rust测试通过、1项既有性能测试ignored，29份顶层JSON已审查。本次不重复执行同一实验；仅据原始结果裁定限定用例，未独立复演。
+详细审查及87+6追踪状态见 [D1-LOCAL-001](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/d1-local-001.md)。已收到用户原始压缩包，SHA-256=f9fa2ff2018d13e39e07d8fefde7f4f322c9e20906d058353b98daf077bb6484；207/207文件哈希匹配、无清单外普通文件；environment HEAD=87a3796ca77e37e2643df9079b5e848077fe07d6，工作区状态空，rustc/cargo 1.100.1。42/42实际命令exit=0、49项Rust测试通过、1项既有性能测试ignored，29份顶层JSON已审查。本次不重复执行同一实验；仅据原始结果裁定限定用例，未独立复演。
 
 已实证可复用：单账户跨真实市场路由、原生 inflight reservation（A08指定用例）、账户级 snapshot equity、显式多账户路由、完整非空与未订阅合约恢复、原生 fill_declined 及未应用成交同键重试、保留未知提交至迟到确认、显式独占合约 claim、原生报告任务与 emitter 失败接口。已实证边界：Accepted 时 reported free 未反映仍能放行第二单（A09反例）；venue equity不可求和；metadata-ready可有未定价；None/过滤/disabled 可正常启动而不完整应用；本地价格/盘口失效不自动撤销Core LAST或Quote；原生运行期晚到权威费用6/6不修正既有成交。候选 guard/intent/库存/receipt/独立策略门禁在限定合成输入通过；不当作实际 SDK/存储断电/并发生产能力。
 
@@ -1826,7 +1826,7 @@ P2/P3 与 P4/P5 可按已冻结依赖独立推进，不为了并行创建两套 
 | §9 SDK/工程 | 静态职责及生命周期契约完成 | S01–S08、T01–T06、公开 SDK 接入/Release/流恢复 V0/V3 |
 | §10 实施顺序 | 候选依赖顺序已确定 | V0–V4 证据收敛后冻结 D2 切片 |
 
-D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1-LOCAL-001](validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。最新 P1 实施及组合审查状态以 §10.1.51 为准；P1 ctp_api 最终收敛已有用户报告测试通过，SDK family feature 迁移遗漏已修正、待复测，正式接入与交易门禁仍未开放。禁止修改 Nautilus Core。
+D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1-LOCAL-001](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/d1-local-001.md) 为准：用户本地固定HEAD无SDK集中复验的原始证据已复核，42/42命令exit=0、49项Rust测试通过，1项性能测试忽略，207/207文件哈希匹配；限定原生子项、反例及候选保护已分别裁定。87项专项和6项兼容性验收仍为完整设计追踪，不是通过数，37项原审查问题仍未据生产实现关闭。当前必须完成独立 SDK 构建与实际接入、真实市场和账户/执行事实、持久化与流恢复等剩余证据，并冻结首版支持范围；不重复本轮无SDK试验。历史§10.1.1–10.1.22的未运行描述仅代表当时状态。最新 P1 实施及组合审查状态以 §10.1.51 为准；P1 ctp_api 最终收敛已有用户报告测试通过，SDK family feature 迁移遗漏已修正、待复测，正式接入与交易门禁仍未开放。禁止修改 Nautilus Core。
 
 ## 12. 审查问题与编码关闭矩阵（37/37，均未在本版关闭）
 
@@ -1875,7 +1875,7 @@ D1.5a 整体静态设计审查已完成。D1 无 SDK 证据以 §10.1.23 及 [D1
 
 ## 13. Trader 重构最终编码规范（2026-12-10，R0 设计收敛）
 
-**状态：R0 已按当前 pin 与最新 develop 完成静态终审（§13.13），可进入隔离 R1a 编码和验证；非生产执行授权。** 本节统一收束 [Trader 重新设计研究](ctp-trader-redesign.md) §1–21 的已确认原则与候选，取代本文件旧 Trader/Execution/Recovery 编码目标及相冲突的旧 E/Batch 实施顺序。历史代码、实验及验收记录不更改，Data/Calendar/Provider 已有契约和验收范围不改变。领域权威仍为 [领域重构设计](ctp-domain-refactoring.md)。实施锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`；此前研究与历史实验引用 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，仅 §13.12 所列接口已按实际版本重新核实。**不修改 Nautilus Core 或 ctp2rs，不建立平行 OMS/Portfolio/Reconciliation。** 未经过独立运行证据的兼容性、费用、市场规则不得宣称支持。
+**状态：R0 已按当前 pin 与最新 develop 完成静态终审（§13.13），可进入隔离 R1a 编码和验证；非生产执行授权。** 本节统一收束 [Trader 重新设计研究](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-trader-redesign.md) §1–21 的已确认原则与候选，取代本文件旧 Trader/Execution/Recovery 编码目标及相冲突的旧 E/Batch 实施顺序。历史代码、实验及验收记录不更改，Data/Calendar/Provider 已有契约和验收范围不改变。领域权威仍为 [领域重构设计](ctp-domain-refactoring.md)。实施锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`；此前研究与历史实验引用 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`，仅 §13.12 所列接口已按实际版本重新核实。**不修改 Nautilus Core 或 ctp2rs，不建立平行 OMS/Portfolio/Reconciliation。** 未经过独立运行证据的兼容性、费用、市场规则不得宣称支持。
 
 ### 13.1 设计目标与范围
 
@@ -1991,7 +1991,7 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 
 旧架构保留证据而非保留普遍机制：以新标准路径替代旧 IntentStore（只保留不可重建身份）、InventoryJournal（只保留必要物理数量和占用约束）、VirtualPositions/VirtualRecovery、RecoveryBaseline、ObservationCut/AdmissionCut、PrivateBatch/ApplicationProof、SettledHistory 的通用经济历史职责；不得直接删除仍承担有效故障保护的代码，必须有对应替代验收。旧生产只读门禁在重构中持续有效。
 
-主要源码与证据：[完整 Trader 研究 §1–21](ctp-trader-redesign.md)、[双向恢复](validation/results/position-recovery.md)、[可平量策略消费](validation/results/close-availability.md)、[真实未知提交](validation/results/tts-native-unknown-submit.md)、[双进程接管](validation/results/tts-native-cold-takeover.md)、[查询竞态](validation/results/tts-query-race.md)、[资金费用](validation/results/funds-fees.md)、[SimNow 有仓资金](validation/results/simnow-position-funds.md)、[费用来源](validation/results/ctp-fee-sources.md)、[既有执行验收](validation/design/ctp-execution-acceptance.md)。补充上游锁定证据：[Redis insert](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/redis/cache.rs#L515-L523)、[Redis add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/redis/cache.rs#L1828-L1831)、[Postgres add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/sql/cache.rs#L1180-L1185)、[event-store capture](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/event_store/src/capture/adapter.rs#L225-L266)、[durable watermark/anchor](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/event_store/src/writer/mod.rs#L270-L329)、[Portfolio equity & account snapshot](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L851-L952)。本次为静态源码、既有运行证据和规范收敛；未运行新编译/柜台试验、未修改生产代码，不声称所有门禁解决。
+主要源码与证据：[完整 Trader 研究 §1–21](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-trader-redesign.md)、[双向恢复](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/position-recovery.md)、[可平量策略消费](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/close-availability.md)、[真实未知提交](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-unknown-submit.md)、[双进程接管](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-cold-takeover.md)、[查询竞态](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-query-race.md)、[资金费用](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/funds-fees.md)、[SimNow 有仓资金](validation/results/simnow-position-funds.md)、[费用来源](validation/results/ctp-fee-sources.md)、[既有执行验收](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/design/ctp-execution-acceptance.md)。补充上游锁定证据：[Redis insert](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/redis/cache.rs#L515-L523)、[Redis add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/redis/cache.rs#L1828-L1831)、[Postgres add](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/infrastructure/src/sql/cache.rs#L1180-L1185)、[event-store capture](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/event_store/src/capture/adapter.rs#L225-L266)、[durable watermark/anchor](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/event_store/src/writer/mod.rs#L270-L329)、[Portfolio equity & account snapshot](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L851-L952)。本次为静态源码、既有运行证据和规范收敛；未运行新编译/柜台试验、未修改生产代码，不声称所有门禁解决。
 
 
 ### 13.12 R0 编码前终审（2026-12-10）

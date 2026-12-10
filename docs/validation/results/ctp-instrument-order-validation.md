@@ -28,4 +28,4 @@ target/debug/nautilus-ctp-tts-node --ctp-instrument-order-replay \
   target/validation/ctp-instrument-order-057-rerun.json
 ```
 
-机器记录在 `target/validation/ctp-instrument-order-057-final.json`。输入原始日志留在本机。相关回归见[只读回放](live-read-only-replay.md)和[恢复故障矩阵](ctp-recovery-faults.md)。
+机器记录在 `target/validation/ctp-instrument-order-057-final.json`。输入原始日志留在本机。相关回归见[只读回放](live-read-only-replay.md)和[恢复故障矩阵](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/ctp-recovery-faults.md)。

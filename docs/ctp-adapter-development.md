@@ -1,6 +1,6 @@
 # nautilus-ctp 开发原则
 
-仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。框架、模块划分和目标目录见 [CTP Rust adapter 设计与验收](ctp-rust-adapter-design.md#crate-框架)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/rust.md)
+仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../README.md#project-structure)，早期设计见 [历史归档](validation/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/docs/developer_guide/rust.md)
 
 ## 领域模型与重构原则
 
@@ -12,7 +12,7 @@
 
 ## 实现参考顺序
 
-公共机制以 Nautilus 的共享 API、真实源码和开发指南为准。按领域相似性选择官方 adapter，不再要求所有设计首先模仿 OKX。目录、工厂、任务、限频及回报流可参考 OKX；接入服务与交易所分离、统一资金账户和多市场路由优先研究 Interactive Brokers；快照成交增量可对照 Betfair，标准逐笔成交对照 OKX/Binance。首先核对锁定版本行为，同时主动研究 develop 的工程实践；只有经过版本兼容性与验收后才采用。[锁定版 OKX adapter](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx) · [OKX 与 CTP 的目录映射](ctp-rust-adapter-design.md#目录组织)
+公共机制以 Nautilus 的共享 API、真实源码和开发指南为准。按领域相似性选择官方 adapter，不再要求所有设计首先模仿 OKX。目录、工厂、任务、限频及回报流可参考 OKX；接入服务与交易所分离、统一资金账户和多市场路由优先研究 Interactive Brokers；快照成交增量可对照 Betfair，标准逐笔成交对照 OKX/Binance。首先核对锁定版本行为，同时主动研究 develop 的工程实践；只有经过版本兼容性与验收后才采用。[锁定版 OKX adapter](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx) · [OKX 与 CTP 的目录映射](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-rust-adapter-design.md#目录组织)
 
 选择参照时记录真实领域相似点、差异、锁定源码位置和独立验收预期。官方实现提供机制与工程参考，不决定 CTP 的领域模型。
 
