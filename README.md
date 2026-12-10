@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，使用 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider 及事件接口，实现符合国内期货市场业务规则的行情接入、历史回放与交易执行能力。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能实测已审查，文档重组后的本地布局检查待执行。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前为 S 阶段全工程收敛，不是 R1 功能实施。Execution 仅具有限只读能力，生产交易关闭。
+> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能审查和文档重组后的本地布局检查均已通过，S 阶段关闭。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前进入 R1 标准交易执行重构。Execution 仅具有限只读能力，生产交易关闭。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -198,8 +198,8 @@ bash test.sh --no-default-features
 | [交易日历](docs/design/trading-calendar-module.md) | Calendar 模块设计 |
 | [Bar 聚合](docs/design/ctp-bar-aggregation.md) | K 线聚合语义 |
 | [Data 验收](docs/validation/plans/ctp-data-acceptance.md) | 行情能力、回归与证据边界 |
-| [Trader 最终设计](docs/architecture/ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛) | R0 目标契约，S 完成后才进入 R1 |
-| [当前清理与验收记录](docs/validation/plans/ctp-trader-r1-checkpoint.md) | C 阶段结果及 S 门禁 |
+| [Trader 最终设计](docs/architecture/ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛) | R0 目标契约与 R1 实施依据 |
+| [当前清理与验收记录](docs/validation/plans/ctp-trader-r1-checkpoint.md) | C/S 阶段结果与 R1 验收门禁 |
 | [验证索引](docs/validation/README.md) | 历史实验与可复现证据 |
 | [测试环境](docs/development/test-environments.md) | SimNow / TTS / LocalCTP 的适用范围 |
 

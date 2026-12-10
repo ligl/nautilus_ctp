@@ -33,6 +33,6 @@ Candidate memory stable from day 2. Total elapsed +3.04%, final memory +156 KiB 
 
 ## Review disposition
 
-Accepted for S cleanup scope: no blocking degradation observed in paired throughput or central latency, no pending expansion or sampled post-warm-up memory growth. The modest soak slowdown is recorded, not ignored. No predeclared numerical threshold; no production performance certification. Preserve original report locally. Remaining gate: post-relocation layout audit; deferred execution and native-market capabilities remain unpassed.
+Accepted for S cleanup scope: no blocking degradation observed in paired throughput or central latency, no pending expansion or sampled post-warm-up memory growth. The modest soak slowdown is recorded, not ignored. No predeclared numerical threshold; no production performance certification. Preserve original report locally. The later post-relocation layout audit and S exit are recorded in the phase checkpoint. Deferred execution and native-market capabilities remain unverified.
 
 [Phase checkpoint](../plans/ctp-trader-r1-checkpoint.md) · [Validation index](../README.md)
