@@ -39,6 +39,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 [dev-dependencies]
 nautilus-portfolio = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
+nautilus-infrastructure = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803", default-features = false, features = ["redis"] }
 nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", rev = "663695d39621a249858e2e05c64b1e2035d5b803" }
 
 rstest = { version = "0.29", default-features = false }
