@@ -1,0 +1,13 @@
+# Market replay
+
+独立锁定的生产 Adapter 回放与 Nautilus Core 消费工具，使用根包 CtpReplayDriver/CtpReplayDataClient。合成、all-projections、multi-load、recorded、storage-write/read 的代码和锁文件保持原样。
+
+从仓库根目录执行：
+
+```bash
+cargo run --locked --manifest-path tools/market-replay/Cargo.toml
+cargo run --locked --manifest-path tools/market-replay/Cargo.toml -- all-projections
+cargo run --locked --release --manifest-path tools/market-replay/Cargo.toml -- multi-load 12
+```
+
+生产数据端到端回归见 [测试规范](../../docs/testing/README.md)；原始样本见 [test_data](../../test_data/README.md)。该工具不是真实逐笔成交还原或生产验收。

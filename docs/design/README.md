@@ -4,13 +4,13 @@
 
 | 领域 | 现行契约入口 | 实现入口 |
 | --- | --- | --- |
-| SDK / Native API | [总规范 §5、§13.3](../architecture/ctp-refactoring-implementation.md) | [src/ctp_api](../../src/ctp_api/) |
-| Calendar | [文件格式](trading-calendar-format.md)、[查询模块](trading-calendar-module.md) | [src/calendar](../../src/calendar/) |
+| SDK / Native API | [总规范 §5、§13.3](../architecture/ctp-refactoring-implementation.md) | [src/ctp_api](../../src/ctp_api) |
+| Calendar | [文件格式](trading-calendar-format.md)、[查询模块](trading-calendar-module.md) | [src/calendar](../../src/calendar) |
 | Provider | [Provider 设计](ctp-instrument-provider-design.md)，阅读后续 I3/I4 裁定覆盖早期候选 | [src/provider.rs](../../src/provider.rs) |
-| Data | [总规范 §3](../architecture/ctp-refactoring-implementation.md)、[Data 验收计划](../validation/plans/ctp-data-acceptance.md) | [src/data.rs](../../src/data.rs)、[src/data](../../src/data/) |
+| Data | [总规范 §3](../architecture/ctp-refactoring-implementation.md)、[Data 验收计划](../testing/data-acceptance.md) | [src/data.rs](../../src/data.rs)、[src/data](../../src/data) |
 | Bar | [发布契约 §52](ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition)、§53 遗留路径迁移 | [src/data/bars.rs](../../src/data/bars.rs) |
-| Execution | [总规范 §13](../architecture/ctp-refactoring-implementation.md) | [src/execution.rs](../../src/execution.rs)、[src/execution](../../src/execution/) |
+| Execution | [总规范 §13](../architecture/ctp-refactoring-implementation.md) | [src/execution.rs](../../src/execution.rs)、[src/execution](../../src/execution) |
 
-[Bar 聚合早期规则与证据](ctp-bar-aggregation.md) 保留研究依据；与现行 §52/§53 冲突的早期规则不生效。Trader 目标设计暂保留于总规范 §13，避免另建重复的执行规范。正式交易仍关闭，见 [阶段门禁](../validation/plans/ctp-trader-r1-checkpoint.md)。
+[Bar 聚合早期规则与证据](ctp-bar-aggregation.md) 保留研究依据；与现行 §52/§53 冲突的早期规则不生效。Trader 目标设计暂保留于总规范 §13，避免另建重复的执行规范。正式交易仍关闭，见 [阶段门禁](../testing/trader-checkpoint.md)。
 
 [返回文档总索引](../README.md)

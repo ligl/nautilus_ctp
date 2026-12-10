@@ -201,7 +201,7 @@ CTP_WH6_CAPTURE="$capture" CTP_WH6_TRADING_DAY=20261203 \
 CTP_WH6_CSV="$out/adapter.csv" \
 cargo test --locked --lib export_rb2701_wh6_replay -- --ignored
 
-python3 validation-probes/compare-rb2701-minute-bars.py \
+python3 tests/regression/compare-rb2701-minute-bars.py \
   "$out/adapter.csv" "$wh6" "$out/comparison.csv" \
   --from-end 2026-12-02T22:15:00+08:00 \
   --through-end 2026-12-02T22:58:00+08:00
@@ -217,7 +217,7 @@ P3.7b 实收修正：2026-12-02 夜盘当前实现第一次复验为 36/44（8 �
 
 ```bash
 CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_QUOTE_SECONDS=65400 \
-cargo run --locked --manifest-path validation-probes/tts-probe/Cargo.toml \
+cargo run --locked --manifest-path tools/ctp-capture/Cargo.toml \
   --no-default-features --features simnow --bin nautilus-ctp-simnow-probe -- \
   "$SIMNOW_SDK_PROFILE" "$SIMNOW_LOCAL_CONFIG" --market-data-only
 ```
@@ -229,7 +229,7 @@ CTP_WH6_CAPTURE=/tmp/rb2701-week-events.jsonl CTP_WH6_CSV=/tmp/rb2701-calendar-b
 CTP_WH6_TRADING_DAY=20261130 CTP_WH6_LAST_TRADING_DAY=20261204 CTP_WH6_CALENDAR_BARS=1 \
 cargo test --locked --lib export_rb2701_wh6_replay -- --ignored
 
-python3 validation-probes/compare-rb2701-calendar-bars.py \
+python3 tests/regression/compare-rb2701-calendar-bars.py \
   /tmp/rb2701-week-events.jsonl /tmp/rb2701-calendar-bars.csv \
   test_data/wh6/2026-12-05/SHFE/rb2701 /tmp/rb2701-calendar-comparison.csv \
   --from 2026-11-30 --through 2026-12-04
@@ -253,7 +253,7 @@ python3 validation-probes/compare-rb2701-calendar-bars.py \
 本地候选调查（不连接柜台、不改原始文件）：
 
 ```bash
-python3 validation-probes/inspect-sparse-market-samples.py \
+python3 tests/regression/inspect-sparse-market-samples.py \
   test_data/wh6/2026-12-05 target/validation
 ```
 
@@ -264,7 +264,7 @@ python3 validation-probes/inspect-sparse-market-samples.py \
 固定原始数据 commit 87ea207：RB2709/Y2709/JD2709 原始 DAT 的6392根分钟记录与CSV时间/OHLCV逐条一致、均无零量。独立同阶段对照2566个稀疏有量窗口全部匹配，1846个全空窗口均无高周期记录，351个完整窗口匹配。进一步 SHFE 日历范围79个RB2709业务日，4493个有量日内窗全部匹配、4121个全空日内窗均缺席；1m重算日线存在4个差异、1个全空且缺席，周线15/17匹配；原始日线合成周线17/17。两种日内口径样本重叠，不累加。详见重构规范 §10.1.98。历史 WH6 输出目标修订为稀疏序列：不生成零成交横线，不压缩时间窗口。P3.8d1 已将此输出目标落实到生产 BarSeries：无正量不创建待发布 OHLCV，保留覆盖进度和日极值参考，发布端另检查 volume>0。CTP 低活跃实时交付与覆盖证据尚未取得，不据此放宽所有覆盖规则或声称可实盘。复现入口：
 
 ```bash
-python3 validation-probes/compare-wh6-sparse-windows.py \\
+python3 tests/regression/compare-wh6-sparse-windows.py \\
   test_data/wh6/2026-12-06 /tmp/wh6-sparse-calendar.csv \\
   --symbols rb2709 y2709 jd2709 --shfe-calendar config/calendar/SHFE/2026.toml
 ```

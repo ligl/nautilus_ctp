@@ -1,0 +1,34 @@
+# 工程测试与验收
+
+统一入口：仓库根目录执行 `bash test.sh --full`。常规 Rust 回归仍使用 `bash test.sh [Cargo test 参数]`。
+
+| 范围 | 长期入口 | 验证边界 |
+| --- | --- | --- |
+| 全量离线回归 | [run-project-validation.sh](../../tests/regression/run-project-validation.sh) | 布局、无 SDK、双 ABI、MD、Provider、Data、A/B 和 Soak |
+| Data/Calendar | [run-data-validation.sh](../../tests/regression/run-data-validation.sh) | 生产投影、Core 消费、合成与既有输入回放、基准和状态有界性 |
+| Native MD | [run-md-recovery-validation.sh](../../tests/regression/run-md-recovery-validation.sh) | SDK fixture 与故障注入 |
+| Native Trader | [run-execution-account-validation.sh](../../tests/regression/run-execution-account-validation.sh) | 目前仅清理后的只读及原生命令边界 |
+| 数据综合回归 | [run-data-closeout.sh](../../tests/regression/run-data-closeout.sh) | Data、性能 A/B、原生发布时序 |
+| 离线账户证据 | [run-execution-evidence.sh](../../tests/regression/run-execution-evidence.sh) | 原始账户事实分析，不是生产经济映射 |
+| 布局审计 | [check-project-layout.py](../../tests/regression/check-project-layout.py) | 本地路径、脚本语法、依赖 pin 和锁存在性 |
+
+```bash
+bash test.sh
+bash test.sh --no-default-features --features openctp
+bash test.sh --no-default-features
+bash test.sh --full
+```
+
+全量入口自动发现与根 Cargo.toml 锁定版本一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11）；仍允许 HEADERS_CTP / HEADERS_OPENCTP 环境变量或两个显式目录参数覆盖，随后两个可选参数分别为已有 instrument capture、CPU 编号。运行时保留实时终端输出、逐项日志、status.tsv、环境信息和 SHA256SUMS。归档路径仍为 target/validation，保留历史证据不迁移。默认离线回归不连接真实或模拟柜台，不报撤单。
+
+[Core 消费测试](../../tests/core-consumers/README.md) 与 [生产回放工具](../../tools/market-replay/Cargo.toml) 使用独立锁文件；[SDK 采集工具](../../tools/ctp-capture/README.md) 不属于默认回归，在线使用需独立授权。历史研究仅通过 [归档索引](history.md) 查询。
+
+## 当前阶段
+
+- [Data 验收契约与剩余覆盖](data-acceptance.md)
+- [Trader 阶段记录](trader-checkpoint.md)
+- [S 性能审查](s-performance-review-20261210.md)
+- [记录模板](record-template.md)
+- [文档总索引](../README.md)
+
+旧统一回归 58bada0 顶层 12 项 EXIT_0，性能审查已通过 S 清理范围。测试体系迁移后的本地全量回归尚待执行。EXIT_0 仅代表实际命令成功，DEFERRED 不计通过，生产交易仍关闭。记录实际 commit、环境、锁、输入、判据与结果，不通过删除安全断言取得绿色结果。
