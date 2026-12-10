@@ -37,7 +37,7 @@ use super::{
 use crate::{
     common::{
         credential::CtpCredentials,
-        enums::{CtpExchange, split_future_id, future_id},
+        enums::{CtpExchange, split_future_id, future_id, native_future_symbol},
     },
     config::{CtpFrontConfig, CtpTraderConfig},
 };
@@ -948,11 +948,8 @@ impl TraderSession {
     async fn lookup(&mut self, instrument_id: InstrumentId) -> Result<InstrumentDefinition> {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         let mut request = CThostFtdcQryInstrumentField::default();
-        let (contract, exchange) = split_future_id(&instrument_id)?;
-        let native = if exchange == CtpExchange::Czce {
-            let (product, yymm) = contract.split_at(contract.len() - 4);
-            format!("{product}{}", &yymm[1..])
-        } else { contract.to_owned() };
+        let (_, exchange) = split_future_id(&instrument_id)?;
+        let native = native_future_symbol(&instrument_id)?;
         put(&mut request.InstrumentID, &native, "InstrumentID")?;
         put(&mut request.ExchangeID, exchange.as_str(), "ExchangeID")?;
         let guard = QueryGuard::new(&self.session_valid);
@@ -1154,8 +1151,9 @@ impl TraderSession {
         let guard = QueryGuard::new(&self.session_valid);
         let rows = time::timeout(timeout, self.query_orders(Some(instrument)))
             .await.context("CTP scoped order query timed out")??;
-        let exchange = CtpExchange::try_from(instrument.venue)?;
-        ensure!(rows.iter().all(|row| row.instrument == instrument.symbol.as_str()
+        let exchange = split_future_id(&instrument)?.1;
+        let native = native_future_symbol(&instrument)?;
+        ensure!(rows.iter().all(|row| row.instrument == native.as_ref()
             && row.exchange.as_ref().ok() == Some(&exchange)
             && row.trading_day == trading_day),
             "CTP scoped order query returned a row outside its instrument or trading day");
@@ -1170,9 +1168,9 @@ impl TraderSession {
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         if let Some(instrument) = instrument {
-            let exchange = CtpExchange::try_from(instrument.venue)?;
+            let exchange = split_future_id(&instrument)?.1;
             put(&mut request.ExchangeID, exchange.as_str(), "ExchangeID")?;
-            put(&mut request.InstrumentID, instrument.symbol.as_str(), "InstrumentID")?;
+            put(&mut request.InstrumentID, native_future_symbol(&instrument)?.as_ref(), "InstrumentID")?;
         }
         let api: &TraderApi = &self.api;
         let id = self

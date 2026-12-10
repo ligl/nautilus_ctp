@@ -133,13 +133,7 @@ impl CtpExecutionClientConfig {
     /// Explicit Nautilus execution routes for this account.
     #[must_use]
     pub fn routing(&self) -> RoutingConfig {
-        let mut venues: Vec<_> = self
-            .exchanges
-            .iter()
-            .map(|exchange| exchange.as_str().to_owned())
-            .collect();
-        venues.sort_unstable();
-        venues.dedup();
+        let venues = vec!["CTP".to_owned()];
         RoutingConfig {
             venues: Some(venues),
             ..Default::default()

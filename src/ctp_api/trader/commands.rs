@@ -8,7 +8,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use super::{AccountBinding, LocalOrderIdentity, Offset, OrderSide, TraderLogin};
 use super::super::protocol::{put, sdk_decimal, text};
-use crate::common::enums::CtpExchange;
+use crate::common::enums::{CtpExchange, split_future_id, native_future_symbol};
 
 /// A transient encoding input, not an additional OMS or persistent intent.
 pub(super) struct LimitOrder<'a> {
@@ -46,9 +46,7 @@ fn reference(local: &LocalOrderIdentity) -> Result<()> {
 }
 
 fn shfe(instrument: InstrumentId) -> Result<()> {
-    ensure!(CtpExchange::try_from(instrument.venue)? == CtpExchange::Shfe
-        && !instrument.symbol.as_str().is_empty()
-        && instrument.symbol.as_str().bytes().all(|byte| byte.is_ascii_alphanumeric()),
+    ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe,
         "Unsupported CTP command contract");
     Ok(())
 }
@@ -80,7 +78,7 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
     put(&mut row.AccountID, &binding.account_id, "AccountID")?;
     put(&mut row.CurrencyID, "CNY", "CurrencyID")?;
     put(&mut row.ExchangeID, CtpExchange::Shfe.as_str(), "ExchangeID")?;
-    put(&mut row.InstrumentID, order.instrument.symbol.as_str(), "InstrumentID")?;
+    put(&mut row.InstrumentID, native_future_symbol(&order.instrument)?.as_ref(), "InstrumentID")?;
     put(&mut row.OrderRef, &order.local.order_ref, "OrderRef")?;
     row.Direction = match order.side {
         OrderSide::Buy => THOST_FTDC_D_Buy as i8,
@@ -116,7 +114,7 @@ pub(super) fn cancel_request(login: &TraderLogin, binding: &AccountBinding,
     put(&mut row.UserID, &login.user_id, "UserID")?;
     put(&mut row.InvestorID, &binding.investor_id, "InvestorID")?;
     put(&mut row.ExchangeID, CtpExchange::Shfe.as_str(), "ExchangeID")?;
-    put(&mut row.InstrumentID, target.instrument.symbol.as_str(), "InstrumentID")?;
+    put(&mut row.InstrumentID, native_future_symbol(&target.instrument)?.as_ref(), "InstrumentID")?;
     put(&mut row.OrderRef, &target.local.order_ref, "OrderRef")?;
     if let Some(raw) = target.raw_system_id {
         ensure!(!raw.trim().is_empty() && raw.trim().bytes().all(|byte| byte.is_ascii_graphic() && byte != b':'),
@@ -509,7 +507,7 @@ impl super::TraderSession {
         observation.validate(login, binding)?;
         let row = observation.order();
         let raw_system_id = observation.raw_system_id().context("Missing original CTP OrderSysID")?;
-        ensure!(row.instrument == instrument.symbol.as_str()
+        ensure!(row.instrument == native_future_symbol(&instrument)?.as_ref()
             && row.exchange.as_ref().ok() == Some(&CtpExchange::Shfe)
             && raw_system_id.trim() == row.system_id && !row.system_id.is_empty(),
             "CTP cancellation target identity mismatch");
@@ -551,7 +549,7 @@ mod tests {
         let local = local();
         for side in [OrderSide::Buy, OrderSide::Sell] {
             for (offset, code) in [(Offset::Open, b'0'), (Offset::CloseToday, b'3'), (Offset::CloseYesterday, b'4')] {
-                let order = LimitOrder { instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+                let order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), local: &local,
                     side, offset, quantity: 2, price: Decimal::new(31005, 1) };
                 let row = insert_request(&login(), &binding(), &order, 71).unwrap();
                 let echo = InsertEcho::from(&row);
@@ -588,7 +586,7 @@ mod tests {
     #[test]
     fn invalid_wire_values_are_rejected_before_any_send() {
         let local = local();
-        let mut order = LimitOrder { instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+        let mut order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), local: &local,
             side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::ONE };
         assert!(insert_request(&login(), &binding(), &order, 1).is_ok());
         assert!(insert_request(&login(), &binding(), &order, 0).is_err());
@@ -603,9 +601,9 @@ mod tests {
         order.price = Decimal::from(9_007_199_254_740_993_i64);
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
         order.price = Decimal::ONE;
-        order.instrument = "rb2701.DCE".parse().unwrap();
+        order.instrument = "rb2701-XDCE.CTP".parse().unwrap();
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
-        order.instrument = "rb2701.SHFE".parse().unwrap();
+        order.instrument = "rb2701-XSGE.CTP".parse().unwrap();
         let mut changed_login = login();
         changed_login.session_id = 99;
         assert!(insert_request(&changed_login, &binding(), &order, 1).is_err());
@@ -614,7 +612,7 @@ mod tests {
     #[test]
     fn insert_reply_requires_exact_payload_and_separate_api_identity() {
         let local = local();
-        let order = LimitOrder { instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+        let order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), local: &local,
             side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::from(3100) };
         let request = insert_request(&login(), &binding(), &order, 71).unwrap();
         // Explicitly distinct IDs, as observed in the historical SDK probe.
@@ -649,7 +647,7 @@ mod tests {
     #[test]
     fn cancel_reply_does_not_prove_canceled_and_must_match_original_target() {
         let local = local();
-        let target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
+        let target = CancelTarget { instrument: "rb2701-XSGE.CTP".parse().unwrap(),
             trading_day: "20261209", local: &local, raw_system_id: Some("  42") };
         let request = cancel_request(&login(), &binding(), &target, 71, 4).unwrap();
         let mut reply = CommandObservation {
@@ -680,7 +678,7 @@ mod tests {
     #[test]
     fn matched_cancel_reply_resolution_depends_on_actual_terminal_order() {
         let local = local();
-        let target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
+        let target = CancelTarget { instrument: "rb2701-XSGE.CTP".parse().unwrap(),
             trading_day: "20261209", local: &local, raw_system_id: Some("  42") };
         let request = cancel_request(&login(), &binding(), &target, 71, 4).unwrap();
         let attempt = CommandAttempt { id: 71, trading_day: target.trading_day.into(),
@@ -720,7 +718,7 @@ mod tests {
     fn cancel_uses_original_session_and_unmodified_system_id() {
         let mut original = local();
         original.session_id = -31;
-        let mut target = CancelTarget { instrument: "rb2701.SHFE".parse().unwrap(),
+        let mut target = CancelTarget { instrument: "rb2701-XSGE.CTP".parse().unwrap(),
             trading_day: "20261209", local: &original, raw_system_id: Some("       42  ") };
         let row = cancel_request(&login(), &binding(), &target, 81, 5).unwrap();
         let echo = CancelEcho::from(&row);
@@ -735,7 +733,7 @@ mod tests {
         target.raw_system_id = None;
         let row = cancel_request(&login(), &binding(), &target, 82, 6).unwrap();
         assert!(text(&row.OrderSysID).is_empty());
-        target.raw_system_id = Some("rb2701.SHFE:20261209:42");
+        target.raw_system_id = Some("rb2701-XSGE.CTP:20261209:42");
         assert!(cancel_request(&login(), &binding(), &target, 83, 7).is_err());
         target.raw_system_id = Some("   ");
         assert!(cancel_request(&login(), &binding(), &target, 83, 7).is_err());
@@ -862,7 +860,7 @@ impl super::TraderSession {
         let (login, binding) = self.query_identity()?;
         observation.validate(login, binding)?;
         let row = observation.order();
-        ensure!(row.instrument == instrument.symbol.as_str()
+        ensure!(row.instrument == native_future_symbol(&instrument)?.as_ref()
             && row.exchange.as_ref().ok() == Some(&CtpExchange::Shfe)
             && row.state == Some(super::OrderState::Resting)
             && row.traded == 0 && row.remaining == row.quantity,

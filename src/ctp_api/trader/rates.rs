@@ -13,6 +13,8 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
+use crate::common::enums::{CtpExchange, native_future_symbol, split_future_id};
+
 use super::{AccountBinding, Event, Offset, TraderLogin, TraderSession, query::QueryGuard};
 use super::super::protocol::{Response, put, sdk_decimal, text};
 
@@ -149,8 +151,8 @@ impl<T> ContractRateRow<T> {
     /// empty response ExchangeID does not become an invented venue.
     fn bind(self, login: &TraderLogin, binding: &AccountBinding, instrument: InstrumentId) -> Result<ObservedRate<T>> {
         ensure!(self.broker_id == login.broker_id, "CTP rate broker mismatch");
-        ensure!(self.instrument == instrument.symbol.as_str(), "CTP rate instrument mismatch");
-        ensure!(self.exchange.is_empty() || self.exchange == instrument.venue.as_str(), "CTP rate exchange mismatch");
+        ensure!(self.instrument == native_future_symbol(&instrument)?.as_ref(), "CTP rate instrument mismatch");
+        ensure!(self.exchange.is_empty() || self.exchange == split_future_id(&instrument)?.1.as_str(), "CTP rate exchange mismatch");
         ensure!(self.invest_unit_id.is_empty(), "CTP rate investment unit unsupported");
         let investor_range = match self.investor_range as u8 {
             INVESTOR_RANGE_ALL => {
@@ -251,7 +253,7 @@ impl RateFacts {
         let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
             .context("Missing bound CTP commission rate")?;
         ensure!(Decimal::from(row.multiplier) == multiplier, "CTP commission multiplier mismatch");
-        ensure!(instrument.venue.as_str() == "SHFE", "CTP commission offset scope unsupported");
+        ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe, "CTP commission offset scope unsupported");
         ensure!(row.commission.rate.business_type == Some(char::from(THOST_FTDC_BZTP_Future)),
             "CTP commission business type unverified");
         let terms = match offset {
@@ -316,8 +318,8 @@ impl TraderSession {
         let mut request = CThostFtdcQryInstrumentMarginRateField::default();
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
-        put(&mut request.InstrumentID, instrument.symbol.as_str(), "InstrumentID")?;
-        put(&mut request.ExchangeID, instrument.venue.as_str(), "ExchangeID")?;
+        put(&mut request.InstrumentID, native_future_symbol(&instrument)?.as_ref(), "InstrumentID")?;
+        put(&mut request.ExchangeID, split_future_id(&instrument)?.1.as_str(), "ExchangeID")?;
         request.HedgeFlag = THOST_FTDC_HF_Speculation as i8;
         let api: &TraderApi = &self.api;
         let id = self.queries.send(&mut self.events, "margin rate query", |id| {
@@ -336,8 +338,8 @@ impl TraderSession {
         let mut request = CThostFtdcQryInstrumentCommissionRateField::default();
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
-        put(&mut request.InstrumentID, instrument.symbol.as_str(), "InstrumentID")?;
-        put(&mut request.ExchangeID, instrument.venue.as_str(), "ExchangeID")?;
+        put(&mut request.InstrumentID, native_future_symbol(&instrument)?.as_ref(), "InstrumentID")?;
+        put(&mut request.ExchangeID, split_future_id(&instrument)?.1.as_str(), "ExchangeID")?;
         let api: &TraderApi = &self.api;
         let id = self.queries.send(&mut self.events, "commission rate query", |id| {
             api.req_qry_instrument_commission_rate(&mut request, id)
@@ -398,7 +400,7 @@ mod tests {
     #[test]
     fn scope_and_missing_exchange_are_explicit() {
         let mut raw = row();
-        let id: InstrumentId = "rb2701.SHFE".parse().unwrap();
+        let id: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
         let fact = ContractRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
         assert_eq!(fact.investor_range, InvestorRange::Single);
         assert!(!fact.exchange_reported);

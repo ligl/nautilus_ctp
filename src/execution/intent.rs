@@ -14,7 +14,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::enums::CtpExchange, ctp_api::Offset};
+use crate::{common::enums::{CtpExchange, split_future_id}, ctp_api::Offset};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmitIntent {
@@ -153,7 +153,7 @@ impl SubmitIntent {
         };
         ensure!(
             contract.id == init.instrument_id
-                && contract.id.venue == Venue::from(CtpExchange::Shfe)
+                && split_future_id(&contract.id)?.1 == CtpExchange::Shfe
                 && exchanges.contains(&CtpExchange::Shfe),
             "CTP command is outside the supported SHFE route"
         );
@@ -216,7 +216,7 @@ impl SubmitIntent {
     // Current strategy ownership, close availability and funds remain separate.
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
-            self.instrument_id.venue == Venue::from(CtpExchange::Shfe)
+            split_future_id(&self.instrument_id)?.1 == CtpExchange::Shfe
                 && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO,
             "Invalid CTP order intent"
         );
@@ -243,7 +243,7 @@ pub(super) mod tests {
     pub(in crate::execution) fn contract() -> InstrumentAny {
         parse_future(CtpInstrument {
             instrument_id: "rb2701", exchange_id: "SHFE", product_id: "rb",
-            product_class: "1", open_date: "20260102", expire_date: "20270115",
+            product_class: "1", delivery_year: 2027, delivery_month: 1, open_date: "20260102", expire_date: "20270115",
             volume_multiple: 10, price_tick: Decimal::ONE,
         }, UnixNanos::default(), UnixNanos::default()).unwrap().into()
     }
@@ -251,7 +251,7 @@ pub(super) mod tests {
     pub(in crate::execution) fn command() -> SubmitOrder {
         let trader = TraderId::from("TESTER-001");
         let strategy = StrategyId::from("CTP-001");
-        let instrument = "rb2701.SHFE".parse().unwrap();
+        let instrument = "rb2701-XSGE.CTP".parse().unwrap();
         let id = ClientOrderId::new_checked("CTP-ORDER-1").unwrap();
         let init = OrderInitialized {
             trader_id: trader, strategy_id: strategy, instrument_id: instrument, client_order_id: id,

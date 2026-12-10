@@ -146,6 +146,19 @@ pub fn split_future_id(id: &InstrumentId) -> Result<(&str, CtpExchange)> {
     Ok((contract, CtpExchange::from_mic(mic)?))
 }
 
+/// Candidate native code for a canonical ordinary futures contract.
+/// Callers acquiring definitions must verify it against the returned RawSymbol
+/// and delivery fields. Existing contracts must be validated before routing.
+pub(crate) fn native_future_symbol(id: &InstrumentId) -> Result<std::borrow::Cow<'_, str>> {
+    let (contract, market) = split_future_id(id)?;
+    if market == CtpExchange::Czce {
+        let (product, yymm) = contract.split_at(contract.len() - 4);
+        Ok(std::borrow::Cow::Owned(format!("{product}{}", &yymm[1..])))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(contract))
+    }
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::*;

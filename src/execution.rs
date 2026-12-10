@@ -101,9 +101,9 @@ impl CtpExecutionClient {
         );
         let mut symbols = std::collections::HashSet::new();
         for instrument in &config.rate_instruments {
-            let exchange = crate::common::enums::CtpExchange::try_from(instrument.venue)?;
+            let exchange = crate::common::enums::split_future_id(instrument)?.1;
             ensure!(routes.contains(&exchange), "CTP rate instrument outside configured execution routes");
-            ensure!(symbols.insert(instrument.symbol), "Duplicate or ambiguous CTP rate instrument symbol");
+            ensure!(symbols.insert(*instrument), "Duplicate or ambiguous CTP rate instrument symbol");
         }
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
@@ -195,8 +195,7 @@ impl ExecutionClient for CtpExecutionClient {
 
     fn handles_order_venue(&self, venue: Venue) -> bool {
         // The account issuer identifies the gateway, not a contract exchange.
-        crate::common::enums::CtpExchange::try_from(venue)
-            .is_ok_and(|exchange| self.config.exchanges.contains(&exchange))
+        venue == crate::common::enums::ctp_venue()
     }
 
     fn supports_order_status_query(&self, _instrument_id: nautilus_model::identifiers::InstrumentId) -> bool {
