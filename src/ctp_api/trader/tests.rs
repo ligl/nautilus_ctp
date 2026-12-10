@@ -532,7 +532,7 @@ async fn instrument_discovery_native_probe() -> Result<()> {
                             let converted = (|| -> Result<()> {
                                 ensure!(!symbol.is_empty() && symbol.bytes().all(|b| b.is_ascii_alphanumeric()),
                                     "Invalid CTP futures instrument code");
-                                let id: InstrumentId = format!("{symbol}.{exchange}").parse()?;
+                                let id = future_id(row.exchange, &row.product_id, row.delivery_year, row.delivery_month)?;
                                 crate::provider::checked_batch(&[id], vec![row], 0.into())?;
                                 Ok(())
                             })();
@@ -678,8 +678,8 @@ async fn instrument_provider_discovery_native_probe() -> Result<()> {
             anyhow::bail!("Unexpected non-futures instrument {id}");
         };
         crate::provider::validate_definition(*id, future)?;
-        let _: CtpExchange = id.venue.try_into()?;
-        *futures_by_exchange.entry(id.venue.as_str().to_owned()).or_default() += 1;
+        let (_, exchange) = split_future_id(id)?;
+        *futures_by_exchange.entry(exchange.as_str().to_owned()).or_default() += 1;
     }
     println!("INSTRUMENT_DISCOVERY {}", serde_json::json!({
         "mode": "provider_load_all", "initialized": true,
@@ -1149,7 +1149,7 @@ async fn late_command_replies_require_the_retired_attempt_and_consistent_outcome
     let binding = AccountBinding { investor_id: "investor".into(), account_id: "funds".into() };
     let local = LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "27".into() };
     let request = insert_request(&login, &binding, &LimitOrder {
-        instrument: "rb2701.SHFE".parse().unwrap(), local: &local,
+        instrument: future_id(CtpExchange::Shfe, "rb", 2027, 1).unwrap(), local: &local,
         side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::from(3100),
     }, 71).unwrap();
     events.register_attempt(CommandAttempt {
