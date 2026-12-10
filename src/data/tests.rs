@@ -83,6 +83,8 @@ fn shfe_test_instrument(symbol: &str) -> FuturesContract {
             exchange_id: "SHFE",
             product_id: symbol.trim_end_matches(|c: char| c.is_ascii_digit()),
             product_class: "1",
+            delivery_year: 2000 + symbol[symbol.len()-4..symbol.len()-2].parse::<i32>().unwrap(),
+            delivery_month: symbol[symbol.len()-2..].parse().unwrap(),
             open_date: "20260116",
             expire_date: "20270115",
             volume_multiple: 10,
@@ -152,7 +154,7 @@ async fn existing_host_instrument_needs_no_trader_and_is_not_republished() {
     assert!(missing.is_empty());
     assert!(client.provider.as_ref().unwrap().store().is_empty());
     config.instrument_query = None;
-    config.instrument_ids.push("hc2701.SHFE".parse().unwrap());
+    config.instrument_ids.push("hc2701-XSGE.CTP".parse().unwrap());
     let mut client = CtpDataClient::new(
         ClientId::from("CTP"),
         CacheView::new(host),
@@ -331,16 +333,16 @@ fn raw_input_at<Receipt>(received_at: Receipt) -> RawMarketData<Receipt> {
 fn raw_input_resolves_identity_before_projection() {
     let id = instrument().id;
     let mut raw = raw_input();
-    assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_ok());
+    assert!(QuoteSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_ok());
     raw.exchange_id.clear();
-    assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_ok());
+    assert!(QuoteSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_ok());
     raw.exchange_id = "DCE".into();
-    assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_err());
+    assert!(QuoteSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_err());
     raw.exchange_id = "X".into();
-    assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_err());
+    assert!(QuoteSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_err());
     raw.exchange_id = "SHFE".into();
     raw.sdk_instrument_id = "cu2701".into();
-    assert!(QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).is_err());
+    assert!(QuoteSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_err());
 }
 
 #[test]
@@ -348,7 +350,7 @@ fn normalization_moves_owned_labels_and_skips_unused_price_fields() {
     let id = instrument().id;
     let mut raw = raw_input();
     let label = raw.trading_day.as_ptr();
-    let normalized = QuoteSnapshot::from_raw(&mut raw, id, false, false, false, false).unwrap();
+    let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument(), false, false, false, false).unwrap();
     assert_eq!(normalized.trading_day.as_ptr(), label);
     assert!(raw.trading_day.is_empty());
     assert_eq!(normalized.volume, 42);
@@ -357,7 +359,7 @@ fn normalization_moves_owned_labels_and_skips_unused_price_fields() {
     assert!(normalized.bids.iter().all(|level| level.volume == 0));
 
     let mut raw = raw_input();
-    let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, false, true, false).unwrap();
+    let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument(), true, false, true, false).unwrap();
     assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
     assert_eq!(raw.trading_day, "20261130");
     assert_eq!(raw.bids[0].price, Some(f64::MAX));
@@ -392,7 +394,7 @@ fn only_admitted_calendar_bars_need_daily_extrema(
     let mut raw = raw_input();
     raw.highest_price = Some(3200.0);
     raw.lowest_price = Some(3000.0);
-    let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, false, true, needs_day_extrema).unwrap();
+    let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument(), true, false, true, needs_day_extrema).unwrap();
     assert_eq!(normalized.day_high, expected.then_some(Decimal::from(3200)));
     assert_eq!(normalized.day_low, expected.then_some(Decimal::from(3000)));
     // The raw subscriber and the instrument-wide counter retain their
@@ -435,7 +437,7 @@ fn raw_input_preserves_public_fields_and_independent_time_validity() {
     let instrument = instrument();
     let id = instrument.id;
     let mut raw = raw_input();
-    let normalized = QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).unwrap();
+    let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument, true, true, true, true).unwrap();
     assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
     assert_eq!(normalized.volume, 42);
     assert_eq!(normalized.bids[0].price, None);
@@ -443,7 +445,7 @@ fn raw_input_preserves_public_fields_and_independent_time_validity() {
     let timestamp = TimedSnapshot::new(&normalized, &instrument).unwrap().timestamp;
     assert_eq!(raw.ts_init, UnixNanos::from(100));
     raw.update_millis = 1000;
-    let invalid = QuoteSnapshot::from_raw(&mut raw, id, true, true, true, true).unwrap();
+    let invalid = QuoteSnapshot::from_raw(&mut raw, &instrument, true, true, true, true).unwrap();
     assert!(TimedSnapshot::new(&invalid, &instrument).is_err());
     let tick = raw.into_tick(id, None);
     assert_eq!(tick.instrument_id, id);
@@ -3142,11 +3144,11 @@ fn calendar_day_groups_end_at_the_last_session_before_contract_expiry() {
 // Historical non-calendar ReplayBars tests are archived; current consumers
 // exercise sparse windows, rebase, auction admission and breaks.
 #[rstest]
-#[case("rb2701.SHFE", true)]
-#[case("hc2701.SHFE", true)]
-#[case("bu2701.SHFE", true)]
-#[case("au2702.SHFE", false)]
-#[case("rb2701.DCE", false)]
+#[case("rb2701-XSGE.CTP", true)]
+#[case("hc2701-XSGE.CTP", true)]
+#[case("bu2701-XSGE.CTP", true)]
+#[case("au2702-XSGE.CTP", false)]
+#[case("rb2701-XDCE.CTP", false)]
 fn minute_bar_accepts_only_the_supported_product_profiles(
     #[case] instrument: &str,
     #[case] supported: bool,
@@ -3550,7 +3552,7 @@ valid_until = 2027-01-01
                 let price = 3100 + 10 * i as i32;
                 let volume = (index * (1 + i % 3)) as i32;
                 let mut raw = worker_test_frame(&day, &clock, volume, sequence);
-                raw.sdk_instrument_id = market.instrument.id.symbol.to_string();
+                raw.sdk_instrument_id = market.instrument.raw_symbol.to_string();
                 raw.last_price = Some(f64::from(price));
                 raw.turnover = Some(f64::from(volume) * f64::from(price) * 10.0);
                 for level in 0..CTP_BOOK_LEVELS {
@@ -3772,7 +3774,7 @@ fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() 
         ("09:03:59", 107),
     ] {
         let mut raw = worker_test_frame("20261008", clock, volume, now);
-        let normalized = QuoteSnapshot::from_raw(&mut raw, instrument.id, true, false, true, false).unwrap();
+        let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument, true, false, true, false).unwrap();
         assert!(market.process(raw, &mut egress).unwrap());
         ingest_recorded_bar_frame(&mut source, &mut replay, &normalized, &instrument, exchange, "RB").unwrap();
         assert_eq!(market.next_deadline(), replay[0].1.deadline());
@@ -5000,7 +5002,7 @@ fn client_rejects_missing_exchange_calendar_before_native_connect() {
     use nautilus_common::clock::VirtualClock;
 
     let id = instrument().id;
-    let other: InstrumentId = "m2701.DCE".parse().unwrap();
+    let other: InstrumentId = "m2701-XDCE.CTP".parse().unwrap();
     let config = CtpDataClientConfig {
         front: crate::config::CtpFrontConfig {
             library: "unused".into(),
@@ -6205,6 +6207,9 @@ fn export_rb2701_wh6_replay() -> Result<()> {
             exchange_id: field("ExchangeID")?,
             product_id: field("ProductID")?,
             product_class: field("ProductClass")?,
+            // Historical fixture lacks delivery fields; explicit rb2701 fixture contract.
+            delivery_year: 2027,
+            delivery_month: 1,
             open_date: field("OpenDate")?,
             expire_date: field("ExpireDate")?,
             volume_multiple: raw["VolumeMultiple"].as_i64().context("missing VolumeMultiple")?.try_into()?,
@@ -6252,7 +6257,7 @@ fn export_rb2701_wh6_replay() -> Result<()> {
         let event: Value = serde_json::from_str(&line?)?;
         let raw = &event["data"];
         if event["kind"] != "quote_snapshot"
-            || raw["InstrumentID"] != instrument.id.symbol.as_str()
+            || raw["InstrumentID"] != instrument.raw_symbol.as_str()
         {
             continue;
         }

@@ -60,7 +60,7 @@ use tokio::sync::watch;
 
 use crate::{
     calendar::ExchangeCalendar,
-    common::enums::CtpExchange,
+    common::enums::{CtpExchange, ctp_venue, split_future_id},
     common::parse::sdk_decimal,
     common::reconnect::{FrontSelection, FrontStatus, front_backoff, reset_md_backoff_after_session},
     config::{CtpDataClientConfig, CtpMarketDataMode},
@@ -264,10 +264,10 @@ impl CtpDataClient {
     ) -> Result<Self> {
         ensure!(!config.instrument_ids.is_empty(), "CTP instruments are empty");
         config.instrument_ids.sort_unstable();
-        let mut wire_symbols =
+        let mut identities =
             std::collections::HashSet::with_capacity(config.instrument_ids.len());
         for id in &config.instrument_ids {
-            let exchange = CtpExchange::try_from(id.venue)?;
+            let exchange = split_future_id(&id)?.1;
             let calendar = config.calendar.exchange(exchange)
                 .with_context(|| format!("CTP calendar has no {exchange} data for {id}"))?;
             ensure!(
@@ -275,15 +275,7 @@ impl CtpDataClient {
                 "CTP calendar for {exchange} must use Asia/Shanghai, got {}",
                 calendar.timezone()
             );
-            let symbol = id.symbol.as_str();
-            ensure!(
-                !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-                "Invalid CTP futures instrument code"
-            );
-            ensure!(
-                wire_symbols.insert(symbol),
-                "Duplicate CTP wire symbol {symbol}; MD subscriptions have no venue argument"
-            );
+            ensure!(identities.insert(*id), "Duplicate CTP instrument {id}");
         }
         config.front.validate()?;
         ensure!(
@@ -464,7 +456,7 @@ impl CtpDataClient {
     fn require_exchange_calendar(&self, id: InstrumentId, period: BarPeriod) -> Result<()> {
         ensure!(self.config.market_data_mode == CtpMarketDataMode::Live,
             "CTP live bar subscriptions require live market data mode");
-        let exchange = CtpExchange::try_from(id.venue)?;
+        let exchange = split_future_id(&id)?.1;
         let calendar = self.config.calendar
             .exchange(exchange)
             .with_context(|| format!("CTP bar calendar has no {exchange} data"))?;
@@ -535,7 +527,7 @@ impl DataClient for CtpDataClient {
     }
 
     fn venue(&self) -> Option<Venue> {
-        None
+        Some(ctp_venue())
     }
 
     fn start(&mut self) -> Result<()> {
@@ -606,8 +598,11 @@ impl DataClient for CtpDataClient {
             let now = jiff::Timestamp::from_nanosecond(i128::from(now.as_u64()))?;
             Some(get_timezone("Asia/Shanghai")?.to_datetime(now).date())
         } else { None };
+        let mut wire_symbols = std::collections::HashSet::new();
         for instrument in definitions.values() {
-            let exchange = CtpExchange::try_from(instrument.id.venue)?;
+            ensure!(wire_symbols.insert(instrument.raw_symbol),
+                "Duplicate CTP wire symbol {}; MD subscriptions have no exchange argument", instrument.raw_symbol);
+            let exchange = split_future_id(&instrument.id)?.1;
             let calendar = self.config.calendar.exchange(exchange).context("Missing CTP exchange calendar")?;
             require_market_product(instrument, calendar)?;
             if let Some(date) = live_date {
@@ -1009,10 +1004,10 @@ async fn run_md(
     let client_id = status.client_id();
     let mut markets = BTreeMap::new();
     for instrument in definitions.into_values() {
-        let exchange = CtpExchange::try_from(instrument.id.venue)?;
+        let exchange = split_future_id(&instrument.id)?.1;
         let exchange_calendar = calendar.exchange(exchange).context("Missing CTP exchange calendar")?;
         markets.insert(
-            instrument.id.symbol.to_string(),
+            instrument.raw_symbol.to_string(),
             ActiveMarket::new(instrument, MarketCalendar::Borrowed(exchange_calendar)),
         );
     }
@@ -1257,7 +1252,7 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         let needs_trade = admitted(self.desired.trade_ticks) || needs_bar;
         let needs_day_extrema = self.desired.needs_day_extrema(|instance| admitted(Some(instance)));
         let raw = match QuoteSnapshot::from_raw(
-            &mut input, instrument.id, publish_raw, needs_book, needs_trade, needs_day_extrema,
+            &mut input, instrument, publish_raw, needs_book, needs_trade, needs_day_extrema,
         ) {
             Ok(raw) => raw,
             Err(error) => {
@@ -1512,19 +1507,20 @@ struct QuoteSnapshot {
 impl QuoteSnapshot {
     fn from_raw<Receipt>(
         raw: &mut RawMarketData<Receipt>,
-        id: InstrumentId,
+        instrument: &FuturesContract,
         preserve_raw: bool,
         needs_book: bool,
         needs_trade: bool,
         needs_day_extrema: bool,
     ) -> Result<Self> {
         let exchange = raw.exchange()?;
+        let market = split_future_id(&instrument.id)?.1;
         ensure!(
-            raw.sdk_instrument_id == id.symbol.as_str(),
+            raw.sdk_instrument_id == instrument.raw_symbol.as_str(),
             "CTP quote instrument mismatch"
         );
         ensure!(
-            exchange.is_none_or(|exchange| Venue::from(exchange) == id.venue),
+            exchange.is_none_or(|exchange| exchange == market),
             "CTP quote exchange mismatch"
         );
         // Raw delivery needs the original strings. Otherwise move their
@@ -1551,14 +1547,15 @@ impl QuoteSnapshot {
     }
 }
 
-fn check_instrument(row: &QuoteSnapshot, id: InstrumentId) -> Result<()> {
+fn check_instrument(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<()> {
+    let market = split_future_id(&instrument.id)?.1;
     ensure!(
-        row.instrument_id == id.symbol.as_str(),
+        row.instrument_id == instrument.raw_symbol.as_str(),
         "CTP quote instrument mismatch"
     );
     ensure!(
         row.exchange
-            .is_none_or(|exchange| Venue::from(exchange) == id.venue),
+            .is_none_or(|exchange| exchange == market),
         "CTP quote exchange mismatch"
     );
     Ok(())
@@ -1576,7 +1573,7 @@ struct TimedSnapshot<'a> {
 
 impl<'a> TimedSnapshot<'a> {
     fn new(raw: &'a QuoteSnapshot, instrument: &'a FuturesContract) -> Result<Self> {
-        check_instrument(raw, instrument.id)?;
+        check_instrument(raw, instrument)?;
         let local = snapshot_datetime(raw)?;
         let timestamp = snapshot_timestamp(local)?;
         Ok(Self {

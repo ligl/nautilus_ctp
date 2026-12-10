@@ -59,7 +59,7 @@ impl CtpReplayDataClient {
         for instrument in instruments {
             let id = instrument.id;
             validate_definition(id, &instrument)?;
-            let exchange = CtpExchange::try_from(id.venue)?;
+            let exchange = split_future_id(&id)?.1;
             let definition = calendar.exchange(exchange).context("Missing replay exchange calendar")?;
             ensure!(definition.timezone() == "Asia/Shanghai", "Invalid CTP calendar timezone");
             require_market_product(&instrument, definition)?;
@@ -142,7 +142,7 @@ impl CtpReplayDataClient {
 #[async_trait(?Send)]
 impl DataClient for CtpReplayDataClient {
     fn client_id(&self) -> ClientId { self.client_id }
-    fn venue(&self) -> Option<Venue> { None }
+    fn venue(&self) -> Option<Venue> { Some(ctp_venue()) }
     fn start(&mut self) -> Result<()> {
         let mut state = self.state.borrow_mut();
         if !state.started {

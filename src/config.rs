@@ -91,16 +91,10 @@ impl ClientConfig for CtpDataClientConfig {
 }
 
 impl CtpDataClientConfig {
-    /// Registers standard Nautilus subscriptions for each configured venue.
+    /// Registers standard Nautilus subscriptions for the CTP gateway venue.
     #[must_use]
     pub fn routing(&self) -> RoutingConfig {
-        let mut venues: Vec<_> = self
-            .instrument_ids
-            .iter()
-            .map(|id| id.venue.to_string())
-            .collect();
-        venues.sort_unstable();
-        venues.dedup();
+        let venues = vec!["CTP".to_owned()];
         RoutingConfig {
             venues: Some(venues),
             ..Default::default()
