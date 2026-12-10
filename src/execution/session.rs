@@ -154,10 +154,6 @@ impl TraderWorker {
         queryable: bool,
     ) -> Result<()> {
         loop {
-            // Keep native protocol observation handling; no host application
-            // receipt or private execution event is synthesized here.
-            #[cfg(unix)]
-            session.resolve_late_commands()?;
             tokio::select! {
                 biased;
                 result = session.wait_for_private_activity() => {

@@ -8,8 +8,6 @@ use rust_decimal::Decimal;
 use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 
 use super::TraderHealth;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
 use super::super::protocol::{sdk_decimal, text};
 
 /// Identity of the native account actually bound by this Trader generation.
@@ -20,174 +18,6 @@ pub(super) struct CoverageAccount {
     pub(super) funds_account_id: String,
 }
 
-/// A local, quiescent execution cut. Counters never reset; a new cut
-/// cannot resurrect an older one. Not a remote atomic snapshot.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CoverageCut {
-    private_revision: u64,
-    command_revision: u64,
-}
-
-#[cfg(test)]
-impl CoverageCut {
-    pub(super) fn capture(health: &TraderHealth) -> Result<Self> {
-        ensure!(health.is_transport_valid(), "CTP coverage session invalid");
-        let private_revision = health.private_revision();
-        ensure!(private_revision == health.resolved_revision.load(Ordering::Acquire),
-            "CTP unresolved private observations prevent coverage refresh");
-        let cut = Self { private_revision, command_revision: health.command_revision.load(Ordering::Acquire) };
-        cut.ensure_current(health)?;
-        Ok(cut)
-    }
-
-    pub(super) fn claim(&self, health: &TraderHealth) -> Result<()> {
-        self.ensure_current(health)?;
-        let next = self.command_revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("CTP command revision exhausted"))?;
-        ensure!(health.command_revision.compare_exchange(self.command_revision, next, Ordering::AcqRel, Ordering::Acquire).is_ok(),
-            "CTP execution cut already consumed");
-        self.ensure_claimed(health)
-    }
-
-    pub(super) fn ensure_claimed(&self, health: &TraderHealth) -> Result<()> {
-        ensure!(health.is_transport_valid()
-            && health.private_revision() == self.private_revision
-            && health.resolved_revision.load(Ordering::Acquire) == self.private_revision
-            && self.command_revision.checked_add(1) == Some(health.command_revision.load(Ordering::Acquire)),
-            "CTP claimed execution cut expired");
-        Ok(())
-    }
-
-    fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
-        ensure!(health.is_transport_valid()
-            && health.private_revision() == self.private_revision
-            && health.resolved_revision.load(Ordering::Acquire) == self.private_revision
-            && health.command_revision.load(Ordering::Acquire) == self.command_revision,
-            "CTP execution cut expired");
-        Ok(())
-    }
-}
-
-/// Read-only observation witness. Pending observations and attempts are
-/// expected. There is deliberately no claim operation.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ObservationCut {
-    private_revision: u64,
-    resolved_revision: u64,
-    command_revision: u64,
-}
-
-#[cfg(test)]
-impl ObservationCut {
-    pub(super) fn capture(health: &TraderHealth, batch: &super::PrivateBatch) -> Result<Self> {
-        batch.ensure_current(health)?;
-        let cut = Self { private_revision: batch.revision,
-            resolved_revision: batch.resolved_revision,
-            command_revision: health.command_revision.load(Ordering::Acquire) };
-        ensure!(cut.private_revision.checked_sub(cut.resolved_revision) == Some(u64::try_from(batch.len())?)
-            && batch.len() > 0, "CTP observation cut requires complete retained facts");
-        cut.ensure_current(health)?;
-        Ok(cut)
-    }
-
-    fn ensure_current(&self, health: &TraderHealth) -> Result<()> {
-        ensure!(health.is_transport_valid()
-            && health.private_revision() == self.private_revision
-            && health.resolved_revision.load(Ordering::Acquire) == self.resolved_revision
-            && health.command_revision.load(Ordering::Acquire) == self.command_revision,
-            "CTP observation cut expired");
-        Ok(())
-    }
-}
-
-/// Owns the raw query and exact retained group. No owned execution coverage
-/// or command permission is obtainable from this read-only witness.
-#[cfg(test)]
-pub(crate) struct ObservationCoverage {
-    coverage: ExecutionCoverage,
-    batch: super::PrivateBatch,
-}
-
-#[cfg(test)]
-impl ObservationCoverage {
-    pub(super) fn new(mut coverage: ExecutionCoverage, cut: ObservationCut,
-        batch: super::PrivateBatch,
-    ) -> Result<Self> {
-        ensure!(coverage.refreshed_cut.is_none() && coverage.observation_cut.is_none()
-            && ObservationCut::capture(&coverage.health, &batch)? == cut,
-            "CTP observation cut changed before construction");
-        coverage.observation_cut = Some(cut);
-        let observed = Self { coverage, batch };
-        observed.verify_group(&observed.batch)?;
-        Ok(observed)
-    }
-
-    /// Synthetic query construction for domain tests only. The actual SDK
-    /// path captures all attempts and raw observations around the queries.
-    #[cfg(unix)]
-    pub(crate) fn from_retained_for_test(coverage: ExecutionCoverage, batch: &super::PrivateBatch) -> Result<Self> {
-        let cut = ObservationCut::capture(&coverage.health, batch)?;
-        let groups = batch.order_groups()?;
-        ensure!(groups.len() == 1 && groups[0].same_events(batch),
-            "CTP observation test requires complete group");
-        let retained = super::PrivateBatch {
-            health: batch.health.clone(), resolved_revision: batch.resolved_revision,
-            revision: batch.revision, events: batch.events.iter().map(super::Event::clone_private).collect(),
-            attempts: batch.attempts.clone(),
-        };
-        Self::new(coverage, cut, retained)
-    }
-
-    /// Deliberately restricted to one complete order group. Query-only
-    /// fills or different latest order projections cannot resolve it.
-    /// Queries were scope-validated before projecting snapshots; equality
-    /// does not claim equality of unprojected SDK fields or raw ID padding.
-    pub(crate) fn verify_group(&self, batch: &super::PrivateBatch) -> Result<()> {
-        self.coverage.ensure_current()?;
-        batch.ensure_current(&self.coverage.health)?;
-        ensure!(self.batch.same_events(batch), "CTP observation group changed");
-        let (_, observation) = batch.order_trade_progression()?;
-        let row = observation.order();
-        let account = self.coverage.account.as_ref().ok_or_else(|| anyhow::anyhow!("Missing CTP observation account"))?;
-        observation.ensure_scope(&account.broker_id, &account.investor_id, &account.funds_account_id)?;
-        ensure!(row.trading_day == self.coverage.login_trading_day && !row.system_id.is_empty(),
-            "CTP observation order not exchange identified on login day");
-        let mut orders = self.coverage.orders.iter().filter(|query|
-            query.local == row.local || (query.exchange == row.exchange && query.instrument == row.instrument
-                && query.system_id == row.system_id));
-        ensure!(orders.next() == Some(row) && orders.next().is_none(),
-            "CTP observation query order differs from retained latest order");
-        let mut retained = std::collections::HashMap::new();
-        for index in 0..batch.len() {
-            let Some((_, fact)) = batch.trade_at(index) else { continue };
-            let trade = fact.trade();
-            if let Some(previous) = retained.insert(trade.trade_id.as_str(), trade) {
-                ensure!(previous == trade, "CTP retained trade conflict");
-            }
-        }
-        for trade in self.coverage.trades.iter().filter(|trade| trade.exchange == row.exchange
-            && trade.instrument == row.instrument && trade.system_id == row.system_id)
-        {
-            ensure!(retained.remove(trade.trade_id.as_str()) == Some(trade),
-                "CTP observation query contains unmatched or duplicate trade");
-        }
-        ensure!(retained.is_empty(), "CTP observation query omitted retained trade");
-        self.coverage.ensure_current()
-    }
-
-    /// Borrow the stable observation for economic validation only.
-    /// The view carries a distinct non-admission marker.
-    pub(crate) fn inspect<T>(&self, batch: &super::PrivateBatch,
-        f: impl FnOnce(&ExecutionCoverage) -> Result<T>,
-    ) -> Result<T> {
-        self.verify_group(batch)?;
-        let result = f(&self.coverage)?;
-        self.verify_group(batch)?;
-        Ok(result)
-    }
-}
-
 pub(crate) struct ExecutionCoverage {
     pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,
@@ -196,10 +26,6 @@ pub(crate) struct ExecutionCoverage {
     pub orders: Vec<OrderSnapshot>,
     pub trades: Vec<TradeSnapshot>,
     pub(super) health: TraderHealth,
-    #[cfg(test)]
-    pub(super) refreshed_cut: Option<CoverageCut>,
-    #[cfg(test)]
-    pub(super) observation_cut: Option<ObservationCut>,
 }
 
 impl ExecutionCoverage {
@@ -210,26 +36,11 @@ impl ExecutionCoverage {
             self.health.session_valid.is_valid(),
             "CTP Trader disconnected before reconciliation"
         );
-        #[cfg(test)]
-        if let Some(cut) = self.observation_cut {
-            return cut.ensure_current(&self.health);
-        }
-        #[cfg(test)]
-        if let Some(cut) = self.refreshed_cut {
-            return cut.ensure_current(&self.health);
-        }
         ensure!(
             self.health.is_current(),
             "CTP private execution state changed before reconciliation"
         );
         Ok(())
-    }
-
-    /// Stable observation does not establish quiescent execution evidence.
-    pub(crate) fn ensure_admission(&self) -> Result<()> {
-        #[cfg(test)]
-        ensure!(self.observation_cut.is_none(), "CTP observation coverage cannot authorize admission");
-        self.ensure_current()
     }
 
     /// The account must be checked even if all four query collections are empty.
@@ -272,8 +83,6 @@ impl ExecutionCoverage {
             orders,
             trades,
             health,
-            refreshed_cut: None,
-            observation_cut: None,
         }
     }
 }
@@ -354,6 +163,7 @@ pub(crate) struct OrderSnapshot {
 
 #[derive(PartialEq, Eq)]
 #[cfg_attr(test, derive(Clone))]
+#[allow(dead_code)] // raw native trade fields retained for standard reporting
 pub(crate) struct TradeSnapshot {
     pub order_ref: String,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
@@ -371,6 +181,7 @@ pub(crate) struct TradeSnapshot {
 }
 
 #[cfg_attr(test, derive(Clone))]
+#[allow(dead_code)] // raw native facts retained for standard reporting
 pub(crate) struct PositionSnapshot {
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,
@@ -387,6 +198,7 @@ pub(crate) struct PositionSnapshot {
 /// Native opening-lot observation. Volume is current remaining quantity,
 /// not original fill size; a closed historical lot can still be returned.
 #[cfg_attr(test, derive(Clone))]
+#[allow(dead_code)] // raw native facts retained for standard reporting
 pub(crate) struct PositionDetailSnapshot {
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,

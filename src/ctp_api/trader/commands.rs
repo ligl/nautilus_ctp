@@ -668,7 +668,6 @@ pub(crate) struct FixtureInsert {
     local: LocalOrderIdentity,
     trading_day: String,
     health: super::TraderHealth,
-    cut: super::snapshot::CoverageCut,
     request: CThostFtdcInputOrderField,
     id: i32,
 }
@@ -722,10 +721,9 @@ impl super::TraderSession {
         instrument: InstrumentId, side: OrderSide, offset: Offset, quantity: i32,
         price: Decimal,
     ) -> Result<FixtureInsert> {
-        coverage.ensure_admission()?;
+        coverage.ensure_current()?;
         let health = self.health();
         ensure!(health.same_generation(&coverage.health), "Foreign fixture coverage");
-        let cut = self.events.quiescent_cut(&health)?;
         coverage.ensure_current()?;
         let (login, binding) = self.query_identity()?;
         coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
@@ -747,26 +745,24 @@ impl super::TraderSession {
             instrument, local: &local, side, offset, quantity, price,
         }, id)?;
         coverage.ensure_current()?;
-        ensure!(self.events.quiescent_cut(&health)? == cut, "Fixture preparation cut changed");
-        Ok(FixtureInsert { local, trading_day, health, cut, request, id })
+        Ok(FixtureInsert { local, trading_day, health, request, id })
     }
 
     /// One SDK attempt. Return the raw code even when negative: do not emit a
     /// terminal event or retry merely because the immediate return failed.
     pub(crate) fn send_fixture_insert(&mut self, prepared: FixtureInsert) -> Result<FixtureInsertReceipt> {
-        ensure!(self.health().same_generation(&prepared.health)
-            && self.events.quiescent_cut(&prepared.health)? == prepared.cut,
-            "Fixture submit generation or evidence changed before send");
-        // Consume even if attempt registration or the SDK returns an error.
-        // Retain the durable intent; never reuse the previous query evidence.
-        prepared.cut.claim(&prepared.health)?;
+        ensure!(self.health().same_generation(&prepared.health),
+            "Fixture submit generation changed before send");
+        // Test-only initial command latch, not a reusable admission cut.
+        prepared.health.claim_initial_command()?;
         let mut request = prepared.request;
         let before = InsertEcho::from(&request);
         self.events.register_attempt(CommandAttempt {
             id: prepared.id, trading_day: prepared.trading_day, local: prepared.local,
             payload: CommandPayload::Insert(InsertEcho::from(&request)),
         })?;
-        prepared.cut.ensure_claimed(&prepared.health)?;
+        ensure!(prepared.health.is_transport_valid() && prepared.health.private_revision() == 0,
+            "Native evidence changed before fixture send");
         let code = self.api.req_order_insert(&mut request, prepared.id);
         ensure!(InsertEcho::from(&request) == before, "Fixture mutated the original insert request");
         Ok(FixtureInsertReceipt { code, request, id: prepared.id })

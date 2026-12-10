@@ -10,9 +10,6 @@ mod intent;
 mod intent_store;
 mod reconciliation;
 mod session;
-// Candidate verification helpers; not yet wired to production admission.
-#[allow(dead_code)]
-mod virtual_positions;
 
 use std::{
     sync::{
@@ -69,55 +66,19 @@ fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_i
     })
 }
 
-#[cfg(unix)]
-fn select_settled_history<'a>(
-    stored: Option<&'a crate::config::CtpSettledExecutionHistory>,
-    configured: Option<&'a crate::config::CtpSettledExecutionHistory>,
-) -> Result<Option<&'a crate::config::CtpSettledExecutionHistory>> {
-    if let (Some(stored), Some(configured)) = (stored, configured) {
-        ensure!(stored.for_trading_day == configured.for_trading_day && stored.report == configured.report,
-            "CTP configured and committed settled histories conflict");
-    }
-    Ok(stored.or(configured))
-}
-
 impl CtpExecutionClientConfig {
-    /// Import an externally verified, complete day-final broker history
-    /// against retained Core state before starting the next session.
-    /// This is not a settlement query/confirmation or permission to trade.
-    pub fn import_settled_execution_history(&self, trader_id: TraderId, client_id: ClientId,
-        cache: &nautilus_common::cache::Cache, history: &crate::config::CtpSettledExecutionHistory,
+    /// Legacy import is disabled until a standard history contract is implemented.
+    pub fn import_settled_execution_history(&self, _trader_id: TraderId, _client_id: ClientId,
+        _cache: &nautilus_common::cache::Cache, _history: &crate::config::CtpSettledExecutionHistory,
     ) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let scope = intent_scope(self, trader_id, client_id)?;
-            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
-            IntentStore::open(directory, scope)?.import_settled_history(cache, history, &self.exchanges)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (trader_id, client_id, cache, history);
-            bail!("CTP settled history import is supported only on Unix")
-        }
+        bail!("Legacy CTP settled history import is unavailable")
     }
 
-    /// Import externally verified per-trade commission into the account's
-    /// owner-private store while the live owner is stopped. The source is
-    /// an operator supplied provenance reference; no fee is estimated here.
-    pub fn import_settled_trade_fee(&self, trader_id: TraderId, client_id: ClientId,
-        fee: &crate::config::CtpSettledTradeFee, source: &str,
+    /// Legacy fee storage is disabled; no replacement fee policy is implied.
+    pub fn import_settled_trade_fee(&self, _trader_id: TraderId, _client_id: ClientId,
+        _fee: &crate::config::CtpSettledTradeFee, _source: &str,
     ) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let scope = intent_scope(self, trader_id, client_id)?;
-            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
-            IntentStore::open(directory, scope)?.import_settled_fee(fee, source, &self.settled_trade_fees)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (trader_id, client_id, fee, source);
-            bail!("CTP settled fee import is supported only on Unix")
-        }
+        bail!("Legacy CTP settled fee import is unavailable")
     }
 
     /// Explicit offline initialization, never invoked implicitly by connect.
@@ -154,9 +115,6 @@ pub(crate) struct CtpExecutionClient {
     // Held across every TraderWorker generation, not owned by the SDK session.
     #[cfg(unix)]
     intent_owner: Option<IntentStore>,
-    // Local to the Core thread. Never share Cache or apply proof with the SDK worker.
-    #[cfg(unix)]
-    pending_recovery: std::cell::RefCell<Option<(u64, reconciliation::virtual_recovery::VirtualRecovery)>>,
 }
 
 impl CtpExecutionClient {
@@ -226,8 +184,6 @@ impl CtpExecutionClient {
             worker_requests: None,
             #[cfg(unix)]
             intent_owner: None,
-            #[cfg(unix)]
-            pending_recovery: std::cell::RefCell::new(None),
         })
     }
 
@@ -251,65 +207,6 @@ impl CtpExecutionClient {
         self.intent_owner.as_ref().is_some_and(|owner| !owner.is_empty_and_healthy())
     }
 
-    /// Recheck Core and native evidence at a caller's actual observation boundary.
-    /// No startup-complete hook exists on ExecutionClient. This is not durable
-    /// acknowledgement, an SDK command permit or an atomic check-and-send.
-    #[cfg(unix)]
-    #[allow(dead_code)]
-    fn verify_current_recovery(&self) -> Result<()> {
-        let pending = self.pending_recovery.try_borrow().context("CTP recovery proof is busy")?;
-        let (epoch, proof) = pending.as_ref().context("No CTP identity recovery proof")?;
-        ensure!(self.generation.load(Ordering::Acquire) == *epoch && self.is_connected(),
-            "CTP identity recovery generation changed");
-        let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
-        let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-        proof.verify_identities(&cache, owner, &self.config.exchanges)?;
-        proof.verify_applied(&cache)?;
-        ensure!(self.generation.load(Ordering::Acquire) == *epoch && self.is_connected(),
-            "CTP identity recovery generation changed");
-        Ok(())
-    }
-
-    /// Candidate synchronous host boundary. The caller must be on the Core
-    /// thread, outside an engine/cache borrow, and dispatch synchronously via
-    /// the normal execution report consumer. Do not enqueue in the callback.
-    /// No runtime caller exists yet. A failed postcheck cannot roll back Core.
-    #[cfg(unix)]
-    #[allow(dead_code)]
-    fn apply_current_recovery(
-        &self, dispatch: impl FnOnce(ExecutionMassStatus),
-    ) -> Result<()> {
-        let (epoch, proof) = self.pending_recovery.try_borrow_mut()
-            .context("CTP recovery proof is busy")?.take()
-            .context("No CTP identity recovery proof")?;
-        let current = || -> Result<()> {
-            ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch
-                && self.is_connected(), "CTP identity recovery generation changed");
-            Ok(())
-        };
-        current()?;
-        {
-            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
-            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            proof.verify_before_apply(&cache, owner, &self.config.exchanges)?;
-        }
-        // Release all cache and pending proof borrows before Core callbacks.
-        current()?;
-        dispatch(proof.report()?.clone());
-        current()?;
-        {
-            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
-            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            proof.verify_identities(&cache, owner, &self.config.exchanges)?;
-            proof.verify_applied(&cache)?;
-        }
-        current()?;
-        let mut pending = self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")?;
-        ensure!(pending.is_none(), "CTP recovery proof changed during dispatch");
-        *pending = Some((epoch, proof));
-        Ok(())
-    }
-
     fn has_current_account_evidence(&self) -> bool {
         self.generation.load(Ordering::Acquire) != 0
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
@@ -317,8 +214,6 @@ impl CtpExecutionClient {
 
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
-        #[cfg(unix)]
-        { self.pending_recovery.get_mut().take(); }
         if let Ok(mut status) = self.account_status.lock() {
             status.take();
         }
@@ -553,7 +448,11 @@ impl ExecutionClient for CtpExecutionClient {
             "CTP does not yet support bounded execution history"
         );
         #[cfg(unix)]
-        { self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")?.take(); }
+        ensure!(!self.needs_identity_recovery(),
+            "Retained CTP native identities require standard reconciliation");
+        ensure!(self.config.settled_execution_history.is_none()
+            && self.config.settled_trade_fees.is_empty(),
+            "Legacy CTP settled history and fee replay are unavailable");
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(
             generation != 0 && self.is_connected(),
@@ -576,34 +475,12 @@ impl ExecutionClient for CtpExecutionClient {
             .cache
             .try_borrow()
             .context("Nautilus execution cache is unavailable")?;
-        #[cfg(unix)]
-        if self.needs_identity_recovery() {
-            let owner = self.intent_owner.as_ref().context("Missing CTP intent owner")?;
-            let stored = owner.load_settled_history(&coverage.login_trading_day)?;
-            let history = select_settled_history(stored.as_ref(), self.config.settled_execution_history.as_ref())?;
-            let fees = owner.settled_fees(&coverage.login_trading_day, &self.config.settled_trade_fees)?;
-            let proof = reconciliation::virtual_recovery::build_with_history(
-                coverage, &cache, self.client_id, self.account_id(),
-                &fees, owner, &self.config.exchanges, history,
-            )?;
-            ensure!(self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
-                "CTP Trader session or evidence changed before identity reconciliation");
-            let report = proof.report()?.clone();
-            *self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")? =
-                Some((generation, proof));
-            // Do not mark account
-            // reconciled just because a report was generated. The worker
-            // cannot observe Core apply. All command methods remain read-only.
-            return Ok(Some(report));
-        }
         let report = reconciliation::build_mass_status(
             coverage,
             &cache,
             self.client_id,
             self.account_id(),
             self.venue(),
-            &self.config.settled_trade_fees,
-            self.config.settled_execution_history.as_ref(),
         )?;
         reconciliation::ensure_cache_covered(&cache, &report)?;
         ensure!(

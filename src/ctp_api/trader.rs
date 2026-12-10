@@ -45,13 +45,11 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use commands::ReplyEvidence;
-#[cfg(test)]
-pub(crate) use snapshot::ObservationCoverage;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
 pub(crate) use snapshot::{
-    ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState, PositionBucket, PositionSide,
+    ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState,
     PositionDetailSnapshot, PositionSnapshot, TradeSnapshot,
 };
 
@@ -279,7 +277,9 @@ impl InvestorRow<OrderSnapshot> {
 enum Event {
     Connected,
     Disconnected(i32),
+    #[allow(dead_code)] // retained native facts awaiting standard execution
     PrivateOrder(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
+    #[allow(dead_code)] // retained native facts awaiting standard execution
     PrivateTrade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
     PrivateCommand(UnixNanos, Arc<commands::CommandObservation>),
     PrivateGap,
@@ -301,6 +301,7 @@ enum Event {
 }
 
 impl Event {
+    #[cfg(test)]
     fn clone_private(&self) -> Self {
         match self {
             Self::PrivateOrder(at, row) => Self::PrivateOrder(*at, Arc::clone(row)),
@@ -310,6 +311,7 @@ impl Event {
         }
     }
 
+    #[cfg(test)]
     fn same_private(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::PrivateOrder(a, x), Self::PrivateOrder(b, y)) => a == b && Arc::ptr_eq(x,y),
@@ -326,6 +328,7 @@ pub(crate) struct TraderHealth {
     // the first native callback (including when no callback ever arrives).
     command_revision: Arc<AtomicU64>,
     private_revision: Arc<AtomicU64>,
+    #[cfg(test)]
     resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
@@ -364,10 +367,12 @@ impl TraderHealth {
         Ok(())
     }
 
+    #[cfg(test)]
     fn private_revision(&self) -> u64 {
         self.private_revision.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     fn same_generation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.session_valid, &other.session_valid)
             && Arc::ptr_eq(&self.command_revision, &other.command_revision)
@@ -380,6 +385,7 @@ impl TraderHealth {
         Self {
             command_revision: Arc::new(AtomicU64::new(0)),
             private_revision: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
             resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
         }
@@ -399,6 +405,7 @@ impl TraderHealth {
 /// Bounded snapshot of unresolved private callbacks from one native session.
 /// Payload ownership is shared; no Core state or SDK handle crosses threads.
 /// This is local ingress coverage only, never a proof of remote completeness.
+#[cfg(test)]
 pub(crate) struct PrivateBatch {
     health: TraderHealth,
     resolved_revision: u64,
@@ -407,6 +414,7 @@ pub(crate) struct PrivateBatch {
     attempts: Vec<Arc<commands::CommandAttempt>>,
 }
 
+#[cfg(test)]
 #[allow(dead_code)]
 impl PrivateBatch {
     /// Appending a new observation invalidates completeness, not the
@@ -730,6 +738,7 @@ pub(crate) struct TraderSession {
     #[cfg(test)]
     fixture_order_refs: Option<order_ref::OrderRefAllocator>,
     private_revision: Arc<AtomicU64>,
+    #[cfg(test)]
     resolved_revision: Arc<AtomicU64>,
     session_valid: Arc<NativeSessionValidity>,
 }
@@ -745,6 +754,7 @@ impl TraderSession {
         TraderHealth {
             command_revision: Arc::clone(&self.command_revision),
             private_revision: Arc::clone(&self.private_revision),
+            #[cfg(test)]
             resolved_revision: Arc::clone(&self.resolved_revision),
             session_valid: Arc::clone(&self.session_valid),
         }
@@ -824,6 +834,7 @@ impl TraderSession {
             #[cfg(test)]
             fixture_order_refs: None,
             private_revision,
+            #[cfg(test)]
             resolved_revision: Arc::new(AtomicU64::new(0)),
             session_valid,
         })
@@ -1052,43 +1063,12 @@ impl TraderSession {
                 orders,
                 trades,
                 health: self.health(),
-                #[cfg(test)]
-                refreshed_cut: None,
-                #[cfg(test)]
-                observation_cut: None,
             })
         })
         .await
         .context("CTP execution queries timed out")??;
         guard.complete()?;
         Ok(coverage)
-    }
-
-    /// Controlled evidence refresh, not restoration of legacy account health.
-    /// Query failures retain the usual QueryGuard semantics; a changed cut
-    /// after successful queries is rejected without retiring transport.
-    #[cfg(test)]
-    pub(crate) async fn refresh_fixture_coverage(&mut self, timeout: Duration) -> Result<ExecutionCoverage> {
-        let health = self.health();
-        let cut = self.events.quiescent_cut(&health)?;
-        let mut coverage = self.execution_coverage(timeout).await?;
-        ensure!(self.events.quiescent_cut(&health)? == cut, "CTP execution facts changed during coverage refresh");
-        coverage.refreshed_cut = Some(cut);
-        coverage.ensure_current()?;
-        Ok(coverage)
-    }
-
-    /// Read-only four-query observation while facts remain retained.
-    /// QueryGuard continues to retire transport on actual query failures;
-    /// a successfully collected but changed cut is only a proof failure.
-    #[cfg(test)]
-    pub(crate) async fn observe_fixture_coverage(&mut self, timeout: Duration) -> Result<ObservationCoverage> {
-        let health = self.health();
-        let (cut, batch) = self.events.observation_cut(&health)?;
-        let coverage = self.execution_coverage(timeout).await?;
-        let (after, current) = self.events.observation_cut(&health)?;
-        ensure!(after == cut && current.same_events(&batch), "CTP retained facts changed during observation query");
-        ObservationCoverage::new(coverage, cut, batch)
     }
 
     async fn query_positions(&mut self) -> Result<Vec<PositionSnapshot>> {
@@ -1189,7 +1169,7 @@ impl TraderSession {
 
     /// Capture the retained facts only after every callback observed at this
     /// boundary has reached the session consumer. No destructive drain.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn private_batch(&self) -> Result<PrivateBatch> {
         self.events.private_batch(self.health())
     }
@@ -1202,15 +1182,11 @@ impl TraderSession {
     /// Called only after an explicit Core application resolution. This
     /// discards an exact observation batch, not the account freshness
     /// barrier, identity store, or a later callback.
+    #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {
         let health = self.health();
         self.events.retire_private_order(batch, &health)
-    }
-
-    pub(crate) fn resolve_late_commands(&mut self) -> Result<usize> {
-        let health = self.health();
-        self.events.resolve_late_commands(&health)
     }
 
     /// Return on newly retained private activity; transport failures are

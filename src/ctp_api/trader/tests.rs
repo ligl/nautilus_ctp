@@ -1222,30 +1222,14 @@ fn command_attempt_consumes_current_evidence_without_fabricating_private_callbac
 }
 
 #[test]
-fn refreshed_cut_requires_resolved_observations_and_never_revives_old_coverage() {
-    use super::snapshot::CoverageCut;
+fn acknowledged_callbacks_never_restore_initial_coverage() {
     let health = TraderHealth::for_test();
-    let old = CoverageCut::capture(&health).unwrap();
-    health.claim_initial_command().unwrap();
-    let after_command = CoverageCut::capture(&health).unwrap();
-    assert_ne!(old, after_command);
-    health.mark_private_update_for_test();
-    assert!(CoverageCut::capture(&health).is_err());
-    // Simulate the exact consumer's acknowledgement count, not a reset.
-    health.resolved_revision.store(1, Ordering::Release);
-    let refreshed = CoverageCut::capture(&health).unwrap();
-    assert_ne!(refreshed, after_command);
-    assert!(!health.is_current());
-    let mut coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], health.clone());
-    coverage.refreshed_cut = Some(old);
-    assert!(coverage.ensure_current().is_err());
-    coverage.refreshed_cut = Some(after_command);
-    assert!(coverage.ensure_current().is_err());
-    coverage.refreshed_cut = Some(refreshed);
+    let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], health.clone());
     assert!(coverage.ensure_current().is_ok());
-    health.record_followup_command().unwrap();
+    health.claim_initial_command().unwrap();
     assert!(coverage.ensure_current().is_err());
-    assert_ne!(CoverageCut::capture(&health).unwrap(), refreshed);
-    health.invalidate_for_test();
-    assert!(CoverageCut::capture(&health).is_err());
+    health.mark_private_update_for_test();
+    health.resolved_revision.store(1, Ordering::Release);
+    assert!(coverage.ensure_current().is_err());
+    assert!(health.claim_initial_command().is_err());
 }

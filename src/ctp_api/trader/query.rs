@@ -5,14 +5,18 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_common::live::dst::time;
 
-use super::{Event, PrivateBatch, TraderHealth, commands::{CommandAttempt, CommandOutcome, ReplyEvidence}};
+use super::Event;
+#[cfg(test)]
+use super::{PrivateBatch, TraderHealth, commands::{CommandAttempt, CommandOutcome, ReplyEvidence}};
 use super::super::{callback::CallbackStream, native::NativeSessionValidity, protocol::check_send};
 
 // Bound unresolved observations until a downstream economic consumer exists.
 // Do not silently evict, conflate, or synthesize execution facts.
 pub(super) const MAX_PRIVATE_OBSERVATIONS: usize = 4096;
+#[cfg(test)]
 const MAX_RESOLVED_ATTEMPTS: usize = 4096;
 
+#[cfg(test)]
 struct ResolvedAttempt {
     attempt: Arc<CommandAttempt>,
     outcome: CommandOutcome,
@@ -25,15 +29,25 @@ pub(super) struct TraderEvents {
     stream: CallbackStream<Event>,
     validity: Arc<NativeSessionValidity>,
     private: Vec<Event>,
+    #[cfg(test)]
     attempts: std::collections::HashMap<i32, Arc<CommandAttempt>>,
+    #[cfg(test)]
     resolved_attempts: std::collections::HashMap<i32, ResolvedAttempt>,
+    #[cfg(test)]
     resolved_order: std::collections::VecDeque<i32>,
 }
 
 impl TraderEvents {
     pub(super) fn new(stream: CallbackStream<Event>, validity: Arc<NativeSessionValidity>) -> Self {
-        Self { stream, validity, private: Vec::new(), attempts: std::collections::HashMap::new(),
-            resolved_attempts: std::collections::HashMap::new(), resolved_order: std::collections::VecDeque::new() }
+        Self {
+            stream, validity, private: Vec::new(),
+            #[cfg(test)]
+            attempts: std::collections::HashMap::new(),
+            #[cfg(test)]
+            resolved_attempts: std::collections::HashMap::new(),
+            #[cfg(test)]
+            resolved_order: std::collections::VecDeque::new(),
+        }
     }
 
     /// Register before the SDK call (including reentrant callbacks).
@@ -65,31 +79,7 @@ impl TraderEvents {
         &self.private
     }
 
-    /// A quiet callback queue alone does not prove no command is in flight.
     #[cfg(test)]
-    pub(super) fn quiescent_cut(&self, health: &TraderHealth) -> Result<super::snapshot::CoverageCut> {
-        ensure!(Arc::ptr_eq(&self.validity, &health.session_valid), "Foreign CTP coverage generation");
-        self.ensure_session_valid()?;
-        ensure!(self.private.is_empty() && self.attempts.is_empty(),
-            "CTP unresolved observations or command attempts prevent coverage refresh");
-        super::snapshot::CoverageCut::capture(health)
-    }
-
-    /// Bind the full retained buffer and all unresolved attempts. Do not
-    /// acknowledge anything simply to obtain a read-only query.
-    #[cfg(test)]
-    pub(super) fn observation_cut(&self, health: &TraderHealth) -> Result<(super::snapshot::ObservationCut, PrivateBatch)> {
-        let batch = self.private_batch(health.clone())?;
-        ensure!(batch.attempts.len() == self.attempts.len()
-            && batch.attempts.iter().all(|attempt| self.attempts.get(&attempt.id)
-                .is_some_and(|owned| Arc::ptr_eq(owned, attempt))),
-            "CTP observation cut contains unrepresented command attempts");
-        let groups = batch.order_groups()?;
-        ensure!(groups.len() == 1 && groups[0].same_events(&batch),
-            "CTP observation cut requires one complete retained group");
-        Ok((super::snapshot::ObservationCut::capture(health, &batch)?, batch))
-    }
-
     pub(super) fn private_batch(&self, health: TraderHealth) -> Result<PrivateBatch> {
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
             "CTP observation consumer belongs to another generation");
@@ -132,6 +122,7 @@ impl TraderEvents {
         Ok(batch)
     }
 
+    #[cfg(test)]
     pub(super) fn retire_private_order(&mut self, batch: &PrivateBatch, health: &TraderHealth) -> Result<()> {
         use std::sync::atomic::Ordering;
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid),
@@ -192,6 +183,7 @@ impl TraderEvents {
     /// Resolve only late replies covered by an already acknowledged command.
     /// No Core state is read, no new Core event generated, no freshness reset.
     /// Unmatched, ambiguous, incomplete or contradictory replies stay owned.
+    #[cfg(test)]
     pub(super) fn resolve_late_commands(&mut self, health: &TraderHealth) -> Result<usize> {
         use std::sync::atomic::Ordering;
         ensure!(Arc::ptr_eq(&self.validity, &health.session_valid), "Foreign CTP command receipt generation");
@@ -265,6 +257,7 @@ impl Drop for TraderEvents {
             // the generation requires reconciliation before any future send.
             log::warn!("CTP Trader retired with {} unresolved private observations", self.private.len());
         }
+        #[cfg(test)]
         if !self.attempts.is_empty() {
             log::warn!("CTP Trader retired with {} unresolved command attempts", self.attempts.len());
         }
