@@ -6,7 +6,7 @@
 
 ## 1. 领域边界
 
-**已确认领域契约（2026-12-05）**：Nautilus 通过 Adapter 与 CTP 柜台交互，不直接连接柜台所接入的交易所。CTP 是接入边界，Account 是资金边界，Exchange 是市场规则边界，Instrument 是交易对象边界。同一真实资金账户在获准交易的多个交易所间共享资金、保证金及风险；禁止按交易所复制、虚构或人为拆分账户。交易所身份保留在 InstrumentId.venue、市场规则及原始订单/成交身份中。账户查询、恢复与风险事实覆盖真实账户全范围，不能因某市场尚未实现而忽略其风险敞口。具体 Nautilus provider account、多 venue 路由及报告映射尚待公开接口实证。
+**已确认领域契约（2026-12-11，取代2026-12-05的真实交易所 Venue 规定）**：Nautilus 通过 Adapter 与 CTP 柜台交互。CTP 是统一 Nautilus Venue 和接入边界，Account 是资金边界，Exchange 是合约实际市场及规则属性，Instrument 是交易对象。Live、Replay、Backtest 使用同一套 InstrumentId（Venue=CTP），实际交易所保留于 Instrument.exchange（MIC）、必要原生 ExchangeID 和原始订单/成交身份；RawSymbol 保留 SDK 原文。每个真实资金账户独立，同一账户跨市场共享资金、保证金及风险，不复制或人为拆分。单一原生模拟 CTP Venue 对应一个模拟资金账户，不新增跨 Venue 资金共享机制或双 Venue 兼容模式。账户风险与恢复覆盖真实全范围，未知市场不得静默排除。具体 Symbol 规范化、MIC、历史迁移及运行验收见[总规范 §13.20](ctp-refactoring-implementation.md)，尚未完成，不据此宣称当前代码已经迁移。
 
 | 边界 | 含义 | 不承担的职责 |
 |---|---|---|
@@ -17,7 +17,7 @@
 
 CTP 的交易所对连接和资金组织是隐式的，但市场身份及规则必须明确。多个真实资金账户仍须独立；登录用户、投资者、资金账户、broker、环境及客户端 ID 不得未经验证直接等同。
 
-优先验证一个真实资金账户 → 一个 Nautilus Account → 一个 ExecutionClient → 多交易所 route，AccountId issuer 采用 provider 的候选命名；InstrumentId.venue 保持真实交易所。支持的市场范围是路由/能力限制，不是资金边界。MD 按实际行情接入环境组织会话，订阅使用合约标识；Trader 按真实交易接入及账户组织。不得将 CTP 伪装成六个独立交易平台。
+一个真实资金账户 → 一个 Nautilus Account → 一个 ExecutionClient，统一 Venue=CTP、AccountId issuer=CTP；实际账户部分按 broker/investor/environment 等权威身份确定。支持的真实市场范围是业务能力限制，不是 Nautilus 多 venue 路由或资金边界。MD 按实际行情接入环境组织会话，订阅使用合约标识；Trader 按真实交易接入及账户组织。不得将 CTP 伪装成六个独立交易平台。
 
 ## 2. 开发方式
 
@@ -31,7 +31,7 @@ CTP 的交易所对连接和资金组织是隐式的，但市场身份及规则�
 |---|---|---|
 | WP-01 行情 | 重复累计量基线、时间和连续性混杂；以单合约统一观察事实投影原始快照、Quote/Book、兼容 TradeTick、Bar | 回退、重复、未来/乱序、缺口、重订阅、单边盘口、LastPrice、量价信息损失及 Core 消费 |
 | WP-02 Calendar / Bar | 计划时段与观测证据分离；按声明的窗口及可归属量价发布 | 未知不等于休市，跨日/竞价/收盘/断线不错误归属；不完整窗口不伪装完整 Bar；以独立样本验收 |
-| WP-03 账户与路由（P0） | 删除资金账户与交易所强绑定的目标设计；统一资金及全账户风险 | 双 venue 共享同一资金，不重复投影；RiskEngine/Portfolio/Cache/报告/多账户隔离及未知市场风险验收 |
+| WP-03 账户与路由（P0） | 删除资金账户与交易所强绑定的目标设计；统一资金及全账户风险 | 单一 CTP Venue 下不同真实市场合约共享同一资金，不重复投影；RiskEngine/Portfolio/Cache/报告/多账户隔离及未知市场风险验收 |
 | WP-04 订单成交库存 | 原始身份、开平、今昨、冻结及实收费用；策略生命周期复用 Core | 零重发、原身份唯一、量价守恒、跨自然日、可平量不重复扣减、外部及多策略归属 |
 | WP-05 恢复对账 | 权威查询切面、会话代次、应用结果、持久化和状态收敛 | 未完整验证或 Core 尚未收敛不可交易；断线新增成交、跨日、重复事件及进程重启 |
 | WP-06 工程 | 生命周期、回调背压、查询限流、故障注入、版本管理、独立 oracle | SDK 资源释放及异常路径、真实节点、性能、可维护性和文档一致性 |
@@ -46,7 +46,7 @@ TradeTick 的快照兼容投影须声明价格/成交时刻/方向精度限制�
 - [ExecutionEngine::register_venue_routing](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/execution/src/engine/mod.rs#L612-L640) 支持一个客户端注册多个 venue 路由。
 - [RiskEngine::order_account_id](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/risk/src/engine/mod.rs#L1311-L1342) 支持按路由选择账户。
 - [Portfolio::resolve_account_for_instrument](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/portfolio/src/portfolio.rs#L3485-L3502) 明确考虑 IB 式 provider account，但部分其他查询仍依赖 venue 或显式 account。
-- MassStatus 的 venue 语义、Portfolio 所有消费路径、账户状态和保证金投影、跨市场风险与恢复必须实际验证。不能通过更改 InstrumentId.venue、复制资金、伪造报告完成或静默忽略未支持市场规避缺口。
+- MassStatus 的 venue 语义、Portfolio 所有消费路径、账户状态和保证金投影、跨市场风险与恢复必须实际验证。统一 CTP Venue 是已批准的领域身份调整，不是运行规避手段；禁止临时改写 ID、复制资金、伪造报告或忽略未支持市场规避缺口。上述旧多 venue 路由研究仅保留为历史依据。
 
 交易就绪必须蕴含同代权威事实已验证、Core 已应用并收敛、账户全范围风险可知且相关命令能力验收通过。传输在线、查询结束、消息入队与对账完成分别定义。不具备公开接口闭环时保持门禁。
 
