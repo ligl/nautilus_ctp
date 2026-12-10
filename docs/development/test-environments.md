@@ -1,6 +1,6 @@
 # 测试环境选择与证据分工
 
-2026-11-11 建立环境分工，2026-11-26 更新运行状态。TTS 7×24 和 SimNow 第二套 API 测试环境均已完成双前置登录、只读查询和首条行情采集。后续关键交易和恢复场景留待 SimNow 原厂复验。[环境准备](validation/results/environment-preparation.md) · [TTS 只读采集](validation/results/tts-read-only.md) · [SimNow 只读采集](validation/results/simnow-read-only.md)
+2026-11-11 建立环境分工，2026-11-26 更新运行状态。TTS 7×24 和 SimNow 第二套 API 测试环境均已完成双前置登录、只读查询和首条行情采集。后续关键交易和恢复场景留待 SimNow 原厂复验。[环境准备](../validation/results/environment-preparation.md) · [TTS 只读采集](../validation/results/tts-read-only.md) · [SimNow 只读采集](../validation/results/simnow-read-only.md)
 
 ## 生产交付与测试环境的边界（2026-12-06 修订）
 
@@ -52,13 +52,13 @@ LocalCTP 是另一个项目的嵌入式本地模拟交易实现，不是一个�
 
 LocalCTP 的“支持多版本”不意味着仓库默认二进制兼容当前6.7.13。目录没有列出6.7.13也不证明永远不支持，只说明本轮没有取得对应 ABI 的验证依据。
 
-SimNow 官方下载/产品入口仍未取得完整内容，HTTP202脚本探测页不算SDK目录。后续直接获取 [TTS供方当前环境页](http://openctp.cn/Trading.html)及[下载页](http://openctp.cn/TTS-CTPAPI.html)已成功：当前7x24前置为域名地址，SDK列表到6.7.11，与旧仓库IP信息有差异。以[准备记录](validation/results/environment-preparation.md)的页面哈希和日期限定这些观察，不将其当作实际连接成功。
+SimNow 官方下载/产品入口仍未取得完整内容，HTTP202脚本探测页不算SDK目录。后续直接获取 [TTS供方当前环境页](http://openctp.cn/Trading.html)及[下载页](http://openctp.cn/TTS-CTPAPI.html)已成功：当前7x24前置为域名地址，SDK列表到6.7.11，与旧仓库IP信息有差异。以[准备记录](../validation/results/environment-preparation.md)的页面哈希和日期限定这些观察，不将其当作实际连接成功。
 
 ## 与 ctp2rs 的版本策略
 
 当前 ctp2rs 研究 commit 支持显式 SDK feature，研究样本是6.7.13；这不代表所有测试环境必须或已经支持6.7.13。
 
-当前两个独立配置是SimNow候选6.7.13与TTS6.7.11，见[配置基线](../config/test-environments/README.md)。前者来自预先存在的本地SDK包，来源待独立核实；后者来自供方下载链接。两组均已加载并读取版本，不代表完整ABI或前置接受版本已通过。
+当前两个独立配置是SimNow候选6.7.13与TTS6.7.11，见[配置基线](../../config/test-environments/README.md)。前者来自预先存在的本地SDK包，来源待独立核实；后者来自供方下载链接。两组均已加载并读取版本，不代表完整ABI或前置接受版本已通过。
 
 每个环境单独登记 **binding commit + feature + 头文件包 + MD库 + Trader库 + 平台 ABI**。运行库必须与所编译接口布局/签名匹配，不能把 LocalCTP/TTS 旧库直接塞进6.7.13构建产物。
 
@@ -106,4 +106,4 @@ SimNow 未覆盖或不能稳定复现的必需项，最终要用有明确版本�
 4. 需要加速可控行情测试且 ABI 可满足时再启用 LocalCTP；确定性和恢复能力本身也要测试。
 5. TTS主要场景通过后，在SimNow复验原厂SDK、认证、回报和关键业务差异；再决定经纪商仿真补验范围，给出限定环境/版本的最终结论。
 
-当前已验证TTS 7×24的ctp2rs构建、双前置连通、登录、只读查询及首条回放行情。后续需要非空业务样本和Nautilus Engine消费验证。[连接](validation/results/tts-connect.md) · [只读采集](validation/results/tts-read-only.md)
+当前已验证TTS 7×24的ctp2rs构建、双前置连通、登录、只读查询及首条回放行情。后续需要非空业务样本和Nautilus Engine消费验证。[连接](../validation/results/tts-connect.md) · [只读采集](../validation/results/tts-read-only.md)

@@ -11,7 +11,7 @@
 | D1 历史回归 | [runner](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/run-d1-local.sh) · [结果](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/d1-local-001.md) | 不再执行旧应用门禁与历史恢复验收 |
 | 原始实验索引 | [旧验证索引](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/index.md) · [全部历史结果](https://github.com/ligl/nautilus_ctp/tree/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results) | 不作为现行能力通过声明 |
 
-当前入口：[验证索引](index.md)；当前目标设计：[实现规范](../ctp-refactoring-implementation.md)。仍保留的原生 SDK 采集、数据回放、字段/消费者研究等具有独立用途，不能视为完整交易验收。
+当前入口：[验证索引](README.md)；当前目标设计：[实现规范](../architecture/ctp-refactoring-implementation.md)。仍保留的原生 SDK 采集、数据回放、字段/消费者研究等具有独立用途，不能视为完整交易验收。
 
 ## 本次移出清单（151 个跟踪文件）
 

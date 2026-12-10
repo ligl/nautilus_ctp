@@ -1,6 +1,6 @@
 # CTP-LIVE-READONLY-011 只读回报进入 LiveNode
 
-> 历史研究记录：原验收编号与实验程序仅对应其记录版本；退役工具使用 [冻结历史版本](../history.md) 复现。现行能力与验证入口见 [当前索引](../index.md)。
+> 历史研究记录：原验收编号与实验程序仅对应其记录版本；退役工具使用 [冻结历史版本](../history.md) 复现。现行能力与验证入口见 [当前索引](../README.md)。
 
 2026-11-26，Linux x86_64，Nautilus 固定 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267`。分别从 TTS 7×24 6.7.11 与 SimNow 第二套 6.7.13 采集完整的只读回报。两份输入都包含一条 CNY 资金记录、三类成功的空交易查询和 `rb2701` 行情。新增采集字段 `ProductID`、`ProductClass`、`OpenDate`、`ExpireDate` 用于构造期货合约；使用 SDK 原回报中的上市日、到期日、合约乘数与价格步长。[运行说明](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/validation-probes/tts-node/README.md#只读回报回放)
 

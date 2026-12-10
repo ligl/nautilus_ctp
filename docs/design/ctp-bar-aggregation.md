@@ -1,6 +1,6 @@
 # CTP K 线聚合规则
 
-文华 WH6 是日常看盘使用的终端，也是首要验收基准。先对齐 WH6 的分窗、价格和成交量，再用博易大师、快期比较其他常见口径。K 线订阅要求配置本地交易日历，日内分窗累计实际交易时间并保留收盘短窗。`1m / 5m / 15m / 30m / 1h` 已做受控回放，仍待与 WH6 客户端逐根核对。现行 DataClient 所有投影均要求交易日历（含盘口）；下文早期对标与候选规则保留作证据，实际契约以 [Bar §52](validation/design/ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition) 为准。
+文华 WH6 是日常看盘使用的终端，也是首要验收基准。先对齐 WH6 的分窗、价格和成交量，再用博易大师、快期比较其他常见口径。K 线订阅要求配置本地交易日历，日内分窗累计实际交易时间并保留收盘短窗。`1m / 5m / 15m / 30m / 1h` 已做受控回放，仍待与 WH6 客户端逐根核对。现行 DataClient 所有投影均要求交易日历（含盘口）；下文早期对标与候选规则保留作证据，实际契约以 [Bar §52](ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition) 为准。
 
 ## 对标范围和依据
 
@@ -73,7 +73,7 @@ Adapter 支持 Nautilus 外部标准 `x-DAY-LAST-EXTERNAL` 与 `x-WEEK-LAST-EXTE
 
 外部维护流程提供经过核验的本地 TOML。生产、仿真和历史回放可以分别指定日历目录。人工补录时按文件格式填写核验过的事实，取消夜盘时移除对应交易日的 `night`，品种临时调整通过有效期内的类别归属表达。
 
-仓库中的 `config/calendar` 提供上期所 2026 年 `RB`、`HC` 和 `BU` 的计划交易时段。 [首批日历来源](../config/calendar/SHFE/sources.md)
+仓库中的 `config/calendar` 提供上期所 2026 年 `RB`、`HC` 和 `BU` 的计划交易时段。 [首批日历来源](../../config/calendar/SHFE/sources.md)
 
 `ctp-calendar` 提供离线校验和查询。下列命令使用首批日历。 `check --coverage` 的起止是自然日期，`sessions` 的日期是交易日期。
 
@@ -120,7 +120,7 @@ cargo run --locked --bin ctp-calendar -- --root config/calendar sessions SHFE RB
 
 已通过虚拟机共享读取 WH6 6.8.964 的本地缓存。期货码表将 `63571` 映射为 `rb2701`。2026-12-02 至 2026-12-04 自然日期范围内导出了 `1m`、`5m`、`15m`、`30m`、`1h`、日线和周线。
 
-仓库内的导出工具可以读取 WH6 安装目录，也可以单独解码存档的 DAT 文件。使用样本原始 DAT、相同的北京时间日期范围及 `--raw`，六所 15 个合约的 105 份 CSV 均可复现原始 SHA-256。[WH6 导出工具与用法](../tools/wh6/README.md)
+仓库内的导出工具可以读取 WH6 安装目录，也可以单独解码存档的 DAT 文件。使用样本原始 DAT、相同的北京时间日期范围及 `--raw`，六所 15 个合约的 105 份 CSV 均可复现原始 SHA-256。[WH6 导出工具与用法](../../tools/wh6/README.md)
 
 选取 12 月 3 日、4 日两个完整交易日（各含前一晚夜盘），按 Adapter 的累计实际交易时长规则，将 WH6 的 `1m` 合成后与其原始高周期缓存逐根核对。`30m` 的 24 根和 `1h` 的 12 根起点与 OHLCV 均一致。比如 `30m` 的 `10:00` 窗口包含 `10:00–10:15` 和 `10:30–10:45`，`1h` 的 `11:15` 窗口包含 `11:15–11:30` 和 `13:30–14:15`。两种周期都在 `15:00` 保留最后一根，实际交易时长分别为 15 分钟和 45 分钟。此处比较使用同一套 WH6 行情，以验证分窗规则。CTP 快照端的量价归属仍需独立核对。
 

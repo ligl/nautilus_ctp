@@ -16,4 +16,4 @@ cargo test --locked --manifest-path validation-probes/semantic-probe/Cargo.toml 
 cargo run --locked --manifest-path validation-probes/semantic-probe/Cargo.toml --bin v3-evidence -- "$run_dir" target/validation/v3-evidence.json
 ```
 
-详见 [字段差异](CTP-FIELD-DIFFERENCES.md)、[时段实验](SESSION-BARS.md)、[当前验证索引](../../docs/validation/index.md)。旧经济账本、历史恢复及自建提交门禁实验已整体退役，原始源码、fixture 与结果见 [历史归档](../../docs/validation/history.md)，不在当前树继续维护。
+详见 [字段差异](CTP-FIELD-DIFFERENCES.md)、[时段实验](SESSION-BARS.md)、[当前验证索引](../../docs/validation/README.md)。旧经济账本、历史恢复及自建提交门禁实验已整体退役，原始源码、fixture 与结果见 [历史归档](../../docs/validation/history.md)，不在当前树继续维护。

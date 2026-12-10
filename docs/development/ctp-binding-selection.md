@@ -1,6 +1,6 @@
 # CTP Rust binding 选型审查
 
-日期：2026-11-11。结论：优先采用 `ctp2rs` 进行兼容性验证。后续已在独立工具中编译固定版本并连接TTS的MD/Trader前置，见[TTS-CONNECT-001](validation/results/tts-connect.md)；根工程依赖不变。以下比较保留源码审查依据，连接通过不代表完整业务或内存安全验收通过。
+日期：2026-11-11。结论：优先采用 `ctp2rs` 进行兼容性验证。后续已在独立工具中编译固定版本并连接TTS的MD/Trader前置，见[TTS-CONNECT-001](../validation/results/tts-connect.md)；根工程依赖不变。以下比较保留源码审查依据，连接通过不代表完整业务或内存安全验收通过。
 
 ## 审查基线
 

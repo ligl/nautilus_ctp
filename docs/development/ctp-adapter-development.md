@@ -1,14 +1,14 @@
 # nautilus-ctp 开发原则
 
-仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../README.md#project-structure)，早期设计见 [历史归档](validation/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
+仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../../README.md#project-structure)，早期设计见 [历史归档](../validation/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
 
 ## 领域模型与重构原则
 
 **已确认领域契约（2026-12-05）**：Nautilus 通过 Adapter 与 CTP 柜台交互，不直接连接柜台所接入的交易所。CTP 是接入边界，Account 是资金边界，Exchange 是市场规则边界，Instrument 是交易对象边界。同一真实资金账户在获准交易的多个交易所间共享资金、保证金及风险；禁止按交易所复制、虚构或人为拆分账户。交易所身份保留在 InstrumentId.venue、市场规则及原始订单/成交身份中。账户查询、恢复与风险事实覆盖真实账户全范围，不能因某市场尚未实现而忽略其风险敞口。具体 Nautilus provider account、多 venue 路由及报告映射尚待公开接口实证。
 
-以 [领域重构设计与验收](ctp-domain-refactoring.md) 为后续重构基线。审查报告用于发现根因和追踪验收，不作为逐项补丁清单。先确定领域模型、不变量、所有权及生命周期，再设计接口、状态转换、错误处理和编码。现有实现、目录、类型、字段、接口和测试不构成新设计必须保持的约束；正确实现和有效证据继续复用，不合理实现直接替换并清理失效逻辑。不以减少 diff、维持旧接口或既有测试通过为目标，也不为重构引入无需求的框架、单例、重复缓存及过渡兼容层。仅通过公开 Rust 接口接入，禁止修改 Nautilus Core 或直接写 Core Cache 绕开引擎。
+以 [领域重构设计与验收](../architecture/ctp-domain-refactoring.md) 为后续重构基线。审查报告用于发现根因和追踪验收，不作为逐项补丁清单。先确定领域模型、不变量、所有权及生命周期，再设计接口、状态转换、错误处理和编码。现有实现、目录、类型、字段、接口和测试不构成新设计必须保持的约束；正确实现和有效证据继续复用，不合理实现直接替换并清理失效逻辑。不以减少 diff、维持旧接口或既有测试通过为目标，也不为重构引入无需求的框架、单例、重复缓存及过渡兼容层。仅通过公开 Rust 接口接入，禁止修改 Nautilus Core 或直接写 Core Cache 绕开引擎。
 
-最终编码以[重构编码设计规范](ctp-refactoring-implementation.md)的已冻结章节及其规范性引用为准。未决事项保留在同一文件，不能通过临时兼容分支、任意默认值或直接修改生产代码规避设计门禁。
+最终编码以[重构编码设计规范](../architecture/ctp-refactoring-implementation.md)的已冻结章节及其规范性引用为准。未决事项保留在同一文件，不能通过临时兼容分支、任意默认值或直接修改生产代码规避设计门禁。
 
 ## 实现参考顺序
 

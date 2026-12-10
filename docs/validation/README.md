@@ -1,11 +1,11 @@
 # 当前验证入口
 
-状态：C 阶段在 `46376d7` 本地双 ABI 回归通过；S 工程收敛进行中；标准执行/对账尚未实现。所有 EXIT_0 仅表示实际执行的命令通过，DEFERRED 不计入通过，不得由历史实验推导生产可用性。
+状态：C 阶段在 `46376d7` 本地双 ABI 回归通过；S 统一离线回归在 58bada0 顶层 12 项 EXIT_0，性能数据尚待审查；标准执行/对账尚未实现。所有 EXIT_0 仅表示实际执行的命令通过，DEFERRED 不计入通过，不得由历史实验推导生产可用性。
 
 | 验证范围 | 当前入口 | 证据边界 |
 | --- | --- | --- |
 | **S 阶段统一离线验收** | [run-project-validation.sh](../../validation-probes/run-project-validation.sh) | 布局检查、无 SDK、双 ABI、Provider、数据回归与性能；汇总证据 |
-| 主工程与公共接口 | `bash test.sh`（ctp / openctp / no-default-features 分别执行） | Rust 单元、集成、构建 |
+| 主工程与公共接口 | `bash test.sh`（透传 Cargo test 参数；双 ABI 与无 SDK 由统一入口分别执行） | Rust 单元、集成、构建 |
 | Data / Calendar / Provider | [run-data-validation.sh](../../validation-probes/run-data-validation.sh) | 生产投影、真实 Core 消费、回放、性能/soak；依赖真实输入的项目另记 |
 | MD 原生生命周期 | [run-md-recovery-validation.sh](../../validation-probes/run-md-recovery-validation.sh) | 双 ABI SDK fixture，不登录真实账户 |
 | Trader 清理后的只读边界 | [run-execution-account-validation.sh](../../validation-probes/run-execution-account-validation.sh) | 双 ABI、原生命令、空账户/费率、非空拒绝与恢复门禁；不是标准交易执行 |
@@ -22,12 +22,16 @@ bash validation-probes/run-project-validation.sh
 
 默认从 `CARGO_HOME`（未设置时为 `~/.cargo`）中定位与根 `Cargo.toml` 锁定 ctp2rs commit 一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11），无需设置环境变量。若缓存尚未下载或无法唯一定位，脚本明确失败；仍可使用 `HEADERS_CTP` / `HEADERS_OPENCTP` 环境变量或前两个位置参数覆盖。第三、第四参数可选：已有 instrument capture 文件、CPU 编号（无 capture 时用空字符串占位）。汇总目录下保留各子套件的原始 status.tsv、日志和校验值。性能 A/B 以 C 验收提交为基线，保证根 manifest/lock 与 benchmark 函数一致；退出 0 仅代表测量完成，需审查报告。独立历史实验及在线 SDK 采集不计入本次生产回归。
 
+## 分类导航
+
+[验收计划与阶段记录](plans/README.md) · [固定输入](fixtures/README.md) · [运行证据](results/README.md) · [资料研究](research/README.md) · [验证记录模板](validation-record-template.md) · [文档总索引](../README.md)
+
 ## 当前规范与证据
 
-- [Data 验收](design/ctp-data-acceptance.md) 与 [Bar 发布契约](design/ctp-bar-publication-refactoring.md)
-- [Trader C/S 记录](design/ctp-trader-r1-checkpoint.md) 与 [R0 最终设计 §13](../ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛)
-- [依赖升级记录](design/dependency-upgrade-20261208.md)
-- [保留的研究结果](results/)（历史证据，不是当前验收）
+- [Data 验收](plans/ctp-data-acceptance.md) 与 [Bar 发布契约](../design/ctp-bar-publication-refactoring.md)
+- [Trader C/S 记录](plans/ctp-trader-r1-checkpoint.md) 与 [R0 最终设计 §13](../architecture/ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛)
+- [依赖升级记录](../development/dependency-upgrade-20261208.md)
+- [保留的研究结果](results/README.md)（历史证据，不是当前验收）
 - [已退役实验与历史索引](history.md)
 
 验证应记录源码 commit、锁文件、ABI/环境、实际输入、执行退出码、语义判据及延期能力。禁止删除或降低有效的安全断言以获得绿色结果。历史报告不替代现行生产代码的实测。

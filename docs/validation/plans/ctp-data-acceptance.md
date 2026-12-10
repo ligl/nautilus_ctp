@@ -2,7 +2,7 @@
 
 状态：2026-12-07，用户明确要求暂停 Trader/Execution 功能验证。P4/P5 不推进。本计划覆盖 DataClient、原生 MD、Calendar、Replay、Nautilus 数据消费及数据性能；已存在的只读合约定义记录作为输入，不启动 Trader 前置，不验证资金/报单/撤单/持仓/对账。不修改 Nautilus Core。
 
-基线：b9b24e8 用户报告 Rust 测试通过，固定 RB2701 1m Default/Hybrid 50/50、Zero 40/50。详见 [§52](ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition)。同一 oracle 的重复运行不是独立市场证据。
+基线：b9b24e8 用户报告 Rust 测试通过，固定 RB2701 1m Default/Hybrid 50/50、Zero 40/50。详见 [§52](../../design/ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition)。同一 oracle 的重复运行不是独立市场证据。
 
 ## 验收矩阵
 
@@ -177,10 +177,10 @@ python3 validation-probes/tts-front-faults.py md-failover-soak target/md-failove
 
 ### Instrument Provider 架构门禁
 
-Data 模块最终验收暂停于合约定义来源与职责重构，见 [CTP Instrument Provider 设计审查](../../ctp-instrument-provider-design.md)。已有 Native/Data/性能证据保留于原 commit；待重构后进行 metadata bootstrap 与 Data 回归。MD-only 录制入口仍待本地验证；SimNow 保持独立 BLOCKED。不得将尚未实现的 Provider 或全量查询标为通过。
+Data 模块最终验收暂停于合约定义来源与职责重构，见 [CTP Instrument Provider 设计审查](../../design/ctp-instrument-provider-design.md)。已有 Native/Data/性能证据保留于原 commit；待重构后进行 metadata bootstrap 与 Data 回归。MD-only 录制入口仍待本地验证；SimNow 保持独立 BLOCKED。不得将尚未实现的 Provider 或全量查询标为通过。
 
 
-I1 `c0beb35` 用户报告 test ok（此前要求两 SDK feature 回归）。I2 新增独立 Provider fixture 生命周期工具，待本地执行，参见 [Provider 设计](../../ctp-instrument-provider-design.md)。
+I1 `c0beb35` 用户报告 test ok（此前要求两 SDK feature 回归）。I2 新增独立 Provider fixture 生命周期工具，待本地执行，参见 [Provider 设计](../../design/ctp-instrument-provider-design.md)。
 
 I2 4389e4e 用户报告双 feature fixture PASS，header provenance 待 SHA256 复核。查询 Session 不订阅私有/公共流的新候选须重新执行 fixture 和真实 TTS；原厂在线 SimNow 仍 BLOCKED。
 
