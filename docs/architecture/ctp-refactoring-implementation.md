@@ -320,3 +320,15 @@ R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非�
 - TradingDay 依据实际登录/原生事实，非本地午夜或计划日历。交易日变化旧日库存、适用费率、查询覆盖需失效/重验；优先新 LiveNode 标准启动建立可信新日基准，不维护复杂原地跨日迁移；若运行中发现日切仍须安全失效和限制命令，不能仅按时钟滚动今昨数量。真实历史身份/原费用不重算，旧交易日委托/成交仍可能需要处理，不能丢弃。日结价格、结算单、确认状态、资金结算及到期交割不同；不重置逻辑成交成本、不虚构成交/重复计盈亏，确认结算有副作用，未经明确授权不调用。报告型账户跨日与 Core 浮盈/已实现口径、合约到期 settles_contract_expirations 必须实证，无法证明则不开放该场景。
 
 依据：[当前 TraderWorker](https://github.com/ligl/nautilus_ctp/blob/8c5c6105ab48004c425cd91b87748a7fc0742f19/src/execution/session.rs#L90-L174)、[CTP 6.7.13 header](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L630-L647)、[6.7.11 header](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.11/v6.7.11_20250617_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L587-L602)、[Betfair reconnect](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/adapters/betfair/src/execution.rs)、[历史 TTS 强杀接管](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-cold-takeover.md)。R4 语义收敛，未修改运行时代码，无新柜台、Rust 或跨日验证；具体服务窗口及重连参数不在 Adapter 预设。R5 仍需终审。
+
+### 13.19 R5 领域终审与全局实施收敛（2026-12-10）
+
+按用户继续指令结束全局领域设计阶段，回到已批准的完整 R1 实施；R2–R5 的详细设计依据前置运行证据，不提前编码。R5 是完整架构的生产验收，不新增领域模块。生产目标为真实期货公司服务周期内正确执行及服务周期之间事实连续性，而非全天候在线。范围为经证实市场的普通投机单腿期货；不默认支持期权、组合、特殊投资单元、套保及交割，不能忽略未支持真实风险。
+
+- 验证 Account 唯一资金边界，标准 Order/原生委托一一对应、Trade 幂等、gross 与逻辑归属、库存守恒、费用来源及标准对账无虚构事实、代次隔离与实际交易日。运行场景既要有成功交易也要有故障安全，不用全拒绝冒充生产能力。
+- 资金为报告型账户；Balance-PositionProfit 仅在可证估值基准使用。日内浮盈亏、平仓、冻结、跨市场、跨日结算与策略原始成本不重复计量；当前 valuation_basis_verified=false / margin_projection=unmapped 是真实限制。保证金/结算口径需目标柜台证据。
+- 测量 callback/command/fill/库存路径 p50/p95/p99、吞吐、队列、查询干扰、内存和 SDK/task/flow 释放；基线及阈值在验收前依据实际业务负载确定，不任意宣称微秒目标。单服务窗持续负载与多窗重复启停均需检查；有界性不依赖每天重启，活动/未知不可静默逐出。保留 Data/Calendar/Provider 回归。
+- 证据分层：单元、双 ABI native fixture + 实际 LiveNode、授权 TTS、授权 SimNow、目标期货公司柜台分别证明自己的范围；不能互相替代。统一 bash test.sh --full，明确 PASS/FAIL/DEFERRED/UNSUPPORTED/BLOCKED，EXIT_0 不等于业务 PASS。在线真实/模拟交易与结算副作用仍需明确授权。仅有独立可复现证据的生产 scope 才可开放；保留凭据、原始私有日志与 SDK state 本地。
+- 关键开放验证：无原生逻辑 PositionId 的 gross startup、无独立 IntentStore 的跨进程未知提交关联、日结与原始成本的经济口径。失败必须明示能力限制，不修改 Core、不补建平行 OMS/ledger/恢复引擎、不硬编码服务窗口。
+
+R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispatch，实际查询六项费率并对同日实际 fill 使用 RateTerms::estimate；fixture 明确保证费率适用性，不将普通柜台观测 effective_time_verified=false 自动升级为生产依据。保留独立已知费 oracle；未知费用交付 None 并记录来源、限制新 Open。修正锁定 Core Order::tags 接口比较。新增同一真实 LiveNode fixture 的按额+按手计算及未知费部分成交验证候选。未运行 Rust/SDK 回归；生产发送仍关闭。R1 还需完成账户/命令/恢复及所有验收，当前不是 R1 exit。

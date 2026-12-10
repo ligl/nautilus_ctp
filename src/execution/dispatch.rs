@@ -12,13 +12,13 @@ use nautilus_model::{
     events::{OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
     identifiers::{AccountId, ClientId, ClientOrderId, TradeId, TraderId, VenueOrderId},
-    instruments::InstrumentAny, orders::Order,
+    instruments::{Instrument, InstrumentAny}, orders::Order,
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
 use crate::{common::enums::CtpExchange, ctp_api::{
     CommandAttempt, CtpOrderSide, InvestorRow, NativeLimitOrder, Offset, OrderSnapshot,
-    ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
+    RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{intent::SubmitIntent, reconciliation::{self, checked_price, event_time, order_id, order_report}};
 
@@ -31,12 +31,14 @@ const MAX_TRADES_PER_ORDER: usize = 4096;
 pub(super) struct DispatchProfile {
     // Independent fixture oracle; no estimates or default zero.
     fees: HashMap<(VenueOrderId, TradeId), Money>,
+    // Only the isolated local SDK fixture attests constant effective rates.
+    use_observed_rates: bool,
 }
 
 impl DispatchProfile {
     #[cfg(all(test, unix))]
-    pub(super) fn offline(fees: HashMap<(VenueOrderId, TradeId), Money>) -> Self {
-        Self { fees }
+    pub(super) fn offline(fees: HashMap<(VenueOrderId, TradeId), Money>, use_observed_rates: bool) -> Self {
+        Self { fees, use_observed_rates }
     }
 }
 
@@ -74,7 +76,7 @@ pub(super) fn prepare_submit(
         && context.is_reduce_only == command.order_init.reduce_only
         && context.is_post_only == command.order_init.post_only
         && context.is_quote_quantity == command.order_init.quote_quantity
-        && order.tags().as_ref().map(|tags| tags.as_slice()) == command.order_init.tags.as_deref(),
+        && order.tags() == command.order_init.tags.as_deref(),
         "CTP command differs from Core order");
     // R1 isolated close: verify the actual logical Position. Physical
     // availability, concurrent reservation and automatic split are R2 gates.
@@ -134,6 +136,7 @@ pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, re
 pub(super) struct Dispatch {
     emitter: ExecutionEventEmitter,
     profile: DispatchProfile,
+    rate_facts: Option<RateFacts>,
     ready: bool,
     orders: HashMap<ClientOrderId, Tracked>,
     // A trade may arrive before its order. Wait for the exact venue identity,
@@ -154,11 +157,12 @@ struct Tracked {
     cancel_emitted: bool,
     rejected: bool,
     cancel_rejected: bool,
+    fee_unknown: bool,
 }
 
 impl Dispatch {
-    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile) -> Self {
-        Self { emitter, profile, ready: false, orders: HashMap::new(), held: HashMap::new() }
+    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>) -> Self {
+        Self { emitter, profile, rate_facts, ready: false, orders: HashMap::new(), held: HashMap::new() }
     }
 
     pub(super) fn ready(&self) -> bool { self.ready }
@@ -174,6 +178,18 @@ impl Dispatch {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
+        if offset == Offset::Open && self.orders.values().any(|order| order.fee_unknown) {
+            return deny_submit(&self.emitter, &context, "CTP prior commission unknown");
+        }
+        if self.profile.use_observed_rates && offset == Offset::Open {
+            let applicable = self.rate_facts.as_ref().context("Missing CTP rate observations")
+                .and_then(|rates| rates.estimate_commission(native.instrument,
+                    rates.login_day(),
+                    offset, native.price, instrument.multiplier().as_decimal(), native.quantity as u32));
+            if applicable.is_err() {
+                return deny_submit(&self.emitter, &context, "CTP opening commission rate unavailable");
+            }
+        }
         let native_quantity = native.quantity;
         let result = session.dispatch_insert(native, |insert| {
             let at = now();
@@ -184,7 +200,7 @@ impl Dispatch {
             self.orders.insert(i.client_order_id, Tracked {
                 context, offset, native_quantity, instrument, insert, cancel: None, venue: None,
                 trades: HashMap::new(), canceled: None, cancel_emitted: false, rejected: false,
-                cancel_rejected: false,
+                cancel_rejected: false, fee_unknown: false,
             });
             Ok(())
         });
@@ -308,7 +324,7 @@ impl Dispatch {
                 }
                 if let Some(held) = self.held.remove(&venue) {
                     for (received, trade) in held {
-                        order.fill(&self.emitter, &self.profile, received, trade)?;
+                        order.fill(&self.emitter, &self.profile, self.rate_facts.as_ref(), received, trade)?;
                     }
                 }
                 order.publish_cancel(&self.emitter)?;
@@ -319,7 +335,7 @@ impl Dispatch {
                 let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
                 if let Some(order) = self.orders.values_mut().find(|order|
                     order.venue.as_ref().is_some_and(|(id, _)| *id == venue)) {
-                    order.fill(&self.emitter, &self.profile, at, observation)?;
+                    order.fill(&self.emitter, &self.profile, self.rate_facts.as_ref(), at, observation)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
                     ensure!(self.held.values().map(Vec::len).sum::<usize>() < MAX_HELD_TRADES,
@@ -367,7 +383,7 @@ impl Tracked {
     }
 
     fn fill(&mut self, emitter: &ExecutionEventEmitter, profile: &DispatchProfile,
-        received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
+        rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
         let row = trade.trade();
         let i = self.context.identity;
         let venue = self.venue.as_ref().context("Missing CTP venue association")?.0;
@@ -396,14 +412,45 @@ impl Tracked {
         }
         let at = event_time(&row.date, &row.time)?;
         ensure!(at <= received, "CTP trade timestamp exceeds observation");
-        let fee = *profile.fees.get(&(venue, trade_id)).context("CTP trade commission is unknown")?;
-        ensure!(fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO,
-            "Invalid fixture commission fact");
+        // Fee failure is not trade failure. The fixture's independent oracle
+        // and its explicitly stable rate observations exercise separate paths.
+        let (fee, source, rate_received) = if let Some(fee) = profile.fees.get(&(venue, trade_id))
+            .filter(|fee| fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO) {
+            (Some(*fee), "fixture_oracle", None)
+        } else if profile.use_observed_rates {
+            match rate_facts.context("Missing CTP rate observations").and_then(|rates| {
+                let (amount, observed) = rates.estimate_commission(instrument, &row.trading_day,
+                    self.offset, price.as_decimal(), self.instrument.multiplier().as_decimal(),
+                    row.quantity as u32)?;
+                Ok((Money::from_decimal_exact(amount, Currency::CNY())?, observed))
+            }) {
+                Ok((fee, observed)) => (Some(fee), "calculated_from_rate", Some(observed)),
+                Err(error) => {
+                    log::warn!("CTP commission unavailable for {trade_id}: {error:#}");
+                    (None, "unknown", None)
+                }
+            }
+        } else {
+            (None, "unknown", None)
+        };
+        if fee.is_none() {
+            self.fee_unknown = true;
+            log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
+        }
+        let mut info = vec![
+            ("ctp.commission_source", source.to_owned()),
+            ("ctp.trading_day", row.trading_day.clone()),
+            ("ctp.offset", format!("{:?}", self.offset)),
+        ];
+        if let Some(observed) = rate_received {
+            info.push(("ctp.rate_received_at_ns", observed.to_string()));
+        }
+        let info = info.into_iter().map(|(key, value)| (key.into(), value.as_str().into())).collect();
         emitter.try_send_order_event(OrderEventAny::Filled(OrderFilled::new(
             emitter.trader_id(), i.strategy_id, instrument, i.client_order_id, venue, emitter.account_id(),
             trade_id, i.order_side, i.order_type, Quantity::from(row.quantity as u64), price,
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, now(), false,
-            None, Some(fee), None,
+            None, fee, Some(info),
         )))?;
         self.trades.insert(trade_id, trade);
         Ok(())

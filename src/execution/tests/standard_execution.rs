@@ -26,7 +26,8 @@ impl ExecutionClientFactory for FixtureFactory {
             "Isolated fixture required");
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
-        if matches!(scenario.as_str(), "r1-fill" | "r1-partial") {
+        let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
                 .into_iter().take(if scenario == "r1-fill" { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701.SHFE".parse()?, "20261201", system)?;
@@ -34,7 +35,7 @@ impl ExecutionClientFactory for FixtureFactory {
             }
         }
         let mut client = CtpExecutionClient::new(trader, ClientId::new_checked(name)?, cache, config.clone())?;
-        client.dispatch_profile = Some(dispatch::DispatchProfile::offline(fees));
+        client.dispatch_profile = Some(dispatch::DispatchProfile::offline(fees, fee_mode == "rates"));
         Ok(Box::new(client))
     }
     fn name(&self) -> &str { "CTP" }
@@ -46,6 +47,7 @@ struct FixtureStrategy {
     core: StrategyCore,
     handle: LiveNodeHandle,
     scenario: String,
+    fee_mode: String,
     opening_position: Rc<RefCell<Option<PositionId>>>,
     terminal: Rc<RefCell<Option<OrderStatus>>>,
 }
@@ -97,14 +99,27 @@ nautilus_strategy!(FixtureStrategy, {
     fn on_order_filled(&mut self, event: &OrderFilled) {
         if event.client_order_id == ClientOrderId::from("O-OPEN") {
             let id = event.position_id.expect("Core associates opening fill with a position");
-            assert_eq!(event.commission, Some(Money::from("2 CNY")));
+            let expected = match self.fee_mode.as_str() {
+                "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
+                "unknown" => None,
+                _ => Some(Money::from("2 CNY")),
+            };
+            assert_eq!(event.commission, expected);
+            let source = event.info.as_ref().unwrap().iter()
+                .find(|(key, _)| key.as_str() == "ctp.commission_source").unwrap().1.as_str();
+            assert_eq!(source, match self.fee_mode.as_str() {
+                "rates" => "calculated_from_rate", "unknown" => "unknown", _ => "fixture_oracle",
+            });
             self.opening_position.replace(Some(id));
             if self.scenario == "r1-fill" { self.submit(Some(id)).unwrap(); }
         } else {
-            assert_eq!(event.commission, Some(Money::from("3 CNY")));
+            let expected = if self.fee_mode == "rates" {
+                Money::from_decimal_exact("3.141".parse().unwrap(), Currency::CNY()).unwrap()
+            } else { Money::from("3 CNY") };
+            assert_eq!(event.commission, Some(expected));
             assert_eq!(event.position_id, *self.opening_position.borrow());
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
-            assert_eq!(snapshot.realized_pnls, vec![Money::from("-5 CNY")]);
+            assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "rates" { "-6.25 CNY" } else { "-5 CNY" })]);
             self.finish(OrderStatus::Filled);
         }
     }
@@ -122,6 +137,7 @@ async fn native_live_node_orders() -> Result<()> {
         "r1-fill" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
+    let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
     let config = CtpExecutionClientConfig {
         trader: CtpTraderConfig {
             front: CtpFrontConfig {
@@ -133,7 +149,7 @@ async fn native_live_node_orders() -> Result<()> {
         },
         exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
-        connect_timeout: Duration::from_secs(15), rate_instruments: vec![],
+        connect_timeout: Duration::from_secs(25), rate_instruments: if fee_mode == "rates" { vec!["rb2701.SHFE".parse()?] } else { vec![] },
     };
     let routing = config.routing();
     let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
@@ -150,11 +166,11 @@ async fn native_live_node_orders() -> Result<()> {
         core: StrategyCore::new(StrategyConfig {
             strategy_id: Some("FIXTURE-001".into()), order_id_tag: Some("001".into()), ..Default::default()
         }),
-        handle: handle.clone(), scenario: scenario.clone(), opening_position: opening_position.clone(),
+        handle: handle.clone(), scenario: scenario.clone(), fee_mode: fee_mode.clone(), opening_position: opening_position.clone(),
         terminal: terminal.clone(),
     })?;
     let cache = node.kernel().cache();
-    let run = tokio::time::timeout(Duration::from_secs(30), node.run_with_mode(NodeRunMode::Hosted)).await;
+    let run = tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await;
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event")?;
     if expected == OrderStatus::Submitted {
@@ -171,7 +187,7 @@ async fn native_live_node_orders() -> Result<()> {
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
             assert!(position.is_closed());
             assert_eq!(position.quantity, Quantity::from(0));
-            assert_eq!(position.realized_pnl, Some(Money::from("-5 CNY")));
+            assert_eq!(position.realized_pnl, Some(Money::from(if fee_mode == "rates" { "-6.25 CNY" } else { "-5 CNY" })));
             assert_eq!(close.status(), OrderStatus::Filled);
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);

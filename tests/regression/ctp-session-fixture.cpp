@@ -384,6 +384,10 @@ public:
         row.OpenRatioByMoney = 0.0001;
         row.CloseRatioByMoney = 0.0001;
         row.CloseTodayRatioByMoney = 0.000101;
+        if (std::getenv("CTP_FIXTURE_FEE_MODE")) {
+            row.OpenRatioByVolume = 0.005;
+            row.CloseTodayRatioByVolume = 0.010;
+        }
         std::printf("Fixture Trader rate query commission completed\n");
         std::fflush(stdout);
         spi_->OnRspQryInstrumentCommissionRate(&row, nullptr, id, true);

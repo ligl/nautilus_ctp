@@ -343,7 +343,7 @@ impl ExecutionClient for CtpExecutionClient {
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
                 account_status: Arc::clone(&self.account_status),
-                dispatch: self.dispatch_profile.clone().map(|profile| dispatch::Dispatch::new(self.emitter.clone(), profile)),
+                dispatch: self.dispatch_profile.clone().map(|profile| dispatch::Dispatch::new(self.emitter.clone(), profile, account.rate_facts)),
             };
             let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
             *self

@@ -13,7 +13,7 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
-use super::{AccountBinding, Event, TraderLogin, TraderSession, query::QueryGuard};
+use super::{AccountBinding, Event, Offset, TraderLogin, TraderSession, query::QueryGuard};
 use super::super::protocol::{Response, put, sdk_decimal, text};
 
 fn receipt_ns() -> u64 {
@@ -237,6 +237,33 @@ pub(crate) struct RateFacts {
     effective_time_verified: bool,
     broker_params: BrokerParams,
     contracts: Vec<ContractRates>,
+}
+
+impl RateFacts {
+    pub(crate) fn login_day(&self) -> &str { &self.login_trading_day }
+
+    /// Calculate from the bound observation, not from an instrument-wide fee
+    /// model. Caller must independently establish effective-time applicability.
+    /// The returned timestamp identifies the rate observation, not the fill.
+    pub(crate) fn estimate_commission(
+        &self, instrument: InstrumentId, day: &str, offset: Offset,
+        price: Decimal, multiplier: Decimal, quantity: u32,
+    ) -> Result<(Decimal, u64)> {
+        ensure!(day == self.login_trading_day, "CTP commission rate trading day mismatch");
+        let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
+            .context("Missing bound CTP commission rate")?;
+        ensure!(Decimal::from(row.multiplier) == multiplier, "CTP commission multiplier mismatch");
+        ensure!(instrument.venue.as_str() == "SHFE", "CTP commission offset scope unsupported");
+        ensure!(row.commission.rate.business_type == Some(char::from(THOST_FTDC_BZTP_Future)),
+            "CTP commission business type unverified");
+        let terms = match offset {
+            Offset::Open => row.commission.rate.open,
+            Offset::CloseYesterday => row.commission.rate.close,
+            Offset::CloseToday => row.commission.rate.close_today,
+            Offset::Close => anyhow::bail!("CTP generic close fee allocation unverified"),
+        };
+        Ok((terms.estimate(price, row.multiplier, quantity)?, row.commission.received_at_ns))
+    }
 }
 
 impl TraderSession {

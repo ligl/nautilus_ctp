@@ -168,3 +168,8 @@ Owner confirmed R3; implementation §13.17 records fact authority and coverage, 
 ## R4 domain contract — service lifecycle simplification
 
 Owner noted production CTP availability is periodic and continued review. §13.18 establishes application-owned planned start/stop, standard LiveNode startup across service windows, limited in-service fault recovery, no adapter service scheduler or assumed 24h availability. Keep unresolved facts across sessions, strict native generation isolation, day/rate/inventory invalidation, no unverified settlement side effects. Old IntentStore-dependent takeover evidence does not certify the new architecture. R4 runtime gates pending. R5 review next; no code or new test run.
+
+
+## Global R1–R5 domain review closed; R1 implementation resumed
+
+§13.19 records R5 scope, evidence boundaries, economic/operational/performance gates and remaining compatibility risks. Initial R1 implementation correction: preserve typed queried RateFacts within isolated fixture only, calculate known synthetic effective fees with exact Money, record provenance, deliver unknown fee as None and restrict new exposure; retain independent oracle. Fix Order::tags comparison against locked upstream. Add calculated/unknown fee LiveNode fixture cases. No new runtime evidence; Rust toolchain and pinned SDK not available in this environment; production gate unchanged. Full R1 exit still pending.

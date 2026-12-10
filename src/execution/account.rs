@@ -16,6 +16,7 @@ pub(super) struct AccountProjection {
     pub balance: AccountBalance,
     pub info: Params,
     pub received_at: UnixNanos,
+    pub rate_facts: Option<RateFacts>,
 }
 
 impl AccountProjection {
@@ -23,8 +24,9 @@ impl AccountProjection {
         // Separate schema: query observations are not the account row's
         // timestamp or a broker-atomic account snapshot.
         let mut info = (*self.info).clone();
-        info.insert("ctp_rates".to_owned(), serde_json::to_value(facts)?);
+        info.insert("ctp_rates".to_owned(), serde_json::to_value(&facts)?);
         self.info = Params::new(info);
+        self.rate_facts = Some(facts);
         Ok(())
     }
 }
@@ -61,7 +63,7 @@ pub(super) fn project(snapshot: AccountSnapshot) -> Result<AccountProjection> {
         "frozen_cash": amount(snapshot.frozen_cash),
         "frozen_commission": amount(snapshot.frozen_commission),
     }))].into());
-    Ok(AccountProjection { balance, info, received_at: snapshot.received_at })
+    Ok(AccountProjection { balance, info, received_at: snapshot.received_at, rate_facts: None })
 }
 
 fn parse_balance(snapshot: &AccountSnapshot) -> Result<AccountBalance> {
