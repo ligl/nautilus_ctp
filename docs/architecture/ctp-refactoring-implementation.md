@@ -138,9 +138,17 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 
 关键兼容性门禁：无真实 venue_position_id 的 CTP gross 双向聚合与锁定 Core startup 逐报告净额比较不兼容（多5空2、多个 Hedging PositionId，即使真实一致亦可能失败；允许合成时还可能产生错误新增仓）。旧 52 例真实 LiveNode 人工实验的 24 个无稳定身份分支被阻止，稳定身份18例保留真实历史正确、4例仅暴露恢复、6例阻止；不能推广为任意多策略场景通过。标准真实 report 保留方向、数量与真实可比价格，不伪造账户方向 ID 为策略 ID，不强制 Netting/过滤报告/调整 tolerance/伪造历史绕过。运行期同时 Long/Short 报告触发 gross compare；完整查询明确缺侧为0时验证 zero-quantity directional reports（OKX flat 补报为参考），不把它当 startup 修复。测试明确空仓但 Cache 非空。若标准接口仍无法承载某一场景，在支持矩阵声明不支持，保持相应启动/命令门禁，提出上游缺口而非修改 Core 或另建策略恢复。仅依靠报告成功、净量一致或暴露恢复不足以认定正确恢复。完整丢失策略历史无法从聚合账户快照恢复原始策略归属和 PnL，此信息边界接受为限制，不设计虚构重建。
 
-### 13.9 费用未决边界
+### 13.9 手续费契约（2026-12-10 用户批准）
 
-用户要求不知道如何处理时不擅自决定。现有真实 Trade 无逐笔费用；汇总佣金、费率、结算单的时点/精度/覆盖不同，历史样本存在逐笔/累计取整差异。OrderFilled 可 None 但数字 PnL 不体现未知完整性；FillReport 要求 Money，同 TradeId 事后补送已验证不能自动修正费用。不得擅自首发 None/0、按费率估算、分摊汇总、补偿或替换成交，不将原生数量投影依赖未知费用发布。首期只用真实已知经济事实的 fixtures 完成标准闭环；真实生产成交交付与恢复门禁在费用方案获得授权并验证前保持关闭。不在本轮扩大费率/结算归档机制。未来裁定必须基于实收来源与 Nautilus 标准能力，单独提交用户决定。
+实时原生 Trade 是权威量价事实，但不提供逐笔实际手续费。计算费用、柜台累计费用、结算实收是不同作用域与时点的事实，不要求未经证明逐笔相等。参考项目：WonderTrader HFT 的真实成交路径 [TraderAdapter](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/TraderAdapter.cpp#L2227-L2244) → [HftStraBaseCtx](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/HftStraBaseCtx.cpp#L531-L548) → [本地费用](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/HftStraBaseCtx.cpp#L780-L899) → [日终资金日志](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/HftStraBaseCtx.cpp#L941-L962)，与柜台资金报告独立。vn.py 标准实盘 TradeData 无 fee；TqSdk 实盘中继及 PeopleQuant 后台计算细节未充分公开验证，不能推断普遍日终不修正。历史 [柜台实收证据](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/ctp-fee-sources.md) 证明累计、逐笔取分和结算存在差异；外部 [模拟器实验](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/main/docs/design.md) 提示通用 Close 的收费档与物理扣桶可不同，不直接推广为正式规则。
+
+- 复用 rates.rs 的 RateTerms::estimate：C=Q*(P*M*Rm+Rv)，开/平/平今六项均保留，按额与按手相加；缺失非零，明确零有效。不擅加固定项、返佣、报撤单费用或取分规则。成交价、真实成交手数、合约乘数、已证实计费档；Decimal checked arithmetic + Money::from_decimal_exact(CNY)，超过可表达精度明确失败，不虚构费用。首期 SHFE 投机单腿显式 Open/CloseToday/CloseYesterday，CloseYesterday 原生 Close 的语义仅限已证实市场；非显式档位及其他市场另验。原生成交回报与命令 offset 冲突须处理为冲突，不用策略开仓日猜收费档。
+- 费率是账户绑定且有观察时间的合约参考事实，不写入公共 Instrument；验证 broker/investor scope、instrument/exchange、investment unit、business type、日及会话覆盖。查询成功不证明任意过去或未来有效；只在已批准适用范围内使用，失效或矛盾重新核验，不能默默使用上一日或其他账户费率。复用已有 SDK worker 和最小 scope 缓存，不每笔成交同步 query、不新增 FeeEngine/Actor/ledger。已有 AccountState.info 的费率观测不是自动有效性授权。
+- 已知费率和档位的实时 fill 以 Some(Money) 发布；明确为估算，利用 OrderFilled.info 保存最小来源/费率观察标识与原生 offset/trading day 等可追溯事实，固定格式待实际编码和持久化测试，不含凭据。已知零 Some(0)，未知 None。真实量价事实即使费用未知也必须在身份及 Core 事件语义可证时进入标准路径，不因 fee gate 丢弃或无限等待；保留原因，限制新开仓及依赖费用完整性的能力。撤单不依赖费用，必要风险降低仅在身份、真实物理数量、命令能力等约束满足时允许，不把它当无条件开放平仓。Core 的数字 PnL 不自动表达费用完整性。
+- 报告型账户 calculate_account_state=false：资金来自 TradingAccount/AccountState，费用进入 Position/Portfolio；不能重复扣减柜台 Balance，不能拿不同范围的策略估算总和冒充柜台 Commission。结算单按真实成交身份匹配仅作核验，差异有明确范围、时点及来源；不自动重发 fill、虚构 void、直接写 Position 或分摊账户累计差额。日终解析和完整核验属后续范围。
+- 已发布成交费用随 Core 持久化；同一真实成交重放保持原金额/身份，不用新费率重算旧事件。未入 Core 的历史成交只用有证据的结算费用或历史适用费率。FillReport.commission 为 Money 无通用 info，不能表达未知费用或自动标记估算来源；需验证标准恢复入口与持久化来源可追溯性，证据不足返回 Err，不以零、虚假成交或空报告充数。未能修正历史费用是明确限制；标准 IB 超时费用路径与 Betfair 零费用路径不是 CTP 零费授权。
+
+锁定上游依据：[Money](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/types/money.rs#L575-L613)、[OrderFilled](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/events/order/filled.rs)、[FillReport](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/reports/fill.rs)、[Position](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/position.rs#L1275-L1309)、[reported account](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L3800-L3827)、[commission-only correction restriction](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L4749-L4757)。费用政策已批准，运行验证和生产授权未通过。旧条款的“费用未裁定/不得估算”均由本节替代；旧已知费用 oracle 保留为独立验证基准，不能把 oracle 当作生产来源。
 
 ### 13.10 实施顺序与可执行验收
 
@@ -148,8 +156,8 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 
 | 阶段 | 交付 | 独立退出判据 |
 | --- | --- | --- |
-| R1a | 原生 session/命令/事件最小路径，标准 ExecutionClient | 双 ABI 编译、真实 LiveNode public submit/cancel、真实已知费开/平；未发/立即拒绝/未知/重入/先成交/重复/部分成交撤余/迟到拒绝；不复制 Core 状态机；旧 Data/Calendar 回归 |
-| R1b | 账户标准映射与最小原生身份耐久 | Core Account/Portfolio/Risk 消费，provider 跨 venue 路由；报单前持久身份、Core Order 恢复及各 crash window；未证实资金口径/恢复不得放开 |
+| R1a | 原生 session/命令/事件最小路径，标准 ExecutionClient、§13.9 计算费用 | 双 ABI 编译、真实 LiveNode public submit/cancel、真实已知费 oracle 与六项费率计算开/平、未知费真实成交；未发/立即拒绝/未知/重入/先成交/重复/部分成交撤余/迟到拒绝；不复制 Core 状态机；旧 Data/Calendar 回归 |
+| R1b | 账户标准映射与最小原生身份恢复 | Core Account/Portfolio/Risk 消费，provider 跨 venue 路由；已确认原生身份与 Core Order 恢复、未确认提交各 crash window；未证实恢复必须明确阻断而非新建独立持久化，资金口径未证实不得放开 |
 | R2 | 实时可用量与自动平仓辅助 | 原生持仓/成交/订单同基准守恒，外部 open/close、错序与终态缺成交、未知发送、快照交错、跨日、重复、未发布费用；公共策略收到可用/失效视图，显式/自动平今平昨，两个策略与同一 Position 并发不越界；独立订单/OrderList 部分拒绝不否定已发单 |
 | R3 | 标准查询/报告/启动/运行期对账 | 真实 LiveNode 启动及运行期，不用自定义恢复；单侧多策略、双向多 Hedging ID、空仓/失败/缺侧、缺真实成交、retained cache/冷缓存、外部/无归属成交、有限历史、费用已知；匹配 gross 与策略归属/历史盈亏；不能通过则明确支持范围并阻断 |
 | R4 | 连接/故障/交易日扩展 | 双进程强杀、旧连接 release、断线中成交、private stream 覆盖、重新登录/结算/跨日、unknown submit 零盲重发；标准查询收敛及实时库存失效恢复；逐市场规则与真实账户 scope |
@@ -159,13 +167,13 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 
 ### 13.11 设计收敛裁定及剩余门禁
 
-已确定：架构所有权、provider/venue、标准命令事件及报告、原生层边界、最小身份、原生数量投影、实时可用量公共消费、自动平仓标准独立 Order/OrderList、标准 Reconciliation、费用未裁定、分阶段测试与失败语义。R0 架构设计和静态终审已完成（§13.13）；C 与 S 均已通过验收，R1 开始实施，后续阶段须满足各自退出判据。不可证明的事项不当成待继续无限架构研究，直接作为下阶段运行验证/能力门禁：
+已确定：架构所有权、provider/venue、标准命令事件及报告、原生层边界、最小身份、原生数量投影、实时可用量公共消费、自动平仓标准独立 Order/OrderList、标准 Reconciliation、费用契约已批准（§13.9）、分阶段测试与失败语义。R0 架构设计和静态终审已完成（§13.13）；C 与 S 均已通过验收，R1 开始实施，后续阶段须满足各自退出判据。不可证明的事项不当成待继续无限架构研究，直接作为下阶段运行验证/能力门禁：
 
 - Core 双向聚合且多个逻辑 Hedging ID 的启动与持续对账；标准零方向报告及有限历史/冷恢复。
 - 原生持仓 query 与私有 trade 的精确覆盖、跨日、市场规则，实时自动平仓可用量。
 - Core 原订单/PositionId 与最小原生身份的崩溃耐久；标准 event-store 公开能力是否能替换身份同步记录。
 - 正式柜台账户/保证金/私有流/结算范围，双 ABI 标准执行能力。
-- 用户单独裁定手续费策略，以及默认平仓优先级（不设默认，明确参数可先验证）。实际授权仿真交易与生产 gate 仍未开放。
+- 手续费实施与运行验证（§13.9），以及默认平仓优先级（不设默认，明确参数可先验证）。实际授权仿真交易与生产 gate 仍未开放。
 
 旧架构保留证据而非保留普遍机制：以新标准路径替代旧 IntentStore（只保留不可重建身份）、InventoryJournal（只保留必要物理数量和占用约束）、VirtualPositions/VirtualRecovery、RecoveryBaseline、ObservationCut/AdmissionCut、PrivateBatch/ApplicationProof、SettledHistory 的通用经济历史职责；不得直接删除仍承担有效故障保护的代码，必须有对应替代验收。旧生产只读门禁在重构中持续有效。
 
@@ -257,3 +265,22 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 后续执行：R1a 先用离线本地 SDK fixture 和真实 LiveNode 标准入口验证空账户启动、显式单笔开/平、回报/撤单及已知 fee oracle；复用共享 OrderContext/CommandFailure、标准 emitter 与 Core lifecycle。仅保留必要原生关联及稳定 ID；不引入独立存储、不写 Core 业务 Cache、不新增用户可见 fixture-only 交易接口。继续验证未发/拒绝/未知/重复/错序/迟到成交；不提前开放正式或模拟柜台。之后 R1b 验证账户消费和无独立文件的崩溃关联（失败则限制该能力），R2 真实今昨数量和可平量，R3 完整标准报告与对账，R4/R5 按原门禁。手续费真实来源、双向 gross 与策略历史不足仍是能力约束，不猜测或绕过。每次本地 test ok 自动续做可推导任务，只有缺本地执行或权威证据时中断。
 
 本次静态整体审查未执行本地 Rust/SDK 或在线操作。102a13e 尚无明确用户测试回报；需在修复后跑统一全量离线回归，审查实际 nested status 而非仅 exit code。
+
+### 13.15 R1 领域语义终审及整体实施授权（2026-12-10）
+
+用户批准 §13.9 费用政策及 R1 整体方案。R1a/b 为内部步骤，完整 R1 为交付及审批单位；不逐提交审批，不重开已裁定语义。当前审查基线 932ac317efb99318f999a27c53dc54bce565a766，实际 pin 不变。本节明确现行契约，优先于历史审查阶段和 checkpoint 旧门禁表述；不提前宣称 R1 通过。
+
+| 域 | 不变量与失败语义 |
+| --- | --- |
+| Account/route | CTP 是接入边界，真实资金账户唯一。登录凭证、投资者、资金账户和 client ID 通过原生证据绑定；交易所仅市场规则/合约属性与路由，不复制资金。查询全账户风险，未知市场不得静默排除。报告型 MarginAccount 不本地重复扣费；Balance 减 PositionProfit 只在已验证估值口径成立，CurrMargin/FrozenMargin 不冒充 maintenance/initial；资金缺口限制相关命令。 |
+| Lifecycle | Transport valid ≠ 可执行 ≠ 账户最新 ≠ Core 收敛 ≠ 经济费用完整。正常私有回报不永久失效 session；查询结束和入队不证明 Core 已消费。各命令按所需证据准入，撤单不要求新开仓费用/资金完整；无原生目标不能发送。恢复权限必须由当前代、权威覆盖、标准 Core 消费及命令约束共同支持。禁止把 fixture profile 当生产绕过。 |
+| Order identity | ClientOrderId 是 Core 逻辑身份；本地原生键含真实 trading day/front/session/ref；交易所键采用原生 exchange/system ID 及实际唯一作用域（当前编码 instrument:day:system）；账户隔离在 client scope 内。不能用进程 generation 或经济属性替代原生身份。已确认 Core 双向索引与柜台一致才关联，未确认订单未知则保留，不能误认 external。 |
+| Command | 未接管且确定未发送可同步 Err；接管后通过真实标准事件处理确定未发送/明确拒绝/未知。Submitted 不是 Accepted，SDK 0 不是交易所受理；撤单请求成功不是 Canceled。重复命令不能否定原单；同一撤单失败按 causation_id 关联。未知发送不盲重试，不承诺 exactly-once。 |
+| Trade | 真实原生 Trade 才能改变成交量，累计 VolumeTraded 只作覆盖检查；有证据的稳定键去重，矛盾重复不能静默吞掉。正确账户/订单/合约/offset 归属后发布；先成交可暂存，暂存有界，不能因费用缺失丢弃已确认成交。真实迟到事实交给 Core 状态机，旧终态不得复活；不从订单状态合成 Trade。 |
+| Position / close | Core 逻辑 Position 与 CTP 物理库存不等价。R1 明确开/平仅隔离受控 SHFE 单腿样本，验证 logical PositionId、direction、reduce_only、native offset 与实际数量；不能凭逻辑仓证明物理可平量。未完成 R2 前不承诺一般可平量/并发平仓安全，不开放真实报单。Hedging 与 Netting 语义不匹配的反向 Open 不支持。 |
+| Fees | §13.9 已批准；估算不等于实收，None 不等于零，费用完整性不等于量价完整性。金额可表达不证明历史来源可追溯。账户汇总和策略计算费用不同 scope；不重扣、不虚构补偿。 |
+| Query / recovery | 查询成功与权威覆盖、Core 应用、身份恢复、敞口恢复、策略历史恢复分别判断。无行不当然不存在；未知、冲突、覆盖不全 Err。已知原生身份恢复需要正例；未确认提交无法恢复时明确失败并阻断，不称恢复成功。标准 RetainUnresolved、Reports、ExecutionReportTask 与 Core persistence 优先；不要求或声称恢复不可获得的策略归属。 |
+| Time | TradingDay 不等于自然日 TradeDate，不用本地午夜或接收时间代替原生事实；原生 query row receipt 不等于远端 atomic cut；日历仅计划事实，不代表结算或受理。 |
+| Bounded state | 保留最小原生关联和未收敛事实；活动/未知不能被逐出，终态清理需迟到回报与 Core 可证明覆盖，不能固定上限满了就静默删除。溢出、冲突、传输失效可观察且安全退役；不建立第二套 OMS/库存账本/费用账本。 |
+
+R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非零、明确零/缺失、开平三档、Decimal/native Money 精度与序列化、真实 LiveNode 累计 PnL、报告型资金不重复扣费、未知费用真实成交仍交付且后续开仓门禁、同一 TradeId 持久化/恢复不重算、无来源历史报告 Err、结算差异不生成成交/调整等；正例与负例分别断言 SDK 调用次数、Core 最终状态、权限边界和资源释放。已知费 oracle 与计算费用场景独立，不让计算函数生成自己的预期值。R1 全部适用测试完成后整体复审并报告结果；允许分提交和集中本地回归，失败继续修复，不把 DEFERRED/静态检查/安全阻断当恢复成功。R2–R5 原有门禁不变。当前仅完成文档终审，无新 Rust/SDK/柜台运行证据、无生产权限变更。

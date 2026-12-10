@@ -57,3 +57,6 @@ D0：完整领域建模和整体架构审查；D1：分工作包编码设计，�
 现有研究探针及静态报告是有限证据。测试基于独立业务事实、反例和原生消费者，拒绝用当前实现输出当 oracle。保留原始审查报告问题编号，记录问题与新设计/测试/commit 的映射；问题关闭必须有适用范围及独立证据。历史验证记录保持原貌。本次仅同步设计裁定，不宣称已重构、编译或运行验收。
 
 相关入口：[开发原则](../development/ctp-adapter-development.md) · [当前实现及设计](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-rust-adapter-design.md) · [语义契约](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-semantic-contracts.md) · [验证总计划](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation-plan.md)。
+
+
+**2026-12-10 R1 语义收敛：** [实施契约 §13.9 与 §13.15](ctp-refactoring-implementation.md#1315-r1-领域语义终审及整体实施授权2026-12-10) 为当前费用及 R1 细化依据。计算手续费不是柜台实收，账户资金以柜台报告为准，策略经济状态由 Core 管理；费率缺失不能阻止已确认真实成交交付。逻辑仓不是物理可平量，连接有效不是交易就绪，恢复敞口不是恢复策略历史。R1 验证受控基础执行，不提前开放生产、通用平仓或声称完整恢复；不另建 OMS、独立身份文件、FeeLedger 或通用 reconciliation。
