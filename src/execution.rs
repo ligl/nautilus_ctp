@@ -132,7 +132,7 @@ impl CtpExecutionClient {
         })
     }
 
-    fn has_current_account_evidence(&self) -> bool {
+    fn has_initial_execution_evidence(&self) -> bool {
         self.generation.load(Ordering::Acquire) != 0
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
     }
@@ -219,7 +219,7 @@ impl ExecutionClient for CtpExecutionClient {
             reconciliation::resolve_query_identity(&cache, self.client_id, self.account_id(), cmd)?
         };
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation != 0 && self.has_current_account_evidence(),
+        ensure!(generation != 0 && self.has_initial_execution_evidence(),
             "CTP order query requires a current session");
         let (sender, receiver) = oneshot::channel();
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
@@ -232,7 +232,7 @@ impl ExecutionClient for CtpExecutionClient {
             &cache, self.client_id, self.account_id(), cmd, instrument, venue, &rows,
         )?;
         ensure!(self.generation.load(Ordering::Acquire) == generation
-            && self.has_current_account_evidence(), "CTP order query evidence changed");
+            && self.has_initial_execution_evidence(), "CTP order query evidence changed");
         Ok(Some(report))
     }
 
@@ -255,11 +255,8 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn get_account(&self) -> Option<AccountAny> {
-        if !self.has_current_account_evidence()
-            && !(self.dispatch_profile.is_some() && self.is_connected())
-        {
-            return None;
-        }
+        // Core owns the account. Its existence is not a recovery or freshness
+        // certificate; command admission and report coverage are separate.
         self.cache
             .try_borrow()
             .ok()?
@@ -404,7 +401,7 @@ impl ExecutionClient for CtpExecutionClient {
             generation != 0 && self.is_connected(),
             "CTP Trader is disconnected or recovering"
         );
-        ensure!(self.has_current_account_evidence(),
+        ensure!(self.has_initial_execution_evidence(),
             "CTP private execution state changed before reconciliation");
         let (sender, receiver) = oneshot::channel();
         self.worker_requests
@@ -430,11 +427,11 @@ impl ExecutionClient for CtpExecutionClient {
         )?;
         reconciliation::ensure_cache_covered(&cache, &report)?;
         ensure!(
-            self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
+            self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),
             "CTP Trader session or evidence changed before reconciliation"
         );
         if let Ok(mut status) = self.account_status.lock()
-            && self.has_current_account_evidence()
+            && self.has_initial_execution_evidence()
             && let Some(status) = status.as_mut()
         {
             status.update(true);
@@ -497,8 +494,8 @@ impl ExecutionClient for CtpExecutionClient {
             "CTP account query identity or route mismatch");
         ensure!(command.params.is_none(), "Unsupported CTP account query parameters");
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation != 0 && self.has_current_account_evidence(),
-            "CTP account refresh requires a current read-only session");
+        ensure!(generation != 0 && self.is_connected(),
+            "CTP account refresh requires a connected execution session");
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::QueryAccount {
                 generation,

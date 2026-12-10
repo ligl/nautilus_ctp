@@ -234,11 +234,17 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.is_connected());
     callback_health.mark_private_update_for_test();
     assert!(client.is_connected());
-    assert!(!client.has_current_account_evidence());
+    assert!(!client.has_initial_execution_evidence());
+    // A private callback invalidates the restricted startup report, not
+    // the standard read-only funds query.
+    client.query_account(query.clone()).unwrap();
+    assert!(matches!(requests.try_recv(), Ok(WorkerRequest::QueryAccount { generation: 1, .. })));
+    assert!(!client.has_initial_execution_evidence());
+    assert!(client.get_account().is_none()); // no account was added to this mock Core cache
+    assert!(client.generate_mass_status(None).await.is_err());
+    callback_health.invalidate_for_test();
     assert!(client.query_account(query).is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-    assert!(client.get_account().is_none());
-    assert!(client.generate_mass_status(None).await.is_err());
 }
 
 

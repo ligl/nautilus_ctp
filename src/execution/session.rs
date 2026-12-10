@@ -83,7 +83,7 @@ pub(super) async fn open_account(
 }
 
 impl TraderWorker {
-    fn can_query(&self, session: &TraderSession) -> bool {
+    fn has_initial_execution_evidence(&self, session: &TraderSession) -> bool {
         session.health().is_current()
     }
 
@@ -230,7 +230,7 @@ impl TraderWorker {
                         WorkerRequest::QueryOrders { generation, instrument, trading_day, response } => {
                             let result = if queryable && generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
-                                && self.can_query(session)
+                                && self.has_initial_execution_evidence(session)
                             {
                                 session.query_instrument_orders(instrument, &trading_day, self.config.connect_timeout).await
                             } else {
@@ -244,18 +244,19 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::QueryAccount { generation, command_id } => {
-                            // Keep the existing read-only economic gate until private
-                            // fills have a standard live consumer. A balance refresh
-                            // must never certify recovery or restore this gate.
+                            // A funds report is independent of the initial execution
+                            // coverage latch. It cannot restore execution readiness.
                             let result: Result<()> = async {
+                                let health = session.health();
                                 ensure!(queryable && generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
-                                    && self.can_query(session),
+                                    && health.is_transport_valid(),
                                     "CTP account refresh requires a current session");
+                                let revision = health.activity_revision();
                                 let snapshot = session.refresh_account(self.config.connect_timeout).await?;
                                 let account = account::project(snapshot)?;
                                 ensure!(self.generation.load(Ordering::Acquire) == epoch
-                                    && self.can_query(session),
+                                    && health.is_transport_valid() && health.activity_revision() == revision,
                                     "CTP account evidence changed during refresh");
                                 // Only the account row is refreshed. Rate observations
                                 // have their own scope and timestamps, and are not
@@ -273,6 +274,12 @@ impl TraderWorker {
                             }
                             if !session.health().is_transport_valid() {
                                 return Err(anyhow!("CTP account refresh lost transport"));
+                            }
+                            // Query pacing/collection can consume private-activity
+                            // notifications. Deliver retained facts even if the report
+                            // was rejected; do not wait for a second callback.
+                            if let Some(dispatch) = &mut self.dispatch {
+                                for event in session.take_private_events()? { dispatch.observe(event)?; }
                             }
                             continue;
                         },

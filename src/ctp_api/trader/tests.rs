@@ -1233,3 +1233,18 @@ fn acknowledged_callbacks_never_restore_initial_coverage() {
     assert!(coverage.ensure_current().is_err());
     assert!(health.claim_initial_command().is_err());
 }
+
+#[test]
+fn account_query_activity_witness_is_independent_of_initial_execution_coverage() {
+    let health = TraderHealth::for_test();
+    assert_eq!(health.activity_revision(), (0, 0));
+    health.record_followup_command().unwrap();
+    assert!(!health.is_current());
+    assert!(health.is_transport_valid());
+    let before = health.activity_revision();
+    assert_eq!(before, (1, 0));
+    health.mark_private_update_for_test();
+    assert_ne!(health.activity_revision(), before);
+    assert!(!health.is_current());
+    assert!(health.is_transport_valid());
+}

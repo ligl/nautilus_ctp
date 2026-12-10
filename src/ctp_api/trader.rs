@@ -346,11 +346,17 @@ impl TraderHealth {
         self.session_valid.is_valid()
     }
 
-    /// Conservative freshness gate until private facts have an authoritative
-    /// consumer. This latch is not reset or treated as a transport failure.
+    /// Local activity witness for a single serialized native query. An
+    /// unchanged value is not evidence of an atomic remote account snapshot.
+    pub(crate) fn activity_revision(&self) -> (u64, u64) {
+        (self.command_revision.load(Ordering::Acquire),
+         self.private_revision.load(Ordering::Acquire))
+    }
+
+    /// Restricted initial execution coverage latch, not account freshness
+    /// or a transport state. Normal activity permanently consumes it.
     pub(crate) fn is_current(&self) -> bool {
-        self.is_transport_valid() && self.command_revision.load(Ordering::Acquire) == 0
-            && self.private_revision.load(Ordering::Acquire) == 0
+        self.is_transport_valid() && self.activity_revision() == (0, 0)
     }
 
     /// Consume the conservative initial query evidence before an SDK attempt.
