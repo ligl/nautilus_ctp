@@ -104,7 +104,7 @@ TradingPhase 保留独立枚举，不复用 Nautilus MarketStatusAction。固定
 
 ## Adapter 集成
 
-品种识别归现有 CTP Instrument 转换，不由日历解析 InstrumentId。初始化或订阅时确定交易所及规范品种标识；内部数组索引不对外暴露，不持久化或跨实例复用。不提前引入包装层。合约级最后交易日限制由品种时段与合约允许范围求交；不得假定 expiration_ns 等于最后可交易时间。实际 CTP 状态与计划日历分离。
+品种识别归 CTP Instrument 转换，不由日历解析 InstrumentId。2026-12-11 已确认 Venue=CTP：日历查询必须使用合约真实交易所属性（由 MIC/原生 ExchangeID 可靠转换为日历 Exchange）及规范品种，不使用 InstrumentId.venue 作为真实交易所。日历文件及查询结构不因统一 Venue 改变。初始化或订阅时确定交易所及规范品种标识；内部数组索引不对外暴露，不持久化或跨实例复用。不提前引入包装层。合约级最后交易日限制由品种时段与合约允许范围求交；不得假定 expiration_ns 等于最后可交易时间。实际 CTP 状态与计划日历分离。
 
 ## 不变量与验证
 
