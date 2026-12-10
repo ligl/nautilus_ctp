@@ -548,3 +548,11 @@ Backtest 若要求相同 CTP 资金语义，采用 reported 状态来源的方�
 行情路径 [replay_data_row](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/backtest/src/engine.rs#L1098-L1148) 先 route exchange，再 DataEngine，再 drain callbacks/commands/settle；行情高优先级 handler 为资金投影候选，但需核对撮合已排队而尚未交付的成交、价格缓存可见性、策略行情回调和定时器顺序。不能仅证明订单事件正确就宣称全部时序正确。结算依据真实可用时间及 TradingDay，不以自然日零点或最后 bar 强行发布。
 
 最小实施候选为一个回测账户状态生产组件（内部同步订阅及日历/价格输入），不创建独立 Account/Portfolio/OMS，不通过 frozen SimulationModule::process，不改变原生撮合。验收统一覆盖：启动初始报告；订单接受后连续资金竞争；部分/全部成交后立即新单；撤销/拒绝/改单；同时间戳多合约/多策略；市场涨跌后策略立即报单；结算后首单；重复/更正事件；AccountState.info 与资金一致；无 RefCell 重入错误、无陈旧报告覆盖、无漏扣/双扣。未完成运行验证，资金映射最终取舍仍待裁定；本轮仅静态接入设计与文档更新，无业务代码修改。
+
+#### 模拟 Reported Account 的最小经济事实与日结基准（2026-12-11）
+
+普通线性人民币期货、无特殊资产/权利金、完整交易历史、相同估值/费用条件下，E=B0+净出入金+累计生命周期净已实现PnL+当前未实现PnL，逐日结算是收益归属与资金使用基准变化，不改变累计权益。复用 [Portfolio::realized_pnls/realized_pnl_for_account](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L686-L832) 的账户范围原生聚合，含 position snapshot 去重/历史周期计算（同文件2894–3195）；不可简单求和当前 open Position，亦不可假设 purge 后累计收益仍完整（realized_pnls 先枚举当前 cache positions）。原生 realized 净值已含费用，不再扣一次。需确保完整历史保留或使用最小累计已结经济标量，未实证前不新增历史账本；直接同步订单 handler 不应为调用 Portfolio 而持有冲突借用，具体读法须运行验证。
+
+日结公式及今昨仓成本依据：[中金财富期货](https://www.ciccfutures.com.cn/cjwt_8.jhtml)、[平安期货](https://futures.pingan.com/service/settlement-inquiries.shtml)、[中银国际期货](https://www.bocifco.com.cn/newsinfo.aspx?cid=3&id=42144)。仅账户日盈亏可由 E(t)-E(prev settlement)-日内净出入金推导，无须逐笔日结账本。仅当可用资金规则需要分别处理日内平仓与持仓盈亏时，才须获取这两个量。对普通线性期货，按实际今昨桶及真实平仓分配计算日内未实现 U_d：今仓以其开仓成本，昨仓以昨结算价；日内已实现净收益 R_d=E(t)-E(prev)-日内净出入金-U_d；如需要柜台毛平仓盈亏再加回当日费用（须独立证实来源）。若按方向/逐仓选择性计入盈亏，不能用账户净 U_d 代替规则所需粒度。原生 Position.events、avg_px_open、quantity、commissions 等是事实来源，但单一 avg_px_open 不能区分今昨成本，且原生净仓/策略归属不一定等于柜台开平分配；复用执行已需要的真实今昨库存语义，缺少的仅补足成本/结算事实，不复制 Position/OMS。
+
+最小状态：当前 TradingDay、上次结算权益基准、有效昨结算价（每持仓合约）、规则/费率版本及原生数据不能推导的今昨分配事实；B0/出入金等作为输入，按需要保存，不先设计新对象。日结须以实际可知结算价和时间更新基准；不能用自然日或最后bar代替。保证金、冻结、可用资金仍按真实规则计算而非从生命周期盈亏直接推定；Algorithm 与 AvailIncludeCloseProfit 独立，见 https://documentation.help/CTP-API-cn/ONRSPQRYBROKERTRADINGPARAMS.html；实际柜台参数及作用粒度未验证，不冻结默认规则。原生 AccountState.info 可承载真实权益和日结字段，账户余额映射/原生 equity 冲突仍待用户裁定。此轮静态设计及文档更新，无业务代码、运行测试。
