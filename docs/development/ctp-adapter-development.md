@@ -2,6 +2,25 @@
 
 仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，正式离线回归位于 `tests/regression/`，独立 Core 消费验证及实用工具保留各自锁定 Cargo 包。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../../README.md#project-structure)，早期设计见 [历史归档](../testing/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
 
+## 最高设计原则：Nautilus-centric（2026-12-11，已确认）
+
+**Adapter 的第一服务对象是 NautilusTrader，而不是 CTP SDK。** 本项目是 Nautilus 原生 Rust Adapter，不是以 CTP SDK 为中心的通用封装。Nautilus 决定目标领域语义、接口契约与消费行为；CTP SDK 提供外部数据、执行能力与协议约束；国内期货市场规则提供不可违背的业务事实。Adapter 负责弥合两者的语义差异。
+
+**Nautilus-centric, domain-driven, native-first, minimal adaptation.**
+
+设计、重构及审查统一采用以下顺序：
+
+1. 阅读锁定版 Adapter 开发指南及相关原生接口，明确职责边界。
+2. 阅读实际 Core 源码及消费者，明确目标语义、不变量、所有权、生命周期及事件顺序。
+3. 按领域相似性审查官方 Adapter，学习已经存在的转换机制与工程实践，而非机械复制。
+4. 核对 CTP SDK 文档、接口及市场事实，明确数据来源、能力边界与约束。
+5. 设计满足 Nautilus 契约的最小必要适配；允许组合、聚合、拆分、推导和转换，不要求字段、对象或事件一一对应。不得为了满足接口制造虚假事实。
+6. 以原生消费者的端到端正确性、市场经济结果及可复现证据验收，而非只检查字段映射或现有测试是否通过。
+
+优先使用原生对象、接口、状态管理及计算机制。外部业务规则首先考虑作为原生状态的生成或转换规则；只有明确证据证明原生机制不能表达必要语义时，才增加 Adapter 内部的最小必要状态或机制。不得修改 Core、绕开引擎、重复维护标准领域状态，或仅因 CTP 存在某个概念就增加对应对象。已有实现不是新设计的约束，可按正确领域契约重构。
+
+该原则适用于 InstrumentProvider、Data、Execution、OMS/Position、Account、Commission、Margin、Reconciliation、Calendar 和 Backtest 等全部领域。例如，逐日盯市和浮盈使用规则首先研究如何生成符合 Nautilus 消费契约的 AccountState（包括 AccountBalance、MarginBalance），而非先设计独立账户、结算或 Buying Power 对象；Live 优先采用柜台权威结果，Backtest 优先复用原生计算并仅补足必要的市场规则。交易日归属与真实事件时间保持独立。具体余额映射、保证金映射、估值和回测机制仍需验证，不因本原则确认而视为已冻结设计或生产验收。
+
 ## 领域模型与重构原则
 
 **已确认领域契约（2026-12-05）**：Nautilus 通过 Adapter 与 CTP 柜台交互，不直接连接柜台所接入的交易所。CTP 是接入边界，Account 是资金边界，Exchange 是市场规则边界，Instrument 是交易对象边界。同一真实资金账户在获准交易的多个交易所间共享资金、保证金及风险；禁止按交易所复制、虚构或人为拆分账户。交易所身份保留在 InstrumentId.venue、市场规则及原始订单/成交身份中。账户查询、恢复与风险事实覆盖真实账户全范围，不能因某市场尚未实现而忽略其风险敞口。具体 Nautilus provider account、多 venue 路由及报告映射尚待公开接口实证。
@@ -14,7 +33,7 @@
 
 公共机制以 Nautilus 的共享 API、真实源码和开发指南为准。按领域相似性选择官方 adapter，不再要求所有设计首先模仿 OKX。目录、工厂、任务、限频及回报流可参考 OKX；接入服务与交易所分离、统一资金账户和多市场路由优先研究 Interactive Brokers；快照成交增量可对照 Betfair，标准逐笔成交对照 OKX/Binance。首先核对锁定版本行为，同时主动研究 develop 的工程实践；只有经过版本兼容性与验收后才采用。[锁定版 OKX adapter](https://github.com/nautechsystems/nautilus_trader/tree/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/adapters/okx) · [OKX 与 CTP 的目录映射](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/ctp-rust-adapter-design.md#目录组织)
 
-选择参照时记录真实领域相似点、差异、锁定源码位置和独立验收预期。官方实现提供机制与工程参考，不决定 CTP 的领域模型。
+选择参照时记录真实领域相似点、差异、锁定源码位置和独立验收预期。官方实现提供机制与工程参考；Nautilus 契约决定目标语义，CTP 市场事实约束适配结果。
 
 ## 实现约束
 
