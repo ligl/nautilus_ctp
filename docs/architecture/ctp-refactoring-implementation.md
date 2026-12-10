@@ -427,3 +427,11 @@ R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispa
 - **新增重要限制：多 venue 共享账户。** [BacktestEngine::add_venue](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/backtest/src/engine.rs#L304-L354) 为每个 venue 固定创建 `{venue}-001` AccountId，构造并注册具体 BacktestExecutionClient；SimulatedVenueConfig 不提供共享 AccountId，routing 不是共享资金配置。add_instrument 按 instrument.id().venue 查 exchange，SimulatedExchange::add_instrument 要求 venue 一致；原生标准 add_venue 路径不能直接满足 CTP 单资金账户跨真实交易所共享资金的需求。禁止以每市场复制全部资金、任意拆分资金或篡改 InstrumentId.venue 假装具备 Live/Backtest 语义一致性。单 venue/单市场回测可先验证经济规则，但不能视为多市场通过。
 - 下一步优先审查公开 BacktestEngine/kernel/client 注册、routing/account 查找及官方 sandbox 机制是否存在合法共享账户接入路径；若不存在明确记录当前 Core 能力边界，不能为此自行修改 Core 或默认重建完整 BacktestEngine。分别确认单市场最小经济适配与多市场共享资金问题，避免混入无关抽象。回测验收不仅检查最终 PnL，还要在同一交易路径比较每笔风险判断、结算前后可用资金、费用、保证金和连续权益；同时间戳连续开仓/平仓再开仓/多策略并发、跨市场资金竞争与重置复跑必须覆盖。
 - 本轮未修改代码、未运行测试、未冻结 Backtest 账户模式或余额公式。
+
+#### 统一 CTP Venue 的重新审查（2026-12-11）
+
+用户指出 Live 的交易接入边界为 CTP，Backtest 应优先模拟同一边界，而非默认每个底层交易所独立开户。此前多市场共享资金限制仅针对 InstrumentId.venue 保留真实交易所的既定映射，不代表 CTP 统一模拟 venue 不可行。重新审查该映射，不受旧实现约束。
+
+固定 revision 的 [FuturesContract](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/instruments/futures_contract.rs#L50-L97) 已有独立 exchange（文档要求 ISO 10383 MIC）、raw_symbol 与 info；[InstrumentId](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/identifiers/instrument_id.rs#L39-L57) 以 symbol+venue 唯一识别合约。官方 [Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L615-L642) 要求双向映射不合并不同合约。标准 Backtest 注册、行情路由、模拟交易所一致性校验均按 InstrumentId.venue，而非 exchange 字段。
+
+优先候选：Live/Backtest 均使用 CTP 作为 Nautilus venue，真实交易所作为合约属性保留于 exchange（正确 MIC）与必要原生 ExchangeID 元数据，raw_symbol 保留 SDK 原始合约名；symbol 必须在 CTP 范围唯一且双向可逆（若存在跨交易所重名，采用明确交易所限定编码）。如此单一 add_venue(CTP) 有望直接使用一个原生模拟账户与各合约匹配引擎，无须另建共享资金机制。仍需审查官方 broker adapter 先例、合约 ID 唯一性、订单路由、日历、数据历史迁移及全部原生消费者，未冻结身份变更。§13.4 与既有真实交易所 Venue 规定在本项审查完成前仍为现行实现契约，不据候选立即改代码或将同一合约在 Live/Backtest 使用不同 ID。此次两个预期 IB 源码路径及文档路径未找到，尚未核实官方 IB symbology。无运行验证。
