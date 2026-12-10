@@ -158,3 +158,8 @@ Owner approved fee policy and requested domain audit. See implementation §13.9 
 ## R2 domain semantics approved
 
 Owner confirmed R2 domain audit; implementation §13.16 and corrected strict priority in §13.7. Native inventory, reservations, derived available, logical/physical constraints, real trade independent of strategy attribution/fee, explicit allocation priority and coverage/unknown semantics are settled. No R2 code or runtime acceptance; R1 remains approved and pending implementation/regression, continue global R3–R5 semantic audit before coding.
+
+
+## R3 domain semantics approved
+
+Owner confirmed R3; implementation §13.17 records fact authority and coverage, missing-vs-absent, standard report tasks, gross vs net, identity/attribution/economic recovery, unknown fees and no invented history. Keep Core reconciliation and explicit unsupported boundaries. No new runtime tests or code changes; historical experiments remain scoped to their actual inputs and pin. Continue R4/R5 global semantics review before R1 coding.
