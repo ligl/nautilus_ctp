@@ -17,10 +17,10 @@
 统一执行（仓库根目录）：
 
 ```bash
-bash validation-probes/run-project-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"
+bash validation-probes/run-project-validation.sh
 ```
 
-第三、第四参数可选：已有 instrument capture 文件、CPU 编号（无 capture 时用空字符串占位）。汇总目录下保留各子套件的原始 status.tsv、日志和校验值。性能 A/B 以 C 验收提交为基线，保证根 manifest/lock 与 benchmark 函数一致；退出 0 仅代表测量完成，需审查报告。独立历史实验及在线 SDK 采集不计入本次生产回归。
+默认从 `CARGO_HOME`（未设置时为 `~/.cargo`）中定位与根 `Cargo.toml` 锁定 ctp2rs commit 一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11），无需设置环境变量。若缓存尚未下载或无法唯一定位，脚本明确失败；仍可使用 `HEADERS_CTP` / `HEADERS_OPENCTP` 环境变量或前两个位置参数覆盖。第三、第四参数可选：已有 instrument capture 文件、CPU 编号（无 capture 时用空字符串占位）。汇总目录下保留各子套件的原始 status.tsv、日志和校验值。性能 A/B 以 C 验收提交为基线，保证根 manifest/lock 与 benchmark 函数一致；退出 0 仅代表测量完成，需审查报告。独立历史实验及在线 SDK 采集不计入本次生产回归。
 
 ## 当前规范与证据
 

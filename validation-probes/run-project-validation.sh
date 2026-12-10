@@ -3,22 +3,53 @@
 # No broker login, real market connection, or real order submission.
 set -u -o pipefail
 umask 077
-if (( $# < 2 || $# > 4 )) || [[ -z "$1" || -z "$2" ]]; then
-    echo "Usage: bash validation-probes/run-project-validation.sh CTP_HEADERS OPENCTP_HEADERS [instrument-capture] [CPU]" >&2
+if (( $# > 4 )); then
+    echo "Usage: $0 [CTP_HEADERS [OPENCTP_HEADERS [instrument-capture [CPU]]]]" >&2
     exit 2
 fi
-ctp="$(realpath "$1")" || exit 2
-openctp="$(realpath "$2")" || exit 2
+root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
+# Resolve explicit paths before changing directories, preserving caller-relative paths.
+ctp_override="${1:-${HEADERS_CTP:-}}"
+openctp_override="${2:-${HEADERS_OPENCTP:-}}"
 capture="${3:-}"
 cpu="${4:-}"
 if [[ -n "$capture" ]]; then
     capture="$(realpath "$capture")" || exit 2
     [[ -f "$capture" ]] || exit 2
 fi
-for headers in "$ctp" "$openctp"; do
-    [[ -f "$headers/ThostFtdcMdApi.h" && -f "$headers/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $headers" >&2; exit 2; }
-done
-root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
+# Read the same immutable SDK dependency revision as the production adapter.
+pin="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["dependencies"]["ctp2rs"]["rev"])' "$root/Cargo.toml")" || exit 2
+resolve_headers() {
+    local family="$1" override="$2" relative="$3" checkout revision candidate
+    local cache="${CARGO_HOME:-$HOME/.cargo}/git/checkouts"
+    local -a matches=()
+    if [[ -n "$override" ]]; then
+        candidate="$(realpath "$override")" || return 2
+        if [[ ! -f "$candidate/ThostFtdcMdApi.h" || ! -f "$candidate/ThostFtdcTraderApi.h" ]]; then
+            echo "Missing $family SDK headers: $candidate" >&2
+            return 2
+        fi
+        printf '%s\n' "$candidate"
+        return
+    fi
+    for checkout in "$cache"/ctp2rs-*/"${pin:0:7}"*; do
+        [[ -d "$checkout" ]] || continue
+        revision="$(git -C "$checkout" rev-parse --verify HEAD 2>/dev/null)" || continue
+        [[ "$revision" == "$pin" ]] || continue
+        candidate="$checkout/$relative"
+        [[ -f "$candidate/ThostFtdcMdApi.h" && -f "$candidate/ThostFtdcTraderApi.h" ]] || continue
+        matches+=("$(realpath "$candidate")")
+    done
+    if (( ${#matches[@]} != 1 )); then
+        echo "Cannot uniquely locate $family SDK headers in $cache at ctp2rs $pin (found ${#matches[@]})." >&2
+        echo "Fetch the locked Cargo dependencies or pass the $family header directory explicitly." >&2
+        return 2
+    fi
+    printf '%s\n' "${matches[0]}"
+}
+ctp="$(resolve_headers CTP "$ctp_override" 'ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64')" || exit 2
+openctp="$(resolve_headers OpenCTP "$openctp_override" 'ctp-dyn/api/ctp/v6.7.11/v6.7.11_20250617_api_traderapi_se_linux64')" || exit 2
+printf 'CTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$ctp" "$openctp"
 cd "$root" || exit 1
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
 mkdir -p target/validation || exit 1
