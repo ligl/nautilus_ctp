@@ -14,7 +14,7 @@ use nautilus_live::execution::context::OrderContext;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     identifiers::{
-        AccountId, ClientId, InstrumentId, Symbol, Venue, VenueOrderId,
+        AccountId, ClientId, InstrumentId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -24,7 +24,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    common::enums::{CtpExchange, UnknownCtpExchange},
+    common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
         CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState,
     },
@@ -50,7 +50,7 @@ pub(super) fn build_mass_status(
     for row in &coverage.orders {
         ensure!(row.traded == 0 && row.offset == Some(Offset::Open),
             "CTP filled or close order requires standard reconciliation");
-        let instrument = contract(cache, instrument_id(&row.instrument, &row.exchange)?)?;
+        let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
         let mut report = order_report(row, account, observed, instrument)?;
         correlate_cached_order(cache, client_id, &mut report)?;
         ensure!(report.order_status == OrderStatus::Accepted,
@@ -138,7 +138,7 @@ pub(super) fn resolve_query_identity(
     ensure!(parts.next().is_none() && order_id(instrument, day, system)? == venue
         && cmd.instrument_id.is_none_or(|given| given == instrument),
         "CTP query venue identity mismatch");
-    CtpExchange::try_from(instrument.venue)?;
+    split_future_id(&instrument)?;
     contract(cache, instrument)?;
     if let Some(id) = cmd.client_order_id {
         let order = cache.order(&id).context("Missing CTP Core order")?;
@@ -161,7 +161,7 @@ pub(super) fn targeted_order_report(
     ensure!(current_instrument == instrument && current_venue == venue, "CTP query identity changed");
     let mut found = None;
     for row in rows {
-        ensure!(instrument_id(&row.instrument, &row.exchange)? == instrument
+        ensure!(matches_native(contract(cache, instrument)?, &row.instrument, &row.exchange)?
             && row.trading_day == day, "CTP order query row outside scope");
         if row.system_id.is_empty() {
             continue;
@@ -202,7 +202,7 @@ fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -
         ensure!(
             bound.is_some()
                 || owner_account.is_some_and(|id| *id != account)
-                || CtpExchange::try_from(order.instrument_id().venue).is_err(),
+                || order.instrument_id().venue != ctp_venue(),
             "Cached domestic futures order has ambiguous account ownership"
         );
     }
@@ -264,30 +264,46 @@ fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn instrument_id(
+/// Native rows contain no authoritative delivery year. Resolve against the
+/// known instrument definitions instead of guessing a decade from TradingDay.
+pub(super) fn matches_native(
+    instrument: &InstrumentAny,
+    symbol: &str,
+    exchange: &Result<CtpExchange, UnknownCtpExchange>,
+) -> Result<bool> {
+    let market = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+    let InstrumentAny::FuturesContract(future) = instrument else {
+        return Ok(false);
+    };
+    if future.id.venue != ctp_venue() {
+        return Ok(false);
+    }
+    Ok(future.raw_symbol.as_str() == symbol && split_future_id(&future.id)?.1 == market)
+}
+
+pub(super) fn resolve_instrument(
+    cache: &Cache,
     symbol: &str,
     exchange: &Result<CtpExchange, UnknownCtpExchange>,
 ) -> Result<InstrumentId> {
-    let venue = Venue::from(
-        *exchange
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?,
-    );
-    ensure!(
-        !symbol.is_empty() && symbol.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-        "Invalid CTP futures instrument code"
-    );
-    Ok(InstrumentId::new(Symbol::new_checked(symbol)?, venue))
+    let mut found = None;
+    for candidate in cache.instruments(&ctp_venue(), None) {
+        if matches_native(candidate, symbol, exchange)? {
+            ensure!(found.is_none(), "Ambiguous CTP native instrument {symbol}");
+            found = Some(candidate.id());
+        }
+    }
+    found.with_context(|| format!("Missing definition for CTP native instrument {symbol}"))
 }
 
 pub(super) fn contract(cache: &Cache, id: InstrumentId) -> Result<&InstrumentAny> {
     let instrument = cache
         .instrument(&id)
         .with_context(|| format!("Missing CTP execution instrument {id}"))?;
-    ensure!(
-        matches!(instrument, InstrumentAny::FuturesContract(_)),
-        "CTP reconciliation requires a futures contract"
-    );
+    let InstrumentAny::FuturesContract(future) = instrument else {
+        anyhow::bail!("CTP reconciliation requires a futures contract");
+    };
+    crate::provider::validate_definition(id, future)?;
     Ok(instrument)
 }
 
@@ -348,8 +364,8 @@ pub(super) fn order_report(
     observed: UnixNanos,
     instrument: &InstrumentAny,
 ) -> Result<OrderStatusReport> {
-    let instrument_id = instrument_id(&row.instrument, &row.exchange)?;
-    ensure!(instrument.id() == instrument_id, "CTP report instrument mismatch");
+    let instrument_id = instrument.id();
+    ensure!(matches_native(instrument, &row.instrument, &row.exchange)?, "CTP report instrument mismatch");
     let offset = row.offset.context("Unsupported CTP order offset")?;
     let side = row.side.context("Unknown CTP order direction")?;
     ensure!(
@@ -378,7 +394,7 @@ pub(super) fn order_report(
             row.order_status, row.order_submit_status
         ),
     };
-    let shfe = instrument_id.venue == Venue::from(CtpExchange::Shfe);
+    let shfe = split_future_id(&instrument_id)?.1 == CtpExchange::Shfe;
     ensure!(
         shfe || (offset == Offset::Open && status == OrderStatus::Accepted),
         "CTP terminal order and close recovery is currently validated for SHFE"
@@ -437,7 +453,7 @@ mod tests {
         let other = AccountId::from("CTP-OTHER");
         let trader = TraderId::from("TESTER-001");
         let strategy = StrategyId::from("CTP-001");
-        let id: InstrumentId = "m2701.DCE".parse().unwrap();
+        let id: InstrumentId = "m2701-XDCE.CTP".parse().unwrap();
         let make_order = |name: &str, account: AccountId| {
             let order_id = ClientOrderId::new_checked(name).unwrap();
             let mut order = OrderAny::Limit(LimitOrder::new(
@@ -480,7 +496,7 @@ mod tests {
         let account = AccountId::from("CTP-TEST");
         let trader = TraderId::from("TESTER-001");
         let strategy = StrategyId::from("CTP-001");
-        let instrument: InstrumentId = "rb2701.SHFE".parse().unwrap();
+        let instrument: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
         let id = ClientOrderId::from("CORE-1");
         let venue = order_id(instrument, "20261210", "123").unwrap();
         let price = Price::from("3100");

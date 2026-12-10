@@ -285,7 +285,10 @@ impl Dispatch {
                 let id = self.orders.iter().find_map(|(id, order)| {
                     (order.insert.local() == &row.local && order.insert.trading_day() == row.trading_day).then_some(*id)
                 }).context("CTP private order has no registered native identity")?;
-                let instrument = reconciliation::instrument_id(&row.instrument, &row.exchange)?;
+                let tracked = self.orders.get(&id).context("Missing associated order")?;
+                ensure!(reconciliation::matches_native(&tracked.instrument, &row.instrument, &row.exchange)?,
+                    "CTP private order native instrument mismatch");
+                let instrument = tracked.instrument.id();
                 let venue = if row.system_id.is_empty() { None } else { Some(order_id(instrument, &row.trading_day, &row.system_id)?) };
                 if let Some(venue) = venue {
                     ensure!(!self.orders.iter().any(|(other, order)| *other != id
@@ -331,7 +334,16 @@ impl Dispatch {
             }
             TraderPrivateEvent::Trade(at, observation) => {
                 let row = observation.trade();
-                let instrument = reconciliation::instrument_id(&row.instrument, &row.exchange)?;
+                let mut matched = None;
+                for order in self.orders.values() {
+                    if reconciliation::matches_native(&order.instrument, &row.instrument, &row.exchange)? {
+                        let candidate = order.instrument.id();
+                        ensure!(matched.is_none_or(|prior| prior == candidate),
+                            "Ambiguous native CTP trade instrument");
+                        matched = Some(candidate);
+                    }
+                }
+                let instrument = matched.context("CTP private trade has no known instrument definition")?;
                 let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
                 if let Some(order) = self.orders.values_mut().find(|order|
                     order.venue.as_ref().is_some_and(|(id, _)| *id == venue)) {
@@ -387,8 +399,9 @@ impl Tracked {
         let row = trade.trade();
         let i = self.context.identity;
         let venue = self.venue.as_ref().context("Missing CTP venue association")?.0;
-        let instrument = reconciliation::instrument_id(&row.instrument, &row.exchange)?;
-        ensure!(instrument == i.instrument_id && row.speculative && row.offset == Some(self.offset)
+        let instrument = self.instrument.id();
+        ensure!(reconciliation::matches_native(&self.instrument, &row.instrument, &row.exchange)?
+            && instrument == i.instrument_id && row.speculative && row.offset == Some(self.offset)
             && row.side.map(reconciliation::nautilus_side) == Some(i.order_side) && row.quantity > 0
             && row.order_ref == self.insert.local().order_ref
             && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
