@@ -6,7 +6,7 @@
 
 ## 1. 领域边界
 
-**已确认领域契约（2026-12-11，取代2026-12-05的真实交易所 Venue 规定）**：Nautilus 通过 Adapter 与 CTP 柜台交互。CTP 是统一 Nautilus Venue 和接入边界，Account 是资金边界，Exchange 是合约实际市场及规则属性，Instrument 是交易对象。Live、Replay、Backtest 使用同一套 InstrumentId（Venue=CTP），实际交易所保留于 Instrument.exchange（MIC）、必要原生 ExchangeID 和原始订单/成交身份；RawSymbol 保留 SDK 原文。每个真实资金账户独立，同一账户跨市场共享资金、保证金及风险，不复制或人为拆分。单一原生模拟 CTP Venue 对应一个模拟资金账户，不新增跨 Venue 资金共享机制或双 Venue 兼容模式。账户风险与恢复覆盖真实全范围，未知市场不得静默排除。具体 Symbol 规范化、MIC、历史迁移及运行验收见[总规范 §13.20](ctp-refactoring-implementation.md)，尚未完成，不据此宣称当前代码已经迁移。
+**已确认领域契约（2026-12-11，取代2026-12-05的真实交易所 Venue 规定）**：Nautilus 通过 Adapter 与 CTP 柜台交互。CTP 是统一 Nautilus Venue 和接入边界，Account 是资金边界，Exchange 是合约实际市场及规则属性，Instrument 是交易对象。Live、Replay、Backtest 使用同一套 InstrumentId（Venue=CTP），实际交易所保留于 Instrument.exchange（MIC）、必要原生 ExchangeID 和原始订单/成交身份；RawSymbol 保留 SDK 原文。每个真实资金账户独立，同一账户跨市场共享资金、保证金及风险，不复制或人为拆分。单一原生模拟 CTP Venue 对应一个模拟资金账户，不新增跨 Venue 资金共享机制或双 Venue 兼容模式。账户风险与恢复覆盖真实全范围，未知市场不得静默排除。InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固定为 `<NormalizedContract>-<ExchangeMIC>`；所有合约均携带实际市场 MIC，使用连字符而非内部点，不依赖是否发生重名。Venue=CTP，Exchange 为同一真实 MIC，RawSymbol 保留 SDK 原文。 具体合约年月规范化、MIC 映射、历史迁移及运行验收见[总规范 §13.20](ctp-refactoring-implementation.md)，尚未完成，不据此宣称当前代码已经迁移。
 
 | 边界 | 含义 | 不承担的职责 |
 |---|---|---|
