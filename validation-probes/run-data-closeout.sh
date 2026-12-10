@@ -17,8 +17,9 @@ if [[ -n "$capture" ]]; then
     [[ -f "$capture" ]] || exit 2
 fi
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
-mkdir -p target/validation || exit 1
-out="$(mktemp -d "$root/target/validation/data-closeout.XXXXXX")" || exit 1
+parent="${CTP_VALIDATION_PARENT:-$root/target/validation}"
+mkdir -p "$parent" || exit 1
+out="$(mktemp -d "$parent/data-closeout.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 printf 'HEAD=%s\nCTP_HEADERS=%s\n' "$head" "$headers" > "$out/environment.txt"

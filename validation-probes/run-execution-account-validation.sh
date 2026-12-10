@@ -14,8 +14,9 @@ for headers in "$ctp" "$openctp"; do
     [[ -f "$headers/ThostFtdcMdApi.h" && -f "$headers/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $headers" >&2; exit 2; }
 done
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
-mkdir -p target/validation || exit 1
-out="$(mktemp -d "$root/target/validation/execution-account.XXXXXX")" || exit 1
+parent="${CTP_VALIDATION_PARENT:-$root/target/validation}"
+mkdir -p "$parent" || exit 1
+out="$(mktemp -d "$parent/execution-account.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 export NAUTILUS_LOG="stdout=Info;is_colored=false"

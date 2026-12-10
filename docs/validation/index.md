@@ -4,6 +4,7 @@
 
 | 验证范围 | 当前入口 | 证据边界 |
 | --- | --- | --- |
+| **S 阶段统一离线验收** | [run-project-validation.sh](../../validation-probes/run-project-validation.sh) | 布局检查、无 SDK、双 ABI、Provider、数据回归与性能；汇总证据 |
 | 主工程与公共接口 | `bash test.sh`（ctp / openctp / no-default-features 分别执行） | Rust 单元、集成、构建 |
 | Data / Calendar / Provider | [run-data-validation.sh](../../validation-probes/run-data-validation.sh) | 生产投影、真实 Core 消费、回放、性能/soak；依赖真实输入的项目另记 |
 | MD 原生生命周期 | [run-md-recovery-validation.sh](../../validation-probes/run-md-recovery-validation.sh) | 双 ABI SDK fixture，不登录真实账户 |
@@ -12,6 +13,14 @@
 | 原始账户事实离线分析 | [run-execution-evidence.sh](../../validation-probes/run-execution-evidence.sh) | 已有真实记录，结构与候选算术；不是经济映射或 fee policy |
 
 原生 SDK 原始采集见 [tts-probe](../../validation-probes/tts-probe/README.md)。独立 Core/字段实验见 [semantic-probe](../../validation-probes/semantic-probe/README.md)，生产数据回放见 [market-replay](../../validation-probes/market-replay/Cargo.toml)。真实模拟报撤单或在线采集不属于默认离线回归；执行需独立授权和明确环境。
+
+统一执行（仓库根目录）：
+
+```bash
+bash validation-probes/run-project-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"
+```
+
+第三、第四参数可选：已有 instrument capture 文件、CPU 编号（无 capture 时用空字符串占位）。汇总目录下保留各子套件的原始 status.tsv、日志和校验值。性能 A/B 以 C 验收提交为基线，保证根 manifest/lock 与 benchmark 函数一致；退出 0 仅代表测量完成，需审查报告。独立历史实验及在线 SDK 采集不计入本次生产回归。
 
 ## 当前规范与证据
 

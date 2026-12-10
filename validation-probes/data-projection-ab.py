@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "ec241be08ec1c9b55d3e181de79747d1e324cc8e"
+BASE = "46376d76a775490bb76681dd5f6547b40af97127"
 BENCH = "data::tests::benchmark_data_projection_profiles"
 SOAK = "data::tests::soak_data_projection_state"
 PROFILES = {"raw", "quote-book-trade", "bars-5-periods", "all-projections"}
@@ -133,6 +133,30 @@ def build_test(worktree, env, out, label, target):
     return binary
 
 
+def benchmark_body(worktree):
+    """Compare the full benchmark, ignoring only its enclosing module indent."""
+    bodies = []
+    for path in (worktree / "src/data.rs", worktree / "src/data/tests.rs"):
+        if not path.is_file():
+            continue
+        lines = path.read_text().splitlines()
+        for i, line in enumerate(lines):
+            match = re.fullmatch(r"( *)fn benchmark_data_projection_profiles\(\) \{", line)
+            if not match:
+                continue
+            indent = match.group(1)
+            end = next((j for j in range(i + 1, len(lines))
+                        if lines[j] == indent + "}"), None)
+            if end is None:
+                raise ValueError(f"Unterminated benchmark in {path}")
+            bodies.append("\n".join(
+                s[len(indent):] if s.startswith(indent) else s
+                for s in lines[i:end + 1]))
+    if len(bodies) != 1:
+        raise ValueError(f"Expected one benchmark definition in {worktree}, got {len(bodies)}")
+    return bodies[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default=BASE)
@@ -187,12 +211,7 @@ def main():
         # Check the entire benchmark function and its trailing test block
         # against the two revisions; helper/production changes are evaluated
         # by the actual correctness assertions and source review.
-        def body(path):
-            source = (path / "src/data.rs").read_text()
-            start = source.index("    fn benchmark_data_projection_profiles() {")
-            end = source.index("\n    }", start) + len("\n    }")
-            return source[start:end]
-        if body(paths["baseline"]) != body(paths["candidate"]):
+        if benchmark_body(paths["baseline"]) != benchmark_body(paths["candidate"]):
             raise ValueError("Benchmark implementation mismatch")
         for label, path in paths.items():
             target = scratch_root / label

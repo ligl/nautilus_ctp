@@ -28,6 +28,27 @@ class TestAB(unittest.TestCase):
         with self.assertRaises(ValueError):
             ab.parse_bench(sample().replace("frames=3600", "frames=1"))
 
+    def test_benchmark_relocated_without_workload_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "src"
+            source.mkdir()
+            inline = source / "data.rs"
+            inline.write_text("mod tests {\n    fn benchmark_data_projection_profiles() {\n        work();\n    }\n}\n")
+            expected = ab.benchmark_body(root)
+            (source / "data").mkdir()
+            separate = source / "data/tests.rs"
+            separate.write_text("fn benchmark_data_projection_profiles() {\n    work();\n}\n")
+            with self.assertRaises(ValueError):
+                ab.benchmark_body(root)
+            inline.write_text("mod tests;\n")
+            self.assertEqual(ab.benchmark_body(root), expected)
+            separate.write_text("fn benchmark_data_projection_profiles() {\n    changed();\n}\n")
+            self.assertNotEqual(ab.benchmark_body(root), expected)
+            separate.unlink()
+            with self.assertRaises(ValueError):
+                ab.benchmark_body(root)
+
     def test_artifact_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
