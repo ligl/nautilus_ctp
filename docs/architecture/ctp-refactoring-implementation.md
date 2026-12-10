@@ -100,13 +100,11 @@ Core 独占 Order/Position/Account/StrategyId/PositionId 生命周期、资金�
 
 Portfolio::equity(venue, account_id) 仍具有 venue 估值范围，不能对多个 venue 的 equity 直接求和（现金会重复）。上游 Portfolio::build_snapshot(account_id) 已按账户汇总跨 venue 未实现/已实现；优先使用标准账户级快照，验证其消费者与实际柜台口径。账户查询、资金更新经标准 query_account/AccountState；根据实际回报及时更新，不阻塞每笔交易等待全账户查询。费率按真实 scope/version 查询和解释，不推断手续费权威性。
 
-### 13.5 原生订单身份与最小持久化
+### 13.5 原生订单身份与标准恢复（2026-12-10 修订）
 
-使用 Core ClientOrderId / VenueOrderId / OrderInitialized tags / Cache order-position & order-client 索引；稳定 venue id 必须包含实际唯一作用域，系统号原始格式用于撤单，不能把交易日/会话不明的 OrderRef 当作全局身份。最小不可重建关系为 account/env scope + ClientOrderId ↔ TradingDay/FrontID/SessionID/OrderRef，并在可知时绑定 ExchangeID/OrderSysID 与稳定 VenueOrderId；原始请求必要属性由 Core OrderContext、已持久化 tags 和 native wire facts核对，不复制完整订单/策略/成交/资金历史。
+用户批准取消 Adapter 独立订单身份文件持久化。Nautilus Cache/ExecutionEngine 拥有订单状态与持久化；使用公共 OrderIdentity、OrderContext、CommandFailure，按官方 Binance/OKX 模式从 Cache 订单及柜台证据重建运行时关联。保留 CTP 原生身份作用域与请求关联，不复制订单生命周期。已知 VenueOrderId 优先通过 Core 索引和柜台查询恢复；未取得 VenueOrderId 的提交须验证原生回显/可逆关联或 Core 已有机制，不以价格、数量或时间猜测归属。Cache 异步写入不等于耐久确认，不承诺 exactly-once；未知结果不重发、不伪造终态。采用标准 RetainUnresolved 及报告覆盖语义。
 
-已核实：Cache::add 先写内存；RedisCacheDatabaseAdapter::add 仅发送后台命令（redis/cache.rs L515–523、1828–1831），PostgresCacheDatabase::add 同样 tx.send（sql/cache.rs L1180–1185）。所以不能将成功返回当作报单前 durable ack。EventStore capture submit 与 durable high_watermark/anchor 是不同阶段；锁定 writer 的异步路径 submit 先入队，anchor 才等待已提交前缀的 durable ack，未证明可在当前 ExecutionClient dispatch 边界无损复用。优先使用标准 Core persistence/event-store 恢复逻辑状态；若无标准公开机制保证原生关联在报单前耐久，则保留现有已实测的最小同步身份持久化能力（TTS 027/028），不扩展为 IntentStore 全历史经济验证。需同时证明 Core 原订单及 PositionId 可恢复；仅原生身份落盘不保证 Core Order 已落盘。不能恢复原策略归属时禁止重发/擅自认领，保留明确未知和人工/上游标准恢复边界。
-
-耐久关联先于任何 SDK 可能发送；持久化失败不发送；未知提交不重发；已确认不存在与无法确认不同。接受后绑定稳定 ID，记录必要事实直到可安全恢复。最小记录形式和清理/版本/锁策略优先复用既有正确实现，按 crash-window tests 裁定。禁止新建完整历史归档/fee ledger，现有证据不删除。C 已删除旧经济恢复实现、保留原生身份及 fail-closed 门禁；R1–R5 须验证新标准路径后才开放能力。
+生产路径不得依赖 IntentStore、文件锁、同步磁盘写入或额外存储目录。旧文件不自动删除；已有部署须在升级前单独审查未决记录及迁移。历史离线 fixture 仅暂时保留既有 SDK 故障断言，待标准执行集成测试替代后删除。生产报单保持禁用，直至跨进程关联、真实成交/持仓报告和费用等门禁得到验证。此条款优先于本文及历史 checkpoint 中保留独立身份持久化的旧决定。
 
 ### 13.6 标准命令与事件
 

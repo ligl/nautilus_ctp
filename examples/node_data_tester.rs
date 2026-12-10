@@ -633,7 +633,6 @@ mod native {
                 rate_instruments: if env::var("CTP_TEST_RATE_FACTS").as_deref() == Ok("1") {
                     instruments.clone()
                 } else { Vec::new() },
-                intent_store: None,
             };
             let routing = execution.routing();
             builder = builder.add_exec_client_with_routing(

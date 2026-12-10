@@ -108,14 +108,6 @@ impl CtpDataClientConfig {
     }
 }
 
-/// Explicit deployment identity and pre-initialized local intent store.
-/// This does not authorize native order submission.
-#[derive(Clone)]
-pub struct CtpIntentStoreConfig {
-    pub namespace: String,
-    pub directory: PathBuf,
-}
-
 /// Configuration of the read-only CTP execution bootstrap.
 #[derive(Clone)]
 pub struct CtpExecutionClientConfig {
@@ -131,8 +123,6 @@ pub struct CtpExecutionClientConfig {
     /// Explicit instruments for read-only broker rate observations at bootstrap.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
-    /// None preserves the existing read-only mode without a local account owner.
-    pub intent_store: Option<CtpIntentStoreConfig>,
 }
 
 impl fmt::Debug for CtpExecutionClientConfig {

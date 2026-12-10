@@ -1,15 +1,15 @@
 //! Nautilus execution client and Trader session lifecycle.
 
 mod account;
+// E3 preparation only: no native command is admitted until the remaining
+// account reflection and recovery contracts are implemented.
 #[allow(dead_code)]
 mod intent;
-#[cfg(unix)]
+// Historical offline SDK fixture only; never part of the runtime client.
+#[cfg(all(test, unix))]
 #[allow(dead_code)]
-mod intent_store;
-#[cfg(unix)]
-mod live_orders;
+mod legacy_identity_fixture;
 mod reconciliation;
-mod order_query;
 mod session;
 
 use std::{
@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
-    clients::{ExecutionClient, ExecutionReportTask},
+    clients::ExecutionClient,
     live::runner::{get_exec_event_sender, try_get_exec_event_sender},
     messages::execution::{
         BatchCancelOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder,
@@ -49,42 +49,6 @@ use crate::{
     ctp_api::{NativeFrontSlot, TraderHealth},
 };
 
-#[cfg(unix)]
-use intent_store::{AccountScope, IntentStore};
-
-#[cfg(unix)]
-fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_id: ClientId) -> Result<AccountScope> {
-    let store = config.intent_store.as_ref().context("CTP intent store is not configured")?;
-    ensure!(store.directory.is_absolute(), "CTP intent store requires an absolute directory");
-    Ok(AccountScope {
-        namespace: store.namespace.clone(),
-        broker_id: config.trader.credentials.broker_id.clone(),
-        investor_id: config.investor_id.clone(),
-        funds_account_id: config.native_account_id.clone(),
-        account_id: config.account_id,
-        client_id,
-        trader_id,
-    })
-}
-
-impl CtpExecutionClientConfig {
-    /// Explicit offline initialization, never invoked implicitly by connect.
-    /// The operator must establish deployment/account identity before calling.
-    pub fn initialize_intent_store(&self, trader_id: TraderId, client_id: ClientId) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let scope = intent_scope(self, trader_id, client_id)?;
-            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
-            drop(IntentStore::initialize(directory, scope)?);
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (trader_id, client_id);
-            bail!("CTP intent store is supported only on Unix")
-        }
-    }
-}
 use session::{CoverageRequest, TraderWorker, WorkerRequest};
 
 pub(crate) struct CtpExecutionClient {
@@ -99,13 +63,7 @@ pub(crate) struct CtpExecutionClient {
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
-    // Held across every TraderWorker generation, not owned by the SDK session.
-    #[cfg(unix)]
-    intent_owner: Option<Arc<Mutex<IntentStore>>>,
-    #[cfg(unix)]
-    fixture_execution: Option<live_orders::ExecutionFixture>,
-    #[cfg(unix)]
-    fixture_generation: Arc<AtomicU64>,
+
 }
 
 impl CtpExecutionClient {
@@ -116,15 +74,6 @@ impl CtpExecutionClient {
         config: CtpExecutionClientConfig,
     ) -> Result<Self> {
         config.trader.front.single_address()?;
-        if config.intent_store.is_some() {
-            #[cfg(not(unix))]
-            bail!("CTP intent store is supported only on Unix");
-            #[cfg(unix)]
-            {
-                let scope = intent_scope(&config, trader_id, client_id)?;
-                scope.validate()?;
-            }
-        }
         for identity in [&config.investor_id, &config.native_account_id] {
             ensure!(
                 !identity.is_empty() && identity.bytes().all(|b| b.is_ascii_graphic()),
@@ -173,35 +122,6 @@ impl CtpExecutionClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
-            #[cfg(unix)]
-            intent_owner: None,
-            #[cfg(unix)]
-            fixture_execution: None,
-            #[cfg(unix)]
-            fixture_generation: Arc::new(AtomicU64::new(0)),
-        })
-    }
-
-    #[cfg(unix)]
-    fn acquire_intent_owner(&mut self) -> Result<()> {
-        if let Some(config) = self.config.intent_store.as_ref() {
-            if self.intent_owner.is_none() {
-                let scope = intent_scope(&self.config, self.trader_id, self.client_id)?;
-                let owner = IntentStore::open(&config.directory, scope)?;
-                // Valid retained identities require query/reconciliation,
-                // not rejection at the transport boundary. No send permission.
-                self.intent_owner = Some(Arc::new(Mutex::new(owner)));
-            }
-            self.intent_owner.as_ref().context("Missing CTP intent owner")?
-                .lock().map_err(|_| anyhow::anyhow!("CTP identity store unavailable"))?.ensure_healthy()?;
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn needs_identity_recovery(&self) -> bool {
-        self.intent_owner.as_ref().is_some_and(|owner| {
-            owner.lock().map_or(true, |owner| !owner.is_empty_and_healthy())
         })
     }
 
@@ -210,22 +130,8 @@ impl CtpExecutionClient {
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
     }
 
-    fn fixture_execution_active(&self, generation: u64) -> bool {
-        #[cfg(unix)]
-        {
-            generation != 0 && self.fixture_generation.load(Ordering::Acquire) == generation
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = generation;
-            false
-        }
-    }
-
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
-        #[cfg(unix)]
-        self.fixture_generation.store(0, Ordering::Release);
         if let Ok(mut status) = self.account_status.lock() {
             status.take();
         }
@@ -281,8 +187,8 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn supports_order_status_query(&self, _instrument_id: nautilus_model::identifiers::InstrumentId) -> bool {
-        // The engine also uses this hook for missing and in-flight orders.
-        // The current selector requires a confirmed venue identity.
+        // The current read-only client implements mass reconciliation, not
+        // targeted native order queries. Do not advertise unsupported queries.
         false
     }
 
@@ -292,17 +198,9 @@ impl ExecutionClient for CtpExecutionClient {
         false
     }
 
-    async fn generate_order_status_report(&self, command: &GenerateOrderStatusReport)
+    async fn generate_order_status_report(&self, _: &GenerateOrderStatusReport)
         -> Result<Option<OrderStatusReport>> {
-        self.order_query(command)?.collect().await
-    }
-
-    fn generate_order_status_report_task(
-        &self,
-        command: &GenerateOrderStatusReport,
-    ) -> Option<ExecutionReportTask<Option<OrderStatusReport>>> {
-        let query = self.order_query(command);
-        Some(ExecutionReportTask::new(async move { query?.collect().await }, Ok))
+        bail!("CTP targeted order status reports are not implemented")
     }
 
     async fn generate_order_status_reports(&self, _: &GenerateOrderStatusReports)
@@ -387,8 +285,6 @@ impl ExecutionClient for CtpExecutionClient {
             self.tasks.start_generation()?;
         }
         self.native_slot.ensure_idle()?;
-        #[cfg(unix)]
-        self.acquire_intent_owner()?;
         let config = &self.config;
         let (session, account) = session::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
@@ -411,13 +307,6 @@ impl ExecutionClient for CtpExecutionClient {
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
                 account_status: Arc::clone(&self.account_status),
-                #[cfg(unix)]
-                live_orders: self.fixture_execution.as_ref().map(|profile| {
-                    let store = self.intent_owner.as_ref().context("Fixture trading requires a durable identity store")?;
-                    Ok::<_, anyhow::Error>(Arc::new(Mutex::new(live_orders::LiveOrders::new(
-                        self.emitter.clone(), store.clone(), profile.clone(),
-                    ))))
-                }).transpose()?,
             };
             let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
             *self
@@ -427,7 +316,7 @@ impl ExecutionClient for CtpExecutionClient {
                 Some(status.child("ctp-trader-account".into()));
             Ok((worker, status))
         })();
-        let (mut worker, mut status) = match bootstrap {
+        let (worker, mut status) = match bootstrap {
             Ok(bootstrap) => bootstrap,
             Err(error) => {
                 session.close().await
@@ -460,9 +349,6 @@ impl ExecutionClient for CtpExecutionClient {
     async fn disconnect(&mut self) -> Result<()> {
         self.begin_shutdown();
         self.drain().await?;
-        // Never release the owner on an unconfirmed explicit shutdown.
-        #[cfg(unix)]
-        { self.intent_owner.take(); }
         Ok(())
     }
 
@@ -474,9 +360,6 @@ impl ExecutionClient for CtpExecutionClient {
             lookback.is_none(),
             "CTP does not yet support bounded execution history"
         );
-        #[cfg(unix)]
-        ensure!(!self.needs_identity_recovery(),
-            "Retained CTP native identities require standard reconciliation");
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(
             generation != 0 && self.is_connected(),
@@ -517,56 +400,10 @@ impl ExecutionClient for CtpExecutionClient {
         {
             status.update(true);
         }
-        #[cfg(unix)]
-        if self.fixture_execution.is_some() {
-            self.fixture_generation.store(generation, Ordering::Release);
-        }
         Ok(Some(report))
     }
 
-    fn submit_order(&self, command: SubmitOrder) -> Result<()> {
-        #[cfg(unix)]
-        if self.fixture_execution.is_some() {
-            use nautilus_model::orders::Order;
-            let generation = self.generation.load(Ordering::Acquire);
-            ensure!(self.fixture_execution_active(generation)
-                && self.is_connected(), "CTP fixture execution requires startup reconciliation");
-            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            let instrument = reconciliation::contract(&cache, command.instrument_id)?;
-            let order = cache.order(&command.client_order_id).context("Missing CTP Core order")?;
-            let initialized = order.events().first().copied()
-                .and_then(|event| match event {
-                    nautilus_model::events::OrderEventAny::Initialized(initialized) => Some(initialized),
-                    _ => None,
-                }).context("Missing CTP Core initialization")?;
-            ensure!(initialized == &command.order_init
-                && order.account_id().is_none_or(|id| id == self.config.account_id)
-                && cache.client_id(&command.client_order_id) == Some(&self.client_id)
-                && matches!(order.status(), nautilus_model::enums::OrderStatus::Initialized
-                    | nautilus_model::enums::OrderStatus::Released)
-                && order.venue_order_id().is_none()
-                && cache.position_id(&command.client_order_id).copied() == command.position_id,
-                "CTP submit command conflicts with the cached order");
-            let intent = intent::SubmitIntent::from_command(&command, self.trader_id, self.client_id,
-                &self.config.exchanges, instrument)?;
-            ensure!(cache.resolve_oms_type(intent.strategy_id, Some(self.client_id)) == OmsType::Hedging,
-                "CTP fixture execution requires compatible Hedging OMS");
-            if let Some(position_id) = intent.position_id {
-                let position = cache.position(&position_id).context("CTP close requires an existing Core position")?;
-                ensure!(position.is_open() && position.account_id == self.config.account_id
-                    && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
-                    && order.would_reduce_only(position.side, position.quantity)
-                    && order.quantity() <= position.quantity,
-                    "CTP close target does not cover the submitted order");
-            }
-            self.worker_requests.as_ref().context("CTP Trader is not connected")?.try_send(
-                WorkerRequest::Submit(Box::new(session::SubmitRequest {
-                    generation, intent, order: order.clone(), instrument: instrument.clone(),
-                })),
-            )?;
-            return Ok(());
-        }
-        let _ = command;
+    fn submit_order(&self, _: SubmitOrder) -> Result<()> {
         bail!("CTP execution is read-only")
     }
 
@@ -574,54 +411,12 @@ impl ExecutionClient for CtpExecutionClient {
         bail!("CTP execution is read-only")
     }
 
-    fn modify_order(&self, command: ModifyOrder) -> Result<()> {
-        ensure!(
-            command.trader_id == self.trader_id
-                && command.client_id.is_none_or(|id| id == self.client_id)
-                && self.handles_order_venue(command.instrument_id.venue),
-            "CTP modify command identity or route mismatch"
-        );
-        self.emitter.emit_order_modify_denied_event(
-            command.strategy_id,
-            command.instrument_id,
-            command.client_order_id,
-            command.venue_order_id,
-            "CTP order modification is unsupported",
-            get_atomic_clock_realtime().get_time_ns(),
-            Some(command.command_id),
-        );
-        Ok(())
+    fn modify_order(&self, _: ModifyOrder) -> Result<()> {
+        bail!("CTP execution is read-only")
     }
 
-    fn cancel_order(&self, command: CancelOrder) -> Result<()> {
-        ensure!(
-            command.trader_id == self.trader_id
-                && command.client_id.is_none_or(|id| id == self.client_id)
-                && self.handles_order_venue(command.instrument_id.venue),
-            "CTP cancel command identity or route mismatch"
-        );
-        #[cfg(unix)]
-        if self.fixture_execution.is_some() {
-            let generation = self.generation.load(Ordering::Acquire);
-            if self.fixture_execution_active(generation)
-                && self.is_connected() && command.params.is_none()
-                && self.worker_requests.as_ref().is_some_and(|requests| requests.try_send(
-                    WorkerRequest::Cancel { generation, command: command.clone() },
-                ).is_ok())
-            {
-                return Ok(());
-            }
-        }
-        self.emitter.emit_order_cancel_denied_event(
-            command.strategy_id,
-            command.instrument_id,
-            command.client_order_id,
-            command.venue_order_id,
-            "CTP native order cancellation is disabled",
-            get_atomic_clock_realtime().get_time_ns(),
-            Some(command.command_id),
-        );
-        Ok(())
+    fn cancel_order(&self, _: CancelOrder) -> Result<()> {
+        bail!("CTP execution is read-only")
     }
 
     fn cancel_all_orders(&self, _: CancelAllOrders) -> Result<()> {
@@ -639,9 +434,8 @@ impl ExecutionClient for CtpExecutionClient {
             "CTP account query identity or route mismatch");
         ensure!(command.params.is_none(), "Unsupported CTP account query parameters");
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation != 0 && (self.has_current_account_evidence()
-            || (self.fixture_execution_active(generation) && self.is_connected())),
-            "CTP account refresh requires a current session");
+        ensure!(generation != 0 && self.has_current_account_evidence(),
+            "CTP account refresh requires a current read-only session");
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::QueryAccount {
                 generation,
@@ -650,8 +444,8 @@ impl ExecutionClient for CtpExecutionClient {
         Ok(())
     }
 
-    fn query_order(&self, command: QueryOrder) -> Result<()> {
-        self.request_order_status(command)
+    fn query_order(&self, _: QueryOrder) -> Result<()> {
+        bail!("CTP order queries are not available in the read-only bootstrap")
     }
 }
 
