@@ -1248,3 +1248,32 @@ fn account_query_activity_witness_is_independent_of_initial_execution_coverage()
     assert!(!health.is_current());
     assert!(health.is_transport_valid());
 }
+
+#[tokio::test(start_paused = true)]
+async fn pacing_delivers_private_facts_before_the_next_query_send() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let mut callbacks = Callbacks {
+        events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
+    };
+    let mut events = TraderEvents::new(stream, validity);
+    let mut pacing = QueryPacing::new();
+    pacing.send(&mut events, "first", |_| 0).await.unwrap();
+    let mut order = CThostFtdcOrderField::default();
+    put(&mut order.OrderRef, "27", "OrderRef").unwrap();
+    callbacks.on_rtn_order(Some(&order));
+    let delivered = std::sync::atomic::AtomicUsize::new(0);
+    pacing.send_with(&mut events, "account", |_| {
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+        0
+    }, &mut |events| {
+        for event in events.take_private() {
+            assert!(matches!(event, Event::PrivateOrder(..)));
+            delivered.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }).await.unwrap();
+    assert!(events.private_observations().is_empty());
+}

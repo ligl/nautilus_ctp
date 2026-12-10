@@ -359,7 +359,23 @@ impl QueryPacing {
         &mut self,
         events: &mut TraderEvents,
         operation: &str,
+        submit: impl FnMut(i32) -> i32,
+    ) -> Result<i32> {
+        self.send_with(events, operation, submit, &mut |_| Ok(())).await
+    }
+
+    pub(super) fn next_at(&self) -> time::Instant {
+        self.next_at
+    }
+
+    /// The same pacing and request namespace, with an optional downstream
+    /// consumer for private facts already retained by the native queue.
+    pub(super) async fn send_with(
+        &mut self,
+        events: &mut TraderEvents,
+        operation: &str,
         mut submit: impl FnMut(i32) -> i32,
+        on_event: &mut (impl FnMut(&mut TraderEvents) -> Result<()> + Send),
     ) -> Result<i32> {
         let mut retries = QUERY_FLOW_CONTROL_RETRIES;
         loop {
@@ -368,7 +384,10 @@ impl QueryPacing {
             loop {
                 tokio::select! {
                     biased;
-                    event = events.next(id) => { event?; }
+                    event = events.next(id) => {
+                        event?;
+                        on_event(events)?;
+                    }
                     () = time::sleep_until(self.next_at) => break,
                 }
             }

@@ -984,7 +984,7 @@ impl TraderSession {
         ensure!(self.account_binding.is_none(), "CTP Trader account is already bound");
         ensure!(!investor_id.is_empty() && !native_account_id.is_empty(), "Missing CTP account identity");
         let guard = QueryGuard::new(&self.session_valid);
-        let account = time::timeout(timeout, self.query_account(investor_id, native_account_id))
+        let account = time::timeout(timeout, self.query_account(investor_id, native_account_id, None))
             .await
             .context("CTP account query timed out")??;
         guard.complete()?;
@@ -997,22 +997,31 @@ impl TraderSession {
 
     /// Query the already-bound funds account without changing session identity.
     /// This observes balances only; it does not certify order/position recovery.
-    pub(crate) async fn refresh_account(&mut self, timeout: Duration) -> Result<AccountSnapshot> {
+    pub(crate) async fn refresh_account(
+        &mut self,
+        timeout: Duration,
+        on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<AccountSnapshot> {
         let (_, binding) = self.query_identity()?;
         let investor_id = binding.investor_id.clone();
         let account_id = binding.account_id.clone();
         let guard = QueryGuard::new(&self.session_valid);
-        let account = time::timeout(timeout, self.query_account(&investor_id, &account_id))
+        let account = time::timeout(timeout, self.query_account(&investor_id, &account_id, on_private))
             .await
             .context("CTP account refresh timed out")??;
         guard.complete()?;
         Ok(account)
     }
 
+    pub(crate) fn next_query_at(&self) -> time::Instant {
+        self.queries.next_at()
+    }
+
     async fn query_account(
         &mut self,
         investor_id: &str,
         native_account_id: &str,
+        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
     ) -> Result<AccountSnapshot> {
         let mut request = CThostFtdcQryTradingAccountField::default();
         let login = self.login.as_ref().context("CTP Trader is not logged in")?;
@@ -1020,16 +1029,27 @@ impl TraderSession {
         put(&mut request.InvestorID, investor_id, "InvestorID")?;
         put(&mut request.AccountID, native_account_id, "AccountID")?;
         put(&mut request.CurrencyID, "CNY", "CurrencyID")?;
+        let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
+            if let Some(consumer) = on_private.as_deref_mut() {
+                for event in events.take_private() {
+                    consumer(Self::scope_private_event(event, &login.broker_id,
+                        investor_id, native_account_id)?)?;
+                }
+            }
+            Ok(())
+        };
         let api: &TraderApi = &self.api;
         let request_id = self
             .queries
-            .send(&mut self.events, "account query", |id| {
+            .send_with(&mut self.events, "account query", |id| {
                 api.req_qry_trading_account(&mut request, id)
-            })
+            }, &mut deliver_private)
             .await?;
         let mut account = None;
         loop {
-            if let Event::Account(response, row) = self.next(request_id).await?
+            let event = self.events.next(request_id).await?;
+            deliver_private(&mut self.events)?;
+            if let Event::Account(response, row) = event
                 && response.request_id == request_id
             {
                 response.check("account query")?;
@@ -1245,18 +1265,25 @@ impl TraderSession {
         let broker = login.broker_id.clone();
         let investor = binding.investor_id.clone();
         let account = binding.account_id.clone();
-        self.events.take_private().into_iter().map(|event| match event {
+        self.events.take_private().into_iter()
+            .map(|event| Self::scope_private_event(event, &broker, &investor, &account))
+            .collect()
+    }
+
+    fn scope_private_event(event: Event, broker: &str, investor: &str, account: &str)
+        -> Result<TraderPrivateEvent> {
+        match event {
             Event::PrivateOrder(at, row) => {
-                row.ensure_scope(&broker, &investor, &account)?;
+                row.ensure_scope(broker, investor, account)?;
                 Ok(TraderPrivateEvent::Order(at, row))
             }
             Event::PrivateTrade(at, row) => {
-                row.ensure_scope(&broker, &investor, &account)?;
+                row.ensure_scope(broker, investor, account)?;
                 Ok(TraderPrivateEvent::Trade(at, row))
             }
             Event::PrivateCommand(at, row) => Ok(TraderPrivateEvent::Command(at, row)),
             _ => unreachable!("only private facts are retained"),
-        }).collect()
+        }
     }
 
     /// Return on newly retained private activity; transport failures are

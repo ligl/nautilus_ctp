@@ -181,6 +181,30 @@ impl TraderWorker {
         }
     }
 
+    /// Publish the standard reported account, never an execution recovery
+    /// certificate. The existing native owner also delivers private facts
+    /// during pacing and collection.
+    async fn refresh_report(&mut self, session: &mut TraderSession, epoch: u64) -> Result<()> {
+        let health = session.health();
+        ensure!(self.generation.load(Ordering::Acquire) == epoch
+            && health.is_transport_valid(), "CTP account refresh requires a current session");
+        let revision = health.activity_revision();
+        let snapshot = if let Some(dispatch) = &mut self.dispatch {
+            let mut consume = |event| dispatch.observe(event);
+            session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
+        } else {
+            session.refresh_account(self.config.connect_timeout, None).await?
+        };
+        let account = account::project(snapshot)?;
+        ensure!(self.generation.load(Ordering::Acquire) == epoch
+            && health.is_transport_valid() && health.activity_revision() == revision,
+            "CTP account evidence changed during refresh");
+        self.emitter.try_emit_account_state(
+            vec![account.balance], vec![account.margin], true,
+            account.received_at, Some(account.info),
+        )
+    }
+
     async fn serve(
         &mut self,
         session: &mut TraderSession,
@@ -188,7 +212,16 @@ impl TraderWorker {
         epoch: u64,
         queryable: bool,
     ) -> Result<()> {
+        // One worker-local attempt cursor, not a balance cache. New activity
+        // coalesces into one paced refresh. Never retry the same rejected
+        // observation in a tight loop or refresh an inactive generation.
+        let mut last_attempt = session.health().activity_revision();
         loop {
+            let auto_refresh = queryable
+                && self.generation.load(Ordering::Acquire) == epoch
+                && self.dispatch.as_ref().is_some_and(Dispatch::ready)
+                && session.health().activity_revision() != last_attempt;
+            let next_query = session.next_query_at();
             tokio::select! {
                 biased;
                 result = session.wait_for_private_activity() => {
@@ -244,43 +277,20 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::QueryAccount { generation, command_id } => {
-                            // A funds report is independent of the initial execution
-                            // coverage latch. It cannot restore execution readiness.
-                            let result: Result<()> = async {
-                                let health = session.health();
-                                ensure!(queryable && generation == epoch
-                                    && self.generation.load(Ordering::Acquire) == epoch
-                                    && health.is_transport_valid(),
-                                    "CTP account refresh requires a current session");
-                                let revision = health.activity_revision();
-                                let snapshot = session.refresh_account(self.config.connect_timeout).await?;
-                                let account = account::project(snapshot)?;
-                                ensure!(self.generation.load(Ordering::Acquire) == epoch
-                                    && health.is_transport_valid() && health.activity_revision() == revision,
-                                    "CTP account evidence changed during refresh");
-                                // Only the account row is refreshed. Rate observations
-                                // have their own scope and timestamps, and are not
-                                // copied into this publication as fresh rate evidence.
-                                self.emitter.try_emit_account_state(
-                                    vec![account.balance], vec![account.margin], true,
-                                    account.received_at, Some(account.info),
-                                )
-                            }.await;
+                            let result = if queryable && generation == epoch
+                                && self.generation.load(Ordering::Acquire) == epoch {
+                                last_attempt = session.health().activity_revision();
+                                self.refresh_report(session, epoch).await
+                            } else {
+                                Err(anyhow!("CTP account query belongs to an unavailable or expired session"))
+                            };
                             if !session.health().is_current() {
                                 self.mark_account(false);
                             }
                             if let Err(error) = result {
                                 log::warn!("CTP account query {command_id} failed: {error:#}");
                             }
-                            if !session.health().is_transport_valid() {
-                                return Err(anyhow!("CTP account refresh lost transport"));
-                            }
-                            // Query pacing/collection can consume private-activity
-                            // notifications. Deliver retained facts even if the report
-                            // was rejected; do not wait for a second callback.
-                            if let Some(dispatch) = &mut self.dispatch {
-                                for event in session.take_private_events()? { dispatch.observe(event)?; }
-                            }
+                            ensure!(session.health().is_transport_valid(), "CTP account refresh lost transport");
                             continue;
                         },
                     };
@@ -316,6 +326,16 @@ impl TraderWorker {
                     if let Some(failure) = failure {
                         return Err(anyhow!(failure));
                     }
+                }
+                // Commands and private events outrank a background refresh
+                // while waiting for the native query interval. No extra task.
+                () = time::sleep_until(next_query), if auto_refresh => {
+                    last_attempt = session.health().activity_revision();
+                    if let Err(error) = self.refresh_report(session, epoch).await {
+                        self.mark_account(false);
+                        log::warn!("CTP account refresh failed: {error:#}");
+                    }
+                    ensure!(session.health().is_transport_valid(), "CTP account refresh lost transport");
                 }
             }
         }
