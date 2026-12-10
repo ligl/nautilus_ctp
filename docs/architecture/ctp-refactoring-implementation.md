@@ -381,3 +381,13 @@ R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispa
 [Accounting Guide 的 settlement 与 margin scopes](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/accounting.md#L238-L290) 进一步确认：reported cash/margin account 跳过 fill-driven balance calculations；结算精度可能不同于内部 PnL；MarginAccount.apply 替换两个保证金集合（余额及保证金同时为空的事件除外），故包含余额的更新不得遗漏仍有效的保证金项。后续账户更新设计必须遵守这一原生契约。
 
 以上为官方指南及此前固定 revision 源码的审查结果，无新增运行验证；没有批准最终字段映射或修改业务代码。
+
+#### 从资金占用与使用权推导余额（2026-12-11，候选）
+
+外部业务依据：[CTP SDK 字段说明](https://pythonhosted.org/python-ctp-deps/struct_c_thost_ftdc_syncing_trading_account_field.html)、[信易资金字段](https://www.shinnytech.com/pages/app-explain-account-fields)、[TqSdk Account](https://doc.shinnytech.com/tqsdk/latest/reference/tqsdk.objs.html)、[无限易资金说明](https://infinitrader.quantdo.com.cn/docs/quick_start/b4_fund.html)、[QuantDo 资金计算](https://doc.quantdo.com.cn/helpbook/QDPFutures/QDPv5.0/baf104c63627da02f6d1c4bb8c68c0ce/index.html)。普通资金公式以权益扣持仓保证金及冻结保证金/手续费/其他资金得到 Available；参与资金使用的权益可能受浮盈使用限制，不能普遍认定等于动态权益。上述第三方文档不是 SimNow 当前账户参数或实收证据。
+
+候选：Free=Available；Locked=CurrMargin+FrozenMargin+FrozenCommission+FrozenCash；Total=Free+Locked。仅适用于已核实上述占用项互斥、完整且非负、无其他资金限制/抵押/信用或特殊产品影响的普通期货账户。保留柜台原始 Balance/Available/各占用项及交易日，不用 Balance-Available 将不可用盈利冒充冻结资金，也不凭任意差额创造资金。Total 此时是资金使用口径下的总余额，可能随可用浮盈变化；不是普遍的生命周期现金余额，也不保证等于 venue 动态权益。若字段缺失/重复或存在其他项目，需按真实规则补全，不将未知视零。
+
+反例：本金100000，生命周期浮盈20000，固定占用10000。若浮盈可用，Available=110000，则 Total=120000、Locked=10000，原生 Portfolio equity=140000 而柜台权益=120000；若浮盈不可用且尚未结算，Available=90000，则 Total=100000、Locked=10000，原生 equity=120000；结算后同样的盈利转为资金使用权，Available=110000，原生 equity 可出现同样的重复计量。这些为简化推导，非实收。故候选映射满足资金语义但不能同时承诺原生 equity 在全部场景一致。应明确 venue 权威权益与原生计算权益的区别，禁止将原生重复计量结果用于交易日收益/仓位权益基准而不注明局限。研究优先级不等于放弃用户要求，最终设计须明确正确经济数据和回测的原生可达性。
+
+下一步核对锁定版官方 Adapter 是否已有以 Free 与实际占用生成 Total 的先例，以及标准账户查询/快照/统计如何消费该口径；审查 CTP 原始账户占用项、柜台参数以及 SimNow 样本的资金恒等式。保证金映射仍需单独确认，Locked 包括非保证金冻结，不等同 MarginBalance 总和。未冻结正式公式，未修改业务代码，无新增运行验证。
