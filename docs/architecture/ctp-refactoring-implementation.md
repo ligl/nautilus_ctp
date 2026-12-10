@@ -478,3 +478,30 @@ InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固�
 [CTP 6.7.11 OnRspQryInstrument 文档镜像](https://ctp.madongdong.com/6.7.11_API/JYJK/CTHOSTFTDCTRADERSPI/ONRSPQRYINSTRUMENT.html) 明确 InstrumentID、ExchangeID、ProductID、DeliveryYear、DeliveryMonth、ProductClass、ExpireDate、OpenDate；DeliveryYear/Month 取自交易所。普通期货候选：用可信 ProductID + DeliveryYear 的末两位 + 两位 DeliveryMonth 生成 NormalizedContract，保留品种原始大小写；再附加 -MIC.CTP。校验 ProductClass、实际 Exchange、年份与月份合法性、原生代码与交割年月一致性；不将 ExpireDate 年月直接当交割年月，不从当前日期推断 CZCE 十年归属，不将缺失/矛盾定义猜成有效身份。YYMM 仍需明确支持的百年历史范围，超出不得静默合并；期权/组合不套普通期货公式。原生报单和订阅依可信定义 raw_symbol/ExchangeID，历史记录缺失定义时显式失败或要求可信补充。示例 SR701 + DeliveryYear=2027 + DeliveryMonth=1 -> SR2701-XZCE.CTP；2037 -> SR3701-XZCE.CTP。
 
 当前源码/API 文档及公开市场资料审查，无真实合约全集字段级验证。既有 TTS 880 普通期货历史验收不能自动视为新规范通过。后续用完整实际定义验证 canonical ID 唯一性、字段一致性、历史重复、SDK roundtrip、消息路由、旧数据迁移及单 venue 回测。待补证后冻结 NormalizedContract 细节；已批准的 -MIC.CTP 格式不再讨论。未修改业务代码。
+
+#### 身份剩余门禁集中审查（2026-12-11）
+
+- ISO 注册机构 https://www.iso20022.org/market-identifier-codes 显示 2026-11-09 发布、11-23 生效，下一期12-14；原始 CSV/PDF 获取失败，六市场映射仍为交叉来源支持，不能标为注册表逐行核验通过。
+- 公开真实静态数据 https://bigquant.com/data/datasources/cn_future_static_data 显示 AP610/AP611/AP612/AP701/AP703 的 DeliveryYear/Month 分别为 2026/10、11、12、2027/1、3，zn2705–2709 为2027/5–9，支持标准年月转换。早期第三方 CTP 接入记录 https://www.youquant.com/digest-topic/535 与 https://www.youquant.com/user-guide/回测系统/自定义数据源/自定义数据源范例 存在 DeliveryYear=1701/1501 的异常样例；不是当前 SDK 实测，不得对异常值盲目取模。普通期货身份须校验完整交割年、合法月份、原生代码及品种一致性。建议明确支持2000–2099的历史交割年份范围（本轮设计建议，非已批准的跨世纪契约）。
+- 通过完整 Git tree（truncated=false）审查现有 WH6 历史目录：18 个六所合约目录，按数据集日期、市场与大小写规则生成迁移候选，18 个不同 canonical ID，无冲突。此仅目录级检查，不是原生合约定义验证：
+  - test_data/wh6/2026-12-05/CFFEX/if2612 → IF2612-CCFX.CTP
+  - test_data/wh6/2026-12-05/CFFEX/t2612 → T2612-CCFX.CTP
+  - test_data/wh6/2026-12-05/CFFEX/t2703 → T2703-CCFX.CTP
+  - test_data/wh6/2026-12-05/CZCE/ap701 → AP2701-XZCE.CTP
+  - test_data/wh6/2026-12-05/CZCE/sr701 → SR2701-XZCE.CTP
+  - test_data/wh6/2026-12-05/DCE/jd2701 → jd2701-XDCE.CTP
+  - test_data/wh6/2026-12-05/DCE/m2701 → m2701-XDCE.CTP
+  - test_data/wh6/2026-12-05/GFEX/lc2701 → lc2701-GFEX.CTP
+  - test_data/wh6/2026-12-05/GFEX/si2701 → si2701-GFEX.CTP
+  - test_data/wh6/2026-12-05/INE/nr2701 → nr2701-XINE.CTP
+  - test_data/wh6/2026-12-05/INE/sc2701 → sc2701-XINE.CTP
+  - test_data/wh6/2026-12-05/SHFE/ag2702 → ag2702-XSGE.CTP
+  - test_data/wh6/2026-12-05/SHFE/bu2701 → bu2701-XSGE.CTP
+  - test_data/wh6/2026-12-05/SHFE/cu2701 → cu2701-XSGE.CTP
+  - test_data/wh6/2026-12-05/SHFE/rb2701 → rb2701-XSGE.CTP
+  - test_data/wh6/2026-12-06/DCE/jd2709 → jd2709-XDCE.CTP
+  - test_data/wh6/2026-12-06/DCE/y2709 → y2709-XDCE.CTP
+  - test_data/wh6/2026-12-06/SHFE/rb2709 → rb2709-XSGE.CTP
+- [真实捕获](../../test_data/shfe_rb2701.json) 不含 DeliveryYear/DeliveryMonth；[capture loader](../../examples/support/instrument_capture.rs) 仍按 id.symbol 与 InstrumentID、id.venue 与 ExchangeID 匹配；[integration tests](../../tests/integration/instruments.rs) 仍断言旧 ID/Exchange。原先880期货的统计不包含可供本轮检查的完整字段级定义全集，不能作为新编码通过证据。捕获字段扩展、权威合约定义迁移及 native 查询/回报反向匹配须在实施时统一修改；禁止把缺失年月补为猜测值。
+- WH6 使用小写 if2612/ap701/sr701 等，与 SDK 原生品种大小写不同。迁移必须以源数据实际身份、可信定义及历史日期共同核对，目录映射仅候选，保留原始数据，不直接重命名原件，不用运行日期猜郑商所年份。先生成显式映射、验证一对一关系及行数/时间/价格/数量不变，再导入 canonical ID 的新数据；旧 Cache 中订单/成交/持仓不可仅改字符串，涉及在途或未平仓时须有明确停机恢复与历史身份计划。
+- 关闭静态设计研究的范围：统一 Venue、固定 -MIC.CTP 格式、原生 Symbol 非 composite、真实 Exchange 属性、单模拟账户的结构依据已经明确，不继续引入新抽象。剩余验收一次列全：ISO 原始表六项核对；两 SDK 完整 instrument capture 含年月字段；全集逐行 canonical/反向映射/冲突拒绝；历史样本迁移与内容守恒；原生解析/BarType/精确订阅/订单报告/恢复及单 CTP venue 两市场资金竞争运行测试。普通期货为当前支持范围；期权/组合/TAS 不套普通期货公式、不静默丢弃账户风险。当前未实现新身份契约，不能在无新代码和本地/柜台运行证据情况下宣称这些验收通过。此轮仅文档，不修改生产代码。
