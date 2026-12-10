@@ -1,0 +1,285 @@
+# Data 模块独立验收计划
+
+状态：2026-12-07，用户明确要求暂停 Trader/Execution 功能验证。P4/P5 不推进。本计划覆盖 DataClient、原生 MD、Calendar、Replay、Nautilus 数据消费及数据性能；已存在的只读合约定义记录作为输入，不启动 Trader 前置，不验证资金/报单/撤单/持仓/对账。不修改 Nautilus Core。
+
+基线：b9b24e8 用户报告 Rust 测试通过，固定 RB2701 1m Default/Hybrid 50/50、Zero 40/50。详见 [§52](../design/ctp-bar-publication-refactoring.md#52-bounded-implementation-review-disposition)。同一 oracle 的重复运行不是独立市场证据。
+
+## 验收矩阵
+
+| ID | 范围 | 必须验证 | 证据/入口 | 状态 |
+| --- | --- | --- | --- | --- |
+| D01 | 配置、合约、Calendar | 身份/实际交易所、tick size、有效期、交易日/自然日、夜盘和未知覆盖、SDK family | data:: 单测、calendar 独立测试、后续原生 MD | 待新基线 |
+| D02 | MD 生命周期 | 登录、订退订、同合约多消费者、代次、确认、断线/重连、关闭、错误/队列溢出 | data::、egress、原生独立 MD 探针 | 部分合成，原生待验 |
+| D03 | CtpTick | 原始字段、无损可用精度、NaN/sentinel 契约、source/receipt、过滤失败的原始观察 | 单测 + 真正消费者 + 记录回读 | 待验 |
+| D04 | Quote/Book | 双边/单边/空/锁板、无虚构价格、深度截断、delta 应用与全快照一致、重建 | data::、market-consumers、后续生产 Replay 与 Live 的 Core 消费 | 部分合成 |
+| D05 | TradeTick | 可信累计正差、基线/重连、NoAggressor、LastPrice 采样、非逐笔与 Core LAST 语义 | data::、market-consumers、原生快照独立对账 | 部分合成 |
+| D06 | Bar | 窗口、OHLCV、成交量、竞价、跨阶段、稀疏、高周期、日周、截止、已退休不可变 | data::、market-replay、固定原生 RB oracle、独立实收 | RB 1m 已报告通过；其余待验 |
+| D07 | 端到端 | 标准订阅 -> 生产投影 -> DataEngine/Cache -> DataActor/Strategy，输入/输出/Cache 与实际消费一致 | market-replay 合成/实收已有 Bar 路径，扩展所有投影及 Live MD-only | 待扩展 |
+| D08 | Replay | receipt 顺序、timer、相等边界、重置/断续、同源输入一致、无未来观察 | data::、实际生产回放、独立重放记录 | 待完整验收 |
+| D09 | 持久化 | CtpTick、标准 Bar 等目标类型序列化/反序列化、时间与精度不丢失、可重复回放 | 独立 data-only roundtrip；不涉及订单持久化 | 待验 |
+| D10 | 性能 | 延迟分布、吞吐、内存、分配、队列高水位、压力故障及稳定性 | release 共享热路径基准、Calendar 基准；后续原生和 Core 端到端负载 | 待测 |
+| D11 | 实际市场 | 原厂 SimNow、OpenCTP/TTS 区分；按支持范围实收，跨产品/周期和低活跃；真实生产仅授权只读 MD | 原生 MD + 独立 oracle | 待收集 |
+
+测试分为领域不变量、合成故障注入、独立 Core 语义探针、生产 Replay、原生 Live MD、性能与长时运行。合成输入不能替代实收。market-consumers 的 Core 反例不是 Adapter 的实际端到端通过证据。固定 50 根只覆盖指定 RB2701 分钟切片。数据投影中的 LastPrice 与累计差不等于逐笔成交；Bar 也不能保证交换所真实逐笔 OHLCV。禁止为匹配历史厂商结果而扭曲原生输入。
+
+## 第一轮：收集可重复的本地基线
+
+```bash
+bash tests/regression/run-data-validation.sh \
+  target/test-environment-state/simnow/run-1795876578845917616-25/events.jsonl
+```
+
+脚本只运行 data:: 过滤的 Rust 单测、Calendar、market-consumers、market-replay 合成、研究脚本单测、release 热路径与 Calendar 基准，以及可选已有合约记录的固定原生回放。独立包均使用已锁定依赖，原生固定回放沿用既有脚本（其内部 Cargo 调用未带 --locked；锁文件变动将使 source-integrity 检查失败）。不运行 D1 全量账户/执行测试，不调用在线交易接口。原始输入文件相对仓库根目录，证据目录含 HEAD、环境、逐命令日志、退出状态及 SHA256SUMS；保留 deferred，不将未运行标记通过。
+
+新增 release 微基准覆盖 raw、quote+depth+deltas+trade、五个 Bar 周期、全部投影四种订阅负载。预生成一小时 3600 帧整秒合成行情，固定价、逐帧正量、五档盘口变化，首个空撮合基线，验证输出计数与各周期数量守恒，执行一次 warm-up 和三次测量，输出 frames/s、单帧服务时间 p50/p95/p99/max。测量包含共享 ActiveMarket 投影、deadline 检查/收线和轻量计数 sink，以及 per-frame Instant 计时开销；不包含 SDK、回调复制、队列、Egress、DataEngine、实际网络延迟或进程内存，不作为实盘 SLA 或峰值性能证明。不设无依据的绝对性能阈值。下一阶段根据本地测量完善多合约负载、稀疏/活跃/突发分布和真实 MD->Core 路径测量。
+
+## 关闭条件
+
+各验收项须具备明确领域契约、独立期望值、可复核输入/输出、可追溯代码版本、异常反例及实际执行证据。未得到证据的能力维持待验，不因现有局部测试通过而扩大生产支持范围。性能基线必须区分 source clock、receipt clock、monotonic service time、queue wait、publication latency，不能将虚拟时间或跨时钟偏差当作测量结果。Trader/Execution 后续工作待用户另行决定。
+
+
+## 第一轮实测基线（用户报告，3888aed）
+
+证据目录 target/validation/data-validation.WI4IyT：12 项实际执行 exit=0，四项 DEFERRED（live-md-core、native-multi-product-periods、native-faults-and-latency、storage-roundtrip）。原生固定 1m 对账 Default/Hybrid 50/50、Zero 40/50。以下取 round 1–3 各指标的中位数（不合并原始延迟样本），max 为正式三轮最大值：
+
+| Profile | frames/s | P50 ns | P95 ns | P99 ns | max ns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| raw | 687868 | 1297 | 1360 | 2751 | 13681 |
+| quote-book-trade | 193232 | 5051 | 5158 | 7150 | 34262 |
+| bars-5-periods | 492925 | 1853 | 1914 | 3576 | 14743 |
+| all-projections | 155669 | 6235 | 6587 | 9625 | 30581 |
+
+全投影吞吐范围 146960–155706 frames/s；第二轮 P95/P99 11947/14286ns，显示短轮次尾延迟波动。四种负载输出断言均通过。每轮仅 3600 帧，非持续负载或 SDK/Core 延迟；Raw profile 并非无校验空路径；不同组合差值不等于单一投影成本。尚未收到 environment.txt 和 SHA256SUMS，不声称独立验证机器配置或证据完整性。
+
+Calendar 比较（direct/binary，ns/query，sequential/random/alternating products）：
+
+| 规模 | 编译 ms | sequential | random | alternating |
+| --- | ---: | --- | --- | --- |
+| 1y/20 | 1.058 | 60/92 | 59/85 | 69/96 |
+| 5y/50 | 4.913 | 48/89 | 61/114 | 74/175 |
+| 10y/100 | 16.277 | 47/95 | 65/142 | 85/249 |
+| 30y/100 | 51.741 | 47/108 | 73/214 | 126/426 |
+
+查询结果已逐项对比独立预验证二分索引，现有 direct 查询在本机样本上全部更快，保留结构，不做猜测式优化。D10 共享投影与 Calendar 初步基线通过；内存、分配、长时、多合约、原生队列及 Core 延迟仍待验证。
+
+## 第二轮：六种行情类型的生产 Replay 消费
+
+新增独立 market-replay all-projections 子命令，沿用锁定 Nautilus BacktestEngine、CtpReplayDriver、CtpReplayDataClient、DataEngine、真实 DataActor 订阅接口与 Cache；不连接原生 Trader/MD。设置 Core book-derived quotes 为 false，避免把合成报价混入 Adapter QuoteTick oracle，启用 sequence validation；由 delta subscription 管理 Cache book，depth 独立消费。六帧固定输入：空撮合基线、四次单手正差、最后零差；正常五档、单边、正量非法价格 sentinel、恢复、无变化。source/receipt 相差100ms。独立期望 raw=6、quote=4、trade=4、depth=5、delta batches=4、5m bar=1/4手；验证完整 raw 字段、quote/trade/深度字段和时间、delta reset/F_LAST、独立 L2 重建及 managed Cache book top、LAST 与 Bar、诊断。坏盘口不应影响正量 TradeTick 与 Bar。实际 Rust/probe 执行待本地验证；若失败须分析真实 Core 或 Adapter 契约，不能放宽 oracle 以迁就结果。此场景仍是合成而非原生 Live 验收。
+
+```bash
+cargo run --locked --manifest-path tools/market-replay/Cargo.toml -- all-projections
+```
+
+集中脚本新增该命令。保持原固定 Bar replay 的入口及行为不变。本轮只加探针与文档，不修改生产算法。
+
+
+## 第二轮实测结果及第三轮（多合约、共享订阅）
+
+用户报告 8b2c4b6 all-projections 通过：真实 DataActor 订阅六类行情，PASS raw=6 quotes=4 trades=4 depth=5 delta_batches=4 bars=1 volume=4。独立盘口重建、字段/时间与 Cache 断言通过。原日志 on_stop 未覆盖警告，Dispose 发出退订命令；此并非持续运行中共享订阅退订验证。BacktestEngine 自带模拟 Trader/Execution 生命周期，总订单/持仓均为零，未使用 CTP Trader。
+
+第三轮新增 multi-load N（1–24 个合成 RB 身份；非实际同时上市清单），一小时 3600 个整秒正差及空撮合基线，同一时刻 N 个合约共享 receipt（源时间+100ms），每个合约独立价格、增量、五档大小变化。真实 BacktestEngine / DataEngine / CtpReplayDriver / Adapter / Actor / Cache，所有投影和 1/5/15/30/60m；每帧字段、时间、数量、逐周期 OHLCV、独立诊断及末尾 Cache 检查。主 Actor 只保留每合约计数和失败证据；第二 Actor 同时订阅首合约 TradeTick、1m Bar，09:30:00.250 主动退订，预期 1801 trades、30 bars、退订后无事件且主 Actor 完整接收，不应重复生成数据或重定基。输入预生成并一次性装入 BacktestEngine，计时仅 engine.run（含启动/停止、虚拟时钟、Core 和 oracle sink），bypass_logging=true；非真实 SDK/队列吞吐、非端到端实时延迟或稳态内存验证。默认集中脚本运行 12 合约（43212 frames，948 Bars）；可分别运行 1/12/24 观察规模变化。待本地编译和执行，不修改生产算法或 Trader。
+
+```bash
+cargo run --locked --release --manifest-path tools/market-replay/Cargo.toml -- multi-load 12
+```
+
+
+## 第三轮实测及第四轮（持续状态与内存）
+
+用户报告 72aea47 multi-load 12 成功：43212 frames、948 Bars、shared_trades=1801、shared_bars=30、elapsed_ns=671716668、64331 frames/s。60 个 BarSeries、六类投影、主 Actor 完整接收、第二 Actor 主动退订，独立逐帧/逐窗、Cache 与诊断断言通过。单次 release run 含 BacktestEngine/Core、计时/断言/初始化与停止；与单合约微基准不同，不归因差值于 Core，不宣称原生容量或实时延迟。
+
+第四轮新增 ignored release streaming soak：12 合成合约持续保留同一 ActiveMarket/订阅实例，20 个合成工作日（非真实交易日历），每天 1h 连续阶段和零撮合基线，864240 Snapshot，五个 Bar 周期、全部投影；不预载输入、不累积输出、不含 Core Cache。逐日校验输出数量、各合约独立成交价及增量、OHLCV、五周期累计诊断，检查订阅准入表固定10项、60 个 BarSeries、及时输入下 pending 窗口数每系列不超过2、每日截止全部清空、同一负载下 VecDeque 总容量不超过首日（当前断言等于首日）。每个 checkpoint 报告 /proc/self/status 的 VmRSS/VmHWM（KiB, Option；非 Linux 可缺失）、pending capacity、累计帧数和运行耗时；RSS 包含 allocator 保留、测试进程等，只是辅助证据，不以任意 RSS 阈值判定泄漏，不等价于活跃堆分配统计或长期实盘 SLA。输入按帧生成，计时包含输入构造和 oracle；下一阶段独立分配/原生/队列与 Core 长时测试仍开放。新增测试专用 storage accessor；没有生产逻辑变更。待本地验证。
+
+```bash
+cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
+```
+
+
+### MD 多前置专项验收（待执行）
+
+- 配置与选择：空/重复/非法地址拒绝，TD 多地址拒绝；初始 A 失败转 B，成功保持 B，全部失败有限扫轮；本地错误不轮转，fatal 停止。执行 config 与 data 单元测试。
+- Native 生命周期：在同一逻辑服务使用两个有效 MD 前置及一个确定不可达端点，分别验证原厂 CTP 和 OpenCTP；受控切断活动连接，确认先释放再连接、逻辑 endpoint 不变、订阅恢复、无主动 failback；模拟连续快速断线、全部不可用、关闭/取消、Release 未确认。不得混用柜台环境。单元测试不是 native 验收证据。
+- 连续性：断线前后核查 Quote/Trade/Book/Bar，缺口不补造，累计量重定基、Book Clear 重建、已发布 Bar 不重开，动态订阅仍正确。既有 replay/soak 回归、新增 `soak_data_subscription_lifecycle`（合成会话边界与消费者反复变更）加真实切换证据。
+- 性能：同机器、同 release profile、同输入、多次对照 P1 基线 `ec241be` 与实施版本。覆盖 raw、quote/book/trade、bar 和 all-projections 及长期内存有界；不得以日志统计替代性能测量。源码约束：逐行情不新增时钟、分配、锁、原子操作、统计更新、日志或消息复制。无可测量退化方可接受 P4。
+- 基础观测：INFO 下核对前置索引、attempt/成功/失败、bootstrap、front_wait/login_wait、uptime/release/recovery 时长；WARN 下故障仍可诊断。首个有效行情受交易时段与品种活跃度影响，不用作网络故障判据。Source Age、分位数及动态排名留待非侵入式消费者/离线研究。
+
+
+Native MD failover 入口（仅行情，Trader 仅用于合约定义查询）：
+
+```bash
+cargo build --locked --example node_data_tester --no-default-features --features openctp
+python3 tests/regression/tts-front-faults.py md-failover-startup target/md-failover-tts-startup.log --environment tts
+python3 tests/regression/tts-front-faults.py md-failover-runtime target/md-failover-tts-runtime.log --environment tts
+
+cargo build --locked --example node_data_tester
+python3 tests/regression/tts-front-faults.py md-failover-startup target/md-failover-simnow-startup.log --environment simnow
+python3 tests/regression/tts-front-faults.py md-failover-runtime target/md-failover-simnow-runtime.log --environment simnow
+```
+
+默认使用两个独立本地 TCP relay 连接同一测试柜台；显式提供 `--backup-md-front` 才测试另一个经核对属于同一逻辑服务的实际远端地址。启动场景主 relay 绑定但不监听，另有 `md-failover-login-timeout` 场景，主 relay 接受 TCP 但不返回协议响应，验证登录超时切换；运行场景等待主路 raw/quote/book 后切断；备用登录、订阅及数据恢复后重新启用主 relay，观察无主动 failback、正常关闭及 Release 证据。测试需要有可用行情及本地测试凭据，使用独立日志和成功 JSON 证据，不记录网络负载或凭据；同上游 relay 仅证明 SDK/Adapter 路径切换，不证明真实双远端冗余。TTS 历史测试不作实时 Bar 验收；交易增量、Bar 及完整盘口重建仍需独立实际样本或合成证据。若服务窗口/行情不满足，保留日志，不认定通过。
+
+
+2026-12-08 TTS 6.7.11 首轮证据（`fb5e956`，用户本地）：启动不可达场景通过；运行期切断主 relay 后，Native 回调 reason=0，Release 250ms，原分类 RetryCurrent 导致 4 次登录响应超时且备用前置从未尝试。本次修订将 OpenCTP reason=0 与 Bootstrap 超时纳入 TryNextFront，明确登录拒绝及 Native Release 安全门禁不变。修订后需重新执行三个场景；不将首轮运行期失败标为通过。
+
+
+### 2026-12-08 补充验收
+
+用户报告 `cbd0185` OpenCTP TTS 6.7.11：runtime PASS（34 Quote、2 subscription ACK、主备均确认 Release）、login-timeout PASS（24 Quote、1 ACK、备用 Release）；同上游双 relay。首轮 startup PASS 在 `fb5e956`，仍需同版补跑。SimNow 7×24 配置 40011/40001，TCP 均 Connection refused，独立 MD-only 探针 connect timeout；原厂验收 BLOCKED，非实现 FAIL，不变更现有配置。
+
+新增全前置故障场景：
+- `md-failover-all-down-startup`：两个本地地址绑定但不监听，初始扫轮恰好两次尝试、两次失败，无行情/订阅，节点应拒绝启动（被测进程 exit=1 是预期，验收器 exit=0）。
+- `md-failover-all-down-recover`：主路正常，备用静默；切断主路后 B、A 均登录超时，收到完整失败扫轮证据后恢复 B；要求扫轮之间至少 1s、成功恢复、无主动切回、正常关闭。观察建议 `--observe-secs 100`。仅网络路径及有限扫轮验证，不是长期泄漏证明。
+- 后续还需持续不可用期间关闭/取消与多轮 Native 资源验收；不以本场景推导这些结论。
+
+A/B：`python3 tests/regression/data-projection-ab.py`，默认基线 ec241be、候选 HEAD、6 个配对交替执行。同一机、同锁文件/feature/release、同 benchmark 主体；隔离工作树与单独保存编译完成的测试二进制，原始逐轮日志、配对变化及 Soak 记录写入 target/validation；无 SDK 联机。默认不设任意允许退化阈值，人工审查 paired median/range 及重复性；不以脚本 exit=0 等价无退化证明。比较范围为共享行情投影，不包含 SDK callback/队列/Egress/Core。支持 `--cpu`（Linux taskset）固定同一逻辑核，默认不改变用户 CPU affinity。未实际运行前不得标为通过。
+
+
+2026-12-08 用户实测 `44034a8`：A/B 6 对、两个 Soak 均完成；paired regression 中位数（吞吐/P50/P95/P99, %）raw -2.29/-1.63/-10.89/-2.84；quote-book-trade +0.12/-0.67/+1.00/+2.07；bars +2.76/+1.55/+5.89/+71.25；all +1.76/-0.66/+9.52/+9.45。Bars P99 配对范围 -6.24% 至 +176.60%，性能门禁保持 OPEN，固定同一逻辑 CPU 复测；不可据此断言性能退化原因。原报告目录 data-projection-ab.xgwhps0m（用户本机）。all-down-startup PASS：两次尝试两次失败，零订阅/报价，child_exit=1，25.562s；all-down-recover 到达最终 verifier，ANSI SGR 包裹 ISO 时间戳导致 ValueError，修复解析后可离线检查原日志，完整验收仍需有效结果。原始日志不改写。
+
+
+### Shutdown 专项与性能复验（2026-12-08）
+
+用户报告 CPU4 固定、12 对 A/B（ec241be/44034a8）：paired regression 中位数（吞吐/P50/P95/P99，%）raw -0.83/-0.57/-12.14/+4.71；quote-book-trade -0.48/+0.31/-3.00/+1.48；bars +0.17/-0.33/-2.89/+5.68；all +1.42/+0.50/+9.27/-2.67。Bars P99 初次 +71.25% 未复现；源码差异未发现新增投影热路径操作。共享投影阶段性能接受，保留 all P95 信号及 SMT/测量噪声限制，不外推至原生链路。原报告 data-projection-ab.o9h46_w_，用户本机。全前置失效恢复在线断言后，修正 ANSI 解析并离线验收通过：4 attempt、2 ACK、9 quote、完整扫轮间隔 2.165594s。
+
+Shutdown 修正：MD worker 取消等待 bootstrap 后，NativeFront Drop 启动 Release worker，TaskGroup join 不等于 native cleanup。MD drain 在关闭 admission、完成 task join 及 egress 注销后，以 NativeFrontSlot 的 Release 完成通知有界等待（2s），而非立即失败；超时仍报 NativeReleaseError::Unconfirmed，绝不强制解锁。原子状态仍为权威，通知只用于冷路径；Release、SPI/API/flow 销毁后才能释放 slot。TD 仍使用既有 shutdown 契约。补充事件驱动的合成 native owner cancellation 和超时锁定测试；原生 Release 超时/异常不能假装成功。
+
+新增 Linux/Unix 只读 probe：
+- md-failover-shutdown-backoff：进入 reconnect backoff 的日志触发 SIGUSR1，经测试例程 LiveNodeHandle.stop 正常关闭，不开始备用尝试。
+- md-failover-shutdown-connect：主路失效，备用 relay 接受 TCP 但不返回协议响应，accept 事件触发 SIGUSR1；不得等待完整登录 deadline，不得继续连接其他前置或发布恢复状态；必须观察 task join 后 native shutdown confirmed、正常退出。信号只在示例显式启用，不修改 Adapter 信号处理。
+- 以上为单次生命周期测试，不证明长时间多次 Native 释放无资源增长；仍需重复切换与真实投影恢复。SimNow 保持 BLOCKED，未改柜台配置。
+
+
+### Native Session Soak（2026-12-08）
+
+用户报告 `dfc3c38`：Python 8 项通过；OpenCTP backoff Shutdown PASS（3.071s、备用 TCP=0）；connect Shutdown PASS（4.09s、备用 TCP=1、forwarded=0）；两者 native_shutdown_confirmed=true，child_exit=0。Rust 全套执行数量未由所贴末尾摘要独立核实。
+
+新增同一 LiveNode 反复故障切换的 Linux probe：`md-failover-soak`，默认 12 次切断（13 个 MD Session），使用实际 login/recovered/ACK 和 raw/quote/depth 消费证据触发下一次切断。旧路只在 native release 确认后恢复可用，新一代必须严格 A/B 交替；检查完整 lifecycle、逻辑 socket 状态、ACK、Quote 水位、独立 relay 转发计数及正常 Shutdown。在每代健康检查点记录 /proc/PID/status Threads/VmRSS/VmHWM 和 /proc/PID/fd 数量、socket fd、独立 TMPDIR 中 MD flow dirs；每代恰有一个不同目录，正常退出后不得留有 MD flow dir。采样非原子且可能与 SDK 线程清理交错，RSS 包含 allocator/日志/Core 等，不以任意阈值判断泄漏；线程/FD/RSS 趋势需审查。仅真实 SDK 双 relay 路径、单合约，不证明旧 SPI 回调逐条隔离或真实双柜台冗余。TTS 稀疏行情可能无法完成指定代数，应保存证据而非放宽断言。无生产代码改动。
+
+```bash
+cargo build --locked --example node_data_tester --no-default-features --features openctp
+python3 tests/regression/tts-front-faults.py md-failover-soak target/md-failover-tts-soak.log --environment tts --cycles 12 --observe-secs 600
+```
+
+待本地执行。短次通过后再提高代数；不将测试进程正常退出等价于所有资源无泄漏。MD-only instrument bootstrap 解耦及 Native 完整投影恢复仍开放。
+
+补充 Soak oracle：每一已确认 generation 在 Release 前必须恰有一个有效订阅 ACK；每代检查点记录累计 ACK 和实际 strategy quote_event_ns，要求较上一代切断前观察到的 Quote 水位严格推进，并核对检查点时间戳确实存在于策略输出。避免仅总计 ACK 或重复旧 Quote 导致假阳性。保留初始/终止 socket 通知可在策略生命周期外的契约；并发日志仍不是逐帧代际证明。无生产变更。
+
+
+2026-12-08 TTS Soak（110c9e7，用户本地）第0代通过，Front0 Release 251ms，Front1 bootstrap 93ms，recovery 1494ms、ACK 及 raw/quote/book 均恢复，600s 后正常关闭；两代收到完全相同的 event_ns=1796614200500000000、volume=116443、last=3076 历史快照，严格源时间推进 gate 未满足。修订 Soak：保持 Quote source watermark 非递减，源时间推进次数独立观测；示例 opt-in 输出已有 ts_init；以当前 relay 建立转发连接前本机 realtime 为下界，结合前代 receipt、exact lifecycle/ACK/forwarded 数量，要求三个投影同 (ts_event, ts_init) 且 receipt 跨代严格递增。避免旧日志尾部或不同快照拼成检查点。先收集 receipt，再校验 lifecycle/ACK，避免日志与 stdout 到达顺序差异。测试假定同一主机 realtime 无回拨；不证明行情新鲜度，不改生产逻辑。原始失败日志保留，新文件重跑。
+
+
+### Native Session Soak 实测及 MD-only bootstrap
+
+用户报告修订后 OpenCTP 12 cuts / 13 generations 全部完成，246.352s 至末代健康检查点。ACK 13、源时间相等2次/推进10次、严格跨代 receipt、raw/quote/book 同源快照；A/B 转发7/6，最终正常 Shutdown、flow dirs 清理通过。健康采样 threads=12、fds=17、socket_fds=5 全部不变；RSS/HWM 47468→48128 KiB（+660 KiB），前6次+608、后6次+52。未见明显持续资源累积，阶段接受，不等于长期泄漏证明。用户报告 Python 10项通过。
+
+新增示例 `CTP_TEST_INSTRUMENT_CAPTURE` / failover & soak `--instrument-capture PATH`。从原生 Trader instrument JSONL 读取所需完整定义，核对合约/交易所、请求 ID/连接、唯一成功终止回报、字段和 receipt；使用既有 parse_future 转换。在 LiveNode build 后、run 前通过锁定 Nautilus DataEngine typed endpoint 发布 InstrumentAny，由 Core 管理 Cache；DataClient instrument_query=None，缓存缺失失败而非查询回退。显式禁止结合 execution 账户；不要求 Trader library/front 或在线 Trader 登录；原模式不变。记录 capture SHA256。此为测试端元数据输入，不新增生产配置/Cache 写权限，不证明历史定义当前仍有效；操作员须选择真实、适用合约及同一逻辑服务的查询记录。待本地编译验证及原始 SDK 测试。SimNow 网络可用性独立。
+
+
+### Instrument Provider 架构门禁
+
+Data 模块最终验收暂停于合约定义来源与职责重构，见 [CTP Instrument Provider 设计审查](../design/ctp-instrument-provider-design.md)。已有 Native/Data/性能证据保留于原 commit；待重构后进行 metadata bootstrap 与 Data 回归。MD-only 录制入口仍待本地验证；SimNow 保持独立 BLOCKED。不得将尚未实现的 Provider 或全量查询标为通过。
+
+
+I1 `c0beb35` 用户报告 test ok（此前要求两 SDK feature 回归）。I2 新增独立 Provider fixture 生命周期工具，待本地执行，参见 [Provider 设计](../design/ctp-instrument-provider-design.md)。
+
+I2 4389e4e 用户报告双 feature fixture PASS，header provenance 待 SHA256 复核。查询 Session 不订阅私有/公共流的新候选须重新执行 fixture 和真实 TTS；原厂在线 SimNow 仍 BLOCKED。
+
+I2 b465422 双 feature fixture PASS、TTS online query-only bootstrap + MD runtime failover PASS；原厂在线仍 BLOCKED。I3 新增 ignored 全量 discovery 研究入口，生产 load_all 不变，待真实 TTS 统计。
+
+
+I3 60418b1 双feature discovery fixture PASS，TTS正式load_all PASS（880期货/23.252s/initialized=true）。I4新增混合Cache发布前一致性测试及双feature Provider/Trader/capture回归命令；MD-only真实TTS及Data全量回归待执行。原厂在线仍BLOCKED。
+
+
+### MD 恢复联合验收（2026-12-08，用户报告与待执行项）
+
+已报告：原厂 CTP / OpenCTP 真实 SDK MD-only failover、12 次连续切换及有限资源检查；原厂 CTP ABI login-timeout fixture `ca7af98` PASS；`1cecf8b` 双 SDK 回归报告通过（30s reset 边界为确定性测试）；`e8794ba` 稀疏 Bar 恢复完整回归报告通过；`422742a` 跨市场边界及 1/5/15m、1D 独立退休测试报告通过。`c63f1b6` 原厂 CTP ABI Native Projection Fixture PASS：raw [100,105,110,108,130,133,138,138]、quotes/depth=6、trade sizes [5,5,3,5]，20 手断线增量未投影。binary SHA256 f687fbeaeb223f84a65f0f0c271269f17ae88576e3e20eecfd7f9afb73973c39，fixture SHA256 46b88125dbf3941377a2b502eebc7f2608b90ef71015d50179a63387833634e3，log SHA256 2a48cc5269862bd3152f6035e3027bfe0d0505ee5199b4ccecdde60bedbfca6a。以上为用户提供的结果，未独立重验原始日志。
+
+本轮新增 delta-managed Cache 对照、独立 L2 重建、首代及每次恢复 Clear/Snapshot、F_LAST 与精确盘口 oracle；新增实时墙钟 Native Fixture，使用临时合成 SHFE 日历（两分钟连续阶段，非真实交易所时段），不绕过 Live Bar 订阅契约。空撮合基线、断线前真实投影、旧源时间、20 手缺口、稀疏恢复、新分钟 2 手、1/5/15m/1D 订阅，预期只发布一根 1m；恢复后超过 30s 再断线，要求两次 backoff 均在 1000–1250ms，证明已累积状态实际 reset。第三代只发送同交易日的非交易阶段快照，确认恢复与退出。所有新增 Native 场景尚待双 ABI 本地执行，不视为通过；测试合成日历不覆盖真实市场时段、源端独立前置、真实 SDK 丢包或全量生产验收。D09 storage roundtrip、实际多产品/周期独立实收、真实独立 MD 前置、native latency 与性能 A/B 仍保留未关闭项；不开展 Trader/Execution 验证。
+
+统一入口（无账户、无网络前置）：
+
+```bash
+bash tests/regression/run-md-recovery-validation.sh "$HEADERS_CTP" "$HEADERS_OPENCTP"
+```
+
+
+### 双 ABI 恢复实测与收尾验收批次
+
+用户报告 `1f0d947`，证据目录 `target/validation/md-recovery.COJaTn`：11/11 EXIT_0，包含 verifier、CTP/OpenCTP 完整单测、example build、login-timeout、projection-recovery、live-recovery。受控双 ABI 六类数据、managed book、真实墙钟合成日历 Bar 与 backoff reset 验收通过；未独立复核完整日志或文件哈希，不扩大为真实交易所/独立上游验收。
+
+本轮收尾入口复用已有 data-only 回归和 paired A/B 工具；候选和 `ec241be` 的 Cargo.toml/Cargo.lock 及 benchmark 函数相同，A/B 仍需实际测量与审查，不设任意绝对性能门槛。新增 storage-write/storage-read 两个独立进程：生产 Replay 的六类输出写入实际 JSON 文件，CtpTick 使用 Nautilus CustomData envelope 及注册表，标准类型用官方 serde；reader 以存储 raw 重新运行相同生产路径并复核独立黄金和完整序列化字段。额外 raw-only 记录验证有限 sentinel、缺失源时间、相邻 binary64 和 signed zero。此为文件/codec/replay 验收，不是 Parquet catalog、Redis、数据库事务或聚合运行态 crash recovery；不引入新存储后端。现有旧 session-bar persistence probe 不作为当前 CtpTick 能力证明。
+
+Live fixture 可选 Strategy callback delivery 观测：source event、Adapter ts_init、actor 入口系统时间；Bar 的 ts_init 是 publication time，不是 native receipt；负值原样记录，source-to-init 包含合成注入、时钟差与等待；init-to-actor 包含排队/处理/调度并带探针开销，不等价于纯 SDK callback、exchange wire latency 或独立实盘 SLA。仅固定小样本描述性统计。新增测试待本地执行。
+
+剩余真实市场证据：独立上游切换、多标的多周期实际行情与独立 oracle、真实 Native 延迟分布及目标存储后端（如确有需求）。受控数据验收通过不自动宣告生产可用。
+
+
+### 收尾证据复核及 A/B 证据拒绝（2026-12-08）
+
+实际读取用户上传 data-closeout-evidence.tar.gz，两轮 I7kOfG / BsdsSo，122 个文件，四份 SHA256SUMS 所列 176 项（含嵌套重复）全部匹配。两轮 data-regression 各 25 项 EXIT_0（含 storage-write/read），固定 native RB capture 未提供；storage-read 六投影、生产回放及损坏数据检查 PASS；multi-load 43212 frames/948 bars、66125/66180 frames/s；独立 data-projection-soak 864240 frames、pending<=2、capacity=240、RSS 7372→7680 / 7596→7848 KiB；subscription soak 240 cycles/960 frames/14 interruptions、pending<=1。RSS 仅辅助证据。CTP live fixture 两轮各 11 raw/9 quote/9 depth/9 deltas/6 trade/1 bar、3 clears/3 ACK、退避 [1080,1048] / [1017,1240] ms；Bar 截止后超额等待 2.019177 / 0.666530 ms，实际事件到发布时间约 2s。init-to-actor 各类观察值最大不超过 2.924ms；小样本合成时钟与探针开销，不作为部署 SLA。
+
+A/B 两轮 **INVALID_ARTIFACT_REUSE**：baseline-build.jsonl 为 fresh=false，candidate-build.jsonl 为 fresh=true；相同 executable 路径且四个二进制摘要均为 efe038470dfafdaca7091abad739fabbce3e8ea66cb1b919c77f737f16217a93。两个版本的实际对照未建立，不能用 12 对结果判断退化，也不能将其 A/B soak 标为候选版本证据。独立 regression 的 soak 与 native fixture 证据不受该 A/B 拒绝直接影响。修正 A/B：每版本新建隔离 Cargo target/build dir，记录并强制 fresh=false、正确 manifest/src path、release profile、artifact 路径归属及不同 binary SHA256；拷贝后清理临时 target；新增反例单测。只需重新执行 A/B，不重复已通过的其他批次。待本地运行。
+
+
+### 最终性能审查（用户报告 10b601c）
+
+隔离构建后的验证器 4/4 PASS；12 对配对测量，CPU 2。Baseline ec241be，Candidate 10b601c，证据目录 target/validation/data-projection-ab.eg051bhc。脚本成功完成，依据其门禁确认不再复用相同二进制；原始新 environment.json/report.json/编译日志尚未单独复核。
+
+| Profile | Candidate frames/s 中位数 | Candidate P50 ns | 吞吐配对退化% | P50 配对退化% | P95 配对退化% | P99 配对退化% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| raw | 686718.5 | 1286.2 | +0.17 | +1.47 | -0.08 | -21.75 |
+| quote-book-trade | 193316.0 | 4803.5 | -1.25 | +0.58 | -12.99 | -7.51 |
+| bars-5-periods | 473011.5 | 1845.2 | -0.33 | -1.83 | -2.27 | -13.40 |
+| all-projections | 151430.2 | 6055.2 | -0.99 | +0.28 | -1.44 | -0.56 |
+
+吞吐配对中位数绝对变化 <=1.25%，P50 <=1.83%，没有观察到一致的实质性退化；尾部波动很大（raw P99 单对 -81.38% 至 +337.43%），不声称统计等效或已优化尾延迟。阶段性能接受，不因微基准噪声改生产热路径。
+
+### 最终工程审查：Replay 生命周期
+
+当前源码的 stop 保留订阅意图但 ActiveMarket::disconnected 清空准入坐标；旧 start 仅设 started=true，保留订阅的同一 client 再启动会静默丢弃标准投影。修复为仅在 stopped→started 时按当前虚拟序号重新 adopt 既有意图；保留 source watermark、重定基与退休窗口，不桥接停止期间增量；reset 仍彻底清除状态。新增 replay_restart_readopts_retained_subscriptions_without_bridging_gap，覆盖无重新订阅的恢复、重复 start、已退休窗口、稀疏恢复和 reset 后无旧订阅。待本地回归；未改 native 热路径，不要求重做既有 A/B。README 新增当前 Data 能力与验收入口，历史文档仍作为历史实验而非全部能力已通过的声明。
+
+
+
+### 最后一轮工程审查与验收门禁
+
+`9338ad1` 本地双 ABI 回归：每套 357 library + 12 calendar + 5 Core trade-matching + 26 integration = 400 passed，0 failed，9 ignored；新增 Replay restart 通过，两套共 800 passed。Production Replay all-projections PASS（raw=6 quotes=4 trades=4 depth=5 delta_batches=4 bars=1 volume=4）。用户提供完整输出，非原生双 ABI recovery 的重新执行。
+
+审查 `src/ctp_api/native.rs`：SDK 版本/可信库约束、独立 generation validity、slot lease、API/SPI/flow lifetime、Release 转移、超时与取消边界保持原设计。Release 不确认时保留资源并禁止重用 slot；OpenCTP quiet interval 是兼容性启发式而非 ABI 安全证明，保留此前受控及真实 SDK 证据。无共享 native/trader 逻辑改动。审查 Calendar 查询：未知覆盖与闭市区分、相邻日期夜盘归属、exact close 左边界及日/周窗口覆盖保持原设计；年度文件滚动发布需重启节点，不能把覆盖到期解释为交易所停市。
+
+锁定上游 `4fe0e3c3b60f05b31f8682f24609d5914ddd4267` 的 `crates/common/src/clients/data.rs` / `crates/data/src/client.rs` / `crates/data/src/engine/mod.rs`：request 默认明确 Err，订阅部分默认 log + Ok，Core 将成功订阅记入集合；stop/disconnect 保留 Core 订阅所有权，connect 不自动重放。修正两处边界：Live/Replay 明确拒绝不支持的八类订阅（instrument(s) updates、mark/index/funding、status/close、option greeks）；Live 完整 worker 销毁时若仍有订阅意图，不能以空状态重新连接并向 Core 声称成功，需 DataEngine reset（成功 reset 清除 host ownership）或重建 node。自动 Native session recovery 始终保持原 worker 和状态，不受此门禁影响。选择限制完整生命周期复用，而非引入跨 worker 持久状态及重复 Bar 的风险。新增针对性测试，待双 ABI 回归。已停止扩展常规测试与性能优化；最终开发冻结以该补丁回归为条件。
+
+现行能力清单以本节和 README 的 Market data status 为准，前文时间序列为历史证据：
+- D01 配置、合约、日历：受控验收通过；实际年度滚动覆盖由部署维护。
+- D02 MD 生命周期：受控双 ABI recovery、实际 SDK 双 relay 与资源采样通过；独立上游尚未验证；完整 worker 重用限制如上。
+- D03 原始 CtpTick、D04 Quote/Book、D05 Snapshot-derived TradeTick：受控投影、字段、重定基、Core 真实消费验证通过；非逐笔成交，不证明源完整性。
+- D06 Bar：合成独立 oracle、固定 RB 1m 和既有 WH6 样本、Live 合成日历通过；不扩大为全市场/品种真实行情一致性。
+- D07 端到端、D08 Replay：生产 Replay、受控 Native 至 Actor、生命周期与多消费者通过；最终边界补丁待回归。
+- D09 JSON codec/file/replay：已通过；Parquet/Redis 等目标存储后端不属本次 Adapter 数据职责，未测试并不声明支持。
+- 性能：有效 A/B 未见系统性实质退化，20日有界状态、受控 Native delivery timing 已验证；真实独立市场 latency/capacity SLA 未验证。
+- 不承诺缓存价格新鲜度、异步 subscription ACK 成功、交易许可或逐笔成交。上游旧 LAST/BID/ASK 缓存可继续触发消费者；既有 ctp_trade_matching tests 刻画限制而非证明交易安全。需在后续 Execution/Strategy 的使用契约独立处理，禁止将 Snapshot-derived TradeTick 当真实逐笔成交或把连接健康当交易许可。
+- 真实独立前置、真实多品种/多周期独立行情对账、真实部署延迟、目标存储后端均保留原 Deferred，不以已有 EXIT_0 代替。Trader/Execution 不在本次放行范围。
+
+
+### 最终开发阶段验收：DEVELOPMENT_ACCEPTED（2026-12-08）
+
+已验收生产代码基线：`ef1becd668af04be6ea98c7200ecc9ae427e11bb`。用户报告最终批量入口 `run-md-recovery-validation.sh` 的证据目录 `target/validation/md-recovery.mWbFkv`，全部 11 项 EXIT_0：
+
+| Case | Exit |
+| --- | ---: |
+| verifier | 0 |
+| ctp-unit | 0 |
+| ctp-build | 0 |
+| ctp-md-login-timeout-fixture | 0 |
+| ctp-md-projection-recovery-fixture | 0 |
+| ctp-md-live-recovery-fixture | 0 |
+| openctp-unit | 0 |
+| openctp-build | 0 |
+| openctp-md-login-timeout-fixture | 0 |
+| openctp-md-projection-recovery-fixture | 0 |
+| openctp-md-live-recovery-fixture | 0 |
+
+证据级别：用户本地执行结果报告，尚未独立核验本轮完整日志、environment.txt 或 SHA256SUMS；不从退出状态推导新的精确测试数量、延迟或资源统计。最后接口边界补丁已完成双 ABI 回归门禁，结合此前已取得的正确性、Replay、Core 集成、持久化、性能与压力证据，关闭本次 D01–D09 定义范围内的开发验收。前文各阶段的待执行描述保留为历史记录，由本节最终结论覆盖；被忽略或 deferred 的测试不计为通过。
+
+状态为 DEVELOPMENT_ACCEPTED，非 PRODUCTION_CERTIFIED。冻结本轮行情领域语义及生产实现，进入维护；仅有实际缺陷、市场规则变化或明确业务需要时重新开启相关工作。真实独立上游前置、实际多产品/多周期独立对账、真实部署延迟及容量仍为生产环境验收开放项；特定存储后端（含 Parquet/Redis）不在本次 Adapter 职责验收内。保持上游 Core 不变。不得由 MD 健康或旧 Cache 价格推导交易许可；Snapshot-derived TradeTick 的逐笔局限和 Core 价格消费者风险进入后续 Execution/Strategy 使用契约。
+
+本节归档提交只改文档，不变更已验收代码。后续 Trader/Execution 属独立领域审查与验收阶段，不因 Data 阶段关闭而取得交易放行。

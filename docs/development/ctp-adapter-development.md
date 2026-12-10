@@ -1,6 +1,6 @@
 # nautilus-ctp 开发原则
 
-仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，`validation-probes/` 下的临时验证程序以独立 Cargo 包运行。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../../README.md#project-structure)，早期设计见 [历史归档](../validation/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
+仓库根部是单一 Cargo 包 `nautilus-ctp`。生产库在 `src/`，测试和实收样本在 `tests/` 和 `test_data/`。已有注册检查是同一包内的二进制目标，正式离线回归位于 `tests/regression/`，独立 Core 消费验证及实用工具保留各自锁定 Cargo 包。模块布局、公共 API、运行时和测试以锁定提交的 Nautilus 指南为准。现行模块划分及入口见 [README](../../README.md#project-structure)，早期设计见 [历史归档](../testing/history.md)。[锁定版 Adapter 指南](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md) · [锁定版 Rust 规范](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/rust.md)
 
 ## 领域模型与重构原则
 

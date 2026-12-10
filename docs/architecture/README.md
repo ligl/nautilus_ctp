@@ -7,6 +7,6 @@
 | [领域模型与重构原则](ctp-domain-refactoring.md) | 账户、柜台、交易所、合约、事实所有权及工程约束 |
 | [总实现规范](ctp-refactoring-implementation.md) | 当前模块边界、运行时契约、Data/Calendar/Provider 概览与 Trader §13 最终目标 |
 
-Trader §13 尚不是已支持的交易功能；阶段退出与运行证据见 [S/R checkpoint](../validation/plans/ctp-trader-r1-checkpoint.md)。详细领域入口见 [design](../design/README.md)。
+Trader §13 尚不是已支持的交易功能；阶段退出与运行证据见 [S/R checkpoint](../testing/trader-checkpoint.md)。详细领域入口见 [design](../design/README.md)。
 
 [返回文档总索引](../README.md)

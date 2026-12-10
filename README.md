@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，使用 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider 及事件接口，实现符合国内期货市场业务规则的行情接入、历史回放与交易执行能力。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能实测已审查，文档重组后的本地布局检查待执行。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前为 S 阶段全工程收敛，不是 R1 功能实施。Execution 仅具有限只读能力，生产交易关闭。
+> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能实测已审查，正式测试体系迁移后须重新执行本地完整回归。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前为 S 阶段全工程收敛，不是 R1 功能实施。Execution 仅具有限只读能力，生产交易关闭。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -89,7 +89,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 当前 Manifest 固定 NautilusTrader [0.70.0 / 663695d](https://github.com/nautechsystems/nautilus_trader/commit/663695d39621a249858e2e05c64b1e2035d5b803) 与 ctp2rs [0.1.11 / f5d1e32](https://github.com/pseudocodes/ctp2rs/commit/f5d1e3244bb1e8831742e0efbe7a707780e39261)。主工程及独立验证工程使用一致 revision。
 
-主工程当前锁文件已通过本地双 ABI `--locked` 编译与测试；统一离线回归在 58bada0 返回 12 项顶层 EXIT_0，[性能报告已审查](docs/validation/results/s-performance-review-20261210.md)。历史[升级记录](docs/development/dependency-upgrade-20261208.md)仅说明升级过程。
+主工程当前锁文件已通过本地双 ABI `--locked` 编译与测试；统一离线回归在 58bada0 返回 12 项顶层 EXIT_0，[性能报告已审查](docs/testing/s-performance-review-20261210.md)。历史[升级记录](docs/development/dependency-upgrade-20261208.md)仅说明升级过程。
 
 ```bash
 # Original CTP
@@ -138,9 +138,9 @@ let builder = builder.add_data_client_with_routing(
 
 MD 可配置同一逻辑行情服务的有序前置列表，运行中按故障证据切换，保留有效订阅意图；Trader 当前只支持单前置。Native 连接状态不等于行情新鲜度，也不等于可交易状态。
 
-交易日历位于 [config/calendar](config/calendar/)，按交易所保存 schedule.toml 与年度 TOML 文件。接入前必须核对所需年度、品种和交易时段覆盖；不将未知日历覆盖默认为全天交易。格式见 [Trading Calendar](docs/design/trading-calendar-format.md)。
+交易日历位于 [config/calendar](config/calendar)，按交易所保存 schedule.toml 与年度 TOML 文件。接入前必须核对所需年度、品种和交易时段覆盖；不将未知日历覆盖默认为全天交易。格式见 [Trading Calendar](docs/design/trading-calendar-format.md)。
 
-测试环境配置见 [config/test-environments](config/test-environments/)。真实凭据和 SDK 库应保存在本机，不提交至仓库。示例中的测试环境配置并非通用生产配置加载器。
+测试环境配置见 [config/test-environments](config/test-environments)。真实凭据和 SDK 库应保存在本机，不提交至仓库。示例中的测试环境配置并非通用生产配置加载器。
 
 ## Project Structure
 
@@ -161,7 +161,7 @@ src/
 config/calendar/       # Exchange/product trading calendars
 examples/              # Nautilus integration examples
 tests/                 # Unit/integration acceptance coverage
-validation-probes/     # Independent research and verification tools
+tools/                 # Market replay, native capture and developer tools
 docs/                  # Domain contracts, design and evidence
 ```
 
@@ -177,16 +177,13 @@ bash test.sh --no-default-features
 
 `test.sh` 转发 Cargo/test 参数，默认将 Nautilus 日志设为 WARN。可通过 `NAUTILUS_LOG` 覆盖。
 
-独立验证工程用于研究领域语义和提供可复现的验收证据，不等同于已经实现的生产功能。
+完整离线回归：
 
-| Probe | 职责 |
-| --- | --- |
-| `semantic-probe` | CTP 与 Nautilus Core 的领域语义验证 |
-| `market-replay` | 历史行情、生产投影与真实 Core 消费 |
-| `tts-probe` | Native SDK、柜台协议与原生数据采集 |
-| `persistence-probe` | 数据持久化与恢复机制研究 |
+```bash
+bash test.sh --full
+```
 
-旧独立 Trader 节点、经济账本实验及早期设计已移出当前工作树，参见 [历史归档](docs/validation/history.md)。当前统一回归入口为 `validation-probes/run-project-validation.sh`，分项入口见验证索引；历史语义实验不自动构成当前验收。各命令的 EXIT_0 不等同于生产可用声明，DEFERRED 不计为通过。带真实模拟报撤单的独立实验必须明确授权执行，不能作为默认回归的一部分。
+默认自动定位锁定版本的双 ABI SDK headers，实时输出测试进度并保存日志。正式测试位于 `tests/regression/` 与 `tests/core-consumers/`；生产回放位于 `tools/market-replay/`。原生采集工具独立于默认测试。详见 [测试规范](docs/testing/README.md) 与 [历史归档](docs/testing/history.md)。EXIT_0 不等同生产可用，DEFERRED 不计通过。未经明确授权不得执行真实模拟或生产报撤单。
 
 ## Documentation
 
@@ -197,10 +194,10 @@ bash test.sh --no-default-features
 | [编码设计规范](docs/architecture/ctp-refactoring-implementation.md) | 生产实现契约及不变量 |
 | [交易日历](docs/design/trading-calendar-module.md) | Calendar 模块设计 |
 | [Bar 聚合](docs/design/ctp-bar-aggregation.md) | K 线聚合语义 |
-| [Data 验收](docs/validation/plans/ctp-data-acceptance.md) | 行情能力、回归与证据边界 |
+| [Data 验收](docs/testing/data-acceptance.md) | 行情能力、回归与证据边界 |
 | [Trader 最终设计](docs/architecture/ctp-refactoring-implementation.md#13-trader-重构最终编码规范2026-12-10r0-设计收敛) | R0 目标契约，S 完成后才进入 R1 |
-| [当前清理与验收记录](docs/validation/plans/ctp-trader-r1-checkpoint.md) | C 阶段结果及 S 门禁 |
-| [验证索引](docs/validation/README.md) | 历史实验与可复现证据 |
+| [当前清理与验收记录](docs/testing/trader-checkpoint.md) | C 阶段结果及 S 门禁 |
+| [验证索引](docs/testing/README.md) | 历史实验与可复现证据 |
 | [测试环境](docs/development/test-environments.md) | SimNow / TTS / LocalCTP 的适用范围 |
 
 本项目的目标是构建符合 CTP 业务语义、可维护且可验证的 NautilusTrader Adapter。开发验收、模拟环境验证和正式生产验收是不同的证据层级。
