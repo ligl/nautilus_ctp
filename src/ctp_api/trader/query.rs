@@ -66,6 +66,10 @@ impl TraderEvents {
         self.stream.ensure_session_valid()
     }
 
+    pub(super) fn take_private(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.private)
+    }
+
     #[cfg(test)]
     pub(super) fn command_attempt_count(&self) -> usize { self.attempts.len() }
 

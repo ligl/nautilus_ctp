@@ -1,0 +1,192 @@
+//! Real Nautilus LiveNode with the compiled local CTP SDK fixture.
+//! No alternative OMS, independent identity files, or public test commands.
+use std::{collections::HashMap, path::PathBuf};
+use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
+    factories::{ClientConfig, ExecutionClientFactory}, messages::DataEvent};
+use nautilus_live::{config::LiveExecutionEngineConfig, node::{LiveNode, LiveNodeHandle, NodeRunMode},
+    runner::AsyncRunner};
+use nautilus_model::{data::Data, enums::TimeInForce,
+    events::{OrderAccepted, OrderCanceled, OrderCancelRejected, OrderFilled, OrderRejected, OrderSubmitted},
+    identifiers::{ClientOrderId, PositionId, TradeId}, orders::Order, types::{Money, Price}};
+use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
+use super::*;
+use crate::config::CtpAuthentication;
+
+#[derive(Debug)]
+struct FixtureFactory;
+
+impl ExecutionClientFactory for FixtureFactory {
+    fn create(&self, trader: TraderId, name: &str, config: &dyn ClientConfig, cache: CacheView,
+        _: Rc<RefCell<dyn Clock>>) -> Result<Box<dyn ExecutionClient>> {
+        let config = config.as_any().downcast_ref::<CtpExecutionClientConfig>().context("CTP fixture config")?;
+        ensure!(config.trader.front.library.is_absolute()
+            && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so")
+            && !config.trader.front.production_mode
+            && config.trader.front.addresses == ["tcp://127.0.0.1:1"],
+            "Isolated fixture required");
+        let mut fees = HashMap::new();
+        let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
+        if matches!(scenario.as_str(), "r1-fill" | "r1-partial") {
+            for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
+                .into_iter().take(if scenario == "r1-fill" { 2 } else { 1 }) {
+                let venue = reconciliation::order_id("rb2701.SHFE".parse()?, "20261201", system)?;
+                fees.insert((venue, TradeId::new_checked(format!("rb2701.SHFE:20261201:{trade}"))?), Money::from(fee));
+            }
+        }
+        let mut client = CtpExecutionClient::new(trader, ClientId::new_checked(name)?, cache, config.clone())?;
+        client.dispatch_profile = Some(dispatch::DispatchProfile::offline(fees));
+        Ok(Box::new(client))
+    }
+    fn name(&self) -> &str { "CTP" }
+    fn config_type(&self) -> &str { "CtpExecutionClientConfig" }
+}
+
+#[derive(Debug)]
+struct FixtureStrategy {
+    core: StrategyCore,
+    handle: LiveNodeHandle,
+    scenario: String,
+    opening_position: Rc<RefCell<Option<PositionId>>>,
+    terminal: Rc<RefCell<Option<OrderStatus>>>,
+}
+
+impl FixtureStrategy {
+    fn submit(&mut self, position: Option<PositionId>) -> Result<()> {
+        let opening = position.is_none();
+        let order = self.order().limit(
+            "rb2701.SHFE".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
+            Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
+            Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
+            None, None, None, None, None, None,
+            Some(vec![if opening { "ctp.offset=OPEN".into() } else { "ctp.offset=CLOSE_TODAY".into() }]),
+            Some(ClientOrderId::from(if opening { "O-OPEN" } else { "O-CLOSE" })),
+        );
+        self.submit_order(order, position, None, None)
+    }
+    fn finish(&self, status: OrderStatus) {
+        self.terminal.replace(Some(status));
+        self.handle.stop();
+    }
+}
+
+impl DataActor for FixtureStrategy {
+    fn on_start(&mut self) -> Result<()> {
+        AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
+        self.submit(None)
+    }
+    fn on_stop(&mut self) -> Result<()> { Ok(()) }
+}
+
+nautilus_strategy!(FixtureStrategy, {
+    fn on_order_accepted(&mut self, event: OrderAccepted) {
+        if matches!(self.scenario.as_str(), "success" | "cancel-error" | "r1-partial"
+            | "insert-unknown-accepted" | "insert-accepted-no-response") {
+            self.cancel_order(event.client_order_id, None, None).unwrap();
+        }
+    }
+    fn on_order_canceled(&mut self, _: &OrderCanceled) { self.finish(OrderStatus::Canceled); }
+    fn on_order_rejected(&mut self, _: OrderRejected) { self.finish(OrderStatus::Rejected); }
+    fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        assert_eq!(self.scenario, "cancel-error");
+        assert!(event.causation_id.is_some());
+        self.finish(OrderStatus::Accepted);
+    }
+    fn on_order_submitted(&mut self, _: OrderSubmitted) {
+        if self.scenario == "insert-unknown-no-reply" { self.finish(OrderStatus::Submitted); }
+    }
+    fn on_order_filled(&mut self, event: &OrderFilled) {
+        if event.client_order_id == ClientOrderId::from("O-OPEN") {
+            let id = event.position_id.expect("Core associates opening fill with a position");
+            assert_eq!(event.commission, Some(Money::from("2 CNY")));
+            self.opening_position.replace(Some(id));
+            if self.scenario == "r1-fill" { self.submit(Some(id)).unwrap(); }
+        } else {
+            assert_eq!(event.commission, Some(Money::from("3 CNY")));
+            assert_eq!(event.position_id, *self.opening_position.borrow());
+            let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
+            assert_eq!(snapshot.realized_pnls, vec![Money::from("-5 CNY")]);
+            self.finish(OrderStatus::Filled);
+        }
+    }
+});
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the compiled local SDK fixture, no broker access"]
+async fn native_live_node_orders() -> Result<()> {
+    let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
+    let expected = match scenario.as_str() {
+        "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" => OrderStatus::Canceled,
+        "insert-error" | "insert-rejected" => OrderStatus::Rejected,
+        "cancel-error" => OrderStatus::Accepted,
+        "insert-unknown-no-reply" => OrderStatus::Submitted,
+        "r1-fill" => OrderStatus::Filled,
+        _ => anyhow::bail!("Unsupported R1 fixture scenario"),
+    };
+    let config = CtpExecutionClientConfig {
+        trader: CtpTraderConfig {
+            front: CtpFrontConfig {
+                library: PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?),
+                addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false,
+            },
+            credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
+            authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+        },
+        exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
+        investor_id: "investor".into(), native_account_id: "funds".into(),
+        connect_timeout: Duration::from_secs(15), rate_instruments: vec![],
+    };
+    let routing = config.routing();
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
+        .with_delay_post_stop_secs(0)
+        .with_exec_engine_config(LiveExecutionEngineConfig {
+            reconciliation: true, load_cache: false, generate_missing_orders: false, ..Default::default()
+        })
+        .add_exec_client_with_routing(Some("CTP".into()), Box::new(FixtureFactory), Box::new(config), routing)?
+        .build()?;
+    let terminal = Rc::new(RefCell::new(None));
+    let opening_position = Rc::new(RefCell::new(None));
+    let handle = node.handle();
+    node.add_strategy(FixtureStrategy {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some("FIXTURE-001".into()), order_id_tag: Some("001".into()), ..Default::default()
+        }),
+        handle: handle.clone(), scenario: scenario.clone(), opening_position: opening_position.clone(),
+        terminal: terminal.clone(),
+    })?;
+    let cache = node.kernel().cache();
+    let run = tokio::time::timeout(Duration::from_secs(30), node.run_with_mode(NodeRunMode::Hosted)).await;
+    if run.is_err() { handle.stop(); }
+    let run = run.context("Fixture timed out before terminal event")?;
+    if expected == OrderStatus::Submitted {
+        assert!(run.unwrap_err().to_string().to_lowercase().contains("unresolved"));
+    } else { run?; }
+    assert_eq!(*terminal.borrow(), Some(expected));
+    {
+        let cache = cache.borrow();
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if scenario == "r1-fill" { 2 } else { 1 });
+        let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
+        assert_eq!(open.status(), expected);
+        if scenario == "r1-fill" {
+            let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
+            let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
+            assert!(position.is_closed());
+            assert_eq!(position.quantity, Quantity::from(0));
+            assert_eq!(position.realized_pnl, Some(Money::from("-5 CNY")));
+            assert_eq!(close.status(), OrderStatus::Filled);
+            assert_eq!(open.trade_ids().len(), 1);
+            assert_eq!(close.trade_ids().len(), 1);
+            assert_eq!(cache.position_id(&open.client_order_id()), cache.position_id(&close.client_order_id()));
+        } else if scenario == "r1-partial" {
+            assert_eq!(open.filled_qty(), Quantity::from(1));
+            assert_eq!(open.trade_ids().len(), 1);
+            let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
+            assert_eq!(position.quantity, Quantity::from(1));
+        } else {
+            assert_eq!(open.filled_qty(), Quantity::from(0));
+        }
+    }
+    node.dispose();
+    drop(node);
+    println!("standard LiveNode execution: {scenario} PASS");
+    Ok(())
+}

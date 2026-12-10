@@ -236,3 +236,7 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.get_account().is_none());
     assert!(client.generate_mass_status(None).await.is_err());
 }
+
+
+#[cfg(unix)]
+mod standard_execution;

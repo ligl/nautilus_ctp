@@ -11,7 +11,8 @@ use nautilus_live::execution::emitter::ExecutionEventEmitter;
 use nautilus_model::identifiers::InstrumentId;
 use tokio::sync::{mpsc, oneshot};
 
-use super::account::{self, AccountProjection};
+use super::{account::{self, AccountProjection}, dispatch::{self, Dispatch, PreparedOrder}};
+use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
@@ -25,6 +26,8 @@ pub(super) struct CoverageRequest {
 
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
+    Submit { generation: u64, prepared: PreparedOrder },
+    Cancel { generation: u64, command: CancelOrder },
     QueryOrders {
         generation: u64,
         instrument: InstrumentId,
@@ -43,6 +46,7 @@ pub(super) struct TraderWorker {
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
     pub account_status: Arc<Mutex<Option<FrontStatus>>>,
+    pub dispatch: Option<Dispatch>,
 }
 
 pub(super) async fn open_account(
@@ -84,7 +88,7 @@ impl TraderWorker {
     }
 
     pub async fn run(
-        &self,
+        mut self,
         mut session: TraderSession,
         mut requests: mpsc::Receiver<WorkerRequest>,
         status: &mut FrontStatus,
@@ -112,6 +116,8 @@ impl TraderWorker {
             };
             log::warn!("CTP Trader session lost: {error:#}");
             session.close().await?;
+            // Never activate a replacement generation before recovery is proven.
+            if self.dispatch.is_some() { return Err(error); }
             loop {
                 tokio::select! {
                     biased;
@@ -158,7 +164,7 @@ impl TraderWorker {
     }
 
     async fn serve(
-        &self,
+        &mut self,
         session: &mut TraderSession,
         requests: &mut mpsc::Receiver<WorkerRequest>,
         epoch: u64,
@@ -170,11 +176,39 @@ impl TraderWorker {
                 result = session.wait_for_private_activity() => {
                     result?;
                     self.mark_account(false);
+                    if let Some(dispatch) = &mut self.dispatch {
+                        for event in session.take_private_events()? { dispatch.observe(event)?; }
+                    }
                 },
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
+                        WorkerRequest::Submit { generation, prepared } => {
+                            if let Some(dispatch) = &mut self.dispatch
+                                && queryable && generation == epoch
+                                && self.generation.load(Ordering::Acquire) == epoch
+                                && session.health().is_transport_valid()
+                            {
+                                dispatch.submit(session, prepared)?;
+                            } else {
+                                dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+                            }
+                            self.mark_account(false);
+                            continue;
+                        },
+                        WorkerRequest::Cancel { generation, command } => {
+                            if let Some(dispatch) = &mut self.dispatch
+                                && queryable && generation == epoch
+                                && self.generation.load(Ordering::Acquire) == epoch
+                                && session.health().is_transport_valid()
+                            {
+                                dispatch.cancel(session, command)?;
+                            } else {
+                                dispatch::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")?;
+                            }
+                            continue;
+                        },
                         WorkerRequest::QueryOrders { generation, instrument, trading_day, response } => {
                             let result = if queryable && generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
@@ -229,7 +263,21 @@ impl TraderWorker {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;
                     }
-                    let result = session.execution_coverage(self.config.connect_timeout).await;
+                    let result = async {
+                        let coverage = session.execution_coverage(self.config.connect_timeout).await?;
+                        if let Some(dispatch) = &mut self.dispatch {
+                            coverage.ensure_current()?;
+                            ensure!(coverage.orders.is_empty() && coverage.trades.is_empty()
+                                && coverage.positions.iter().all(|row| !row.has_exposure())
+                                && coverage.position_details.iter().all(|row| row.remaining == 0),
+                                "CTP isolated R1 execution requires empty startup");
+                            if !dispatch.ready() {
+                                session.seed_order_refs(&coverage)?;
+                                dispatch.mark_ready();
+                            }
+                        }
+                        Ok::<_, anyhow::Error>(coverage)
+                    }.await;
                     // Pacing and response collection retain private facts
                     // through the same native queue as the idle worker.
                     if !session.health().is_current() {

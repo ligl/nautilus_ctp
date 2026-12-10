@@ -1,0 +1,400 @@
+//! Standard command/event translation. The offline admission profile is not
+//! public configuration, and normal factories cannot enable it.
+//! Core owns Order/Position state; retain native attribution and emitted facts only.
+
+use std::{collections::HashMap, sync::Arc};
+use anyhow::{Context, Result, ensure};
+use nautilus_common::{cache::Cache, messages::execution::{CancelOrder, SubmitOrder}};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
+use nautilus_model::{
+    enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
+    events::{OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
+        OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
+    identifiers::{AccountId, ClientId, ClientOrderId, TradeId, TraderId, VenueOrderId},
+    instruments::InstrumentAny, orders::Order,
+    types::{Currency, Money, Quantity},
+};
+use rust_decimal::Decimal;
+use crate::{common::enums::CtpExchange, ctp_api::{
+    CommandAttempt, CtpOrderSide, InvestorRow, NativeLimitOrder, Offset, OrderSnapshot,
+    ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
+}};
+use super::{intent::SubmitIntent, reconciliation::{self, checked_price, event_time, order_id, order_report}};
+
+// R1 bounds, not production capacity or eviction policies.
+const MAX_ORDERS: usize = 4096;
+const MAX_HELD_TRADES: usize = 256;
+const MAX_TRADES_PER_ORDER: usize = 4096;
+
+#[derive(Clone)]
+pub(super) struct DispatchProfile {
+    // Independent fixture oracle; no estimates or default zero.
+    fees: HashMap<(VenueOrderId, TradeId), Money>,
+}
+
+impl DispatchProfile {
+    #[cfg(all(test, unix))]
+    pub(super) fn offline(fees: HashMap<(VenueOrderId, TradeId), Money>) -> Self {
+        Self { fees }
+    }
+}
+
+pub(super) struct PreparedOrder {
+    pub context: OrderContext,
+    native: NativeLimitOrder,
+    instrument: InstrumentAny,
+}
+
+pub(super) fn prepare_submit(
+    cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
+    account: AccountId, exchanges: &[CtpExchange],
+) -> Result<PreparedOrder> {
+    let instrument = reconciliation::contract(cache, command.instrument_id)?;
+    let intent = SubmitIntent::from_command(command, trader, client, exchanges, instrument)?;
+    let order = cache.order(&command.client_order_id).context("Missing Core order")?;
+    let context = OrderContext::from(&*order);
+    ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
+        && cache.client_id(&command.client_order_id).is_none_or(|id| *id == client)
+        && matches!(order.status(), OrderStatus::Initialized | OrderStatus::Released)
+        && context.identity.client_order_id == intent.client_order_id
+        && context.identity.strategy_id == intent.strategy_id
+        && context.identity.instrument_id == intent.instrument_id
+        && context.identity.order_side == intent.side
+        && context.identity.order_type == command.order_init.order_type
+        && context.quantity == command.order_init.quantity
+        && context.price == command.order_init.price
+        && context.time_in_force == command.order_init.time_in_force
+        && context.is_reduce_only == command.order_init.reduce_only,
+        "CTP command differs from Core order");
+    // R1 isolated close: verify the actual logical Position. Physical
+    // availability, concurrent reservation and automatic split are R2 gates.
+    if let Some(id) = intent.position_id {
+        let position = cache.position(&id).context("Missing logical close position")?;
+        ensure!(intent.offset == Offset::CloseToday
+            && position.account_id == account && position.trader_id == trader
+            && position.strategy_id == intent.strategy_id
+            && position.instrument_id == intent.instrument_id
+            && position.quantity >= context.quantity
+            && matches!((position.side, intent.side),
+                (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
+            "CTP isolated close conflicts with logical position");
+    }
+    Ok(PreparedOrder {
+        context,
+        native: NativeLimitOrder {
+            instrument: intent.instrument_id,
+            side: match intent.side { OrderSide::Buy => CtpOrderSide::Buy, OrderSide::Sell => CtpOrderSide::Sell },
+            offset: intent.offset, quantity: intent.quantity, price: intent.limit_price.as_decimal(),
+        },
+        instrument: instrument.clone(),
+    })
+}
+
+pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId,
+    client: ClientId, account: AccountId) -> Result<()> {
+    let order = cache.order(&cmd.client_order_id).context("Missing Core cancellation order")?;
+    ensure!(cmd.trader_id == trader && cmd.client_id.is_none_or(|id| id == client)
+        && order.trader_id() == trader && order.account_id() == Some(account)
+        && cache.client_id(&cmd.client_order_id).is_none_or(|id| *id == client)
+        && order.strategy_id() == cmd.strategy_id && order.instrument_id() == cmd.instrument_id
+        && cmd.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id)),
+        "CTP cancellation identity mismatch");
+    Ok(())
+}
+
+fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
+
+pub(super) fn deny_submit(emitter: &ExecutionEventEmitter, context: &OrderContext, reason: &str) -> Result<()> {
+    let i = context.identity;
+    let at = now();
+    emitter.try_send_order_event(OrderEventAny::Denied(OrderDenied::new(
+        emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
+        reason.into(), UUID4::new(), at, at,
+    )))
+}
+
+pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, reason: &str) -> Result<()> {
+    let at = now();
+    let mut event = OrderCancelDenied::new(emitter.trader_id(), cmd.strategy_id, cmd.instrument_id,
+        cmd.client_order_id, reason.into(), UUID4::new(), at, at, cmd.venue_order_id, Some(emitter.account_id()));
+    event.causation_id = Some(cmd.command_id);
+    emitter.try_send_order_event(OrderEventAny::CancelDenied(event))
+}
+
+pub(super) struct Dispatch {
+    emitter: ExecutionEventEmitter,
+    profile: DispatchProfile,
+    ready: bool,
+    orders: HashMap<ClientOrderId, Tracked>,
+    // A trade may arrive before its order. Wait for the exact venue identity,
+    // not merely OrderRef (which has no session identity in a trade row).
+    held: HashMap<VenueOrderId, Vec<(UnixNanos, Arc<InvestorRow<TradeSnapshot>>)>>,
+}
+
+struct Tracked {
+    context: OrderContext,
+    offset: Offset,
+    native_quantity: i32,
+    instrument: InstrumentAny,
+    insert: CommandAttempt,
+    cancel: Option<(UUID4, CommandAttempt)>,
+    venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
+    trades: HashMap<TradeId, Arc<InvestorRow<TradeSnapshot>>>,
+    canceled: Option<(i32, UnixNanos)>,
+    cancel_emitted: bool,
+    rejected: bool,
+    cancel_rejected: bool,
+}
+
+impl Dispatch {
+    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile) -> Self {
+        Self { emitter, profile, ready: false, orders: HashMap::new(), held: HashMap::new() }
+    }
+
+    pub(super) fn ready(&self) -> bool { self.ready }
+    pub(super) fn mark_ready(&mut self) { self.ready = true; }
+
+    pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
+        let PreparedOrder { context, native, instrument } = prepared;
+        let i = context.identity;
+        if !self.ready || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
+            || self.orders.contains_key(&i.client_order_id) {
+            return deny_submit(&self.emitter, &context, "CTP native association unavailable or already registered");
+        }
+        let offset = native.offset;
+        let native_quantity = native.quantity;
+        let result = session.dispatch_insert(native, |insert| {
+            let at = now();
+            self.emitter.try_send_order_event(OrderEventAny::Submitted(OrderSubmitted::new(
+                self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
+                self.emitter.account_id(), UUID4::new(), at, at,
+            )))?;
+            self.orders.insert(i.client_order_id, Tracked {
+                context, offset, native_quantity, instrument, insert, cancel: None, venue: None,
+                trades: HashMap::new(), canceled: None, cancel_emitted: false, rejected: false,
+                cancel_rejected: false,
+            });
+            Ok(())
+        });
+        match result {
+            Ok(0) => Ok(()),
+            Ok(code) => {
+                let failure = CommandFailure::ambiguous(format!("CTP immediate insert result {code}"));
+                log::warn!("CTP order {} unresolved: {failure:?}", i.client_order_id);
+                Ok(())
+            }
+            Err(error) => {
+                // Only preparation or pre-send publication can fail here.
+                let CommandFailure::NotSent(reason) = CommandFailure::not_sent(error.to_string()) else { unreachable!() };
+                deny_submit(&self.emitter, &context, &reason)
+            }
+        }
+    }
+
+    pub(super) fn cancel(&mut self, session: &mut TraderSession, cmd: CancelOrder) -> Result<()> {
+        let result = (|| -> Result<i32> {
+            ensure!(self.ready, "CTP execution not ready");
+            let order = self.orders.get_mut(&cmd.client_order_id).context("Missing native order association")?;
+            ensure!(order.context.identity.strategy_id == cmd.strategy_id
+                && order.context.identity.instrument_id == cmd.instrument_id
+                && !order.rejected && order.canceled.is_none()
+                && order.published_qty() < i64::from(order.native_quantity)
+                && order.cancel.is_none(),
+                "CTP order cannot accept a cancellation");
+            let (venue, observation) = order.venue.as_ref().context("Missing native venue identity")?;
+            ensure!(cmd.venue_order_id.is_none_or(|id| id == *venue), "CTP cancellation venue mismatch");
+            session.dispatch_cancel(observation, cmd.instrument_id, |attempt| {
+                order.cancel = Some((cmd.command_id, attempt));
+            })
+        })();
+        match result {
+            Ok(0) => Ok(()),
+            Ok(code) => {
+                log::warn!("CTP cancel {} unresolved: {:?}", cmd.command_id,
+                    CommandFailure::ambiguous(format!("CTP immediate cancel result {code}")));
+                Ok(())
+            }
+            Err(error) => deny_cancel(&self.emitter, &cmd, &error.to_string()),
+        }
+    }
+
+    pub(super) fn observe(&mut self, event: TraderPrivateEvent) -> Result<()> {
+        ensure!(self.ready, "CTP private event before isolated startup");
+        match event {
+            TraderPrivateEvent::Command(at, reply) => {
+                let request = reply.payload_id().context("CTP command reply lacks identity")?;
+                for order in self.orders.values_mut() {
+                    if order.insert.id() == request {
+                        if let ReplyEvidence::ReportedError(code) = order.insert.verify(&reply)? {
+                            ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
+                            order.reject(&self.emitter, at, &format!("CTP insert error {code}"))?;
+                        }
+                        return Ok(());
+                    }
+                    if let Some((command_id, attempt)) = &order.cancel
+                        && attempt.id() == request
+                    {
+                        if let ReplyEvidence::ReportedError(code) = attempt.verify(&reply)?
+                            && order.canceled.is_none()
+                            && order.published_qty() < i64::from(order.native_quantity)
+                            && !order.cancel_rejected
+                        {
+                            let i = order.context.identity;
+                            let mut event = OrderCancelRejected::new(self.emitter.trader_id(), i.strategy_id,
+                                i.instrument_id, i.client_order_id, format!("CTP action error {code}").as_str().into(),
+                                UUID4::new(), at, now(), false, order.venue.as_ref().map(|(id, _)| *id), Some(self.emitter.account_id()));
+                            event.causation_id = Some(*command_id);
+                            self.emitter.try_send_order_event(OrderEventAny::CancelRejected(event))?;
+                            order.cancel_rejected = true;
+                        }
+                        return Ok(());
+                    }
+                }
+                anyhow::bail!("CTP command reply has no registered request");
+            }
+            TraderPrivateEvent::Order(at, observation) => {
+                let row = observation.order();
+                let id = self.orders.iter().find_map(|(id, order)| {
+                    (order.insert.local() == &row.local && order.insert.trading_day() == row.trading_day).then_some(*id)
+                }).context("CTP private order has no registered native identity")?;
+                let instrument = reconciliation::instrument_id(&row.instrument, &row.exchange)?;
+                let venue = if row.system_id.is_empty() { None } else { Some(order_id(instrument, &row.trading_day, &row.system_id)?) };
+                if let Some(venue) = venue {
+                    ensure!(!self.orders.iter().any(|(other, order)| *other != id
+                        && order.venue.as_ref().is_some_and(|(v, _)| *v == venue)),
+                        "CTP venue identity is already bound to another order");
+                }
+                let order = self.orders.get_mut(&id).expect("registered order");
+                let i = order.context.identity;
+                ensure!(instrument == i.instrument_id && row.is_speculative_limit_day
+                    && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
+                    && row.offset == Some(order.offset) && row.quantity == order.native_quantity
+                    && row.price == order.context.price.map(|p| p.as_decimal()),
+                    "CTP order facts conflict with associated Core context");
+                let Some(venue) = venue else {
+                    if row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8 && row.traded == 0 {
+                        ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
+                        order.reject(&self.emitter, at, "CTP native order rejected")?;
+                    }
+                    return Ok(());
+                };
+                ensure!(!order.rejected, "CTP order acceptance conflicts with rejection");
+                let report = order_report(row, self.emitter.account_id(), at, &order.instrument)?;
+                if let Some((bound, _)) = &order.venue {
+                    ensure!(*bound == venue, "CTP order venue identity changed");
+                } else {
+                    self.emitter.try_send_order_event(OrderEventAny::Accepted(OrderAccepted::new(
+                        self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
+                        venue, self.emitter.account_id(), UUID4::new(), report.ts_accepted, now(), false,
+                    )))?;
+                    order.venue = Some((venue, Arc::clone(&observation)));
+                }
+                if report.order_status == OrderStatus::Canceled {
+                    let fact = (row.traded, report.ts_last);
+                    ensure!(order.canceled.is_none_or(|prior| prior == fact), "Conflicting CTP cancel facts");
+                    order.canceled = Some(fact);
+                }
+                if let Some(held) = self.held.remove(&venue) {
+                    for (received, trade) in held {
+                        order.fill(&self.emitter, &self.profile, received, trade)?;
+                    }
+                }
+                order.publish_cancel(&self.emitter)?;
+            }
+            TraderPrivateEvent::Trade(at, observation) => {
+                let row = observation.trade();
+                let instrument = reconciliation::instrument_id(&row.instrument, &row.exchange)?;
+                let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
+                if let Some(order) = self.orders.values_mut().find(|order|
+                    order.venue.as_ref().is_some_and(|(id, _)| *id == venue)) {
+                    order.fill(&self.emitter, &self.profile, at, observation)?;
+                    order.publish_cancel(&self.emitter)?;
+                } else {
+                    ensure!(self.held.values().map(Vec::len).sum::<usize>() < MAX_HELD_TRADES,
+                        "CTP unassociated trade capacity exceeded");
+                    self.held.entry(venue).or_default().push((at, observation));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Tracked {
+    fn reject(&mut self, emitter: &ExecutionEventEmitter, at: UnixNanos, reason: &str) -> Result<()> {
+        if !self.rejected {
+            let CommandFailure::VenueRejected(reason) = CommandFailure::venue_rejected(reason) else { unreachable!() };
+            let i = self.context.identity;
+            emitter.try_send_order_event(OrderEventAny::Rejected(OrderRejected::new(
+                emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, emitter.account_id(),
+                reason.as_str().into(), UUID4::new(), at, now(), false, false,
+            )))?;
+            self.rejected = true;
+        }
+        Ok(())
+    }
+
+    fn published_qty(&self) -> i64 {
+        self.trades.values().map(|trade| i64::from(trade.trade().quantity)).sum()
+    }
+
+    fn publish_cancel(&mut self, emitter: &ExecutionEventEmitter) -> Result<()> {
+        if let Some((traded, at)) = self.canceled {
+            let published = self.published_qty();
+            ensure!(published <= i64::from(traded), "CTP cancellation regresses delivered trades");
+            if published == i64::from(traded) && !self.cancel_emitted {
+                let i = self.context.identity;
+                emitter.try_send_order_event(OrderEventAny::Canceled(OrderCanceled::new(
+                    emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, UUID4::new(),
+                    at, now(), false, self.venue.as_ref().map(|(id, _)| *id), Some(emitter.account_id()), None,
+                )))?;
+                self.cancel_emitted = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, emitter: &ExecutionEventEmitter, profile: &DispatchProfile,
+        received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
+        let row = trade.trade();
+        let i = self.context.identity;
+        let venue = self.venue.as_ref().context("Missing CTP venue association")?.0;
+        let instrument = reconciliation::instrument_id(&row.instrument, &row.exchange)?;
+        ensure!(instrument == i.instrument_id && row.speculative && row.offset == Some(self.offset)
+            && row.side.map(reconciliation::nautilus_side) == Some(i.order_side) && row.quantity > 0
+            && row.order_ref == self.insert.local().order_ref
+            && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
+            "CTP trade facts conflict with associated order");
+        ensure!(!row.trade_id.is_empty() && row.trade_id.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
+            "Invalid CTP TradeID");
+        let trade_id = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+        if let Some(prior) = self.trades.get(&trade_id) {
+            ensure!(prior.as_ref() == trade.as_ref(), "Conflicting CTP trade duplicate");
+            return Ok(());
+        }
+        let total = self.published_qty() + i64::from(row.quantity);
+        ensure!(self.trades.len() < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
+            && self.canceled.is_none_or(|(traded, _)| total <= i64::from(traded)),
+            "CTP trade capacity or quantity conflict");
+        let price = checked_price(row.price, &self.instrument)?;
+        let limit = self.context.price.context("Missing limit price")?;
+        match i.order_side {
+            OrderSide::Buy => ensure!(price <= limit, "CTP buy exceeds limit"),
+            OrderSide::Sell => ensure!(price >= limit, "CTP sell below limit"),
+        }
+        let at = event_time(&row.date, &row.time)?;
+        ensure!(at <= received, "CTP trade timestamp exceeds observation");
+        let fee = *profile.fees.get(&(venue, trade_id)).context("CTP trade commission is unknown")?;
+        ensure!(fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO,
+            "Invalid fixture commission fact");
+        emitter.try_send_order_event(OrderEventAny::Filled(OrderFilled::new(
+            emitter.trader_id(), i.strategy_id, instrument, i.client_order_id, venue, emitter.account_id(),
+            trade_id, i.order_side, i.order_type, Quantity::from(row.quantity as u64), price,
+            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, now(), false,
+            None, Some(fee), None,
+        )))?;
+        self.trades.insert(trade_id, trade);
+        Ok(())
+    }
+}

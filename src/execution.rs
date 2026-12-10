@@ -1,6 +1,7 @@
 //! Nautilus execution client and Trader session lifecycle.
 
 mod account;
+mod dispatch;
 // E3 preparation only: no native command is admitted until the remaining
 // account reflection and recovery contracts are implemented.
 #[allow(dead_code)]
@@ -63,6 +64,9 @@ pub(crate) struct CtpExecutionClient {
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
+    // Only the private offline test factory supplies a profile. Public configs
+    // and factories cannot enable trading before the R1–R5 gates are met.
+    dispatch_profile: Option<dispatch::DispatchProfile>,
 
 }
 
@@ -122,6 +126,7 @@ impl CtpExecutionClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
+            dispatch_profile: None,
         })
     }
 
@@ -243,7 +248,9 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn get_account(&self) -> Option<AccountAny> {
-        if !self.has_current_account_evidence() {
+        if !self.has_current_account_evidence()
+            && !(self.dispatch_profile.is_some() && self.is_connected())
+        {
             return None;
         }
         self.cache
@@ -328,6 +335,7 @@ impl ExecutionClient for CtpExecutionClient {
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
                 account_status: Arc::clone(&self.account_status),
+                dispatch: self.dispatch_profile.clone().map(|profile| dispatch::Dispatch::new(self.emitter.clone(), profile)),
             };
             let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
             *self
@@ -424,8 +432,18 @@ impl ExecutionClient for CtpExecutionClient {
         Ok(Some(report))
     }
 
-    fn submit_order(&self, _: SubmitOrder) -> Result<()> {
-        bail!("CTP execution is read-only")
+    fn submit_order(&self, command: SubmitOrder) -> Result<()> {
+        ensure!(self.dispatch_profile.is_some(), "CTP execution is read-only");
+        let generation = self.generation.load(Ordering::Acquire);
+        ensure!(generation == 1 && self.is_connected(), "CTP execution session unavailable");
+        let prepared = {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            dispatch::prepare_submit(&cache, &command, self.trader_id, self.client_id,
+                self.account_id(), &self.config.exchanges)?
+        };
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::Submit { generation, prepared })?;
+        Ok(())
     }
 
     fn submit_order_list(&self, _: SubmitOrderList) -> Result<()> {
@@ -436,8 +454,22 @@ impl ExecutionClient for CtpExecutionClient {
         bail!("CTP execution is read-only")
     }
 
-    fn cancel_order(&self, _: CancelOrder) -> Result<()> {
-        bail!("CTP execution is read-only")
+    fn cancel_order(&self, command: CancelOrder) -> Result<()> {
+        {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            dispatch::validate_cancel(&cache, &command, self.trader_id, self.client_id, self.account_id())?;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.dispatch_profile.is_none() || generation != 1 || !self.is_connected() {
+            return dispatch::deny_cancel(&self.emitter, &command, "CTP execution is read-only or unavailable");
+        }
+        let Some(sender) = &self.worker_requests else {
+            return dispatch::deny_cancel(&self.emitter, &command, "CTP Trader is not connected");
+        };
+        if let Err(error) = sender.try_send(WorkerRequest::Cancel { generation, command: command.clone() }) {
+            return dispatch::deny_cancel(&self.emitter, &command, &error.to_string());
+        }
+        Ok(())
     }
 
     fn cancel_all_orders(&self, _: CancelAllOrders) -> Result<()> {

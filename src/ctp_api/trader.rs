@@ -42,8 +42,7 @@ use crate::{
     config::{CtpFrontConfig, CtpTraderConfig},
 };
 
-#[cfg(all(test, unix))]
-pub(crate) use commands::ReplyEvidence;
+pub(crate) use commands::{CommandAttempt, NativeLimitOrder, ReplyEvidence};
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
@@ -271,6 +270,13 @@ impl InvestorRow<OrderSnapshot> {
             raw_system_id: Some(raw_system_id.into()), row,
         }
     }
+}
+
+/// Native private facts for the execution owner; no Core order state.
+pub(crate) enum TraderPrivateEvent {
+    Order(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
+    Trade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
+    Command(UnixNanos, Arc<commands::CommandObservation>),
 }
 
 enum Event {
@@ -1214,6 +1220,27 @@ impl TraderSession {
     pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {
         let health = self.health();
         self.events.retire_private_order(batch, &health)
+    }
+
+    /// Drain the single native queue. Validate account scope before handing
+    /// facts to the execution owner; a failure retires this generation.
+    pub(crate) fn take_private_events(&mut self) -> Result<Vec<TraderPrivateEvent>> {
+        let (login, binding) = self.query_identity()?;
+        let broker = login.broker_id.clone();
+        let investor = binding.investor_id.clone();
+        let account = binding.account_id.clone();
+        self.events.take_private().into_iter().map(|event| match event {
+            Event::PrivateOrder(at, row) => {
+                row.ensure_scope(&broker, &investor, &account)?;
+                Ok(TraderPrivateEvent::Order(at, row))
+            }
+            Event::PrivateTrade(at, row) => {
+                row.ensure_scope(&broker, &investor, &account)?;
+                Ok(TraderPrivateEvent::Trade(at, row))
+            }
+            Event::PrivateCommand(at, row) => Ok(TraderPrivateEvent::Command(at, row)),
+            _ => unreachable!("only private facts are retained"),
+        }).collect()
     }
 
     /// Return on newly retained private activity; transport failures are

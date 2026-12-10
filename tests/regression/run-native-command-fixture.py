@@ -41,6 +41,27 @@ def main():
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             assert f"native fixture command lifecycle: {scenario} PASS" in result.stdout, scenario
 
+        # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
+        for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
+                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error",
+                         "r1-fill", "r1-partial"):
+            env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
+            result = subprocess.run(
+                ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                 "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, check=False,
+            )
+            print(result.stdout, flush=True)
+            assert result.returncode == 0, (scenario, result.returncode)
+            assert "1 passed; 0 failed" in result.stdout, scenario
+            assert result.stdout.count("Fixture Trader received one order insert") == (2 if scenario == "r1-fill" else 1), scenario
+            actions = 1 if scenario in ("success", "cancel-error", "r1-partial",
+                                        "insert-unknown-accepted", "insert-accepted-no-response") else 0
+            assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
+            assert result.stdout.count("Fixture Trader released") == 1, scenario
+            assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
 
 
 if __name__ == "__main__":
