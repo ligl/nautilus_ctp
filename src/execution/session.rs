@@ -23,14 +23,6 @@ pub(super) struct CoverageRequest {
     pub response: oneshot::Sender<Result<ExecutionCoverage>>,
 }
 
-#[cfg(unix)]
-pub(super) struct SubmitRequest {
-    pub generation: u64,
-    pub intent: super::intent::SubmitIntent,
-    pub order: nautilus_model::orders::OrderAny,
-    pub instrument: nautilus_model::instruments::InstrumentAny,
-}
-
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     QueryOrders {
@@ -43,13 +35,6 @@ pub(super) enum WorkerRequest {
         generation: u64,
         command_id: nautilus_core::UUID4,
     },
-    #[cfg(unix)]
-    Submit(Box<SubmitRequest>),
-    #[cfg(unix)]
-    Cancel {
-        generation: u64,
-        command: super::CancelOrder,
-    },
 }
 
 pub(super) struct TraderWorker {
@@ -58,8 +43,6 @@ pub(super) struct TraderWorker {
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
     pub account_status: Arc<Mutex<Option<FrontStatus>>>,
-    #[cfg(unix)]
-    pub live_orders: Option<Arc<Mutex<super::live_orders::LiveOrders>>>,
 }
 
 pub(super) async fn open_account(
@@ -97,10 +80,6 @@ pub(super) async fn open_account(
 
 impl TraderWorker {
     fn can_query(&self, session: &TraderSession) -> bool {
-        #[cfg(unix)]
-        if self.live_orders.is_some() {
-            return session.health().is_transport_valid();
-        }
         session.health().is_current()
     }
 
@@ -131,8 +110,6 @@ impl TraderWorker {
             let Err(error) = result else {
                 return session.close().await;
             };
-            #[cfg(unix)]
-            { self.live_orders = None; }
             log::warn!("CTP Trader session lost: {error:#}");
             session.close().await?;
             loop {
@@ -198,38 +175,6 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
-                        #[cfg(unix)]
-                        WorkerRequest::Submit(request) => {
-                            let SubmitRequest { generation, intent, order, instrument } = *request;
-                            if queryable && generation == epoch
-                                && self.generation.load(Ordering::Acquire) == epoch
-                                && let Some(orders) = self.live_orders.as_ref()
-                            {
-                                orders.lock().map_err(|_| anyhow!("CTP command owner unavailable"))?
-                                    .submit(session, intent, order, instrument);
-                            } else {
-                                self.emitter.emit_order_denied(&order, "CTP fixture session is unavailable");
-                            }
-                            self.mark_account(false);
-                            continue;
-                        },
-                        #[cfg(unix)]
-                        WorkerRequest::Cancel { generation, command } => {
-                            if queryable && generation == epoch
-                                && self.generation.load(Ordering::Acquire) == epoch
-                                && let Some(orders) = self.live_orders.as_ref()
-                            {
-                                orders.lock().map_err(|_| anyhow!("CTP command owner unavailable"))?
-                                    .cancel(session, command);
-                            } else {
-                                self.emitter.emit_order_cancel_denied_event(
-                                    command.strategy_id, command.instrument_id, command.client_order_id,
-                                    command.venue_order_id, "CTP fixture session is unavailable",
-                                    super::get_atomic_clock_realtime().get_time_ns(), Some(command.command_id),
-                                );
-                            }
-                            continue;
-                        },
                         WorkerRequest::QueryOrders { generation, instrument, trading_day, response } => {
                             let result = if queryable && generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
@@ -285,19 +230,6 @@ impl TraderWorker {
                         continue;
                     }
                     let result = session.execution_coverage(self.config.connect_timeout).await;
-                    #[cfg(unix)]
-                    let result = if let Some(orders) = self.live_orders.as_ref() {
-                        let orders = orders.clone();
-                        result.and_then(|coverage| {
-                            session.seed_order_refs(&coverage)?;
-                            session.set_private_consumer(move |event| {
-                                orders.lock().map_err(|_| anyhow!("CTP command owner unavailable"))?.observe(event)
-                            })?;
-                            Ok(coverage)
-                        })
-                    } else {
-                        result
-                    };
                     // Pacing and response collection use the same private
                     // observation consumer as the idle worker.
                     if !session.health().is_current() {

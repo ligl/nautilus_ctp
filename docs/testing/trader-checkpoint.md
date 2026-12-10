@@ -103,3 +103,8 @@ The previous full regression and research tree is preserved at [archive baseline
 ## Nautilus-first Execution refactor P1a (2026-12-10)
 
 Owner approved the revised architecture: no adapter-owned identity persistence in the runtime. Removed IntentStore configuration, initialization, owner acquisition and runtime recovery gate; renamed the former implementation to a Unix test-only legacy_identity_fixture to retain the existing offline native command fixture and its assertions until standard integration replacements exist. No production submit/cancel enabled; restricted startup reports and reconnect behavior remain. Existing on-disk records are not deleted or migrated. Deployments with old records must review unresolved identities before upgrading. P0 native cross-process identity validation is still pending; this slice does not claim it is resolved. No fee, dependency, Data, Calendar or Provider changes. Local dual-ABI compilation and fixture execution pending; P1 is not complete until the legacy fixture is replaced and removed.
+
+
+## Merge repair (2026-12-10)
+
+The merge of the parallel R1 fixture branch with P1a retained a TraderWorker field and command branches referencing a removed production identity store. Remove the disconnected LiveOrders implementation and its unregistered integration fixture from the active tree (historical source remains in the merge parent), retaining native protocol/queries and the existing offline legacy identity regression. Keep production read-only and current-evidence query gates unchanged. Standard live execution fixture is deferred, not passed; no SDK commands executed here. Local ctp/openctp/no-SDK builds required.
