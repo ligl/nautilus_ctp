@@ -230,122 +230,6 @@ fn build_mass_status_inner(
     Ok(mass)
 }
 
-pub(super) struct RecoveryBaseline {
-    report: ExecutionMassStatus,
-    instruments: Vec<InstrumentAny>,
-}
-
-impl RecoveryBaseline {
-    pub fn new(report: &ExecutionMassStatus, cache: &Cache) -> Result<Self> {
-        let ids: HashSet<_> = report
-            .order_reports()
-            .values()
-            .map(|row| row.instrument_id)
-            .collect();
-        let instruments = ids
-            .into_iter()
-            .map(|id| contract(cache, id).cloned())
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            report: report.clone(),
-            instruments,
-        })
-    }
-
-    pub fn verify(
-        &self,
-        coverage: ExecutionCoverage,
-        settled_fees: &[CtpSettledTradeFee],
-        settled_history: Option<&CtpSettledExecutionHistory>,
-    ) -> Result<ExecutionMassStatus> {
-        let mut cache = Cache::default();
-        for instrument in &self.instruments {
-            cache.add_instrument(instrument.clone())?;
-        }
-        let old = &self.report;
-        let fresh = build_mass_status(
-            coverage,
-            &cache,
-            old.client_id,
-            old.account_id,
-            old.venue,
-            settled_fees,
-            settled_history,
-        )?;
-        ensure!(
-            reports_match(old, &fresh),
-            "CTP execution changed during disconnection and requires full reconciliation"
-        );
-        Ok(fresh)
-    }
-}
-
-fn reports_match(old: &ExecutionMassStatus, new: &ExecutionMassStatus) -> bool {
-    let mut old_orders = old.order_reports();
-    let mut new_orders = new.order_reports();
-    if old_orders.len() != new_orders.len() {
-        return false;
-    }
-    for (id, left) in &mut old_orders {
-        let Some(right) = new_orders.get_mut(id) else {
-            return false;
-        };
-        left.report_id = right.report_id;
-        left.ts_init = right.ts_init;
-        if left != right {
-            return false;
-        }
-    }
-
-    let mut old_fills = old.fill_reports();
-    let mut new_fills = new.fill_reports();
-    if old_fills.len() != new_fills.len() {
-        return false;
-    }
-    for (id, left) in &mut old_fills {
-        let Some(right) = new_fills.get_mut(id) else {
-            return false;
-        };
-        if left.len() != right.len() {
-            return false;
-        }
-        left.sort_by_key(|fill| fill.trade_id);
-        right.sort_by_key(|fill| fill.trade_id);
-        for (left, right) in left.iter_mut().zip(right) {
-            left.report_id = right.report_id;
-            left.ts_init = right.ts_init;
-            if left != right {
-                return false;
-            }
-        }
-    }
-
-    let mut old_positions = old.position_reports();
-    let mut new_positions = new.position_reports();
-    if old_positions.len() != new_positions.len() {
-        return false;
-    }
-    for (id, left) in &mut old_positions {
-        let Some(right) = new_positions.get_mut(id) else {
-            return false;
-        };
-        if left.len() != right.len() {
-            return false;
-        }
-        left.sort_by_key(|position| position.venue_position_id);
-        right.sort_by_key(|position| position.venue_position_id);
-        for (left, right) in left.iter_mut().zip(right) {
-            left.report_id = right.report_id;
-            left.ts_init = right.ts_init;
-            left.ts_last = right.ts_last;
-            if left != right {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// Unassigned active orders cannot be silently excluded by an account index.
 /// A known different client can own an unassigned order; otherwise a domestic
 /// futures order without an account is ambiguous. A known CTP client with a
@@ -370,17 +254,6 @@ fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -
             "Cached domestic futures order has ambiguous account ownership"
         );
     }
-    Ok(())
-}
-
-pub(super) fn ensure_cache_flat(cache: &Cache, account: AccountId, client: ClientId) -> Result<()> {
-    ensure_order_ownership(cache, account, client)?;
-    ensure!(
-        cache.orders_open_refs(None, None, None, Some(&account), None).is_empty()
-            && cache.orders_inflight_refs(None, None, None, Some(&account), None).is_empty()
-            && cache.positions_open_refs(None, None, None, Some(&account), None).is_empty(),
-        "CTP recovery cannot restore cached open execution state without matching persisted history"
-    );
     Ok(())
 }
 
@@ -480,6 +353,7 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
     Ok(day)
 }
 
+#[cfg(test)]
 pub(super) fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
     coverage.ensure_admission()?;
     ensure!(coverage.position_details.iter().all(|row| row.remaining == 0 && row.closed >= 0), "CTP empty recovery contains active or invalid position details");
@@ -1189,12 +1063,6 @@ mod tests {
         assert_eq!(report.order_reports().len(), 2);
         assert_eq!(report.fill_reports().values().flatten().count(), 2);
         assert!(report.position_reports().is_empty());
-        assert!(
-            RecoveryBaseline::new(&report, &cache)
-                .unwrap()
-                .verify(current(), &fees, Some(&archive))
-                .is_ok()
-        );
         let empty_day = || ExecutionCoverage::for_test(
             "20261202".into(),
             Vec::new(),
@@ -1286,13 +1154,11 @@ mod tests {
         let mut cache = Cache::default();
         cache.add_order(make_order("OTHER", other), None, Some(ClientId::from("OTHER")), false).unwrap();
         cache.build_index();
-        assert!(ensure_cache_flat(&cache, account, client).is_ok());
         let empty = ExecutionMassStatus::new(client, account, Venue::from("CTP"), 0.into(), None);
         assert!(ensure_cache_covered(&cache, &empty).is_ok());
         cache.add_order(make_order("OWN", account), None, Some(client), false).unwrap();
         cache.build_index();
         assert_eq!(cache.orders_open_refs(None, None, None, Some(&account), None).len(), 1);
-        assert!(ensure_cache_flat(&cache, account, client).is_err());
         assert!(ensure_cache_covered(&cache, &empty).is_err());
     }
 

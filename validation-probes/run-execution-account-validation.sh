@@ -73,14 +73,19 @@ for family in ctp openctp; do
     run "$family-unit" cargo test --locked --no-default-features --features "$family"
     run "$family-native-commands" python3 validation-probes/run-native-command-fixture.py --headers "$headers" --family "$family"
     if run "$family-build" cargo build --locked --example node_data_tester --no-default-features --features "$family"; then
-        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-trade trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-rates trader-rates-wrong-scope; do
+        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-rates trader-rates-wrong-scope; do
             run "$family-$case" python3 validation-probes/tts-front-faults.py "$case" "$out/$family-$case.native.log" --headers "$headers"
         done
     else
-        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-trade trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-rates trader-rates-wrong-scope; do
+        for case in trader-empty trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-rates trader-rates-wrong-scope; do
             printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
         done
     fi
+    # Historical legacy recovery cases are not executed after baseline removal.
+    # A transport reconnect is not a successful execution recovery.
+    for case in trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do
+        printf '%s-%s\tDEFERRED_STANDARD_RECONCILIATION\t-\n' "$family" "$case" >> "$out/status.tsv"
+    done
 done
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     printf 'source-integrity\tCHANGED_DURING_RUN\t-\n' >> "$out/status.tsv"

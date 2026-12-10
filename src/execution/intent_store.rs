@@ -3835,7 +3835,6 @@ mod tests {
                 .with_account_for_test("0000", "investor", "funds"))).is_ok());
         });
         let report = report.unwrap().unwrap();
-        assert!(client.recovery_baseline.lock().unwrap().is_none());
         assert!(client.verify_current_recovery().is_err());
         assert!(client.submit_order(command()).is_err());
 
@@ -3878,7 +3877,6 @@ mod tests {
             assert!(manager.reconcile_execution_mass_status(&report, &engine).events.is_empty());
         }).unwrap();
         client.verify_current_recovery().unwrap();
-        assert!(client.recovery_baseline.lock().unwrap().is_none());
 
         if new_intent {
             // The persisted preparation precedes any native call. No Core
@@ -4106,7 +4104,6 @@ mod tests {
                 assert!(client.is_connected());
                 assert_eq!(client.verify_current_recovery().is_ok(), reconciliation);
                 assert!(client.submit_order(command()).is_err());
-                assert!(client.recovery_baseline.lock().unwrap().is_none());
                 assert!(IntentStore::open(&directory, scope()).is_err());
                 let cache = cache.borrow();
                 let order = cache.order(&intent().client_order_id).unwrap();

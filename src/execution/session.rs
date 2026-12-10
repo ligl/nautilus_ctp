@@ -2,24 +2,19 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use nautilus_common::{live::dst::time, messages::execution::ExecutionReport};
-use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_common::live::dst::time;
 use nautilus_live::execution::emitter::ExecutionEventEmitter;
-use nautilus_model::{identifiers::ClientId, reports::ExecutionMassStatus};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{
-    account::{self, AccountProjection},
-    reconciliation::{RecoveryBaseline, ensure_order_only},
-};
+use super::account::{self, AccountProjection};
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, TraderHealth, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -75,15 +70,9 @@ pub(super) enum WorkerRequest {
 pub(super) struct TraderWorker {
     pub config: CtpExecutionClientConfig,
     pub native_slot: NativeFrontSlot,
-    pub client_id: ClientId,
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
-    pub health: Arc<Mutex<Option<TraderHealth>>>,
     pub account_status: Arc<Mutex<Option<FrontStatus>>>,
-    pub empty_recovery_allowed: Arc<AtomicBool>,
-    pub recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
-    // Fixed for this read-only worker lifetime. No native sends can add identities.
-    pub identity_recovery: bool,
 }
 
 pub(super) async fn open_account(
@@ -117,13 +106,6 @@ pub(super) async fn open_account(
             Err(error)
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReopenState {
-    Blocked,
-    Queryable,
-    LegacyReconciled,
 }
 
 impl TraderWorker {
@@ -168,29 +150,18 @@ impl TraderWorker {
                     result = self.reopen() => result,
                 };
                 match attempt {
-                    Ok((new_session, state)) => {
+                    Ok(new_session) => {
                         session = new_session;
-                        queryable = state != ReopenState::Blocked;
-                        transport.update(true);
+                        // Transport recovery is not execution reconciliation.
+                        // Until the standard Core recovery path is implemented,
+                        // keep this generation unavailable for all host commands.
+                        queryable = false;
                         epoch = epoch
                             .checked_add(1)
                             .context("CTP Trader session generations exhausted")?;
-                        if queryable {
-                            *self
-                                .health
-                                .lock()
-                                .map_err(|_| anyhow!("CTP Trader health unavailable"))? =
-                                Some(session.health());
-                            self.generation.store(epoch, Ordering::Release);
-                            self.mark_account(state == ReopenState::LegacyReconciled && session.health().is_current());
-                            status.update(true);
-                            backoff.reset();
-                            if state == ReopenState::LegacyReconciled {
-                                log::info!("CTP Trader account reconciled after reconnect");
-                            } else {
-                                log::info!("CTP Trader reconnected for queries; identity reconciliation required");
-                            }
-                        }
+                        transport.update(true);
+                        backoff.reset();
+                        log::warn!("CTP Trader transport reconnected; execution unavailable pending standard reconciliation");
                         break;
                     }
                     Err(error) => {
@@ -397,87 +368,11 @@ impl TraderWorker {
         }
     }
 
-    async fn reopen(&self) -> Result<(TraderSession, ReopenState)> {
-        let (mut session, account) = open_account(&self.config, &self.native_slot).await?;
-        let result: Result<ReopenState> = async {
-            if self.identity_recovery {
-                ensure!(session.health().is_current(), "CTP Trader account changed during recovery bootstrap");
-                // Refresh account facts only. The worker lacks the Core
-                // order cache and identity owner needed to project a report.
-                self.emitter.try_emit_account_state(
-                    vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
-                )?;
-                return Ok(ReopenState::Queryable);
-            }
-            let coverage = session
-                .execution_coverage(self.config.connect_timeout)
-                .await?;
-            let now = get_atomic_clock_realtime().get_time_ns();
-            let recovery = {
-                let baseline = self
-                    .recovery_baseline
-                    .lock()
-                    .map_err(|_| anyhow!("CTP recovery baseline unavailable"))?;
-                if let Some(baseline) = baseline.as_ref() {
-                    baseline.verify(
-                        coverage,
-                        &self.config.settled_trade_fees,
-                        self.config.settled_execution_history.as_ref(),
-                    )
-                } else {
-                    ensure_empty_recovery(
-                        &coverage,
-                        self.empty_recovery_allowed.load(Ordering::Acquire),
-                    )
-                    .map(|()| {
-                        ExecutionMassStatus::new(
-                            self.client_id,
-                            self.config.account_id,
-                            self.config.account_id.get_issuer(),
-                            now,
-                            None,
-                        )
-                    })
-                }
-            };
-            let report = match recovery {
-                Ok(report) => report,
-                Err(error) => {
-                    log::warn!("CTP Trader reconnected but account remains unavailable: {error:#}");
-                    return Ok(ReopenState::Blocked);
-                }
-            };
-            ensure!(
-                session.health().is_current(),
-                "CTP Trader account changed during recovery"
-            );
-            self.emitter
-                .try_emit_account_state(
-                    vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
-                )?;
-            self.emitter
-                .try_send_execution_report(ExecutionReport::MassStatus(Box::new(report)))?;
-            Ok(ReopenState::LegacyReconciled)
-        }
-        .await;
-        match result {
-            Ok(state) => Ok((session, state)),
-            Err(error) => {
-                session
-                    .close()
-                    .await
-                    .with_context(|| format!("CTP Trader recovery failed: {error:#}"))?;
-                Err(error)
-            }
-        }
+    async fn reopen(&self) -> Result<TraderSession> {
+        // Keep native authentication, account binding, scope checks and
+        // release guarantees. Do not publish account facts or reports from a
+        // newly connected transport before standard execution recovery.
+        let (session, _) = open_account(&self.config, &self.native_slot).await?;
+        Ok(session)
     }
-}
-
-fn ensure_empty_recovery(coverage: &ExecutionCoverage, allowed: bool) -> Result<()> {
-    ensure_order_only(coverage)?;
-    ensure!(
-        allowed && coverage.orders.is_empty(),
-        "CTP Trader recovery requires an empty local and venue order state"
-    );
-    Ok(())
 }

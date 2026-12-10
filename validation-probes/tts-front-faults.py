@@ -18,10 +18,6 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 
-RECOVERY_FAULTS = {
-    "new-order": "CTP execution changed during disconnection",
-    "private-trade": "CTP private execution state changed before reconciliation",
-}
 STARTUP_FAILURES = {
     "trader-rates-wrong-scope": "CTP rate investor mismatch",
     "trader-fills-missing-fee": "Missing settled per-trade CTP commission",
@@ -33,8 +29,7 @@ STARTUP_FAILURES = {
 }
 TRADER_FIXTURES = (
     "trader-empty", "trader-fills", "trader-rates", "trader-fills-overnight", "trader-fills-multi",
-    "trader-fills-stop-during-recovery", "trader-fills-private-live", "trader-fills-command-replies", *STARTUP_FAILURES,
-    *(f"trader-fills-{fault}" for fault in RECOVERY_FAULTS),
+    "trader-fills-private-live", "trader-fills-command-replies", *STARTUP_FAILURES,
 )
 MULTI_FILLS = (
     ("rb2701.SHFE", "40", "70", "3098", "3.01"),
@@ -1279,7 +1274,6 @@ async def run_trader_fixture(args):
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:
         directory = Path(name)
         trigger = directory / "disconnect"
-        recovery_fault_file = directory / "recovery-fault"
         private_trigger = directory / "private"
         instrument = "hc2701.SHFE" if with_trade else "rb2701.SHFE"
         library = str(compile_trader_fixture(args.headers, directory))
@@ -1317,9 +1311,6 @@ async def run_trader_fixture(args):
             env["CTP_FIXTURE_WRONG_RATE_SCOPE"] = "1"
         if fault == "detail-mismatch":
             env["CTP_FIXTURE_WRONG_POSITION_DETAIL"] = "1"
-        if fault in RECOVERY_FAULTS or fault == "stop-during-recovery":
-            env.update(CTP_FIXTURE_RECOVERY_FAULT=fault,
-                       CTP_FIXTURE_RECOVERY_FAULT_FILE=str(recovery_fault_file))
         if overnight or fault == "stale-day":
             env["CTP_FIXTURE_LOGIN_DAY"] = "20261202"
         if multi:
@@ -1358,8 +1349,6 @@ async def run_trader_fixture(args):
         quotes = set()
         trigger_index = None
         recovery_started = False
-        reconciled = False
-        applied = False
         blocked = False
         stop_sent = False
         recovery_quotes = set()
@@ -1376,8 +1365,6 @@ async def run_trader_fixture(args):
                         if " bid=" in line:
                             quotes.add(line.partition(" bid=")[0])
                         if trigger_index is None and required_quotes <= quotes:
-                            if fault in RECOVERY_FAULTS or fault == "stop-during-recovery":
-                                recovery_fault_file.touch()
                             if private_live:
                                 private_trigger.touch()
                             else:
@@ -1397,18 +1384,11 @@ async def run_trader_fixture(args):
                             if "CTP Trader session lost" in line:
                                 recovery_started = True
                             if recovery_started:
-                                if "CTP Trader account reconciled after reconnect" in line:
-                                    reconciled = True
-                                if "Mass status reconciliation complete" in line:
-                                    applied = True
-                                if fault in RECOVERY_FAULTS and "account remains unavailable" in line and RECOVERY_FAULTS[fault] in line:
+                                if "CTP Trader transport reconnected; execution unavailable pending standard reconciliation" in line:
                                     blocked = True
-                                ready = (reconciled and applied) or blocked
-                                if ready and " bid=" in line:
+                                if blocked and " bid=" in line:
                                     recovery_quotes.add(line.partition(" bid=")[0])
-                                cancel_pending = (fault == "stop-during-recovery"
-                                                  and "Fixture Trader recovery detail query pending" in line)
-                                if cancel_pending or (ready and required_quotes <= recovery_quotes):
+                                if blocked and required_quotes <= recovery_quotes:
                                     child.send_signal(signal.SIGUSR1)
                                     stop_sent = True
                 actual = await child.wait()
@@ -1503,64 +1483,37 @@ async def run_trader_fixture(args):
     assert trigger_index is not None
     disconnected = next(i for i, line in enumerate(lines[trigger_index:], trigger_index) if
                         "CTP socket ctp-trader Disconnected" in line)
-    reconnect_message = "CTP Trader account reconciled after reconnect"
-    mass_status = "Mass status reconciliation complete"
-    marker = (
-        f"CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18, "
-        f"order={instrument}:20261201:42, trade={instrument}:20261201:73, fill_price=3179"
-    )
-    if fault == "stop-during-recovery":
-        pending = next(i for i, line in enumerate(lines) if i > auth and
-                       "Fixture Trader recovery detail query pending" in line)
-        stopped = next(i for i, line in enumerate(lines) if i > pending and
-                       "CTP probe stop signal received" in line)
-        assert auth < pending < stopped < releases[-1] < shutdown
-        assert any(marker in line for line in lines[:lost])
-        assert not any(reconnect_message in line or mass_status in line or
-                       "Updated AccountState" in line or "CTP socket ctp-trader Connected" in line
-                       for line in lines[auth:])
-        print(f"{args.fault}: cancelled in-flight recovery and confirmed native cleanup")
-        return
-    if fault in RECOVERY_FAULTS:
-        blocked = next((i for i, line in enumerate(lines) if i > auth and
-                        "account remains unavailable" in line and
-                        RECOVERY_FAULTS[fault] in line), None)
-        assert blocked is not None, f"Trader did not report rejection for {fault}"
-        assert not any(reconnect_message in line for line in lines[disconnected + 1:])
-        assert not any("CTP socket ctp-trader Connected" in line for line in lines[disconnected + 1:])
-        assert not any("Updated AccountState" in line for line in lines[auth:])
-        assert not any(mass_status in line for line in lines[auth:])
-        assert any(marker in line for line in lines[:lost])
-        assert any(marker in line for line in lines[blocked + 1:])
-        print(f"{args.fault}: blocked execution recovery and kept the original cache and quotes")
-        return
-    recovered = next(i for i, line in enumerate(lines) if i > auth and reconnect_message in line)
+    blocked_at = next(i for i, line in enumerate(lines) if i > auth and
+                      "CTP Trader transport reconnected; execution unavailable pending standard reconciliation" in line)
+    stopped = next(i for i, line in enumerate(lines) if i > blocked_at and
+                   "CTP probe stop signal received" in line)
+    assert disconnected < auth < blocked_at < stopped < releases[-1] < shutdown
+    assert any("CTP socket ctp-trader-front Connected" in line for line in lines[auth:stopped])
+    assert not any("CTP socket ctp-trader Connected" in line or
+                   "CTP socket ctp-trader-account Connected" in line or
+                   "CTP Trader account reconciled after reconnect" in line or
+                   "Mass status reconciliation complete" in line or
+                   "Updated AccountState" in line for line in lines[auth:stopped])
     detail_marker = "Fixture Trader position detail query completed"
     assert sum(detail_marker in line for line in lines[:lost]) == 1
-    assert sum(detail_marker in line for line in lines[auth:recovered]) == 1
+    assert not any(detail_marker in line for line in lines[auth:stopped])
     if with_rates:
         for kind in ("broker params", "margin", "commission"):
             marker = f"Fixture Trader rate query {kind} completed"
             assert sum(marker in line for line in lines[:lost]) == 1, kind
-            assert sum(marker in line for line in lines[auth:recovered]) == 1, kind
-    assert any("CTP socket ctp-trader Connected" in line for line in lines[disconnected + 1:])
-    assert any("Updated AccountState" in line for line in lines[auth:])
+            assert sum(marker in line for line in lines[auth:blocked_at]) == 1, kind
     if multi:
-        applied = next(i for i, line in enumerate(lines) if i > auth and
-                       f"{mass_status}: 4 orders, 4 fills, 3 positions" in line)
         verify_multi_recovery(lines[:lost])
-        verify_multi_recovery(lines[max(recovered, applied):])
-        print(f"{args.fault}: restored and replayed four original fills on three SHFE contracts")
-        return
-    if with_trade:
-        applied = next(i for i, line in enumerate(lines) if i > auth and
-                       f"{mass_status}: 1 orders, 1 fills, 1 positions" in line)
+        verify_multi_recovery(lines[blocked_at:stopped])
+    elif with_trade:
+        marker = (
+            f"CTP restored 1 lot(s), 1 trade, 1 external order, commission=3.18, "
+            f"order={instrument}:20261201:42, trade={instrument}:20261201:73, fill_price=3179"
+        )
         assert any(marker in line for line in lines[:lost])
-        assert any(marker in line for line in lines[max(recovered, applied):])
-        assert not any("Recovered positions or trades differ" in line for line in lines)
-        print(f"{args.fault}: restored and replayed one external order, fill and short position")
-        return
-    print("trader-empty: reauthenticated, reconciled, released all three Trader handles")
+        assert any(marker in line for line in lines[blocked_at:stopped])
+    assert not any("Recovered positions or trades differ" in line for line in lines)
+    print(f"{args.fault}: startup verified, reconnect stayed execution-unavailable, native handles released")
 
 
 def run_shutdown_loop(args):

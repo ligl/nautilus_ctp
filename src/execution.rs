@@ -19,7 +19,7 @@ mod virtual_positions;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -55,7 +55,6 @@ use crate::{
 
 #[cfg(unix)]
 use intent_store::{AccountScope, IntentStore};
-use reconciliation::RecoveryBaseline;
 
 #[cfg(unix)]
 fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_id: ClientId) -> Result<AccountScope> {
@@ -163,8 +162,6 @@ pub(crate) struct CtpExecutionClient {
     generation: Arc<AtomicU64>,
     health: Arc<Mutex<Option<TraderHealth>>>,
     account_status: Arc<Mutex<Option<FrontStatus>>>,
-    empty_recovery_allowed: Arc<AtomicBool>,
-    recovery_baseline: Arc<Mutex<Option<RecoveryBaseline>>>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
@@ -242,8 +239,6 @@ impl CtpExecutionClient {
             generation: Arc::new(AtomicU64::new(0)),
             health: Arc::new(Mutex::new(None)),
             account_status: Arc::new(Mutex::new(None)),
-            empty_recovery_allowed: Arc::new(AtomicBool::new(false)),
-            recovery_baseline: Arc::new(Mutex::new(None)),
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
@@ -972,34 +967,12 @@ impl ExecutionClient for CtpExecutionClient {
                 vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
             )?;
 
-            let may_recover_empty = self
-                .cache
-                .try_borrow()
-                .is_ok_and(|cache| reconciliation::ensure_cache_flat(&cache, self.account_id(), self.client_id).is_ok());
-            // A retained identity is not evidence of an empty account even
-            // if Core is currently flat. Do not use the legacy auto-reopen path.
-            #[cfg(unix)]
-            let may_recover_empty = may_recover_empty && !self.needs_identity_recovery();
-            self.empty_recovery_allowed
-                .store(may_recover_empty, Ordering::Release);
-            *self
-                .recovery_baseline
-                .lock()
-                .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = None;
             let worker = TraderWorker {
                 config: config.clone(),
                 native_slot: self.native_slot.clone(),
-                client_id: self.client_id,
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
-                health: Arc::clone(&self.health),
                 account_status: Arc::clone(&self.account_status),
-                empty_recovery_allowed: Arc::clone(&self.empty_recovery_allowed),
-                recovery_baseline: Arc::clone(&self.recovery_baseline),
-                #[cfg(unix)]
-                identity_recovery: self.needs_identity_recovery(),
-                #[cfg(not(unix))]
-                identity_recovery: false,
             };
             let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
             *self
@@ -1095,7 +1068,7 @@ impl ExecutionClient for CtpExecutionClient {
             let report = proof.report()?.clone();
             *self.pending_recovery.try_borrow_mut().context("CTP recovery proof is busy")? =
                 Some((generation, proof));
-            // Do not publish a legacy RecoveryBaseline or mark account
+            // Do not mark account
             // reconciled just because a report was generated. The worker
             // cannot observe Core apply. All command methods remain read-only.
             return Ok(Some(report));
@@ -1114,11 +1087,6 @@ impl ExecutionClient for CtpExecutionClient {
             self.generation.load(Ordering::Acquire) == generation && self.has_current_account_evidence(),
             "CTP Trader session or evidence changed before reconciliation"
         );
-        let baseline = RecoveryBaseline::new(&report, &cache)?;
-        *self
-            .recovery_baseline
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CTP recovery baseline unavailable"))? = Some(baseline);
         if let Ok(mut status) = self.account_status.lock()
             && self.has_current_account_evidence()
             && let Some(status) = status.as_mut()
