@@ -261,7 +261,7 @@ impl TraderWorker {
                                 // have their own scope and timestamps, and are not
                                 // copied into this publication as fresh rate evidence.
                                 self.emitter.try_emit_account_state(
-                                    vec![account.balance], Vec::new(), true,
+                                    vec![account.balance], vec![account.margin], true,
                                     account.received_at, Some(account.info),
                                 )
                             }.await;

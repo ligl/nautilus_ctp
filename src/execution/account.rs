@@ -1,9 +1,9 @@
 //! CTP account observation -> Core reported balance. The raw observation is
-//! preserved separately from the deliberately limited cash projection.
+//! preserved separately from the reported funding projection.
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::{Params, UnixNanos};
-use nautilus_model::types::{AccountBalance, Currency, Money};
+use nautilus_model::types::{AccountBalance, Currency, MarginBalance, Money};
 use rust_decimal::Decimal;
 use serde_json::json;
 
@@ -14,6 +14,7 @@ use crate::ctp_api::{AccountSnapshot, RateFacts};
 /// the local receipt of its row, not the end of all execution queries.
 pub(super) struct AccountProjection {
     pub balance: AccountBalance,
+    pub margin: MarginBalance,
     pub info: Params,
     pub received_at: UnixNanos,
     pub rate_facts: Option<RateFacts>,
@@ -32,7 +33,7 @@ impl AccountProjection {
 }
 
 pub(super) fn project(snapshot: AccountSnapshot) -> Result<AccountProjection> {
-    let balance = parse_balance(&snapshot)?;
+    let (balance, margin) = parse_balance(&snapshot)?;
     fn amount(value: Option<Decimal>) -> Option<String> {
         value.map(|value| value.to_string())
     }
@@ -41,13 +42,13 @@ pub(super) fn project(snapshot: AccountSnapshot) -> Result<AccountProjection> {
     // Raw account IDs/credentials are intentionally not included.
     // Adapter-owned keys follow AccountSnapshot (snake_case), not SDK spelling.
     let info = Params::new([("ctp_account".to_owned(), json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "trading_day": snapshot.trading_day,
         "received_at_ns": snapshot.received_at.as_u64(),
         "currency_id": snapshot.currency_id,
-        "balance_projection": "balance_minus_position_profit",
-        "valuation_basis_verified": false,
-        "margin_projection": "unmapped",
+        "balance_projection": "available_plus_actual_locks",
+        "portfolio_equity_matches_broker": false,
+        "margin_projection": "account_scope",
         "balance": amount(snapshot.balance),
         "available": amount(snapshot.available),
         "position_profit": amount(snapshot.position_profit),
@@ -63,115 +64,96 @@ pub(super) fn project(snapshot: AccountSnapshot) -> Result<AccountProjection> {
         "frozen_cash": amount(snapshot.frozen_cash),
         "frozen_commission": amount(snapshot.frozen_commission),
     }))].into());
-    Ok(AccountProjection { balance, info, received_at: snapshot.received_at, rate_facts: None })
+    Ok(AccountProjection { balance, margin, info, received_at: snapshot.received_at, rate_facts: None })
 }
 
-fn parse_balance(snapshot: &AccountSnapshot) -> Result<AccountBalance> {
-    ensure!(
-        snapshot.currency_id == "CNY",
-        "CTP reported an unsupported currency"
-    );
+fn parse_balance(snapshot: &AccountSnapshot) -> Result<(AccountBalance, MarginBalance)> {
+    ensure!(snapshot.currency_id == "CNY", "CTP reported an unsupported currency");
     let currency = Currency::CNY();
-    let total = snapshot
-        .balance
-        .context("invalid CTP Balance")?
-        .checked_sub(
-            snapshot
-                .position_profit
-                .context("invalid CTP PositionProfit")?,
-        )
-        .context("CTP cash total is outside Decimal bounds")?;
+    let required = |value: Option<Decimal>, name: &str| -> Result<Decimal> {
+        let value = value.with_context(|| format!("Missing CTP {name}"))?;
+        ensure!(value >= Decimal::ZERO, "Negative CTP {name}");
+        Ok(value)
+    };
+    let current = required(snapshot.current_margin, "CurrMargin")?;
+    let frozen = required(snapshot.frozen_margin, "FrozenMargin")?;
+    let commission = required(snapshot.frozen_commission, "FrozenCommission")?;
+    let cash = required(snapshot.frozen_cash, "FrozenCash")?;
     let free = snapshot.available.context("invalid CTP Available")?;
-    ensure!(
-        !free.is_sign_negative() && total >= free,
-        "CTP cash and available funds cannot form a consistent account balance"
-    );
-    let locked = total - free;
-    Ok(AccountBalance::new_checked(
+    let locked = current.checked_add(frozen)
+        .and_then(|v| v.checked_add(commission))
+        .and_then(|v| v.checked_add(cash))
+        .context("CTP locked funds exceed Decimal bounds")?;
+    let total = free.checked_add(locked).context("CTP total exceeds Decimal bounds")?;
+    // Preserve a real deficit; do not use constructors which clamp free.
+    let balance = AccountBalance::new_checked(
         Money::from_decimal_exact(total, currency)?,
         Money::from_decimal_exact(locked, currency)?,
         Money::from_decimal_exact(free, currency)?,
-    )?)
+    )?;
+    let margin = MarginBalance::new_checked(
+        Money::from_decimal_exact(frozen, currency)?,
+        Money::from_decimal_exact(current, currency)?,
+        None,
+    )?;
+    Ok((balance, margin))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstest::rstest;
 
-    #[rstest]
-    fn projects_cny_available_and_excludes_floating_pnl() {
-        let balance = parse_balance(&AccountSnapshot {
-            currency_id: "CNY".to_owned(),
-            balance: "21999970.747".parse().ok(),
-            available: "21995041.233000003".parse().ok(),
-            position_profit: "-10".parse().ok(),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(
-            balance.total.as_decimal(),
-            "21999980.747".parse::<Decimal>().unwrap()
-        );
-        assert_eq!(
-            balance.free.as_decimal(),
-            "21995041.233000003".parse::<Decimal>().unwrap()
-        );
-        assert_eq!(
-            balance.locked.as_decimal(),
-            "4939.513999997".parse::<Decimal>().unwrap()
-        );
-    }
-
-    #[rstest]
-    fn rejects_inconsistent_cash() {
-        assert!(
-            parse_balance(&AccountSnapshot {
-                currency_id: "CNY".to_owned(),
-                balance: "100".parse().ok(),
-                available: "99".parse().ok(),
-                position_profit: "10".parse().ok(),
-                ..Default::default()
-            })
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn observation_preserves_unmapped_amounts_and_receipt() {
-        let result = project(AccountSnapshot {
+    fn snapshot() -> AccountSnapshot {
+        AccountSnapshot {
             currency_id: "CNY".into(),
             trading_day: "20261207".into(),
             received_at: 123.into(),
-            balance: "21999970.747".parse().ok(),
-            available: "21995041.233000003".parse().ok(),
-            position_profit: "-10".parse().ok(),
-            current_margin: "4926.40".parse().ok(),
-            frozen_commission: "3.114".parse().ok(),
-            commission: Some(Decimal::ZERO),
+            balance: Some(Decimal::from(120000)),
+            position_profit: Some(Decimal::from(20000)),
+            available: Some(Decimal::from(110000)),
+            current_margin: Some(Decimal::from(9900)),
+            frozen_margin: Some(Decimal::from(50)),
+            frozen_commission: Some(Decimal::from(30)),
+            frozen_cash: Some(Decimal::from(20)),
             ..Default::default()
-        }).unwrap();
+        }
+    }
+
+    #[test]
+    fn projects_actual_funds_and_account_scope_margin() {
+        let result = project(snapshot()).unwrap();
+        assert_eq!(result.balance.total.as_decimal(), Decimal::from(120000));
+        assert_eq!(result.balance.free.as_decimal(), Decimal::from(110000));
+        assert_eq!(result.balance.locked.as_decimal(), Decimal::from(10000));
+        assert_eq!(result.margin.initial.as_decimal(), Decimal::from(50));
+        assert_eq!(result.margin.maintenance.as_decimal(), Decimal::from(9900));
+        assert_eq!(result.margin.instrument_id, None);
         assert_eq!(result.received_at, UnixNanos::from(123_u64));
         let raw = result.info.get("ctp_account").unwrap();
-        assert_eq!(raw["schema_version"], 2);
-        let keys = [
-            "schema_version", "trading_day", "received_at_ns", "currency_id",
-            "balance_projection", "valuation_basis_verified", "margin_projection",
-            "balance", "available", "position_profit", "pre_balance", "pre_margin",
-            "deposit", "withdraw", "close_profit", "cash_in", "commission",
-            "current_margin", "frozen_margin", "frozen_cash", "frozen_commission",
-        ];
-        let object = raw.as_object().unwrap();
-        assert_eq!(object.len(), keys.len());
-        assert!(keys.iter().all(|key| object.contains_key(*key)));
-        assert_eq!(raw["trading_day"], "20261207");
-        assert_eq!(raw["received_at_ns"], 123);
-        assert_eq!(raw["available"], "21995041.233000003");
-        assert_eq!(raw["current_margin"], "4926.40");
-        assert_eq!(raw["frozen_commission"], "3.114");
-        assert_eq!(raw["commission"], "0");
-        assert!(raw["frozen_cash"].is_null());
-        assert_eq!(raw["valuation_basis_verified"], false);
-        assert_eq!(raw["margin_projection"], "unmapped");
+        assert_eq!(raw["schema_version"], 3);
+        assert_eq!(raw["balance"], "120000");
+        assert_eq!(raw["position_profit"], "20000");
+        assert_eq!(raw["margin_projection"], "account_scope");
+    }
+
+    #[test]
+    fn preserves_negative_available() {
+        let mut row = snapshot();
+        row.available = Some(Decimal::from(-500));
+        let (balance, _) = parse_balance(&row).unwrap();
+        assert_eq!(balance.free.as_decimal(), Decimal::from(-500));
+        assert_eq!(balance.total.as_decimal(), Decimal::from(9500));
+        row.available = Some(Decimal::from(-11000));
+        let (balance, _) = parse_balance(&row).unwrap();
+        assert_eq!(balance.total.as_decimal(), Decimal::from(-1000));
+    }
+
+    #[test]
+    fn missing_or_negative_occupation_is_not_zero() {
+        let mut row = snapshot();
+        row.frozen_cash = None;
+        assert!(parse_balance(&row).is_err());
+        row.frozen_cash = Some(Decimal::from(-1));
+        assert!(parse_balance(&row).is_err());
     }
 }

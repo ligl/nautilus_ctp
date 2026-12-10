@@ -334,7 +334,7 @@ impl ExecutionClient for CtpExecutionClient {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = Some(health);
             self.generate_account_state(
-                vec![account.balance], Vec::new(), true, account.received_at, Some(account.info),
+                vec![account.balance], vec![account.margin], true, account.received_at, Some(account.info),
             )?;
 
             let worker = TraderWorker {
