@@ -84,7 +84,7 @@ impl TraderWorker {
     }
 
     pub async fn run(
-        &mut self,
+        &self,
         mut session: TraderSession,
         mut requests: mpsc::Receiver<WorkerRequest>,
         status: &mut FrontStatus,
@@ -158,7 +158,7 @@ impl TraderWorker {
     }
 
     async fn serve(
-        &mut self,
+        &self,
         session: &mut TraderSession,
         requests: &mut mpsc::Receiver<WorkerRequest>,
         epoch: u64,

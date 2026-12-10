@@ -108,3 +108,8 @@ Owner approved the revised architecture: no adapter-owned identity persistence i
 ## Merge repair (2026-12-10)
 
 The merge of the parallel R1 fixture branch with P1a retained a TraderWorker field and command branches referencing a removed production identity store. Remove the disconnected LiveOrders implementation and its unregistered integration fixture from the active tree (historical source remains in the merge parent), retaining native protocol/queries and the existing offline legacy identity regression. Keep production read-only and current-evidence query gates unchanged. Standard live execution fixture is deferred, not passed; no SDK commands executed here. Local ctp/openctp/no-SDK builds required.
+
+
+### Merge repair follow-up
+
+Owner reported successful fast-forward to c7a13b2, but both SDK builds failed E0596: TraderWorker::run still borrowed the worker mutably after removal of its last mutable field. Restore shared receivers on run/serve; native session and receiver remain mutable local arguments, atomic and mutex state unchanged. Remove unused outer Trader re-exports and restrict identity fixture imports to test builds. Native command implementations retained. No local compile/test executed by the assistant; dual SDK regression pending.

@@ -42,7 +42,9 @@ use crate::{
     config::{CtpFrontConfig, CtpTraderConfig},
 };
 
-pub(crate) use commands::{CommandAttempt, CommandObservation, NativeLimitOrder, ReplyEvidence};
+use commands::CommandObservation;
+#[cfg(all(test, unix))]
+pub(crate) use commands::ReplyEvidence;
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
