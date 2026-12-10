@@ -237,3 +237,23 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 **最终复审结论：R0 静态架构和实施契约审查完成；R1a 具体实施以 C/S 门禁退出为前提。** 不需要再次扩展文档设计；R1–R5 的运行门禁不因此关闭。当前构建依赖保持实际 pin；最新 HEAD 的研究用于确认设计方向而非自动批准升级。若发现真实反例，依上游优先原则最小调整。未执行新 Rust/SDK/真实柜台测试、未完整审计所有最新上游改动、未修改生产代码或用户未裁定政策。
 
 最新源码：[report collection](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/client.rs#L103-L211)、[missing-order coverage](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L2676-L2740)、[fill projection](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L4969-L5000)、[startup gross gap](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L1689-L1810)、[runtime gross](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/manager.rs#L4025-L4069)、[startup](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/node/mod.rs#L933-L1084)、[Order transitions](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/model/src/orders/mod.rs#L242-L307)、[cancel emitter](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/live/src/execution/emitter.rs#L267-L305)、[IB submit](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/adapters/interactive_brokers/src/execution/core.rs#L1115-L1168)、[OKX submit](https://github.com/nautechsystems/nautilus_trader/blob/9e0595419fdf9287423d304f73a85bdd5369bb3a/crates/adapters/okx/src/execution.rs#L2420-L2474)。
+
+
+### 13.14 当前实现整体复审与实施顺序校正
+
+审查基线 main@102a13ec0a2dbd9db65dcc3ba70f60fb91b172bd；实际 Nautilus pin 663695d39621a249858e2e05c64b1e2035d5b803。以 §13.5 的用户修订和 §13.10 的 R1–R5 交付门禁为准，不另立 P 系列验收体系。P0a/P2a/P3a 仅是内部提交切片，不代表 R1/R3 退出。已确认生产独立 IntentStore 取消，旧 test-only fixture 暂留至替代验收；§13.10–13.13 中要求独立耐久记录的历史表述以 §13.5 为准。
+
+| 发现 | 裁定 |
+| --- | --- |
+| R1a 首个标准 LiveNode submit/cancel/known-fee fixture 闭环尚未实现，先做了部分 R3 查询 | 暂停独立 Reports 扩展，优先完成 R1a 纵向闭环；仅实施其所需最小标准报告 |
+| 已确认订单 Core 双向索引和 OrderContext | 保留，不能当作未确认订单恢复或经济恢复完成 |
+| targeted status method 只支持已知 venue ID，返回 Err 表达不可证明的缺失；capability false | 保留受限能力，不能开启自动 missing-order resolution；必须通过 Core 真实消费及原生 scoped query 证据再扩展 |
+| order_query.rs 是未注册旧并行实现，引用已删除 fixture_execution_active 且重复现有查询 | 从活跃树删除，Git 历史保留 |
+| TraderHealth::is_current 要求 command/private revision 恒为零 | 仅适合旧只读门禁，不是最终账户 freshness 或 session validity。R1 必须建立标准回报消费者并验证正常命令/成交后继续运行，不能仅绕过该门禁 |
+| generate_mass_status 仍只支持无成交无持仓的工作单，bulk/fill/position、register_external_order、QueryOrder 尚缺 | 不称标准 reconciliation 完成；保持未支持能力显式失败；最终采用 ExecutionReportTask 的 worker-safe collection + core finish，复用现有 SDK worker，不创建通用调度器 |
+| order_report 对终态/成交时间、跨日撤单和市场范围仍有限 | 不扩大未证实时间语义；真实成交、取消及历史窗口需对应原生证据 |
+| 旧 core-persistence runner 引用已删除路径且参数不受当前 runner 支持 | 明确 DEFERRED_STANDARD_IDENTITY_RECOVERY，不把旧独立存储证据当新标准证明 |
+
+后续执行：R1a 先用离线本地 SDK fixture 和真实 LiveNode 标准入口验证空账户启动、显式单笔开/平、回报/撤单及已知 fee oracle；复用共享 OrderContext/CommandFailure、标准 emitter 与 Core lifecycle。仅保留必要原生关联及稳定 ID；不引入独立存储、不写 Core 业务 Cache、不新增用户可见 fixture-only 交易接口。继续验证未发/拒绝/未知/重复/错序/迟到成交；不提前开放正式或模拟柜台。之后 R1b 验证账户消费和无独立文件的崩溃关联（失败则限制该能力），R2 真实今昨数量和可平量，R3 完整标准报告与对账，R4/R5 按原门禁。手续费真实来源、双向 gross 与策略历史不足仍是能力约束，不猜测或绕过。每次本地 test ok 自动续做可推导任务，只有缺本地执行或权威证据时中断。
+
+本次静态整体审查未执行本地 Rust/SDK 或在线操作。102a13e 尚无明确用户测试回报；需在修复后跑统一全量离线回归，审查实际 nested status 而非仅 exit code。

@@ -133,3 +133,8 @@ Owner reported tests OK at e7fb8b0. The current limited startup report path now 
 ## P3a — targeted confirmed order status reports
 
 Owner reported tests OK at 409ab63. Implement the standard single-report method for confirmed native venue IDs (including client-ID-only requests with a proven Core binding). Use a scoped SDK query and existing serialized worker, current evidence, explicit login trading day, instrument/account checks, and Core correlation. Missing identity or absent rows return error, never a false definitive absence. Automatic supports_order_status_query remains false until unresolved client-ID-only recovery and coverage are established; bulk/fill/position and QueryOrder command remain deferred. Added trait-level mock worker query and absence assertions. No real order permission or fee changes. Local dual-ABI tests and native scoped query evidence pending.
+
+
+## Overall review / R1–R5 realignment
+
+Reviewed main 102a13e against architecture §13 and locked upstream interfaces. See §13.14 for the review and corrected sequencing. Removed orphan order_query.rs (not compiled, old parallel implementation); mark retired core-persistence runner as explicitly deferred rather than invoking a removed script. Prioritize standard LiveNode R1a known-fee offline command/event closure, not another round of isolated report methods. No production feature, dependency or Data changes. 102a13e has no explicit local test result; run full offline regression for the new baseline. No deferred capability is accepted.
