@@ -2,11 +2,12 @@
 //! No alternative OMS, independent identity files, or public test commands.
 use std::{collections::HashMap, path::PathBuf};
 use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
-    factories::{ClientConfig, ExecutionClientFactory}, messages::DataEvent};
+    factories::{ClientConfig, ExecutionClientFactory}, messages::DataEvent,
+    msgbus::{self, TypedHandler}};
 use nautilus_live::{config::LiveExecutionEngineConfig, node::{LiveNode, LiveNodeHandle, NodeRunMode},
     runner::AsyncRunner};
-use nautilus_model::{data::Data, enums::TimeInForce,
-    events::{OrderAccepted, OrderCanceled, OrderCancelRejected, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted},
+use nautilus_model::{accounts::Account, data::Data, enums::TimeInForce,
+    events::{AccountState, OrderAccepted, OrderCanceled, OrderCancelRejected, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted},
     identifiers::{ClientOrderId, PositionId, TradeId}, orders::Order, types::{Money, Price}};
 use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
 use super::*;
@@ -132,7 +133,9 @@ nautilus_strategy!(FixtureStrategy, {
             assert_eq!(event.position_id, *self.opening_position.borrow());
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
             assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "rates" { "-6.25 CNY" } else { "-5 CNY" })]);
-            self.finish(OrderStatus::Filled);
+            // The final real fill must reach Core before the authoritative
+            // funds report; the account-state subscriber stops the node.
+            self.terminal.replace(Some(OrderStatus::Filled));
         }
     }
 });
@@ -182,9 +185,44 @@ async fn native_live_node_orders() -> Result<()> {
         terminal: terminal.clone(),
     })?;
     let cache = node.kernel().cache();
+    // The standard Portfolio account-state topic is published only after
+    // Core applies the report. No polling, artificial delay or shadow ledger.
+    let final_balance = Money::from(if fee_mode == "rates" { "999993.75 CNY" } else { "999995 CNY" });
+    let report_seen = Rc::new(RefCell::new(false));
+    let handler = (scenario == "r1-fill").then(|| {
+        let cache = cache.clone();
+        let handle = handle.clone();
+        let terminal = terminal.clone();
+        let report_seen = report_seen.clone();
+        let handler = TypedHandler::from(move |event: &AccountState| {
+            if !event.balances.iter().any(|balance| balance.total == final_balance) {
+                return;
+            }
+            assert_eq!(*terminal.borrow(), Some(OrderStatus::Filled));
+            assert!(event.is_reported);
+            let cache = cache.borrow();
+            let account = cache.account(&event.account_id).expect("Core owns reported account");
+            assert!(!account.calculated_account_state());
+            assert_eq!(account.balance_total(Some(Currency::CNY())), Some(final_balance));
+            assert_eq!(account.balance_free(Some(Currency::CNY())), Some(final_balance));
+            assert_eq!(account.balance_locked(Some(Currency::CNY())), Some(Money::from("0 CNY")));
+            assert_eq!(account.last_event().unwrap().event_id, event.event_id);
+            *report_seen.borrow_mut() = true;
+            drop(cache);
+            handle.stop();
+        });
+        msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
+        handler
+    });
     let run = tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await;
+    if let Some(handler) = &handler {
+        msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
+    }
     if run.is_err() { handle.stop(); }
-    let run = run.context("Fixture timed out before terminal event")?;
+    let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario == "r1-fill" {
+        assert!(*report_seen.borrow(), "missing standard Core funds report");
+    }
     if expected == OrderStatus::Submitted {
         assert!(run.unwrap_err().to_string().to_lowercase().contains("unresolved"));
     } else { run?; }

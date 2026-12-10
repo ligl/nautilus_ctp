@@ -332,6 +332,20 @@ public:
         std::strcpy(account.CurrencyID, "CNY");
         account.Balance = 1000000.0;
         account.Available = 1000000.0;
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (scenario && std::strcmp(scenario, "r1-fill") == 0 && close_count_ > 0) {
+            const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+            const bool rates = mode && std::strcmp(mode, "rates") == 0;
+            // Independent, explicit broker report oracle, in CNY cents.
+            account.Commission = close_count_ == 1 ? (rates ? 3.10 : 2.0) : (rates ? 6.25 : 5.0);
+            account.Balance = 1000000.0 - account.Commission;
+            account.CurrMargin = close_count_ == 1 ? 3100.0 : 0.0;
+            account.Available = account.Balance - account.CurrMargin;
+            if (close_count_ == 2) {
+                std::puts("Fixture Trader final funds report");
+                std::fflush(stdout);
+            }
+        }
         spi_->OnRspQryTradingAccount(&account, nullptr, id, true);
         return 0;
     }

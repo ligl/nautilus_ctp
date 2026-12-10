@@ -68,6 +68,8 @@ def main():
                                         "insert-unknown-accepted", "insert-accepted-no-response") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
+            if scenario == "r1-fill":
+                assert result.stdout.count("Fixture Trader final funds report") >= 1, scenario
             if fee_mode == "rates":
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
