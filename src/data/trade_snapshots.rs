@@ -21,10 +21,6 @@ use super::{
 };
 
 pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
-// Historical, non-calendar fixtures only. This is not a native feed rule.
-#[cfg(test)]
-pub(super) const LEGACY_FIXTURE_MAX_SNAPSHOT_GAP: u64 = MINUTE;
-
 #[derive(Clone, Copy)]
 pub(super) struct Observation {
     pub session: Session,
@@ -310,7 +306,7 @@ impl BarObservations {
         self.off_session_zero = Some(current.ts_event);
     }
 
-    pub(super) fn ingest_located(
+    fn ingest_located(
         &mut self,
         snapshot: &TimedSnapshot<'_>,
         observed: CounterObservation,
@@ -451,30 +447,14 @@ impl BarObservations {
                 let prior = last.timestamp.as_u64();
                 let continuous = if last.session == session {
                     if last.auction {
-                        // The legacy unplanned fixtures have their own
-                        // historical opening oracle. Planned fallback is
-                        // the exact open, not an arbitrary first second.
-                        auction_prefix || (if plan.is_some() {
-                            timestamp == session.start
-                                && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
-                                    && observed.current.is_some_and(|current| !current.turnover_conflicted)))
-                        } else {
-                            timestamp < session.start + SECOND
-                        })
+                        // Exact opening fallback, not a first-second threshold.
+                        auction_prefix || (plan.is_some()
+                            && timestamp == session.start
+                            && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
+                                && observed.current.is_some_and(|current| !current.turnover_conflicted))))
                     } else {
-                        // A trusted same-phase cumulative delta is a source
-                        // fact regardless of silence duration. Turnover is
-                        // independently optional; do not invent fill prices.
-                        if plan.is_some() {
-                            true
-                        } else {
-                            // Only the historical non-calendar fixtures lack
-                            // a plan; retain their original regression oracle.
-                            #[cfg(test)]
-                            { timestamp.saturating_sub(prior) <= LEGACY_FIXTURE_MAX_SNAPSHOT_GAP }
-                            #[cfg(not(test))]
-                            { false }
-                        }
+                        // Trusted same-phase quantity is independent of elapsed silence.
+                        plan.is_some()
                     }
                 } else {
                     // Within one business day the unchanged trusted
@@ -535,7 +515,7 @@ impl BarObservations {
         })();
         let opening_auction = last
             .filter(|last| last.session == session && last.auction
-                && (auction_prefix || (plan.is_none() && timestamp < session.start + SECOND)))
+                && auction_prefix)
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))

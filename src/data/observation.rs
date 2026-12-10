@@ -150,17 +150,6 @@ impl MarketObservationState {
         })
     }
 
-    // Isolated synthetic legacy Bar fixtures only; no native or replay caller
-    // can invoke an observation without an exchange calendar.
-    #[cfg(test)]
-    pub(super) fn observe_legacy_fixture(
-        &mut self,
-        snapshot: &TimedSnapshot<'_>,
-        instrument: &FuturesContract,
-    ) -> Result<Option<CounterObservation>> {
-        self.observe_with_phase(snapshot, instrument, |_, _| Ok(None))
-    }
-
     fn observe_with_phase(
         &mut self,
         snapshot: &TimedSnapshot<'_>,

@@ -2,66 +2,16 @@
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::Date;
-#[cfg(test)]
-use jiff::civil::DateTime;
 
 use crate::calendar::{TradingPhase, TradingSession};
 
 pub(super) const SECOND: u64 = 1_000_000_000;
 pub(super) const MINUTE: u64 = 60 * SECOND;
-#[cfg(test)]
-const NIGHT_OPEN: u16 = 21 * 60;
-#[cfg(test)]
-const MORNING_OPEN: u16 = 9 * 60;
-#[cfg(test)]
-const LEGACY_FIXTURE_SESSIONS: [(u16, u16); 4] = [
-    (NIGHT_OPEN, 23 * 60),
-    (MORNING_OPEN, 10 * 60 + 15),
-    (10 * 60 + 30, 11 * 60 + 30),
-    (13 * 60 + 30, 15 * 60),
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Session {
     pub start: u64,
     pub end: u64,
     pub trading_day: Date,
-}
-
-#[cfg(test)]
-pub(super) fn locate_legacy_fixture(
-    local: DateTime,
-    timestamp: u64,
-    trading_day: &str,
-) -> Result<Option<(Session, bool)>> {
-    let minute = local.hour() as u16 * 60 + local.minute() as u16;
-    let Some((open, close)) = LEGACY_FIXTURE_SESSIONS.into_iter().find(|&(open, close)| {
-        (open <= minute && minute < close)
-            || (matches!(open, NIGHT_OPEN | MORNING_OPEN) && minute + 1 == open)
-    }) else {
-        return Ok(None);
-    };
-    let day = Date::strptime("%Y%m%d", trading_day)?;
-    ensure!(
-        if open == NIGHT_OPEN {
-            day > local.date()
-        } else {
-            day == local.date()
-        },
-        "CTP SHFE snapshot does not match its trading day"
-    );
-    let minute_start = timestamp / MINUTE * MINUTE;
-    let midnight = minute_start
-        .checked_sub(u64::from(minute) * MINUTE)
-        .context("CTP SHFE session precedes the Unix epoch")?;
-    Ok(Some((
-        Session {
-            start: midnight + u64::from(open) * MINUTE,
-            end: midnight + u64::from(close) * MINUTE,
-            trading_day: day,
-        },
-        minute < open,
-    )))
 }
 
 pub(super) struct TradingDay {

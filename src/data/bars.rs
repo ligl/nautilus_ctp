@@ -18,17 +18,9 @@ use crate::{calendar::{ExchangeCalendar, TradingPhase}, common::enums::CtpExchan
 use super::{
     observation::{CounterChange, CounterObservation},
     periods::{CalendarPeriod, CalendarWindow},
-    sessions::{SECOND, Session, TradingDay, Window},
+    sessions::{Session, TradingDay, Window},
     trade_snapshots::{Activity, CLOSE_DELAY, Observation},
 };
-#[cfg(test)]
-use super::trade_snapshots::LEGACY_FIXTURE_MAX_SNAPSHOT_GAP;
-
-// Historical unplanned fixtures use their own tail oracle. It is not
-// a production phase-coverage or source-admission threshold.
-#[cfg(test)]
-const LEGACY_FIXTURE_TAIL_DISTANCE: u64 = SECOND;
-
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let symbol = instrument.symbol.as_str();
     let product = symbol.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -152,9 +144,7 @@ struct Ohlcv {
     low: Price,
     close: Price,
     volume: u64,
-    last_observation_at: u64,
-    // None is restricted to historical unplanned fixture aggregation.
-    // A planned parent must actually reach its final continuous phase.
+    // A parent must actually reach its final continuous phase.
     planned_phase_end: Option<u64>,
     early_close_at: Option<u64>,
     clock_deadline: u64,
@@ -315,30 +305,6 @@ impl BarSeries {
         self.skip_opening_auction = false;
     }
 
-    #[cfg(test)]
-    pub(super) fn ingest(&mut self, observation: Observation) {
-        let Observation {
-            session, timestamp, ..
-        } = observation;
-        let BarPeriod::Intraday(width) = self.period else {
-            unreachable!("legacy aggregation only supports intraday bars")
-        };
-        let start = session.start + (timestamp - session.start) / width * width;
-        let end = start + width;
-        if end <= session.end {
-            self.ingest_window(
-                observation,
-                Window {
-                    start,
-                    end,
-                    elapsed: timestamp,
-                    ends_at_phase_close: end == session.end,
-                },
-                false,
-            );
-        }
-    }
-
     pub(super) fn ingest_on_day(&mut self, observation: Observation, plan: &TradingDay) {
         let BarPeriod::Intraday(width) = self.period else {
             unreachable!("intraday aggregation requires an intraday period")
@@ -357,7 +323,7 @@ impl BarSeries {
             // A rejected right endpoint still supplies evidence that
             // earlier, not-yet-retired affected windows are incomplete.
             if !rejected {
-                self.ingest_window(observation, window, true);
+                self.ingest_window(observation, window);
             } else {
                 self.observe_retired_intraday(&observation, window);
             }
@@ -434,7 +400,7 @@ impl BarSeries {
             self.invalidate_unallocated(window.end, window.end, quantity);
         }
         if !rejected {
-            self.ingest_window(observation, window, true);
+            self.ingest_window(observation, window);
         }
         Ok(())
     }
@@ -502,7 +468,7 @@ impl BarSeries {
         );
     }
 
-    fn ingest_window(&mut self, observation: Observation, window: Window, planned: bool) {
+    fn ingest_window(&mut self, observation: Observation, window: Window) {
         let Observation {
             session,
             timestamp,
@@ -530,11 +496,11 @@ impl BarSeries {
         // contract. Only a window containing the open can own the auction
         // and the entire positive delta. Zero can establish a later prefix
         // without moving the auction volume forward.
-        let auction_prefix = planned && opening_prefix
+        let auction_prefix = opening_prefix
             && matches!(activity, Activity::Trade { .. } | Activity::NoTrade);
         let unresolved_auction = auction_prefix && start > session.start
             && matches!(activity, Activity::Trade { .. });
-        if planned && start > session.start
+        if start > session.start
             && let Some(auction) = opening_auction.take()
         {
             self.diagnostics.invalidated_quantity += u128::from(auction.quantity);
@@ -543,16 +509,12 @@ impl BarSeries {
                 self.bar_type, auction.quantity,
             );
         }
-        if planned {
-            match activity {
-                Activity::Trade { price, .. } => {
-                    self.reference = Some((session.trading_day, price))
-                }
-                Activity::Rebase | Activity::Unallocated { .. } => self.reference = None,
-                Activity::NoTrade => {
-                    if let Some(trade) = opening_auction {
-                        self.reference = Some((session.trading_day, trade.price));
-                    }
+        match activity {
+            Activity::Trade { price, .. } => self.reference = Some((session.trading_day, price)),
+            Activity::Rebase | Activity::Unallocated { .. } => self.reference = None,
+            Activity::NoTrade => {
+                if let Some(trade) = opening_auction {
+                    self.reference = Some((session.trading_day, trade.price));
                 }
             }
         }
@@ -565,8 +527,7 @@ impl BarSeries {
         // (known zero amount, or direct adjacent no-auction zero quantity
         // without an explicit amount conflict). Require this subscription's
         // own matching admitted endpoint as well.
-        let direct_bridge = planned
-            && opening_auction.is_none()
+        let direct_bridge = opening_auction.is_none()
             && previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
                 prior.session == evidence.previous_session
                     && prior.session.trading_day == session.trading_day
@@ -579,8 +540,7 @@ impl BarSeries {
         // Positive increments from the exact prior close can be sampled
         // only if the entire right-phase prefix fits this period's window.
         // Require this subscription's own admitted left endpoint.
-        let cross_phase_positive = planned
-            && matches!(activity, Activity::Trade { .. })
+        let cross_phase_positive = matches!(activity, Activity::Trade { .. })
             && continuous_delta.is_some_and(|evidence| evidence.previous_session != session);
         let reopen_bridge = cross_phase_positive && direct_bridge
             && start <= session.start
@@ -594,8 +554,7 @@ impl BarSeries {
         // proof, require the window's opening coordinate, including an
         // earlier source coordinate mapped to that opening by the plan.
         // Rebase still invalidates the first subscription/reconnect window.
-        let continuous_prefix = planned
-            && matches!(self.period, BarPeriod::Intraday(_))
+        let continuous_prefix = matches!(self.period, BarPeriod::Intraday(_))
             && previous.as_ref().is_some_and(|prior| {
                 prior.end < end && prior.session == session && prior.timestamp <= timestamp
                     // A retired incomplete window supplies only a source
@@ -603,20 +562,15 @@ impl BarSeries {
                     // the direct admitted counter interval to use that endpoint.
                     && (!(prior.incomplete && prior.end <= self.closed_through) || direct_bridge)
             });
-        let missing_start = if planned {
-            same_window.is_none()
+        let missing_start = same_window.is_none()
                 && timestamp > start
                 && !continuous_prefix
                 // An opening prefix cannot establish a missing earlier
                 // business day or earlier part of a larger calendar window.
                 && !(auction_prefix && start >= session.start)
                 && !(reopen_bridge && start == session.start)
-                && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start))
-        } else {
-            // Historical non-calendar test fixture only.
-            previous.is_none() && self.closed_through == 0 && timestamp >= start.saturating_add(SECOND)
-        };
-        let lost_coverage = planned && same_window.is_some_and(|prior| {
+                && !(zero_bridge && previous.as_ref().is_some_and(|prior| prior.timestamp < start));
+        let lost_coverage = same_window.is_some_and(|prior| {
             if elapsed < prior.elapsed {
                 return true;
             }
@@ -670,8 +624,7 @@ impl BarSeries {
         // window no earlier than its end and no earlier than this receipt.
         // Do this even when the new window is empty. A Rebase, unresolved
         // phase transition or invalid window above is not early evidence.
-        if planned
-            && previous.as_ref().is_some_and(|prior| {
+        if previous.as_ref().is_some_and(|prior| {
                 prior.session == session && prior.end < end && !prior.incomplete
             })
             && let Some((pending_end, pending)) = self.windows.back_mut()
@@ -692,19 +645,18 @@ impl BarSeries {
             });
             let Some(price) = seed else { return };
             debug_assert!(self.windows.back().is_none_or(|(last_end, _)| *last_end < end));
-            self.windows.push_back((end, Ohlcv::new(price, timestamp)));
+            self.windows.push_back((end, Ohlcv::new(price)));
         }
         let (_, window) = self.windows.back_mut().expect("current pending window");
         if let Some(trade) = opening_auction
-            && !window.add_trade(trade.price, trade.quantity, timestamp)
+            && !window.add_trade(trade.price, trade.quantity)
         {
             self.diagnostics.invalidated_quantity += projected_quantity;
             self.invalidate_overflow(end);
             return;
         }
-        window.last_observation_at = timestamp;
         if let Activity::Trade { price, quantity } = activity
-            && !window.add_trade(price, quantity, timestamp)
+            && !window.add_trade(price, quantity)
         {
             // The auction (if present) is already in the pending volume.
             if let Activity::Trade { quantity, .. } = activity {
@@ -713,7 +665,7 @@ impl BarSeries {
             self.invalidate_overflow(end);
             return;
         }
-        window.planned_phase_end = planned.then_some(session.end);
+        window.planned_phase_end = Some(session.end);
         window.clock_deadline = clock_deadline;
         if matches!(self.period, BarPeriod::Calendar(_))
             && let Some((low, high)) = day_extrema
@@ -770,31 +722,6 @@ impl BarSeries {
         now: UnixNanos,
         instrument: &FuturesContract,
     ) -> Result<Option<Bar>> {
-        #[cfg(test)]
-        let legacy_tail = Some(LEGACY_FIXTURE_TAIL_DISTANCE);
-        #[cfg(not(test))]
-        let legacy_tail = None;
-        self.close_inner(cutoff, now, instrument, legacy_tail)
-    }
-
-    // The old non-calendar fixture tests are not evidence for the live
-    // profile. Keep their historical behavior isolated during migration.
-    #[cfg(test)]
-    pub(super) fn close_legacy_fixture(
-        &mut self,
-        now: UnixNanos,
-        instrument: &FuturesContract,
-    ) -> Result<Option<Bar>> {
-        self.close_inner(now, now, instrument, Some(LEGACY_FIXTURE_MAX_SNAPSHOT_GAP))
-    }
-
-    fn close_inner(
-        &mut self,
-        cutoff: UnixNanos,
-        now: UnixNanos,
-        instrument: &FuturesContract,
-        legacy_tail: Option<u64>,
-    ) -> Result<Option<Bar>> {
         if self.deadline().is_none_or(|at| cutoff.as_u64() < at) {
             return Ok(None);
         }
@@ -809,16 +736,11 @@ impl BarSeries {
         // Silence inside the final observed phase is not a defect,
         // even at the actual session close. A parent with an entirely
         // unobserved final phase/day is a different coverage problem.
-        let complete = match window.planned_phase_end {
-            Some(phase_end) => end <= phase_end,
-            None => legacy_tail.is_some_and(|budget| {
-                window.last_observation_at >= end.saturating_sub(budget)
-            }),
-        };
+        let complete = window.planned_phase_end.is_some_and(|phase_end| end <= phase_end);
         if !complete {
             self.diagnostics.invalidated_quantity += u128::from(window.volume);
             log::trace!(
-                "CTP bar {} has incomplete final-phase or legacy coverage at {end}",
+                "CTP bar {} has incomplete final-phase coverage at {end}",
                 self.bar_type
             );
             return Ok(None);
@@ -854,13 +776,13 @@ impl BarSeries {
 }
 
 impl Ohlcv {
-    fn add_trade(&mut self, price: Price, quantity: u64, timestamp: u64) -> bool {
+    fn add_trade(&mut self, price: Price, quantity: u64) -> bool {
         let Some(volume) = self.volume.checked_add(quantity) else {
             return false;
         };
         // The first admitted trade determines the opening price.
         if self.volume == 0 {
-            *self = Self::new(price, timestamp);
+            *self = Self::new(price);
         }
         self.high = self.high.max(price);
         self.low = self.low.min(price);
@@ -869,14 +791,13 @@ impl Ohlcv {
         true
     }
 
-    fn new(price: Price, timestamp: u64) -> Self {
+    fn new(price: Price) -> Self {
         Self {
             open: price,
             high: price,
             low: price,
             close: price,
             volume: 0,
-            last_observation_at: timestamp,
             planned_phase_end: None,
             early_close_at: None,
             clock_deadline: 0,

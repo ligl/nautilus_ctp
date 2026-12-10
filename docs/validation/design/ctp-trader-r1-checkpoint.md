@@ -74,3 +74,7 @@ Separated the large inline unit/fixture modules in data.rs, execution.rs and exe
 ### S active design consolidation
 
 The active implementation specification was reduced from 2062 lines to a compact common-domain and production-data contract plus the retained final Trader §13. Earlier contradictory D/P/E/V implementation candidates and 37-item audit are preserved in the immutable pre-consolidation revision `46c9e5c4a147585b48922dec8b357eb091de4722`; links to old sections are historical links. The final Trader contract keeps its scope, upstream evidence, unresolved fee and priority boundaries, and R1–R5 verification gates. Clarified native identity scope versus local generation using the existing §13.12/13.13 ruling, and that R1 is gated by S. No implementation or dependency change.
+
+### S Data fixture migration
+
+Removed the obsolete non-calendar observation and Bar fixture path only after mapping its assertions to current calendar/planned tests. See [Bar §53](ctp-bar-publication-refactoring.md#53-s-migration-of-legacy-non-calendar-test-paths-2026-12-10) for migration, superseded expectations and fixed historical source. Added/migrated explicit counter quarantine, retirement, product isolation, OHLC/volume and compressed-window tests; existing stronger native/replay/worker tests retained. The planned production branches and default budgets are intended to be unchanged. Local compile/regression pending; no new measured performance claim.

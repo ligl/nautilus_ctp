@@ -554,21 +554,6 @@ impl TestBarObservations {
         self.projection.consume(snapshot, observed, auction, instrument, calendar, product)
     }
 
-    fn ingest(
-        &mut self,
-        snapshot: &TimedSnapshot<'_>,
-        instrument: &FuturesContract,
-    ) -> Result<Option<trade_snapshots::Observation>> {
-        let located = sessions::locate_legacy_fixture(
-            snapshot.local, snapshot.timestamp.as_u64(), &snapshot.raw.trading_day,
-        )?;
-        let Some(observed) = self.observation.observe_legacy_fixture(snapshot, instrument)? else {
-            return Ok(None);
-        };
-        Ok(located.and_then(|(session, auction)| {
-            self.projection.ingest_located(snapshot, observed, None, instrument, session, auction)
-        }))
-    }
 }
 
 #[derive(Default)]
@@ -1406,6 +1391,8 @@ fn first_auction_frame_alone_is_not_a_verified_trade() {
 
 #[test]
 fn closed_frame_counter_is_not_ignored_by_bar_consumer() {
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let instrument = instrument();
     let mut bars = TestBarObservations::default();
     for (time, volume, expected) in [
@@ -1416,9 +1403,10 @@ fn closed_frame_counter_is_not_ignored_by_bar_consumer() {
         ("10:32:01", 1001, Some(false)),
         ("10:33:01", 1002, Some(true)),
     ] {
-        let row = trade_snapshot("20261204", "20261204", time, volume, 100);
+        let mut row = trade_snapshot("20261008", "20261008", time, volume, 100);
+        row.turnover = None;
         let snapshot = TimedSnapshot::new(&row, &instrument).unwrap();
-        let observed = bars.ingest(&snapshot, &instrument).unwrap();
+        let observed = bars.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap();
         assert_eq!(observed.map(|bar| matches!(bar.activity, trade_snapshots::Activity::Trade { quantity: 1, .. })), expected);
     }
 }
@@ -3045,12 +3033,12 @@ fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
     let instrument = instrument();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut series = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
-    let start = trade_snapshot("20261008", "20261008", "09:00:00", 0, 100).received.as_u64();
-    let session = sessions::Session {
-        start,
-        end: start + 10 * sessions::MINUTE,
-        trading_day: "2026-10-08".parse().unwrap(),
-    };
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let phases = exchange.sessions("RB", "2026-10-08".parse().unwrap()).unwrap();
+    let plan = sessions::TradingDay::new(phases).unwrap();
+    let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
+    let start = session.start;
     let trade = |timestamp| Observation {
         session,
         timestamp,
@@ -3062,18 +3050,18 @@ fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
     };
     let first_end = start + sessions::MINUTE;
     let second_end = first_end + sessions::MINUTE;
-    series.ingest(trade(start));
-    series.ingest(trade(first_end - sessions::SECOND));
+    series.ingest_on_day(trade(start), &plan);
+    series.ingest_on_day(trade(first_end - sessions::SECOND), &plan);
     assert!(series.close((first_end + 2 * sessions::SECOND).into(), &instrument).unwrap().is_some());
-    series.ingest(trade(first_end + 3 * sessions::SECOND));
+    series.ingest_on_day(trade(first_end + 3 * sessions::SECOND), &plan);
     assert!(series.deadline().is_some());
     series.interrupt();
     assert!(series.deadline().is_none());
-    series.ingest(trade(start));
-    series.ingest(trade(first_end + 5 * sessions::SECOND));
+    series.ingest_on_day(trade(start), &plan);
+    series.ingest_on_day(trade(first_end + 5 * sessions::SECOND), &plan);
     assert!(series.deadline().is_none());
-    series.ingest(trade(second_end));
-    series.ingest(trade(second_end + 59 * sessions::SECOND));
+    series.ingest_on_day(trade(second_end), &plan);
+    series.ingest_on_day(trade(second_end + 59 * sessions::SECOND), &plan);
     assert!(series.close((second_end + sessions::MINUTE + 2 * sessions::SECOND).into(), &instrument).unwrap().is_some());
 }
 
@@ -3151,185 +3139,8 @@ fn calendar_day_groups_end_at_the_last_session_before_contract_expiry() {
     assert_eq!(bar.volume.as_decimal(), Decimal::from(226));
 }
 
-struct ReplayBars {
-    series: BarSeries,
-    snapshots: TestBarObservations,
-}
-
-impl ReplayBars {
-    fn new(id: InstrumentId, period: &str) -> Self {
-        let bar_type = test_bar_type(id, period);
-        Self {
-            series: BarSeries::new(bar_type, bars::period(bar_type, id).unwrap()),
-            snapshots: TestBarObservations::default(),
-        }
-    }
-
-    fn ingest(&mut self, row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<()> {
-        if let Some(input) = self
-            .snapshots
-            .ingest(&TimedSnapshot::new(row, instrument)?, instrument)?
-        {
-            self.series.ingest(input);
-        }
-        Ok(())
-    }
-
-    fn deadline(&self) -> Option<u64> {
-        self.series.deadline()
-    }
-
-    fn close(
-        &mut self,
-        now: UnixNanos,
-        instrument: &FuturesContract,
-    ) -> Result<Option<nautilus_model::data::Bar>> {
-        self.series.close_legacy_fixture(now, instrument)
-    }
-}
-
-#[test]
-fn minute_bar_uses_only_trade_volume_and_rebases_after_a_disconnect() {
-    let instrument = instrument();
-    let mut bars = ReplayBars::new(instrument.id, "1-MINUTE");
-    let row = |time, volume, price| trade_snapshot("20261204", "20261207", time, volume, price);
-    for snapshot in [
-        row("20:59:59", 10, 90),
-        row("21:00:15", 14, 101),
-        row("21:01:00", 15, 102),
-        row("21:01:10", 15, 150),
-        row("21:01:20", 18, 103),
-        row("21:01:50", 20, 100),
-    ] {
-        bars.ingest(&snapshot, &instrument).unwrap();
-    }
-    let boundary = row("21:02:00", 21, 104);
-    assert!(
-        bars.close(boundary.received, &instrument)
-            .unwrap()
-            .is_none()
-    );
-    let now = row("21:02:02", 21, 104).received;
-    let bar = bars.close(now, &instrument).unwrap().unwrap();
-    assert_eq!(bar.ts_event, boundary.received);
-    assert_eq!(
-        [bar.open, bar.high, bar.low, bar.close].map(|price| price.as_decimal()),
-        [102, 103, 100, 100].map(Decimal::from),
-    );
-    assert_eq!(bar.volume.as_decimal(), Decimal::from(6));
-    bars.ingest(&boundary, &instrument).unwrap();
-    bars = ReplayBars::new(instrument.id, "1-MINUTE");
-    bars.ingest(&row("21:03:30", 200, 150), &instrument)
-        .unwrap();
-    bars.ingest(&row("21:03:40", 201, 152), &instrument)
-        .unwrap();
-    bars.ingest(&row("21:04:05", 205, 151), &instrument)
-        .unwrap();
-    let bar = bars
-        .close(row("21:05:02", 205, 151).received, &instrument)
-        .unwrap()
-        .unwrap();
-    assert_eq!(bar.volume.as_decimal(), Decimal::from(4));
-    assert_eq!(bar.open.as_decimal(), Decimal::from(151));
-}
-
-#[test]
-fn minute_bar_excludes_breaks_and_uses_a_new_business_day_counter() {
-    let instrument = instrument();
-    let mut bars = ReplayBars::new(instrument.id, "1-MINUTE");
-    let row = |time, volume| trade_snapshot("20261204", "20261204", time, volume, 100);
-    for snapshot in [
-        row("10:13:20", 710),
-        row("10:14:10", 715),
-        row("10:15:03", 722),
-        row("10:24:00", 722),
-        row("10:30:01", 900),
-        row("10:31:01", 903),
-    ] {
-        bars.ingest(&snapshot, &instrument).unwrap();
-    }
-    let first = bars
-        .close(row("10:32:02", 903).received, &instrument)
-        .unwrap()
-        .unwrap();
-    let second = bars
-        .close(row("10:32:02", 903).received, &instrument)
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.ts_event, row("10:15:00", 0).received);
-    assert_eq!(first.volume.as_decimal(), Decimal::from(5));
-    assert_eq!(second.ts_event, row("10:32:00", 0).received);
-    assert_eq!(second.volume.as_decimal(), Decimal::from(3));
-    assert!(bars.deadline().is_none());
-    let night = |time, volume| trade_snapshot("20261204", "20261207", time, volume, 99);
-    bars.ingest(&night("21:00:10", 5), &instrument).unwrap();
-    bars.ingest(&night("21:01:00", 7), &instrument).unwrap();
-    let bar = bars
-        .close(night("21:02:02", 7).received, &instrument)
-        .unwrap()
-        .unwrap();
-    assert_eq!(bar.volume.as_decimal(), Decimal::from(2));
-}
-
-#[test]
-fn minute_bar_rejects_a_silent_gap_and_a_counter_regression() {
-    let instrument = instrument();
-    let mut bars = ReplayBars::new(instrument.id, "1-MINUTE");
-    let row = |time, volume| trade_snapshot("20261204", "20261204", time, volume, 100);
-    for snapshot in [
-        row("09:00:01", 100),
-        row("09:01:40", 170),
-        row("09:01:50", 175),
-        row("09:02:10", 180),
-        row("09:02:15", 12),
-        row("09:02:30", 179),
-        row("09:03:00", 182),
-        row("09:04:00", 183),
-    ] {
-        bars.ingest(&snapshot, &instrument).unwrap();
-    }
-    let bar = bars
-        .close(row("09:05:02", 183).received, &instrument)
-        .unwrap()
-        .unwrap();
-    assert_eq!(bar.ts_event, row("09:05:00", 0).received);
-    assert_eq!(bar.volume.as_decimal(), Decimal::ONE);
-    assert!(bars.deadline().is_none());
-}
-
-#[rstest]
-#[case("20261204", "20261207", "20:59:00", "21:00:00", "21:00:15", "21:01:02")]
-#[case("20261207", "20261207", "08:59:00", "09:00:00", "09:00:15", "09:01:02")]
-fn minute_bar_excludes_auction_prints_from_the_first_continuous_window(
-    #[case] action_day: &str,
-    #[case] trading_day: &str,
-    #[case] auction: &str,
-    #[case] open: &str,
-    #[case] later: &str,
-    #[case] close: &str,
-) {
-    let instrument = instrument();
-    let mut bars = ReplayBars::new(instrument.id, "1-MINUTE");
-    let row =
-        |time, volume, price| trade_snapshot(action_day, trading_day, time, volume, price);
-    let opening_balance = row(auction, 7207, 90);
-    bars.ingest(&opening_balance, &instrument).unwrap();
-    bars.ingest(&opening_balance, &instrument).unwrap();
-    assert!(bars.deadline().is_none());
-    bars.ingest(&row(open, 7267, 102), &instrument).unwrap();
-    bars.ingest(&row(later, 7272, 103), &instrument).unwrap();
-    let bar = bars
-        .close(row(close, 0, 0).received, &instrument)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        [bar.open, bar.high, bar.low, bar.close].map(|price| price.as_decimal()),
-        [102, 103, 102, 103].map(Decimal::from)
-    );
-    assert_eq!(bar.volume.as_decimal(), Decimal::from(65));
-    assert!(bars.deadline().is_none());
-}
-
+// Historical non-calendar ReplayBars tests are archived; current consumers
+// exercise sparse windows, rebase, auction admission and breaks.
 #[rstest]
 #[case("rb2701.SHFE", true)]
 #[case("hc2701.SHFE", true)]
@@ -3347,80 +3158,78 @@ fn minute_bar_accepts_only_the_supported_product_profiles(
 }
 
 #[rstest]
-#[case("hc2701")]
-#[case("bu2701")]
-fn minute_bar_uses_each_contracts_own_snapshots(#[case] symbol: &str) {
-    let mut instrument = instrument();
-    instrument.id = format!("{symbol}.SHFE").parse().unwrap();
-    let mut bars = ReplayBars::new(instrument.id, "1-MINUTE");
-    let mut auction = trade_snapshot("20261204", "20261207", "20:59:00", 70, 90);
-    assert!(bars.ingest(&auction, &instrument).is_err());
-    auction.instrument_id = symbol.into();
-    bars.ingest(&auction, &instrument).unwrap();
-    let mut first = trade_snapshot("20261204", "20261207", "21:00:00", 75, 100);
+#[case("hc2701", "HC")]
+#[case("bu2701", "BU")]
+fn minute_bar_uses_each_contracts_own_snapshots(#[case] symbol: &str, #[case] product: &str) {
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let instrument = shfe_test_instrument(symbol);
+    let kind = test_bar_type(instrument.id, "1-MINUTE");
+    let mut series = [("1", BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))];
+    let mut source = TestBarObservations::default();
+    let mut baseline = trade_snapshot("20261008", "20261008", "08:59:00", 0, 100);
+    baseline.turnover = Some(Decimal::ZERO);
+    assert!(ingest_recorded_bar_frame(&mut source, &mut series, &baseline, &instrument, exchange, product).is_err());
+    baseline.instrument_id = symbol.into();
+    ingest_recorded_bar_frame(&mut source, &mut series, &baseline, &instrument, exchange, product).unwrap();
+    let mut first = trade_snapshot("20261008", "20261008", "09:00:00", 5, 100);
     first.instrument_id = symbol.into();
-    bars.ingest(&first, &instrument).unwrap();
-    let now = trade_snapshot("20261204", "20261207", "21:01:02", 75, 100).received;
-    let bar = bars.close(now, &instrument).unwrap().unwrap();
-    assert_eq!(bar.bar_type, test_bar_type(instrument.id, "1-MINUTE"));
-    assert_eq!(bar.volume.as_decimal(), Decimal::from(5));
+    first.turnover = Some(Decimal::from(5000));
+    ingest_recorded_bar_frame(&mut source, &mut series, &first, &instrument, exchange, product).unwrap();
+    let cutoff = trade_snapshot("20261008", "20261008", "09:01:02", 5, 100).received;
+    let bar = series[0].1.close(cutoff, &instrument).unwrap().unwrap();
+    assert_eq!(bar.bar_type, kind);
+    assert_eq!(bar.volume, Quantity::from(5));
 }
 
 #[test]
 fn five_minute_bar_uses_the_same_trade_deltas_without_filling_empty_minutes() {
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let instrument = instrument();
-    let instrument_id = instrument.id;
-    let requested = [
-        test_bar_type(instrument_id, "1-MINUTE"),
-        test_bar_type(instrument_id, "5-MINUTE"),
-    ];
-    let [mut one, mut five] =
-        requested.map(|bar| BarSeries::new(bar, bars::period(bar, instrument_id).unwrap()));
-    let mut snapshots = TestBarObservations::default();
-    let row = |time, volume, price| trade_snapshot("20261204", "20261207", time, volume, price);
-    for snapshot in [
-        row("20:59:00", 70, 90),
-        row("21:00:00", 75, 102),
-        row("21:00:55", 76, 104),
-        row("21:01:45", 76, 150),
-        row("21:02:30", 78, 101),
-        row("21:03:15", 80, 103),
-        row("21:04:00", 82, 100),
-        row("21:04:50", 82, 50),
+    let mut series = [("1", "1-MINUTE"), ("5", "5-MINUTE")].map(|(label, period)| {
+        let kind = test_bar_type(instrument.id, period);
+        (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+    });
+    let mut source = TestBarObservations::default();
+    let row = |time, volume, price, turnover| {
+        let mut frame = trade_snapshot("20261008", "20261008", time, volume, price);
+        frame.turnover = Some(Decimal::from(turnover));
+        frame
+    };
+    let mut minutes = Vec::new();
+    for frame in [
+        row("08:59:00", 0, 90, 0),
+        row("09:00:00", 5, 102, 5100),
+        row("09:00:55", 6, 104, 6140),
+        row("09:01:45", 6, 150, 6140),
+        row("09:02:30", 8, 101, 8160),
+        row("09:03:15", 10, 103, 10220),
+        row("09:04:00", 12, 100, 12220),
+        row("09:04:50", 12, 50, 12220),
     ] {
-        let snapshot = TimedSnapshot::new(&snapshot, &instrument).unwrap();
-        if let Some(observation) = snapshots.ingest(&snapshot, &instrument).unwrap() {
-            one.ingest(observation);
-            five.ingest(observation);
+        while series[0].1.deadline().is_some_and(|at| at <= frame.received.as_u64()) {
+            if let Some(bar) = series[0].1.close(frame.received, &instrument).unwrap() {
+                minutes.push(bar);
+            }
+        }
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    let now = row("09:05:02", 12, 100, 12220).received;
+    while series[0].1.deadline().is_some_and(|at| at <= now.as_u64()) {
+        if let Some(bar) = series[0].1.close(now, &instrument).unwrap() {
+            minutes.push(bar);
         }
     }
-    let now = row("21:05:02", 82, 100).received;
-    let mut minute_total = Decimal::ZERO;
-    while let Some(bar) = one.close_legacy_fixture(now, &instrument).unwrap() {
-        minute_total += bar.volume.as_decimal();
-    }
-    let bar = five.close_legacy_fixture(now, &instrument).unwrap().unwrap();
+    assert_eq!(minutes.len(), 4);
+    assert_eq!(minutes.iter().map(|bar| bar.volume.as_decimal()).sum::<Decimal>(), Decimal::from(12));
+    let bar = series[1].1.close(now, &instrument).unwrap().unwrap();
     assert_eq!(bar.bar_type, test_bar_type(instrument.id, "5-MINUTE"));
-    assert_eq!(bar.ts_event, row("21:05:00", 0, 0).received);
-    assert_eq!(
-        [bar.open, bar.high, bar.low, bar.close].map(|price| price.as_decimal()),
-        [102, 104, 100, 100].map(Decimal::from)
-    );
+    assert_eq!(bar.ts_event, row("09:05:00", 0, 0, 0).received);
+    assert_eq!([bar.open, bar.high, bar.low, bar.close].map(|price| price.as_decimal()),
+        [102, 104, 100, 100].map(Decimal::from));
     assert_eq!(bar.volume.as_decimal(), Decimal::from(12));
-    assert_eq!(bar.volume.as_decimal(), minute_total);
-}
-
-#[test]
-fn five_minute_bar_drops_a_window_without_fresh_observations_near_its_end() {
-    let instrument = instrument();
-    let mut bars = ReplayBars::new(instrument.id, "5-MINUTE");
-    let row = |time, volume| trade_snapshot("20261204", "20261207", time, volume, 100);
-    bars.ingest(&row("20:59:00", 10), &instrument).unwrap();
-    bars.ingest(&row("21:00:01", 11), &instrument).unwrap();
-    bars.ingest(&row("21:01:01", 12), &instrument).unwrap();
-    let now = row("21:05:02", 12).received;
-    assert!(bars.close(now, &instrument).unwrap().is_none());
-    assert!(bars.deadline().is_none());
+    assert!(series.iter().all(|(_, bars)| bars.deadline().is_none()));
 }
 
 #[rstest]
@@ -5468,189 +5277,23 @@ fn standard_bar_commands_track_each_subscription_independently() {
 }
 
 #[rstest]
-#[case("12-MINUTE", 12, "10:42:00", "10:42:02")]
-#[case("1-HOUR", 60, "11:30:00", "11:30:02")]
-fn legacy_fixtures_align_each_period_to_the_continuous_session_start(
-    #[case] period: &str,
-    #[case] minutes: u64,
-    #[case] stop: &str,
-    #[case] publish: &str,
+#[case(12, "10:12:00", "10:39:00")]
+#[case(60, "10:00:00", "11:15:00")]
+fn planned_periods_follow_compressed_business_day_not_session_reset(
+    #[case] minutes: u64, #[case] expected_start: &str, #[case] expected_end: &str,
 ) {
-    use super::trade_snapshots::{Activity, Observation};
-
-    let instrument = instrument();
-    let snapshot = |time| trade_snapshot("20261204", "20261204", time, 0, 0);
-    let opening = snapshot("10:30:00");
-    let start = opening.received.as_u64();
-    let (session, _) = sessions::locate_legacy_fixture(
-        snapshot_datetime(&opening).unwrap(),
-        start,
-        &opening.trading_day,
-    )
-    .unwrap()
-    .unwrap();
-    let bar_type = test_bar_type(instrument.id, period);
-    let mut bars = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
-    for minute in 0..minutes {
-        bars.ingest(Observation {
-            session,
-            timestamp: start + minute * sessions::MINUTE,
-            received: (start + minute * sessions::MINUTE).into(),
-            activity: Activity::Trade {
-                price: Price::from("100"),
-                quantity: 2,
-            },
-            continuous_delta: None,
-            opening_prefix: false, opening_auction: None,
-            day_extrema: None,
-        });
-    }
-    let bar = bars
-        .close_legacy_fixture(snapshot(publish).received, &instrument)
-        .unwrap()
-        .unwrap();
-    assert_eq!(bar.bar_type, bar_type);
-    assert_eq!(bar.ts_event, snapshot(stop).received);
-    assert_eq!(bar.volume.as_decimal(), Decimal::from(2 * minutes));
-}
-
-type ReplayBar = (u64, [String; 4], String);
-
-// Historical SimNow fixture lacks recorded arrival/adoption evidence.
-// Keep its original oracle as a legacy regression, not a production
-// coverage/receipt/auction acceptance test.
-fn replay_legacy_fixture_bars(case: &Value, pre_open: Option<&Value>, period: &str) -> Vec<ReplayBar> {
-    let instrument = instrument();
-    let mut bars = ReplayBars::new(instrument.id, period);
-    let mut actual = Vec::new();
-    let mut drain = |bars: &mut ReplayBars, now: UnixNanos| {
-        while bars
-            .deadline()
-            .is_some_and(|deadline| deadline <= now.as_u64())
-        {
-            if let Some(bar) = bars.close(now, &instrument).unwrap() {
-                actual.push((
-                    bar.ts_event.as_u64(),
-                    [bar.open, bar.high, bar.low, bar.close].map(|p| p.to_string()),
-                    bar.volume.to_string(),
-                ));
-            }
-        }
-    };
-    for raw in pre_open
-        .into_iter()
-        .chain(case["snapshots"].as_array().unwrap())
-    {
-        let mut row = trade_snapshot(
-            raw["ActionDay"].as_str().unwrap(),
-            raw["TradingDay"].as_str().unwrap(),
-            raw["UpdateTime"].as_str().unwrap(),
-            raw["Volume"].as_i64().unwrap().try_into().unwrap(),
-            raw["LastPrice"].as_str().unwrap().parse().unwrap(),
-        );
-        row.update_millis = raw["UpdateMillisec"].as_i64().unwrap().try_into().unwrap();
-        row.received = snapshot_timestamp(snapshot_datetime(&row).unwrap()).unwrap();
-        drain(&mut bars, row.received);
-        bars.ingest(&row, &instrument).unwrap();
-    }
-    drain(
-        &mut bars,
-        (case["finish_ns"].as_u64().unwrap() + 2_000_000_000).into(),
-    );
-    actual
-}
-
-fn assert_minute_replay(case: &Value, pre_open: Option<&Value>) {
-    let expected: Vec<_> = case["expected"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .skip(usize::from(pre_open.is_none()))
-        .map(|row| {
-            (
-                row["ts_event"].as_u64().unwrap(),
-                ["open", "high", "low", "close"]
-                    .map(|key| row[key].as_str().unwrap().to_owned()),
-                row["volume"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    assert!(!expected.is_empty());
-    assert_eq!(replay_legacy_fixture_bars(case, pre_open, "1-MINUTE"), expected);
-}
-
-#[test]
-#[ignore = "legacy fixture only; requires CTP_BAR_REPLAY, not production acceptance"]
-fn minute_bars_match_the_captured_simnow_replay() {
-    let path = std::env::var_os("CTP_BAR_REPLAY").expect("set CTP_BAR_REPLAY");
-    let spec: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let case = &spec["cases"][0];
-    assert_eq!(case["trade_ohlc_only"], true);
-    assert_minute_replay(case, None);
-    for minutes in [3_u64, 5, 15] {
-        let span = minutes * sessions::MINUTE;
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for row in case["expected"].as_array().unwrap() {
-            let end = row["ts_event"].as_u64().unwrap();
-            groups
-                .entry((end - 1) / span * span + span)
-                .or_default()
-                .push(row);
-        }
-        let expected: Vec<_> = groups
-            .into_iter()
-            .filter(|(_, rows)| rows.len() == minutes as usize)
-            .map(|(end, rows)| {
-                let get = |row: &Value, key: &str| {
-                    row[key].as_str().unwrap().parse::<Decimal>().unwrap()
-                };
-                let high = rows.iter().map(|row| get(row, "high")).max().unwrap();
-                let low = rows.iter().map(|row| get(row, "low")).min().unwrap();
-                let volume = rows.iter().map(|row| get(row, "volume")).sum::<Decimal>();
-                (
-                    end,
-                    [
-                        get(rows[0], "open"),
-                        high,
-                        low,
-                        get(rows.last().unwrap(), "close"),
-                    ]
-                    .map(|price| price.to_string()),
-                    volume.to_string(),
-                )
-            })
-            .collect();
-        assert!(!expected.is_empty());
-        assert_eq!(
-            replay_legacy_fixture_bars(case, None, &format!("{minutes}-MINUTE")),
-            expected
-        );
-    }
-}
-
-#[test]
-#[ignore = "legacy fixture only; requires CTP_BAR_OPEN_REPLAY, not production acceptance"]
-fn minute_bars_match_simnow_opening_auction_capture() {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("CTP_BAR_OPEN_REPLAY").expect("set CTP_BAR_OPEN_REPLAY"),
-    );
-    let spec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let case = &spec["cases"][0];
-    let first = &case["snapshots"][0];
-    let captured = std::fs::read_to_string(path.with_file_name("events.jsonl")).unwrap();
-    let auction = captured
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|event| event["kind"] == "quote_snapshot")
-        .map(|event| event["data"].clone())
-        .find(|row| {
-            row["UpdateTime"] == "20:59:00"
-                && row["TradingDay"] == first["TradingDay"]
-                && row["InstrumentID"] == first["InstrumentID"]
-        })
-        .expect("missing the captured SimNow auction");
-    assert_eq!(auction["Volume"], case["initial_cumulative_volume"]);
-    assert_minute_replay(case, Some(&auction));
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let day = "2026-10-08".parse().unwrap();
+    let phases = exchange.sessions("RB", day).unwrap();
+    let plan = sessions::TradingDay::new(phases).unwrap();
+    let timestamp = |time| trade_snapshot("20261008", "20261008", time, 0, 100).received;
+    let reopen = timestamp("10:30:00");
+    let phase = exchange.session_at("RB", reopen).unwrap().unwrap();
+    let (session, _) = plan.session_for_phase(phase).unwrap();
+    let window = plan.window(session, reopen.as_u64(), minutes * sessions::MINUTE).unwrap();
+    assert_eq!(window.start, timestamp(expected_start).as_u64());
+    assert_eq!(window.end, timestamp(expected_end).as_u64());
 }
 
 // Recorded-receipt replay of the production counter, projection and
