@@ -163,3 +163,8 @@ Owner confirmed R2 domain audit; implementation §13.16 and corrected strict pri
 ## R3 domain semantics approved
 
 Owner confirmed R3; implementation §13.17 records fact authority and coverage, missing-vs-absent, standard report tasks, gross vs net, identity/attribution/economic recovery, unknown fees and no invented history. Keep Core reconciliation and explicit unsupported boundaries. No new runtime tests or code changes; historical experiments remain scoped to their actual inputs and pin. Continue R4/R5 global semantics review before R1 coding.
+
+
+## R4 domain contract — service lifecycle simplification
+
+Owner noted production CTP availability is periodic and continued review. §13.18 establishes application-owned planned start/stop, standard LiveNode startup across service windows, limited in-service fault recovery, no adapter service scheduler or assumed 24h availability. Keep unresolved facts across sessions, strict native generation isolation, day/rate/inventory invalidation, no unverified settlement side effects. Old IntentStore-dependent takeover evidence does not certify the new architecture. R4 runtime gates pending. R5 review next; no code or new test run.
