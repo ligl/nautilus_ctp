@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，使用 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider 及事件接口，实现符合国内期货市场业务规则的行情接入、历史回放与交易执行能力。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能实测数据待审查。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前为 S 阶段全工程收敛，不是 R1 功能实施。Execution 仅具有限只读能力，生产交易关闭。
+> **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能实测已审查，文档重组后的本地布局检查待执行。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。当前为 S 阶段全工程收敛，不是 R1 功能实施。Execution 仅具有限只读能力，生产交易关闭。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -89,7 +89,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 当前 Manifest 固定 NautilusTrader [0.70.0 / 663695d](https://github.com/nautechsystems/nautilus_trader/commit/663695d39621a249858e2e05c64b1e2035d5b803) 与 ctp2rs [0.1.11 / f5d1e32](https://github.com/pseudocodes/ctp2rs/commit/f5d1e3244bb1e8831742e0efbe7a707780e39261)。主工程及独立验证工程使用一致 revision。
 
-主工程当前锁文件已通过本地双 ABI `--locked` 编译与测试；统一离线回归在 58bada0 返回 12 项顶层 EXIT_0，性能报告待审查。历史[升级记录](docs/development/dependency-upgrade-20261208.md)仅说明升级过程。
+主工程当前锁文件已通过本地双 ABI `--locked` 编译与测试；统一离线回归在 58bada0 返回 12 项顶层 EXIT_0，[性能报告已审查](docs/validation/results/s-performance-review-20261210.md)。历史[升级记录](docs/development/dependency-upgrade-20261208.md)仅说明升级过程。
 
 ```bash
 # Original CTP

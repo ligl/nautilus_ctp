@@ -10,3 +10,5 @@
 | 历史工程验收 | [G0 registration](g0-registration.md)、[Initial](initial-acceptance.md)、[Remaining](remaining-acceptance.md)、[Final follow-up](ctp-final-followup.md) |
 
 对应的 JSON 文件与报告同目录；使用原始文件名复现。退役证据见 [history](../history.md)。当前回归记录在 [阶段 checkpoint](../plans/ctp-trader-r1-checkpoint.md)，运行目录生成于 target/validation，不将本机日志自动写入 Git。
+
+当前 S 性能审查：[2026-12-10 Data Projection A/B + Soak](s-performance-review-20261210.md)。
