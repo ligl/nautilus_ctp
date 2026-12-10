@@ -1,7 +1,6 @@
-//! Immutable native order identities, durably recorded before any future SDK send.
-//! This slice deliberately has no send, retry, resolution or deletion method.
-//! A committed or interrupted intent requires reconciliation, never resubmission.
-//! The trusted local filesystem directory is account-scoped and owner-private.
+//! Historical offline identity fixture. Not compiled into production.
+//! Retained temporarily to preserve existing native command failure and no-resend evidence.
+//! Replace with standard ExecutionClient integration tests before removing.
 
 use std::{
     collections::HashMap,

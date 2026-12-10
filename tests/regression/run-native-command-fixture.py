@@ -27,7 +27,7 @@ def main():
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
-                 "--lib", "execution::intent_store::tests::native_fixture_command_lifecycle",
+                 "--lib", "execution::legacy_identity_fixture::tests::native_fixture_command_lifecycle",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,

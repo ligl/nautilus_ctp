@@ -16,49 +16,6 @@ use crate::{
     ctp_api::{CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState},
 };
 
-#[cfg(unix)]
-#[tokio::test]
-async fn configured_intent_owner_requires_explicit_initialization_and_excludes_peer() {
-    use crate::config::CtpIntentStoreConfig;
-    let parent = tempfile::tempdir().unwrap();
-    let directory = parent.path().join("account");
-    let config = CtpExecutionClientConfig {
-        trader: CtpTraderConfig {
-            front: CtpFrontConfig {
-                library: "unused".into(), addresses: vec!["tcp://127.0.0.1:1".into()],
-                production_mode: false,
-            },
-            credentials: CtpCredentials {
-                broker_id: "0000".into(), user_id: "investor".into(), password: "test".into(),
-            },
-            authentication: None,
-        },
-        exchanges: vec![CtpExchange::Shfe],
-        account_id: AccountId::from("CTP-TEST"),
-        investor_id: "investor".into(), native_account_id: "funds".into(),
-        connect_timeout: Duration::from_secs(1),
-        rate_instruments: vec![],
-        intent_store: Some(CtpIntentStoreConfig { namespace: "fixture".into(), directory: directory.clone() }),
-    };
-    let trader = TraderId::from("TESTER-001");
-    let client_id = ClientId::from("CTP");
-    let build = || CtpExecutionClient::new(trader, client_id,
-        CacheView::new(Rc::new(RefCell::new(Cache::default()))), config.clone()).unwrap();
-    let mut first = build();
-    let mut peer = build();
-    assert!(first.acquire_intent_owner().is_err());
-    assert!(!directory.exists());
-    config.initialize_intent_store(trader, client_id).unwrap();
-    assert!(config.initialize_intent_store(trader, client_id).is_err());
-    first.acquire_intent_owner().unwrap();
-    first.acquire_intent_owner().unwrap();
-    assert!(peer.acquire_intent_owner().is_err());
-    first.begin_shutdown();
-    assert!(peer.acquire_intent_owner().is_err());
-    first.disconnect().await.unwrap();
-    peer.acquire_intent_owner().unwrap();
-}
-
 #[rstest]
 #[case::empty(0, 0, CtpExchange::Dce, false, true)]
 #[case::one_unfilled_order(1, 0, CtpExchange::Dce, false, true)]
@@ -133,7 +90,6 @@ async fn startup_report_requires_complete_consistent_queries(
             native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(1),
             rate_instruments: Vec::new(),
-            intent_store: None,
         },
     )
     .unwrap();

@@ -5,9 +5,10 @@ mod account;
 // account reflection and recovery contracts are implemented.
 #[allow(dead_code)]
 mod intent;
-#[cfg(unix)]
+// Historical offline SDK fixture only; never part of the runtime client.
+#[cfg(all(test, unix))]
 #[allow(dead_code)]
-mod intent_store;
+mod legacy_identity_fixture;
 mod reconciliation;
 mod session;
 
@@ -48,42 +49,6 @@ use crate::{
     ctp_api::{NativeFrontSlot, TraderHealth},
 };
 
-#[cfg(unix)]
-use intent_store::{AccountScope, IntentStore};
-
-#[cfg(unix)]
-fn intent_scope(config: &CtpExecutionClientConfig, trader_id: TraderId, client_id: ClientId) -> Result<AccountScope> {
-    let store = config.intent_store.as_ref().context("CTP intent store is not configured")?;
-    ensure!(store.directory.is_absolute(), "CTP intent store requires an absolute directory");
-    Ok(AccountScope {
-        namespace: store.namespace.clone(),
-        broker_id: config.trader.credentials.broker_id.clone(),
-        investor_id: config.investor_id.clone(),
-        funds_account_id: config.native_account_id.clone(),
-        account_id: config.account_id,
-        client_id,
-        trader_id,
-    })
-}
-
-impl CtpExecutionClientConfig {
-    /// Explicit offline initialization, never invoked implicitly by connect.
-    /// The operator must establish deployment/account identity before calling.
-    pub fn initialize_intent_store(&self, trader_id: TraderId, client_id: ClientId) -> Result<()> {
-        #[cfg(unix)]
-        {
-            let scope = intent_scope(self, trader_id, client_id)?;
-            let directory = &self.intent_store.as_ref().context("CTP intent store is not configured")?.directory;
-            drop(IntentStore::initialize(directory, scope)?);
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (trader_id, client_id);
-            bail!("CTP intent store is supported only on Unix")
-        }
-    }
-}
 use session::{CoverageRequest, TraderWorker, WorkerRequest};
 
 pub(crate) struct CtpExecutionClient {
@@ -98,9 +63,7 @@ pub(crate) struct CtpExecutionClient {
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
-    // Held across every TraderWorker generation, not owned by the SDK session.
-    #[cfg(unix)]
-    intent_owner: Option<IntentStore>,
+
 }
 
 impl CtpExecutionClient {
@@ -111,15 +74,6 @@ impl CtpExecutionClient {
         config: CtpExecutionClientConfig,
     ) -> Result<Self> {
         config.trader.front.single_address()?;
-        if config.intent_store.is_some() {
-            #[cfg(not(unix))]
-            bail!("CTP intent store is supported only on Unix");
-            #[cfg(unix)]
-            {
-                let scope = intent_scope(&config, trader_id, client_id)?;
-                scope.validate()?;
-            }
-        }
         for identity in [&config.investor_id, &config.native_account_id] {
             ensure!(
                 !identity.is_empty() && identity.bytes().all(|b| b.is_ascii_graphic()),
@@ -168,29 +122,7 @@ impl CtpExecutionClient {
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
-            #[cfg(unix)]
-            intent_owner: None,
         })
-    }
-
-    #[cfg(unix)]
-    fn acquire_intent_owner(&mut self) -> Result<()> {
-        if let Some(config) = self.config.intent_store.as_ref() {
-            if self.intent_owner.is_none() {
-                let scope = intent_scope(&self.config, self.trader_id, self.client_id)?;
-                let owner = IntentStore::open(&config.directory, scope)?;
-                // Valid retained identities require query/reconciliation,
-                // not rejection at the transport boundary. No send permission.
-                self.intent_owner = Some(owner);
-            }
-            self.intent_owner.as_ref().context("Missing CTP intent owner")?.ensure_healthy()?;
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn needs_identity_recovery(&self) -> bool {
-        self.intent_owner.as_ref().is_some_and(|owner| !owner.is_empty_and_healthy())
     }
 
     fn has_current_account_evidence(&self) -> bool {
@@ -353,8 +285,6 @@ impl ExecutionClient for CtpExecutionClient {
             self.tasks.start_generation()?;
         }
         self.native_slot.ensure_idle()?;
-        #[cfg(unix)]
-        self.acquire_intent_owner()?;
         let config = &self.config;
         let (session, account) = session::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
@@ -419,9 +349,6 @@ impl ExecutionClient for CtpExecutionClient {
     async fn disconnect(&mut self) -> Result<()> {
         self.begin_shutdown();
         self.drain().await?;
-        // Never release the owner on an unconfirmed explicit shutdown.
-        #[cfg(unix)]
-        { self.intent_owner.take(); }
         Ok(())
     }
 
@@ -433,9 +360,6 @@ impl ExecutionClient for CtpExecutionClient {
             lookback.is_none(),
             "CTP does not yet support bounded execution history"
         );
-        #[cfg(unix)]
-        ensure!(!self.needs_identity_recovery(),
-            "Retained CTP native identities require standard reconciliation");
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(
             generation != 0 && self.is_connected(),
