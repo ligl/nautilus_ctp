@@ -560,3 +560,11 @@ Backtest 若要求相同 CTP 资金语义，采用 reported 状态来源的方�
 #### 研究范围收敛：Backtest 专题延期（2026-12-11）
 
 用户确认当前关注领域及架构可行性，不继续展开 Backtest 具体模拟细节，后续另行专题研究。统一 CTP Venue、统一合约身份、Reported Account 的互斥计算所有权、标准 AccountState 报告入口、原生订单/持仓/风险消费及交易日与事件时间分离的结构依据已明确。Backtest 具备原生 reported 状态接入的静态候选路径；这不等于已通过端到端运行验收，也不代表原生 Portfolio.equity 在所有柜台资金口径下一致。既有余额/权益数学反例保留为明确兼容边界，Live 的具体资金映射仍须按柜台事实及 Nautilus 契约确认。Backtest 的保证金、浮盈可用性、今昨成本、日结、事件时序、历史数据及交易日统计细节归后续专题，不再阻塞当前 Live Adapter 设计，不提前增加模拟账户组件或修改 Core。本次仅记录研究范围裁定，无业务代码或运行测试。
+
+#### Live R1 账户报告契约收敛（2026-12-11）
+
+Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实际保证金及可用资金的权威来源，Adapter 不重新计算柜台资金、不按自然日重置账户、不维护独立账本。CTP [OnRspQryTradingAccount](https://documentation.help/CTP-API-cn/ONRSPQRYTRADINGACCOUNT.html) 提供 Balance、Available、CurrMargin、FrozenMargin、FrozenCommission、FrozenCash、PositionProfit、CloseProfit、Commission、PreBalance、TradingDay 等；[TqSdk 字段文档](https://doc.shinnytech.com/tqsdk/latest/reference/tqsdk.objs.html) 支持普通期货资金与冻结分类，但不证明全部生产柜台口径。此次 CTP 6.7.11 镜像正文获取失败，不能宣称新 ABI 逐字段核验完成。
+
+推荐正式采用 Margin/Reported（calculate_account_state=false，AccountState.is_reported=true），F=Available，L=实际资金占用（普通期货候选 CurrMargin+FrozenMargin+FrozenCommission+FrozenCash，须确认互斥完整性），T=F+L，账户级 MarginBalance(None) initial=FrozenMargin、maintenance=CurrMargin，保留必要柜台原始经济字段于 AccountState.info；不得重复报告同一保证金或使用 derived clamp 隐藏真实负 Free。原生 Portfolio equity 与柜台 Balance 的普遍一致性限制见前述反例；不为追求该值而伪造资金占用。此映射优先级及具体字段公式仍待用户确认，不覆盖 §13.4 的历史有限样本验收或冒充已批准最终映射。用户批准后应统一修订 §13.4/13.15 等正式条款，旧证据保持原貌。
+
+报告生命周期复用既有标准 query_account、Native 请求/回调、AccountState 和 ExecutionEventEmitter/Portfolio 入口；启动和重连先获得当前代完整权威账户报告，账户/币种/业务范围/TradingDay/终止回报核验后发布；真实回报触发按现有查询流控及时刷新，合并重复刷新需求，不每笔阻塞查询，不为尚未取得的柜台报告虚构增量。查询返回时间不是柜台原子切面，过期代次/明显较旧报告不覆盖新事实。正常盘间断线不是自然日结算事件。账户报告时效与订单/成交事实分别判断，真实成交不因资金查询失败丢弃；不得以陈旧报告宣称账户资金最新。RiskEngine 使用 reported Free 与原生预留、仍计算新单初始保证金；柜台最终决定受理，原生预留在 open/closed 时释放，报告滞后导致的资金检查缺口须实证并作为新开仓准入边界，不能默认重新建影子资金账本。撤单及真实减仓不因缺少新开仓资金信息一律阻断，仍满足原生身份和数量等必要条件。后续 R1 验收集中核对正/负浮盈、资金不足、冻结/撤销、成交、跨 TradingDay 重连、迟到报告、账户级保证金及风险消费；不继续研究模拟算法。本轮无业务代码修改、无运行测试。
