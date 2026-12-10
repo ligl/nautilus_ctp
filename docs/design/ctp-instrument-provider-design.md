@@ -3,6 +3,10 @@
 状态：2026-12-08 I1 用户报告两 SDK feature 回归 test ok；I2 受控 fixture 候选待本地执行；不作为生产验收通过声明。
 基线：nautilus_ctp 8003b934f2d6b6e8959939236efefcb37fca08e2；NautilusTrader 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
 
+## 已确认身份契约（2026-12-11）
+
+遵循[总领域契约](../architecture/ctp-domain-refactoring.md)：Provider 对 Live/Replay/Backtest 生成统一 Venue=CTP 的 InstrumentId；真实交易所保留为 exchange(MIC) 及必要原生 ExchangeID，raw_symbol 保留 SDK 原文。全量加载覆盖逻辑 CTP 服务受支持的六所合约，不按 Nautilus Venue 拆分；精确查询和反向映射依赖可信定义，不由 `.CTP` 猜实际交易所。完整 Symbol 编码及历史唯一性仍待核验；冲突拒绝，不合并不同合约。旧实现和下文历史验收保持原样，不表示迁移已通过。
+
 ## 1. 真实上游契约
 
 - [common/providers.rs](https://github.com/nautechsystems/nautilus_trader/blob/4fe0e3c3b60f05b31f8682f24609d5914ddd4267/crates/common/src/providers.rs) 定义 `InstrumentProvider`（async_trait(?Send)）及 `InstrumentStore`（按 InstrumentId 索引、插入顺序、初始化标志）。load_ids 默认逐项 load，适配器可覆盖；load_all 必须代表加载 venue 可用的定义，而不是当前订阅集合。
