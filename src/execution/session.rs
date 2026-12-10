@@ -22,48 +22,11 @@ pub(super) struct CoverageRequest {
     pub response: oneshot::Sender<Result<ExecutionCoverage>>,
 }
 
-#[cfg(unix)]
-use crate::ctp_api::PrivateBatch;
-
-#[allow(dead_code)]
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     QueryAccount {
         generation: u64,
         command_id: nautilus_core::UUID4,
-    },
-    #[cfg(all(test, unix))]
-    FixtureRefresh(CoverageRequest),
-    #[cfg(all(test, unix))]
-    FixtureObserve {
-        generation: u64,
-        response: oneshot::Sender<Result<crate::ctp_api::ObservationCoverage>>,
-    },
-    #[cfg(all(test, unix))]
-    FixturePrepareClose {
-        generation: u64,
-        coverage: Arc<ExecutionCoverage>,
-        facts: super::intent::SubmitIntent,
-        response: oneshot::Sender<Result<crate::ctp_api::FixtureInsert>>,
-    },
-    #[cfg(all(test, unix))]
-    FixtureSendClose {
-        generation: u64,
-        prepared: crate::ctp_api::FixtureInsert,
-        response: oneshot::Sender<Result<i32>>,
-    },
-    #[cfg(unix)]
-    PrivateSnapshot {
-        generation: u64,
-        wait_for_activity: bool,
-        after_revision: Option<u64>,
-        response: oneshot::Sender<Result<PrivateBatch>>,
-    },
-    #[cfg(unix)]
-    RetirePrivateOrder {
-        generation: u64,
-        batch: PrivateBatch,
-        response: oneshot::Sender<Result<()>>,
     },
 }
 
@@ -190,28 +153,11 @@ impl TraderWorker {
         epoch: u64,
         queryable: bool,
     ) -> Result<()> {
-        // One explicit host waiter, not a polling task. It is fulfilled
-        // after either idle or query processing retains private callbacks.
-        #[cfg(unix)]
-        let mut private_waiter: Option<(Option<u64>, oneshot::Sender<Result<PrivateBatch>>)> = None;
         loop {
-            // Late protocol facts can be acknowledged from an existing
-            // application receipt without creating another economic event.
+            // Keep native protocol observation handling; no host application
+            // receipt or private execution event is synthesized here.
             #[cfg(unix)]
             session.resolve_late_commands()?;
-            #[cfg(unix)]
-            if let Some((after, waiter)) = private_waiter.take() {
-                if !waiter.is_closed() {
-                    match session.private_batch() {
-                        Ok(batch) if batch.len() > 0 && after.is_none_or(|revision| batch.revision() > revision) => {
-                            let _ = waiter.send(Ok(batch));
-                        }
-                        // Wait for an actual newly retained observation.
-                        // Never redeliver the same unresolved batch in a loop.
-                        _ => private_waiter = Some((after, waiter)),
-                    }
-                }
-            }
             tokio::select! {
                 biased;
                 result = session.wait_for_private_activity() => {
@@ -255,95 +201,6 @@ impl TraderWorker {
                             }
                             continue;
                         },
-                        #[cfg(all(test, unix))]
-                        WorkerRequest::FixtureRefresh(request) => {
-                            let result = if !queryable || request.generation != epoch {
-                                Err(anyhow!("CTP refresh belongs to an expired session"))
-                            } else {
-                                session.refresh_fixture_coverage(self.config.connect_timeout).await
-                            };
-                            let _ = request.response.send(result);
-                            if !session.health().is_transport_valid() {
-                                return Err(anyhow!("CTP refresh query lost transport"));
-                            }
-                            continue;
-                        }
-                        #[cfg(all(test, unix))]
-                        WorkerRequest::FixtureObserve { generation, response } => {
-                            let result = if !queryable || generation != epoch
-                                || self.generation.load(Ordering::Acquire) != epoch {
-                                Err(anyhow!("CTP observation belongs to an expired session"))
-                            } else {
-                                session.observe_fixture_coverage(self.config.connect_timeout).await
-                            };
-                            let _ = response.send(result);
-                            if !session.health().is_transport_valid() {
-                                return Err(anyhow!("CTP observation query lost transport"));
-                            }
-                            continue;
-                        }
-                        #[cfg(all(test, unix))]
-                        WorkerRequest::FixturePrepareClose { generation, coverage, facts, response } => {
-                            use crate::ctp_api::{CtpOrderSide, Offset};
-                            use nautilus_model::enums::OrderSide;
-                            let result = (|| {
-                                ensure!(queryable && generation == epoch && self.generation.load(Ordering::Acquire) == epoch,
-                                    "CTP prepare belongs to an expired session");
-                                ensure!(matches!(facts.offset, Offset::CloseToday | Offset::CloseYesterday),
-                                    "Fixture worker only prepares explicit closes");
-                                facts.validate()?;
-                                let side = match facts.side {
-                                    OrderSide::Buy => CtpOrderSide::Buy,
-                                    OrderSide::Sell => CtpOrderSide::Sell,
-                                };
-                                session.prepare_fixture_insert(&coverage, facts.instrument_id, side, facts.offset,
-                                    facts.quantity, facts.limit_price.as_decimal())
-                            })();
-                            let _ = response.send(result);
-                            continue;
-                        }
-                        #[cfg(all(test, unix))]
-                        WorkerRequest::FixtureSendClose { generation, prepared, response } => {
-                            let result = if !queryable || generation != epoch || self.generation.load(Ordering::Acquire) != epoch {
-                                Err(anyhow!("CTP send belongs to an expired session"))
-                            } else if response.is_closed() {
-                                // No live host awaits this attempt. The durable
-                                // intent remains unresolved, never auto-retry.
-                                Err(anyhow!("CTP fixture send receiver dropped"))
-                            } else {
-                                let result = session.send_fixture_insert(prepared).map(|receipt| receipt.code);
-                                if !session.health().is_current() { self.mark_account(false); }
-                                result
-                            };
-                            let _ = response.send(result);
-                            continue;
-                        }
-                        #[cfg(unix)]
-                        WorkerRequest::PrivateSnapshot { generation, wait_for_activity, after_revision, response } => {
-                            if !queryable || generation != epoch {
-                                let _ = response.send(Err(anyhow!("CTP private snapshot belongs to an unavailable or expired session")));
-                            } else if wait_for_activity {
-                                if private_waiter.as_ref().is_some_and(|(_, waiter)| !waiter.is_closed()) {
-                                    let _ = response.send(Err(anyhow!("CTP private snapshot waiter already exists")));
-                                } else {
-                                    private_waiter = Some((after_revision, response));
-                                }
-                            } else {
-                                // Snapshot failure alone does not retire transport.
-                                let _ = response.send(session.private_batch());
-                            }
-                            continue;
-                        }
-                        #[cfg(unix)]
-                        WorkerRequest::RetirePrivateOrder { generation, batch, response } => {
-                            let result = if !queryable || generation != epoch {
-                                Err(anyhow!("CTP private acknowledgement belongs to an expired session"))
-                            } else {
-                                session.retire_private_order(&batch)
-                            };
-                            let _ = response.send(result);
-                            continue;
-                        }
                     };
                     if !queryable || request.generation != epoch {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));

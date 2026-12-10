@@ -45,8 +45,6 @@ use crate::{
 
 #[cfg(test)]
 pub(crate) use commands::ReplyEvidence;
-#[cfg(all(test, unix))]
-pub(crate) use commands::FixtureInsert;
 #[cfg(test)]
 pub(crate) use snapshot::ObservationCoverage;
 pub(crate) use rates::RateFacts;

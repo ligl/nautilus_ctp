@@ -81,6 +81,9 @@ for family in ctp openctp; do
             printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
         done
     fi
+    # The old host application/close handoff is removed; standard live
+    # execution scenarios are not certified by the remaining SDK tests.
+    printf '%s-%s\tDEFERRED_STANDARD_EXECUTION\t-\n' "$family" trader-private-worker-handoff >> "$out/status.tsv"
     # Historical legacy recovery cases are not executed after baseline removal.
     # A transport reconnect is not a successful execution recovery.
     for case in trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do

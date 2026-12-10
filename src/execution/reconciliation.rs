@@ -646,23 +646,6 @@ impl TradeEconomics {
         Ok(Money::from_decimal_exact(fee.commission_cny, Currency::CNY())?)
     }
 
-    #[cfg(unix)]
-    pub(super) fn matches_applied(&self, event: &nautilus_model::events::OrderFilled, client: ClientOrderId) -> bool {
-        event.client_order_id == client && event.account_id == self.account_id
-            && event.instrument_id == self.instrument_id && event.venue_order_id == self.venue_order_id
-            && event.trade_id == self.trade_id && event.order_side == self.order_side
-            && event.last_qty == self.last_qty && event.last_px == self.last_px
-            && event.ts_event == self.ts_event
-    }
-}
-
-#[cfg(unix)]
-pub(super) fn trade_economics(
-    row: &TradeSnapshot, order: &OrderSnapshot, report: &OrderStatusReport,
-    cache: &Cache, observed: UnixNanos,
-) -> Result<TradeEconomics> {
-    let offset = row.offset.context("Unsupported CTP fill offset")?;
-    trade_economics_with_offset(row, order, report, cache, observed, offset)
 }
 
 fn trade_economics_with_offset(
