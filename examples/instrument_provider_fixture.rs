@@ -25,18 +25,18 @@ async fn main() -> anyhow::Result<()> {
         },
         authentication: None,
     }, Duration::from_secs(4), Rc::new(RefCell::new(VirtualClock::new())))?;
-    let rb: InstrumentId = "rb2701.SHFE".parse()?;
-    let hc: InstrumentId = "hc2701.SHFE".parse()?;
-    let bad: InstrumentId = "bad2701.SHFE".parse()?;
-    let silent: InstrumentId = "silent2701.SHFE".parse()?;
-    let cancel: InstrumentId = "cancel2701.SHFE".parse()?;
+    let rb: InstrumentId = "rb2701-XSGE.CTP".parse()?;
+    let hc: InstrumentId = "hc2701-XSGE.CTP".parse()?;
+    let bad: InstrumentId = "bad2701-XSGE.CTP".parse()?;
+    let silent: InstrumentId = "silent2701-XSGE.CTP".parse()?;
+    let cancel: InstrumentId = "cancel2701-XSGE.CTP".parse()?;
 
     provider.load(&rb, None).await?;
     ensure!(provider.store().count() == 1 && provider.store().contains(&rb));
     println!("PROVIDER initial loaded");
     if std::env::args().any(|arg| arg == "--discovery") {
         provider.load_all(None).await?;
-        let expected: Vec<_> = (0..512).map(|i| format!("rb{i:04}.SHFE").parse::<InstrumentId>())
+        let expected: Vec<_> = (0..512).map(|i| format!("zza{:02}{:02}-XSGE.CTP", i / 12, 1 + i % 12).parse::<InstrumentId>())
             .collect::<Result<_, _>>()?;
         ensure!(provider.store().is_initialized() && provider.store().count() == 512
             && !provider.store().contains(&rb)

@@ -30,8 +30,8 @@ impl ExecutionClientFactory for FixtureFactory {
         if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
                 .into_iter().take(if scenario == "r1-fill" { 2 } else { 1 }) {
-                let venue = reconciliation::order_id("rb2701.SHFE".parse()?, "20261201", system)?;
-                fees.insert((venue, TradeId::new_checked(format!("rb2701.SHFE:20261201:{trade}"))?), Money::from(fee));
+                let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
+                fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
             }
         }
         let mut client = CtpExecutionClient::new(trader, ClientId::new_checked(name)?, cache, config.clone())?;
@@ -56,7 +56,7 @@ impl FixtureStrategy {
     fn submit(&mut self, position: Option<PositionId>) -> Result<()> {
         let opening = position.is_none();
         let order = self.order().limit(
-            "rb2701.SHFE".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
+            "rb2701-XSGE.CTP".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
             Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
             Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
             None, None, None, None, None, None,
@@ -161,7 +161,7 @@ async fn native_live_node_orders() -> Result<()> {
         },
         exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
-        connect_timeout: Duration::from_secs(25), rate_instruments: if fee_mode == "rates" { vec!["rb2701.SHFE".parse()?] } else { vec![] },
+        connect_timeout: Duration::from_secs(25), rate_instruments: if fee_mode == "rates" { vec!["rb2701-XSGE.CTP".parse()?] } else { vec![] },
     };
     let routing = config.routing();
     let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?

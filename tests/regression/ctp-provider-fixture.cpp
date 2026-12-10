@@ -45,7 +45,13 @@ public:
             row.ProductClass = THOST_FTDC_PC_Futures;
             const auto emit_futures = [&](unsigned count, bool duplicate) {
                 for (unsigned i = 0; i < count; ++i) {
-                    std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "rb%04u", duplicate ? 0 : i);
+                    const unsigned n = duplicate ? 0 : i;
+                    // Distinct valid YYMM values; additional products cover overflow.
+                    std::snprintf(row.ProductID, sizeof(row.ProductID), "zz%c", char('a' + n / 1200));
+                    row.DeliveryYear = 2000 + (n % 1200) / 12;
+                    row.DeliveryMonth = 1 + n % 12;
+                    std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "%s%02d%02d",
+                                  row.ProductID, row.DeliveryYear % 100, row.DeliveryMonth);
                     spi_->OnRspQryInstrument(&row, nullptr, id, false);
                 }
             };
@@ -85,7 +91,10 @@ public:
         CThostFtdcInstrumentField row{};
         std::strcpy(row.InstrumentID, request->InstrumentID);
         std::strcpy(row.ExchangeID, "SHFE");
-        std::memcpy(row.ProductID, request->InstrumentID, 2);
+        const auto symbol_len = std::strlen(request->InstrumentID);
+        std::memcpy(row.ProductID, request->InstrumentID, symbol_len - 4);
+        row.DeliveryYear = 2027;
+        row.DeliveryMonth = 1;
         std::strcpy(row.OpenDate, "20260116");
         std::strcpy(row.ExpireDate, "20270115");
         row.ProductClass = THOST_FTDC_PC_Futures;

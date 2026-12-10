@@ -310,6 +310,8 @@ public:
         std::strcpy(instrument.InstrumentID, request->InstrumentID);
         std::strcpy(instrument.ExchangeID, "SHFE");
         std::memcpy(instrument.ProductID, request->InstrumentID, 2);
+        instrument.DeliveryYear = 2027;
+        instrument.DeliveryMonth = 1;
         std::strcpy(instrument.OpenDate, "20260102");
         std::strcpy(instrument.ExpireDate, "20270115");
         instrument.ProductClass = THOST_FTDC_PC_Futures;

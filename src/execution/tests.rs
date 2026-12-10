@@ -39,6 +39,8 @@ async fn startup_report_requires_complete_consistent_queries(
             exchange_id: "DCE",
             product_id: "m",
             product_class: "1",
+            delivery_year: 2027,
+            delivery_month: 1,
             open_date: "20260102",
             expire_date: "20270115",
             volume_multiple: 10,
@@ -56,6 +58,8 @@ async fn startup_report_requires_complete_consistent_queries(
                 exchange_id: "SHFE",
                 product_id: "rb",
                 product_class: "1",
+                delivery_year: 2027,
+                delivery_month: 1,
                 open_date: "20260102",
                 expire_date: "20270115",
                 volume_multiple: 10,
@@ -101,7 +105,7 @@ async fn startup_report_requires_complete_consistent_queries(
     *client.health.lock().unwrap() = Some(TraderHealth::for_test());
     // No automatic missing-order resolution until unbound identities and
     // coverage are supported. Direct confirmed-ID queries are tested below.
-    let instrument = "m2701.DCE".parse().unwrap();
+    let instrument = "m2701-XDCE.CTP".parse().unwrap();
     let uuid = nautilus_core::UUID4::new();
     let ts = UnixNanos::default();
     assert!(!client.supports_order_status_query(instrument));
@@ -115,7 +119,7 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
         uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-    let venue = nautilus_model::identifiers::VenueOrderId::from("m2701.DCE:20261116:123");
+    let venue = nautilus_model::identifiers::VenueOrderId::from("m2701-XDCE.CTP:20261116:123");
     let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None);
     let (targeted, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
         let WorkerRequest::QueryOrders { generation, instrument: actual, trading_day, response } =
@@ -213,11 +217,11 @@ async fn startup_report_requires_complete_consistent_queries(
     if with_peer {
         // SHFE is not a configured command route. It still belongs to
         // the account and must appear in the complete recovery report.
-        assert!(orders.values().any(|order| order.instrument_id.to_string() == "rb2701.SHFE"));
+        assert!(orders.values().any(|order| order.instrument_id.to_string() == "rb2701-XSGE.CTP"));
         assert!(orders.values().all(|order| order.account_id == account_id));
     }
-    if let Some(order) = orders.values().find(|order| order.instrument_id.to_string() == "m2701.DCE") {
-        assert_eq!(order.venue_order_id.as_str(), "m2701.DCE:20261116:123");
+    if let Some(order) = orders.values().find(|order| order.instrument_id.to_string() == "m2701-XDCE.CTP") {
+        assert_eq!(order.venue_order_id.as_str(), "m2701-XDCE.CTP:20261116:123");
         assert_eq!(order.ts_accepted.as_u64(), 1_794_574_800_000_000_000);
         assert_eq!(order.order_status, OrderStatus::Accepted);
         assert_eq!(order.order_side, Some(OrderSide::Sell));

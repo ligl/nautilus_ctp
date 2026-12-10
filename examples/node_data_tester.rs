@@ -29,7 +29,7 @@ mod native {
     };
     use nautilus_ctp::{
         calendar::TradingCalendar,
-        common::enums::CtpExchange,
+        common::enums::split_future_id,
         config::{
             CtpAuthentication, CtpCredentials, CtpDataClientConfig, CtpExecutionClientConfig,
             CtpFrontConfig, CtpMarketDataMode, CtpTraderConfig,
@@ -619,7 +619,7 @@ mod native {
         if let Some(account_id) = account_id {
             let mut exchanges = instruments
                 .iter()
-                .map(|id| CtpExchange::try_from(id.venue))
+                .map(|id| split_future_id(id).map(|(_, exchange)| exchange))
                 .collect::<Result<Vec<_>, _>>()?;
             exchanges.sort_unstable_by_key(|exchange| exchange.as_str());
             exchanges.dedup();

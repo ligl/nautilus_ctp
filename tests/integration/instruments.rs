@@ -22,6 +22,9 @@ fn instrument(row: &Value) -> CtpInstrument<'_> {
         exchange_id: text("ExchangeID"),
         product_id: text("ProductID"),
         product_class: text("ProductClass"),
+        // This historical captured rb2701 fixture predates delivery fields.
+        delivery_year: 2027,
+        delivery_month: 1,
         open_date: text("OpenDate"),
         expire_date: text("ExpireDate"),
         volume_multiple: i32::try_from(row["VolumeMultiple"].as_i64().unwrap()).unwrap(),
@@ -42,9 +45,9 @@ fn maps_captured_shfe_future() {
     let initialized = UnixNanos::from(received.as_u64() + 1);
     let contract = parse_shfe_future(instrument(&captured["data"]), received, initialized).unwrap();
 
-    assert_eq!(contract.id.to_string(), "rb2701.SHFE");
+    assert_eq!(contract.id.to_string(), "rb2701-XSGE.CTP");
     assert_eq!(contract.raw_symbol.as_str(), "rb2701");
-    assert_eq!(contract.exchange.unwrap().as_str(), "SHFE");
+    assert_eq!(contract.exchange.unwrap().as_str(), "XSGE");
     assert_eq!(contract.underlying.as_str(), "rb");
     assert_eq!(contract.asset_class, AssetClass::Commodity);
     assert_eq!(contract.currency, Currency::CNY());
@@ -106,19 +109,19 @@ fn maps_the_exchange_and_contract_class(
         instrument_id: symbol,
         exchange_id: code,
         product_id: product,
+        delivery_year: if symbol == "IF2612" { 2026 } else { 2027 },
+        delivery_month: match symbol { "IF2612" => 12, "T2703" => 3, _ => 1 },
         price_tick: tick.parse().unwrap(),
         ..instrument(&captured["data"])
     };
     let contract = parse_future(row, 0.into(), 0.into()).unwrap();
 
     assert_eq!(code.parse::<CtpExchange>().unwrap(), exchange);
-    assert_eq!(
-        CtpExchange::try_from(Venue::from(exchange)).unwrap(),
-        exchange
-    );
-    assert_eq!(contract.id.to_string(), format!("{symbol}.{code}"));
+    assert_eq!(contract.id.venue, Venue::from("CTP"));
+    let expected_contract = match symbol { "SR701" => "SR2701", _ => symbol };
+    assert_eq!(contract.id.to_string(), format!("{expected_contract}-{}.CTP", exchange.mic()));
     assert_eq!(contract.raw_symbol.as_str(), symbol);
-    assert_eq!(contract.exchange.unwrap().as_str(), code);
+    assert_eq!(contract.exchange.unwrap().as_str(), exchange.mic());
     assert_eq!(contract.asset_class, class);
     assert_eq!(contract.price_increment, Price::from(tick));
 }

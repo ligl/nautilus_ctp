@@ -197,7 +197,7 @@ fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
         BidVolume4: 7,
         ..Default::default()
     };
-    let id = "rb2701.SHFE".parse().unwrap();
+    let id = "rb2701-XSGE.CTP".parse().unwrap();
     let raw = raw_snapshot(&sdk, 100.into()).into_tick(id, None);
     assert_eq!(raw.last_price, Some(f64::MAX));
     assert_eq!(raw.prev_close_price, None);
@@ -208,7 +208,7 @@ fn raw_market_data_keeps_native_precision_and_unavailable_fields() {
     assert_eq!(serde_json::from_str::<CtpTick>(&json).unwrap(), raw);
     assert_ne!(
         CtpTick::data_type(id),
-        CtpTick::data_type("bu2701.SHFE".parse().unwrap()),
+        CtpTick::data_type("bu2701-XSGE.CTP".parse().unwrap()),
     );
 }
 
