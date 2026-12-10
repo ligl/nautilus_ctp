@@ -556,3 +556,7 @@ Backtest 若要求相同 CTP 资金语义，采用 reported 状态来源的方�
 日结公式及今昨仓成本依据：[中金财富期货](https://www.ciccfutures.com.cn/cjwt_8.jhtml)、[平安期货](https://futures.pingan.com/service/settlement-inquiries.shtml)、[中银国际期货](https://www.bocifco.com.cn/newsinfo.aspx?cid=3&id=42144)。仅账户日盈亏可由 E(t)-E(prev settlement)-日内净出入金推导，无须逐笔日结账本。仅当可用资金规则需要分别处理日内平仓与持仓盈亏时，才须获取这两个量。对普通线性期货，按实际今昨桶及真实平仓分配计算日内未实现 U_d：今仓以其开仓成本，昨仓以昨结算价；日内已实现净收益 R_d=E(t)-E(prev)-日内净出入金-U_d；如需要柜台毛平仓盈亏再加回当日费用（须独立证实来源）。若按方向/逐仓选择性计入盈亏，不能用账户净 U_d 代替规则所需粒度。原生 Position.events、avg_px_open、quantity、commissions 等是事实来源，但单一 avg_px_open 不能区分今昨成本，且原生净仓/策略归属不一定等于柜台开平分配；复用执行已需要的真实今昨库存语义，缺少的仅补足成本/结算事实，不复制 Position/OMS。
 
 最小状态：当前 TradingDay、上次结算权益基准、有效昨结算价（每持仓合约）、规则/费率版本及原生数据不能推导的今昨分配事实；B0/出入金等作为输入，按需要保存，不先设计新对象。日结须以实际可知结算价和时间更新基准；不能用自然日或最后bar代替。保证金、冻结、可用资金仍按真实规则计算而非从生命周期盈亏直接推定；Algorithm 与 AvailIncludeCloseProfit 独立，见 https://documentation.help/CTP-API-cn/ONRSPQRYBROKERTRADINGPARAMS.html；实际柜台参数及作用粒度未验证，不冻结默认规则。原生 AccountState.info 可承载真实权益和日结字段，账户余额映射/原生 equity 冲突仍待用户裁定。此轮静态设计及文档更新，无业务代码、运行测试。
+
+#### 研究范围收敛：Backtest 专题延期（2026-12-11）
+
+用户确认当前关注领域及架构可行性，不继续展开 Backtest 具体模拟细节，后续另行专题研究。统一 CTP Venue、统一合约身份、Reported Account 的互斥计算所有权、标准 AccountState 报告入口、原生订单/持仓/风险消费及交易日与事件时间分离的结构依据已明确。Backtest 具备原生 reported 状态接入的静态候选路径；这不等于已通过端到端运行验收，也不代表原生 Portfolio.equity 在所有柜台资金口径下一致。既有余额/权益数学反例保留为明确兼容边界，Live 的具体资金映射仍须按柜台事实及 Nautilus 契约确认。Backtest 的保证金、浮盈可用性、今昨成本、日结、事件时序、历史数据及交易日统计细节归后续专题，不再阻塞当前 Live Adapter 设计，不提前增加模拟账户组件或修改 Core。本次仅记录研究范围裁定，无业务代码或运行测试。
