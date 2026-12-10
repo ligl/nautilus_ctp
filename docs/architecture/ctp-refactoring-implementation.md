@@ -369,3 +369,15 @@ R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispa
 6. 反例覆盖普通开平、浮盈超过保证金、负可用、跨日结算、部分平仓、多策略/多 venue、订单资金预留、重连、估值错位、回测重复运行；同条件对比动态权益、可用资金、保证金、订单及统计。当前只有源码审查与代数推导，无新增 SimNow 或本地运行验证，未授权据此开放生产交易。
 
 每次讨论形成明确领域结论后同步本节；候选、排除、已确认和运行证据分别记录。设计冻结前不以现有实现限制推导，不提前编码。
+
+#### 官方会计契约补充审查（2026-12-11）
+
+锁定版 [Accounting Guide](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/accounting.md#L74-L150) 明确：Locked 是不可用于新订单的预留抵押资金；Free 用于新订单；Total 可按 venue 报告 wallet/net liquidation/margin balance 等不同口径。不能将 Total 一律定义为生命周期静态现金，也不能将 Locked 定义为无经济含义的代数余项。
+
+锁定版 [Portfolio Guide](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/portfolio.md#L153-L169) 明确记录 reported-account 的 venue total 不做归一化，原生 Portfolio equity 可能与 venue equity 不同。该差异是官方已知能力边界，不是 Adapter 必须通过扭曲其他账户字段消除的错误。在同一估值截面，若 E-U<A，则同时要求原生 equity=E、free=A、total=free+locked、locked>=0 不可满足。禁止以负 Locked、虚构成交或资金流、重置 Position 成本强行满足。该反例为数学推导，不代表已观测 SimNow 账户采用该规则。
+
+候选优先级：首先维护原生余额经济语义、真实可用资金、订单/持仓语义及柜台权威经济事实；在可兼容范围内实现原生 equity 一致。若原生口径存在不可消除差异，明确区分 venue reported equity 与原生计算 equity；具体 Total 选择、Locked 的真实占用含义、原生风险校验覆盖、策略查询与统计输入仍需审查，尚未冻结。不可仅为数学可行而选 Total=max(E-U,A)，也不可默认 Total=Balance 适用于所有 CTP 账户（期权、信用、其他资金项目需单独核实）。不新增账户模型；优先标准 AccountState.info 保留柜台权益等扩展事实。原生 Portfolio equity 的局限不等于可以放弃正确的账户经济结果或回测验收。
+
+[Accounting Guide 的 settlement 与 margin scopes](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/accounting.md#L238-L290) 进一步确认：reported cash/margin account 跳过 fill-driven balance calculations；结算精度可能不同于内部 PnL；MarginAccount.apply 替换两个保证金集合（余额及保证金同时为空的事件除外），故包含余额的更新不得遗漏仍有效的保证金项。后续账户更新设计必须遵守这一原生契约。
+
+以上为官方指南及此前固定 revision 源码的审查结果，无新增运行验证；没有批准最终字段映射或修改业务代码。
