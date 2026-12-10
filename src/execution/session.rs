@@ -8,13 +8,14 @@ use std::sync::{
 use anyhow::{Context, Result, anyhow, ensure};
 use nautilus_common::live::dst::time;
 use nautilus_live::execution::emitter::ExecutionEventEmitter;
+use nautilus_model::identifiers::InstrumentId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::account::{self, AccountProjection};
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -24,6 +25,12 @@ pub(super) struct CoverageRequest {
 
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
+    QueryOrders {
+        generation: u64,
+        instrument: InstrumentId,
+        trading_day: String,
+        response: oneshot::Sender<Result<Vec<OrderSnapshot>>>,
+    },
     QueryAccount {
         generation: u64,
         command_id: nautilus_core::UUID4,
@@ -168,6 +175,22 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
+                        WorkerRequest::QueryOrders { generation, instrument, trading_day, response } => {
+                            let result = if queryable && generation == epoch
+                                && self.generation.load(Ordering::Acquire) == epoch
+                                && self.can_query(session)
+                            {
+                                session.query_instrument_orders(instrument, &trading_day, self.config.connect_timeout).await
+                            } else {
+                                Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
+                            };
+                            if !session.health().is_current() {
+                                self.mark_account(false);
+                            }
+                            let _ = response.send(result);
+                            ensure!(session.health().is_transport_valid(), "CTP order query lost transport");
+                            continue;
+                        },
                         WorkerRequest::QueryAccount { generation, command_id } => {
                             // Keep the existing read-only economic gate until private
                             // fills have a standard live consumer. A balance refresh

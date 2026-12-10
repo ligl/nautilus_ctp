@@ -99,9 +99,8 @@ async fn startup_report_requires_complete_consistent_queries(
     client.worker_requests = Some(queries);
     client.generation.store(1, Ordering::Release);
     *client.health.lock().unwrap() = Some(TraderHealth::for_test());
-    // Even a queryable session cannot provide independent granular
-    // reports. Verify the public trait contract before using the native
-    // request channel: unsupported is not a successful empty snapshot.
+    // No automatic missing-order resolution until unbound identities and
+    // coverage are supported. Direct confirmed-ID queries are tested below.
     let instrument = "m2701.DCE".parse().unwrap();
     let uuid = nautilus_core::UUID4::new();
     let ts = UnixNanos::default();
@@ -116,6 +115,36 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
         uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    let venue = nautilus_model::identifiers::VenueOrderId::from("m2701.DCE:20261116:123");
+    let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None);
+    let (targeted, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
+        let WorkerRequest::QueryOrders { generation, instrument: actual, trading_day, response } =
+            requests.recv().await.unwrap() else { panic!("unexpected order query request") };
+        assert_eq!(generation, 1);
+        assert_eq!(actual, instrument);
+        assert_eq!(trading_day, "20261116");
+        let row = OrderSnapshot {
+            local: crate::ctp_api::LocalOrderIdentity::default(),
+            order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Dce), instrument: "m2701".into(), system_id: "123".into(),
+            side: Some(CtpOrderSide::Sell), state: Some(OrderState::Resting),
+            offset: Some(Offset::Open), is_speculative_limit_day: true,
+            quantity: 2, traded: 0, remaining: 2, price: Some(Decimal::from(3238)),
+            insert_date: "20261113".into(), insert_time: "21:00:00".into(),
+            cancel_time: String::new(), trading_day,
+        };
+        assert!(response.send(Ok(vec![row])).is_ok());
+    });
+    let targeted = targeted.unwrap().unwrap();
+    assert_eq!(targeted.venue_order_id, venue);
+    assert_eq!(targeted.order_status, OrderStatus::Accepted);
+    assert!(targeted.client_order_id.is_none());
+    let (missing, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
+        let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
+            else { panic!("unexpected order query request") };
+        assert!(response.send(Ok(vec![])).is_ok());
+    });
+    assert!(missing.is_err());
     // QueryAccount is a standard asynchronous command, not a mass report.
     let query = QueryAccount::new(client.trader_id, Some(client.client_id),
         account_id, uuid, ts, None, None);

@@ -187,8 +187,9 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn supports_order_status_query(&self, _instrument_id: nautilus_model::identifiers::InstrumentId) -> bool {
-        // The current read-only client implements mass reconciliation, not
-        // targeted native order queries. Do not advertise unsupported queries.
+        // Confirmed current-day identities can be queried directly, but the
+        // engine-wide capability also requires unresolved client-only lookup.
+        // Do not enable automatic missing-order resolution prematurely.
         false
     }
 
@@ -198,9 +199,29 @@ impl ExecutionClient for CtpExecutionClient {
         false
     }
 
-    async fn generate_order_status_report(&self, _: &GenerateOrderStatusReport)
+    async fn generate_order_status_report(&self, cmd: &GenerateOrderStatusReport)
         -> Result<Option<OrderStatusReport>> {
-        bail!("CTP targeted order status reports are not implemented")
+        ensure!(cmd.params.is_none(), "Unsupported CTP order query parameters");
+        let (instrument, venue, day) = {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            reconciliation::resolve_query_identity(&cache, self.client_id, self.account_id(), cmd)?
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        ensure!(generation != 0 && self.has_current_account_evidence(),
+            "CTP order query requires a current session");
+        let (sender, receiver) = oneshot::channel();
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::QueryOrders {
+                generation, instrument, trading_day: day, response: sender,
+            })?;
+        let rows = receiver.await.context("CTP Trader stopped during order query")??;
+        let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+        let report = reconciliation::targeted_order_report(
+            &cache, self.client_id, self.account_id(), cmd, instrument, venue, &rows,
+        )?;
+        ensure!(self.generation.load(Ordering::Acquire) == generation
+            && self.has_current_account_evidence(), "CTP order query evidence changed");
+        Ok(Some(report))
     }
 
     async fn generate_order_status_reports(&self, _: &GenerateOrderStatusReports)

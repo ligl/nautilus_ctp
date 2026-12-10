@@ -128,3 +128,8 @@ Owner reported local tests OK at bc5a09a. OrderRefAllocator now owns only the nu
 ## P2a — restore confirmed order identity through the Core cache
 
 Owner reported tests OK at e7fb8b0. The current limited startup report path now uses Core venue/client indexes and shared OrderContext for confirmed order correlation. Verify account, instrument, client route, bidirectional index and order terms after identity lookup; never use economic terms to infer ownership. Unknown venue identity stays unassigned, and existing active-cache coverage gates remain in effect. Regression covers known association, same economics/different venue ID, account/client mismatch and contradictory terms. No new durable mapping, runtime shadow OMS, or native send permissions. The existing restricted startup coverage is unchanged. Targeted reports, pre-venue-ID recovery, positions and fills remain pending. Dual-ABI test execution pending.
+
+
+## P3a — targeted confirmed order status reports
+
+Owner reported tests OK at 409ab63. Implement the standard single-report method for confirmed native venue IDs (including client-ID-only requests with a proven Core binding). Use a scoped SDK query and existing serialized worker, current evidence, explicit login trading day, instrument/account checks, and Core correlation. Missing identity or absent rows return error, never a false definitive absence. Automatic supports_order_status_query remains false until unresolved client-ID-only recovery and coverage are established; bulk/fill/position and QueryOrder command remain deferred. Added trait-level mock worker query and absence assertions. No real order permission or fee changes. Local dual-ABI tests and native scoped query evidence pending.

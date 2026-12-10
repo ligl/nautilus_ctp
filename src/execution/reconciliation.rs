@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime, Time};
-use nautilus_common::cache::Cache;
+use nautilus_common::{cache::Cache, messages::execution::GenerateOrderStatusReport};
 use nautilus_core::{
     UnixNanos,
     datetime::{get_timezone, try_datetime_to_unix_nanos},
@@ -107,6 +107,79 @@ fn correlate_cached_order(
     );
     report.client_order_id = Some(id);
     Ok(())
+}
+
+/// Resolve only a confirmed venue identity, never guess a native ID from terms.
+pub(super) fn resolve_query_identity(
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+    cmd: &GenerateOrderStatusReport,
+) -> Result<(InstrumentId, VenueOrderId, String)> {
+    let venue = if let Some(id) = cmd.client_order_id {
+        let order = cache.order(&id).context("CTP client order not found in Core cache")?;
+        ensure!(order.account_id() == Some(account)
+            && cache.client_id(&id).is_none_or(|owner| *owner == client),
+            "CTP query account or client mismatch");
+        let venue = order.venue_order_id().context("CTP client order has no confirmed venue identity")?;
+        ensure!(cache.venue_order_id(&id) == Some(&venue)
+            && cache.client_order_id(&venue) == Some(&id)
+            && cmd.venue_order_id.is_none_or(|given| given == venue)
+            && cmd.instrument_id.is_none_or(|given| given == order.instrument_id()),
+            "CTP query identity mismatch");
+        venue
+    } else {
+        cmd.venue_order_id.context("CTP order query requires an order identity")?
+    };
+    let mut parts = venue.as_str().split(':');
+    let instrument: InstrumentId = parts.next().context("Missing CTP venue instrument")?.parse()?;
+    let day = parts.next().context("Missing CTP venue trading day")?;
+    let system = parts.next().context("Missing CTP native system ID")?;
+    ensure!(parts.next().is_none() && order_id(instrument, day, system)? == venue
+        && cmd.instrument_id.is_none_or(|given| given == instrument),
+        "CTP query venue identity mismatch");
+    CtpExchange::try_from(instrument.venue)?;
+    contract(cache, instrument)?;
+    if let Some(id) = cmd.client_order_id {
+        let order = cache.order(&id).context("Missing CTP Core order")?;
+        ensure!(order.instrument_id() == instrument, "CTP query instrument mismatch");
+    }
+    Ok((instrument, venue, day.to_owned()))
+}
+
+pub(super) fn targeted_order_report(
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+    cmd: &GenerateOrderStatusReport,
+    instrument: InstrumentId,
+    venue: VenueOrderId,
+    rows: &[OrderSnapshot],
+) -> Result<OrderStatusReport> {
+    // Recheck the Core association after awaiting the native query.
+    let (current_instrument, current_venue, day) = resolve_query_identity(cache, client, account, cmd)?;
+    ensure!(current_instrument == instrument && current_venue == venue, "CTP query identity changed");
+    let mut found = None;
+    for row in rows {
+        ensure!(instrument_id(&row.instrument, &row.exchange)? == instrument
+            && row.trading_day == day, "CTP order query row outside scope");
+        if row.system_id.is_empty() {
+            continue;
+        }
+        if order_id(instrument, &row.trading_day, &row.system_id)? != venue {
+            continue;
+        }
+        ensure!(found.is_none(), "CTP order query returned duplicate identity");
+        let mut report = order_report(row, account, get_atomic_clock_realtime().get_time_ns(),
+            contract(cache, instrument)?)?;
+        correlate_cached_order(cache, client, &mut report)?;
+        ensure!(cmd.client_order_id.is_none_or(|id| report.client_order_id == Some(id)),
+            "CTP targeted report client identity mismatch");
+        found = Some(report);
+    }
+    // No historical completeness proof for CTP. Absence is not evidence of
+    // rejection, cancellation or non-submission.
+    found.context("CTP order identity not observed; outcome remains unresolved")
 }
 
 /// Unassigned active orders cannot be silently excluded by an account index.

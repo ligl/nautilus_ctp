@@ -1124,6 +1124,28 @@ impl TraderSession {
         .await
     }
 
+    pub(crate) async fn query_instrument_orders(
+        &mut self,
+        instrument: InstrumentId,
+        trading_day: &str,
+        timeout: Duration,
+    ) -> Result<Vec<OrderSnapshot>> {
+        let (login, _) = self.query_identity()?;
+        ensure!(login.trading_day == trading_day, "CTP order query only covers the login trading day");
+        ensure!(self.health().is_current(), "CTP order query requires current private evidence");
+        let guard = QueryGuard::new(&self.session_valid);
+        let rows = time::timeout(timeout, self.query_orders(Some(instrument)))
+            .await.context("CTP scoped order query timed out")??;
+        let exchange = CtpExchange::try_from(instrument.venue)?;
+        ensure!(rows.iter().all(|row| row.instrument == instrument.symbol.as_str()
+            && row.exchange.as_ref().ok() == Some(&exchange)
+            && row.trading_day == trading_day),
+            "CTP scoped order query returned a row outside its instrument or trading day");
+        ensure!(self.health().is_current(), "CTP private evidence changed during order query");
+        guard.complete()?;
+        Ok(rows)
+    }
+
     async fn query_orders(&mut self, instrument: Option<InstrumentId>) -> Result<Vec<OrderSnapshot>> {
         let mut request = CThostFtdcQryOrderField::default();
         let (login, binding) = self.query_identity()?;
