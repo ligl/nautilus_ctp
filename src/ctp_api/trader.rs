@@ -37,7 +37,7 @@ use super::{
 use crate::{
     common::{
         credential::CtpCredentials,
-        enums::CtpExchange,
+        enums::{CtpExchange, split_future_id, future_id},
     },
     config::{CtpFrontConfig, CtpTraderConfig},
 };
@@ -948,9 +948,13 @@ impl TraderSession {
     async fn lookup(&mut self, instrument_id: InstrumentId) -> Result<InstrumentDefinition> {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         let mut request = CThostFtdcQryInstrumentField::default();
-        let symbol = instrument_id.symbol.as_str();
-        put(&mut request.InstrumentID, symbol, "InstrumentID")?;
-        let exchange = instrument_id.venue.try_into()?;
+        let (contract, exchange) = split_future_id(&instrument_id)?;
+        let native = if exchange == CtpExchange::Czce {
+            let (product, yymm) = contract.split_at(contract.len() - 4);
+            format!("{product}{}", &yymm[1..])
+        } else { contract.to_owned() };
+        put(&mut request.InstrumentID, &native, "InstrumentID")?;
+        put(&mut request.ExchangeID, exchange.as_str(), "ExchangeID")?;
         let guard = QueryGuard::new(&self.session_valid);
         let api: &TraderApi = &self.api;
         let id = self
@@ -959,7 +963,9 @@ impl TraderSession {
                 api.req_qry_instrument(&mut request, id)
             })
             .await?;
-        let definition = collect_definition(self, id, symbol, exchange).await?;
+        let definition = collect_definition(self, id, &native, exchange).await?;
+        ensure!(future_id(definition.exchange, &definition.product_id, definition.delivery_year, definition.delivery_month)? == instrument_id,
+            "CTP returned a different delivery contract");
         guard.complete()?;
         Ok(definition)
     }

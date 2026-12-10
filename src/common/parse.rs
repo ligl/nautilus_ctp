@@ -8,13 +8,13 @@ use nautilus_core::{
 };
 use nautilus_model::{
     enums::AssetClass,
-    identifiers::{InstrumentId, Symbol},
+    identifiers::Symbol,
     instruments::FuturesContract,
     types::{Currency, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
-use super::enums::CtpExchange;
+use super::enums::{CtpExchange, future_id};
 
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub(crate) fn sdk_decimal(value: f64) -> Option<Decimal> {
@@ -32,6 +32,8 @@ pub struct CtpInstrument<'a> {
     pub exchange_id: &'a str,
     pub product_id: &'a str,
     pub product_class: &'a str,
+    pub delivery_year: i32,
+    pub delivery_month: i32,
     pub open_date: &'a str,
     pub expire_date: &'a str,
     pub volume_multiple: i32,
@@ -96,10 +98,10 @@ pub fn parse_future(
     let precision = u8::try_from(tick.scale())?;
 
     Ok(FuturesContract::builder()
-        .instrument_id(InstrumentId::new(symbol, exchange.into()))
+        .instrument_id(future_id(exchange, row.product_id, row.delivery_year, row.delivery_month)?)
         .raw_symbol(symbol)
         .asset_class(asset_class(exchange, row.product_id)?)
-        .exchange(exchange.as_str().into())
+        .exchange(exchange.mic().into())
         .underlying(row.product_id.into())
         .activation_ns(try_datetime_to_unix_nanos(activation.timestamp())?)
         .expiration_ns(try_datetime_to_unix_nanos(expiration.timestamp())?)

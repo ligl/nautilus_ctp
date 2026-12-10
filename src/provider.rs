@@ -9,14 +9,14 @@ use nautilus_common::{
 };
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    identifiers::{InstrumentId, Symbol},
+    identifiers::InstrumentId,
     instruments::{FuturesContract, InstrumentAny},
     types::{Currency, Quantity},
 };
 use rust_decimal::Decimal;
 
 use crate::{
-    common::{enums::CtpExchange, parse::{CtpInstrument, parse_future}},
+    common::{enums::{CtpExchange, future_id, split_future_id}, parse::{CtpInstrument, parse_future}},
     config::CtpTraderConfig,
     ctp_api::{InstrumentDefinition, NativeFrontSlot, discover_instruments, query_instruments},
 };
@@ -64,10 +64,7 @@ impl CtpInstrumentProvider {
 fn validate_ids(ids: &[InstrumentId]) -> Result<()> {
     let mut unique = HashSet::with_capacity(ids.len());
     for id in ids {
-        CtpExchange::try_from(id.venue)?;
-        let symbol = id.symbol.as_str();
-        ensure!(!symbol.is_empty() && symbol.bytes().all(|b| b.is_ascii_alphanumeric()),
-                "Invalid CTP futures instrument code");
+        split_future_id(id)?;
         ensure!(unique.insert(*id), "Duplicate CTP instrument query ID {id}");
     }
     Ok(())
@@ -91,6 +88,8 @@ pub(crate) fn checked_batch(
             exchange_id: row.exchange.as_str(),
             product_id: &row.product_id,
             product_class: &product_class,
+            delivery_year: row.delivery_year,
+            delivery_month: row.delivery_month,
             open_date: &row.open_date,
             expire_date: &row.expire_date,
             volume_multiple: row.volume_multiple,
@@ -105,7 +104,7 @@ pub(crate) fn checked_batch(
 fn complete_discovery(rows: Vec<InstrumentDefinition>, timestamp: UnixNanos) -> Result<InstrumentStore> {
     ensure!(!rows.is_empty(), "CTP instrument discovery returned no supported futures");
     let ids: Vec<_> = rows.iter().map(|row| {
-        Ok(InstrumentId::new(Symbol::new_checked(row.instrument_id.as_str())?, row.exchange.into()))
+        future_id(row.exchange, &row.product_id, row.delivery_year, row.delivery_month)
     }).collect::<Result<_>>()?;
     validate_ids(&ids)?;
     let instruments = checked_batch(&ids, rows, timestamp)?;
@@ -162,11 +161,18 @@ impl InstrumentProvider for CtpInstrumentProvider {
 
 pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract) -> Result<()> {
     ensure!(
-        instrument.id == id && instrument.raw_symbol == id.symbol,
+        instrument.id == id,
         "CTP instrument identity mismatch for {id}"
     );
+    let (contract, market) = split_future_id(&id)?;
+    let raw = instrument.raw_symbol.as_str();
+    let expected = if market == CtpExchange::Czce {
+        let (product, yymm) = contract.split_at(contract.len() - 4);
+        format!("{product}{}", &yymm[1..])
+    } else { contract.to_owned() };
+    ensure!(raw == expected, "CTP raw symbol mismatch for {id}");
     ensure!(
-        instrument.exchange.as_ref().is_some_and(|exchange| exchange.as_str() == id.venue.as_str())
+        instrument.exchange.as_ref().is_some_and(|exchange| exchange.as_str() == market.mic())
             && instrument.currency == Currency::CNY(),
         "Invalid CTP instrument exchange or currency for {id}"
     );
@@ -239,6 +245,8 @@ mod tests {
             exchange: CtpExchange::Shfe,
             product_id: symbol.trim_end_matches(|c: char| c.is_ascii_digit()).into(),
             product_class: b'1' as i8,
+            delivery_year: 2027,
+            delivery_month: 1,
             open_date: "20260116".into(),
             expire_date: "20270115".into(),
             volume_multiple: 10,
@@ -248,7 +256,7 @@ mod tests {
 
     #[test]
     fn batch_validation_is_complete_and_identity_checked() {
-        let ids = ["rb2701.SHFE".parse().unwrap(), "hc2701.SHFE".parse().unwrap()];
+        let ids = ["rb2701-XSGE.CTP".parse().unwrap(), "hc2701-XSGE.CTP".parse().unwrap()];
         let mut provider = provider();
         let batch = checked_batch(&ids, vec![row("rb2701"), row("hc2701")], 10.into()).unwrap();
         provider.store_mut().add_bulk(batch);
@@ -277,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_unsupported_operations_without_native_io() {
         let mut provider = provider();
-        let id = "rb2701.SHFE".parse().unwrap();
+        let id = "rb2701-XSGE.CTP".parse().unwrap();
         provider.load_ids(&[], None).await.unwrap();
         assert!(provider.load_ids(&[id, id], None).await.unwrap_err().to_string().contains("Duplicate"));
         let filters = HashMap::from([("product".into(), "rb".into())]);
