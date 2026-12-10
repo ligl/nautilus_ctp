@@ -42,7 +42,6 @@ use crate::{
     config::{CtpFrontConfig, CtpTraderConfig},
 };
 
-use commands::CommandObservation;
 #[cfg(all(test, unix))]
 pub(crate) use commands::ReplyEvidence;
 pub(crate) use rates::RateFacts;
@@ -203,12 +202,6 @@ pub(crate) struct InvestorRow<T> {
     currency_id: Option<String>,
     raw_system_id: Option<String>,
     row: T,
-}
-
-pub(crate) enum TraderPrivateEvent {
-    Order(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
-    Trade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
-    Command(UnixNanos, Arc<CommandObservation>),
 }
 
 impl<T> InvestorRow<T> {
@@ -1131,29 +1124,6 @@ impl TraderSession {
         .await
     }
 
-    pub(crate) async fn query_instrument_orders(
-        &mut self,
-        instrument: InstrumentId,
-        trading_day: &str,
-        timeout: Duration,
-    ) -> Result<Vec<OrderSnapshot>> {
-        let (login, _) = self.query_identity()?;
-        ensure!(login.trading_day == trading_day, "CTP order query only covers the login trading day");
-        let guard = QueryGuard::new(&self.session_valid);
-        let rows = time::timeout(timeout, self.query_orders(Some(instrument)))
-            .await
-            .context("CTP scoped order query timed out")??;
-        let exchange = CtpExchange::try_from(instrument.venue)?;
-        ensure!(
-            rows.iter().all(|row| row.instrument == instrument.symbol.as_str()
-                && row.exchange.as_ref().ok() == Some(&exchange)
-                && row.trading_day == trading_day),
-            "CTP scoped order query returned a row outside its instrument or trading day"
-        );
-        guard.complete()?;
-        Ok(rows)
-    }
-
     async fn query_orders(&mut self, instrument: Option<InstrumentId>) -> Result<Vec<OrderSnapshot>> {
         let mut request = CThostFtdcQryOrderField::default();
         let (login, binding) = self.query_identity()?;
@@ -1237,30 +1207,6 @@ impl TraderSession {
         }
     }
 
-    pub(crate) fn set_private_consumer(
-        &mut self,
-        mut consume: impl FnMut(TraderPrivateEvent) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        let (login, binding) = self.query_identity()?;
-        let broker = login.broker_id.clone();
-        let investor = binding.investor_id.clone();
-        let account = binding.account_id.clone();
-        self.events.set_private_consumer(move |event| {
-            let event = match event {
-            Event::PrivateOrder(at, row) => {
-                row.ensure_scope(&broker, &investor, &account)?;
-                TraderPrivateEvent::Order(at, row)
-            }
-            Event::PrivateTrade(at, row) => {
-                row.ensure_scope(&broker, &investor, &account)?;
-                TraderPrivateEvent::Trade(at, row)
-            }
-            Event::PrivateCommand(at, row) => TraderPrivateEvent::Command(at, row),
-            _ => unreachable!("only private events are retained"),
-            };
-            consume(event)
-        })
-    }
 }
 
 async fn collect_definition(

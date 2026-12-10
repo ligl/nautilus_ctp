@@ -113,3 +113,8 @@ The merge of the parallel R1 fixture branch with P1a retained a TraderWorker fie
 ### Merge repair follow-up
 
 Owner reported successful fast-forward to c7a13b2, but both SDK builds failed E0596: TraderWorker::run still borrowed the worker mutably after removal of its last mutable field. Restore shared receivers on run/serve; native session and receiver remain mutable local arguments, atomic and mutex state unchanged. Remove unused outer Trader re-exports and restrict identity fixture imports to test builds. Native command implementations retained. No local compile/test executed by the assistant; dual SDK regression pending.
+
+
+### Remove disconnected command consumer and query wiring
+
+Owner reported successful compilation to the start of unit tests, with four dead-code warnings (not a completed test result). Remove unused LiveOrders-era private consumer registration and its adapter-facing enum, and the unconstructed scoped order query worker request/wrapper. Keep the existing bounded raw private observation queue, error handling, validity and account evidence checks, full account order queries, scoped query wire encoding, and native command fixture. Standard targeted reports and live dispatch are still deferred, not passed; reintroduce the necessary interface only with its real standard consumer. No production send, fee or dependency changes. Dual SDK compilation and tests pending.

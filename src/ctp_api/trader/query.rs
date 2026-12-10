@@ -29,7 +29,6 @@ pub(super) struct TraderEvents {
     stream: CallbackStream<Event>,
     validity: Arc<NativeSessionValidity>,
     private: Vec<Event>,
-    private_consumer: Option<Box<dyn FnMut(Event) -> Result<()> + Send>>,
     #[cfg(test)]
     attempts: std::collections::HashMap<i32, Arc<CommandAttempt>>,
     #[cfg(test)]
@@ -41,7 +40,7 @@ pub(super) struct TraderEvents {
 impl TraderEvents {
     pub(super) fn new(stream: CallbackStream<Event>, validity: Arc<NativeSessionValidity>) -> Self {
         Self {
-            stream, validity, private: Vec::new(), private_consumer: None,
+            stream, validity, private: Vec::new(),
             #[cfg(test)]
             attempts: std::collections::HashMap::new(),
             #[cfg(test)]
@@ -65,16 +64,6 @@ impl TraderEvents {
 
     fn ensure_session_valid(&self) -> Result<()> {
         self.stream.ensure_session_valid()
-    }
-
-    pub(super) fn set_private_consumer(
-        &mut self,
-        consume: impl FnMut(Event) -> Result<()> + Send + 'static,
-    ) -> Result<()> {
-        ensure!(self.private.is_empty() && self.private_consumer.is_none(),
-            "CTP private consumer requires an unmodified startup stream");
-        self.private_consumer = Some(Box::new(consume));
-        Ok(())
     }
 
     #[cfg(test)]
@@ -243,16 +232,6 @@ impl TraderEvents {
                     }
                     _ => None,
                 };
-                if let Some(consume) = self.private_consumer.as_mut() {
-                    if let Err(error) = consume(event) {
-                        self.validity.invalidate();
-                        return Err(error);
-                    }
-                    if let Some(error) = query_error {
-                        bail!("CTP Trader error {error:?}");
-                    }
-                    return Ok(Event::PrivateActivity);
-                }
                 if self.private.len() >= MAX_PRIVATE_OBSERVATIONS {
                     self.validity.invalidate();
                     bail!("CTP unresolved private observation capacity exceeded");
