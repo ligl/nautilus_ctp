@@ -473,6 +473,34 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (std::getenv("CTP_FIXTURE_SCOPED_ORDER_QUERY")) {
+            if (request->InstrumentID[0] != '\0') {
+                if (std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+                    std::strcmp(request->InstrumentID, "rb2701") != 0) return -1;
+                auto row = private_order_row(false, false, "101", "     42");
+                const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+                if (scenario && std::strcmp(scenario, "r1-query") == 0 && inserted_) {
+                    row.OrderStatus = THOST_FTDC_OST_AllTraded;
+                    row.VolumeTraded = 1;
+                    row.VolumeTotal = 0;
+                    auto trade = private_trade_row();
+                    std::strcpy(trade.OrderRef, row.OrderRef);
+                    std::strcpy(trade.OrderSysID, row.OrderSysID);
+                    std::strcpy(trade.TradeID, "75");
+                    std::puts("Fixture Trader received scoped query for accepted order");
+                    std::fflush(stdout);
+                    spi_->OnRspQryOrder(&row, nullptr, id, false);
+                    spi_->OnRtnTrade(&trade);
+                    spi_->OnRtnOrder(&row);
+                    spi_->OnRspQryOrder(nullptr, nullptr, id, true);
+                    return 0;
+                }
+                spi_->OnRspQryOrder(&row, nullptr, id + 1, true);
+                spi_->OnRspQryOrder(&row, nullptr, id, false);
+            }
+            spi_->OnRspQryOrder(nullptr, nullptr, id, true);
+            return 0;
+        }
         for (const auto& trade : trades()) {
             CThostFtdcOrderField row{};
             std::strcpy(row.BrokerID, "0000");
@@ -551,8 +579,18 @@ public:
         return 0;
     }
     int ReqOrderInsert(CThostFtdcInputOrderField* request, int id) override {
+        if (const char* identity_dir = std::getenv("CTP_FIXTURE_IDENTITY_DIR")) {
+            std::error_code error;
+            auto filename = std::string("intent.20261201.7.-42.") + request->OrderRef + ".json";
+            if (!std::filesystem::is_regular_file(std::filesystem::path(identity_dir) / filename, error)) {
+                std::puts("ERROR: fixture received order before durable native identity");
+                std::fflush(stdout);
+                return -97;
+            }
+        }
         if (worker_close()) return worker_close_insert(request, id);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (scenario && std::strcmp(scenario, "r1-fill") == 0) return r1_fill_insert(request, id);
         if (!scenario) {
             std::puts("ERROR: unexpected fixture order insert");
             std::fflush(stdout);
@@ -575,11 +613,13 @@ public:
             request->VolumeCondition != THOST_FTDC_VC_AV ||
             request->ContingentCondition != THOST_FTDC_CC_Immediately ||
             request->ForceCloseReason != THOST_FTDC_FCC_NotForceClose ||
-            request->LimitPrice != 3100 || request->VolumeTotalOriginal != 1) return -98;
+            request->LimitPrice != 3100 ||
+            request->VolumeTotalOriginal != (std::strcmp(scenario, "r1-partial") == 0 ? 2 : 1)) return -98;
         inserted_ = true;
         insert_id_ = id;
         std::puts("Fixture Trader received one order insert");
         std::fflush(stdout);
+        if (std::strcmp(scenario, "r1-takeover") == 0) std::_Exit(73);
         if (std::strcmp(scenario, "insert-unknown-no-reply") == 0) return -1;
         if (std::strcmp(scenario, "insert-error") == 0) {
             CThostFtdcRspInfoField info{};
@@ -658,6 +698,20 @@ public:
         spi_->OnRspOrderAction(request, &info, id, true);
         active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
         std::strcpy(active_order_.CancelTime, "09:01:00");
+        if (std::strcmp(scenario, "r1-partial") == 0) {
+            active_order_.VolumeTraded = 1;
+            active_order_.VolumeTotal = 1;
+            spi_->OnRtnOrder(&active_order_);
+            auto trade = private_trade_row();
+            std::strcpy(trade.OrderRef, active_order_.OrderRef);
+            std::strcpy(trade.OrderSysID, active_order_.OrderSysID);
+            std::strcpy(trade.TradeID, "75");
+            spi_->OnRtnTrade(&trade);
+            spi_->OnRtnTrade(&trade);
+            info.ErrorID = 32;
+            spi_->OnRspOrderAction(request, &info, id, true);
+            return 0;
+        }
         spi_->OnRtnOrder(&active_order_);
         return 0;
     }
@@ -678,6 +732,43 @@ private:
         return scenario && (std::strcmp(scenario, "private-worker-close") == 0 ||
                             std::strcmp(scenario, "private-worker-close-core-conflict") == 0 ||
                             std::strcmp(scenario, "private-worker-close-dispatched-conflict") == 0);
+    }
+
+    int r1_fill_insert(CThostFtdcInputOrderField* request, int id) {
+        const bool first = close_count_ == 0;
+        if (close_count_ >= 2 || id <= insert_id_ || request->RequestID != id ||
+            std::strcmp(request->BrokerID, "0000") != 0 ||
+            std::strcmp(request->InvestorID, "investor") != 0 ||
+            std::strcmp(request->AccountID, "funds") != 0 ||
+            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            std::strcmp(request->InstrumentID, "rb2701") != 0 ||
+            std::strcmp(request->OrderRef, first ? "101" : "102") != 0 ||
+            request->Direction != (first ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell) ||
+            request->CombOffsetFlag[0] != (first ? THOST_FTDC_OF_Open : THOST_FTDC_OF_CloseToday) ||
+            request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
+            request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
+            request->TimeCondition != THOST_FTDC_TC_GFD ||
+            request->VolumeTotalOriginal != 1 || request->LimitPrice != 3100) return -98;
+        ++close_count_;
+        insert_id_ = id;
+        auto order = private_order_row(false, true, request->OrderRef, first ? "     42" : "     43");
+        std::strcpy(order.InsertTime, first ? "09:00:00" : "09:01:00");
+        order.Direction = request->Direction;
+        order.CombOffsetFlag[0] = request->CombOffsetFlag[0];
+        auto trade = private_trade_row();
+        std::strcpy(trade.OrderRef, request->OrderRef);
+        std::strcpy(trade.OrderSysID, order.OrderSysID);
+        std::strcpy(trade.TradeID, first ? "75" : "76");
+        std::strcpy(trade.TradeTime, first ? "09:00:01" : "09:01:01");
+        trade.Direction = request->Direction;
+        trade.OffsetFlag = request->CombOffsetFlag[0];
+        std::puts("Fixture Trader received one order insert");
+        std::fflush(stdout);
+        spi_->OnRtnTrade(&trade);
+        spi_->OnRtnOrder(&order);
+        spi_->OnRtnOrder(&order);
+        spi_->OnRtnTrade(&trade);
+        return first ? -1 : 0;
     }
 
     int worker_close_insert(CThostFtdcInputOrderField* request, int id) {

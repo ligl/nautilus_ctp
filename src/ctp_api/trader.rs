@@ -1,7 +1,6 @@
-//! Native Trader session, authentication, account binding and read-only queries.
+//! Native Trader session, account binding, queries and isolated command dispatch.
 
 mod callback;
-// Protocol preparation only: no command sends are admitted yet.
 #[allow(dead_code)]
 mod commands;
 #[allow(dead_code)]
@@ -43,8 +42,7 @@ use crate::{
     config::{CtpFrontConfig, CtpTraderConfig},
 };
 
-#[cfg(test)]
-pub(crate) use commands::ReplyEvidence;
+pub(crate) use commands::{CommandAttempt, CommandObservation, NativeLimitOrder, ReplyEvidence};
 pub(crate) use rates::RateFacts;
 use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
@@ -205,6 +203,12 @@ pub(crate) struct InvestorRow<T> {
     row: T,
 }
 
+pub(crate) enum TraderPrivateEvent {
+    Order(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
+    Trade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
+    Command(UnixNanos, Arc<CommandObservation>),
+}
+
 impl<T> InvestorRow<T> {
     fn new(broker: &[i8], investor: &[i8], invest_unit: &[i8], row: T) -> Self {
         Self {
@@ -359,7 +363,6 @@ impl TraderHealth {
         Ok(())
     }
 
-    #[cfg(test)]
     fn record_followup_command(&self) -> Result<()> {
         ensure!(self.is_transport_valid(), "CTP command session is invalid");
         self.command_revision.try_update(Ordering::AcqRel, Ordering::Acquire,
@@ -735,6 +738,7 @@ pub(crate) struct TraderSession {
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
     command_revision: Arc<AtomicU64>,
+    order_refs: Option<order_ref::OrderRefAllocator>,
     #[cfg(test)]
     fixture_order_refs: Option<order_ref::OrderRefAllocator>,
     private_revision: Arc<AtomicU64>,
@@ -831,6 +835,7 @@ impl TraderSession {
             login: None,
             account_binding: None,
             command_revision: Arc::new(AtomicU64::new(0)),
+            order_refs: None,
             #[cfg(test)]
             fixture_order_refs: None,
             private_revision,
@@ -1051,7 +1056,7 @@ impl TraderSession {
         let guard = QueryGuard::new(&self.session_valid);
         let coverage = time::timeout(timeout, async {
             let positions = self.query_positions().await?;
-            let orders = self.query_orders().await?;
+            let orders = self.query_orders(None).await?;
             let trades = self.query_trades().await?;
             let position_details = self.query_position_details().await?;
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
@@ -1124,11 +1129,39 @@ impl TraderSession {
         .await
     }
 
-    async fn query_orders(&mut self) -> Result<Vec<OrderSnapshot>> {
+    pub(crate) async fn query_instrument_orders(
+        &mut self,
+        instrument: InstrumentId,
+        trading_day: &str,
+        timeout: Duration,
+    ) -> Result<Vec<OrderSnapshot>> {
+        let (login, _) = self.query_identity()?;
+        ensure!(login.trading_day == trading_day, "CTP order query only covers the login trading day");
+        let guard = QueryGuard::new(&self.session_valid);
+        let rows = time::timeout(timeout, self.query_orders(Some(instrument)))
+            .await
+            .context("CTP scoped order query timed out")??;
+        let exchange = CtpExchange::try_from(instrument.venue)?;
+        ensure!(
+            rows.iter().all(|row| row.instrument == instrument.symbol.as_str()
+                && row.exchange.as_ref().ok() == Some(&exchange)
+                && row.trading_day == trading_day),
+            "CTP scoped order query returned a row outside its instrument or trading day"
+        );
+        guard.complete()?;
+        Ok(rows)
+    }
+
+    async fn query_orders(&mut self, instrument: Option<InstrumentId>) -> Result<Vec<OrderSnapshot>> {
         let mut request = CThostFtdcQryOrderField::default();
         let (login, binding) = self.query_identity()?;
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
+        if let Some(instrument) = instrument {
+            let exchange = CtpExchange::try_from(instrument.venue)?;
+            put(&mut request.ExchangeID, exchange.as_str(), "ExchangeID")?;
+            put(&mut request.InstrumentID, instrument.symbol.as_str(), "InstrumentID")?;
+        }
         let api: &TraderApi = &self.api;
         let id = self
             .queries
@@ -1200,6 +1233,31 @@ impl TraderSession {
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn set_private_consumer(
+        &mut self,
+        mut consume: impl FnMut(TraderPrivateEvent) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let (login, binding) = self.query_identity()?;
+        let broker = login.broker_id.clone();
+        let investor = binding.investor_id.clone();
+        let account = binding.account_id.clone();
+        self.events.set_private_consumer(move |event| {
+            let event = match event {
+            Event::PrivateOrder(at, row) => {
+                row.ensure_scope(&broker, &investor, &account)?;
+                TraderPrivateEvent::Order(at, row)
+            }
+            Event::PrivateTrade(at, row) => {
+                row.ensure_scope(&broker, &investor, &account)?;
+                TraderPrivateEvent::Trade(at, row)
+            }
+            Event::PrivateCommand(at, row) => TraderPrivateEvent::Command(at, row),
+            _ => unreachable!("only private events are retained"),
+            };
+            consume(event)
+        })
     }
 }
 

@@ -12,9 +12,10 @@ mod trader;
 pub(crate) use md::{MdEvent, MdRecoveryAction, MdSession};
 pub(crate) use native::{NativeFrontSlot, NativeReleaseError};
 pub(crate) use trader::{
-    AccountSnapshot, ExecutionCoverage, InstrumentDefinition, LocalOrderIdentity, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
-    OrderState, RateFacts, TraderHealth, TraderSession,
+    AccountSnapshot, CommandAttempt, ExecutionCoverage, InstrumentDefinition, InvestorRow,
+    LocalOrderIdentity, NativeLimitOrder, Offset, OrderSide as CtpOrderSide, OrderSnapshot,
+    OrderState, RateFacts, ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession,
     discover_instruments, query_instruments,
 };
 #[cfg(all(test, unix))]
-pub(crate) use trader::{InvestorRow, PrivateBatch, ReplyEvidence};
+pub(crate) use trader::PrivateBatch;

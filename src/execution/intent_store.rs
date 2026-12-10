@@ -126,7 +126,7 @@ impl BindingRecord {
 }
 
 /// Both live and query paths validate the same original order attributes.
-fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> Result<()> {
+pub(super) fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> Result<()> {
 
     ensure!(
         instrument_id(&row.instrument, &row.exchange)? == facts.instrument_id
@@ -419,6 +419,24 @@ impl IntentStore {
         Ok(id)
     }
 
+    pub(super) fn bind_observed_order(
+        &mut self,
+        facts: &SubmitIntent,
+        row: &OrderSnapshot,
+    ) -> Result<VenueOrderId> {
+        ensure_order_facts(row, facts)?;
+        let intent = self.identities.get(&facts.client_order_id).context("Missing CTP native identity")?.clone();
+        ensure!(intent.trading_day == row.trading_day && intent.local == row.local,
+            "CTP private order conflicts with the durable identity");
+        self.persist_binding(BindingRecord {
+            version: VERSION,
+            scope: self.scope.clone(),
+            intent,
+            instrument_id: facts.instrument_id,
+            system_id: row.system_id.clone(),
+        })
+    }
+
     /// Same-generation order observation and already-validated Core intent.
     /// The full batch consumer must resolve competing facts first. Persist
     /// before emitting Accepted, not after; a failed Core application then
@@ -445,7 +463,8 @@ impl IntentStore {
         ensure_order_facts(row, &facts)?;
         ensure!(observation.raw_system_id().is_some_and(|raw| raw.trim() == row.system_id),
             "CTP raw and normalized venue identity disagree");
-        let report = super::reconciliation::order_report(row, self.scope.account_id, received, cache)?;
+        let instrument = super::reconciliation::contract(cache, facts.instrument_id)?;
+        let report = super::reconciliation::order_report(row, self.scope.account_id, received, instrument)?;
         let venue = report.venue_order_id;
         let order = cache.order(&client).context("Missing CTP Core order")?;
         use nautilus_model::orders::Order;

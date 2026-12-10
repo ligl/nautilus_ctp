@@ -8,7 +8,7 @@
 | 主工程与公共接口 | `bash test.sh`（透传 Cargo test 参数；双 ABI 与无 SDK 由统一入口分别执行） | Rust 单元、集成、构建 |
 | Data / Calendar / Provider | [run-data-validation.sh](../../validation-probes/run-data-validation.sh) | 生产投影、真实 Core 消费、回放、性能/soak；依赖真实输入的项目另记 |
 | MD 原生生命周期 | [run-md-recovery-validation.sh](../../validation-probes/run-md-recovery-validation.sh) | 双 ABI SDK fixture，不登录真实账户 |
-| Trader 清理后的只读边界 | [run-execution-account-validation.sh](../../validation-probes/run-execution-account-validation.sh) | 双 ABI、原生命令、空账户/费率、非空拒绝与恢复门禁；不是标准交易执行 |
+| Trader 与 R1 隔离执行 | [run-execution-account-validation.sh](../../validation-probes/run-execution-account-validation.sh) | 双 ABI、本地 SDK 协议及 LiveNode 标准命令、已知费用、账户与冷启动拒绝。真实交易与完整对账不计入 |
 | 数据综合验收 | [run-data-closeout.sh](../../validation-probes/run-data-closeout.sh) | 已有输入、性能与本地 SDK fixture |
 | 原始账户事实离线分析 | [run-execution-evidence.sh](../../validation-probes/run-execution-evidence.sh) | 已有真实记录，结构与候选算术；不是经济映射或 fee policy |
 
@@ -20,7 +20,7 @@
 bash validation-probes/run-project-validation.sh
 ```
 
-默认从 `CARGO_HOME`（未设置时为 `~/.cargo`）中定位与根 `Cargo.toml` 锁定 ctp2rs commit 一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11），无需设置环境变量。若缓存尚未下载或无法唯一定位，脚本明确失败；仍可使用 `HEADERS_CTP` / `HEADERS_OPENCTP` 环境变量或前两个位置参数覆盖。第三、第四参数可选：已有 instrument capture 文件、CPU 编号（无 capture 时用空字符串占位）。汇总目录下保留各子套件的原始 status.tsv、日志和校验值。性能 A/B 以 C 验收提交为基线，保证根 manifest/lock 与 benchmark 函数一致；退出 0 仅代表测量完成，需审查报告。独立历史实验及在线 SDK 采集不计入本次生产回归。
+默认从 `CARGO_HOME`（未设置时为 `~/.cargo`）中定位与根 `Cargo.toml` 锁定 ctp2rs commit 一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11），无需设置环境变量。若缓存尚未下载或无法唯一定位，脚本明确失败；仍可使用 `HEADERS_CTP` / `HEADERS_OPENCTP` 环境变量或前两个位置参数覆盖。第三、第四参数可选：已有 instrument capture 文件、CPU 编号（无 capture 时用空字符串占位）。汇总目录下保留各子套件的原始 status.tsv、日志和校验值。当前性能 A/B 以加入 R1 Redis 测试依赖的 `41ee4e2` 为同依赖基线，校验根 manifest/lock 与 benchmark 函数一致。历史 S 性能仍采用 C 基线。退出 0 仅代表测量完成，需审查报告。独立历史实验及在线 SDK 采集不计入本次生产回归。
 
 ## 分类导航
 

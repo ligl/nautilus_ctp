@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "46376d76a775490bb76681dd5f6547b40af97127"
+BASE = "41ee4e2dbf7dc5bf07fd334c7b809ceda7f5cc13"
 BENCH = "data::tests::benchmark_data_projection_profiles"
 SOAK = "data::tests::soak_data_projection_state"
 PROFILES = {"raw", "quote-book-trade", "bars-5-periods", "all-projections"}

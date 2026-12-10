@@ -49,7 +49,8 @@ pub(super) fn build_mass_status(
     for row in &coverage.orders {
         ensure!(row.traded == 0 && row.offset == Some(Offset::Open),
             "CTP filled or close order requires standard reconciliation");
-        let report = order_report(row, account, observed, cache)?;
+        let instrument = contract(cache, instrument_id(&row.instrument, &row.exchange)?)?;
+        let report = order_report(row, account, observed, instrument)?;
         ensure!(report.order_status == OrderStatus::Accepted,
             "CTP non-working order requires standard reconciliation");
         if row.local.is_complete() {
@@ -165,7 +166,7 @@ pub(super) fn instrument_id(
     Ok(InstrumentId::new(Symbol::new_checked(symbol)?, venue))
 }
 
-fn contract(cache: &Cache, id: InstrumentId) -> Result<&InstrumentAny> {
+pub(super) fn contract(cache: &Cache, id: InstrumentId) -> Result<&InstrumentAny> {
     let instrument = cache
         .instrument(&id)
         .with_context(|| format!("Missing CTP execution instrument {id}"))?;
@@ -203,14 +204,14 @@ pub(super) fn order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<
     ))?)
 }
 
-fn event_time(date: &str, time: &str) -> Result<UnixNanos> {
+pub(super) fn event_time(date: &str, time: &str) -> Result<UnixNanos> {
     let time = Time::strptime("%H:%M:%S", time)?;
     let zoned =
         DateTime::from_parts(trading_date(date)?, time).to_zoned(get_timezone("Asia/Shanghai")?)?;
-    Ok(try_datetime_to_unix_nanos(zoned.timestamp())?)
+    try_datetime_to_unix_nanos(zoned.timestamp())
 }
 
-fn checked_price(value: Option<Decimal>, instrument: &InstrumentAny) -> Result<Price> {
+pub(super) fn checked_price(value: Option<Decimal>, instrument: &InstrumentAny) -> Result<Price> {
     let value = value.context("Invalid CTP price")?;
     let tick = instrument.price_increment().as_decimal();
     ensure!(
@@ -231,9 +232,10 @@ pub(super) fn order_report(
     row: &OrderSnapshot,
     account: AccountId,
     observed: UnixNanos,
-    cache: &Cache,
+    instrument: &InstrumentAny,
 ) -> Result<OrderStatusReport> {
     let instrument_id = instrument_id(&row.instrument, &row.exchange)?;
+    ensure!(instrument.id() == instrument_id, "CTP report instrument mismatch");
     let offset = row.offset.context("Unsupported CTP order offset")?;
     let side = row.side.context("Unknown CTP order direction")?;
     ensure!(
@@ -296,7 +298,7 @@ pub(super) fn order_report(
         observed,
         None,
     )
-    .with_price(checked_price(row.price, contract(cache, instrument_id)?)?);
+    .with_price(checked_price(row.price, instrument)?);
     if shfe {
         report.reduce_only = offset != Offset::Open;
     }

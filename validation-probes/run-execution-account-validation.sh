@@ -47,7 +47,7 @@ run() {
     rc=$?
     state="EXIT_$rc"
     case "$name" in
-        *-unit|*-build|*-native-commands)
+        *-unit|*-build|*-native-commands|*-core-persistence)
             # Catch Cargo/build-script/C++ diagnostics outside rustc lint
             # control. Keep actual command exit unchanged in status.tsv.
             if grep -E '^warning(:|\[)|: warning:' "$out/$name.log" > "$out/$name.warnings"; then
@@ -82,9 +82,11 @@ for family in ctp openctp; do
             printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
         done
     fi
-    # The old host application/close handoff is removed; standard live
-    # execution scenarios are not certified by the remaining SDK tests.
-    printf '%s-%s\tDEFERRED_STANDARD_EXECUTION\t-\n' "$family" trader-private-worker-handoff >> "$out/status.tsv"
+    if command -v redis-server >/dev/null; then
+        run "$family-core-persistence" python3 validation-probes/run-native-command-fixture.py --headers "$headers" --family "$family" --core-persistence
+    else
+        printf '%s-%s\tDEFERRED_STORAGE_BACKEND\t-\n' "$family" core-persistence >> "$out/status.tsv"
+    fi
     # Historical legacy recovery cases are not executed after baseline removal.
     # A transport reconnect is not a successful execution recovery.
     for case in trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do

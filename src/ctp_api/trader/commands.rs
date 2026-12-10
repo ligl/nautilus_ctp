@@ -139,13 +139,13 @@ pub(super) enum CommandSource {
 /// Callback argument ID, payload ID, terminal flag and error are independent.
 /// Missing info is not an authoritative zero. No accepted/filled/canceled
 /// event can be derived from this observation alone.
-pub(super) struct CommandObservation {
-    pub source: CommandSource,
-    pub api_request_id: Option<i32>,
-    pub last: Option<bool>,
-    pub error_id: Option<i32>,
-    pub error_message: Option<Vec<i8>>,
-    pub payload: Option<CommandPayload>,
+pub(crate) struct CommandObservation {
+    pub(super) source: CommandSource,
+    pub(super) api_request_id: Option<i32>,
+    pub(super) last: Option<bool>,
+    pub(super) error_id: Option<i32>,
+    pub(super) error_message: Option<Vec<i8>>,
+    pub(super) payload: Option<CommandPayload>,
 }
 
 pub(super) enum CommandPayload {
@@ -331,7 +331,7 @@ impl CommandObservation {
 
 /// Same native session's original attempt. Only owned wire echoes cross
 /// the thread boundary; no native SDK handle or mutable order state.
-pub(super) struct CommandAttempt {
+pub(crate) struct CommandAttempt {
     pub(super) id: i32,
     pub(super) trading_day: String,
     pub(super) local: LocalOrderIdentity,
@@ -339,7 +339,7 @@ pub(super) struct CommandAttempt {
 }
 
 impl CommandObservation {
-    pub(super) fn payload_id(&self) -> Option<i32> {
+    pub(crate) fn payload_id(&self) -> Option<i32> {
         match self.payload.as_ref()? {
             CommandPayload::Insert(row) => Some(row.request_id),
             CommandPayload::Cancel(row) => Some(row.request_id),
@@ -371,6 +371,12 @@ impl CommandOutcome {
 }
 
 impl CommandAttempt {
+    pub(crate) fn id(&self) -> i32 { self.id }
+
+    pub(crate) fn local(&self) -> &LocalOrderIdentity { &self.local }
+
+    pub(crate) fn trading_day(&self) -> &str { &self.trading_day }
+
     pub(super) fn accepts_outcome(&self, outcome: CommandOutcome, evidence: Option<ReplyEvidence>) -> bool {
         use CommandOutcome::*;
         match &self.payload {
@@ -388,7 +394,7 @@ impl CommandAttempt {
     }
 
     /// Confirm protocol attribution independently of the economic result.
-    pub(super) fn verify(&self, reply: &CommandObservation) -> Result<ReplyEvidence> {
+    pub(crate) fn verify(&self, reply: &CommandObservation) -> Result<ReplyEvidence> {
         match &self.payload {
             CommandPayload::Insert(echo) => reply.verify_insert_echo(echo, self.id),
             CommandPayload::Cancel(echo) => reply.verify_cancel_echo(echo, self.id),
@@ -440,6 +446,84 @@ impl CommandAttempt {
                 Ok(outcome.is_some_and(|outcome| self.accepts_outcome(outcome, evidence)))
             }
         }
+    }
+}
+
+/// Wire terms for one CTP limit order. The session assigns protocol identity.
+pub(crate) struct NativeLimitOrder {
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub offset: Offset,
+    pub quantity: i32,
+    pub price: Decimal,
+}
+
+impl super::TraderSession {
+    pub(crate) fn seed_order_refs(&mut self, coverage: &super::ExecutionCoverage) -> Result<()> {
+        coverage.ensure_current()?;
+        let (login, binding) = self.query_identity()?;
+        coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
+        ensure!(self.order_refs.is_none(), "CTP order references already initialized");
+        let mut allocator = super::order_ref::OrderRefAllocator::from_login(login)?;
+        ensure!(allocator.trading_day() == coverage.login_trading_day, "CTP order reference day changed");
+        for row in &coverage.orders {
+            allocator.observe(&row.trading_day, &row.local)?;
+        }
+        coverage.ensure_current()?;
+        self.order_refs = Some(allocator);
+        Ok(())
+    }
+
+    /// `before_send` commits the association and publishes local submission.
+    /// SDK return codes after handoff are dispatch evidence and never trigger retry.
+    pub(crate) fn dispatch_insert(
+        &mut self,
+        order: NativeLimitOrder,
+        before_send: impl FnOnce(CommandAttempt) -> Result<()>,
+    ) -> Result<i32> {
+        let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
+        let local = allocator.allocate()?;
+        let trading_day = allocator.trading_day().to_owned();
+        let id = self.queries.reserve_id()?;
+        let (login, binding) = self.query_identity()?;
+        let mut request = insert_request(login, binding, &LimitOrder {
+            instrument: order.instrument, local: &local, side: order.side, offset: order.offset,
+            quantity: order.quantity, price: order.price,
+        }, id)?;
+        self.health().record_followup_command()?;
+        before_send(CommandAttempt { id, trading_day, local, payload: CommandPayload::Insert(InsertEcho::from(&request)) })?;
+        if !self.health().is_transport_valid() {
+            return Ok(-1);
+        }
+        Ok(self.api.req_order_insert(&mut request, id))
+    }
+
+    pub(crate) fn dispatch_cancel(
+        &mut self,
+        observation: &super::InvestorRow<super::OrderSnapshot>,
+        instrument: InstrumentId,
+        before_send: impl FnOnce(CommandAttempt),
+    ) -> Result<i32> {
+        let (login, binding) = self.query_identity()?;
+        observation.validate(login, binding)?;
+        let row = observation.order();
+        let raw_system_id = observation.raw_system_id().context("Missing original CTP OrderSysID")?;
+        ensure!(row.instrument == instrument.symbol.as_str()
+            && row.exchange.as_ref().ok() == Some(&CtpExchange::Shfe)
+            && raw_system_id.trim() == row.system_id && !row.system_id.is_empty(),
+            "CTP cancellation target identity mismatch");
+        let id = self.queries.reserve_id()?;
+        let (login, binding) = self.query_identity()?;
+        let mut request = cancel_request(login, binding, &CancelTarget {
+            instrument, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw_system_id),
+        }, id, id)?;
+        self.health().record_followup_command()?;
+        before_send(CommandAttempt { id, trading_day: row.trading_day.clone(), local: row.local.clone(),
+            payload: CommandPayload::Cancel(CancelEcho::from(&request)) });
+        if !self.health().is_transport_valid() {
+            return Ok(-1);
+        }
+        Ok(self.api.req_order_action(&mut request, id))
     }
 }
 
