@@ -156,7 +156,6 @@ enum PrivateOrderOutcome {
 
 pub(crate) struct CtpExecutionClient {
     client_id: ClientId,
-    #[cfg(unix)]
     trader_id: TraderId,
     config: CtpExecutionClientConfig,
     cache: CacheView,
@@ -236,7 +235,6 @@ impl CtpExecutionClient {
         }
         Ok(Self {
             client_id,
-            #[cfg(unix)]
             trader_id,
             config,
             cache,
@@ -1154,8 +1152,21 @@ impl ExecutionClient for CtpExecutionClient {
         bail!("CTP execution is read-only")
     }
 
-    fn query_account(&self, _: QueryAccount) -> Result<()> {
-        bail!("CTP account queries are currently limited to startup")
+    fn query_account(&self, command: QueryAccount) -> Result<()> {
+        ensure!(command.trader_id == self.trader_id
+            && command.account_id == self.config.account_id
+            && command.client_id.is_none_or(|id| id == self.client_id),
+            "CTP account query identity or route mismatch");
+        ensure!(command.params.is_none(), "Unsupported CTP account query parameters");
+        let generation = self.generation.load(Ordering::Acquire);
+        ensure!(generation != 0 && self.has_current_account_evidence(),
+            "CTP account refresh requires a current read-only session");
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::QueryAccount {
+                generation,
+                command_id: command.command_id,
+            })?;
+        Ok(())
     }
 
     fn query_order(&self, _: QueryOrder) -> Result<()> {
@@ -1329,6 +1340,23 @@ mod tests {
         assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
             uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
         assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        // QueryAccount is a standard asynchronous command, not a mass report.
+        let query = QueryAccount::new(client.trader_id, Some(client.client_id),
+            account_id, uuid, ts, None, None);
+        let mut foreign = query.clone();
+        foreign.account_id = AccountId::from("CTP-OTHER");
+        assert!(client.query_account(foreign).is_err());
+        assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        client.query_account(query.clone()).unwrap();
+        // The bounded worker queue cannot silently accept a second command.
+        assert!(client.query_account(query.clone()).is_err());
+        match requests.try_recv().unwrap() {
+            WorkerRequest::QueryAccount { generation, command_id } => {
+                assert_eq!(generation, 1);
+                assert_eq!(command_id, uuid);
+            }
+            _ => panic!("unexpected worker request"),
+        }
         let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
             let WorkerRequest::Coverage(reply) = requests.recv().await.unwrap()
                 else { panic!("unexpected private snapshot request") };
@@ -1398,6 +1426,8 @@ mod tests {
         callback_health.mark_private_update_for_test();
         assert!(client.is_connected());
         assert!(!client.has_current_account_evidence());
+        assert!(client.query_account(query).is_err());
+        assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         assert!(client.get_account().is_none());
         assert!(client.generate_mass_status(None).await.is_err());
     }

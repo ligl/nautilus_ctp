@@ -969,6 +969,20 @@ impl TraderSession {
         Ok(account)
     }
 
+    /// Query the already-bound funds account without changing session identity.
+    /// This observes balances only; it does not certify order/position recovery.
+    pub(crate) async fn refresh_account(&mut self, timeout: Duration) -> Result<AccountSnapshot> {
+        let (_, binding) = self.query_identity()?;
+        let investor_id = binding.investor_id.clone();
+        let account_id = binding.account_id.clone();
+        let guard = QueryGuard::new(&self.session_valid);
+        let account = time::timeout(timeout, self.query_account(&investor_id, &account_id))
+            .await
+            .context("CTP account refresh timed out")??;
+        guard.complete()?;
+        Ok(account)
+    }
+
     async fn query_account(
         &mut self,
         investor_id: &str,

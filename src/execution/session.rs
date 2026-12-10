@@ -33,6 +33,10 @@ use crate::ctp_api::PrivateBatch;
 #[allow(dead_code)]
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
+    QueryAccount {
+        generation: u64,
+        command_id: nautilus_core::UUID4,
+    },
     #[cfg(all(test, unix))]
     FixtureRefresh(CoverageRequest),
     #[cfg(all(test, unix))]
@@ -247,6 +251,39 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
+                        WorkerRequest::QueryAccount { generation, command_id } => {
+                            // Keep the existing read-only economic gate until private
+                            // fills have a standard live consumer. A balance refresh
+                            // must never certify recovery or restore this gate.
+                            let result: Result<()> = async {
+                                ensure!(queryable && generation == epoch
+                                    && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_current(),
+                                    "CTP account refresh requires a current read-only session");
+                                let snapshot = session.refresh_account(self.config.connect_timeout).await?;
+                                let account = account::project(snapshot)?;
+                                ensure!(self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_current(),
+                                    "CTP account evidence changed during refresh");
+                                // Only the account row is refreshed. Rate observations
+                                // have their own scope and timestamps, and are not
+                                // copied into this publication as fresh rate evidence.
+                                self.emitter.try_emit_account_state(
+                                    vec![account.balance], Vec::new(), true,
+                                    account.received_at, Some(account.info),
+                                )
+                            }.await;
+                            if !session.health().is_current() {
+                                self.mark_account(false);
+                            }
+                            if let Err(error) = result {
+                                log::warn!("CTP account query {command_id} failed: {error:#}");
+                            }
+                            if !session.health().is_transport_valid() {
+                                return Err(anyhow!("CTP account refresh lost transport"));
+                            }
+                            continue;
+                        },
                         #[cfg(all(test, unix))]
                         WorkerRequest::FixtureRefresh(request) => {
                             let result = if !queryable || request.generation != epoch {
