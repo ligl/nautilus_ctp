@@ -5,7 +5,7 @@
 
 ## 已确认身份契约（2026-12-11）
 
-遵循[总领域契约](../architecture/ctp-domain-refactoring.md)：Provider 对 Live/Replay/Backtest 生成统一 Venue=CTP 的 InstrumentId；真实交易所保留为 exchange(MIC) 及必要原生 ExchangeID，raw_symbol 保留 SDK 原文。全量加载覆盖逻辑 CTP 服务受支持的六所合约，不按 Nautilus Venue 拆分；精确查询和反向映射依赖可信定义，不由 `.CTP` 猜实际交易所。完整 Symbol 编码及历史唯一性仍待核验；冲突拒绝，不合并不同合约。旧实现和下文历史验收保持原样，不表示迁移已通过。
+遵循[总领域契约](../architecture/ctp-domain-refactoring.md)：Provider 对 Live/Replay/Backtest 生成统一 Venue=CTP 的 InstrumentId；真实交易所保留为 exchange(MIC) 及必要原生 ExchangeID，raw_symbol 保留 SDK 原文。全量加载覆盖逻辑 CTP 服务受支持的六所合约，不按 Nautilus Venue 拆分；精确查询和反向映射依赖可信定义，不由 `.CTP` 猜实际交易所。InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固定为 `<NormalizedContract>-<ExchangeMIC>`；所有合约均携带实际市场 MIC，使用连字符而非内部点，不依赖是否发生重名。Venue=CTP，Exchange 为同一真实 MIC，RawSymbol 保留 SDK 原文。 合约年月标准化、MIC 映射及历史唯一性仍待核验；冲突拒绝，不合并不同合约。旧实现和下文历史验收保持原样，不表示迁移已通过。
 
 ## 1. 真实上游契约
 
