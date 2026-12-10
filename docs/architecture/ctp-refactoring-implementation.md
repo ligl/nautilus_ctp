@@ -128,7 +128,7 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 
 在单一序列化接管路径检查并登记本次实际占用；逻辑 Position 剩余与原生桶可用量为独立约束。正常成交后占用与物理量等量减少，可用不重复扣减；确认撤销只释放已证实未成交部分；未知发送保留。可利用 Polymarket 的标准 order/position/fill_declined 事件订阅观察 Core 同步，优先标准 Cache，不强制每笔 ACK，不将事件通知当 durable proof；作用域、去重、订阅生命周期和重入需测试。
 
-策略消费者使用标准公开 CustomData（已有 close-availability probe 5 个 LiveNode 人工场景通过），提供账户/合约/方向今昨数量、有效占用、可用量、交易日及有效性/时间，不能把账户桶标成某一策略独占。只读数据在相关变化时发布，非每 tick 全量广播；初始订阅应能获得当前有效视图（需验证标准数据订阅/cache 入口），失效显式通知。不要把账户私有交易数据混入公共行情或跨账户泄露。Core 线程公共纯函数 allocate_close(request, logical_available, native_available, explicit_priority) -> 1–2 个 (Offset, Quantity) 或明确失败；用户策略/UI 生成标准 Order/OrderList，共享 PositionId；Adapter 实际接管时复核。显式 TodayOnly/YesterdayOnly 不替换；TodayFirst/YesterdayFirst 自动分配，单桶数量足够用单笔，跨桶最多两笔。默认优先级由调用者/配置显式提供，未裁定不擅选；不自动撤其他单/反手/锁仓/按费用优化。数据展示和发送授权分开，不能承诺本地快照保证柜台受理。
+策略消费者使用标准公开 CustomData（已有 close-availability probe 5 个 LiveNode 人工场景通过），提供账户/合约/方向今昨数量、有效占用、可用量、交易日及有效性/时间，不能把账户桶标成某一策略独占。只读数据在相关变化时发布，非每 tick 全量广播；初始订阅应能获得当前有效视图（需验证标准数据订阅/cache 入口），失效显式通知。不要把账户私有交易数据混入公共行情或跨账户泄露。Core 线程公共纯函数 allocate_close(request, logical_available, native_available, explicit_priority) -> 1–2 个 (Offset, Quantity) 或明确失败；用户策略/UI 生成标准 Order/OrderList，共享 PositionId；Adapter 实际接管时复核。显式 TodayOnly/YesterdayOnly 不替换；TodayFirst/YesterdayFirst 按明确的严格优先级分配（先尽量使用指定桶，再用另一桶），跨桶最多两笔；不为减少委托数量改写优先级。默认优先级由调用者/配置显式提供，未裁定不擅选；不自动撤其他单/反手/锁仓/按费用优化。数据展示和发送授权分开，不能承诺本地快照保证柜台受理。
 
 ### 13.8 标准 Reconciliation 与连接恢复
 
@@ -284,3 +284,15 @@ R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；�
 | Bounded state | 保留最小原生关联和未收敛事实；活动/未知不能被逐出，终态清理需迟到回报与 Core 可证明覆盖，不能固定上限满了就静默删除。溢出、冲突、传输失效可观察且安全退役；不建立第二套 OMS/库存账本/费用账本。 |
 
 R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非零、明确零/缺失、开平三档、Decimal/native Money 精度与序列化、真实 LiveNode 累计 PnL、报告型资金不重复扣费、未知费用真实成交仍交付且后续开仓门禁、同一 TradeId 持久化/恢复不重算、无来源历史报告 Err、结算差异不生成成交/调整等；正例与负例分别断言 SDK 调用次数、Core 最终状态、权限边界和资源释放。已知费 oracle 与计算费用场景独立，不让计算函数生成自己的预期值。R1 全部适用测试完成后整体复审并报告结果；允许分提交和集中本地回归，失败继续修复，不把 DEFERRED/静态检查/安全阻断当恢复成功。R2–R5 原有门禁不变。当前仅完成文档终审，无新 Rust/SDK/柜台运行证据、无生产权限变更。
+
+### 13.16 R2 领域语义确认（2026-12-10）
+
+用户确认 R2 领域审查。R2 的详细实现设计在 R1 运行验收后确定，本次不编码。
+
+- 普通投机单腿的 Native Inventory 以真实资金账户、合约、持仓方向、交易日及今昨为作用域；四个非负整手数量，不是策略 Position 或净仓。保留其他投保/投资单元/组合维度的未知或未支持风险，不混入已验证库存。原生成交方向 Buy/Sell、库存方向 Long/Short、操作 Offset 不等价。真实原生 trade 经身份、scope、覆盖和去重后改变库存，独立于 Core 是否已归属/应用和手续费是否可算；不能因未关联 Core 订单丢外部事实。R1 原生交付边界须能保留这些事实，不要求 R1 实现库存模块。
+- Reservation 是已接管、可能产生平仓效果的数量约束，包含尚未柜台确认、未知发送、外部委托及终态尚缺的真实成交；柜台 Frozen 是观察事实，不能与 reservation 重复扣减。可用量是同一基准的派生量。接管/原生发送之前串行核验两重约束并占用；活动或未知 Q-F，确证终态 C-F，F 必须是已纳入该物理基准的成交量，而非任意 Core filled_qty。只有确定未发/未成交部分才能释放。数量冲突、缺覆盖、负值标 unknown，不 clamp 掩盖。真实成交使库存和对应占用等量减少；不通过累计成交差合成 trade。
+- 逻辑 Position 的剩余可平与账户物理桶可用是独立约束；不能给各策略分配虚构的专属今昨桶。逻辑可平需考虑同一 Position 已接管的未完成平仓，优先从 Core Cache 的订单及状态推导；锁定 RiskEngine 的单笔 reduce-only 不证明并发合计不超量。需要何种额外最小未同步事实由 R2 实证决定，不预先复制 OMS。策略可读快照不是预占或发送许可；外部会话的并发行为不受本地原子接管控制，柜台仍为最终裁决者。
+- 自动平仓仅分配明确请求的 Offset/Quantity，不主动交易、反手、锁仓或自动撤单。TodayOnly/YesterdayOnly 严格限定桶，TodayFirst/YesterdayFirst 严格优先使用指定桶（哪怕需要两单），不是最少单数优先；调用者显式给定优先级。标准 Order/OrderList 独立 ClientOrderId，可共享 PositionId，不能隐藏母子委托。接管时复核数量，部分失败按真实逐单事件处理。
+- 原生库存有效性按 scope/day/coverage 判定，0 不等于 unknown；查询成功不证明原子快照，不把迟到 trade 重复应用到已覆盖的快照。R3 通过标准 reports 提供同源权威基准及 Core 收敛，R4 负责断线/跨日连续性。普通 Close 的扣仓规则和计费额度规则分别验证，不能从今昨扣减推断手续费。未验证规则不开放相关操作。
+
+参考源码：[vn.py PositionHolding/OffsetConverter](https://github.com/vnpy/vnpy/blob/master/vnpy/trader/converter.py#L88-L226)、[WonderTrader TraderAdapter](https://github.com/wondertrader/wondertrader/blob/08b230dd05facf6d650d949bfe51054115a2ecb1/src/WtCore/TraderAdapter.cpp)、[锁定 RiskEngine](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/risk/src/engine/mod.rs#L602-L628)、[Cache](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/mod.rs#L6331-L6484)。历史证据：[公开可平量](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/close-availability.md) 为人工 LiveNode 样本；[活动平今换会话](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-working-close-recovery.md) 为受控 TTS SHFE 今仓单例；[查询竞态](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-query-race.md) 为真实记录离线重排，非所有实际竞态已覆盖。不直接移植参考系统扣桶、冻结截断或收费规则。R2 运行验收仍未进行。

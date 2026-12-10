@@ -153,3 +153,8 @@ Rechecked locked Core submit ownership and LiveNode shutdown. The engine claims 
 ## R1 overall approved domain contract
 
 Owner approved fee policy and requested domain audit. See implementation §13.9 and §13.15 (supersede historical undecided fee and independent identity persistence wording). R1 is one approved delivery, a/b internal only. Reuse RateTerms estimate with verified scope, native exact Money, real standard fill/AccountState; no fabricated actual commission or duplicate debit. Unknown fees cannot suppress attributable real fills; preserve limitations, restrict new exposure, recovery requires evidence. Explicit SHFE fixture close is not general physical availability. Domain audit distinguishes transport, coverage, application, readiness, fee completeness, identity and exposure recovery. Baseline 932ac31 still lacks local full validation. Documentation only, no runtime changes or new tests run; no R1 exit or production authorization.
+
+
+## R2 domain semantics approved
+
+Owner confirmed R2 domain audit; implementation §13.16 and corrected strict priority in §13.7. Native inventory, reservations, derived available, logical/physical constraints, real trade independent of strategy attribution/fee, explicit allocation priority and coverage/unknown semantics are settled. No R2 code or runtime acceptance; R1 remains approved and pending implementation/regression, continue global R3–R5 semantic audit before coding.
