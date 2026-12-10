@@ -173,3 +173,5 @@ Owner noted production CTP availability is periodic and continued review. §13.1
 ## Global R1–R5 domain review closed; R1 implementation resumed
 
 §13.19 records R5 scope, evidence boundaries, economic/operational/performance gates and remaining compatibility risks. Initial R1 implementation correction: preserve typed queried RateFacts within isolated fixture only, calculate known synthetic effective fees with exact Money, record provenance, deliver unknown fee as None and restrict new exposure; retain independent oracle. Fix Order::tags comparison against locked upstream. Add calculated/unknown fee LiveNode fixture cases. No new runtime evidence; Rust toolchain and pinned SDK not available in this environment; production gate unchanged. Full R1 exit still pending.
+
+R1 fee follow-up: pre-submit estimate checks the actual bound Trader login day; unknown-fee partial-fill fixture now attempts a second opening and requires Core Denied with the adapter's explicit reason and zero additional SDK insert. Candidate static changes, not run locally.

@@ -1035,6 +1035,10 @@ impl TraderSession {
         }
     }
 
+    pub(crate) fn login_trading_day(&self) -> Result<&str> {
+        Ok(self.query_identity()?.0.trading_day.as_str())
+    }
+
     fn query_identity(&self) -> Result<(&TraderLogin, &AccountBinding)> {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
         Ok((

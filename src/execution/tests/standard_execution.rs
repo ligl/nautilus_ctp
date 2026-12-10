@@ -6,7 +6,7 @@ use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
 use nautilus_live::{config::LiveExecutionEngineConfig, node::{LiveNode, LiveNodeHandle, NodeRunMode},
     runner::AsyncRunner};
 use nautilus_model::{data::Data, enums::TimeInForce,
-    events::{OrderAccepted, OrderCanceled, OrderCancelRejected, OrderFilled, OrderRejected, OrderSubmitted},
+    events::{OrderAccepted, OrderCanceled, OrderCancelRejected, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted},
     identifiers::{ClientOrderId, PositionId, TradeId}, orders::Order, types::{Money, Price}};
 use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
 use super::*;
@@ -61,7 +61,7 @@ impl FixtureStrategy {
             Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
             None, None, None, None, None, None,
             Some(vec![if opening { "ctp.offset=OPEN".into() } else { "ctp.offset=CLOSE_TODAY".into() }]),
-            Some(ClientOrderId::from(if opening { "O-OPEN" } else { "O-CLOSE" })),
+            Some(ClientOrderId::from(if opening && self.opening_position.borrow().is_some() { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
         );
         self.submit_order(order, position, None, None)
     }
@@ -86,7 +86,19 @@ nautilus_strategy!(FixtureStrategy, {
             self.cancel_order(event.client_order_id, None, None).unwrap();
         }
     }
-    fn on_order_canceled(&mut self, _: &OrderCanceled) { self.finish(OrderStatus::Canceled); }
+    fn on_order_canceled(&mut self, _: &OrderCanceled) {
+        if self.fee_mode == "unknown" {
+            self.submit(None).unwrap();
+        } else {
+            self.finish(OrderStatus::Canceled);
+        }
+    }
+    fn on_order_denied(&mut self, event: OrderDenied) {
+        assert_eq!(self.fee_mode, "unknown");
+        assert_eq!(event.client_order_id, ClientOrderId::from("O-RETRY"));
+        assert_eq!(event.reason.as_str(), "CTP prior commission unknown");
+        self.finish(OrderStatus::Canceled);
+    }
     fn on_order_rejected(&mut self, _: OrderRejected) { self.finish(OrderStatus::Rejected); }
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
         assert_eq!(self.scenario, "cancel-error");
@@ -179,7 +191,7 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if scenario == "r1-fill" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if scenario == "r1-fill" || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
         assert_eq!(open.status(), expected);
         if scenario == "r1-fill" {
@@ -197,6 +209,10 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             assert_eq!(position.quantity, Quantity::from(1));
+            if fee_mode == "unknown" {
+                let denied = cache.order(&ClientOrderId::from("O-RETRY")).context("Missing denied subsequent open")?;
+                assert_eq!(denied.status(), OrderStatus::Denied);
+            }
         } else {
             assert_eq!(open.filled_qty(), Quantity::from(0));
         }

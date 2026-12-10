@@ -184,7 +184,7 @@ impl Dispatch {
         if self.profile.use_observed_rates && offset == Offset::Open {
             let applicable = self.rate_facts.as_ref().context("Missing CTP rate observations")
                 .and_then(|rates| rates.estimate_commission(native.instrument,
-                    rates.login_day(),
+                    session.login_trading_day()?,
                     offset, native.price, instrument.multiplier().as_decimal(), native.quantity as u32));
             if applicable.is_err() {
                 return deny_submit(&self.emitter, &context, "CTP opening commission rate unavailable");

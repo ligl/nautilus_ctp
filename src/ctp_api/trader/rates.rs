@@ -240,8 +240,6 @@ pub(crate) struct RateFacts {
 }
 
 impl RateFacts {
-    pub(crate) fn login_day(&self) -> &str { &self.login_trading_day }
-
     /// Calculate from the bound observation, not from an instrument-wide fee
     /// model. Caller must independently establish effective-time applicability.
     /// The returned timestamp identifies the rate observation, not the fill.
