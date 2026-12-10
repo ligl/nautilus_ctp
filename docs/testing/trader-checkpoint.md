@@ -118,3 +118,8 @@ Owner reported successful fast-forward to c7a13b2, but both SDK builds failed E0
 ### Remove disconnected command consumer and query wiring
 
 Owner reported successful compilation to the start of unit tests, with four dead-code warnings (not a completed test result). Remove unused LiveOrders-era private consumer registration and its adapter-facing enum, and the unconstructed scoped order query worker request/wrapper. Keep the existing bounded raw private observation queue, error handling, validity and account evidence checks, full account order queries, scoped query wire encoding, and native command fixture. Standard targeted reports and live dispatch are still deferred, not passed; reintroduce the necessary interface only with its real standard consumer. No production send, fee or dependency changes. Dual SDK compilation and tests pending.
+
+
+## P0a — separate reference allocation from native session identity
+
+Owner reported local tests OK at bc5a09a. OrderRefAllocator now owns only the numeric high-water mark; TraderLogin supplies the existing trading day/front/session facts, validates the session, filters observations by native session and constructs the local wire identity. Production and offline fixture preparation use the same semantics. Keep numeric bounds, invalid login/observations, monotonicity, cross-session isolation and exhaustion tests; add same numeric reference across distinct sessions. No changes to actual native identity, VenueOrderId, SDK send permissions, persistence or fee policy. Cross-process ClientOrderId correlation remains unresolved. Local dual-ABI regression pending.

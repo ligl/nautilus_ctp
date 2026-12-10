@@ -464,10 +464,10 @@ impl super::TraderSession {
         let (login, binding) = self.query_identity()?;
         coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
         ensure!(self.order_refs.is_none(), "CTP order references already initialized");
-        let mut allocator = super::order_ref::OrderRefAllocator::from_login(login)?;
-        ensure!(allocator.trading_day() == coverage.login_trading_day, "CTP order reference day changed");
+        let mut allocator = login.order_ref_allocator()?;
+        ensure!(login.trading_day == coverage.login_trading_day, "CTP order reference day changed");
         for row in &coverage.orders {
-            allocator.observe(&row.trading_day, &row.local)?;
+            login.observe_order_ref(&mut allocator, &row.trading_day, &row.local)?;
         }
         coverage.ensure_current()?;
         self.order_refs = Some(allocator);
@@ -482,10 +482,11 @@ impl super::TraderSession {
         before_send: impl FnOnce(CommandAttempt) -> Result<()>,
     ) -> Result<i32> {
         let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
-        let local = allocator.allocate()?;
-        let trading_day = allocator.trading_day().to_owned();
+        let order_ref = allocator.allocate()?;
         let id = self.queries.reserve_id()?;
         let (login, binding) = self.query_identity()?;
+        let local = login.local_order_identity(order_ref);
+        let trading_day = login.trading_day.clone();
         let mut request = insert_request(login, binding, &LimitOrder {
             instrument: order.instrument, local: &local, side: order.side, offset: order.offset,
             quantity: order.quantity, price: order.price,
@@ -812,16 +813,17 @@ impl super::TraderSession {
         let (login, binding) = self.query_identity()?;
         coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
         if self.fixture_order_refs.is_none() {
-            self.fixture_order_refs = Some(super::order_ref::OrderRefAllocator::from_login(login)?);
+            self.fixture_order_refs = Some(login.order_ref_allocator()?);
         }
+        let login = self.login.as_ref().context("CTP Trader is not logged in")?;
         let allocator = self.fixture_order_refs.as_mut().context("Missing fixture reference allocator")?;
-        ensure!(allocator.trading_day() == coverage.login_trading_day,
+        ensure!(login.trading_day == coverage.login_trading_day,
             "Fixture reference allocator day changed");
         for row in &coverage.orders {
-            allocator.observe(&row.trading_day, &row.local)?;
+            login.observe_order_ref(allocator, &row.trading_day, &row.local)?;
         }
-        let local = allocator.allocate()?;
-        let trading_day = allocator.trading_day().to_owned();
+        let local = login.local_order_identity(allocator.allocate()?);
+        let trading_day = login.trading_day.clone();
         // Query IDs and native command IDs cannot alias in a single session.
         let id = self.queries.reserve_id()?;
         let (login, binding) = self.query_identity()?;

@@ -1,6 +1,5 @@
-//! Candidate native order reference allocation; no SDK command is enabled.
-//! The execution owner must initialize exactly once for a validated generation
-//! from current account coverage, and retain it through all allocations.
+//! Native numeric reference allocation, scoped by the owning TraderSession.
+//! Login metadata and native order identities remain the session's responsibility.
 
 use anyhow::{Result, ensure};
 use jiff::civil::Date;
@@ -19,60 +18,63 @@ fn numeric_ref(value: &str) -> Result<u64> {
 }
 
 pub(super) struct OrderRefAllocator {
-    trading_day: String,
-    front_id: i32,
-    session_id: i32,
     high_water: u64,
 }
 
 impl OrderRefAllocator {
-    /// Login metadata is a lower bound, not a proof of account-wide exclusivity.
     /// A missing or nonnumeric MaxOrderRef does not authorize a fresh sequence.
-    pub(super) fn from_login(login: &TraderLogin) -> Result<Self> {
-        ensure!(
-            login.front_id != 0 && login.session_id != 0
-                && login.trading_day.len() == 8
-                && login.trading_day.bytes().all(|b| b.is_ascii_digit())
-                && Date::strptime("%Y%m%d", &login.trading_day).is_ok(),
-            "Incomplete CTP command session identity"
-        );
-        let high_water = numeric_ref(&login.max_order_ref)?;
-        Ok(Self {
-            trading_day: login.trading_day.clone(),
-            front_id: login.front_id,
-            session_id: login.session_id,
-            high_water,
-        })
+    pub(super) fn new(max_order_ref: &str) -> Result<Self> {
+        Ok(Self { high_water: numeric_ref(max_order_ref)? })
     }
 
-    /// Raise the floor using every observed order belonging to this exact
-    /// native session. Other sessions have different local correlation keys.
-    /// This does not replace complete account reconciliation or ownership.
-    pub(super) fn observe(&mut self, day: &str, local: &LocalOrderIdentity) -> Result<()> {
-        if local.front_id != self.front_id || local.session_id != self.session_id {
-            return Ok(());
-        }
-        ensure!(day == self.trading_day, "CTP order reference session/day conflict");
-        let value = numeric_ref(&local.order_ref)?;
+    pub(super) fn observe(&mut self, order_ref: &str) -> Result<()> {
+        let value = numeric_ref(order_ref)?;
         ensure!(value > 0, "Zero CTP observed order reference");
         self.high_water = self.high_water.max(value);
         Ok(())
     }
 
-    /// Allocation consumes a reference even if preparation subsequently fails.
-    /// No wrapping or recycling. A returned key is not permission to send.
-    pub(super) fn allocate(&mut self) -> Result<LocalOrderIdentity> {
+    /// Consume a number even if subsequent preparation fails. Never wrap or recycle.
+    pub(super) fn allocate(&mut self) -> Result<String> {
         ensure!(self.high_water < MAX_REF, "CTP numeric order reference exhausted");
         self.high_water += 1;
-        Ok(LocalOrderIdentity {
-            front_id: self.front_id,
-            session_id: self.session_id,
-            order_ref: self.high_water.to_string(),
-        })
+        Ok(self.high_water.to_string())
+    }
+}
+
+impl TraderLogin {
+    /// Login metadata is a lower bound, not a proof of account-wide exclusivity.
+    pub(super) fn order_ref_allocator(&self) -> Result<OrderRefAllocator> {
+        ensure!(
+            self.front_id != 0 && self.session_id != 0
+                && self.trading_day.len() == 8
+                && self.trading_day.bytes().all(|b| b.is_ascii_digit())
+                && Date::strptime("%Y%m%d", &self.trading_day).is_ok(),
+            "Incomplete CTP command session identity"
+        );
+        OrderRefAllocator::new(&self.max_order_ref)
     }
 
-    pub(super) fn trading_day(&self) -> &str {
-        &self.trading_day
+    /// Only orders from this native session can raise its numeric reference floor.
+    pub(super) fn observe_order_ref(
+        &self,
+        allocator: &mut OrderRefAllocator,
+        day: &str,
+        local: &LocalOrderIdentity,
+    ) -> Result<()> {
+        if local.front_id != self.front_id || local.session_id != self.session_id {
+            return Ok(());
+        }
+        ensure!(day == self.trading_day, "CTP order reference session/day conflict");
+        allocator.observe(&local.order_ref)
+    }
+
+    pub(super) fn local_order_identity(&self, order_ref: String) -> LocalOrderIdentity {
+        LocalOrderIdentity {
+            front_id: self.front_id,
+            session_id: self.session_id,
+            order_ref,
+        }
     }
 }
 
@@ -97,46 +99,59 @@ mod tests {
 
     #[test]
     fn login_and_current_session_observations_raise_the_monotonic_floor() {
-        let mut allocator = OrderRefAllocator::from_login(&login("000007")).unwrap();
-        assert_eq!(allocator.trading_day(), "20261209");
-        allocator.observe("20261209", &key(7, -42, "000012")).unwrap();
-        allocator.observe("20261209", &key(7, -42, "9")).unwrap();
-        allocator.observe("20261209", &key(8, -42, "999")).unwrap();
-        allocator.observe("20261209", &key(7, -41, "999")).unwrap();
-        assert_eq!(allocator.allocate().unwrap(), key(7, -42, "13"));
-        assert_eq!(allocator.allocate().unwrap(), key(7, -42, "14"));
-        allocator.observe("20261209", &key(7, -42, "13")).unwrap();
-        assert_eq!(allocator.allocate().unwrap(), key(7, -42, "15"));
+        let login = login("000007");
+        let mut allocator = login.order_ref_allocator().unwrap();
+        login.observe_order_ref(&mut allocator, "20261209", &key(7, -42, "000012")).unwrap();
+        login.observe_order_ref(&mut allocator, "20261209", &key(7, -42, "9")).unwrap();
+        login.observe_order_ref(&mut allocator, "20261209", &key(8, -42, "999")).unwrap();
+        login.observe_order_ref(&mut allocator, "20261209", &key(7, -41, "999")).unwrap();
+        assert_eq!(login.local_order_identity(allocator.allocate().unwrap()), key(7, -42, "13"));
+        assert_eq!(allocator.allocate().unwrap(), "14");
+        login.observe_order_ref(&mut allocator, "20261209", &key(7, -42, "13")).unwrap();
+        assert_eq!(allocator.allocate().unwrap(), "15");
     }
 
     #[test]
     fn invalid_login_and_matching_session_facts_fail_closed() {
         for value in ["", " ", "-1", "+1", "abc", "1000000000000", "1 2"] {
-            assert!(OrderRefAllocator::from_login(&login(value)).is_err());
+            assert!(login(value).order_ref_allocator().is_err());
         }
         let mut row = login("0");
         row.front_id = 0;
-        assert!(OrderRefAllocator::from_login(&row).is_err());
+        assert!(row.order_ref_allocator().is_err());
         row.front_id = 7;
         row.session_id = 0;
-        assert!(OrderRefAllocator::from_login(&row).is_err());
+        assert!(row.order_ref_allocator().is_err());
         row.session_id = -42;
         row.trading_day = "20260230".into();
-        assert!(OrderRefAllocator::from_login(&row).is_err());
-        let mut allocator = OrderRefAllocator::from_login(&login("0")).unwrap();
+        assert!(row.order_ref_allocator().is_err());
+        let login = login("0");
+        let mut allocator = login.order_ref_allocator().unwrap();
         for value in ["", "0", "abc", "1000000000000"] {
-            assert!(allocator.observe("20261209", &key(7, -42, value)).is_err());
+            assert!(login.observe_order_ref(&mut allocator, "20261209", &key(7, -42, value)).is_err());
         }
-        assert!(allocator.observe("20261208", &key(7, -42, "1")).is_err());
+        assert!(login.observe_order_ref(&mut allocator, "20261208", &key(7, -42, "1")).is_err());
+        assert_eq!(allocator.allocate().unwrap(), "1");
     }
 
     #[test]
     fn zero_floor_and_exhaustion_do_not_wrap() {
-        let mut empty = OrderRefAllocator::from_login(&login("0")).unwrap();
-        assert_eq!(empty.allocate().unwrap(), key(7, -42, "1"));
-        let mut allocator = OrderRefAllocator::from_login(&login("999999999998")).unwrap();
-        assert_eq!(allocator.allocate().unwrap(), key(7, -42, "999999999999"));
+        let mut empty = OrderRefAllocator::new("0").unwrap();
+        assert_eq!(empty.allocate().unwrap(), "1");
+        let mut allocator = OrderRefAllocator::new("999999999998").unwrap();
+        assert_eq!(allocator.allocate().unwrap(), "999999999999");
         assert!(allocator.allocate().is_err());
         assert!(allocator.allocate().is_err());
+    }
+
+    #[test]
+    fn independent_sessions_can_allocate_the_same_numeric_reference() {
+        let first = login("0");
+        let mut second = login("0");
+        second.session_id = -43;
+        let a = first.local_order_identity(first.order_ref_allocator().unwrap().allocate().unwrap());
+        let b = second.local_order_identity(second.order_ref_allocator().unwrap().allocate().unwrap());
+        assert_eq!(a.order_ref, b.order_ref);
+        assert_ne!(a, b);
     }
 }
