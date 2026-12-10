@@ -391,3 +391,15 @@ R1 开始落实 §13.9：将原生 typed RateFacts 保留至隔离 fixture Dispa
 反例：本金100000，生命周期浮盈20000，固定占用10000。若浮盈可用，Available=110000，则 Total=120000、Locked=10000，原生 Portfolio equity=140000 而柜台权益=120000；若浮盈不可用且尚未结算，Available=90000，则 Total=100000、Locked=10000，原生 equity=120000；结算后同样的盈利转为资金使用权，Available=110000，原生 equity 可出现同样的重复计量。这些为简化推导，非实收。故候选映射满足资金语义但不能同时承诺原生 equity 在全部场景一致。应明确 venue 权威权益与原生计算权益的区别，禁止将原生重复计量结果用于交易日收益/仓位权益基准而不注明局限。研究优先级不等于放弃用户要求，最终设计须明确正确经济数据和回测的原生可达性。
 
 下一步核对锁定版官方 Adapter 是否已有以 Free 与实际占用生成 Total 的先例，以及标准账户查询/快照/统计如何消费该口径；审查 CTP 原始账户占用项、柜台参数以及 SimNow 样本的资金恒等式。保证金映射仍需单独确认，Locked 包括非保证金冻结，不等同 MarginBalance 总和。未冻结正式公式，未修改业务代码，无新增运行验证。
+
+#### 原生 variation settlement 机制审查（2026-12-11）
+
+固定 Nautilus revision 663695d39621a249858e2e05c64b1e2035d5b803 已存在期货式期权（Futures-style Options）的盯市结算机制，并非通用期货结算接口。
+
+- [MarginAccount](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/accounts/margin.rs#L130-L320) 提供 initialize_option_variations、record_option_variation_fill、settle_option_variation、option_variation。OptionVariation 保存 quantity、basis、last_settlement；真实 fill 改变清算基准，Settlement/ContractExpired 结算事件计算 pending_cash、更新账户余额及清算基准，不重置 Position 成本。重复/冲突/逆序结算有明确校验。
+- [Portfolio](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L1427-L1565) 对适用持仓排除普通未实现盈亏的权益加项，改为尚未结算的 variation；Position 本身仍按交易生命周期报告盈亏。此为 Nautilus 已有领域实践，可作为期货结算语义参考。
+- [position_uses_option_variation](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L3498-L3509) 同时要求 premium-based instrument class、OptionPremiumStyle::FuturesStyle、calculated account。[SimulatedExchange::process_instrument_close](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/backtest/src/exchange.rs#L1183-L1221) 也仅对相应 premium style 路由结算。普通 FuturesContract 不得伪装成期货式期权以进入此路径；公开 settle_option_variation 方法存在不代表完整原生消费链路支持普通期货。
+- [账户级 snapshot equity](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/portfolio/src/portfolio.rs#L1154-L1171) 对 reported margin 直接使用余额加全部 unrealized，不读取 clearing basis 或 info 中的结转金额。切换到账户级 snapshot 可解决跨 venue 现金重复汇总问题，但不能解决已结转收益重复计量问题。
+- 因此，在当前 pin、不修改 Core、不改变 Instrument/Position 语义的约束下，未发现将普通期货接入原生 variation equity 路径的合法入口；不在 Adapter 中复制 OptionVariation 或设计通用结算对象作为当然前提。此前 E-U<A 的不可兼得反例仍然成立。原生 Portfolio equity 并不保证与柜台权益一致（官方 Portfolio Guide 已说明）。
+- 后续以 Live 账户资金使用权及真实占用映射（候选 Free=Available、Locked=经核实的实际占用、Total=Free+Locked）和柜台权威 equity 原始事实为起点；对原生 equity 有差异的状态明确标识，不将错误权益用于风控仓位基准或回测收益。不得声称已经满足所有原生消费者。需继续确认标准 AccountState.info 的公开读取/持久化/订阅路径，以及 Backtest 采用最小必要账户状态生成和独立交易日收益输入的可达性。若原生能力确实不足，记录限制并由用户决定目标取舍或向上游提出通用能力需求；不擅自降低验收标准。
+- 本轮为固定源码审查，无运行验证、无业务代码修改、未冻结账户投影公式。
