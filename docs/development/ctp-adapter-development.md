@@ -23,7 +23,7 @@
 
 ## 领域模型与重构原则
 
-**已确认领域契约（2026-12-11，取代2026-12-05的真实交易所 Venue 规定）**：Nautilus 通过 Adapter 与 CTP 柜台交互。CTP 是统一 Nautilus Venue 和接入边界，Account 是资金边界，Exchange 是合约实际市场及规则属性，Instrument 是交易对象。Live、Replay、Backtest 使用同一套 InstrumentId（Venue=CTP），实际交易所保留于 Instrument.exchange（MIC）、必要原生 ExchangeID 和原始订单/成交身份；RawSymbol 保留 SDK 原文。每个真实资金账户独立，同一账户跨市场共享资金、保证金及风险，不复制或人为拆分。单一原生模拟 CTP Venue 对应一个模拟资金账户，不新增跨 Venue 资金共享机制或双 Venue 兼容模式。账户风险与恢复覆盖真实全范围，未知市场不得静默排除。具体 Symbol 规范化、MIC、历史迁移及运行验收见[总规范 §13.20](../architecture/ctp-refactoring-implementation.md)，尚未完成，不据此宣称当前代码已经迁移。
+**已确认领域契约（2026-12-11，取代2026-12-05的真实交易所 Venue 规定）**：Nautilus 通过 Adapter 与 CTP 柜台交互。CTP 是统一 Nautilus Venue 和接入边界，Account 是资金边界，Exchange 是合约实际市场及规则属性，Instrument 是交易对象。Live、Replay、Backtest 使用同一套 InstrumentId（Venue=CTP），实际交易所保留于 Instrument.exchange（MIC）、必要原生 ExchangeID 和原始订单/成交身份；RawSymbol 保留 SDK 原文。每个真实资金账户独立，同一账户跨市场共享资金、保证金及风险，不复制或人为拆分。单一原生模拟 CTP Venue 对应一个模拟资金账户，不新增跨 Venue 资金共享机制或双 Venue 兼容模式。账户风险与恢复覆盖真实全范围，未知市场不得静默排除。InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固定为 `<NormalizedContract>-<ExchangeMIC>`；所有合约均携带实际市场 MIC，使用连字符而非内部点，不依赖是否发生重名。Venue=CTP，Exchange 为同一真实 MIC，RawSymbol 保留 SDK 原文。 具体合约年月规范化、MIC 映射、历史迁移及运行验收见[总规范 §13.20](../architecture/ctp-refactoring-implementation.md)，尚未完成，不据此宣称当前代码已经迁移。
 
 以 [领域重构设计与验收](../architecture/ctp-domain-refactoring.md) 为后续重构基线。审查报告用于发现根因和追踪验收，不作为逐项补丁清单。先确定领域模型、不变量、所有权及生命周期，再设计接口、状态转换、错误处理和编码。现有实现、目录、类型、字段、接口和测试不构成新设计必须保持的约束；正确实现和有效证据继续复用，不合理实现直接替换并清理失效逻辑。不以减少 diff、维持旧接口或既有测试通过为目标，也不为重构引入无需求的框架、单例、重复缓存及过渡兼容层。仅通过公开 Rust 接口接入，禁止修改 Nautilus Core 或直接写 Core Cache 绕开引擎。
 
