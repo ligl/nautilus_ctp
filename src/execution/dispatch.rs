@@ -2,7 +2,7 @@
 //! public configuration, and normal factories cannot enable it.
 //! Core owns Order/Position state; retain native attribution and emitted facts only.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{cache::Cache, messages::{DataEvent, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -94,14 +94,8 @@ fn prepare_member(
     // independent gates; this is not general native close authorization.
     if let Some(id) = intent.position_id {
         let position = cache.position(&id).context("Missing logical close position")?;
-        ensure!(matches!(intent.offset, Offset::CloseToday | Offset::CloseYesterday)
-            && position.account_id == account && position.trader_id == trader
-            && position.strategy_id == intent.strategy_id
-            && position.instrument_id == intent.instrument_id
-            && matches!((position.side, intent.side),
-                (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
-            "CTP isolated close conflicts with logical position");
-        ensure!(logical_close_available(cache, &position, intent.client_order_id)?
+        validate_logical_close_scope(&position, &intent, account)?;
+        ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
             >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
     }
     Ok(PreparedOrder {
@@ -153,9 +147,19 @@ pub(super) fn prepare_close_list(
     }
     // All legs share one logical position. Check their aggregate before
     // handing any member to the worker; per-leg checks alone are insufficient.
-    let available = logical_close_available(cache, &position, prepared[0].context.identity.client_order_id)?;
+    let available = logical_close_available(cache, &position, Some(prepared[0].context.identity.client_order_id))?;
     ensure!(total <= available, "CTP close list exceeds logical close availability");
     Ok(prepared)
+}
+
+fn validate_logical_close_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
+    ensure!(position.is_open() && matches!(intent.offset, Offset::CloseToday | Offset::CloseYesterday)
+        && position.account_id == account && position.trader_id == intent.trader_id
+        && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
+        && matches!((position.side, intent.side),
+            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
+        "CTP isolated close conflicts with logical position");
+    Ok(())
 }
 
 /// Logical position quantity is owned by Core. Deduct only other orders
@@ -163,12 +167,12 @@ pub(super) fn prepare_close_list(
 /// engine marks its dispatch index after a successful synchronous handoff,
 /// closing the gap before the first Submitted event without another ledger.
 fn logical_close_available(cache: &Cache, position: &Position,
-    excluding: ClientOrderId) -> Result<Decimal> {
+    excluding: Option<ClientOrderId>) -> Result<Decimal> {
     ensure!(position.is_open(), "CTP close requires an open logical position");
     let mut available = position.quantity.as_decimal();
     for order in cache.orders_for_position(&position.id) {
         let id = order.client_order_id();
-        if id == excluding || order.is_closed()
+        if Some(id) == excluding || order.is_closed()
             || !(cache.is_order_dispatched(&id) || order.is_open() || order.is_inflight()) {
             continue;
         }
@@ -254,6 +258,7 @@ impl DispatchBaseline {
         let mut by_wire = HashMap::new();
         let mut trade_owner = HashMap::new();
         let reports = mass.order_reports();
+        let mut checked_positions = HashSet::new();
         for observation in &coverage.orders {
             let row = observation.order();
             let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
@@ -274,6 +279,15 @@ impl DispatchBaseline {
                 && row.local.is_complete()
                 && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
                 "CTP execution recovery requires exact covered Core and native order identity/offset");
+            if !order.is_closed() && let Some(position_id) = intent.position_id {
+                let position = cache.position(&position_id).context("Missing recovered logical close position")?;
+                validate_logical_close_scope(&position, &intent, account)?;
+                // Recovery must include *all* existing commitments. Check
+                // each logical position once, with no excluded candidate.
+                if checked_positions.insert(position_id) {
+                    logical_close_available(cache, &position, None)?;
+                }
+            }
             let offset = intent.offset;
             let wire = (split_future_id(&id)?.1, row.instrument.clone());
             ensure!(by_wire.insert(wire, id).is_none_or(|prior| prior == id)
@@ -898,11 +912,11 @@ mod tests {
         cache.add_order(make_order(first.as_str(), 1), Some(position_id), Some(client), false).unwrap();
         cache.add_order(make_order(second.as_str(), 2), Some(position_id), Some(client), false).unwrap();
         // Merely initialized orders have not been handed to the adapter.
-        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::from(2));
+        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));
         cache.mark_orders_dispatched([first]);
-        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::ONE);
+        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::ONE);
         // Exclude the request being examined, but include prior handoffs.
-        assert_eq!(logical_close_available(&cache, &position, first).unwrap(), Decimal::from(2));
+        assert_eq!(logical_close_available(&cache, &position, Some(first)).unwrap(), Decimal::from(2));
         cache.clear_order_dispatch(&first);
         let mut accepted = make_order(first.as_str(), 1);
         accepted.apply(OrderEventAny::Submitted(OrderSubmitted::new(
@@ -913,15 +927,16 @@ mod tests {
             account, UUID4::new(), 0.into(), 0.into(), false,
         ))).unwrap();
         cache.add_order(accepted.clone(), Some(position_id), Some(client), true).unwrap();
-        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::ONE);
+        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::ONE);
         accepted.apply(OrderEventAny::Canceled(OrderCanceled::new(
             trader, strategy, instrument.id(), first, UUID4::new(), 0.into(), 0.into(), false,
             Some(VenueOrderId::from("V-CLOSE")), Some(account), None,
         ))).unwrap();
         cache.add_order(accepted, Some(position_id), Some(client), true).unwrap();
-        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::from(2));
+        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));
         cache.mark_orders_dispatched([second]);
+        assert_eq!(logical_close_available(&cache, &position, None).unwrap(), Decimal::ZERO);
         let third = ClientOrderId::from("O-CLOSE-3");
-        assert_eq!(logical_close_available(&cache, &position, third).unwrap(), Decimal::ZERO);
+        assert_eq!(logical_close_available(&cache, &position, Some(third)).unwrap(), Decimal::ZERO);
     }
 }

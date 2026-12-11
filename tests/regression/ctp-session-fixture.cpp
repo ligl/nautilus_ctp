@@ -424,6 +424,7 @@ public:
             row.PositionDate = overnight() ? THOST_FTDC_PSD_History : THOST_FTDC_PSD_Today;
             row.Position = quantity;
             row.TodayPosition = overnight() ? 0 : quantity;
+            if (close_working_recovery() && !canceled_) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
         if ((worker_close() || covered_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
@@ -580,7 +581,16 @@ public:
         if (covered_recovery()) {
             auto seed = private_order_row(false, true, "101", "     42");
             spi_->OnRspQryOrder(&seed, nullptr, id, false);
-            if (close_count_ == 2) spi_->OnRspQryOrder(&close_orders_[0], nullptr, id, false);
+            if (close_working_recovery()) {
+                if (!canceled_) {
+                    active_order_ = private_order_row(false, false, "102", "     43");
+                    active_order_.SessionID = -43;
+                    active_order_.Direction = THOST_FTDC_D_Sell;
+                    active_order_.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+                    std::strcpy(active_order_.InsertTime, "09:01:00");
+                }
+                spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+            } else if (close_count_ == 2) spi_->OnRspQryOrder(&close_orders_[0], nullptr, id, false);
         }
         if (worker_close()) {
             auto seed = private_order_row(false, true, "27", "   123");
@@ -633,6 +643,11 @@ public:
                 std::fflush(stdout);
                 return -97;
             }
+        }
+        if (close_working_recovery()) {
+            std::puts("ERROR: recovered working-close scenario received an insert");
+            std::fflush(stdout);
+            return -98;
         }
         if (worker_close()) return worker_close_insert(request, id);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
@@ -728,17 +743,17 @@ public:
 
     int ReqOrderAction(CThostFtdcInputOrderActionField* request, int id) override {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (!scenario || (!inserted_ && !working_recovery()) || canceled_ || id <= insert_id_ ||
+        if (!scenario || (!inserted_ && !working_recovery() && !close_working_recovery()) || canceled_ || id <= insert_id_ ||
             id != request->RequestID || id != request->OrderActionRef ||
             request->ActionFlag != THOST_FTDC_AF_Delete ||
-            request->FrontID != 7 || request->SessionID != (working_recovery() ? -43 : -42) ||
+            request->FrontID != 7 || request->SessionID != ((working_recovery() || close_working_recovery()) ? -43 : -42) ||
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->UserID, "fixture") != 0 ||
             std::strcmp(request->InstrumentID, "rb2701") != 0 ||
             std::strcmp(request->ExchangeID, "SHFE") != 0 ||
-            std::strcmp(request->OrderRef, "101") != 0 ||
-            std::strcmp(request->OrderSysID, "     42") != 0) return -98;
+            std::strcmp(request->OrderRef, close_working_recovery() ? "102" : "101") != 0 ||
+            std::strcmp(request->OrderSysID, close_working_recovery() ? "     43" : "     42") != 0) return -98;
         canceled_ = true; // attempted, not proof of venue cancellation
         std::puts("Fixture Trader received one order action");
         std::fflush(stdout);
@@ -767,6 +782,7 @@ public:
             return 0;
         }
         spi_->OnRtnOrder(&active_order_);
+        if (close_working_recovery()) spi_->OnRtnOrder(&active_order_);
         return 0;
     }
 #include "ctp-unimplemented.inc"
@@ -786,9 +802,15 @@ private:
         return scenario && std::strcmp(scenario, "r3-working") == 0;
     }
 
+    static bool close_working_recovery() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && (std::strcmp(scenario, "r3-close-working") == 0 ||
+                            std::strcmp(scenario, "r3-close-offset-conflict") == 0);
+    }
+
     static bool covered_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return scenario && std::strcmp(scenario, "r3-covered") == 0;
+        return close_working_recovery() || (scenario && std::strcmp(scenario, "r3-covered") == 0);
     }
 
     static CThostFtdcTradeField recovered_trade_row() {

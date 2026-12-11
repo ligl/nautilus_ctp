@@ -117,6 +117,28 @@ impl FixtureStrategy {
         Ok(())
     }
 
+    fn advance_recovered_close_cancel(&mut self) -> Result<()> {
+        let instrument = "rb2701-XSGE.CTP".parse()?;
+        let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), instrument);
+        let Some(data) = self.cache().custom_data(&data_type) else { return Ok(()) };
+        let view = data.data.as_any().downcast_ref::<CloseAvailability>().context("Unexpected recovery availability")?;
+        let Some(rows) = &view.inventory else { return Ok(()) };
+        let row = rows.iter().find(|row| row.side == PositionSide::Long).context("Missing recovered long inventory")?;
+        assert_eq!(row.today.quantity, Quantity::from(1));
+        assert_eq!(row.yesterday.quantity, Quantity::from(0));
+        if !self.availability_close_sent {
+            assert_eq!(row.today.reserved, Quantity::from(1));
+            assert_eq!(row.today.available()?, Quantity::from(0));
+            self.availability_close_sent = true;
+            self.cancel_order(ClientOrderId::from("O-CLOSE"), None, None)?;
+        } else if *self.terminal.borrow() == Some(OrderStatus::Canceled) && row.today.reserved == Quantity::from(0) {
+            assert_eq!(row.today.available()?, Quantity::from(1));
+            println!("Strategy observed recovered reservation released exactly once");
+            self.handle.stop();
+        }
+        Ok(())
+    }
+
     fn finish(&self, status: OrderStatus) {
         self.terminal.replace(Some(status));
         self.handle.stop();
@@ -133,7 +155,7 @@ impl DataActor for FixtureStrategy {
                 let order = cache.order(&order_id).context("Missing recovered Core opening order")?;
                 ensure!(order.status() == OrderStatus::Filled && order.trade_ids().len() == 1,
                     "Recovered opening history differs from original fill");
-                let position_id = cache.position_id(&order_id).copied().context("Missing recovered Core position index")?;
+                let position_id = cache.position_id(&order_id).context("Missing recovered Core position index")?;
                 let position = cache.position(&position_id).context("Missing recovered Core position")?;
                 ensure!(position.quantity == Quantity::from(1) && position.side == PositionSide::Long
                     && order.commissions().get(&Currency::CNY()) == Some(&Money::from("2 CNY")),
@@ -146,6 +168,14 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-working" {
             return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
+        if self.scenario == "r3-close-offset-conflict" {
+            anyhow::bail!("Offset-conflict strategy must not start");
+        }
+        if self.scenario == "r3-close-working" {
+            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
+            self.subscribe_data(data_type, None, None);
+            return self.advance_recovered_close_cancel();
+        }
         AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
         if self.scenario == "r2-availability" {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
@@ -154,6 +184,9 @@ impl DataActor for FixtureStrategy {
         self.submit(None)
     }
     fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        if self.scenario == "r3-close-working" {
+            return self.advance_recovered_close_cancel();
+        }
         if self.scenario == "r2-availability" {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
             assert_eq!(data.data_type, data_type);
@@ -182,6 +215,13 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        if self.scenario == "r3-close-working" {
+            assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
+            assert!(!event.reconciliation);
+            self.terminal.replace(Some(OrderStatus::Canceled));
+            self.advance_recovered_close_cancel().unwrap();
+            return;
+        }
         if self.scenario == "r1-query-canceled" {
             assert!(event.reconciliation, "terminal fact must enter through Core reconciliation");
         }
@@ -258,7 +298,7 @@ async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
         "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
-            | "r1-query-canceled" | "r3-working" => OrderStatus::Canceled,
+            | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
@@ -304,7 +344,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut node = builder.build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working") {
+    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -333,7 +373,7 @@ async fn native_live_node_orders() -> Result<()> {
         )))?;
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
-        if scenario == "r3-covered" {
+        if scenario != "r3-working" {
             let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
                 .into_iter().collect();
             let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
@@ -346,6 +386,24 @@ async fn native_live_node_orders() -> Result<()> {
             cache.add_order(order, Some(position_id), Some(ClientId::from("CTP")), false)?;
             cache.add_position(&position, OmsType::Hedging)?;
             opening_position.replace(Some(position_id));
+            if matches!(scenario.as_str(), "r3-close-working" | "r3-close-offset-conflict") {
+                let close_id = ClientOrderId::from("O-CLOSE");
+                let close_venue = reconciliation::order_id(id, "20261201", "43")?;
+                let at = reconciliation::event_time("20261201", "09:01:00")?;
+                let tag = if scenario == "r3-close-offset-conflict" { "ctp.offset=CLOSE_YESTERDAY" } else { "ctp.offset=CLOSE_TODAY" };
+                let mut close = OrderAny::Limit(LimitOrder::new(
+                    trader, strategy, id, close_id, OrderSide::Sell, Quantity::from(1), px,
+                    TimeInForce::Day, None, false, true, false, None, None, None, None, None,
+                    None, None, None, None, None, Some(vec![tag.into()]), UUID4::new(), at,
+                ));
+                close.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                    trader, strategy, id, close_id, account, UUID4::new(), at, at,
+                )))?;
+                close.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    trader, strategy, id, close_id, close_venue, account, UUID4::new(), at, at, false,
+                )))?;
+                cache.add_order(close, Some(position_id), Some(ClientId::from("CTP")), false)?;
+            }
         } else {
             cache.add_instrument(instrument)?;
             cache.add_order(order, None, Some(ClientId::from("CTP")), false)?;
@@ -397,6 +455,15 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario == "r3-close-offset-conflict" {
+        let error = run.expect_err("Conflicting Core close offset must block startup");
+        assert!(format!("{error:#}").contains("native order identity/offset"), "{error:#}");
+        assert!(terminal.borrow().is_none());
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if matches!(scenario.as_str(), "r1-fill" | "r3-covered") {
         assert!(*report_seen.borrow(), "missing standard Core funds report");
     }
@@ -406,9 +473,9 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-close-working") || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
-        assert_eq!(open.status(), expected);
+        assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
         if scenario == "r3-working" {
             assert!(open.trade_ids().is_empty());
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
@@ -423,6 +490,12 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);
             assert_eq!(cache.position_id(&open.client_order_id()), cache.position_id(&close.client_order_id()));
+        } else if scenario == "r3-close-working" {
+            let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing recovered close")?;
+            assert_eq!(close.status(), OrderStatus::Canceled);
+            assert!(close.trade_ids().is_empty());
+            assert_eq!(open.trade_ids().len(), 1);
+            assert_eq!(cache.position(&opening_position.borrow().unwrap()).unwrap().quantity, Quantity::from(1));
         } else if scenario == "r2-close-yesterday-empty" {
             assert_eq!(open.filled_qty(), Quantity::from(1));
             assert_eq!(open.trade_ids().len(), 1);
