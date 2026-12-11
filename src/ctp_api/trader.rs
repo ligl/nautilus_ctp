@@ -205,7 +205,26 @@ pub(crate) struct InvestorRow<T> {
     row: T,
 }
 
+impl<T> std::ops::Deref for InvestorRow<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.row
+    }
+}
+
+#[cfg(test)]
+impl<T> std::ops::DerefMut for InvestorRow<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.row
+    }
+}
+
 impl<T> InvestorRow<T> {
+    pub(super) fn into_row(self) -> T {
+        self.row
+    }
+
     fn new(broker: &[i8], investor: &[i8], invest_unit: &[i8], row: T) -> Self {
         Self {
             broker_id: text(broker),
@@ -1137,7 +1156,7 @@ impl TraderSession {
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         self.collect_investor_query("position query", |api, id| api.req_qry_investor_position(&mut request, id),
             |event| match event { Event::Position(response, row) => Some((response, row)), _ => None },
-            on_private).await
+            on_private).await.map(|rows| rows.into_iter().map(InvestorRow::into_row).collect())
     }
 
     async fn query_position_details(
@@ -1149,12 +1168,12 @@ impl TraderSession {
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         self.collect_investor_query("position detail query", |api, id| api.req_qry_investor_position_detail(&mut request, id),
             |event| match event { Event::PositionDetail(response, row) => Some((response, row)), _ => None },
-            on_private).await
+            on_private).await.map(|rows| rows.into_iter().map(InvestorRow::into_row).collect())
     }
 
     async fn query_trades(
         &mut self, on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<Vec<TradeSnapshot>> {
+    ) -> Result<Vec<InvestorRow<TradeSnapshot>>> {
         let mut request = CThostFtdcQryTradeField::default();
         let (login, binding) = self.query_identity()?;
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
@@ -1186,12 +1205,12 @@ impl TraderSession {
             "CTP scoped order query returned a row outside its instrument or trading day");
         guard.complete()?;
         ensure!(health.activity_revision() == revision, "CTP private evidence changed during order query");
-        Ok(rows)
+        Ok(rows.into_iter().map(InvestorRow::into_row).collect())
     }
 
     async fn query_orders(&mut self, instrument: Option<(InstrumentId, &str)>,
         on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>)
-        -> Result<Vec<OrderSnapshot>> {
+        -> Result<Vec<InvestorRow<OrderSnapshot>>> {
         let mut request = CThostFtdcQryOrderField::default();
         let (login, binding) = self.query_identity()?;
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
@@ -1212,7 +1231,7 @@ impl TraderSession {
         mut submit: impl FnMut(&TraderApi, i32) -> i32 + Send,
         extract: impl Fn(Event) -> Option<(Response, Option<InvestorRow<T>>)> + Send,
         on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<Vec<T>> {
+    ) -> Result<Vec<InvestorRow<T>>> {
         let login = self.login.as_ref().context("CTP Trader is not logged in")?;
         let binding = self.account_binding.as_ref().context("CTP Trader account is not bound")?;
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
@@ -1235,7 +1254,7 @@ impl TraderSession {
                 response.check(operation)?;
                 if let Some(row) = row {
                     row.validate(login, binding)?;
-                    rows.push(row.row);
+                    rows.push(row);
                 }
                 if response.last { return Ok(rows); }
             }

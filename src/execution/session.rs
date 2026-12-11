@@ -404,7 +404,7 @@ impl TraderWorker {
                             };
                             coverage.ensure_current()?;
                             if let Some(dispatch) = &mut self.dispatch {
-                                dispatch.observe_query_rows(&coverage.orders,
+                                dispatch.observe_query_rows(coverage.orders.iter().map(|row| row.order()),
                                     nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
                             }
                             return Ok(coverage);

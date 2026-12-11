@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 
-use super::TraderHealth;
+use super::{InvestorRow, TraderHealth};
 use super::super::protocol::{sdk_decimal, text};
 
 /// Identity of the native account actually bound by this Trader generation.
@@ -23,8 +23,9 @@ pub(crate) struct ExecutionCoverage {
     pub login_trading_day: String,
     pub positions: Vec<PositionSnapshot>,
     pub position_details: Vec<PositionDetailSnapshot>,
-    pub orders: Vec<OrderSnapshot>,
-    pub trades: Vec<TradeSnapshot>,
+    // Preserve the scoped native row, including original OrderSysID bytes.
+    pub orders: Vec<InvestorRow<OrderSnapshot>>,
+    pub trades: Vec<InvestorRow<TradeSnapshot>>,
     pub(super) health: TraderHealth,
     pub(super) revision: (u64, u64),
     pub collected_from: nautilus_core::UnixNanos,
@@ -82,8 +83,8 @@ impl ExecutionCoverage {
             login_trading_day,
             positions,
             position_details: Vec::new(),
-            orders,
-            trades,
+            orders: orders.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
+            trades: trades.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
             health,
             revision: (0, 0),
             collected_from: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),

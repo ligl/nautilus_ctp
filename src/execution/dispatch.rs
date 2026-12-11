@@ -444,7 +444,7 @@ impl Dispatch {
     /// The same authoritative terminal fact may be observed by a scoped
     /// query rather than SPI. Apply only the physical commitment delta here;
     /// Core receives the normal report through its existing reconciliation.
-    pub(super) fn observe_query_rows(&mut self, rows: &[OrderSnapshot], observed: UnixNanos) -> Result<()> {
+    pub(super) fn observe_query_rows<'a>(&mut self, rows: impl IntoIterator<Item = &'a OrderSnapshot>, observed: UnixNanos) -> Result<()> {
         let result = (|| -> Result<()> {
             for row in rows {
                 let id = *self.by_local.get(&row.local).context("CTP scoped query contains unassociated native order")?;

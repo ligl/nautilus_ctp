@@ -80,7 +80,7 @@ fn order_progression_checks_all_native_rows() -> Result<()> {
     let health = TraderHealth::for_test();
     let now: UnixNanos = 1_800_000_000_000_000_000_u64.into();
     let make = |canceled: bool, system: &str| {
-        let mut row = coverage(system).orders.remove(0);
+        let mut row = coverage(system).orders.remove(0).order().clone();
         if canceled {
             row.state = Some(OrderState::Canceled);
             row.order_status = b'5' as i8;
@@ -342,14 +342,14 @@ fn binding_requires_current_native_account_evidence() {
         TraderHealth::for_test());
     assert!(bind(&mut store, &missing).is_err());
     let health = TraderHealth::for_test();
-    let mut expired = ExecutionCoverage::for_test("20261201".into(), vec![], coverage("123").orders,
+    let mut expired = ExecutionCoverage::for_test("20261201".into(), vec![], coverage("123").orders.into_iter().map(|row| row.order().clone()).collect(),
         vec![], health.clone()).with_account_for_test("0000", "investor", "funds");
     health.invalidate_for_test();
     assert!(bind(&mut store, &expired).is_err());
     expired.orders.clear();
     assert!(bind(&mut store, &expired).is_err());
     let health = TraderHealth::for_test();
-    let changed = ExecutionCoverage::for_test("20261201".into(), vec![], coverage("123").orders,
+    let changed = ExecutionCoverage::for_test("20261201".into(), vec![], coverage("123").orders.into_iter().map(|row| row.order().clone()).collect(),
         vec![], health.clone()).with_account_for_test("0000", "investor", "funds");
     health.mark_private_update_for_test();
     assert!(bind(&mut store, &changed).is_err());
