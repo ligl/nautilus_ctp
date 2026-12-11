@@ -28,7 +28,7 @@ impl ExecutionClientFactory for FixtureFactory {
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered") {
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-seed") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
                 .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered") { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
@@ -126,7 +126,21 @@ impl FixtureStrategy {
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
         if self.scenario == "r3-covered" {
-            let position = (*self.opening_position.borrow()).context("Missing recovered Core position")?;
+            // In the persisted case this index MUST come from Core load_cache.
+            let position = {
+                let cache = self.cache();
+                let order_id = ClientOrderId::from("O-OPEN");
+                let order = cache.order(&order_id).context("Missing recovered Core opening order")?;
+                ensure!(order.status() == OrderStatus::Filled && order.trade_ids().len() == 1,
+                    "Recovered opening history differs from original fill");
+                let position_id = cache.position_id(&order_id).copied().context("Missing recovered Core position index")?;
+                let position = cache.position(&position_id).context("Missing recovered Core position")?;
+                ensure!(position.quantity == Quantity::from(1) && position.side == PositionSide::Long
+                    && order.commissions().get(&Currency::CNY()) == Some(&Money::from("2 CNY")),
+                    "Recovered Core position or original commission differs");
+                position_id
+            };
+            self.opening_position.replace(Some(position));
             return self.submit(Some(position));
         }
         if self.scenario == "r3-working" {
@@ -218,7 +232,7 @@ nautilus_strategy!(FixtureStrategy, {
             if matches!(self.scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") {
                 self.submit(Some(id)).unwrap();
             }
-            if self.scenario == "r1-query" {
+            if matches!(self.scenario.as_str(), "r1-query" | "r3-seed") {
                 assert!(!event.reconciliation, "real callback fill must not be inferred from report");
                 self.finish(OrderStatus::Filled);
             }
@@ -248,7 +262,7 @@ async fn native_live_node_orders() -> Result<()> {
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-seed" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -266,16 +280,31 @@ async fn native_live_node_orders() -> Result<()> {
         connect_timeout: Duration::from_secs(25), rate_instruments: if fee_mode == "rates" { vec!["rb2701-XSGE.CTP".parse()?] } else { vec![] },
     };
     let routing = config.routing();
-    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
+    let redis_port = std::env::var("CTP_FIXTURE_REDIS_PORT").ok().map(|value| value.parse::<u16>()).transpose()?;
+    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "r3-seed" | "r3-covered"),
+        "Redis persistence is scoped to the two-process recovery fixture");
+    ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
+    let mut builder = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
         .with_delay_post_stop_secs(0)
         .with_exec_engine_config(LiveExecutionEngineConfig {
-            reconciliation: true, load_cache: false, generate_missing_orders: false, ..Default::default()
+            reconciliation: true, load_cache: redis_port.is_some() && scenario == "r3-covered",
+            generate_missing_orders: false, ..Default::default()
         })
-        .add_exec_client_with_routing(Some("CTP".into()), Box::new(FixtureFactory), Box::new(config), routing)?
-        .build()?;
+        .add_exec_client_with_routing(Some("CTP".into()), Box::new(FixtureFactory), Box::new(config), routing)?;
+    if let Some(port) = redis_port {
+        use nautilus_common::cache::config::CacheConfig;
+        use nautilus_infrastructure::redis::cache::RedisCacheConfig;
+        ensure!(port != 0, "Invalid isolated Redis port");
+        builder = builder.with_cache_config(CacheConfig {
+            use_instance_id: false, flush_on_start: false, ..Default::default()
+        }).with_cache_database_factory(Box::new(RedisCacheConfig {
+            host: Some("127.0.0.1".into()), port: Some(port), ..Default::default()
+        }));
+    }
+    let mut node = builder.build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if matches!(scenario.as_str(), "r3-covered" | "r3-working") {
+    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -402,7 +431,7 @@ async fn native_live_node_orders() -> Result<()> {
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing denied close")?;
             assert_eq!(close.status(), OrderStatus::Denied);
             assert_eq!(close.filled_qty(), Quantity::from(0));
-        } else if scenario == "r1-query" {
+        } else if matches!(scenario.as_str(), "r1-query" | "r3-seed") {
             assert_eq!(open.filled_qty(), Quantity::from(1));
             assert_eq!(open.trade_ids().len(), 1);
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;

@@ -4,13 +4,82 @@ import argparse
 import importlib.util
 import os
 from pathlib import Path
+import selectors
+import shutil
+import socket
 import subprocess
 import tempfile
+import time
+
+def run_persistence(args, env, directory):
+    """Actual first-node execution and second-node load_cache, with isolated Redis."""
+    redis = shutil.which("redis-server")
+    if redis is None:
+        raise RuntimeError("redis-server required for the explicit persistence regression")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    # Never connect to an existing local database or issue FLUSHDB.
+    server = subprocess.Popen(
+        [redis, "--bind", "127.0.0.1", "--port", str(port), "--protected-mode", "yes",
+         "--save", "", "--appendonly", "no", "--dir", str(directory)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
+    )
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(server.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + 10
+            output = b""
+            while b"Ready to accept connections" not in output:
+                if server.poll() is not None:
+                    raise RuntimeError(f"Isolated Redis exited: {output!r}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError(f"Isolated Redis readiness timeout: {output!r}")
+                chunk = os.read(server.stdout.fileno(), 4096)
+                if not chunk:
+                    raise RuntimeError(f"Isolated Redis output closed: {output!r}")
+                output += chunk
+        print(output.decode(errors="replace"), flush=True)
+        env["CTP_FIXTURE_REDIS_PORT"] = str(port)
+        for scenario in ("r3-seed", "r3-covered"):
+            env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
+            env.pop("CTP_FIXTURE_FEE_MODE", None)
+            result = subprocess.run(
+                ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                 "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, check=False,
+            )
+            print(result.stdout, flush=True)
+            assert result.returncode == 0, (scenario, result.returncode)
+            assert "1 passed; 0 failed" in result.stdout, scenario
+            assert result.stdout.count("Fixture Trader received one order insert") == 1, scenario
+            assert result.stdout.count("Fixture Trader received one order action") == 0, scenario
+            assert result.stdout.count("Fixture Trader released") == 1, scenario
+            assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
+            if scenario == "r3-covered":
+                assert result.stdout.count("Fixture Trader replayed covered historical trade") == 1
+                assert "Fixture Trader final funds report" in result.stdout
+        print("standard Core persistence recovery: PASS", flush=True)
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        server.stdout.close()
+
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--headers", required=True, type=Path)
     parser.add_argument("--family", required=True, choices=("ctp", "openctp"))
+    parser.add_argument("--persistence", action="store_true",
+                        help="run only the two-process standard Core persistence case (isolated Redis)")
     args = parser.parse_args()
     path = Path(__file__).with_name("tts-front-faults.py")
     spec = importlib.util.spec_from_file_location("ctp_fixture_helpers", path)
@@ -21,6 +90,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(args.headers.resolve(), Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.persistence:
+            run_persistence(args, env, Path(directory))
+            return
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response"):

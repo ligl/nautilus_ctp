@@ -7,7 +7,7 @@
 | 全量离线回归 | [run-project-validation.sh](../../tests/regression/run-project-validation.sh) | 布局、无 SDK、双 ABI、MD、Provider、Data、A/B 和 Soak |
 | Data/Calendar | [run-data-validation.sh](../../tests/regression/run-data-validation.sh) | 生产投影、Core 消费、合成与既有输入回放、基准和状态有界性 |
 | Native MD | [run-md-recovery-validation.sh](../../tests/regression/run-md-recovery-validation.sh) | SDK fixture 与故障注入 |
-| Native Trader | [run-execution-account-validation.sh](../../tests/regression/run-execution-account-validation.sh) | 目前仅清理后的只读及原生命令边界 |
+| Native Trader | [run-execution-account-validation.sh](../../tests/regression/run-execution-account-validation.sh) | 只读、标准 LiveNode 原生命令及有限恢复；独立进程 Redis Cache 恢复需本机 redis-server，缺失明确 DEFERRED |
 | 数据综合回归 | [run-data-closeout.sh](../../tests/regression/run-data-closeout.sh) | Data、性能 A/B、原生发布时序 |
 | 离线账户证据 | [run-execution-evidence.sh](../../tests/regression/run-execution-evidence.sh) | 原始账户事实分析，不是生产经济映射 |
 | 布局审计 | [check-project-layout.py](../../tests/regression/check-project-layout.py) | 本地路径、脚本语法、依赖 pin 和锁存在性 |

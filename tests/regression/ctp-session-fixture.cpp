@@ -643,7 +643,8 @@ public:
         }
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 ||
                          std::strcmp(scenario, "r2-close-yesterday-empty") == 0 ||
-                         std::strcmp(scenario, "r2-availability") == 0 || covered_recovery())) return r1_fill_insert(request, id);
+                         std::strcmp(scenario, "r2-availability") == 0 ||
+                         std::strcmp(scenario, "r3-seed") == 0 || covered_recovery())) return r1_fill_insert(request, id);
         if (!scenario) {
             std::puts("ERROR: unexpected fixture order insert");
             std::fflush(stdout);

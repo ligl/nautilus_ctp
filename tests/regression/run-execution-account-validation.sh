@@ -90,9 +90,13 @@ for family in ctp openctp; do
             printf '%s-%s\tDEFERRED_BUILD_FAILED\t-\n' "$family" "$case" >> "$out/status.tsv"
         done
     fi
-    # The historical persistence probe is no longer in the active tree.
-    # Do not imply that installing Redis establishes current Core durability.
-    printf '%s-%s\tDEFERRED_STANDARD_IDENTITY_RECOVERY\t-\n' "$family" core-persistence >> "$out/status.tsv"
+    # Standard two-process recovery, not the removed identity-store probe.
+    # The test starts a dedicated loopback Redis; absence is explicitly deferred.
+    if command -v redis-server >/dev/null 2>&1; then
+        run "$family-core-persistence" python3 tests/regression/run-native-command-fixture.py --headers "$headers" --family "$family" --persistence
+    else
+        printf '%s-%s\tDEFERRED_REDIS_UNAVAILABLE\t-\n' "$family" core-persistence >> "$out/status.tsv"
+    fi
     # Historical legacy recovery cases are not executed after baseline removal.
     # A transport reconnect is not a successful execution recovery.
     for case in trader-fills trader-fills-overnight trader-fills-multi trader-fills-detail-mismatch trader-fills-private-live trader-fills-command-replies trader-fills-stop-during-recovery trader-fills-new-order trader-fills-private-trade; do
