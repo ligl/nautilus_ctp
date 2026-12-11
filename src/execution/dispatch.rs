@@ -4,10 +4,11 @@
 
 use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::execution::{CancelOrder, SubmitOrder, SubmitOrderList}};
+use nautilus_common::{cache::Cache, messages::{DataEvent, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
 use nautilus_model::{
+    data::Data,
     enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
     events::{OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
@@ -17,7 +18,7 @@ use nautilus_model::{
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
-use crate::{common::enums::CtpExchange, ctp_api::{
+use crate::{close::{CloseAvailability, CloseBucket, CloseInventory}, common::enums::CtpExchange, ctp_api::{
     CommandAttempt, CtpOrderSide, InvestorRow, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
@@ -226,7 +227,11 @@ pub(super) struct Dispatch {
     emitter: ExecutionEventEmitter,
     profile: DispatchProfile,
     rate_facts: Option<RateFacts>,
-    ready: bool,
+    baseline_day: Option<String>,
+    data_sender: EventSender<DataEvent>,
+    // Last delivered projection only, for change suppression. Never consulted
+    // for admission or used as a second inventory source.
+    last_availability: Option<CloseAvailability>,
     orders: HashMap<ClientOrderId, Tracked>,
     // A trade may arrive before its order. Wait for the exact venue identity,
     // not merely OrderRef (which has no session identity in a trade row).
@@ -250,24 +255,88 @@ struct Tracked {
 }
 
 impl Dispatch {
-    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>) -> Self {
-        Self { emitter, profile, rate_facts, ready: false, orders: HashMap::new(), held: HashMap::new() }
+    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>,
+        data_sender: EventSender<DataEvent>) -> Self {
+        Self { emitter, profile, rate_facts, baseline_day: None, data_sender, last_availability: None,
+            orders: HashMap::new(), held: HashMap::new() }
     }
 
-    pub(super) fn ready(&self) -> bool { self.ready }
-    pub(super) fn mark_ready(&mut self) { self.ready = true; }
+    pub(super) fn ready(&self) -> bool { self.baseline_day.is_some() }
+
+    pub(super) fn mark_ready(&mut self, day: &str) -> Result<()> {
+        self.baseline_day = Some(day.to_owned());
+        self.publish_availability()
+    }
+
+    pub(super) fn invalidate_availability(&mut self) -> Result<()> {
+        self.baseline_day = None;
+        self.publish_availability()
+    }
+
+    fn publish_availability(&mut self) -> Result<()> {
+        let (day, inventory) = if let Some(day) = self.baseline_day.as_deref() {
+            // A trade awaiting its authoritative association invalidates the
+            // projection until it is covered. Do not publish guessed buckets.
+            let inventory = if self.held.is_empty() {
+                let mut instruments: Vec<_> = self.orders.values().map(|order| order.instrument.id()).collect();
+                instruments.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+                instruments.dedup();
+                let projected = (|| -> Result<Vec<CloseInventory>> {
+                    let mut rows = Vec::with_capacity(instruments.len() * 2);
+                    for instrument_id in instruments {
+                        for (side, close_side) in [(PositionSide::Long, CtpOrderSide::Sell),
+                            (PositionSide::Short, CtpOrderSide::Buy)] {
+                            rows.push(CloseInventory {
+                                instrument_id, side,
+                                today: self.native_close_bucket(instrument_id, day, close_side, Offset::CloseToday)?,
+                                yesterday: self.native_close_bucket(instrument_id, day, close_side, Offset::CloseYesterday)?,
+                            });
+                        }
+                    }
+                    Ok(rows)
+                })();
+                match projected {
+                    Ok(rows) => Some(rows),
+                    Err(error) => {
+                        log::warn!("CTP close availability unknown: {error:#}");
+                        None
+                    }
+                }
+            } else { None };
+            (day.to_owned(), inventory)
+        } else if let Some(prior) = &self.last_availability {
+            (prior.trading_day.clone(), None)
+        } else {
+            return Ok(());
+        };
+        if self.last_availability.as_ref().is_some_and(|prior|
+            prior.trading_day == day && prior.inventory == inventory) {
+            return Ok(());
+        }
+        let at = now();
+        let observation = CloseAvailability {
+            account_id: self.emitter.account_id(), trading_day: day, inventory,
+            ts_event: at, ts_init: at,
+        };
+        // DataEngine caches the account-scoped CustomData before publication;
+        // no direct cache writes, MD subscription, or independent channel.
+        self.data_sender.send(DataEvent::Data(Data::Custom(observation.clone().into_custom_data())))?;
+        self.last_availability = Some(observation);
+        Ok(())
+    }
 
     /// Isolated R2 scope: the startup gate proves empty inventory and the
     /// session has not crossed a trading day. Reuse retained native trades
     /// and native command/terminal facts; do not construct a second OMS.
     /// Nonempty startup, external orders and rollover remain unsupported.
-    fn native_close_available(&self, instrument: &InstrumentAny, day: &str,
-        side: CtpOrderSide, offset: Offset) -> Result<i64> {
+    fn native_close_bucket(&self, instrument: nautilus_model::identifiers::InstrumentId, day: &str,
+        side: CtpOrderSide, offset: Offset) -> Result<CloseBucket> {
         ensure!(matches!(offset, Offset::CloseToday | Offset::CloseYesterday)
+            && self.baseline_day.as_deref() == Some(day)
             && self.held.is_empty(), "CTP physical inventory is not covered");
         let mut held_qty = 0_i64;
         let mut reserved = 0_i64;
-        for order in self.orders.values().filter(|order| order.instrument.id() == instrument.id()) {
+        for order in self.orders.values().filter(|order| order.instrument.id() == instrument) {
             ensure!(order.insert.trading_day() == day, "CTP physical inventory requires a new trading-day baseline");
             // Open buys create long-today; open sells create short-today.
             // A closing sell consumes long; a closing buy consumes short.
@@ -301,22 +370,32 @@ impl Dispatch {
         }
         let available = held_qty.checked_sub(reserved).context("CTP physical availability overflow")?;
         ensure!(held_qty >= 0 && available >= 0, "CTP physical close commitments exceed inventory");
-        Ok(available)
+        Ok(CloseBucket {
+            quantity: Quantity::from_decimal_dp(Decimal::from(held_qty), 0)?,
+            reserved: Quantity::from_decimal_dp(Decimal::from(reserved), 0)?,
+        })
     }
 
     pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
+        self.submit_inner(session, prepared)?;
+        self.publish_availability()
+    }
+
+    fn submit_inner(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
         let PreparedOrder { context, native, instrument } = prepared;
         let i = context.identity;
         // Core normally prevents duplicate dispatch. A duplicate here must
         // never emit a Denied event against the already-dispatched order.
         ensure!(!self.orders.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
-        if !self.ready || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS {
+        if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
+            || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
         if offset != Offset::Open {
-            match self.native_close_available(&instrument, session.login_trading_day()?, native.side, offset) {
-                Ok(available) if available >= i64::from(native.quantity) => {}
+            match self.native_close_bucket(instrument.id(), session.login_trading_day()?, native.side, offset)
+                .and_then(|bucket| bucket.available()) {
+                Ok(available) if available.as_decimal() >= Decimal::from(native.quantity) => {}
                 Ok(_) => return deny_submit(&self.emitter, &context, "CTP insufficient physical close availability"),
                 Err(error) => return deny_submit(&self.emitter, &context, &error.to_string()),
             }
@@ -365,7 +444,7 @@ impl Dispatch {
 
     pub(super) fn cancel(&mut self, session: &mut TraderSession, cmd: CancelOrder) -> Result<()> {
         let result = (|| -> Result<i32> {
-            ensure!(self.ready, "CTP execution not ready");
+            ensure!(self.ready(), "CTP execution not ready");
             let order = self.orders.get_mut(&cmd.client_order_id).context("Missing native order association")?;
             ensure!(order.context.identity.strategy_id == cmd.strategy_id
                 && order.context.identity.instrument_id == cmd.instrument_id
@@ -392,7 +471,12 @@ impl Dispatch {
     }
 
     pub(super) fn observe(&mut self, event: TraderPrivateEvent) -> Result<()> {
-        ensure!(self.ready, "CTP private event before isolated startup");
+        self.observe_inner(event)?;
+        self.publish_availability()
+    }
+
+    fn observe_inner(&mut self, event: TraderPrivateEvent) -> Result<()> {
+        ensure!(self.ready(), "CTP private event before isolated startup");
         match event {
             TraderPrivateEvent::Command(at, reply) => {
                 let request = reply.payload_id().context("CTP command reply lacks identity")?;

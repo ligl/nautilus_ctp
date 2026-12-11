@@ -1,11 +1,104 @@
-//! Pure close allocation for markets with explicit today/yesterday close offsets.
-//! A plan is not an order, reservation or authorization to send.
+//! Account-scoped native close observations and pure close allocation.
+//! An observation or plan is not an order, reservation or authorization to send.
+
+use std::{any::Any, sync::Arc};
 
 use anyhow::{Result, ensure};
-use nautilus_model::types::Quantity;
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    data::{CustomData, DataType, HasTsInit, custom::CustomDataTrait},
+    enums::PositionSide,
+    identifiers::{AccountId, InstrumentId},
+    types::Quantity,
+};
+use serde::{Deserialize, Serialize};
 use rust_decimal::Decimal;
 
 pub use crate::common::enums::Offset;
+
+/// One physical inventory bucket. Reserved is the effective native
+/// commitment, not an extra deduction of the broker's frozen quantity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseBucket {
+    pub quantity: Quantity,
+    pub reserved: Quantity,
+}
+
+impl CloseBucket {
+    pub fn available(&self) -> Result<Quantity> {
+        let quantity = self.quantity.as_decimal();
+        let reserved = self.reserved.as_decimal();
+        ensure!(quantity.fract().is_zero() && reserved.fract().is_zero()
+            && reserved >= Decimal::ZERO && quantity >= reserved,
+            "CTP inconsistent physical close bucket");
+        Ok(Quantity::from_decimal_dp(quantity - reserved, 0)?)
+    }
+}
+
+/// Physical quantities belong to the account, not a strategy PositionId.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseInventory {
+    pub instrument_id: InstrumentId,
+    pub side: PositionSide,
+    pub today: CloseBucket,
+    pub yesterday: CloseBucket,
+}
+
+/// Latest account-scoped native observation. None means invalid coverage;
+/// a missing contract/direction row is not a positive permission to close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseAvailability {
+    pub account_id: AccountId,
+    pub trading_day: String,
+    pub inventory: Option<Vec<CloseInventory>>,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+}
+
+impl CloseAvailability {
+    pub const TYPE_NAME: &'static str = "CtpCloseAvailability";
+
+    /// Exact account scope for native Cache and DataActor subscription.
+    /// Encode the account in a topic-safe identifier, not a wildcard.
+    pub fn data_type(account: AccountId) -> DataType {
+        let identifier = account.as_str().as_bytes().iter()
+            .map(|byte| format!("{byte:02x}")).collect::<String>();
+        DataType::new(Self::TYPE_NAME, None, Some(identifier))
+    }
+
+    pub fn available(&self, instrument: InstrumentId, side: PositionSide)
+        -> Result<Option<(Quantity, Quantity)>> {
+        let Some(rows) = &self.inventory else { return Ok(None) };
+        let mut matched = rows.iter().filter(|row| row.instrument_id == instrument && row.side == side);
+        let Some(row) = matched.next() else { return Ok(None) };
+        ensure!(matched.next().is_none(), "Duplicate CTP close inventory scope");
+        Ok(Some((row.today.available()?, row.yesterday.available()?)))
+    }
+
+    pub(crate) fn into_custom_data(self) -> CustomData {
+        let data_type = Self::data_type(self.account_id);
+        CustomData::new(Arc::new(self), data_type)
+    }
+}
+
+impl HasTsInit for CloseAvailability {
+    fn ts_init(&self) -> UnixNanos { self.ts_init }
+}
+
+impl CustomDataTrait for CloseAvailability {
+    fn type_name(&self) -> &'static str { Self::TYPE_NAME }
+    fn type_name_static() -> &'static str { Self::TYPE_NAME }
+    fn as_any(&self) -> &dyn Any { self }
+    fn ts_event(&self) -> UnixNanos { self.ts_event }
+    fn to_json(&self) -> Result<String> { Ok(serde_json::to_string(self)?) }
+    fn clone_arc(&self) -> Arc<dyn CustomDataTrait> { Arc::new(self.clone()) }
+    fn eq_arc(&self, other: &dyn CustomDataTrait) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+    fn from_json(value: serde_json::Value) -> Result<Arc<dyn CustomDataTrait>> {
+        Ok(Arc::new(serde_json::from_value::<Self>(value)?))
+    }
+}
 
 /// The caller must choose a policy explicitly; there is no default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

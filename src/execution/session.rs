@@ -112,6 +112,10 @@ impl TraderWorker {
                 result = self.serve(&mut session, &mut requests, epoch, queryable) => result,
             };
             self.generation.store(0, Ordering::Release);
+            if let Some(dispatch) = &mut self.dispatch
+                && let Err(error) = dispatch.invalidate_availability() {
+                log::warn!("CTP close availability invalidation could not be delivered: {error:#}");
+            }
             status.update(false);
             let Err(error) = result else {
                 // Any request still in the queue was never consumed by the
@@ -361,7 +365,7 @@ impl TraderWorker {
                                 "CTP isolated R1 execution requires empty startup");
                             if !dispatch.ready() {
                                 session.seed_order_refs(&coverage)?;
-                                dispatch.mark_ready();
+                                dispatch.mark_ready(&coverage.login_trading_day)?;
                             }
                         }
                         Ok::<_, anyhow::Error>(coverage)

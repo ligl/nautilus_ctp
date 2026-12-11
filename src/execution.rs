@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use nautilus_common::{
     cache::CacheView,
     clients::{ExecutionClient, ExecutionReportTask},
-    live::runner::{get_exec_event_sender, try_get_exec_event_sender},
+    live::runner::{get_exec_event_sender, try_get_exec_event_sender, try_get_data_event_sender},
     messages::execution::{
         BatchCancelOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder,
         SubmitOrder, SubmitOrderList, GenerateOrderStatusReport, GenerateOrderStatusReports,
@@ -361,12 +361,19 @@ impl ExecutionClient for CtpExecutionClient {
                 vec![account.balance], vec![account.margin], true, account.received_at, Some(account.info),
             )?;
 
+            let dispatch = if let Some(profile) = self.dispatch_profile.clone() {
+                let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
+                nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
+                Some(dispatch::Dispatch::new(self.emitter.clone(), profile, account.rate_facts, sender))
+            } else {
+                None
+            };
             let worker = TraderWorker {
                 config: config.clone(),
                 native_slot: self.native_slot.clone(),
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
-                dispatch: self.dispatch_profile.clone().map(|profile| dispatch::Dispatch::new(self.emitter.clone(), profile, account.rate_facts)),
+                dispatch,
             };
             // One actual native Trader endpoint. Account reports and
             // reconciliation readiness are not socket transports.
