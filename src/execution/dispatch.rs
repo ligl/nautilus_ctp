@@ -52,7 +52,7 @@ impl DispatchProfile {
 pub(super) struct PreparedOrder {
     pub context: OrderContext,
     native: NativeLimitOrder,
-    instrument: InstrumentAny,
+    pub(super) instrument: InstrumentAny,
 }
 
 pub(super) fn prepare_submit(
@@ -279,12 +279,14 @@ impl NativeRouteSeed {
             let definition = reconciliation::contract(cache, id)?;
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
-            let Some(owner) = report.client_order_id else {
-                ensure!(report.order_status == OrderStatus::Accepted && report.filled_qty.is_zero()
-                    && row.offset == Some(Offset::Open),
+            if reconciliation::report_owned(cache, report)? {
+                ensure!((report.order_status == OrderStatus::Accepted
+                    || (report.client_order_id.is_some() && report.order_status == OrderStatus::Canceled))
+                    && report.filled_qty.is_zero() && row.offset == Some(Offset::Open),
                     "CTP uncovered external economic history");
                 continue;
-            };
+            }
+            let owner = report.client_order_id.context("Missing local Core order identity")?;
             let order = cache.order(&owner).context("CTP recovery missing Core order")?;
             let context = OrderContext::from(&*order);
             reconciliation::check_report_terms(&context, report)?;

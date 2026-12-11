@@ -114,3 +114,14 @@ E2 pending submit query：标准 task / QueryOrder 均支持 native owner 当前
 新增 `insert-unknown-query` 双 SDK LiveNode fixture：SDK 返回 -1、无 Insert reply/OnRtnOrder，真实 scoped query 返回同价同量但不同 local/venue 的干扰订单及原始工作单；按 exact native selector 交付标准报告，Core 接受后策略撤单，验证一次原生 insert、一次 query、一次 action，无盲目重试。新增 recovered late fill oracle/未知费/重复证据断言。测试已编码未执行。
 
 E2 最终路由收敛：report-owned 原生订单 selector/terms 与有原始费用的 trade-before-order 持有证据均有容量上限；先送真实 OrderStatusReport 再送 FillReport，防止 Core fill-only recovery 创造不符合 CTP 原始限价单语义的 Market order。保留 report-owned 终结 identity（只用于标准 report attribution，不是活跃 command context）；tracked terminal raw symbol/交易日校验，pending 查询不得回退已交付真实事实。新增先成交后订单的隔离 report ordering 断言。未知费仍是明确不可表达，不默认为零；测试未运行。
+
+
+## E2 continuation — 2026-12-12
+
+Implementation batch through `4b06b3566c3393c97621b8093e9d822914bba4f6` and this follow-up: active/terminal native attribution separation; standard report routes for external and recovered facts; independent physical validity; NativeRouteSeed and PhysicalInventory handoffs instead of DispatchBaseline; generation-local pending selector queries; native order-before-fill report ordering, bounded exact replay witnesses, and original-fee-only recovered fills. Core reconciliation initialization distinguishes restored report-owned orders from local submits, including strategy-claimed external orders. Held external trades preserve arrival order and submit preparation supplies instrument definitions to the report route.
+
+New fixture scenarios/assertions: cancel retry with late rejection, ambiguous submit resolved by exact original native selector despite same-terms distractor, external Core registration and late report routing, recovered fee evidence and replay, order-before-fill ingress. All changes are **uncompiled/unexecuted** in this session. No PASS claim. Public execution remains read-only; isolated SDK send permissions unchanged. No Core, ctp2rs, Data, Calendar, Provider, settlement or persistence changes.
+
+E2 remains incomplete as an acceptance gate: external-order cancellation is not yet implemented by the isolated native command owner; automatic status-query capability remains disabled pending verification; cross-generation unresolved submit identity needs actual Core recovery evidence; report/typed trade identity conflict handling and external economic history/close representation require additional verification. Original commissions are not fabricated. E3 still owns physical projection/bootstrap refactoring, including removal of the remaining isolated four-stream gate. Do not start production acceptance on this checkpoint.
+
+Validation: local locked Cargo tests for each SDK feature and full offline regression, including the newly authored scenarios. No live or simulated front access authorized by this checkpoint.

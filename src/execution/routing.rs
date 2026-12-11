@@ -33,6 +33,7 @@ struct HeldTrade {
     venue: VenueOrderId,
     received: UnixNanos,
     commission: Money,
+    sequence: u64,
 }
 
 struct TradeWitness {
@@ -52,6 +53,7 @@ struct ActiveRoutes {
     owners: HashMap<VenueOrderId, OrderContext>,
     native_orders: HashMap<VenueOrderId, OrderSnapshot>,
     held: HashMap<TradeId, HeldTrade>,
+    next_held_sequence: u64,
     trades: HashMap<TradeId, TradeWitness>,
     fault: Option<String>,
 }
@@ -64,13 +66,14 @@ impl ReportRoutes {
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
         restore_known: bool) -> Result<()> {
         let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(),
-            native_orders: HashMap::new(), held: HashMap::new(), trades: HashMap::new(), fault: None };
+            native_orders: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(reconciliation::contract(cache, definition.id())?.clone())?;
             }
         }
-        for report in mass.order_reports().values().filter(|_| restore_known) {
+        for report in mass.order_reports().values() {
+            if !restore_known && !reconciliation::report_owned(cache, report)? { continue; }
             if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled) { continue; }
             if let Some(id) = report.client_order_id {
                 let order = cache.order(&id).context("Missing confirmed Core order for private report route")?;
@@ -88,7 +91,7 @@ impl ReportRoutes {
             let venue = reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("Missing report-owned native order")?;
             if matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
-                && (restore_known || report.client_order_id.is_none())
+                && (restore_known || reconciliation::report_owned(cache, report)?)
             {
                 routes.check_order_witness(venue, row)?;
                 routes.native_orders.insert(venue, row.clone());
@@ -225,7 +228,9 @@ impl ReportRoutes {
             routes.check_order_witness(venue, observation.order())?;
             emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
             routes.native_orders.entry(venue).or_insert_with(|| observation.order().clone());
-            routes.held.values().filter(|trade| trade.venue == venue).cloned().collect::<Vec<_>>()
+            let mut held = routes.held.values().filter(|trade| trade.venue == venue).cloned().collect::<Vec<_>>();
+            held.sort_unstable_by_key(|trade| trade.sequence);
+            held
         };
         for trade in held {
             self.deliver_trade(generation, day, emitter, trade.received, &trade.native, None,
@@ -299,9 +304,13 @@ impl ReportRoutes {
         if native_order.is_none() {
             ensure!(routes.held.contains_key(&trade) || routes.held.len() < MAX_HELD_REPORT_TRADES,
                 "CTP external trade-before-order holding capacity exhausted");
-            routes.held.entry(trade).or_insert_with(|| HeldTrade {
-                native: row.clone(), venue, received: at, commission: fee,
-            });
+            if !routes.held.contains_key(&trade) {
+                let sequence = routes.next_held_sequence;
+                routes.next_held_sequence = sequence.checked_add(1).context("CTP held trade sequence exhausted")?;
+                routes.held.insert(trade, HeldTrade {
+                    native: row.clone(), venue, received: at, commission: fee, sequence,
+                });
+            }
             return Ok(());
         }
         let report = FillReport::new(emitter.account_id(), instrument, venue, trade, side,

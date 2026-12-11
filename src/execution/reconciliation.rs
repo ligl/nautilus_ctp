@@ -49,6 +49,18 @@ pub(super) fn build_mass_status(
     project_mass_status(&coverage, cache, client_id, account, venue).map(|(mass, _)| mass)
 }
 
+/// Core reconciliation-created orders remain report-owned, even if a strategy claims them.
+pub(super) fn report_owned(cache: &Cache, report: &OrderStatusReport) -> Result<bool> {
+    let Some(id) = report.client_order_id else { return Ok(true); };
+    let order = cache.order(&id).context("Missing Core order for route classification")?;
+    for event in order.events() {
+        if let OrderEventAny::Initialized(init) = event {
+            return Ok(init.reconciliation);
+        }
+    }
+    anyhow::bail!("Missing Core initialization for route classification")
+}
+
 /// Standard reports and the physical baseline share a single validated batch.
 pub(super) fn project_mass_status(
     coverage: &ExecutionCoverage,

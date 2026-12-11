@@ -2,6 +2,16 @@
 
 > 2026-12-12 现行裁定：本文件是实施与证据流水账，不是领域设计权威。以 [Nautilus-centric 开发原则](../development/ctp-adapter-development.md) 与 [现行实施纠偏 §13.22](../architecture/ctp-refactoring-implementation.md#1322-nautilus-centric-现行实施纠偏2026-12-12) 为准。既有匹配式恢复及非空 fixture 属于受限候选，不得继续扩展为完整 CTP 业务恢复机制；同日/跨日是统一对账测试条件，R4 为连接生命周期。以下记录保留原有时间、证据和未验收状态。
 
+## E2 continuation — 2026-12-12
+
+Implementation batch through `4b06b3566c3393c97621b8093e9d822914bba4f6` and this follow-up: active/terminal native attribution separation; standard report routes for external and recovered facts; independent physical validity; NativeRouteSeed and PhysicalInventory handoffs instead of DispatchBaseline; generation-local pending selector queries; native order-before-fill report ordering, bounded exact replay witnesses, and original-fee-only recovered fills. Core reconciliation initialization distinguishes restored report-owned orders from local submits, including strategy-claimed external orders. Held external trades preserve arrival order and submit preparation supplies instrument definitions to the report route.
+
+New fixture scenarios/assertions: cancel retry with late rejection, ambiguous submit resolved by exact original native selector despite same-terms distractor, external Core registration and late report routing, recovered fee evidence and replay, order-before-fill ingress. All changes are **uncompiled/unexecuted** in this session. No PASS claim. Public execution remains read-only; isolated SDK send permissions unchanged. No Core, ctp2rs, Data, Calendar, Provider, settlement or persistence changes.
+
+E2 remains incomplete as an acceptance gate: external-order cancellation is not yet implemented by the isolated native command owner; automatic status-query capability remains disabled pending verification; cross-generation unresolved submit identity needs actual Core recovery evidence; report/typed trade identity conflict handling and external economic history/close representation require additional verification. Original commissions are not fabricated. E3 still owns physical projection/bootstrap refactoring, including removal of the remaining isolated four-stream gate. Do not start production acceptance on this checkpoint.
+
+Validation: local locked Cargo tests for each SDK feature and full offline regression, including the newly authored scenarios. No live or simulated front access authorized by this checkpoint.
+
 2026-12-10. Baseline `5b9f7bb8c5399059ac2fe41d3d2e8cc08cd48332`, Nautilus remains pinned to `663695d39621a249858e2e05c64b1e2035d5b803`.
 
 ## R1 slice 1 — standard QueryAccount

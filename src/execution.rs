@@ -720,6 +720,7 @@ impl ExecutionClient for CtpExecutionClient {
             dispatch::prepare_submit(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
+        self.report_routes.on_instrument(generation, prepared.instrument.clone())?;
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::Submit { generation, prepared })?;
         Ok(())
@@ -734,6 +735,9 @@ impl ExecutionClient for CtpExecutionClient {
             dispatch::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
+        for order in &prepared {
+            self.report_routes.on_instrument(generation, order.instrument.clone())?;
+        }
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::SubmitList { generation, prepared })?;
         Ok(())
