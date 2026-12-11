@@ -16,9 +16,10 @@ pub(crate) use trader::{
     NativeLimitOrder, Offset, OrderSide as CtpOrderSide, OrderSnapshot, OrderState,
     LocalOrderIdentity, PositionBucket, PositionSide as CtpPositionSide, RateFacts,
     ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession,
+    ReportBatch, ReportQuery, ReportRows, PositionSnapshot,
     discover_instruments, query_instruments,
 };
 #[cfg(test)]
-pub(crate) use trader::{PositionDetailSnapshot, PositionSnapshot};
+pub(crate) use trader::PositionDetailSnapshot;
 #[cfg(all(test, unix))]
 pub(crate) use trader::PrivateBatch;

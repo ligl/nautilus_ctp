@@ -17,7 +17,7 @@ use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, TraderHealth, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, ReportBatch, ReportQuery, TraderHealth, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -28,6 +28,7 @@ pub(super) struct CoverageRequest {
 
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
+    Report { generation: u64, query: ReportQuery, response: oneshot::Sender<Result<ReportBatch>> },
     InstallBaseline { generation: u64, baseline: Box<dispatch::DispatchBaseline>, response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
@@ -276,6 +277,24 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
+                        WorkerRequest::Report { generation, query, response } => {
+                            let result = if generation == epoch
+                                && self.generation.load(Ordering::Acquire) == epoch
+                                && session.health().is_transport_valid()
+                            {
+                                if let Some(dispatch) = &mut self.dispatch {
+                                    let mut consume = |event| dispatch.observe(event);
+                                    session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
+                                } else {
+                                    session.collect_report(query, self.config.connect_timeout, None).await
+                                }
+                            } else {
+                                Err(anyhow!("CTP report query belongs to an unavailable or expired session"))
+                            };
+                            let _ = response.send(result);
+                            ensure!(session.health().is_transport_valid(), "CTP report query lost transport");
+                            continue;
+                        },
                         WorkerRequest::InstallBaseline { generation, baseline, response } => {
                             let result = (|| -> Result<()> {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch

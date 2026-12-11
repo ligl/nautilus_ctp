@@ -29,7 +29,8 @@ use crate::{
     close::CloseInventory,
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
-        CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState, TradeSnapshot,
+        CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
+        OrderState, PositionBucket, PositionSnapshot, TradeSnapshot,
     },
 };
 
@@ -37,6 +38,7 @@ use crate::{
 /// covered fills and single-direction gross positions. No synthetic orders,
 /// position IDs or historical fee estimates. The offline dispatch worker
 /// independently retains its empty-start gate.
+#[cfg(test)]
 pub(super) fn build_mass_status(
     coverage: ExecutionCoverage,
     cache: &Cache,
@@ -128,6 +130,139 @@ pub(super) fn project_mass_status(
     ensure_cache_covered(cache, &mass)?;
     coverage.ensure_current()?;
     Ok((mass, baseline))
+}
+
+/// Order reports do not depend on trades, positions, or physical availability.
+/// A confirmed identity may have a different cumulative fill/status in Core.
+pub(super) fn independent_order_reports(
+    rows: &[InvestorRow<OrderSnapshot>], day: &str, observed: UnixNanos,
+    cache: &Cache, client: ClientId, account: AccountId, scope: Option<InstrumentId>,
+    open_only: bool,
+) -> Result<Vec<OrderStatusReport>> {
+    trading_date(day)?;
+    let mut reports = Vec::new();
+    let mut identities = HashSet::new();
+    let mut local_ids = HashSet::new();
+    for row in rows {
+        let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        ensure!(row.trading_day == day && scope.is_none_or(|expected| id == expected),
+            "CTP order report outside query scope");
+        // Only documented resting/partial native states can qualify as open.
+        // Unknown states remain errors, not silently excluded.
+        if open_only && matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)) {
+            continue;
+        }
+        let mut report = order_report(row, account, observed, contract(cache, id)?)?;
+        ensure!(identities.insert(report.venue_order_id), "CTP duplicate native order identity");
+        if row.local.is_complete() {
+            valid_native_id(&row.local.order_ref, "OrderRef")?;
+            ensure!(local_ids.insert(&row.local), "CTP duplicate local order identity");
+        }
+        correlate_cached_order(cache, client, &mut report)?;
+        reports.push(report);
+    }
+    reports.sort_by_key(|row| (row.ts_accepted, row.venue_order_id));
+    Ok(reports)
+}
+
+/// Historical fill facts are independent of current order/position queries.
+/// The approved original-fee policy still requires a matching persisted fill
+/// until an authoritative fee source for new historical fills is established.
+pub(super) fn independent_fill_reports(
+    rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
+    cache: &Cache, client: ClientId, account: AccountId, scope: Option<InstrumentId>,
+    venue_scope: Option<VenueOrderId>,
+) -> Result<Vec<FillReport>> {
+    trading_date(day)?;
+    let mut reports = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        if let Some(id) = scope
+            && !matches_native(contract(cache, id)?, &row.instrument, &row.exchange)? {
+            continue;
+        }
+        let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        ensure!(row.trading_day == day, "CTP fill report outside login trading day");
+        let venue = order_id(id, &row.trading_day, &row.system_id)?;
+        if venue_scope.is_some_and(|expected| expected != venue) { continue; }
+        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
+            && row.quantity > 0 && row.side.is_some()
+            && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday)),
+            "CTP unsupported or invalid fill report");
+        valid_native_id(&row.trade_id, "TradeID")?;
+        let trade_id = TradeId::new_checked(format!("{id}:{}:{}", row.trading_day, row.trade_id))?;
+        ensure!(seen.insert(trade_id), "CTP duplicate native trade identity");
+        let price = checked_price(row.price, contract(cache, id)?)?;
+        let at = event_time(&row.date, &row.time)?;
+        ensure!(at <= observed, "CTP trade timestamp later than observation");
+        let client_order = *cache.client_order_id(&venue).context("CTP historical fill has no proven identity or fee")?;
+        let order = cache.order(&client_order).context("CTP historical fill order missing")?;
+        ensure!(order.account_id() == Some(account) && order.instrument_id() == id
+            && cache.venue_order_id(&client_order) == Some(&venue)
+            && cache.client_id(&client_order).is_none_or(|owner| *owner == client),
+            "CTP historical fill identity or route mismatch");
+        let mut prior = None;
+        for event in order.events() {
+            if let OrderEventAny::Filled(fill) = event && fill.trade_id == trade_id {
+                ensure!(prior.is_none(), "CTP cached trade has multiple historical versions");
+                prior = Some(fill);
+            }
+        }
+        let prior = prior.context("CTP historical fill has no proven original commission")?;
+        let trade = ValidatedTrade { row, instrument: id, venue, id: trade_id, price, at };
+        reports.push(covered_fill_report(&trade, prior, account, client_order, observed)?);
+    }
+    reports.sort_by_key(|row| (row.ts_event, row.venue_order_id, row.trade_id));
+    Ok(reports)
+}
+
+/// Gross position facts come directly from the native position query, not
+/// opening lots, trade history, or current close commitments.
+pub(super) fn independent_position_reports(
+    rows: &[PositionSnapshot], day: &str, observed: UnixNanos,
+    cache: &Cache, account: AccountId, scope: Option<InstrumentId>,
+) -> Result<Vec<PositionStatusReport>> {
+    trading_date(day)?;
+    let mut quantities = HashMap::<InstrumentId, [i64; 2]>::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        if let Some(id) = scope
+            && !matches_native(contract(cache, id)?, &row.instrument, &row.exchange)? {
+            continue;
+        }
+        let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        contract(cache, id)?;
+        // Current supported non-flat position representation is SHFE only.
+        // A valid explicit zero is not an assertion about an omitted instrument.
+        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
+            && row.trading_day == day && row.quantity >= 0 && row.today >= 0,
+            "CTP unsupported or invalid position report scope");
+        let side = match row.side.context("Missing native position direction")? {
+            CtpPositionSide::Long => 0,
+            CtpPositionSide::Short => 1,
+        };
+        let bucket = match row.bucket.context("Missing native position bucket")? {
+            PositionBucket::Today => 0,
+            PositionBucket::Yesterday => 1,
+        };
+        ensure!(row.today == if bucket == 0 { row.quantity } else { 0 },
+            "CTP inconsistent PositionDate/TodayPosition");
+        ensure!(seen.insert((id, side, bucket)), "CTP duplicate native position bucket");
+        let total = &mut quantities.entry(id).or_default()[side];
+        *total = total.checked_add(i64::from(row.quantity)).context("CTP position quantity overflow")?;
+    }
+    let mut reports = Vec::with_capacity(quantities.len());
+    for (id, [long, short]) in quantities {
+        ensure!(long == 0 || short == 0,
+            "CTP gross dual-sided position cannot be reconciled without venue position identity");
+        let (side, qty) = if long > 0 { (PositionSide::Long, long) }
+            else if short > 0 { (PositionSide::Short, short) }
+            else { (PositionSide::Flat, 0) };
+        reports.push(PositionStatusReport::new(account, id, side,
+            Quantity::from_decimal_dp(Decimal::from(qty), 0)?, observed, observed, None, None, None));
+    }
+    reports.sort_by_key(|row| row.instrument_id);
+    Ok(reports)
 }
 
 struct ValidatedTrade<'a> {
@@ -892,6 +1027,35 @@ mod tests {
         let mut mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
         mass.add_position_reports(reports);
         assert!(ensure_cache_covered(&Cache::default(), &mass).is_err());
+    }
+
+    #[test]
+    fn independent_position_projection_does_not_require_history_or_freeze_consistency() {
+        let definition = crate::execution::intent::tests::contract();
+        let id = definition.id();
+        let account = AccountId::from("CTP-TEST");
+        let mut cache = Cache::default();
+        cache.add_instrument(definition).unwrap();
+        let row = |side, bucket, quantity| PositionSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            side: Some(side), bucket: Some(bucket), speculative: true,
+            quantity, today: if bucket == PositionBucket::Today { quantity } else { 0 },
+            long_frozen: 0, short_frozen: 1, trading_day: "20261201".into(),
+        };
+        let long = row(CtpPositionSide::Long, PositionBucket::Today, 2);
+        let old = row(CtpPositionSide::Long, PositionBucket::Yesterday, 3);
+        let project = |rows: &[PositionSnapshot]| independent_position_reports(
+            rows, "20261201", 1.into(), &cache, account, Some(id));
+        let reports = project(&[long.clone(), old]).unwrap();
+        assert_eq!(reports[0].quantity, Quantity::from(5));
+        assert_eq!(reports[0].position_side, PositionSide::Long);
+        assert!(reports[0].venue_position_id.is_none());
+        let zero = row(CtpPositionSide::Long, PositionBucket::Today, 0);
+        assert_eq!(project(&[zero]).unwrap()[0].position_side, PositionSide::Flat);
+        assert!(project(&[]).unwrap().is_empty());
+        assert!(project(&[long.clone(), long.clone()]).is_err());
+        let short = row(CtpPositionSide::Short, PositionBucket::Today, 1);
+        assert!(project(&[long, short]).is_err());
     }
 
     #[test]

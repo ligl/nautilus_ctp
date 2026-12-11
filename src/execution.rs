@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     common::reconnect::FrontStatus,
     config::CtpExecutionClientConfig,
-    ctp_api::{NativeFrontSlot, TraderHealth},
+    ctp_api::{NativeFrontSlot, ReportBatch, ReportQuery, ReportRows, TraderHealth},
 };
 
 use session::{CoverageRequest, TraderWorker, WorkerRequest};
@@ -182,45 +182,36 @@ impl CtpExecutionClient {
         ))
     }
 
-    /// Scoped current-day reports use the same complete native facts and
-    /// standard Core-thread projection. Do not silently serve a requested
-    /// historical window from today's SDK queries.
-    fn prepare_bulk_task<T: 'static>(
+    /// Independent scoped reports use the standard worker/continuation boundary.
+    fn prepare_report_task<T: 'static>(
         &self,
-        instrument: Option<nautilus_model::identifiers::InstrumentId>,
-        project: impl FnOnce(ExecutionMassStatus) -> Result<T> + 'static,
+        query: ReportQuery,
+        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache) -> Result<T> + 'static,
     ) -> Result<ExecutionReportTask<T>> {
-        if let Some(instrument) = instrument {
-            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            reconciliation::contract(&cache, instrument)?;
-        }
         let epoch = self.generation.load(Ordering::Acquire);
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(epoch != 0 && health.is_transport_valid(), "CTP bulk query requires a current session");
+        ensure!(epoch != 0 && health.is_transport_valid(), "CTP report query requires a current session");
+        let revision = health.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
         let cache = self.cache.clone();
-        let client = self.client_id;
-        let account = self.account_id();
-        let venue = self.venue();
         Ok(ExecutionReportTask::new(
             async move {
-                let (sender, receiver) = oneshot::channel();
-                requests.try_send(WorkerRequest::Coverage(CoverageRequest {
-                    generation: epoch, initial: false, response: sender,
-                }))?;
-                receiver.await.context("CTP Trader stopped during native coverage query")?
+                let (response, receiver) = oneshot::channel();
+                requests.try_send(WorkerRequest::Report { generation: epoch, query, response })?;
+                receiver.await.context("CTP Trader stopped during independent report query")?
             },
-            move |coverage| {
-                ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
-                    "CTP bulk query session changed");
-                coverage.ensure_current()?;
+            move |batch| {
+                ensure!(generation.load(Ordering::Acquire) == epoch
+                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    "CTP independent report query evidence changed");
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-                let mass = reconciliation::build_mass_status(coverage, &cache, client, account, venue)?;
-                ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
-                    "CTP bulk query session changed");
-                project(mass)
+                let result = project(batch, &cache)?;
+                ensure!(generation.load(Ordering::Acquire) == epoch
+                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    "CTP independent report query evidence changed");
+                Ok(result)
             },
         ))
     }
@@ -228,13 +219,19 @@ impl CtpExecutionClient {
     fn prepare_order_reports_task(&self, cmd: &GenerateOrderStatusReports) -> Result<ExecutionReportTask<Vec<OrderStatusReport>>> {
         ensure!(cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
             "CTP bulk historical order windows are not covered");
+        let scope = if let Some(id) = cmd.instrument_id {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            Some((id, reconciliation::contract(&cache, id)?.raw_symbol().to_string()))
+        } else { None };
         let instrument = cmd.instrument_id;
         let open_only = cmd.open_only;
-        self.prepare_bulk_task(instrument, move |mass| Ok(mass.order_reports().into_values()
-            .filter(|row| instrument.is_none_or(|id| row.instrument_id == id)
-                && (!open_only || matches!(row.order_status, nautilus_model::enums::OrderStatus::Accepted
-                    | nautilus_model::enums::OrderStatus::PartiallyFilled)))
-            .collect()))
+        let account = self.account_id();
+        let client = self.client_id;
+        self.prepare_report_task(ReportQuery::Orders(scope), move |batch, cache| {
+            let ReportRows::Orders(rows) = batch.rows else { bail!("CTP unexpected order report response"); };
+            reconciliation::independent_order_reports(&rows, &batch.trading_day, batch.observed,
+                cache, client, account, instrument, open_only)
+        })
     }
 
     fn prepare_fill_reports_task(&self, cmd: &GenerateFillReports) -> Result<ExecutionReportTask<Vec<FillReport>>> {
@@ -242,25 +239,33 @@ impl CtpExecutionClient {
             "CTP historical fill windows are not covered");
         let instrument = cmd.instrument_id;
         let venue = cmd.venue_order_id;
-        self.prepare_bulk_task(instrument, move |mass| {
-            if let Some(venue) = venue {
-                ensure!(mass.order_reports().get(&venue).is_some_and(|row|
-                    instrument.is_none_or(|id| row.instrument_id == id)),
-                    "CTP requested fill order outside native coverage");
-            }
-            Ok(mass.fill_reports().into_values().flatten()
-                .filter(|row| instrument.is_none_or(|id| row.instrument_id == id)
-                    && venue.is_none_or(|id| row.venue_order_id == id)).collect())
+        if let Some(id) = instrument {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            reconciliation::contract(&cache, id)?;
+        }
+        let account = self.account_id();
+        let client = self.client_id;
+        self.prepare_report_task(ReportQuery::Trades, move |batch, cache| {
+            let ReportRows::Trades(rows) = batch.rows else { bail!("CTP unexpected fill report response"); };
+            reconciliation::independent_fill_reports(&rows, &batch.trading_day, batch.observed,
+                cache, client, account, instrument, venue)
         })
     }
 
-    fn prepare_position_reports_task(&self, cmd: &GeneratePositionStatusReports)
-        -> Result<ExecutionReportTask<Vec<PositionStatusReport>>> {
+    fn prepare_position_reports_task(&self, cmd: &GeneratePositionStatusReports) -> Result<ExecutionReportTask<Vec<PositionStatusReport>>> {
         ensure!(cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
             "CTP historical position windows are not covered");
         let instrument = cmd.instrument_id;
-        self.prepare_bulk_task(instrument, move |mass| Ok(mass.position_reports().into_values().flatten()
-            .filter(|row| instrument.is_none_or(|id| row.instrument_id == id)).collect()))
+        if let Some(id) = instrument {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            reconciliation::contract(&cache, id)?;
+        }
+        let account = self.account_id();
+        self.prepare_report_task(ReportQuery::Positions, move |batch, cache| {
+            let ReportRows::Positions(rows) = batch.rows else { bail!("CTP unexpected position report response"); };
+            reconciliation::independent_position_reports(&rows, &batch.trading_day, batch.observed,
+                cache, account, instrument)
+        })
     }
 
     fn begin_shutdown(&mut self) {
@@ -329,8 +334,8 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn provides_bulk_position_coverage(&self, _: nautilus_model::identifiers::InstrumentId) -> bool {
-        // No strategy-level granular position snapshot is available. An
-        // absent report must not be interpreted as a flat position.
+        // Native omission is not yet proven to mean flat for this account/scope.
+        // Explicit zero rows are reported; absence is not a flat assertion.
         false
     }
 

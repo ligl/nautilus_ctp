@@ -238,15 +238,35 @@ async fn startup_report_requires_complete_consistent_queries(
     let cmd_bulk = GenerateOrderStatusReports::new(uuid, ts, true, Some(instrument), None, None, None, None);
     let bulk_task = client.generate_order_status_reports_task(&cmd_bulk).unwrap();
     let ((), ()) = tokio::join!(bulk_task.collection, async {
-        let WorkerRequest::Coverage(reply) = requests.recv().await.unwrap()
-            else { panic!("unexpected bulk coverage request") };
-        assert!(!reply.initial);
-        assert!(reply.response.send(Ok(ExecutionCoverage::for_test("20261116".into(), vec![],
-            vec![make_row()], vec![], TraderHealth::for_test()))).is_ok());
+        let WorkerRequest::Report { generation, query, response } = requests.recv().await.unwrap()
+            else { panic!("unexpected independent bulk order request") };
+        assert_eq!(generation, 1);
+        assert!(matches!(query, ReportQuery::Orders(Some((id, raw))) if id == instrument && raw == "m2701"));
+        let rows = ExecutionCoverage::for_test("20261116".into(), vec![],
+            vec![make_row()], vec![], TraderHealth::for_test()).orders;
+        assert!(response.send(Ok(ReportBatch {
+            trading_day: "20261116".into(), observed: get_atomic_clock_realtime().get_time_ns(),
+            rows: ReportRows::Orders(rows),
+        })).is_ok());
     });
     let bulk = (bulk_task.finish)().unwrap();
     assert_eq!(bulk.len(), 1);
     assert_eq!(bulk[0].venue_order_id, venue);
+    let fill_cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None, None, None, None);
+    let (fills, ()) = tokio::join!(client.generate_fill_reports(fill_cmd), async {
+        let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
+            requests.recv().await.unwrap() else { panic!("unexpected independent trade query") };
+        assert!(response.send(Ok(ReportBatch { trading_day: "20261116".into(),
+            observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Trades(vec![]) })).is_ok());
+    });
+    assert!(fills.unwrap().is_empty());
+    let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None);
+    let (positions, ()) = tokio::join!(client.generate_position_status_reports(&position_cmd), async {
+        let WorkerRequest::Report { query: ReportQuery::Positions, response, .. } =
+            requests.recv().await.unwrap() else { panic!("unexpected independent position query") };
+        assert!(response.send(Err(anyhow::anyhow!("native position query rejected"))).is_ok());
+    });
+    assert!(positions.is_err());
     let callback_health = client.health.lock().unwrap().clone().unwrap();
     assert!(client.is_connected());
     // A complete valid row is collected, then local activity occurs before

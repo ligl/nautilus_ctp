@@ -51,6 +51,26 @@ pub(crate) use snapshot::{
     PositionBucket, PositionDetailSnapshot, PositionSide, PositionSnapshot, TradeSnapshot,
 };
 
+/// An independent standard-report query. No position-detail or other unrelated
+/// native query is a prerequisite.
+pub(crate) enum ReportQuery {
+    Orders(Option<(InstrumentId, String)>),
+    Trades,
+    Positions,
+}
+
+pub(crate) enum ReportRows {
+    Orders(Vec<InvestorRow<OrderSnapshot>>),
+    Trades(Vec<InvestorRow<TradeSnapshot>>),
+    Positions(Vec<PositionSnapshot>),
+}
+
+pub(crate) struct ReportBatch {
+    pub trading_day: String,
+    pub observed: UnixNanos,
+    pub rows: ReportRows,
+}
+
 const AUTHENTICATE_ID: i32 = 1;
 const LOGIN_ID: i32 = 2;
 const DISCOVERY_QUEUE_CAPACITY: usize = 4096;
@@ -1146,6 +1166,46 @@ impl TraderSession {
         .context("CTP execution queries timed out")??;
         guard.complete()?;
         Ok(coverage)
+    }
+
+    /// One successful account-scoped query, not a four-stream recovery batch.
+    pub(crate) async fn collect_report(
+        &mut self,
+        query: ReportQuery,
+        timeout: Duration,
+        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<ReportBatch> {
+        let trading_day = self.query_identity()?.0.trading_day.clone();
+        let health = self.health();
+        let revision = health.activity_revision();
+        let guard = QueryGuard::new(&self.session_valid);
+        let rows = time::timeout(timeout, async {
+            match query {
+                ReportQuery::Orders(scope) => {
+                    let rows = self.query_orders(
+                        scope.as_ref().map(|(id, raw)| (*id, raw.as_str())), &mut on_private,
+                    ).await?;
+                    if let Some((id, raw)) = scope {
+                        let exchange = split_future_id(&id)?.1;
+                        ensure!(rows.iter().all(|row| row.instrument == raw
+                            && row.exchange.as_ref().ok() == Some(&exchange)),
+                            "CTP order report query returned a row outside its instrument");
+                    }
+                    Ok::<_, anyhow::Error>(ReportRows::Orders(rows))
+                }
+                ReportQuery::Trades => Ok(ReportRows::Trades(self.query_trades(&mut on_private).await?)),
+                ReportQuery::Positions => Ok(ReportRows::Positions(self.query_positions(&mut on_private).await?)),
+            }
+        }).await.context("CTP independent report query timed out")??;
+        guard.complete()?;
+        // Conservative observation barrier until private-event routing is
+        // replaced. It is not a statement of atomic remote snapshots.
+        ensure!(health.activity_revision() == revision, "CTP private evidence changed during report query");
+        Ok(ReportBatch {
+            trading_day,
+            observed: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+            rows,
+        })
     }
 
     async fn query_positions(
