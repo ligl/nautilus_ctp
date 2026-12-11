@@ -7,11 +7,12 @@ use std::sync::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use nautilus_common::live::dst::time;
-use nautilus_live::execution::emitter::ExecutionEventEmitter;
-use nautilus_model::identifiers::InstrumentId;
+use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
+use nautilus_model::{identifiers::{InstrumentId, VenueOrderId}, instruments::{Instrument, InstrumentAny}};
+use nautilus_common::messages::ExecutionReport;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{account::{self, AccountProjection}, dispatch::{self, Dispatch, PreparedOrder}};
+use super::{account::{self, AccountProjection}, dispatch::{self, Dispatch, PreparedOrder}, reconciliation};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
@@ -31,8 +32,17 @@ pub(super) enum WorkerRequest {
     QueryOrders {
         generation: u64,
         instrument: InstrumentId,
+        raw_symbol: String,
         trading_day: String,
         response: oneshot::Sender<Result<Vec<OrderSnapshot>>>,
+    },
+    QueryOrder {
+        generation: u64,
+        definition: InstrumentAny,
+        venue: VenueOrderId,
+        trading_day: String,
+        context: OrderContext,
+        command_id: nautilus_core::UUID4,
     },
     QueryAccount {
         generation: u64,
@@ -83,10 +93,6 @@ pub(super) async fn open_account(
 }
 
 impl TraderWorker {
-    fn has_initial_execution_evidence(&self, session: &TraderSession) -> bool {
-        session.health().is_current()
-    }
-
     pub async fn run(
         mut self,
         mut session: TraderSession,
@@ -205,6 +211,18 @@ impl TraderWorker {
         )
     }
 
+    async fn collect_order_rows(&mut self, session: &mut TraderSession,
+        instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
+        if let Some(dispatch) = &mut self.dispatch {
+            let mut consume = |event| dispatch.observe(event);
+            session.query_instrument_orders(instrument, raw_symbol, day,
+                self.config.connect_timeout, Some(&mut consume)).await
+        } else {
+            session.query_instrument_orders(instrument, raw_symbol, day,
+                self.config.connect_timeout, None).await
+        }
+    }
+
     async fn serve(
         &mut self,
         session: &mut TraderSession,
@@ -260,12 +278,12 @@ impl TraderWorker {
                             }
                             continue;
                         },
-                        WorkerRequest::QueryOrders { generation, instrument, trading_day, response } => {
+                        WorkerRequest::QueryOrders { generation, instrument, raw_symbol, trading_day, response } => {
                             let result = if queryable && generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
-                                && self.has_initial_execution_evidence(session)
+                                && session.health().is_transport_valid()
                             {
-                                session.query_instrument_orders(instrument, &trading_day, self.config.connect_timeout).await
+                                self.collect_order_rows(session, instrument, &raw_symbol, &trading_day).await
                             } else {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
                             };
@@ -273,6 +291,31 @@ impl TraderWorker {
                                 self.mark_account(false);
                             }
                             let _ = response.send(result);
+                            ensure!(session.health().is_transport_valid(), "CTP order query lost transport");
+                            continue;
+                        },
+                        WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
+                            let result: Result<()> = async {
+                                ensure!(queryable && generation == epoch
+                                    && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_transport_valid(),
+                                    "CTP order query belongs to an unavailable or expired session");
+                                let health = session.health();
+                                let revision = health.activity_revision();
+                                let rows = self.collect_order_rows(session, definition.id(),
+                                    definition.raw_symbol().as_str(), &trading_day).await?;
+                                ensure!(self.generation.load(Ordering::Acquire) == epoch
+                                    && health.is_transport_valid() && health.activity_revision() == revision,
+                                    "CTP order query evidence changed");
+                                let mut report = reconciliation::project_targeted_report(
+                                    self.emitter.account_id(), &definition, venue, &trading_day, &rows)?;
+                                reconciliation::check_report_terms(&context, &report)?;
+                                report.client_order_id = Some(context.identity.client_order_id);
+                                self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))
+                            }.await;
+                            if let Err(error) = result {
+                                log::warn!("CTP order query {command_id} failed: {error:#}");
+                            }
                             ensure!(session.health().is_transport_valid(), "CTP order query lost transport");
                             continue;
                         },

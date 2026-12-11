@@ -94,8 +94,13 @@ fn correlate_cached_order(
             && cache.client_id(&id).is_none_or(|owner| *owner == client),
         "CTP report conflicts with Core order identity or route"
     );
-    // These are consistency checks on an established identity, not matching
-    // criteria. Restrict this bootstrap to its existing unfilled order subset.
+    check_report_terms(&context, report)?;
+    report.client_order_id = Some(id);
+    Ok(())
+}
+
+/// Consistency checks on a proven identity, never matching criteria.
+pub(super) fn check_report_terms(context: &OrderContext, report: &OrderStatusReport) -> Result<()> {
     ensure!(
         report.order_side == Some(context.identity.order_side)
             && report.order_type == context.identity.order_type
@@ -105,7 +110,6 @@ fn correlate_cached_order(
             && report.reduce_only == context.is_reduce_only,
         "CTP report conflicts with Core order terms"
     );
-    report.client_order_id = Some(id);
     Ok(())
 }
 
@@ -159,9 +163,26 @@ pub(super) fn targeted_order_report(
     // Recheck the Core association after awaiting the native query.
     let (current_instrument, current_venue, day) = resolve_query_identity(cache, client, account, cmd)?;
     ensure!(current_instrument == instrument && current_venue == venue, "CTP query identity changed");
+    let mut report = project_targeted_report(account, contract(cache, instrument)?, venue, &day, rows)?;
+    correlate_cached_order(cache, client, &mut report)?;
+    ensure!(cmd.client_order_id.is_none_or(|id| report.client_order_id == Some(id)),
+        "CTP targeted report client identity mismatch");
+    Ok(report)
+}
+
+/// Project one exact native venue identity using an owned contract definition.
+/// No Cache access or inference of client ownership in a worker.
+pub(super) fn project_targeted_report(
+    account: AccountId,
+    definition: &InstrumentAny,
+    venue: VenueOrderId,
+    day: &str,
+    rows: &[OrderSnapshot],
+) -> Result<OrderStatusReport> {
+    let instrument = definition.id();
     let mut found = None;
     for row in rows {
-        ensure!(matches_native(contract(cache, instrument)?, &row.instrument, &row.exchange)?
+        ensure!(matches_native(definition, &row.instrument, &row.exchange)?
             && row.trading_day == day, "CTP order query row outside scope");
         if row.system_id.is_empty() {
             continue;
@@ -170,11 +191,8 @@ pub(super) fn targeted_order_report(
             continue;
         }
         ensure!(found.is_none(), "CTP order query returned duplicate identity");
-        let mut report = order_report(row, account, get_atomic_clock_realtime().get_time_ns(),
-            contract(cache, instrument)?)?;
-        correlate_cached_order(cache, client, &mut report)?;
-        ensure!(cmd.client_order_id.is_none_or(|id| report.client_order_id == Some(id)),
-            "CTP targeted report client identity mismatch");
+        let report = order_report(row, account, get_atomic_clock_realtime().get_time_ns(),
+            definition)?;
         found = Some(report);
     }
     // No historical completeness proof for CTP. Absence is not evidence of

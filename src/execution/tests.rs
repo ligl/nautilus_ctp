@@ -122,10 +122,11 @@ async fn startup_report_requires_complete_consistent_queries(
     let venue = nautilus_model::identifiers::VenueOrderId::from("m2701-XDCE.CTP:20261116:123");
     let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None);
     let (targeted, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
-        let WorkerRequest::QueryOrders { generation, instrument: actual, trading_day, response } =
+        let WorkerRequest::QueryOrders { generation, instrument: actual, raw_symbol, trading_day, response } =
             requests.recv().await.unwrap() else { panic!("unexpected order query request") };
         assert_eq!(generation, 1);
         assert_eq!(actual, instrument);
+        assert_eq!(raw_symbol, "m2701");
         assert_eq!(trading_day, "20261116");
         let row = OrderSnapshot {
             local: crate::ctp_api::LocalOrderIdentity::default(),
@@ -149,6 +150,15 @@ async fn startup_report_requires_complete_consistent_queries(
         assert!(response.send(Ok(vec![])).is_ok());
     });
     assert!(missing.is_err());
+    // The standard report task exposes collection independently of its
+    // Core-thread finalizer. A private callback between them invalidates it.
+    let task = client.generate_order_status_report_task(&cmd).unwrap();
+    let ((), ()) = tokio::join!(task.collection, async {
+        let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
+            else { panic!("unexpected order query request") };
+        assert!(response.send(Ok(vec![])).is_ok());
+    });
+    assert!((task.finish)().is_err());
     // QueryAccount is a standard asynchronous command, not a mass report.
     let query = QueryAccount::new(client.trader_id, Some(client.client_id),
         account_id, uuid, ts, None, None);
