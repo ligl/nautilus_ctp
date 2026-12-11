@@ -94,3 +94,7 @@ Position rows 直接按实际账户/合约/方向聚合可表示数量，校验 
 公开只读路径在 mass 成功组合后交接 definitions + 已确认 active OrderContext，使用同代有限职责的共享 ReportRoutes（不是第二 OMS/库存/全历史 baseline）。私有 Order 回报转标准 OrderStatusReport；未绑定且当前 scope 可证时保留 venue identity，Core 自行创建/归属；已注册订单复用 Core context；terminal 非经济回报交付后释放活跃关联。私有回报在 query pacing/collection 和 idle loop 使用同一报告路由。启动之前仍不消费未知归属事实；activation notification 处理保留回报与启动交接的竞态。公开 client 没有本地提交路径，不开放任何交易。当前仅支持已验证的零成交非经济状态回报；无可信原始费用/归属的私有 Trade 或含成交的 Order 明确失败，不伪造 FillReport。新合约定义缺失时失败，不猜 RawSymbol；账户报告刷新仍用原 reported mapping。已激活私有路由的 transport/error 不自动重开并假装连续，标准恢复未完成前退出，E4 再统一生命周期。隔离 tracked dispatch 仍为迁移期旧路径，待 E2/C、E3 收敛。未运行 Cargo/SDK/Redis/实盘验证。
 
 E2-B 补充：无 Result 的 external registration hook 发生真实身份冲突时标记当前 route fault，通知 serialized worker 退出，而不是静默降级为无归属报告。新增真实 ExecutionEngine runtime 消费测试：外部 Accepted report → Core 创建并调用注册 → 后续 Canceled report 带 Core client_order_id → 重复 terminal report 通过 venue index 幂等；跨代、跨日及未知费用 trade 负例不得发布虚假经济事件。测试已编码、未运行。
+
+## E2-C：Tracked 与终结回执分离
+
+隔离 dispatch 将活跃 Tracked 与 TerminalReceipt 分开。终结后不再保留 instrument clone，不再允许 receipt 修改库存或生成 typed events；真实终结/已发布累计成交覆盖后退役活跃关联。当前日启动历史的已终结订单不再要求从 Core 重建 submit intent，仅活跃本地订单需验证原始命令语义；保留原生 identity/terms/trade witnesses 和命令 echo，重复/已覆盖回报走 Suppressed，矛盾或新经济事实明确要求标准 reconciliation。终结容量与活跃容量独立，尚无已验证 replay horizon，故不采用 TTL 误删。隔离路径的四流物理基线仍存在，不能声明已消除。未运行测试。

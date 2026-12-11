@@ -26,6 +26,7 @@ use super::{intent::SubmitIntent, inventory::{PhysicalInventory, closing_side}, 
 
 // R1 bounds, not production capacity or eviction policies.
 const MAX_ORDERS: usize = 4096;
+const MAX_TERMINAL_RECEIPTS: usize = 4096;
 const MAX_HELD_TRADES: usize = 256;
 const MAX_TRADES_PER_ORDER: usize = 4096;
 // Temporary isolated-profile bound, not an eviction policy. Unresolved
@@ -247,6 +248,7 @@ pub(super) struct DispatchBaseline {
     coverage: crate::ctp_api::ExecutionCoverage,
     inventory: PhysicalInventory,
     orders: HashMap<ClientOrderId, Tracked>,
+    terminal: HashMap<ClientOrderId, TerminalReceipt>,
     by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
     by_venue: HashMap<VenueOrderId, ClientOrderId>,
     by_wire: HashMap<(CtpExchange, String), InstrumentId>,
@@ -263,10 +265,11 @@ impl DispatchBaseline {
     ) -> Result<Self> {
         coverage.ensure_current()?;
         ensure!(mass.account_id == account && mass.client_id == client
-            && coverage.orders.len() <= MAX_ORDERS,
+            && coverage.orders.len() <= MAX_ORDERS + MAX_TERMINAL_RECEIPTS,
             "CTP recovery account, route or native order capacity conflict");
         let mut inventory = PhysicalInventory::from_baseline(rows)?;
         let mut orders = HashMap::new();
+        let mut terminal = HashMap::new();
         let mut by_local = HashMap::new();
         let mut by_venue = HashMap::new();
         let mut by_wire = HashMap::new();
@@ -280,29 +283,30 @@ impl DispatchBaseline {
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
             let owner = report.client_order_id.context("CTP execution recovery requires established Core order ownership")?;
-            // Reuse the original Core initialization contract. reduce_only
-            // alone cannot distinguish CloseToday from CloseYesterday.
-            let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
             let order = cache.order(&owner).context("CTP recovery missing Core order")?;
             let context = OrderContext::from(&*order);
             reconciliation::check_report_terms(&context, report)?;
             ensure!(order.status() == report.order_status && order.filled_qty() == report.filled_qty
                 && order.venue_order_id() == Some(venue)
-                && intent.instrument_id == id && row.offset == Some(intent.offset)
-                && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal())
                 && row.local.is_complete()
                 && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
                 "CTP execution recovery requires exact covered Core and native order identity/offset");
-            if !order.is_closed() && let Some(position_id) = intent.position_id {
-                let position = cache.position(&position_id).context("Missing recovered logical close position")?;
-                validate_logical_close_scope(&position, &intent, account)?;
-                // Recovery must include *all* existing commitments. Check
-                // each logical position once, with no excluded candidate.
-                if checked_positions.insert(position_id) {
-                    logical_close_available(cache, &position, None)?;
+            let offset = row.offset.context("Missing native recovery offset")?;
+            if !order.is_closed() {
+                // Only a working local order needs the original submit
+                // contract. Terminal facts already passed report validation.
+                let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
+                ensure!(intent.instrument_id == id && offset == intent.offset
+                    && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
+                    "CTP active recovery native terms conflict with Core intent");
+                if let Some(position_id) = intent.position_id {
+                    let position = cache.position(&position_id).context("Missing recovered logical close position")?;
+                    validate_logical_close_scope(&position, &intent, account)?;
+                    if checked_positions.insert(position_id) {
+                        logical_close_available(cache, &position, None)?;
+                    }
                 }
             }
-            let offset = intent.offset;
             let wire = (split_future_id(&id)?.1, row.instrument.clone());
             ensure!(by_wire.insert(wire, id).is_none_or(|prior| prior == id)
                 && by_local.insert(row.local.clone(), owner).is_none()
@@ -339,11 +343,17 @@ impl DispatchBaseline {
         }
         ensure!(orders.iter().all(|(id, tracked)| tracked.filled == totals.get(id).copied().unwrap_or_default()),
             "CTP recovery cumulative fills differ from retained trades");
+        let completed: Vec<_> = orders.iter().filter_map(|(id, order)| order.is_terminal().then_some(*id)).collect();
+        for id in completed {
+            terminal.insert(id, TerminalReceipt::from(orders.remove(&id).expect("selected terminal order")));
+        }
+        ensure!(orders.len() <= MAX_ORDERS && terminal.len() <= MAX_TERMINAL_RECEIPTS,
+            "CTP active or terminal native capacity exceeded");
         // A prior-day fill with unknown commission must not be silently
         // converted into a known fee when the native generation changes.
         let unknown_fee = retained_unknown_commission(cache, account);
         coverage.ensure_current()?;
-        Ok(Self { coverage, inventory, orders, by_local, by_venue, by_wire, trade_owner, unknown_fee })
+        Ok(Self { coverage, inventory, orders, terminal, by_local, by_venue, by_wire, trade_owner, unknown_fee })
     }
 }
 
@@ -358,6 +368,7 @@ pub(super) struct Dispatch {
     published_day: Option<String>,
     published_valid: bool,
     orders: HashMap<ClientOrderId, Tracked>,
+    terminal: HashMap<ClientOrderId, TerminalReceipt>,
     // Native protocol identity indexes only; no copied Core order state.
     by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
     by_request: HashMap<i32, ClientOrderId>,
@@ -395,7 +406,7 @@ impl Dispatch {
     pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>,
         data_sender: EventSender<DataEvent>) -> Self {
         Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), data_sender, published_day: None, published_valid: false,
-            orders: HashMap::new(), by_local: HashMap::new(), by_request: HashMap::new(),
+            orders: HashMap::new(), terminal: HashMap::new(), by_local: HashMap::new(), by_request: HashMap::new(),
             by_venue: HashMap::new(), by_wire: HashMap::new(), trade_owner: HashMap::new(),
             unknown_fee: false, held: HashMap::new() }
     }
@@ -405,13 +416,14 @@ impl Dispatch {
     /// Install exactly once, on the serialized native owner. The original
     /// coverage must still belong to this session and activity revision.
     pub(super) fn install_baseline(&mut self, session: &mut TraderSession, baseline: DispatchBaseline) -> Result<()> {
-        ensure!(!self.ready() && self.orders.is_empty() && self.by_request.is_empty()
+        ensure!(!self.ready() && self.orders.is_empty() && self.terminal.is_empty() && self.by_request.is_empty()
             && self.held.is_empty(), "CTP execution baseline already installed or contaminated");
         baseline.coverage.ensure_current()?;
         session.seed_order_refs(&baseline.coverage)?;
         baseline.coverage.ensure_current()?;
         self.inventory = baseline.inventory;
         self.orders = baseline.orders;
+        self.terminal = baseline.terminal;
         self.by_local = baseline.by_local;
         self.by_venue = baseline.by_venue;
         self.by_wire = baseline.by_wire;
@@ -478,10 +490,10 @@ impl Dispatch {
         let i = context.identity;
         // Core normally prevents duplicate dispatch. A duplicate here must
         // never emit a Denied event against the already-dispatched order.
-        ensure!(!self.orders.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
+        ensure!(!self.orders.contains_key(&i.client_order_id) && !self.terminal.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
             || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
-            || self.by_request.len() >= MAX_COMMAND_ATTEMPTS {
+            || self.terminal.len() >= MAX_TERMINAL_RECEIPTS || self.by_request.len() >= MAX_COMMAND_ATTEMPTS {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
@@ -591,6 +603,10 @@ impl Dispatch {
         let result = (|| -> Result<()> {
             for row in rows {
                 let id = *self.by_local.get(&row.local).context("CTP scoped query contains unassociated native order")?;
+                if let Some(receipt) = self.terminal.get(&id) {
+                    receipt.verify_order(row, observed)?;
+                    continue;
+                }
                 let order = self.orders.get_mut(&id).context("CTP native local index conflict")?;
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str())
                     && reconciliation::matches_native(&order.instrument, &row.instrument, &row.exchange)?
@@ -625,18 +641,47 @@ impl Dispatch {
     /// Suppress duplicate private cancel delivery only after the direct
     /// standard QueryOrder report has actually been enqueued and every
     /// cumulative fill is already covered by real native trades.
-    pub(super) fn mark_query_cancel_enqueued(&mut self, venue: VenueOrderId) {
+    pub(super) fn mark_query_cancel_enqueued(&mut self, venue: VenueOrderId) -> Result<()> {
         if let Some(order) = self.by_venue.get(&venue).and_then(|id| self.orders.get_mut(id))
             && order.canceled.is_some_and(|(c, _)| i64::from(c) == order.filled)
         {
             order.cancel_emitted = true;
         }
+        if let Some(id) = self.by_venue.get(&venue).copied() { self.retire(id)?; }
+        Ok(())
+    }
+
+    fn retire(&mut self, id: ClientOrderId) -> Result<()> {
+        if self.orders.get(&id).is_some_and(Tracked::is_terminal) {
+            ensure!(self.terminal.len() < MAX_TERMINAL_RECEIPTS, "CTP terminal receipt capacity exhausted");
+            let order = self.orders.remove(&id).expect("selected terminal order");
+            self.terminal.insert(id, TerminalReceipt::from(order));
+        }
+        Ok(())
     }
 
     pub(super) fn observe(&mut self, event: TraderPrivateEvent) -> Result<()> {
         // A failed native fact must never leave an apparently valid inventory
         // even if a caller is in the middle of a query and catches the error.
-        if let Err(error) = self.observe_inner(event) {
+        let owner = match &event {
+            TraderPrivateEvent::Command(_, reply) => reply.payload_id().and_then(|id| self.by_request.get(&id)).copied(),
+            TraderPrivateEvent::Order(_, observation) => self.by_local.get(&observation.local).copied(),
+            TraderPrivateEvent::Trade(_, observation) => {
+                let row = observation.trade();
+                row.exchange.as_ref().ok().and_then(|exchange| self.by_wire.get(&(*exchange, row.instrument.clone())))
+                    .and_then(|id| order_id(*id, &row.trading_day, &row.system_id).ok())
+                    .and_then(|venue| self.by_venue.get(&venue).copied())
+            }
+        };
+        let result = if let Some(receipt) = owner.and_then(|id| self.terminal.get(&id)) {
+            receipt.verify_duplicate(&event, &self.trade_owner)
+        } else {
+            self.observe_inner(event).and_then(|()| {
+                if let Some(id) = owner { self.retire(id)?; }
+                Ok(())
+            })
+        };
+        if let Err(error) = result {
             let _ = self.invalidate_availability();
             return Err(error);
         }
@@ -770,7 +815,121 @@ impl Dispatch {
     }
 }
 
+/// Completed protocol witness, not a working order. No instrument clone,
+/// no admission or physical inventory mutation. Native indexes still
+/// attribute late callbacks until a safe replay-retirement contract exists.
+struct TerminalReceipt {
+    context: OrderContext,
+    local: LocalOrderIdentity,
+    offset: Offset,
+    native_quantity: i32,
+    venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
+    trades: HashMap<TradeId, Arc<InvestorRow<TradeSnapshot>>>,
+    filled: i64,
+    canceled: Option<(i32, UnixNanos)>,
+    rejected: bool,
+    insert: Option<CommandAttempt>,
+    cancel: Option<(UUID4, CommandAttempt)>,
+    rejected_cancels: HashMap<i32, (CommandAttempt, i32)>,
+}
+
+impl From<Tracked> for TerminalReceipt {
+    fn from(order: Tracked) -> Self {
+        Self { context: order.context, local: order.local, offset: order.offset,
+            native_quantity: order.native_quantity, venue: order.venue, trades: order.trades,
+            filled: order.filled, canceled: order.canceled, rejected: order.rejected,
+            insert: order.insert, cancel: order.cancel, rejected_cancels: order.rejected_cancels }
+    }
+}
+
+impl TerminalReceipt {
+    fn verify_order(&self, row: &OrderSnapshot, observed: UnixNanos) -> Result<()> {
+        let i = self.context.identity;
+        ensure!(row.local == self.local && row.offset == Some(self.offset)
+            && row.quantity == self.native_quantity && row.is_speculative_limit_day
+            && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
+            && row.price == self.context.price.map(|p| p.as_decimal()),
+            "CTP late order conflicts with terminal native terms");
+        if self.rejected {
+            ensure!(row.system_id.is_empty() && row.traded == 0
+                && row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8,
+                "CTP late order conflicts with rejected submit");
+            return Ok(());
+        }
+        let (venue, prior) = self.venue.as_ref().context("CTP terminal receipt lacks venue identity")?;
+        ensure!(row.exchange == prior.exchange && row.instrument == prior.instrument
+            && row.trading_day == prior.trading_day && row.insert_date == prior.insert_date
+            && row.insert_time == prior.insert_time
+            && order_id(i.instrument_id, &row.trading_day, &row.system_id)? == *venue,
+            "CTP late order conflicts with terminal native selector");
+        ensure!(row.traded >= 0 && i64::from(row.traded) <= self.filled,
+            "CTP late order has new execution quantity; reconciliation required");
+        match row.state {
+            Some(crate::ctp_api::OrderState::Canceled) => {
+                let at = reconciliation::event_time(&row.insert_date, &row.cancel_time)?;
+                ensure!(self.canceled == Some((row.traded, at)) && at <= observed,
+                    "CTP contradictory terminal cancellation");
+            }
+            Some(crate::ctp_api::OrderState::Filled) => {
+                ensure!(self.canceled.is_none() && row.traded == self.native_quantity && row.remaining == 0,
+                    "CTP contradictory terminal fill status");
+            }
+            Some(crate::ctp_api::OrderState::Resting) => ensure!(row.traded == 0 && row.remaining == row.quantity,
+                "CTP invalid replayed resting status"),
+            Some(crate::ctp_api::OrderState::Partial) => ensure!(row.traded > 0
+                && row.traded < row.quantity && row.remaining == row.quantity - row.traded,
+                "CTP invalid replayed partial status"),
+            None => anyhow::bail!("CTP unknown late order status"),
+        }
+        Ok(())
+    }
+
+    fn verify_duplicate(&self, event: &TraderPrivateEvent, trade_owner: &HashMap<TradeId, ClientOrderId>) -> Result<()> {
+        match event {
+            TraderPrivateEvent::Order(at, observation) => {
+                self.verify_order(observation.order(), *at)?;
+                if let Some((_, prior)) = &self.venue {
+                    ensure!(prior.raw_system_id() == observation.raw_system_id(), "CTP late order raw selector conflict");
+                }
+                Ok(())
+            }
+            TraderPrivateEvent::Trade(_, observation) => {
+                let row = observation.trade();
+                let id = TradeId::new_checked(format!("{}:{}:{}", self.context.identity.instrument_id, row.trading_day, row.trade_id))?;
+                ensure!(trade_owner.get(&id) == Some(&self.context.identity.client_order_id)
+                    && self.trades.get(&id).is_some_and(|prior| prior.as_ref() == observation.as_ref()),
+                    "CTP new or conflicting terminal trade; standard fill reconciliation required");
+                Ok(())
+            }
+            TraderPrivateEvent::Command(_, reply) => {
+                let request = reply.payload_id().context("CTP late command lacks identity")?;
+                if let Some((attempt, code)) = self.rejected_cancels.get(&request) {
+                    let evidence = attempt.verify(reply)?;
+                    ensure!(matches!(evidence, ReplyEvidence::Incomplete) || evidence == ReplyEvidence::ReportedError(*code),
+                        "CTP contradictory late rejected action");
+                    return Ok(());
+                }
+                if let Some(attempt) = &self.insert && attempt.id() == request {
+                    let evidence = attempt.verify(reply)?;
+                    ensure!(!matches!(evidence, ReplyEvidence::ReportedError(_)) || self.rejected,
+                        "CTP late insert error conflicts with accepted order");
+                    return Ok(());
+                }
+                if let Some((_, attempt)) = &self.cancel && attempt.id() == request {
+                    attempt.verify(reply)?;
+                    return Ok(());
+                }
+                anyhow::bail!("CTP late command has no terminal protocol witness")
+            }
+        }
+    }
+}
+
 impl Tracked {
+    fn is_terminal(&self) -> bool {
+        self.rejected || self.cancel_emitted || self.filled == i64::from(self.native_quantity)
+    }
+
     fn native_side(&self) -> CtpOrderSide {
         match self.context.identity.order_side {
             OrderSide::Buy => CtpOrderSide::Buy, OrderSide::Sell => CtpOrderSide::Sell,

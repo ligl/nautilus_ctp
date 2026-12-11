@@ -431,7 +431,7 @@ impl TraderWorker {
                                 let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;
                                 self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
                                 if canceled && let Some(dispatch) = &mut self.dispatch {
-                                    dispatch.mark_query_cancel_enqueued(venue);
+                                    dispatch.mark_query_cancel_enqueued(venue)?;
                                 }
                                 Ok(())
                             }.await;
