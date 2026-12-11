@@ -141,11 +141,64 @@ impl CtpExecutionClient {
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
     }
 
+    /// Core provides the logical identity; only the serialized native owner
+    /// can supply a pending local selector. No persistent identity sidecar.
+    fn pending_query_context(&self, cmd: &GenerateOrderStatusReport)
+        -> Result<Option<(nautilus_live::execution::context::OrderContext, nautilus_model::instruments::InstrumentAny)>> {
+        let Some(id) = cmd.client_order_id else { return Ok(None); };
+        let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+        let order = cache.order(&id).context("Missing CTP Core order")?;
+        if order.venue_order_id().is_some() || cmd.venue_order_id.is_some() { return Ok(None); }
+        ensure!(cache.client_id(&id) == Some(&self.client_id) && order.trader_id() == self.trader_id
+            && order.account_id().is_none_or(|id| id == self.account_id())
+            && cmd.instrument_id.is_none_or(|id| id == order.instrument_id())
+            && cache.venue_order_id(&id).is_none(), "CTP pending query identity or route mismatch");
+        ensure!(self.dispatch_profile.is_some(), "CTP pending identity unavailable without a native submit owner");
+        Ok(Some((nautilus_live::execution::context::OrderContext::from(&*order),
+            reconciliation::contract(&cache, order.instrument_id())?.clone())))
+    }
+
+    fn prepare_pending_query_task(&self, context: nautilus_live::execution::context::OrderContext,
+        definition: nautilus_model::instruments::InstrumentAny, command_id: nautilus_core::UUID4)
+        -> Result<ExecutionReportTask<Option<OrderStatusReport>>> {
+        let epoch = self.generation.load(Ordering::Acquire);
+        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+            .clone().context("CTP Trader is not connected")?;
+        ensure!(epoch != 0 && health.is_transport_valid(), "CTP pending query requires current session");
+        let revision = health.activity_revision();
+        let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
+        let generation = Arc::clone(&self.generation);
+        let cache = self.cache.clone();
+        let client = self.client_id;
+        let account = self.account_id();
+        Ok(ExecutionReportTask::new(async move {
+            let (response, receiver) = oneshot::channel();
+            requests.try_send(WorkerRequest::QueryPending { generation: epoch, context, definition,
+                response: Some(response), command_id })?;
+            receiver.await.context("CTP Trader stopped during pending query")?
+        }, move |report| {
+            ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid()
+                && health.activity_revision() == revision, "CTP pending query evidence changed");
+            let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            let id = context.identity.client_order_id;
+            let order = cache.order(&id).context("Missing CTP pending Core order")?;
+            ensure!(nautilus_live::execution::context::OrderContext::from(&*order) == context
+                && cache.client_id(&id) == Some(&client) && order.account_id().is_none_or(|id| id == account)
+                && cache.venue_order_id(&id).is_none_or(|venue| *venue == report.venue_order_id)
+                && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id)
+                && report.client_order_id == Some(id), "CTP pending report Core identity changed");
+            Ok(Some(report))
+        }))
+    }
+
     // Standard task: capture routing on Core, collect on the existing worker,
     // then revalidate the current Core association on the Core thread.
     fn prepare_order_report_task(&self, cmd: &GenerateOrderStatusReport)
         -> Result<ExecutionReportTask<Option<OrderStatusReport>>> {
         ensure!(cmd.params.is_none(), "Unsupported CTP order query parameters");
+        if let Some((context, definition)) = self.pending_query_context(cmd)? {
+            return self.prepare_pending_query_task(context, definition, cmd.command_id);
+        }
         let (instrument, venue, day, raw_symbol) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let (instrument, venue, day) =
@@ -738,6 +791,15 @@ impl ExecutionClient for CtpExecutionClient {
         let query = GenerateOrderStatusReport::new(command.command_id, command.ts_init,
             Some(command.instrument_id), Some(command.client_order_id), command.venue_order_id,
             None, None);
+        if let Some((context, definition)) = self.pending_query_context(&query)? {
+            ensure!(context.identity.strategy_id == command.strategy_id, "CTP pending query strategy mismatch");
+            let generation = self.generation.load(Ordering::Acquire);
+            ensure!(generation != 0 && self.is_connected(), "CTP pending query requires connected session");
+            self.worker_requests.as_ref().context("CTP Trader is not connected")?
+                .try_send(WorkerRequest::QueryPending { generation, context, definition,
+                    response: None, command_id: command.command_id })?;
+            return Ok(());
+        }
         let (definition, venue, trading_day, context) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let (instrument, venue, day) =

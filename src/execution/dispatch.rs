@@ -4,7 +4,7 @@
 
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::{DataEvent, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
+use nautilus_common::{cache::Cache, messages::{DataEvent, ExecutionReport, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
 use nautilus_model::{
@@ -15,6 +15,7 @@ use nautilus_model::{
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, TradeId, TraderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny}, orders::Order,
     position::Position,
+    reports::OrderStatusReport,
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
@@ -319,6 +320,7 @@ impl NativeRouteSeed {
                 context, offset, native_quantity: row.quantity, instrument: definition.clone(),
                 local: row.local.clone(), insert: None, cancel: None,
                 venue: Some((venue, Arc::new(observation.clone()))),
+                query_binding: false, acceptance_report_pending: false, cancel_report: None,
                 trades: HashMap::new(), filled: i64::from(row.traded), canceled,
                 cancel_emitted: canceled.is_some(), rejected: false, rejected_cancels: HashMap::new(),
             }).is_none(), "CTP recovery duplicate Core order association");
@@ -398,6 +400,12 @@ struct Tracked {
     insert: Option<CommandAttempt>,
     cancel: Option<(UUID4, CommandAttempt)>,
     venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
+    // A query can prove a native selector without proving that Core has
+    // consumed its report. Subsequent acceptance/cancel status uses the
+    // idempotent report route, not a second typed lifecycle transition.
+    query_binding: bool,
+    acceptance_report_pending: bool,
+    cancel_report: Option<OrderStatusReport>,
     trades: HashMap<TradeId, Arc<InvestorRow<TradeSnapshot>>>,
     filled: i64,
     canceled: Option<(i32, UnixNanos)>,
@@ -558,6 +566,7 @@ impl Dispatch {
             self.orders.insert(i.client_order_id, Tracked {
                 context, offset, native_quantity, instrument, local: insert.local().clone(),
                 insert: Some(insert), cancel: None, venue: None,
+                query_binding: false, acceptance_report_pending: false, cancel_report: None,
                 trades: HashMap::new(), filled: 0, canceled: None, cancel_emitted: false, rejected: false,
                 rejected_cancels: HashMap::new(),
             });
@@ -610,6 +619,57 @@ impl Dispatch {
         }
     }
 
+    /// A client-only query is possible only while this native generation
+    /// retains its exact submit selector. No matching on price/side/quantity,
+    /// no invented OrderSysID, no claim that absence is terminal.
+    pub(super) fn project_pending_query(&mut self, context: &OrderContext,
+        rows: &[InvestorRow<OrderSnapshot>], day: &str, observed: UnixNanos) -> Result<OrderStatusReport> {
+        let id = context.identity.client_order_id;
+        ensure!(self.baseline_day.as_deref() == Some(day), "CTP pending query outside native generation");
+        let order = self.orders.get_mut(&id).context("CTP pending order has no active native selector")?;
+        ensure!(order.context == *context && order.insert.is_some() && !order.rejected,
+            "CTP pending query context or native attempt mismatch");
+        let mut matching = rows.iter().filter(|row| row.local == order.local);
+        let row = matching.next().context("CTP pending order not observed; outcome remains unresolved")?;
+        ensure!(matching.next().is_none() && row.trading_day == day && row.offset == Some(order.offset),
+            "CTP pending query has conflicting local identity or day");
+        ensure!(row.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
+            "CTP pending query has no reportable venue identity");
+        let mut report = order_report(row.order(), self.emitter.account_id(), observed, &order.instrument)?;
+        reconciliation::check_report_terms(context, &report)?;
+        let venue = report.venue_order_id;
+        ensure!(self.by_venue.get(&venue).is_none_or(|owner| *owner == id)
+            && !self.held.contains_key(&venue), "CTP pending query overlaps unresolved native trade or other owner");
+        if let Some((bound, prior)) = &order.venue {
+            ensure!(*bound == venue && prior.raw_system_id() == row.raw_system_id(),
+                "CTP pending query changes a proven venue selector");
+        } else {
+            order.venue = Some((venue, Arc::new(row.clone())));
+            order.query_binding = true;
+            order.acceptance_report_pending = true;
+            self.by_venue.insert(venue, id);
+        }
+        report.client_order_id = Some(id);
+        if report.order_status == OrderStatus::Canceled {
+            order.observe_cancel(&mut self.inventory, &mut self.inventory_valid, row.traded, report.ts_last)?;
+            if order.query_binding { order.cancel_report = Some(report.clone()); }
+        }
+        self.publish_availability()?;
+        Ok(report)
+    }
+
+    pub(super) fn mark_pending_report_enqueued(&mut self, report: &OrderStatusReport) -> Result<()> {
+        if let Some(id) = report.client_order_id
+            && let Some(order) = self.orders.get_mut(&id)
+        {
+            order.acceptance_report_pending = false;
+        }
+        if report.order_status == OrderStatus::Canceled {
+            self.mark_query_cancel_enqueued(report.venue_order_id)?;
+        }
+        Ok(())
+    }
+
     /// The same authoritative terminal fact may be observed by a scoped
     /// query rather than SPI. Apply only the physical commitment delta here;
     /// Core receives the normal report through its existing reconciliation.
@@ -646,6 +706,11 @@ impl Dispatch {
                     "CTP scoped query conflicts with retained execution facts");
                 if report.order_status == OrderStatus::Canceled {
                     order.observe_cancel(&mut self.inventory, &mut self.inventory_valid, row.traded, report.ts_last)?;
+                    if order.query_binding {
+                        let mut report = report;
+                        report.client_order_id = Some(id);
+                        order.cancel_report = Some(report);
+                    }
                 } else {
                     ensure!(order.canceled.is_none(), "CTP query regresses terminal native order");
                 }
@@ -884,8 +949,14 @@ impl Dispatch {
                     order.venue = Some((venue, Arc::clone(&observation)));
                     self.by_venue.insert(venue, id);
                 }
+                order.ensure_query_acceptance(&self.emitter, at)?;
                 if report.order_status == OrderStatus::Canceled {
                     order.observe_cancel(&mut self.inventory, &mut self.inventory_valid, row.traded, report.ts_last)?;
+                    if order.query_binding {
+                        let mut report = report;
+                        report.client_order_id = Some(id);
+                        order.cancel_report = Some(report);
+                    }
                 }
                 if let Some(held) = self.held.remove(&venue) {
                     for (received, trade) in held {
@@ -1082,6 +1153,17 @@ impl Tracked {
         Ok(())
     }
 
+    fn ensure_query_acceptance(&mut self, emitter: &ExecutionEventEmitter, observed: UnixNanos) -> Result<()> {
+        if self.acceptance_report_pending {
+            let (_, observation) = self.venue.as_ref().context("Missing query-proven venue selector")?;
+            let mut report = order_report(observation.order(), emitter.account_id(), observed, &self.instrument)?;
+            report.client_order_id = Some(self.context.identity.client_order_id);
+            emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+            self.acceptance_report_pending = false;
+        }
+        Ok(())
+    }
+
     fn published_qty(&self) -> i64 {
         self.filled
     }
@@ -1092,10 +1174,15 @@ impl Tracked {
             ensure!(published <= i64::from(traded), "CTP cancellation regresses delivered trades");
             if published == i64::from(traded) && !self.cancel_emitted {
                 let i = self.context.identity;
-                emitter.try_send_order_event(OrderEventAny::Canceled(OrderCanceled::new(
-                    emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, UUID4::new(),
-                    at, now(), false, self.venue.as_ref().map(|(id, _)| *id), Some(emitter.account_id()), None,
-                )))?;
+                if self.query_binding {
+                    let report = self.cancel_report.clone().context("Missing native query-bound cancel report")?;
+                    emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+                } else {
+                    emitter.try_send_order_event(OrderEventAny::Canceled(OrderCanceled::new(
+                        emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, UUID4::new(),
+                        at, now(), false, self.venue.as_ref().map(|(id, _)| *id), Some(emitter.account_id()), None,
+                    )))?;
+                }
                 self.cancel_emitted = true;
             }
         }
@@ -1130,6 +1217,7 @@ impl Tracked {
         // Native inventory advances on the authoritative fact, before
         // commission resolution or Core delivery. A delivery failure stops
         // admission; it must not erase the already-observed execution.
+        self.ensure_query_acceptance(emitter, received)?;
         apply_physical_delta(inventory_valid, || inventory.fill(instrument, self.native_side(), self.offset, i64::from(row.quantity)));
         // Fee failure is not trade failure. The fixture's independent oracle
         // and its explicitly stable rate observations exercise separate paths.

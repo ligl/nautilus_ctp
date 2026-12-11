@@ -17,7 +17,7 @@ use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, ReportBatch, ReportQuery, TraderHealth, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, ReportBatch, ReportQuery, ReportRows, TraderHealth, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -41,6 +41,13 @@ pub(super) enum WorkerRequest {
         raw_symbol: String,
         trading_day: String,
         response: oneshot::Sender<Result<Vec<OrderSnapshot>>>,
+    },
+    QueryPending {
+        generation: u64,
+        context: OrderContext,
+        definition: InstrumentAny,
+        response: Option<oneshot::Sender<Result<nautilus_model::reports::OrderStatusReport>>>,
+        command_id: nautilus_core::UUID4,
     },
     QueryOrder {
         generation: u64,
@@ -417,6 +424,38 @@ impl TraderWorker {
                             ensure!(session.health().is_transport_valid()
                                 && self.dispatch.as_ref().is_none_or(Dispatch::ready),
                                 "CTP order query lost transport or native coverage");
+                            continue;
+                        },
+                        WorkerRequest::QueryPending { generation, context, definition, response, command_id } => {
+                            let result = async {
+                                ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_transport_valid(), "CTP pending query belongs to expired session");
+                                let day = session.login_trading_day()?.to_owned();
+                                let dispatch = self.dispatch.as_mut().context("CTP pending query has no local native submit owner")?;
+                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
+                                let batch = session.collect_report(
+                                    ReportQuery::Orders(Some((definition.id(), definition.raw_symbol().to_string()))),
+                                    self.config.connect_timeout, Some(&mut consume)).await?;
+                                let ReportRows::Orders(rows) = batch.rows else {
+                                    return Err(anyhow!("CTP unexpected pending order response"));
+                                };
+                                ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_transport_valid(), "CTP pending order query scope changed");
+                                dispatch.project_pending_query(&context, &rows, &day, batch.observed)
+                            }.await;
+                            if let Some(response) = response {
+                                let _ = response.send(result);
+                            } else {
+                                match result {
+                                    Ok(report) => {
+                                        self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report.clone())))?;
+                                        if let Some(dispatch) = &mut self.dispatch { dispatch.mark_pending_report_enqueued(&report)?; }
+                                    }
+                                    Err(error) => log::warn!("CTP pending order query {command_id} unresolved: {error:#}"),
+                                }
+                            }
+                            ensure!(session.health().is_transport_valid()
+                                && self.dispatch.as_ref().is_none_or(Dispatch::ready), "CTP pending query lost native session");
                             continue;
                         },
                         WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
