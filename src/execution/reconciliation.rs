@@ -839,9 +839,9 @@ mod tests {
         let validate = |rows| {
             let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![order.clone()],
                 rows, crate::ctp_api::TraderHealth::for_test());
-            validate_order_trade_coverage(&coverage, &cache, account, observed)
+            validate_order_trade_coverage(&coverage, &cache, account, observed).map(|(reports, _)| reports)
         };
-        let (reports, _) = validate(vec![trade.clone(), other.clone()]).unwrap();
+        let reports = validate(vec![trade.clone(), other.clone()]).unwrap();
         assert_eq!(reports[0].avg_px, Some(Decimal::from(3099)));
         assert_eq!(reports[0].ts_last, event_time("20261201", "09:01:00").unwrap());
         assert!(validate(vec![trade.clone()]).is_err());

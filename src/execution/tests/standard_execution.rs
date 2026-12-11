@@ -78,7 +78,7 @@ impl FixtureStrategy {
         let view = data.data.as_any().downcast_ref::<CloseAvailability>()
             .context("Unexpected native close data type")?;
         assert_eq!(view.account_id, AccountId::from("CTP-TEST"));
-        assert_eq!(view.instrument_id, "rb2701-XSGE.CTP".parse().unwrap());
+        assert_eq!(view.instrument_id, "rb2701-XSGE.CTP".parse::<nautilus_model::identifiers::InstrumentId>().unwrap());
         assert_eq!(view.trading_day, "20261201");
         let instrument = "rb2701-XSGE.CTP".parse()?;
         let Some((today, yesterday)) = view.available(instrument, PositionSide::Long)?

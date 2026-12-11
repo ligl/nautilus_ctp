@@ -307,7 +307,10 @@ impl Dispatch {
                 account_id: self.emitter.account_id(), instrument_id,
                 trading_day: day.clone(), inventory, ts_event: at, ts_init: at,
             };
-            self.data_sender.send(DataEvent::Data(Data::Custom(observation.into_custom_data())))?;
+            if let Err(error) = self.data_sender.send(DataEvent::Data(Data::Custom(observation.into_custom_data()))) {
+                self.baseline_day = None;
+                return Err(error.into());
+            }
         }
         self.published_day = Some(day);
         self.published_valid = valid;

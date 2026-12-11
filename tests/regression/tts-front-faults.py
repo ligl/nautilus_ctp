@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 STARTUP_FAILURES = {
     "trader-rates-wrong-scope": "CTP rate investor mismatch",
-    "trader-nonempty-rejected": "CTP empty recovery contains active or invalid position details",
+    "trader-nonempty-rejected": "CTP external economic order recovery is not covered",
 }
 TRADER_FIXTURES = ("trader-empty", "trader-rates", *STARTUP_FAILURES)
 

@@ -103,6 +103,13 @@ defer native-evidence-intake DEFERRED_EXISTING_CAPTURE
 defer real-native-market DEFERRED_EXTERNAL_ENVIRONMENT
 defer historical-research DEFERRED_NOT_CURRENT_ACCEPTANCE
 defer standard-execution-reconciliation DEFERRED_R1_R5
+defer execution-history-recovery DEFERRED_ORIGINAL_IDENTITY_AND_FEE
+defer execution-gross-recovery BLOCKED_CORE_NO_VENUE_POSITION_ID
+defer execution-nonempty-send DEFERRED_NATIVE_BASELINE_AND_OWNERSHIP
+defer execution-safe-retirement DEFERRED_LATE_CALLBACK_COVERAGE
+defer execution-rollover DEFERRED_NATIVE_EVIDENCE
+defer execution-long-session-performance DEFERRED_BENCHMARK
+defer production-execution BLOCKED_R1_R5_ACCEPTANCE
 if ! git diff --quiet || ! git diff --cached --quiet || [[ "$(git rev-parse HEAD)" != "$head" ]]; then
     defer source-integrity CHANGED_DURING_RUN
     failed=1
