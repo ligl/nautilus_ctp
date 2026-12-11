@@ -228,8 +228,10 @@ impl TraderWorker {
         instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
         if let Some(dispatch) = &mut self.dispatch {
             let mut consume = |event| dispatch.observe(event);
-            session.query_instrument_orders(instrument, raw_symbol, day,
-                self.config.connect_timeout, Some(&mut consume)).await
+            let rows = session.query_instrument_orders(instrument, raw_symbol, day,
+                self.config.connect_timeout, Some(&mut consume)).await?;
+            dispatch.observe_query_rows(&rows, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
+            Ok(rows)
         } else {
             session.query_instrument_orders(instrument, raw_symbol, day,
                 self.config.connect_timeout, None).await
@@ -346,7 +348,12 @@ impl TraderWorker {
                                     self.emitter.account_id(), &definition, venue, &trading_day, &rows)?;
                                 reconciliation::check_report_terms(&context, &report)?;
                                 report.client_order_id = Some(context.identity.client_order_id);
-                                self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))
+                                let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;
+                                self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+                                if canceled && let Some(dispatch) = &mut self.dispatch {
+                                    dispatch.mark_query_cancel_enqueued(venue);
+                                }
+                                Ok(())
                             }.await;
                             if let Err(error) = result {
                                 log::warn!("CTP order query {command_id} failed: {error:#}");
