@@ -173,8 +173,8 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-working" {
             return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
-        if self.scenario == "r3-close-offset-conflict" {
-            anyhow::bail!("Offset-conflict strategy must not start");
+        if matches!(self.scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
+            anyhow::bail!("Recovery-conflict strategy must not start");
         }
         if self.scenario == "r3-close-working" {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
@@ -310,7 +310,7 @@ async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
         "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
-            | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" => OrderStatus::Canceled,
+            | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
@@ -356,7 +356,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut node = builder.build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover") {
+    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -385,7 +385,7 @@ async fn native_live_node_orders() -> Result<()> {
         )))?;
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
-        if scenario != "r3-working" {
+        if !matches!(scenario.as_str(), "r3-working" | "r4-prior-active-conflict") {
             let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
                 .into_iter().collect();
             let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
@@ -467,9 +467,14 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
-    if scenario == "r3-close-offset-conflict" {
-        let error = run.expect_err("Conflicting Core close offset must block startup");
-        assert!(format!("{error:#}").contains("native order identity/offset"), "{error:#}");
+    if matches!(scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
+        let error = run.expect_err("Conflicting Core recovery facts must block startup");
+        let expected_error = if scenario == "r3-close-offset-conflict" {
+            "native order identity/offset"
+        } else {
+            "Cached active CTP order is absent from the query batch"
+        };
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
         assert!(terminal.borrow().is_none());
         node.dispose();
         drop(node);

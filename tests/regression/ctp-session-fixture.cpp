@@ -296,10 +296,10 @@ public:
         std::strcpy(response.BrokerID, "0000");
         std::strcpy(response.UserID, "fixture");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
-        std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : (rollover_recovery() ? "20261202" : "20261201"));
+        std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : (new_day_recovery() ? "20261202" : "20261201"));
         if (std::getenv("CTP_FIXTURE_SEND_SCENARIO")) {
             response.FrontID = 7;
-            response.SessionID = rollover_recovery() ? -44 : -42;
+            response.SessionID = new_day_recovery() ? -44 : -42;
             std::strcpy(response.MaxOrderRef, "100");
         }
         spi_->OnRspUserLogin(&response, nullptr, id, true);
@@ -328,7 +328,7 @@ public:
         std::strcpy(account.BrokerID, "0000");
         std::strcpy(account.AccountID, "funds");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
-        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : (rollover_recovery() ? "20261202" : "20261201"));
+        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : (new_day_recovery() ? "20261202" : "20261201"));
         std::strcpy(account.CurrencyID, "CNY");
         account.Balance = 1000000.0;
         account.Available = 1000000.0;
@@ -824,6 +824,11 @@ private:
     static bool rollover_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && std::strcmp(scenario, "r4-rollover") == 0;
+    }
+
+    static bool new_day_recovery() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return rollover_recovery() || (scenario && std::strcmp(scenario, "r4-prior-active-conflict") == 0);
     }
 
     static bool covered_recovery() {

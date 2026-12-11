@@ -227,6 +227,16 @@ pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, re
     emitter.try_send_order_event(OrderEventAny::CancelDenied(event))
 }
 
+fn retained_unknown_commission(cache: &Cache, account: AccountId) -> bool {
+    let unknown = |fill: &OrderFilled| fill.commission.is_none_or(|fee|
+        fee.currency != Currency::CNY() || fee.as_decimal() < Decimal::ZERO);
+    cache.orders_refs(None, None, None, Some(&account), None).iter().any(|order|
+        order.events().into_iter().any(|event|
+            matches!(event, OrderEventAny::Filled(fill) if unknown(fill))))
+        || cache.positions_refs(None, None, None, Some(&account), None).iter()
+            .any(|position| position.events.iter().any(unknown))
+}
+
 /// Transient startup handoff. It becomes the worker's existing indexes and
 /// inventory, not another live ledger. Only exact, already covered Core
 /// history is eligible; external/missing history stays read-only.
@@ -328,12 +338,7 @@ impl DispatchBaseline {
             "CTP recovery cumulative fills differ from retained trades");
         // A prior-day fill with unknown commission must not be silently
         // converted into a known fee when the native generation changes.
-        let unknown_fee = cache.orders_refs(None, None, None, Some(&account), None).iter()
-            .any(|order| order.events().into_iter().any(|event| {
-                matches!(event, OrderEventAny::Filled(fill)
-                    if fill.commission.is_none_or(|fee| fee.currency != Currency::CNY()
-                        || fee.as_decimal() < Decimal::ZERO))
-            }));
+        let unknown_fee = retained_unknown_commission(cache, account);
         coverage.ensure_current()?;
         Ok(Self { coverage, inventory, orders, by_local, by_venue, by_wire, trade_owner, unknown_fee })
     }
@@ -888,6 +893,28 @@ mod tests {
         orders::{LimitOrder, OrderAny},
         types::Price,
     };
+
+    #[test]
+    fn prior_unknown_commission_survives_when_only_core_position_history_is_retained() {
+        let instrument = crate::execution::intent::tests::contract();
+        let account = AccountId::from("CTP-TEST");
+        let other = AccountId::from("CTP-OTHER");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+        let make_position = |account: AccountId, id: &str, commission| Position::new(&instrument, OrderFilled::new(
+            TraderId::from("TESTER-001"), StrategyId::from("CTP-001"), instrument.id(),
+            ClientOrderId::from(id), VenueOrderId::from(id), account, TradeId::from(id),
+            OrderSide::Buy, OrderType::Limit, Quantity::from(1), Price::from("3100"),
+            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), 0.into(), 0.into(),
+            false, Some(PositionId::from(id)), commission, None,
+        ));
+        cache.add_position_without_order(&make_position(other, "P-OTHER", None), OmsType::Hedging).unwrap();
+        cache.add_position_without_order(&make_position(account, "P-KNOWN", Some(Money::from("2 CNY"))), OmsType::Hedging).unwrap();
+        assert!(!retained_unknown_commission(&cache, account));
+        assert!(retained_unknown_commission(&cache, other));
+        cache.add_position_without_order(&make_position(account, "P-UNKNOWN", None), OmsType::Hedging).unwrap();
+        assert!(retained_unknown_commission(&cache, account));
+    }
 
     #[test]
     fn logical_close_uses_core_handoff_and_live_orders_without_shadow_reservations() {
