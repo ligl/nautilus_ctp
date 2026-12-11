@@ -28,7 +28,7 @@ impl ExecutionClientFactory for FixtureFactory {
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial") {
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
                 .into_iter().take(if scenario == "r1-fill" { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
@@ -82,12 +82,23 @@ impl DataActor for FixtureStrategy {
 
 nautilus_strategy!(FixtureStrategy, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
+        if matches!(self.scenario.as_str(), "r1-query" | "r1-query-canceled") {
+            let order = {
+                let cache = self.cache();
+                cache.order(&event.client_order_id).expect("Core accepted order").clone()
+            };
+            self.query_order(&order, None, None).unwrap();
+            return;
+        }
         if matches!(self.scenario.as_str(), "success" | "cancel-error" | "r1-partial"
             | "insert-unknown-accepted" | "insert-accepted-no-response") {
             self.cancel_order(event.client_order_id, None, None).unwrap();
         }
     }
-    fn on_order_canceled(&mut self, _: &OrderCanceled) {
+    fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        if self.scenario == "r1-query-canceled" {
+            assert!(event.reconciliation, "terminal fact must enter through Core reconciliation");
+        }
         if self.fee_mode == "unknown" {
             self.submit(None).unwrap();
         } else {
@@ -125,6 +136,10 @@ nautilus_strategy!(FixtureStrategy, {
             });
             self.opening_position.replace(Some(id));
             if self.scenario == "r1-fill" { self.submit(Some(id)).unwrap(); }
+            if self.scenario == "r1-query" {
+                assert!(!event.reconciliation, "real callback fill must not be inferred from report");
+                self.finish(OrderStatus::Filled);
+            }
         } else {
             let expected = if self.fee_mode == "rates" {
                 Money::from_decimal_exact("3.141".parse().unwrap(), Currency::CNY()).unwrap()
@@ -145,11 +160,12 @@ nautilus_strategy!(FixtureStrategy, {
 async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
-        "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" => OrderStatus::Canceled,
+        "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
+            | "r1-query-canceled" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -242,6 +258,11 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);
             assert_eq!(cache.position_id(&open.client_order_id()), cache.position_id(&close.client_order_id()));
+        } else if scenario == "r1-query" {
+            assert_eq!(open.filled_qty(), Quantity::from(1));
+            assert_eq!(open.trade_ids().len(), 1);
+            let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
+            assert_eq!(position.quantity, Quantity::from(1));
         } else if scenario == "r1-partial" {
             assert_eq!(open.filled_qty(), Quantity::from(1));
             assert_eq!(open.trade_ids().len(), 1);

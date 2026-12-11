@@ -44,7 +44,7 @@ def main():
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "r1-fill", "r1-partial")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled")),
             ("r1-fill", "rates"), ("r1-partial", "unknown"),
         ):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -52,6 +52,10 @@ def main():
                 env["CTP_FIXTURE_FEE_MODE"] = fee_mode
             else:
                 env.pop("CTP_FIXTURE_FEE_MODE", None)
+            if scenario in ("r1-query", "r1-query-canceled"):
+                env["CTP_FIXTURE_SCOPED_ORDER_QUERY"] = "1"
+            else:
+                env.pop("CTP_FIXTURE_SCOPED_ORDER_QUERY", None)
             print(f"standard fixture {scenario}, fee mode={fee_mode or 'oracle'}", flush=True)
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
@@ -68,6 +72,8 @@ def main():
                                         "insert-unknown-accepted", "insert-accepted-no-response") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
+            if scenario in ("r1-query", "r1-query-canceled"):
+                assert result.stdout.count("Fixture Trader received scoped query for accepted order") == 1, scenario
             if scenario == "r1-fill":
                 assert result.stdout.count("Fixture Trader final funds report") >= 1, scenario
             if fee_mode == "rates":

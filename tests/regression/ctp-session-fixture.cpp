@@ -499,6 +499,15 @@ public:
                     std::strcmp(request->InstrumentID, "rb2701") != 0) return -1;
                 auto row = private_order_row(false, false, "101", "     42");
                 const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+                if (scenario && std::strcmp(scenario, "r1-query-canceled") == 0 && inserted_) {
+                    // No cancellation command and no private order update.
+                    // Only the native status report can reconcile the Core order.
+                    row = private_order_row(true, false, "101", "     42");
+                    std::puts("Fixture Trader received scoped query for accepted order");
+                    std::fflush(stdout);
+                    spi_->OnRspQryOrder(&row, nullptr, id, true);
+                    return 0;
+                }
                 if (scenario && std::strcmp(scenario, "r1-query") == 0 && inserted_) {
                     row.OrderStatus = THOST_FTDC_OST_AllTraded;
                     row.VolumeTraded = 1;
