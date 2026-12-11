@@ -73,11 +73,12 @@ impl FixtureStrategy {
     // only after both the actual Core position and the native view exist.
     fn advance_availability(&mut self) -> Result<()> {
         if self.scenario != "r2-availability" { return Ok(()); }
-        let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"));
+        let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
         let Some(data) = self.cache().custom_data(&data_type) else { return Ok(()) };
         let view = data.data.as_any().downcast_ref::<CloseAvailability>()
             .context("Unexpected native close data type")?;
         assert_eq!(view.account_id, AccountId::from("CTP-TEST"));
+        assert_eq!(view.instrument_id, "rb2701-XSGE.CTP".parse().unwrap());
         assert_eq!(view.trading_day, "20261201");
         let instrument = "rb2701-XSGE.CTP".parse()?;
         let Some((today, yesterday)) = view.available(instrument, PositionSide::Long)?
@@ -126,17 +127,17 @@ impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
         AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
         if self.scenario == "r2-availability" {
-            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"));
+            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
             self.subscribe_data(data_type, None, None);
         }
         self.submit(None)
     }
     fn on_data(&mut self, data: &CustomData) -> Result<()> {
         if self.scenario == "r2-availability" {
-            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"));
+            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
             assert_eq!(data.data_type, data_type);
             assert_eq!(self.cache().custom_data(&data_type).as_ref(), Some(data));
-            assert!(self.cache().custom_data(&CloseAvailability::data_type(AccountId::from("CTP-OTHER"))).is_none());
+            assert!(self.cache().custom_data(&CloseAvailability::data_type(AccountId::from("CTP-OTHER"), "rb2701-XSGE.CTP".parse()?)).is_none());
             self.advance_availability()?;
         }
         Ok(())

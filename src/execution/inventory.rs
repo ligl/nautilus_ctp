@@ -22,6 +22,7 @@ use super::reconciliation::{resolve_instrument, trading_date};
 #[derive(Default)]
 pub(super) struct PhysicalInventory {
     contracts: HashMap<InstrumentId, [PhysicalBucket; 4]>,
+    changed: HashSet<InstrumentId>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,11 +60,18 @@ impl PhysicalInventory {
     }
 
     pub(super) fn ensure_contract(&mut self, id: InstrumentId) {
-        self.contracts.entry(id).or_default();
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.contracts.entry(id) {
+            entry.insert([PhysicalBucket::default(); 4]);
+            self.changed.insert(id);
+        }
     }
 
     pub(super) fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
         self.contracts.keys().copied()
+    }
+
+    pub(super) fn take_changes(&mut self) -> HashSet<InstrumentId> {
+        std::mem::take(&mut self.changed)
     }
 
     /// Check both quantities before changing either. Rejection never clamps
@@ -75,7 +83,10 @@ impl PhysicalInventory {
         let quantity = prior.quantity.checked_add(quantity_delta).context("CTP physical quantity overflow")?;
         let reserved = prior.reserved.checked_add(reserved_delta).context("CTP commitment overflow")?;
         ensure!(quantity >= reserved && reserved >= 0, "CTP physical inventory/commitment conflict");
-        self.contracts.entry(id).or_default()[index] = PhysicalBucket { quantity, reserved };
+        if quantity != prior.quantity || reserved != prior.reserved {
+            self.contracts.entry(id).or_default()[index] = PhysicalBucket { quantity, reserved };
+            self.changed.insert(id);
+        }
         Ok(())
     }
 

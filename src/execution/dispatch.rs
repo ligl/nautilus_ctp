@@ -12,13 +12,13 @@ use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
     events::{OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientId, ClientOrderId, OrderListId, TradeId, TraderId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, TradeId, TraderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny}, orders::Order,
     position::Position,
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
-use crate::{close::{CloseAvailability, CloseBucket, CloseInventory}, common::enums::CtpExchange, ctp_api::{
+use crate::{close::{CloseAvailability, CloseBucket}, common::enums::CtpExchange, ctp_api::{
     CommandAttempt, CtpOrderSide, InvestorRow, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
@@ -230,9 +230,9 @@ pub(super) struct Dispatch {
     baseline_day: Option<String>,
     inventory: PhysicalInventory,
     data_sender: EventSender<DataEvent>,
-    // Last delivered projection only, for change suppression. Never consulted
-    // for admission or used as a second inventory source.
-    last_availability: Option<CloseAvailability>,
+    // Publication watermark only. No duplicate economic snapshot.
+    published_day: Option<String>,
+    published_valid: bool,
     orders: HashMap<ClientOrderId, Tracked>,
     // A trade may arrive before its order. Wait for the exact venue identity,
     // not merely OrderRef (which has no session identity in a trade row).
@@ -259,7 +259,7 @@ struct Tracked {
 impl Dispatch {
     pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>,
         data_sender: EventSender<DataEvent>) -> Self {
-        Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), data_sender, last_availability: None,
+        Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), data_sender, published_day: None, published_valid: false,
             orders: HashMap::new(), held: HashMap::new() }
     }
 
@@ -276,52 +276,38 @@ impl Dispatch {
     }
 
     fn publish_availability(&mut self) -> Result<()> {
-        let (day, inventory) = if let Some(day) = self.baseline_day.as_deref() {
-            // A trade awaiting its authoritative association invalidates the
-            // projection until it is covered. Do not publish guessed buckets.
-            let inventory = if self.held.is_empty() {
-                let mut instruments: Vec<_> = self.inventory.instruments().collect();
-                instruments.sort_unstable();
-                let projected = (|| -> Result<Vec<CloseInventory>> {
-                    let mut rows = Vec::with_capacity(instruments.len() * 2);
-                    for instrument_id in instruments {
-                        rows.extend(self.inventory.observation(instrument_id)?);
-                    }
-                    Ok(rows)
-                })();
-                match projected {
-                    Ok(rows) => Some(rows),
-                    Err(error) => {
-                        log::warn!("CTP close availability unknown: {error:#}");
-                        None
-                    }
-                }
-            } else { None };
-            (day.to_owned(), inventory)
-        } else if let Some(prior) = &self.last_availability {
-            (prior.trading_day.clone(), None)
-        } else {
+        let Some(day) = self.baseline_day.clone().or_else(|| self.published_day.clone()) else {
             return Ok(());
         };
-        if self.last_availability.as_ref().is_some_and(|prior|
-            prior.trading_day == day && prior.inventory == inventory) {
-            return Ok(());
+        let valid = self.baseline_day.is_some() && self.held.is_empty();
+        let mut changed = self.inventory.take_changes();
+        if valid != self.published_valid || self.published_day.as_deref() != Some(day.as_str()) {
+            // Every published contract must be invalidated (or revalidated)
+            // when account coverage changes. Ordinary deltas publish only
+            // the affected contracts, not the account's entire inventory.
+            changed.extend(self.inventory.instruments());
         }
-        let at = now();
-        let observation = CloseAvailability {
-            account_id: self.emitter.account_id(), trading_day: day, inventory,
-            ts_event: at, ts_init: at,
-        };
-        // DataEngine caches the account-scoped CustomData before publication;
-        // no direct cache writes, MD subscription, or independent channel.
-        self.data_sender.send(DataEvent::Data(Data::Custom(observation.clone().into_custom_data())))?;
-        self.last_availability = Some(observation);
+        let mut instruments: Vec<_> = changed.into_iter().collect();
+        instruments.sort_unstable();
+        for instrument_id in instruments {
+            let inventory = if valid {
+                Some(self.inventory.observation(instrument_id)?)
+            } else { None };
+            let at = now();
+            let observation = CloseAvailability {
+                account_id: self.emitter.account_id(), instrument_id,
+                trading_day: day.clone(), inventory, ts_event: at, ts_init: at,
+            };
+            self.data_sender.send(DataEvent::Data(Data::Custom(observation.into_custom_data())))?;
+        }
+        self.published_day = Some(day);
+        self.published_valid = valid;
         Ok(())
     }
 
     /// Physical admission reads the same incremental inventory as publication.
     /// No history scan. Unknown day or unassociated callback blocks sending.
-    fn native_close_bucket(&self, instrument: nautilus_model::identifiers::InstrumentId, day: &str,
+    fn native_close_bucket(&self, instrument: InstrumentId, day: &str,
         side: CtpOrderSide, offset: Offset) -> Result<CloseBucket> {
         ensure!(self.baseline_day.as_deref() == Some(day)
             && self.held.is_empty(), "CTP physical inventory is not covered");

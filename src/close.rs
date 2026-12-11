@@ -1,4 +1,4 @@
-//! Account-scoped native close observations and pure close allocation.
+//! Account/contract-scoped native close observations and pure close allocation.
 //! An observation or plan is not an order, reservation or authorization to send.
 
 use std::{any::Any, sync::Arc};
@@ -44,11 +44,12 @@ pub struct CloseInventory {
     pub yesterday: CloseBucket,
 }
 
-/// Latest account-scoped native observation. None means invalid coverage;
+/// Latest account/contract-scoped native observation. None means invalid coverage;
 /// a missing contract/direction row is not a positive permission to close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseAvailability {
     pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
     pub trading_day: String,
     pub inventory: Option<Vec<CloseInventory>>,
     pub ts_event: UnixNanos,
@@ -58,17 +59,21 @@ pub struct CloseAvailability {
 impl CloseAvailability {
     pub const TYPE_NAME: &'static str = "CtpCloseAvailability";
 
-    /// Exact account scope for native Cache and DataActor subscription.
-    /// Encode the account in a topic-safe identifier, not a wildcard.
-    pub fn data_type(account: AccountId) -> DataType {
-        let identifier = account.as_str().as_bytes().iter()
+    /// Exact account/contract scope for native Cache and DataActor subscription.
+    /// Hex-encode each identity, separated unambiguously; no wildcard.
+    pub fn data_type(account: AccountId, instrument: InstrumentId) -> DataType {
+        let hex = |s: &str| s.as_bytes().iter()
             .map(|byte| format!("{byte:02x}")).collect::<String>();
+        let identifier = format!("{}-{}", hex(account.as_str()), hex(&instrument.to_string()));
         DataType::new(Self::TYPE_NAME, None, Some(identifier))
     }
 
     pub fn available(&self, instrument: InstrumentId, side: PositionSide)
         -> Result<Option<(Quantity, Quantity)>> {
+        if instrument != self.instrument_id { return Ok(None); }
         let Some(rows) = &self.inventory else { return Ok(None) };
+        ensure!(rows.iter().all(|row| row.instrument_id == instrument),
+            "CTP close inventory outside observation scope");
         let mut matched = rows.iter().filter(|row| row.instrument_id == instrument && row.side == side);
         let Some(row) = matched.next() else { return Ok(None) };
         ensure!(matched.next().is_none(), "Duplicate CTP close inventory scope");
@@ -76,7 +81,7 @@ impl CloseAvailability {
     }
 
     pub(crate) fn into_custom_data(self) -> CustomData {
-        let data_type = Self::data_type(self.account_id);
+        let data_type = Self::data_type(self.account_id, self.instrument_id);
         CustomData::new(Arc::new(self), data_type)
     }
 }
@@ -171,14 +176,18 @@ mod tests {
             yesterday: CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) },
         };
         let mut observation = CloseAvailability {
-            account_id: account, trading_day: "20261201".into(),
+            account_id: account, instrument_id: instrument, trading_day: "20261201".into(),
             inventory: Some(vec![row]), ts_event: 1.into(), ts_init: 2.into(),
         };
         assert_eq!(observation.available(instrument, PositionSide::Long).unwrap(),
             Some((Quantity::from(1), Quantity::from(0))));
         assert_eq!(observation.available(instrument, PositionSide::Short).unwrap(), None);
-        assert_ne!(CloseAvailability::data_type(account),
-            CloseAvailability::data_type(AccountId::from("CTP-OTHER")));
+        assert_ne!(CloseAvailability::data_type(account, instrument),
+            CloseAvailability::data_type(AccountId::from("CTP-OTHER"), instrument));
+        let other: InstrumentId = "rb2709-XSGE.CTP".parse().unwrap();
+        assert_ne!(CloseAvailability::data_type(account, instrument),
+            CloseAvailability::data_type(account, other));
+        assert_eq!(observation.available(other, PositionSide::Long).unwrap(), None);
         nautilus_model::data::ensure_custom_data_json_registered::<CloseAvailability>().unwrap();
         let wrapped = observation.clone().into_custom_data();
         let data = nautilus_model::data::Data::Custom(wrapped.clone());

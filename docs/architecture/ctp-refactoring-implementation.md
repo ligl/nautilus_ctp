@@ -607,3 +607,5 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 **R3 已有历史只读报告候选**：锁定 Core [manager.rs 1737–1810](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L1737-L1810) 与 4567–4630 无 venue_position_id 的启动路径按净量比较。只对无双向敞口且 Core gross 逐方向完全相符的合约生成标准 PositionStatusReport；不填虚构 ID 或成本。标准 FillReport 只能使用已经存在且与原生 trade 逐字段吻合的 Core OrderFilled 原始费用（含 CTP offset/TradingDay provenance），缺失/冲突/多版本/未知费用拒绝；不以当前费率回算历史，不把 Core PositionId 用作 venue ID。已有确认身份订单可携带实际 fills，未归属经济订单仍阻断。原生全批和 Core 当前日成交反向核验，避免以缺行回滚历史。此为只读匹配已有历史的有限候选，不证明历史成本、未知成交恢复或生产放行；隔离 worker 空仓门禁不变。待本地运行验证原生 Core 去重及无经济变化。
 
 **实时物理投影实施**：同一 worker 持有每合约四个整手 quantity/reserved，预占、真实成交、确证终态释放按 §13.16 checked delta 原子更新对应桶。按 native Q/C/F 而非 Core filled_qty 更新，不再扫描完整历史计算可平量；原生事实先于费用与 Core 交付。任何原生观察错误使覆盖失效（含查询期间），不得继续发送。现有空基准和原生身份保留上限仍在，非空安装、外部事实、原生安全退休未验。此为静态候选，待本地测试。
+
+**CustomData 收敛**：改为 AccountId + InstrumentId 专属 DataType；每条 CloseAvailability 只表达该合约两方向四桶，普通变更只发布受影响合约，覆盖失效/恢复才遍历已知合约。保留标准 DataEngine/Cache，不重复保存最新经济快照。策略按账户与合约订阅/读取，不再采用整账户向量接口。实测 Cache 历史容量、外部转发隔离仍待验收。
