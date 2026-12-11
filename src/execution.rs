@@ -12,6 +12,7 @@ mod inventory;
 #[allow(dead_code)]
 mod legacy_identity_fixture;
 mod reconciliation;
+mod routing;
 mod session;
 
 use std::{
@@ -41,7 +42,7 @@ use nautilus_model::{
     instruments::Instrument,
     orders::Order,
     enums::{AccountType, OmsType},
-    identifiers::{AccountId, ClientId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance},
 };
@@ -63,6 +64,7 @@ pub(crate) struct CtpExecutionClient {
     emitter: ExecutionEventEmitter,
     generation: Arc<AtomicU64>,
     health: Arc<Mutex<Option<TraderHealth>>>,
+    report_routes: Arc<routing::ReportRoutes>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
@@ -125,6 +127,7 @@ impl CtpExecutionClient {
             emitter,
             generation: Arc::new(AtomicU64::new(0)),
             health: Arc::new(Mutex::new(None)),
+            report_routes: Arc::new(routing::ReportRoutes::default()),
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
@@ -289,6 +292,7 @@ impl CtpExecutionClient {
         )?;
         ensure!(self.generation.load(Ordering::Acquire) == generation
             && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
+        self.report_routes.activate(generation, &cache, &report)?;
         Ok(report)
     }
 
@@ -348,6 +352,42 @@ impl ExecutionClient for CtpExecutionClient {
     fn handles_order_venue(&self, venue: Venue) -> bool {
         // The account issuer identifies the gateway, not a contract exchange.
         venue == crate::common::enums::ctp_venue()
+    }
+
+    fn register_external_order(&self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId, strategy_id: StrategyId, _ts_init: UnixNanos) {
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.dispatch_profile.is_some() || !self.report_routes.is_active(generation) { return; }
+        let result = (|| -> Result<()> {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            let order = cache.order(&client_order_id).context("Missing Core external order")?;
+            // Runtime Core registers the initialized order and venue index
+            // BEFORE applying OrderAccepted. Account/venue fields on the
+            // order can still be absent; the exact indexed origin is proof.
+            ensure!(order.trader_id() == self.trader_id
+                && order.instrument_id() == instrument_id && order.strategy_id() == strategy_id
+                && cache.client_order_id(&venue_order_id) == Some(&client_order_id)
+                && cache.venue_order_id(&client_order_id) == Some(&venue_order_id)
+                && cache.client_id(&client_order_id) == Some(&self.client_id)
+                && order.account_id().is_none_or(|id| id == self.account_id())
+                && order.venue_order_id().is_none_or(|id| id == venue_order_id),
+                "CTP external order registration conflicts with Core identity");
+            if order.is_closed() { return Ok(()); }
+            let definition = reconciliation::contract(&cache, instrument_id)?.clone();
+            self.report_routes.register(generation, venue_order_id,
+                nautilus_live::execution::context::OrderContext::from(&*order), definition)
+        })();
+        if let Err(error) = result {
+            // This trait hook has no Result; do not guess ownership on failure.
+            log::error!("CTP external order registration failed for {venue_order_id}: {error:#}");
+        }
+    }
+
+    fn on_instrument(&mut self, instrument: nautilus_model::instruments::InstrumentAny) {
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Err(error) = self.report_routes.on_instrument(generation, instrument) {
+            log::error!("CTP private report instrument handoff failed: {error:#}");
+        }
     }
 
     fn supports_order_status_query(&self, _instrument_id: nautilus_model::identifiers::InstrumentId) -> bool {
@@ -477,6 +517,9 @@ impl ExecutionClient for CtpExecutionClient {
             self.tasks.start_generation()?;
         }
         self.native_slot.ensure_idle()?;
+        // Each native worker gets a new attribution handoff. No old native
+        // generation may receive a new registration after shutdown.
+        self.report_routes = Arc::new(routing::ReportRoutes::default());
         let config = &self.config;
         let (session, account) = session::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
@@ -506,6 +549,7 @@ impl ExecutionClient for CtpExecutionClient {
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
                 health: Arc::clone(&self.health),
+                report_routes: Arc::clone(&self.report_routes),
                 dispatch,
             };
             // One actual native Trader endpoint. Account reports and

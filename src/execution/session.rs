@@ -63,6 +63,7 @@ pub(super) struct TraderWorker {
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
     pub health: Arc<Mutex<Option<TraderHealth>>>,
+    pub report_routes: Arc<super::routing::ReportRoutes>,
     pub dispatch: Option<Dispatch>,
 }
 
@@ -128,7 +129,10 @@ impl TraderWorker {
             // command ownership. Queued commands have not reached the SDK;
             // return their standard failure events rather than silently drop
             // orders that the Core already marked dispatched.
-            if result.is_ok() || self.dispatch.is_some() {
+            // Once private reports are delivered, a lost session requires
+            // standard reconciliation before a new private route is opened.
+            // Do not silently resume after dropping unresolved economic facts.
+            if result.is_ok() || self.dispatch.is_some() || self.report_routes.is_active(epoch) {
                 requests.close();
                 let pending = self.deny_unsent_requests(&mut requests);
                 let release = session.close().await;
@@ -223,6 +227,10 @@ impl TraderWorker {
         let snapshot = if let Some(dispatch) = &mut self.dispatch {
             let mut consume = |event| dispatch.observe(event);
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
+        } else if self.report_routes.is_active(epoch) {
+            let day = session.login_trading_day()?.to_owned();
+            let mut consume = |event| self.report_routes.deliver(epoch, &day, &self.emitter, event);
+            session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else {
             session.refresh_account(self.config.connect_timeout, None).await?
         };
@@ -245,8 +253,15 @@ impl TraderWorker {
             dispatch.observe_query_rows(&rows, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
             Ok(rows)
         } else {
-            session.query_instrument_orders(instrument, raw_symbol, day,
-                self.config.connect_timeout, None).await
+            let epoch = self.generation.load(Ordering::Acquire);
+            if self.report_routes.is_active(epoch) {
+                let mut consume = |event| self.report_routes.deliver(epoch, day, &self.emitter, event);
+                session.query_instrument_orders(instrument, raw_symbol, day,
+                    self.config.connect_timeout, Some(&mut consume)).await
+            } else {
+                session.query_instrument_orders(instrument, raw_symbol, day,
+                    self.config.connect_timeout, None).await
+            }
         }
     }
 
@@ -261,8 +276,17 @@ impl TraderWorker {
         // observation in a tight loop or refresh an inactive generation.
         let mut last_attempt = session.health().activity_revision();
         loop {
+            let report_active = self.report_routes.is_active(epoch);
+            if report_active && self.dispatch.is_none() {
+                // Activation can race a callback already retained during
+                // startup. Drain before waiting on the next native activity.
+                let day = session.login_trading_day()?.to_owned();
+                for event in session.take_private_events()? {
+                    self.report_routes.deliver(epoch, &day, &self.emitter, event)?;
+                }
+            }
             let auto_refresh = self.generation.load(Ordering::Acquire) == epoch
-                && self.dispatch.as_ref().is_some_and(Dispatch::ready)
+                && (report_active || self.dispatch.as_ref().is_some_and(Dispatch::ready))
                 && session.health().activity_revision() != last_attempt;
             let next_query = session.next_query_at();
             tokio::select! {
@@ -272,7 +296,9 @@ impl TraderWorker {
                     if let Some(dispatch) = &mut self.dispatch {
                         for event in session.take_private_events()? { dispatch.observe(event)?; }
                     }
+                    // The public route drains at the top of the loop.
                 },
+                () = self.report_routes.wait_activation(), if self.dispatch.is_none() && !report_active => {},
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
@@ -285,6 +311,10 @@ impl TraderWorker {
                             {
                                 if let Some(dispatch) = &mut self.dispatch {
                                     let mut consume = |event| dispatch.observe(event);
+                                    session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
+                                } else if self.report_routes.is_active(epoch) {
+                                    let day = session.login_trading_day()?.to_owned();
+                                    let mut consume = |event| self.report_routes.deliver(epoch, &day, &self.emitter, event);
                                     session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
                                 } else {
                                     session.collect_report(query, self.config.connect_timeout, None).await
