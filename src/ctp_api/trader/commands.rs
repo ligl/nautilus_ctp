@@ -465,6 +465,7 @@ pub(crate) struct NativeLimitOrder {
 impl super::TraderSession {
     pub(crate) fn seed_order_refs(&mut self, coverage: &super::ExecutionCoverage) -> Result<()> {
         coverage.ensure_current()?;
+        ensure!(self.health().same_generation(&coverage.health), "CTP order reference coverage belongs to another generation");
         let (login, binding) = self.query_identity()?;
         coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
         ensure!(self.order_refs.is_none(), "CTP order references already initialized");

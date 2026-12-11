@@ -223,6 +223,97 @@ pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, re
     emitter.try_send_order_event(OrderEventAny::CancelDenied(event))
 }
 
+/// Transient startup handoff. It becomes the worker's existing indexes and
+/// inventory, not another live ledger. Only exact, already covered Core
+/// history is eligible; external/missing history stays read-only.
+pub(super) struct DispatchBaseline {
+    coverage: crate::ctp_api::ExecutionCoverage,
+    inventory: PhysicalInventory,
+    orders: HashMap<ClientOrderId, Tracked>,
+    by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
+    by_venue: HashMap<VenueOrderId, ClientOrderId>,
+    by_wire: HashMap<(CtpExchange, String), InstrumentId>,
+    trade_owner: HashMap<TradeId, ClientOrderId>,
+}
+
+impl DispatchBaseline {
+    pub(super) fn prepare(
+        coverage: crate::ctp_api::ExecutionCoverage, cache: &Cache,
+        mass: &nautilus_model::reports::ExecutionMassStatus,
+        rows: &[crate::close::CloseInventory], trader: TraderId, client: ClientId,
+        account: AccountId,
+    ) -> Result<Self> {
+        coverage.ensure_current()?;
+        ensure!(mass.account_id == account && mass.client_id == client
+            && coverage.orders.len() <= MAX_ORDERS,
+            "CTP recovery account, route or native order capacity conflict");
+        let mut inventory = PhysicalInventory::from_baseline(rows)?;
+        let mut orders = HashMap::new();
+        let mut by_local = HashMap::new();
+        let mut by_venue = HashMap::new();
+        let mut by_wire = HashMap::new();
+        let mut trade_owner = HashMap::new();
+        let reports = mass.order_reports();
+        for observation in &coverage.orders {
+            let row = observation.order();
+            let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
+            let definition = reconciliation::contract(cache, id)?;
+            let venue = order_id(id, &row.trading_day, &row.system_id)?;
+            let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
+            let owner = report.client_order_id.context("CTP execution recovery requires established Core order ownership")?;
+            let order = cache.order(&owner).context("CTP recovery missing Core order")?;
+            let context = OrderContext::from(&*order);
+            reconciliation::check_report_terms(&context, report)?;
+            ensure!(order.trader_id() == trader && order.account_id() == Some(account)
+                && cache.client_id(&owner) == Some(&client) && !order.strategy_id().is_external()
+                && order.status() == report.order_status && order.filled_qty() == report.filled_qty
+                && order.venue_order_id() == Some(venue)
+                && row.local.is_complete()
+                && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id)
+                && split_future_id(&id)?.1 == CtpExchange::Shfe,
+                "CTP execution recovery requires exact covered Core and native order identity");
+            let offset = row.offset.context("CTP recovery missing offset")?;
+            let wire = (split_future_id(&id)?.1, row.instrument.clone());
+            ensure!(by_wire.insert(wire, id).is_none_or(|prior| prior == id)
+                && by_local.insert(row.local.clone(), owner).is_none()
+                && by_venue.insert(venue, owner).is_none(),
+                "CTP recovery duplicate native association");
+            inventory.ensure_contract(id);
+            let canceled = (report.order_status == OrderStatus::Canceled).then_some((row.traded, report.ts_last));
+            ensure!(orders.insert(owner, Tracked {
+                context, offset, native_quantity: row.quantity, instrument: definition.clone(),
+                local: row.local.clone(), insert: None, cancel: None,
+                venue: Some((venue, Arc::new(observation.clone()))),
+                trades: HashMap::new(), filled: i64::from(row.traded), canceled,
+                cancel_emitted: canceled.is_some(), rejected: false, cancel_rejected: false,
+            }).is_none(), "CTP recovery duplicate Core order association");
+        }
+        let mut totals = HashMap::<ClientOrderId, i64>::new();
+        let observed = now();
+        for observation in &coverage.trades {
+            let row = observation.trade();
+            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+            let id = *by_wire.get(&(exchange, row.instrument.clone())).context("CTP recovery missing trade contract")?;
+            let venue = order_id(id, &row.trading_day, &row.system_id)?;
+            let owner = *by_venue.get(&venue).context("CTP recovery missing trade order")?;
+            let tracked = orders.get_mut(&owner).context("CTP recovery inconsistent order index")?;
+            let (trade_id, _, _) = reconciliation::trade_fact(row,
+                tracked.venue.as_ref().context("CTP recovery missing native order")?.1.order(),
+                &tracked.instrument, observed)?;
+            ensure!(tracked.trades.len() < MAX_TRADES_PER_ORDER
+                && trade_owner.insert(trade_id, owner).is_none(),
+                "CTP recovery duplicate trade or trade capacity exceeded");
+            tracked.trades.insert(trade_id, Arc::new(observation.clone()));
+            let total = totals.entry(owner).or_default();
+            *total = total.checked_add(i64::from(row.quantity)).context("CTP recovery fill quantity overflow")?;
+        }
+        ensure!(orders.iter().all(|(id, tracked)| tracked.filled == totals.get(id).copied().unwrap_or_default()),
+            "CTP recovery cumulative fills differ from retained trades");
+        coverage.ensure_current()?;
+        Ok(Self { coverage, inventory, orders, by_local, by_venue, by_wire, trade_owner })
+    }
+}
+
 pub(super) struct Dispatch {
     emitter: ExecutionEventEmitter,
     profile: DispatchProfile,
@@ -276,8 +367,21 @@ impl Dispatch {
 
     pub(super) fn ready(&self) -> bool { self.baseline_day.is_some() }
 
-    pub(super) fn mark_ready(&mut self, day: &str) -> Result<()> {
-        self.baseline_day = Some(day.to_owned());
+    /// Install exactly once, on the serialized native owner. The original
+    /// coverage must still belong to this session and activity revision.
+    pub(super) fn install_baseline(&mut self, session: &mut TraderSession, baseline: DispatchBaseline) -> Result<()> {
+        ensure!(!self.ready() && self.orders.is_empty() && self.by_request.is_empty()
+            && self.held.is_empty(), "CTP execution baseline already installed or contaminated");
+        baseline.coverage.ensure_current()?;
+        session.seed_order_refs(&baseline.coverage)?;
+        baseline.coverage.ensure_current()?;
+        self.inventory = baseline.inventory;
+        self.orders = baseline.orders;
+        self.by_local = baseline.by_local;
+        self.by_venue = baseline.by_venue;
+        self.by_wire = baseline.by_wire;
+        self.trade_owner = baseline.trade_owner;
+        self.baseline_day = Some(baseline.coverage.login_trading_day.clone());
         self.publish_availability()
     }
 
@@ -568,8 +672,9 @@ impl Dispatch {
                 };
                 ensure!(!order.rejected, "CTP order acceptance conflicts with rejection");
                 let report = order_report(row, self.emitter.account_id(), at, &order.instrument)?;
-                if let Some((bound, _)) = &order.venue {
-                    ensure!(*bound == venue, "CTP order venue identity changed");
+                if let Some((bound, prior)) = &order.venue {
+                    ensure!(*bound == venue && prior.raw_system_id() == observation.raw_system_id(),
+                        "CTP order venue identity changed");
                 } else {
                     self.emitter.try_send_order_event(OrderEventAny::Accepted(OrderAccepted::new(
                         self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,

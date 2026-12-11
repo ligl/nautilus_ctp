@@ -44,7 +44,6 @@ impl PhysicalInventory {
     /// Construct a fresh projection from cross-checked native observations.
     /// This does not establish callback attribution or authorize execution.
     /// Never overwrite a running projection with a query snapshot.
-    #[cfg(test)]
     pub(super) fn from_baseline(rows: &[CloseInventory]) -> Result<Self> {
         use rust_decimal::prelude::ToPrimitive;
         let mut inventory = Self::default();

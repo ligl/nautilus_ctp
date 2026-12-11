@@ -28,6 +28,7 @@ pub(super) struct CoverageRequest {
 
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
+    InstallBaseline { generation: u64, baseline: Box<dispatch::DispatchBaseline>, response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
     Cancel { generation: u64, command: CancelOrder },
@@ -275,6 +276,21 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
+                        WorkerRequest::InstallBaseline { generation, baseline, response } => {
+                            let result = (|| -> Result<()> {
+                                ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_current(), "CTP startup baseline session or activity changed");
+                                self.dispatch.as_mut().context("CTP execution is read-only")?
+                                    .install_baseline(session, *baseline)
+                            })();
+                            let failure = result.as_ref().err().map(|error| format!("{error:#}"));
+                            let _ = response.send(result);
+                            if let Some(failure) = failure {
+                                self.generation.store(0, Ordering::Release);
+                                return Err(anyhow!(failure));
+                            }
+                            continue;
+                        },
                         WorkerRequest::Submit { generation, prepared } => {
                             if let Some(dispatch) = &mut self.dispatch
                                 && generation == epoch
@@ -410,17 +426,7 @@ impl TraderWorker {
                             return Ok(coverage);
                         }
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
-                        if let Some(dispatch) = &mut self.dispatch {
-                            coverage.ensure_current()?;
-                            ensure!(coverage.orders.is_empty() && coverage.trades.is_empty()
-                                && coverage.positions.iter().all(|row| !row.has_exposure())
-                                && coverage.position_details.iter().all(|row| row.remaining == 0),
-                                "CTP isolated R1 execution requires empty startup");
-                            if !dispatch.ready() {
-                                session.seed_order_refs(&coverage)?;
-                                dispatch.mark_ready(&coverage.login_trading_day)?;
-                            }
-                        }
+                        coverage.ensure_current()?;
                         Ok::<_, anyhow::Error>(coverage)
                     }.await;
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));

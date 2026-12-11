@@ -44,23 +44,34 @@ pub(super) fn build_mass_status(
     account: AccountId,
     venue: Venue,
 ) -> Result<ExecutionMassStatus> {
+    project_mass_status(&coverage, cache, client_id, account, venue).map(|(mass, _)| mass)
+}
+
+/// Standard reports and the physical baseline share a single validated batch.
+pub(super) fn project_mass_status(
+    coverage: &ExecutionCoverage,
+    cache: &Cache,
+    client_id: ClientId,
+    account: AccountId,
+    venue: Venue,
+) -> Result<(ExecutionMassStatus, Vec<CloseInventory>)> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
     coverage.ensure_current()?;
-    ensure_single_trading_day(&coverage)?;
+    ensure_single_trading_day(coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
-    let (mut orders, trades) = validate_order_trade_coverage(&coverage, cache, account, observed)?;
+    let (mut orders, trades) = validate_order_trade_coverage(coverage, cache, account, observed)?;
     let economic = coverage.positions.iter().any(|row| row.has_exposure())
         || coverage.position_details.iter().any(|row| row.remaining != 0 || row.closed < 0)
         || !trades.is_empty()
         || coverage.orders.iter().any(|row| row.offset != Some(Offset::Open));
-    let positions = if economic {
-        let baseline = super::inventory::validate_baseline(&coverage, cache)?;
-        position_reports(&baseline, account, observed)?
+    let baseline = if economic {
+        super::inventory::validate_baseline(coverage, cache)?
     } else {
-        ensure_order_only(&coverage)?;
+        ensure_order_only(coverage)?;
         Vec::new()
     };
+    let positions = position_reports(&baseline, account, observed)?;
     for report in &mut orders {
         correlate_cached_order(cache, client_id, report)?;
         if let Some(id) = report.client_order_id {
@@ -116,7 +127,7 @@ pub(super) fn build_mass_status(
     mass.add_position_reports(positions);
     ensure_cache_covered(cache, &mass)?;
     coverage.ensure_current()?;
-    Ok(mass)
+    Ok((mass, baseline))
 }
 
 struct ValidatedTrade<'a> {

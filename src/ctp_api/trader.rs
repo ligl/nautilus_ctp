@@ -193,7 +193,7 @@ impl AccountReply {
 }
 
 /// Identity is checked before projecting a native query row into business data.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct InvestorRow<T> {
     broker_id: String,
     investor_id: String,
@@ -403,12 +403,13 @@ impl TraderHealth {
         self.private_revision.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.session_valid, &other.session_valid)
+        let same = Arc::ptr_eq(&self.session_valid, &other.session_valid)
             && Arc::ptr_eq(&self.command_revision, &other.command_revision)
-            && Arc::ptr_eq(&self.private_revision, &other.private_revision)
-            && Arc::ptr_eq(&self.resolved_revision, &other.resolved_revision)
+            && Arc::ptr_eq(&self.private_revision, &other.private_revision);
+        #[cfg(test)]
+        let same = same && Arc::ptr_eq(&self.resolved_revision, &other.resolved_revision);
+        same
     }
 
     #[cfg(test)]

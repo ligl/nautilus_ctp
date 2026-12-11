@@ -136,8 +136,7 @@ impl LocalOrderIdentity {
     }
 }
 
-#[derive(PartialEq, Eq)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct OrderSnapshot {
     pub local: LocalOrderIdentity,
     pub order_status: i8,
@@ -159,8 +158,7 @@ pub(crate) struct OrderSnapshot {
     pub trading_day: String,
 }
 
-#[derive(PartialEq, Eq)]
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone, PartialEq, Eq)]
 #[allow(dead_code)] // raw native trade fields retained for standard reporting
 pub(crate) struct TradeSnapshot {
     pub order_ref: String,
