@@ -424,7 +424,7 @@ impl IntentStore {
         row: &OrderSnapshot,
         cache: &Cache,
     ) -> Result<VenueOrderId> {
-        ensure_order_facts(row, facts)?;
+        ensure_order_facts(row, facts, cache)?;
         let intent = self.identities.get(&facts.client_order_id).context("Missing CTP native identity")?.clone();
         ensure!(intent.trading_day == row.trading_day && intent.local == row.local,
             "CTP private order conflicts with the durable identity");
