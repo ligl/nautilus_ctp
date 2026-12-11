@@ -13,6 +13,7 @@ use nautilus_model::{
         OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
     identifiers::{AccountId, ClientId, ClientOrderId, TradeId, TraderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny}, orders::Order,
+    position::Position,
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
@@ -78,18 +79,20 @@ pub(super) fn prepare_submit(
         && context.is_quote_quantity == command.order_init.quote_quantity
         && order.tags() == command.order_init.tags.as_deref(),
         "CTP command differs from Core order");
-    // R1 isolated close: verify the actual logical Position. Physical
-    // availability, concurrent reservation and automatic split are R2 gates.
+    // R2 logical-side admission uses Core's actual position and order
+    // handoff index. Physical inventory and automatic allocation remain
+    // independent gates; this is not general native close authorization.
     if let Some(id) = intent.position_id {
         let position = cache.position(&id).context("Missing logical close position")?;
         ensure!(intent.offset == Offset::CloseToday
             && position.account_id == account && position.trader_id == trader
             && position.strategy_id == intent.strategy_id
             && position.instrument_id == intent.instrument_id
-            && position.quantity >= context.quantity
             && matches!((position.side, intent.side),
                 (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
             "CTP isolated close conflicts with logical position");
+        ensure!(logical_close_available(cache, &position, intent.client_order_id)?
+            >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
     }
     Ok(PreparedOrder {
         context,
@@ -100,6 +103,40 @@ pub(super) fn prepare_submit(
         },
         instrument: instrument.clone(),
     })
+}
+
+/// Logical position quantity is owned by Core. Deduct only other orders
+/// already handed to execution or with a live/inflight Core status. The
+/// engine marks its dispatch index after a successful synchronous handoff,
+/// closing the gap before the first Submitted event without another ledger.
+fn logical_close_available(cache: &Cache, position: &Position,
+    excluding: ClientOrderId) -> Result<Decimal> {
+    ensure!(position.is_open(), "CTP close requires an open logical position");
+    let mut available = position.quantity.as_decimal();
+    for order in cache.orders_for_position(&position.id) {
+        let id = order.client_order_id();
+        if id == excluding || order.is_closed()
+            || !(cache.is_order_dispatched(&id) || order.is_open() || order.is_inflight()) {
+            continue;
+        }
+        ensure!(order.instrument_id() == position.instrument_id
+            && order.trader_id() == position.trader_id
+            && order.strategy_id() == position.strategy_id
+            && order.account_id().is_none_or(|account| account == position.account_id)
+            && order.position_id().is_none_or(|id| id == position.id),
+            "CTP logical close order scope mismatch");
+        let reduces = matches!((position.side, order.order_side()),
+            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy));
+        if !reduces {
+            ensure!(!order.is_reduce_only(), "CTP linked reduce-only order has incompatible direction");
+            continue;
+        }
+        ensure!(order.is_reduce_only(), "CTP linked opposing order is not reduce-only");
+        available = available.checked_sub(order.leaves_qty().as_decimal())
+            .context("CTP logical close quantity overflow")?;
+    }
+    ensure!(available >= Decimal::ZERO, "CTP logical close commitments exceed position quantity");
+    Ok(available)
 }
 
 pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId,
@@ -469,5 +506,76 @@ impl Tracked {
         )))?;
         self.trades.insert(trade_id, trade);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nautilus_model::{
+        enums::{OmsType, OrderType, TimeInForce},
+        identifiers::{PositionId, StrategyId},
+        orders::{LimitOrder, OrderAny},
+        types::Price,
+    };
+
+    #[test]
+    fn logical_close_uses_core_handoff_and_live_orders_without_shadow_reservations() {
+        let instrument = crate::execution::intent::tests::contract();
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let account = AccountId::from("CTP-TEST");
+        let client = ClientId::from("CTP");
+        let position_id = PositionId::from("P-1");
+        let position = Position::new(&instrument, OrderFilled::new(
+            trader, strategy, instrument.id(), ClientOrderId::from("O-OPEN"),
+            VenueOrderId::from("V-OPEN"), account, TradeId::from("T-OPEN"),
+            OrderSide::Buy, OrderType::Limit, Quantity::from(2), Price::from("3100"),
+            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(),
+            0.into(), 0.into(), false, Some(position_id), None, None,
+        ));
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache.add_position_without_order(&position, OmsType::Hedging).unwrap();
+
+        let make_order = |name: &str, quantity: u64| {
+            OrderAny::Limit(LimitOrder::new(
+                trader, strategy, instrument.id(), ClientOrderId::from(name),
+                OrderSide::Sell, Quantity::from(quantity), Price::from("3100"),
+                TimeInForce::Day, None, false, true, false,
+                None, None, None, None, None, None, None, None, None, None, None,
+                UUID4::new(), 0.into(),
+            ))
+        };
+        let first = ClientOrderId::from("O-CLOSE-1");
+        let second = ClientOrderId::from("O-CLOSE-2");
+        cache.add_order(make_order(first.as_str(), 1), Some(position_id), Some(client), false).unwrap();
+        cache.add_order(make_order(second.as_str(), 2), Some(position_id), Some(client), false).unwrap();
+        // Merely initialized orders have not been handed to the adapter.
+        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::from(2));
+        cache.mark_orders_dispatched([first]);
+        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::ONE);
+        // Exclude the request being examined, but include prior handoffs.
+        assert_eq!(logical_close_available(&cache, &position, first).unwrap(), Decimal::from(2));
+        cache.clear_order_dispatch(&first);
+        let mut accepted = make_order(first.as_str(), 1);
+        accepted.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, instrument.id(), first, account, UUID4::new(), 0.into(), 0.into(),
+        ))).unwrap();
+        accepted.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, instrument.id(), first, VenueOrderId::from("V-CLOSE"),
+            account, UUID4::new(), 0.into(), 0.into(), false,
+        ))).unwrap();
+        cache.add_order(accepted.clone(), Some(position_id), Some(client), true).unwrap();
+        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::ONE);
+        accepted.apply(OrderEventAny::Canceled(OrderCanceled::new(
+            trader, strategy, instrument.id(), first, UUID4::new(), 0.into(), 0.into(), false,
+            Some(VenueOrderId::from("V-CLOSE")), Some(account), None,
+        ))).unwrap();
+        cache.add_order(accepted, Some(position_id), Some(client), true).unwrap();
+        assert_eq!(logical_close_available(&cache, &position, second).unwrap(), Decimal::from(2));
+        cache.mark_orders_dispatched([second]);
+        let third = ClientOrderId::from("O-CLOSE-3");
+        assert_eq!(logical_close_available(&cache, &position, third).unwrap(), Decimal::ZERO);
     }
 }
