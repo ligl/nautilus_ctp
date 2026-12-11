@@ -282,7 +282,12 @@ impl DispatchBaseline {
             let definition = reconciliation::contract(cache, id)?;
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
-            let owner = report.client_order_id.context("CTP execution recovery requires established Core order ownership")?;
+            let Some(owner) = report.client_order_id else {
+                ensure!(report.order_status == OrderStatus::Accepted && report.filled_qty.is_zero()
+                    && row.offset == Some(Offset::Open),
+                    "CTP uncovered external economic history");
+                continue;
+            };
             let order = cache.order(&owner).context("CTP recovery missing Core order")?;
             let context = OrderContext::from(&*order);
             reconciliation::check_report_terms(&context, report)?;
@@ -363,6 +368,7 @@ pub(super) struct Dispatch {
     rate_facts: Option<RateFacts>,
     baseline_day: Option<String>,
     inventory: PhysicalInventory,
+    inventory_valid: bool,
     data_sender: EventSender<DataEvent>,
     // Publication watermark only. No duplicate economic snapshot.
     published_day: Option<String>,
@@ -405,7 +411,7 @@ struct Tracked {
 impl Dispatch {
     pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>,
         data_sender: EventSender<DataEvent>) -> Self {
-        Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), data_sender, published_day: None, published_valid: false,
+        Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), inventory_valid: false, data_sender, published_day: None, published_valid: false,
             orders: HashMap::new(), terminal: HashMap::new(), by_local: HashMap::new(), by_request: HashMap::new(),
             by_venue: HashMap::new(), by_wire: HashMap::new(), trade_owner: HashMap::new(),
             unknown_fee: false, held: HashMap::new() }
@@ -422,6 +428,7 @@ impl Dispatch {
         session.seed_order_refs(&baseline.coverage)?;
         baseline.coverage.ensure_current()?;
         self.inventory = baseline.inventory;
+        self.inventory_valid = true;
         self.orders = baseline.orders;
         self.terminal = baseline.terminal;
         self.by_local = baseline.by_local;
@@ -435,6 +442,12 @@ impl Dispatch {
 
     pub(super) fn invalidate_availability(&mut self) -> Result<()> {
         self.baseline_day = None;
+        self.inventory_valid = false;
+        self.publish_availability()
+    }
+
+    fn suspend_inventory(&mut self) -> Result<()> {
+        self.inventory_valid = false;
         self.publish_availability()
     }
 
@@ -442,7 +455,7 @@ impl Dispatch {
         let Some(day) = self.baseline_day.clone().or_else(|| self.published_day.clone()) else {
             return Ok(());
         };
-        let valid = self.baseline_day.is_some() && self.held.is_empty();
+        let valid = self.baseline_day.is_some() && self.inventory_valid && self.held.is_empty();
         let mut changed = self.inventory.take_changes();
         if valid != self.published_valid || self.published_day.as_deref() != Some(day.as_str()) {
             // Every published contract must be invalidated (or revalidated)
@@ -476,7 +489,7 @@ impl Dispatch {
     fn native_close_bucket(&self, instrument: InstrumentId, day: &str,
         side: CtpOrderSide, offset: Offset) -> Result<CloseBucket> {
         ensure!(self.baseline_day.as_deref() == Some(day)
-            && self.held.is_empty(), "CTP physical inventory is not covered");
+            && self.inventory_valid && self.held.is_empty(), "CTP physical inventory is not covered");
         self.inventory.bucket(instrument, closing_side(side), offset)
     }
 
@@ -492,7 +505,7 @@ impl Dispatch {
         // never emit a Denied event against the already-dispatched order.
         ensure!(!self.orders.contains_key(&i.client_order_id) && !self.terminal.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
-            || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
+            || !self.inventory_valid || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
             || self.terminal.len() >= MAX_TERMINAL_RECEIPTS || self.by_request.len() >= MAX_COMMAND_ATTEMPTS {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
@@ -602,7 +615,14 @@ impl Dispatch {
     pub(super) fn observe_query_rows<'a>(&mut self, rows: impl IntoIterator<Item = &'a OrderSnapshot>, observed: UnixNanos) -> Result<()> {
         let result = (|| -> Result<()> {
             for row in rows {
-                let id = *self.by_local.get(&row.local).context("CTP scoped query contains unassociated native order")?;
+                let Some(&id) = self.by_local.get(&row.local) else {
+                    // Native instrument query scope is wider than our
+                    // command ownership. Do not guess an association.
+                    if row.traded != 0 || row.offset != Some(Offset::Open) {
+                        self.inventory_valid = false;
+                    }
+                    continue;
+                };
                 if let Some(receipt) = self.terminal.get(&id) {
                     receipt.verify_order(row, observed)?;
                     continue;
@@ -624,7 +644,7 @@ impl Dispatch {
                     && !order.rejected && row.traded as i64 >= order.filled,
                     "CTP scoped query conflicts with retained execution facts");
                 if report.order_status == OrderStatus::Canceled {
-                    order.observe_cancel(&mut self.inventory, row.traded, report.ts_last)?;
+                    order.observe_cancel(&mut self.inventory, &mut self.inventory_valid, row.traded, report.ts_last)?;
                 } else {
                     ensure!(order.canceled.is_none(), "CTP query regresses terminal native order");
                 }
@@ -658,6 +678,64 @@ impl Dispatch {
             self.terminal.insert(id, TerminalReceipt::from(order));
         }
         Ok(())
+    }
+
+    /// One routing decision for every callback. In particular, the
+    /// absence of a tracked association is not evidence of external
+    /// ownership when a pending submit or conflicting selector exists.
+    fn owns_event(&self, event: &TraderPrivateEvent) -> Result<bool> {
+        match event {
+            TraderPrivateEvent::Command(..) => Ok(true),
+            TraderPrivateEvent::Order(_, observation) => {
+                let row = observation.order();
+                if self.by_local.contains_key(&row.local) { return Ok(true); }
+                ensure!(!row.system_id.is_empty(), "CTP unbound private order lacks venue identity");
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                if let Some(id) = self.by_wire.get(&(exchange, row.instrument.clone())) {
+                    let venue = order_id(*id, &row.trading_day, &row.system_id)?;
+                    ensure!(!self.by_venue.contains_key(&venue),
+                        "CTP private order local selector conflicts with known venue");
+                    ensure!(row.local.is_complete() || !self.orders.values().any(|order|
+                        order.instrument.id() == *id && order.venue.is_none()),
+                        "CTP incomplete local selector overlaps an unresolved submit");
+                }
+                Ok(false)
+            }
+            TraderPrivateEvent::Trade(_, observation) => {
+                let row = observation.trade();
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                let Some(id) = self.by_wire.get(&(exchange, row.instrument.clone())) else { return Ok(false); };
+                let venue = order_id(*id, &row.trading_day, &row.system_id)?;
+                if self.by_venue.contains_key(&venue) { return Ok(true); }
+                Ok(self.orders.values().any(|order| order.instrument.id() == *id
+                    && order.venue.is_none() && !order.rejected && order.local.order_ref == row.order_ref))
+            }
+        }
+    }
+
+    pub(super) fn observe_routed(&mut self, routes: &super::routing::ReportRoutes,
+        epoch: u64, day: &str, event: TraderPrivateEvent) -> Result<()> {
+        let result = (|| -> Result<()> {
+            ensure!(self.ready(), "CTP private event before isolated startup");
+            if self.owns_event(&event)? {
+                return self.observe(event);
+            }
+            // This fact is not a local command lifecycle transition. Use
+            // the same report route as the public client. Only the offline
+            // profile supplies an independent original fee oracle.
+            let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,
+                |venue, trade| self.profile.fees.get(&(venue, trade)).copied());
+            // The existing physical projection has no evidence for external
+            // commitments. Keep routing owned executions but deny new sends
+            // until E3 establishes a fresh physical projection.
+            let invalidated = self.suspend_inventory();
+            delivery?;
+            invalidated
+        })();
+        if result.is_err() {
+            let _ = self.invalidate_availability();
+        }
+        result
     }
 
     pub(super) fn observe(&mut self, event: TraderPrivateEvent) -> Result<()> {
@@ -701,7 +779,7 @@ impl Dispatch {
                     {
                         if let ReplyEvidence::ReportedError(code) = attempt.verify(&reply)? {
                             ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
-                            order.reject(&self.emitter, &mut self.inventory, at, &format!("CTP insert error {code}"))?;
+                            order.reject(&self.emitter, &mut self.inventory, &mut self.inventory_valid, at, &format!("CTP insert error {code}"))?;
                         }
                         return Ok(());
                     }
@@ -763,7 +841,7 @@ impl Dispatch {
                 let Some(venue) = venue else {
                     if row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8 && row.traded == 0 {
                         ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
-                        order.reject(&self.emitter, &mut self.inventory, at, "CTP native order rejected")?;
+                        order.reject(&self.emitter, &mut self.inventory, &mut self.inventory_valid, at, "CTP native order rejected")?;
                     }
                     return Ok(());
                 };
@@ -781,11 +859,11 @@ impl Dispatch {
                     self.by_venue.insert(venue, id);
                 }
                 if report.order_status == OrderStatus::Canceled {
-                    order.observe_cancel(&mut self.inventory, row.traded, report.ts_last)?;
+                    order.observe_cancel(&mut self.inventory, &mut self.inventory_valid, row.traded, report.ts_last)?;
                 }
                 if let Some(held) = self.held.remove(&venue) {
                     for (received, trade) in held {
-                        order.fill(&self.emitter, &mut self.inventory, &mut self.trade_owner,
+                        order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
                             &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), received, trade)?;
                     }
                 }
@@ -801,7 +879,7 @@ impl Dispatch {
                 let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
                 if let Some(id) = self.by_venue.get(&venue) {
                     let order = self.orders.get_mut(id).context("CTP native venue index conflict")?;
-                    order.fill(&self.emitter, &mut self.inventory, &mut self.trade_owner,
+                    order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
                         &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), at, observation)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
@@ -925,6 +1003,16 @@ impl TerminalReceipt {
     }
 }
 
+// Native fact validity and availability-projection validity are distinct.
+// A projection failure restricts future admission but cannot erase a fill
+// or turn a confirmed terminal order into an unresolved command.
+fn apply_physical_delta(valid: &mut bool, delta: impl FnOnce() -> Result<()>) {
+    if *valid && let Err(error) = delta() {
+        *valid = false;
+        log::warn!("CTP physical availability invalidated by native delta: {error:#}");
+    }
+}
+
 impl Tracked {
     fn is_terminal(&self) -> bool {
         self.rejected || self.cancel_emitted || self.filled == i64::from(self.native_quantity)
@@ -936,7 +1024,7 @@ impl Tracked {
         }
     }
 
-    fn observe_cancel(&mut self, inventory: &mut PhysicalInventory, traded: i32, at: UnixNanos) -> Result<()> {
+    fn observe_cancel(&mut self, inventory: &mut PhysicalInventory, inventory_valid: &mut bool, traded: i32, at: UnixNanos) -> Result<()> {
         let fact = (traded, at);
         ensure!(!self.rejected && i64::from(traded) >= self.filled && traded <= self.native_quantity,
             "CTP terminal quantity conflicts with native fills");
@@ -944,19 +1032,19 @@ impl Tracked {
             ensure!(prior == fact, "Conflicting CTP cancel facts");
         } else {
             // Release Q-C only. C-F remains reserved until genuine fills arrive.
-            inventory.release(self.instrument.id(), self.native_side(), self.offset,
-                i64::from(self.native_quantity - traded))?;
+            apply_physical_delta(inventory_valid, || inventory.release(self.instrument.id(), self.native_side(), self.offset,
+                i64::from(self.native_quantity - traded)));
             self.canceled = Some(fact);
         }
         Ok(())
     }
 
     fn reject(&mut self, emitter: &ExecutionEventEmitter, inventory: &mut PhysicalInventory,
-        at: UnixNanos, reason: &str) -> Result<()> {
+        inventory_valid: &mut bool, at: UnixNanos, reason: &str) -> Result<()> {
         if !self.rejected {
             ensure!(self.filled == 0 && self.canceled.is_none(), "CTP rejection conflicts with native fills");
-            inventory.release(self.instrument.id(), self.native_side(), self.offset,
-                i64::from(self.native_quantity))?;
+            apply_physical_delta(inventory_valid, || inventory.release(self.instrument.id(), self.native_side(), self.offset,
+                i64::from(self.native_quantity)));
             self.rejected = true;
             let CommandFailure::VenueRejected(reason) = CommandFailure::venue_rejected(reason) else { unreachable!() };
             let i = self.context.identity;
@@ -989,7 +1077,7 @@ impl Tracked {
     }
 
     fn fill(&mut self, emitter: &ExecutionEventEmitter, inventory: &mut PhysicalInventory,
-        trade_owner: &mut HashMap<TradeId, ClientOrderId>, unknown_fee: &mut bool, profile: &DispatchProfile,
+        inventory_valid: &mut bool, trade_owner: &mut HashMap<TradeId, ClientOrderId>, unknown_fee: &mut bool, profile: &DispatchProfile,
         rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
         let row = trade.trade();
         let i = self.context.identity;
@@ -1016,9 +1104,7 @@ impl Tracked {
         // Native inventory advances on the authoritative fact, before
         // commission resolution or Core delivery. A delivery failure stops
         // admission; it must not erase the already-observed execution.
-        inventory.fill(instrument, self.native_side(), self.offset, i64::from(row.quantity))?;
-        self.filled = total;
-        trade_owner.insert(trade_id, i.client_order_id);
+        apply_physical_delta(inventory_valid, || inventory.fill(instrument, self.native_side(), self.offset, i64::from(row.quantity)));
         // Fee failure is not trade failure. The fixture's independent oracle
         // and its explicitly stable rate observations exercise separate paths.
         let (fee, source, rate_received) = if let Some(fee) = profile.fees.get(&(venue, trade_id))
@@ -1059,6 +1145,8 @@ impl Tracked {
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, now(), false,
             None, fee, Some(info),
         )))?;
+        self.filled = total;
+        trade_owner.insert(trade_id, i.client_order_id);
         self.trades.insert(trade_id, trade);
         Ok(())
     }

@@ -284,6 +284,8 @@ impl CtpExecutionClient {
         let orders = self.collect_mass_report_batch(ReportQuery::Orders(None)).await?;
         let trades = self.collect_mass_report_batch(ReportQuery::Trades).await?;
         let positions = self.collect_mass_report_batch(ReportQuery::Positions).await?;
+        let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
+        let native_trades = native_trades.clone();
         ensure!(self.generation.load(Ordering::Acquire) == generation
             && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
@@ -292,7 +294,7 @@ impl CtpExecutionClient {
         )?;
         ensure!(self.generation.load(Ordering::Acquire) == generation
             && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
-        self.report_routes.activate(generation, &cache, &report)?;
+        self.report_routes.activate(generation, &cache, &report, &native_trades, true)?;
         Ok(report)
     }
 
@@ -357,7 +359,7 @@ impl ExecutionClient for CtpExecutionClient {
     fn register_external_order(&self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId,
         instrument_id: InstrumentId, strategy_id: StrategyId, _ts_init: UnixNanos) {
         let generation = self.generation.load(Ordering::Acquire);
-        if self.dispatch_profile.is_some() || !self.report_routes.is_active(generation) { return; }
+        if !self.report_routes.is_active(generation) { return; }
         let result = (|| -> Result<()> {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let order = cache.order(&client_order_id).context("Missing Core external order")?;
@@ -636,6 +638,9 @@ impl ExecutionClient for CtpExecutionClient {
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
             )?;
             let baseline = if self.dispatch_profile.is_some() {
+                // The same standard report route handles external updates.
+                // Tracked local attribution remains in the isolated owner.
+                self.report_routes.activate(generation, &cache, &report, &[], false)?;
                 Some(dispatch::DispatchBaseline::prepare(coverage, &cache, &report, &rows,
                     self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?)
             } else {

@@ -225,7 +225,8 @@ impl TraderWorker {
             && health.is_transport_valid(), "CTP account refresh requires a current session");
         let revision = health.activity_revision();
         let snapshot = if let Some(dispatch) = &mut self.dispatch {
-            let mut consume = |event| dispatch.observe(event);
+            let day = session.login_trading_day()?.to_owned();
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else if self.report_routes.is_active(epoch) {
             let day = session.login_trading_day()?.to_owned();
@@ -247,7 +248,8 @@ impl TraderWorker {
     async fn collect_order_rows(&mut self, session: &mut TraderSession,
         instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
         if let Some(dispatch) = &mut self.dispatch {
-            let mut consume = |event| dispatch.observe(event);
+            let epoch = self.generation.load(Ordering::Acquire);
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, day, event);
             let rows = session.query_instrument_orders(instrument, raw_symbol, day,
                 self.config.connect_timeout, Some(&mut consume)).await?;
             dispatch.observe_query_rows(&rows, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
@@ -295,11 +297,14 @@ impl TraderWorker {
                 result = session.wait_for_private_activity() => {
                     result?;
                     if let Some(dispatch) = &mut self.dispatch {
-                        for event in session.take_private_events()? { dispatch.observe(event)?; }
+                        let day = session.login_trading_day()?.to_owned();
+                        for event in session.take_private_events()? {
+                            dispatch.observe_routed(&self.report_routes, epoch, &day, event)?;
+                        }
                     }
                     // The public route drains at the top of the loop.
                 },
-                () = self.report_routes.wait_change(), if self.dispatch.is_none() => {},
+                () = self.report_routes.wait_change() => {},
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
@@ -311,7 +316,8 @@ impl TraderWorker {
                                 && session.health().is_transport_valid()
                             {
                                 if let Some(dispatch) = &mut self.dispatch {
-                                    let mut consume = |event| dispatch.observe(event);
+                                    let day = session.login_trading_day()?.to_owned();
+                                    let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
                                     session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
                                 } else if self.report_routes.is_active(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
@@ -469,7 +475,8 @@ impl TraderWorker {
                         if !initial {
                             let coverage = if let Some(dispatch) = &mut self.dispatch {
                                 ensure!(dispatch.ready(), "CTP runtime coverage requires a valid native baseline");
-                                let mut consume = |event| dispatch.observe(event);
+                                let day = session.login_trading_day()?.to_owned();
+                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
                                 session.collect_execution_coverage(self.config.connect_timeout, false, Some(&mut consume)).await?
                             } else {
                                 session.collect_execution_coverage(self.config.connect_timeout, false, None).await?

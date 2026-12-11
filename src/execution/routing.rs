@@ -10,17 +10,25 @@ use nautilus_common::{cache::Cache, messages::ExecutionReport};
 use nautilus_core::UnixNanos;
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_model::{
-    enums::OrderStatus,
-    identifiers::{AccountId, InstrumentId, VenueOrderId},
+    enums::{LiquiditySide, OrderSide, OrderStatus},
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
-    reports::{ExecutionMassStatus, OrderStatusReport},
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
+    types::{Currency, Money, Quantity},
 };
 use tokio::sync::Notify;
 
 use crate::{common::enums::{CtpExchange, ctp_venue, split_future_id},
-    ctp_api::{InvestorRow, OrderSnapshot, TraderPrivateEvent}};
+    ctp_api::{InvestorRow, Offset, OrderSnapshot, TradeSnapshot, TraderPrivateEvent}};
 use super::reconciliation;
+
+const MAX_REPORT_TRADE_WITNESSES: usize = 16_384;
+
+struct TradeWitness {
+    native: TradeSnapshot,
+    report: FillReport,
+}
 
 #[derive(Default)]
 pub(super) struct ReportRoutes {
@@ -32,6 +40,7 @@ struct ActiveRoutes {
     generation: u64,
     definitions: HashMap<(CtpExchange, String), InstrumentAny>,
     owners: HashMap<VenueOrderId, OrderContext>,
+    trades: HashMap<TradeId, TradeWitness>,
     fault: Option<String>,
 }
 
@@ -39,14 +48,16 @@ impl ReportRoutes {
     /// Called when a valid startup report has been composed, not after Core
     /// reconciliation. The worker may enqueue reports; Core applies them
     /// using its normal startup/runner ordering. No command gate opens here.
-    pub(super) fn activate(&self, generation: u64, cache: &Cache, mass: &ExecutionMassStatus) -> Result<()> {
-        let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(), fault: None };
+    pub(super) fn activate(&self, generation: u64, cache: &Cache, mass: &ExecutionMassStatus,
+        native_trades: &[InvestorRow<TradeSnapshot>], restore_known: bool) -> Result<()> {
+        let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(),
+            trades: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(reconciliation::contract(cache, definition.id())?.clone())?;
             }
         }
-        for report in mass.order_reports().values() {
+        for report in mass.order_reports().values().filter(|_| restore_known) {
             if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled) { continue; }
             if let Some(id) = report.client_order_id {
                 let order = cache.order(&id).context("Missing confirmed Core order for private report route")?;
@@ -54,6 +65,22 @@ impl ReportRoutes {
                 reconciliation::check_report_terms(&context, report)?;
                 routes.register(report.venue_order_id, context)?;
             }
+        }
+        let fills: HashMap<_, _> = mass.fill_reports().into_values().flatten().map(|report| (report.trade_id, report)).collect();
+        // Only public report-owned history is seeded here. Isolated local
+        // history already has exact native replay witnesses in Dispatch.
+        for native in native_trades {
+            let row = native.trade();
+            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+            let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+                .context("Missing definition for covered private trade")?;
+            let trade = TradeId::new_checked(format!("{}:{}:{}", definition.id(), row.trading_day, row.trade_id))?;
+            let report = fills.get(&trade).context("Missing covered private fill report")?;
+            ensure!(report.venue_order_id == reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?,
+                "CTP covered trade identity conflict");
+            ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES
+                && routes.trades.insert(trade, TradeWitness { native: row.clone(), report: report.clone() }).is_none(),
+                "CTP covered private trade witness capacity or identity conflict");
         }
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         ensure!(active.is_none(), "CTP private report route already activated");
@@ -122,10 +149,9 @@ impl ReportRoutes {
         let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         ensure!(observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
             "CTP private order has no proven venue identity");
-        // A status-only economic update cannot supply the original fee or
-        // missing execution facts. The public path is intentionally limited
-        // to non-economic order updates until the fill route is proven.
-        ensure!(row.traded == 0, "CTP private order has executions requiring authoritative fill routing");
+        // The standard status report is a real native fact, even when its
+        // cumulative quantity differs from Core. requires_authoritative_fills
+        // makes Core defer fill-dependent transitions; it cannot create fees.
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
             .context("CTP private order outside active report route")?;
@@ -145,14 +171,24 @@ impl ReportRoutes {
 
     pub(super) fn deliver(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent) -> Result<()> {
+        self.deliver_with_fee(generation, day, emitter, event, |_, _| None)
+    }
+
+    pub(super) fn deliver_with_fee(&self, generation: u64, day: &str,
+        emitter: &ExecutionEventEmitter, event: TraderPrivateEvent,
+        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
         let (at, observation) = match event {
             TraderPrivateEvent::Order(at, observation) => (at, observation),
-            TraderPrivateEvent::Trade(..) => anyhow::bail!("CTP private trade requires authoritative fee/ownership routing; reconciliation required"),
-            TraderPrivateEvent::Command(..) => anyhow::bail!("Unexpected CTP private command reply on public read-only route"),
+            TraderPrivateEvent::Trade(at, observation) => {
+                return self.deliver_trade(generation, day, emitter, at, observation.trade(), original_fee);
+            }
+            TraderPrivateEvent::Command(..) => anyhow::bail!("Unexpected CTP private command reply on report route"),
         };
         let report = self.project_order(generation, day, emitter.account_id(), at, &observation)?;
         let venue = report.venue_order_id;
-        let terminal = report.order_status == OrderStatus::Canceled;
+        // With missing authoritative fills a terminal-looking status may
+        // not yet be terminal in Core. Keep its attribution in that case.
+        let terminal = report.order_status == OrderStatus::Canceled && report.filled_qty.is_zero();
         emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
         // After the terminal observation there is no command obligation on
         // this read-only path. Core's venue index still owns later reports.
@@ -163,6 +199,59 @@ impl ReportRoutes {
                 routes.owners.remove(&venue);
             }
         }
+        Ok(())
+    }
+
+    fn deliver_trade(&self, generation: u64, day: &str, emitter: &ExecutionEventEmitter,
+        at: UnixNanos, row: &TradeSnapshot,
+        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
+        ensure!(row.trading_day == day, "CTP private trade outside current login day");
+        let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+        let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_mut().filter(|routes| routes.generation == generation)
+            .context("CTP private trade outside active report route")?;
+        ensure!(routes.fault.is_none(), "CTP private trade route has conflicting attribution");
+        let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+            .context("Missing definition for CTP private trade")?;
+        let instrument = definition.id();
+        let venue = reconciliation::order_id(instrument, day, &row.system_id)?;
+        ensure!(!row.trade_id.is_empty() && row.trade_id.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
+            "Invalid CTP private TradeID");
+        let trade = TradeId::new_checked(format!("{instrument}:{day}:{}", row.trade_id))?;
+        if let Some(witness) = routes.trades.get(&trade) {
+            ensure!(witness.native == *row && witness.report.venue_order_id == venue,
+                "CTP conflicting replayed private trade");
+            // Already covered Core history or successfully enqueued report.
+            // Suppress; no second economic event or fee calculation.
+            return Ok(());
+        }
+        ensure!(exchange == CtpExchange::Shfe && row.speculative && row.quantity > 0
+            && row.offset == Some(Offset::Open),
+            "CTP new external close or unsupported trade needs proven economic representation");
+        ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,
+            "CTP report trade witness capacity exhausted");
+        let side = reconciliation::nautilus_side(row.side.context("Missing CTP trade side")?);
+        let price = reconciliation::checked_price(row.price, definition)?;
+        let ts_event = reconciliation::event_time(&row.date, &row.time)?;
+        ensure!(ts_event <= at, "CTP private trade timestamp later than observation");
+        let owner = routes.owners.get(&venue);
+        if let Some(context) = owner {
+            ensure!(context.identity.instrument_id == instrument && context.identity.order_side == side
+                && !context.is_reduce_only && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
+                && context.price.is_none_or(|limit| match side {
+                    OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
+                }), "CTP private trade conflicts with registered order terms");
+        }
+        let fee = original_fee(venue, trade).filter(|fee|
+            fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO)
+            .context("CTP new historical/external fill has no proven original commission")?;
+        let report = FillReport::new(emitter.account_id(), instrument, venue, trade, side,
+            Quantity::from(row.quantity as u64), price, fee, LiquiditySide::NoLiquiditySide,
+            owner.map(|context| context.identity.client_order_id), None, ts_event, at, None);
+        // Record the dedup witness only after the report has reached the
+        // standard execution channel. This is not an apply acknowledgement.
+        emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report.clone())))?;
+        routes.trades.insert(trade, TradeWitness { native: row.clone(), report });
         Ok(())
     }
 }
@@ -195,12 +284,12 @@ mod tests {
     use nautilus_common::{cache::{Cache, CacheView},
         clock::VirtualClock, messages::ExecutionEvent, msgbus::get_message_bus};
     use nautilus_execution::engine::ExecutionEngine;
-    use nautilus_model::{identifiers::{ClientId, TraderId}, types::Quantity};
+    use nautilus_model::identifiers::{ClientId, TraderId};
     use rust_decimal::Decimal;
     use super::*;
     use crate::{
         config::{CtpCredentials, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig},
-        ctp_api::{CtpOrderSide, LocalOrderIdentity, Offset, OrderState, TradeSnapshot},
+        ctp_api::{CtpOrderSide, LocalOrderIdentity, OrderState},
         execution::{CtpExecutionClient, intent::tests::contract},
     };
 
@@ -232,7 +321,7 @@ mod tests {
         let routes = Arc::clone(&adapter.report_routes);
         let at = reconciliation::event_time("20261201", "09:02:00")?;
         let mass = ExecutionMassStatus::new(client, account, ctp_venue(), at, None);
-        routes.activate(1, &cache.borrow(), &mass)?;
+        routes.activate(1, &cache.borrow(), &mass, &[], true)?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         let mut emitter = adapter.emitter.clone();
         emitter.set_sender(tx);
@@ -297,7 +386,7 @@ mod tests {
 
         assert!(routes.deliver(2, "20261201", &emitter, event(&native)).is_err());
         assert!(routes.deliver(1, "20261202", &emitter, event(&native)).is_err());
-        native.traded = 1;
+        native.traded = 1; // Canceled with full quantity is not a valid native status.
         assert!(routes.deliver(1, "20261201", &emitter, event(&native)).is_err());
         let trade = TradeSnapshot {
             order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),

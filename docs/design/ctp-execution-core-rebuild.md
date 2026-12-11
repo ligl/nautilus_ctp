@@ -98,3 +98,9 @@ E2-B 补充：无 Result 的 external registration hook 发生真实身份冲突
 ## E2-C：Tracked 与终结回执分离
 
 隔离 dispatch 将活跃 Tracked 与 TerminalReceipt 分开。终结后不再保留 instrument clone，不再允许 receipt 修改库存或生成 typed events；真实终结/已发布累计成交覆盖后退役活跃关联。当前日启动历史的已终结订单不再要求从 Core 重建 submit intent，仅活跃本地订单需验证原始命令语义；保留原生 identity/terms/trade witnesses 和命令 echo，重复/已覆盖回报走 Suppressed，矛盾或新经济事实明确要求标准 reconciliation。终结容量与活跃容量独立，尚无已验证 replay horizon，故不采用 TTL 误删。隔离路径的四流物理基线仍存在，不能声明已消除。未运行测试。
+
+## E2-D：统一私有回报分流及库存有效性隔离
+
+锁定上游 adapter guide 的 Tracked/External/Recovered/Suppressed 契约。所有 isolated SDK query/idle 回报使用 observe_routed：真实本地或 venue 绑定、已终结 receipt、待确认 submit 的可能关联进入本地 owner（仅 exact venue binding 才交付成交）；未知且无冲突的 venue 事实走同一个 ReportRoutes。启动仅零成交外部开仓工作单可跳过本地 intent/Tracked 重建，由 Core 注册。独立 scoped query 不再因为同合约的无关外部订单而失败。ReportRoutes 接收真实累计状态，requires_authoritative_fills 由 Core 决定待成交转移；已覆盖成交按 native snapshot + 标准 FillReport 证据去重；新外部开仓成交只有独立已证原始费用时可生成 FillReport（当前唯一 oracle 是隔离 fixture，公开路径不估算费）。外部 close / 无原始费 / 冲突 terminal 经济增量保守失败，等待真实语义证据；不使用 typed fill 绕过标准外部报告。已激活 routes 注册冲突 fail closed。
+
+物理有效性与 route readiness 分开：未覆盖外部活动或 bucket delta 失败使 inventory_valid=false，发布未知可用量，拒绝新提交，不阻断已经拥有身份的真实 fill/cancel/reject 回报，也不阻断已关联撤单。dedup/cumulative witness 仅在事件 enqueue 成功后提交；发送失败仍结束当前代，不宣称 Core 已应用。E3 负责重新建立 physical evidence 及独立刷新；旧 isolated startup 四流门禁仍是临时验收边界。终结 receipt/已覆盖 replay witness 均有独立容量上限，未证安全退役周期不进行 TTL 删除。未运行 Cargo/SDK 测试。
