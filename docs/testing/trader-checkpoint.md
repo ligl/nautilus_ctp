@@ -280,3 +280,7 @@ Extend the existing covered-history regression to register the actual CTP execut
 ### R2 — nonempty physical baseline projection regression
 
 Exercise construction of the existing four-bucket PhysicalInventory from validated CloseInventory observations, preserving effective reservations exactly once and rejecting duplicate directions, invalid quantities and over-admission. Verify real close fill and proven release update only the correct bucket after a nonempty baseline. The constructor is test-only until recovered native order attribution and callback continuity are proven; a query snapshot alone must not enable dispatch or replace a running projection. No live baseline installation or production authorization is claimed. Cargo validation pending.
+
+### R2/R3 — separate native local identity from submit attempt
+
+Tracked now owns the native LocalOrderIdentity independently of the optional current-process insert CommandAttempt. Trade attribution uses the native identity; command replies still require the exact registered attempt. Existing submit initializes both. No fabricated historical request IDs or new persistence. This is preparatory refactoring only: no recovered order constructor, baseline activation, or production permission yet. Local dual-SDK Cargo and native fixture verification pending.

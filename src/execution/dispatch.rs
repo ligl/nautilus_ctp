@@ -252,7 +252,9 @@ struct Tracked {
     offset: Offset,
     native_quantity: i32,
     instrument: InstrumentAny,
-    insert: CommandAttempt,
+    // Native identity survives the request that originally created it.
+    local: LocalOrderIdentity,
+    insert: Option<CommandAttempt>,
     cancel: Option<(UUID4, CommandAttempt)>,
     venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
     trades: HashMap<TradeId, Arc<InvestorRow<TradeSnapshot>>>,
@@ -387,7 +389,8 @@ impl Dispatch {
             self.by_local.insert(insert.local().clone(), i.client_order_id);
             self.by_wire.insert(wire, i.instrument_id);
             self.orders.insert(i.client_order_id, Tracked {
-                context, offset, native_quantity, instrument, insert, cancel: None, venue: None,
+                context, offset, native_quantity, instrument, local: insert.local().clone(),
+                insert: Some(insert), cancel: None, venue: None,
                 trades: HashMap::new(), filled: 0, canceled: None, cancel_emitted: false, rejected: false,
                 cancel_rejected: false,
             });
@@ -505,8 +508,10 @@ impl Dispatch {
                 let id = self.by_request.get(&request).context("CTP command reply has no registered request")?;
                 let order = self.orders.get_mut(id).context("CTP native request index conflict")?;
                 {
-                    if order.insert.id() == request {
-                        if let ReplyEvidence::ReportedError(code) = order.insert.verify(&reply)? {
+                    if let Some(attempt) = &order.insert
+                        && attempt.id() == request
+                    {
+                        if let ReplyEvidence::ReportedError(code) = attempt.verify(&reply)? {
                             ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
                             order.reject(&self.emitter, &mut self.inventory, at, &format!("CTP insert error {code}"))?;
                         }
@@ -679,7 +684,7 @@ impl Tracked {
             row, observation.order(), &self.instrument, received)?;
         ensure!(instrument == i.instrument_id && row.offset == Some(self.offset)
             && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
-            && row.order_ref == self.insert.local().order_ref
+            && row.order_ref == self.local.order_ref
             && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
             "CTP trade facts conflict with associated Core order");
         ensure!(trade_owner.get(&trade_id).is_none_or(|id| *id == i.client_order_id),
