@@ -32,6 +32,7 @@ struct ActiveRoutes {
     generation: u64,
     definitions: HashMap<(CtpExchange, String), InstrumentAny>,
     owners: HashMap<VenueOrderId, OrderContext>,
+    fault: Option<String>,
 }
 
 impl ReportRoutes {
@@ -39,7 +40,7 @@ impl ReportRoutes {
     /// reconciliation. The worker may enqueue reports; Core applies them
     /// using its normal startup/runner ordering. No command gate opens here.
     pub(super) fn activate(&self, generation: u64, cache: &Cache, mass: &ExecutionMassStatus) -> Result<()> {
-        let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new() };
+        let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(reconciliation::contract(cache, definition.id())?.clone())?;
@@ -66,8 +67,31 @@ impl ReportRoutes {
         self.active.lock().is_ok_and(|active| active.as_ref().is_some_and(|routes| routes.generation == generation))
     }
 
-    pub(super) async fn wait_activation(&self) {
+    pub(super) async fn wait_change(&self) {
         self.activation.notified().await;
+    }
+
+    /// register_external_order has no Result return. An attribution conflict
+    /// must still fail the live route instead of falling back to venue-only
+    /// reports against a potentially conflicting Core identity.
+    pub(super) fn record_fault(&self, generation: u64, reason: String) {
+        if let Ok(mut active) = self.active.lock()
+            && let Some(routes) = active.as_mut().filter(|routes| routes.generation == generation)
+            && routes.fault.is_none()
+        {
+            routes.fault = Some(reason);
+        }
+        self.activation.notify_one();
+    }
+
+    pub(super) fn ensure_healthy(&self, generation: u64) -> Result<()> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        if let Some(routes) = active.as_ref().filter(|routes| routes.generation == generation)
+            && let Some(reason) = &routes.fault
+        {
+            anyhow::bail!("CTP private report route invalidated: {reason}");
+        }
+        Ok(())
     }
 
     /// An explicit definition handoff from Core. If a definition is not
@@ -105,6 +129,7 @@ impl ReportRoutes {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
             .context("CTP private order outside active report route")?;
+        ensure!(routes.fault.is_none(), "CTP private report route has conflicting Core attribution");
         let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
             .context("Missing definition for CTP private order")?;
         let mut report = reconciliation::order_report(row, account, at, definition)?;
@@ -160,6 +185,132 @@ impl ActiveRoutes {
                 || prior.identity.client_order_id != context.identity.client_order_id),
             "Conflicting CTP Core external order attribution");
         self.owners.insert(venue, context);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
+    use nautilus_common::{cache::{Cache, CacheView},
+        clock::VirtualClock, messages::ExecutionEvent, msgbus::get_message_bus};
+    use nautilus_execution::engine::ExecutionEngine;
+    use nautilus_model::{identifiers::{ClientId, TraderId}, types::Quantity};
+    use rust_decimal::Decimal;
+    use super::*;
+    use crate::{
+        config::{CtpCredentials, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig},
+        ctp_api::{CtpOrderSide, LocalOrderIdentity, Offset, OrderState, TradeSnapshot},
+        execution::{CtpExecutionClient, intent::tests::contract},
+    };
+
+    #[test]
+    fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<()> {
+        let instrument = contract();
+        let id = instrument.id();
+        let account = AccountId::from("CTP-TEST");
+        let client = ClientId::from("CTP");
+        // Runtime external creation takes the trader identity from the bus.
+        let trader: TraderId = get_message_bus().borrow().trader_id;
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument)?;
+        let cache = Rc::new(RefCell::new(cache));
+        let adapter = CtpExecutionClient::new(trader, client, CacheView::new(cache.clone()),
+            CtpExecutionClientConfig {
+                trader: CtpTraderConfig {
+                    front: CtpFrontConfig { library: "unused".into(),
+                        addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                    credentials: CtpCredentials { broker_id: "test".into(),
+                        user_id: "test".into(), password: "test".into() },
+                    authentication: None,
+                },
+                exchanges: vec![CtpExchange::Shfe], account_id: account,
+                investor_id: "investor".into(), native_account_id: "funds".into(),
+                connect_timeout: Duration::from_secs(1), rate_instruments: vec![],
+            })?;
+        adapter.generation.store(1, Ordering::Release);
+        let routes = Arc::clone(&adapter.report_routes);
+        let at = reconciliation::event_time("20261201", "09:02:00")?;
+        let mass = ExecutionMassStatus::new(client, account, ctp_venue(), at, None);
+        routes.activate(1, &cache.borrow(), &mass)?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let mut emitter = adapter.emitter.clone();
+        emitter.set_sender(tx);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter))?;
+
+        let mut native = OrderSnapshot {
+            local: LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "101".into() },
+            order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
+            insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: "20261201".into(),
+        };
+        let event = |row: &OrderSnapshot| TraderPrivateEvent::Order(at, Arc::new(
+            InvestorRow::order_for_test(row.clone(), "test", "investor", "funds", "     42")));
+        let venue = reconciliation::order_id(id, "20261201", "42")?;
+
+        routes.deliver(1, "20261201", &emitter, event(&native))?;
+        let ExecutionEvent::Report(ExecutionReport::Order(first)) = rx.try_recv()? else {
+            anyhow::bail!("Expected the adapter's standard external order report");
+        };
+        assert!(first.client_order_id.is_none());
+        assert_eq!(first.venue_order_id, venue);
+        engine.reconcile_execution_report(&ExecutionReport::Order(first));
+        let owner = {
+            let cache = cache.borrow();
+            let owner = *cache.client_order_id(&venue).context("Core did not register the external order")?;
+            assert_eq!(cache.order(&owner).unwrap().status(), OrderStatus::Accepted);
+            owner
+        };
+        // The actual runtime consumer invoked the adapter's trait hook while
+        // the external order was initialized, not yet accepted.
+        routes.ensure_healthy(1)?;
+        assert_eq!(routes.project_order(1, "20261201", account, at,
+            &InvestorRow::order_for_test(native.clone(), "test", "investor", "funds", "     42"))?.client_order_id, Some(owner));
+
+        native.state = Some(OrderState::Canceled);
+        native.order_status = b'5' as i8;
+        native.cancel_time = "09:01:00".into();
+        routes.deliver(1, "20261201", &emitter, event(&native))?;
+        let ExecutionEvent::Report(ExecutionReport::Order(canceled)) = rx.try_recv()? else {
+            anyhow::bail!("Expected a registered external cancel report");
+        };
+        assert_eq!(canceled.client_order_id, Some(owner));
+        engine.reconcile_execution_report(&ExecutionReport::Order(canceled));
+        assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Canceled);
+        assert_eq!(cache.borrow().order(&owner).unwrap().filled_qty(), Quantity::from(0));
+
+        // A repeated terminal observation still goes through the Core venue
+        // index after the read-only active association is retired.
+        routes.deliver(1, "20261201", &emitter, event(&native))?;
+        let ExecutionEvent::Report(ExecutionReport::Order(repeated)) = rx.try_recv()? else {
+            anyhow::bail!("Expected venue-only terminal report");
+        };
+        assert!(repeated.client_order_id.is_none());
+        engine.reconcile_execution_report(&ExecutionReport::Order(repeated));
+        assert_eq!(cache.borrow().orders_refs(None, None, None, Some(&account), None).len(), 1);
+        assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Canceled);
+
+        assert!(routes.deliver(2, "20261201", &emitter, event(&native)).is_err());
+        assert!(routes.deliver(1, "20261202", &emitter, event(&native)).is_err());
+        native.traded = 1;
+        assert!(routes.deliver(1, "20261201", &emitter, event(&native)).is_err());
+        let trade = TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+            date: "20261201".into(), time: "09:01:00".into(), trading_day: "20261201".into(),
+        };
+        assert!(routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
+            Arc::new(InvestorRow::trade_for_test(trade, "test", "investor")))).is_err());
+        assert!(rx.try_recv().is_err(), "No fabricated fill or invalid status may reach Core");
+        assert!(cache.borrow().positions_open_refs(None, None, None, Some(&account), None).is_empty());
+        routes.record_fault(1, "conflicting attribution".into());
+        assert!(routes.ensure_healthy(1).is_err());
         Ok(())
     }
 }

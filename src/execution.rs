@@ -380,6 +380,7 @@ impl ExecutionClient for CtpExecutionClient {
         if let Err(error) = result {
             // This trait hook has no Result; do not guess ownership on failure.
             log::error!("CTP external order registration failed for {venue_order_id}: {error:#}");
+            self.report_routes.record_fault(generation, format!("{error:#}"));
         }
     }
 
@@ -387,6 +388,7 @@ impl ExecutionClient for CtpExecutionClient {
         let generation = self.generation.load(Ordering::Acquire);
         if let Err(error) = self.report_routes.on_instrument(generation, instrument) {
             log::error!("CTP private report instrument handoff failed: {error:#}");
+            self.report_routes.record_fault(generation, format!("{error:#}"));
         }
     }
 

@@ -276,6 +276,7 @@ impl TraderWorker {
         // observation in a tight loop or refresh an inactive generation.
         let mut last_attempt = session.health().activity_revision();
         loop {
+            self.report_routes.ensure_healthy(epoch)?;
             let report_active = self.report_routes.is_active(epoch);
             if report_active && self.dispatch.is_none() {
                 // Activation can race a callback already retained during
@@ -298,7 +299,7 @@ impl TraderWorker {
                     }
                     // The public route drains at the top of the loop.
                 },
-                () = self.report_routes.wait_activation(), if self.dispatch.is_none() && !report_active => {},
+                () = self.report_routes.wait_change(), if self.dispatch.is_none() => {},
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
