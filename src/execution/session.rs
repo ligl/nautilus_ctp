@@ -1,7 +1,7 @@
 //! Trader recovery with a separate SDK handle and callback queue per generation.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -17,7 +17,7 @@ use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, TraderHealth, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
@@ -52,11 +52,15 @@ pub(super) enum WorkerRequest {
     },
 }
 
+// Finite per-worker service recovery budget, not a broker schedule.
+const READ_ONLY_RECONNECT_ATTEMPTS: usize = 3;
+
 pub(super) struct TraderWorker {
     pub config: CtpExecutionClientConfig,
     pub native_slot: NativeFrontSlot,
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
+    pub health: Arc<Mutex<Option<TraderHealth>>>,
     pub dispatch: Option<Dispatch>,
 }
 
@@ -102,7 +106,7 @@ impl TraderWorker {
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
         let mut epoch = 1_u64;
-        let mut queryable = true;
+        let mut reconnect_attempts = 0;
         let mut backoff = front_backoff()?;
         status.update(true);
         tokio::pin!(shutdown);
@@ -110,7 +114,7 @@ impl TraderWorker {
             let result = tokio::select! {
                 biased;
                 _ = &mut shutdown => Ok(()),
-                result = self.serve(&mut session, &mut requests, epoch, queryable) => result,
+                result = self.serve(&mut session, &mut requests, epoch) => result,
             };
             self.generation.store(0, Ordering::Release);
             if let Some(dispatch) = &mut self.dispatch
@@ -140,7 +144,11 @@ impl TraderWorker {
             log::warn!("CTP Trader session lost: {error:#}");
             session.close().await?;
             // Read-only transport recovery is not execution recovery.
+            // Never wait indefinitely for another broker service window.
             loop {
+                ensure!(reconnect_attempts < READ_ONLY_RECONNECT_ATTEMPTS,
+                    "CTP Trader read-only reconnect budget exhausted; restart the LiveNode");
+                reconnect_attempts += 1;
                 tokio::select! {
                     biased;
                     _ = &mut shutdown => return Ok(()),
@@ -154,15 +162,16 @@ impl TraderWorker {
                 match attempt {
                     Ok(new_session) => {
                         session = new_session;
-                        // Transport recovery is not execution reconciliation.
-                        // Until the standard Core recovery path is implemented,
-                        // keep this generation unavailable for all host commands.
-                        queryable = false;
-                        epoch = epoch
-                            .checked_add(1)
+                        // Only the public read-only client reaches this path.
+                        // A bound transport can serve explicit queries, but
+                        // neither activates execution nor certifies recovery.
+                        epoch = epoch.checked_add(1)
                             .context("CTP Trader session generations exhausted")?;
+                        let health = session.health();
+                        ensure!(health.is_transport_valid(), "CTP reconnected session is invalid");
+                        *self.health.lock().map_err(|_| anyhow!("CTP Trader health unavailable"))? = Some(health);
+                        self.generation.store(epoch, Ordering::Release);
                         status.update(true);
-                        backoff.reset();
                         log::warn!("CTP Trader transport reconnected; execution unavailable pending standard reconciliation");
                         break;
                     }
@@ -244,15 +253,13 @@ impl TraderWorker {
         session: &mut TraderSession,
         requests: &mut mpsc::Receiver<WorkerRequest>,
         epoch: u64,
-        queryable: bool,
     ) -> Result<()> {
         // One worker-local attempt cursor, not a balance cache. New activity
         // coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
         let mut last_attempt = session.health().activity_revision();
         loop {
-            let auto_refresh = queryable
-                && self.generation.load(Ordering::Acquire) == epoch
+            let auto_refresh = self.generation.load(Ordering::Acquire) == epoch
                 && self.dispatch.as_ref().is_some_and(Dispatch::ready)
                 && session.health().activity_revision() != last_attempt;
             let next_query = session.next_query_at();
@@ -270,7 +277,7 @@ impl TraderWorker {
                         WorkerRequest::Coverage(request) => request,
                         WorkerRequest::Submit { generation, prepared } => {
                             if let Some(dispatch) = &mut self.dispatch
-                                && queryable && generation == epoch
+                                && generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
@@ -286,7 +293,7 @@ impl TraderWorker {
                             let mut legs = prepared.into_iter();
                             while let Some(leg) = legs.next() {
                                 let result = if let Some(dispatch) = &mut self.dispatch
-                                    && queryable && generation == epoch
+                                    && generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid()
                                 {
@@ -307,7 +314,7 @@ impl TraderWorker {
                         },
                         WorkerRequest::Cancel { generation, command } => {
                             if let Some(dispatch) = &mut self.dispatch
-                                && queryable && generation == epoch
+                                && generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
@@ -318,7 +325,7 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::QueryOrders { generation, instrument, raw_symbol, trading_day, response } => {
-                            let result = if queryable && generation == epoch
+                            let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
@@ -334,7 +341,7 @@ impl TraderWorker {
                         },
                         WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
                             let result: Result<()> = async {
-                                ensure!(queryable && generation == epoch
+                                ensure!(generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(),
                                     "CTP order query belongs to an unavailable or expired session");
@@ -365,7 +372,7 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::QueryAccount { generation, command_id } => {
-                            let result = if queryable && generation == epoch
+                            let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch {
                                 last_attempt = session.health().activity_revision();
                                 self.refresh_report(session, epoch).await
@@ -381,7 +388,7 @@ impl TraderWorker {
                             continue;
                         },
                     };
-                    if !queryable || request.generation != epoch {
+                    if request.generation != epoch || self.generation.load(Ordering::Acquire) != epoch {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;
                     }

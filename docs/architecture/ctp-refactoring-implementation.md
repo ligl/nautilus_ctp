@@ -613,3 +613,5 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 **原生身份与查询收敛**：原生 local/request/venue/raw-wire 索引仅解决协议归属，不能成为 OMS。全账户 TradeId 唯一归属，原始回报保留用于重复/矛盾判断；查询撤单终态与 SPI 同走 Q-C 释放，Core 仍走标准报告/事件。不因查询缺行或回报超时虚构终态；查询冲突失效。仍无证据允许代次内任意删除原始终态及迟到成交身份，保留明确容量门禁而非 TTL。R5 必须验证长期安全退休后才扩大生产能力。
 
 **标准 granular 报告收敛**：同一 native collector 处理 Position/Detail/Order/Trade 的串行请求、作用域及私有回报；runtime coverage 记录采集前 native activity revision，不再把正常活动永久等同于查询不可用，startup 零活动 latch 保留。标准 ExecutionReportTask 的 worker 阶段采集、Core continuation 复核及生成报告；批次失败不得返回假空。仅当前登录交易日的 venue-default 查询，无明确 start/end 历史窗口；当前支持子集需要已有可信 Core 经济历史和 gross 一致，不能据此启用一般缺失订单/持仓恢复能力。MassStatus.ts_init 使用采集前时间；不证明远端原子性。
+
+**R4 服务周期收尾**：公开只读 client 使用现有退避和每次 LiveNode worker 最多三次重连尝试（静态保守默认值，非柜台服务时间规则，尚需目标环境验收）。连接成功更新现有 health/epoch 以便显式只读查询，不发布自动资金恢复、不重置累计预算、不启用执行；启动 mass status 只允许第一代次。隔离执行发生故障仍终止而非自行重放或构造恢复 ACK，后续由宿主标准启动处理。R3 批次报告用真实成交推导 avg_px/ts_last，校验成交在接受/终态及观察时间之间。生产日切、带仓运行恢复、目标柜台费率及结算证据仍不可由静态代码代替。

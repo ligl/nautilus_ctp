@@ -115,6 +115,7 @@ pub(super) fn build_mass_status(
     mass.add_fill_reports(fills);
     mass.add_position_reports(positions);
     ensure_cache_covered(cache, &mass)?;
+    coverage.ensure_current()?;
     Ok(mass)
 }
 
@@ -554,7 +555,8 @@ pub(super) fn trade_fact(
         CtpOrderSide::Sell => ensure!(price >= limit, "CTP sell below limit"),
     }
     let at = event_time(&row.date, &row.time)?;
-    ensure!(at <= observed, "CTP trade timestamp exceeds observation");
+    let accepted = event_time(&order.insert_date, &order.insert_time)?;
+    ensure!(accepted <= at && at <= observed, "CTP trade timestamp outside native order/observation");
     Ok((trade_id, price, at))
 }
 
@@ -570,7 +572,8 @@ fn validate_order_trade_coverage<'a>(
     for row in &coverage.orders {
         let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
         let report = order_report(row, account, observed, instrument)?;
-        ensure!(orders.insert(report.venue_order_id, (row, instrument, 0_i64)).is_none(),
+        ensure!(orders.insert(report.venue_order_id,
+            (row, instrument, reports.len(), 0_i64, Decimal::ZERO, report.ts_accepted)).is_none(),
             "CTP duplicate native order identity");
         if row.local.is_complete() {
             valid_native_id(&row.local.order_ref, "OrderRef")?;
@@ -583,16 +586,31 @@ fn validate_order_trade_coverage<'a>(
     for row in &coverage.trades {
         let instrument = resolve_instrument(cache, &row.instrument, &row.exchange)?;
         let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
-        let (order, definition, total) = orders.get_mut(&venue)
+        let (order, definition, index, total, notional, last_fill) = orders.get_mut(&venue)
             .context("CTP query trade has no native order")?;
         let (trade_id, price, at) = trade_fact(row, order, definition, observed)?;
         ensure!(trades.insert(trade_id), "CTP duplicate native trade identity");
         validated.push(ValidatedTrade { row, instrument, venue, id: trade_id, price, at });
         *total = total.checked_add(i64::from(row.quantity)).context("CTP trade coverage overflow")?;
         ensure!(*total <= i64::from(order.traded), "CTP trade quantity exceeds queried cumulative fill");
+        let value = price.as_decimal().checked_mul(Decimal::from(row.quantity))
+            .context("CTP execution notional overflow")?;
+        *notional = notional.checked_add(value).context("CTP execution notional overflow")?;
+        *last_fill = (*last_fill).max(at);
+        let report = &reports[*index];
+        ensure!(report.order_status != OrderStatus::Canceled || at <= report.ts_last,
+            "CTP real trade timestamp follows terminal cancellation");
     }
-    ensure!(orders.values().all(|(row, _, total)| *total == i64::from(row.traded)),
-        "CTP queried cumulative fill lacks authoritative trade coverage");
+    for (row, _, index, total, notional, last_fill) in orders.into_values() {
+        ensure!(total == i64::from(row.traded),
+            "CTP queried cumulative fill lacks authoritative trade coverage");
+        if total > 0 {
+            let report = &mut reports[index];
+            report.avg_px = Some(notional.checked_div(Decimal::from(total))
+                .context("CTP execution average price overflow")?);
+            if report.order_status != OrderStatus::Canceled { report.ts_last = last_fill; }
+        }
+    }
     coverage.ensure_current()?;
     Ok((reports, validated))
 }
@@ -823,7 +841,9 @@ mod tests {
                 rows, crate::ctp_api::TraderHealth::for_test());
             validate_order_trade_coverage(&coverage, &cache, account, observed)
         };
-        assert!(validate(vec![trade.clone(), other.clone()]).is_ok());
+        let (reports, _) = validate(vec![trade.clone(), other.clone()]).unwrap();
+        assert_eq!(reports[0].avg_px, Some(Decimal::from(3099)));
+        assert_eq!(reports[0].ts_last, event_time("20261201", "09:01:00").unwrap());
         assert!(validate(vec![trade.clone()]).is_err());
         assert!(validate(vec![trade.clone(), trade.clone()]).is_err());
         other.offset = Some(Offset::CloseToday);

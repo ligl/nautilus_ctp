@@ -134,7 +134,7 @@ impl CtpExecutionClient {
     }
 
     fn has_initial_execution_evidence(&self) -> bool {
-        self.generation.load(Ordering::Acquire) != 0
+        self.generation.load(Ordering::Acquire) == 1
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
     }
 
@@ -476,6 +476,7 @@ impl ExecutionClient for CtpExecutionClient {
                 native_slot: self.native_slot.clone(),
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
+                health: Arc::clone(&self.health),
                 dispatch,
             };
             // One actual native Trader endpoint. Account reports and
