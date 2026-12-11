@@ -278,6 +278,7 @@ impl TraderWorker {
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
                         WorkerRequest::Report { generation, query, response } => {
+                            let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
@@ -292,7 +293,12 @@ impl TraderWorker {
                                 Err(anyhow!("CTP report query belongs to an unavailable or expired session"))
                             };
                             let _ = response.send(result);
-                            ensure!(session.health().is_transport_valid(), "CTP report query lost transport");
+                            // Read-only reports do not need dispatch readiness.
+                            // A newly invalidated active dispatch still ends the
+                            // isolated trading worker, as on other query paths.
+                            ensure!(session.health().is_transport_valid()
+                                && (!had_dispatch || self.dispatch.as_ref().is_some_and(Dispatch::ready)),
+                                "CTP report query lost transport or active native coverage");
                             continue;
                         },
                         WorkerRequest::InstallBaseline { generation, baseline, response } => {

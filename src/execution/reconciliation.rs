@@ -147,17 +147,18 @@ pub(super) fn independent_order_reports(
         let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
         ensure!(row.trading_day == day && scope.is_none_or(|expected| id == expected),
             "CTP order report outside query scope");
+        let venue = order_id(id, &row.trading_day, &row.system_id)?;
+        ensure!(identities.insert(venue), "CTP duplicate native order identity");
+        if row.local.is_complete() {
+            valid_native_id(&row.local.order_ref, "OrderRef")?;
+            ensure!(local_ids.insert(&row.local), "CTP duplicate local order identity");
+        }
         // Only documented resting/partial native states can qualify as open.
         // Unknown states remain errors, not silently excluded.
         if open_only && matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)) {
             continue;
         }
         let mut report = order_report(row, account, observed, contract(cache, id)?)?;
-        ensure!(identities.insert(report.venue_order_id), "CTP duplicate native order identity");
-        if row.local.is_complete() {
-            valid_native_id(&row.local.order_ref, "OrderRef")?;
-            ensure!(local_ids.insert(&row.local), "CTP duplicate local order identity");
-        }
         correlate_cached_order(cache, client, &mut report)?;
         reports.push(report);
     }
@@ -212,6 +213,10 @@ pub(super) fn independent_fill_reports(
         let trade = ValidatedTrade { row, instrument: id, venue, id: trade_id, price, at };
         reports.push(covered_fill_report(&trade, prior, account, client_order, observed)?);
     }
+    // An empty trade query does not establish that a targeted order was
+    // within the native history scope. Do not treat that as proven no fills.
+    ensure!(venue_scope.is_none() || !reports.is_empty(),
+        "CTP targeted fill order has no observed trade; coverage unresolved");
     reports.sort_by_key(|row| (row.ts_event, row.venue_order_id, row.trade_id));
     Ok(reports)
 }
@@ -1171,6 +1176,27 @@ mod tests {
             trade_id: "75".into(), open_date: "20261201".into(), trading_day: "20261201".into(),
             remaining: 1, closed: 0, open_price: Some(Decimal::from(3100)),
         }];
+        let observed = get_atomic_clock_realtime().get_time_ns();
+        let independent = independent_fill_reports(&coverage.trades, "20261201", observed,
+            &cache, client, account, Some(id), Some(venue)).unwrap();
+        assert_eq!(independent.len(), 1);
+        assert_eq!(independent[0].commission, Money::from("2 CNY"));
+        assert!(independent_fill_reports(&[], "20261201", observed,
+            &cache, client, account, Some(id), Some(venue)).is_err());
+
+        // Identity is proven, but the queried cumulative state differs from
+        // Core's already filled order. This is a report, not a matching gate.
+        let mut differing = coverage.orders.clone();
+        differing[0].state = Some(OrderState::Resting);
+        differing[0].order_status = b'3' as i8;
+        differing[0].traded = 0;
+        differing[0].remaining = 1;
+        let reports = independent_order_reports(&differing, "20261201", observed,
+            &cache, client, account, Some(id), false).unwrap();
+        assert_eq!(reports[0].client_order_id, Some(client_order));
+        assert_eq!(reports[0].order_status, OrderStatus::Accepted);
+        assert_eq!(reports[0].filled_qty, Quantity::from(0));
+
         let mass = build_mass_status(coverage, &cache, client, account, ctp_venue()).unwrap();
         assert_eq!(mass.order_reports()[&venue].client_order_id, Some(client_order));
         let fills = mass.fill_reports();

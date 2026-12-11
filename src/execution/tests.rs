@@ -260,7 +260,7 @@ async fn startup_report_requires_complete_consistent_queries(
             observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Trades(vec![]) })).is_ok());
     });
     assert!(fills.unwrap().is_empty());
-    let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None);
+    let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None, None);
     let (positions, ()) = tokio::join!(client.generate_position_status_reports(&position_cmd), async {
         let WorkerRequest::Report { query: ReportQuery::Positions, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected independent position query") };

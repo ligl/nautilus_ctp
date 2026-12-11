@@ -73,6 +73,6 @@ Position rows 直接按实际账户/合约/方向聚合可表示数量，校验 
 
 ## E1-A 实施记录：独立 granular reports
 
-本提交将三个 granular 报告从四流 Coverage→Mass→filter 改为独立 ReportQuery/ReportBatch。Orders 使用原生 instrument selector；Trades/Positions 使用已绑定账户的独立查询再按请求范围过滤。复用既有 native query collector、pacing、scope、QueryGuard 和 Core-thread continuation。独立 position projection 仅由已支持 SHFE position rows 计算方向及 gross，明确 zero，不对缺行补零；不依赖冻结、opening details 或历史 trades。FillReport 仍只接受原始已持久化费用可证的真实 trade，未知新历史费用明确失败。OrderReport 不要求 Core 累计成交量/状态匹配，仍保留身份和已验证 native order 条件，avg_px 与缺失最后成交时间不伪造（原 order_report 映射未改变）。未证明历史窗口不支持。空 targeted fill 的覆盖语义仍须进一步验证，不据此关闭未决订单。
+本提交将三个 granular 报告从四流 Coverage→Mass→filter 改为独立 ReportQuery/ReportBatch。Orders 使用原生 instrument selector；Trades/Positions 使用已绑定账户的独立查询再按请求范围过滤。复用既有 native query collector、pacing、scope、QueryGuard 和 Core-thread continuation。独立 position projection 仅由已支持 SHFE position rows 计算方向及 gross，明确 zero，不对缺行补零；不依赖冻结、opening details 或历史 trades。FillReport 仍只接受原始已持久化费用可证的真实 trade，未知新历史费用明确失败。OrderReport 不要求 Core 累计成交量/状态匹配，仍保留身份和已验证 native order 条件，avg_px 与缺失最后成交时间不伪造（原 order_report 映射未改变）。未证明历史窗口不支持。空 targeted fill 保守返回 Err（无法证明目标 order 在原生历史覆盖内），不据此关闭未决订单；非定向账户/合约成功空结果仍按真实查询语义返回。新增原始手续费复用及 Core cumulative/status 差异可报告的独立 projection 断言。
 
 暂保留原 mass startup/isolated DispatchBaseline 和私有 activity revision 门禁：需要验证真实 Core startup position-only correction、fill coverage、private callback 交叠及未绑定 local identity 后再切换；不将其作为最终架构。未开放交易。新增 worker request 和 position projection 回归断言，更新旧 bulk fixture；未执行 Cargo/SDK/真实柜台测试。E1 整体未完成，不能视为当前 HEAD 已验收。
