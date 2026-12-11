@@ -41,6 +41,27 @@ impl PhysicalBucket {
 }
 
 impl PhysicalInventory {
+    /// Construct a fresh projection from cross-checked native observations.
+    /// This does not establish callback attribution or authorize execution.
+    /// Never overwrite a running projection with a query snapshot.
+    #[cfg(test)]
+    pub(super) fn from_baseline(rows: &[CloseInventory]) -> Result<Self> {
+        use rust_decimal::prelude::ToPrimitive;
+        let mut inventory = Self::default();
+        let mut seen = HashSet::new();
+        for row in rows {
+            ensure!(seen.insert((row.instrument_id, row.side)), "CTP duplicate inventory baseline direction");
+            inventory.ensure_contract(row.instrument_id);
+            for (offset, bucket) in [(Offset::CloseToday, &row.today), (Offset::CloseYesterday, &row.yesterday)] {
+                bucket.available()?;
+                let quantity = bucket.quantity.as_decimal().to_i64().context("CTP baseline quantity overflow")?;
+                let reserved = bucket.reserved.as_decimal().to_i64().context("CTP baseline reservation overflow")?;
+                inventory.adjust(row.instrument_id, row.side, offset, quantity, reserved)?;
+            }
+        }
+        Ok(inventory)
+    }
+
     fn index(side: PositionSide, offset: Offset) -> Result<usize> {
         let direction = match side {
             PositionSide::Long => 0,
@@ -355,6 +376,25 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].today.available().unwrap(), Quantity::from(1));
         assert_eq!(rows[0].yesterday.available().unwrap(), Quantity::from(2));
+        // Install the exact validated observations into the same projection
+        // used by live admission. Existing frozen lots are already reserved.
+        let id = rows[0].instrument_id;
+        let mut inventory = PhysicalInventory::from_baseline(&rows).unwrap();
+        assert_eq!(inventory.observation(id).unwrap()[0], rows[0]);
+        assert_eq!(inventory.take_changes(), HashSet::from([id]));
+        assert!(inventory.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 2).is_err());
+        inventory.fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1).unwrap();
+        let today = inventory.bucket(id, PositionSide::Long, Offset::CloseToday).unwrap();
+        assert_eq!(today.quantity, Quantity::from(2));
+        assert_eq!(today.reserved, Quantity::from(1));
+        assert_eq!(today.available().unwrap(), Quantity::from(1));
+        inventory.release(id, CtpOrderSide::Sell, Offset::CloseToday, 1).unwrap();
+        assert_eq!(inventory.bucket(id, PositionSide::Long, Offset::CloseToday).unwrap().available().unwrap(), Quantity::from(2));
+        assert_eq!(inventory.bucket(id, PositionSide::Long, Offset::CloseYesterday).unwrap(), rows[0].yesterday);
+        assert!(PhysicalInventory::from_baseline(&[rows[0].clone(), rows[0].clone()]).is_err());
+        let mut invalid = rows[0].clone();
+        invalid.today.reserved = Quantity::from(4);
+        assert!(PhysicalInventory::from_baseline(&[invalid]).is_err());
         coverage.positions[0].short_frozen = 1;
         assert!(validate_baseline(&coverage, &cache).is_err());
         coverage.positions[0].short_frozen = 2;

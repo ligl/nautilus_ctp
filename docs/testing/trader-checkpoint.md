@@ -276,3 +276,7 @@ The full offline regression, ignored fixtures and production acceptance remain p
 ### R3 — standard Core mass-status consumer regression
 
 Extend the existing covered-history regression to register the actual CTP execution client with the locked Nautilus ExecutionEngine and consume the adapter-produced mass status twice through ExecutionManager::reconcile_execution_mass_status (upstream crates/live/src/execution/manager.rs). Assert no new order events or external orders, no unresolved position, and unchanged original fill identity, commission, position events, PnL and cardinality. The starting cache is explicitly seeded recovered history; no SDK connection, persisted-cache restart, missing-history recovery, or account settlement verification is implied. No new production state or permission. Local Cargo validation pending.
+
+### R2 — nonempty physical baseline projection regression
+
+Exercise construction of the existing four-bucket PhysicalInventory from validated CloseInventory observations, preserving effective reservations exactly once and rejecting duplicate directions, invalid quantities and over-admission. Verify real close fill and proven release update only the correct bucket after a nonempty baseline. The constructor is test-only until recovered native order attribution and callback continuity are proven; a query snapshot alone must not enable dispatch or replace a running projection. No live baseline installation or production authorization is claimed. Cargo validation pending.
