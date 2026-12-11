@@ -112,3 +112,5 @@ E2 Recovered：terminal receipt 之后的新 trade identity 通过标准 FillRep
 E2 pending submit query：标准 task / QueryOrder 均支持 native owner 当前代尚存的 ClientOrderId→完整 FrontID/SessionID/OrderRef 证据，账户/合约/原始 selector 精确校验；不通过价格等猜测，不对空查询返回 None（上游会当 complete absence），不构造 venue ID。收集只绑定真实 native selector，不宣称 Core 已应用；query-bound acceptance/cancel 后续使用 idempotent status report，避免重复 typed lifecycle，真实 Trade 仍按已关联 typed events。未证持久化 local selector 的重启 pending 保留 unresolved；不创建文件账本。自动 open-check capability 暂保留 false 至本地测试通过。未执行测试。
 
 新增 `insert-unknown-query` 双 SDK LiveNode fixture：SDK 返回 -1、无 Insert reply/OnRtnOrder，真实 scoped query 返回同价同量但不同 local/venue 的干扰订单及原始工作单；按 exact native selector 交付标准报告，Core 接受后策略撤单，验证一次原生 insert、一次 query、一次 action，无盲目重试。新增 recovered late fill oracle/未知费/重复证据断言。测试已编码未执行。
+
+E2 最终路由收敛：report-owned 原生订单 selector/terms 与有原始费用的 trade-before-order 持有证据均有容量上限；先送真实 OrderStatusReport 再送 FillReport，防止 Core fill-only recovery 创造不符合 CTP 原始限价单语义的 Market order。保留 report-owned 终结 identity（只用于标准 report attribution，不是活跃 command context）；tracked terminal raw symbol/交易日校验，pending 查询不得回退已交付真实事实。新增先成交后订单的隔离 report ordering 断言。未知费仍是明确不可表达，不默认为零；测试未运行。

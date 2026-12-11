@@ -637,6 +637,9 @@ impl Dispatch {
             "CTP pending query has no reportable venue identity");
         let mut report = order_report(row.order(), self.emitter.account_id(), observed, &order.instrument)?;
         reconciliation::check_report_terms(context, &report)?;
+        ensure!(i64::from(row.traded) >= order.filled && order.canceled.is_none_or(|(qty, at)|
+            report.order_status == OrderStatus::Canceled && qty == row.traded && at == report.ts_last),
+            "CTP pending query conflicts with delivered native facts");
         let venue = report.venue_order_id;
         ensure!(self.by_venue.get(&venue).is_none_or(|owner| *owner == id)
             && !self.held.contains_key(&venue), "CTP pending query overlaps unresolved native trade or other owner");
@@ -782,7 +785,14 @@ impl Dispatch {
     pub(super) fn observe_routed(&mut self, routes: &super::routing::ReportRoutes,
         epoch: u64, day: &str, event: TraderPrivateEvent) -> Result<()> {
         let result = (|| -> Result<()> {
-            ensure!(self.ready(), "CTP private event before isolated startup");
+            ensure!(self.baseline_day.as_deref() == Some(day), "CTP private event before isolated startup or outside native day");
+            match &event {
+                TraderPrivateEvent::Order(_, observation) => ensure!(observation.trading_day == day,
+                    "CTP private order outside native day"),
+                TraderPrivateEvent::Trade(_, observation) => ensure!(observation.trading_day == day,
+                    "CTP private trade outside native day"),
+                TraderPrivateEvent::Command(..) => {},
+            }
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -995,6 +1005,7 @@ impl Dispatch {
 /// attribute late callbacks until a safe replay-retirement contract exists.
 struct TerminalReceipt {
     context: OrderContext,
+    raw_symbol: String,
     local: LocalOrderIdentity,
     offset: Offset,
     native_quantity: i32,
@@ -1010,7 +1021,8 @@ struct TerminalReceipt {
 
 impl From<Tracked> for TerminalReceipt {
     fn from(order: Tracked) -> Self {
-        Self { context: order.context, local: order.local, offset: order.offset,
+        Self { context: order.context, raw_symbol: order.instrument.raw_symbol().to_string(),
+            local: order.local, offset: order.offset,
             native_quantity: order.native_quantity, venue: order.venue, trades: order.trades,
             filled: order.filled, canceled: order.canceled, rejected: order.rejected,
             insert: order.insert, cancel: order.cancel, rejected_cancels: order.rejected_cancels }
@@ -1021,6 +1033,7 @@ impl TerminalReceipt {
     fn verify_order(&self, row: &OrderSnapshot, observed: UnixNanos) -> Result<()> {
         let i = self.context.identity;
         ensure!(row.local == self.local && row.offset == Some(self.offset)
+            && row.instrument == self.raw_symbol && row.exchange.as_ref().ok() == Some(&split_future_id(&i.instrument_id)?.1)
             && row.quantity == self.native_quantity && row.is_speculative_limit_day
             && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
             && row.price == self.context.price.map(|p| p.as_decimal()),

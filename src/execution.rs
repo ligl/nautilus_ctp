@@ -337,6 +337,8 @@ impl CtpExecutionClient {
         let orders = self.collect_mass_report_batch(ReportQuery::Orders(None)).await?;
         let trades = self.collect_mass_report_batch(ReportQuery::Trades).await?;
         let positions = self.collect_mass_report_batch(ReportQuery::Positions).await?;
+        let ReportRows::Orders(native_orders) = &orders.rows else { bail!("CTP unexpected order batch"); };
+        let native_orders = native_orders.clone();
         let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
         let native_trades = native_trades.clone();
         ensure!(self.generation.load(Ordering::Acquire) == generation
@@ -347,7 +349,7 @@ impl CtpExecutionClient {
         )?;
         ensure!(self.generation.load(Ordering::Acquire) == generation
             && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
-        self.report_routes.activate(generation, &cache, &report, &native_trades, true)?;
+        self.report_routes.activate(generation, &cache, &report, &native_orders, &native_trades, true)?;
         Ok(report)
     }
 
@@ -694,7 +696,7 @@ impl ExecutionClient for CtpExecutionClient {
                 self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
             let mut physical = inventory::PhysicalInventory::from_baseline(&rows)?;
             for id in native.instruments() { physical.ensure_contract(id); }
-            self.report_routes.activate(generation, &cache, &report, &[], false)?;
+            self.report_routes.activate(generation, &cache, &report, &coverage.orders, &[], false)?;
             (report, native, physical)
         };
         let (response, result) = oneshot::channel();
