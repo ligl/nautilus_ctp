@@ -457,7 +457,6 @@ impl ExecutionClient for CtpExecutionClient {
             self.account_id(),
             self.venue(),
         )?;
-        reconciliation::ensure_cache_covered(&cache, &report)?;
         ensure!(
             self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),
             "CTP Trader session or evidence changed before reconciliation"

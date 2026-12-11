@@ -199,8 +199,9 @@ fn correlate_cached_order(
         // Core owns external-order discovery. An unconfirmed local submit
         // on the same account/contract could be this very native order; do
         // not let a venue-only report misclassify it as external.
-        for order in cache.orders_inflight_refs(None, Some(&report.instrument_id), None, None, None) {
-            if order.venue_order_id().is_some() {
+        for order in cache.orders_refs(None, Some(&report.instrument_id), None, None, None) {
+            if order.venue_order_id().is_some()
+                || !(order.is_inflight() || cache.is_order_dispatched(&order.client_order_id())) {
                 continue;
             }
             let owner = cache.client_id(&order.client_order_id());
@@ -333,11 +334,11 @@ pub(super) fn project_targeted_report(
 /// futures order without an account is ambiguous. A known CTP client with a
 /// different account also requires explicit migration/reconciliation.
 fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -> Result<()> {
-    for order in cache
-        .orders_open_refs(None, None, None, None, None)
-        .into_iter()
-        .chain(cache.orders_inflight_refs(None, None, None, None, None))
-    {
+    for order in cache.orders_refs(None, None, None, None, None) {
+        if order.is_closed() || !(order.is_open() || order.is_inflight()
+            || cache.is_order_dispatched(&order.client_order_id())) {
+            continue;
+        }
         let owner = cache.client_id(&order.client_order_id());
         let bound = order.account_id();
         ensure!(
@@ -377,8 +378,11 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
     ensure!(gross.values().all(Decimal::is_zero),
         "CTP cached gross positions absent from native coverage");
     let reports = report.order_reports();
-    for order in cache.orders_open_refs(None, None, None, account, None).into_iter()
-        .chain(cache.orders_inflight_refs(None, None, None, account, None)) {
+    for order in cache.orders_refs(None, None, None, account, None) {
+        if order.is_closed() || !(order.is_open() || order.is_inflight()
+            || cache.is_order_dispatched(&order.client_order_id())) {
+            continue;
+        }
         let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
         let row = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
         ensure!(row.instrument_id == order.instrument_id()
@@ -891,6 +895,102 @@ mod tests {
         assert!(report.venue_position_id.is_none());
         prior.last_qty = Quantity::from(2);
         assert!(covered_fill_report(&trade, &prior, account, client, at).is_err());
+    }
+
+    #[test]
+    fn complete_native_batch_projects_original_core_history_without_economic_reconstruction() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            enums::OmsType,
+            events::{OrderAccepted, OrderSubmitted},
+            identifiers::{ClientOrderId, PositionId, StrategyId, TraderId},
+            orders::{LimitOrder, OrderAny},
+            position::Position,
+            types::Money,
+        };
+        use crate::ctp_api::{CtpPositionSide, PositionBucket, PositionDetailSnapshot, PositionSnapshot, TraderHealth};
+        let instrument = crate::execution::intent::tests::contract();
+        let id = instrument.id();
+        let account = AccountId::from("CTP-TEST");
+        let client = ClientId::from("CTP");
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let client_order = ClientOrderId::from("O-OPEN");
+        let venue = order_id(id, "20261201", "42").unwrap();
+        let trade_id = TradeId::new_checked(format!("{id}:20261201:75")).unwrap();
+        let at = event_time("20261201", "09:01:00").unwrap();
+        let accepted = event_time("20261201", "09:00:00").unwrap();
+        let px = Price::from("3100");
+        let position_id = PositionId::from("P-1");
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, id, client_order, OrderSide::Buy,
+            Quantity::from(1), px, TimeInForce::Day,
+            None, false, false, false, None, None, None, None, None,
+            None, None, None, None, None, None, UUID4::new(), accepted,
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, id, client_order, account, UUID4::new(), accepted, accepted,
+        ))).unwrap();
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, id, client_order, venue, account, UUID4::new(),
+            accepted, accepted, false,
+        ))).unwrap();
+        let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
+            .into_iter().collect();
+        let fill = OrderFilled::new(trader, strategy, id, client_order, venue,
+            account, trade_id, OrderSide::Buy, OrderType::Limit, Quantity::from(1), px,
+            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
+            Some(position_id), Some(Money::from("2 CNY")), Some(info));
+        order.apply(OrderEventAny::Filled(fill.clone())).unwrap();
+        let position = Position::new(&instrument, fill);
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument).unwrap();
+        cache.add_order(order, Some(position_id), Some(client), false).unwrap();
+        cache.add_position_without_order(&position, OmsType::Hedging).unwrap();
+        cache.build_index();
+        let native_order = OrderSnapshot {
+            local: crate::ctp_api::LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: "101".into() },
+            order_status: b'0' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), side: Some(CtpOrderSide::Buy),
+            state: Some(OrderState::Filled), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 1, traded: 1, remaining: 0,
+            price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
+            insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: "20261201".into(),
+        };
+        let trade = TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1,
+            price: Some(Decimal::from(3100)), date: "20261201".into(),
+            time: "09:01:00".into(), trading_day: "20261201".into(),
+        };
+        let mut coverage = ExecutionCoverage::for_test("20261201".into(), vec![PositionSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), side: Some(CtpPositionSide::Long),
+            bucket: Some(PositionBucket::Today), speculative: true, quantity: 1, today: 1,
+            long_frozen: 0, short_frozen: 0, trading_day: "20261201".into(),
+        }], vec![native_order], vec![trade], TraderHealth::for_test());
+        coverage.position_details = vec![PositionDetailSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), side: Some(CtpOrderSide::Buy),
+            speculative: true, trade_type: b'0' as i8, spec_posi_type: 0, combination: String::new(),
+            trade_id: "75".into(), open_date: "20261201".into(), trading_day: "20261201".into(),
+            remaining: 1, closed: 0, open_price: Some(Decimal::from(3100)),
+        }];
+        let mass = build_mass_status(coverage, &cache, client, account, ctp_venue()).unwrap();
+        assert_eq!(mass.order_reports()[&venue].client_order_id, Some(client_order));
+        let fills = mass.fill_reports();
+        assert_eq!(fills[&venue].len(), 1);
+        assert_eq!(fills[&venue][0].commission, Money::from("2 CNY"));
+        assert_eq!(fills[&venue][0].trade_id, trade_id);
+        assert!(fills[&venue][0].venue_position_id.is_none());
+        let positions = mass.position_reports();
+        assert_eq!(positions[&id].len(), 1);
+        assert_eq!(positions[&id][0].quantity, Quantity::from(1));
+        assert!(positions[&id][0].venue_position_id.is_none());
+        assert_eq!(cache.order(&client_order).unwrap().filled_qty(), Quantity::from(1));
+        assert_eq!(cache.position(&position_id).unwrap().quantity, Quantity::from(1));
+        let absent = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], TraderHealth::for_test());
+        assert!(build_mass_status(absent, &cache, client, account, ctp_venue()).is_err());
     }
 
     #[test]
