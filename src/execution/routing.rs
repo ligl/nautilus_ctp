@@ -406,9 +406,33 @@ mod tests {
             offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
             date: "20261201".into(), time: "09:01:00".into(), trading_day: "20261201".into(),
         };
+        let observed_trade = Arc::new(InvestorRow::trade_for_test(trade.clone(), "test", "investor"));
         assert!(routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
-            Arc::new(InvestorRow::trade_for_test(trade, "test", "investor")))).is_err());
+            Arc::clone(&observed_trade))).is_err());
         assert!(rx.try_recv().is_err(), "No fabricated fill or invalid status may reach Core");
+
+        // A late new trade with a real independent original-fee witness
+        // takes the recovered report path; never construct a typed lifecycle
+        // event using a terminal context. This is an isolated oracle only.
+        native.traded = 0;
+        let context = {
+            let cache = cache.borrow();
+            let order = cache.order(&owner).context("Missing external Core order")?;
+            OrderContext::from(&*order)
+        };
+        let fee = Money::from("2 CNY");
+        routes.deliver_recovered_trade(1, "20261201", &emitter, at, &trade, context,
+            &native, |actual_venue, _| (actual_venue == venue).then_some(fee))?;
+        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.try_recv()? else {
+            anyhow::bail!("Expected recovered standard FillReport");
+        };
+        assert_eq!(fill.client_order_id, Some(owner));
+        assert_eq!(fill.venue_order_id, venue);
+        assert_eq!(fill.commission, fee);
+        assert_eq!(fill.last_qty, Quantity::from(1));
+        // Proof dedup is shared by recovered and external report routes.
+        routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at, observed_trade))?;
+        assert!(rx.try_recv().is_err());
         assert!(cache.borrow().positions_open_refs(None, None, None, Some(&account), None).is_empty());
         routes.record_fault(1, "conflicting attribution".into());
         assert!(routes.ensure_healthy(1).is_err());

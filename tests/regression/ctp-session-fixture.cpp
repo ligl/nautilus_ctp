@@ -509,6 +509,18 @@ public:
                     std::strcmp(request->InstrumentID, "rb2701") != 0) return -1;
                 auto row = private_order_row(false, false, "101", "     42");
                 const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+                if (scenario && std::strcmp(scenario, "insert-unknown-query") == 0 && inserted_) {
+                    // Another order with identical economics is not the
+                    // pending local submit. Exact native selectors decide.
+                    auto unrelated = active_order_;
+                    std::strcpy(unrelated.OrderRef, "102");
+                    std::strcpy(unrelated.OrderSysID, "     43");
+                    spi_->OnRspQryOrder(&unrelated, nullptr, id, false);
+                    std::puts("Fixture Trader resolved pending query by original native selector");
+                    std::fflush(stdout);
+                    spi_->OnRspQryOrder(&active_order_, nullptr, id, true);
+                    return 0;
+                }
                 if (scenario && std::strcmp(scenario, "r1-query-canceled") == 0 && inserted_) {
                     // No cancellation command and no private order update.
                     // Only the native status report can reconcile the Core order.
@@ -717,7 +729,8 @@ public:
             // A different response argument ID cannot become the original
             // attempt simply because the payload has a matching OrderRef.
             spi_->OnRspOrderInsert(request, &info, id + 1, true);
-        } else if (std::strcmp(scenario, "insert-accepted-no-response") != 0) {
+        } else if (std::strcmp(scenario, "insert-accepted-no-response") != 0
+                   && std::strcmp(scenario, "insert-unknown-query") != 0) {
             spi_->OnRspOrderInsert(request, &info, id, true);
         }
         auto& row = active_order_;
@@ -752,6 +765,11 @@ public:
             row.OrderSysID[0] = '\0';
             row.OrderStatus = THOST_FTDC_OST_Canceled;
             row.OrderSubmitStatus = THOST_FTDC_OSS_InsertRejected;
+        }
+        if (std::strcmp(scenario, "insert-unknown-query") == 0) {
+            // Native action happened, but neither reply nor SPI order reached
+            // the adapter. Only the scoped query can resolve this ambiguity.
+            return -1;
         }
         spi_->OnRtnOrder(&row);
         return std::strcmp(scenario, "insert-unknown-accepted") == 0 ? -1 : 0;

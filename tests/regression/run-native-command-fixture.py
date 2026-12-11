@@ -123,7 +123,7 @@ def main():
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "cancel-error", "cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
             ("r1-fill", "rates"), ("r1-partial", "unknown"),
         ):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -131,7 +131,7 @@ def main():
                 env["CTP_FIXTURE_FEE_MODE"] = fee_mode
             else:
                 env.pop("CTP_FIXTURE_FEE_MODE", None)
-            if scenario in ("r1-query", "r1-query-canceled"):
+            if scenario in ("r1-query", "r1-query-canceled", "insert-unknown-query"):
                 env["CTP_FIXTURE_SCOPED_ORDER_QUERY"] = "1"
             else:
                 env.pop("CTP_FIXTURE_SCOPED_ORDER_QUERY", None)
@@ -149,10 +149,12 @@ def main():
             inserts = 0 if scenario in ("r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
             actions = 2 if scenario == "cancel-retry" else 1 if scenario in ("success", "cancel-error", "r1-partial",
-                                        "insert-unknown-accepted", "insert-accepted-no-response", "r3-working", "r3-close-working") else 0
+                                        "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             if scenario == "cancel-retry":
                 assert result.stdout.count("Fixture Trader replayed first cancel rejection during second action") == 1, scenario
+            if scenario == "insert-unknown-query":
+                assert result.stdout.count("Fixture Trader resolved pending query by original native selector") == 1, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             if scenario in ("r1-query", "r1-query-canceled"):
                 assert result.stdout.count("Fixture Trader received scoped query for accepted order") == 1, scenario

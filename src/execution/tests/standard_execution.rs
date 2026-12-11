@@ -217,7 +217,10 @@ nautilus_strategy!(FixtureStrategy, {
             return;
         }
         if matches!(self.scenario.as_str(), "success" | "cancel-error" | "cancel-retry" | "r1-partial"
-            | "insert-unknown-accepted" | "insert-accepted-no-response") {
+            | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query") {
+            if self.scenario == "insert-unknown-query" {
+                assert!(event.reconciliation, "Pending acceptance must enter through standard report");
+            }
             self.cancel_order(event.client_order_id, None, None).unwrap();
         }
     }
@@ -266,8 +269,17 @@ nautilus_strategy!(FixtureStrategy, {
             self.finish(OrderStatus::Accepted);
         }
     }
-    fn on_order_submitted(&mut self, _: OrderSubmitted) {
+    fn on_order_submitted(&mut self, event: OrderSubmitted) {
         if self.scenario == "insert-unknown-no-reply" { self.finish(OrderStatus::Submitted); }
+        if self.scenario == "insert-unknown-query" {
+            let order = {
+                let cache = self.cache();
+                let order = cache.order(&event.client_order_id).expect("Core submitted order");
+                assert!(order.venue_order_id().is_none());
+                order.clone()
+            };
+            self.query_order(&order, None, None).unwrap();
+        }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
         if event.client_order_id == ClientOrderId::from("O-OPEN") {
@@ -325,7 +337,7 @@ nautilus_strategy!(FixtureStrategy, {
 async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
-        "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
+        "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query"
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,

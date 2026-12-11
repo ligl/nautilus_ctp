@@ -110,3 +110,5 @@ E2 native/physical handoff 收敛：删除 DispatchBaseline 混合对象，改�
 E2 Recovered：terminal receipt 之后的新 trade identity 通过标准 FillReport（非 typed lifecycle event）交付，验证原始 native selector/terms，保留 Core client identity；原始费用只来自现有独立 fixture oracle，外部/恢复 close 尚需明确经济表达，缺费不伪造。重复 trade 证据抑制，已知本地 trade 不得以不同 venue identity 成为 external。零成交外部 opening status 不无故使 physical inventory 失效。
 
 E2 pending submit query：标准 task / QueryOrder 均支持 native owner 当前代尚存的 ClientOrderId→完整 FrontID/SessionID/OrderRef 证据，账户/合约/原始 selector 精确校验；不通过价格等猜测，不对空查询返回 None（上游会当 complete absence），不构造 venue ID。收集只绑定真实 native selector，不宣称 Core 已应用；query-bound acceptance/cancel 后续使用 idempotent status report，避免重复 typed lifecycle，真实 Trade 仍按已关联 typed events。未证持久化 local selector 的重启 pending 保留 unresolved；不创建文件账本。自动 open-check capability 暂保留 false 至本地测试通过。未执行测试。
+
+新增 `insert-unknown-query` 双 SDK LiveNode fixture：SDK 返回 -1、无 Insert reply/OnRtnOrder，真实 scoped query 返回同价同量但不同 local/venue 的干扰订单及原始工作单；按 exact native selector 交付标准报告，Core 接受后策略撤单，验证一次原生 insert、一次 query、一次 action，无盲目重试。新增 recovered late fill oracle/未知费/重复证据断言。测试已编码未执行。
