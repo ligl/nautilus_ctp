@@ -2,6 +2,7 @@
 
 pub mod calendar;
 pub mod common;
+pub mod close;
 
 // Preserve the original import paths used by existing Rust callers and probes.
 pub use common::{enums as exchange, parse as instruments};

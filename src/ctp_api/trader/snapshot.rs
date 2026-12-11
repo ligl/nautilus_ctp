@@ -101,14 +101,7 @@ pub(crate) enum OrderState {
     Canceled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Offset {
-    Open,
-    Close,
-    CloseToday,
-    CloseYesterday,
-}
+pub(crate) use crate::common::enums::Offset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PositionSide {
