@@ -333,7 +333,7 @@ public:
         account.Balance = 1000000.0;
         account.Available = 1000000.0;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
+        if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || std::strcmp(scenario, "r3-seed") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
             const bool rates = mode && std::strcmp(mode, "rates") == 0;
             // Independent, explicit broker report oracle, in CNY cents.
@@ -349,6 +349,9 @@ public:
             account.Available = account.Balance - account.CurrMargin;
             if (close_count_ == 2) {
                 std::puts("Fixture Trader final funds report");
+                std::fflush(stdout);
+            } else if (std::strcmp(scenario, "r3-seed") == 0) {
+                std::puts("Fixture Trader seed funds report");
                 std::fflush(stdout);
             }
         }

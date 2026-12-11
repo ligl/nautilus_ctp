@@ -278,9 +278,13 @@ nautilus_strategy!(FixtureStrategy, {
             if matches!(self.scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") {
                 self.submit(Some(id)).unwrap();
             }
-            if matches!(self.scenario.as_str(), "r1-query" | "r3-seed") {
+            if self.scenario == "r1-query" {
                 assert!(!event.reconciliation, "real callback fill must not be inferred from report");
                 self.finish(OrderStatus::Filled);
+            } else if self.scenario == "r3-seed" {
+                assert!(!event.reconciliation, "real callback fill must not be inferred from report");
+                // Persist a converged reported account as well as the open position.
+                self.terminal.replace(Some(OrderStatus::Filled));
             }
         } else {
             let expected = if self.fee_mode == "rates" {
@@ -433,9 +437,12 @@ async fn native_live_node_orders() -> Result<()> {
     let cache = node.kernel().cache();
     // The standard Portfolio account-state topic is published only after
     // Core applies the report. No polling, artificial delay or shadow ledger.
-    let final_balance = Money::from(if fee_mode == "rates" { "999993.75 CNY" } else { "999995 CNY" });
+    let seed = scenario == "r3-seed";
+    let final_balance = Money::from(if seed { "999998 CNY" } else if fee_mode == "rates" { "999993.75 CNY" } else { "999995 CNY" });
+    let final_free = if seed { Money::from("996898 CNY") } else { final_balance };
+    let final_locked = Money::from(if seed { "3100 CNY" } else { "0 CNY" });
     let report_seen = Rc::new(RefCell::new(false));
-    let handler = matches!(scenario.as_str(), "r1-fill" | "r3-covered" | "r4-rollover").then(|| {
+    let handler = matches!(scenario.as_str(), "r1-fill" | "r3-seed" | "r3-covered" | "r4-rollover").then(|| {
         let cache = cache.clone();
         let handle = handle.clone();
         let terminal = terminal.clone();
@@ -450,8 +457,8 @@ async fn native_live_node_orders() -> Result<()> {
             let account = cache.account(&event.account_id).expect("Core owns reported account");
             assert!(!account.calculated_account_state());
             assert_eq!(account.balance_total(Some(Currency::CNY())), Some(final_balance));
-            assert_eq!(account.balance_free(Some(Currency::CNY())), Some(final_balance));
-            assert_eq!(account.balance_locked(Some(Currency::CNY())), Some(Money::from("0 CNY")));
+            assert_eq!(account.balance_free(Some(Currency::CNY())), Some(final_free));
+            assert_eq!(account.balance_locked(Some(Currency::CNY())), Some(final_locked));
             assert_eq!(account.last_event().unwrap().event_id, event.event_id);
             *report_seen.borrow_mut() = true;
             drop(account);
@@ -481,7 +488,7 @@ async fn native_live_node_orders() -> Result<()> {
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
-    if matches!(scenario.as_str(), "r1-fill" | "r3-covered" | "r4-rollover") {
+    if matches!(scenario.as_str(), "r1-fill" | "r3-seed" | "r3-covered" | "r4-rollover") {
         assert!(*report_seen.borrow(), "missing standard Core funds report");
     }
     if expected == OrderStatus::Submitted {

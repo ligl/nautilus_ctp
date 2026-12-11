@@ -64,6 +64,8 @@ def run_persistence(args, env, directory, recovery_scenario):
             if scenario == "r4-rollover":
                 assert result.stdout.count("Fixture Trader received next-day CloseYesterday") == 1
                 assert "Fixture Trader replayed covered historical trade" not in result.stdout
+            if scenario == "r3-seed":
+                assert "Fixture Trader seed funds report" in result.stdout
             if scenario == recovery_scenario:
                 assert "Fixture Trader final funds report" in result.stdout
         print(f"standard Core persistence recovery {recovery_scenario}: PASS", flush=True)
