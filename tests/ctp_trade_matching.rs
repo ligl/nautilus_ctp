@@ -29,6 +29,8 @@ fn filled(trade_execution: bool, snapshots: &[(i32, u32)]) -> Decimal {
             exchange_id: "SHFE",
             product_id: "rb",
             product_class: "1",
+            delivery_year: 2027,
+            delivery_month: 1,
             open_date: "20260116",
             expire_date: "20270115",
             volume_multiple: 10,
@@ -108,7 +110,7 @@ fn filled(trade_execution: bool, snapshots: &[(i32, u32)]) -> Decimal {
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
         .unwrap();
-    engine.process_order(&mut order, AccountId::from("SHFE-001"));
+    engine.process_order(&mut order, AccountId::from("CTP-001"));
     assert_eq!(
         cache
             .borrow()
@@ -174,7 +176,7 @@ mod trigger_consumers {
             let contract = parse_future(
                 CtpInstrument {
                     instrument_id: "rb2701", exchange_id: "SHFE", product_id: "rb",
-                    product_class: "1", open_date: "20260116", expire_date: "20270115",
+                    product_class: "1", delivery_year: 2027, delivery_month: 1, open_date: "20260116", expire_date: "20270115",
                     volume_multiple: 10, price_tick: Decimal::ONE,
                 },
                 0.into(), 0.into(),

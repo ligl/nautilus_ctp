@@ -8,7 +8,7 @@ use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, OrderInitialized},
     orders::Order,
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId},
     instruments::InstrumentAny,
     types::Price,
 };

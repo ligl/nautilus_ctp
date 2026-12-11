@@ -111,7 +111,7 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(!client.supports_order_status_query(instrument));
     assert!(!client.provides_bulk_position_coverage(instrument));
     assert!(client.generate_order_status_report(&GenerateOrderStatusReport::new(
-        uuid, ts, Some(instrument), Some(ts), None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), Some(nautilus_model::identifiers::ClientOrderId::from("UNKNOWN")), None, None, None)).await.is_err());
     assert!(client.generate_order_status_reports(&GenerateOrderStatusReports::new(
         uuid, ts, true, Some(instrument), Some(ts), None, None, None)).await.is_err());
     assert!(client.generate_fill_reports(GenerateFillReports::new(

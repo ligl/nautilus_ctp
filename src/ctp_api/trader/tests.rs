@@ -1149,7 +1149,7 @@ async fn late_command_replies_require_the_retired_attempt_and_consistent_outcome
     let binding = AccountBinding { investor_id: "investor".into(), account_id: "funds".into() };
     let local = LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "27".into() };
     let request = insert_request(&login, &binding, &LimitOrder {
-        instrument: future_id(CtpExchange::Shfe, "rb", 2027, 1).unwrap(), local: &local,
+        instrument: future_id(CtpExchange::Shfe, "rb", 2027, 1).unwrap(), raw_symbol: "rb2701", local: &local,
         side: OrderSide::Buy, offset: Offset::Open, quantity: 1, price: Decimal::from(3100),
     }, 71).unwrap();
     events.register_attempt(CommandAttempt {

@@ -6,11 +6,13 @@ use std::{any::Any, sync::Arc};
 use anyhow::{Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::{CustomData, DataType, HasTsInit, custom::CustomDataTrait},
+    data::{DataType, HasTsInit, custom::CustomDataTrait},
     enums::PositionSide,
     identifiers::{AccountId, InstrumentId},
     types::Quantity,
 };
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
+use nautilus_model::data::CustomData;
 use serde::{Deserialize, Serialize};
 use rust_decimal::Decimal;
 
@@ -80,6 +82,7 @@ impl CloseAvailability {
         Ok(Some((row.today.available()?, row.yesterday.available()?)))
     }
 
+    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
     pub(crate) fn into_custom_data(self) -> CustomData {
         let data_type = Self::data_type(self.account_id, self.instrument_id);
         CustomData::new(Arc::new(self), data_type)

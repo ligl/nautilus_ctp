@@ -331,7 +331,6 @@ fn raw_input_at<Receipt>(received_at: Receipt) -> RawMarketData<Receipt> {
 
 #[test]
 fn raw_input_resolves_identity_before_projection() {
-    let id = instrument().id;
     let mut raw = raw_input();
     assert!(QuoteSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_ok());
     raw.exchange_id.clear();
@@ -347,7 +346,6 @@ fn raw_input_resolves_identity_before_projection() {
 
 #[test]
 fn normalization_moves_owned_labels_and_skips_unused_price_fields() {
-    let id = instrument().id;
     let mut raw = raw_input();
     let label = raw.trading_day.as_ptr();
     let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument(), false, false, false, false).unwrap();
@@ -394,7 +392,7 @@ fn only_admitted_calendar_bars_need_daily_extrema(
     let mut raw = raw_input();
     raw.highest_price = Some(3200.0);
     raw.lowest_price = Some(3000.0);
-    let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument(), true, false, true, needs_day_extrema).unwrap();
+    let normalized = QuoteSnapshot::from_raw(&mut raw, &instrument, true, false, true, needs_day_extrema).unwrap();
     assert_eq!(normalized.day_high, expected.then_some(Decimal::from(3200)));
     assert_eq!(normalized.day_low, expected.then_some(Decimal::from(3000)));
     // The raw subscriber and the instrument-wide counter retain their

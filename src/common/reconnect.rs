@@ -79,16 +79,6 @@ impl FrontStatus {
         }
     }
 
-    pub(crate) fn child(&self, endpoint: String) -> Self {
-        Self {
-            client: self.client,
-            venue: self.venue,
-            sender: self.sender.clone(),
-            endpoint,
-            connected: false,
-        }
-    }
-
     pub(crate) fn client_id(&self) -> ClientId {
         self.client
     }

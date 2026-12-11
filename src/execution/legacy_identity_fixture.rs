@@ -19,7 +19,7 @@ use nautilus_model::identifiers::{AccountId, ClientId, ClientOrderId, Instrument
 use serde::{Deserialize, Serialize};
 
 use super::intent::SubmitIntent;
-use super::reconciliation::{instrument_id, nautilus_side, order_id};
+use super::reconciliation::{resolve_instrument, nautilus_side, order_id};
 use crate::ctp_api::{ExecutionCoverage, LocalOrderIdentity, OrderSnapshot};
 #[cfg(test)]
 use crate::ctp_api::{InvestorRow, TraderHealth};
@@ -125,10 +125,10 @@ impl BindingRecord {
 }
 
 /// Both live and query paths validate the same original order attributes.
-pub(super) fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> Result<()> {
+pub(super) fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent, cache: &Cache) -> Result<()> {
 
     ensure!(
-        instrument_id(&row.instrument, &row.exchange)? == facts.instrument_id
+        resolve_instrument(cache, &row.instrument, &row.exchange)? == facts.instrument_id
             && row.side.map(nautilus_side) == Some(facts.side)
             && row.offset == Some(facts.offset)
             && row.is_speculative_limit_day
@@ -140,7 +140,7 @@ pub(super) fn ensure_order_facts(row: &OrderSnapshot, facts: &SubmitIntent) -> R
 }
 
 /// Correlation only: no conclusion about order lifecycle, fills or funds.
-fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, coverage: &'a ExecutionCoverage,
+fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, coverage: &'a ExecutionCoverage, cache: &Cache,
 ) -> Result<Option<&'a str>> {
     coverage.ensure_current()?;
     ensure!(coverage.login_trading_day == intent.trading_day,
@@ -161,7 +161,7 @@ fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, cover
             continue;
         }
         ensure!(matched.is_none(), "Duplicate CTP intent local order identity");
-        ensure_order_facts(row, facts)?;
+        ensure_order_facts(row, facts, cache)?;
         matched = Some(row);
     }
     let result = if let Some(row) = matched {
@@ -174,7 +174,7 @@ fn match_system_id<'a>(intent: &NativeOrderIdentity, facts: &SubmitIntent, cover
                 if std::ptr::eq(other, row) || other.system_id.is_empty() {
                     continue;
                 }
-                let other_id = order_id(instrument_id(&other.instrument, &other.exchange)?,
+                let other_id = order_id(resolve_instrument(cache, &other.instrument, &other.exchange)?,
                     &other.trading_day, &other.system_id)?;
                 ensure!(other_id != id, "CTP venue order identity maps to multiple local orders");
             }
@@ -343,7 +343,7 @@ impl IntentStore {
         let intent = self.identities.get(&client).context("No recorded CTP identity to bind")?;
         let facts = SubmitIntent::from_recovered_order(cache, intent.client_order_id,
             self.scope.trader_id, self.scope.client_id, self.scope.account_id, exchanges)?;
-        let Some(system_id) = match_system_id(intent, &facts, coverage)? else {
+        let Some(system_id) = match_system_id(intent, &facts, coverage, cache)? else {
             return Ok(None);
         };
         let record = BindingRecord {
@@ -422,6 +422,7 @@ impl IntentStore {
         &mut self,
         facts: &SubmitIntent,
         row: &OrderSnapshot,
+        cache: &Cache,
     ) -> Result<VenueOrderId> {
         ensure_order_facts(row, facts)?;
         let intent = self.identities.get(&facts.client_order_id).context("Missing CTP native identity")?.clone();
@@ -459,7 +460,7 @@ impl IntentStore {
             "CTP private order local identity spelling conflict");
         let facts = SubmitIntent::from_live_order(cache, client, self.scope.trader_id,
             self.scope.client_id, self.scope.account_id, exchanges)?;
-        ensure_order_facts(row, &facts)?;
+        ensure_order_facts(row, &facts, cache)?;
         ensure!(observation.raw_system_id().is_some_and(|raw| raw.trim() == row.system_id),
             "CTP raw and normalized venue identity disagree");
         let instrument = super::reconciliation::contract(cache, facts.instrument_id)?;

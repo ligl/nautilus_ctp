@@ -299,6 +299,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(account.balance_locked(Some(Currency::CNY())), Some(Money::from("0 CNY")));
             assert_eq!(account.last_event().unwrap().event_id, event.event_id);
             *report_seen.borrow_mut() = true;
+            drop(account);
             drop(cache);
             handle.stop();
         });
