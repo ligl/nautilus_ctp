@@ -161,6 +161,34 @@ pub fn allocate_close(
 mod tests {
     use super::*;
 
+    #[test]
+    fn account_scoped_observation_distinguishes_unknown_zero_and_reserved() {
+        let account = AccountId::from("CTP-TEST");
+        let instrument: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
+        let row = CloseInventory {
+            instrument_id: instrument, side: PositionSide::Long,
+            today: CloseBucket { quantity: Quantity::from(3), reserved: Quantity::from(2) },
+            yesterday: CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) },
+        };
+        let mut observation = CloseAvailability {
+            account_id: account, trading_day: "20261201".into(),
+            inventory: Some(vec![row]), ts_event: 1.into(), ts_init: 2.into(),
+        };
+        assert_eq!(observation.available(instrument, PositionSide::Long).unwrap(),
+            Some((Quantity::from(1), Quantity::from(0))));
+        assert_eq!(observation.available(instrument, PositionSide::Short).unwrap(), None);
+        assert_ne!(CloseAvailability::data_type(account),
+            CloseAvailability::data_type(AccountId::from("CTP-OTHER")));
+        nautilus_model::data::ensure_custom_data_json_registered::<CloseAvailability>().unwrap();
+        let wrapped = observation.clone().into_custom_data();
+        let data = nautilus_model::data::Data::Custom(wrapped.clone());
+        let encoded = serde_json::to_vec(&data).unwrap();
+        assert_eq!(CustomData::from_json_bytes(&encoded).unwrap(), wrapped);
+        observation.inventory = None;
+        assert_eq!(observation.available(instrument, PositionSide::Long).unwrap(), None);
+        assert!(CloseBucket { quantity: Quantity::from(1), reserved: Quantity::from(2) }.available().is_err());
+    }
+
     fn plan(request: u64, logical: u64, today: u64, yesterday: u64,
         priority: ClosePriority) -> Result<Vec<(Offset, Quantity)>> {
         allocate_close(Quantity::from(request), Quantity::from(logical),

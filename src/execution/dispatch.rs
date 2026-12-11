@@ -279,7 +279,7 @@ impl Dispatch {
             // projection until it is covered. Do not publish guessed buckets.
             let inventory = if self.held.is_empty() {
                 let mut instruments: Vec<_> = self.orders.values().map(|order| order.instrument.id()).collect();
-                instruments.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+                instruments.sort_unstable();
                 instruments.dedup();
                 let projected = (|| -> Result<Vec<CloseInventory>> {
                     let mut rows = Vec::with_capacity(instruments.len() * 2);

@@ -6,12 +6,12 @@ use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
     msgbus::{self, TypedHandler}};
 use nautilus_live::{config::LiveExecutionEngineConfig, node::{LiveNode, LiveNodeHandle, NodeRunMode},
     runner::AsyncRunner};
-use nautilus_model::{accounts::Account, data::Data, enums::TimeInForce,
+use nautilus_model::{accounts::Account, data::{CustomData, Data}, enums::{PositionSide, TimeInForce},
     events::{AccountState, OrderAccepted, OrderCanceled, OrderCancelRejected, OrderDenied, OrderFilled, OrderRejected, OrderSubmitted},
     identifiers::{ClientOrderId, PositionId, TradeId}, orders::Order, types::{Money, Price}};
 use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
 use super::*;
-use crate::config::CtpAuthentication;
+use crate::{config::CtpAuthentication, close::{CloseAvailability, ClosePriority, Offset, allocate_close}};
 
 #[derive(Debug)]
 struct FixtureFactory;
@@ -28,9 +28,9 @@ impl ExecutionClientFactory for FixtureFactory {
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty") {
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
-                .into_iter().take(if scenario == "r1-fill" { 2 } else { 1 }) {
+                .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability") { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
                 fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
             }
@@ -51,6 +51,7 @@ struct FixtureStrategy {
     fee_mode: String,
     opening_position: Rc<RefCell<Option<PositionId>>>,
     terminal: Rc<RefCell<Option<OrderStatus>>>,
+    availability_close_sent: bool,
 }
 
 impl FixtureStrategy {
@@ -68,6 +69,53 @@ impl FixtureStrategy {
         );
         self.submit_order(order, position, None, None)
     }
+    // Core execution and DataEngine events have different queues. Consume
+    // only after both the actual Core position and the native view exist.
+    fn advance_availability(&mut self) -> Result<()> {
+        if self.scenario != "r2-availability" { return Ok(()); }
+        let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"));
+        let Some(data) = self.cache().custom_data(&data_type) else { return Ok(()) };
+        let view = data.data.as_any().downcast_ref::<CloseAvailability>()
+            .context("Unexpected native close data type")?;
+        assert_eq!(view.account_id, AccountId::from("CTP-TEST"));
+        assert_eq!(view.trading_day, "20261201");
+        let instrument = "rb2701-XSGE.CTP".parse()?;
+        let Some((today, yesterday)) = view.available(instrument, PositionSide::Long)?
+            else { return Ok(()) };
+        let position_id = *self.opening_position.borrow();
+        let Some(position_id) = position_id else { return Ok(()) };
+        if !self.availability_close_sent && today == Quantity::from(1) {
+            assert_eq!(yesterday, Quantity::from(0));
+            let legs = allocate_close(Quantity::from(1), Quantity::from(1),
+                Some((today, yesterday)), ClosePriority::TodayFirst)?;
+            assert_eq!(legs, vec![(Offset::CloseToday, Quantity::from(1))]);
+            self.availability_close_sent = true;
+            let order = self.order().limit(
+                instrument, OrderSide::Sell, legs[0].1, Price::from("3100"),
+                Some(TimeInForce::Day), None, None, Some(true),
+                None, None, None, None, None, None,
+                Some(vec!["ctp.offset=CLOSE_TODAY".into()]),
+                Some(ClientOrderId::from("O-CLOSE")),
+            );
+            // This is the normal Strategy OrderList entry: Core creates
+            // list identity and owns the independently submitted close.
+            self.submit_order_list(vec![order], Some(position_id), None, None)?;
+        }
+        if self.availability_close_sent && *self.terminal.borrow() == Some(OrderStatus::Filled) {
+            let rows = view.inventory.as_ref().context("Missing native inventory")?;
+            let row = rows.iter().find(|row| row.instrument_id == instrument
+                && row.side == PositionSide::Long).context("Missing long inventory")?;
+            if row.today.quantity == Quantity::from(0) {
+                assert_eq!(row.today.reserved, Quantity::from(0));
+                assert_eq!(today, Quantity::from(0));
+                assert_eq!(yesterday, Quantity::from(0));
+                println!("Strategy observed Core-cached native close availability and flat inventory");
+                self.handle.stop();
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&self, status: OrderStatus) {
         self.terminal.replace(Some(status));
         self.handle.stop();
@@ -77,7 +125,21 @@ impl FixtureStrategy {
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
         AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
+        if self.scenario == "r2-availability" {
+            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"));
+            self.subscribe_data(data_type, None, None);
+        }
         self.submit(None)
+    }
+    fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        if self.scenario == "r2-availability" {
+            let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"));
+            assert_eq!(data.data_type, data_type);
+            assert_eq!(self.cache().custom_data(&data_type).as_ref(), Some(data));
+            assert!(self.cache().custom_data(&CloseAvailability::data_type(AccountId::from("CTP-OTHER"))).is_none());
+            self.advance_availability()?;
+        }
+        Ok(())
     }
     fn on_stop(&mut self) -> Result<()> { Ok(()) }
 }
@@ -143,6 +205,7 @@ nautilus_strategy!(FixtureStrategy, {
                 "rates" => "calculated_from_rate", "unknown" => "unknown", _ => "fixture_oracle",
             });
             self.opening_position.replace(Some(id));
+            self.advance_availability().unwrap();
             if matches!(self.scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") {
                 self.submit(Some(id)).unwrap();
             }
@@ -161,6 +224,7 @@ nautilus_strategy!(FixtureStrategy, {
             // The final real fill must reach Core before the authoritative
             // funds report; the account-state subscriber stops the node.
             self.terminal.replace(Some(OrderStatus::Filled));
+            self.advance_availability().unwrap();
         }
     }
 });
@@ -175,7 +239,7 @@ async fn native_live_node_orders() -> Result<()> {
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -208,7 +272,7 @@ async fn native_live_node_orders() -> Result<()> {
             strategy_id: Some("FIXTURE-001".into()), order_id_tag: Some("001".into()), ..Default::default()
         }),
         handle: handle.clone(), scenario: scenario.clone(), fee_mode: fee_mode.clone(), opening_position: opening_position.clone(),
-        terminal: terminal.clone(),
+        terminal: terminal.clone(), availability_close_sent: false,
     })?;
     let cache = node.kernel().cache();
     // The standard Portfolio account-state topic is published only after
@@ -255,10 +319,10 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability") || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
         assert_eq!(open.status(), expected);
-        if scenario == "r1-fill" {
+        if matches!(scenario.as_str(), "r1-fill" | "r2-availability") {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
             assert!(position.is_closed());
