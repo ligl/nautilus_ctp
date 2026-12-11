@@ -557,7 +557,7 @@ impl ExecutionClient for CtpExecutionClient {
             )?;
             let baseline = if self.dispatch_profile.is_some() {
                 Some(dispatch::DispatchBaseline::prepare(coverage, &cache, &report, &rows,
-                    self.trader_id, self.client_id, self.account_id())?)
+                    self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?)
             } else {
                 None
             };

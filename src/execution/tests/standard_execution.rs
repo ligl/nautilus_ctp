@@ -294,7 +294,7 @@ async fn native_live_node_orders() -> Result<()> {
         let mut order = OrderAny::Limit(LimitOrder::new(
             trader, strategy, id, client_order, OrderSide::Buy, Quantity::from(1), px,
             TimeInForce::Day, None, false, false, false, None, None, None, None, None,
-            None, None, None, None, None, None, UUID4::new(), accepted,
+            None, None, None, None, None, Some(vec!["ctp.offset=OPEN".into()]), UUID4::new(), accepted,
         ));
         order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
             trader, strategy, id, client_order, account, UUID4::new(), accepted, accepted,
@@ -315,7 +315,7 @@ async fn native_live_node_orders() -> Result<()> {
             let position = Position::new(&instrument, fill);
             cache.add_instrument(instrument)?;
             cache.add_order(order, Some(position_id), Some(ClientId::from("CTP")), false)?;
-            cache.add_position_without_order(&position, OmsType::Hedging)?;
+            cache.add_position(&position, OmsType::Hedging)?;
             opening_position.replace(Some(position_id));
         } else {
             cache.add_instrument(instrument)?;

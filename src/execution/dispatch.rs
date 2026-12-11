@@ -241,7 +241,7 @@ impl DispatchBaseline {
         coverage: crate::ctp_api::ExecutionCoverage, cache: &Cache,
         mass: &nautilus_model::reports::ExecutionMassStatus,
         rows: &[crate::close::CloseInventory], trader: TraderId, client: ClientId,
-        account: AccountId,
+        account: AccountId, exchanges: &[CtpExchange],
     ) -> Result<Self> {
         coverage.ensure_current()?;
         ensure!(mass.account_id == account && mass.client_id == client
@@ -261,18 +261,20 @@ impl DispatchBaseline {
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
             let owner = report.client_order_id.context("CTP execution recovery requires established Core order ownership")?;
+            // Reuse the original Core initialization contract. reduce_only
+            // alone cannot distinguish CloseToday from CloseYesterday.
+            let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
             let order = cache.order(&owner).context("CTP recovery missing Core order")?;
             let context = OrderContext::from(&*order);
             reconciliation::check_report_terms(&context, report)?;
-            ensure!(order.trader_id() == trader && order.account_id() == Some(account)
-                && cache.client_id(&owner) == Some(&client) && !order.strategy_id().is_external()
-                && order.status() == report.order_status && order.filled_qty() == report.filled_qty
+            ensure!(order.status() == report.order_status && order.filled_qty() == report.filled_qty
                 && order.venue_order_id() == Some(venue)
+                && intent.instrument_id == id && row.offset == Some(intent.offset)
+                && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal())
                 && row.local.is_complete()
-                && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id)
-                && split_future_id(&id)?.1 == CtpExchange::Shfe,
-                "CTP execution recovery requires exact covered Core and native order identity");
-            let offset = row.offset.context("CTP recovery missing offset")?;
+                && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
+                "CTP execution recovery requires exact covered Core and native order identity/offset");
+            let offset = intent.offset;
             let wire = (split_future_id(&id)?.1, row.instrument.clone());
             ensure!(by_wire.insert(wire, id).is_none_or(|prior| prior == id)
                 && by_local.insert(row.local.clone(), owner).is_none()
