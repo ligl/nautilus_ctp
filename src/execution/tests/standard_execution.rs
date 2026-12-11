@@ -28,9 +28,9 @@ impl ExecutionClientFactory for FixtureFactory {
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability") {
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
-                .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability") { 2 } else { 1 }) {
+                .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered") { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
                 fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
             }
@@ -125,6 +125,10 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario == "r3-covered" {
+            let position = self.opening_position.borrow().context("Missing recovered Core position")?;
+            return self.submit(Some(position));
+        }
         AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
         if self.scenario == "r2-availability" {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
@@ -193,6 +197,7 @@ nautilus_strategy!(FixtureStrategy, {
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
         if event.client_order_id == ClientOrderId::from("O-OPEN") {
+            assert_ne!(self.scenario, "r3-covered", "covered opening trade must never be delivered again");
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
                 "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
@@ -240,7 +245,7 @@ async fn native_live_node_orders() -> Result<()> {
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -267,6 +272,49 @@ async fn native_live_node_orders() -> Result<()> {
         .build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
+    if scenario == "r3-covered" {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
+            orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
+        let instrument = intent::tests::contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("FIXTURE-001");
+        let client_order = ClientOrderId::from("O-OPEN");
+        let account = AccountId::from("CTP-TEST");
+        let venue = reconciliation::order_id(id, "20261201", "42")?;
+        let trade = TradeId::new_checked(format!("{id}:20261201:75"))?;
+        let position_id = PositionId::from("P-RECOVERED");
+        let accepted = reconciliation::event_time("20261201", "09:00:00")?;
+        let at = reconciliation::event_time("20261201", "09:00:01")?;
+        let px = Price::from("3100");
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, id, client_order, OrderSide::Buy, Quantity::from(1), px,
+            TimeInForce::Day, None, false, false, false, None, None, None, None, None,
+            None, None, None, None, None, None, UUID4::new(), accepted,
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, id, client_order, account, UUID4::new(), accepted, accepted,
+        )))?;
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, id, client_order, venue, account, UUID4::new(), accepted, accepted, false,
+        )))?;
+        let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
+            .into_iter().collect();
+        let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
+            OrderSide::Buy, OrderType::Limit, Quantity::from(1), px, Currency::CNY(),
+            LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
+            Some(position_id), Some(Money::from("2 CNY")), Some(info));
+        order.apply(OrderEventAny::Filled(fill.clone()))?;
+        let position = Position::new(&instrument, fill);
+        let cache = node.kernel().cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument)?;
+        cache.add_order(order, Some(position_id), Some(ClientId::from("CTP")), false)?;
+        cache.add_position_without_order(&position, OmsType::Hedging)?;
+        cache.build_index();
+        opening_position.replace(Some(position_id));
+    }
     let handle = node.handle();
     node.add_strategy(FixtureStrategy {
         core: StrategyCore::new(StrategyConfig {
@@ -280,7 +328,7 @@ async fn native_live_node_orders() -> Result<()> {
     // Core applies the report. No polling, artificial delay or shadow ledger.
     let final_balance = Money::from(if fee_mode == "rates" { "999993.75 CNY" } else { "999995 CNY" });
     let report_seen = Rc::new(RefCell::new(false));
-    let handler = (scenario == "r1-fill").then(|| {
+    let handler = matches!(scenario.as_str(), "r1-fill" | "r3-covered").then(|| {
         let cache = cache.clone();
         let handle = handle.clone();
         let terminal = terminal.clone();
@@ -312,7 +360,7 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
-    if scenario == "r1-fill" {
+    if matches!(scenario.as_str(), "r1-fill" | "r3-covered") {
         assert!(*report_seen.borrow(), "missing standard Core funds report");
     }
     if expected == OrderStatus::Submitted {
@@ -321,10 +369,10 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered") || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
         assert_eq!(open.status(), expected);
-        if matches!(scenario.as_str(), "r1-fill" | "r2-availability") {
+        if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered") {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
             assert!(position.is_closed());

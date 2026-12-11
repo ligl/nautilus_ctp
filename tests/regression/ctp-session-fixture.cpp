@@ -333,7 +333,7 @@ public:
         account.Balance = 1000000.0;
         account.Available = 1000000.0;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (scenario && std::strcmp(scenario, "r1-fill") == 0 && close_count_ > 0) {
+        if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || covered_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
             const bool rates = mode && std::strcmp(mode, "rates") == 0;
             // Independent, explicit broker report oracle, in CNY cents.
@@ -426,7 +426,7 @@ public:
             row.TodayPosition = overnight() ? 0 : quantity;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
-        if (worker_close() && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
+        if ((worker_close() || covered_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
             emit("hc2701", THOST_FTDC_PD_Short, 1);
             if (multiple()) {
@@ -445,7 +445,7 @@ public:
             std::fflush(stdout);
             return 0; // Accepted query with deliberately withheld response.
         }
-        if (worker_close()) {
+        if (worker_close() || covered_recovery()) {
             CThostFtdcInvestorPositionDetailField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
@@ -453,13 +453,13 @@ public:
             std::strcpy(row.ExchangeID, "SHFE");
             std::strcpy(row.TradingDay, "20261201");
             std::strcpy(row.OpenDate, "20261201");
-            std::strcpy(row.TradeID, "73");
+            std::strcpy(row.TradeID, covered_recovery() ? "75" : "73");
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.Direction = THOST_FTDC_D_Buy;
             row.TradeType = '0';
             row.SpecPosiType = '#';
             row.Volume = 2 - close_count_;
-            row.CloseVolume = close_count_;
+            row.CloseVolume = covered_recovery() ? close_count_ - 1 : close_count_;
             row.OpenPrice = 3100;
             spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
         }
@@ -570,6 +570,11 @@ public:
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
         }
+        if (covered_recovery()) {
+            auto seed = private_order_row(false, true, "101", "     42");
+            spi_->OnRspQryOrder(&seed, nullptr, id, false);
+            if (close_count_ == 2) spi_->OnRspQryOrder(&close_orders_[0], nullptr, id, false);
+        }
         if (worker_close()) {
             auto seed = private_order_row(false, true, "27", "   123");
             seed.VolumeTotalOriginal = 2;
@@ -597,6 +602,11 @@ public:
             if (recovery_fault_ == RecoveryFault::PrivateTrade) {
                 spi_->OnRtnTrade(&row);
             }
+        }
+        if (covered_recovery()) {
+            auto seed = recovered_trade_row();
+            spi_->OnRspQryTrade(&seed, nullptr, id, false);
+            if (close_count_ == 2) spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
         }
         if (worker_close()) {
             auto seed = private_trade_row();
@@ -626,7 +636,7 @@ public:
         }
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 ||
                          std::strcmp(scenario, "r2-close-yesterday-empty") == 0 ||
-                         std::strcmp(scenario, "r2-availability") == 0)) return r1_fill_insert(request, id);
+                         std::strcmp(scenario, "r2-availability") == 0 || covered_recovery())) return r1_fill_insert(request, id);
         if (!scenario) {
             std::puts("ERROR: unexpected fixture order insert");
             std::fflush(stdout);
@@ -759,9 +769,22 @@ private:
     int insert_id_ = 0;
     unsigned refresh_order_queries_ = 0;
     CThostFtdcOrderField active_order_{};
-    int close_count_ = 0;
+    int close_count_ = covered_recovery() ? 1 : 0;
     CThostFtdcOrderField close_orders_[2]{};
     CThostFtdcTradeField close_trades_[2]{};
+
+    static bool covered_recovery() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "r3-covered") == 0;
+    }
+
+    static CThostFtdcTradeField recovered_trade_row() {
+        auto row = private_trade_row();
+        std::strcpy(row.OrderRef, "101");
+        std::strcpy(row.OrderSysID, "     42");
+        std::strcpy(row.TradeID, "75");
+        return row;
+    }
 
     static bool worker_close() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
@@ -800,6 +823,19 @@ private:
         trade.OffsetFlag = request->CombOffsetFlag[0];
         std::puts("Fixture Trader received one order insert");
         std::fflush(stdout);
+        if (covered_recovery()) {
+            close_orders_[0] = order;
+            close_trades_[0] = trade;
+            // Re-deliver the actual covered historical trade and order before
+            // the new close. The adapter must not mutate inventory or emit a
+            // second opening fill for the historical duplicate.
+            auto historical_trade = recovered_trade_row();
+            auto historical_order = private_order_row(false, true, "101", "     42");
+            spi_->OnRtnTrade(&historical_trade);
+            spi_->OnRtnOrder(&historical_order);
+            std::puts("Fixture Trader replayed covered historical trade");
+            std::fflush(stdout);
+        }
         spi_->OnRtnTrade(&trade);
         spi_->OnRtnOrder(&order);
         spi_->OnRtnOrder(&order);

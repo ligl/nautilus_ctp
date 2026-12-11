@@ -44,7 +44,7 @@ def main():
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered")),
             ("r1-fill", "rates"), ("r1-partial", "unknown"),
         ):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -78,8 +78,10 @@ def main():
                 assert "Strategy observed Core-cached native close availability and flat inventory" in result.stdout, scenario
             if scenario == "r2-close-yesterday-empty":
                 assert "ERROR: yesterday close reached native SDK" not in result.stdout, scenario
-            if scenario == "r1-fill":
+            if scenario in ("r1-fill", "r3-covered"):
                 assert result.stdout.count("Fixture Trader final funds report") >= 1, scenario
+            if scenario == "r3-covered":
+                assert result.stdout.count("Fixture Trader replayed covered historical trade") == 1, scenario
             if fee_mode == "rates":
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
