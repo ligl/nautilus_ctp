@@ -13,7 +13,10 @@ use nautilus_model::{
     types::{Price, Quantity},
 };
 
-use crate::{calendar::{ExchangeCalendar, TradingPhase}, common::enums::CtpExchange};
+use crate::{
+    calendar::{ExchangeCalendar, TradingPhase},
+    common::enums::{CtpExchange, split_future_id},
+};
 
 use super::{
     observation::{CounterChange, CounterObservation},
@@ -22,13 +25,13 @@ use super::{
     trade_snapshots::{Activity, CLOSE_DELAY, Observation},
 };
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
-    let symbol = instrument.symbol.as_str();
-    let product = symbol.trim_end_matches(|c: char| c.is_ascii_digit());
-    instrument.venue == CtpExchange::Shfe.into()
-        && product.len() < symbol.len()
-        && ["rb", "hc", "bu"]
-            .iter()
-            .any(|supported| product.eq_ignore_ascii_case(supported))
+    let Ok((contract, CtpExchange::Shfe)) = split_future_id(&instrument) else {
+        return false;
+    };
+    let product = contract.trim_end_matches(|c: char| c.is_ascii_digit());
+    ["rb", "hc", "bu"]
+        .iter()
+        .any(|supported| product.eq_ignore_ascii_case(supported))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

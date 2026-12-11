@@ -258,3 +258,17 @@ This checkpoint supersedes earlier interim implementation-status descriptions, n
 | R5 | Unified validation entrypoint and explicit deferred/blocking cases | Local build/test and benchmark evidence; production remains blocked |
 
 Run the existing unified `bash test.sh --full` locally against the current main revision. The three-attempt reconnect budget is a provisional conservative policy, not a broker rule. The 4096 retained-order limit is a fail-closed bound, not evidence of safe retirement. Do not enable production submission based on command exit codes, unit assertions, or successful read-only reconnect. No Core changes or synthetic fee/identity/position facts.
+
+## Local Cargo regression repair (2026-12-11)
+
+Base `2794af0` plus the repair in this change, Linux x86_64, Rust 1.100.1, locked dependencies. The repair uses the physical market from the canonical ID for Bar admission, matches captures by their recorded delivery fields, and supplies a bounded window to the unsupported-position-history test.
+
+| Command | Result |
+|---|---|
+| `cargo test --locked` | EXIT_0, 469 passed, 9 ignored |
+| `cargo test --locked --no-default-features --features openctp` | EXIT_0, 469 passed, 9 ignored |
+| `cargo test --locked --no-default-features` | EXIT_0, 46 passed, 1 ignored |
+| `cargo test --locked --example node_data_tester instrument_capture::tests::` with each SDK family | EXIT_0, 2 passed per family using synthetic query records |
+| `cargo check --locked --manifest-path tools/ctp-capture/Cargo.toml` with default `tts` and separately with `--no-default-features --features simnow` | EXIT_0 for each |
+
+The full offline regression, ignored fixtures and production acceptance remain pending. No broker connections or trading actions occurred.

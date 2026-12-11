@@ -117,7 +117,7 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.generate_fill_reports(GenerateFillReports::new(
         uuid, ts, Some(instrument), None, Some(ts), None, None, None)).await.is_err());
     assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
-        uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), Some(ts), None, None, None)).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     let venue = nautilus_model::identifiers::VenueOrderId::from("m2701-XDCE.CTP:20261116:123");
     let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None);

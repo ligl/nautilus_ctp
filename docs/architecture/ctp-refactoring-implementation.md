@@ -43,6 +43,8 @@ Data 配置必须含交易日历，即使仅订阅 Quote/Book；指定实际合�
 
 精确及批量查询须完整终止、ID 唯一、作用域正确、整批转换、native release 确认后提交 Store；失败/取消不能留下部分定义。全量定义限六所支持的普通期货，显式分类范围，错误/未知/重复/溢出/空结果 fail closed，成功替换 Store 并设 initialized；非空 filters 未支持时明确拒绝。全量不是实时同步，也不等于订阅范围。独立 Provider Session 不订阅不相关 private/public streams。账户合约定义需求由真实完整账户范围决定，不能依赖行情主合约集合。
 
+示例节点从离线查询记录引导合约时，使用记录中的 `ExchangeID`、`ProductID`、`DeliveryYear` 和 `DeliveryMonth` 生成标准 ID，以 `InstrumentID` 保留原生代码。目标定义必须唯一且所属请求成功结束。缺少权威交割年月的旧记录需要可信定义补充后才能用于引导。
+
 ## 5. 原生协议与验证
 
 Native owner 维护实际资源、代次隔离、有界回调和真实失效传播；回调复制原生输入并入队，不能阻塞等待 Core、不静默丢失或 panic 穿越 FFI。查询串行并遵守实际流控、timeout、request id、bIsLast、scope；超时不表示 SDK 已取消，旧代回调不得污染新代。资源释放须确认；仅保留有证据的 SDK 兼容等待，不添加业务 sleep。交易命令和查询重试不同。

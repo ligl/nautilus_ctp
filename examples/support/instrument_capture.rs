@@ -2,12 +2,31 @@
 use std::{fs::File, io::{BufRead, BufReader}, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use nautilus_ctp::instruments::{CtpInstrument, parse_future};
+use nautilus_ctp::{
+    exchange::future_id,
+    instruments::{CtpInstrument, parse_future},
+};
 use nautilus_model::{identifiers::InstrumentId, instruments::FuturesContract};
 use serde_json::Value;
 
 fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
     row[key].as_str().with_context(|| format!("Missing instrument field {key}"))
+}
+
+fn integer(row: &Value, key: &str) -> Result<i32> {
+    row[key]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .with_context(|| format!("Missing or invalid instrument field {key}"))
+}
+
+fn capture_id(row: &Value) -> Result<InstrumentId> {
+    future_id(
+        field(row, "ExchangeID")?.parse()?,
+        field(row, "ProductID")?,
+        integer(row, "DeliveryYear")?,
+        integer(row, "DeliveryMonth")?,
+    )
 }
 
 pub(super) fn load(path: &Path, ids: &[InstrumentId]) -> Result<Vec<FuturesContract>> {
@@ -24,12 +43,11 @@ fn parse(reader: impl BufRead, ids: &[InstrumentId]) -> Result<Vec<FuturesContra
         }
     }
     ids.iter().map(|id| {
-        let matched: Vec<_> = rows.iter().filter(|event| {
-            event["data"]["InstrumentID"].as_str() == Some(id.symbol.as_str())
-                && event["data"]["ExchangeID"].as_str() == Some(id.venue.as_str())
-        }).collect();
+        let matched: Vec<_> = rows.iter()
+            .filter(|event| capture_id(&event["data"]).is_ok_and(|candidate| candidate == *id))
+            .collect();
         let [event] = matched.as_slice() else {
-            anyhow::bail!("Expected exactly one recorded instrument definition for {id}");
+            anyhow::bail!("Expected exactly one recorded instrument definition with delivery year and month for {id}");
         };
         let request = event["request_id"].as_i64().context("Missing instrument request ID")?;
         let responses: Vec<_> = rows.iter().filter(|row| {
@@ -49,9 +67,11 @@ fn parse(reader: impl BufRead, ids: &[InstrumentId]) -> Result<Vec<FuturesContra
             exchange_id: field(raw, "ExchangeID")?,
             product_id: field(raw, "ProductID")?,
             product_class: field(raw, "ProductClass")?,
+            delivery_year: integer(raw, "DeliveryYear")?,
+            delivery_month: integer(raw, "DeliveryMonth")?,
             open_date: field(raw, "OpenDate")?,
             expire_date: field(raw, "ExpireDate")?,
-            volume_multiple: raw["VolumeMultiple"].as_i64().context("Missing VolumeMultiple")?.try_into()?,
+            volume_multiple: integer(raw, "VolumeMultiple")?,
             price_tick: field(raw, "PriceTick")?.parse()?,
         }, received.into(), received.into())?;
         ensure!(definition.id == *id, "Captured instrument identity mismatch");
@@ -68,19 +88,21 @@ mod tests {
         json!({"kind":"instrument","domain":"Trader","connection":"primary",
                "request_id":7,"is_last":true,"error_id":0,"received_ns":"1796717273230805297",
                "data":{"InstrumentID":"rb2701","ExchangeID":"SHFE","ProductID":"rb",
-                       "ProductClass":"1","OpenDate":"20260116","ExpireDate":"20270115",
+                       "ProductClass":"1","DeliveryYear":2027,"DeliveryMonth":1,
+                       "OpenDate":"20260116","ExpireDate":"20270115",
                        "VolumeMultiple":10,"PriceTick":"1"}})
     }
 
     fn read(rows: &[Value]) -> Result<Vec<FuturesContract>> {
         let text = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-        parse(text.as_bytes(), &["rb2701.SHFE".parse().unwrap()])
+        parse(text.as_bytes(), &["rb2701-XSGE.CTP".parse().unwrap()])
     }
 
     #[test]
     fn accepts_completed_query() {
         let definition = read(&[sample()]).unwrap().pop().unwrap();
-        assert_eq!(definition.id.to_string(), "rb2701.SHFE");
+        assert_eq!(definition.id.to_string(), "rb2701-XSGE.CTP");
+        assert_eq!(definition.raw_symbol.as_str(), "rb2701");
         assert_eq!(definition.ts_init.as_u64(), 1796717273230805297);
     }
 
@@ -100,5 +122,8 @@ mod tests {
         let mut foreign = sample();
         foreign["data"]["ExchangeID"] = json!("DCE");
         assert!(read(&[foreign]).is_err());
+        let mut missing_delivery = sample();
+        missing_delivery["data"]["DeliveryYear"] = Value::Null;
+        assert!(read(&[missing_delivery]).is_err());
     }
 }
