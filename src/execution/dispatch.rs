@@ -22,7 +22,7 @@ use crate::{close::{CloseAvailability, CloseBucket, CloseInventory}, common::enu
     CommandAttempt, CtpOrderSide, InvestorRow, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
-use super::{intent::SubmitIntent, reconciliation::{self, order_id, order_report}};
+use super::{intent::SubmitIntent, inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id, order_report}};
 
 // R1 bounds, not production capacity or eviction policies.
 const MAX_ORDERS: usize = 4096;
@@ -228,6 +228,7 @@ pub(super) struct Dispatch {
     profile: DispatchProfile,
     rate_facts: Option<RateFacts>,
     baseline_day: Option<String>,
+    inventory: PhysicalInventory,
     data_sender: EventSender<DataEvent>,
     // Last delivered projection only, for change suppression. Never consulted
     // for admission or used as a second inventory source.
@@ -247,6 +248,7 @@ struct Tracked {
     cancel: Option<(UUID4, CommandAttempt)>,
     venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
     trades: HashMap<TradeId, Arc<InvestorRow<TradeSnapshot>>>,
+    filled: i64,
     canceled: Option<(i32, UnixNanos)>,
     cancel_emitted: bool,
     rejected: bool,
@@ -257,7 +259,7 @@ struct Tracked {
 impl Dispatch {
     pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>,
         data_sender: EventSender<DataEvent>) -> Self {
-        Self { emitter, profile, rate_facts, baseline_day: None, data_sender, last_availability: None,
+        Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), data_sender, last_availability: None,
             orders: HashMap::new(), held: HashMap::new() }
     }
 
@@ -278,20 +280,12 @@ impl Dispatch {
             // A trade awaiting its authoritative association invalidates the
             // projection until it is covered. Do not publish guessed buckets.
             let inventory = if self.held.is_empty() {
-                let mut instruments: Vec<_> = self.orders.values().map(|order| order.instrument.id()).collect();
+                let mut instruments: Vec<_> = self.inventory.instruments().collect();
                 instruments.sort_unstable();
-                instruments.dedup();
                 let projected = (|| -> Result<Vec<CloseInventory>> {
                     let mut rows = Vec::with_capacity(instruments.len() * 2);
                     for instrument_id in instruments {
-                        for (side, close_side) in [(PositionSide::Long, CtpOrderSide::Sell),
-                            (PositionSide::Short, CtpOrderSide::Buy)] {
-                            rows.push(CloseInventory {
-                                instrument_id, side,
-                                today: self.native_close_bucket(instrument_id, day, close_side, Offset::CloseToday)?,
-                                yesterday: self.native_close_bucket(instrument_id, day, close_side, Offset::CloseYesterday)?,
-                            });
-                        }
+                        rows.extend(self.inventory.observation(instrument_id)?);
                     }
                     Ok(rows)
                 })();
@@ -325,55 +319,13 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Isolated R2 scope: the startup gate proves empty inventory and the
-    /// session has not crossed a trading day. Reuse retained native trades
-    /// and native command/terminal facts; do not construct a second OMS.
-    /// Nonempty startup, external orders and rollover remain unsupported.
+    /// Physical admission reads the same incremental inventory as publication.
+    /// No history scan. Unknown day or unassociated callback blocks sending.
     fn native_close_bucket(&self, instrument: nautilus_model::identifiers::InstrumentId, day: &str,
         side: CtpOrderSide, offset: Offset) -> Result<CloseBucket> {
-        ensure!(matches!(offset, Offset::CloseToday | Offset::CloseYesterday)
-            && self.baseline_day.as_deref() == Some(day)
+        ensure!(self.baseline_day.as_deref() == Some(day)
             && self.held.is_empty(), "CTP physical inventory is not covered");
-        let mut held_qty = 0_i64;
-        let mut reserved = 0_i64;
-        for order in self.orders.values().filter(|order| order.instrument.id() == instrument) {
-            ensure!(order.insert.trading_day() == day, "CTP physical inventory requires a new trading-day baseline");
-            // Open buys create long-today; open sells create short-today.
-            // A closing sell consumes long; a closing buy consumes short.
-            for trade in order.trades.values() {
-                let row = trade.trade();
-                ensure!(row.trading_day == day && row.quantity > 0,
-                    "CTP physical inventory trade outside baseline");
-                let delta = match (row.side, row.offset) {
-                    (Some(open_side), Some(Offset::Open))
-                        if open_side != side && offset == Offset::CloseToday => i64::from(row.quantity),
-                    (Some(close_side), Some(close_offset))
-                        if close_side == side && close_offset == offset => -i64::from(row.quantity),
-                    _ => 0,
-                };
-                held_qty = held_qty.checked_add(delta).context("CTP physical quantity overflow")?;
-            }
-            let close_side = match order.context.identity.order_side {
-                OrderSide::Buy => CtpOrderSide::Buy,
-                OrderSide::Sell => CtpOrderSide::Sell,
-            };
-            if order.offset != offset || close_side != side || order.rejected {
-                continue;
-            }
-            // Q-F for active/unknown, C-F for a native canceled order.
-            // F is actual retained native trade quantity, not Core filled_qty.
-            let covered = order.published_qty();
-            let commitment = order.canceled.map_or(i64::from(order.native_quantity), |(traded, _)| i64::from(traded));
-            let remaining = commitment.checked_sub(covered).context("CTP physical commitment overflow")?;
-            ensure!(remaining >= 0, "CTP physical commitment conflicts with native fills");
-            reserved = reserved.checked_add(remaining).context("CTP physical reservation overflow")?;
-        }
-        let available = held_qty.checked_sub(reserved).context("CTP physical availability overflow")?;
-        ensure!(held_qty >= 0 && available >= 0, "CTP physical close commitments exceed inventory");
-        Ok(CloseBucket {
-            quantity: Quantity::from_decimal_dp(Decimal::from(held_qty), 0)?,
-            reserved: Quantity::from_decimal_dp(Decimal::from(reserved), 0)?,
-        })
+        self.inventory.bucket(instrument, closing_side(side), offset)
     }
 
     pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
@@ -413,6 +365,7 @@ impl Dispatch {
             }
         }
         let native_quantity = native.quantity;
+        let native_side = native.side;
         let raw_symbol = instrument.raw_symbol();
         let result = session.dispatch_insert(native, raw_symbol.as_str(), |insert| {
             let at = now();
@@ -420,9 +373,12 @@ impl Dispatch {
                 self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
                 self.emitter.account_id(), UUID4::new(), at, at,
             )))?;
+            // The worker owns admission serially; a successful pre-check
+            // cannot race another physical reservation in this callback.
+            self.inventory.reserve(i.instrument_id, native_side, offset, i64::from(native_quantity))?;
             self.orders.insert(i.client_order_id, Tracked {
                 context, offset, native_quantity, instrument, insert, cancel: None, venue: None,
-                trades: HashMap::new(), canceled: None, cancel_emitted: false, rejected: false,
+                trades: HashMap::new(), filled: 0, canceled: None, cancel_emitted: false, rejected: false,
                 cancel_rejected: false, fee_unknown: false,
             });
             Ok(())
@@ -471,7 +427,12 @@ impl Dispatch {
     }
 
     pub(super) fn observe(&mut self, event: TraderPrivateEvent) -> Result<()> {
-        self.observe_inner(event)?;
+        // A failed native fact must never leave an apparently valid inventory
+        // even if a caller is in the middle of a query and catches the error.
+        if let Err(error) = self.observe_inner(event) {
+            let _ = self.invalidate_availability();
+            return Err(error);
+        }
         self.publish_availability()
     }
 
@@ -484,7 +445,7 @@ impl Dispatch {
                     if order.insert.id() == request {
                         if let ReplyEvidence::ReportedError(code) = order.insert.verify(&reply)? {
                             ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
-                            order.reject(&self.emitter, at, &format!("CTP insert error {code}"))?;
+                            order.reject(&self.emitter, &mut self.inventory, at, &format!("CTP insert error {code}"))?;
                         }
                         return Ok(());
                     }
@@ -534,7 +495,7 @@ impl Dispatch {
                 let Some(venue) = venue else {
                     if row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8 && row.traded == 0 {
                         ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
-                        order.reject(&self.emitter, at, "CTP native order rejected")?;
+                        order.reject(&self.emitter, &mut self.inventory, at, "CTP native order rejected")?;
                     }
                     return Ok(());
                 };
@@ -550,13 +511,11 @@ impl Dispatch {
                     order.venue = Some((venue, Arc::clone(&observation)));
                 }
                 if report.order_status == OrderStatus::Canceled {
-                    let fact = (row.traded, report.ts_last);
-                    ensure!(order.canceled.is_none_or(|prior| prior == fact), "Conflicting CTP cancel facts");
-                    order.canceled = Some(fact);
+                    order.observe_cancel(&mut self.inventory, row.traded, report.ts_last)?;
                 }
                 if let Some(held) = self.held.remove(&venue) {
                     for (received, trade) in held {
-                        order.fill(&self.emitter, &self.profile, self.rate_facts.as_ref(), received, trade)?;
+                        order.fill(&self.emitter, &mut self.inventory, &self.profile, self.rate_facts.as_ref(), received, trade)?;
                     }
                 }
                 order.publish_cancel(&self.emitter)?;
@@ -576,7 +535,7 @@ impl Dispatch {
                 let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
                 if let Some(order) = self.orders.values_mut().find(|order|
                     order.venue.as_ref().is_some_and(|(id, _)| *id == venue)) {
-                    order.fill(&self.emitter, &self.profile, self.rate_facts.as_ref(), at, observation)?;
+                    order.fill(&self.emitter, &mut self.inventory, &self.profile, self.rate_facts.as_ref(), at, observation)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
                     ensure!(self.held.values().map(Vec::len).sum::<usize>() < MAX_HELD_TRADES,
@@ -590,21 +549,46 @@ impl Dispatch {
 }
 
 impl Tracked {
-    fn reject(&mut self, emitter: &ExecutionEventEmitter, at: UnixNanos, reason: &str) -> Result<()> {
+    fn native_side(&self) -> CtpOrderSide {
+        match self.context.identity.order_side {
+            OrderSide::Buy => CtpOrderSide::Buy, OrderSide::Sell => CtpOrderSide::Sell,
+        }
+    }
+
+    fn observe_cancel(&mut self, inventory: &mut PhysicalInventory, traded: i32, at: UnixNanos) -> Result<()> {
+        let fact = (traded, at);
+        ensure!(!self.rejected && i64::from(traded) >= self.filled && traded <= self.native_quantity,
+            "CTP terminal quantity conflicts with native fills");
+        if let Some(prior) = self.canceled {
+            ensure!(prior == fact, "Conflicting CTP cancel facts");
+        } else {
+            // Release Q-C only. C-F remains reserved until genuine fills arrive.
+            inventory.release(self.instrument.id(), self.native_side(), self.offset,
+                i64::from(self.native_quantity - traded))?;
+            self.canceled = Some(fact);
+        }
+        Ok(())
+    }
+
+    fn reject(&mut self, emitter: &ExecutionEventEmitter, inventory: &mut PhysicalInventory,
+        at: UnixNanos, reason: &str) -> Result<()> {
         if !self.rejected {
+            ensure!(self.filled == 0 && self.canceled.is_none(), "CTP rejection conflicts with native fills");
+            inventory.release(self.instrument.id(), self.native_side(), self.offset,
+                i64::from(self.native_quantity))?;
+            self.rejected = true;
             let CommandFailure::VenueRejected(reason) = CommandFailure::venue_rejected(reason) else { unreachable!() };
             let i = self.context.identity;
             emitter.try_send_order_event(OrderEventAny::Rejected(OrderRejected::new(
                 emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id, emitter.account_id(),
                 reason.as_str().into(), UUID4::new(), at, now(), false, false,
             )))?;
-            self.rejected = true;
         }
         Ok(())
     }
 
     fn published_qty(&self) -> i64 {
-        self.trades.values().map(|trade| i64::from(trade.trade().quantity)).sum()
+        self.filled
     }
 
     fn publish_cancel(&mut self, emitter: &ExecutionEventEmitter) -> Result<()> {
@@ -623,7 +607,7 @@ impl Tracked {
         Ok(())
     }
 
-    fn fill(&mut self, emitter: &ExecutionEventEmitter, profile: &DispatchProfile,
+    fn fill(&mut self, emitter: &ExecutionEventEmitter, inventory: &mut PhysicalInventory, profile: &DispatchProfile,
         rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
         let row = trade.trade();
         let i = self.context.identity;
@@ -641,10 +625,15 @@ impl Tracked {
             ensure!(prior.as_ref() == trade.as_ref(), "Conflicting CTP trade duplicate");
             return Ok(());
         }
-        let total = self.published_qty() + i64::from(row.quantity);
-        ensure!(self.trades.len() < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
+        let total = self.filled.checked_add(i64::from(row.quantity)).context("CTP native fill overflow")?;
+        ensure!(!self.rejected && self.trades.len() < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
             && self.canceled.is_none_or(|(traded, _)| total <= i64::from(traded)),
             "CTP trade capacity or quantity conflict");
+        // Native inventory advances on the authoritative fact, before
+        // commission resolution or Core delivery. A delivery failure stops
+        // admission; it must not erase the already-observed execution.
+        inventory.fill(instrument, self.native_side(), self.offset, i64::from(row.quantity))?;
+        self.filled = total;
         // Fee failure is not trade failure. The fixture's independent oracle
         // and its explicitly stable rate observations exercise separate paths.
         let (fee, source, rate_received) = if let Some(fee) = profile.fees.get(&(venue, trade_id))

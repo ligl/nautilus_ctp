@@ -324,7 +324,9 @@ impl TraderWorker {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
                             };
                             let _ = response.send(result);
-                            ensure!(session.health().is_transport_valid(), "CTP order query lost transport");
+                            ensure!(session.health().is_transport_valid()
+                                && self.dispatch.as_ref().is_none_or(Dispatch::ready),
+                                "CTP order query lost transport or native coverage");
                             continue;
                         },
                         WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
@@ -349,7 +351,9 @@ impl TraderWorker {
                             if let Err(error) = result {
                                 log::warn!("CTP order query {command_id} failed: {error:#}");
                             }
-                            ensure!(session.health().is_transport_valid(), "CTP order query lost transport");
+                            ensure!(session.health().is_transport_valid()
+                                && self.dispatch.as_ref().is_none_or(Dispatch::ready),
+                                "CTP order query lost transport or native coverage");
                             continue;
                         },
                         WorkerRequest::QueryAccount { generation, command_id } => {
@@ -363,7 +367,9 @@ impl TraderWorker {
                             if let Err(error) = result {
                                 log::warn!("CTP account query {command_id} failed: {error:#}");
                             }
-                            ensure!(session.health().is_transport_valid(), "CTP account refresh lost transport");
+                            ensure!(session.health().is_transport_valid()
+                        && self.dispatch.as_ref().is_none_or(Dispatch::ready),
+                        "CTP account refresh lost transport or native coverage");
                             continue;
                         },
                     };
@@ -402,7 +408,9 @@ impl TraderWorker {
                     if let Err(error) = self.refresh_report(session, epoch).await {
                         log::warn!("CTP account refresh failed: {error:#}");
                     }
-                    ensure!(session.health().is_transport_valid(), "CTP account refresh lost transport");
+                    ensure!(session.health().is_transport_valid()
+                        && self.dispatch.as_ref().is_none_or(Dispatch::ready),
+                        "CTP account refresh lost transport or native coverage");
                 }
             }
         }

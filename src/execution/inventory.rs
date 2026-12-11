@@ -16,6 +16,109 @@ use crate::{
 };
 use super::reconciliation::{resolve_instrument, trading_date};
 
+/// Only the four native physical buckets per instrument. No strategy
+/// positions, order lifecycle, fees, or independent reservations by order.
+/// The serialized owner supplies exactly-once validated native deltas.
+#[derive(Default)]
+pub(super) struct PhysicalInventory {
+    contracts: HashMap<InstrumentId, [PhysicalBucket; 4]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PhysicalBucket {
+    quantity: i64,
+    reserved: i64,
+}
+
+impl PhysicalBucket {
+    fn observation(self) -> Result<CloseBucket> {
+        Ok(CloseBucket {
+            quantity: Quantity::from_decimal_dp(Decimal::from(self.quantity), 0)?,
+            reserved: Quantity::from_decimal_dp(Decimal::from(self.reserved), 0)?,
+        })
+    }
+}
+
+impl PhysicalInventory {
+    fn index(side: PositionSide, offset: Offset) -> Result<usize> {
+        let direction = match side {
+            PositionSide::Long => 0,
+            PositionSide::Short => 2,
+            PositionSide::Flat => anyhow::bail!("CTP physical inventory direction is flat"),
+        };
+        Ok(direction + match offset {
+            Offset::CloseToday => 0,
+            Offset::CloseYesterday => 1,
+            _ => anyhow::bail!("CTP explicit close bucket required"),
+        })
+    }
+
+    pub(super) fn bucket(&self, id: InstrumentId, side: PositionSide, offset: Offset) -> Result<CloseBucket> {
+        let index = Self::index(side, offset)?;
+        self.contracts.get(&id).map_or(PhysicalBucket::default(), |b| b[index]).observation()
+    }
+
+    pub(super) fn ensure_contract(&mut self, id: InstrumentId) {
+        self.contracts.entry(id).or_default();
+    }
+
+    pub(super) fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.contracts.keys().copied()
+    }
+
+    /// Check both quantities before changing either. Rejection never clamps
+    /// or partially updates a bucket.
+    fn adjust(&mut self, id: InstrumentId, side: PositionSide, offset: Offset,
+        quantity_delta: i64, reserved_delta: i64) -> Result<()> {
+        let index = Self::index(side, offset)?;
+        let prior = self.contracts.get(&id).map_or(PhysicalBucket::default(), |b| b[index]);
+        let quantity = prior.quantity.checked_add(quantity_delta).context("CTP physical quantity overflow")?;
+        let reserved = prior.reserved.checked_add(reserved_delta).context("CTP commitment overflow")?;
+        ensure!(quantity >= reserved && reserved >= 0, "CTP physical inventory/commitment conflict");
+        self.contracts.entry(id).or_default()[index] = PhysicalBucket { quantity, reserved };
+        Ok(())
+    }
+
+    pub(super) fn reserve(&mut self, id: InstrumentId, side: CtpOrderSide, offset: Offset,
+        quantity: i64) -> Result<()> {
+        ensure!(quantity > 0, "CTP invalid native reservation quantity");
+        if offset == Offset::Open {
+            self.ensure_contract(id);
+            return Ok(());
+        }
+        self.adjust(id, closing_side(side), offset, 0, quantity)
+    }
+
+    pub(super) fn release(&mut self, id: InstrumentId, side: CtpOrderSide, offset: Offset,
+        quantity: i64) -> Result<()> {
+        ensure!(quantity >= 0, "CTP negative native release quantity");
+        if offset == Offset::Open { return Ok(()); }
+        self.adjust(id, closing_side(side), offset, 0, -quantity)
+    }
+
+    pub(super) fn fill(&mut self, id: InstrumentId, side: CtpOrderSide, offset: Offset,
+        quantity: i64) -> Result<()> {
+        ensure!(quantity > 0, "CTP invalid native fill quantity");
+        if offset == Offset::Open {
+            self.adjust(id, opening_side(side), Offset::CloseToday, quantity, 0)
+        } else {
+            self.adjust(id, closing_side(side), offset, -quantity, -quantity)
+        }
+    }
+
+    pub(super) fn observation(&self, id: InstrumentId) -> Result<Vec<CloseInventory>> {
+        [PositionSide::Long, PositionSide::Short].into_iter().map(|side| {
+            Ok(CloseInventory { instrument_id: id, side,
+                today: self.bucket(id, side, Offset::CloseToday)?,
+                yesterday: self.bucket(id, side, Offset::CloseYesterday)? })
+        }).collect()
+    }
+}
+
+pub(super) fn closing_side(side: CtpOrderSide) -> PositionSide {
+    match side { CtpOrderSide::Sell => PositionSide::Long, CtpOrderSide::Buy => PositionSide::Short }
+}
+
 #[derive(Default)]
 struct Totals {
     gross: [i64; 2],
@@ -28,10 +131,6 @@ struct Totals {
 
 fn opening_side(side: CtpOrderSide) -> PositionSide {
     match side { CtpOrderSide::Buy => PositionSide::Long, CtpOrderSide::Sell => PositionSide::Short }
-}
-
-fn closing_side(side: CtpOrderSide) -> PositionSide {
-    match side { CtpOrderSide::Sell => PositionSide::Long, CtpOrderSide::Buy => PositionSide::Short }
 }
 
 fn add(total: &mut i64, value: i64) -> Result<()> {
@@ -164,6 +263,33 @@ mod tests {
     use super::*;
     use crate::ctp_api::{PositionSnapshot, PositionDetailSnapshot, TradeSnapshot, OrderSnapshot,
         LocalOrderIdentity, TraderHealth};
+
+    #[test]
+    fn incremental_bucket_keeps_reservations_and_real_fills_conserved() {
+        let id = "rb2701-XSGE.CTP".parse().unwrap();
+        let mut book = PhysicalInventory::default();
+        book.fill(id, CtpOrderSide::Buy, Offset::Open, 5).unwrap();
+        book.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 4).unwrap();
+        let bucket = |book: &PhysicalInventory| book.bucket(id, PositionSide::Long, Offset::CloseToday).unwrap();
+        assert_eq!(bucket(&book).available().unwrap(), Quantity::from(1));
+        assert!(book.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 2).is_err());
+        assert_eq!(bucket(&book).reserved, Quantity::from(4));
+        book.fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1).unwrap();
+        assert_eq!(bucket(&book).quantity, Quantity::from(4));
+        assert_eq!(bucket(&book).reserved, Quantity::from(3));
+        // Terminal cumulative C=2, F=1: release Q-C=2; retain C-F=1.
+        book.release(id, CtpOrderSide::Sell, Offset::CloseToday, 2).unwrap();
+        assert_eq!(bucket(&book).available().unwrap(), Quantity::from(3));
+        book.fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1).unwrap();
+        assert_eq!(bucket(&book).quantity, Quantity::from(3));
+        assert_eq!(bucket(&book).reserved, Quantity::from(0));
+        assert!(book.release(id, CtpOrderSide::Sell, Offset::CloseToday, 1).is_err());
+        assert!(book.fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1).is_err());
+        assert_eq!(bucket(&book).quantity, Quantity::from(3));
+        assert!(book.reserve(id, CtpOrderSide::Sell, Offset::CloseYesterday, 1).is_err());
+        book.fill(id, CtpOrderSide::Sell, Offset::Open, 2).unwrap();
+        assert_eq!(book.bucket(id, PositionSide::Short, Offset::CloseToday).unwrap().quantity, Quantity::from(2));
+    }
 
     #[test]
     fn baseline_checks_gross_today_and_frozen_without_calendar_date_bucket_guess() {
