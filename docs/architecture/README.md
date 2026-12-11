@@ -11,6 +11,8 @@
 
 [Nautilus 原生架构与 Adapter 契约研读](nautilus-adapter-contract-study.md)：锁定上游的真实调用链、设计与标准测试依据；后续开发必读。
 
+[CTP Adapter 重写范围复审与路线评估](ctp-refactoring-scope-review-20261212.md)：四轮 Nautilus 研读后的保留/替换边界及建议实施顺序，尚非编码设计或运行验收。
+
 Trader §13 尚不是已支持的交易功能；阶段退出与运行证据见 [S/R checkpoint](../testing/trader-checkpoint.md)。详细领域入口见 [design](../design/README.md)。
 
 [返回文档总索引](../README.md)
