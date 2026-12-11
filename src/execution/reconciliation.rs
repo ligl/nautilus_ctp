@@ -1300,8 +1300,11 @@ mod tests {
             batch(ReportRows::Positions(coverage.positions.clone())),
             &cache, client, account, ctp_venue(), observed,
         ).unwrap();
-        // Legacy isolated dispatch projection remains independently tested
-        // during migration, not a prerequisite of the public mass path.
+        // Retain raw sources for the later forward-status case, not a
+        // second runtime state. The legacy fixture remains separately tested.
+        let mut native_orders = coverage.orders.clone();
+        let native_trades = coverage.trades.clone();
+        let native_positions = coverage.positions.clone();
         assert!(build_mass_status(coverage, &cache, client, account, ctp_venue()).is_ok());
         assert_eq!(mass.order_reports()[&venue].client_order_id, Some(client_order));
         let fills = mass.fill_reports();
@@ -1404,13 +1407,26 @@ mod tests {
             cache.add_order(order, None, Some(client), false).unwrap();
             cache.build_index();
         }
-        let cancel_report = OrderStatusReport::new(
-            account, id, Some(cancel_id), cancel_venue, Some(OrderSide::Buy),
-            OrderType::Limit, TimeInForce::Day, OrderStatus::Canceled,
-            Quantity::from(1), Quantity::from(0), accepted, at, observed, None,
-        ).with_price(px);
-        let mut changed = mass;
-        changed.add_order_reports(vec![cancel_report]);
+        let mut canceled = native_orders[0].clone();
+        canceled.local.order_ref = "102".into();
+        canceled.system_id = "43".into();
+        canceled.state = Some(OrderState::Canceled);
+        canceled.order_status = b'5' as i8;
+        canceled.traded = 0;
+        canceled.remaining = 1;
+        canceled.cancel_time = "09:01:00".into();
+        native_orders.push(canceled);
+        let changed = {
+            let cache = cache.borrow();
+            compose_read_only_mass(
+                batch(ReportRows::Orders(native_orders)),
+                batch(ReportRows::Trades(native_trades)),
+                batch(ReportRows::Positions(native_positions)),
+                &cache, client, account, ctp_venue(), observed,
+            ).unwrap()
+        };
+        assert_eq!(changed.order_reports()[&cancel_venue].client_order_id, Some(cancel_id));
+        assert_eq!(changed.order_reports()[&cancel_venue].order_status, OrderStatus::Canceled);
         let result = manager.reconcile_execution_mass_status(&changed, &engine);
         assert!(result.unresolved_positions.is_empty());
         let cache = cache.borrow();
