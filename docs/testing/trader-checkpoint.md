@@ -316,3 +316,8 @@ The `r4-prior-active-conflict` fixture retains a previous-day accepted Core orde
 ### Integrated restart acceptance checkpoint
 
 The persistence seed now waits for the standard Core reported account event after its actual opening fill: total 999998 CNY, free 996898 CNY, locked 3100 CNY, with the original 2 CNY commission. It stops only after both the open position and authoritative funds have converged. The native fixture and runner assert the seed funds report independently. Same-day and next-day restart candidates, recovered working close, explicit-offset conflict, prior-day active-order conflict, and retained unknown-fee gate are implemented but unexecuted. The next evidence gate is the consolidated local dual-SDK offline regression (`bash test.sh --full`), including separate-process Redis cases when `redis-server` is available. Public execution remains read-only; live-broker validation, incomplete history, and crash durability are not accepted by these scenarios.
+
+
+### Nautilus-centric implementation review (2026-12-12)
+
+Static review at `75c4058`: [NC-01–NC-10 findings and ordered refactoring gates](../architecture/nautilus-centric-review-20261212.md). Report granularity and Core difference processing are the first refactoring target; previous already-matched recovery fixtures remain limited evidence candidates. No production changes or new run evidence.
