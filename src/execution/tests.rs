@@ -111,11 +111,11 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(!client.supports_order_status_query(instrument));
     assert!(!client.provides_bulk_position_coverage(instrument));
     assert!(client.generate_order_status_report(&GenerateOrderStatusReport::new(
-        uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), Some(ts), None, None, None)).await.is_err());
     assert!(client.generate_order_status_reports(&GenerateOrderStatusReports::new(
-        uuid, ts, true, Some(instrument), None, None, None, None)).await.is_err());
+        uuid, ts, true, Some(instrument), Some(ts), None, None, None)).await.is_err());
     assert!(client.generate_fill_reports(GenerateFillReports::new(
-        uuid, ts, Some(instrument), None, None, None, None, None)).await.is_err());
+        uuid, ts, Some(instrument), None, Some(ts), None, None, None)).await.is_err());
     assert!(client.generate_position_status_reports(&GeneratePositionStatusReports::new(
         uuid, ts, Some(instrument), None, None, None, None)).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
@@ -171,6 +171,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
         let WorkerRequest::Coverage(reply) = requests.recv().await.unwrap()
             else { panic!("unexpected private snapshot request") };
+        assert!(reply.initial);
         let orders = (0..rows)
             .map(|index| OrderSnapshot {
                 local: crate::ctp_api::LocalOrderIdentity::default(),
@@ -232,6 +233,20 @@ async fn startup_report_requires_complete_consistent_queries(
     }
     assert!(report.fill_reports().is_empty());
     assert!(report.position_reports().is_empty());
+    // The three granular report methods use standard worker collection,
+    // not fake empty results for unimplemented history windows.
+    let cmd_bulk = GenerateOrderStatusReports::new(uuid, ts, true, Some(instrument), None, None, None, None);
+    let bulk_task = client.generate_order_status_reports_task(&cmd_bulk).unwrap();
+    let ((), ()) = tokio::join!(bulk_task.collection, async {
+        let WorkerRequest::Coverage(reply) = requests.recv().await.unwrap()
+            else { panic!("unexpected bulk coverage request") };
+        assert!(!reply.initial);
+        assert!(reply.response.send(Ok(ExecutionCoverage::for_test("20261116".into(), vec![],
+            vec![make_row()], vec![], TraderHealth::for_test()))).is_ok());
+    });
+    let bulk = (bulk_task.finish)().unwrap();
+    assert_eq!(bulk.len(), 1);
+    assert_eq!(bulk[0].venue_order_id, venue);
     let callback_health = client.health.lock().unwrap().clone().unwrap();
     assert!(client.is_connected());
     // A complete valid row is collected, then local activity occurs before

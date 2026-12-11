@@ -22,6 +22,7 @@ use crate::{
 
 pub(super) struct CoverageRequest {
     pub generation: u64,
+    pub initial: bool,
     pub response: oneshot::Sender<Result<ExecutionCoverage>>,
 }
 
@@ -384,7 +385,23 @@ impl TraderWorker {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;
                     }
+                    let initial = request.initial;
                     let result = async {
+                        if !initial {
+                            let coverage = if let Some(dispatch) = &mut self.dispatch {
+                                ensure!(dispatch.ready(), "CTP runtime coverage requires a valid native baseline");
+                                let mut consume = |event| dispatch.observe(event);
+                                session.collect_execution_coverage(self.config.connect_timeout, false, Some(&mut consume)).await?
+                            } else {
+                                session.collect_execution_coverage(self.config.connect_timeout, false, None).await?
+                            };
+                            coverage.ensure_current()?;
+                            if let Some(dispatch) = &mut self.dispatch {
+                                dispatch.observe_query_rows(&coverage.orders,
+                                    nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
+                            }
+                            return Ok(coverage);
+                        }
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
                         if let Some(dispatch) = &mut self.dispatch {
                             coverage.ensure_current()?;
@@ -400,11 +417,13 @@ impl TraderWorker {
                         Ok::<_, anyhow::Error>(coverage)
                     }.await;
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
-                    if failure.is_some() {
+                    let terminal = initial || !session.health().is_transport_valid()
+                        || self.dispatch.as_ref().is_some_and(|dispatch| !dispatch.ready());
+                    if failure.is_some() && terminal {
                         self.generation.store(0, Ordering::Release);
                     }
                     let _ = request.response.send(result);
-                    if let Some(failure) = failure {
+                    if terminal && let Some(failure) = failure {
                         return Err(anyhow!(failure));
                     }
                 }

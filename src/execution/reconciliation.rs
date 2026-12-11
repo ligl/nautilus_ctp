@@ -110,7 +110,7 @@ pub(super) fn build_mass_status(
     coverage.ensure_current()?;
     orders.sort_by_key(|row| (row.ts_accepted, row.venue_order_id));
     fills.sort_by_key(|row| (row.ts_event, row.venue_order_id, row.trade_id));
-    let mut mass = ExecutionMassStatus::new(client_id, account, venue, observed, None);
+    let mut mass = ExecutionMassStatus::new(client_id, account, venue, coverage.collected_from, None);
     mass.add_order_reports(orders);
     mass.add_fill_reports(fills);
     mass.add_position_reports(positions);

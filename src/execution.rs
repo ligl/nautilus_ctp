@@ -182,6 +182,87 @@ impl CtpExecutionClient {
         ))
     }
 
+    /// Scoped current-day reports use the same complete native facts and
+    /// standard Core-thread projection. Do not silently serve a requested
+    /// historical window from today's SDK queries.
+    fn prepare_bulk_task<T: 'static>(
+        &self,
+        instrument: Option<nautilus_model::identifiers::InstrumentId>,
+        project: impl FnOnce(ExecutionMassStatus) -> Result<T> + 'static,
+    ) -> Result<ExecutionReportTask<T>> {
+        if let Some(instrument) = instrument {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            reconciliation::contract(&cache, instrument)?;
+        }
+        let epoch = self.generation.load(Ordering::Acquire);
+        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+            .clone().context("CTP Trader is not connected")?;
+        ensure!(epoch != 0 && health.is_transport_valid(), "CTP bulk query requires a current session");
+        let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
+        let generation = Arc::clone(&self.generation);
+        let cache = self.cache.clone();
+        let client = self.client_id;
+        let account = self.account_id();
+        let venue = self.venue();
+        Ok(ExecutionReportTask::new(
+            async move {
+                let (sender, receiver) = oneshot::channel();
+                requests.try_send(WorkerRequest::Coverage(CoverageRequest {
+                    generation: epoch, initial: false, response: sender,
+                }))?;
+                receiver.await.context("CTP Trader stopped during native coverage query")?
+            },
+            move |coverage| {
+                ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+                    "CTP bulk query session changed");
+                coverage.ensure_current()?;
+                let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+                let mass = reconciliation::build_mass_status(coverage, &cache, client, account, venue)?;
+                ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+                    "CTP bulk query session changed");
+                project(mass)
+            },
+        ))
+    }
+
+    fn prepare_order_reports_task(&self, cmd: &GenerateOrderStatusReports) -> Result<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        ensure!(cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
+            "CTP bulk historical order windows are not covered");
+        let instrument = cmd.instrument_id;
+        let open_only = cmd.open_only;
+        self.prepare_bulk_task(instrument, move |mass| Ok(mass.order_reports().into_values()
+            .filter(|row| instrument.is_none_or(|id| row.instrument_id == id)
+                && (!open_only || matches!(row.order_status, nautilus_model::enums::OrderStatus::Accepted
+                    | nautilus_model::enums::OrderStatus::PartiallyFilled)))
+            .collect()))
+    }
+
+    fn prepare_fill_reports_task(&self, cmd: &GenerateFillReports) -> Result<ExecutionReportTask<Vec<FillReport>>> {
+        ensure!(cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
+            "CTP historical fill windows are not covered");
+        let instrument = cmd.instrument_id;
+        let venue = cmd.venue_order_id;
+        self.prepare_bulk_task(instrument, move |mass| {
+            if let Some(venue) = venue {
+                ensure!(mass.order_reports().get(&venue).is_some_and(|row|
+                    instrument.is_none_or(|id| row.instrument_id == id)),
+                    "CTP requested fill order outside native coverage");
+            }
+            Ok(mass.fill_reports().into_values().flatten()
+                .filter(|row| instrument.is_none_or(|id| row.instrument_id == id)
+                    && venue.is_none_or(|id| row.venue_order_id == id)).collect())
+        })
+    }
+
+    fn prepare_position_reports_task(&self, cmd: &GeneratePositionStatusReports)
+        -> Result<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        ensure!(cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
+            "CTP historical position windows are not covered");
+        let instrument = cmd.instrument_id;
+        self.prepare_bulk_task(instrument, move |mass| Ok(mass.position_reports().into_values().flatten()
+            .filter(|row| instrument.is_none_or(|id| row.instrument_id == id)).collect()))
+    }
+
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
         self.worker_requests = None;
@@ -265,18 +346,39 @@ impl ExecutionClient for CtpExecutionClient {
         (task.finish)()
     }
 
-    async fn generate_order_status_reports(&self, _: &GenerateOrderStatusReports)
+    fn generate_order_status_reports_task(&self, cmd: &GenerateOrderStatusReports)
+        -> Option<ExecutionReportTask<Vec<OrderStatusReport>>> {
+        self.prepare_order_reports_task(cmd).ok()
+    }
+
+    async fn generate_order_status_reports(&self, cmd: &GenerateOrderStatusReports)
         -> Result<Vec<OrderStatusReport>> {
-        bail!("CTP bulk order status reports are not implemented; full reconciliation required")
+        let task = self.prepare_order_reports_task(cmd)?;
+        task.collection.await;
+        (task.finish)()
     }
 
-    async fn generate_fill_reports(&self, _: GenerateFillReports) -> Result<Vec<FillReport>> {
-        bail!("CTP granular fill reports are not implemented; full reconciliation required")
+    fn generate_fill_reports_task(&self, cmd: &GenerateFillReports)
+        -> Option<ExecutionReportTask<Vec<FillReport>>> {
+        self.prepare_fill_reports_task(cmd).ok()
     }
 
-    async fn generate_position_status_reports(&self, _: &GeneratePositionStatusReports)
+    async fn generate_fill_reports(&self, cmd: GenerateFillReports) -> Result<Vec<FillReport>> {
+        let task = self.prepare_fill_reports_task(&cmd)?;
+        task.collection.await;
+        (task.finish)()
+    }
+
+    fn generate_position_status_reports_task(&self, cmd: &GeneratePositionStatusReports)
+        -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
+        self.prepare_position_reports_task(cmd).ok()
+    }
+
+    async fn generate_position_status_reports(&self, cmd: &GeneratePositionStatusReports)
         -> Result<Vec<PositionStatusReport>> {
-        bail!("CTP granular position reports are not implemented; full reconciliation required")
+        let task = self.prepare_position_reports_task(cmd)?;
+        task.collection.await;
+        (task.finish)()
     }
 
     fn oms_type(&self) -> OmsType {
@@ -441,6 +543,7 @@ impl ExecutionClient for CtpExecutionClient {
             .context("CTP Trader is not connected")?
             .try_send(WorkerRequest::Coverage(CoverageRequest {
                 generation,
+                initial: true,
                 response: sender,
             }))?;
         let coverage = receiver

@@ -1047,9 +1047,9 @@ impl TraderSession {
             .await?;
         let mut account = None;
         loop {
-            let event = self.events.next(request_id).await?;
+            let event = self.events.next(request_id).await;
             deliver_private(&mut self.events)?;
-            if let Event::Account(response, row) = event
+            if let Event::Account(response, row) = event?
                 && response.request_id == request_id
             {
                 response.check("account query")?;
@@ -1082,6 +1082,20 @@ impl TraderSession {
         &mut self,
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
+        self.collect_execution_coverage(timeout, true, None).await
+    }
+
+    /// Initial coverage retains the original zero-activity latch. A runtime
+    /// read uses a captured revision and delivers all private callbacks while
+    /// native queries are paced/collected. Neither certifies atomic remote data.
+    pub(crate) async fn collect_execution_coverage(
+        &mut self, timeout: Duration, initial: bool,
+        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<ExecutionCoverage> {
+        let revision = if initial { (0, 0) } else { self.health().activity_revision() };
+        let collected_from = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+        ensure!(initial || on_private.is_some() || self.health().is_current(),
+            "CTP runtime coverage has unconsumed private facts");
         let (login, binding) = self.query_identity()?;
         let login_trading_day = login.trading_day.clone();
         let account = snapshot::CoverageAccount {
@@ -1091,10 +1105,10 @@ impl TraderSession {
         };
         let guard = QueryGuard::new(&self.session_valid);
         let coverage = time::timeout(timeout, async {
-            let positions = self.query_positions().await?;
-            let orders = self.query_orders(None, None).await?;
-            let trades = self.query_trades().await?;
-            let position_details = self.query_position_details().await?;
+            let positions = self.query_positions(&mut on_private).await?;
+            let orders = self.query_orders(None, &mut on_private).await?;
+            let trades = self.query_trades(&mut on_private).await?;
+            let position_details = self.query_position_details(&mut on_private).await?;
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok::<_, anyhow::Error>(ExecutionCoverage {
                 account: Some(account),
@@ -1104,6 +1118,8 @@ impl TraderSession {
                 orders,
                 trades,
                 health: self.health(),
+                revision,
+                collected_from,
             })
         })
         .await
@@ -1112,57 +1128,40 @@ impl TraderSession {
         Ok(coverage)
     }
 
-    async fn query_positions(&mut self) -> Result<Vec<PositionSnapshot>> {
+    async fn query_positions(
+        &mut self, on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<Vec<PositionSnapshot>> {
         let mut request = CThostFtdcQryInvestorPositionField::default();
         let (login, binding) = self.query_identity()?;
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
-        let api: &TraderApi = &self.api;
-        let id = self
-            .queries
-            .send(&mut self.events, "position query", |id| {
-                api.req_qry_investor_position(&mut request, id)
-            })
-            .await?;
-        self.collect_query(id, "position query", |event| match event {
-            Event::Position(response, row) => Some((response, row)),
-            _ => None,
-        })
-        .await
+        self.collect_investor_query("position query", |api, id| api.req_qry_investor_position(&mut request, id),
+            |event| match event { Event::Position(response, row) => Some((response, row)), _ => None },
+            on_private).await
     }
 
-    async fn query_position_details(&mut self) -> Result<Vec<PositionDetailSnapshot>> {
+    async fn query_position_details(
+        &mut self, on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<Vec<PositionDetailSnapshot>> {
         let mut request = CThostFtdcQryInvestorPositionDetailField::default();
         let (login, binding) = self.query_identity()?;
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
-        let api: &TraderApi = &self.api;
-        let id = self.queries.send(&mut self.events, "position detail query", |id| {
-            api.req_qry_investor_position_detail(&mut request, id)
-        }).await?;
-        self.collect_query(id, "position detail query", |event| match event {
-            Event::PositionDetail(response, row) => Some((response, row)),
-            _ => None,
-        }).await
+        self.collect_investor_query("position detail query", |api, id| api.req_qry_investor_position_detail(&mut request, id),
+            |event| match event { Event::PositionDetail(response, row) => Some((response, row)), _ => None },
+            on_private).await
     }
 
-    async fn query_trades(&mut self) -> Result<Vec<TradeSnapshot>> {
+    async fn query_trades(
+        &mut self, on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<Vec<TradeSnapshot>> {
         let mut request = CThostFtdcQryTradeField::default();
         let (login, binding) = self.query_identity()?;
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
-        let api: &TraderApi = &self.api;
-        let id = self
-            .queries
-            .send(&mut self.events, "trade query", |id| {
-                api.req_qry_trade(&mut request, id)
-            })
-            .await?;
-        self.collect_query(id, "trade query", |event| match event {
-            Event::Trade(response, row) => Some((response, row)),
-            _ => None,
-        })
-        .await
+        self.collect_investor_query("trade query", |api, id| api.req_qry_trade(&mut request, id),
+            |event| match event { Event::Trade(response, row) => Some((response, row)), _ => None },
+            on_private).await
     }
 
     pub(crate) async fn query_instrument_orders(
@@ -1171,14 +1170,14 @@ impl TraderSession {
         raw_symbol: &str,
         trading_day: &str,
         timeout: Duration,
-        on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
     ) -> Result<Vec<OrderSnapshot>> {
         let (login, _) = self.query_identity()?;
         ensure!(login.trading_day == trading_day, "CTP order query only covers the login trading day");
         let health = self.health();
         let revision = health.activity_revision();
         let guard = QueryGuard::new(&self.session_valid);
-        let rows = time::timeout(timeout, self.query_orders(Some((instrument, raw_symbol)), on_private))
+        let rows = time::timeout(timeout, self.query_orders(Some((instrument, raw_symbol)), &mut on_private))
             .await.context("CTP scoped order query timed out")??;
         let exchange = split_future_id(&instrument)?.1;
         ensure!(rows.iter().all(|row| row.instrument == raw_symbol
@@ -1191,7 +1190,7 @@ impl TraderSession {
     }
 
     async fn query_orders(&mut self, instrument: Option<(InstrumentId, &str)>,
-        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>)
+        on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>)
         -> Result<Vec<OrderSnapshot>> {
         let mut request = CThostFtdcQryOrderField::default();
         let (login, binding) = self.query_identity()?;
@@ -1202,7 +1201,18 @@ impl TraderSession {
             put(&mut request.ExchangeID, exchange.as_str(), "ExchangeID")?;
             put(&mut request.InstrumentID, raw_symbol, "InstrumentID")?;
         }
-        // Borrow only the immutable binding while the native queue is consumed.
+        self.collect_investor_query("order snapshot query", |api, id| api.req_qry_order(&mut request, id),
+            |event| match event { Event::Order(response, row) => Some((response, row)), _ => None },
+            on_private).await
+    }
+
+    /// One account-scoped query consumer for all four native facts.
+    async fn collect_investor_query<T: Send>(
+        &mut self, operation: &str,
+        mut submit: impl FnMut(&TraderApi, i32) -> i32 + Send,
+        extract: impl Fn(Event) -> Option<(Response, Option<InvestorRow<T>>)> + Send,
+        on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<Vec<T>> {
         let login = self.login.as_ref().context("CTP Trader is not logged in")?;
         let binding = self.account_binding.as_ref().context("CTP Trader account is not bound")?;
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
@@ -1215,44 +1225,19 @@ impl TraderSession {
             Ok(())
         };
         let api: &TraderApi = &self.api;
-        let id = self.queries.send_with(&mut self.events, "order snapshot query", |id| {
-            api.req_qry_order(&mut request, id)
-        }, &mut deliver_private).await?;
+        let id = self.queries.send_with(&mut self.events, operation, |id| submit(api, id),
+            &mut deliver_private).await?;
         let mut rows = Vec::new();
         loop {
-            let event = self.events.next(id).await?;
+            let event = self.events.next(id).await;
             deliver_private(&mut self.events)?;
-            if let Event::Order(response, row) = event && response.request_id == id {
-                response.check("order snapshot query")?;
+            if let Some((response, row)) = extract(event?) && response.request_id == id {
+                response.check(operation)?;
                 if let Some(row) = row {
                     row.validate(login, binding)?;
                     rows.push(row.row);
                 }
                 if response.last { return Ok(rows); }
-            }
-        }
-    }
-
-    async fn collect_query<T>(
-        &mut self,
-        id: i32,
-        operation: &str,
-        extract: impl Fn(Event) -> Option<(Response, Option<InvestorRow<T>>)>,
-    ) -> Result<Vec<T>> {
-        let mut rows = Vec::new();
-        loop {
-            if let Some((response, row)) = extract(self.next(id).await?)
-                && response.request_id == id
-            {
-                response.check(operation)?;
-                if let Some(row) = row {
-                    let (login, binding) = self.query_identity()?;
-                    row.validate(login, binding)?;
-                    rows.push(row.row);
-                }
-                if response.last {
-                    return Ok(rows);
-                }
             }
         }
     }

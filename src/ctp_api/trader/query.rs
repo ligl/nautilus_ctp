@@ -385,8 +385,8 @@ impl QueryPacing {
                 tokio::select! {
                     biased;
                     event = events.next(id) => {
-                        event?;
                         on_event(events)?;
+                        event?;
                     }
                     () = time::sleep_until(self.next_at) => break,
                 }

@@ -611,3 +611,5 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 **CustomData 收敛**：改为 AccountId + InstrumentId 专属 DataType；每条 CloseAvailability 只表达该合约两方向四桶，普通变更只发布受影响合约，覆盖失效/恢复才遍历已知合约。保留标准 DataEngine/Cache，不重复保存最新经济快照。策略按账户与合约订阅/读取，不再采用整账户向量接口。实测 Cache 历史容量、外部转发隔离仍待验收。
 
 **原生身份与查询收敛**：原生 local/request/venue/raw-wire 索引仅解决协议归属，不能成为 OMS。全账户 TradeId 唯一归属，原始回报保留用于重复/矛盾判断；查询撤单终态与 SPI 同走 Q-C 释放，Core 仍走标准报告/事件。不因查询缺行或回报超时虚构终态；查询冲突失效。仍无证据允许代次内任意删除原始终态及迟到成交身份，保留明确容量门禁而非 TTL。R5 必须验证长期安全退休后才扩大生产能力。
+
+**标准 granular 报告收敛**：同一 native collector 处理 Position/Detail/Order/Trade 的串行请求、作用域及私有回报；runtime coverage 记录采集前 native activity revision，不再把正常活动永久等同于查询不可用，startup 零活动 latch 保留。标准 ExecutionReportTask 的 worker 阶段采集、Core continuation 复核及生成报告；批次失败不得返回假空。仅当前登录交易日的 venue-default 查询，无明确 start/end 历史窗口；当前支持子集需要已有可信 Core 经济历史和 gross 一致，不能据此启用一般缺失订单/持仓恢复能力。MassStatus.ts_init 使用采集前时间；不证明远端原子性。

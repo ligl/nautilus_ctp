@@ -26,6 +26,8 @@ pub(crate) struct ExecutionCoverage {
     pub orders: Vec<OrderSnapshot>,
     pub trades: Vec<TradeSnapshot>,
     pub(super) health: TraderHealth,
+    pub(super) revision: (u64, u64),
+    pub collected_from: nautilus_core::UnixNanos,
 }
 
 impl ExecutionCoverage {
@@ -37,7 +39,7 @@ impl ExecutionCoverage {
             "CTP Trader disconnected before reconciliation"
         );
         ensure!(
-            self.health.is_current(),
+            self.health.activity_revision() == self.revision,
             "CTP private execution state changed before reconciliation"
         );
         Ok(())
@@ -83,6 +85,8 @@ impl ExecutionCoverage {
             orders,
             trades,
             health,
+            revision: (0, 0),
+            collected_from: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
         }
     }
 }
