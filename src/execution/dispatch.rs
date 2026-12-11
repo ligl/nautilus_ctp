@@ -241,12 +241,9 @@ fn retained_unknown_commission(cache: &Cache, account: AccountId) -> bool {
             .any(|position| position.events.iter().any(unknown))
 }
 
-/// Transient startup handoff. It becomes the worker's existing indexes and
-/// inventory, not another live ledger. Only exact, already covered Core
-/// history is eligible; external/missing history stays read-only.
-pub(super) struct DispatchBaseline {
-    coverage: crate::ctp_api::ExecutionCoverage,
-    inventory: PhysicalInventory,
+/// Native identity and replay witnesses for the isolated send fixture.
+/// Physical quantities are separately prepared by the caller.
+pub(super) struct NativeRouteSeed {
     orders: HashMap<ClientOrderId, Tracked>,
     terminal: HashMap<ClientOrderId, TerminalReceipt>,
     by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
@@ -256,18 +253,17 @@ pub(super) struct DispatchBaseline {
     unknown_fee: bool,
 }
 
-impl DispatchBaseline {
+impl NativeRouteSeed {
     pub(super) fn prepare(
-        coverage: crate::ctp_api::ExecutionCoverage, cache: &Cache,
+        coverage: &crate::ctp_api::ExecutionCoverage, cache: &Cache,
         mass: &nautilus_model::reports::ExecutionMassStatus,
-        rows: &[crate::close::CloseInventory], trader: TraderId, client: ClientId,
+        trader: TraderId, client: ClientId,
         account: AccountId, exchanges: &[CtpExchange],
     ) -> Result<Self> {
         coverage.ensure_current()?;
         ensure!(mass.account_id == account && mass.client_id == client
             && coverage.orders.len() <= MAX_ORDERS + MAX_TERMINAL_RECEIPTS,
             "CTP recovery account, route or native order capacity conflict");
-        let mut inventory = PhysicalInventory::from_baseline(rows)?;
         let mut orders = HashMap::new();
         let mut terminal = HashMap::new();
         let mut by_local = HashMap::new();
@@ -291,13 +287,14 @@ impl DispatchBaseline {
             let order = cache.order(&owner).context("CTP recovery missing Core order")?;
             let context = OrderContext::from(&*order);
             reconciliation::check_report_terms(&context, report)?;
-            ensure!(order.status() == report.order_status && order.filled_qty() == report.filled_qty
+            ensure!(order.filled_qty() == report.filled_qty
+                && (!order.is_closed() || order.status() == report.order_status)
                 && order.venue_order_id() == Some(venue)
                 && row.local.is_complete()
                 && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
                 "CTP execution recovery requires exact covered Core and native order identity/offset");
             let offset = row.offset.context("Missing native recovery offset")?;
-            if !order.is_closed() {
+            if matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled) {
                 // Only a working local order needs the original submit
                 // contract. Terminal facts already passed report validation.
                 let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
@@ -317,7 +314,6 @@ impl DispatchBaseline {
                 && by_local.insert(row.local.clone(), owner).is_none()
                 && by_venue.insert(venue, owner).is_none(),
                 "CTP recovery duplicate native association");
-            inventory.ensure_contract(id);
             let canceled = (report.order_status == OrderStatus::Canceled).then_some((row.traded, report.ts_last));
             ensure!(orders.insert(owner, Tracked {
                 context, offset, native_quantity: row.quantity, instrument: definition.clone(),
@@ -358,7 +354,11 @@ impl DispatchBaseline {
         // converted into a known fee when the native generation changes.
         let unknown_fee = retained_unknown_commission(cache, account);
         coverage.ensure_current()?;
-        Ok(Self { coverage, inventory, orders, terminal, by_local, by_venue, by_wire, trade_owner, unknown_fee })
+        Ok(Self { orders, terminal, by_local, by_venue, by_wire, trade_owner, unknown_fee })
+    }
+
+    pub(super) fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.by_wire.values().copied()
     }
 }
 
@@ -419,24 +419,25 @@ impl Dispatch {
 
     pub(super) fn ready(&self) -> bool { self.baseline_day.is_some() }
 
-    /// Install exactly once, on the serialized native owner. The original
-    /// coverage must still belong to this session and activity revision.
-    pub(super) fn install_baseline(&mut self, session: &mut TraderSession, baseline: DispatchBaseline) -> Result<()> {
+    /// Isolated fixture startup: separately supplied native attribution
+    /// and physical projection. Native coverage seeds only the OrderRef allocator.
+    pub(super) fn install_routes(&mut self, session: &mut TraderSession,
+        coverage: &crate::ctp_api::ExecutionCoverage, seed: NativeRouteSeed, physical: PhysicalInventory) -> Result<()> {
         ensure!(!self.ready() && self.orders.is_empty() && self.terminal.is_empty() && self.by_request.is_empty()
-            && self.held.is_empty(), "CTP execution baseline already installed or contaminated");
-        baseline.coverage.ensure_current()?;
-        session.seed_order_refs(&baseline.coverage)?;
-        baseline.coverage.ensure_current()?;
-        self.inventory = baseline.inventory;
+            && self.held.is_empty(), "CTP native routes already installed or contaminated");
+        coverage.ensure_current()?;
+        session.seed_order_refs(coverage)?;
+        coverage.ensure_current()?;
+        self.inventory = physical;
         self.inventory_valid = true;
-        self.orders = baseline.orders;
-        self.terminal = baseline.terminal;
-        self.by_local = baseline.by_local;
-        self.by_venue = baseline.by_venue;
-        self.by_wire = baseline.by_wire;
-        self.trade_owner = baseline.trade_owner;
-        self.unknown_fee = baseline.unknown_fee;
-        self.baseline_day = Some(baseline.coverage.login_trading_day.clone());
+        self.orders = seed.orders;
+        self.terminal = seed.terminal;
+        self.by_local = seed.by_local;
+        self.by_venue = seed.by_venue;
+        self.by_wire = seed.by_wire;
+        self.trade_owner = seed.trade_owner;
+        self.unknown_fee = seed.unknown_fee;
+        self.baseline_day = Some(coverage.login_trading_day.clone());
         self.publish_availability()
     }
 

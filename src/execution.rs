@@ -632,28 +632,23 @@ impl ExecutionClient for CtpExecutionClient {
         let coverage = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
-        let (report, baseline) = {
+        let (report, native, physical) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let (report, rows) = reconciliation::project_mass_status(
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
             )?;
-            let baseline = if self.dispatch_profile.is_some() {
-                // The same standard report route handles external updates.
-                // Tracked local attribution remains in the isolated owner.
-                self.report_routes.activate(generation, &cache, &report, &[], false)?;
-                Some(dispatch::DispatchBaseline::prepare(coverage, &cache, &report, &rows,
-                    self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?)
-            } else {
-                None
-            };
-            (report, baseline)
+            let native = dispatch::NativeRouteSeed::prepare(&coverage, &cache, &report,
+                self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
+            let mut physical = inventory::PhysicalInventory::from_baseline(&rows)?;
+            for id in native.instruments() { physical.ensure_contract(id); }
+            self.report_routes.activate(generation, &cache, &report, &[], false)?;
+            (report, native, physical)
         };
-        if let Some(baseline) = baseline {
-            let (response, result) = oneshot::channel();
-            self.worker_requests.as_ref().context("CTP Trader is not connected")?
-                .try_send(WorkerRequest::InstallBaseline { generation, baseline: Box::new(baseline), response })?;
-            result.await.context("CTP Trader stopped during startup baseline installation")??;
-        }
+        let (response, result) = oneshot::channel();
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::InstallRoutes { generation, coverage: Box::new(coverage),
+                native: Box::new(native), physical, response })?;
+        result.await.context("CTP Trader stopped during isolated route installation")??;
         ensure!(
             self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),
             "CTP Trader session or evidence changed before reconciliation"

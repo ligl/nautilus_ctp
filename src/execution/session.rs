@@ -29,7 +29,9 @@ pub(super) struct CoverageRequest {
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     Report { generation: u64, query: ReportQuery, response: oneshot::Sender<Result<ReportBatch>> },
-    InstallBaseline { generation: u64, baseline: Box<dispatch::DispatchBaseline>, response: oneshot::Sender<Result<()>> },
+    InstallRoutes { generation: u64, coverage: Box<ExecutionCoverage>,
+        native: Box<dispatch::NativeRouteSeed>, physical: super::inventory::PhysicalInventory,
+        response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
     Cancel { generation: u64, command: CancelOrder },
@@ -338,12 +340,12 @@ impl TraderWorker {
                                 "CTP report query lost transport or active native coverage");
                             continue;
                         },
-                        WorkerRequest::InstallBaseline { generation, baseline, response } => {
+                        WorkerRequest::InstallRoutes { generation, coverage, native, physical, response } => {
                             let result = (|| -> Result<()> {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_current(), "CTP startup baseline session or activity changed");
                                 self.dispatch.as_mut().context("CTP execution is read-only")?
-                                    .install_baseline(session, *baseline)
+                                    .install_routes(session, &coverage, *native, physical)
                             })();
                             let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                             let _ = response.send(result);
