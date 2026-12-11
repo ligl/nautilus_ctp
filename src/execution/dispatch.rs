@@ -191,7 +191,8 @@ impl Dispatch {
             }
         }
         let native_quantity = native.quantity;
-        let result = session.dispatch_insert(native, |insert| {
+        let raw_symbol = instrument.raw_symbol();
+        let result = session.dispatch_insert(native, raw_symbol.as_str(), |insert| {
             let at = now();
             self.emitter.try_send_order_event(OrderEventAny::Submitted(OrderSubmitted::new(
                 self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
@@ -231,7 +232,8 @@ impl Dispatch {
                 "CTP order cannot accept a cancellation");
             let (venue, observation) = order.venue.as_ref().context("Missing native venue identity")?;
             ensure!(cmd.venue_order_id.is_none_or(|id| id == *venue), "CTP cancellation venue mismatch");
-            session.dispatch_cancel(observation, cmd.instrument_id, |attempt| {
+            let raw_symbol = order.instrument.raw_symbol();
+            session.dispatch_cancel(observation, cmd.instrument_id, raw_symbol.as_str(), |attempt| {
                 order.cancel = Some((cmd.command_id, attempt));
             })
         })();
