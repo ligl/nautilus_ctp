@@ -1,4 +1,6 @@
-# Trader R1 implementation checkpoint
+# Trader implementation checkpoint
+
+> 2026-12-12 现行裁定：本文件是实施与证据流水账，不是领域设计权威。以 [Nautilus-centric 开发原则](../development/ctp-adapter-development.md) 与 [现行实施纠偏 §13.22](../architecture/ctp-refactoring-implementation.md#1322-nautilus-centric-现行实施纠偏2026-12-12) 为准。既有匹配式恢复及非空 fixture 属于受限候选，不得继续扩展为完整 CTP 业务恢复机制；同日/跨日是统一对账测试条件，R4 为连接生命周期。以下记录保留原有时间、证据和未验收状态。
 
 2026-12-10. Baseline `5b9f7bb8c5399059ac2fe41d3d2e8cc08cd48332`, Nautilus remains pinned to `663695d39621a249858e2e05c64b1e2035d5b803`.
 

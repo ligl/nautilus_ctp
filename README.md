@@ -1,8 +1,8 @@
 # nautilus_ctp
 
-面向 [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) 原生 Rust 运行时的中国期货 CTP Adapter。
+[NautilusTrader](https://github.com/nautechsystems/nautilus_trader) 的原生 Rust Adapter，为 Nautilus 提供中国期货市场的数据与交易能力。它不是 CTP 柜台的完整业务适配器或独立交易系统。
 
-项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，使用 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider 及事件接口，实现符合国内期货市场业务规则的行情接入、历史回放与交易执行能力。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
+项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，以 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider、命令、事件及报告契约为目标，将 CTP 提供的外部事实与能力转换为符合 Nautilus 语义、且遵守市场约束的行情与交易接口。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
 > **开发状态（2026-12-10）：** Data、Calendar、Provider 保留已验收的开发契约；新依赖与清理基线在 58bada0 的统一离线回归顶层 12 项 EXIT_0；性能审查和文档重组后的本地布局检查均已通过，S 阶段关闭。Trader 旧架构已清理，`46376d7` 本地双 ABI 清理回归通过。R1 标准交易执行在隔离 SDK fixture 中验证。公开 Trader 接入提供受限只读能力，生产交易关闭。
 
@@ -45,9 +45,9 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 | 报单、撤单、逐笔成交处理 | 标准 LiveNode 路径仅用于隔离 SDK fixture，公开配置不开放发送 |
 | 单笔委托查询 | 已接入标准 ExecutionReportTask 与 QueryOrder，限已知柜台身份及当前交易日，待原生回归 |
 | 改单、列表及批量撤单 | 未开放 |
-| 完整交易恢复及生产验收 | 尚未完成 |
+| Nautilus 标准对账及执行能力验收 | 有限匹配候选；缺失/差异处理与生产验收尚未完成 |
 
-当前仅有限匹配已知有仓及成交历史，不支持完整历史、未知成交或未确认订单身份恢复，不生成虚假空仓报告，也不虚构逐笔手续费。已确认身份优先使用 Core 订单索引；未确认且缺少权威关联的订单保持未决。生产路径不维护独立身份文件；旧历史及逐笔费用导入配置与接口已移除，现存历史文件不会被自动删除。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
+当前仅有限匹配已知有仓及成交历史；该限制是现有实现的能力缺口，不是标准报告的目标契约。不支持缺失历史、未知成交或未确认订单身份恢复，不生成虚假空仓报告，也不虚构逐笔手续费。已确认身份优先使用 Core 订单索引；未确认且缺少权威关联的订单保持未决。生产路径不维护独立身份文件；旧历史及逐笔费用导入配置与接口已移除，现存历史文件不会被自动删除。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
@@ -59,7 +59,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
                     /                   \
              DataClient           ExecutionClient
                  |                      |
-      TradingCalendar / Projection   Account / Reconciliation
+      TradingCalendar / Projection   Account / Report Mapping
                  |                      |
       Native MD / Historical Replay   Native Trader
                  \                      /
@@ -69,8 +69,8 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 主要设计原则：
 
 - **Nautilus-centric**：Adapter 的第一服务对象是 Nautilus；以官方 Adapter 开发指南、原生领域契约、真实源码及官方实现为设计起点。CTP SDK 是外部数据来源、执行通道及约束，不是服务对象。
-- **领域正确性与最小适配**：在遵守 CTP 市场事实的前提下，通过必要的组合、计算和语义转换满足 Nautilus 契约，不要求一一映射，不制造虚假事实，优先复用原生机制，不引入无必要的对象或重复状态。详见[最高设计原则](docs/development/ctp-adapter-development.md#最高设计原则nautilus-centric2026-12-11已确认)。
-- **职责边界**：Nautilus 管理标准市场数据、订单、持仓和账户；Adapter 管理原生协议、映射及无法由标准模型表达的必要 CTP 事实。
+- **领域正确性与最小适配**：在遵守 CTP 市场事实的前提下，通过必要的组合、计算和语义转换满足 Nautilus 契约，不要求一一映射，不制造虚假事实，优先复用原生机制，不引入无必要的对象或重复状态。详见[最高设计原则](docs/development/ctp-adapter-development.md#最高设计原则nautilus-centric2026-12-12重申)。
+- **职责边界**：Nautilus 决定标准市场数据、订单、持仓、账户、对账及生命周期；CTP 提供外部事实、执行能力与约束。Adapter 仅负责必要采集、映射和标准机制不能表达的最小附加事实。有效的柜台报告不因与 Core 不一致而成为无效报告；由标准 Reconciliation 处理可表达的差异。
 - **身份一致性（2026-12-11 已确认目标契约）**：Live、Replay、Backtest 统一 Venue=CTP；真实交易所为合约属性，统一资金账户使用 CTP issuer，不为各交易所复制资金账户或另建多 Venue 兼容模式。InstrumentId 固定为 `<NormalizedContract>-<ExchangeMIC>.CTP`（如 `SR2701-XZCE.CTP`）；合约年月规范化细节、MIC 映射与迁移仍待验证；身份迁移已在代码中实施，完整运行回归待执行。
 - **可验证性**：使用独立语义实验、原生 SDK fixture、实际 Core 消费、历史回放和性能测试验证行为。
 

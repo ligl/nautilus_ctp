@@ -6,8 +6,10 @@
 
 ## 1. 领域与运行时边界
 
+**最高设计约束（2026-12-12）**：以 Nautilus 原生消费契约为唯一设计起点。CTP 提供外部事实、能力与约束，不是要在 Adapter 内实现的完整业务系统。任何新增对象、状态、查询、任务、全局门禁都必须有具体 Nautilus 消费需求或可证的原生协议缺口。现有实现、测试和局部安全门禁不能反向规定标准接口目标。下述历史实施记录仅说明当时做了什么；与此原则冲突的候选不再是后续实现依据。
+
 - [领域原则](ctp-domain-refactoring.md) 和 [开发原则](../development/ctp-adapter-development.md) 为强约束。CTP 是统一 Nautilus Venue 与连接/Provider 边界，真实资金账户是风险和资金边界，Exchange 是真实市场属性，Instrument 是交易对象；Live/Replay/Backtest 共用 Venue=CTP 的 InstrumentId，真实市场保留于合约属性与原生身份。不得拆分或复制同一账户资金，不得忽略未订阅合约的真实风险。
-- 使用 Nautilus 公开 Rust 接口：Core 持有标准 Cache、订单、持仓、资金及通用风险/对账生命周期；Adapter 持有原生协议事实、语义映射及不可由标准模型表达的最小 CTP 属性。不修改 Core/ctp2rs，不建设平行 OMS/Portfolio/通用对账引擎。
+- 使用 Nautilus 公开 Rust 接口：Core 持有标准 Cache、订单、持仓、资金及通用风险/对账生命周期；Adapter 采集并转换外部事实，仅持有协议关联与消费者确实需要而标准模型无法表达的最小属性。不修改 Core/ctp2rs，不建设平行 OMS/Portfolio/通用对账引擎。
 - 一个根 Cargo 包；Native SDK family `ctp` / `openctp` 互斥，实际柜台配置独立。共享日历为不可变领域对象；只在真实跨线程使用时由调用方共享。无全局可变单例。原生 worker 不持有 Core 的 Rc/RefCell；宿主通过标准事件/报告交付及只读 CacheView 协作，不直接写 Core 业务缓存，不跨 await 持有宿主借用或同步锁。
 - 连接状态、原生订阅确认、数据有效性、账户事实和执行放行是不同事实。LiveNode 连接不能依赖尚未进行的 Core 启动对账，传输重连不能自动表示账户/执行就绪。
 
@@ -134,6 +136,8 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 
 ### 13.8 标准 Reconciliation 与连接恢复
 
+**职责裁定**：Adapter 提供可表达、可信且范围明确的外部报告；Nautilus 发现并处理其领域状态差异。必须区分（1）原生事实自身无效或无法表达，（2）事实有效但 Core 尚有差异，（3）原生命令所需的局部约束未知。第一类按接口契约报错，第二类优先走原生对账，第三类限制相关命令而非拒绝无关报告。不得以全账户业务重建、Core 预先一致、全部历史完整作为所有查询/报告的统一前提。缺失且不能安全表达的证据仍如实失败；不制造空报告、未知费用、身份或成交。
+
 必须实现标准 generate_order_status_report(s)、generate_fill_reports、generate_position_status_reports、generate_mass_status、register_external_order；用 ExecutionReportTask 的 worker-safe collection + core-thread finish，两个阶段均不得 apply execution events。原生 rows 同源转换今昨属性与标准 position reports，不额外独立 recovery scheduler。MassStatus 组合粒度报告；默认 helper try_join 未设置实际历史窗口，CTP 可以小型 override 按 SDK pacing 串行并设置真实 set_report_window。实际覆盖不足不能称完整；失败返回 Err，不以 Ok(None) 规避 startup（仅 warn）。provides_bulk_position_coverage 仅在成功完整查询的缺行确实表 flat 时承诺。真实账户所有风险范围不得静默过滤。标准 report 对外部订单按 register_external_order 关联，缺失原生 offset 由原生事实保留，不虚构归属。
 
 优先 requires_authoritative_fills=true；验收配置 generate_missing_orders=false（禁止缺仓合成路径，不等于禁用全部历史调整）。LiveNode/ExecutionManager 处理启动 mass、运行期 inflight/open/position 检查、activity revisions、fill 查询与应用检查、重试和去重。断线停止新发送，保留未知身份，正常 release 旧代/重连/核对账户交易日，使用标准 reports（参考 Betfair post-reconnect mass emitter）；传输在线、report 入队、Core 已收敛不是一回事，验证标准公开就绪边界，失败限制相关能力。不建 RecoveryBaseline、全账户 ObservationCut/AdmissionCut、PrivateBatch ACK 或 VirtualRecovery。原生断线导致的局部数量未知要反映给消费者；正常成交不是会话失效。
@@ -161,8 +165,8 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 | R1a | 原生 session/命令/事件最小路径，标准 ExecutionClient、§13.9 计算费用 | 双 ABI 编译、真实 LiveNode public submit/cancel、真实已知费 oracle 与六项费率计算开/平、未知费真实成交；未发/立即拒绝/未知/重入/先成交/重复/部分成交撤余/迟到拒绝；不复制 Core 状态机；旧 Data/Calendar 回归 |
 | R1b | 账户标准映射与最小原生身份恢复 | Core Account/Portfolio/Risk 消费，统一 CTP venue 下跨实际市场交易；已确认原生身份与 Core Order 恢复、未确认提交各 crash window；未证实恢复必须明确阻断而非新建独立持久化，资金口径未证实不得放开 |
 | R2 | 实时可用量与自动平仓辅助 | 原生持仓/成交/订单同基准守恒，外部 open/close、错序与终态缺成交、未知发送、快照交错、跨日、重复、未发布费用；公共策略收到可用/失效视图，显式/自动平今平昨，两个策略与同一 Position 并发不越界；独立订单/OrderList 部分拒绝不否定已发单 |
-| R3 | 标准查询/报告/启动/运行期对账 | 真实 LiveNode 启动及运行期，不用自定义恢复；单侧多策略、双向多 Hedging ID、空仓/失败/缺侧、缺真实成交、retained cache/冷缓存、外部/无归属成交、有限历史、费用已知；匹配 gross 与策略归属/历史盈亏；不能通过则明确支持范围并阻断 |
-| R4 | 标准会话生命周期与有限故障恢复 | 双进程强杀、旧连接 release、断线中成交、private stream 覆盖、重新登录/结算/跨日、unknown submit 零盲重发；标准查询收敛及实时库存失效恢复；逐市场规则与真实账户 scope |
+| R3 | 统一标准查询/报告及 Core 对账（同日、跨日仅事实覆盖不同） | 真实 LiveNode 启动及运行期，不用自定义恢复；单侧多策略、双向多 Hedging ID、空仓/失败/缺侧、缺真实成交、retained cache/冷缓存、外部/无归属成交、有限历史、费用已知；匹配 gross 与策略归属/历史盈亏；不能通过则明确支持范围并阻断 |
+| R4 | Nautilus 生命周期下的原生连接、断线及重连 | 双进程强杀、旧连接 release、断线中成交、private stream 覆盖、重新登录/结算/跨日、unknown submit 零盲重发；标准查询收敛及实时库存失效恢复；逐市场规则与真实账户 scope |
 | R5 | 最终验收与清理 | 已授权仿真柜台的真实标准命令消费、已批准费用策略、资金/保证金完整性、故障注入、长时压力、资源/内存/延迟、跨市场回归及独立工程审查；有证据才移除旧依赖并开放明确生产 profile |
 
 R1 与 R3 的最小报告能力可交叉实施，以真实 Core 路径测试；上述顺序是交付门禁，不要求先完成全部 session 细节再跑最小闭环。首个实施切片：在旧基线保持未授权生产发送保护，复用 native wire encoding/session/identity 正确部分，接通标准 SubmitOrder、CancelOrder 与真实已知 fee fixture 的事件交付；以真实 LiveNode 断言 Order/Position、重复/撤单/未知行为。不要从重写 IntentStore/VirtualRecovery 开始。每个切片提交前运行相应 tests、记录独立断言和可复现命令。用户本地 Rust/SDK 环境执行真实验证，未返回结果不标通过。最终设计不要求先编写所有模块或永久冻结内部结构；必要调整必须沿上游优先原则，不增加未经证明的通用机制。
@@ -314,7 +318,7 @@ R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非�
 - 权威来源按事实划分：CTP 的真实原生订单、成交、物理库存、资金事实；Core 的 ClientOrderId、StrategyId、逻辑 PositionId 与已保存经济历史。原生事实权威不表示历史完整或可推断策略归属。报告必须有账户/合约/实体/交易日/时间窗口/完整性/时效范围。成功查询不表示原子快照；未知不等于零或不存在。MassStatus 的 reports_complete 仅表达所需报告源完成，不证明原子性、全生命周期或 Core 应用；实际 bounded window 必须诚实。缺少启动必需证据 Err（LiveNode 的 Ok(None) 仅 warn）。先校验重复/矛盾再写入 keyed reports，避免 map 覆盖掩盖冲突。
 - 复用标准 granular reports、MassStatus、register_external_order、ExecutionReportTask；worker collection 不访问 live Cache，finish 在 Core 线程，两阶段不得自行 apply execution events。SDK 串行 pacing 与原生覆盖由 Adapter 保证；Core 处理其活动 revision、报告过时、去重、差异、重试及标准事件应用。原生未送达事实不等于 Core revision 已观察；R2 库存基准与标准 position reports 同源，仍需证实覆盖关系。无通用 ACK/ObservationCut/VirtualRecovery。
 - 单订单 Ok(Some) 是可信事实，Ok(None) 仅在标准 missing-order 推导所需的不存在性已证实时允许，不能仅因日内查询缺行；未知/冲突/范围不足 Err。supports_order_status_query 不得超出真实身份与覆盖能力，因为 Core missing-order resolution 可生成 Rejected/Canceled；bulk 查询仍需诚实。provides_bulk_position_coverage 仅在缺行能证明该合约账户 flat 时 true，失败/不全不得伪作空。Owned、已证实 External、Unresolved 分开；未确认本地提交不能误认 external，不用经济相似性推断归属。真实外部成交/占用纳入 R2，不因 Core 策略过滤丢风险事实。
-- 一致性至少区分订单身份/状态、真实成交、Long/Short gross、可比较的成本口径、费用/经济历史、资金及策略归属；净仓相同不足。保留 §13.8 双向无 venue_position_id 的 startup 兼容性反例。不能用人工方向 ID 假装真实逻辑 PositionId、强制 Netting、过滤某一侧或调整容差规避。当前持仓聚合不能唯一反演历史。敞口恢复、身份/归属恢复、经济恢复分别声明；安全阻断不等于恢复成功；无法从标准接口实现的场景明示限制，提出上游缺口，不修改 Core。
+- 一致性是对账应用与验收结果，不是有效报告生成的前置要求。按实际消费者区分订单身份/状态、真实成交、Long/Short gross、可比较的成本口径、费用/经济历史、资金及策略归属；净仓相同不足。保留 §13.8 双向无 venue_position_id 的 startup 兼容性反例。不能用人工方向 ID 假装真实逻辑 PositionId、强制 Netting、过滤某一侧或调整容差规避。当前持仓聚合不能唯一反演历史。敞口恢复、身份/归属恢复、经济恢复分别声明；安全阻断不等于恢复成功；无法从标准接口实现的场景明示限制，提出上游缺口，不修改 Core。
 - 费用沿用 §13.9：已发布成交保持原费用，未入 Core 的历史成交仅依据可证明历史费率或结算实收。FillReport 无未知 commission 表达；缺必要依据 Err。calculate_commission 钩子针对 inferred fills 且无原生 Offset，不是 CTP 历史真实成交恢复捷径。requires_authoritative_fills=true 只禁止订单状态推断成交，position-only synthetic correction 不由该钩子保证；验收 generate_missing_orders=false 并实际检查事件和最终状态，无虚构成交。报告成功、事件入队、Core 已应用及收敛分别验证；重复报告不能重复改变经济状态。
 
 源码依据（实际 pin 663695d39621a249858e2e05c64b1e2035d5b803）：[ExecutionReportTask](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L55-L98)、[MassStatus](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/reports/mass_status.rs#L50-L75)、[startup Err/None](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L978-L1002)、[missing-order resolution](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L3895-L3998)、[startup no-ID comparison](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L1737-L1810)、[runtime revision/coverage](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L3357-L3479)。[历史52例实验](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/position-recovery.md) 基于旧 pin 与人工输入：18例稳定人工身份下真实历史路径通过，4例仅敞口恢复，30例阻断（含24例无稳定身份）；不作当前 pin/真实柜台/磁盘恢复验收。R3 当前仅确认语义，运行门禁未通过。
@@ -327,7 +331,7 @@ R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非�
 - 计划停止关闭命令准入、按标准生命周期处理未决事实并释放资源，不再重连。运行期间非计划断线停止新暴露，标记受影响库存/资金覆盖未知；仅有限退避重连，失败交给应用层，不无限循环等待下一服务窗口。复用已有 backoff 与 SDK 生命周期，不引入定时业务等待；重连预算由实际环境及实施证据确定。MD/Trader 各自通信连续性独立，不因 Trader 断线任意改动已验收 Data/Calendar/Provider。
 - 两个锁定 SDK 的 RESTART/RESUME/QUICK 语义已核对，6.7.13 增加 RESUME_FROM_SEQ_NO 参数，当前使用 QUICK + 独立临时 flow。私有流回放仅事实获取，不是历史完整性或对账证明；模式选择、流序号/持久 flow 的必要性由 R4 实测确定，不新增无证据持久文件。旧日及断线窗口未知必须如实表达。重连仅复用 R3 标准 report/manager，Betfair 的 generation/gate 与标准 mass dispatch 是参考，不把入队当应用确认。Core 应用及命令相关收敛用公开机制实证，不预设通用 ACK。若标准运行期恢复无法安全完成，明确停止并由上层标准重启，不另建恢复引擎。
 - Open 需有效账户/风险/费用及覆盖；Close 需逻辑与物理数量、占用及相关风险可信；Cancel 仅在可靠目标、权限、传输及必要约束满足时允许，不要求开仓费用完整；Query 不以完整交易就绪为前提。执行许可仍受 R1–R5 与明确授权门禁。未知提交用原生/Core 可证身份恢复；旧 TTS 双进程实验依赖已取消的 IntentStore，不是新路径的验收证据。安全阻断不冒充成功。
-- TradingDay 依据实际登录/原生事实，非本地午夜或计划日历。交易日变化旧日库存、适用费率、查询覆盖需失效/重验；优先新 LiveNode 标准启动建立可信新日基准，不维护复杂原地跨日迁移；若运行中发现日切仍须安全失效和限制命令，不能仅按时钟滚动今昨数量。真实历史身份/原费用不重算，旧交易日委托/成交仍可能需要处理，不能丢弃。日结价格、结算单、确认状态、资金结算及到期交割不同；不重置逻辑成交成本、不虚构成交/重复计盈亏，确认结算有副作用，未经明确授权不调用。报告型账户跨日与 Core 浮盈/已实现口径、合约到期 settles_contract_expirations 必须实证，无法证明则不开放该场景。
+- TradingDay 依据实际登录/原生事实，非本地午夜或计划日历。同日和跨日不构成两套 Recovery/Reconciliation；当前登录日约束查询范围、库存分类、费率和原生身份，使用同一 Nautilus 报告与生命周期机制。旧日限定观测需要重新取证；不因交易日变化要求重建逻辑 Position、订单历史或启动独立恢复流程；若运行中发现日切仍须安全失效和限制命令，不能仅按时钟滚动今昨数量。真实历史身份/原费用不重算，旧交易日委托/成交仍可能需要处理，不能丢弃。日结价格、结算单、确认状态、资金结算及到期交割不同；不重置逻辑成交成本、不虚构成交/重复计盈亏，确认结算有副作用，未经明确授权不调用。报告型账户跨日与 Core 浮盈/已实现口径、合约到期 settles_contract_expirations 必须实证，无法证明则不开放该场景。
 
 依据：[当前 TraderWorker](https://github.com/ligl/nautilus_ctp/blob/8c5c6105ab48004c425cd91b87748a7fc0742f19/src/execution/session.rs#L90-L174)、[CTP 6.7.13 header](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L630-L647)、[6.7.11 header](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.11/v6.7.11_20250617_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L587-L602)、[Betfair reconnect](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/adapters/betfair/src/execution.rs)、[历史 TTS 强杀接管](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-cold-takeover.md)。R4 语义收敛，未修改运行时代码，无新柜台、Rust 或跨日验证；具体服务窗口及重连参数不在 Adapter 预设。R5 仍需终审。
 
@@ -592,9 +596,9 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 
 **不得直接扩展当前隔离 Dispatch 为生产 OMS**。它保留所有 Tracked 及 TradeSnapshot，MAX_ORDERS=4096 是整个代次累计接管上限而非活动单上限；没有安全的终态退休路径。publish_availability 对每个合约/方向/桶重新扫描全部历史，且每次相关变化发布整个账户向量；锁定 CacheConfig 默认 data_capacity=10000（每 DataType 历史），因此标准 Cache 的复用本身不证明内存/吞吐合理。当前代码只作为有限隔离场景的实现候选，不是最终性能方案。不得仅增大上限、定时清空去重记录或把扫描分散到其他模块。
 
-**后续 R2/R3 联合收敛顺序**：
+**现行 R2/R3 收敛顺序（2026-12-12 修订，替代以全批一致性为目标的旧顺序）**：
 
-1. 从同一批权威原生 coverage 生成标准 reports 与物理库存基准；验证账户/合约/交易日/投保作用域、持仓/明细/订单/成交一致性与期间私有事件。查询完成不是原子快照。缺失事实时不发布伪完整恢复。
+1. 从标准 OrderStatusReport、FillReport、PositionStatusReport 及其消费者需要的事实出发，复用标准采集与对账机制。按报告自身 scope、时效、身份及表达能力核验原生事实；有效差异交给 Core。必要物理库存投影可以共享原生采集，但不得以库存基准可安装或 Core 已匹配作为所有报告生成条件。查询完成不是原子快照，覆盖不足不伪装完整。
 2. 原生物理投影仅维护 Nautilus 不表达的方向/今昨数量和有效占用及覆盖状态；同基准下真实原生成交增量更新，与 Core 成交归属和手续费是否已计算独立。优先采用四个整手数量及必要占用事实，不重复构建逻辑 Position/资金或标准订单状态。活动原生关联、未决发送、终态未覆盖成交的保留周期由实际证据决定；历史去重不得随订单终态任意丢弃。无可信回收边界时明确阻断，不假设 TTL。
 3. 查询与实时回报复用原生事实核验及投影规则：当前 QueryOrder 可经 Core 确认撤单，但 Dispatch 不消费同一权威查询终态，物理占用只能保守保留。不能依靠 Core filled_qty 或 synthetic fills 修复物理库存。先解决共同事实入口和覆盖，再开放非空发送；不另建一般对账引擎。
 4. 策略消费保留 DataEngine / Cache 原生机制，评估按账户+合约的数据粒度与失效传播，避免整账户历史重复复制；只发布相关变化，区分未知与零、保留真实交易日。账户专属 topic 不是权限机制，须实际验证宿主外部 egress/recording 过滤；未验证不得宣称私有数据隔离。最终粒度用真实样本与内存/延迟基准决定。
@@ -606,7 +610,7 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 
 **物理基准验证候选**：`inventory::validate_baseline` 在同一批已通过 order/trade 守恒校验的 coverage 上处理 SHFE 物理仓。PositionDate 为分桶事实，TodayPosition 与 Position 交叉核对；明细 Volume 汇总为方向 gross，当前交易日买/卖开与显式平今的净增量核对今仓。OpenDate 只用于日历合法性及明细身份，不直接推导今昨。活动显式平仓余量与对应冻结字段相等，只扣一次；未知/负数/重复/不一致拒绝。空 SpecPosiType 仅限同批唯一真实普通开仓成交证据匹配，非通用默认。历史实收 SHFE 多头今仓证据为 [016](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-close-freeze.md)，短头和昨仓仍需独立柜台验证。暂不安装基准、不开放非空执行；与标准 PositionStatusReport 的经济及 gross 收敛需继续验证。避免重复生成 OrderStatusReport。
 
-**R3 已有历史只读报告候选**：锁定 Core [manager.rs 1737–1810](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L1737-L1810) 与 4567–4630 无 venue_position_id 的启动路径按净量比较。只对无双向敞口且 Core gross 逐方向完全相符的合约生成标准 PositionStatusReport；不填虚构 ID 或成本。标准 FillReport 只能使用已经存在且与原生 trade 逐字段吻合的 Core OrderFilled 原始费用（含 CTP offset/TradingDay provenance），缺失/冲突/多版本/未知费用拒绝；不以当前费率回算历史，不把 Core PositionId 用作 venue ID。已有确认身份订单可携带实际 fills，未归属经济订单仍阻断。原生全批和 Core 当前日成交反向核验，避免以缺行回滚历史。此为只读匹配已有历史的有限候选，不证明历史成本、未知成交恢复或生产放行；隔离 worker 空仓门禁不变。待本地运行验证原生 Core 去重及无经济变化。
+**历史实施记录：R3 已有历史只读报告候选（不是目标契约，须重构）**：锁定 Core [manager.rs 1737–1810](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L1737-L1810) 与 4567–4630 无 venue_position_id 的启动路径按净量比较。只对无双向敞口且 Core gross 逐方向完全相符的合约生成标准 PositionStatusReport；不填虚构 ID 或成本。标准 FillReport 只能使用已经存在且与原生 trade 逐字段吻合的 Core OrderFilled 原始费用（含 CTP offset/TradingDay provenance），缺失/冲突/多版本/未知费用拒绝；不以当前费率回算历史，不把 Core PositionId 用作 venue ID。已有确认身份订单可携带实际 fills，未归属经济订单仍阻断。原生全批和 Core 当前日成交反向核验，避免以缺行回滚历史。此为只读匹配已有历史的有限候选，不证明历史成本、未知成交恢复或生产放行；隔离 worker 空仓门禁不变。待本地运行验证原生 Core 去重及无经济变化。
 
 **实时物理投影实施**：同一 worker 持有每合约四个整手 quantity/reserved，预占、真实成交、确证终态释放按 §13.16 checked delta 原子更新对应桶。按 native Q/C/F 而非 Core filled_qty 更新，不再扫描完整历史计算可平量；原生事实先于费用与 Core 交付。任何原生观察错误使覆盖失效（含查询期间），不得继续发送。现有空基准和原生身份保留上限仍在，非空安装、外部事实、原生安全退休未验。此为静态候选，待本地测试。
 
@@ -620,4 +624,19 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 
 **R5 集中验收边界**：统一入口保留全部既有回归，细分历史恢复、双向 gross 兼容、非空发送、原生身份安全退休、日切、长会话性能和生产放行的阻塞/延期状态。当前候选尚未执行 Cargo 验证；本地 `bash test.sh --full` 的退出码不能替代真实柜台与 Core 应用证据。R1–R5 不标记验收完成，不扩大生产权限。发布 CloseAvailability 失败时同步撤销物理基准，禁止继续以旧基准发送。
 
-**有限非空启动实施（2026-12-12，待本地运行验收）**：同一 scoped Coverage 生成标准 MassStatus 与物理库存；仅隔离 SDK fixture 中允许已确认 Core 历史且状态、成交量、原始委托条款、显式 offset、路由及原生身份完全相符的基准安装。通过既有 worker 安装同代基准，复用已有原生索引、成交去重和今昨数量；不重放历史经济事件，不伪造发送尝试。锁定 LiveNode 在 startup reconciliation 成功后启动策略，未提供通用 post-reconciliation adapter ACK；该限制不得被解释为一般运行期恢复许可。带仓关闭及上一原生会话活动单撤销已增加离线验证候选，持久化重启、跨日和执行重连仍未验收。历史段落的空仓限制对应各自提交，不代表本次隔离候选状态。公开生产权限不变。
+**历史实施记录：有限非空启动（2026-12-12，待本地运行验收；仅当前隔离门禁，不是目标契约）**：同一 scoped Coverage 生成标准 MassStatus 与物理库存；仅隔离 SDK fixture 中允许已确认 Core 历史且状态、成交量、原始委托条款、显式 offset、路由及原生身份完全相符的基准安装。通过既有 worker 安装同代基准，复用已有原生索引、成交去重和今昨数量；不重放历史经济事件，不伪造发送尝试。锁定 LiveNode 在 startup reconciliation 成功后启动策略，未提供通用 post-reconciliation adapter ACK；该限制不得被解释为一般运行期恢复许可。带仓关闭及上一原生会话活动单撤销已增加离线验证候选，持久化重启、跨日和执行重连仍未验收。历史段落的空仓限制对应各自提交，不代表本次隔离候选状态。公开生产权限不变。
+
+
+### 13.22 Nautilus-centric 现行实施纠偏（2026-12-12）
+
+基线 `548b87b`，锁定 Nautilus 不变。以下问题直接来自当前实现而非 CTP 业务要求：
+
+| 位置 | 现有局限 | 现行裁定 |
+| --- | --- | --- |
+| `reconciliation::project_mass_status` / `ensure_cache_covered` | 报告生成前要求 Core 现有成交量、gross 持仓及活动单已匹配 | 分离原生事实合法性、标准报告表达与覆盖、Core 对账结果；允许 Core 已有能力处理的真实差异进入标准对账。不直接移除已证双向 gross/未知费用等表达门禁。 |
+| `covered_fill_report` | 已存在 Core fill 是唯一费用来源 | 原有 fill 保留原费用；对未入 Core 的真实成交研究标准接口和已批准费用政策下可证来源。无可表达费用时保留明确限制，不构造费用。 |
+| `DispatchBaseline::prepare/install_baseline` | 在 mass report 返回前验证精确 Core 历史并安装隔离执行基准 | 属于隔离 fixture 的临时限制，不得升级为一般 Recovery 机制；依据公开 Core 生命周期与命令实际所需原生事实重新审查，避免完整历史镜像及重复状态机。 |
+| `PhysicalInventory` / `Tracked` | 当前会话内投影、累计历史和容量限制 | 实时可平量需求保留；从 Core Order/Position/Cache 与标准事件出发，只补原生今昨和必要未同步占用/身份；先证明每个保留字段的消费需求，不默认保留全量 CTP 历史。 |
+| `session` / 跨日 fixtures | 当前只读重连、隔离执行退出；测试按同日/跨日命名 | R4 只负责 Nautilus 生命周期下原生连接与失效；同日/跨日/重启是 R3 同一契约的测试输入，不新增独立跨日业务恢复。 |
+
+实施优先级：先核查锁定 Nautilus 原生报告、覆盖/缺行语义、Core 对账的真实差异处理、外部身份注册、费用表达与应用生命周期，再按纵向最小能力重构；把现有匹配/拒绝测试分别归类为正例、能力限制或应改为真正差异处理的测试，不以保持旧测试全绿阻止纠偏。保留真实协议、身份、费用、风险及数据正确性的有效断言。生产发送继续关闭。此次修订是现行规范，不是代码已完成或运行验收声明。

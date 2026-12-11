@@ -23,6 +23,10 @@ bash test.sh --full
 
 [Core 消费测试](../../tests/core-consumers/README.md) 与 [生产回放工具](../../tools/market-replay/Cargo.toml) 使用独立锁文件；[SDK 采集工具](../../tools/ctp-capture/README.md) 不属于默认回归，在线使用需独立授权。历史研究仅通过 [归档索引](history.md) 查询。
 
+## 验收原则
+
+验收对象首先是 Nautilus 原生消费者的正确行为，不是 CTP 柜台完整业务重建。分别记录事实校验、报告表达/覆盖、Core 实际差异处理及命令所需原生约束；已一致的报告去重测试不能替代对账差异处理测试，安全拒绝不等于恢复成功。同日、跨日、进程重启、重连是同一报告/对账契约的不同测试输入。旧 fixture 门禁不得反向定义目标；修改不正确的测试前提而不削弱真实市场与安全不变量。
+
 ## 当前阶段
 
 - [Data 验收契约与剩余覆盖](data-acceptance.md)

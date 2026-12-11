@@ -11,7 +11,7 @@
 
 ## 阅读顺序
 
-1. 先读 [领域原则](architecture/ctp-domain-refactoring.md) 与 [总实现规范](architecture/ctp-refactoring-implementation.md)，明确事实所有者、Core 边界、当前支持范围。
+1. 先读 [最高开发原则](development/ctp-adapter-development.md)、[领域原则](architecture/ctp-domain-refactoring.md) 与 [总实现规范](architecture/ctp-refactoring-implementation.md)。先确定 Nautilus 消费者及其契约，再研究 CTP 外部事实和约束；当前实现与 checkpoint 不得反过来定义目标。
 2. 从 [设计索引](design/README.md) 进入任务涉及的领域，读取对应源码，确认设计和实现是否一致。
 3. 遵循 [开发规范](development/ctp-adapter-development.md)，使用实际锁定依赖及公开 Nautilus 接口。
 4. 从 [验收入口](testing/README.md) 选择测试；将运行结果与设计目标、历史证据明确区分。
