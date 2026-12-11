@@ -28,7 +28,7 @@ impl ExecutionClientFactory for FixtureFactory {
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query") {
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
                 .into_iter().take(if scenario == "r1-fill" { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
@@ -61,7 +61,9 @@ impl FixtureStrategy {
             Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
             Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
             None, None, None, None, None, None,
-            Some(vec![if opening { "ctp.offset=OPEN".into() } else { "ctp.offset=CLOSE_TODAY".into() }]),
+            Some(vec![if opening { "ctp.offset=OPEN".into() }
+                else if self.scenario == "r2-close-yesterday-empty" { "ctp.offset=CLOSE_YESTERDAY".into() }
+                else { "ctp.offset=CLOSE_TODAY".into() }]),
             Some(ClientOrderId::from(if opening && self.opening_position.borrow().is_some() { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
         );
         self.submit_order(order, position, None, None)
@@ -106,6 +108,12 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
+        if self.scenario == "r2-close-yesterday-empty" {
+            assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
+            assert_eq!(event.reason.as_str(), "CTP insufficient physical close availability");
+            self.finish(OrderStatus::Filled);
+            return;
+        }
         assert_eq!(self.fee_mode, "unknown");
         assert_eq!(event.client_order_id, ClientOrderId::from("O-RETRY"));
         assert_eq!(event.reason.as_str(), "CTP prior commission unknown");
@@ -135,7 +143,9 @@ nautilus_strategy!(FixtureStrategy, {
                 "rates" => "calculated_from_rate", "unknown" => "unknown", _ => "fixture_oracle",
             });
             self.opening_position.replace(Some(id));
-            if self.scenario == "r1-fill" { self.submit(Some(id)).unwrap(); }
+            if matches!(self.scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") {
+                self.submit(Some(id)).unwrap();
+            }
             if self.scenario == "r1-query" {
                 assert!(!event.reconciliation, "real callback fill must not be inferred from report");
                 self.finish(OrderStatus::Filled);
@@ -165,7 +175,7 @@ async fn native_live_node_orders() -> Result<()> {
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -245,7 +255,7 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if scenario == "r1-fill" || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
         assert_eq!(open.status(), expected);
         if scenario == "r1-fill" {
@@ -258,6 +268,14 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);
             assert_eq!(cache.position_id(&open.client_order_id()), cache.position_id(&close.client_order_id()));
+        } else if scenario == "r2-close-yesterday-empty" {
+            assert_eq!(open.filled_qty(), Quantity::from(1));
+            assert_eq!(open.trade_ids().len(), 1);
+            let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
+            assert_eq!(position.quantity, Quantity::from(1));
+            let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing denied close")?;
+            assert_eq!(close.status(), OrderStatus::Denied);
+            assert_eq!(close.filled_qty(), Quantity::from(0));
         } else if scenario == "r1-query" {
             assert_eq!(open.filled_qty(), Quantity::from(1));
             assert_eq!(open.trade_ids().len(), 1);

@@ -619,7 +619,13 @@ public:
         }
         if (worker_close()) return worker_close_insert(request, id);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (scenario && std::strcmp(scenario, "r1-fill") == 0) return r1_fill_insert(request, id);
+        if (scenario && std::strcmp(scenario, "r2-close-yesterday-empty") == 0 && close_count_ != 0) {
+            std::puts("ERROR: yesterday close reached native SDK without inventory");
+            std::fflush(stdout);
+            return -98;
+        }
+        if (scenario && (std::strcmp(scenario, "r1-fill") == 0 ||
+                         std::strcmp(scenario, "r2-close-yesterday-empty") == 0)) return r1_fill_insert(request, id);
         if (!scenario) {
             std::puts("ERROR: unexpected fixture order insert");
             std::fflush(stdout);

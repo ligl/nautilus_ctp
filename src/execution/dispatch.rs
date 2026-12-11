@@ -84,7 +84,7 @@ pub(super) fn prepare_submit(
     // independent gates; this is not general native close authorization.
     if let Some(id) = intent.position_id {
         let position = cache.position(&id).context("Missing logical close position")?;
-        ensure!(intent.offset == Offset::CloseToday
+        ensure!(matches!(intent.offset, Offset::CloseToday | Offset::CloseYesterday)
             && position.account_id == account && position.trader_id == trader
             && position.strategy_id == intent.strategy_id
             && position.instrument_id == intent.instrument_id
@@ -205,6 +205,53 @@ impl Dispatch {
     pub(super) fn ready(&self) -> bool { self.ready }
     pub(super) fn mark_ready(&mut self) { self.ready = true; }
 
+    /// Isolated R2 scope: the startup gate proves empty inventory and the
+    /// session has not crossed a trading day. Reuse retained native trades
+    /// and native command/terminal facts; do not construct a second OMS.
+    /// Nonempty startup, external orders and rollover remain unsupported.
+    fn native_close_available(&self, instrument: &InstrumentAny, day: &str,
+        side: CtpOrderSide, offset: Offset) -> Result<i64> {
+        ensure!(matches!(offset, Offset::CloseToday | Offset::CloseYesterday)
+            && self.held.is_empty(), "CTP physical inventory is not covered");
+        let mut held_qty = 0_i64;
+        let mut reserved = 0_i64;
+        for order in self.orders.values().filter(|order| order.instrument.id() == instrument.id()) {
+            ensure!(order.insert.trading_day() == day, "CTP physical inventory requires a new trading-day baseline");
+            // Open buys create long-today; open sells create short-today.
+            // A closing sell consumes long; a closing buy consumes short.
+            for trade in order.trades.values() {
+                let row = trade.trade();
+                ensure!(row.trading_day == day && row.quantity > 0,
+                    "CTP physical inventory trade outside baseline");
+                let delta = match (row.side, row.offset) {
+                    (Some(open_side), Some(Offset::Open))
+                        if open_side != side && offset == Offset::CloseToday => i64::from(row.quantity),
+                    (Some(close_side), Some(close_offset))
+                        if close_side == side && close_offset == offset => -i64::from(row.quantity),
+                    _ => 0,
+                };
+                held_qty = held_qty.checked_add(delta).context("CTP physical quantity overflow")?;
+            }
+            let close_side = match order.context.identity.order_side {
+                OrderSide::Buy => CtpOrderSide::Buy,
+                OrderSide::Sell => CtpOrderSide::Sell,
+            };
+            if order.offset != offset || close_side != side || order.rejected {
+                continue;
+            }
+            // Q-F for active/unknown, C-F for a native canceled order.
+            // F is actual retained native trade quantity, not Core filled_qty.
+            let covered = order.published_qty();
+            let commitment = order.canceled.map_or(i64::from(order.native_quantity), |(traded, _)| i64::from(traded));
+            let remaining = commitment.checked_sub(covered).context("CTP physical commitment overflow")?;
+            ensure!(remaining >= 0, "CTP physical commitment conflicts with native fills");
+            reserved = reserved.checked_add(remaining).context("CTP physical reservation overflow")?;
+        }
+        let available = held_qty.checked_sub(reserved).context("CTP physical availability overflow")?;
+        ensure!(held_qty >= 0 && available >= 0, "CTP physical close commitments exceed inventory");
+        Ok(available)
+    }
+
     pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
         let PreparedOrder { context, native, instrument } = prepared;
         let i = context.identity;
@@ -215,6 +262,13 @@ impl Dispatch {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
+        if offset != Offset::Open {
+            match self.native_close_available(&instrument, session.login_trading_day()?, native.side, offset) {
+                Ok(available) if available >= i64::from(native.quantity) => {}
+                Ok(_) => return deny_submit(&self.emitter, &context, "CTP insufficient physical close availability"),
+                Err(error) => return deny_submit(&self.emitter, &context, &error.to_string()),
+            }
+        }
         if offset == Offset::Open && self.orders.values().any(|order| order.fee_unknown) {
             return deny_submit(&self.emitter, &context, "CTP prior commission unknown");
         }
