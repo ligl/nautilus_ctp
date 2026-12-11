@@ -272,3 +272,7 @@ Base `2794af0` plus the repair in this change, Linux x86_64, Rust 1.100.1, locke
 | `cargo check --locked --manifest-path tools/ctp-capture/Cargo.toml` with default `tts` and separately with `--no-default-features --features simnow` | EXIT_0 for each |
 
 The full offline regression, ignored fixtures and production acceptance remain pending. No broker connections or trading actions occurred.
+
+### R3 — standard Core mass-status consumer regression
+
+Extend the existing covered-history regression to register the actual CTP execution client with the locked Nautilus ExecutionEngine and consume the adapter-produced mass status twice through ExecutionManager::reconcile_execution_mass_status (upstream crates/live/src/execution/manager.rs). Assert no new order events or external orders, no unresolved position, and unchanged original fill identity, commission, position events, PnL and cardinality. The starting cache is explicitly seeded recovered history; no SDK connection, persisted-cache restart, missing-history recovery, or account settlement verification is implied. No new production state or permission. Local Cargo validation pending.

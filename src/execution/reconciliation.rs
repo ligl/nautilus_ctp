@@ -1011,6 +1011,69 @@ mod tests {
         assert_eq!(cache.position(&position_id).unwrap().quantity, Quantity::from(1));
         let absent = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], TraderHealth::for_test());
         assert!(build_mass_status(absent, &cache, client, account, ctp_venue()).is_err());
+
+        // Feed the adapter's actual reports into the locked Core consumer.
+        // The cache is the recovered starting state, not a second ledger.
+        // No SDK session is required to consume a collected mass snapshot.
+        use std::{cell::RefCell, rc::Rc};
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_live::execution::manager::{ExecutionManager, ExecutionManagerConfig};
+        use crate::config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig};
+        use super::super::{CtpExecutionClient, CtpExecutionClientConfig, CacheView};
+
+        let cache = Rc::new(RefCell::new(cache));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let adapter = CtpExecutionClient::new(
+            trader, client, CacheView::new(cache.clone()),
+            CtpExecutionClientConfig {
+                trader: CtpTraderConfig {
+                    front: CtpFrontConfig {
+                        library: "unused".into(),
+                        addresses: vec!["tcp://127.0.0.1:1".into()],
+                        production_mode: false,
+                    },
+                    credentials: CtpCredentials {
+                        broker_id: "test".into(), user_id: "test".into(), password: "test".into(),
+                    },
+                    authentication: None,
+                },
+                exchanges: vec![CtpExchange::Shfe],
+                account_id: account,
+                investor_id: "investor".into(),
+                native_account_id: "funds".into(),
+                connect_timeout: std::time::Duration::from_secs(1),
+                rate_instruments: Vec::new(),
+            },
+        ).unwrap();
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine.borrow_mut().register_client(Box::new(adapter)).unwrap();
+        let mut manager = ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let before = {
+            let cache = cache.borrow();
+            let order = cache.order(&client_order).unwrap();
+            let position = cache.position(&position_id).unwrap();
+            (order.events().len(), position.events.clone(), position.realized_pnl)
+        };
+        for _ in 0..2 {
+            let result = manager.reconcile_execution_mass_status(&mass, &engine);
+            assert!(result.events.is_empty(), "already covered history must not emit another order event");
+            assert!(result.external_orders.is_empty(), "known history must not create external orders");
+            assert!(result.unresolved_positions.is_empty(), "matching gross position must reconcile");
+            let cache = cache.borrow();
+            let order = cache.order(&client_order).unwrap();
+            let position = cache.position(&position_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.filled_qty(), Quantity::from(1));
+            assert_eq!(order.trade_ids().len(), 1);
+            assert_eq!(order.commissions().get(&Currency::CNY()), Some(&Money::from("2 CNY")));
+            assert_eq!(order.events().len(), before.0);
+            assert_eq!(position.quantity, Quantity::from(1));
+            assert_eq!(position.events, before.1);
+            assert_eq!(position.realized_pnl, before.2);
+            assert_eq!(cache.orders_refs(None, None, None, Some(&account), None).len(), 1);
+            assert_eq!(cache.positions_open_refs(None, None, None, Some(&account), None).len(), 1);
+        }
     }
 
     #[test]
