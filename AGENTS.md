@@ -10,6 +10,8 @@ For each feature, start from an actual locked Nautilus consumer and its standard
 
 Read [README](README.md), [documentation index](docs/README.md), [domain constraints](docs/architecture/ctp-domain-refactoring.md), [implementation contract](docs/architecture/ctp-refactoring-implementation.md), [development principles](docs/development/ctp-adapter-development.md), [testing](docs/testing/README.md) and [current checkpoint](docs/testing/trader-checkpoint.md). Read task-specific design and actual source. Git history is evidence, not an alternative current architecture.
 
+Read [Nautilus architecture and adapter contract study](docs/architecture/nautilus-adapter-contract-study.md) before changing adapter behavior. Inspect the locked upstream Adapter Developer Guide, the relevant trait, its actual Core caller and lifecycle/error paths, plus applicable standard tests. Distinguish shared rules, examples and venue exceptions. An exception requires concrete venue evidence and a focused test; do not infer architecture from CTP or fixture limitations. Recheck the study against the lock on dependency upgrades.
+
 ## Invariants
 
 - This is a Rust NautilusTrader CTP adapter, not an independent trading engine. Do not modify upstream Nautilus Core or ctp2rs. Verify actual locked upstream interfaces and semantics before designing. Use standard Nautilus execution, cache, portfolio and reconciliation mechanisms instead of a parallel economic ledger.

@@ -52,3 +52,8 @@
 5. NC-10 及清理：删除失去消费者的候选状态、重复检查、过时 fixture 前提；保留独立证据。全量双 SDK/no SDK、Core 消费、Redis（如有）、长会话和获授权柜台验收分别记录。当前公开工厂不设置 dispatch profile（[src/factories.rs:58](https://github.com/ligl/nautilus_ctp/blob/75c4058286e13b0f1d87aa2921194f4b848b1158/src/factories.rs#L58)），生产发送继续禁用。
 
 本轮只提交审查与重构路线，没有改动生产代码、依赖或测试判据；尚未证实上述目标可通过全部标准接口实现，不提前承诺生产能力。
+
+
+## 后续上游研读补充（同日）
+
+以 [Nautilus 原生架构与 Adapter 契约研读](nautilus-adapter-contract-study.md) 为准补正本轮结论：NC-01 指三种 bulk，单笔已有独立路径；NC-06 保留 active OrderContext 是上游允许且鼓励的做法，目标为区分 tracked/external/recovered/suppressed 与安全退休而非删除所有状态；NC-04 按标准 open/inflight 与 closed history window、bounded incomplete、费用构造失败例外实施；NC-08 补 connect readiness、重复 connect、factory retention hook；NC-10 的 Provider 补定义应在 connect/标准定义更新而不是 report 内网络查询；NC-09 区分未知费用和不可表示费用，保留用户已批准政策并验证例外。上述静态新发现不构成运行验收。

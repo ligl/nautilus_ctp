@@ -9,6 +9,8 @@
 
 [2026-12-12 Nautilus-centric 实现复审](nautilus-centric-review-20261212.md)：静态发现、源码证据和后续重构追踪；不是新增领域规范。
 
+[Nautilus 原生架构与 Adapter 契约研读](nautilus-adapter-contract-study.md)：锁定上游的真实调用链、设计与标准测试依据；后续开发必读。
+
 Trader §13 尚不是已支持的交易功能；阶段退出与运行证据见 [S/R checkpoint](../testing/trader-checkpoint.md)。详细领域入口见 [design](../design/README.md)。
 
 [返回文档总索引](../README.md)
