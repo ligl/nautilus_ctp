@@ -48,7 +48,7 @@ use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
 
 pub(crate) use snapshot::{
     ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState,
-    PositionDetailSnapshot, PositionSnapshot, TradeSnapshot,
+    PositionBucket, PositionDetailSnapshot, PositionSide, PositionSnapshot, TradeSnapshot,
 };
 
 const AUTHENTICATE_ID: i32 = 1;

@@ -43,28 +43,23 @@ pub(super) fn build_mass_status(
     coverage.ensure_current()?;
     ensure_single_trading_day(&coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
-    validate_order_trade_coverage(&coverage, cache, account, observed)?;
+    let mut reports = validate_order_trade_coverage(&coverage, cache, account, observed)?;
+    // The physical baseline and reports share the same original rows.
+    // Do not expose it until the economic recovery contract is also satisfied.
+    if coverage.positions.iter().any(|row| row.has_exposure())
+        || !coverage.trades.is_empty()
+        || coverage.orders.iter().any(|row| row.offset != Some(Offset::Open))
+    {
+        super::inventory::validate_baseline(&coverage, cache)?;
+    }
     // Validation of native facts is not permission to construct missing
     // economic history. Keep the existing recovery capability gate.
     ensure_order_only(&coverage)?;
-    let mut ids = HashSet::new();
-    let mut local_ids = HashSet::new();
-    let mut reports = Vec::with_capacity(coverage.orders.len());
-    for row in &coverage.orders {
-        ensure!(row.traded == 0 && row.offset == Some(Offset::Open),
-            "CTP filled or close order requires standard reconciliation");
-        let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
-        let mut report = order_report(row, account, observed, instrument)?;
-        correlate_cached_order(cache, client_id, &mut report)?;
-        ensure!(report.order_status == OrderStatus::Accepted,
-            "CTP non-working order requires standard reconciliation");
-        if row.local.is_complete() {
-            valid_native_id(&row.local.order_ref, "OrderRef")?;
-            ensure!(local_ids.insert(&row.local),
-                "CTP local order identity maps to multiple venue orders");
-        }
-        ensure!(ids.insert(report.venue_order_id), "CTP returned a duplicate order identity");
-        reports.push(report);
+    for report in &mut reports {
+        correlate_cached_order(cache, client_id, report)?;
+        ensure!(report.order_status == OrderStatus::Accepted && !report.reduce_only
+            && report.filled_qty == Quantity::from(0),
+            "CTP non-working or close order requires standard reconciliation");
     }
     coverage.ensure_current()?;
     reports.sort_by_key(|row| (row.ts_accepted, row.venue_order_id));
@@ -349,7 +344,7 @@ fn valid_native_id(id: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn trading_date(value: &str) -> Result<Date> {
+pub(super) fn trading_date(value: &str) -> Result<Date> {
     ensure!(
         value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()),
         "Invalid CTP date"
@@ -428,13 +423,20 @@ pub(super) fn trade_fact(
 /// an OMS or an assertion of remote atomicity or complete historical data.
 fn validate_order_trade_coverage(
     coverage: &ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
-) -> Result<()> {
+) -> Result<Vec<OrderStatusReport>> {
     let mut orders = HashMap::with_capacity(coverage.orders.len());
+    let mut reports = Vec::with_capacity(coverage.orders.len());
+    let mut local_ids = HashSet::new();
     for row in &coverage.orders {
         let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
         let report = order_report(row, account, observed, instrument)?;
         ensure!(orders.insert(report.venue_order_id, (row, instrument, 0_i64)).is_none(),
             "CTP duplicate native order identity");
+        if row.local.is_complete() {
+            valid_native_id(&row.local.order_ref, "OrderRef")?;
+            ensure!(local_ids.insert(&row.local), "CTP duplicate local order identity");
+        }
+        reports.push(report);
     }
     let mut trades = HashSet::with_capacity(coverage.trades.len());
     for row in &coverage.trades {
@@ -449,7 +451,8 @@ fn validate_order_trade_coverage(
     }
     ensure!(orders.values().all(|(row, _, total)| *total == i64::from(row.traded)),
         "CTP queried cumulative fill lacks authoritative trade coverage");
-    coverage.ensure_current()
+    coverage.ensure_current()?;
+    Ok(reports)
 }
 
 pub(super) fn order_report(
