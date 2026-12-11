@@ -180,7 +180,7 @@ impl ReportRoutes {
         let (at, observation) = match event {
             TraderPrivateEvent::Order(at, observation) => (at, observation),
             TraderPrivateEvent::Trade(at, observation) => {
-                return self.deliver_trade(generation, day, emitter, at, observation.trade(), original_fee);
+                return self.deliver_trade(generation, day, emitter, at, observation.trade(), None, original_fee);
             }
             TraderPrivateEvent::Command(..) => anyhow::bail!("Unexpected CTP private command reply on report route"),
         };
@@ -202,8 +202,15 @@ impl ReportRoutes {
         Ok(())
     }
 
+    pub(super) fn deliver_recovered_trade(&self, generation: u64, day: &str,
+        emitter: &ExecutionEventEmitter, at: UnixNanos, row: &TradeSnapshot,
+        context: OrderContext, native_order: &OrderSnapshot,
+        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
+        self.deliver_trade(generation, day, emitter, at, row, Some((context, native_order)), original_fee)
+    }
+
     fn deliver_trade(&self, generation: u64, day: &str, emitter: &ExecutionEventEmitter,
-        at: UnixNanos, row: &TradeSnapshot,
+        at: UnixNanos, row: &TradeSnapshot, recovered: Option<(OrderContext, &OrderSnapshot)>,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
         ensure!(row.trading_day == day, "CTP private trade outside current login day");
         let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -234,7 +241,12 @@ impl ReportRoutes {
         let price = reconciliation::checked_price(row.price, definition)?;
         let ts_event = reconciliation::event_time(&row.date, &row.time)?;
         ensure!(ts_event <= at, "CTP private trade timestamp later than observation");
-        let owner = routes.owners.get(&venue);
+        if let Some((context, native_order)) = recovered {
+            let (id, actual_px, actual_at) = reconciliation::trade_fact(row, native_order, definition, at)?;
+            ensure!(id == trade && actual_px == price && actual_at == ts_event
+                && context.identity.instrument_id == instrument, "CTP recovered trade selector mismatch");
+        }
+        let owner = recovered.as_ref().map(|(context, _)| context).or_else(|| routes.owners.get(&venue));
         if let Some(context) = owner {
             ensure!(context.identity.instrument_id == instrument && context.identity.order_side == side
                 && !context.is_reduce_only && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)

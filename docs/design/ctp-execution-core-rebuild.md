@@ -106,3 +106,5 @@ E2-B 补充：无 Result 的 external registration hook 发生真实身份冲突
 物理有效性与 route readiness 分开：未覆盖外部活动或 bucket delta 失败使 inventory_valid=false，发布未知可用量，拒绝新提交，不阻断已经拥有身份的真实 fill/cancel/reject 回报，也不阻断已关联撤单。dedup/cumulative witness 仅在事件 enqueue 成功后提交；发送失败仍结束当前代，不宣称 Core 已应用。E3 负责重新建立 physical evidence 及独立刷新；旧 isolated startup 四流门禁仍是临时验收边界。终结 receipt/已覆盖 replay witness 均有独立容量上限，未证安全退役周期不进行 TTL 删除。未运行 Cargo/SDK 测试。
 
 E2 native/physical handoff 收敛：删除 DispatchBaseline 混合对象，改为 NativeRouteSeed（仅 native attribution/replay evidence）与独立 PhysicalInventory。原四流证据在隔离 fixture 仅用于既有经济校验和 OrderRef allocator 初始化，E3 再解除物理采集依赖。前向 terminal status 无需 Core 预先匹配；原始 intent 只用于活跃命令。未运行测试。
+
+E2 Recovered：terminal receipt 之后的新 trade identity 通过标准 FillReport（非 typed lifecycle event）交付，验证原始 native selector/terms，保留 Core client identity；原始费用只来自现有独立 fixture oracle，外部/恢复 close 尚需明确经济表达，缺费不伪造。重复 trade 证据抑制，已知本地 trade 不得以不同 venue identity 成为 external。零成交外部 opening status 不无故使 physical inventory 失效。

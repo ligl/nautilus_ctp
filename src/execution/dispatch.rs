@@ -718,18 +718,43 @@ impl Dispatch {
         epoch: u64, day: &str, event: TraderPrivateEvent) -> Result<()> {
         let result = (|| -> Result<()> {
             ensure!(self.ready(), "CTP private event before isolated startup");
+            if let TraderPrivateEvent::Trade(at, observation) = &event {
+                let row = observation.trade();
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                if let Some(instrument) = self.by_wire.get(&(exchange, row.instrument.clone())) {
+                    let venue = order_id(*instrument, &row.trading_day, &row.system_id)?;
+                    let trade = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+                    if let Some(id) = self.by_venue.get(&venue)
+                        && let Some(receipt) = self.terminal.get(id)
+                        && !receipt.trades.contains_key(&trade)
+                    {
+                        ensure!(!self.trade_owner.contains_key(&trade), "CTP recovered trade conflicts with tracked trade identity");
+                        let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
+                        let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
+                            row, receipt.context, native.order(),
+                            |venue, trade| self.profile.fees.get(&(venue, trade)).copied());
+                        let invalidated = self.suspend_inventory();
+                        result?;
+                        return invalidated;
+                    }
+                    if let Some(owner) = self.trade_owner.get(&trade) {
+                        ensure!(self.by_venue.get(&venue) == Some(owner), "CTP trade identity conflicts across routing paths");
+                    }
+                }
+            }
             if self.owns_event(&event)? {
                 return self.observe(event);
             }
-            // This fact is not a local command lifecycle transition. Use
-            // the same report route as the public client. Only the offline
-            // profile supplies an independent original fee oracle.
+            // A zero-fill opening status has no close inventory effect.
+            // Uncovered economic changes invalidate the physical projection.
+            let affects_inventory = match &event {
+                TraderPrivateEvent::Order(_, observation) => observation.traded != 0 || observation.offset != Some(Offset::Open),
+                TraderPrivateEvent::Trade(..) => true,
+                TraderPrivateEvent::Command(..) => false,
+            };
             let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,
                 |venue, trade| self.profile.fees.get(&(venue, trade)).copied());
-            // The existing physical projection has no evidence for external
-            // commitments. Keep routing owned executions but deny new sends
-            // until E3 establishes a fresh physical projection.
-            let invalidated = self.suspend_inventory();
+            let invalidated = if affects_inventory { self.suspend_inventory() } else { Ok(()) };
             delivery?;
             invalidated
         })();
