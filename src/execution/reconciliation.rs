@@ -1,6 +1,6 @@
 //! Limited read-only startup report projection; no economic recovery.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime, Time};
@@ -14,7 +14,7 @@ use nautilus_live::execution::context::OrderContext;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     identifiers::{
-        AccountId, ClientId, InstrumentId, Venue, VenueOrderId,
+        AccountId, ClientId, InstrumentId, TradeId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -26,7 +26,7 @@ use rust_decimal::Decimal;
 use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
-        CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState,
+        CtpOrderSide, ExecutionCoverage, Offset, OrderSnapshot, OrderState, TradeSnapshot,
     },
 };
 
@@ -42,8 +42,11 @@ pub(super) fn build_mass_status(
         "CTP mass status must use the provider account identity");
     coverage.ensure_current()?;
     ensure_single_trading_day(&coverage)?;
-    ensure_order_only(&coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
+    validate_order_trade_coverage(&coverage, cache, account, observed)?;
+    // Validation of native facts is not permission to construct missing
+    // economic history. Keep the existing recovery capability gate.
+    ensure_order_only(&coverage)?;
     let mut ids = HashSet::new();
     let mut local_ids = HashSet::new();
     let mut reports = Vec::with_capacity(coverage.orders.len());
@@ -386,6 +389,69 @@ pub(super) fn nautilus_side(side: CtpOrderSide) -> OrderSide {
     }
 }
 
+/// Shared interpretation of a real native trade, independent of fees,
+/// strategy ownership or whether the observation came from query or SPI.
+pub(super) fn trade_fact(
+    row: &TradeSnapshot,
+    order: &OrderSnapshot,
+    instrument: &InstrumentAny,
+    observed: UnixNanos,
+) -> Result<(TradeId, Price, UnixNanos)> {
+    let id = instrument.id();
+    ensure!(matches_native(instrument, &row.instrument, &row.exchange)?
+        && matches_native(instrument, &order.instrument, &order.exchange)?
+        && row.speculative && order.is_speculative_limit_day
+        && row.side.is_some() && row.side == order.side
+        && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday))
+        && row.offset == order.offset
+        && row.quantity > 0 && row.quantity <= order.quantity
+        && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
+        && row.trading_day == order.trading_day
+        && order_id(id, &row.trading_day, &row.system_id)?
+            == order_id(id, &order.trading_day, &order.system_id)?,
+        "CTP trade facts conflict with associated native order");
+    valid_native_id(&row.trade_id, "TradeID")?;
+    let trade_id = TradeId::new_checked(format!("{id}:{}:{}", row.trading_day, row.trade_id))?;
+    let price = checked_price(row.price, instrument)?;
+    let limit = checked_price(order.price, instrument)?;
+    match row.side.context("Missing CTP trade direction")? {
+        CtpOrderSide::Buy => ensure!(price <= limit, "CTP buy exceeds limit"),
+        CtpOrderSide::Sell => ensure!(price >= limit, "CTP sell below limit"),
+    }
+    let at = event_time(&row.date, &row.time)?;
+    ensure!(at <= observed, "CTP trade timestamp exceeds observation");
+    Ok((trade_id, price, at))
+}
+
+/// Query responses must cover every actual fill represented by the
+/// cumulative order quantities. This is a transient validation index, not
+/// an OMS or an assertion of remote atomicity or complete historical data.
+fn validate_order_trade_coverage(
+    coverage: &ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
+) -> Result<()> {
+    let mut orders = HashMap::with_capacity(coverage.orders.len());
+    for row in &coverage.orders {
+        let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
+        let report = order_report(row, account, observed, instrument)?;
+        ensure!(orders.insert(report.venue_order_id, (row, instrument, 0_i64)).is_none(),
+            "CTP duplicate native order identity");
+    }
+    let mut trades = HashSet::with_capacity(coverage.trades.len());
+    for row in &coverage.trades {
+        let instrument = resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
+        let (order, definition, total) = orders.get_mut(&venue)
+            .context("CTP query trade has no native order")?;
+        let (trade_id, _, _) = trade_fact(row, order, definition, observed)?;
+        ensure!(trades.insert(trade_id), "CTP duplicate native trade identity");
+        *total = total.checked_add(i64::from(row.quantity)).context("CTP trade coverage overflow")?;
+        ensure!(*total <= i64::from(order.traded), "CTP trade quantity exceeds queried cumulative fill");
+    }
+    ensure!(orders.values().all(|(row, _, total)| *total == i64::from(row.traded)),
+        "CTP queried cumulative fill lacks authoritative trade coverage");
+    coverage.ensure_current()
+}
+
 pub(super) fn order_report(
     row: &OrderSnapshot,
     account: AccountId,
@@ -579,6 +645,53 @@ mod tests {
         unrelated_account.account_id = AccountId::from("CTP-OTHER");
         correlate_cached_order(&unresolved_cache, client, &mut unrelated_account).unwrap();
         assert_eq!(unrelated_account.client_order_id, None);
+    }
+
+    #[test]
+    fn native_query_trade_coverage_requires_exact_real_fills() {
+        let mut cache = Cache::default();
+        let definition = crate::execution::intent::tests::contract();
+        cache.add_instrument(definition.clone()).unwrap();
+        let account = AccountId::from("CTP-TEST");
+        let observed = event_time("20261201", "10:00:00").unwrap();
+        let order = OrderSnapshot {
+            local: crate::ctp_api::LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: "101".into() },
+            order_status: b'0' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), side: Some(CtpOrderSide::Buy),
+            state: Some(OrderState::Filled), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 2, traded: 2, remaining: 0,
+            price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
+            insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: "20261201".into(),
+        };
+        let trade = TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1,
+            price: Some(Decimal::from(3099)), date: "20261201".into(),
+            time: "09:01:00".into(), trading_day: "20261201".into(),
+        };
+        let mut other = trade.clone();
+        other.trade_id = "76".into();
+        let validate = |rows| {
+            let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![order.clone()],
+                rows, crate::ctp_api::TraderHealth::for_test());
+            validate_order_trade_coverage(&coverage, &cache, account, observed)
+        };
+        assert!(validate(vec![trade.clone(), other.clone()]).is_ok());
+        assert!(validate(vec![trade.clone()]).is_err());
+        assert!(validate(vec![trade.clone(), trade.clone()]).is_err());
+        other.offset = Some(Offset::CloseToday);
+        assert!(validate(vec![trade.clone(), other.clone()]).is_err());
+        other.offset = Some(Offset::Open);
+        other.price = Some(Decimal::from(3101));
+        assert!(validate(vec![trade.clone(), other.clone()]).is_err());
+        other.price = trade.price;
+        other.system_id = "43".into();
+        assert!(validate(vec![trade.clone(), other.clone()]).is_err());
+        other.system_id = trade.system_id.clone();
+        other.quantity = 2;
+        assert!(validate(vec![trade, other]).is_err());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::{close::{CloseAvailability, CloseBucket, CloseInventory}, common::enu
     CommandAttempt, CtpOrderSide, InvestorRow, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
-use super::{intent::SubmitIntent, reconciliation::{self, checked_price, event_time, order_id, order_report}};
+use super::{intent::SubmitIntent, reconciliation::{self, order_id, order_report}};
 
 // R1 bounds, not production capacity or eviction policies.
 const MAX_ORDERS: usize = 4096;
@@ -627,17 +627,16 @@ impl Tracked {
         rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
         let row = trade.trade();
         let i = self.context.identity;
-        let venue = self.venue.as_ref().context("Missing CTP venue association")?.0;
+        let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
+        let venue = *venue;
         let instrument = self.instrument.id();
-        ensure!(reconciliation::matches_native(&self.instrument, &row.instrument, &row.exchange)?
-            && instrument == i.instrument_id && row.speculative && row.offset == Some(self.offset)
-            && row.side.map(reconciliation::nautilus_side) == Some(i.order_side) && row.quantity > 0
+        let (trade_id, price, at) = reconciliation::trade_fact(
+            row, observation.order(), &self.instrument, received)?;
+        ensure!(instrument == i.instrument_id && row.offset == Some(self.offset)
+            && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
             && row.order_ref == self.insert.local().order_ref
             && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
-            "CTP trade facts conflict with associated order");
-        ensure!(!row.trade_id.is_empty() && row.trade_id.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
-            "Invalid CTP TradeID");
-        let trade_id = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+            "CTP trade facts conflict with associated Core order");
         if let Some(prior) = self.trades.get(&trade_id) {
             ensure!(prior.as_ref() == trade.as_ref(), "Conflicting CTP trade duplicate");
             return Ok(());
@@ -646,14 +645,6 @@ impl Tracked {
         ensure!(self.trades.len() < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
             && self.canceled.is_none_or(|(traded, _)| total <= i64::from(traded)),
             "CTP trade capacity or quantity conflict");
-        let price = checked_price(row.price, &self.instrument)?;
-        let limit = self.context.price.context("Missing limit price")?;
-        match i.order_side {
-            OrderSide::Buy => ensure!(price <= limit, "CTP buy exceeds limit"),
-            OrderSide::Sell => ensure!(price >= limit, "CTP sell below limit"),
-        }
-        let at = event_time(&row.date, &row.time)?;
-        ensure!(at <= received, "CTP trade timestamp exceeds observation");
         // Fee failure is not trade failure. The fixture's independent oracle
         // and its explicitly stable rate observations exercise separate paths.
         let (fee, source, rate_received) = if let Some(fee) = profile.fees.get(&(venue, trade_id))
