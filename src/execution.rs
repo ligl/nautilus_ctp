@@ -268,6 +268,30 @@ impl CtpExecutionClient {
         })
     }
 
+    async fn collect_mass_report_batch(&self, query: ReportQuery) -> Result<ReportBatch> {
+        let task = self.prepare_report_task(query, |batch, _| Ok(batch))?;
+        task.collection.await;
+        (task.finish)()
+    }
+
+    /// Public read-only startup uses the three standard report sources.
+    /// A single native owner and bounded handoff require serial collection.
+    async fn generate_read_only_mass(&self, generation: u64) -> Result<ExecutionMassStatus> {
+        let observed_from = get_atomic_clock_realtime().get_time_ns();
+        let orders = self.collect_mass_report_batch(ReportQuery::Orders(None)).await?;
+        let trades = self.collect_mass_report_batch(ReportQuery::Trades).await?;
+        let positions = self.collect_mass_report_batch(ReportQuery::Positions).await?;
+        ensure!(self.generation.load(Ordering::Acquire) == generation
+            && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
+        let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+        let report = reconciliation::compose_read_only_mass(
+            orders, trades, positions, &cache, self.client_id, self.account_id(), self.venue(), observed_from,
+        )?;
+        ensure!(self.generation.load(Ordering::Acquire) == generation
+            && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
+        Ok(report)
+    }
+
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
         self.worker_requests = None;
@@ -543,6 +567,11 @@ impl ExecutionClient for CtpExecutionClient {
         );
         ensure!(self.has_initial_execution_evidence(),
             "CTP private execution state changed before reconciliation");
+        if self.dispatch_profile.is_none() {
+            return self.generate_read_only_mass(generation).await.map(Some);
+        }
+        // Temporary isolated dispatch migration path. Public clients never
+        // request position details or install a physical baseline for reports.
         let (sender, receiver) = oneshot::channel();
         self.worker_requests
             .as_ref()

@@ -30,7 +30,7 @@ use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
         CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
-        OrderState, PositionBucket, PositionSnapshot, TradeSnapshot,
+        OrderState, PositionBucket, PositionSnapshot, ReportBatch, ReportRows, TradeSnapshot,
     },
 };
 
@@ -130,6 +130,88 @@ pub(super) fn project_mass_status(
     ensure_cache_covered(cache, &mass)?;
     coverage.ensure_current()?;
     Ok((mass, baseline))
+}
+
+/// Public read-only mass composition from three independent native queries.
+/// No position detail, physical inventory, or dispatch baseline is used.
+pub(super) fn compose_read_only_mass(
+    order_batch: ReportBatch, trade_batch: ReportBatch, position_batch: ReportBatch,
+    cache: &Cache, client: ClientId, account: AccountId, venue: Venue, observed_from: UnixNanos,
+) -> Result<ExecutionMassStatus> {
+    ensure!(venue == ctp_venue() && account.get_issuer() == venue,
+        "CTP mass status must use the provider account identity");
+    let day = order_batch.trading_day.as_str();
+    trading_date(day)?;
+    ensure!(trade_batch.trading_day == day && position_batch.trading_day == day,
+        "CTP mass report sources span trading days");
+    let observed = order_batch.observed.max(trade_batch.observed).max(position_batch.observed);
+    let ReportRows::Orders(native_orders) = order_batch.rows else { anyhow::bail!("CTP unexpected mass order response"); };
+    let ReportRows::Trades(native_trades) = trade_batch.rows else { anyhow::bail!("CTP unexpected mass trade response"); };
+    let ReportRows::Positions(native_positions) = position_batch.rows else { anyhow::bail!("CTP unexpected mass position response"); };
+    ensure!(native_orders.iter().all(|r| r.trading_day == day)
+        && native_trades.iter().all(|r| r.trading_day == day),
+        "CTP mass rows outside login trading day");
+
+    // At the composition boundary (not granular reports), validate the
+    // actual cross-source identity and quantity evidence, and derive avg_px
+    // and last-fill timestamps only from real native trades.
+    let (mut orders, _) = validate_order_trade_rows(&native_orders, &native_trades, cache, account, observed)?;
+    for report in &mut orders {
+        correlate_cached_order(cache, client, report)?;
+        if let Some(id) = report.client_order_id {
+            let order = cache.order(&id).context("Missing confirmed CTP order")?;
+            // An already-terminal conflicting status is not a proven forward
+            // correction; preserve this limitation until consumer tests cover it.
+            ensure!(!order.is_closed() || order.status() == report.order_status,
+                "CTP conflicting terminal Core order requires separate evidence");
+        } else {
+            // Current external recovery is limited to proven resting orders.
+            ensure!(report.order_status == OrderStatus::Accepted && !report.reduce_only
+                && report.filled_qty.is_zero(), "CTP external economic order recovery is not covered");
+        }
+    }
+    let fills = independent_fill_reports(&native_trades, day, observed, cache, client, account, None, None)?;
+    let positions = independent_position_reports(&native_positions, day, observed, cache, account, None)?;
+
+    // The current fee policy cannot represent an unbooked historical fill.
+    // Missing previously booked same-day fills also cannot certify complete
+    // current-day evidence. This is not a status equality check.
+    let reported_fills: HashSet<_> = fills.iter().map(|f| (f.venue_order_id, f.trade_id)).collect();
+    for order in cache.orders_refs(Some(&venue), None, None, Some(&account), None) {
+        for event in order.events() {
+            if let OrderEventAny::Filled(fill) = event {
+                let mut fields = fill.venue_order_id.as_str().split(':');
+                let instrument = fields.next();
+                let trading_day = fields.next();
+                if instrument == Some(fill.instrument_id.to_string().as_str()) && trading_day == Some(day) {
+                    ensure!(reported_fills.contains(&(fill.venue_order_id, fill.trade_id)),
+                        "CTP current-day Core fill absent from native coverage");
+                }
+            }
+        }
+    }
+
+    orders.sort_by_key(|r| (r.ts_accepted, r.venue_order_id));
+    let mut mass = ExecutionMassStatus::new(client, account, venue, observed_from, None);
+    mass.add_order_reports(orders);
+    mass.add_fill_reports(fills);
+    mass.add_position_reports(positions);
+    ensure_order_ownership(cache, account, client)?;
+    ensure_no_unverified_position_correction(cache, &mass)?;
+    // Omitted active orders and unbound submits lack a proven native
+    // coverage/identity contract. Do not infer termination from absence.
+    let reports = mass.order_reports();
+    for order in cache.orders_refs(None, None, None, Some(&account), None) {
+        if order.is_closed() || !(order.is_open() || order.is_inflight()
+            || cache.is_order_dispatched(&order.client_order_id())) {
+            continue;
+        }
+        let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
+        let report = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
+        ensure!(report.instrument_id == order.instrument_id()
+            && report.client_order_id == Some(order.client_order_id()), "CTP active order identity not covered");
+    }
+    Ok(mass)
 }
 
 /// Order reports do not depend on trades, positions, or physical availability.
@@ -511,9 +593,28 @@ fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -
 pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
     ensure_order_ownership(cache, report.account_id, report.client_id)?;
     let account = Some(&report.account_id);
-    // Gross by direction, never netting a long and short to the same number.
-    // The standard no-ID position report is safe only when the actual Core
-    // gross quantities already agree with the physical observation.
+    ensure_no_unverified_position_correction(cache, report)?;
+    let reports = report.order_reports();
+    for order in cache.orders_refs(None, None, None, account, None) {
+        if order.is_closed() || !(order.is_open() || order.is_inflight()
+            || cache.is_order_dispatched(&order.client_order_id())) {
+            continue;
+        }
+        let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
+        let row = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
+        ensure!(row.instrument_id == order.instrument_id()
+            && order.filled_qty() == row.filled_qty
+            && row.client_order_id == Some(order.client_order_id()),
+            "Cached CTP order requires covered identity and fills");
+    }
+    Ok(())
+}
+
+/// Temporary economic representability guard: the locked Core may create
+/// synthetic position fills even when requires_authoritative_fills is true.
+/// Do not treat this as a permanent report producer or position ledger rule.
+fn ensure_no_unverified_position_correction(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
+    let account = Some(&report.account_id);
     let mut gross = HashMap::<(InstrumentId, PositionSide), Decimal>::new();
     for position in cache.positions_open_refs(None, None, None, account, None) {
         let value = gross.entry((position.instrument_id, position.side)).or_default();
@@ -529,19 +630,6 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
     }
     ensure!(gross.values().all(Decimal::is_zero),
         "CTP cached gross positions absent from native coverage");
-    let reports = report.order_reports();
-    for order in cache.orders_refs(None, None, None, account, None) {
-        if order.is_closed() || !(order.is_open() || order.is_inflight()
-            || cache.is_order_dispatched(&order.client_order_id())) {
-            continue;
-        }
-        let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
-        let row = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
-        ensure!(row.instrument_id == order.instrument_id()
-            && order.filled_qty() == row.filled_qty
-            && row.client_order_id == Some(order.client_order_id()),
-            "Cached CTP order requires covered identity and fills");
-    }
     Ok(())
 }
 
@@ -717,10 +805,19 @@ pub(super) fn trade_fact(
 fn validate_order_trade_coverage<'a>(
     coverage: &'a ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
 ) -> Result<(Vec<OrderStatusReport>, Vec<ValidatedTrade<'a>>)> {
-    let mut orders = HashMap::with_capacity(coverage.orders.len());
-    let mut reports = Vec::with_capacity(coverage.orders.len());
+    let result = validate_order_trade_rows(&coverage.orders, &coverage.trades, cache, account, observed)?;
+    coverage.ensure_current()?;
+    Ok(result)
+}
+
+fn validate_order_trade_rows<'a>(
+    native_orders: &'a [InvestorRow<OrderSnapshot>], native_trades: &'a [InvestorRow<TradeSnapshot>],
+    cache: &Cache, account: AccountId, observed: UnixNanos,
+) -> Result<(Vec<OrderStatusReport>, Vec<ValidatedTrade<'a>>)> {
+    let mut orders = HashMap::with_capacity(native_orders.len());
+    let mut reports = Vec::with_capacity(native_orders.len());
     let mut local_ids = HashSet::new();
-    for row in &coverage.orders {
+    for row in native_orders {
         let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
         let report = order_report(row, account, observed, instrument)?;
         ensure!(orders.insert(report.venue_order_id,
@@ -732,9 +829,9 @@ fn validate_order_trade_coverage<'a>(
         }
         reports.push(report);
     }
-    let mut trades = HashSet::with_capacity(coverage.trades.len());
-    let mut validated = Vec::with_capacity(coverage.trades.len());
-    for row in &coverage.trades {
+    let mut trades = HashSet::with_capacity(native_trades.len());
+    let mut validated = Vec::with_capacity(native_trades.len());
+    for row in native_trades {
         let instrument = resolve_instrument(cache, &row.instrument, &row.exchange)?;
         let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
         let (order, definition, index, total, notional, last_fill) = orders.get_mut(&venue)
@@ -762,7 +859,6 @@ fn validate_order_trade_coverage<'a>(
             if report.order_status != OrderStatus::Canceled { report.ts_last = last_fill; }
         }
     }
-    coverage.ensure_current()?;
     Ok((reports, validated))
 }
 
@@ -1197,7 +1293,16 @@ mod tests {
         assert_eq!(reports[0].order_status, OrderStatus::Accepted);
         assert_eq!(reports[0].filled_qty, Quantity::from(0));
 
-        let mass = build_mass_status(coverage, &cache, client, account, ctp_venue()).unwrap();
+        let batch = |rows| ReportBatch { trading_day: "20261201".into(), observed, rows };
+        let mass = compose_read_only_mass(
+            batch(ReportRows::Orders(coverage.orders.clone())),
+            batch(ReportRows::Trades(coverage.trades.clone())),
+            batch(ReportRows::Positions(coverage.positions.clone())),
+            &cache, client, account, ctp_venue(), observed,
+        ).unwrap();
+        // Legacy isolated dispatch projection remains independently tested
+        // during migration, not a prerequisite of the public mass path.
+        assert!(build_mass_status(coverage, &cache, client, account, ctp_venue()).is_ok());
         assert_eq!(mass.order_reports()[&venue].client_order_id, Some(client_order));
         let fills = mass.fill_reports();
         assert_eq!(fills[&venue].len(), 1);
@@ -1275,6 +1380,43 @@ mod tests {
             assert_eq!(cache.orders_refs(None, None, None, Some(&account), None).len(), 1);
             assert_eq!(cache.positions_open_refs(None, None, None, Some(&account), None).len(), 1);
         }
+
+        // A valid forward status difference is not a pre-matching error.
+        // Preserve all existing economic facts and add an accepted order
+        // whose actual native status is now canceled without executions.
+        let cancel_id = ClientOrderId::from("O-CANCEL-REPORT");
+        let cancel_venue = order_id(id, "20261201", "43").unwrap();
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, id, cancel_id, OrderSide::Buy,
+            Quantity::from(1), px, TimeInForce::Day,
+            None, false, false, false, None, None, None, None, None,
+            None, None, None, None, None, None, UUID4::new(), accepted,
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, id, cancel_id, account, UUID4::new(), accepted, accepted,
+        ))).unwrap();
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, id, cancel_id, cancel_venue, account, UUID4::new(),
+            accepted, accepted, false,
+        ))).unwrap();
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_order(order, None, Some(client), false).unwrap();
+            cache.build_index();
+        }
+        let cancel_report = OrderStatusReport::new(
+            account, id, Some(cancel_id), cancel_venue, Some(OrderSide::Buy),
+            OrderType::Limit, TimeInForce::Day, OrderStatus::Canceled,
+            Quantity::from(1), Quantity::from(0), accepted, at, observed, None,
+        ).with_price(px);
+        let mut changed = mass;
+        changed.add_order_reports(vec![cancel_report]);
+        let result = manager.reconcile_execution_mass_status(&changed, &engine);
+        assert!(result.unresolved_positions.is_empty());
+        let cache = cache.borrow();
+        assert_eq!(cache.order(&cancel_id).unwrap().status(), OrderStatus::Canceled);
+        assert_eq!(cache.order(&cancel_id).unwrap().filled_qty(), Quantity::from(0));
+        assert_eq!(cache.position(&position_id).unwrap().quantity, Quantity::from(1));
     }
 
     #[test]

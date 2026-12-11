@@ -169,9 +169,9 @@ async fn startup_report_requires_complete_consistent_queries(
         _ => panic!("unexpected worker request"),
     }
     let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
-        let WorkerRequest::Coverage(reply) = requests.recv().await.unwrap()
-            else { panic!("unexpected private snapshot request") };
-        assert!(reply.initial);
+        let WorkerRequest::Report { generation, query: ReportQuery::Orders(None), response } =
+            requests.recv().await.unwrap() else { panic!("unexpected mass order source") };
+        assert_eq!(generation, 1);
         let orders = (0..rows)
             .map(|index| OrderSnapshot {
                 local: crate::ctp_api::LocalOrderIdentity::default(),
@@ -194,18 +194,19 @@ async fn startup_report_requires_complete_consistent_queries(
                 trading_day: "20261116".into(),
             })
             .collect();
-        assert!(
-            reply
-                .response
-                .send(Ok(ExecutionCoverage::for_test(
-                    "20261116".into(),
-                    Vec::new(),
-                    orders,
-                    Vec::new(),
-                    TraderHealth::for_test(),
-                )))
-                .is_ok()
-        );
+        let orders = ExecutionCoverage::for_test("20261116".into(), vec![],
+            orders, vec![], TraderHealth::for_test()).orders;
+        let batch = |rows| ReportBatch { trading_day: "20261116".into(),
+            observed: get_atomic_clock_realtime().get_time_ns(), rows };
+        assert!(response.send(Ok(batch(ReportRows::Orders(orders)))).is_ok());
+        let WorkerRequest::Report { generation, query: ReportQuery::Trades, response } =
+            requests.recv().await.unwrap() else { panic!("unexpected mass trade source") };
+        assert_eq!(generation, 1);
+        assert!(response.send(Ok(batch(ReportRows::Trades(vec![])))).is_ok());
+        let WorkerRequest::Report { generation, query: ReportQuery::Positions, response } =
+            requests.recv().await.unwrap() else { panic!("unexpected mass position source") };
+        assert_eq!(generation, 1);
+        assert!(response.send(Ok(batch(ReportRows::Positions(vec![])))).is_ok());
     });
     if !succeeds {
         assert!(report.is_err());
