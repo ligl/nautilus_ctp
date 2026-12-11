@@ -234,7 +234,7 @@ async def run(args):
                          "CTP Trader reconnected but account remains unavailable" in line
                          or "CTP Trader account reconciled after reconnect" in line)
         assert lost < recovered, "Trader recovery did not follow the observed disconnect"
-        assert any("CTP socket ctp-trader Disconnected" in line for line in following)
+        assert any("CTP socket ctp-trader-front Disconnected" in line for line in following)
         assert any(line.startswith("rb2701.SHFE bid=") for line in following[lost:]), "MD stopped with Trader"
     elif during_query:
         assert any("Startup reconciliation failed" in line for line in following)
@@ -1284,7 +1284,7 @@ async def run_trader_fixture(args):
                            or "CTP rate facts visible in Nautilus" in line
                            or "Updated AccountState" in line
                            or "Mass status reconciliation complete" in line
-                           or "CTP socket ctp-trader Connected" in line for line in lines)
+                           or "CTP socket ctp-trader-front Connected" in line for line in lines)
         if with_trade:
             queried = next(i for i, line in enumerate(lines) if "Fixture Trader position detail query completed" in line)
             rejected = next(i for i, line in enumerate(lines) if startup_failure in line)
@@ -1312,13 +1312,17 @@ async def run_trader_fixture(args):
     assert not any("CTP Trader shutdown failed" in line for line in lines)
     assert trigger_index is not None
     disconnected = next(i for i, line in enumerate(lines[trigger_index:], trigger_index) if
-                        "CTP socket ctp-trader Disconnected" in line)
+                        "CTP socket ctp-trader-front Disconnected" in line)
     blocked_at = next(i for i, line in enumerate(lines) if i > auth and
                       "CTP Trader transport reconnected; execution unavailable pending standard reconciliation" in line)
     stopped = next(i for i, line in enumerate(lines) if i > blocked_at and
                    "CTP probe stop signal received" in line)
     assert disconnected < auth < blocked_at < stopped < releases[-1] < shutdown
     assert any("CTP socket ctp-trader-front Connected" in line for line in lines[auth:stopped])
+    assert not any("CTP socket ctp-trader-account " in line or
+                   "CTP socket ctp-trader " in line for line in lines), "Fictitious Trader socket"
+    # A transport can reconnect while execution remains blocked. Do not
+    # encode account freshness or reconciliation as fictitious sockets.
     assert not any("CTP socket ctp-trader Connected" in line or
                    "CTP socket ctp-trader-account Connected" in line or
                    "CTP Trader account reconciled after reconnect" in line or

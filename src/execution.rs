@@ -62,7 +62,6 @@ pub(crate) struct CtpExecutionClient {
     emitter: ExecutionEventEmitter,
     generation: Arc<AtomicU64>,
     health: Arc<Mutex<Option<TraderHealth>>>,
-    account_status: Arc<Mutex<Option<FrontStatus>>>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
@@ -125,7 +124,6 @@ impl CtpExecutionClient {
             emitter,
             generation: Arc::new(AtomicU64::new(0)),
             health: Arc::new(Mutex::new(None)),
-            account_status: Arc::new(Mutex::new(None)),
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
@@ -185,9 +183,6 @@ impl CtpExecutionClient {
 
     fn begin_shutdown(&mut self) {
         self.generation.store(0, Ordering::Release);
-        if let Ok(mut status) = self.account_status.lock() {
-            status.take();
-        }
         self.worker_requests = None;
         self.tasks.begin_shutdown();
     }
@@ -371,15 +366,11 @@ impl ExecutionClient for CtpExecutionClient {
                 native_slot: self.native_slot.clone(),
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
-                account_status: Arc::clone(&self.account_status),
                 dispatch: self.dispatch_profile.clone().map(|profile| dispatch::Dispatch::new(self.emitter.clone(), profile, account.rate_facts)),
             };
-            let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader");
-            *self
-                .account_status
-                .lock()
-                .map_err(|_| anyhow::anyhow!("CTP account status unavailable"))? =
-                Some(status.child("ctp-trader-account".into()));
+            // One actual native Trader endpoint. Account reports and
+            // reconciliation readiness are not socket transports.
+            let status = FrontStatus::new(self.client_id, self.venue(), "ctp-trader-front");
             Ok((worker, status))
         })();
         let (worker, mut status) = match bootstrap {
@@ -463,12 +454,6 @@ impl ExecutionClient for CtpExecutionClient {
             self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),
             "CTP Trader session or evidence changed before reconciliation"
         );
-        if let Ok(mut status) = self.account_status.lock()
-            && self.has_initial_execution_evidence()
-            && let Some(status) = status.as_mut()
-        {
-            status.update(true);
-        }
         Ok(Some(report))
     }
 

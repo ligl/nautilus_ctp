@@ -21,6 +21,10 @@
 
 该原则适用于 InstrumentProvider、Data、Execution、OMS/Position、Account、Commission、Margin、Reconciliation、Calendar 和 Backtest 等全部领域。例如，逐日盯市和浮盈使用规则首先研究如何生成符合 Nautilus 消费契约的 AccountState（包括 AccountBalance、MarginBalance），而非先设计独立账户、结算或 Buying Power 对象；Live 优先采用柜台权威结果，Backtest 优先复用原生计算并仅补足必要的市场规则。交易日归属与真实事件时间保持独立。具体余额映射、保证金映射、估值和回测机制仍需验证，不因本原则确认而视为已冻结设计或生产验收。
 
+### 实施时的最小适配审查
+
+每个新增状态、类型、接口和任务先回答：哪个 Nautilus 原生消费者需要它？现有机制为何不能表达？若无真实消费需求或可证语义缺口，不实现。已存在但不符合该条件的机制直接删除或收敛，而非保持旧框架再叠加新状态。SocketState 只表达实际传输端点，不将账户新鲜度或执行就绪伪装成 socket。若权威证据缺失导致某能力无法实现，沿用标准失败/未决语义，明确能力边界，不以构造替代事实或独立持久化为默认补救。R1–R5 的已批准领域契约与验收门禁不变。
+
 ## 领域模型与重构原则
 
 **已确认领域契约（2026-12-11，取代2026-12-05的真实交易所 Venue 规定）**：Nautilus 通过 Adapter 与 CTP 柜台交互。CTP 是统一 Nautilus Venue 和接入边界，Account 是资金边界，Exchange 是合约实际市场及规则属性，Instrument 是交易对象。Live、Replay、Backtest 使用同一套 InstrumentId（Venue=CTP），实际交易所保留于 Instrument.exchange（MIC）、必要原生 ExchangeID 和原始订单/成交身份；RawSymbol 保留 SDK 原文。每个真实资金账户独立，同一账户跨市场共享资金、保证金及风险，不复制或人为拆分。单一原生模拟 CTP Venue 对应一个模拟资金账户，不新增跨 Venue 资金共享机制或双 Venue 兼容模式。账户风险与恢复覆盖真实全范围，未知市场不得静默排除。InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固定为 `<NormalizedContract>-<ExchangeMIC>`；所有合约均携带实际市场 MIC，使用连字符而非内部点，不依赖是否发生重名。Venue=CTP，Exchange 为同一真实 MIC，RawSymbol 保留 SDK 原文。 具体合约年月规范化、MIC 映射、历史迁移及运行验收见[总规范 §13.20](../architecture/ctp-refactoring-implementation.md)，尚未完成，不据此宣称当前代码已经迁移。

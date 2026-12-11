@@ -1,7 +1,7 @@
 //! Trader recovery with a separate SDK handle and callback queue per generation.
 
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -55,7 +55,6 @@ pub(super) struct TraderWorker {
     pub native_slot: NativeFrontSlot,
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
-    pub account_status: Arc<Mutex<Option<FrontStatus>>>,
     pub dispatch: Option<Dispatch>,
 }
 
@@ -103,8 +102,6 @@ impl TraderWorker {
         let mut epoch = 1_u64;
         let mut queryable = true;
         let mut backoff = front_backoff()?;
-        let mut transport = status.child("ctp-trader-front".into());
-        transport.update(true);
         status.update(true);
         tokio::pin!(shutdown);
         loop {
@@ -114,9 +111,7 @@ impl TraderWorker {
                 result = self.serve(&mut session, &mut requests, epoch, queryable) => result,
             };
             self.generation.store(0, Ordering::Release);
-            self.mark_account(false);
             status.update(false);
-            transport.update(false);
             let Err(error) = result else {
                 // Any request still in the queue was never consumed by the
                 // worker. Close admission before draining, not after SDK release.
@@ -163,7 +158,7 @@ impl TraderWorker {
                         epoch = epoch
                             .checked_add(1)
                             .context("CTP Trader session generations exhausted")?;
-                        transport.update(true);
+                        status.update(true);
                         backoff.reset();
                         log::warn!("CTP Trader transport reconnected; execution unavailable pending standard reconciliation");
                         break;
@@ -176,14 +171,6 @@ impl TraderWorker {
                     }
                 }
             }
-        }
-    }
-
-    fn mark_account(&self, current: bool) {
-        if let Ok(mut status) = self.account_status.lock()
-            && let Some(status) = status.as_mut()
-        {
-            status.update(current);
         }
     }
 
@@ -244,7 +231,6 @@ impl TraderWorker {
                 biased;
                 result = session.wait_for_private_activity() => {
                     result?;
-                    self.mark_account(false);
                     if let Some(dispatch) = &mut self.dispatch {
                         for event in session.take_private_events()? { dispatch.observe(event)?; }
                     }
@@ -263,7 +249,6 @@ impl TraderWorker {
                             } else {
                                 dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
                             }
-                            self.mark_account(false);
                             continue;
                         },
                         WorkerRequest::Cancel { generation, command } => {
@@ -287,9 +272,6 @@ impl TraderWorker {
                             } else {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
                             };
-                            if !session.health().is_current() {
-                                self.mark_account(false);
-                            }
                             let _ = response.send(result);
                             ensure!(session.health().is_transport_valid(), "CTP order query lost transport");
                             continue;
@@ -327,9 +309,6 @@ impl TraderWorker {
                             } else {
                                 Err(anyhow!("CTP account query belongs to an unavailable or expired session"))
                             };
-                            if !session.health().is_current() {
-                                self.mark_account(false);
-                            }
                             if let Err(error) = result {
                                 log::warn!("CTP account query {command_id} failed: {error:#}");
                             }
@@ -356,11 +335,6 @@ impl TraderWorker {
                         }
                         Ok::<_, anyhow::Error>(coverage)
                     }.await;
-                    // Pacing and response collection retain private facts
-                    // through the same native queue as the idle worker.
-                    if !session.health().is_current() {
-                        self.mark_account(false);
-                    }
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                     if failure.is_some() {
                         self.generation.store(0, Ordering::Release);
@@ -375,7 +349,6 @@ impl TraderWorker {
                 () = time::sleep_until(next_query), if auto_refresh => {
                     last_attempt = session.health().activity_revision();
                     if let Err(error) = self.refresh_report(session, epoch).await {
-                        self.mark_account(false);
                         log::warn!("CTP account refresh failed: {error:#}");
                     }
                     ensure!(session.health().is_transport_valid(), "CTP account refresh lost transport");

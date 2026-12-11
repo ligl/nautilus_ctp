@@ -43,11 +43,11 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 | Trader 断线重连 | 原生传输可重连；执行和账户恢复保持不可用 |
 | 今昨仓、实时可平量与自动平仓 | 待标准执行路径及领域实现 |
 | 报单、撤单、逐笔成交处理 | 标准 LiveNode 路径仅用于隔离 SDK fixture，公开配置不开放发送 |
-| 单笔委托查询 | 支持已知柜台身份的当交易日查询，要求作用域及回调完整 |
+| 单笔委托查询 | 已接入标准 ExecutionReportTask 与 QueryOrder，限已知柜台身份及当前交易日，待原生回归 |
 | 改单、列表及批量撤单 | 未开放 |
 | 完整交易恢复及生产验收 | 尚未完成 |
 
-当前不支持有仓、成交历史、保留订单身份的恢复，不生成虚假空仓报告，也不推测逐笔手续费。原生身份文件仍保留；旧历史及逐笔费用导入配置与接口已移除，现存历史文件不会被自动删除。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
+当前不支持完整有仓、成交历史及未确认订单身份恢复，不生成虚假空仓报告，也不虚构逐笔手续费。已确认身份优先使用 Core 订单索引；未确认且缺少权威关联的订单保持未决。生产路径不维护独立身份文件；旧历史及逐笔费用导入配置与接口已移除，现存历史文件不会被自动删除。标准 Reconciliation 将依赖 Nautilus 的公开机制，不能将此前已删除的恢复实现及其试验结果计入当前验收。
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
@@ -71,7 +71,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 - **Nautilus-centric**：Adapter 的第一服务对象是 Nautilus；以官方 Adapter 开发指南、原生领域契约、真实源码及官方实现为设计起点。CTP SDK 是外部数据来源、执行通道及约束，不是服务对象。
 - **领域正确性与最小适配**：在遵守 CTP 市场事实的前提下，通过必要的组合、计算和语义转换满足 Nautilus 契约，不要求一一映射，不制造虚假事实，优先复用原生机制，不引入无必要的对象或重复状态。详见[最高设计原则](docs/development/ctp-adapter-development.md#最高设计原则nautilus-centric2026-12-11已确认)。
 - **职责边界**：Nautilus 管理标准市场数据、订单、持仓和账户；Adapter 管理原生协议、映射及无法由标准模型表达的必要 CTP 事实。
-- **身份一致性（2026-12-11 已确认目标契约）**：Live、Replay、Backtest 统一 Venue=CTP；真实交易所为合约属性，统一资金账户使用 CTP issuer，不为各交易所复制资金账户或另建多 Venue 兼容模式。InstrumentId 固定为 `<NormalizedContract>-<ExchangeMIC>.CTP`（如 `SR2701-XZCE.CTP`）；合约年月规范化细节、MIC 映射与迁移仍待验证；下方现有接入示例尚未按新契约重构。
+- **身份一致性（2026-12-11 已确认目标契约）**：Live、Replay、Backtest 统一 Venue=CTP；真实交易所为合约属性，统一资金账户使用 CTP issuer，不为各交易所复制资金账户或另建多 Venue 兼容模式。InstrumentId 固定为 `<NormalizedContract>-<ExchangeMIC>.CTP`（如 `SR2701-XZCE.CTP`）；合约年月规范化细节、MIC 映射与迁移仍待验证；身份迁移已在代码中实施，完整运行回归待执行。
 - **可验证性**：使用独立语义实验、原生 SDK fixture、实际 Core 消费、历史回放和性能测试验证行为。
 
 ## Build
@@ -131,7 +131,7 @@ let builder = builder.add_data_client_with_routing(
 )?;
 ```
 
-完整接入示例见 [node_data_tester.rs](examples/node_data_tester.rs)，包含客户端配置、显式交易所路由及策略订阅。
+完整接入示例见 [node_data_tester.rs](examples/node_data_tester.rs)，包含客户端配置、统一 CTP 路由及策略订阅。
 
 ### Configuration
 
@@ -139,7 +139,7 @@ let builder = builder.add_data_client_with_routing(
 - `CtpDataClientConfig`：合约列表、行情凭据、可选合约查询配置、连接超时、数据源模式、交易日历。
 - `CtpExecutionClientConfig`：Trader 配置、显式交易所路由、Nautilus AccountId、原生 investor / funds account 身份及可选原生费率查询范围。不提供旧历史/费用导入配置。
 
-MD 可配置同一逻辑行情服务的有序前置列表，运行中按故障证据切换，保留有效订阅意图；Trader 当前只支持单前置。Native 连接状态不等于行情新鲜度，也不等于可交易状态。
+MD 可配置同一逻辑行情服务的有序前置列表，运行中按故障证据切换，保留有效订阅意图；Trader 当前只支持单前置。Native 连接状态不等于行情新鲜度，也不等于可交易状态。Trader 的 SocketState 仅报告真实 front（ctp-trader-front），账户状态和交易就绪不使用虚拟 socket。
 
 交易日历位于 [config/calendar](config/calendar)，按交易所保存 schedule.toml 与年度 TOML 文件。接入前必须核对所需年度、品种和交易时段覆盖；不将未知日历覆盖默认为全天交易。格式见 [Trading Calendar](docs/design/trading-calendar-format.md)。
 
