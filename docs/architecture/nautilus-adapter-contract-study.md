@@ -182,3 +182,82 @@ CTP 不应自建逻辑 Position、逐策略今昨仓、策略成交归属或虚�
 | Backtest | 标准撮合、Account/Position 接口 | 另行验证实际交易日、保证金与资金规则，不阻塞本次研究 |
 
 重点回归：多策略同合约、HEDGING/NETTING override、标准 position-linked close、不同订单状态间 handoff、并发 close/部分成交/撤单、实际物理冻结与 pending overlap、reported account 与 Core risk 的一致性，以及 venue-equity/core-equity 口径。上述均为研究/验证任务，不声明已通过。先明确公开 Adapter 的支持边界，再实施纵向能力；不因发现缺口就增加完整 CTP 业务系统。本轮未修改生产实现、测试、依赖或交易权限。
+
+
+## 10. 第三轮：运行时、消息交付、任务所有权与并发正确性（2026-12-12）
+
+Nautilus pin 不变，CTP 研究基线 `197078d19a792099922ccd460341edc31cfe0d6e`。实际研读 Live、MessageBus、Callback Queueing 文档，AsyncRunner、ExecutionReportTask、LiveExecutionClient、TaskGroup/TaskSlot、DataEngine dispatch、OKX task helper，以及 CTP 现有 session、query、native release 路径。以下是静态契约研究与后续验证要求，不声称已有运行证据。
+
+### 10.1 四层执行边界
+
+1. Core thread 持有非 Send 的领域对象、Cache、MessageBus、客户端 trait object；标准命令在 Core 线程解析路由、持仓关联及风险。
+2. Adapter command handoff 将 owned 的必要命令上下文交给异步 I/O owner；不把 live Cache borrow 传到 worker。
+3. Worker 或 SDK callback 通过已安装的 sender 交付标准事件、报告或数据；网络任务可以并发，不获得领域状态写权限。
+4. Core runner 选取消息并应用 engine 操作；随后根据 callback dispatch 契约交付策略/actor 回调。
+
+[crates/live/src/runner.rs:477](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/runner.rs#L477)、[crates/live/src/runner.rs:566](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/runner.rs#L566)、[crates/common/src/clients/execution.rs:55](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L55)。不能把单线程 Core 解释为 SDK 无需线程安全，亦不能因此普遍使用 Arc/Mutex 包装所有 Core state。Native SDK 单 owner、跨线程 callback 的事实复制与发送、有限同步是合理适配。Nautilus 的任务机制优先承担通用任务管理，不替代 SDK 资源所有权。
+
+### 10.2 Runner 与 MessageBus，不同交付契约
+
+[docs/concepts/live.md:394](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/live.md#L394)：七条独立内部 unbounded channel；time/system、execution event、execution command、external ingress、data work 有优先顺序，data event/command 在两者 pending 时交替；具体 eligibility、timer fairness 和 callback budget 以 node/runner 实现为准。独立队列没有全局 FIFO，也没有自动 producer backpressure。慢的同步 handler 阻塞所有分支；持续过载会增加延迟/内存。队列监测属于运行证据和应用控制，不能把优先级当实时期限或吞吐保证。
+
+[crates/common/src/msgbus/api.rs:1499](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/msgbus/api.rs#L1499)：send typed endpoint 将事件交给指定 handler，publish typed topic 通知订阅者。原始 topic 同步交付；标准 actor/strategy/algorithm 回调在运行中通过 callback queue 在边界执行（[docs/concepts/callback_queueing.md:17](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/callback_queueing.md#L17)）。Live 每轮最多交付 1024 callbacks，Backtest 在模拟时间推进前交付 pending；相同订阅优先级不保证插入顺序。回调因果与 publication order 不等于原始跨 channel 发送顺序。运行外同步；不要将 raw MessageBus publication 当成非重入队列。
+
+[docs/concepts/callback_queueing.md:47](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/callback_queueing.md#L47)：Event 记录事实，Cache 记录当前状态。on_order_filled 可读已应用的 Position，但 Cache 可能已包含后续状态；不能从当前累计值倒推单个事件的增量。标准 submit_order 返回意味着同步初始化等直接效应，不等于 SDK 已收单；派生回调稍后执行。不得修改已发布消息；[docs/concepts/message_bus.md:35](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/message_bus.md#L35) 请求参数留在 request、response metadata 留在 response、局部工作流状态留在 owner。
+
+CTP 的 CloseAvailability 走 DataEvent，OrderFilled/AccountState 走 ExecutionEvent。[crates/live/src/runner.rs:617](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/runner.rs#L617) 与 [crates/data/src/engine/dispatch.rs:270](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/engine/dispatch.rs#L270)：CustomData 通过 DataEngine 写 Cache 后 publish；ExecutionEvent::Data 仅 topic publish。即使同一 worker 先发送 inventory 再发送 fill，独立通道也不能保证策略 fill handler 读取同一切面的 physical view。保留独立状态的新鲜度、scope、generation/validity 证据；不把两个 channel 做成伪事务、不用 sleep 等待同步。标准 Order/Position 可读不等于 physical view 最新；真正的 close 命令仍按其 native owner 的当前有效证据准入。后续测试分别断言：发送、engine 应用、回调、可读性、两类事件乱序、持久化。不要用事件入队成功冒充 Core apply 或 durable commit。
+
+### 10.3 TaskGroup：任务代次不等于 native session 代次
+
+[crates/live/src/task.rs:18](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/task.rs#L18)、[crates/live/src/task.rs:264](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/task.rs#L264)：
+- TaskGroup 管理一个生命周期 generation 的 unit-output tasks；TaskSpawner 绑定代次；cancellation token 是信号而非 spawn capability。
+- begin_shutdown 同步关闭 admission 并请求取消；finish_shutdown 先 graceful，后 forced abort，仍超时则保留 task ownership；旧任务未 drain 不可 start_generation。
+- Drop 只能请求 abort，不证明 join；TaskGroupGuard 用于 partial setup rollback，但仍需异步 drain。
+- 有单一身份/typed result 的 task 可用 TaskSlot/SharedTaskSlot；不要求所有任务都套 TaskGroup + oneshot；选择与 owner 契约一致的最小结构。
+
+[crates/adapters/okx/src/common/task.rs:18](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/adapters/okx/src/common/task.rs#L18) 是官方实际例子：generation-bound TaskSpawner、取消优先 select、TaskGroup shutdown 期限。该例不证明可无条件取消正在发送的 CTP 命令，也不证明丢弃 SDK future 就释放 SDK。
+
+CTP [src/execution.rs:266](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution.rs#L266) 已采用标准 TaskGroup 和 bounded drain，且另等 NativeFrontSlot::wait_idle。[src/ctp_api/native.rs:116](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/ctp_api/native.rs#L116) 通过 lease+Notify 确认 native Release 完成，[src/ctp_api/native.rs:201](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/ctp_api/native.rs#L201) 将 API/SPI/flow 等资源所有权移至 Release 线程；失败/超时不能立即释放这些资源或创建新 native owner。这是 C FFI 特有安全边界，不能因为 Nautilus 有 TaskGroup 就删除。保留既有 ABI/SDK release 证据和 OpenCTP quiet heuristic 的特定范围，不将其推广为 Core 同步机制。TaskGroup generation、native login session identity、query RequestId、Core order identity、TradingDay 是不同概念，不能相互替代。当前 worker 内只读重连可跨多个 native epoch 但仍在同一 task generation，这是合理区分；不需要新建通用 generation manager。
+
+CTP 当前用 TaskGroup + worker_result oneshot 保存 application Result（TaskGroup 只 join unit-output）。后续可考察 TaskSlot typed owner 是否更简单，但现有 bounded native release 和未发送命令的 failure event 不得丢失，不做机械替换。
+
+### 10.4 ExecutionReportTask 与原生查询所有权
+
+[crates/common/src/clients/execution.rs:55](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L55)、[crates/live/src/execution/client.rs:205](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/client.rs#L205)、[crates/live/src/execution/client.rs:337](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/client.rs#L337)：
+- generate_*_task 在 Core 线程生成 owned collection/finish；collection 是 Send future，不得访问 live Cache；finish 同步访问当前 Core state，两阶段都不得 apply execution events。
+- LiveExecutionClient 管理每 client report admission，spawn 到 TaskSlot 并 join；CollectedReport receipt 仍持 admission，直到 finish/drop；sequential fill session 可在多个 receipt 之间共享 admission。
+- 取消 collection 不运行 finish；已取消但仍在 terminating 的 worker 不允许新 report 冒进。inline fallback 仍持有 client borrow/admission；不能在 inline collection 任意修改会影响后续 report delivery 的 state。
+- 这是报告任务的生命周期契约，不是全部 SDK command 的 admission，也不保证由 collection 委托给第三方 worker 的底层操作已经停止。
+
+现有 CTP [src/execution.rs:188](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution.rs#L188) 的 collection 只向已存在的 TraderWorker try_send Coverage 请求并 await oneshot；Core finish 再借 Cache。此设计没有把 live Cache 移出 Core，线程边界正确，但 Core report future 的取消与 TraderWorker 的 native query 分离。[src/execution/session.rs:408](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution/session.rs#L408) worker 接管请求后继续采集、最后 response.send，忽略接收端已关闭。由源码可推导：若 Core report deadline 先到，已提交 SDK query 可能继续直至其自身期限或终止回报；报告 finalizer 不会运行，但 worker 不因此自动释放 query。并非已观测故障或 native API 支持 cancel 的证明。
+
+正确处理方向：区分未开始/已开始/已收到终止事实。未开始且 caller 已取消的只读任务可考虑跳过；已开始的 SDK query 仍由单 owner 完整 drain，或在无法证明结束时 invalidate/release；不能仅 drop receiver 就开启冲突查询。取消报告不应丢弃期间独立真实 private callbacks，亦不得改变其 Core application。当前 QueryGuard 在未完成 drop 时失效 native session（[src/ctp_api/trader/query.rs:312](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/ctp_api/trader/query.rs#L312)）；这不是应被无条件删除的冗余。需要验证报告取消、迟到最后行、Core 再次 admission、native pacing、shutdown 与 command outcome。不要为此新增独立 report task manager。
+
+### 10.5 CTP 现有单队列、私有事实与流控
+
+[src/ctp_api/trader/query.rs:338](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/ctp_api/trader/query.rs#L338) QueryPacing 按单 native session 的 request id 与下一次允许时间控制查询，等待期间继续消费 events；[src/ctp_api/trader.rs:1230](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/ctp_api/trader.rs#L1230) collect_investor_query 交错交付已捕获 private callbacks、核验 request id/scope、直到 last。复用原生 serial owner 是合理的。time::sleep_until 用于真实流控 deadline，与用任意 sleep 掩盖同步缺陷不同；仍要区分可证协议 pacing、reconnect backoff 和单纯猜测时序。
+
+[src/execution.rs:495](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution.rs#L495) 使用容量 1 的统一 WorkerRequest channel；commands 和 report/query 共用，try_send 在满时失败。[src/execution.rs:580](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution.rs#L580) 只有成功入队才向 Core 返回已接管；失败未发送与已接管后的未知结果必须保持不同标准路径。[src/execution/session.rs:267](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution/session.rs#L267) private events 优先、requests 次之、auto-refresh 最后；一旦在请求分支 await 多个 SDK query，外层 select 不会再处理新命令，内部 collector 仍处理 private updates。由此存在两个需实测的行为：全量四流 query 占用唯一 owner 可推迟后续取消/提交；持续 private activity 可延后 background refresh。这是静态调度关系，不是已测 latency、死锁或必然饥饿。
+
+优先消除 NC-01 的不必要查询耦合，测量实际 queue pressure、query deadline 与 command handoff；再决定是否需要最小 admission/coalescing/priority 调整。不要直接用无界队列替换容量 1（隐藏 overload），也不要先引入新的通用 scheduler。真实交易所请求频率、SDK serial 约束和命令结果归属是必须保留的边界。read-only query 可以失败/取消，不等于 state-changing command 可 retry。
+
+### 10.6 连接、失效、关闭和 readiness
+
+[docs/developer_guide/adapters.md:786](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L786)：start 安装 plumbing；connect 成功需 transport + 必需 bootstrap 可用；disconnect 禁止新网络工作并关闭 transport；stop/reset/dispose 幂等或明确可重试清理，不能丢弃 unresolved ownership。sender setup 在 factory/constructor 及 start；thread-local sender lookup 仅在绑定线程使用，worker 继承 owned sender。当前 CTP constructor/start emitter 安装方向正确（[src/execution.rs:116](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution.rs#L116)、[src/execution.rs:417](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution.rs#L417)）。
+
+[src/execution/session.rs:102](https://github.com/ligl/nautilus_ctp/blob/197078d19a792099922ccd460341edc31cfe0d6e/src/execution/session.rs#L102) worker 在 stop/fault 先失效 generation，隔离发送路径 drain 已接管但未发的 queued commands，再 close SDK；有明确职责。当前只读 reconnect 不丢失全部任务所有权，但已有 account projection 未发布，重复 connect 的 channel-liveness 也不证明 ready（§2）。重构应从 Nautilus lifecycle postconditions 推导，而非引入柜台业务恢复状态机。区分 transport validity、account/report observability、命令所需局部 native capability；不要把无关 report 失败扩大成所有能力失效，也不允许未证明可用的交易。
+
+[docs/concepts/live.md:97](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/live.md#L97)：shutdown 有 delay_post_stop recovery window，在此期间继续处理 evidence、无新 reconciliation query；仍未确认的 retained submission 到边界应返回错误并列出 IDs，同时继续 disconnect/cleanup。accepted 不等于 cancel 已完成/position flat；不能在 CTP 内再实现一套全局 shutdown recovery policy。必须补 §4 的 factory retention 声明及真实 Core stop/timeout 验证，保留未发命令明确失败和已发未知不盲重试。
+
+### 10.7 第三轮对 CTP 重构的实际影响
+
+| 保留的机制 | 必须收敛或验证的部分 |
+| --- | --- |
+| 单 native owner、RequestId、query pacing、scope validation、callback facts | 报告粒度按消费者；取消与 drain；异步查询不可阻断无关事实 |
+| TaskGroup、NativeFrontSlot、SDK release lease | 不重复实现任务管理；typed result/owner 选择；连接 ready 与 session validity |
+| 标准 ExecutionReportTask、Emitter、DataEvent | finalization 不改变 Core；区分 enqueue/apply/durable；跨通道时序不作假设 |
+| 必要 active OrderContext、pending native facts | 标准 tracked/external/recovered route，安全 retirement，不建立全历史 OMS |
+| Core Cache/Risk/Position 与物理数量投影 | 不复制 Core，验证逻辑/物理承诺、跨通道 freshness、实际命令准入 |
+| 现有 Data/Calendar/Provider 验收契约 | 继续深入标准 DataEngine subscription/request/bar 消费，而非因 Trader 重构破坏已验证模块 |
+
+下一步研究标准 DataClient、DataEngine、subscription owner、request/response correlation、Bar 聚合与历史/实时一致性，及官方 DataTester/ExecTester 验收体系。后续工程测试必须区分 task cancellation、native completion、Core state application、strategy callback 和 persistence；至少覆盖 query abort before/after send、迟到/交错回调、worker exit、reconnect readiness、queue full、shutdown unresolved、同一事件在两个通道的可见顺序。以上是研究发现和验证要求，不是通过声明。本轮无生产代码、依赖、测试或发送权限改动。
