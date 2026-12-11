@@ -126,8 +126,11 @@ impl FixtureStrategy {
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
         if self.scenario == "r3-covered" {
-            let position = self.opening_position.borrow().context("Missing recovered Core position")?;
+            let position = (*self.opening_position.borrow()).context("Missing recovered Core position")?;
             return self.submit(Some(position));
+        }
+        if self.scenario == "r3-working" {
+            return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
         AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
         if self.scenario == "r2-availability" {
@@ -241,7 +244,7 @@ async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
         "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
-            | "r1-query-canceled" => OrderStatus::Canceled,
+            | "r1-query-canceled" | "r3-working" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
@@ -272,7 +275,7 @@ async fn native_live_node_orders() -> Result<()> {
         .build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if scenario == "r3-covered" {
+    if matches!(scenario.as_str(), "r3-covered" | "r3-working") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -299,21 +302,26 @@ async fn native_live_node_orders() -> Result<()> {
         order.apply(OrderEventAny::Accepted(OrderAccepted::new(
             trader, strategy, id, client_order, venue, account, UUID4::new(), accepted, accepted, false,
         )))?;
-        let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
-            .into_iter().collect();
-        let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
-            OrderSide::Buy, OrderType::Limit, Quantity::from(1), px, Currency::CNY(),
-            LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
-            Some(position_id), Some(Money::from("2 CNY")), Some(info));
-        order.apply(OrderEventAny::Filled(fill.clone()))?;
-        let position = Position::new(&instrument, fill);
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
-        cache.add_instrument(instrument)?;
-        cache.add_order(order, Some(position_id), Some(ClientId::from("CTP")), false)?;
-        cache.add_position_without_order(&position, OmsType::Hedging)?;
+        if scenario == "r3-covered" {
+            let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
+                .into_iter().collect();
+            let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
+                OrderSide::Buy, OrderType::Limit, Quantity::from(1), px, Currency::CNY(),
+                LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
+                Some(position_id), Some(Money::from("2 CNY")), Some(info));
+            order.apply(OrderEventAny::Filled(fill.clone()))?;
+            let position = Position::new(&instrument, fill);
+            cache.add_instrument(instrument)?;
+            cache.add_order(order, Some(position_id), Some(ClientId::from("CTP")), false)?;
+            cache.add_position_without_order(&position, OmsType::Hedging)?;
+            opening_position.replace(Some(position_id));
+        } else {
+            cache.add_instrument(instrument)?;
+            cache.add_order(order, None, Some(ClientId::from("CTP")), false)?;
+        }
         cache.build_index();
-        opening_position.replace(Some(position_id));
     }
     let handle = node.handle();
     node.add_strategy(FixtureStrategy {
@@ -372,6 +380,10 @@ async fn native_live_node_orders() -> Result<()> {
         assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered") || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
         assert_eq!(open.status(), expected);
+        if scenario == "r3-working" {
+            assert!(open.trade_ids().is_empty());
+            assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
+        }
         if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered") {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;

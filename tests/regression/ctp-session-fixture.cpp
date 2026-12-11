@@ -570,6 +570,13 @@ public:
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
         }
+        if (working_recovery()) {
+            if (!canceled_) {
+                active_order_ = private_order_row(false, false, "101", "     42");
+                active_order_.SessionID = -43; // previous native session
+            }
+            spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
+        }
         if (covered_recovery()) {
             auto seed = private_order_row(false, true, "101", "     42");
             spi_->OnRspQryOrder(&seed, nullptr, id, false);
@@ -720,10 +727,10 @@ public:
 
     int ReqOrderAction(CThostFtdcInputOrderActionField* request, int id) override {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (!scenario || !inserted_ || canceled_ || id <= insert_id_ ||
+        if (!scenario || (!inserted_ && !working_recovery()) || canceled_ || id <= insert_id_ ||
             id != request->RequestID || id != request->OrderActionRef ||
             request->ActionFlag != THOST_FTDC_AF_Delete ||
-            request->FrontID != 7 || request->SessionID != -42 ||
+            request->FrontID != 7 || request->SessionID != (working_recovery() ? -43 : -42) ||
             std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->UserID, "fixture") != 0 ||
@@ -772,6 +779,11 @@ private:
     int close_count_ = covered_recovery() ? 1 : 0;
     CThostFtdcOrderField close_orders_[2]{};
     CThostFtdcTradeField close_trades_[2]{};
+
+    static bool working_recovery() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "r3-working") == 0;
+    }
 
     static bool covered_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
