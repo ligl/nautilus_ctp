@@ -121,6 +121,16 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     let venue = nautilus_model::identifiers::VenueOrderId::from("m2701-XDCE.CTP:20261116:123");
     let cmd = GenerateOrderStatusReport::new(uuid, ts, Some(instrument), None, Some(venue), None, None);
+    let make_row = || OrderSnapshot {
+        local: crate::ctp_api::LocalOrderIdentity::default(),
+        order_status: b'3' as i8, order_submit_status: b'3' as i8,
+        exchange: Ok(CtpExchange::Dce), instrument: "m2701".into(), system_id: "123".into(),
+        side: Some(CtpOrderSide::Sell), state: Some(OrderState::Resting),
+        offset: Some(Offset::Open), is_speculative_limit_day: true,
+        quantity: 2, traded: 0, remaining: 2, price: Some(Decimal::from(3238)),
+        insert_date: "20261113".into(), insert_time: "21:00:00".into(),
+        cancel_time: String::new(), trading_day: "20261116".into(),
+    };
     let (targeted, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
         let WorkerRequest::QueryOrders { generation, instrument: actual, raw_symbol, trading_day, response } =
             requests.recv().await.unwrap() else { panic!("unexpected order query request") };
@@ -128,16 +138,7 @@ async fn startup_report_requires_complete_consistent_queries(
         assert_eq!(actual, instrument);
         assert_eq!(raw_symbol, "m2701");
         assert_eq!(trading_day, "20261116");
-        let row = OrderSnapshot {
-            local: crate::ctp_api::LocalOrderIdentity::default(),
-            order_status: b'3' as i8, order_submit_status: b'3' as i8,
-            exchange: Ok(CtpExchange::Dce), instrument: "m2701".into(), system_id: "123".into(),
-            side: Some(CtpOrderSide::Sell), state: Some(OrderState::Resting),
-            offset: Some(Offset::Open), is_speculative_limit_day: true,
-            quantity: 2, traded: 0, remaining: 2, price: Some(Decimal::from(3238)),
-            insert_date: "20261113".into(), insert_time: "21:00:00".into(),
-            cancel_time: String::new(), trading_day,
-        };
+        let row = make_row();
         assert!(response.send(Ok(vec![row])).is_ok());
     });
     let targeted = targeted.unwrap().unwrap();
@@ -150,15 +151,6 @@ async fn startup_report_requires_complete_consistent_queries(
         assert!(response.send(Ok(vec![])).is_ok());
     });
     assert!(missing.is_err());
-    // The standard report task exposes collection independently of its
-    // Core-thread finalizer. A private callback between them invalidates it.
-    let task = client.generate_order_status_report_task(&cmd).unwrap();
-    let ((), ()) = tokio::join!(task.collection, async {
-        let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
-            else { panic!("unexpected order query request") };
-        assert!(response.send(Ok(vec![])).is_ok());
-    });
-    assert!((task.finish)().is_err());
     // QueryAccount is a standard asynchronous command, not a mass report.
     let query = QueryAccount::new(client.trader_id, Some(client.client_id),
         account_id, uuid, ts, None, None);
@@ -242,8 +234,25 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(report.position_reports().is_empty());
     let callback_health = client.health.lock().unwrap().clone().unwrap();
     assert!(client.is_connected());
+    // A complete valid row is collected, then local activity occurs before
+    // the Core-thread finalizer. This must fail specifically for staleness.
+    let task = client.generate_order_status_report_task(&cmd).unwrap();
+    let ((), ()) = tokio::join!(task.collection, async {
+        let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
+            else { panic!("unexpected order query request") };
+        assert!(response.send(Ok(vec![make_row()])).is_ok());
+    });
     callback_health.mark_private_update_for_test();
+    let error = (task.finish)().unwrap_err();
+    assert!(error.to_string().contains("evidence changed"));
     assert!(client.is_connected());
+    // A new exact query after normal private activity remains possible.
+    let (report, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
+        let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
+            else { panic!("unexpected order query request") };
+        assert!(response.send(Ok(vec![make_row()])).is_ok());
+    });
+    assert_eq!(report.unwrap().unwrap().venue_order_id, venue);
     assert!(!client.has_initial_execution_evidence());
     // A private callback invalidates the restricted startup report, not
     // the standard read-only funds query.

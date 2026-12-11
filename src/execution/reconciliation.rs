@@ -78,9 +78,19 @@ fn correlate_cached_order(
     report: &mut OrderStatusReport,
 ) -> Result<()> {
     let Some(&id) = cache.client_order_id(&report.venue_order_id) else {
-        // No established association. Core reconciliation owns external
-        // order discovery; startup coverage checks still reject unbound
-        // active local orders rather than silently claiming them as external.
+        // Core owns external-order discovery. An unconfirmed local submit
+        // on the same account/contract could be this very native order; do
+        // not let a venue-only report misclassify it as external.
+        for order in cache.orders_inflight_refs(None, Some(&report.instrument_id), None, None, None) {
+            if order.venue_order_id().is_some() {
+                continue;
+            }
+            let owner = cache.client_id(&order.client_order_id());
+            let bound_account = order.account_id()
+                .or_else(|| owner.and_then(|id| cache.account_id_for_client(id).copied()));
+            ensure!(bound_account.is_some_and(|id| id != report.account_id),
+                "CTP unconfirmed local order prevents external identity classification");
+        }
         return Ok(());
     };
     let order = cache.order(&id).context("Missing CTP order for Core venue index")?;
@@ -527,6 +537,7 @@ mod tests {
         order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
             trader, strategy, instrument, id, account, UUID4::new(), 0.into(), 0.into(),
         ))).unwrap();
+        let unconfirmed = order.clone();
         order.apply(OrderEventAny::Accepted(OrderAccepted::new(
             trader, strategy, instrument, id, venue,
             account, UUID4::new(), 0.into(), 0.into(), false,
@@ -559,6 +570,15 @@ mod tests {
         mismatch.quantity = Quantity::from(2);
         assert!(correlate_cached_order(&cache, client, &mut mismatch).is_err());
         assert_eq!(mismatch.client_order_id, None);
+
+        let mut unresolved_cache = Cache::default();
+        unresolved_cache.add_order(unconfirmed, None, Some(client), false).unwrap();
+        unresolved_cache.build_index();
+        assert!(correlate_cached_order(&unresolved_cache, client, &mut report()).is_err());
+        let mut unrelated_account = report();
+        unrelated_account.account_id = AccountId::from("CTP-OTHER");
+        correlate_cached_order(&unresolved_cache, client, &mut unrelated_account).unwrap();
+        assert_eq!(unrelated_account.client_order_id, None);
     }
 
     #[test]
