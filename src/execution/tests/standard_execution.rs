@@ -58,6 +58,7 @@ struct FixtureStrategy {
     opening_position: Rc<RefCell<Option<PositionId>>>,
     terminal: Rc<RefCell<Option<OrderStatus>>>,
     availability_close_sent: bool,
+    rejected_cancel: Option<nautilus_core::UUID4>,
 }
 
 impl FixtureStrategy {
@@ -215,7 +216,7 @@ nautilus_strategy!(FixtureStrategy, {
             self.query_order(&order, None, None).unwrap();
             return;
         }
-        if matches!(self.scenario.as_str(), "success" | "cancel-error" | "r1-partial"
+        if matches!(self.scenario.as_str(), "success" | "cancel-error" | "cancel-retry" | "r1-partial"
             | "insert-unknown-accepted" | "insert-accepted-no-response") {
             self.cancel_order(event.client_order_id, None, None).unwrap();
         }
@@ -230,6 +231,10 @@ nautilus_strategy!(FixtureStrategy, {
         }
         if self.scenario == "r1-query-canceled" {
             assert!(event.reconciliation, "terminal fact must enter through Core reconciliation");
+        }
+        if self.scenario == "cancel-retry" {
+            assert!(self.rejected_cancel.is_some());
+            assert!(!event.reconciliation);
         }
         if self.fee_mode == "unknown" {
             self.submit(None).unwrap();
@@ -251,9 +256,15 @@ nautilus_strategy!(FixtureStrategy, {
     }
     fn on_order_rejected(&mut self, _: OrderRejected) { self.finish(OrderStatus::Rejected); }
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
-        assert_eq!(self.scenario, "cancel-error");
-        assert!(event.causation_id.is_some());
-        self.finish(OrderStatus::Accepted);
+        assert!(matches!(self.scenario.as_str(), "cancel-error" | "cancel-retry"));
+        let command = event.causation_id.expect("Cancel rejection has its original causation");
+        if self.scenario == "cancel-retry" {
+            assert!(self.rejected_cancel.replace(command).is_none(),
+                "A duplicate rejection must not affect the second command");
+            self.cancel_order(event.client_order_id, None, None).unwrap();
+        } else {
+            self.finish(OrderStatus::Accepted);
+        }
     }
     fn on_order_submitted(&mut self, _: OrderSubmitted) {
         if self.scenario == "insert-unknown-no-reply" { self.finish(OrderStatus::Submitted); }
@@ -314,7 +325,7 @@ nautilus_strategy!(FixtureStrategy, {
 async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
-        "success" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
+        "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response"
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
@@ -433,7 +444,7 @@ async fn native_live_node_orders() -> Result<()> {
             strategy_id: Some("FIXTURE-001".into()), order_id_tag: Some("001".into()), ..Default::default()
         }),
         handle: handle.clone(), scenario: scenario.clone(), fee_mode: fee_mode.clone(), opening_position: opening_position.clone(),
-        terminal: terminal.clone(), availability_close_sent: false,
+        terminal: terminal.clone(), availability_close_sent: false, rejected_cancel: None,
     })?;
     let cache = node.kernel().cache();
     // The standard Portfolio account-state topic is published only after

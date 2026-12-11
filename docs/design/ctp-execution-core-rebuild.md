@@ -84,3 +84,5 @@ Position rows 直接按实际账户/合约/方向聚合可表示数量，校验 
 ## E2-A：原生命令回执和宿主未决提交契约
 
 锁定 [CommandFailure](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/failure.rs) 与 [factory timeout hook](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/factories/client.rs#L103)。公开及隔离 factory 显式要求 RetainUnresolved，与 client hook 一致。SDK immediate code 非零仍保留 ambiguous，不凭此发终结事件；标准预发送错误与明确柜台拒绝仍分开。发现旧 cancel_rejected 是 order 级永久 flag，且 cancel attempt 从不释放，造成确定撤单拒绝后无法再次撤单。改为按 native request ID 保留已拒绝 attempt/错误码的 protocol witness；只有严格 echo 匹配的明确拒绝且相关事件成功交付（或已观察到订单终结）才释放 active cancel slot；迟到重复拒绝不影响新 attempt，矛盾证据明确失败，ResponseOk/Incomplete 不作为撤单成功或允许重试的依据。保留原始 request/venue/local selector，限定现有隔离容量，不用 TTL 释放未决命令。本次尚未解决完整外部/恢复订单路由、退役及物理库存解耦；生产 gate 不变，未执行 Cargo/SDK 测试。
+
+新增 `cancel-retry` 双 SDK 隔离 LiveNode fixture：第一次 native action 明确拒绝；策略收到唯一 CancelRejected 后再次撤单；第二次 action 中重放第一次原始拒绝回执，最终真实 OrderCanceled。验证实际 native action 次数为 2、迟到回执次数为 1、Core 不重复接收拒绝、不重复提交订单。测试已接入现有 regression runner，未执行。

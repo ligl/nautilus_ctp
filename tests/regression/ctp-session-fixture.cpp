@@ -780,6 +780,22 @@ public:
             spi_->OnRspOrderAction(request, &info, id, true);
             return 0;
         }
+        if (std::strcmp(scenario, "cancel-retry") == 0) {
+            if (rejected_action_.RequestID == 0) {
+                rejected_action_ = *request;
+                canceled_ = false; // definite rejection leaves the order working
+                info.ErrorID = 32;
+                spi_->OnRspOrderAction(request, &info, id, true);
+                return 0;
+            }
+            if (id <= rejected_action_.RequestID) return -98;
+            // Deliver an old duplicate after the second action is registered.
+            CThostFtdcRspInfoField old_info{};
+            old_info.ErrorID = 32;
+            spi_->OnRspOrderAction(&rejected_action_, &old_info, rejected_action_.RequestID, true);
+            std::puts("Fixture Trader replayed first cancel rejection during second action");
+            std::fflush(stdout);
+        }
         spi_->OnRspOrderAction(request, &info, id, true);
         active_order_.OrderStatus = THOST_FTDC_OST_Canceled;
         std::strcpy(active_order_.CancelTime, "09:01:00");
@@ -806,6 +822,7 @@ public:
 private:
     bool inserted_ = false;
     bool canceled_ = false;
+    CThostFtdcInputOrderActionField rejected_action_{};
     int insert_id_ = 0;
     unsigned refresh_order_queries_ = 0;
     CThostFtdcOrderField active_order_{};
