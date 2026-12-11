@@ -35,6 +35,11 @@ impl ExecutionClientFactory for FixtureFactory {
                 fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
             }
         }
+        if scenario == "r4-rollover" {
+            let id = "rb2701-XSGE.CTP".parse()?;
+            let venue = reconciliation::order_id(id, "20261202", "43")?;
+            fees.insert((venue, TradeId::new_checked(format!("{id}:20261202:76"))?), Money::from("3 CNY"));
+        }
         let mut client = CtpExecutionClient::new(trader, ClientId::new_checked(name)?, cache, config.clone())?;
         client.dispatch_profile = Some(dispatch::DispatchProfile::offline(fees, fee_mode == "rates"));
         Ok(Box::new(client))
@@ -63,7 +68,7 @@ impl FixtureStrategy {
             Price::from("3100"), Some(TimeInForce::Day), None, None, Some(!opening),
             None, None, None, None, None, None,
             Some(vec![if opening { "ctp.offset=OPEN".into() }
-                else if self.scenario == "r2-close-yesterday-empty" { "ctp.offset=CLOSE_YESTERDAY".into() }
+                else if matches!(self.scenario.as_str(), "r2-close-yesterday-empty" | "r4-rollover") { "ctp.offset=CLOSE_YESTERDAY".into() }
                 else { "ctp.offset=CLOSE_TODAY".into() }]),
             Some(ClientOrderId::from(if opening && self.opening_position.borrow().is_some() { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
         );
@@ -147,7 +152,7 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
-        if self.scenario == "r3-covered" {
+        if matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover") {
             // In the persisted case this index MUST come from Core load_cache.
             let position = {
                 let cache = self.cache();
@@ -254,7 +259,8 @@ nautilus_strategy!(FixtureStrategy, {
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
         if event.client_order_id == ClientOrderId::from("O-OPEN") {
-            assert_ne!(self.scenario, "r3-covered", "covered opening trade must never be delivered again");
+            assert!(!matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover"),
+                "covered opening trade must never be delivered again");
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
                 "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
@@ -282,6 +288,12 @@ nautilus_strategy!(FixtureStrategy, {
             } else { Money::from("3 CNY") };
             assert_eq!(event.commission, Some(expected));
             assert_eq!(event.position_id, *self.opening_position.borrow());
+            if self.scenario == "r4-rollover" {
+                let info = event.info.as_ref().unwrap();
+                assert!(info.iter().any(|(k,v)| k.as_str() == "ctp.offset" && v.as_str() == "CloseYesterday"));
+                assert!(info.iter().any(|(k,v)| k.as_str() == "ctp.trading_day" && v.as_str() == "20261202"));
+                assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261202:76");
+            }
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
             assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "rates" { "-6.25 CNY" } else { "-5 CNY" })]);
             // The final real fill must reach Core before the authoritative
@@ -302,7 +314,7 @@ async fn native_live_node_orders() -> Result<()> {
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-seed" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -321,13 +333,13 @@ async fn native_live_node_orders() -> Result<()> {
     };
     let routing = config.routing();
     let redis_port = std::env::var("CTP_FIXTURE_REDIS_PORT").ok().map(|value| value.parse::<u16>()).transpose()?;
-    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "r3-seed" | "r3-covered"),
+    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
     let mut builder = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
         .with_delay_post_stop_secs(0)
         .with_exec_engine_config(LiveExecutionEngineConfig {
-            reconciliation: true, load_cache: redis_port.is_some() && scenario == "r3-covered",
+            reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "r3-covered" | "r4-rollover"),
             generate_missing_orders: false, ..Default::default()
         })
         .add_exec_client_with_routing(Some("CTP".into()), Box::new(FixtureFactory), Box::new(config), routing)?;
@@ -344,7 +356,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut node = builder.build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict") {
+    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -423,7 +435,7 @@ async fn native_live_node_orders() -> Result<()> {
     // Core applies the report. No polling, artificial delay or shadow ledger.
     let final_balance = Money::from(if fee_mode == "rates" { "999993.75 CNY" } else { "999995 CNY" });
     let report_seen = Rc::new(RefCell::new(false));
-    let handler = matches!(scenario.as_str(), "r1-fill" | "r3-covered").then(|| {
+    let handler = matches!(scenario.as_str(), "r1-fill" | "r3-covered" | "r4-rollover").then(|| {
         let cache = cache.clone();
         let handle = handle.clone();
         let terminal = terminal.clone();
@@ -464,7 +476,7 @@ async fn native_live_node_orders() -> Result<()> {
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
-    if matches!(scenario.as_str(), "r1-fill" | "r3-covered") {
+    if matches!(scenario.as_str(), "r1-fill" | "r3-covered" | "r4-rollover") {
         assert!(*report_seen.borrow(), "missing standard Core funds report");
     }
     if expected == OrderStatus::Submitted {
@@ -473,14 +485,14 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-close-working") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
         let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
         if scenario == "r3-working" {
             assert!(open.trade_ids().is_empty());
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
         }
-        if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered") {
+        if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered" | "r4-rollover") {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
             assert!(position.is_closed());

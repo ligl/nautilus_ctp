@@ -238,6 +238,7 @@ pub(super) struct DispatchBaseline {
     by_venue: HashMap<VenueOrderId, ClientOrderId>,
     by_wire: HashMap<(CtpExchange, String), InstrumentId>,
     trade_owner: HashMap<TradeId, ClientOrderId>,
+    unknown_fee: bool,
 }
 
 impl DispatchBaseline {
@@ -325,8 +326,16 @@ impl DispatchBaseline {
         }
         ensure!(orders.iter().all(|(id, tracked)| tracked.filled == totals.get(id).copied().unwrap_or_default()),
             "CTP recovery cumulative fills differ from retained trades");
+        // A prior-day fill with unknown commission must not be silently
+        // converted into a known fee when the native generation changes.
+        let unknown_fee = cache.orders_refs(None, None, None, Some(&account), None).iter()
+            .any(|order| order.events().into_iter().any(|event| {
+                matches!(event, OrderEventAny::Filled(fill)
+                    if fill.commission.is_none_or(|fee| fee.currency != Currency::CNY()
+                        || fee.as_decimal() < Decimal::ZERO))
+            }));
         coverage.ensure_current()?;
-        Ok(Self { coverage, inventory, orders, by_local, by_venue, by_wire, trade_owner })
+        Ok(Self { coverage, inventory, orders, by_local, by_venue, by_wire, trade_owner, unknown_fee })
     }
 }
 
@@ -397,6 +406,7 @@ impl Dispatch {
         self.by_venue = baseline.by_venue;
         self.by_wire = baseline.by_wire;
         self.trade_owner = baseline.trade_owner;
+        self.unknown_fee = baseline.unknown_fee;
         self.baseline_day = Some(baseline.coverage.login_trading_day.clone());
         self.publish_availability()
     }

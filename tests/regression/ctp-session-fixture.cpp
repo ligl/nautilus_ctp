@@ -296,10 +296,10 @@ public:
         std::strcpy(response.BrokerID, "0000");
         std::strcpy(response.UserID, "fixture");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
-        std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : "20261201");
+        std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : (rollover_recovery() ? "20261202" : "20261201"));
         if (std::getenv("CTP_FIXTURE_SEND_SCENARIO")) {
             response.FrontID = 7;
-            response.SessionID = -42;
+            response.SessionID = rollover_recovery() ? -44 : -42;
             std::strcpy(response.MaxOrderRef, "100");
         }
         spi_->OnRspUserLogin(&response, nullptr, id, true);
@@ -328,17 +328,23 @@ public:
         std::strcpy(account.BrokerID, "0000");
         std::strcpy(account.AccountID, "funds");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
-        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : "20261201");
+        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : (rollover_recovery() ? "20261202" : "20261201"));
         std::strcpy(account.CurrencyID, "CNY");
         account.Balance = 1000000.0;
         account.Available = 1000000.0;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || covered_recovery()) && close_count_ > 0) {
+        if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
             const bool rates = mode && std::strcmp(mode, "rates") == 0;
             // Independent, explicit broker report oracle, in CNY cents.
             account.Commission = close_count_ == 1 ? (rates ? 3.10 : 2.0) : (rates ? 6.25 : 5.0);
             account.Balance = 1000000.0 - account.Commission;
+            if (rollover_recovery()) {
+                // Prior opening fee is already reflected in pre-balance.
+                account.PreBalance = 999998.0;
+                account.Commission = close_count_ == 1 ? 0.0 : 3.0;
+                account.Balance = account.PreBalance - account.Commission;
+            }
             account.CurrMargin = close_count_ == 1 ? 3100.0 : 0.0;
             account.Available = account.Balance - account.CurrMargin;
             if (close_count_ == 2) {
@@ -427,7 +433,7 @@ public:
             if (close_working_recovery() && !canceled_) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
-        if ((worker_close() || covered_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
+        if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
             emit("hc2701", THOST_FTDC_PD_Short, 1);
             if (multiple()) {
@@ -446,21 +452,21 @@ public:
             std::fflush(stdout);
             return 0; // Accepted query with deliberately withheld response.
         }
-        if (worker_close() || covered_recovery()) {
+        if (worker_close() || covered_recovery() || rollover_recovery()) {
             CThostFtdcInvestorPositionDetailField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
             std::strcpy(row.InstrumentID, "rb2701");
             std::strcpy(row.ExchangeID, "SHFE");
-            std::strcpy(row.TradingDay, "20261201");
+            std::strcpy(row.TradingDay, rollover_recovery() ? "20261202" : "20261201");
             std::strcpy(row.OpenDate, "20261201");
-            std::strcpy(row.TradeID, covered_recovery() ? "75" : "73");
+            std::strcpy(row.TradeID, (covered_recovery() || rollover_recovery()) ? "75" : "73");
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.Direction = THOST_FTDC_D_Buy;
             row.TradeType = '0';
             row.SpecPosiType = '#';
             row.Volume = 2 - close_count_;
-            row.CloseVolume = covered_recovery() ? close_count_ - 1 : close_count_;
+            row.CloseVolume = (covered_recovery() || rollover_recovery()) ? close_count_ - 1 : close_count_;
             row.OpenPrice = 3100;
             spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
         }
@@ -592,6 +598,10 @@ public:
                 spi_->OnRspQryOrder(&active_order_, nullptr, id, false);
             } else if (close_count_ == 2) spi_->OnRspQryOrder(&close_orders_[0], nullptr, id, false);
         }
+        if (rollover_recovery() && close_count_ == 2) {
+            // The previous day's order is not part of this query.
+            spi_->OnRspQryOrder(&close_orders_[0], nullptr, id, false);
+        }
         if (worker_close()) {
             auto seed = private_order_row(false, true, "27", "   123");
             seed.VolumeTotalOriginal = 2;
@@ -624,6 +634,9 @@ public:
             auto seed = recovered_trade_row();
             spi_->OnRspQryTrade(&seed, nullptr, id, false);
             if (close_count_ == 2) spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
+        }
+        if (rollover_recovery() && close_count_ == 2) {
+            spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
         }
         if (worker_close()) {
             auto seed = private_trade_row();
@@ -659,7 +672,7 @@ public:
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 ||
                          std::strcmp(scenario, "r2-close-yesterday-empty") == 0 ||
                          std::strcmp(scenario, "r2-availability") == 0 ||
-                         std::strcmp(scenario, "r3-seed") == 0 || covered_recovery())) return r1_fill_insert(request, id);
+                         std::strcmp(scenario, "r3-seed") == 0 || covered_recovery() || rollover_recovery())) return r1_fill_insert(request, id);
         if (!scenario) {
             std::puts("ERROR: unexpected fixture order insert");
             std::fflush(stdout);
@@ -793,7 +806,7 @@ private:
     int insert_id_ = 0;
     unsigned refresh_order_queries_ = 0;
     CThostFtdcOrderField active_order_{};
-    int close_count_ = covered_recovery() ? 1 : 0;
+    int close_count_ = (covered_recovery() || rollover_recovery()) ? 1 : 0;
     CThostFtdcOrderField close_orders_[2]{};
     CThostFtdcTradeField close_trades_[2]{};
 
@@ -806,6 +819,11 @@ private:
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && (std::strcmp(scenario, "r3-close-working") == 0 ||
                             std::strcmp(scenario, "r3-close-offset-conflict") == 0);
+    }
+
+    static bool rollover_recovery() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "r4-rollover") == 0;
     }
 
     static bool covered_recovery() {
@@ -836,9 +854,10 @@ private:
             std::strcmp(request->AccountID, "funds") != 0 ||
             std::strcmp(request->ExchangeID, "SHFE") != 0 ||
             std::strcmp(request->InstrumentID, "rb2701") != 0 ||
-            std::strcmp(request->OrderRef, first ? "101" : "102") != 0 ||
+            std::strcmp(request->OrderRef, (first || rollover_recovery()) ? "101" : "102") != 0 ||
             request->Direction != (first ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell) ||
-            request->CombOffsetFlag[0] != (first ? THOST_FTDC_OF_Open : THOST_FTDC_OF_CloseToday) ||
+            request->CombOffsetFlag[0] != (first ? THOST_FTDC_OF_Open :
+                rollover_recovery() ? THOST_FTDC_OF_CloseYesterday : THOST_FTDC_OF_CloseToday) ||
             request->CombHedgeFlag[0] != THOST_FTDC_HF_Speculation ||
             request->OrderPriceType != THOST_FTDC_OPT_LimitPrice ||
             request->TimeCondition != THOST_FTDC_TC_GFD ||
@@ -856,6 +875,16 @@ private:
         std::strcpy(trade.TradeTime, first ? "09:00:01" : "09:01:01");
         trade.Direction = request->Direction;
         trade.OffsetFlag = request->CombOffsetFlag[0];
+        if (rollover_recovery()) {
+            order.SessionID = -44;
+            std::strcpy(order.TradingDay, "20261202");
+            std::strcpy(order.InsertDate, "20261202");
+            std::strcpy(trade.TradingDay, "20261202");
+            std::strcpy(trade.TradeDate, "20261202");
+            close_orders_[0] = order;
+            close_trades_[0] = trade;
+            std::puts("Fixture Trader received next-day CloseYesterday");
+        }
         std::puts("Fixture Trader received one order insert");
         std::fflush(stdout);
         if (covered_recovery()) {
@@ -1017,7 +1046,7 @@ private:
     }
 
     static bool with_settled_trade() { return std::getenv("CTP_FIXTURE_SETTLED_TRADE") != nullptr; }
-    static bool overnight() { return std::getenv("CTP_FIXTURE_OVERNIGHT") != nullptr; }
+    static bool overnight() { return rollover_recovery() || std::getenv("CTP_FIXTURE_OVERNIGHT") != nullptr; }
     static bool multiple() { return std::getenv("CTP_FIXTURE_MULTIPLE_TRADES") != nullptr; }
     static std::span<const OpeningTrade> trades() {
         if (!with_settled_trade() || overnight()) return {};

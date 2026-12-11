@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-def run_persistence(args, env, directory):
+def run_persistence(args, env, directory, recovery_scenario):
     """Actual first-node execution and second-node load_cache, with isolated Redis."""
     redis = shutil.which("redis-server")
     if redis is None:
@@ -42,7 +42,7 @@ def run_persistence(args, env, directory):
                 output += chunk
         print(output.decode(errors="replace"), flush=True)
         env["CTP_FIXTURE_REDIS_PORT"] = str(port)
-        for scenario in ("r3-seed", "r3-covered"):
+        for scenario in ("r3-seed", recovery_scenario):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             env.pop("CTP_FIXTURE_FEE_MODE", None)
             result = subprocess.run(
@@ -61,8 +61,12 @@ def run_persistence(args, env, directory):
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
             if scenario == "r3-covered":
                 assert result.stdout.count("Fixture Trader replayed covered historical trade") == 1
+            if scenario == "r4-rollover":
+                assert result.stdout.count("Fixture Trader received next-day CloseYesterday") == 1
+                assert "Fixture Trader replayed covered historical trade" not in result.stdout
+            if scenario == recovery_scenario:
                 assert "Fixture Trader final funds report" in result.stdout
-        print("standard Core persistence recovery: PASS", flush=True)
+        print(f"standard Core persistence recovery {recovery_scenario}: PASS", flush=True)
     finally:
         if server.poll() is None:
             server.terminate()
@@ -91,7 +95,8 @@ def main():
         library = helpers.compile_trader_fixture(args.headers.resolve(), Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         if args.persistence:
-            run_persistence(args, env, Path(directory))
+            for scenario in ("r3-covered", "r4-rollover"):
+                run_persistence(args, env.copy(), Path(directory), scenario)
             return
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
@@ -116,7 +121,7 @@ def main():
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-working", "r3-close-working", "r3-close-offset-conflict")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "cancel-error", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover")),
             ("r1-fill", "rates"), ("r1-partial", "unknown"),
         ):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -151,8 +156,10 @@ def main():
                 assert "Strategy observed Core-cached native close availability and flat inventory" in result.stdout, scenario
             if scenario == "r2-close-yesterday-empty":
                 assert "ERROR: yesterday close reached native SDK" not in result.stdout, scenario
-            if scenario in ("r1-fill", "r3-covered"):
+            if scenario in ("r1-fill", "r3-covered", "r4-rollover"):
                 assert result.stdout.count("Fixture Trader final funds report") >= 1, scenario
+            if scenario == "r4-rollover":
+                assert result.stdout.count("Fixture Trader received next-day CloseYesterday") == 1, scenario
             if scenario == "r3-covered":
                 assert result.stdout.count("Fixture Trader replayed covered historical trade") == 1, scenario
             if scenario in ("r3-close-working", "r3-close-offset-conflict"):
