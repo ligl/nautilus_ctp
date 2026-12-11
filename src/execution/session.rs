@@ -117,36 +117,28 @@ impl TraderWorker {
                 log::warn!("CTP close availability invalidation could not be delivered: {error:#}");
             }
             status.update(false);
-            let Err(error) = result else {
-                // Any request still in the queue was never consumed by the
-                // worker. Close admission before draining, not after SDK release.
+            // A normal stop and an unrecoverable execution fault both end
+            // command ownership. Queued commands have not reached the SDK;
+            // return their standard failure events rather than silently drop
+            // orders that the Core already marked dispatched.
+            if result.is_ok() || self.dispatch.is_some() {
                 requests.close();
-                let pending = (|| -> Result<()> {
-                while let Ok(request) = requests.try_recv() {
-                    match request {
-                        WorkerRequest::Submit { prepared, .. } => {
-                            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP stopped before native send")?;
-                        }
-                        WorkerRequest::SubmitList { prepared, .. } => {
-                            for leg in prepared {
-                                dispatch::deny_submit(&self.emitter, &leg.context, "CTP stopped before native send")?;
-                            }
-                        }
-                        WorkerRequest::Cancel { command, .. } => {
-                            dispatch::deny_cancel(&self.emitter, &command, "CTP stopped before native send")?;
-                        }
-                        _ => {} // dropping response channels makes queries fail
+                let pending = self.deny_unsent_requests(&mut requests);
+                let release = session.close().await;
+                if let Err(error) = result {
+                    if let Err(drain_error) = pending {
+                        log::error!("CTP unsent command denial failed: {drain_error:#}");
                     }
+                    release.with_context(|| format!("CTP Trader failed before release: {error:#}"))?;
+                    return Err(error);
                 }
-                Ok(())
-                })();
-                session.close().await?;
+                release?;
                 return pending;
-            };
+            }
+            let error = result.expect_err("nonterminal Trader exit requires a transport error");
             log::warn!("CTP Trader session lost: {error:#}");
             session.close().await?;
-            // Never activate a replacement generation before recovery is proven.
-            if self.dispatch.is_some() { return Err(error); }
+            // Read-only transport recovery is not execution recovery.
             loop {
                 tokio::select! {
                     biased;
@@ -182,6 +174,30 @@ impl TraderWorker {
                 }
             }
         }
+    }
+
+    /// The caller has already closed admission. Only queued, unconsumed
+    /// commands can be denied here; previously dispatched native attempts
+    /// remain unresolved until authoritative evidence determines the result.
+    fn deny_unsent_requests(&self, requests: &mut mpsc::Receiver<WorkerRequest>) -> Result<()> {
+        let reason = "CTP worker ended before native send";
+        while let Ok(request) = requests.try_recv() {
+            match request {
+                WorkerRequest::Submit { prepared, .. } => {
+                    dispatch::deny_submit(&self.emitter, &prepared.context, reason)?;
+                }
+                WorkerRequest::SubmitList { prepared, .. } => {
+                    for leg in prepared {
+                        dispatch::deny_submit(&self.emitter, &leg.context, reason)?;
+                    }
+                }
+                WorkerRequest::Cancel { command, .. } => {
+                    dispatch::deny_cancel(&self.emitter, &command, reason)?;
+                }
+                _ => {} // Dropping response channels fails unconsumed queries.
+            }
+        }
+        Ok(())
     }
 
     /// Publish the standard reported account, never an execution recovery

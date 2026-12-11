@@ -580,3 +580,22 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 #### 用户正式裁定：Live Account 领域契约结束（2026-12-11）
 
 用户确认上一节账户资金映射原则：优先忠实表达真实资金使用状态，Free=Available、Locked=实际资金占用、Total=Free+Locked；账户级 MarginBalance initial=FrozenMargin、maintenance=CurrMargin，柜台权益及必要原始事实保留在 AccountState.info。已将 §13.4、§13.15 Account/route 正式条款同步，覆盖此前 Balance-PositionProfit 优先映射及保证金映射候选；历史样本与研究记录不改。具体 Locked 字段组成、异常账户范围、负可用资金、报告时效及风险消费属于实施验收，不再重开账户领域设计。原生 Portfolio Equity 的已知限制明确接受为兼容性边界，不宣称全部经济指标已经通过实盘验收。Backtest 具体模拟继续延期至专题，回归 R1–R5 Execution 重构主线。不修改 Core、业务代码或历史测试结果，本次仅文档裁定。
+
+
+### 13.21 R1–R5 整体实施复审（2026-12-11）
+
+基准 main `de4a81958b819130e4f359425ece19d1d1eaaf48`；锁定 Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`。本节是依据既有批准契约的实施收敛，不扩大真实交易权限，不替代 R1–R5 运行门禁。
+
+**保留**：统一 CTP venue 与 RawSymbol；reported account 与标准 AccountState；Core Order/Position/Portfolio/dispatch index；显式 Offset、纯分配函数、独立标准 Order/OrderList；标准 Reports/Reconciliation；原生 CustomData/Cache 消费。读侧观测不是发送许可，不要求两个事件通道原子同步。
+
+**不得直接扩展当前隔离 Dispatch 为生产 OMS**。它保留所有 Tracked 及 TradeSnapshot，MAX_ORDERS=4096 是整个代次累计接管上限而非活动单上限；没有安全的终态退休路径。publish_availability 对每个合约/方向/桶重新扫描全部历史，且每次相关变化发布整个账户向量；锁定 CacheConfig 默认 data_capacity=10000（每 DataType 历史），因此标准 Cache 的复用本身不证明内存/吞吐合理。当前代码只作为有限隔离场景的实现候选，不是最终性能方案。不得仅增大上限、定时清空去重记录或把扫描分散到其他模块。
+
+**后续 R2/R3 联合收敛顺序**：
+
+1. 从同一批权威原生 coverage 生成标准 reports 与物理库存基准；验证账户/合约/交易日/投保作用域、持仓/明细/订单/成交一致性与期间私有事件。查询完成不是原子快照。缺失事实时不发布伪完整恢复。
+2. 原生物理投影仅维护 Nautilus 不表达的方向/今昨数量和有效占用及覆盖状态；同基准下真实原生成交增量更新，与 Core 成交归属和手续费是否已计算独立。优先采用四个整手数量及必要占用事实，不重复构建逻辑 Position/资金或标准订单状态。活动原生关联、未决发送、终态未覆盖成交的保留周期由实际证据决定；历史去重不得随订单终态任意丢弃。无可信回收边界时明确阻断，不假设 TTL。
+3. 查询与实时回报复用原生事实核验及投影规则：当前 QueryOrder 可经 Core 确认撤单，但 Dispatch 不消费同一权威查询终态，物理占用只能保守保留。不能依靠 Core filled_qty 或 synthetic fills 修复物理库存。先解决共同事实入口和覆盖，再开放非空发送；不另建一般对账引擎。
+4. 策略消费保留 DataEngine / Cache 原生机制，评估按账户+合约的数据粒度与失效传播，避免整账户历史重复复制；只发布相关变化，区分未知与零、保留真实交易日。账户专属 topic 不是权限机制，须实际验证宿主外部 egress/recording 过滤；未验证不得宣称私有数据隔离。最终粒度用真实样本与内存/延迟基准决定。
+5. R4 复用 LiveNode 生命周期与标准恢复机制；当前只读重连与隔离执行故障退出是临时安全门禁。已发且结果不明的委托保持未决；明确未消费、未发送的排队命令必须经标准事件失败。真实市场停开盘约束不导出 24h 连接调度器。R5 增加长时/多合约/活动单与历史规模分离的验收。
+
+源码依据：[Core Cache handoff](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/mod.rs#L6484-L6522)、[DataEngine custom cache](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/engine/dispatch.rs)、[CacheConfig](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/config.rs)、[IB order updates](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/adapters/interactive_brokers/src/execution/updates.rs)（实际 native order tracking/finished group archive，仅参考原生身份生命周期，不能推导 CTP 安全退休规则）。修复明确的 EventSender import 与执行故障的未发送队列收尾。未运行本地 Cargo 或原生回归，生产仍禁用。

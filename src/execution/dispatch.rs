@@ -4,7 +4,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::{DataEvent, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, sender::EventSender};
+use nautilus_common::{cache::Cache, messages::{DataEvent, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
 use nautilus_model::{
