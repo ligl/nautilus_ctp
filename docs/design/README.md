@@ -13,4 +13,6 @@
 
 [Bar 聚合早期规则与证据](ctp-bar-aggregation.md) 保留研究依据；与现行 §52/§53 冲突的早期规则不生效。Trader 目标设计暂保留于总规范 §13，避免另建重复的执行规范。正式交易仍关闭，见 [阶段门禁](../testing/trader-checkpoint.md)。
 
+[CTP Execution Core 重建设计](ctp-execution-core-rebuild.md)：已同意范围路线后的具体职责、切片契约及验收候选，尚非冻结编码规范或运行验收；有效裁定在冻结后合入总规范 §13。
+
 [返回文档总索引](../README.md)

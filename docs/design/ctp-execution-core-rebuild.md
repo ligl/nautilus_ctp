@@ -1,0 +1,72 @@
+# CTP Execution Core 重建设计（2026-12-12）
+
+状态：范围路线已获用户同意；本文为具体设计候选与验收门禁，尚未完成编码、运行验证或开放交易。基线 CTP `a153d099040d986f3584ea568a55cd5dceaf08a3`，Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`。服从 AGENTS、现行总规范 §13.20/13.22 及已批准市场/费用/身份规则；不另立平行长期权威规范。设计冻结后将有效裁定合入总规范。保持单 crate、factory/config、依赖 pin、Data/Calendar/Provider 和双 SDK/no SDK。无 Core 或 ctp2rs 修改。现有 production gate 不动。
+
+## 1. 实际契约和职责
+
+本轮重新核对锁定 [ExecutionClient/ExecutionReportTask](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L50)、[factory retention](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/factories/client.rs#L103)、[LiveNode startup](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L1029)，及本仓 execution.rs:188/437/526、reconciliation.rs:51、session.rs:252、dispatch.rs:638、ctp_api/trader.rs:1111、snapshot.rs、factories.rs。其余消费者依据[锁定版研读](../architecture/nautilus-adapter-contract-study.md)的源码索引，实施切片前须再核对实际调用分支。
+
+- Core 拥有 Order、Position、Account、标准 reconciliation、risk、策略事件和持久化。Core thread 读 CacheView；worker 仅接收 owned Send 值；禁止将 live Cache borrow 跨 await/worker 或绕过 engine 写 Cache。
+- Native owner 拥有 SDK session、scope、请求关联、命令 attempts、原生身份及回调的交付。SDK 串行查询和 pacing 是外部限制，不意味着全部业务查询必须捆绑。
+- Report projection 是只读事实转换；不得应用 OrderEvent、安装交易 baseline 或要求 Core 状态预先匹配。Core thread finish 仅处理真实关联/定义等必要读取。命令与私有事件才负责标准 event routing。
+- Physical availability 是账户+合约+方向+原生 bucket 的外部约束，不是策略仓 ledger。账户刷新独立于该 projection。
+- 维持统一 Venue=CTP、已批准 InstrumentId/RawSymbol/MIC 契约；不从 scope 过滤中删除真实未知市场事实。
+
+## 2. Reports：第一纵向切片
+
+| 标准入口 | 原生必需事实 | 不得依赖 |
+|---|---|---|
+| 单笔 order | scoped orders、可证 selector/定义、真实状态数量时间 | position/details、全历史匹配 |
+| 批量 orders | orders + 请求过滤；native 无 filter 时完整采集后过滤 | mass、fill commission、库存 |
+| fills | trades、真实 trade/order ID、定义、可证费用；只有具体缺失身份时查询 orders | Core 必须已有全部 fills、全量 position/details |
+| positions | position rows、定义、实际方向/数量、可证 scope | order/trade/position detail 完整历史、inventory readiness |
+| mass | 上述 reports 按真实 lookback/scope 组合 | DispatchBaseline、Core 已完成对账 |
+| account | scoped account observation、现有 reported mapping | mass、库存、dispatch ready |
+
+复用 query collector 的 request correlation、bIsLast、scope validation、timeout 与 native pacing。当前 query_positions/query_trades/query_position_details 为私有原语，现 targeted orders 已可独立采集；将需要的原语逐步暴露到 worker，而非复制 SDK 路径。概念上的 query result 包含 native account binding、login day、generation、实际采集时段、完整/终止证据及 rows；仅当多个消费者有同一需求才抽象通用 wrapper。即使空行也验证 account/scope/终止成功。跨代、错误、超时或不覆盖请求的结果不能变成空成功。请求窗口只有在柜台真实覆盖经证明时才支持；当前仅当前交易日候选，不能将 calendar day 或自然日当作 query window。无法证明 start/end/lookback 覆盖就明确 Err；不要截断后假装完整。
+
+ReportTask collection 无 live cache；finish 在 Core 线程验证请求/结果代次、所需定义及已有可信 identity association。Core 中未找到对应 order 并非无效 native row：允许可表达的 external report 不带 client_order_id，不猜归属。原始 identity 冲突、非可表示数量/状态/费用是失败而非虚构。保留当前身份生成与 raw selector 规则，进一步支持组合须有证据。Report status 与 Core filled_qty 不相等不是 report validation error。不能将 order 查询中的累计量构造成逐笔 fill。相同真实 trade 的原费用不得改写；已有匹配 Core fill 可提供历史费用事实；独立新 fill 仅在已批准费用政策允许且可证时构造必需 Money。未知历史 fee 返回明确不可表达，不造零、不用今日费率回填；真实 tracked OrderFilled(None) 按已批准规则单独测试。已知费用计算失败与费用事实未知区分。
+
+Position rows 直接按实际账户/合约/方向聚合可表示数量，校验 hedge flag/重复行/范围等实际字段，保留明确零；不从 trade history 倒推持仓。无 venue_position_id 时 Core 无法无损对账的双向 gross 仍显式限制，禁止净额化掩盖风险或制造 position ID。provides_bulk_position_coverage 暂保守 false，直到证明缺行表示 flat 的实际 scope 和完整性；明确零报告仍应交付。requires_authoritative_fills 建议 true，验收 status-only 不生成 inferred fill；它不阻止 position-only synthetic corrections，后者必须单独通过真实 Core consumer 检查，不能用 hook 假装所有经济差异已安全。禁止以 incomplete mass 成功掩盖缺失经济事实。
+
+查询期间私有回报必须独立交付，不丢弃；记录开始/结束和同代关联，不能宣称跨流原子快照。若相关事实变化使具体结果无法可靠表达则返回可诊断失败；不以任意 private activity 作为所有 report 的永久全局前置。按实际消费者验证 live query/回报乱序，标准 finish 不发事件。单笔无匹配返回 None 还是 Err 必须依据目标 selector 与已证明覆盖及 caller 行为决定；不可将“不知道”表达成“已不存在”。本切片首先交付只读能力，不开放发送。
+
+## 3. Command 与 Private Event routing：第二纵向切片
+
+命令在 Core thread 提取标准 OrderContext、已解析的 route/account/definition、用户显式 offset 与必要 position facts；释放 Cache borrow 后 bounded handoff。worker 校验当前 native scope/epoch/支持的 wire combination 和实际 admission；分配、记录真实 local selector，再调用 SDK。原生结果分为：确定未发送、已交给 SDK 但结果未知、明确柜台拒绝或接受；SDK 同步返回成功不等于 exchange accepted。使用原生 emitter/CommandFailure 等契约，保留 causation 和实际 timestamps；不得为未知 send 伪造拒绝或重发；factory retention=true 与现 client retain_unresolved_submissions=true 对齐。先用 builder 不兼容超时配置的失败测试及真实未决 submit 的 consumer 验证。
+
+原生相关性：保留 FrontID/SessionID/OrderRef 及实际原始 OrderSysID bytes、规范化 venue ID、scope，分别服务 insert、cancel、query、private events；禁止把 request_id 当 order identity。已知 active tracked order 用真实标准 typed event；未绑定但可表达事实走标准 external/recovered report；Core register_external_order 后建立对应原生关联，不把回调作为全局 ACK；已知不应重复发布的事实走可证 suppression。trade 先于 order/association 可暂存有界 owned native fact；无法关联、溢出或冲突须诊断并触发适用标准查询/失效，不能随意丢经济事件、猜测归属或制造 OrderAccepted。真实重复按 scoped trade identity 和内容一致性区分，冲突不是重复。发布成功与 Core apply/durable commit 不等价；测试重启时以 Core 持久化及 venue 查询证据对账，不设计独立持久化。
+
+只保留 active/pending/unresolved context、原生选择器、必要的增量和 dedup 证据；不安装全量历史、不无限保留已终结订单。上下文退役须证实无未决命令/未交付事实，迟到回报仍可经真实 Core/venue evidence 重新关联；不能按 TTL 释放未知交易承诺。具体 bounded eviction 和 callback/查询交叠的幂等路径必须在切片设计中用测试证明，不先指定无依据容量。标准 OrderList 保留每个原始 Core order 及独立结果；不假设原生原子 batch。现隔离 LIMIT/DAY/显式 offset 等支持约束保留，不宣称所有市场、order type/modify/close_position 已支持。未实现的命令必须明确拒绝而非默认 no-op success。
+
+## 4. Physical Constraints：第三纵向切片
+
+先使用 Nautilus RiskEngine 对逻辑 position、route account、reservation 的真实路径；按多策略共享物理仓、并发 close、partial fill/cancel、bypass 的 consumer 测试识别缺口。Adapter 只补 account+instrument+side+Today/Yesterday 的可平资源及实际原生未反映承诺；无逐策略今昨分桶或虚拟仓。保留 close.rs 的公开 CloseAvailability、pure allocate_close 及 DataEvent/CustomData Cache 消费路径。未知与已知零严格区分。
+
+对每 bucket 可证数量 Q、已反映实际冻结 F、未反映有效承诺 U：仅当同 scope、同代、单位与归属均可证且 F/U 不重叠时，候选 available=Q-F-U；checked arithmetic，超额或不可证映射标记 unknown 而非 clamp 为零。U 只保留 SDK 已交接或未决且尚未反映的命令承诺；实际冻结已经包含时消除重叠，部分成交/撤单按真实证据更新。跨日/重连使旧物理证据失效，重新取当前真实事实，不重建逻辑仓。是否需要 PositionDetail 辅助分桶/成本/冻结，由各 exchange 的实际字段与测试决定；不得使标准 position report 依赖 detail。普通开仓/查询不依赖无关 close inventory；真正影响减仓安全的 scope unknown 时拒绝该指令。显式 reduce_only 必须等价 native offset 或发送前拒绝；不隐藏拆单、不放宽现有逻辑 position 安全边界。标准 close_position 的 market/TIF/position scope 支持是具体待验证能力，不暗改指令。
+
+## 5. Session / Lifecycle：第四纵向切片
+
+保留 NativeFrontSlot、TaskGroup、bounded handoff、单 native owner、真实 SDK release completion。区分 transport connected、account/bootstrap 可见、report availability、特定 command admission、physical evidence validity；不是五个新全局状态机。connect 重入验证同代真实 readiness，而非仅 channel 活着；账户初始事件与补发 instrument definitions 按 LiveNode 实际 drain 顺序，不能等待错误的 ACK。连接成功后可生成 scoped reports；Core 负责 startup reconciliation 后启动策略。无通用 post-reconciliation hook。正常 public factory 仍只读。
+
+断开时 generation 失效，未发送和已交接未知分别处理，取消请求并 drain 原生回调/任务，等待 release 证明；不能用 sleep 替代事件。重连刷新真实 AccountState，不因 DispatchBaseline 缺失而丢弃；按有效 scope/timestamp 发布。旧回报不以新会话身份处理；真实 late fill 仍须通过已证 identity/查询交给 Core。同日/跨日/进程重启使用同一契约测试，不实现独立日切结算、position rollover ledger。保留 transport SocketState 真实语义。MD 重复 connect 修复属于独立已证缺陷，不重写 Data。
+
+## 6. 切换与验收矩阵
+
+每切片先核对锁定 trait/caller 和实际 SDK raw rows，再修改可编译纵向能力；现有 fixture 中真正的协议/经济正确性断言保留，预匹配门禁断言改为标准差异处理的验证，不为全绿弱化安全约束。
+
+| 切片 | 退出条件（尚未执行） |
+|---|---|
+| 1 Reports | unrelated query failure 不阻塞独立报告；成功空/错误/未覆盖区分；Core order status difference 真正应用；可表达新 fill 与未知历史费用负例；直接 position/明确 flat/双向不可表达；mass 仅组合，无 baseline |
+| 2 Routing | Core 原生 submit/cancel、拒绝与未知、factory retention；tracked/external/recovered/suppressed；先 trade 后 order、重复/冲突/late/restart；真实 typed event 与标准 reports 消费及幂等；仅隔离 SDK fixture |
+| 3 Physical | 两个策略共享仓、精确 position 逻辑风险与物理 bucket、冻结不重复扣减、部分成交/撤单、跨通道 freshness、unknown vs zero、reduce-only 发送或拒绝；不阻塞无关 reports |
+| 4 Lifecycle | repeated connect、初始 account 可见、reconnect account、跨日/同日/重启、timeout/cancellation/drain、真实 release、旧代隔离、未决保留 |
+| 5 清理 | 删除失去消费者的 Coverage→Mass→filter、matched history、DispatchBaseline、startup gate；无永久 legacy fallback；双 SDK/no SDK 全量离线、Core/DataTester/ExecTester 对应能力、性能、历史数据回归；真实柜台需另授权 |
+
+所有测试输出记录实际 revision、命令、退出码、覆盖范围与 PASS/FAIL/DEFERRED/UNSUPPORTED。历史 Data/Trader evidence 保留但不能视为当前 HEAD 的 PASS。用户本机统一 cargo test，远程静态设计不冒充编译通过。采用现有 test.sh --full 入口；不另建长期 runtime/OMS/测试体系。
+
+## 7. 当前未决与冻结条件
+
+本设计不预设新文件数量，不扩大公开接口或 SDK 支持范围。以下问题不妨碍先交付独立只读 reports，但限制对应能力：真实手续费来源及历史未知费用、双向 gross 的 Core 表达、实际 query window/缺行 coverage、position-only synthetic correction 对经济语义的影响、未决命令恢复与 bounded correlation 退役证明、实际交易所冻结分桶/commitment freshness、reported equity 已知口径差异。需要证据时只升级该能力，不推导额外 CTP 业务系统。明确不可表达时使用标准限制，不擅自改变费用、风险、身份、资金或生产交易权限。
+
+本轮仅形成设计候选，未运行 Cargo、SDK、Redis 或柜台测试；未修改生产代码。下一步为切片 1 的具体字段/调用链与验收用例收敛，然后再替换实现。
