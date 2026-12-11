@@ -28,6 +28,9 @@ use super::{intent::SubmitIntent, inventory::{PhysicalInventory, closing_side}, 
 const MAX_ORDERS: usize = 4096;
 const MAX_HELD_TRADES: usize = 256;
 const MAX_TRADES_PER_ORDER: usize = 4096;
+// Temporary isolated-profile bound, not an eviction policy. Unresolved
+// attempts and verified rejection witnesses are never evicted by time.
+const MAX_COMMAND_ATTEMPTS: usize = MAX_ORDERS * 2;
 
 #[derive(Clone)]
 pub(super) struct DispatchProfile {
@@ -312,7 +315,7 @@ impl DispatchBaseline {
                 local: row.local.clone(), insert: None, cancel: None,
                 venue: Some((venue, Arc::new(observation.clone()))),
                 trades: HashMap::new(), filled: i64::from(row.traded), canceled,
-                cancel_emitted: canceled.is_some(), rejected: false, cancel_rejected: false,
+                cancel_emitted: canceled.is_some(), rejected: false, rejected_cancels: HashMap::new(),
             }).is_none(), "CTP recovery duplicate Core order association");
         }
         let mut totals = HashMap::<ClientOrderId, i64>::new();
@@ -383,7 +386,9 @@ struct Tracked {
     canceled: Option<(i32, UnixNanos)>,
     cancel_emitted: bool,
     rejected: bool,
-    cancel_rejected: bool,
+    // Retain verified protocol evidence by request, not a sticky order flag.
+    // A rejection of one action does not reject later cancellation actions.
+    rejected_cancels: HashMap<i32, (CommandAttempt, i32)>,
 }
 
 impl Dispatch {
@@ -475,7 +480,8 @@ impl Dispatch {
         // never emit a Denied event against the already-dispatched order.
         ensure!(!self.orders.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
-            || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS {
+            || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
+            || self.by_request.len() >= MAX_COMMAND_ATTEMPTS {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
@@ -527,7 +533,7 @@ impl Dispatch {
                 context, offset, native_quantity, instrument, local: insert.local().clone(),
                 insert: Some(insert), cancel: None, venue: None,
                 trades: HashMap::new(), filled: 0, canceled: None, cancel_emitted: false, rejected: false,
-                cancel_rejected: false,
+                rejected_cancels: HashMap::new(),
             });
             Ok(())
         });
@@ -549,6 +555,8 @@ impl Dispatch {
     pub(super) fn cancel(&mut self, session: &mut TraderSession, cmd: CancelOrder) -> Result<()> {
         let result = (|| -> Result<i32> {
             ensure!(self.ready(), "CTP execution not ready");
+            ensure!(self.by_request.len() < MAX_COMMAND_ATTEMPTS,
+                "CTP native command correlation capacity exhausted");
             let order = self.orders.get_mut(&cmd.client_order_id).context("Missing native order association")?;
             ensure!(order.context.identity.strategy_id == cmd.strategy_id
                 && order.context.identity.instrument_id == cmd.instrument_id
@@ -652,21 +660,34 @@ impl Dispatch {
                         }
                         return Ok(());
                     }
+                    // Late replies to an already rejected action must not
+                    // affect a newer action on the same logical order.
+                    if let Some((attempt, code)) = order.rejected_cancels.get(&request) {
+                        let evidence = attempt.verify(&reply)?;
+                        ensure!(matches!(evidence, ReplyEvidence::Incomplete)
+                            || evidence == ReplyEvidence::ReportedError(*code),
+                            "CTP contradictory reply to a rejected cancel attempt");
+                        return Ok(());
+                    }
                     if let Some((command_id, attempt)) = &order.cancel
                         && attempt.id() == request
                     {
-                        if let ReplyEvidence::ReportedError(code) = attempt.verify(&reply)?
-                            && order.canceled.is_none()
-                            && order.published_qty() < i64::from(order.native_quantity)
-                            && !order.cancel_rejected
-                        {
-                            let i = order.context.identity;
-                            let mut event = OrderCancelRejected::new(self.emitter.trader_id(), i.strategy_id,
-                                i.instrument_id, i.client_order_id, format!("CTP action error {code}").as_str().into(),
-                                UUID4::new(), at, now(), false, order.venue.as_ref().map(|(id, _)| *id), Some(self.emitter.account_id()));
-                            event.causation_id = Some(*command_id);
-                            self.emitter.try_send_order_event(OrderEventAny::CancelRejected(event))?;
-                            order.cancel_rejected = true;
+                        if let ReplyEvidence::ReportedError(code) = attempt.verify(&reply)? {
+                            if order.canceled.is_none()
+                                && order.published_qty() < i64::from(order.native_quantity)
+                            {
+                                let i = order.context.identity;
+                                let mut event = OrderCancelRejected::new(self.emitter.trader_id(), i.strategy_id,
+                                    i.instrument_id, i.client_order_id, format!("CTP action error {code}").as_str().into(),
+                                    UUID4::new(), at, now(), false, order.venue.as_ref().map(|(id, _)| *id), Some(self.emitter.account_id()));
+                                event.causation_id = Some(*command_id);
+                                self.emitter.try_send_order_event(OrderEventAny::CancelRejected(event))?;
+                            }
+                            // Retire the active attempt only after its
+                            // definitive rejection has been delivered (or
+                            // the actual order is already terminal).
+                            let (_, attempt) = order.cancel.take().expect("matched cancel attempt");
+                            order.rejected_cancels.insert(request, (attempt, code));
                         }
                         return Ok(());
                     }

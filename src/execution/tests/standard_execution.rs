@@ -46,6 +46,7 @@ impl ExecutionClientFactory for FixtureFactory {
     }
     fn name(&self) -> &str { "CTP" }
     fn config_type(&self) -> &str { "CtpExecutionClientConfig" }
+    fn requires_order_retention_on_command_timeout(&self) -> bool { true }
 }
 
 #[derive(Debug)]

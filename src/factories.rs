@@ -83,4 +83,18 @@ impl ExecutionClientFactory for CtpExecutionClientFactory {
     fn config_type(&self) -> &str {
         "CtpExecutionClientConfig"
     }
+
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_factory_requires_unresolved_order_retention() {
+        assert!(CtpExecutionClientFactory.requires_order_retention_on_command_timeout());
+    }
 }
