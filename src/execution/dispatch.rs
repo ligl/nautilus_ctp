@@ -4,14 +4,14 @@
 
 use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::execution::{CancelOrder, SubmitOrder}};
+use nautilus_common::{cache::Cache, messages::execution::{CancelOrder, SubmitOrder, SubmitOrderList}};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
     events::{OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientId, ClientOrderId, TradeId, TraderId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, OrderListId, TradeId, TraderId, VenueOrderId},
     instruments::{Instrument, InstrumentAny}, orders::Order,
     position::Position,
     types::{Currency, Money, Quantity},
@@ -53,8 +53,15 @@ pub(super) fn prepare_submit(
     cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
     account: AccountId, exchanges: &[CtpExchange],
 ) -> Result<PreparedOrder> {
+    prepare_member(cache, command, trader, client, account, exchanges, None)
+}
+
+fn prepare_member(
+    cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
+    account: AccountId, exchanges: &[CtpExchange], list_id: Option<OrderListId>,
+) -> Result<PreparedOrder> {
     let instrument = reconciliation::contract(cache, command.instrument_id)?;
-    let intent = SubmitIntent::from_command(command, trader, client, exchanges, instrument)?;
+    let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
     let order = cache.order(&command.client_order_id).context("Missing Core order")?;
     let context = OrderContext::from(&*order);
     ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
@@ -62,6 +69,8 @@ pub(super) fn prepare_submit(
         && !order.strategy_id().is_external()
         && order.venue_order_id().is_none()
         && cache.venue_order_id(&command.client_order_id).is_none()
+        && !cache.is_order_dispatched(&command.client_order_id)
+        && order.order_list_id() == list_id
         && order.filled_qty().as_decimal() == Decimal::ZERO
         && order.position_id().is_none_or(|id| Some(id) == command.position_id)
         && cache.position_id(&command.client_order_id).copied() == command.position_id
@@ -103,6 +112,49 @@ pub(super) fn prepare_submit(
         },
         instrument: instrument.clone(),
     })
+}
+
+/// Prepare only independent close legs of one standard Core OrderList.
+pub(super) fn prepare_close_list(
+    cache: &Cache, command: &SubmitOrderList, trader: TraderId, client: ClientId,
+    account: AccountId, exchanges: &[CtpExchange],
+) -> Result<Vec<PreparedOrder>> {
+    command.order_list.validate()?;
+    let position_id = command.position_id.context("CTP close list requires a logical position")?;
+    ensure!(command.trader_id == trader && command.client_id.is_none_or(|id| id == client)
+        && command.exec_algorithm_id.is_none() && command.params.is_none()
+        && command.order_list.strategy_id == command.strategy_id
+        && command.order_list.instrument_id == command.instrument_id
+        && command.order_inits.len() == command.order_list.client_order_ids.len()
+        && command.order_inits.len() <= 2,
+        "Unsupported CTP close order list");
+    let position = cache.position(&position_id).context("Missing logical close position")?;
+    let mut total = Decimal::ZERO;
+    let mut prepared = Vec::with_capacity(command.order_inits.len());
+    for (id, init) in command.order_list.client_order_ids.iter().zip(&command.order_inits) {
+        ensure!(*id == init.client_order_id && init.instrument_id == command.instrument_id
+            && init.strategy_id == command.strategy_id && init.reduce_only,
+            "CTP close list member scope mismatch");
+        // Reuse the actual Core initialization and identity, not a new order.
+        let member = SubmitOrder::new(
+            command.trader_id, command.client_id, command.strategy_id, command.instrument_id,
+            *id, init.clone(), None, Some(position_id), None,
+            command.command_id, command.ts_init, command.correlation_id,
+        );
+        let leg = prepare_member(cache, &member, trader, client, account, exchanges,
+            Some(command.order_list.id))?;
+        ensure!(matches!(leg.native.offset, Offset::CloseToday | Offset::CloseYesterday)
+            && prepared.iter().all(|other: &PreparedOrder| other.native.offset != leg.native.offset),
+            "CTP close list requires distinct explicit close buckets");
+        total = total.checked_add(leg.context.quantity.as_decimal())
+            .context("CTP close list quantity overflow")?;
+        prepared.push(leg);
+    }
+    // All legs share one logical position. Check their aggregate before
+    // handing any member to the worker; per-leg checks alone are insufficient.
+    let available = logical_close_available(cache, &position, prepared[0].context.identity.client_order_id)?;
+    ensure!(total <= available, "CTP close list exceeds logical close availability");
+    Ok(prepared)
 }
 
 /// Logical position quantity is owned by Core. Deduct only other orders

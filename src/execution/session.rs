@@ -28,6 +28,7 @@ pub(super) struct CoverageRequest {
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     Submit { generation: u64, prepared: PreparedOrder },
+    SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
     Cancel { generation: u64, command: CancelOrder },
     QueryOrders {
         generation: u64,
@@ -121,6 +122,11 @@ impl TraderWorker {
                     match request {
                         WorkerRequest::Submit { prepared, .. } => {
                             dispatch::deny_submit(&self.emitter, &prepared.context, "CTP stopped before native send")?;
+                        }
+                        WorkerRequest::SubmitList { prepared, .. } => {
+                            for leg in prepared {
+                                dispatch::deny_submit(&self.emitter, &leg.context, "CTP stopped before native send")?;
+                            }
                         }
                         WorkerRequest::Cancel { command, .. } => {
                             dispatch::deny_cancel(&self.emitter, &command, "CTP stopped before native send")?;
@@ -248,6 +254,31 @@ impl TraderWorker {
                                 dispatch.submit(session, prepared)?;
                             } else {
                                 dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+                            }
+                            continue;
+                        },
+                        WorkerRequest::SubmitList { generation, prepared } => {
+                            // One bounded worker request; each original Core order
+                            // receives its own result. No atomic SDK list guarantee.
+                            let mut legs = prepared.into_iter();
+                            while let Some(leg) = legs.next() {
+                                let result = if let Some(dispatch) = &mut self.dispatch
+                                    && queryable && generation == epoch
+                                    && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_transport_valid()
+                                {
+                                    dispatch.submit(session, leg)
+                                } else {
+                                    dispatch::deny_submit(&self.emitter, &leg.context, "CTP execution unavailable before send")
+                                };
+                                if let Err(error) = result {
+                                    // Do not deny the current potentially handed-off
+                                    // leg or undo a previous accepted leg.
+                                    for unsent in legs {
+                                        dispatch::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")?;
+                                    }
+                                    return Err(error);
+                                }
                             }
                             continue;
                         },

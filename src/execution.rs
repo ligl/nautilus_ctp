@@ -471,8 +471,18 @@ impl ExecutionClient for CtpExecutionClient {
         Ok(())
     }
 
-    fn submit_order_list(&self, _: SubmitOrderList) -> Result<()> {
-        bail!("CTP execution is read-only")
+    fn submit_order_list(&self, command: SubmitOrderList) -> Result<()> {
+        ensure!(self.dispatch_profile.is_some(), "CTP execution is read-only");
+        let generation = self.generation.load(Ordering::Acquire);
+        ensure!(generation == 1 && self.is_connected(), "CTP execution session unavailable");
+        let prepared = {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            dispatch::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
+                self.account_id(), &self.config.exchanges)?
+        };
+        self.worker_requests.as_ref().context("CTP Trader is not connected")?
+            .try_send(WorkerRequest::SubmitList { generation, prepared })?;
+        Ok(())
     }
 
     fn modify_order(&self, _: ModifyOrder) -> Result<()> {

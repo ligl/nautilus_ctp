@@ -8,7 +8,7 @@ use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderEventAny, OrderInitialized},
     orders::Order,
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId, Venue},
     instruments::InstrumentAny,
     types::Price,
 };
@@ -55,7 +55,19 @@ impl SubmitIntent {
         exchanges: &[CtpExchange],
         instrument: &InstrumentAny,
     ) -> Result<Self> {
+        Self::from_list_member(command, trader, client, exchanges, instrument, None)
+    }
+
+    pub(super) fn from_list_member(
+        command: &SubmitOrder,
+        trader: TraderId,
+        client: ClientId,
+        exchanges: &[CtpExchange],
+        instrument: &InstrumentAny,
+        list_id: Option<OrderListId>,
+    ) -> Result<Self> {
         let init = &command.order_init;
+        ensure!(init.order_list_id == list_id, "CTP order list membership mismatch");
         ensure!(
             command.trader_id == trader && init.trader_id == trader
                 && command.strategy_id == init.strategy_id
@@ -165,7 +177,7 @@ impl SubmitIntent {
                 && init.trailing_offset.is_none() && init.trailing_offset_type.is_none()
                 && init.expire_time.is_none() && init.display_qty.is_none()
                 && init.emulation_trigger.is_none() && init.trigger_instrument_id.is_none()
-                && init.contingency_type.is_none() && init.order_list_id.is_none()
+                && init.contingency_type.is_none()
                 && init.linked_order_ids.is_none() && init.parent_order_id.is_none()
                 && init.exec_algorithm_id.is_none() && init.exec_algorithm_params.is_none()
                 && init.exec_spawn_id.is_none(),
