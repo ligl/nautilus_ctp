@@ -189,6 +189,15 @@ pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract
             && instrument.activation_ns <= instrument.expiration_ns,
         "Invalid CTP futures metadata for {id}"
     );
+    for quantity in [instrument.min_quantity, instrument.max_quantity].into_iter().flatten() {
+        ensure!(quantity.as_decimal() > Decimal::ZERO && quantity.as_decimal().fract().is_zero(),
+            "Invalid CTP instrument quantity bounds for {id}");
+    }
+    ensure!(!matches!((instrument.min_quantity, instrument.max_quantity),
+        (Some(min), Some(max)) if min > max), "Inconsistent CTP instrument quantity bounds for {id}");
+    // A host may supply other metadata or stricter bounds. Validate only
+    // the shape of CTP's own evidence; absent observations stay absent.
+    CtpOrderQuantityLimits::from_contract(instrument)?;
     Ok(())
 }
 
