@@ -52,3 +52,9 @@ python3 tests/regression/run-native-command-fixture.py --family ctp --settlement
 上述新增 Rust 和 SDK fixture 尚未运行；定点算术离线对照已完成。当前无原始本机采集，不重新发起真实交易。
 
 Native fixture 默认从 Cargo.toml 的 ctp2rs pin 自动定位对应 SDK 头文件；可通过非空 `--headers` 或对应 `HEADERS_CTP` / `HEADERS_OPENCTP` 显式覆盖。路径为空时自动定位，缺失/不唯一时在编译前报告原因。
+
+## 2026-12-12：本机标准 Core 消费验收
+
+Owner 本机执行 `python3 tests/regression/run-native-command-fixture.py --family ctp --settlement-cents`，HEAD `30748e16f1be5b5df3f1932b3a039f8aad5f46cd`，自动定位锁定的 6.7.13 headers，隔离 SDK fixture、Nautilus 0.70.0、standard precision。1 passed / 0 failed / 433 filtered out，4.43s。实际开平价格均 3100，开仓费用 3.11、平今费用 3.14；PositionOpened realized -3.11，PositionClosed realized -6.25；成交时账户仍为最近已报告的 1000000.00 CNY，最终 authoritative AccountState total/free 999993.75、locked 0。Order 两笔费用及 Portfolio snapshot 断言通过。原生 Trader 正常释放。开仓 immediate return -1 为 [fixture 刻意注入](https://github.com/ligl/nautilus_ctp/blob/30748e16f1be5b5df3f1932b3a039f8aad5f46cd/tests/regression/ctp-session-fixture.cpp#L1030-L1034)，重复原生 trade/order 回调未重复发布经济事件；不是本次验收异常。
+
+结论：在已验证的 Reported Margin Account 标准路径，成交手续费用于 Order/Position/Portfolio 费用与盈亏，不再次扣减已报告余额。不需要新增并行费用资金账本或修改 Core。此结果只覆盖合成费用 oracle，不证明原厂柜台手续费公式；公开算例 Rust 两项测试输出本次未收到，不记为已执行。真实 6.7.13 的费率与结算匹配、部分成交舍入粒度仍未验收。旧原始采集可能因 cargo clean 丢失，不再假设存在；下一轮先恢复本机 SDK/验证配置，再在柜台服务时段用只读采集确认现有样本，若不足再明确最小模拟订单实验。保留生产门禁。
