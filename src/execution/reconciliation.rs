@@ -35,10 +35,7 @@ use crate::{
     },
 };
 
-/// Read-only startup recovery for already attributable, economically
-/// covered fills and single-direction gross positions. No synthetic orders,
-/// position IDs or historical fee estimates. The offline dispatch worker
-/// independently retains its empty-start gate.
+/// Test helper for the shared startup report projection.
 #[cfg(test)]
 pub(super) fn build_mass_status(
     coverage: ExecutionCoverage,
@@ -1347,12 +1344,27 @@ mod tests {
         native_orders.push(canceled);
         let changed = {
             let cache = cache.borrow();
-            compose_read_only_mass(
+            let mut isolated = ExecutionCoverage::for_test("20261201".into(),
+                vec![], vec![], vec![], TraderHealth::for_test());
+            isolated.orders = native_orders.clone();
+            isolated.trades = native_trades.clone();
+            isolated.positions = native_positions.clone();
+            let isolated_mass = project_mass_status(&isolated, &cache, client, account, ctp_venue()).unwrap();
+            let public_mass = compose_read_only_mass(
                 batch(ReportRows::Orders(native_orders)),
                 batch(ReportRows::Trades(native_trades)),
                 batch(ReportRows::Positions(native_positions)),
                 &cache, client, account, ctp_venue(), observed,
-            ).unwrap()
+            ).unwrap();
+            // Different collection timestamps are expected; the native
+            // economic facts and forward status must agree.
+            let public = &public_mass.order_reports()[&cancel_venue];
+            let candidate = &isolated_mass.order_reports()[&cancel_venue];
+            assert_eq!(candidate.client_order_id, public.client_order_id);
+            assert_eq!(candidate.order_status, public.order_status);
+            assert_eq!(candidate.filled_qty, public.filled_qty);
+            assert_eq!(candidate.ts_last, public.ts_last);
+            public_mass
         };
         assert_eq!(changed.order_reports()[&cancel_venue].client_order_id, Some(cancel_id));
         assert_eq!(changed.order_reports()[&cancel_venue].order_status, OrderStatus::Canceled);
