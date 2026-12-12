@@ -91,7 +91,7 @@ fn run_with_storage(path: Option<&std::path::Path>, read: bool) -> Result<()> {
     let calendar = Arc::new(TradingCalendar::load(&root.join("test_data/trading-calendar"))?);
     let instrument = parse_future(CtpInstrument {
         instrument_id: "rb2701", exchange_id: "SHFE", product_id: "rb",
-        product_class: "1", open_date: "20260116", expire_date: "20270115",
+        product_class: "1", delivery_year: 2027, delivery_month: 1, open_date: "20260116", expire_date: "20270115",
         volume_multiple: 10, price_tick: Decimal::ONE,
     }, 0.into(), 0.into())?;
     let id = instrument.id;
