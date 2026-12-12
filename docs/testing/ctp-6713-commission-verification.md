@@ -68,3 +68,7 @@ Owner 执行 `cargo test --locked --no-default-features --features ctp --lib set
 先恢复可信 SimNow 6.7.13 SDK 与本机 profile（test_data/local/sdk），仅使用现有只读采集器，确认 SDK 哈希/实际版本、账户、真实交易日、指定 SHFE 合约与六档费率、合约乘数、既有当日成交；有现成成交则优先使用，不为采集目的重复交易。原始记录保存在 test_data/local/evidence/captures。若没有足够既有成交，另行明确模拟环境下最小订单方案，采集成交前后费率及当日成交查询，随后在结算可查询时读取指定交易日的私有正文。禁止自动结算确认、未经授权的报撤单与真实账户实验。
 
 验收区分：同账户/同柜台/同合约绑定、原生交易日及成交身份、费率档位与前后观察一致、逐成交金额及每日明细合计、舍入粒度是否具有判别力。前后费率一致仍不能证明中途未变化；同日费率也不代表有效时间已证明。若可用样本不足以区分逐委托、逐成交与逐手舍入，明确记为未判别，不额外扩大实验。结算正文只留本机，上传仅脱敏统计。周末不假设 SimNow 可登录，不把服务不可用判为 adapter 失败。生产启用与历史未知费用恢复另行裁定。
+
+### 候选算法本机回归补验
+
+Owner 随后执行 `cargo test --locked --no-default-features --features ctp --lib settlement_candidate`；两项 `settlement_candidate_rounds_per_fill_and_rejects_unverified_scope` 与 `settlement_candidate_external_observations` 均通过，2 passed / 0 failed / 432 filtered out，0.01s。至此公开算例和标准 Core 消费的本轮离线验证闭合。保留原厂 6.7.13 费率有效时间、结算正文关联、真实成交与委托舍入粒度的实证门禁，不将离线 fixture 当作柜台事实，不接入生产费用策略。
