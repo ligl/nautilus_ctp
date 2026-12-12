@@ -452,3 +452,13 @@ Runtime baseline 4a2639e unchanged. Historical 6.7.13 SimNow records 001/031/043
 
 69/69 inventory hashes rechecked, 15/15 excerpts (1002 Trader events); SHA-256 and complete evidence disposition in [native review](ctp-6713-native-evidence-review.md#owner-local-targeted-excerpts--2026-12-12). 048 hash-matched active and independent query captures establish the earlier same-side-zero guard rejects valid physical observations. 3d8db43 narrows that guard with exact scoped working-opening evidence; no changes to standard reports, original close commitment equality, generation, production permissions, account/fees or Core. Reduced synthetic fixture reconstructs 048, with negative cases; uncompiled/unrun. Remaining V1/V2/V4–V7 uncertainties explicitly retained; no further historic inventory needed, no online experiments. Next local regression once; prior verified runtime baseline 4a2639e. Capture diagnostic tool remains a separate uncompiled change.
 
+
+## 重复连接、撤单时间及成交范围修复（2026-12-12）
+
+运行基线 `678ef193aac25be52d82e5a596853ab92518912f`，Nautilus 和 ctp2rs 锁未变。实施契约 §13.25。既有回归用例增加恢复期间重复 connect、当前代次撤单证据的单笔与批量投影、身份冲突、跨代拒绝及仅指定 VenueOrderId 时混入未加载合约的断言。SHFE 同向开仓冻结用例在两个 SDK 均通过。
+
+`CARGO_NET_OFFLINE=true bash test.sh --full` 本机证据目录 `target/validation/project.hR9iaK`。顶层前 11 项 EXIT_0。无 SDK 库测试 9 通过。CTP 6.7.13、OpenCTP 6.7.11 各 422 通过、9 忽略。执行与账户实际命令 17/17 EXIT_0（含双 SDK 本地原生命令及独立进程 Redis），18 项历史场景 DEFERRED。MD 恢复 11/11 EXIT_0，双 SDK Provider 构建、生命周期、发现均 EXIT_0。
+
+data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、全投影及多合约负载回放）。data-projection-benchmark 编译阶段 EXIT_101，rustc 写入 nautilus-common 和 nautilus-live 的 release 对象文件时目标路径不存在，未产生性能结果。按用户要求终止后续 release 构建，顶层进程退出 143。未完成日历性能、soak、独立 A/B 性能与整批校验，未达到全量验收。未连接真实或模拟柜台，未改变生产权限。
+
+独立 debug 补测（debug-followup）使用现有回放程序执行 storage-write 和 storage-read，均 EXIT_0。首次行情交付补测误用上轮 OpenCTP 程序配 CTP 测试库，版本检查拒绝，退出 1。用匹配的 CTP debug 程序重跑 md-live-recovery-fixture，退出 0。关闭阶段仍有 Unsubscribe CTP unreleased 日志，仅记录该脚本判据成功，未确认退订全部成功。补测不替代整批验收。
