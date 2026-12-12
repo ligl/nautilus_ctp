@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Offline SHFE commission evidence discovery and bounded settlement comparison.
+No SDK, network, credentials, order submission, or raw native IDs in output.
+The comparison is a diagnostic, not a production fee/identity authorization.
+"""
+import argparse
+from collections import Counter, defaultdict
+from decimal import Decimal, ROUND_HALF_UP, ROUND_HALF_EVEN, ROUND_DOWN, localcontext
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+CENT = Decimal("0.01")
+RATE_FIELDS = tuple(p + s for p in ("Open", "Close", "CloseToday")
+                    for s in ("RatioByMoney", "RatioByVolume"))
+OFFSETS = {"0": "Open", "3": "CloseToday", "4": "Close"}
+DIRECTIONS = {"买": "0", "卖": "1", "Buy": "0", "Sell": "1"}
+SETTLEMENT_OFFSETS = {"开": "0", "平今": "3", "平昨": "4",
+                      "Open": "0", "CloseToday": "3", "CloseYesterday": "4"}
+DAY = re.compile(r"[0-9]{8}")
+SYMBOL = re.compile(r"[a-zA-Z]+[0-9]+")
+HEX = re.compile(r"[0-9a-f]{64}")
+
+
+class EvidenceError(Exception):
+    pass
+
+
+def require(ok, label):
+    if not ok:
+        raise EvidenceError(label)
+
+
+def decimal(value):
+    require(isinstance(value, (str, int, Decimal)) and not isinstance(value, bool),
+            "INVALID_DECIMAL_TYPE")
+    v = Decimal(value)
+    require(v.is_finite() and 0 <= v < Decimal("1e20"), "INVALID_DECIMAL_VALUE")
+    return v
+
+
+def round_cent(value, mode=ROUND_HALF_UP):
+    return value.quantize(CENT, rounding=mode)
+
+
+def load_run(run):
+    raw = (run / "events.jsonl").read_bytes()
+    summary = json.loads((run / "summary.json").read_bytes())
+    events = [json.loads(line, parse_float=Decimal) for line in raw.splitlines()]
+    require(summary.get("sdk_version") == "6.7.13" and
+            summary.get("environment") in ("simnow", "simnow-first"), "OTHER_SDK_OR_ENV")
+    require(summary.get("status") == "PASS" and len(events) == summary.get("event_count")
+            and bool(events), "INCOMPLETE_RUN")
+    require(all(isinstance(e, dict) for e in events), "INVALID_EVENT")
+    days = {e["data"].get("TradingDay") for e in events if e.get("kind") == "login"
+            and e.get("domain") == "Trader" and isinstance(e.get("data"), dict)}
+    require(len(days) == 1 and all(isinstance(d, str) and DAY.fullmatch(d) for d in days),
+            "AMBIGUOUS_TRADER_LOGIN_DAY")
+    return events, days.pop(), hashlib.sha256(raw).hexdigest()
+
+
+def rows(events, kind):
+    return [e["data"] for e in events if e.get("kind") == kind
+            and isinstance(e.get("data"), dict)]
+
+
+def complete_query(events, kind):
+    group = [e for e in events if e.get("kind") == kind]
+    require(bool(group), "MISSING_" + kind.upper())
+    require(len({(e.get("domain"), e.get("connection"), e.get("request_id"))
+                 for e in group}) == 1 and group[0].get("request_id") is not None
+            and all(e.get("error_id") in (None, 0) for e in group)
+            and group[-1].get("is_last") is True
+            and sum(e.get("is_last") is True for e in group) == 1,
+            "INCOMPLETE_OR_AMBIGUOUS_" + kind.upper())
+    return [e["data"] for e in group if isinstance(e.get("data"), dict)]
+
+
+def inventory(root):
+    report = []
+    for p in sorted(root.glob("simnow*/run-*/events.jsonl")):
+        try:
+            events, day, digest = load_run(p.parent)
+            rates = rows(events, "commission_rate")
+            trades = rows(events, "trade")
+            updates = rows(events, "trade_update")
+            statements = rows(events, "settlement_statement")
+            if not any((rates, trades, updates, statements)):
+                continue
+            instruments = rows(events, "instrument")
+            def symbols(records):
+                return sorted({r["InstrumentID"] for r in records
+                               if isinstance(r.get("InstrumentID"), str)
+                               and SYMBOL.fullmatch(r["InstrumentID"])})
+            report.append({"run": p.parent.relative_to(root).as_posix(),
+                           "login_day": day, "events_sha256": digest,
+                           "rate_symbols": symbols(rates),
+                           "trade_symbols": symbols(trades),
+                           "trade_query_rows": len(trades),
+                           "private_trade_rows": len(updates),
+                           "multiplier_symbols": symbols([r for r in instruments
+                                                          if r.get("VolumeMultiple")]),
+                           "settlement_query_days": sorted({r["TradingDay"]
+                               for r in rows(events, "settlement_query")
+                               if isinstance(r.get("TradingDay"), str)
+                               and DAY.fullmatch(r["TradingDay"])}),
+                           "settlement_fragments": len(statements),
+                           "settlement_bytes": sum(int(r.get("content_bytes", 0))
+                                                   for r in statements)})
+        except (EvidenceError, OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            # Do not echo exception text: capture fields may contain private data.
+            continue
+    return {"scope": "candidate inventory only; account linkage and rate effective time unproven",
+            "root_present": root.is_dir(), "candidate_runs": len(report), "runs": report}
+
+
+def settlement_text(events, body, day):
+    requests = rows(events, "settlement_query")
+    require(len(requests) == 1 and requests[0].get("TradingDay") == day
+            and requests[0].get("CurrencyID") in ("", "CNY"), "SETTLEMENT_REQUEST_SCOPE")
+    fragments = complete_query(events, "settlement_statement")
+    require(bool(fragments), "EMPTY_SETTLEMENT")
+    pos = 0
+    for r in fragments:
+        n = r.get("content_bytes")
+        digest = r.get("content_sha256")
+        require(isinstance(n, int) and n >= 0 and isinstance(digest, str)
+                and HEX.fullmatch(digest) and r.get("TradingDay") in ("", day)
+                and r.get("CurrencyID") in ("", "CNY"), "SETTLEMENT_FRAGMENT_SCOPE")
+        require(pos + n <= len(body) and
+                hashlib.sha256(body[pos:pos+n]).hexdigest() == digest,
+                "SETTLEMENT_FRAGMENT_HASH_MISMATCH")
+        pos += n
+    require(pos == len(body) and pos > 0, "SETTLEMENT_BODY_LENGTH")
+    return body.decode("gb18030", errors="strict")
+
+
+def statement_rows(text, symbol, id_column):
+    """Only the observed bilingual pipe-table family; unknown layouts fail closed."""
+    required = {"Date", "Exchange", "Instrument", "B/S", "S/H", "Price",
+                "Lots", "O/C", "Fee", id_column}
+    header, result, active, ended = None, [], False, False
+    for line in text.splitlines():
+        line = line.strip()
+        if not active:
+            if "Transaction Record" in line:
+                active = True
+            continue
+        if "Position Closed" in line or re.match(r"^---[A-Za-z]", line):
+            ended = True
+            break
+        if not line.startswith("|"):
+            continue
+        require(line.endswith("|"), "MALFORMED_STATEMENT_ROW")
+        cells = [x.strip() for x in line[1:-1].split("|")]
+        if header is None:
+            if cells and cells[0] == "Date":
+                require(len(set(cells)) == len(cells) and required <= set(cells),
+                        "UNSUPPORTED_STATEMENT_HEADER")
+                header = cells
+            continue
+        if not DAY.fullmatch(cells[0]):
+            # Only a known total/separator row may be ignored.
+            require(cells[0] in ("", "Total", "合计", "总计"), "UNRECOGNIZED_STATEMENT_ROW")
+            continue
+        require(len(cells) == len(header), "MALFORMED_STATEMENT_ROW")
+        r = dict(zip(header, cells))
+        if r["Instrument"] != symbol:
+            continue
+        require(r["Exchange"] in ("上期所", "SHFE") and r["S/H"] in ("投机", "Speculation")
+                and r["B/S"] in DIRECTIONS and r["O/C"] in SETTLEMENT_OFFSETS
+                and bool(r[id_column]), "UNSUPPORTED_STATEMENT_SCOPE")
+        result.append((r[id_column], r["Date"], DIRECTIONS[r["B/S"]],
+                       SETTLEMENT_OFFSETS[r["O/C"]], decimal(r["Price"]),
+                       decimal(r["Lots"]), decimal(r["Fee"])))
+    require(active and header is not None and ended and result, "INCOMPLETE_STATEMENT_SECTION")
+    return result
+
+
+def compare(trades, statement, rates, multiplier):
+    lookup = {}
+    for t in trades:
+        identity = t["TradeID"].strip()
+        require(identity and identity not in lookup and t["OrderSysID"].strip()
+                and t["HedgeFlag"] == "1" and t["OffsetFlag"] in OFFSETS
+                and t["Direction"] in ("0", "1"), "UNSUPPORTED_OR_DUPLICATE_TRADE")
+        p, q = decimal(t["Price"]), decimal(t["Volume"])
+        require(p > 0 and q > 0 and q == q.to_integral_value(), "INVALID_TRADE_TERMS")
+        lookup[identity] = (t, p, q)
+    require(len(statement) == len(lookup), "TRADE_STATEMENT_COUNT_MISMATCH")
+    actual_total, raw_total = Decimal(0), Decimal(0)
+    fixed_total = Decimal(0)
+    matches = Counter()
+    group = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    multi = 0
+    for identity, date, direction, offset, p, q, fee in statement:
+        require(identity in lookup, "UNMATCHED_OR_DUPLICATE_STATEMENT_TRADE")
+        t, price, qty = lookup.pop(identity)
+        require((date, direction, offset, p, q) ==
+                (t["TradeDate"], t["Direction"], t["OffsetFlag"], price, qty),
+                "TRADE_STATEMENT_TERMS_MISMATCH")
+        prefix = OFFSETS[offset]
+        rm = rates[prefix + "RatioByMoney"]
+        rv = rates[prefix + "RatioByVolume"]
+        m, v = p * multiplier * q * rm, q * rv
+        actual_total += fee
+        raw_total += m
+        fixed_total += v
+        group[t["OrderSysID"].strip()][0] += m
+        group[t["OrderSysID"].strip()][1] += v
+        multi += q > 1
+        for name, calc in {
+            "per_fill_half_up": round_cent(m) + v,
+            "per_fill_half_even": round_cent(m, ROUND_HALF_EVEN) + v,
+            "per_fill_truncate": round_cent(m, ROUND_DOWN) + v,
+            "per_lot_half_up": round_cent(m / q) * q + v,
+            "round_combined": round_cent(m + v),
+        }.items():
+            matches[name] += calc == fee
+    require(not lookup, "UNMATCHED_TRADES")
+    return {"matched_identities": len(statement), "multi_lot_fills": multi,
+            "orders": len(group), "multi_fill_orders": len(statement) - len(group),
+            "algorithm_matches": dict(matches), "settlement_total": str(actual_total),
+            "per_order_round_total": str(sum(round_cent(m) + v for m, v in group.values())),
+            "aggregate_round_total": str(round_cent(raw_total) + fixed_total),
+            "rate_effective_time": "UNPROVEN", "production_acceptance": False}
+
+
+def verify(args):
+    require(args.same_account, "EXPLICIT_SAME_ACCOUNT_ATTESTATION_REQUIRED")
+    require(DAY.fullmatch(args.day) and SYMBOL.fullmatch(args.instrument), "INVALID_SCOPE")
+    te, td, th = load_run(args.trade_run)
+    revents, rd, rh = load_run(args.rate_run)
+    se, sd, sh = load_run(args.settlement_run)
+    require(td == args.day, "TRADE_LOGIN_DAY_MISMATCH")
+    trades = [r for r in complete_query(te, "trade") if
+              r.get("InstrumentID") == args.instrument and r.get("ExchangeID") == "SHFE"]
+    require(trades and all(t.get("TradingDay") == args.day for t in trades), "TRADE_DAY_SCOPE")
+    definitions = [r for r in complete_query(revents, "instrument")
+                   if r.get("InstrumentID") == args.instrument and r.get("ExchangeID") == "SHFE"]
+    require(len(definitions) == 1, "INSTRUMENT_MULTIPLIER_SCOPE")
+    multiplier = decimal(definitions[0]["VolumeMultiple"])
+    require(multiplier > 0 and multiplier == multiplier.to_integral_value(), "INVALID_MULTIPLIER")
+    rate_rows = complete_query(revents, "commission_rate")
+    require(len(rate_rows) == 1, "RATE_ROW_COUNT")
+    r = rate_rows[0]
+    filters = rows(revents, "commission_rate_filter")
+    exchange_bound = r.get("ExchangeID") == "SHFE" or (
+        r.get("ExchangeID") == "" and any(f.get("InstrumentID") == args.instrument
+                                        and f.get("ExchangeID") == "SHFE" for f in filters))
+    require(r.get("InstrumentID") == args.instrument and exchange_bound
+            and r.get("InvestorRange") == "3" and r.get("BizType") == "1"
+            and r.get("InvestUnitID") == "", "RATE_SCOPE_UNVERIFIED")
+    rates = {k: decimal(r[k]) for k in RATE_FIELDS}
+    body = args.body.read_bytes()
+    statement = statement_rows(settlement_text(se, body, args.day), args.instrument,
+                               args.trade_id_column)
+    with localcontext() as ctx:
+        ctx.prec = 100
+        result = compare(trades, statement, rates, multiplier)
+    return {**result, "instrument": args.instrument, "trading_day": args.day,
+            "rate_observation_day": rd, "same_day_rate": rd == args.day,
+            "account_linkage": "OPERATOR_ATTESTED_NOT_RAW_PROVEN",
+            "settlement_login_day": sd, "events_sha256": [th, rh, sh],
+            "statement_sha256": hashlib.sha256(body).hexdigest(),
+            "status": "CANDIDATE_MATCH" if result["algorithm_matches"]["per_fill_half_up"]
+            == result["matched_identities"] else "CANDIDATE_MISMATCH"}
+
+
+def self_test():
+    s = ("Transaction Record\n|Date|Exchange|Instrument|B/S|S/H|Price|Lots|O/C|Fee|TradeID|\n"
+         "|20261201|上期所|rb2701|买|投机|3105|1|开|3.11|T1|\n"
+         "|20261201|上期所|rb2701|买|投机|3104|1|开|3.10|T2|\n---SHFE\n")
+    trades = [{"TradeID": i, "OrderSysID": "O1", "HedgeFlag": "1", "OffsetFlag": "0",
+               "Direction": "0", "Price": p, "Volume": 1, "TradeDate": "20261201"}
+              for i, p in (("T1", "3105"), ("T2", "3104"))]
+    rate = {k: Decimal("0.0001") if k.endswith("Money") else Decimal(0) for k in RATE_FIELDS}
+    result = compare(trades, statement_rows(s, "rb2701", "TradeID"), rate, Decimal(10))
+    assert result["algorithm_matches"]["per_fill_half_up"] == 2
+    assert result["algorithm_matches"]["per_fill_half_even"] == 1
+    assert result["multi_fill_orders"] == 1
+    for bad in (s.replace("3.11|T1", "3.11|T2"), s.replace("3105|1", "3106|1")):
+        try:
+            compare(trades, statement_rows(bad, "rb2701", "TradeID"), rate, Decimal(10))
+        except EvidenceError:
+            pass
+        else:
+            raise AssertionError("invalid identity or terms accepted")
+    raw = s.encode("gb18030")
+    events = [{"kind": "settlement_query", "data": {"TradingDay": "20261201", "CurrencyID": "CNY"}},
+              {"kind": "settlement_statement", "request_id": 17, "is_last": True,
+               "data": {"TradingDay": "", "CurrencyID": "CNY", "content_bytes": len(raw),
+                        "content_sha256": hashlib.sha256(raw).hexdigest()}}]
+    assert settlement_text(events, raw, "20261201") == s
+    try:
+        settlement_text(events, raw + b"x", "20261201")
+    except EvidenceError:
+        pass
+    else:
+        raise AssertionError("invalid statement body accepted")
+    return {"self_test": "PASS"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path("target/test-environment-state"))
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--trade-run", type=Path)
+    parser.add_argument("--rate-run", type=Path)
+    parser.add_argument("--settlement-run", type=Path)
+    parser.add_argument("--body", type=Path)
+    parser.add_argument("--day")
+    parser.add_argument("--instrument")
+    parser.add_argument("--trade-id-column", default="TradeID")
+    parser.add_argument("--same-account", action="store_true",
+                        help="Operator confirms all selected runs belong to the same account/environment")
+    args = parser.parse_args()
+    try:
+        if args.self_test:
+            result = self_test()
+        elif any((args.trade_run, args.rate_run, args.settlement_run, args.body,
+                  args.day, args.instrument, args.same_account)):
+            require(all((args.trade_run, args.rate_run, args.settlement_run, args.body,
+                         args.day, args.instrument)), "INCOMPLETE_EXPLICIT_CASE")
+            result = verify(args)
+        else:
+            result = inventory(args.root)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return int(result.get("status") == "CANDIDATE_MISMATCH")
+    except EvidenceError as e:
+        print(json.dumps({"status": "BLOCKED", "reason": str(e)}))
+        return 2
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+        print(json.dumps({"status": "BLOCKED", "reason": "INVALID_OR_UNAVAILABLE_LOCAL_EVIDENCE"}))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
