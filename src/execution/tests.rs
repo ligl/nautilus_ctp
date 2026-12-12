@@ -380,6 +380,10 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     assert!(second > first && client.is_connected());
     assert!(!prior_health.is_transport_valid());
     assert!((task.finish)().is_err(), "stale Core continuation must fail");
+    // A later batch of an old mass must not be admitted to the new native
+    // generation, even when both sessions belong to the same trading day.
+    assert!(client.collect_mass_report_batch(first, ReportQuery::Trades).await.is_err());
+    assert!(client.collect_mass_report_batch(0, ReportQuery::Positions).await.is_err());
     assert!(!client.report_routes.is_active(second), "account bootstrap is not execution recovery");
 
     let mass = client.generate_mass_status(None).await?.context("Missing fresh startup mass")?;
