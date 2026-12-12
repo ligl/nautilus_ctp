@@ -12,9 +12,9 @@
 |---|---|
 | C1 系统边界、API/SPI 与事实流 | H 初审 |
 | C2 会话、身份、流控、恢复序号 | H 初审，行为待证 |
-| C3 合约与市场 | 待研读 |
-| C4 行情 | 待研读 |
-| C5 订单、成交与身份 | 初步字段发现，待专题 |
+| C3 合约与市场 | H 初审，市场约束待证 |
+| C4 行情 | H 初审，既有样本版本/口径待证 |
+| C5 订单、成交与身份 | H 初审，状态组合、身份、回显与时间待证 |
 | C6 持仓与平仓 | 待研读 |
 | C7 账户、费用、结算 | 待研读 |
 | C8 恢复与正确性 | 初步问题，待专题 |
@@ -59,7 +59,62 @@ H：SubscribePrivateTopic 必须 Init 前调用，省略则不接收私有流。
 
 H：不订阅私有流的查询 Session 无法在 Init 后通过正式接口升级为执行 Session。现有 provider.rs 138–153、trader.rs 1420–1442 批量查询后 Release，DataClient 优先读 Core Cache（data.rs 310–343）。I：保留独立短期查询与执行会话，复用协议实现而非运行时状态；不因减少一次冷启动登录引入共享机制。U：是否存在真实柜台会话数量限制、重复登录冲突或显著开销，待实际证据。未联系柜台。
 
-## C5 前置发现：订单回显字段与原生计数
+
+## C3. 合约、产品与市场约束（6.7.13）
+
+### C3.1 原生定义与标识
+
+H：Exchange(S 370–377)、Product(S 380–423)、Instrument(S 426–497) 分别表达交易所、产品和合约。InstrumentID 与 ExchangeInstID 分别是 CTP 合约代码和交易所合约代码（D 54、84 均 char[81]），ProductID 与 ExchangeProductID 亦分立。reserve 字段明示为保留的无效字段，不作为身份来源。QryInstrument(S 2684–2699) 有 ExchangeID、InstrumentID、ExchangeInstID、ProductID 选择器；MD SubscribeMarketData(M 129–139) 仅有合约数组及数量，SpecificInstrument(S 5468–5473) 仅有有效 InstrumentID。不能由 MD 订阅参数证明跨市场同名合约可区分，也不能由头文件证明所有普通合约名称在柜台全局唯一。
+
+H：ProductClass 有 Futures、Options、Combination、Spot、EFP、SpotOption、TAS、MI（D 652–666），当前范围普通 Futures，不自动开放其他品类。Instrument 有明确 DeliveryYear/Month、CreateDate、OpenDate、ExpireDate、Start/EndDelivDate。交割年月不是到期日、自然时钟或原生 symbol 后缀推断值。
+
+现状对照：common/enums.rs 117–166 由真实 ProductID/DeliveryYear/Month + MIC 构造统一 Venue=CTP 的 YYMM 合约；Provider checked_batch 对实际定义及请求 ID 检查；data.rs 603–604 拒绝同一 MD 订阅集合的重复原生 symbol。此方向正确。当前 native_future_symbol 对 CZCE 使用 YMM，其余 YYMM；provider.rs 162–192 将这一候选规则也作为实际 RawSymbol 验证条件。H 不保证该规则的所有品种/历史适用性，须以实际合约定义/交易所规则验证；不得把猜出的 native code 替代已加载 RawSymbol。YYMM 丢失世纪信息，现有近现代合约范围可用，不宣称任意世纪唯一。全市场发现应验证支持范围、冲突、真实字段，而非据名字补全信息。
+
+### C3.2 柜台可查询的市场约束
+
+H：Product 包含 VolumeMultiple、PriceTick、Max/MinMarketOrderVolume、Max/MinLimitOrderVolume、PositionType、PositionDateType、CloseDealType、TradeCurrencyID、MortgageFundUseRange、UnderlyingMultiple、OpenLimitControlLevel、OrderFreqControlLevel；Instrument 包含每合约价格/数量参数、PositionType/PositionDateType、多空保证金率、MaxMarginSideAlgorithm 等。D 720–722 定义 Net/Gross；630–632 定义 UseHistory/NoUseHistory；5513–5515 定义 Normal/SpecFirst 平仓处理（仅能说明是否投机平仓优先，不能推导今昨顺序）；6880–6904 附近定义开仓量和报单频率的控制粒度（不控制、产品级、合约级）。这些是字段语义，不是具体账户实际额度、保证金、手续费、交易权限或自动平仓算法。Product/Instrument 同名字段若冲突，不从头文件假定优先级。
+
+现状对照：common/parse.rs 30–120 仅采集普通期货所需基本元数据，币种固定 CNY、lot_size=1、价格精度由原生 PriceTick 推导，未映射原生最小/最大报单量。Provider 有相应 CNY 和 RawSymbol 验证。I：保留当前明确支持范围；下一轮联合审查 Nautilus FuturesContract 及命令准入是否需要真实数量上下限、币种、PositionDateType 等，不一股脑复制 Product/Instrument 到 Core。lot_size=1（数量步长）与 MinLimitOrderVolume（命令最小量）不是一个概念。不能使用 Instrument 的 Long/ShortMarginRatio 代替账户实际费率；C6/C7 专题再研究。U：具体市场返回值、参数作用域及更新时机。
+
+### C3.3 市场状态不是交易日历
+
+H：Instrument.InstLifePhase（未上市、上市、停牌、到期，D 696–702）、IsTrading、InstrumentStatus(S 5476–5497) 是不同事实。后者包括 ExchangeID、SettlementGroupID、InstrumentID、ExchangeInstID、TradingSegmentSN、EnterTime、EnterReason；没有独立业务日期字段。D 1066–1080 列举 BeforeTrading、NoTrading、Continous、AuctionOrdering、AuctionBalance、AuctionMatch、Closed、TransactionProcessing；D 1088–1092 列举自动/手动/熔断进入原因。SDK 同时有 OnRtnInstrumentStatus（T 280）。交易状态是动态观测而不是未来交易日历；不能把 IsTrading 当作当下交易阶段或账户交易权限。I：后续审查原生状态是否可补充标准 InstrumentStatus 消费；不替换已经验证的 Calendar，不假定所有合约状态回报都具有非空合约 ID 或固定粒度。U：公共流状态覆盖、进入时间日期归属、状态粒度、断线重放、快照初始值及与计划交易时段冲突时的处置。
+
+## C4. 行情快照、成交与时间（6.7.13）
+
+H：DepthMarketData(S 904–1001) 包括 TradingDay、ActionDay、UpdateTime/UpdateMillisec、InstrumentID、ExchangeID、ExchangeInstID、LastPrice、Volume、Turnover、OpenInterest/PreOpenInterest、开高低收、结算价、涨跌停、五档 Bid/Ask 价量、AveragePrice、BandingUpper/LowerPrice 等。头文件分别称 TradingDay 为交易日、ActionDay 为业务日期、UpdateTime 为最后修改时间。D 1124/1149/1189/1209/1214：Volume、Millisec 为 int，Price、Money、LargeVolume 为 double。Volume 的注释仅为数量，Turnover 为成交金额；累计范围、单/双边、缺失标记、盘口有效性、固定推送频率、半秒归属和跨夜字段可靠性不能仅靠头文件推出。Trader 的 QryDepthMarketData(S 2702–2711; T 159) 返回同一深度行情结构，不是历史逐笔成交查询。
+
+H：该结构没有逐笔成交 ID、每次成交量/时间、主动方、逐条委托 ID 或行情序列号；字段同一帧并不证明有成交或连续无缺口。I：即使经过实证确定同交易日可信累计 Volume 差为 dV，LastPrice 也只给最后价格，不能恢复 dV 的价格路径。例：前一累计量100，当前103，最后价3100；三手可能全在3100，也可能先在3099/3101后在3100。不能确定每手成交顺序、价格、主动方。Turnover 差在已验证计量口径下可约束总金额/加权均价，仍不足恢复逐笔。五档盘口差仅是可见档位的状态变化，不能推断原生逐单增删原因。C4 保留 CtpTick 作为原始快照领域表示，QuoteTick/Depth 为可表达的状态，TradeTick/OrderBookDeltas 为明确的衍生投影，External Bar 为采样聚合。私有 OnRtnTrade 是账户成交，不是全市场逐笔行情。
+
+现状对照：data/observation.rs 205–270 按业务交易日及可信连续性检查累计差、回退/异常 Turnover；data/trade_snapshots.rs 76–136 仅在相应连续阶段及有可信增量时产生 LastPrice 采样、AggressorSide::NoAggressor、合成 TradeId；该 ID 不是交易所成交号。data.rs 1612–1629 以 ActionDay + UpdateTime + UpdateMillis 拼接上海时区时间，并要求毫秒在有效区间。calendar/历史样本与前期 WH6 对齐证据属于实际行为/工程目标，不是头文件的保证；不因为 C4 头文件无法证明半秒规则就删除已有经验证逻辑，也不把 WH6 对齐误称为全交易所逐笔真实 OHLC。I：保留有效连续性与缺失事实处理；需在最终联合审查核对当前 CtpTick 未保存的字段（例如 banding、ExchangeInstID）是否对真实消费者有必要，而非无条件扩大映射。U：6.7.13 柜台各交易所/品种时间日期、累计口径、盘前/竞价/休市边界、极值、缺失值、重复及间隔分布；需以有实际 SDK 版本记录的样本验证。已存历史样本若无版本信息，不升级为 6.7.13 的直接证据。
+
+## C5. 订单与成交（6.7.13）
+
+### C5.1 原生订单是多维事实
+
+H：InputOrder(S 1344–1413) 通过 OrderPriceType、Direction、CombOffsetFlag、CombHedgeFlag、TimeCondition、VolumeCondition、MinVolume、ContingentCondition、StopPrice、ForceCloseReason 等描述命令。D 812–842 有任意价、限价及其他价格条件，922–932 有 IOC/GFS/GFD/GTD/GTC/GFA，940–944 有任意/最小/全部数量，952–982 有条件触发。存在枚举不等于每个交易所/品种/账户支持，不能直接把 Nautilus 的每一种 OrderType/TIF 与某个枚举无条件对应。ActionFlag Delete/Modify（D 990–992）也不证明所有市场支持直接改单。当前 SHFE 投机、限价、GFD、显式今昨的离线命令子集是能力范围而非目标领域定义。
+
+H：OrderStatus 与 OrderSubmitStatus 是独立枚举（D 576–612）。OrderStatus: 0 全成、1 部成在队列、2 部成不在队列、3 未成在队列、4 未成不在队列、5 撤单、a 未知、b 未触发、c 已触发。OrderSubmitStatus: 0 报单已提交、1 撤单已提交、2 修改已提交、3 已接受、4 报单拒绝、5 撤单拒绝、6 改单拒绝。I：报单拒绝与撤单拒绝不等价；撤单拒绝不能把原订单置 Rejected；不在队列不能凭名称等同 Canceled 或 Rejected；Unknown 不能自动报不存在。一个状态值不能解释完整命令结果。原生合法状态与当前 Core 可表达/已支持范围分别判断。
+
+现状对照：trader/snapshot.rs 273–285 只投影 Resting、Partial、Filled、Canceled；对 SimNow SHFE AllTraded+InsertSubmitted 有证据例外（版本未核实，不称 6.7.13 普遍事实）。2/4、触发态、未知及多数提交状态组合仍未映射。reconciliation.rs 775–815 另检查命令条件和数量及市场范围。I：这不是完整状态表；后续从实际标准 Core OrderStatus 语义、6.7.13 柜台组合证据设计最小映射，不扩大未经验证的生产能力，不将不支持误称无效柜台事实。
+
+### C5.2 请求、回报、成交是不同证据
+
+H：ReqOrderInsert/ReqOrderAction 返回 int；OnRspOrderInsert/Action 具有 request ID/last/response info；OnErrRtnOrderInsert/Action 没有独立 callback request ID 参数但有原生 payload；OnRtnOrder 与 OnRtnTrade 分别返回 Order/Trade（T 74–91, 263–280, 693–755）。无头文件保证全部回调必达、固定先后、唯一响应、立即返回的精确错误语义或重试幂等性。Order 提供 VolumeTotalOriginal、VolumeTraded、VolumeTotal；Trade 提供 Price、Volume、TradeID、OrderSysID、TradingDay、TradeDate/Time、OffsetFlag、HedgeFlag、TradeSource。TradeSource 枚举包含交易所普通回报与查询（D 5038–5040），不保证所有柜台使用方式。I：按原生事实关联命令，累计订单变化不能制造逐笔 Fill，不能把响应成功当作成交或撤单成功；保留未决命令，不因无回报自动重发。Query 事实与私有回报需以身份和事实内容去重，来源标签不能替代成交身份。当前 commands.rs 139–158 已显式分离回调参数 ID、payload ID、终止标记及错误；标准 LiveNode 既有隔离证据仍保留，但不能将 fixture 当柜台证明。
+
+### C5.3 身份、查询能力与恢复边界
+
+H：Order 同时含 OrderRef、RequestID、FrontID、SessionID、OrderLocalID、OrderSysID、BrokerOrderSeq、SequenceNo、NotifySequence、TradingDay、SettlementID、ExchangeID、InstrumentID、AccountID、InvestUnitID。Trade 含 TradeID、OrderSysID、OrderRef、OrderLocalID、BrokerOrderSeq、SequenceNo、TradingDay、ExchangeID、InvestorID/InvestUnitID；不含 FrontID/SessionID、AccountID 或 OrderMemo。InputOrderAction(S 1672–1715) 支持原始 FrontID/SessionID/OrderRef、ExchangeID/OrderSysID 及独立 OrderActionRef/RequestID 等字段。头文件不规定任意一组组合键的全局唯一性、寿命或撤单选择器优先顺序。I：本地提交关联、柜台确认身份、成交身份、撤单尝试身份必须区分，不把 trimmed venue id 回填为原始 SDK 选择器。
+
+H：QryOrder(S 2422–2441) 仅可按 BrokerID、InvestorID、ExchangeID、InstrumentID、OrderSysID、InsertTimeStart/End、InvestUnitID 查询；没有 TradingDay、OrderRef、FrontID、SessionID、OrderMemo 过滤器。QryTrade(S 2444–2463) 类似，以 TradeID 与 TradeTimeStart/End 替代订单过滤器；没有 OrderSysID 或 TradingDay。字段缺失不是证明一定只能查当日，查询历史范围、留存、空字段通配、时间区间及完整性仍待实证。I：若使用 OrderMemo，必须在受支持的账户/合约等查询范围内检索后关联，而不是伪造原生 memo 查询参数。不能由一次空查询证明不存在未决订单；当前登录日限制是保守支持边界，不是头文件保证。
+
+现状对照：reconciliation.rs 640–646、217–218 将 InstrumentId+TradingDay+原生规范化 ID 组成 Nautilus VenueOrderId/TradeId；commands.rs 109–138 保存原始 OrderSysID 供撤单。需验证该身份组合在同交易日、跨产品/投资单元/自成交或不同来源中是否唯一及原始 ID 的空格/大小写语义；不可仅因数组长度或示例通过认定全市场唯一。当前 Trade 无账户字段，关联必须依赖真实 scoped query/private 语义，不得凭空补出账户身份。OrderMemo/SessionReqSeq 详见 C5.5。
+
+### C5.4 时间戳语义缺口
+
+H：Order 有 InsertDate、InsertTime、ActiveTime、SuspendTime、UpdateTime、CancelTime；后三类时间及 ActiveTime 都没有各自日期，Trade 有独立 TradeDate/TradeTime；TradingDay 不等同自然日期。D 159–164 日期/时间 char[9]，该结构无毫秒字段。I：InsertTime 不是经头文件保证的交易所接受时间；CancelTime 不可无条件拼接 InsertDate。跨午夜或夜盘到日盘的订单仍可能属于同一业务日；字段本身不足确定取消/最后更新时间的自然日期。现状 reconciliation.rs 811–832 将 InsertDate/InsertTime 作为 ts_accepted，非撤单 ts_last 初始等于 accepted，撤单拼 InsertDate/CancelTime 并要求 last>=accepted 且 <=observed；这会拒绝一部分真实跨自然日取消，甚至可能对夜盘到次日日盘的时刻错误归日。后续须根据实际交易日历、原生字段、回报接收时间及 Core timestamp 契约研究可证的最小投影，不能简单加一天或用 TradingDay 替换 InsertDate。此为静态语义风险，不是已经复现的柜台错误；当前不改实现。
+
+### C5.5 订单回显字段与原生计数
 
 H：InputOrder、Order、InputOrderAction、OrderAction 均有 OrderMemo 与 SessionReqSeq（S 1344–1413, 1416–1553, 1672–1715, 1718–1785）。OrderMemo 注释为报单回显字段，原生类型 char[13]（D 6605）；若以 NUL 终止字符串编码，最多 12 字节。SessionReqSeq 注释为 session 上请求计数、API 自动维护，类型 int（D 5074）。Trade 结构（S 1902–1969）没有这两字段。现有命令构建 commands.rs 60–108 使用默认结构，设置 OrderRef/RequestID 等但未填 OrderMemo；现有研究不能证明 ctp2rs 是否支持可靠读取 API 自动计数或是否保留请求修改。
 
@@ -67,7 +122,7 @@ I：若 OrderMemo 在原生委托回报与后续查询中确实无损保存，�
 
 ## 下一步与验证
 
-1. 继续 C3 合约、产品、交易所、状态字段；C4 深度快照与时间/数量语义；C5 原生订单状态和关联字段。
+1. 继续 C6 持仓与平仓、C7 账户费用结算、C8 恢复与正确性；完成后统一联合审查。C3–C5 的 H 初审已记录；重新检索仍未取得完整 6.7.13 官方说明，旧版本搜索结果不纳入证据。
 2. C2 未证问题建立只读观测计划：GetApiVersion、登录身份与 GetFrontInfo、实际序号回调、查询范围/终止；记录版本、环境、作用域、接收时间，不收集密码或个人敏感数据。
 3. OrderMemo 和回放行为先检查本地 SDK wrapper 与离线 fixture；fixture 只能证明本方处理正确，不能证明柜台行为。若确需真实交易/重传实验，单独获得用户授权，制定最小验证方案，不把任何实际发送、撤单、结算或超限测试纳入默认研究。
 4. 当前仅静态研究，无实现修改、无真实/模拟柜台连接、无新运行验收。上述潜在优化不是批准的重构任务。完整专题完成后再与 Nautilus 契约联合复审。
