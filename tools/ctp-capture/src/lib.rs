@@ -1323,7 +1323,7 @@ fn prepare_run(profile: &TransportProfile) -> Result<PathBuf> {
 
 #[cfg(not(feature = "localctp"))]
 fn order_experiment(mode: &str) -> bool {
-    matches!(
+    (cfg!(feature = "simnow") && mode == "--commission-test") || matches!(
         mode,
         "--strategy-bridge-test"
             | "--strategy-bridge-restart"
@@ -1331,7 +1331,6 @@ fn order_experiment(mode: &str) -> bool {
             | "--working-close-recovery"
             | "--order-memo-test"
             | "--order-identity-test"
-            | "--commission-test"
             | "--working-close-query-retry"
             | "--working-close-fill-retry"
             | "--partial-close-test"
