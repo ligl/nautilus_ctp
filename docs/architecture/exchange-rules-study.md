@@ -143,3 +143,29 @@ Nautilus revision 663695d39621a249858e2e05c64b1e2035d5b803：
 ### 10.3 研究收敛与后续
 
 跨桶问题属于 Core 订单表达/执行边界，而非交易所规则本身。停止为 ExchangeRules 扩展订单生命周期职责。回到领域主线：优先补齐 GFEX 计费规则、普通市场冻结证据和当日成交顺序/覆盖；明确 DCE 盘中费率适用。再以实际消费需求确定最小规则方法及状态输入。此后单独验证标准拆单路线，不阻塞单笔规则研究。本轮未修改代码、未执行测试或接触柜台。
+
+## 11. GFEX、查询顺序、冻结与盘中收费补证（2026-12-13，第六轮）
+
+### 11.1 GFEX：优先验证额度规则，不直接定案
+
+S：[广期所公告〔2026〕53号转载](https://edu.xzfutures.cn/citic/mobile/indexMenu/toArticleDetail?id=a670aa37e9384cf9904b3ec5a81e9f7f)（2026-09-18 发布，09-22 交易时起）对指定 LC 合约明确区分普通与日内平今费率；[2026-07-08 国金期货转述](https://www.gjqh.com.cn/ws-2003417-c0002_2-cn/news_94448.shtml) 明确 PS/LC 存在两档不同费率；[2026-11-25 客户手续费公示](https://www.sywgqh.com.cn/Pc/Aboutus/Public_Info/history_fee/132339.html) 再证实际客户费率可能不同。[易达 API](https://www.hanlinit.com/docs/programming-guide/) 的 CloseTodayFirst 说明将 GFEX 与 DCE/CZCE/CFFEX 同归计费今仓优先。结合 [GFEX 交易管理办法转载第35条](https://edu.xzfutures.cn/citic/mobile/indexMenu/toArticleDetail?id=35216790ef1b4500835906ae36631475) 的实际先开先平规则，额度算法是优先候选（I），但未找到现行原始官方混合费用匹配算法，未取得 GFEX 原生判别样本，不能标记生产已验证。参考项目代码仅 DCE/CZCE 开放差异费率裸平。
+
+新增数量约束：上述 GFEX 53号公告当时对指定 LC 合约最小开仓2手、最小平仓1手。该历史政策例证表明 MinLimitOrderVolume/MinMarketOrderVolume 只有订单类型维度，不保证能表示开平差异。当前 src/common/parse.rs 的 CtpOrderQuantityLimits 及 intent.rs 的数量检查须在未来扩展时按真实 Instrument、Offset、时效复核，不把历史数值写死或宣称公告至今未变。Core 通用 min_quantity 不应无依据阻断合法平仓；仍按实际 Core 消费者与原生约束研究。
+
+### 11.2 已有查询样本直接否定返回顺序假设
+
+O-ext（固定 c1a95625df7251e1ffb08073dc5464fc2a1075cf）：读取 testdata/ctp/ 下九份含 trades 的 JSON：ctp-slices-20260921-{5,10,15}.json、ctp-slices-20260923-{14,20}.json、ctp-slices-20260924-{4,8,11}.json、ctp-slices-20260915-9.json。各文件成交数/相邻同交易所 SequenceNo 下降次数分别 5/3、5/4、12/11、3/2、2/1、3/1、3/2、2/1、9/8；共44行，按 TradingDay/ExchangeID/TradeID/Direction/OrderSysID 去重仍44条。分组 TradingDay/ExchangeID/InstrumentID/HedgeFlag/被影响持仓方向（开仓同向、平仓反向）共10组；按 SequenceNo 升序比较 TradeDate+TradeTime，无时间逆序、无组内序号重复、无相邻同秒异 Offset 判别例。
+
+例如 ctp-slices-20260921-4.json 的 DCE.m2701 回调记录顺序 SequenceNo 9309,9603,9441,9338，对应 21:06:08,21:06:37,21:06:24,21:06:13。采集源码 [query_batch.go:50–99](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/cmd/oracle/ctp/query_batch.go#L50-L99) 按回调 append，[query_windows.go:185–201](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/cmd/oracle/ctp/query_windows.go#L185-L201) 保持顺序，[dump_windows.go:126–154](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/cmd/oracle/ctp/dump_windows.go#L126-L154) 仅过滤合约并追加脱敏记录。因此查询回调顺序不能直接用于额度重放。SequenceNo 与秒级时间在这些样本中相容，是候选而非同秒因果顺序或跨会话完整性保证。样本只含所选合约，不证明全账户覆盖；无新柜台操作。后续若已证顺序缺失，只在所有可能顺序给出同一目标结果时允许推导（例如同方向只有开或只有平，最终额度可确定）；不凭任意 ID 排序补造分歧费用。
+
+### 11.3 冻结：补充外部样本，仍不升级准入
+
+O-ext：读取 testdata/ctp/ctp-frozen-20260910.json：SHFE.rb2701 多头 Position=0、LongFrozen=1，证明冻结字段不能不分开平意图直接扣实际持仓。20260911：同合约多昨 Position=1、TodayPosition=0、ShortFrozen=1、LongFrozen=0；20260914：多今 Position=1、TodayPosition=1、ShortFrozen=1、LongFrozen=0；DCE.m2701 两方向均零仓零冻结，不能用于证明混仓冻结。另读取 testdata/probes/position-frozen-held-20260909{,-2..-9}.json（快期投影，不是 CTP 原生）：DCE.m2701 多今3、昨0，普通 Close1 挂单（-2）显示 volume_long_frozen=1、today=1、his=0，显式 CLOSETODAY（无后缀）亦同；SHFE -3..-9 见对应今昨/多空分桶。仅证单桶时冻结合计，不区分混合挂单的分配模型；没有普通市场今昨混合、多笔挂单与部分成交的原生冻结证据。总量约束仍是最小候选。不能将快期投影等同柜台字段，不能因分桶模型未证而要求本不必要的物理明细。
+
+### 11.4 DCE：盘中客户口径不是唯一交易所规则
+
+S：[中银国际 2024-09-12](https://www.bocifco.com.cn/newsinfo.aspx?cid=3&id=42143) 对日内费率较高的合约开仓按高档预收，结算按先开后平配对调整；[国联期货 FAQ](https://www.glqh.com/cjwt/41363.jhtml) 则说明盘中开、平双方按两档较高者，盘后重算。两份说明不能推出所有柜台的统一实时算法。O-ext §4 的 DCE.m2701 盘中样本已观察普通档0.2与平今档0.1的实际区分，不能将国联的较高档口径强加到它。交易所日终匹配规则、客户盘中预收政策和实际适用费率三者分离。ExchangeRules 负责市场分配；若需复现特定客户实时费用，计价/预收政策须有来源，不按 DCE 名称硬编码所有账户。用户已要求正常 fill 有手续费，但估算与柜台最终费用不能等同；未证的政策和上游费用修正限制保留为缺口。
+
+### 11.5 状态与下一步
+
+本轮实际执行外部样本读取与统计、采集源码核对、公示检索；未执行 Rust 回归、未联系柜台。GFEX 额度规则、原生普通市场混合冻结、同秒顺序及覆盖、DCE 账户盘中策略均未闭合。优先以已有本项目 6.7.13 原始观测或只读资料补证；若缺少判别性证据，明确最小待验证事项而非重复扩大设计。现阶段已有充分领域依据定义研究范围内的规则输入/输出与支持边界；不提前编码未证规则。
