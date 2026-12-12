@@ -197,7 +197,7 @@ pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract
         (Some(min), Some(max)) if min > max), "Inconsistent CTP instrument quantity bounds for {id}");
     // A host may supply other metadata or stricter bounds. Validate only
     // the shape of CTP's own evidence; absent observations stay absent.
-    CtpOrderQuantityLimits::from_contract(instrument)?;
+    let _ = CtpOrderQuantityLimits::from_contract(instrument)?;
     Ok(())
 }
 
