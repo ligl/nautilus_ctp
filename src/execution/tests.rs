@@ -315,6 +315,8 @@ async fn startup_report_requires_complete_consistent_queries(
 
 
 #[cfg(unix)]
+mod native_protocol;
+#[cfg(unix)]
 mod standard_execution;
 
 #[cfg(unix)]
