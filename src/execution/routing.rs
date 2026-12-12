@@ -14,7 +14,6 @@ use nautilus_model::{
     events::{OrderCancelRejected, OrderEventAny},
     identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
-    orders::Order,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
     types::{Currency, Money, Quantity},
 };
@@ -514,6 +513,7 @@ impl ActiveRoutes {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::orders::Order;
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
     use nautilus_common::{cache::{Cache, CacheView},
         clock::VirtualClock, messages::ExecutionEvent, msgbus::get_message_bus};
