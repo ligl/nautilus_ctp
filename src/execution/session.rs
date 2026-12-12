@@ -280,7 +280,7 @@ impl TraderWorker {
 
     async fn collect_order_rows(&mut self, session: &mut TraderSession,
         instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
-        if let Some(dispatch) = &mut self.dispatch {
+        if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
             let epoch = self.generation.load(Ordering::Acquire);
             let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, day, event);
             let rows = session.query_instrument_orders(instrument, raw_symbol, day,
@@ -289,7 +289,7 @@ impl TraderWorker {
             Ok(rows)
         } else {
             let epoch = self.generation.load(Ordering::Acquire);
-            if self.report_routes.is_active(epoch) {
+            if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
                 let mut consume = |event| self.report_routes.deliver(epoch, day, &self.emitter, event);
                 session.query_instrument_orders(instrument, raw_symbol, day,
                     self.config.connect_timeout, Some(&mut consume)).await
@@ -475,6 +475,7 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::QueryOrders { generation, instrument, raw_symbol, trading_day, response } => {
+                            let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
@@ -485,16 +486,17 @@ impl TraderWorker {
                             };
                             let _ = response.send(result);
                             ensure!(session.health().is_transport_valid()
-                                && self.dispatch.as_ref().is_none_or(Dispatch::ready),
-                                "CTP order query lost transport or native coverage");
+                                && (!had_dispatch || self.dispatch.as_ref().is_some_and(Dispatch::ready)),
+                                "CTP order query lost transport or active native coverage");
                             continue;
                         },
                         WorkerRequest::QueryPending { generation, context, definition, response, command_id } => {
+                            let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result = async {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
-                                let dispatch = self.dispatch.as_mut().context("CTP pending query has no local native submit owner")?;
+                                let dispatch = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()).context("CTP pending query has no local native submit owner")?;
                                 let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
                                 let batch = session.collect_report(
                                     ReportQuery::Orders(Some((definition.id(), definition.raw_symbol().to_string()))),
@@ -518,10 +520,11 @@ impl TraderWorker {
                                 }
                             }
                             ensure!(session.health().is_transport_valid()
-                                && self.dispatch.as_ref().is_none_or(Dispatch::ready), "CTP pending query lost native session");
+                                && (!had_dispatch || self.dispatch.as_ref().is_some_and(Dispatch::ready)), "CTP pending query lost native session");
                             continue;
                         },
                         WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
+                            let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result: Result<()> = async {
                                 ensure!(generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
@@ -549,8 +552,8 @@ impl TraderWorker {
                                 log::warn!("CTP order query {command_id} failed: {error:#}");
                             }
                             ensure!(session.health().is_transport_valid()
-                                && self.dispatch.as_ref().is_none_or(Dispatch::ready),
-                                "CTP order query lost transport or native coverage");
+                                && (!had_dispatch || self.dispatch.as_ref().is_some_and(Dispatch::ready)),
+                                "CTP order query lost transport or active native coverage");
                             continue;
                         },
                         WorkerRequest::QueryAccount { generation, command_id } => {

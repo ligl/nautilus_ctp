@@ -100,6 +100,30 @@ def main():
             for scenario in ("r3-covered", "r4-rollover"):
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
+        # Separate processes/markers keep same-day and cross-day native evidence independent.
+        for next_day in (False, True):
+            lifecycle_env = env.copy()
+            lifecycle_env["CTP_FIXTURE_SEND_SCENARIO"] = "lifecycle"
+            lifecycle_env["CTP_FIXTURE_DISCONNECT_FILE"] = str(Path(directory) / ("cut-next" if next_day else "cut-same"))
+            lifecycle_env["CTP_FIXTURE_LIFECYCLE_PHASE_FILE"] = str(Path(directory) / ("phase-next" if next_day else "phase-same"))
+            if next_day:
+                lifecycle_env["CTP_FIXTURE_LIFECYCLE_NEXT_DAY"] = "1"
+            result = subprocess.run(
+                ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                 "--lib", "execution::tests::native_trader_lifecycle_generation",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                env=lifecycle_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+            )
+            print(result.stdout, flush=True)
+            assert result.returncode == 0, next_day
+            assert "1 passed; 0 failed" in result.stdout
+            assert result.stdout.count("Fixture Trader authenticated") == 2
+            assert result.stdout.count("Fixture Trader released") == 2
+            assert result.stdout.count("Fixture Trader emitted late callbacks") == 2
+            assert "Fixture Trader received one order insert" not in result.stdout
+            assert "Fixture Trader received one order action" not in result.stdout
+            assert f"native Trader lifecycle generation {'20261202' if next_day else '20261201'}: PASS" in result.stdout
+
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response"):

@@ -296,7 +296,7 @@ public:
         std::strcpy(response.BrokerID, "0000");
         std::strcpy(response.UserID, "fixture");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
-        std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : (new_day_recovery() ? "20261202" : "20261201"));
+        std::snprintf(response.TradingDay, sizeof(response.TradingDay), "%s", day ? day : ((new_day_recovery() || lifecycle_next_day()) ? "20261202" : "20261201"));
         if (std::getenv("CTP_FIXTURE_SEND_SCENARIO")) {
             response.FrontID = 7;
             response.SessionID = new_day_recovery() ? -44 : -42;
@@ -328,10 +328,10 @@ public:
         std::strcpy(account.BrokerID, "0000");
         std::strcpy(account.AccountID, "funds");
         const char* day = std::getenv("CTP_FIXTURE_LOGIN_DAY");
-        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : (new_day_recovery() ? "20261202" : "20261201"));
+        std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : ((new_day_recovery() || lifecycle_next_day()) ? "20261202" : "20261201"));
         std::strcpy(account.CurrencyID, "CNY");
-        account.Balance = 1000000.0;
-        account.Available = 1000000.0;
+        account.Balance = lifecycle_reopened() ? 1000001.0 : 1000000.0;
+        account.Available = account.Balance;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || std::strcmp(scenario, "r3-seed") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
@@ -879,6 +879,15 @@ private:
     static bool rollover_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && std::strcmp(scenario, "r4-rollover") == 0;
+    }
+
+    static bool lifecycle_reopened() {
+        const char* marker = std::getenv("CTP_FIXTURE_LIFECYCLE_PHASE_FILE");
+        return marker && std::filesystem::exists(marker);
+    }
+
+    static bool lifecycle_next_day() {
+        return lifecycle_reopened() && std::getenv("CTP_FIXTURE_LIFECYCLE_NEXT_DAY") != nullptr;
     }
 
     static bool new_day_recovery() {

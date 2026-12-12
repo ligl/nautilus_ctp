@@ -305,3 +305,98 @@ async fn startup_report_requires_complete_consistent_queries(
 
 #[cfg(unix)]
 mod standard_execution;
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires compiled isolated local Trader SDK fixture"]
+async fn native_trader_lifecycle_generation() -> Result<()> {
+    use std::path::PathBuf;
+    use nautilus_common::{live::runner::set_system_event_sender,
+        messages::{ExecutionEvent, SystemEvent, system::SocketState}};
+    use nautilus_model::types::Money;
+    use crate::config::CtpAuthentication;
+
+    let library = PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+    ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+        "Isolated fixture required");
+    let disconnect = PathBuf::from(std::env::var("CTP_FIXTURE_DISCONNECT_FILE")?);
+    let phase = PathBuf::from(std::env::var("CTP_FIXTURE_LIFECYCLE_PHASE_FILE")?);
+    ensure!(!disconnect.exists() && !phase.exists(), "Fixture trigger files must start absent");
+    let expected_day = if std::env::var_os("CTP_FIXTURE_LIFECYCLE_NEXT_DAY").is_some() { "20261202" } else { "20261201" };
+    let (system_tx, mut systems) = tokio::sync::mpsc::unbounded_channel::<SystemEvent>();
+    set_system_event_sender(system_tx);
+    let (exec_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    let config = CtpExecutionClientConfig {
+        trader: CtpTraderConfig {
+            front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+            credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
+            authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+        },
+        exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
+        investor_id: "investor".into(), native_account_id: "funds".into(),
+        connect_timeout: Duration::from_secs(20), rate_instruments: vec![],
+    };
+    let mut client = CtpExecutionClient::new(TraderId::from("TESTER-001"), ClientId::from("CTP"),
+        CacheView::new(Rc::new(RefCell::new(Cache::default()))), config)?;
+    client.emitter.set_sender(exec_tx);
+
+    async fn socket(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SystemEvent>, expected: SocketState) -> Result<()> {
+        let SystemEvent::SocketState(change) = tokio::time::timeout(Duration::from_secs(25), rx.recv())
+            .await?.context("Fixture system channel ended")?;
+        assert_eq!(change.endpoint.as_str(), "ctp-trader-front");
+        assert_eq!(change.state, expected);
+        Ok(())
+    }
+    async fn account(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        day: &str, funds: Money) -> Result<()> {
+        let ExecutionEvent::Account(state) = tokio::time::timeout(Duration::from_secs(25), rx.recv())
+            .await?.context("Fixture execution channel ended")? else {
+                anyhow::bail!("Expected authoritative AccountState, not a stale execution event");
+            };
+        assert!(state.is_reported);
+        assert_eq!(state.balances[0].total, funds);
+        assert_eq!(state.info.as_ref().unwrap().get("ctp_account").unwrap()["trading_day"], day);
+        Ok(())
+    }
+    client.connect().await?;
+    socket(&mut systems, SocketState::Connected).await?;
+    account(&mut events, "20261201", Money::from("1000000 CNY")).await?;
+    assert!(client.is_connected());
+    let first = client.generation.load(Ordering::Acquire);
+    let prior_health = client.health.lock().unwrap().clone().unwrap();
+    client.connect().await?;
+    assert_eq!(client.generation.load(Ordering::Acquire), first);
+
+    let task = client.prepare_report_task(ReportQuery::Positions, |batch, _| Ok(batch))?;
+    task.collection.await;
+    std::fs::write(&phase, b"new account observation")?;
+    std::fs::write(&disconnect, b"disconnect first native handle")?;
+    socket(&mut systems, SocketState::Disconnected).await?;
+    assert!(!client.is_connected());
+    assert!(client.connect().await.is_err(), "retained queue must not certify connectivity");
+    socket(&mut systems, SocketState::Connected).await?;
+    account(&mut events, expected_day, Money::from("1000001 CNY")).await?;
+    let second = client.generation.load(Ordering::Acquire);
+    assert!(second > first && client.is_connected());
+    assert!(!prior_health.is_transport_valid());
+    assert!((task.finish)().is_err(), "stale Core continuation must fail");
+    assert!(!client.report_routes.is_active(second), "account bootstrap is not execution recovery");
+
+    let mass = client.generate_mass_status(None).await?.context("Missing fresh startup mass")?;
+    assert!(mass.order_reports().is_empty());
+    assert!(mass.fill_reports().is_empty());
+    assert!(mass.position_reports().is_empty());
+    assert!(client.report_routes.is_active(second));
+    assert!(client.generate_mass_status(None).await.is_err(), "do not reinstall live routes");
+
+    std::fs::write(&disconnect, b"disconnect activated native handle")?;
+    socket(&mut systems, SocketState::Disconnected).await?;
+    assert!(!client.is_connected());
+    assert!(client.disconnect().await.is_err(), "active execution loss must reach the owner");
+    assert!(client.native_slot.ensure_idle().is_ok());
+    assert!(client.health.lock().unwrap().is_none());
+    assert!(events.try_recv().is_err(), "old handle's release callbacks must not reach Core");
+    assert!(systems.try_recv().is_err());
+    println!("native Trader lifecycle generation {expected_day}: PASS");
+    Ok(())
+}
