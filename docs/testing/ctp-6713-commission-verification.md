@@ -58,3 +58,13 @@ Native fixture 默认从 Cargo.toml 的 ctp2rs pin 自动定位对应 SDK 头文
 Owner 本机执行 `python3 tests/regression/run-native-command-fixture.py --family ctp --settlement-cents`，HEAD `30748e16f1be5b5df3f1932b3a039f8aad5f46cd`，自动定位锁定的 6.7.13 headers，隔离 SDK fixture、Nautilus 0.70.0、standard precision。1 passed / 0 failed / 433 filtered out，4.43s。实际开平价格均 3100，开仓费用 3.11、平今费用 3.14；PositionOpened realized -3.11，PositionClosed realized -6.25；成交时账户仍为最近已报告的 1000000.00 CNY，最终 authoritative AccountState total/free 999993.75、locked 0。Order 两笔费用及 Portfolio snapshot 断言通过。原生 Trader 正常释放。开仓 immediate return -1 为 [fixture 刻意注入](https://github.com/ligl/nautilus_ctp/blob/30748e16f1be5b5df3f1932b3a039f8aad5f46cd/tests/regression/ctp-session-fixture.cpp#L1030-L1034)，重复原生 trade/order 回调未重复发布经济事件；不是本次验收异常。
 
 结论：在已验证的 Reported Margin Account 标准路径，成交手续费用于 Order/Position/Portfolio 费用与盈亏，不再次扣减已报告余额。不需要新增并行费用资金账本或修改 Core。此结果只覆盖合成费用 oracle，不证明原厂柜台手续费公式；公开算例 Rust 两项测试输出本次未收到，不记为已执行。真实 6.7.13 的费率与结算匹配、部分成交舍入粒度仍未验收。旧原始采集可能因 cargo clean 丢失，不再假设存在；下一轮先恢复本机 SDK/验证配置，再在柜台服务时段用只读采集确认现有样本，若不足再明确最小模拟订单实验。保留生产门禁。
+
+## 2026-12-12：Rust 算术候选本机验收
+
+Owner 执行 `cargo test --locked --no-default-features --features ctp --lib settlement_candidate`：`settlement_candidate_rounds_per_fill_and_rejects_unverified_scope` 与 `settlement_candidate_external_observations` 均通过；2 passed / 0 failed / 432 filtered out，0.01s。结合上一节已通过的标准 LiveNode 消费测试，本轮离线算术候选和合成已知费用 Core 消费验证完成。测试输出没有独立打印 checkout SHA；仅归属本轮已提交的测试，不额外推断其它回归通过。未开启生产费率计算，不将跨市场公开数据视为真实 6.7.13 柜台验收。
+
+## 下一轮原厂实证的最小闭环
+
+先恢复可信 SimNow 6.7.13 SDK 与本机 profile（test_data/local/sdk），仅使用现有只读采集器，确认 SDK 哈希/实际版本、账户、真实交易日、指定 SHFE 合约与六档费率、合约乘数、既有当日成交；有现成成交则优先使用，不为采集目的重复交易。原始记录保存在 test_data/local/evidence/captures。若没有足够既有成交，另行明确模拟环境下最小订单方案，采集成交前后费率及当日成交查询，随后在结算可查询时读取指定交易日的私有正文。禁止自动结算确认、未经授权的报撤单与真实账户实验。
+
+验收区分：同账户/同柜台/同合约绑定、原生交易日及成交身份、费率档位与前后观察一致、逐成交金额及每日明细合计、舍入粒度是否具有判别力。前后费率一致仍不能证明中途未变化；同日费率也不代表有效时间已证明。若可用样本不足以区分逐委托、逐成交与逐手舍入，明确记为未判别，不额外扩大实验。结算正文只留本机，上传仅脱敏统计。周末不假设 SimNow 可登录，不把服务不可用判为 adapter 失败。生产启用与历史未知费用恢复另行裁定。
