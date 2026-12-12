@@ -169,3 +169,9 @@ S：[中银国际 2024-09-12](https://www.bocifco.com.cn/newsinfo.aspx?cid=3&id=
 ### 11.5 状态与下一步
 
 本轮实际执行外部样本读取与统计、采集源码核对、公示检索；未执行 Rust 回归、未联系柜台。GFEX 额度规则、原生普通市场混合冻结、同秒顺序及覆盖、DCE 账户盘中策略均未闭合。优先以已有本项目 6.7.13 原始观测或只读资料补证；若缺少判别性证据，明确最小待验证事项而非重复扩大设计。现阶段已有充分领域依据定义研究范围内的规则输入/输出与支持边界；不提前编码未证规则。
+
+### 11.6 期货公司政策是否已由 SDK 表达（补查）
+
+H（同 §1 锁定 SDK）：InstrumentCommissionRate (S872–901) 有开/平/平今各按金额和数量的六费率，以及 InvestorRange、BrokerID、InvestorID、ExchangeID、BizType、InvestUnitID、InstrumentID；适用客户费率作为计算输入，不能再叠加猜测的经纪商加收。其实际适用范围、时点仍需验证；不能从字段名称推断所有柜台都返回最终客户结算费率。BrokerTradingParams (S6670–6687) 提供保证金计价、盈亏算法、可用是否含平仓盈利、权利金计价等，不提供成交手续费预收/日终调整模式。BrokerTradingAlgos (S6702–6717) 只有持仓、保证金率查找、资金处理编号，不证明可由其推导收费策略。CommRateModel (S6838–6852) 仅模板 ID/名称及查询结构；TraderApi 未暴露 ReqQryCommRateModel；SyncingInstrumentCommissionRate (S2380 起) / SyncDeltaInvstCommRate (S10438 起) 同样是费率参数，不能视为客户端可查询的预收策略。FeeAcceptStyle 枚举 (D2066–2077) 无对应 UserApiStruct 字段，不可凭名字作为运行时策略来源。InvestorInfoCommRec (S12658–12684, T511/1001) 是申报费及信息量统计，不是成交逐笔费用或预收政策。InstrumentOrderCommRate (S4706–4731) 为独立报撤费率。Position/Account 的 Commission/FrozenCommission 为实际聚合结果，不是规则参数；Trade 无逐笔费用。
+
+S：[中银国际日内交易说明](https://www.bocifco.com.cn/newsinfo.aspx?cid=3&id=42143) 明确高平今费率的大商所合约盘中开仓预收较高费率、结算后重算；[鑫鼎盛手续费公示](https://www.xdsqh.com/info-publicity.aspx?id=62) 明确 DCE 日内开平双方按日内标准。这证明费率表与适用时点/条件是不同事实；同一组六费率不必然唯一确定所有盘中费用。尚未取得 M 或生产观察证明各柜台如何将预收策略编码到查询返回值，不将第三方 FAQ 的措辞差异直接证明为可配置柜台算法。I：当前不增加 BrokerPolicy、额外加收表或自建预收模型；继续使用已有 RateFacts 与 reported account，ExchangeRules 只解决已证市场分配及计算，缺失的实时计费策略明确保留为未证，不假定费率字段已完整表达。开仓时未来是否日内平仓未知，不能保证提前得到最终结算费用；不改变上游 #5904 研究及现有门禁。本次仅字段核查、资料与文档，未新增实验或实现。
