@@ -575,3 +575,7 @@ Local trade-before-order records now retain the initially calculated commission/
 ## ExchangeRules ER3b — recovery arithmetic and allocation binding
 
 Encoded candidate quota recovery with complete chronological groups, no arbitrary tie-breaker and convergence of possible current quotas. Bound fee arithmetic accepts a supplied allocation internally while live observed-offset callers retain the existing gate. Added three Rust tests; not compiled/executed here. Extended the existing owner-local evidence extractor to retain diagnostic sequence fields and count same-second cross-offset evidence without treating it as proven order/coverage. No new runtime quota owner or admission. See design §10.
+
+## ExchangeRules ER3b — bounded runtime report integration
+
+Existing report route holds certified quotas only; real startup always unknown. Shared allocation arithmetic used on first valid report callback where a known fixture basis exists, not held/replayed callbacks. Fee/dispatch errors invalidate the taken basis; no invented historical amount or second economic index. New focused DCE fixture test (including reverse order association, duplicate suppression and failure). Existing SHFE-only native admission, independent query contract and production scope unchanged. Uncompiled/unexecuted here. See design §10.1.

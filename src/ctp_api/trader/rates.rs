@@ -257,7 +257,7 @@ impl RateFacts {
     /// Rate binding and arithmetic for a caller-proven allocation. This
     /// does not establish that a mixed allocation is applicable to a market
     /// or authorize any order; the execution owner must prove that separately.
-    fn estimate_allocation(
+    pub(crate) fn estimate_allocation(
         &self, instrument: InstrumentId, day: &str, price: Decimal,
         multiplier: Decimal, allocation: CommissionAllocation,
     ) -> Result<(Decimal, u64)> {
@@ -429,8 +429,13 @@ mod tests {
 
     impl RateFacts {
         pub(crate) fn for_fee_test(observed: u64) -> Self {
-            let id = "rb2701-XSGE.CTP".parse().unwrap();
-            let margin = row();
+            Self::for_fee_test_contract(observed, "rb2701-XSGE.CTP".parse().unwrap())
+        }
+
+        pub(crate) fn for_fee_test_contract(observed: u64, id: InstrumentId) -> Self {
+            let mut margin = row();
+            put(&mut margin.InstrumentID, native_future_symbol(&id).unwrap().as_ref(), "InstrumentID").unwrap();
+            put(&mut margin.ExchangeID, split_future_id(&id).unwrap().1.as_str(), "ExchangeID").unwrap();
             let raw = CThostFtdcInstrumentCommissionRateField {
                 BrokerID: margin.BrokerID, InvestorID: margin.InvestorID,
                 InstrumentID: margin.InstrumentID, InvestorRange: margin.InvestorRange,

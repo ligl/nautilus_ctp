@@ -19,7 +19,8 @@ use nautilus_model::{
 };
 use tokio::sync::Notify;
 
-use crate::{common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
+use crate::{common::{enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
+    exchange_rules::{CommissionAllocation, ExchangeRules}},
     ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, RateFacts, ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession}};
 use super::reconciliation;
 
@@ -72,6 +73,11 @@ struct ActiveRoutes {
     held: HashMap<TradeId, HeldTrade>,
     next_held_sequence: u64,
     trades: HashMap<TradeId, TradeWitness>,
+    // Only certified current quotas are present. Scope: this account and
+    // generation, instrument, TradingDay, affected held side (speculation).
+    // Absence is unknown, never implicit zero. Production activation cannot
+    // yet certify a query/private cut or economic stream ordering.
+    commission_quotas: HashMap<(InstrumentId, String, OrderSide), u64>,
     fault: Option<String>,
 }
 
@@ -84,7 +90,7 @@ impl ReportRoutes {
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
         restore_known: bool) -> Result<()> {
         let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(),
-            native_orders: HashMap::new(), actions: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), fault: None };
+            native_orders: HashMap::new(), actions: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), commission_quotas: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(reconciliation::contract(cache, definition.id())?.clone())?;
@@ -505,15 +511,43 @@ impl ReportRoutes {
                     OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
                 }), "CTP private trade conflicts with registered order terms");
         }
+        // A held/replayed trade must not advance a quota a second time.
+        // Native submit is currently SHFE-only; quota-market callbacks
+        // enter the report path. Do not install a production baseline here.
+        // Take a certified quota out before any fallible projection. An
+        // unresolved delivery must not leave an apparently current quota.
+        let held_side = if offset == Offset::Open { side } else {
+            match side { OrderSide::Buy => OrderSide::Sell, OrderSide::Sell => OrderSide::Buy }
+        };
+        let quota_key = (instrument, day.to_owned(), held_side);
+        let mut quota_after = None;
         let fee = if let Some(prior) = routes.held.get(&trade) {
             ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting held trade identity");
             prior.commission
-        } else if let Some(rates) = live_rates {
-            estimated_commission(rates, definition, day, offset, price, row.quantity as u32, ts_event, trade)?
         } else {
-            original_fee(venue, trade).filter(|fee|
-                fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO)
-                .context("CTP new historical/external fill has no proven original commission")?
+            let known = routes.commission_quotas.remove(&quota_key);
+            let allocation = if let Some(before) = known {
+                // Explicit date offsets in quota markets are not certified.
+                // If encountered, abandon the basis; preserve the existing
+                // observed-offset report contract rather than invent a delta.
+                if matches!(offset, Offset::Open | Offset::Close) {
+                    let plan = ExchangeRules::new(exchange).allocate_commission(
+                        offset, row.quantity as u32, Some(before))?;
+                    quota_after = plan.quota_after;
+                    plan.allocation
+                } else {
+                    CommissionAllocation::from_observed_offset(offset, row.quantity as u32)
+                }
+            } else {
+                CommissionAllocation::from_observed_offset(offset, row.quantity as u32)
+            };
+            if let Some(rates) = live_rates {
+                estimated_allocated_commission(rates, definition, day, allocation, price, ts_event, trade)?
+            } else {
+                original_fee(venue, trade).filter(|fee|
+                    fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO)
+                    .context("CTP new historical/external fill has no proven original commission")?
+            }
         };
         if native_order.is_none() {
             ensure!(routes.held.contains_key(&trade) || routes.held.len() < MAX_HELD_REPORT_TRADES,
@@ -525,6 +559,9 @@ impl ReportRoutes {
                     native: row.clone(), venue, received: at, commission: fee, sequence,
                 });
             }
+            if let Some(after) = quota_after {
+                routes.commission_quotas.insert(quota_key, after);
+            }
             return Ok(());
         }
         let report = FillReport::new(emitter.account_id(), instrument, venue, trade, side,
@@ -535,6 +572,9 @@ impl ReportRoutes {
         emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report.clone())))?;
         routes.trades.insert(trade, TradeWitness { native: row.clone(), report });
         routes.held.remove(&trade);
+        if let Some(after) = quota_after {
+            routes.commission_quotas.insert(quota_key, after);
+        }
         Ok(())
     }
 }
@@ -543,8 +583,15 @@ impl ReportRoutes {
 /// The caller has already checked native scope, identity and positive volume.
 pub(super) fn estimated_commission(rates: &RateFacts, definition: &InstrumentAny, day: &str,
     offset: Offset, price: nautilus_model::types::Price, quantity: u32, at: UnixNanos, trade: TradeId) -> Result<Money> {
-    let (amount, observed) = rates.estimate_commission(definition.id(), day, offset,
-        price.as_decimal(), definition.multiplier().as_decimal(), quantity)?;
+    estimated_allocated_commission(rates, definition, day,
+        CommissionAllocation::from_observed_offset(offset, quantity), price, at, trade)
+}
+
+fn estimated_allocated_commission(rates: &RateFacts, definition: &InstrumentAny, day: &str,
+    allocation: CommissionAllocation, price: nautilus_model::types::Price,
+    at: UnixNanos, trade: TradeId) -> Result<Money> {
+    let (amount, observed) = rates.estimate_allocation(definition.id(), day, price.as_decimal(),
+        definition.multiplier().as_decimal(), allocation)?;
     let fee = live_commission(amount, observed, at)?;
     // FillReport has no info field. Correlate with reported ctp_rates.
     log::info!("CTP trade {trade} commission_source=calculated_from_rate rate_received_at_ns={observed}");
@@ -647,6 +694,114 @@ mod tests {
         assert_eq!(live_commission(fee, before, at)?.as_decimal(), fee);
         assert_eq!(live_commission(Decimal::ZERO, before, at)?.as_decimal(), Decimal::ZERO);
         assert!(live_commission(Decimal::new(1, 20), before, at).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn certified_fixture_quota_advances_once_before_held_order_association() -> Result<()> {
+        use crate::common::parse::{CtpInstrument, parse_future};
+        use nautilus_model::enums::AccountType;
+        use nautilus_common::messages::ExecutionEvent;
+        let day = "20261201";
+        let definition: InstrumentAny = parse_future(CtpInstrument {
+            instrument_id: "m2701", exchange_id: "DCE", product_id: "m",
+            product_class: "1", delivery_year: 2027, delivery_month: 1,
+            open_date: "20260102", expire_date: "20270115",
+            volume_multiple: 10, price_tick: Decimal::ONE,
+        }, UnixNanos::default(), UnixNanos::default())?.into();
+        let id = definition.id();
+        let account = AccountId::from("CTP-TEST");
+        let at = reconciliation::event_time(day, "09:05:00")?;
+        let mut cache = Cache::default();
+        cache.add_instrument(definition)?;
+        let routes = ReportRoutes::default();
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
+        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+        let key = (id, day.to_owned(), OrderSide::Buy);
+        let short_key = (id, day.to_owned(), OrderSide::Sell);
+        {
+            let mut active = routes.active.lock().unwrap();
+            let live = active.as_mut().unwrap();
+            assert!(live.commission_quotas.is_empty(), "activation does not prove quota");
+            // Fixture attests the complete stream from these known bases,
+            // including the order of the following individual callbacks.
+            live.commission_quotas.insert(key.clone(), 0);
+            live.commission_quotas.insert(short_key.clone(), 0);
+        }
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+            TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let rates = RateFacts::for_fee_test_contract(1, id);
+        let trade = |system: &str, reference: &str, tid: &str, side, offset, qty, time: &str| {
+            TradeSnapshot {
+                order_ref: reference.into(), exchange: Ok(CtpExchange::Dce),
+                instrument: "m2701".into(), system_id: system.into(), trade_id: tid.into(),
+                side: Some(side), offset: Some(offset), speculative: true, quantity: qty,
+                price: Some(Decimal::from(3100)), date: day.into(), time: time.into(), trading_day: day.into(),
+            }
+        };
+        let event = |row: &TradeSnapshot| TraderPrivateEvent::Trade(at, Arc::new(
+            InvestorRow::trade_for_test(row.clone(), "test", "investor")));
+        let opening = trade("42", "101", "75", CtpOrderSide::Buy, Offset::Open, 2, "09:01:00");
+        let closing = trade("43", "102", "76", CtpOrderSide::Sell, Offset::Close, 3, "09:02:00");
+        routes.deliver_live(1, day, &emitter, event(&opening), Some(&rates))?;
+        routes.deliver_live(1, day, &emitter, event(&opening), Some(&rates))?;
+        {
+            let active = routes.active.lock().unwrap();
+            assert_eq!(active.as_ref().unwrap().commission_quotas.get(&key), Some(&2));
+        }
+        routes.deliver_live(1, day, &emitter, event(&closing), Some(&rates))?;
+        routes.deliver_live(1, day, &emitter, event(&closing), Some(&rates))?;
+        {
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            assert_eq!(live.commission_quotas.get(&key), Some(&0));
+            assert_eq!(live.commission_quotas.get(&short_key), Some(&0));
+            assert_eq!(live.held.len(), 2);
+            assert_eq!(live.held.get(&reconciliation::trade_id(id, day, "76")?).unwrap().commission,
+                Money::from("13 CNY"));
+        }
+        assert!(events.try_recv().is_err());
+        // Associate in reverse order: the fee must remain its observed
+        // amount and the quota must not be advanced again.
+        for row in [&closing, &opening] {
+            let native = OrderSnapshot {
+                local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: row.order_ref.clone() },
+                order_status: b'3' as i8, order_submit_status: b'3' as i8,
+                exchange: Ok(CtpExchange::Dce), instrument: "m2701".into(), system_id: row.system_id.clone(),
+                side: row.side, offset: row.offset, state: Some(OrderState::Resting),
+                is_speculative_limit_day: true, quantity: row.quantity, traded: 0, remaining: row.quantity,
+                price: row.price, insert_date: day.into(), insert_time: "09:00:00".into(),
+                cancel_time: String::new(), trading_day: day.into(),
+            };
+            routes.deliver(1, day, &emitter, TraderPrivateEvent::Order(at, Arc::new(
+                InvestorRow::order_for_test(native, "test", "investor", "funds", &row.system_id))))?;
+            let ExecutionEvent::Report(ExecutionReport::Order(_)) = events.try_recv()? else {
+                anyhow::bail!("Expected native order report");
+            };
+            let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected held fill");
+            };
+            if row.offset == Some(Offset::Close) {
+                assert_eq!(fill.commission, Money::from("13 CNY"));
+                assert_eq!(fill.last_qty, Quantity::from(3));
+            }
+            routes.deliver_live(1, day, &emitter, event(row), Some(&rates))?;
+            assert!(events.try_recv().is_err());
+        }
+        {
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            assert!(live.held.is_empty());
+            assert_eq!(live.commission_quotas.get(&key), Some(&0));
+        }
+        // A failed fee calculation consumes no trusted continuation: the
+        // generation must be retired by the normal private consumer.
+        let failed = trade("44", "103", "77", CtpOrderSide::Buy, Offset::Open, 1, "09:03:00");
+        assert!(routes.deliver_live(1, day, &emitter, event(&failed), None).is_err());
+        assert!(!routes.active.lock().unwrap().as_ref().unwrap().commission_quotas.contains_key(&key));
+        assert!(events.try_recv().is_err());
         Ok(())
     }
 

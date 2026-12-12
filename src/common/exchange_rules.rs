@@ -1,9 +1,8 @@
 //! SDK-independent domestic futures rule arithmetic.
 //!
 //! Pure calculations do not authorize a native command or establish account,
-//! trading-day, rate, or callback coverage. Candidate market rules are
-//! deliberately exercised only by tests until their execution consumers and
-//! native evidence are available.
+//! trading-day, rate, or callback coverage. A known quota must come from
+//! separately certified coverage; live route activation currently supplies none.
 
 use anyhow::{Result, ensure};
 #[cfg(any(test, feature = "ctp", feature = "openctp"))]
@@ -14,7 +13,7 @@ use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
 use crate::{close::ClosePriority, common::enums::Offset};
-#[cfg(test)]
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 use crate::common::enums::CtpExchange;
 
 #[cfg(any(test, feature = "ctp", feature = "openctp"))]
@@ -139,11 +138,10 @@ impl CommissionAllocation {
     }
 }
 
-// ER2 candidate rules have no live caller yet. Keep them private to the
-// offline rule tests rather than exposing unvalidated market admission.
-#[cfg(test)]
+// Internal rule selection, not an execution admission mechanism.
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 #[derive(Debug, Clone, Copy)]
-struct ExchangeRules {
+pub(crate) struct ExchangeRules {
     exchange: CtpExchange,
 }
 
@@ -161,16 +159,16 @@ struct PositionConsumption {
     yesterday: u32,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CommissionPlan {
-    allocation: CommissionAllocation,
-    quota_after: Option<u64>,
+pub(crate) struct CommissionPlan {
+    pub(crate) allocation: CommissionAllocation,
+    pub(crate) quota_after: Option<u64>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 impl ExchangeRules {
-    fn new(exchange: CtpExchange) -> Self { Self { exchange } }
+    pub(crate) fn new(exchange: CtpExchange) -> Self { Self { exchange } }
 
     fn dated(self) -> bool {
         matches!(self.exchange, CtpExchange::Shfe | CtpExchange::Ine)
@@ -182,6 +180,7 @@ impl ExchangeRules {
         matches!(self.exchange, CtpExchange::Dce | CtpExchange::Czce | CtpExchange::Cffex)
     }
 
+    #[cfg(test)]
     fn allocate_close(
         self, request: Quantity, logical_available: Quantity,
         native_available: Option<CloseCapacity>, priority: Option<ClosePriority>,
@@ -201,6 +200,7 @@ impl ExchangeRules {
         }
     }
 
+    #[cfg(test)]
     fn consume_position(self, offset: Offset, qty: u32, today: u64, yesterday: u64)
         -> Result<PositionConsumption> {
         ensure!(qty > 0, "Invalid CTP close quantity");
@@ -224,6 +224,7 @@ impl ExchangeRules {
     /// hedge/held side. A group is (opened, closed) with unknown internal
     /// order; a verified individual trade is a group with one zero count.
     /// No arbitrary TradeID or callback-order tie breaker is used.
+    #[cfg(test)]
     fn recover_quota(
         self, initial: Option<u64>, groups: impl IntoIterator<Item = (u64, u64)>,
     ) -> Result<Option<u64>> {
@@ -239,7 +240,7 @@ impl ExchangeRules {
         Ok((low == high).then_some(low))
     }
 
-    fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
+    pub(crate) fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
         -> Result<CommissionPlan> {
         ensure!(qty > 0, "Invalid CTP commission quantity");
         let (allocation, quota_after) = match offset {
