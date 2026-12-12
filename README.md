@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，以 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider、命令、事件及报告契约为目标，将 CTP 提供的外部事实与能力转换为符合 Nautilus 语义、且遵守市场约束的行情与交易接口。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-12）：** Data、Calendar、Provider 保留既有开发契约；`58bada0` 的顶层 12 项 EXIT_0 和 `46376d7` 的双 ABI 清理回归仅是历史证据。Trader E1–E5 候选已取得双 SDK 标准命令、生命周期、账户及独立进程 Redis 恢复的集中离线证据（`97dd8d3` + `dd78ca6` 四项补测）；旧文件身份测试账本已退役，最终清理修订 `4cc020c` 全量离线回归 12/12、执行账户 17/17 项实际命令 EXIT_0；性能已作清理范围工程审查，原始延迟小幅退化和尾延迟波动仍记录为后续关注项。公开 Trader 接入提供受限只读能力，生产交易关闭；隔离 SDK fixture 的标准命令路径不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
+> **开发状态（2026-12-12）：** Data、Calendar、Provider 保留既有开发契约；`58bada0` 的顶层 12 项 EXIT_0 和 `46376d7` 的双 ABI 清理回归仅是历史证据。Trader E1–E5 候选已取得双 SDK 标准命令、生命周期、账户及独立进程 Redis 恢复的集中离线证据（`97dd8d3` + `dd78ca6` 四项补测）；旧文件身份测试账本已退役，最终清理修订 `4cc020c` 全量离线回归 12/12、执行账户 17/17 项实际命令 EXIT_0；联合研究后的两批局部修正 `4a2639e` 再次通过完整离线回归 12/12、执行账户 17/17；Raw 路径中心延迟重复小幅退化，性能未作无条件验收。公开 Trader 接入提供受限只读能力，生产交易关闭；隔离 SDK fixture 的标准命令路径不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -208,4 +208,4 @@ bash test.sh --full
 
 ### 账户观测配置
 
-`CtpExecutionClientConfig.account_refresh_interval` 为可选空闲资金观测周期。使用 `None` 保留既有活动触发和标准 QueryAccount；使用 `Some(Duration)` 时由已激活的 TraderWorker 在原有原生查询节流下进行周期观测，不能保证严格实时。配置示例中的 struct literal 须包含该字段。此功能处于局部修正后的待回归状态，非生产交易验收。
+`CtpExecutionClientConfig.account_refresh_interval` 为可选空闲资金观测周期。使用 `None` 保留既有活动触发和标准 QueryAccount；使用 `Some(Duration)` 时由已激活的 TraderWorker 在原有原生查询节流下进行周期观测，不能保证严格实时。配置示例中的 struct literal 须包含该字段。此功能在 `4a2639e` 离线回归中通过单元和隔离原生 lifecycle 验证，非生产交易验收。
