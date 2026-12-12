@@ -688,6 +688,8 @@ public:
         return 0;
     }
     int ReqOrderInsert(CThostFtdcInputOrderField* request, int id) override {
+        std::puts("Fixture Trader entered ReqOrderInsert");
+        std::fflush(stdout);
         if (const char* identity_dir = std::getenv("CTP_FIXTURE_IDENTITY_DIR")) {
             std::error_code error;
             auto filename = std::string("intent.20261201.7.-42.") + request->OrderRef + ".json";
@@ -801,6 +803,8 @@ public:
     }
 
     int ReqOrderAction(CThostFtdcInputOrderActionField* request, int id) override {
+        std::puts("Fixture Trader entered ReqOrderAction");
+        std::fflush(stdout);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         if (!scenario || (!inserted_ && !working_recovery() && !close_working_recovery()) || canceled_ || id <= insert_id_ ||
             id != request->RequestID || id != request->OrderActionRef ||
