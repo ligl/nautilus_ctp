@@ -646,10 +646,50 @@ pub(super) fn order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<
 }
 
 pub(super) fn event_time(date: &str, time: &str) -> Result<UnixNanos> {
-    let time = Time::strptime("%H:%M:%S", time)?;
-    let zoned =
-        DateTime::from_parts(trading_date(date)?, time).to_zoned(get_timezone("Asia/Shanghai")?)?;
+    civil_event_time(trading_date(date)?, Time::strptime("%H:%M:%S", time)?)
+}
+
+fn civil_event_time(date: Date, time: Time) -> Result<UnixNanos> {
+    let zoned = DateTime::from_parts(date, time).to_zoned(get_timezone("Asia/Shanghai")?)?;
     try_datetime_to_unix_nanos(zoned.timestamp())
+}
+
+/// A CTP DAY order's CancelTime has no civil date. For the supported
+/// same-business-day lifecycle, consider *every* civil date between the
+/// insert date and TradingDay, including non-trading dates. The latter
+/// conservative superset avoids assuming that callbacks only occur in
+/// scheduled trading phases. Never select the first plausible timestamp
+/// when a second one is possible. No cross-business-day cancellation
+/// coverage is claimed by this projection.
+fn cancellation_time(
+    insert_date: &str,
+    trading_day: &str,
+    cancel_time: &str,
+    inserted: UnixNanos,
+    observed: UnixNanos,
+) -> Result<UnixNanos> {
+    let mut date = trading_date(insert_date)?;
+    let day = trading_date(trading_day)?;
+    let time = Time::strptime("%H:%M:%S", cancel_time)?;
+    ensure!(date <= day && inserted <= observed, "CTP invalid cancellation date bounds");
+    let mut candidate = civil_event_time(date, time)?;
+    if candidate < inserted {
+        date = date.checked_add(jiff::Span::new().days(1))?;
+        ensure!(date <= day, "CTP cancellation has no date within the supported trading day");
+        candidate = civil_event_time(date, time)?;
+    }
+    ensure!(
+        candidate >= inserted && candidate <= observed,
+        "CTP cancellation has no date within the observation bounds"
+    );
+    if date < day {
+        let next = date.checked_add(jiff::Span::new().days(1))?;
+        ensure!(
+            civil_event_time(next, time)? > observed,
+            "CTP cancellation civil date is ambiguous"
+        );
+    }
+    Ok(candidate)
 }
 
 pub(super) fn checked_price(value: Option<Decimal>, instrument: &InstrumentAny) -> Result<Price> {
@@ -810,11 +850,9 @@ pub(super) fn order_report(
     let accepted = event_time(&row.insert_date, &row.insert_time)?;
     let mut last = accepted;
     if status == OrderStatus::Canceled {
-        last = event_time(&row.insert_date, &row.cancel_time)?;
-        ensure!(
-            last >= accepted,
-            "CTP cancellation requires its calendar date"
-        );
+        last = cancellation_time(
+            &row.insert_date, &row.trading_day, &row.cancel_time, accepted, observed,
+        )?;
     }
     ensure!(
         last <= observed,
@@ -846,6 +884,42 @@ pub(super) fn order_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_date_requires_a_unique_supported_candidate() {
+        let at = |date, time| event_time(date, time).unwrap();
+        let observed = at("20261212", "12:00:00");
+        let resolve = |date, day, inserted, canceled, observed| {
+            cancellation_time(date, day, canceled, at(date, inserted), observed)
+        };
+        assert_eq!(
+            resolve("20261201", "20261201", "09:00:00", "09:01:00", observed).unwrap(),
+            at("20261201", "09:01:00"),
+        );
+        assert_eq!(
+            resolve("20261201", "20261202", "23:30:00", "00:30:00", observed).unwrap(),
+            at("20261202", "00:30:00"),
+        );
+        assert_eq!(
+            resolve("20261201", "20261202", "21:30:00", "09:30:00", observed).unwrap(),
+            at("20261202", "09:30:00"),
+        );
+        // Receipt before the second possible occurrence excludes that date.
+        assert_eq!(
+            resolve("20261201", "20261202", "21:00:00", "21:30:00",
+                at("20261201", "22:00:00")).unwrap(),
+            at("20261201", "21:30:00"),
+        );
+        // A later observation does not resolve two possible civil dates.
+        assert!(resolve("20261201", "20261202", "21:00:00", "21:30:00", observed).is_err());
+        // Friday -> Monday: do not silently assign midnight to the weekend.
+        assert!(resolve("20261204", "20261207", "23:30:00", "00:30:00", observed).is_err());
+        assert!(resolve("20261201", "20261201", "09:00:00", "08:59:00", observed).is_err());
+        assert!(resolve("20261201", "20261202", "21:30:00", "09:30:00",
+            at("20261202", "09:29:59")).is_err());
+        assert!(resolve("20261202", "20261201", "09:00:00", "09:01:00", observed).is_err());
+        assert!(resolve("20261201", "20261201", "09:00:00", "", observed).is_err());
+    }
 
     #[test]
     fn account_cache_checks_include_other_markets_but_not_other_accounts() {
