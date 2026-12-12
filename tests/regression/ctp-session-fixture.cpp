@@ -350,7 +350,9 @@ public:
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
             const bool rates = mode && std::strcmp(mode, "rates") == 0;
             // Independent, explicit broker report oracle, in CNY cents.
-            account.Commission = close_count_ == 1 ? (rates ? 3.10 : 2.0) : (rates ? 6.25 : 5.0);
+            const bool settlement_cents = mode && std::strcmp(mode, "settlement-cents") == 0;
+            account.Commission = close_count_ == 1 ? (settlement_cents ? 3.11 : rates ? 3.10 : 2.0)
+                : ((rates || settlement_cents) ? 6.25 : 5.0);
             account.Balance = 1000000.0 - account.Commission;
             if (rollover_recovery()) {
                 // Prior opening fee is already reflected in pre-balance.

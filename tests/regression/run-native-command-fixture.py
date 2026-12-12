@@ -89,6 +89,8 @@ def main():
                        help="run only reconnect and explicit Core reconciliation scenarios")
     modes.add_argument("--persistence", action="store_true",
                         help="run only the two-process standard Core persistence case (isolated Redis)")
+    modes.add_argument("--settlement-cents", action="store_true",
+                       help="run only the synthetic settled-cent LiveNode round trip")
     args = parser.parse_args()
     path = Path(__file__).with_name("tts-front-faults.py")
     spec = importlib.util.spec_from_file_location("ctp_fixture_helpers", path)
@@ -104,7 +106,7 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for case in ("same", "next", "explicit", "partial", "full"):
+        for case in (() if args.settlement_cents else ("same", "next", "explicit", "partial", "full")):
             next_day = case == "next"
             explicit = case in ("explicit", "partial", "full")
             lifecycle_env = env.copy()
@@ -146,9 +148,9 @@ def main():
             return
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
-        for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
+        for scenario in (() if args.settlement_cents else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
-                         "insert-accepted-no-response"):
+                         "insert-accepted-no-response")):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
@@ -167,11 +169,11 @@ def main():
             assert f"native fixture protocol: {scenario} PASS" in result.stdout, scenario
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
-        for scenario, fee_mode in (
+        for scenario, fee_mode in ((("r1-fill", "settlement-cents"),) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
-            ("r1-fill", "rates"), ("r1-partial", "unknown"),
-        ):
+            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-partial", "unknown"),
+        )):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             if fee_mode:
                 env["CTP_FIXTURE_FEE_MODE"] = fee_mode

@@ -428,4 +428,62 @@ mod tests {
         assert!(invalid.estimate(Decimal::ONE, 1, 1).is_err());
         assert!(terms.estimate(Decimal::MAX, 10, 1).is_err());
     }
+
+    // Research-only candidate: no production dispatch or permission change.
+    // Do not infer a rule for mixed fees or fractional-cent fixed rates.
+    fn settlement_candidate(terms: RateTerms, price: Decimal, multiplier: i32, qty: u32) -> Result<Decimal> {
+        let money = terms.by_money.context("Unknown by-money rate")?;
+        let volume = terms.by_volume.context("Unknown by-volume rate")?;
+        ensure!(money.is_zero() || volume.is_zero(), "Mixed fee settlement unverified");
+        ensure!(volume.round_dp(2) == volume, "Sub-cent fixed fee settlement unverified");
+        let raw = terms.estimate(price, multiplier, qty)?;
+        Ok(raw.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
+    }
+
+    #[test]
+    fn settlement_candidate_external_observations() {
+        let data = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+            "/test_data/commission/settlement-observations.csv"));
+        let mut count = 0;
+        let mut shfe = 0;
+        let mut amount_based = 0;
+        let mut multi_lot = 0;
+        for line in data.lines().skip(1) {
+            let fields: Vec<_> = line.split(',').collect();
+            assert_eq!(fields.len(), 10, "{line}");
+            let price: Decimal = fields[4].parse().unwrap();
+            let multiplier: i32 = fields[5].parse().unwrap();
+            let qty: u32 = fields[6].parse().unwrap();
+            let money: Decimal = fields[7].parse().unwrap();
+            let volume: Decimal = fields[8].parse().unwrap();
+            let expected: Decimal = fields[9].parse().unwrap();
+            let terms = RateTerms { by_money: Some(money), by_volume: Some(volume) };
+            let fee = settlement_candidate(terms, price, multiplier, qty).unwrap();
+            assert_eq!(fee, expected, "{line}");
+            let core_money = nautilus_model::types::Money::from_decimal_exact(
+                fee, nautilus_model::types::Currency::CNY()).unwrap();
+            assert_eq!(core_money.as_decimal(), expected, "{line}");
+            count += 1;
+            shfe += usize::from(fields[2].starts_with("SHFE."));
+            amount_based += usize::from(!money.is_zero());
+            multi_lot += usize::from(!money.is_zero() && qty > 1);
+        }
+        assert_eq!((count, shfe, amount_based, multi_lot), (86, 39, 63, 16));
+    }
+
+    #[test]
+    fn settlement_candidate_rounds_per_fill_and_rejects_unverified_scope() {
+        let terms = RateTerms { by_money: Some(Decimal::new(1, 4)), by_volume: Some(Decimal::ZERO) };
+        let fee = |price, qty| settlement_candidate(terms, Decimal::from(price), 10, qty).unwrap();
+        assert_eq!(fee(3105, 1), Decimal::new(311, 2));
+        assert_eq!(fee(3104, 1), Decimal::new(310, 2));
+        assert_eq!(fee(3105, 2), Decimal::new(621, 2));
+        assert_ne!(fee(3105, 1) + fee(3105, 1), fee(3105, 2));
+        let mixed = RateTerms { by_volume: Some(Decimal::ONE), ..terms };
+        let subcent = RateTerms { by_money: Some(Decimal::ZERO), by_volume: Some(Decimal::new(5, 3)) };
+        let unknown = RateTerms { by_volume: None, ..terms };
+        for invalid in [mixed, subcent, unknown] {
+            assert!(settlement_candidate(invalid, Decimal::ONE, 1, 1).is_err());
+        }
+    }
 }

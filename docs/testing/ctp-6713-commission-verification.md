@@ -35,3 +35,18 @@ CANDIDATE_MATCH 表示选定样本中逐笔按额 half-up 至分再加按手费�
 本次未获取 owner-local 正文或执行新的柜台实验。工具自测仅是合成数据，需在本机执行；真实复算、locked Core 消费及生产柜台验收仍待完成。禁止把本工具当作生产结算 parser 或用结果解除未知费用 gate。
 
 根目录缺失为 BLOCKED，存在但无候选也返回 2。默认正文可由 `CTP_CAPTURE_SETTLEMENT_BODY=1` 显式保存在对应 run 的 `settlement.body`。
+
+## 2026-12-12：公开结算算例与 Core 消费回归
+
+外部样本固定至 [futures-position-simulator-go@c1a9562](https://github.com/dream-until-dawn/futures-position-simulator-go/tree/c1a95625df7251e1ffb08073dc5464fc2a1075cf/testdata/refdata)。费率使用 20260915 声明快照；七张结算单共 108 条，取 86 条具备本合约费率、单一投资者范围且费用档位无歧义的记录（SHFE 39、其他市场 47；金额计费 63，按手/零费 23，多手金额计费 16）。排除 9 条缺少本合约费率及另外 13 条通用 Close 档位歧义记录；不借用同品种费率，不使用结算金额反选档位。乘数由成交额/(价格×手数) 推得且为整数，不能独立证明交易所合约定义；跨日费率有效性、实际账户一致性和 SDK 版本均未证明。CSV 仅保留计算所需公开数值与源行定位，不含账户或资金摘要。其他市场算例只检验算术，不扩展适配器支持。
+
+研究候选仅在 Rust 测试内：金额计费逐成交 half-up 到分，固定费率须已为整分；混合费率、亚分固定费率、未知费率仍拒绝，不预先裁定。保留现有未舍入 RateTerms 估算和合成高精度消费测试。独立 settlement-cents LiveNode fixture 以 3.11/3.14 元作为 oracle，检验成交时点 reported balance 未重复扣减、Order 费用、Position 净盈亏及最终柜台报告；不宣称真实费率查询已验证，也不启用生产费用。
+
+本机验证：
+
+```bash
+cargo test --locked --no-default-features --features ctp --lib settlement_candidate
+python3 tests/regression/run-native-command-fixture.py --family ctp --headers "$HEADERS_CTP" --settlement-cents
+```
+
+上述新增 Rust 和 SDK fixture 尚未运行；定点算术离线对照已完成。当前无原始本机采集，不重新发起真实交易。

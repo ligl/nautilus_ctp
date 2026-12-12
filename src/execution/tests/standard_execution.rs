@@ -35,6 +35,13 @@ impl ExecutionClientFactory for FixtureFactory {
                 fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
             }
         }
+        if fee_mode == "settlement-cents" {
+            ensure!(scenario == "r1-fill", "Settlement cents oracle is scoped to the round trip");
+            for (system, trade, fee) in [("42", "75", "3.11 CNY"), ("43", "76", "3.14 CNY")] {
+                let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
+                fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
+            }
+        }
         if scenario == "r4-rollover" {
             let id = "rb2701-XSGE.CTP".parse()?;
             let venue = reconciliation::order_id(id, "20261202", "43")?;
@@ -312,12 +319,30 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
+        if self.fee_mode == "settlement-cents" {
+            // At the fill callback, before the final broker report is applied,
+            // Core must retain the most recent authoritative account balances.
+            let cache = self.cache();
+            let account = cache.account(&event.account_id).expect("Core reported account");
+            assert!(!account.calculated_account_state());
+            let report = account.last_event().expect("Original account report");
+            assert!(report.is_reported);
+            let balance = report.balances.iter().find(|b| b.total.currency == Currency::CNY()).unwrap();
+            assert_eq!(account.balance_total(Some(Currency::CNY())), Some(balance.total));
+            assert_eq!(account.balance_free(Some(Currency::CNY())), Some(balance.free));
+            assert_eq!(account.balance_locked(Some(Currency::CNY())), Some(balance.locked));
+            assert!(balance.total == Money::from("1000000 CNY") ||
+                (event.client_order_id == ClientOrderId::from("O-CLOSE")
+                    && balance.total == Money::from("999996.89 CNY")),
+                "A fill must not debit the reported balance or observe a future report");
+        }
         if event.client_order_id == ClientOrderId::from("O-OPEN") {
             assert!(!matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover" | "r3-physical-refresh"),
                 "covered opening trade must never be delivered again");
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
                 "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
+                "settlement-cents" => Some(Money::from("3.11 CNY")),
                 "unknown" => None,
                 _ => Some(Money::from("2 CNY")),
             };
@@ -343,7 +368,8 @@ nautilus_strategy!(FixtureStrategy, {
         } else {
             let expected = if self.fee_mode == "rates" {
                 Money::from_decimal_exact("3.141".parse().unwrap(), Currency::CNY()).unwrap()
-            } else { Money::from("3 CNY") };
+            } else if self.fee_mode == "settlement-cents" { Money::from("3.14 CNY") }
+            else { Money::from("3 CNY") };
             assert_eq!(event.commission, Some(expected));
             assert_eq!(event.position_id, *self.opening_position.borrow());
             if self.scenario == "r4-rollover" {
@@ -353,7 +379,7 @@ nautilus_strategy!(FixtureStrategy, {
                 assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261202:76");
             }
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
-            assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "rates" { "-6.25 CNY" } else { "-5 CNY" })]);
+            assert_eq!(snapshot.realized_pnls, vec![Money::from(if matches!(self.fee_mode.as_str(), "rates" | "settlement-cents") { "-6.25 CNY" } else { "-5 CNY" })]);
             // The final real fill must reach Core before the authoritative
             // funds report; the account-state subscriber stops the node.
             self.terminal.replace(Some(OrderStatus::Filled));
@@ -499,7 +525,7 @@ async fn native_live_node_orders() -> Result<()> {
     // The standard Portfolio account-state topic is published only after
     // Core applies the report. No polling, artificial delay or shadow ledger.
     let seed = scenario == "r3-seed";
-    let final_balance = Money::from(if seed { "999998 CNY" } else if fee_mode == "rates" { "999993.75 CNY" } else { "999995 CNY" });
+    let final_balance = Money::from(if seed { "999998 CNY" } else if matches!(fee_mode.as_str(), "rates" | "settlement-cents") { "999993.75 CNY" } else { "999995 CNY" });
     let final_free = if seed { Money::from("996898 CNY") } else { final_balance };
     let final_locked = Money::from(if seed { "3100 CNY" } else { "0 CNY" });
     let report_seen = Rc::new(RefCell::new(false));
@@ -621,8 +647,13 @@ async fn native_live_node_orders() -> Result<()> {
             // Position retains exact commissions; Portfolio snapshot and broker cash use currency cents.
             let realized = if fee_mode == "rates" {
                 Money::from_decimal_exact("-6.246".parse()?, Currency::CNY())?
-            } else { Money::from("-5 CNY") };
+            } else if fee_mode == "settlement-cents" { Money::from("-6.25 CNY") }
+            else { Money::from("-5 CNY") };
             assert_eq!(position.realized_pnl, Some(realized));
+            if fee_mode == "settlement-cents" {
+                assert_eq!(open.commissions().get(&Currency::CNY()), Some(&Money::from("3.11 CNY")));
+                assert_eq!(close.commissions().get(&Currency::CNY()), Some(&Money::from("3.14 CNY")));
+            }
             assert_eq!(close.status(), OrderStatus::Filled);
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);
