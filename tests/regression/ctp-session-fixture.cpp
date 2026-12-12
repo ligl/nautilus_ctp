@@ -456,6 +456,7 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
+        if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
             emit("hc2701", THOST_FTDC_PD_Short, 1);
@@ -619,8 +620,15 @@ public:
         }
         const char* recovery = std::getenv("CTP_FIXTURE_EXPLICIT_RECONCILIATION");
         if (recovery) {
-            // An external resting order is canceled while this client is offline.
-            auto row = private_order_row(lifecycle_reopened(), false, "101", "     42");
+            const bool cancel = std::strcmp(recovery, "explicit") == 0;
+            auto row = private_order_row(cancel && lifecycle_reopened(), false, "101", "     42");
+            if (!cancel) {
+                row.VolumeTotalOriginal = 2;
+                row.VolumeTraded = gap_quantity();
+                row.VolumeTotal = 2 - row.VolumeTraded;
+                if (row.VolumeTraded) row.OrderStatus = row.VolumeTotal
+                    ? THOST_FTDC_OST_PartTradedQueueing : THOST_FTDC_OST_AllTraded;
+            }
             row.SessionID = -43;
             spi_->OnRspQryOrder(&row, nullptr, id, false);
         }
@@ -682,6 +690,11 @@ public:
             if (recovery_fault_ == RecoveryFault::PrivateTrade) {
                 spi_->OnRtnTrade(&row);
             }
+        }
+        if (const int quantity = gap_quantity()) {
+            auto row = recovered_trade_row();
+            row.Volume = quantity;
+            spi_->OnRspQryTrade(&row, nullptr, id, false);
         }
         if (covered_recovery()) {
             auto seed = recovered_trade_row();
@@ -910,6 +923,13 @@ private:
     static bool lifecycle_reopened() {
         const char* marker = std::getenv("CTP_FIXTURE_LIFECYCLE_PHASE_FILE");
         return marker && std::filesystem::exists(marker);
+    }
+
+    static int gap_quantity() {
+        const char* scenario = std::getenv("CTP_FIXTURE_EXPLICIT_RECONCILIATION");
+        if (!scenario || !lifecycle_reopened()) return 0;
+        if (std::strcmp(scenario, "partial") == 0) return 1;
+        return std::strcmp(scenario, "full") == 0 ? 2 : 0;
     }
 
     static bool lifecycle_next_day() {

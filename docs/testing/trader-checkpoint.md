@@ -486,3 +486,12 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 新增场景中，活动连接失联并释放后，宿主显式重连，调用 ExecutionEngine 获取并应用快照。Core 将同日已知 SHFE 挂单从 Accepted 更新为 Canceled。重复对账后仍只有一笔订单和一个撤销事件，原生报单和撤单次数均为零。此证据不覆盖断线期间成交完整性、跨日活动订单恢复或 LiveNode 自动重启对账。生产发送仍关闭。
 
 本轮离线日志位于 `target/validation/reconcile.oH7G9h`。CTP 和 OpenCTP 分别执行 `cargo test --locked --offline --no-default-features --features <family> --lib`，各 423 通过、0 失败、9 忽略，两套 SDK 的 dev 库构建均通过。无 SDK 库测试 9 通过。两套 SDK 的 `run-native-command-fixture.py --lifecycle-only` 各通过 3 个场景，覆盖路由安装前同日及跨日重连、活动路由失联后显式对账。本轮未跑全量回归、Redis 持久化、性能或 release 构建，未连接柜台。
+
+## 活动断线期间部分成交、全部成交与重复回报（2026-12-12）
+
+基线 `3ea697f`。在本地 Trader SDK 中让同日已确认身份的 SHFE 两手外部挂单于断线期间成交一手或两手。复用宿主显式重连路径。未修改生产行为，详见实施契约 §13.28。
+
+- 独立订单、持仓报告分别验证 PartiallyFilled 与 Filled、累计一手或两手和对应多头持仓。将订单报告交给 ExecutionEngine 后，缺少权威成交的订单仍为 Accepted，Core 成交和持仓未增加。定向成交和完整快照均因缺少原始手续费明确失败。未入账成交自动恢复为 DEFERRED。
+- 对照组由测试显式输入带原始手续费和 CTP 元数据的 OrderFilled。两次重复快照和两次单笔报告重放后，订单保持一笔成交，持仓保持一个成交事件，数量、手续费和已实现盈亏不变。私有路由另测相同成交编号但数量冲突的回报，拒绝交付且不重新计费。
+
+最终日志位于 `target/validation/gap-final`。CTP、OpenCTP 依次运行 `cargo test --locked --offline --no-default-features --features <family> --lib execution::`，各 50 通过、0 失败、3 忽略、379 过滤。两套 SDK 分别离线运行 `run-native-command-fixture.py --lifecycle-only`，各 5/5 通过，无报单或撤单。项目布局检查与 git diff --check 通过。未执行全量回归或 release 构建，未连接柜台。

@@ -785,6 +785,14 @@ mod tests {
         };
         assert_eq!(fill.venue_order_id, later_venue);
         assert_eq!(fill.commission, fee);
+        // Same identity with changed economics cannot be silently deduplicated.
+        let mut conflict = trade.clone();
+        conflict.quantity += 1;
+        let error = routes.deliver_with_fee(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
+            Arc::new(InvestorRow::trade_for_test(conflict, "test", "investor"))),
+            |_, _| panic!("replay must not reprice the original commission")).unwrap_err();
+        assert!(error.to_string().contains("conflicting replayed private trade"));
+        assert!(rx.try_recv().is_err());
         routes.record_fault(1, "conflicting attribution".into());
         assert!(routes.ensure_healthy(1).is_err());
         Ok(())

@@ -104,14 +104,15 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for case in ("same", "next", "explicit"):
+        for case in ("same", "next", "explicit", "partial", "full"):
             next_day = case == "next"
+            explicit = case in ("explicit", "partial", "full")
             lifecycle_env = env.copy()
             lifecycle_env["CTP_FIXTURE_SEND_SCENARIO"] = "lifecycle"
             lifecycle_env["CTP_FIXTURE_DISCONNECT_FILE"] = str(Path(directory) / f"cut-{case}")
             lifecycle_env["CTP_FIXTURE_LIFECYCLE_PHASE_FILE"] = str(Path(directory) / f"phase-{case}")
-            if case == "explicit":
-                lifecycle_env["CTP_FIXTURE_EXPLICIT_RECONCILIATION"] = "1"
+            if explicit:
+                lifecycle_env["CTP_FIXTURE_EXPLICIT_RECONCILIATION"] = case
             if next_day:
                 lifecycle_env["CTP_FIXTURE_LIFECYCLE_NEXT_DAY"] = "1"
                 lifecycle_env["CTP_FIXTURE_IDLE_ACCOUNT_FILE"] = str(Path(directory) / "idle-account-next")
@@ -126,12 +127,14 @@ def main():
             assert "1 passed; 0 failed" in result.stdout
             assert result.stdout.count("Fixture Trader authenticated") == 2
             assert result.stdout.count("Fixture Trader released") == 2
-            assert result.stdout.count("Fixture Trader emitted late callbacks") == (1 if case == "explicit" else 2)
+            assert result.stdout.count("Fixture Trader emitted late callbacks") == (1 if explicit else 2)
             assert "Fixture Trader received one order insert" not in result.stdout
             assert "Fixture Trader received one order action" not in result.stdout
-            if case == "explicit":
+            if explicit:
                 assert "explicit Core reconciliation after active disconnect: PASS" in result.stdout
-                assert result.stdout.count("Fixture Trader order query completed") == 3
+                assert result.stdout.count("Fixture Trader order query completed") == (3 if case == "explicit" else 5)
+                if case != "explicit":
+                    assert f"{case} gap fee gate and covered replay: PASS" in result.stdout
                 continue
             assert f"native Trader lifecycle generation {'20261202' if next_day else '20261201'}: PASS" in result.stdout
             if next_day:

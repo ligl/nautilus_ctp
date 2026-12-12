@@ -401,7 +401,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         Ok(())
     }
     async fn account(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-        day: &str, funds: Money) -> Result<()> {
+        day: &str, funds: Money) -> Result<AccountAny> {
         let ExecutionEvent::Account(state) = tokio::time::timeout(Duration::from_secs(25), rx.recv())
             .await?.context("Fixture execution channel ended")? else {
                 anyhow::bail!("Expected authoritative AccountState, not a stale execution event");
@@ -409,14 +409,15 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         assert!(state.is_reported);
         assert_eq!(state.balances[0].total, funds);
         assert_eq!(state.info.as_ref().unwrap().get("ctp_account").unwrap()["trading_day"], day);
-        Ok(())
+        Ok(state.into())
     }
-    if std::env::var_os("CTP_FIXTURE_EXPLICIT_RECONCILIATION").is_some() {
+    if let Ok(scenario) = std::env::var("CTP_FIXTURE_EXPLICIT_RECONCILIATION") {
         use nautilus_common::clock::VirtualClock;
         use nautilus_execution::engine::ExecutionEngine;
 
         let instrument = intent::tests::contract();
-        let venue = reconciliation::order_id(instrument.id(), "20261201", "42")?;
+        let id = instrument.id();
+        let venue = reconciliation::order_id(id, "20261201", "42")?;
         cache.borrow_mut().add_instrument(instrument)?;
         let generation = Arc::clone(&client.generation);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -437,29 +438,120 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         assert!(engine.generate_mass_status(&client_id, None).await.is_err());
         assert!(engine.disconnect().await.is_err(), "active loss must reach the host");
         assert!(events.try_recv().is_err() && systems.try_recv().is_err());
-        std::fs::write(&phase, b"venue canceled the order during the gap")?;
+        std::fs::write(&phase, b"venue changed the order during the gap")?;
         engine.connect().await?;
         socket(&mut systems, SocketState::Connected).await?;
-        account(&mut events, "20261201", Money::from("1000001 CNY")).await?;
+        let current = account(&mut events, "20261201", Money::from("1000001 CNY")).await?;
+        cache.borrow_mut().add_account(current)?;
         let second = generation.load(Ordering::Acquire);
         assert!(second > first);
-        for expected in [OrderStatus::Accepted, OrderStatus::Canceled] {
-            let start = get_atomic_clock_realtime().get_time_ns();
-            let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing new mass")?;
-            assert!(mass.ts_init >= start);
-            assert_eq!(mass.order_reports().len(), 1);
-            let row = &mass.order_reports()[&venue];
-            assert_eq!(row.client_order_id, Some(owner));
-            assert_eq!(row.order_status, OrderStatus::Canceled);
-            assert!(mass.ts_init <= row.ts_init);
-            assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
-            assert_eq!(cache.borrow().order(&owner).unwrap().status(), expected);
-            engine.reconcile_execution_mass_status(&mass);
-            assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Canceled);
-            assert_eq!(cache.borrow().orders_refs(None, None, None, None, None).len(), 1);
-            assert_eq!(cache.borrow().order(&owner).unwrap().events().into_iter()
-                .filter(|event| matches!(event, nautilus_model::events::OrderEventAny::Canceled(_))).count(), 1);
-            assert_eq!(generation.load(Ordering::Acquire), second);
+        if scenario != "explicit" {
+            use nautilus_core::UUID4;
+            use nautilus_model::{
+                enums::{LiquiditySide, OrderType}, events::{OrderEventAny, OrderFilled},
+                identifiers::TradeId, types::Price,
+            };
+            let (qty, status) = match scenario.as_str() {
+                "partial" => (Quantity::from(1), OrderStatus::PartiallyFilled),
+                "full" => (Quantity::from(2), OrderStatus::Filled),
+                _ => bail!("Unexpected lifecycle scenario"),
+            };
+            let adapter = engine.get_client(&client_id).context("Missing registered client")?;
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let orders = adapter.generate_order_status_reports(&GenerateOrderStatusReports::new(
+                UUID4::new(), now, false, Some(id), None, None, None, None,
+            )).await?;
+            assert_eq!(orders.len(), 1);
+            let row = &orders[0];
+            assert_eq!((row.client_order_id, row.venue_order_id), (Some(owner), venue));
+            assert_eq!((row.order_status, row.quantity, row.filled_qty), (status, Quantity::from(2), qty));
+            let positions = adapter.generate_position_status_reports(&GeneratePositionStatusReports::new(
+                UUID4::new(), now, Some(id), None, None, None, None,
+            )).await?;
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].instrument_id, id);
+            assert_eq!(positions[0].position_side, nautilus_model::enums::PositionSide::Long);
+            assert_eq!(positions[0].quantity, qty);
+            let error = adapter.generate_fill_reports(GenerateFillReports::new(
+                UUID4::new(), now, Some(id), Some(venue), None, None, None, None,
+            )).await.unwrap_err();
+            assert!(format!("{error:#}").contains("no proven original commission"), "{error:#}");
+            engine.reconcile_order_status_report(row);
+            let error = engine.generate_mass_status(&client_id, None).await.unwrap_err();
+            assert!(format!("{error:#}").contains("no proven original commission"), "{error:#}");
+            let strategy = {
+                let cache = cache.borrow();
+                let order = cache.order(&owner).unwrap();
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert!(order.filled_qty().is_zero() && order.trade_ids().is_empty());
+                assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+                order.strategy_id()
+            };
+
+            // Separate control: an independently booked Core event with original
+            // fee and CTP metadata. Native trade history alone cannot supply it.
+            let at = reconciliation::event_time("20261201", "09:00:01")?;
+            let trade = TradeId::new_checked(format!("{id}:20261201:75"))?;
+            let fee = Money::from("2 CNY");
+            let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
+                .into_iter().collect();
+            engine.process(&OrderEventAny::Filled(OrderFilled::new(
+                trader, strategy, id, owner, venue, AccountId::from("CTP-TEST"), trade,
+                OrderSide::Buy, OrderType::Limit, qty, Price::from("3100"), Currency::CNY(),
+                LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, true, None, Some(fee), Some(info),
+            )));
+            let check = || {
+                let cache = cache.borrow();
+                let order = cache.order(&owner).unwrap();
+                assert_eq!(order.status(), status);
+                assert_eq!(order.filled_qty(), qty);
+                assert_eq!(order.trade_ids().len(), 1);
+                assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+                let positions = cache.positions_open_refs(None, None, None, None, None);
+                assert_eq!(positions.len(), 1);
+                let position = &positions[0];
+                assert_eq!(position.quantity, qty);
+                assert_eq!(position.side, nautilus_model::enums::PositionSide::Long);
+                assert_eq!(position.events.len(), 1);
+                assert_eq!(position.events[0].trade_id, trade);
+                (order.events().len(), position.id, position.realized_pnl)
+            };
+            let before = check();
+            for _ in 0..2 {
+                let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing covered mass")?;
+                assert_eq!(mass.order_reports()[&venue].order_status, status);
+                assert_eq!(mass.order_reports()[&venue].filled_qty, qty);
+                assert_eq!(mass.position_reports()[&id][0].quantity, qty);
+                let fills = mass.fill_reports();
+                assert_eq!(fills[&venue].len(), 1);
+                let fill = &fills[&venue][0];
+                assert_eq!((fill.trade_id, fill.last_qty, fill.commission), (trade, qty, fee));
+                engine.reconcile_execution_mass_status(&mass);
+                assert_eq!(check(), before);
+                engine.reconcile_fill_report(fill);
+                assert_eq!(check(), before);
+                assert_eq!(generation.load(Ordering::Acquire), second);
+            }
+            println!("{scenario} gap fee gate and covered replay: PASS");
+        } else {
+            for expected in [OrderStatus::Accepted, OrderStatus::Canceled] {
+                let start = get_atomic_clock_realtime().get_time_ns();
+                let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing new mass")?;
+                assert!(mass.ts_init >= start);
+                assert_eq!(mass.order_reports().len(), 1);
+                let row = &mass.order_reports()[&venue];
+                assert_eq!(row.client_order_id, Some(owner));
+                assert_eq!(row.order_status, OrderStatus::Canceled);
+                assert!(mass.ts_init <= row.ts_init);
+                assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
+                assert_eq!(cache.borrow().order(&owner).unwrap().status(), expected);
+                engine.reconcile_execution_mass_status(&mass);
+                assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Canceled);
+                assert_eq!(cache.borrow().orders_refs(None, None, None, None, None).len(), 1);
+                assert_eq!(cache.borrow().order(&owner).unwrap().events().into_iter()
+                    .filter(|event| matches!(event, nautilus_model::events::OrderEventAny::Canceled(_))).count(), 1);
+                assert_eq!(generation.load(Ordering::Acquire), second);
+            }
         }
         engine.disconnect().await?;
         socket(&mut systems, SocketState::Disconnected).await?;
