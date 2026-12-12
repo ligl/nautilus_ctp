@@ -653,6 +653,8 @@ public:
             // terminal response. Even identical economics invalidate a cut.
             if (refresh_order_queries_ == 2 || refresh_order_queries_ == 3) spi_->OnRtnOrder(&active_order_);
         }
+        std::puts("Fixture Trader order query completed");
+        std::fflush(stdout);
         spi_->OnRspQryOrder(nullptr, nullptr, id, true);
         return 0;
     }
