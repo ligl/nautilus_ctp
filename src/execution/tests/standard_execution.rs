@@ -166,6 +166,10 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario == "public-rates" {
+            std::fs::write(std::env::var("CTP_FIXTURE_PRIVATE_TRADE_FILE")?, [])?;
+            return Ok(());
+        }
         if matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover" | "r3-physical-refresh") {
             // In the persisted case this index MUST come from Core load_cache.
             let position = {
@@ -354,6 +358,15 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
+        if self.scenario == "public-rates" {
+            assert!(event.reconciliation);
+            assert_eq!(event.commission, Some(Money::from_decimal_exact(
+                "3.1062".parse().unwrap(), Currency::CNY()).unwrap()));
+            let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
+            assert_eq!(snapshot.realized_pnls, vec![Money::from("-3.11 CNY")]);
+            self.finish(OrderStatus::Filled);
+            return;
+        }
         if matches!(self.fee_mode.as_str(), "settlement-cents" | "settlement-rates") {
             // At the fill callback, before the final broker report is applied,
             // Core must retain the most recent authoritative account balances.
@@ -436,7 +449,7 @@ async fn native_live_node_orders() -> Result<()> {
         "cancel-error" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
+        "public-rates" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -459,13 +472,19 @@ async fn native_live_node_orders() -> Result<()> {
     ensure!(redis_port.is_none() || matches!(scenario.as_str(), "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
+    let factory: Box<dyn ExecutionClientFactory> = if scenario == "public-rates" {
+        ensure!(config.trader.front.library.is_absolute()
+            && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+            "Isolated fixture required");
+        Box::new(crate::factories::CtpExecutionClientFactory)
+    } else { Box::new(FixtureFactory) };
     let mut builder = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
         .with_delay_post_stop_secs(0)
         .with_exec_engine_config(LiveExecutionEngineConfig {
             reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "r3-covered" | "r4-rollover"),
             generate_missing_orders: false, ..Default::default()
         })
-        .add_exec_client_with_routing(Some("CTP".into()), Box::new(FixtureFactory), Box::new(config), routing)?;
+        .add_exec_client_with_routing(Some("CTP".into()), factory, Box::new(config), routing)?;
     if let Some(port) = redis_port {
         use nautilus_common::cache::config::CacheConfig;
         use nautilus_infrastructure::redis::cache::RedisCacheConfig;
@@ -545,7 +564,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if matches!(scenario.as_str(), "external-cancel-retry" | "batch-cancel" | "cancel-all") {
+    if matches!(scenario.as_str(), "public-rates" | "external-cancel-retry" | "batch-cancel" | "cancel-all") {
         node.kernel().cache().borrow_mut().add_instrument(intent::tests::contract())?;
         node.register_external_order_claims("FIXTURE-001".into(), &["rb2701-XSGE.CTP".parse()?])?;
     }
@@ -643,6 +662,28 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(detail.contains("unresolved"), "{detail}");
     } else { run?; }
     assert_eq!(*terminal.borrow(), Some(expected));
+    if scenario == "public-rates" {
+        {
+            let cache = cache.borrow();
+            let orders = cache.orders_refs(None, None, None, None, None);
+            assert_eq!(orders.len(), 1);
+            let order = &orders[0];
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.trade_ids().len(), 1);
+            let fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
+            assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+            let positions = cache.positions_open_refs(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].commissions(), vec![fee]);
+            assert_eq!(positions[0].realized_pnl, Some(-fee));
+            let account = cache.account(&AccountId::from("CTP-TEST")).unwrap();
+            assert_eq!(account.balance_total(Some(Currency::CNY())), Some(Money::from("1000000 CNY")));
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if matches!(scenario.as_str(), "batch-cancel" | "cancel-all") {
         {
             let cache = cache.borrow();

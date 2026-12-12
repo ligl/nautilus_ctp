@@ -114,7 +114,9 @@ pub struct CtpExecutionClientConfig {
     /// Native CNY funds account identity, distinct from the login UserID.
     pub native_account_id: String,
     pub connect_timeout: Duration,
-    /// Explicit instruments for read-only broker rate observations at bootstrap.
+    /// Query these contracts at bootstrap. For new SHFE speculative opens
+    /// executed after observation in this session, report the raw estimated
+    /// commission using the bound rate. Never reprice historical fills.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
     /// Optional idle account observation interval. None preserves activity/on-demand refresh.

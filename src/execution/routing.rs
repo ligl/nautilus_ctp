@@ -20,7 +20,7 @@ use nautilus_model::{
 use tokio::sync::Notify;
 
 use crate::{common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
-    ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession}};
+    ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, RateFacts, ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession}};
 use super::reconciliation;
 
 const MAX_REPORT_TRADE_WITNESSES: usize = 16_384;
@@ -386,6 +386,15 @@ impl ReportRoutes {
         Ok(report)
     }
 
+    pub(super) fn deliver_live(&self, generation: u64, day: &str,
+        emitter: &ExecutionEventEmitter, event: TraderPrivateEvent, rates: Option<&RateFacts>) -> Result<()> {
+        if let TraderPrivateEvent::Trade(at, observation) = event {
+            return self.deliver_trade(generation, day, emitter, at, observation.trade(), None,
+                |_, _| None, rates);
+        }
+        self.deliver(generation, day, emitter, event)
+    }
+
     pub(super) fn deliver(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent) -> Result<()> {
         self.deliver_with_fee(generation, day, emitter, event, |_, _| None)
@@ -397,7 +406,7 @@ impl ReportRoutes {
         let (at, observation) = match event {
             TraderPrivateEvent::Order(at, observation) => (at, observation),
             TraderPrivateEvent::Trade(at, observation) => {
-                return self.deliver_trade(generation, day, emitter, at, observation.trade(), None, original_fee);
+                return self.deliver_trade(generation, day, emitter, at, observation.trade(), None, original_fee, None);
             }
             TraderPrivateEvent::Command(..) => anyhow::bail!("Unexpected CTP private command reply on report route"),
         };
@@ -440,7 +449,7 @@ impl ReportRoutes {
         };
         for trade in held {
             self.deliver_trade(generation, day, emitter, trade.received, &trade.native, None,
-                |_, _| Some(trade.commission))?;
+                |_, _| Some(trade.commission), None)?;
         }
         Ok(())
     }
@@ -449,12 +458,13 @@ impl ReportRoutes {
         emitter: &ExecutionEventEmitter, at: UnixNanos, row: &TradeSnapshot,
         context: OrderContext, native_order: &OrderSnapshot,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
-        self.deliver_trade(generation, day, emitter, at, row, Some((context, native_order)), original_fee)
+        self.deliver_trade(generation, day, emitter, at, row, Some((context, native_order)), original_fee, None)
     }
 
     fn deliver_trade(&self, generation: u64, day: &str, emitter: &ExecutionEventEmitter,
         at: UnixNanos, row: &TradeSnapshot, recovered: Option<(OrderContext, &OrderSnapshot)>,
-        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
+        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
+        live_rates: Option<&RateFacts>) -> Result<()> {
         ensure!(row.trading_day == day, "CTP private trade outside current login day");
         let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
@@ -502,6 +512,15 @@ impl ReportRoutes {
         let fee = if let Some(prior) = routes.held.get(&trade) {
             ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting held trade identity");
             prior.commission
+        } else if let Some(rates) = live_rates {
+            // Only fresh private opens reach this branch. Never price queried
+            // history, recovered orders or a replay using bootstrap rates.
+            let (amount, observed) = rates.estimate_commission(instrument, day, Offset::Open,
+                price.as_decimal(), definition.multiplier().as_decimal(), row.quantity as u32)?;
+            let fee = live_commission(amount, observed, ts_event)?;
+            // FillReport has no info field. Correlate with reported ctp_rates.
+            log::info!("CTP trade {trade} commission_source=calculated_from_rate rate_received_at_ns={observed}");
+            fee
         } else {
             original_fee(venue, trade).filter(|fee|
                 fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO)
@@ -529,6 +548,13 @@ impl ReportRoutes {
         routes.held.remove(&trade);
         Ok(())
     }
+}
+
+/// Native trade time has second precision. Even a same-second callback
+/// cannot establish that the fill occurred after the observed rate.
+fn live_commission(amount: rust_decimal::Decimal, observed_ns: u64, executed: UnixNanos) -> Result<Money> {
+    ensure!(executed.as_u64() > observed_ns, "CTP trade not proven later than commission rate observation");
+    Ok(Money::from_decimal_exact(amount, Currency::CNY())?)
 }
 
 fn check_native_terms(row: &OrderSnapshot, prior: &OrderSnapshot) -> Result<()> {
@@ -608,6 +634,20 @@ mod tests {
         ctp_api::{CtpOrderSide, LocalOrderIdentity},
         execution::{CtpExecutionClient, intent::tests::contract},
     };
+
+    #[test]
+    fn live_fee_requires_a_prior_observation_and_exact_money() -> Result<()> {
+        let at = reconciliation::event_time("20261201", "09:00:00")?;
+        let fee = Decimal::new(31062, 4);
+        for observed in [at.as_u64(), at.as_u64() + 1, at.as_u64() + 1_000_000_000] {
+            assert!(live_commission(fee, observed, at).is_err());
+        }
+        let before = at.as_u64() - 1;
+        assert_eq!(live_commission(fee, before, at)?.as_decimal(), fee);
+        assert_eq!(live_commission(Decimal::ZERO, before, at)?.as_decimal(), Decimal::ZERO);
+        assert!(live_commission(Decimal::new(1, 20), before, at).is_err());
+        Ok(())
+    }
 
     #[test]
     fn runtime_external_order_uses_core_registration_before_acceptance() -> Result<()> {

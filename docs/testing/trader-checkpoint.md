@@ -512,3 +512,9 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 基线 `94d51e0`。按实施契约 §13.9，精确期货及唯一费率行绑定后，估算不再要求显式 Future。查询层保留空值并拒绝冲突及未知非空编码。详见[手续费验证记录](ctp-6713-commission-verification.md)。未改变交易准入、费率生效时间或历史费用恢复条件。
 
 离线 `cargo test --locked --offline --no-default-features --lib` 无 SDK 9 通过，分别追加 `--features ctp` 和 `--features openctp` 各 427 通过、0 失败、9 忽略。分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents`，两套 SDK 的 settlement-cents 与空 BizType 的 settlement-rates 各通过一次，开仓和平今费用 3.11、3.14 元，已实现盈亏 -6.25 元。未执行全量回归或连接柜台。
+
+## 公开客户端实时手续费进入 Nautilus（2026-12-12）
+
+基线 `4157477`。公开 TraderWorker 保留本代账户绑定费率，启动前重连替换整批观测。按实施契约 §13.9 对已配置合约的新 SHFE 投机开仓回报估算原始手续费，复用标准 FillReport 和 Core 去重、入账流程。成交秒起点须晚于费率观测，不能确定时序、缺费率或金额不可精确表示时返回错误。历史报告仍要求原始费用。未启用公开交易发送或外部平仓恢复。
+
+`cargo test --locked --offline --no-default-features --lib` 无 SDK 9 通过；分别追加 `--features ctp` 和 `--features openctp` 各 428 通过、0 失败、9 忽略。分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents`，每套 SDK 的两个隔离开平场景和一个公开客户端场景均通过，共 6/6。详见[公开客户端验证](ctp-6713-commission-verification.md)。未执行全量回归、在线查询或真实交易。

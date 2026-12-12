@@ -105,6 +105,7 @@ pub(super) struct TraderWorker {
     pub generation_sequence: Arc<AtomicU64>,
     pub health: Arc<Mutex<Option<TraderHealth>>>,
     pub report_routes: Arc<super::routing::ReportRoutes>,
+    pub report_rates: Option<crate::ctp_api::RateFacts>,
     pub dispatch: Option<Dispatch>,
 }
 
@@ -226,6 +227,7 @@ impl TraderWorker {
                         })();
                         match bootstrap {
                             Ok(new_epoch) => {
+                                self.report_rates = account.rate_facts;
                                 session = new_session;
                                 epoch = new_epoch;
                                 self.generation.store(epoch, Ordering::Release);
@@ -290,7 +292,7 @@ impl TraderWorker {
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
             let day = session.login_trading_day()?.to_owned();
-            let mut consume = |event| self.report_routes.deliver(epoch, &day, &self.emitter, event);
+            let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_ref());
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else {
             session.refresh_account(self.config.connect_timeout, None).await?
@@ -326,7 +328,7 @@ impl TraderWorker {
         } else {
             let epoch = self.generation.load(Ordering::Acquire);
             if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
-                let mut consume = |event| self.report_routes.deliver(epoch, day, &self.emitter, event);
+                let mut consume = |event| self.report_routes.deliver_live(epoch, day, &self.emitter, event, self.report_rates.as_ref());
                 session.query_instrument_orders(instrument, raw_symbol, day,
                     self.config.connect_timeout, Some(&mut consume)).await
             } else {
@@ -394,7 +396,7 @@ impl TraderWorker {
                     }
                 } else if self.dispatch.is_none() {
                     for event in session.take_private_events()? {
-                        self.report_routes.deliver(epoch, &day, &self.emitter, event)?;
+                        self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_ref())?;
                     }
                 }
             }
@@ -434,7 +436,7 @@ impl TraderWorker {
                                     session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
                                 } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
-                                    let mut consume = |event| self.report_routes.deliver(epoch, &day, &self.emitter, event);
+                                    let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_ref());
                                     session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
                                 } else {
                                     session.collect_report(query, self.config.connect_timeout, None).await

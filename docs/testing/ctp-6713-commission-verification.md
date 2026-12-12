@@ -144,3 +144,9 @@ Owner 本机 git pull 从 ebacf4b 到 a332400 成功；CTP feature 使用锁定 
 ### 空 BizType 的估算规则（2026-12-12）
 
 精确期货查询返回唯一且作用域匹配的费率行时，BizType 缺失不阻断计算。查询层将 NUL 和空格保留为 None，接受明确 Future，拒绝 Stock 及其他未知非空编码。原始估算和结算候选共用同一费率选择逻辑。隔离 LiveNode 的 settlement-rates 用例使用 NUL，保留合成费率及原有 3.11、3.14 元断言。此用例验证空字段的处理，未核验原厂实收。
+
+### 公开 ExecutionClient 的实时估算（2026-12-12）
+
+`python3 tests/regression/run-native-command-fixture.py --family ctp --settlement-cents` 和对应 openctp 命令均增加 public-rates。该场景使用公开 CtpExecutionClientFactory、配置 rate_instruments、标准启动对账和外部委托认领。原生夹具在策略启动后发送委托及两次完全相同的成交，未注入 DispatchProfile 或预设成交费用。测试复用 settlement-rates 的合成费率输入，公开路径执行未舍入公式。
+
+成交价 3100、乘数 10、数量 1、按金额费率 0.0001002、按手费率 0、BizType 空。两套 SDK 均验证仅计算一次，策略收到 Core 的 OrderFilled，Order 及 Position 手续费 3.1062 CNY，Position 已实现盈亏 -3.1062，Portfolio 快照 -3.11，报告型账户总余额保持 1000000 CNY。原生报单、撤单入口均为零次。仅证明标准消费及本地翻译，未验证日内调费、实际结算、外部平仓及缺失历史恢复。来源日志与启动账户观测的关联尚未验证跨重启持久化。

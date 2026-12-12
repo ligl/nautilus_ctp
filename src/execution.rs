@@ -663,10 +663,11 @@ impl ExecutionClient for CtpExecutionClient {
                 vec![account.balance], vec![account.margin], true, account.received_at, Some(account.info),
             )?;
 
+            let mut rates = account.rate_facts;
             let dispatch = if let Some(profile) = self.dispatch_profile.clone() {
                 let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
                 nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
-                Some(dispatch::Dispatch::new(self.emitter.clone(), profile, account.rate_facts, sender))
+                Some(dispatch::Dispatch::new(self.emitter.clone(), profile, rates.take(), sender))
             } else {
                 None
             };
@@ -678,6 +679,7 @@ impl ExecutionClient for CtpExecutionClient {
                 generation_sequence: Arc::clone(&self.generation_sequence),
                 health: Arc::clone(&self.health),
                 report_routes: Arc::clone(&self.report_routes),
+                report_rates: rates,
                 dispatch,
             };
             // One actual native Trader endpoint. Account reports and

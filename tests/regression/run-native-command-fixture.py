@@ -130,7 +130,7 @@ def main():
     modes.add_argument("--persistence", action="store_true",
                         help="run only the two-process standard Core persistence case (isolated Redis)")
     modes.add_argument("--settlement-cents", action="store_true",
-                       help="run only the synthetic settled-cent oracle and rate-estimate LiveNode round trips")
+                       help="run the settled-cent round trips and public live fee estimation")
     modes.add_argument("--multi-cancel", action="store_true",
                        help="run only standard batch and side-filtered cancel-all scenarios")
     args = parser.parse_args()
@@ -217,12 +217,18 @@ def main():
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in ((("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
-            (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates")) if args.settlement_cents else (
+            (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all")),
-            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("r1-partial", "unknown"),
+            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("r1-partial", "unknown"),
         )):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
+            if scenario == "public-rates":
+                env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
+                env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "public-trade")
+            else:
+                env.pop("CTP_FIXTURE_LOGIN_DAY", None)
+                env.pop("CTP_FIXTURE_PRIVATE_TRADE_FILE", None)
             if fee_mode:
                 env["CTP_FIXTURE_FEE_MODE"] = fee_mode
             else:
@@ -242,7 +248,7 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("public-rates", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
             actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
@@ -287,6 +293,10 @@ def main():
                 assert "ERROR: recovered working-close scenario received an insert" not in result.stdout
             if scenario == "r3-close-working":
                 assert "Strategy observed recovered reservation released exactly once" in result.stdout
+            if scenario == "public-rates":
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
+                assert result.stdout.count("commission_source=calculated_from_rate rate_received_at_ns=") == 1, scenario
             if fee_mode in ("rates", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario

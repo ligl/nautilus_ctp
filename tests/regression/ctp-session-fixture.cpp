@@ -213,7 +213,24 @@ public:
             while (!stop.stop_requested()) {
                 std::error_code error;
                 if (trade_trigger && std::filesystem::remove(trade_trigger, error)) {
-                    emit_private_trade();
+                    if (send_scenario && std::strcmp(send_scenario, "public-rates") == 0) {
+                        auto trade = private_trade_row();
+                        auto order = private_order_row(false, false, "27", "   123");
+                        const auto now = std::time(nullptr) + 8 * 3600;
+                        std::tm local{};
+                        gmtime_r(&now, &local);
+                        std::strftime(trade.TradeDate, sizeof(trade.TradeDate), "%Y%m%d", &local);
+                        std::strftime(trade.TradeTime, sizeof(trade.TradeTime), "%H:%M:%S", &local);
+                        std::strcpy(trade.TradingDay, std::getenv("CTP_FIXTURE_LOGIN_DAY"));
+                        std::strcpy(order.TradingDay, trade.TradingDay);
+                        std::strcpy(order.InsertDate, trade.TradeDate);
+                        std::strcpy(order.InsertTime, trade.TradeTime);
+                        spi_->OnRtnOrder(&order);
+                        spi_->OnRtnTrade(&trade);
+                        spi_->OnRtnTrade(&trade);
+                    } else {
+                        emit_private_trade();
+                    }
                 }
                 if (order_trigger && std::filesystem::remove(order_trigger, error)) {
                     emit_private_order(false, mixed_fill || multi_order);
