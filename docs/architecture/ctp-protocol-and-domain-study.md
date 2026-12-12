@@ -197,7 +197,90 @@ P0/P1 指研究优先级而非已确认缺陷或编码计划。下一轮首先�
 
 ## 下一步与验证
 
-1. C1–C8 H 初审已完成，进入上述问题的联合契约审查和证据收敛。完整 6.7.13 官方业务说明未取得；不得以旧版搜索结果补足。
+1. C1–C8 H 初审与第二轮静态联合契约审查均已完成。见下方 J1–J10；完整 6.7.13 官方业务说明未取得，实证 gate 保留，不再重复开设相同的静态研究专题。
 2. C2 未证问题建立只读观测计划：GetApiVersion、登录身份与 GetFrontInfo、实际序号回调、查询范围/终止；记录版本、环境、作用域、接收时间，不收集密码或个人敏感数据。
 3. OrderMemo 和回放行为先检查本地 SDK wrapper 与离线 fixture；fixture 只能证明本方处理正确，不能证明柜台行为。若确需真实交易/重传实验，单独获得用户授权，制定最小验证方案，不把任何实际发送、撤单、结算或超限测试纳入默认研究。
 4. 当前仅静态研究，无实现修改、无真实/模拟柜台连接、无新运行验收。上述潜在优化不是批准的重构任务。完整专题完成后再与 Nautilus 契约联合复审。
+
+## 第二轮：Nautilus × CTP 6.7.13 联合审查与研究收敛（2026-12-12）
+
+本节完成上一轮 P0/P1 的逐题静态联合审查。结论分 MUST（已有证据的设计义务/修正）、KEEP（保留现行设计）、OPTIONAL（有真实消费者才做）、BLOCKED（依赖明确缺失外部事实或 Core 语义，维持安全边界）。它是研究结论与后续实施输入，不是运行验收、自动授权发送或整套代码重写许可。锁定两版本由当前 Cargo.toml 验证：Nautilus 663695d39621a249858e2e05c64b1e2035d5b803，ctp2rs f5d1e3244bb1e8831742e0efbe7a707780e39261；研究仅 CTP 6.7.13。当前公开执行构造 dispatch_profile=None（execution.rs 134），继续只读；隔离 fixture 的发送能力不升级为生产能力。
+
+### J1. Wrapper 暴露能力与证据边界（C1/C2）
+
+已读锁定 ctp2rs [build.rs](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/build.rs#L176-L226)、[v1alpha1/mod.rs](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/src/v1alpha1/mod.rs)、[parser.rs](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/codegen/parser.rs#L183-L218)、[generator.rs](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/codegen/generator.rs#L67-L139) 和 [SPI generator](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/codegen/generator.rs#L257-L306)。该 crate 从所选 SDK 原始类声明提取非静态方法，生成 API/SPI 并按默认 snake_case 命名，包含 OUT_DIR 生成文件，不是人工维护的固定接口清单。由生成机制可预期 get_front_info、on_rtn_private_seq_no、req_qry_max_order_volume/on_rsp_qry_max_order_volume、req_qry_instrument_order_comm_rate/on_rsp_qry_instrument_order_comm_rate、on_rtn_instrument_status 可暴露；OrderMemo/SessionReqSeq 由 bindings 生成结构字段。未运行 build.rs、未取得 OUT_DIR、未检查真实动态库执行，故仅为静态生成可达性，不宣称已编译通过或柜台启用；无需预设修改 ctp2rs。未来本地最小编译探针验证签名与 ABI，记录实际 GetApiVersion 和 SDK header/library 组合，区分编译证据、fixture 与真实柜台。
+
+KEEP：独立临时 InstrumentQuery/Discovery，不共享 execution native owner；Cache 优先，登录/查询/Release 生命周期独立；Init 前私有流配置约束不变。MD/Trader transport 独立；不复制 IB registry，不构造自有柜台管理系统。
+
+### J2. Instrument / Risk / Calendar（C3）
+
+锁定 [FuturesContract](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/instruments/futures_contract.rs#L48-L161) 有 min_quantity/max_quantity、currency、size_increment、lot_size、info；默认 min_quantity=1、max_quantity=None、margin_init/maint 默认零。实际 [RiskEngine::check_quantity](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/risk/src/engine/mod.rs#L1799-L1842) 消费通用上下限，quote quantity 和 validated full position exit 有例外。当前 intent.rs 186–198 另检查 contract 的 bounds。MUST：定义最小/最大订单量应从原生事实进入合适的 Core 公共字段；通用字段只能放对所有已宣称支持类型成立的上下限，Limit/Market 不同约束用最小命令特有校验，不能错误拦截合法类型。当前仅 Limit/GFD 普通期货发送子集可先验证对应 limit bounds；必须保留按命令类型判断与 full-exit 的真实柜台限制。零值/缺失值不得自行解释为无限或零手。CNY 与普通 futures 的明确范围保持；不同币种/组合产品先验证，非本轮新增支持。不把费率默认值或 instrument margin 字段冒充真实账户资金。保留真实 RawSymbol，交割字段构造 canonical ID，禁止从时钟猜年份；CZCE 候选格式只有真实定义吻合才成立。已有 cache/replay 版本兼容测试须随任何 schema 改动调整。
+
+R：上期所 [交易管理办法（2026-09-14 生效）](https://www.shfe.com.cn/regulation/exchangerules/otherrules/202609/t20260914_833388.html) 第32条允许特定指令附 FOK/FAK，数量上下限可按产品合约另行调整，交易统计的成交量/持仓量为单边。这是 SHFE 市场规则，不自动证明 CTP wire 编码/返回值，亦不能普遍推广。不得把合约当前 MaxVolume 当历史不变约束。
+
+OPTIONAL：[InstrumentStatus](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/data/status.rs#L29-L54) 与 [MarketStatusAction](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/enums.rs#L1080-L1112)、[DataClient subscribe_instrument_status](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/data.rs#L256-L262)、[DataEngine](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/engine/mod.rs#L1860-L1862) 已有标准表示与消费者。连续交易/收盘等可在身份、作用域及时间证实后映射 Trading/Close；NoTrading 不等于 Halt，竞价报单/平衡/撮合不能一律映射成连续交易。未知 is_trading/is_quoting 可保持 None。CTP 通知来自 Trader，不能为了可选 status 让 MD-only 永久连 Trader。只在真实需求与可用事实明确后用标准发布；Calendar 仍是计划交易日/阶段和回测的权威输入，动态 status 不替换日历。不额外设计市场状态引擎。
+
+### J3. MD：快照语义、连续性与回测（C4）
+
+KEEP：DepthMarketData 无全市场 trade ID、单笔数量、主动方和行情序号；TradeTick 为受限的可信累计差采样，QuoteTick/Depth 为可见状态，External Bar 是 adapter 聚合而非柜台原生 K 线。SHFE 当日单边统计的官方规则支持该市场统计口径研究，但不证明任一 6.7.13 回调的 Volume/Turnover 重置、更新频率及跨边界归属。保留既有 WH6/录制/稀疏行情/半秒边界验收，不推翻有证据的实现，不把版本未记录的历史样本当 6.7.13 直接运行证据。新增字段如 banding、ExchangeInstID 仅在消费者明确时映射。MUST：后续真实样本标记 SDK 与后台版本、连接代、交易所/合约、订阅应答和原始时间/累计量/盘口；离线回放按原版本或明确兼容证据归档。未知缺口不能生成伪逐笔或伪连续性；无成交静默与断连分别处理。
+
+### J4. 订单身份、OrderMemo、SessionReqSeq（C5）
+
+实际 [ClientOrderId](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/identifiers/client_order_id.rs#L41-L56) 是校验 ASCII 的 Ustr，无 12 字节通用契约；[OrderInitialized](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/events/order/initialized.rs#L116-L132) 有 tags/exec_algorithm_params；[OrderStatusReport](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/reports/order.rs#L43-L76) 的 client_order_id 可选但 venue_order_id 必需；[Live manager](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L960-L1058) 以 client/venue 关联 Core 或发现外部订单。当前 correlate_cached_order（execution/reconciliation.rs 370–410）先查 Core venue index，对同账户未确认本地订单拒绝无证据的外部分类。已确认身份的路径正确。
+
+KEEP：confirmed ID -> Core venue index；在当前 worker 的原生 selector 能证明未确认订单时关联；跨进程未知提交无可靠关联则 retain unresolved（ExecutionClient retain_unresolved_submissions）。不以 side/price/qty/time 相似匹配，不自动重报，不另建 durable identity ledger。
+OPTIONAL/BLOCKED：OrderMemo 只有 char[13]，NUL 字符串最多 12 字节；若实证回显和查询留存可靠，仅在可逆且符合范围的 ClientOrderId，或 Core 初始化事件已持久化、可验证唯一的显式关联 tag 时才使用。不能要求任意 Nautilus ClientOrderId 短化、截断或仅凭 hash 认领；不能在发送后才创建持久映射，不能假定 Core 持久化提交与 SDK send 原子。确需 tag 时另经用户批准公开契约，验证事前持久化与恢复路径；不修改 Core。原生 query 无 memo selector，必须在有证范围内取事实再匹配。SessionReqSeq API 自动维护且为 int，只可作同会话候选命令证据，不能充当全局 ID、private stream sequence 或跨进程索引。Native OrderSysID/TradeID 现用 instrument/day/normalized ID；保持原始撤单选择器。MUST 验证唯一性作用域（尤其同合约同日自成交/对侧成交、跨投资单元、中心、日期，raw padding），不能因夹具未冲突而证明普遍唯一。若证实 trade ID 仅在订单范围唯一，应以实际身份组合及 Core 去重契约设计，而非随意加随机数；冲突未解决时保持隔离。历史查询无 TradingDay 参数；有时间条件不等于历史跨度保证。
+
+### J5. 订单状态、时间、报告正确性（C5/C8）
+
+锁定 [OrderStatus](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/enums.rs#L1521-L1560) 将 Denied/Submitted/Accepted/Rejected/Canceled/Expired/Triggered/PendingUpdate/PendingCancel/PartiallyFilled/Filled/Voided 分开；[OrderRejected](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/events/order/rejected.rs#L35-L62) 不需要 venue_order_id；[OrderCancelRejected](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/events/order/cancel_rejected.rs#L35-L67) 为独立命令事件，venue ID 可选。标准 OrderStatusReport 却要求 venue_order_id。
+
+MUST：保留原始两轴状态和已证明命令结果，按事件类型与订单状态分别投影。明确未送出的本地拒绝 -> Denied；实际已送出但不确定 -> Submitted/保持 pending，不产生成功/拒绝事实；具备明确关联及报单拒绝证据 -> OrderRejected（无需伪造 venue ID）；撤单/改单拒绝仅对应命令，原订单继续按真实状态；已证明 accepted/resting -> Accepted；真实成交构成部分/全部成交；已证明取消及实际累计成交覆盖 -> Canceled；只有真实触发/到期证据才映射 Triggered/Expired。对 NotQueueing、Unknown 与 submitted/rejected 等未验证组合不建立全笛卡尔映射；原生合法事实并非支持失败的假数据。无 venue ID 拒绝报告的可表示性限制必须显式，不能用本地 ref 假装交易所 order ID。现有四态实现与 SHFE 例外仅当前隔离子集，需分离 native classification 与 command admission，按真实组合扩展；没有证据不开放市场单、条件单或直接改单。FOK/FAK 等市场规则并不证实 CTP 每种组合，先证实订单语义。
+
+MUST：order_report（reconciliation.rs 810–815）把 CancelTime 拼 InsertDate，已证字段缺日期，存在可静态构造的跨自然日错误；例如 23:30 报单、次日 00:30 撤单，或夜盘 21:30 报单、同一业务日次日日盘 09:30 撤单。后者即使时间检查通过的某些排列也可能归错日，不能以大小关系作为唯一日期判定。候选修正：真实 calendar 的该 TradingDay 时间段、insert datetime、已知成交与接收界限共同约束可行日期；如仅一个可信候选才使用；明确实时接收时间是否为观察近似，不能替代未经证实的历史事件时刻；多解/无解标示不可证明而非任意加一天。ts_accepted 是实际接受语义，InsertTime 只是报单时间，ts_last 是最后事件时刻（[report fields](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/reports/order.rs#L66-L72)）；需核实 Active/Update/Cancel 的原生含义和时区、秒级精度。不能仅按 TradingDay、夜盘或本地日期填充。验证周末节假日前后、跨午夜、夜盘到日盘、跨交易日、空/异常日期、真实成交晚于报单，历史报告和实时路径一致。此为现有源码已确认的语义缺口，非已执行柜台复现；不在研究 commit 编码修正。
+
+### J6. 物理约束与 gross reports（C6/C8）
+
+KEEP：Core 管逻辑订单/Position/Risk/OMS，Adapter 只管理无法由 Core 推知的原生物理 bucket 和占用事实；关闭历史明细不是报表前置，PositionDetail 不作完整经济账本。当前 SHFE Q/F 计算、working close coverage、隔离 fixture 已建立最小准入边界，其他市场公式不能由枚举推出。MUST：今昨分组、净/综合、冻结方向与作用域、普通 Close 的实际扣减用现行具体市场规则加同版本柜台观察证实；分别报告实际数量与命令可用量，不让冻结缺失阻断可表达的持仓报告。没有明确原生 bucket 不推断任意自动平仓或分配成交费率。ReqQryMaxOrderVolume 无价格参数、不是预留、与 Instrument bounds 不同；OPTIONAL 作为只读验证/诊断，不增加逐笔同步查询，更不直接替代 Q-F。真有动态不可获的准入限制由柜台裁决。
+
+对上一轮 gross 结论作精确修正：[PositionStatusReport](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/reports/position.rs#L42-L74) 可表达 side 与 quantity 且 venue_position_id 可选；[Live periodic check](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L3357-L3425) 对同 account/instrument 的 reports 聚合；[PositionQuantityComparison](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/reconciliation.rs#L217-L249) 同时比较净量及双侧量，多腿不一致时 [manager](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L4054-L4121) 延后自动修正。**所以“没有 venue position identity 就完全不能表达/比较 gross”不准确。** 但 [startup apply](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L1428-L1495) 对每一报告独立调用 [reconcile_position_report](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L4386-L4411)，无 venue_position_id 进入 [netting path](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L4567-L4628) 以净量对单个 report 比较并可能合成修正，不能直接把同合约两份 gross 报告送入该路径当成安全恢复。startup unresolved 检查还有仅全 Netting positions 的聚合匹配条件（1688–1735）。BLOCKED：保留现有 gross 启动 gate，必须以实际 locked Core consumer 的多空同量/不同量、净零但 gross 非零、多策略 Hedging/Netting、缓存为空/已有正确/冲突、持仓报告前有未应用成交等矩阵验证。不得伪造 PositionId 或丢掉一侧。后续可研究周期数量比较是否可独立服务，只解除证据覆盖的部分，不声明 gross 自动恢复已支持。
+
+### J7. 成交费用与账户资金（C7）
+
+[FillReport](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/reports/fill.rs#L39-L70) commission: Money 是必需字段；[OrderFilled](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/events/order/filled.rs#L49-L92) commission: Option<Money>。因此真实私有成交与未知历史 FillReport 并非同一表示问题。现有 dispatch.rs 1315–1375 已在隔离发送模式用准确 native trade 事实推进物理状态，费用未知时发布 None + provenance，限制新敞口；已知估算保留 source/rate timestamp。KEEP，不重复实现，不因费率获取失败消除实际成交；历史仅用已证明原始 fee/明确生效且经验证的估算政策，不用 0 填补。标准 requires_authoritative_fills ([trait](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L152-L165)) 阻止仅凭订单状态推断 Fill，position-only correction 不在该 hook 内，故须另检持仓合成路径；不把 true 当成 Core 全局禁止推断的开关。普通 Trade 没有逐笔手续费，Broker/Position 汇总也不提供逐笔分摊。报撤费用与成交费用分离；OPTIONAL：只在具体产品实际收费证实后研究 Core 原生表示，当前 AccountState 可保留实际余额变化/原生费用事实，不向不存在的 Fill 分摊。未经 Core 消费契约确认不宣称有独立报撤费用事件接口。SettlementInfo 文本有 TradingDay selector，不证明完整历史逐笔费用或可机械解析；不自动确认结算。
+
+KEEP reported account。实际 [AccountBalance::new_checked](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/types/balance.rs#L67-L96) 强制 total=locked+free；[MarginBalance](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/types/balance.rs#L472-L489) 支持无 instrument_id，[MarginAccount](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/accounts/margin.rs#L419-L434) 有账户级 margin；现有 account.rs 35–99 已正确使用标准结构、保留负 Available，不虚构 instrument margin。当前 locked=CurrMargin+FrozenMargin+FrozenCash+FrozenCommission 是受限投影，尚非完整 CTP Balance/Equity 恒等式；必须实证这些金额的重叠、质押/交割/特殊品种及币种范围。CNY 受限账户先测；BrokerTradingParams 已实现查询和记录，只用于理解原生事实及估算验证，不复制保证金/逐日盯市算法。发现新的 freshness 风险：session.rs 340–370 的自动 refresh 以 command/private revision 变化为触发，execution.rs 817–833 支持显式 QueryAccount；市场价格变化无本账户交易也可能改变 Available。MUST 明确观察时点与 freshness 契约，使用标准 QueryAccount，并在确有实时资金要求时按经证实的柜台流控做有界、合并的账户查询；不能将市场每个 tick 触发 query，不能用本地 calculated account 填补。具体周期和是否需自动轮询由消费者、柜台行为和延迟需求决定，不预设 1s/5s。
+
+R：现行上期所 [交易规则修订及结算规则公告（2026-06-12 实施）](https://www.shfe.com.cn/publicnotice/notice/202605/t20260529_831862.html?updatetime=short)、[INE 结算细则 2026-06-18 修订](https://www.shfe.com.cn/regulation/ineregulation/businessmethods/settlement/202606/t20260622_832188.html) 支持按日结算制度，不证明经纪商客户账户字段恒等式。上期所 [2026-10-29 公告](https://www.shfe.com.cn/publicnotice/notice/202610/t20261029_833872.html) 中新修订结算管理办法于 2027-01-15 收盘后生效，研究日尚未实施；2026-12-11 征求意见稿不当成现行规则。只把交易所规则当市场事实，不能当成 CTP 6.7.13 API 回调契约。
+
+### J8. GetFrontInfo、流控与恢复（C2/C8）
+
+OPTIONAL：get_front_info 登录后观测 FrontAddr/QryFreq/FTDPkgFreq，先确认 ctp2rs 编译和柜台字段，再确定单位、窗口、0 的意义及共享范围。现有 query.rs 373–408 单一原生请求 owner，使用 1100ms 配额间隔、sleep_until 同时 select 接收事件、-2/-3 仅有限 retry；1,100ms 是保守本地策略，并非 6.7.13 通用标准。无新证据不调快；原生 API 返回 int 与回调 RspInfo.ErrorID 不应混用；尤其立即返回不确定的交易命令不重发。真实规则若需更保守则遵从；不为此新增全局 limiter/共享会话，不用 sleep 遮掩同步。
+
+OPTIONAL：on_rtn_private_seq_no 仅作为诊断、连续性候选证据；尚不能证明序号作用域/回放终点/丢失检测、Core apply/commit 一致性。保留 QUICK + standard reconciliation 和 current generation owner；不默认使用 RESUME/RESTART，不新增持久 cursor；即使 sequence replay 能补齐 native Trade，仍不能补上缺失的历史费用或逻辑 position identity。真实回放/跨中心必须验证后再改变恢复策略。KEEP：已活跃 route 失效后停止发送、隔离旧回调、释放、宿主标准重启/对账；预激活仅可读恢复；不同 generation 不拼接报告。无需为相同/不同业务日复制两套 reconciliation 流程。
+
+MUST：查询范围与能力声明匹配。锁定 [ExecutionClient coverage hooks](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/clients/execution.rs#L175-L187) 允许 supports_order_status_query=false 与 provides_bulk_position_coverage=false；现有 execution.rs 478–489 两者已 false，正确避免 client-only 未决状态/省略 flat 的过早推断。已确认身份 targeted query 可在已证同日范围独立服务；历史范围请求当前明确拒绝（310–332）。无证明不将空查询等同不存在或 flat。Core periodic manager 已有 activity revision 与 grace/retries（3357–3425、4054–4121），不要让 Adapter 重建恢复引擎；Adapter generation fence 和真实证据验证仍必要，但当前初始 revision==0 与每个 report 必须无 private activity 的严格门禁是否可减少，需以跨查询更新、重复/乱序、旧代迟到、缺失/冲突注入验证。不能把 quiet window 当原子快照，也不要求 Core 已匹配才返回有效报告。保留 bounded witness 及安全容量上限，只有真实去重/late callback 退休证据允许调整，不直接移除或无界扩容。
+
+### J9. 统一问题处置矩阵（静态阶段完成）
+
+| 上轮问题 | 静态决策 | 实证/验收判据 |
+|---|---|---|
+| OrderMemo / SessionReqSeq | OPTIONAL，暂不进入默认身份路径 | 字段编码、实际回显及 query 留存、跨会话唯一、Core 事前关联持久化；不能证明则不用 |
+| 原生 ID 唯一性 | MUST 验证作用域，保持现有受限映射 | 同订单多 fill、对侧相同 TradeID、重复原始事实、冲突身份不误归属、不重复成交 |
+| 二维订单状态 | MUST 扩展合法事实映射，按消费者区分 | accepted、reject、cancel reject、partial terminal、unknown、触发/过期、外部单；真实未知不报成功/拒绝 |
+| 跨自然日时间 | MUST 修正日期假设 | 跨午夜、夜转日、假期、空/歧义日期；唯一可证时间，真实 fill 顺序 |
+| 今昨与冻结、gross | MUST 验证分组；gross startup BLOCKED | SHFE/INE/DCE/CZCE/CFFEX/GFEX 各自实际支持范围；多空对冲、外部冻结、今昨切换、不产生虚假逻辑仓 |
+| MaxVolume | OPTIONAL 证据，不作同步前置 | 同账户/合约/方向/offset/hedge 对照可用量及产品上下限；不假定预留 |
+| 成交/报撤/历史费 | KEEP 实时 None 与历史证据门禁；MUST 证明生效 | 真成交独立费用、零与未知、日内费率变化、报撤无成交、原始结算证据 |
+| Reported account | KEEP，MUST 定义 projection 适用域及 freshness | 无交易价格变化/浮盈亏、负可用、保证金冻结与释放、跨日、实际货币与余额 |
+| GetFrontInfo | OPTIONAL，默认节流不变 | 6.7.13 wrapper 编译、登录后字段有效性、单位/作用域，真实限制不放宽 |
+| Private sequence | OPTIONAL，默认 QUICK 不变 | 单序号/多回报、重复/缺口/恢复边界，独立于 Core apply/commit；不能证实则仅诊断 |
+| Instrument/status/产品约束 | MUST 数量约束真实映射；status OPTIONAL | 真实定义、Limit/Market 差异、RiskEngine/venue admission、缺失参数；MD-only 生命周期不变 |
+| MD 版本适用性 | KEEP，MUST 新样本记录版本 | 不虚构逐笔、真实连续性和回放边界对照；不以 fixture 证明柜台 |
+| 历史/缺失覆盖、生命周期 | KEEP false hooks/generation fences，减少门禁须有证 | 同代报告、空与未覆盖区别、旧代回调、启动/周期实际 Core 消费，无平行 ledger |
+
+### J10. 阶段关闭与实施界限
+
+静态阶段的全部题目已作出处置，不再另开同样的 API 研读轮次。可直接决定的保留/排除项已收敛；必要修正集中为：原生身份与报告状态/时间、合约实际数量约束、跨市场持仓与账户适用范围和 freshness、能力声明与测试证据一致。不能静态解决的外部事实移入明确实证 gate，不假装已解决，也不因此阻塞无依赖的静态决策。应先消除已证缺口，再按真实消费者和已授权样本推进最小改动；禁止把本研究清单等同开发全部 CTP 功能的任务。
+
+实际验证分三层：A. 本地编译 6.7.13 wrapper 探针及离线 fixture/locked Nautilus consumer（能验证编译和 Adapter/Core 逻辑，不证明柜台语义）；B. 已授权取得的同版本真实柜台只读记录和结算对照（只读请求也需明确授权，不假定有账号访问）；C. 必须发生真实委托/撤单、重连/重放或跨日事件的专门实验，独立授权、限定市场/账户/风险、保留脱敏证据。没有真实柜台授权/环境/6.7.13 完整官方说明，故 B/C 不执行。没有 Rust 代码修改、依赖变更、编译/新回归或生产能力声明。当前支持边界与 E1–E5 验收状态仍以 checkpoint 为准。
