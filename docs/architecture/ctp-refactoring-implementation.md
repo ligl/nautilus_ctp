@@ -640,3 +640,22 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 | `session` / 跨日 fixtures | 当前只读重连、隔离执行退出；测试按同日/跨日命名 | R4 只负责 Nautilus 生命周期下原生连接与失效；同日/跨日/重启是 R3 同一契约的测试输入，不新增独立跨日业务恢复。 |
 
 实施优先级：先核查锁定 Nautilus 原生报告、覆盖/缺行语义、Core 对账的真实差异处理、外部身份注册、费用表达与应用生命周期，再按纵向最小能力重构；把现有匹配/拒绝测试分别归类为正例、能力限制或应改为真正差异处理的测试，不以保持旧测试全绿阻止纠偏。保留真实协议、身份、费用、风险及数据正确性的有效断言。生产发送继续关闭。此次修订是现行规范，不是代码已完成或运行验收声明。
+
+### 13.23 E1–E5 现行候选契约与集中验收门禁（2026-12-12）
+
+本节收敛 §13.22 后的实现，不修改已批准的领域、费用、账户及市场规则；历史实施记录中的四流联合查询、空仓 latch、只允许第一代、独立文件身份持久化及不刷新重连资金等描述不是当前目标或当前实现。详细实施轨迹见 [Execution Core 重建](../design/ctp-execution-core-rebuild.md)，验证结果以 [Trader checkpoint](../testing/trader-checkpoint.md) 的具体 revision 和实际运行证据为准。
+
+| 所有权 / 消费者 | 当前实现边界 |
+| --- | --- |
+| Nautilus Order / Position / Portfolio / Cache | 唯一标准领域状态及持久化所有者；Adapter 不直接写 Core Cache，不重放自有经济账本 |
+| 标准 Reports / ExecutionManager | 当前登录交易日独立订单、成交、持仓查询；Core continuation 完成投影与身份核验；MassStatus 统一组合原生事实；可表达的真实订单状态差异进入标准对账 |
+| Native Trader session / worker | 单原生所有者、请求/原始 wire identity、回调作用域和有界 handoff；显式代次隔离、真实 release；启动前公开只读重连发布新 reported account，活动路由丢失不自行恢复交易 |
+| NativeRouteSeed / Dispatch / ReportRoutes | 仅保留原生关联、命令结果及已交付事实的去重证据；无通用 Core apply ACK；NativeRouteSeed 的精确匹配为当前隔离发送限制，不是标准报告要求 |
+| PhysicalInventory / CloseAvailability | SHFE 四桶物理仓、冻结和未反映承诺；不维护策略虚拟仓；独立 position/order 刷新及代次检查；DataEngine/Cache 标准消费；未知不等于零 |
+| 公开 factory / config | 统一 Venue=CTP、真实市场属性及 reported account；公开 execution 只读，隔离 fee oracle 和标准发送候选仅由测试 factory 构造 |
+
+当前仍不能宣称一般意义上的完整生产 Adapter：历史新成交缺权威费用、历史窗口/缺行覆盖未证、双向 gross 和 Core position-only synthetic correction、跨进程无原生身份的未决提交、外部经济事实、原生终态安全退休与长会话容量、多策略物理竞争、各市场实际冻结/今昨语义、经济账户实测、Backtest 经济模拟均需对应独立证据。当前 fail-closed 不是目标业务规则；未证能力不得通过虚构事实或删除断言开放。
+
+E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚未执行；旧文件身份测试仅作为待退役证据，不属于生产。先在当前提交运行双 SDK 完整离线回归，核对标准场景的原生入口次数、Core 状态/经济不变量、释放证据；再删除旧测试模块及仅服务该模块的 helper/runner，复跑同一全量入口。不可把测试文件保留解释为允许独立持久化，也不可将未验证的替代覆盖当作已完成删除条件。
+
+集中验收使用 `git pull --ff-only origin main`、`bash test.sh --full`；记录实际 HEAD、环境、顶层及子项 status、日志及 DEFERRED 原因。无 SDK、CTP、OpenCTP、标准 Core 消费、隔离 SDK、Redis 进程恢复、Data/Calendar/Provider、历史回放及性能按现有统一 runner 的实际覆盖审查。Redis 缺失、fixture 未执行、编译失败及未验证业务一律不计 PASS。真实柜台及生产放行需要另外授权和证据。E5-D 静态收敛不等同于 E5 退出。
