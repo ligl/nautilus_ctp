@@ -200,13 +200,24 @@ impl DataActor for FixtureStrategy {
             return self.advance_recovered_close_cancel();
         }
         AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
-        if self.scenario == "r2-availability" {
+        if matches!(self.scenario.as_str(), "r2-availability" | "insert-conflicting-reply") {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
             self.subscribe_data(data_type, None, None);
         }
         self.submit(None)
     }
     fn on_data(&mut self, data: &CustomData) -> Result<()> {
+        if self.scenario == "insert-conflicting-reply" {
+            let view = data.data.as_any().downcast_ref::<CloseAvailability>()
+                .context("Unexpected conflict availability data")?;
+            if view.inventory.is_none() {
+                // Native routing fault has invalidated the generation. Stop
+                // only after its actual invalidation reaches Core, not on
+                // the Submitted event which precedes the SDK call.
+                self.finish(OrderStatus::Submitted);
+            }
+            return Ok(());
+        }
         if self.scenario == "r3-close-working" {
             return self.advance_recovered_close_cancel();
         }
@@ -224,6 +235,8 @@ impl DataActor for FixtureStrategy {
 
 nautilus_strategy!(FixtureStrategy, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
+        assert_ne!(self.scenario, "insert-conflicting-reply",
+            "Conflicting reply must not install a venue identity");
         if matches!(self.scenario.as_str(), "r1-query" | "r1-query-canceled") {
             let order = {
                 let cache = self.cache();
@@ -232,7 +245,7 @@ nautilus_strategy!(FixtureStrategy, {
             self.query_order(&order, None, None).unwrap();
             return;
         }
-        if matches!(self.scenario.as_str(), "success" | "cancel-error" | "cancel-retry" | "r1-partial"
+        if matches!(self.scenario.as_str(), "success" | "cancel-error" | "cancel-unknown" | "cancel-retry" | "r1-partial"
             | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query") {
             if self.scenario == "insert-unknown-query" {
                 assert!(event.reconciliation, "Pending acceptance must enter through standard report");
@@ -359,7 +372,8 @@ async fn native_live_node_orders() -> Result<()> {
             | "external-cancel-retry" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
-        "insert-unknown-no-reply" => OrderStatus::Submitted,
+        "cancel-unknown" => OrderStatus::PendingCancel,
+        "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
         "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
@@ -514,7 +528,30 @@ async fn native_live_node_orders() -> Result<()> {
         msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
         handler
     });
+    let ambiguous_cancel_handler = (scenario == "cancel-unknown").then(|| {
+        let cache = cache.clone();
+        let handle = handle.clone();
+        let terminal = terminal.clone();
+        let handler = TypedHandler::from(move |event: &AccountState| {
+            if !event.balances.iter().any(|balance| balance.total == Money::from("1000001 CNY")) {
+                return;
+            }
+            assert!(event.is_reported);
+            let cache = cache.borrow();
+            let order = cache.order(&ClientOrderId::from("O-OPEN")).expect("Core cancel target");
+            assert_eq!(order.status(), OrderStatus::PendingCancel);
+            assert!(order.venue_order_id().is_some());
+            assert!(order.trade_ids().is_empty());
+            terminal.replace(Some(OrderStatus::PendingCancel));
+            handle.stop();
+        });
+        msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
+        handler
+    });
     let run = tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await;
+    if let Some(handler) = &ambiguous_cancel_handler {
+        msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
+    }
     if let Some(handler) = &handler {
         msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
     }
@@ -538,7 +575,9 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(*report_seen.borrow(), "missing standard Core funds report");
     }
     if expected == OrderStatus::Submitted {
-        assert!(run.unwrap_err().to_string().to_lowercase().contains("unresolved"));
+        let error = run.expect_err("Unresolved submission must fail clean shutdown");
+        let detail = format!("{error:#}").to_lowercase();
+        assert!(detail.contains("unresolved"), "{detail}");
     } else { run?; }
     assert_eq!(*terminal.borrow(), Some(expected));
     {
@@ -550,6 +589,18 @@ async fn native_live_node_orders() -> Result<()> {
         } else { ClientOrderId::from("O-OPEN") };
         let open = cache.order(&opening_id).context("Missing Core opening order")?;
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
+        if matches!(scenario.as_str(), "insert-conflicting-reply" | "cancel-unknown") {
+            use nautilus_model::events::OrderEventAny;
+            assert!(open.trade_ids().is_empty());
+            assert!(!open.events().iter().any(|event| matches!(event,
+                OrderEventAny::Canceled(_) | OrderEventAny::Rejected(_) | OrderEventAny::CancelRejected(_))));
+            assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
+            if scenario == "insert-conflicting-reply" {
+                assert!(open.venue_order_id().is_none());
+                assert!(cache.venue_order_id(&opening_id).is_none());
+                assert!(!open.events().iter().any(|event| matches!(event, OrderEventAny::Accepted(_))));
+            }
+        }
         if scenario == "external-cancel-retry" {
             assert_eq!(open.strategy_id().as_str(), "FIXTURE-001");
             assert!(open.events().iter().any(|event| matches!(event,
