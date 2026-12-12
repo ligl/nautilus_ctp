@@ -131,3 +131,12 @@ Raw total=18.213; account delta total=18.243000000000002; raw+0.005/lot=18.243; 
 Owner 2026-12-12 run-1797083353428799943-212635（events SHA256 0cd3b168ff140faf8c4af5c40d79985370bed49b305654c33a19f9a495f9c4e8），原厂 6.7.13 第二套环境、Trader TradingDay=20261211：只读连接及 account/position/order/trade 查询成功；四条 rb2701 成交行，费率及乘数仍可查询。该数量与之前四笔实验相符，但 inventory 未比较 TradeID/成交条款，故不称为已逐笔证明相同成交。指定日 20261211 结算请求有记录，0 个非空分片、0 字节正文；本地文件存在并不等于结算数据存在。只确认本次无可比较结算正文，不推论第二套永远不能结算或请求将来必然成功。实验阶段已完成，不再增加第二套报单；第一套结算实证须在同环境、同账户、同交易日取得匹配成交，不能混用本轮数据。
 
 现有 Rust 86 行外部结算算例已通过；本轮将已有候选算术从测试辅助函数移入 RateTerms 并通过 RateFacts 原有 scope 校验接入私有离线 DispatchProfile，保留原 raw 路径及独立 oracle 路径；新增 settlement-rates 隔离 LiveNode case，合成 amount-only 开仓率0.0001002、平今率0.0001012，3100/乘数10/1手分别应为3.11/3.14元（非本轮原厂结算结果）。验证实际查询费率→候选计算→OrderFilled 来源及佣金→Core Position/Portfolio 与 reported account，预期合计6.25元，不双扣。拒绝混合及亚分固定费、保持空 BizType 等原 scope 门禁。无公开配置、生产启用权限或 Core 改动；0.005/手未写入结算公式。新增 fixture 尚未本机编译运行；不能据此声称已通过。原厂结算明细未获，不再将重复同环境采样作为实施前置条件，但生产门禁仍由更完整的交易准入与适用性验证决定。
+
+### Owner 候选费用计算与 Core 消费闭环通过（2026-12-12，a332400）
+
+Owner 本机 git pull 从 ebacf4b 到 a332400 成功；CTP feature 使用锁定 ctp2rs f5d1e32 的原厂 6.7.13 Linux headers，Nautilus crates 0.70.0、standard precision（64-bit, 9 dp）。
+
+- `cargo test --locked --no-default-features --features ctp --lib settlement_candidate`：2 passed，0 failed，432 filtered，0.01s；86 条外部结算记录及候选舍入/拒绝未验证 scope 测试均通过。
+- `python3 tests/regression/run-native-command-fixture.py --family ctp --settlement-cents`：settlement-cents（独立 oracle）及 settlement-rates（原生 fixture 费率查询后计算）分别 1 passed，0 failed，433 filtered，4.43s / 8.84s；均有 standard LiveNode execution: r1-fill PASS，原生 Release 正常。第二种用例日志有 broker params、margin、commission 三类查询完成，开仓及平今成交手续费 3.11/3.14 CNY，PositionClosed realized_pnl=-6.25 CNY，最终 reported account total/free=999993.75、locked=0，原先余额 1000000.00 在成交回报后仍保持至最终资金报告。两条路径使用标准 LiveNode，未修改 Core；测试夹具注入的 immediate insert -1 由后续委托/成交事实收敛。通过已有测试断言核验费用来源、Core 消费与资金不重复扣减。原始日志 Owner 提供，未在远端独立执行。
+
+结论：候选算法与隔离 Adapter/Core 计算消费链路通过。本阶段不再增加重复 SimNow 7×24 报单或相同离线算术用例。原厂同账户结算正文为空，不能宣称本轮结算费已核实；真实费率回报空 BizType 的适用性、费率生效时点及非 SHFE 通用 Close 费用分类仍未验证。私有 DispatchProfile 仍为离线使用，公开 ExecutionClient 交易准入不变。后续应在整体交易准入收敛时统一处理生产估算契约与未知历史费用，不建立额外资金账本、不按日内 0.005/手调整估算、不将同日费率冒充历史实际费用。
