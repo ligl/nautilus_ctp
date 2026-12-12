@@ -42,6 +42,10 @@ public:
             std::strcpy(row.ExpireDate, "20270115");
             row.VolumeMultiple = 10;
             row.PriceTick = 1.0;
+            row.MinLimitOrderVolume = 1;
+            row.MaxLimitOrderVolume = 200;
+            row.MinMarketOrderVolume = 1;
+            row.MaxMarketOrderVolume = 200;
             row.ProductClass = THOST_FTDC_PC_Futures;
             const auto emit_futures = [&](unsigned count, bool duplicate) {
                 for (unsigned i = 0; i < count; ++i) {
@@ -100,6 +104,10 @@ public:
         row.ProductClass = THOST_FTDC_PC_Futures;
         row.VolumeMultiple = 10;
         row.PriceTick = std::strcmp(request->InstrumentID, "bad2701") == 0 ? 0.0 : 1.0;
+        row.MinLimitOrderVolume = 1;
+        row.MaxLimitOrderVolume = 100;
+        row.MinMarketOrderVolume = 1;
+        row.MaxMarketOrderVolume = 50;
         // Separate terminal callback also exercises the completed-query gate.
         spi_->OnRspQryInstrument(&row, nullptr, id, false);
         spi_->OnRspQryInstrument(nullptr, nullptr, id, true);
