@@ -59,6 +59,8 @@ fn definition(path: &Path, symbol: &str) -> Result<FuturesContract> {
         exchange_id: text(raw, "ExchangeID")?,
         product_id: text(raw, "ProductID")?,
         product_class: text(raw, "ProductClass")?,
+        delivery_year: integer(raw, "DeliveryYear")?,
+        delivery_month: integer(raw, "DeliveryMonth")?,
         open_date: text(raw, "OpenDate")?,
         expire_date: text(raw, "ExpireDate")?,
         volume_multiple: integer(raw, "VolumeMultiple")?,
