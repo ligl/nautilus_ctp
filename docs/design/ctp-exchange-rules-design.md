@@ -110,7 +110,7 @@ PhysicalInventory 当前 [PhysicalBucket;4]（src/execution/inventory.rs:23–14
 | 普通 Close，已证额度 | Close {ordinary:Q-min(A,Q),today:min(A,Q)} | A'=A-min(A,Q) |
 | 普通 Close，分配无法确定 | UnallocatedClose(Q) | unknown，不推断为0 |
 
-DCE/CZCE 已有单一外部柜台实证支持额度算法作为离线候选；CFFEX 公开规则转载为支持；GFEX 仍待证，不默认按额度或 ordinary 费率。显式平今/平昨出现在普通市场的原生成交中的语义须独立证明，不能仅由客户端发送标签推断额度消耗；未证分配不更新成假已知额度。明确可证的原生 Open 费用可独立于额度是否完整计算。只对有效、唯一、已覆盖事实推进额度；开仓/平仓不依赖费率等值与否。已知的数量状态应先提交给事实 owner，即使后续费用缺失或金额无法表达也不回滚真实成交；不允许把相同 Trade 再次推进。
+DCE/CZCE 已有单一外部柜台实证支持额度算法作为离线候选；CFFEX 公开规则转载为支持；GFEX 仍待证，不默认按额度或 ordinary 费率。显式平今/平昨出现在普通市场的原生成交中的语义须独立证明，不能仅由客户端发送标签推断额度消耗；未证分配不更新成假已知额度。明确可证的原生 Open 费用可独立于额度是否完整计算。只对有效、唯一、已覆盖事实推进额度；开仓/平仓不依赖费率等值与否。已知的数量状态应先提交给事实 owner，即使后续费用缺失或金额无法表达也不回滚真实成交；不允许把相同 Trade 再次推进。CommissionPlan 和 CommissionAllocation 仅内部使用：前者用于在费率计算失败时仍保留已证额度变化，后者避免把未知分配冒充已知普通档。不要另建 FeeEngine、FeeCalculator、RateProvider trait 或公开计算计划构造器。
 
 计算阶段对非零档复用 checked Q*(P*M*r_money+r_volume)，两项有效且非负，精确 Decimal，不舍入；累计相加同样 checked。已知零有效，缺失不是零；零手档不要求其费率。UnallocatedClose 只有两档在实际成交价下每手原始金额相同（非仅舍入后相同）且两费率完整有效，才返回等值总额；仍保持未知分配。该数值独立性不授权原生交易或证明额度模型。Money::from_decimal_exact、CNY、实际时间验证及费率观察来源保持标准报告边界。Open、显式 close 的正常 fee 交付不得变为 None；未知情况不能造0，原始事实应可恢复。已提交历史费用不重算；预收/结算/退补费不实施。
 
@@ -118,9 +118,9 @@ DCE/CZCE 已有单一外部柜台实证支持额度算法作为离线候选；CF
 
 本次核对 session.rs:394–400：有 Dispatch 时 observe_routed；无 Dispatch 时 ReportRoutes::deliver_live。dispatch.rs:946–1008 还有 recovered/held 处理；1425–1469 当前 local fill 先应用库存，后计算费及交付；routing.rs:464–545 external/held 有独立 witness 与费路径；reconciliation.rs:217–300 按请求窗口筛选及排序生成 reports。不能只在 local OrderFilled 或 report 发送时扣额度，否则漏外部成交、重放或 held 二次扣除；也不能让两条路各持一份额度。
 
-目标为已有 Trader worker 的一次原生经济事实处理步骤（不是新增服务）：在已验证账户/合约/日/投保/方向、稳定 TradeId、正数量且归属/覆盖确认后、local/external/held 路径最终发事件前，复用已有 witness/去重判据确定唯一新成交；从同一额度取得 CommissionPlan，更新该键额度一次，更新可确定物理量，尝试确定费用，再走原标准交付路径。对 trade-before-order，已能证明经济身份/覆盖且顺序时即处理额度并保留已算 fee/计划供后续关联，不能按 Order 到达次序重排交易经济顺序；若不能证明，局部额度 unknown，保留事实。现有两路径分散 witness 的精确归并点需实现切片验证；不以新增第三份去重/订单账本掩盖。明确区分已观察、已应用投影、已入队、Core 已应用，投影更新与交付失败不得互相伪装。现有 session 的批量 drain 中错误传播可能丢剩余未处理事实，必须在接入新额度之前闭合事实保留/错误隔离与恢复契约，禁止仅将 None 改 Err 后停止 worker。不能要求独立仓位报告通过费用前置检查。
+目标为已有 Trader worker 的一次原生经济事实处理步骤（不是新增服务）：在已验证账户/合约/日/投保/方向、稳定 TradeId、正数量且归属/覆盖确认后、local/external/held 路径最终发事件前，复用已有 witness/去重判据确定唯一新成交；从同一额度取得 CommissionPlan，更新该键额度一次，更新可确定物理量，尝试确定费用，再走原标准交付路径。对 trade-before-order，已能证明经济身份/覆盖且顺序时即处理额度并保留已算 fee/计划供后续关联，不能按 Order 到达次序重排交易经济顺序；若不能证明，局部额度 unknown，保留事实。现有两路径分散 witness 的精确归并点需实现切片验证；不以新增第三份去重/订单账本掩盖。明确区分已观察、已应用投影、已入队、Core 已应用，投影更新与交付失败不得互相伪装。现有两处批量 drain 风险：TraderSession::take_private_events（trader.rs:1351–1359）先 take_private，再 map scope/collect Result，单行错误可使整个批次不可返回；session.rs:394–400 逐条处理使用 ?，中途失败可能丢余下事件。必须在接入新额度之前闭合事实保留/错误隔离与恢复契约，禁止仅将 None 改 Err 后停止 worker。未知费用是合法事实的经济表达限制，不应和原生身份冲突等协议错误采用完全相同的处理；未经验证不改变当前安全门禁。不能要求独立仓位报告通过费用前置检查。
 
-额度键：已有 worker 的账户/交易日边界内按 InstrumentId 与被影响方向（目前仅 speculation）保存 u64/unknown；未来支持其他投保属性时必须独立键。当前日曾有额度的键不能因物理仓归零、撤单、无活动单而自动删除，日切时重建；未覆盖合约的缺行不等于初始0。可以先通过完整原生当日序列重建临时 projection，再原子安装已证基准。Query fill report 的范围过滤不允许截断用于恢复额度的历史前缀；覆盖、排序、query/private 交接及重复身份必须独立证实。局部顺序无歧义判据见研究 §13.3；排序不可由 arbitrary TradeID 代替。SequenceNo 如保留，需验证 query/private 语义及去重比较，不作为新 identity 或 watermark。已入 Core 的原 fee 用于报告，原始 trade 仍参与一次历史额度重放，不重算原 fee。查询不应每笔刷新或改变 active owner 的状态；对账选择窗口不等于完整额度基准。当前不可证明覆盖时限制相应费用和命令能力，不设计全账户原子水位或 durable cursor。
+额度键：已有 worker 的账户/交易日边界内按 InstrumentId 与被影响方向（目前仅 speculation）保存 u64/unknown；未来支持其他投保属性时必须独立键。当前日额度的生命周期由 TradingDay 和有效覆盖决定，撤单、无活动单、逻辑净仓归零不能重置额度；未覆盖合约的缺行不等于初始0。对已证先昨消耗+额度计费、无其他调整事件的同一物理键，可归纳证明 0<=A<=T（T为实际今仓），故完整覆盖且物理今仓确证为0时当前额度必为0；可用作后续恢复起点，不必无条件从交易日开始重放，也不要求额外保存已知零值（仍需保留作用域覆盖语义）。不能由未知库存、Core 净仓或任意快照推导；不恢复此前每笔费用，不推广到未证市场或其他 Offset。若基准真实已知 A，后续仅需完整有序且未重复的成交。可以先通过完整原生当日序列重建临时 projection，再原子安装已证基准。Query fill report 的范围过滤不允许截断用于恢复额度的历史前缀；覆盖、排序、query/private 交接及重复身份必须独立证实。局部顺序无歧义判据见研究 §13.3；排序不可由 arbitrary TradeID 代替。SequenceNo 如保留，需验证 query/private 语义及去重比较，不作为新 identity 或 watermark。已入 Core 的原 fee 用于报告，原始 trade 仍参与一次历史额度重放，不重算原 fee。查询不应每笔刷新或改变 active owner 的状态；对账选择窗口不等于完整额度基准。当前不可证明覆盖时限制相应费用和命令能力，不设计全账户原子水位或 durable cursor。
 
 ## 6. 实施顺序与最小测试
 
@@ -131,4 +131,18 @@ DCE/CZCE 已有单一外部柜台实证支持额度算法作为离线候选；CF
 | ER3 | 单一事实 owner 与费率绑定接入 | local/external/held/query/原已入账 replay；部分成交、撤单、发送失败、重复与冲突、同日恢复、跨日、无费用原生事实保留、无新经济账本；双 SDK 离线 |
 | ER4 | 普通市场物理可平与真实规则覆盖 | 原生总量与订单 leaves 校验、并发、开/平数量限制、GFEX 分配、排序和覆盖；明确 public consumer 迁移及多腿非原子性 |
 
-ER1/ER2 可先验证纯函数，不以全六所原生证据为前提；fixture 证明算法表达/回归而不是生产支持。ER3/ER4 只有在对应原生证据和真实 Core 消费者验证成立后才扩大能力。保留现有受限 profile、reported account、无 SDK/ctp/openctp 的 feature 约束。未选择平仓默认优先级；无意改变原 §13.9 费用契约。用户确认设计后开始编码，最终使用原工程 cargo --locked / 双 SDK / bash test.sh --full 离线测试；本轮仅设计与源码审查，无编译或实盘测试。
+ER1/ER2 可先验证纯函数，不以全六所原生证据为前提；fixture 证明算法表达/回归而不是生产支持。ER3/ER4 只有在对应原生证据和真实 Core 消费者验证成立后才扩大能力。ER1/ER2 优先复用现有测试及输入输出，不在无 SDK 切片提前加入所有市场的 production rule selection、未使用公共方法或空壳接口。保留现有受限 profile、reported account、无 SDK/ctp/openctp 的 feature 约束。未选择平仓默认优先级；无意改变原 §13.9 费用契约。用户确认设计后开始编码，最终使用原工程 cargo --locked / 双 SDK / bash test.sh --full 离线测试；本轮仅设计与源码审查，无编译或实盘测试。
+
+## 7. 整体复审及收敛（2026-12-13）
+
+复审基线 0518d7d，对照 AGENTS.md、总规范 §13.7/13.9 及 R2 已批准契约、close.rs、rates.rs、session.rs、dispatch.rs、routing.rs、reconciliation.rs。结论如下：
+
+- 保留仅含 CtpExchange 的 ExchangeRules 值类型、common 内部模块；不再添加 per-exchange trait、全局注册表、独立状态服务或同义规则枚举。若最终所有方法仅需 exchange 选择且直接 enum 方法更简洁，可在实现审查时等价收敛，不能额外制造多层包装。SDK-independent 只表示纯计算无 SDK 依赖，非已实现 Backtest execution adapter。
+- 现有 ClosePriority 与 CloseCapacity 已足够表达规则输入；Option<ClosePriority> 的组合由入口校验，无需另造 CloseIntent。close::allocate_close 旧契约不要求市场参数，仍只支持显式日期桶；抽取其内部算法，而非在旧入口假装某交易所。普通总量入口仅在实际 consumer 需要时公开。对照 Capitus develop `3777e0e222e8d7410019f9aab9749db76211fe57` 的 workspace、node、strategy Cargo.toml，目前未直接依赖 nautilus_ctp；不因潜在回测用途提前修改公共 CloseInventory/CustomData 或 Capitus。未做全源消费者检索，第三方使用仍未知。
+- CommissionPlan 的两步计算有实质必要性：先确定数量状态的独立变化，再尝试金额；无需第三个手续费组件。Option<u64> 在已选额度市场表示 Known/Unknown，显式市场忽略，不将 None 解读为0；如实际 owner 发现不同适用性混淆，再考虑类型增强。CommissionAllocation 构造内部封装，保证正数量与分配守恒；没有足够证据选择具体档位时仅允许原始金额等价路径，不能以市场候选规则绕开已有 report 条件。SHFE/INE 普通 Close 的命令、原生扣仓及直接普通档三者分别验证，保持已有等价费率报告范围，不擅自扩大。
+- 不另造六费率 DTO。RateTerms 现有 Serialize（Decimal 转字符串）与计算复用；若迁至 common，SDK 原始转换和业务类型验证继续留在 rates.rs；避免把 ctp2rs 依赖泄漏入 common。MarginRate 共用 RateTerms；保持 observed schema、scope、timestamp、现有隔离 settlement_candidate 测试。对历史入账、明确 fee oracle 与新估算分流不改变；新纯函数无须包含日、账户、Core ID，边界调用者检查。
+- 数量计算接口保持一处：Quantity 是公开单位，内部 u32 单笔、u64 聚合仅在受控转换后使用。不存在为所有场景统一成浮点的理由。报单数量限制先使用现有 CtpOrderQuantityLimits；公告差异是待证的命令规则，不为一个未来字段建立策略框架。费用舍入按原有 Money 表示边界，不新增自行量化、截断或虚假零。
+- 额度恢复补充：在适用的先昨消耗模型，Open Q 使 A/T 都加 Q，Close Q 使 A'=max(A-Q,0)，T'=T-max(Q-Y,0)，由 A<=T 和 Y>=0 推出 A'<=T'（在有效 Q<=T+Y 下）。所以物理今仓确证为0是当前额度为0的充分条件，与缺行/未知不同；即便昨仓仍在也成立。只在可信基准与后续覆盖成立时省略更早成交重放；历史报告仍须使用原费用或可证历史事实。该不变量用于验证和必要恢复，不让费用计算依赖 inventory，不引入区间或额外账本。
+- 实施顺序细化：ER1 提取现有代码且不扩大行为；ER2 先无 SDK 纯计算与固定外部样本测试（不默认接入未证市场）；ER3a 先消除既有批次/未关联事实丢失风险、验证重复及覆盖，不为额外状态先扩展 admission；ER3b 才接入唯一额度更新点及统一 fee 计算；ER4 按实际原生证据和 Core consumer 扩展。query/mass report 的临时重建与 worker 增量状态区分，不在每次独立查询改变活跃额度。
+
+设计复审结束，当前可进入 ER1/ER2 的有界纯计算实现；剩余分支为明确的能力门禁，不再重复领域研究。ER3 的确切 witness 归并及 ER4 的公开观察迁移尚未冻结，不阻塞前两切片。无 SDK 测试之外仍需用户本机完整离线回归；本次未编码、未编译、未联系柜台、未改变生产权限。保留已确认的手续费研究范围和 R2 无默认优先级。
