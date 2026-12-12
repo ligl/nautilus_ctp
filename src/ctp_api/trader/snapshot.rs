@@ -47,7 +47,7 @@ impl ExecutionCoverage {
         Ok(())
     }
 
-    /// The account must be checked even if all four query collections are empty.
+    /// The account must be checked even if all query collections are empty.
     pub(crate) fn ensure_account(&self, broker: &str, investor: &str, funds: &str) -> Result<()> {
         self.ensure_current()?;
         ensure!(
