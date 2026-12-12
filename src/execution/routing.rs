@@ -126,7 +126,7 @@ impl ReportRoutes {
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
             let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
                 .context("Missing definition for covered private trade")?;
-            let trade = TradeId::new_checked(format!("{}:{}:{}", definition.id(), row.trading_day, row.trade_id))?;
+            let trade = reconciliation::trade_id(definition.id(), &row.trading_day, &row.trade_id)?;
             let report = fills.get(&trade).context("Missing covered private fill report")?;
             ensure!(report.venue_order_id == reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?,
                 "CTP covered trade identity conflict");
@@ -201,7 +201,7 @@ impl ReportRoutes {
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
             let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
                 .context("Missing CTP mass trade definition")?;
-            let trade = TradeId::new_checked(format!("{}:{}:{}", instrument.id(), row.trading_day, row.trade_id))?;
+            let trade = reconciliation::trade_id(instrument.id(), &row.trading_day, &row.trade_id)?;
             ensure!(routes.trades.get(&trade).is_none_or(|prior| prior.native == *row.trade()),
                 "CTP mass trade contradicts delivered evidence");
         }

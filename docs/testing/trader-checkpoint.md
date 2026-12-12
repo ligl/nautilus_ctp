@@ -567,3 +567,7 @@ Normal worker and query-time private event consumers now retire only successfull
 ## ExchangeRules ER3a — shared validated trade facts
 
 Consolidated native trade validation for typed local fills, external reports and query reports. Original route identity/coverage, fee representability, report admission and generation-retirement behavior remain. Added a focused validation test; uncompiled/unexecuted. No runtime quota state, new production permission or history recovery guarantee. See design §9.1.
+
+## ExchangeRules ER3a — first-observation local held commission
+
+Local trade-before-order records now retain the initially calculated commission/source (including explicit unknown), reuse the same local observed-offset arithmetic as immediate fills, and suppress exact pending repeats before association. No order is inferred from OrderRef; native association and standard event delivery remain unchanged. Added focused fixture-only regression, not compiled/executed here. Runtime quota and native sequence/coverage verification remain pending; no new production permissions. See design §9.2.

@@ -162,3 +162,9 @@ ER1/ER2 已编码：common/exchange_rules.rs 提取原有分桶平仓算法及 R
 复用 reconciliation::ValidatedTrade，增加唯一 validated_trade 构造及 trade_id 编码辅助。local trade_fact、external deliver_trade 与 independent_fill_reports 共用合约、原生身份、方向、offset、数量、价格、时间和当前已支持投保范围的检查。保留各自 native order 关联、当前登录日、查询过滤、历史费优先、交付去重及 Core 报告条件；未把有效原生事实的表达能力扩展到当前不支持的 scope，也不把该构造误称为全市场事实合法性判断。重复 report 仍先以原 witness 检查冲突并禁止重新计费。新增 focused test 验证基础事实与费用/订单归属无关及异常输入。
 
 OrderFilled 可表达未知费用而 FillReport 必须 Money；当前隔离本地异常仍保留 None 和 exposure gate，正常已证费用路径不变；报告路径无可证费用仍返回 Err，经 §9 退休当前 generation，不虚构零或用 typed event 伪装 report。不能仅靠共享构造就推进额度：当前 local held、external held、query recovery 的经济覆盖和时序仍未统一。ER3a 第二切片仅消除重复验证，不建立第三个 witness 表，不宣称未知费用可恢复、全部事实跨进程保留或唯一经济更新点已完成。未执行 Rust 测试。
+
+### 9.2 本地延迟关联的首次费用观测
+
+本地 held 记录携带原生成交、首次接收时间与不可变 CommissionObservation（可知 Money / unknown、来源、费率观察时间）；从已知合约定义及原生 Offset 计算，不通过 OrderRef 推断唯一订单。直接关联与 held 首次观测复用 DispatchProfile::observe_commission；后续订单关联验证真实原生条款，释放已观测值，不按关联时间重新计价。原有外部 held 已保存 Money，不改变其报告语义。已存在 held 事实的重复回调不再触发交付，保留冲突检查；直接隔离 observe 也不重复入 held。仍由既有订单路径交付并维护物理量，不提前改变 reservation 或让 pending observation 产生虚假 Core 订单；held 时现行命令门禁保持。全部运行时原生 TradeID 构造迁移至共享 helper。新增聚焦测试通过变更隔离 fee oracle 验证 held 去重及首次费用不重算；尚未编译执行。
+
+这一步为未来在首次接收时推进额度提供接入点，但尚未接入动态 quota。当前 fixture 静态费率/独立 oracle 不证明原生 private stream 的经济顺序；完整 query/private 基准、同秒排序及正常 report 未知费用仍有限制。不得因为 held 已保存 fee 就宣称完成统一经济事实 owner。继续用标准 reconciliation，未新增独立经济账本或扩大准入。

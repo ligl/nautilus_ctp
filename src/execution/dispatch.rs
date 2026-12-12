@@ -42,6 +42,21 @@ const MAX_TRADES_PER_ORDER: usize = 4096;
 // attempts and verified rejection witnesses are never evicted by time.
 const MAX_COMMAND_ATTEMPTS: usize = MAX_ORDERS * 2;
 
+/// Immutable result of one observed-offset calculation. Unknown is not
+/// zero; only the isolated typed-event path can carry None.
+#[derive(Clone, Copy)]
+struct CommissionObservation {
+    fee: Option<Money>,
+    source: &'static str,
+    rate_received: Option<u64>,
+}
+
+struct HeldLocalTrade {
+    received: UnixNanos,
+    observation: Arc<InvestorRow<TradeSnapshot>>,
+    commission: CommissionObservation,
+}
+
 #[derive(Clone)]
 pub(super) struct DispatchProfile {
     // Independent fixture oracle; no estimates or default zero.
@@ -60,6 +75,36 @@ impl DispatchProfile {
     #[cfg(all(test, unix))]
     pub(super) fn offline_settlement_rates() -> Self {
         Self { fees: HashMap::new(), use_observed_rates: true, settlement_cents: true }
+    }
+
+    fn observe_commission(&self, rate_facts: Option<&RateFacts>, definition: &InstrumentAny,
+        row: &TradeSnapshot, offset: Offset, venue: VenueOrderId, trade_id: TradeId,
+        price: nautilus_model::types::Price) -> CommissionObservation {
+        let instrument = definition.id();
+        // Fee failure is not trade failure. The fixture's independent oracle
+        // and its explicitly stable rate observations exercise separate paths.
+        let (fee, source, rate_received) = if let Some(fee) = self.fees.get(&(venue, trade_id))
+            .filter(|fee| fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO) {
+            (Some(*fee), "fixture_oracle", None)
+        } else if self.use_observed_rates {
+            match rate_facts.context("Missing CTP rate observations").and_then(|rates| {
+                let (amount, observed) = self.estimate_commission(rates, instrument, &row.trading_day,
+                    offset, price.as_decimal(), definition.multiplier().as_decimal(),
+                    row.quantity as u32)?;
+                Ok((Money::from_decimal_exact(amount, Currency::CNY())?, observed))
+            }) {
+                Ok((fee, observed)) => (Some(fee), if self.settlement_cents {
+                    "settlement_estimate_from_rate"
+                } else { "calculated_from_rate" }, Some(observed)),
+                Err(error) => {
+                    log::warn!("CTP commission unavailable for {trade_id}: {error:#}");
+                    (None, "unknown", None)
+                }
+            }
+        } else {
+            (None, "unknown", None)
+        };
+        CommissionObservation { fee, source, rate_received }
     }
 
     fn estimate_commission(&self, rates: &RateFacts, instrument: InstrumentId, day: &str,
@@ -466,7 +511,7 @@ pub(super) struct Dispatch {
     unknown_fee: bool,
     // A trade may arrive before its order. Wait for the exact venue identity,
     // not merely OrderRef (which has no session identity in a trade row).
-    held: HashMap<VenueOrderId, Vec<(UnixNanos, Arc<InvestorRow<TradeSnapshot>>)>>,
+    held: HashMap<VenueOrderId, Vec<HeldLocalTrade>>,
 }
 
 struct Tracked {
@@ -955,18 +1000,21 @@ impl Dispatch {
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
                 if let Some(instrument) = self.by_wire.get(&(exchange, row.instrument.clone())) {
                     let venue = order_id(*instrument, &row.trading_day, &row.system_id)?;
-                    let trade = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+                    let trade = reconciliation::trade_id(*instrument, &row.trading_day, &row.trade_id)?;
                     // Local trade-before-order witnesses are also claims,
                     // including before a late fill takes the terminal report path.
                     for (held_venue, held) in &self.held {
-                        for (_, prior) in held {
-                            let prior = prior.trade();
+                        for prior in held {
+                            let prior = prior.observation.trade();
                             if prior.exchange == row.exchange && prior.instrument == row.instrument
                                 && prior.trading_day == row.trading_day && prior.trade_id == row.trade_id
                             {
                                 ensure!(tracked && *held_venue == venue && prior == row,
                                     "CTP conflicting held local trade identity");
-                                if !self.by_venue.contains_key(&venue) { return Ok(()); }
+                                // The first observation already owns this
+                                // pending trade. Association releases it,
+                                // never a repeated native callback.
+                                return Ok(());
                             }
                         }
                     }
@@ -999,8 +1047,9 @@ impl Dispatch {
                     // An unproven pending trade may not silently change
                     // routes when another order with the same ref appears.
                     ensure!(tracked, "CTP pending trade/order attribution requires reconciliation");
-                    for (_, prior) in held {
-                        let trade = TradeId::new_checked(format!("{instrument}:{}:{}", prior.trading_day, prior.trade_id))?;
+                    for prior in held {
+                        let row = prior.observation.trade();
+                        let trade = reconciliation::trade_id(*instrument, &row.trading_day, &row.trade_id)?;
                         routes.ensure_unclaimed_trade(epoch, trade)?;
                     }
                 }
@@ -1162,9 +1211,10 @@ impl Dispatch {
                     // delivered facts. Do not lose the failed fill or later
                     // held trades when one fill fails after partial effects.
                     let mut consumed = 0;
-                    let result = held.iter().try_for_each(|(received, trade)| {
+                    let result = held.iter().try_for_each(|pending| {
                         order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
-                            &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), *received, Arc::clone(trade))?;
+                            &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(),
+                            pending.received, Arc::clone(&pending.observation), Some(pending.commission))?;
                         consumed += 1;
                         Ok::<(), anyhow::Error>(())
                     });
@@ -1185,12 +1235,39 @@ impl Dispatch {
                 if let Some(id) = self.by_venue.get(&venue) {
                     let order = self.orders.get_mut(id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
-                        &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), at, observation)?;
+                        &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), at, observation, None)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
+                    // This selects a known instrument definition, not an
+                    // order owner. OrderRef alone has no session identity.
+                    let definition = &self.orders.values().find(|order|
+                        order.instrument.id() == instrument && order.venue.is_none()
+                            && !order.rejected && order.local.order_ref == row.order_ref)
+                        .context("CTP unassociated trade has no pending instrument definition")?.instrument;
+                    let fact = reconciliation::validated_trade(row, definition, at)?;
+                    // Keep direct test/isolated consumers idempotent too.
+                    for (held_venue, held) in &self.held {
+                        for prior in held {
+                            let old = prior.observation.trade();
+                            if old.exchange == row.exchange && old.instrument == row.instrument
+                                && old.trading_day == row.trading_day && old.trade_id == row.trade_id {
+                                ensure!(*held_venue == venue && prior.observation.as_ref() == observation.as_ref(),
+                                    "CTP conflicting held local trade identity");
+                                return Ok(());
+                            }
+                        }
+                    }
+                    ensure!(!self.trade_owner.contains_key(&fact.id),
+                        "CTP pending trade conflicts with delivered identity");
                     ensure!(self.held.values().map(Vec::len).sum::<usize>() < MAX_HELD_TRADES,
                         "CTP unassociated trade capacity exceeded");
-                    self.held.entry(venue).or_default().push((at, observation));
+                    let offset = row.offset.context("Missing CTP pending trade offset")?;
+                    let commission = self.profile.observe_commission(self.rate_facts.as_ref(),
+                        definition, row, offset, fact.venue, fact.id, fact.price);
+                    if commission.fee.is_none() { self.unknown_fee = true; }
+                    self.held.entry(venue).or_default().push(HeldLocalTrade {
+                        received: at, observation, commission,
+                    });
                 }
             }
         }
@@ -1283,7 +1360,7 @@ impl TerminalReceipt {
             }
             TraderPrivateEvent::Trade(_, observation) => {
                 let row = observation.trade();
-                let id = TradeId::new_checked(format!("{}:{}:{}", self.context.identity.instrument_id, row.trading_day, row.trade_id))?;
+                let id = reconciliation::trade_id(self.context.identity.instrument_id, &row.trading_day, &row.trade_id)?;
                 ensure!(trade_owner.get(&id) == Some(&self.context.identity.client_order_id)
                     && self.trades.get(&id).is_some_and(|prior| prior.as_ref() == observation.as_ref()),
                     "CTP new or conflicting terminal trade; standard fill reconciliation required");
@@ -1404,7 +1481,8 @@ impl Tracked {
 
     fn fill(&mut self, emitter: &ExecutionEventEmitter, inventory: &mut PhysicalInventory,
         inventory_valid: &mut bool, trade_owner: &mut HashMap<TradeId, ClientOrderId>, unknown_fee: &mut bool, profile: &DispatchProfile,
-        rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>) -> Result<()> {
+        rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>,
+        observed_commission: Option<CommissionObservation>) -> Result<()> {
         let row = trade.trade();
         let i = self.context.identity;
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
@@ -1432,29 +1510,11 @@ impl Tracked {
         // admission; it must not erase the already-observed execution.
         self.ensure_query_acceptance(emitter, received)?;
         apply_physical_delta(inventory_valid, || inventory.fill(instrument, self.native_side(), self.offset, i64::from(row.quantity)));
-        // Fee failure is not trade failure. The fixture's independent oracle
-        // and its explicitly stable rate observations exercise separate paths.
-        let (fee, source, rate_received) = if let Some(fee) = profile.fees.get(&(venue, trade_id))
-            .filter(|fee| fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO) {
-            (Some(*fee), "fixture_oracle", None)
-        } else if profile.use_observed_rates {
-            match rate_facts.context("Missing CTP rate observations").and_then(|rates| {
-                let (amount, observed) = profile.estimate_commission(rates, instrument, &row.trading_day,
-                    self.offset, price.as_decimal(), self.instrument.multiplier().as_decimal(),
-                    row.quantity as u32)?;
-                Ok((Money::from_decimal_exact(amount, Currency::CNY())?, observed))
-            }) {
-                Ok((fee, observed)) => (Some(fee), if profile.settlement_cents {
-                    "settlement_estimate_from_rate"
-                } else { "calculated_from_rate" }, Some(observed)),
-                Err(error) => {
-                    log::warn!("CTP commission unavailable for {trade_id}: {error:#}");
-                    (None, "unknown", None)
-                }
-            }
-        } else {
-            (None, "unknown", None)
-        };
+        // A held trade already has its first-observation commission. Do not
+        // reprice it when its native order arrives.
+        let CommissionObservation { fee, source, rate_received } = observed_commission
+            .unwrap_or_else(|| profile.observe_commission(rate_facts, &self.instrument, row, self.offset,
+                venue, trade_id, price));
         if fee.is_none() {
             *unknown_fee = true;
             log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
@@ -1623,13 +1683,99 @@ mod tests {
             date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
         }, "test", "investor"));
         // The same TradeID is already awaiting an order with a different OrderSysID.
-        dispatch.held.insert(order_id(id, day, "43")?, vec![(at, fill("43", "102"))]);
+        dispatch.held.insert(order_id(id, day, "43")?, vec![HeldLocalTrade {
+            received: at, observation: fill("43", "102"),
+            commission: CommissionObservation { fee: None, source: "unknown", rate_received: None },
+        }]);
         let event = TraderPrivateEvent::Trade(at, fill("42", "101"));
         let error = dispatch.observe_routed(&routes, 1, day, event).unwrap_err();
         assert!(error.to_string().contains("conflicting held local trade identity"));
         assert!(events.try_recv().is_err());
         assert!(!dispatch.ready());
         routes.ensure_unclaimed_trade(1, trade)?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<()> {
+        use crate::ctp_api::OrderState;
+        use crate::execution::intent::tests::contract;
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::enums::AccountType;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let instrument = contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let owner = ClientOrderId::from("O-HELD");
+        let day = "20261201";
+        let at = reconciliation::event_time(day, "09:02:00")?;
+        let venue = order_id(id, day, "42")?;
+        let trade_id = reconciliation::trade_id(id, day, "75")?;
+        let fee = Money::from("2 CNY");
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
+            account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let (data, _rx) = unbounded_channel::<DataEvent>();
+        let mut dispatch = Dispatch::new(emitter, DispatchProfile {
+            fees: HashMap::from([((venue, trade_id), fee)]),
+            use_observed_rates: false, settlement_cents: false,
+        }, None, data.into());
+        dispatch.baseline_day = Some(day.into());
+        dispatch.by_wire.insert((CtpExchange::Shfe, "rb2701".into()), id);
+        let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+            trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
+            Price::from("3100"), TimeInForce::Day, None, false, false, false,
+            None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), at,
+        )));
+        let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
+        dispatch.by_local.insert(local.clone(), owner);
+        dispatch.orders.insert(owner, Tracked {
+            context, offset: Offset::Open, native_quantity: 1, instrument,
+            local: local.clone(), insert: None, cancel: None, venue: None,
+            query_binding: false, acceptance_report_pending: false, cancel_report: None,
+            trades: HashMap::new(), filled: 0, canceled: None, cancel_emitted: false,
+            rejected: false, rejected_cancels: HashMap::new(),
+        });
+        let row = Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+            date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+        }, "test", "investor"));
+        dispatch.observe(TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
+        assert_eq!(dispatch.held.get(&venue).unwrap()[0].commission.fee, Some(fee));
+        assert!(events.try_recv().is_err());
+        // Deliberately change fixture evidence: neither the duplicate
+        // observation nor later association may use the replacement.
+        dispatch.profile.fees.insert((venue, trade_id), Money::from("9 CNY"));
+        dispatch.observe(TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
+        assert_eq!(dispatch.held.get(&venue).unwrap().len(), 1);
+        assert_eq!(dispatch.held.get(&venue).unwrap()[0].commission.fee, Some(fee));
+        let native = OrderSnapshot {
+            local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+            cancel_time: String::new(), trading_day: day.into(),
+        };
+        dispatch.observe(TraderPrivateEvent::Order(at, Arc::new(
+            InvestorRow::order_for_test(native, "test", "investor", "funds", "     42"))))?;
+        assert!(dispatch.held.is_empty());
+        assert!(dispatch.terminal.contains_key(&owner));
+        let mut fills = 0;
+        while let Ok(event) = events.try_recv() {
+            if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event {
+                assert_eq!(fill.commission, Some(fee));
+                fills += 1;
+            }
+        }
+        assert_eq!(fills, 1);
+        dispatch.observe(TraderPrivateEvent::Trade(at, row))?;
+        assert!(events.try_recv().is_err());
         Ok(())
     }
 
