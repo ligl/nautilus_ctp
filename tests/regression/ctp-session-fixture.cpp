@@ -452,12 +452,14 @@ public:
         if (mode && std::strcmp(mode, "settlement-rates") == 0) {
             // Original 6.7.13 returned an empty BizType for an exact futures query.
             row.BizType = '\0';
-            // Synthetic amount-only rates, independent expected fees in tests:
+            // Synthetic rates, independent expected fees in tests:
             // 3100 * 10 * 0.0001002 = 3.1062 -> 3.11;
             // 3100 * 10 * 0.0001012 = 3.1372 -> 3.14.
             row.OpenRatioByMoney = std::getenv("CTP_FIXTURE_REPLAY_TIME") ? 0.0002 : 0.0001002;
             row.CloseTodayRatioByMoney = 0.0001012;
-            if (generic_fee_close()) row.CloseRatioByMoney = row.CloseTodayRatioByMoney;
+            // Synthetic equal per-lot fees at 3100 x 10, using different bases.
+            if (std::strcmp(fee_market(), "GFEX") == 0) row.CloseRatioByVolume = 0.0372;
+            else if (generic_fee_close()) row.CloseRatioByMoney = row.CloseTodayRatioByMoney;
         } else if (mode) {
             row.OpenRatioByVolume = 0.005;
             row.CloseTodayRatioByVolume = 0.010;

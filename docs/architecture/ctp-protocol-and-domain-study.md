@@ -187,7 +187,9 @@ O（2026-12-11 交易日，原厂 6.7.13，run-1797080621651294963-210209）：S
 
 H：InstrumentCommissionRate(S 872–901) 区分开仓、平仓、平今及各自按金额/数量的两个费率，另有 investor range、business type、invest unit 等；InstrumentOrderCommRate(S 4706–4731; T 220,839) 另有报单与撤单的 ByVolume/ByTrade 参数，含 hedge flag 等。Trade(S 1902–1969) 不含逐笔 Commission；OnRtnTrade 和 OnRspQryTrade 均使用该结构（T 130,271）。Position/Account 有聚合 Commission，不是逐笔费用分摊。SettlementInfo 有 Content 文本，不能假定一定含所需逐笔结构化字段。上述结论限定本研究的普通期货成交接口，不声称任意专用接口不存在费用信息。
 
-现状对照：rates.rs 计算未舍入估计 q*(p*multiplier*by_money+by_volume)，六个市场均检查交易日、合约和乘数，区分 Open/CloseYesterday/CloseToday。普通 Close 仅在平仓、平今两档按额和按手参数分别相同且有效时估算。RateFacts.effective_time_verified=false，不是历史结算证据。reconciliation.rs 对已入账成交使用原 Core fill commission，新增成交仅按实施契约 §13.9 使用早于成交的本代观测，未知费用不造零。I：保留原始费用事实与估算的明确区别；估算公式与生效时间须具体柜台核实。新增的研究点是独立报撤费用，未纳入现有成交费估算，不应把它强行分摊到 Fill；若市场确有该费且 Core 存在标准表示，再决定适配。U：真实费率 scope、日内调整、舍入/合计、零/缺失、平仓分配、是否收报撤费用与结算对照。无证据不改变已批准手续费策略。
+[CTP 客户端开发指南](https://www.eastmoneyfutures.com/software/9809db08-c8cb-4cc4-b631-8a16f0c2dfb9/0f757a06-10a5-48c2-817e-362b42202b51/f3ec4355-a448-45d7-bd51-3124d046092a/CTPcdg_ch.pdf#page=37) 的历史示例中，平仓数量可以同时覆盖今仓和昨仓。它说明仅凭普通平仓指令不能推导出统一的费用档位，不能据此设定当前各市场的扣减顺序。锁定 6.7.11 和 6.7.13 的 CThostFtdcTradeField 给出 OffsetFlag、Price 和 Volume，没有逐笔费用或其中的平今手数。
+
+现状对照：rates.rs 计算未舍入估计 q*(p*multiplier*by_money+by_volume)，六个市场均检查交易日、合约和乘数，区分 Open/CloseYesterday/CloseToday。普通 Close 仅在两档参数完整有效且按实际成交价计算的未舍入每手金额相同时估算。RateFacts.effective_time_verified=false，不是历史结算证据。reconciliation.rs 对已入账成交使用原 Core fill commission，新增成交仅按实施契约 §13.9 使用早于成交的本代观测，未知费用不造零。I：保留原始费用事实与估算的明确区别；估算公式与生效时间须具体柜台核实。新增的研究点是独立报撤费用，未纳入现有成交费估算，不应把它强行分摊到 Fill；若市场确有该费且 Core 存在标准表示，再决定适配。U：真实费率 scope、日内调整、舍入/合计、零/缺失、平仓分配、是否收报撤费用与结算对照。无证据不改变已批准手续费策略。
 
 ### C7.4 结算、确认与交易日
 

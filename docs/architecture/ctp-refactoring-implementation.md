@@ -156,7 +156,7 @@ Submitted 表示本地开始对外提交，非交易所受理；ReqOrderInsert 0
 
 **公开客户端与对账费用（2026-12-12）**
 
-- 公开私有回报、GenerateFillReports 及 MassStatus 共享该连接启动时按 rate_instruments 查询并绑定的费率。新成交仅在登录交易日一致、成交秒起点严格晚于该合约观察且不晚于接收时估算。精确到 Money 可表示范围。SHFE、INE、DCE、CZCE、CFFEX、GFEX 共用档位选择逻辑。普通 Close 要求平仓与平今两档的按额、按手参数分别相等、非负且完整，此时任意今昨分配产生相同的未舍入金额。时序检查防止倒用费率，无法证明实际生效时间。重连替换本代观测。
+- 公开私有回报、GenerateFillReports 及 MassStatus 共享该连接启动时按 rate_instruments 查询并绑定的费率。新成交仅在登录交易日一致、成交秒起点严格晚于该合约观察且不晚于接收时估算。精确到 Money 可表示范围。SHFE、INE、DCE、CZCE、CFFEX、GFEX 共用档位选择逻辑。RateFacts 在当前账户内按完整 InstrumentId 查找合约并核对交易日和乘数。CommissionRate 根据原生开平标志选档，计算不按交易所分支。普通 Close 要求平仓与平今两档参数完整、非负，在实际成交价下产生相同的未舍入每手金额。仅舍入到分后相同不足以确定费用。隔离结算实验仍要求普通 Close 两档参数相同。时序检查防止倒用费率，无法证明实际生效时间。重连替换本代观测。
 - 私有回报先核验原生委托条款。普通及显式平仓的 OrderStatusReport 标记 reduce_only。由锁定 Core 的 [Hedging 持仓选择](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L4051-L4121) 处理，已验证同策略、同账户、同合约的唯一反向持仓。不得把本地 PositionId 写为 venue_position_id。先到的成交保留首次计算金额，重复事件去重。
 - [定期持仓对账](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L2998-L3088) 使用带双边时间窗的 GenerateFillReports。支持从本次账户绑定至查询观测之间的闭区间，按成交时间先筛选。窗口不能覆盖时返回 Err。无时间窗仍限登录交易日。独立查询要求已确认委托，MassStatus 可在完整原生条款及逐笔成交覆盖下接收新外部开仓。对账的持仓差额检查只计尚未入账的真实成交，不发合成成交，不写 Cache。缺少平仓归属的外部历史不推断。
 - [Core 从 FillReport 生成 OrderFilled](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/reconciliation/orders.rs#L925-L944) 时不填 info。回放核对账户、交易日编码、委托与成交身份、方向、开平、价量及时间；仅 reconciliation 事件允许缺少 info，已有字段必须相符。已入账手续费优先，未知值不得重算。来源可用成交标识、日志 rate_received_at_ns 与启动 AccountState.info.ctp_rates 关联，FillReport 无法携带该关联。Redis 恢复原金额不等于恢复逐笔费率来源。

@@ -47,7 +47,6 @@ impl RateTerms {
 
     /// An unrounded estimate, never a settlement amount. The caller must
     /// establish direction/offset, price basis, rate scope and effective time.
-    #[allow(dead_code, reason = "Consumed by the subsequent command and fill stages")]
     pub(crate) fn estimate(self, price: Decimal, multiplier: i32, quantity: u32) -> Result<Decimal> {
         let money = self.by_money.context("Unknown by-money rate")?;
         let volume = self.by_volume.context("Unknown by-volume rate")?;
@@ -99,6 +98,21 @@ pub(crate) struct CommissionRate {
 }
 
 impl CommissionRate {
+    /// The caller has already bound the account and contract. A generic
+    /// close may span both buckets. Compare before any currency rounding.
+    fn terms(&self, offset: Offset, price: Decimal, multiplier: i32) -> Result<RateTerms> {
+        Ok(match offset {
+            Offset::Open => self.open,
+            Offset::CloseYesterday => self.close,
+            Offset::CloseToday => self.close_today,
+            Offset::Close => {
+                ensure!(self.close.estimate(price, multiplier, 1)? == self.close_today.estimate(price, multiplier, 1)?,
+                    "CTP generic close needs today's allocation to determine commission");
+                self.close
+            }
+        })
+    }
+
     fn validate_futures_scope(&self) -> Result<()> {
         // The exact instrument definition already establishes futures scope.
         // A missing BizType adds no information, but a conflicting code matters.
@@ -275,8 +289,10 @@ impl RateFacts {
         &self, instrument: InstrumentId, day: &str, offset: Offset,
         price: Decimal, multiplier: Decimal, quantity: u32,
     ) -> Result<(Decimal, u64)> {
-        let (terms, native_multiplier, observed) = self.commission_terms(instrument, day, offset, multiplier)?;
-        Ok((terms.estimate(price, native_multiplier, quantity)?, observed))
+        let row = self.bound_contract(instrument, day, multiplier)?;
+        let terms = row.commission.rate.terms(offset, price, row.multiplier)?;
+        let amount = terms.estimate(price, row.multiplier, quantity)?;
+        Ok((amount, row.commission.received_at_ns))
     }
 
     /// Same bound facts and scope as the raw estimate, but with the candidate
@@ -285,27 +301,22 @@ impl RateFacts {
         &self, instrument: InstrumentId, day: &str, offset: Offset,
         price: Decimal, multiplier: Decimal, quantity: u32,
     ) -> Result<(Decimal, u64)> {
-        let (terms, native_multiplier, observed) = self.commission_terms(instrument, day, offset, multiplier)?;
-        Ok((terms.settlement_candidate(price, native_multiplier, quantity)?, observed))
+        let row = self.bound_contract(instrument, day, multiplier)?;
+        let rate = &row.commission.rate;
+        // Keep the isolated settlement experiment limited to identical
+        // terms. Its rounding assumptions do not cover arbitrary splits.
+        ensure!(offset != Offset::Close || rate.close == rate.close_today,
+            "CTP generic close settlement allocation unverified");
+        let terms = rate.terms(offset, price, row.multiplier)?;
+        Ok((terms.settlement_candidate(price, row.multiplier, quantity)?, row.commission.received_at_ns))
     }
 
-    fn commission_terms(&self, instrument: InstrumentId, day: &str, offset: Offset,
-        multiplier: Decimal) -> Result<(RateTerms, i32, u64)> {
+    fn bound_contract(&self, instrument: InstrumentId, day: &str, multiplier: Decimal) -> Result<&ContractRates> {
         ensure!(day == self.login_trading_day, "CTP commission rate trading day mismatch");
         let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
             .context("Missing bound CTP commission rate")?;
         ensure!(Decimal::from(row.multiplier) == multiplier, "CTP commission multiplier mismatch");
-        let terms = match offset {
-            Offset::Open => row.commission.rate.open,
-            Offset::CloseYesterday => row.commission.rate.close,
-            Offset::CloseToday => row.commission.rate.close_today,
-            // No bucket attribution is needed if every possible split
-            // yields the same formula. Both terms are validated by estimate.
-            Offset::Close if row.commission.rate.close == row.commission.rate.close_today =>
-                row.commission.rate.close,
-            Offset::Close => anyhow::bail!("CTP generic close has different fee tiers"),
-        };
-        Ok((terms, row.multiplier, row.commission.received_at_ns))
+        Ok(row)
     }
 }
 
@@ -461,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_shfe_fee_tiers_are_distinct_and_day_bound() {
+    fn explicit_fee_tiers_are_distinct_and_day_bound() {
         let rates = RateFacts::for_fee_test(1);
         let estimate = |offset, day| rates.estimate_commission("rb2701-XSGE.CTP".parse().unwrap(),
             day, offset, Decimal::from(3100), Decimal::TEN, 2);
@@ -473,7 +484,38 @@ mod tests {
     }
 
     #[test]
-    fn generic_close_requires_identical_complete_terms() {
+    fn commission_is_bound_to_the_exact_contract_in_one_account() {
+        let mut rates = RateFacts::for_fee_test(1);
+        let mut second = RateFacts::for_fee_test(2).contracts.remove(0);
+        second.instrument_id = "rb2702-XSGE.CTP".parse().unwrap();
+        second.commission.rate.open = RateTerms::from_sdk(0.0, 2.0);
+        rates.contracts.push(second);
+        let estimate = |id: &str, multiplier| rates.estimate_commission(
+            id.parse().unwrap(), "20261201", Offset::Open, Decimal::from(3100), multiplier, 1);
+        assert_eq!(estimate("rb2701-XSGE.CTP", Decimal::TEN).unwrap(), (Decimal::new(31062, 4), 1));
+        assert_eq!(estimate("rb2702-XSGE.CTP", Decimal::TEN).unwrap(), (Decimal::from(2), 2));
+        assert!(estimate("rb2703-XSGE.CTP", Decimal::TEN).is_err());
+        assert!(estimate("rb2702-XSGE.CTP", Decimal::ONE).is_err());
+    }
+
+    #[test]
+    fn generic_close_compares_unrounded_cost_per_lot_at_fill_price() {
+        let mut rates = RateFacts::for_fee_test(1);
+        let row = &mut rates.contracts[0];
+        row.commission.rate.close = RateTerms::from_sdk(0.0001, 0.0);
+        row.commission.rate.close_today = RateTerms::from_sdk(0.0, 3.1);
+        let id = row.instrument_id;
+        let estimate = |price| rates.estimate_commission(id, "20261201", Offset::Close,
+            Decimal::from(price), Decimal::TEN, 3);
+        assert_eq!(estimate(3100).unwrap().0, Decimal::new(93, 1));
+        // 3.101 and 3.100 would both round to 3.10.
+        assert!(estimate(3101).is_err());
+        assert!(rates.estimate_settlement_commission(id,
+            "20261201", Offset::Close, Decimal::from(3100), Decimal::TEN, 3).is_err());
+    }
+
+    #[test]
+    fn generic_close_requires_valid_unambiguous_fees() {
         let mut rates = RateFacts::for_fee_test(1);
         let estimate = |rates: &RateFacts| rates.estimate_commission(
             "rb2701-XSGE.CTP".parse().unwrap(), "20261201", Offset::Close,

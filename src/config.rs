@@ -117,7 +117,8 @@ pub struct CtpExecutionClientConfig {
     /// Query these contracts at bootstrap. For new speculative futures fills
     /// executed after observation in this session, report the raw estimated
     /// commission for Open, CloseToday or CloseYesterday. Generic Close
-    /// requires identical close and close-today terms. Never reprice booked fills.
+    /// requires the same unrounded fee per lot at the fill price under both
+    /// close tiers. Never reprice booked fills.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
     /// Optional idle account observation interval. None preserves activity/on-demand refresh.

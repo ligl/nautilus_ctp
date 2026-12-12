@@ -540,3 +540,12 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 - `CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents` 两套 SDK 各通过 9 个场景。见[六市场验证记录](ctp-6713-commission-verification.md)。六个 public-mass 场景覆盖启动对账开仓、实时平仓及重复回报，合计费用 6.2434 元，账户未重复扣款。
 
 本次未运行全量回归、Redis 重启或断线专项，未连接外部柜台。六市场覆盖使用合成费率，未核实实际结算、不同费率下普通 Close 的今昨分配或跨会话缺失费用。
+
+## 2026-12-12 按合约选择手续费档位（基线 ae24f93）
+
+RateFacts 在当前账户内按完整 InstrumentId 核对交易日和乘数。CommissionRate 选择计费档位，无交易所分支。普通 Close 在两档未舍入的每手金额相等时可估算，取代上节要求费率参数相同的限制。不同月份不共用费率。两档金额不同且缺失分配事实时仍无法生成有据可查的 FillReport 费用。隔离结算候选未放宽。
+
+- 两套 SDK 分别运行 `cargo check --locked --offline --no-default-features --features <family> --lib` 均通过。相同参数运行 cargo test 各 433 通过、0 失败、9 忽略。无 SDK 的 `cargo test --locked --offline --no-default-features --lib` 9 通过。
+- `CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents` 对 ctp 和 openctp 各 9 项通过。GFEX 合成场景验证两个不同公式均得出每手 3.1372 元。单测验证仅取分后相等仍报错。
+
+未运行全量回归，未连接外部柜台，未核实真实结算或推断各市场今昨扣减规则。
