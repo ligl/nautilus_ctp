@@ -104,3 +104,7 @@ Owner 从 run-1797080621651294963-210209（events SHA256 6005458e9c4fb8867c3e969
 Owner 已报告 c390332 verifier self-test PASS。纠正此前把期货交易时段限制套用整个 SimNow 的错误：公开接入资料（[ek-ctp 0.12.6](https://docs.rs/crate/ek-ctp/0.12.6)、[SimNow 说明转载](https://ctp.madongdong.com/6.7.11_API/CTP_SIMNOW.html)）区分第一套 30001/30011 完整仿真与第二套 40001/40011 7×24 API 测试；后者不保证结算，维护及当前可成交性以实测为准。官网本轮不可访问。历史本机记录中存在结算分片，不据此宣称第二套完整结算；不得跨环境混配成交与费率/账单。12月12日在线只读成功，故可继续日内测试，不必等待正常交易日。
 
 新增窄范围 `--commission-test` 复用现有 one_lot 原生回调与查询工具，仅允许固定第二套 SimNow 前置、rb2701、显式 CTP_CAPTURE_COMMISSION_TEST=1、独立 orders_enabled=true SDK profile；不自动确认结算。前置必须已平仓且无活动委托，按实际行情限价执行1手与2手各一次开平，最大常规敞口2手，无对敲、无目标价格强制成交。每个 leg 查询实际订单/成交/持仓/账户，若仍有活动委托仅取消当前 session 的本次委托并再次查询；若证据不足停止，不盲目重发。任何失败可能留下模拟仓位/委托，必须先只读核对并由操作者清理，不能直接重跑。费率查询46/48、起始账户44、各 leg 的 commission_leg_observation 标记最终账户/成交 request id。日内 Commission 差分是账户级观察，不是逐笔结算事实；只有独占账户、无其他成交、同交易日且完整查询时才进行候选比较。第二套测试成功不解除生产费用 gate；生产实现和原厂结算验证仍独立。未编译或在线执行本轮代码。
+
+### 7×24 实验初始持仓阻断及修订
+
+Owner 在 4fbbde0 的 run-1797081796020577154-211338 连接成功，summary FAIL、orders_submitted=0，未进入费率及实验报单。请求40返回三条 SHFE 投机昨仓：bu2701 long 1、rb2701 long 2、hc2701 short 1，TodayPosition=0、LongFrozen=ShortFrozen=0，Trader TradingDay=20261211。旧 one_lot 的全账户 flat gate 过严。仅针对 commission-test 改为原始 SHFE 非目标今仓桶的数量基线校验，保留现有昨仓；目标 rb2701 投机多头今仓初始为0，Open 后仅允许其实际新增量，CloseToday 后必须恢复全部基线。拒绝活动委托、冻结、重复桶、跨日、未识别新增成交，成交通过本轮订单的 session/OrderSysID 与新增 TradeID 关联。零仓行不以遗留 YdPosition 判断实际库存。每腿脱敏总结独立复核基线；原测试保持原有空仓契约。不关闭原有昨仓或其他合约，不放宽生产 gate。新增 Rust fixture 使用 Owner 观察形态（合成无身份字段）；待本机验证。本次不证明 SimNow 已可成交。

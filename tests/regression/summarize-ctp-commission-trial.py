@@ -50,6 +50,34 @@ def trade_map(rows):
     return result
 
 
+def inventory(rows, day):
+    preserved = {}
+    seen = set()
+    today = 0
+    for row in rows:
+        qty = row["Position"]
+        require(type(qty) is int and qty >= 0 and row["LongFrozen"] == row["ShortFrozen"] == 0,
+                "POSITION_QUANTITY_OR_FREEZE")
+        if qty == 0:
+            require(row["TodayPosition"] == 0, "ZERO_POSITION_SCOPE")
+            continue
+        require(row["TradingDay"] == day and row["ExchangeID"] == "SHFE"
+                and row["PosiDirection"] in ("2","3") and row["InstrumentID"]
+                and row["HedgeFlag"] and isinstance(row["InvestUnitID"], str)
+                and type(row["YdPosition"]) is int and row["YdPosition"] >= 0
+                and ((row["PositionDate"] == "1" and row["TodayPosition"] == qty)
+                     or (row["PositionDate"] == "2" and row["TodayPosition"] == 0)),
+                "POSITION_SCOPE")
+        key = tuple(row[k] for k in ("InstrumentID","PosiDirection","HedgeFlag","PositionDate","InvestUnitID"))
+        require(key not in seen, "DUPLICATE_POSITION")
+        seen.add(key)
+        if key == ("rb2701","2","1","1",""):
+            today = qty
+        else:
+            preserved[key] = (qty,row["TodayPosition"],row["YdPosition"])
+    return preserved,today
+
+
 def summarize(run):
     raw = (run / "events.jsonl").read_bytes()
     events = [json.loads(line) for line in raw.splitlines()]
@@ -100,6 +128,8 @@ def summarize(run):
                     and e.get("request_id") == req-4], "QUERY_CUT")
         return end.get("same_session") is True and end.get("queue_and_epoch_valid") is True
 
+    baseline,today = inventory(query(events,"position",40), day)
+    require(today == 0, "INITIAL_TARGET_TODAY_NONZERO")
     previous_account = account(44)
     previous_quiet = quiet(44)
     previous = trade_map(query(events, "trade", 43))
@@ -109,6 +139,9 @@ def summarize(run):
                        and e.get("request_id") == req], "LEG_MARKER")
         account_id, trade_id = marker["final_account_request_id"], marker["final_trade_request_id"]
         require((account_id,trade_id) in ((req+6,req+5),(req+11,req+10)), "LEG_QUERY_SCOPE")
+        preserved,today = inventory(query(events,"position",account_id-4), day)
+        require(preserved == baseline and today == (quantity if offset == "0" else 0),
+                "BASELINE_INVENTORY_CHANGED")
         current = trade_map(query(events,"trade",trade_id))
         require(all(k in current and current[k] == v for k,v in previous.items()), "TRADE_HISTORY_CHANGED")
         new = [v for k,v in current.items() if k not in previous]
@@ -144,6 +177,7 @@ def summarize(run):
     return {"status":"INTRADAY_OBSERVATION_ONLY","trading_day":day,"instrument":"rb2701",
             "events_sha256":hashlib.sha256(raw).hexdigest(),"rate_before_after_equal":stable,
             "rates_before":{k:str(v) for k,v in rates.items()},"legs":legs,
+            "baseline_inventory_restored":True,"preserved_position_buckets":len(baseline),
             "settlement_verified":False,"rate_effective_time_verified":False,
             "production_acceptance":False}
 

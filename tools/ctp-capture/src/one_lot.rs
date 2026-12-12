@@ -359,36 +359,29 @@ impl Test<'_> {
     }
 
     #[cfg(feature = "simnow")]
-    fn commission_trial(&mut self) -> Result<()> {
+    fn commission_trial(&mut self, before: &[Value], trades: &[Value]) -> Result<()> {
+        let day = self.session["TradingDay"].clone();
+        let (baseline, today) = commission_inventory(before, &day)?;
+        ensure!(today == 0, "Commission test requires zero initial rb2701 speculative long today inventory");
+        let mut previous_trades = trades.to_vec();
         self.commission_rate(46)?;
         for (index, quantity) in [1_i32, 2].into_iter().enumerate() {
             let id = 200 + i32::try_from(index)? * 40;
             let (open, opened) = self.commission_leg(id, quantity, true)?;
-            let actual = today_long(&opened.positions)?;
-            let matching = opened.trades.iter().filter(|r| same_ref(r, &open))
-                .collect::<Vec<_>>();
-            ensure!(actual <= u64::try_from(quantity)? && matching.iter().all(|r|
-                r["ExchangeID"] == EXCHANGE && r["Direction"] == "0" && r["OffsetFlag"] == "0"
-                && r["TradingDay"] == self.session["TradingDay"]),
-                "Unexpected opening exposure or fill scope; stop and inspect account");
-            let filled = matching.iter().try_fold(0_u64, |sum, r| -> Result<u64> {
-                sum.checked_add(r["Volume"].as_u64().context("Missing trade volume")?)
-                    .context("Trade quantity overflow")
-            })?;
+            let (preserved, actual) = commission_inventory(&opened.positions, &day)?;
+            ensure!(preserved == baseline && actual <= u64::try_from(quantity)?,
+                "Commission test baseline inventory changed; stop and inspect account");
+            let filled = commission_new_fills(&previous_trades, &opened, &open, &self.session, "0", "0")?;
             ensure!(actual > 0 && filled == actual, "No proved opening fill; stop without further order");
             let (close, finished) = self.commission_leg(id + 20, i32::try_from(actual)?, false)?;
-            ensure!(today_long(&finished.positions)? == 0, "Commission test not flat; manual simulated cleanup required");
-            let closes = finished.trades.iter().filter(|r| same_ref(r, &close)).collect::<Vec<_>>();
-            ensure!(closes.iter().all(|r| r["ExchangeID"] == EXCHANGE && r["Direction"] == "1"
-                && r["OffsetFlag"] == "3" && r["TradingDay"] == self.session["TradingDay"]),
-                "Unexpected closing fill scope");
-            let closed = closes.iter().try_fold(0_u64, |sum, r| -> Result<u64> {
-                sum.checked_add(r["Volume"].as_u64().context("Missing trade volume")?)
-                    .context("Trade quantity overflow")
-            })?;
+            let (preserved, remaining) = commission_inventory(&finished.positions, &day)?;
+            ensure!(preserved == baseline && remaining == 0,
+                "Commission test did not restore baseline; manual simulated cleanup required");
+            let closed = commission_new_fills(&opened.trades, &finished, &close, &self.session, "1", "3")?;
             ensure!(closed == actual, "Closing fills do not reconcile");
-            println!("Commission trial: requested {quantity}, opened {actual}, closed {closed}, flat");
-            ensure!(actual == u64::try_from(quantity)?, "Partial open sample; flat but trial incomplete");
+            previous_trades = finished.trades;
+            println!("Commission trial: requested {quantity}, opened {actual}, closed {closed}, baseline restored");
+            ensure!(actual == u64::try_from(quantity)?, "Partial open sample; baseline restored but trial incomplete");
         }
         self.commission_rate(48)?;
         Ok(())
@@ -1211,6 +1204,116 @@ fn today_long_for(positions: &[Value], symbol: &str, scoped: bool) -> Result<u64
     Ok(actual)
 }
 
+// Position quantities only: costs, margins and marks may change while old
+// positions remain intact. SHFE's separate today/history buckets are required.
+#[cfg(feature = "simnow")]
+fn commission_inventory(rows: &[Value], day: &Value) -> Result<(Vec<String>, u64)> {
+    let mut preserved = Vec::new();
+    let mut keys = HashSet::new();
+    let mut today = 0_u64;
+    for row in rows {
+        let qty = row["Position"].as_u64().context("Missing position quantity")?;
+        ensure!(row["LongFrozen"].as_u64() == Some(0) && row["ShortFrozen"].as_u64() == Some(0),
+            "Commission test requires no frozen positions");
+        if qty == 0 {
+            ensure!(row["TodayPosition"].as_u64() == Some(0), "Inconsistent zero position");
+            continue; // YdPosition can retain the opening-day quantity on an empty row.
+        }
+        let symbol = row["InstrumentID"].as_str().filter(|s| !s.is_empty()).context("Missing position instrument")?;
+        ensure!(row["TradingDay"] == *day && row["ExchangeID"] == EXCHANGE
+            && matches!(row["PosiDirection"].as_str(), Some("2" | "3"))
+            && row["HedgeFlag"].as_str().is_some_and(|s| !s.is_empty())
+            && row["InvestUnitID"].is_string(),
+            "Unsupported commission baseline position scope");
+        let date = row["PositionDate"].as_str().context("Missing position date")?;
+        ensure!(match date {
+            "1" => row["TodayPosition"].as_u64() == Some(qty),
+            "2" => row["TodayPosition"].as_u64() == Some(0),
+            _ => false,
+        } && row["YdPosition"].as_u64().is_some(), "Invalid SHFE position bucket");
+        let key = serde_json::to_string(&json!([symbol, row["PosiDirection"], row["HedgeFlag"],
+            date, row["InvestUnitID"]]))?;
+        ensure!(keys.insert(key.clone()), "Duplicate commission position bucket");
+        if symbol == SYMBOL && date == "1" && row["PosiDirection"] == "2"
+            && row["HedgeFlag"] == "1" && row["InvestUnitID"] == ""
+        {
+            today = qty;
+        } else {
+            preserved.push(serde_json::to_string(&json!([key, qty, row["TodayPosition"], row["YdPosition"]]))?);
+        }
+    }
+    preserved.sort_unstable();
+    Ok((preserved, today))
+}
+
+#[cfg(feature = "simnow")]
+fn commission_trade_map(rows: &[Value]) -> Result<std::collections::BTreeMap<[String; 4], &Value>> {
+    let mut result = std::collections::BTreeMap::new();
+    for row in rows {
+        let mut key: [String; 4] = Default::default();
+        for (part, name) in key.iter_mut().zip(["TradingDay", "ExchangeID", "InstrumentID", "TradeID"]) {
+            *part = row[name].as_str().map(str::trim).filter(|s| !s.is_empty())
+                .context("Missing commission trade identity")?.to_owned();
+        }
+        ensure!(result.insert(key, row).is_none(), "Duplicate commission trade identity");
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "simnow")]
+fn commission_new_fills(previous: &[Value], snapshot: &Snapshot, reference: &str,
+    session: &Value, direction: &str, offset: &str) -> Result<u64>
+{
+    let old = commission_trade_map(previous)?;
+    let current = commission_trade_map(&snapshot.trades)?;
+    ensure!(old.iter().all(|(k, v)| current.get(k) == Some(v)), "Previous trade facts changed");
+    let orders = snapshot.orders.iter().filter(|r| same_ref(r, reference) && r["ExchangeID"] == EXCHANGE
+        && r["FrontID"] == session["FrontID"] && r["SessionID"] == session["SessionID"]).collect::<Vec<_>>();
+    ensure!(orders.len() == 1, "Commission order identity ambiguous");
+    let sys = orders[0]["OrderSysID"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .context("Missing commission order system ID")?;
+    let mut quantity = 0_u64;
+    for (key, trade) in current {
+        if old.contains_key(&key) { continue; }
+        ensure!(trade["TradingDay"] == session["TradingDay"] && trade["ExchangeID"] == EXCHANGE
+            && same_ref(trade, reference) && trade["OrderSysID"].as_str().map(str::trim) == Some(sys)
+            && trade["HedgeFlag"] == "1" && trade["Direction"] == direction && trade["OffsetFlag"] == offset,
+            "Unrelated or unproven commission fill; stop and inspect account");
+        let q = trade["Volume"].as_u64().filter(|q| *q > 0).context("Missing fill quantity")?;
+        quantity = quantity.checked_add(q).context("Trade quantity overflow")?;
+    }
+    Ok(quantity)
+}
+
+#[cfg(all(test, feature = "simnow"))]
+#[test]
+fn commission_inventory_preserves_observed_history() {
+    let day = json!("20261211");
+    let position = |symbol, direction, date, qty, today, yd| json!({
+        "InstrumentID":symbol,"ExchangeID":"SHFE","TradingDay":day,
+        "PosiDirection":direction,"HedgeFlag":"1","PositionDate":date,
+        "Position":qty,"TodayPosition":today,"YdPosition":yd,
+        "LongFrozen":0,"ShortFrozen":0,"InvestUnitID":""
+    });
+    let before = vec![position("bu2701","2","2",1,0,1),
+        position("rb2701","2","2",2,0,2), position("hc2701","3","2",1,0,1)];
+    let (baseline, today) = commission_inventory(&before, &day).unwrap();
+    assert_eq!(today, 0);
+    let mut opened = before.clone();
+    opened.push(position("rb2701","2","1",2,2,0));
+    assert_eq!(commission_inventory(&opened,&day).unwrap(), (baseline.clone(),2));
+    opened[3]["Position"] = json!(0);
+    opened[3]["TodayPosition"] = json!(0);
+    assert_eq!(commission_inventory(&opened,&day).unwrap(), (baseline.clone(),0));
+    opened[1]["Position"] = json!(1);
+    assert_ne!(commission_inventory(&opened,&day).unwrap().0, baseline);
+    opened[0]["LongFrozen"] = json!(1);
+    assert!(commission_inventory(&opened,&day).is_err());
+    let mut duplicate = before.clone();
+    duplicate.push(before[0].clone());
+    assert!(commission_inventory(&duplicate,&day).is_err());
+}
+
 fn price(quote: &Value, name: &str) -> Result<f64> {
     let price = quote[name]
         .as_str()
@@ -1348,14 +1451,25 @@ pub(super) fn run(
         };
     }
     let scoped = test.symbol != SYMBOL;
-    let (before, orders, _) = test.snapshot(40)?;
-    ensure!(
-        today_long_for(&before, test.symbol, scoped)? == 0
-            && orders
-                .iter()
-                .all(|r| terminal(r) || scoped && r["InstrumentID"] != test.symbol),
-        "Test requires flat inventory and no active orders in scope"
-    );
+    let (before, orders, _trades) = test.snapshot(40)?;
+    if mode == "--commission-test" {
+        #[cfg(feature = "simnow")]
+        {
+            let (_, today) = commission_inventory(&before, &test.session["TradingDay"])?;
+            ensure!(today == 0 && orders.iter().all(terminal),
+                "Commission test requires zero target long today inventory and no active orders");
+        }
+        #[cfg(not(feature = "simnow"))]
+        bail!("Commission test is SimNow-only");
+    } else {
+        ensure!(
+            today_long_for(&before, test.symbol, scoped)? == 0
+                && orders
+                    .iter()
+                    .all(|r| terminal(r) || scoped && r["InstrumentID"] != test.symbol),
+            "Test requires flat inventory and no active orders in scope"
+        );
+    }
     for order in &orders {
         if let Some(reference) = order["OrderRef"]
             .as_str()
@@ -1384,7 +1498,7 @@ pub(super) fn run(
     );
     #[cfg(feature = "simnow")]
     if mode == "--commission-test" {
-        return test.commission_trial();
+        return test.commission_trial(&before, &_trades);
     }
     if mode == "--rollover-open" {
         return rollover::open(&mut test, &rollover::directory()?);
