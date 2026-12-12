@@ -19,7 +19,7 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "Commit or stash tracked changes before collecting evidence." >&2
     exit 2
 fi
-parent="${CTP_DATA_VALIDATION_PARENT:-$root/evidence/validation}"
+parent="${CTP_DATA_VALIDATION_PARENT:-$root/test_data/local/evidence/validation}"
 mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/data-validation.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1

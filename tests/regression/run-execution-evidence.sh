@@ -18,8 +18,8 @@ done
 cd "$root" || exit 1
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
 head="$(git rev-parse HEAD)" || exit 1
-mkdir -p evidence/validation || exit 1
-out="$(mktemp -d "$root/evidence/validation/execution-evidence.XXXXXX")" || exit 1
+mkdir -p test_data/local/evidence/validation || exit 1
+out="$(mktemp -d "$root/test_data/local/evidence/validation/execution-evidence.XXXXXX")" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 semantic="$root/tests/core-consumers/Cargo.toml"

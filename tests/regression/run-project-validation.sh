@@ -53,8 +53,8 @@ openctp="$(resolve_headers OpenCTP "$openctp_override" 'ctp-dyn/api/ctp/v6.7.11/
 printf 'CTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$ctp" "$openctp"
 cd "$root" || exit 1
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
-mkdir -p evidence/validation || exit 1
-out="$(mktemp -d "$root/evidence/validation/project.XXXXXX")" || exit 1
+mkdir -p test_data/local/evidence/validation || exit 1
+out="$(mktemp -d "$root/test_data/local/evidence/validation/project.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CTP_VALIDATION_PARENT="$out"
 export CARGO_TARGET_DIR="$root/target"

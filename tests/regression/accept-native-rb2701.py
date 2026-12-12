@@ -39,7 +39,7 @@ def run(command, log):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--instrument-capture", required=True, type=Path)
-    p.add_argument("--capture-root", type=Path, default=ROOT / "evidence/validation")
+    p.add_argument("--capture-root", type=Path, default=ROOT / "test_data/local/evidence/validation")
     for name, *_ in SLICES:
         p.add_argument("--" + name + "-capture", type=Path)
     p.add_argument("--wh6", type=Path, default=ROOT /
