@@ -117,6 +117,9 @@ pub struct CtpExecutionClientConfig {
     /// Explicit instruments for read-only broker rate observations at bootstrap.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
+    /// Optional idle account observation interval. None preserves activity/on-demand refresh.
+    /// Runs on the existing native query owner, subject to pacing and command priority.
+    pub account_refresh_interval: Option<Duration>,
 }
 
 impl fmt::Debug for CtpExecutionClientConfig {
@@ -125,6 +128,7 @@ impl fmt::Debug for CtpExecutionClientConfig {
             .field("exchanges", &self.exchanges)
             .field("rate_instruments", &self.rate_instruments)
             .field("connect_timeout", &self.connect_timeout)
+            .field("account_refresh_interval", &self.account_refresh_interval)
             .finish_non_exhaustive()
     }
 }

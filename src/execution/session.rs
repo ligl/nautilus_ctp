@@ -65,6 +65,18 @@ pub(super) enum WorkerRequest {
 // Finite per-worker service recovery budget, not a broker schedule.
 const READ_ONLY_RECONNECT_ATTEMPTS: usize = 3;
 
+/// One deadline on the existing worker; never enqueue a backlog of missed polls.
+fn next_account_poll(now: time::Instant, interval: Option<std::time::Duration>) -> Option<time::Instant> {
+    interval.and_then(|interval| now.checked_add(interval))
+}
+
+fn account_refresh_deadline(
+    active: bool, changed: bool, poll: Option<time::Instant>, next_query: time::Instant,
+) -> Option<time::Instant> {
+    if !active { return None; }
+    if changed { Some(next_query) } else { poll.map(|due| due.max(next_query)) }
+}
+
 /// Nonzero native generations are monotonically allocated for this client;
 /// zero is reserved for disconnected admission. Exhaustion cannot wrap.
 pub(super) fn allocate_generation(sequence: &AtomicU64) -> Result<u64> {
@@ -342,6 +354,7 @@ impl TraderWorker {
         // coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
         let mut last_attempt = session.health().activity_revision();
+        let mut next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
         let mut last_physical_attempt = None;
         loop {
             self.report_routes.ensure_healthy(epoch)?;
@@ -361,14 +374,17 @@ impl TraderWorker {
                     }
                 }
             }
-            let auto_refresh = self.generation.load(Ordering::Acquire) == epoch
-                && (report_active || self.dispatch.as_ref().is_some_and(Dispatch::ready))
-                && session.health().activity_revision() != last_attempt;
+            let account_active = self.generation.load(Ordering::Acquire) == epoch
+                && (report_active || self.dispatch.as_ref().is_some_and(Dispatch::ready));
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
                 && self.dispatch.as_ref().is_some_and(Dispatch::needs_physical_refresh)
                 && self.report_routes.physical_refresh_safe(epoch)
                 && last_physical_attempt != Some(session.health().activity_revision());
             let next_query = session.next_query_at();
+            let account_deadline = account_refresh_deadline(account_active,
+                session.health().activity_revision() != last_attempt, next_poll, next_query);
+            let refresh_deadline = if auto_physical { next_query }
+                else { account_deadline.unwrap_or(next_query) };
             tokio::select! {
                 biased;
                 result = session.wait_for_private_activity() => {
@@ -562,7 +578,9 @@ impl TraderWorker {
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch {
                                 last_attempt = session.health().activity_revision();
-                                self.refresh_report(session, epoch).await
+                                let result = self.refresh_report(session, epoch).await;
+                                next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
+                                result
                             } else {
                                 Err(anyhow!("CTP account query belongs to an unavailable or expired session"))
                             };
@@ -600,12 +618,14 @@ impl TraderWorker {
                 }
                 // Commands and private events outrank a background refresh
                 // while waiting for the native query interval. No extra task.
-                () = time::sleep_until(next_query), if auto_refresh || auto_physical => {
-                    if auto_refresh {
+                () = time::sleep_until(refresh_deadline), if account_deadline.is_some() || auto_physical => {
+                    if account_deadline.is_some_and(|due| due <= time::Instant::now()) {
                         last_attempt = session.health().activity_revision();
                         if let Err(error) = self.refresh_report(session, epoch).await {
                             log::warn!("CTP account refresh failed: {error:#}");
                         }
+                        // A failed attempt also consumes the interval; no tight polling loop.
+                        next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                     } else {
                         last_physical_attempt = Some(session.health().activity_revision());
                         if let Err(error) = self.refresh_physical(session, epoch).await {
@@ -628,6 +648,22 @@ impl TraderWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_account_refresh_is_optional_paced_and_generation_local() {
+        use std::time::Duration;
+        let now = time::Instant::now();
+        let interval = Duration::from_secs(5);
+        let poll = next_account_poll(now, Some(interval));
+        assert_eq!(next_account_poll(now, None), None);
+        assert_eq!(account_refresh_deadline(true, false, None, now), None);
+        assert_eq!(account_refresh_deadline(false, true, poll, now), None);
+        assert_eq!(account_refresh_deadline(true, false, poll, now), poll);
+        let paced = now + Duration::from_secs(7);
+        assert_eq!(account_refresh_deadline(true, false, poll, paced), Some(paced));
+        assert_eq!(account_refresh_deadline(true, true, poll, now), Some(now));
+        assert_eq!(next_account_poll(paced, Some(interval)), Some(paced + interval));
+    }
 
     #[test]
     fn native_generation_never_reuses_disconnected_or_previous_identity() {

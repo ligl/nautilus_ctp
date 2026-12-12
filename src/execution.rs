@@ -91,6 +91,10 @@ impl CtpExecutionClient {
             !config.connect_timeout.is_zero(),
             "CTP connect timeout must be positive"
         );
+        if let Some(interval) = config.account_refresh_interval {
+            ensure!(!interval.is_zero() && std::time::Instant::now().checked_add(interval).is_some(),
+                "CTP account refresh interval must be positive and representable");
+        }
         ensure!(
             config.account_id.get_issuer() == Venue::from("CTP"),
             "The Nautilus account issuer must be CTP"

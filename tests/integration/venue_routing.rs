@@ -198,6 +198,7 @@ fn execution_factory_rejects_a_mismatched_account_issuer() {
         native_account_id: "funds".into(),
         connect_timeout: data.connect_timeout,
         rate_instruments: Vec::new(),
+        account_refresh_interval: None,
     };
     let trader = TraderId::from("CTPROUTE-002");
     let cache = CacheView::new(Rc::new(RefCell::new(Cache::default())));

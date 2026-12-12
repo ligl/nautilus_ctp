@@ -390,6 +390,7 @@ async fn native_live_node_orders() -> Result<()> {
         exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
         connect_timeout: Duration::from_secs(25), rate_instruments: if fee_mode == "rates" { vec!["rb2701-XSGE.CTP".parse()?] } else { vec![] },
+        account_refresh_interval: None,
     };
     let routing = config.routing();
     let redis_port = std::env::var("CTP_FIXTURE_REDIS_PORT").ok().map(|value| value.parse::<u16>()).transpose()?;

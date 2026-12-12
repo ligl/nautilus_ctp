@@ -94,6 +94,7 @@ async fn startup_report_requires_complete_consistent_queries(
             native_account_id: "funds".into(),
             connect_timeout: Duration::from_secs(1),
             rate_instruments: Vec::new(),
+            account_refresh_interval: None,
         },
     )
     .unwrap();
@@ -348,6 +349,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
         connect_timeout: Duration::from_secs(20), rate_instruments: vec![],
+        account_refresh_interval: None,
     };
     let mut client = CtpExecutionClient::new(TraderId::from("TESTER-001"), ClientId::from("CTP"),
         CacheView::new(Rc::new(RefCell::new(Cache::default()))), config)?;
