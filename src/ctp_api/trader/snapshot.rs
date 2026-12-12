@@ -162,6 +162,31 @@ pub(crate) struct OrderSnapshot {
     pub trading_day: String,
 }
 
+impl OrderSnapshot {
+    /// The observed rejection shape is not an accepted order with a venue ID.
+    /// It does not, by itself, identify a particular Core submission.
+    pub(crate) fn is_unaccepted_rejection(&self) -> bool {
+        self.order_status == b'5' as i8 && self.order_submit_status == b'4' as i8
+            && self.system_id.is_empty() && self.traded == 0
+    }
+
+    /// OrderStatus describes the order; OrderSubmitStatus describes a command.
+    /// A working order can be reported independently of a pending/rejected
+    /// cancel. These two shapes are a report-only interpretation, not native
+    /// command admission or proof of the result of a particular cancel attempt.
+    #[allow(non_upper_case_globals, reason = "The patterns use the vendor's protocol names")]
+    pub(crate) fn report_state(&self) -> Option<OrderState> {
+        self.state.or_else(|| {
+            if self.system_id.is_empty() { return None; }
+            match (self.order_status as u8, self.order_submit_status as u8) {
+                (THOST_FTDC_OST_NoTradeQueueing, THOST_FTDC_OSS_CancelSubmitted | THOST_FTDC_OSS_CancelRejected) => Some(OrderState::Resting),
+                (THOST_FTDC_OST_PartTradedQueueing, THOST_FTDC_OSS_CancelSubmitted | THOST_FTDC_OSS_CancelRejected) => Some(OrderState::Partial),
+                _ => None,
+            }
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 #[allow(dead_code)] // raw native trade fields retained for standard reporting
 pub(crate) struct TradeSnapshot {

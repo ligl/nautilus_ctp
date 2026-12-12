@@ -226,8 +226,7 @@ pub(super) fn project_close_rows(
         // trade/lot representation is an independent report concern.
         if !matches!(row.state, Some(OrderState::Resting | OrderState::Partial)) {
             ensure!(matches!(row.state, Some(OrderState::Filled | OrderState::Canceled))
-                || (row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8
-                    && row.system_id.is_empty() && row.traded == 0),
+                || row.is_unaccepted_rejection(),
                 "CTP unknown native working-order state");
             continue;
         }

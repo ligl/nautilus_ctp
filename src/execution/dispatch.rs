@@ -23,7 +23,15 @@ use crate::{close::{CloseAvailability, CloseBucket}, common::enums::{CtpExchange
     CommandAttempt, CtpOrderSide, InvestorRow, LocalOrderIdentity, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
-use super::{intent::SubmitIntent, inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id, order_report}};
+use super::{intent::SubmitIntent, inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}};
+
+/// Keep the isolated native command subset independent of broader report
+/// representability. A readable order status is not a new send permission.
+fn native_order_report(row: &OrderSnapshot, account: AccountId, observed: UnixNanos,
+    instrument: &InstrumentAny, canceled: Option<(i32, UnixNanos)>) -> Result<OrderStatusReport> {
+    ensure!(row.state.is_some(), "CTP native command status not verified");
+    reconciliation::order_report_with_cancel_witness(row, account, observed, instrument, canceled)
+}
 
 // R1 bounds, not production capacity or eviction policies.
 const MAX_ORDERS: usize = 4096;
@@ -278,6 +286,7 @@ impl NativeRouteSeed {
         let mut checked_positions = HashSet::new();
         for observation in &coverage.orders {
             let row = observation.order();
+            ensure!(row.state.is_some(), "CTP native command recovery status not verified");
             let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
             let definition = reconciliation::contract(cache, id)?;
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
@@ -529,7 +538,7 @@ impl Dispatch {
             let observation = by_local.get(&order.local).context("CTP working local order absent from physical rebase")?;
             let row = observation.order();
             let (venue, prior) = order.venue.as_ref().context("CTP unbound local order during physical rebase")?;
-            let report = order_report(row, self.emitter.account_id(), observed, &order.instrument)?;
+            let report = native_order_report(row, self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
             reconciliation::check_report_terms(&order.context, &report)?;
             ensure!(row.trading_day == day && row.offset == Some(order.offset)
                 && report.venue_order_id == *venue && prior.raw_system_id() == observation.raw_system_id()
@@ -705,7 +714,7 @@ impl Dispatch {
             "CTP pending query has conflicting local identity or day");
         ensure!(row.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
             "CTP pending query has no reportable venue identity");
-        let mut report = order_report(row.order(), self.emitter.account_id(), observed, &order.instrument)?;
+        let mut report = native_order_report(row.order(), self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
         reconciliation::check_report_terms(context, &report)?;
         ensure!(i64::from(row.traded) >= order.filled && order.canceled.is_none_or(|(qty, at)|
             report.order_status == OrderStatus::Canceled && qty == row.traded && at == report.ts_last),
@@ -773,7 +782,7 @@ impl Dispatch {
                         "CTP query order has no proven venue identity");
                     continue;
                 }
-                let report = order_report(row, self.emitter.account_id(), observed, &order.instrument)?;
+                let report = native_order_report(row, self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
                 ensure!(order.venue.as_ref().is_some_and(|(venue, _)| *venue == report.venue_order_id)
                     && !order.rejected && row.traded as i64 >= order.filled,
                     "CTP scoped query conflicts with retained execution facts");
@@ -1043,14 +1052,14 @@ impl Dispatch {
                     && row.price == order.context.price.map(|p| p.as_decimal()),
                     "CTP order facts conflict with associated Core context");
                 let Some(venue) = venue else {
-                    if row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8 && row.traded == 0 {
+                    if row.is_unaccepted_rejection() {
                         ensure!(order.venue.is_none() && self.held.is_empty(), "CTP rejection conflicts with venue evidence");
                         order.reject(&self.emitter, &mut self.inventory, &mut self.inventory_valid, at, "CTP native order rejected")?;
                     }
                     return Ok(());
                 };
                 ensure!(!order.rejected, "CTP order acceptance conflicts with rejection");
-                let report = order_report(row, self.emitter.account_id(), at, &order.instrument)?;
+                let report = native_order_report(row, self.emitter.account_id(), at, &order.instrument, order.canceled)?;
                 if let Some((bound, prior)) = &order.venue {
                     ensure!(*bound == venue && prior.raw_system_id() == observation.raw_system_id(),
                         "CTP order venue identity changed");
@@ -1142,8 +1151,7 @@ impl TerminalReceipt {
             && row.price == self.context.price.map(|p| p.as_decimal()),
             "CTP late order conflicts with terminal native terms");
         if self.rejected {
-            ensure!(row.system_id.is_empty() && row.traded == 0
-                && row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8,
+            ensure!(row.is_unaccepted_rejection(),
                 "CTP late order conflicts with rejected submit");
             return Ok(());
         }
@@ -1157,8 +1165,11 @@ impl TerminalReceipt {
             "CTP late order has new execution quantity; reconciliation required");
         match row.state {
             Some(crate::ctp_api::OrderState::Canceled) => {
-                let at = reconciliation::event_time(&row.insert_date, &row.cancel_time)?;
-                ensure!(self.canceled == Some((row.traded, at)) && at <= observed,
+                let (quantity, at) = self.canceled.context("Missing terminal cancellation witness")?;
+                let inserted = reconciliation::event_time(&row.insert_date, &row.insert_time)?;
+                ensure!(quantity == row.traded && at <= observed
+                    && reconciliation::cancellation_time(&row.insert_date, &row.trading_day,
+                        &row.cancel_time, inserted, at)? == at,
                     "CTP contradictory terminal cancellation");
             }
             Some(crate::ctp_api::OrderState::Filled) => {
@@ -1272,7 +1283,7 @@ impl Tracked {
     fn ensure_query_acceptance(&mut self, emitter: &ExecutionEventEmitter, observed: UnixNanos) -> Result<()> {
         if self.acceptance_report_pending {
             let (_, observation) = self.venue.as_ref().context("Missing query-proven venue selector")?;
-            let mut report = order_report(observation.order(), emitter.account_id(), observed, &self.instrument)?;
+            let mut report = native_order_report(observation.order(), emitter.account_id(), observed, &self.instrument, self.canceled)?;
             report.client_order_id = Some(self.context.identity.client_order_id);
             emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
             self.acceptance_report_pending = false;

@@ -171,14 +171,20 @@ pub(super) fn independent_order_reports(
         let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
         ensure!(row.trading_day == day && scope.is_none_or(|expected| id == expected),
             "CTP order report outside query scope");
-        let venue = order_id(id, &row.trading_day, &row.system_id)?;
-        ensure!(identities.insert(venue), "CTP duplicate native order identity");
         if row.local.is_complete() {
             valid_native_id(&row.local.order_ref, "OrderRef")?;
             ensure!(local_ids.insert(&row.local), "CTP duplicate local order identity");
         }
-        // Only documented resting/partial native states can qualify as open.
-        // Unknown states remain errors, not silently excluded.
+        // A confirmed unaccepted rejection has no venue selector and no
+        // working quantity. It cannot belong in an open-only report. Do
+        // not silently discard it from a full history request or invent
+        // a VenueOrderId to express it.
+        if row.is_unaccepted_rejection() {
+            ensure!(open_only, "CTP rejected submission has no reportable venue identity");
+            continue;
+        }
+        let venue = order_id(id, &row.trading_day, &row.system_id)?;
+        ensure!(identities.insert(venue), "CTP duplicate native order identity");
         if open_only && matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)) {
             continue;
         }
@@ -661,7 +667,7 @@ fn civil_event_time(date: Date, time: Time) -> Result<UnixNanos> {
 /// scheduled trading phases. Never select the first plausible timestamp
 /// when a second one is possible. No cross-business-day cancellation
 /// coverage is claimed by this projection.
-fn cancellation_time(
+pub(super) fn cancellation_time(
     insert_date: &str,
     trading_day: &str,
     cancel_time: &str,
@@ -812,6 +818,19 @@ pub(super) fn order_report(
     observed: UnixNanos,
     instrument: &InstrumentAny,
 ) -> Result<OrderStatusReport> {
+    order_report_with_cancel_witness(row, account, observed, instrument, None)
+}
+
+/// Repeated terminal evidence may be observed after another civil date has
+/// become possible. Retain the already proven timestamp for this order only,
+/// and verify the new raw clock and cumulative quantity against that witness.
+pub(super) fn order_report_with_cancel_witness(
+    row: &OrderSnapshot,
+    account: AccountId,
+    observed: UnixNanos,
+    instrument: &InstrumentAny,
+    canceled: Option<(i32, UnixNanos)>,
+) -> Result<OrderStatusReport> {
     let instrument_id = instrument.id();
     ensure!(matches_native(instrument, &row.instrument, &row.exchange)?, "CTP report instrument mismatch");
     let offset = row.offset.context("Unsupported CTP order offset")?;
@@ -824,7 +843,7 @@ pub(super) fn order_report(
         "Unsupported CTP order conditions or quantities"
     );
     let leaves = row.quantity - row.traded;
-    let status = match row.state {
+    let status = match row.report_state() {
         Some(OrderState::Resting) if row.traded == 0 && row.remaining == leaves => {
             OrderStatus::Accepted
         }
@@ -850,9 +869,14 @@ pub(super) fn order_report(
     let accepted = event_time(&row.insert_date, &row.insert_time)?;
     let mut last = accepted;
     if status == OrderStatus::Canceled {
+        let cutoff = if let Some((quantity, at)) = canceled {
+            ensure!(quantity == row.traded && at <= observed, "CTP contradictory cancellation witness");
+            at
+        } else { observed };
         last = cancellation_time(
-            &row.insert_date, &row.trading_day, &row.cancel_time, accepted, observed,
+            &row.insert_date, &row.trading_day, &row.cancel_time, accepted, cutoff,
         )?;
+        ensure!(canceled.is_none_or(|(_, at)| at == last), "CTP conflicting cancellation clock");
     }
     ensure!(
         last <= observed,
@@ -919,6 +943,34 @@ mod tests {
             at("20261202", "09:29:59")).is_err());
         assert!(resolve("20261202", "20261201", "09:00:00", "09:01:00", observed).is_err());
         assert!(resolve("20261201", "20261201", "09:00:00", "", observed).is_err());
+    }
+
+    #[test]
+    fn cancellation_replay_preserves_the_first_proven_civil_date() {
+        let instrument = super::super::intent::tests::contract();
+        let account = AccountId::from("CTP-TEST");
+        let at = |date, clock| event_time(date, clock).unwrap();
+        let mut row = OrderSnapshot {
+            local: crate::ctp_api::LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: "101".into() },
+            order_status: b'5' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 2, traded: 0, remaining: 2,
+            price: Some(Decimal::from(3100)), insert_date: "20261201".into(), insert_time: "21:00:00".into(),
+            cancel_time: "21:30:00".into(), trading_day: "20261202".into(),
+        };
+        let first = order_report(&row, account, at("20261201", "22:00:00"), &instrument).unwrap();
+        let later = at("20261203", "09:00:00");
+        assert!(order_report(&row, account, later, &instrument).is_err());
+        let witness = Some((0, first.ts_last));
+        let replay = order_report_with_cancel_witness(&row, account, later, &instrument, witness).unwrap();
+        assert_eq!(replay.ts_last, first.ts_last);
+        row.cancel_time = "21:29:00".into();
+        assert!(order_report_with_cancel_witness(&row, account, later, &instrument, witness).is_err());
+        row.cancel_time = "21:30:00".into();
+        row.traded = 1;
+        row.remaining = 1;
+        assert!(order_report_with_cancel_witness(&row, account, later, &instrument, witness).is_err());
     }
 
     #[test]
@@ -1290,6 +1342,25 @@ mod tests {
         assert_eq!(reports[0].client_order_id, Some(client_order));
         assert_eq!(reports[0].order_status, OrderStatus::Accepted);
         assert_eq!(reports[0].filled_qty, Quantity::from(0));
+        for submit_status in [b'1', b'5'] {
+            differing[0].state = None;
+            differing[0].order_submit_status = submit_status as i8;
+            let reports = independent_order_reports(&differing, "20261201", observed,
+                &cache, client, account, Some(id), true).unwrap();
+            assert_eq!(reports[0].order_status, OrderStatus::Accepted);
+            assert_eq!(reports[0].client_order_id, Some(client_order));
+            assert_eq!(differing[0].state, None, "report does not imply native command eligibility");
+        }
+        differing[0].order_status = b'5' as i8;
+        differing[0].order_submit_status = b'4' as i8;
+        differing[0].system_id.clear();
+        assert!(independent_order_reports(&differing, "20261201", observed,
+            &cache, client, account, Some(id), true).unwrap().is_empty());
+        assert!(independent_order_reports(&differing, "20261201", observed,
+            &cache, client, account, Some(id), false).is_err());
+        differing[0].traded = 1;
+        assert!(independent_order_reports(&differing, "20261201", observed,
+            &cache, client, account, Some(id), true).is_err());
 
         let batch = |rows| ReportBatch { trading_day: "20261201".into(), observed, rows };
         let mass = compose_read_only_mass(
