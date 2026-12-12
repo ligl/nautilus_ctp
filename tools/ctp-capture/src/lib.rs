@@ -549,6 +549,8 @@ impl TraderSpi for TraderCallbacks {
         self.0.emit("instrument", Some(id), Some(last), info, row.map(|r| json!({"InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
             "ProductID":text(&r.ProductID),"ProductClass":flag(r.ProductClass),"OpenDate":text(&r.OpenDate),"ExpireDate":text(&r.ExpireDate),
             "DeliveryYear":r.DeliveryYear,"DeliveryMonth":r.DeliveryMonth,
+            "MinLimitOrderVolume":r.MinLimitOrderVolume,"MaxLimitOrderVolume":r.MaxLimitOrderVolume,
+            "MinMarketOrderVolume":r.MinMarketOrderVolume,"MaxMarketOrderVolume":r.MaxMarketOrderVolume,
             "VolumeMultiple":r.VolumeMultiple,"PriceTick":r.PriceTick.to_string(),"PositionDateType":flag(r.PositionDateType)})));
     }
     fn on_rsp_settlement_info_confirm(
