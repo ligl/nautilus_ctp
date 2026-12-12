@@ -220,6 +220,12 @@ impl TraderSpi for Callbacks {
                 expire_date: text(&row.ExpireDate),
                 volume_multiple: row.VolumeMultiple,
                 price_tick: sdk_decimal(row.PriceTick),
+                quantity_limits: crate::common::parse::CtpOrderQuantityLimits {
+                    min_limit_order_volume: Some(row.MinLimitOrderVolume),
+                    max_limit_order_volume: Some(row.MaxLimitOrderVolume),
+                    min_market_order_volume: Some(row.MinMarketOrderVolume),
+                    max_market_order_volume: Some(row.MaxMarketOrderVolume),
+                },
             })
         });
         self.events
