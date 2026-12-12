@@ -130,7 +130,7 @@ def main():
     modes.add_argument("--persistence", action="store_true",
                         help="run only the two-process standard Core persistence case (isolated Redis)")
     modes.add_argument("--settlement-cents", action="store_true",
-                       help="run only the synthetic settled-cent LiveNode round trip")
+                       help="run only the synthetic settled-cent oracle and rate-estimate LiveNode round trips")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -214,10 +214,10 @@ def main():
             assert f"native fixture protocol: {scenario} PASS" in result.stdout, scenario
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
-        for scenario, fee_mode in ((("r1-fill", "settlement-cents"),) if args.settlement_cents else (
+        for scenario, fee_mode in ((("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
-            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-partial", "unknown"),
+            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("r1-partial", "unknown"),
         )):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             if fee_mode:
@@ -278,7 +278,7 @@ def main():
                 assert "ERROR: recovered working-close scenario received an insert" not in result.stdout
             if scenario == "r3-close-working":
                 assert "Strategy observed recovered reservation released exactly once" in result.stdout
-            if fee_mode == "rates":
+            if fee_mode in ("rates", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
 

@@ -48,12 +48,27 @@ pub(super) struct DispatchProfile {
     fees: HashMap<(VenueOrderId, TradeId), Money>,
     // Only the isolated local SDK fixture attests constant effective rates.
     use_observed_rates: bool,
+    settlement_cents: bool,
 }
 
 impl DispatchProfile {
     #[cfg(all(test, unix))]
     pub(super) fn offline(fees: HashMap<(VenueOrderId, TradeId), Money>, use_observed_rates: bool) -> Self {
-        Self { fees, use_observed_rates }
+        Self { fees, use_observed_rates, settlement_cents: false }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn offline_settlement_rates() -> Self {
+        Self { fees: HashMap::new(), use_observed_rates: true, settlement_cents: true }
+    }
+
+    fn estimate_commission(&self, rates: &RateFacts, instrument: InstrumentId, day: &str,
+        offset: Offset, price: Decimal, multiplier: Decimal, quantity: u32) -> Result<(Decimal, u64)> {
+        if self.settlement_cents {
+            rates.estimate_settlement_commission(instrument, day, offset, price, multiplier, quantity)
+        } else {
+            rates.estimate_commission(instrument, day, offset, price, multiplier, quantity)
+        }
     }
 }
 
@@ -604,7 +619,7 @@ impl Dispatch {
         }
         if self.profile.use_observed_rates && offset == Offset::Open {
             let applicable = self.rate_facts.as_ref().context("Missing CTP rate observations")
-                .and_then(|rates| rates.estimate_commission(native.instrument,
+                .and_then(|rates| self.profile.estimate_commission(rates, native.instrument,
                     session.login_trading_day()?,
                     offset, native.price, instrument.multiplier().as_decimal(), native.quantity as u32));
             if applicable.is_err() {
@@ -1365,12 +1380,14 @@ impl Tracked {
             (Some(*fee), "fixture_oracle", None)
         } else if profile.use_observed_rates {
             match rate_facts.context("Missing CTP rate observations").and_then(|rates| {
-                let (amount, observed) = rates.estimate_commission(instrument, &row.trading_day,
+                let (amount, observed) = profile.estimate_commission(rates, instrument, &row.trading_day,
                     self.offset, price.as_decimal(), self.instrument.multiplier().as_decimal(),
                     row.quantity as u32)?;
                 Ok((Money::from_decimal_exact(amount, Currency::CNY())?, observed))
             }) {
-                Ok((fee, observed)) => (Some(fee), "calculated_from_rate", Some(observed)),
+                Ok((fee, observed)) => (Some(fee), if profile.settlement_cents {
+                    "settlement_estimate_from_rate"
+                } else { "calculated_from_rate" }, Some(observed)),
                 Err(error) => {
                     log::warn!("CTP commission unavailable for {trade_id}: {error:#}");
                     (None, "unknown", None)
@@ -1444,7 +1461,7 @@ mod tests {
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
         let profile = DispatchProfile {
-            fees: HashMap::from([((venue, trade), Money::from("2 CNY"))]), use_observed_rates: false,
+            fees: HashMap::from([((venue, trade), Money::from("2 CNY"))]), use_observed_rates: false, settlement_cents: false,
         };
         let mut dispatch = Dispatch::new(emitter, profile, None, data.into());
         dispatch.baseline_day = Some(day.into());

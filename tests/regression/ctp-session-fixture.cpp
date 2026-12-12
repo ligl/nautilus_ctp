@@ -350,7 +350,8 @@ public:
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
             const bool rates = mode && std::strcmp(mode, "rates") == 0;
             // Independent, explicit broker report oracle, in CNY cents.
-            const bool settlement_cents = mode && std::strcmp(mode, "settlement-cents") == 0;
+            const bool settlement_cents = mode && (std::strcmp(mode, "settlement-cents") == 0
+                || std::strcmp(mode, "settlement-rates") == 0);
             account.Commission = close_count_ == 1 ? (settlement_cents ? 3.11 : rates ? 3.10 : 2.0)
                 : ((rates || settlement_cents) ? 6.25 : 5.0);
             account.Balance = 1000000.0 - account.Commission;
@@ -424,7 +425,14 @@ public:
         row.OpenRatioByMoney = 0.0001;
         row.CloseRatioByMoney = 0.0001;
         row.CloseTodayRatioByMoney = 0.000101;
-        if (std::getenv("CTP_FIXTURE_FEE_MODE")) {
+        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+        if (mode && std::strcmp(mode, "settlement-rates") == 0) {
+            // Synthetic amount-only rates, independent expected fees in tests:
+            // 3100 * 10 * 0.0001002 = 3.1062 -> 3.11;
+            // 3100 * 10 * 0.0001012 = 3.1372 -> 3.14.
+            row.OpenRatioByMoney = 0.0001002;
+            row.CloseTodayRatioByMoney = 0.0001012;
+        } else if (mode) {
             row.OpenRatioByVolume = 0.005;
             row.CloseTodayRatioByVolume = 0.010;
         }
