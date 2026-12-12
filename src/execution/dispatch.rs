@@ -435,14 +435,15 @@ impl Dispatch {
     /// Isolated fixture startup: separately supplied native attribution
     /// and physical projection. Native coverage seeds only the OrderRef allocator.
     pub(super) fn install_routes(&mut self, session: &mut TraderSession,
-        coverage: &crate::ctp_api::ExecutionCoverage, seed: NativeRouteSeed, physical: PhysicalInventory) -> Result<()> {
+        coverage: &crate::ctp_api::ExecutionCoverage, seed: NativeRouteSeed, physical: Option<PhysicalInventory>) -> Result<()> {
         ensure!(!self.ready() && self.orders.is_empty() && self.terminal.is_empty() && self.by_request.is_empty()
             && self.held.is_empty(), "CTP native routes already installed or contaminated");
         coverage.ensure_current()?;
         session.seed_order_refs(coverage)?;
         coverage.ensure_current()?;
-        self.inventory = physical;
-        self.inventory_valid = true;
+        self.inventory_valid = physical.is_some();
+        self.inventory = physical.unwrap_or_default();
+        for id in seed.instruments() { self.inventory.ensure_contract(id); }
         self.orders = seed.orders;
         self.terminal = seed.terminal;
         self.by_local = seed.by_local;
@@ -519,7 +520,7 @@ impl Dispatch {
         // never emit a Denied event against the already-dispatched order.
         ensure!(!self.orders.contains_key(&i.client_order_id) && !self.terminal.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
-            || !self.inventory_valid || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
+            || !self.held.is_empty() || self.orders.len() >= MAX_ORDERS
             || self.terminal.len() >= MAX_TERMINAL_RECEIPTS || self.by_request.len() >= MAX_COMMAND_ATTEMPTS {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }

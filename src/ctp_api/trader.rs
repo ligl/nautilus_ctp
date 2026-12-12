@@ -1148,7 +1148,9 @@ impl TraderSession {
             let positions = self.query_positions(&mut on_private).await?;
             let orders = self.query_orders(None, &mut on_private).await?;
             let trades = self.query_trades(&mut on_private).await?;
-            let position_details = self.query_position_details(&mut on_private).await?;
+            // The execution report and close constraints need no opening-lot
+            // detail. The legacy diagnostic field is intentionally empty.
+            let position_details = Vec::new();
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok::<_, anyhow::Error>(ExecutionCoverage {
                 account: Some(account),
@@ -1220,6 +1222,7 @@ impl TraderSession {
             on_private).await.map(|rows| rows.into_iter().map(InvestorRow::into_row).collect())
     }
 
+    #[allow(dead_code)] // native diagnostic; not an execution bootstrap dependency
     async fn query_position_details(
         &mut self, on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
     ) -> Result<Vec<PositionDetailSnapshot>> {

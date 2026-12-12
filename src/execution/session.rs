@@ -30,7 +30,7 @@ pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     Report { generation: u64, query: ReportQuery, response: oneshot::Sender<Result<ReportBatch>> },
     InstallRoutes { generation: u64, coverage: Box<ExecutionCoverage>,
-        native: Box<dispatch::NativeRouteSeed>, physical: super::inventory::PhysicalInventory,
+        native: Box<dispatch::NativeRouteSeed>, physical: Option<super::inventory::PhysicalInventory>,
         response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },

@@ -673,8 +673,8 @@ impl ExecutionClient for CtpExecutionClient {
         if self.dispatch_profile.is_none() {
             return self.generate_read_only_mass(generation).await.map(Some);
         }
-        // Temporary isolated dispatch migration path. Public clients never
-        // request position details or install a physical baseline for reports.
+        // Isolated native association seed uses the same three native facts.
+        // Close admission is a separate optional projection, never a report gate.
         let (sender, receiver) = oneshot::channel();
         self.worker_requests
             .as_ref()
@@ -689,13 +689,20 @@ impl ExecutionClient for CtpExecutionClient {
             .context("CTP Trader stopped during execution queries")??;
         let (report, native, physical) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            let (report, rows) = reconciliation::project_mass_status(
+            let report = reconciliation::project_mass_status(
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
             )?;
             let native = dispatch::NativeRouteSeed::prepare(&coverage, &cache, &report,
                 self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
-            let mut physical = inventory::PhysicalInventory::from_baseline(&rows)?;
-            for id in native.instruments() { physical.ensure_contract(id); }
+            let physical = match inventory::project_close_constraints(&coverage, &cache)
+                .and_then(|rows| inventory::PhysicalInventory::from_baseline(&rows))
+            {
+                Ok(projection) => Some(projection),
+                Err(error) => {
+                    log::warn!("CTP close availability unavailable; reports remain valid: {error:#}");
+                    None
+                }
+            };
             self.report_routes.activate(generation, &cache, &report, &coverage.orders, &[], false)?;
             (report, native, physical)
         };

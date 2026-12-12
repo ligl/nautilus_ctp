@@ -26,6 +26,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
+    #[cfg(test)]
     close::CloseInventory,
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
@@ -46,7 +47,7 @@ pub(super) fn build_mass_status(
     account: AccountId,
     venue: Venue,
 ) -> Result<ExecutionMassStatus> {
-    project_mass_status(&coverage, cache, client_id, account, venue).map(|(mass, _)| mass)
+    project_mass_status(&coverage, cache, client_id, account, venue)
 }
 
 /// Core reconciliation-created orders remain report-owned, even if a strategy claims them.
@@ -61,31 +62,22 @@ pub(super) fn report_owned(cache: &Cache, report: &OrderStatusReport) -> Result<
     anyhow::bail!("Missing Core initialization for route classification")
 }
 
-/// Standard reports and the physical baseline share a single validated batch.
+/// Standard reports use actual orders, fills and position rows only.
 pub(super) fn project_mass_status(
     coverage: &ExecutionCoverage,
     cache: &Cache,
     client_id: ClientId,
     account: AccountId,
     venue: Venue,
-) -> Result<(ExecutionMassStatus, Vec<CloseInventory>)> {
+) -> Result<ExecutionMassStatus> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
     coverage.ensure_current()?;
     ensure_single_trading_day(coverage)?;
     let observed = get_atomic_clock_realtime().get_time_ns();
     let (mut orders, trades) = validate_order_trade_coverage(coverage, cache, account, observed)?;
-    let economic = coverage.positions.iter().any(|row| row.has_exposure())
-        || coverage.position_details.iter().any(|row| row.remaining != 0 || row.closed < 0)
-        || !trades.is_empty()
-        || coverage.orders.iter().any(|row| row.offset != Some(Offset::Open));
-    let baseline = if economic {
-        super::inventory::validate_baseline(coverage, cache)?
-    } else {
-        ensure_order_only(coverage)?;
-        Vec::new()
-    };
-    let positions = position_reports(&baseline, account, observed)?;
+    let positions = independent_position_reports(&coverage.positions,
+        &coverage.login_trading_day, observed, cache, account, None)?;
     for report in &mut orders {
         correlate_cached_order(cache, client_id, report)?;
         if let Some(id) = report.client_order_id {
@@ -141,7 +133,7 @@ pub(super) fn project_mass_status(
     mass.add_position_reports(positions);
     ensure_cache_covered(cache, &mass)?;
     coverage.ensure_current()?;
-    Ok((mass, baseline))
+    Ok(mass)
 }
 
 /// Public read-only mass composition from three independent native queries.
@@ -404,6 +396,7 @@ fn covered_fill_report(
 /// Current Core startup compares each no-ID hedge report with aggregate net.
 /// Emit one truthful direction per contract only when that representation
 /// is lossless. Do not manufacture IDs, net opposing lots, or invent costs.
+#[cfg(test)]
 fn position_reports(
     baseline: &[CloseInventory], account: AccountId, observed: UnixNanos,
 ) -> Result<Vec<PositionStatusReport>> {
@@ -663,23 +656,6 @@ fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
         "CTP reconciliation batch spans trading days"
     );
     Ok(day)
-}
-
-fn ensure_order_only(coverage: &ExecutionCoverage) -> Result<()> {
-    coverage.ensure_current()?;
-    ensure!(coverage.position_details.iter().all(|row| row.remaining == 0 && row.closed >= 0), "CTP empty recovery contains active or invalid position details");
-    let positions = coverage
-        .positions
-        .iter()
-        .filter(|row| row.has_exposure())
-        .count();
-    ensure!(
-        positions == 0 && coverage.trades.is_empty(),
-        "CTP execution recovery requires an empty position and trade state: positions={positions}, orders={}, trades={}",
-        coverage.orders.len(),
-        coverage.trades.len()
-    );
-    Ok(())
 }
 
 /// Native rows contain no authoritative delivery year. Resolve against the
