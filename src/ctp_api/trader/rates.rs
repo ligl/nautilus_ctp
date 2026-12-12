@@ -11,9 +11,10 @@ use nautilus_common::live::dst::time;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use crate::common::enums::{native_future_symbol, split_future_id};
+use crate::common::exchange_rules::{RateTerms, CommissionAllocation};
 
 use super::{AccountBinding, Event, Offset, TraderLogin, TraderSession, query::QueryGuard};
 use super::super::protocol::{Response, put, sdk_decimal, text};
@@ -27,36 +28,9 @@ fn code(value: i8) -> Option<char> {
     value.is_ascii_graphic().then_some(char::from(value))
 }
 
-fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
-    value.map(|amount| amount.to_string()).serialize(serializer)
-}
-
-/// Both terms are required for an economic estimate; a known zero is valid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct RateTerms {
-    #[serde(serialize_with = "serialize_amount")]
-    pub by_money: Option<Decimal>,
-    #[serde(serialize_with = "serialize_amount")]
-    pub by_volume: Option<Decimal>,
-}
-
 impl RateTerms {
     fn from_sdk(by_money: f64, by_volume: f64) -> Self {
         Self { by_money: sdk_decimal(by_money), by_volume: sdk_decimal(by_volume) }
-    }
-
-    /// An unrounded estimate, never a settlement amount. The caller must
-    /// establish direction/offset, price basis, rate scope and effective time.
-    pub(crate) fn estimate(self, price: Decimal, multiplier: i32, quantity: u32) -> Result<Decimal> {
-        let money = self.by_money.context("Unknown by-money rate")?;
-        let volume = self.by_volume.context("Unknown by-volume rate")?;
-        ensure!(price > Decimal::ZERO && multiplier > 0 && quantity > 0, "Invalid rate estimate inputs");
-        ensure!(money >= Decimal::ZERO && volume >= Decimal::ZERO, "Negative rate");
-        price.checked_mul(Decimal::from(multiplier))
-            .and_then(|notional| notional.checked_mul(money))
-            .and_then(|amount| amount.checked_add(volume))
-            .and_then(|amount| amount.checked_mul(Decimal::from(quantity)))
-            .context("Rate estimate exceeds Decimal bounds")
     }
 
     /// Candidate settlement estimate, independently of reported account funds.
@@ -98,19 +72,11 @@ pub(crate) struct CommissionRate {
 }
 
 impl CommissionRate {
-    /// The caller has already bound the account and contract. A generic
-    /// close may span both buckets. Compare before any currency rounding.
-    fn terms(&self, offset: Offset, price: Decimal, multiplier: i32) -> Result<RateTerms> {
-        Ok(match offset {
-            Offset::Open => self.open,
-            Offset::CloseYesterday => self.close,
-            Offset::CloseToday => self.close_today,
-            Offset::Close => {
-                ensure!(self.close.estimate(price, multiplier, 1)? == self.close_today.estimate(price, multiplier, 1)?,
-                    "CTP generic close needs today's allocation to determine commission");
-                self.close
-            }
-        })
+    /// Preserve the existing report scope: generic Close has no proven
+    /// allocation here, even if the isolated rule tests know a market model.
+    fn estimate(&self, offset: Offset, price: Decimal, multiplier: i32, quantity: u32) -> Result<Decimal> {
+        CommissionAllocation::from_observed_offset(offset, quantity)
+            .estimate(price, multiplier, self.open, self.close, self.close_today)
     }
 
     fn validate_futures_scope(&self) -> Result<()> {
@@ -290,8 +256,7 @@ impl RateFacts {
         price: Decimal, multiplier: Decimal, quantity: u32,
     ) -> Result<(Decimal, u64)> {
         let row = self.bound_contract(instrument, day, multiplier)?;
-        let terms = row.commission.rate.terms(offset, price, row.multiplier)?;
-        let amount = terms.estimate(price, row.multiplier, quantity)?;
+        let amount = row.commission.rate.estimate(offset, price, row.multiplier, quantity)?;
         Ok((amount, row.commission.received_at_ns))
     }
 
@@ -307,7 +272,11 @@ impl RateFacts {
         // terms. Its rounding assumptions do not cover arbitrary splits.
         ensure!(offset != Offset::Close || rate.close == rate.close_today,
             "CTP generic close settlement allocation unverified");
-        let terms = rate.terms(offset, price, row.multiplier)?;
+        let terms = match offset {
+            Offset::Open => rate.open,
+            Offset::Close | Offset::CloseYesterday => rate.close,
+            Offset::CloseToday => rate.close_today,
+        };
         Ok((terms.settlement_candidate(price, row.multiplier, quantity)?, row.commission.received_at_ns))
     }
 

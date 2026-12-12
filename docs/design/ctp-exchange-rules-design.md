@@ -146,3 +146,7 @@ ER1/ER2 可先验证纯函数，不以全六所原生证据为前提；fixture �
 - 实施顺序细化：ER1 提取现有代码且不扩大行为；ER2 先无 SDK 纯计算与固定外部样本测试（不默认接入未证市场）；ER3a 先消除既有批次/未关联事实丢失风险、验证重复及覆盖，不为额外状态先扩展 admission；ER3b 才接入唯一额度更新点及统一 fee 计算；ER4 按实际原生证据和 Core consumer 扩展。query/mass report 的临时重建与 worker 增量状态区分，不在每次独立查询改变活跃额度。
 
 设计复审结束，当前可进入 ER1/ER2 的有界纯计算实现；剩余分支为明确的能力门禁，不再重复领域研究。ER3 的确切 witness 归并及 ER4 的公开观察迁移尚未冻结，不阻塞前两切片。无 SDK 测试之外仍需用户本机完整离线回归；本次未编码、未编译、未联系柜台、未改变生产权限。保留已确认的手续费研究范围和 R2 无默认优先级。
+
+## 8. ER1/ER2 有界实现
+
+ER1/ER2 已编码：common/exchange_rules.rs 提取原有分桶平仓算法及 RateTerms::estimate；close.rs 旧入口/序列化不变；rates.rs 复用同一金额计算与 CommissionAllocation，原 observed-offset 规则仍为 generic Close 两档实际每手等价才可估算，显式档和隔离结算候选行为不变。CommissionRate 的原生 BizType 与作用域仍留在 rates.rs，不复制六费率 DTO。ER2 的 ExchangeRules/CloseCapacity/PositionConsumption/CommissionPlan 目前仅编入测试，以避免未使用的生产接口或提前启用未经实证的市场模型；ER3 实际消费者接入时解除相应 cfg(test) 并审查最终签名。固定参考截面缩减测试覆盖 DCE/CZCE 连续平仓、单笔混合量、方向隔离；另覆盖等价费用、unknown/zero、整手和物理限制、非负、溢出及小状态穷举 A<=T。未改动态状态、Provider、Core、SDK、公开 CustomData、权限或依赖。Rust 测试尚待 owner 本地执行，不宣称通过。ER3a 先处理原生事实保留/去重/失败边界，不抢先接入额度。

@@ -1,0 +1,396 @@
+//! SDK-independent domestic futures rule arithmetic.
+//!
+//! Pure calculations do not authorize a native command or establish account,
+//! trading-day, rate, or callback coverage. Candidate market rules are
+//! deliberately exercised only by tests until their execution consumers and
+//! native evidence are available.
+
+use anyhow::{Context, Result, ensure};
+use nautilus_model::types::Quantity;
+use rust_decimal::Decimal;
+use serde::{Serialize, Serializer};
+
+use crate::{close::ClosePriority, common::enums::Offset};
+#[cfg(test)]
+use crate::common::enums::CtpExchange;
+
+fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
+    value.map(|amount| amount.to_string()).serialize(serializer)
+}
+
+/// Both terms are required for an economic estimate; a known zero is valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct RateTerms {
+    #[serde(serialize_with = "serialize_amount")]
+    pub by_money: Option<Decimal>,
+    #[serde(serialize_with = "serialize_amount")]
+    pub by_volume: Option<Decimal>,
+}
+
+impl RateTerms {
+    /// An unrounded estimate, never a settlement amount. The caller must
+    /// establish direction/offset, price basis, rate scope and effective time.
+    pub(crate) fn estimate(self, price: Decimal, multiplier: i32, quantity: u32) -> Result<Decimal> {
+        let money = self.by_money.context("Unknown by-money rate")?;
+        let volume = self.by_volume.context("Unknown by-volume rate")?;
+        ensure!(price > Decimal::ZERO && multiplier > 0 && quantity > 0, "Invalid rate estimate inputs");
+        ensure!(money >= Decimal::ZERO && volume >= Decimal::ZERO, "Negative rate");
+        price.checked_mul(Decimal::from(multiplier))
+            .and_then(|notional| notional.checked_mul(money))
+            .and_then(|amount| amount.checked_add(volume))
+            .and_then(|amount| amount.checked_mul(Decimal::from(quantity)))
+            .context("Rate estimate exceeds Decimal bounds")
+    }
+
+}
+
+fn checked_close_request(request: Quantity, logical_available: Quantity) -> Result<Decimal> {
+    let requested = request.as_decimal();
+    let logical = logical_available.as_decimal();
+    ensure!(requested > Decimal::ZERO && requested.fract().is_zero(),
+        "CTP close quantity must be positive whole lots");
+    ensure!(logical >= Decimal::ZERO && logical.fract().is_zero(),
+        "Invalid CTP logical close availability");
+    ensure!(requested <= logical, "CTP insufficient logical close availability");
+    Ok(requested)
+}
+
+pub(crate) fn allocate_dated_close(
+    request: Quantity,
+    logical_available: Quantity,
+    native_available: Option<(Quantity, Quantity)>,
+    priority: ClosePriority,
+) -> Result<Vec<(Offset, Quantity)>> {
+    let requested = checked_close_request(request, logical_available)?;
+    let (today, yesterday) = native_available
+        .ok_or_else(|| anyhow::anyhow!("CTP physical inventory is not covered"))?;
+    let today = today.as_decimal();
+    let yesterday = yesterday.as_decimal();
+    ensure!(today >= Decimal::ZERO && yesterday >= Decimal::ZERO
+        && today.fract().is_zero() && yesterday.fract().is_zero(),
+        "Invalid CTP physical close availability");
+    let buckets = match priority {
+        ClosePriority::TodayOnly => [(Offset::CloseToday, today), (Offset::CloseYesterday, Decimal::ZERO)],
+        ClosePriority::YesterdayOnly => [(Offset::CloseYesterday, yesterday), (Offset::CloseToday, Decimal::ZERO)],
+        ClosePriority::TodayFirst => [(Offset::CloseToday, today), (Offset::CloseYesterday, yesterday)],
+        ClosePriority::YesterdayFirst => [(Offset::CloseYesterday, yesterday), (Offset::CloseToday, today)],
+    };
+    let mut remaining = requested;
+    let mut legs = Vec::with_capacity(2);
+    for (offset, available) in buckets {
+        let quantity = remaining.min(available);
+        if quantity > Decimal::ZERO {
+            legs.push((offset, Quantity::from_decimal_dp(quantity, 0)?));
+            remaining -= quantity;
+        }
+    }
+    ensure!(remaining.is_zero(), "CTP insufficient physical close availability");
+    Ok(legs)
+}
+
+// This allocation is an internal value, not an order or fee ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommissionAllocation {
+    Open(u32),
+    Close { ordinary: u32, today: u32 },
+    UnallocatedClose(u32),
+}
+
+impl CommissionAllocation {
+    /// Translation of the existing observed-offset estimate. No new market
+    /// rules or history/command admission are implied by this mapping.
+    pub(crate) fn from_observed_offset(offset: Offset, qty: u32) -> Self {
+        match offset {
+            Offset::Open => Self::Open(qty),
+            Offset::CloseToday => Self::Close { ordinary: 0, today: qty },
+            Offset::CloseYesterday => Self::Close { ordinary: qty, today: 0 },
+            Offset::Close => Self::UnallocatedClose(qty),
+        }
+    }
+
+    pub(crate) fn estimate(
+        self, price: Decimal, multiplier: i32,
+        open: RateTerms, close: RateTerms, close_today: RateTerms,
+    ) -> Result<Decimal> {
+        match self {
+            Self::Open(qty) => open.estimate(price, multiplier, qty),
+            Self::Close { ordinary, today } => {
+                ensure!(ordinary.checked_add(today).context("CTP fee quantity overflow")? > 0,
+                    "Invalid rate estimate inputs");
+                let ordinary_fee = if ordinary == 0 { Decimal::ZERO }
+                    else { close.estimate(price, multiplier, ordinary)? };
+                let today_fee = if today == 0 { Decimal::ZERO }
+                    else { close_today.estimate(price, multiplier, today)? };
+                ordinary_fee.checked_add(today_fee).context("Rate estimate exceeds Decimal bounds")
+            }
+            Self::UnallocatedClose(qty) => {
+                ensure!(close.estimate(price, multiplier, 1)? == close_today.estimate(price, multiplier, 1)?,
+                    "CTP generic close needs today's allocation to determine commission");
+                close.estimate(price, multiplier, qty)
+            }
+        }
+    }
+}
+
+// ER2 candidate rules have no live caller yet. Keep them private to the
+// offline rule tests rather than exposing unvalidated market admission.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct ExchangeRules {
+    exchange: CtpExchange,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseCapacity {
+    Dated { today: Quantity, yesterday: Quantity },
+    Undated { total: Quantity },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PositionConsumption {
+    today: u32,
+    yesterday: u32,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CommissionPlan {
+    allocation: CommissionAllocation,
+    quota_after: Option<u64>,
+}
+
+#[cfg(test)]
+impl ExchangeRules {
+    fn new(exchange: CtpExchange) -> Self { Self { exchange } }
+
+    fn dated(self) -> bool {
+        matches!(self.exchange, CtpExchange::Shfe | CtpExchange::Ine)
+    }
+
+    // Only these candidate quota algorithms have external evidence sufficient
+    // for ER2. GFEX remains unallocated; none of these are production gates.
+    fn quota_model(self) -> bool {
+        matches!(self.exchange, CtpExchange::Dce | CtpExchange::Czce | CtpExchange::Cffex)
+    }
+
+    fn allocate_close(
+        self, request: Quantity, logical_available: Quantity,
+        native_available: Option<CloseCapacity>, priority: Option<ClosePriority>,
+    ) -> Result<Vec<(Offset, Quantity)>> {
+        match (self.dated(), native_available, priority) {
+            (true, Some(CloseCapacity::Dated { today, yesterday }), Some(priority)) =>
+                allocate_dated_close(request, logical_available, Some((today, yesterday)), priority),
+            (false, Some(CloseCapacity::Undated { total }), None) => {
+                let requested = checked_close_request(request, logical_available)?;
+                let available = total.as_decimal();
+                ensure!(available >= Decimal::ZERO && available.fract().is_zero(),
+                    "Invalid CTP physical close availability");
+                ensure!(requested <= available, "CTP insufficient physical close availability");
+                Ok(vec![(Offset::Close, Quantity::from_decimal_dp(requested, 0)?)])
+            }
+            _ => anyhow::bail!("CTP close capacity or priority is not applicable"),
+        }
+    }
+
+    fn consume_position(self, offset: Offset, qty: u32, today: u64, yesterday: u64)
+        -> Result<PositionConsumption> {
+        ensure!(qty > 0, "Invalid CTP close quantity");
+        let y = match (self.dated(), offset) {
+            (true, Offset::CloseToday) => 0,
+            (true, Offset::CloseYesterday) => qty,
+            // SHFE/INE generic Close and GFEX consumption remain separate
+            // evidence gates; don't silently admit either here.
+            (false, Offset::Close) if self.quota_model() => yesterday.min(u64::from(qty)) as u32,
+            _ => anyhow::bail!("CTP position consumption rule unavailable"),
+        };
+        let t = qty - y;
+        ensure!(u64::from(t) <= today && u64::from(y) <= yesterday,
+            "CTP insufficient physical position");
+        Ok(PositionConsumption { today: t, yesterday: y })
+    }
+
+    fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
+        -> Result<CommissionPlan> {
+        ensure!(qty > 0, "Invalid CTP commission quantity");
+        let (allocation, quota_after) = match offset {
+            Offset::Open => {
+                let after = if self.quota_model() {
+                    quota_before.map(|a| a.checked_add(u64::from(qty))
+                        .context("CTP commission quota overflow")).transpose()?
+                } else { None };
+                (CommissionAllocation::Open(qty), after)
+            }
+            Offset::Close if self.quota_model() => {
+                if let Some(a) = quota_before {
+                    let today = a.min(u64::from(qty)) as u32;
+                    (CommissionAllocation::Close { ordinary: qty - today, today }, Some(a - u64::from(today)))
+                } else {
+                    (CommissionAllocation::UnallocatedClose(qty), None)
+                }
+            }
+            Offset::Close => (CommissionAllocation::UnallocatedClose(qty), None),
+            Offset::CloseToday | Offset::CloseYesterday if self.dated() =>
+                (CommissionAllocation::from_observed_offset(offset, qty), None),
+            _ => anyhow::bail!("CTP commission allocation rule unavailable"),
+        };
+        Ok(CommissionPlan { allocation, quota_after })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixed(tenths: i64) -> RateTerms {
+        RateTerms { by_money: Some(Decimal::ZERO), by_volume: Some(Decimal::new(tenths, 1)) }
+    }
+    fn unknown() -> RateTerms {
+        RateTerms { by_money: None, by_volume: None }
+    }
+    fn fee(plan: CommissionPlan, rates: [RateTerms; 3]) -> Decimal {
+        plan.allocation.estimate(Decimal::ONE, 1, rates[0], rates[1], rates[2]).unwrap()
+    }
+
+    #[test]
+    fn dated_and_undated_close_plans_keep_intents_and_bounds() {
+        let dated = ExchangeRules::new(CtpExchange::Shfe);
+        let ordinary = ExchangeRules::new(CtpExchange::Dce);
+        let (q, logical) = (Quantity::from(4), Quantity::from(5));
+        let caps = Some(CloseCapacity::Dated { today: Quantity::from(2), yesterday: Quantity::from(3) });
+        let total = Some(CloseCapacity::Undated { total: Quantity::from(5) });
+        assert_eq!(dated.allocate_close(q, logical, caps, Some(ClosePriority::YesterdayFirst)).unwrap(),
+            vec![(Offset::CloseYesterday, Quantity::from(3)), (Offset::CloseToday, Quantity::from(1))]);
+        assert_eq!(ordinary.allocate_close(q, logical, total, None).unwrap(), vec![(Offset::Close, q)]);
+        assert!(ordinary.allocate_close(q, logical, total, Some(ClosePriority::TodayFirst)).is_err());
+        assert!(dated.allocate_close(q, logical, total, None).is_err());
+        assert!(dated.allocate_close(q, logical, caps, None).is_err());
+        assert!(ordinary.allocate_close(q, Quantity::from(3), total, None).is_err());
+        assert!(ordinary.allocate_close(q, logical, None, None).is_err());
+        assert!(ordinary.allocate_close(Quantity::from("1.5"), logical, total, None).is_err());
+    }
+
+    // Source: c1a9562 testdata/ctp/ctp-slices-20260921{,-2..-10}.json.
+    // Reduced fixed-lot evidence, not a raw SDK replay or production assertion.
+    #[test]
+    fn external_dce_czce_three_closes_keep_physical_and_fee_allocation_separate() {
+        for (exchange, rates, expected) in [
+            (CtpExchange::Dce, [fixed(2), fixed(2), fixed(1)], [1, 1, 2]),
+            (CtpExchange::Czce, [fixed(20), fixed(20), fixed(60)], [60, 60, 20]),
+        ] {
+            let rules = ExchangeRules::new(exchange);
+            let open = rules.allocate_commission(Offset::Open, 2, Some(0)).unwrap();
+            assert_eq!(fee(open, rates), rates[0].estimate(Decimal::ONE, 1, 2).unwrap());
+            let (mut t, mut y, mut a) = (2_u64, 1_u64, open.quota_after);
+            for (i, expected_fee) in expected.into_iter().enumerate() {
+                let p = rules.consume_position(Offset::Close, 1, t, y).unwrap();
+                let plan = rules.allocate_commission(Offset::Close, 1, a).unwrap();
+                t -= u64::from(p.today); y -= u64::from(p.yesterday); a = plan.quota_after;
+                assert_eq!((t,y), [(2,0),(1,0),(0,0)][i]);
+                assert_eq!(fee(plan, rates), Decimal::new(expected_fee, 1));
+                assert!(a.unwrap() <= t);
+            }
+            assert_eq!(a, Some(0));
+        }
+    }
+
+    // 20260923-15..-20: m2703/MA703, one Close trade of volume 2.
+    #[test]
+    fn external_mixed_close_is_one_allocation_and_one_amount() {
+        for (exchange, rates, expected) in [
+            (CtpExchange::Dce, [fixed(2),fixed(2),fixed(1)], 3),
+            (CtpExchange::Czce, [fixed(20),fixed(20),fixed(60)], 80),
+        ] {
+            let rules = ExchangeRules::new(exchange);
+            let open = rules.allocate_commission(Offset::Open, 1, Some(0)).unwrap();
+            let plan = rules.allocate_commission(Offset::Close, 2, open.quota_after).unwrap();
+            assert_eq!(rules.consume_position(Offset::Close, 2, 1, 1).unwrap(),
+                PositionConsumption { today: 1, yesterday: 1 });
+            assert_eq!(plan.allocation, CommissionAllocation::Close { ordinary: 1, today: 1 });
+            assert_eq!(plan.quota_after, Some(0));
+            assert_eq!(fee(plan, rates), Decimal::new(expected, 1));
+        }
+    }
+
+    // 20260923-7..-14: independently scoped long and short quotas.
+    #[test]
+    fn external_direction_scopes_do_not_share_quota() {
+        for (exchange, rates, close_long, close_short) in [
+            (CtpExchange::Dce, [fixed(2),fixed(2),fixed(1)], 2, 1),
+            (CtpExchange::Czce, [fixed(20),fixed(20),fixed(60)], 20, 60),
+        ] {
+            let rules = ExchangeRules::new(exchange);
+            let long_quota = Some(0);
+            let short = rules.allocate_commission(Offset::Open, 1, Some(0)).unwrap();
+            let long = rules.allocate_commission(Offset::Close, 1, long_quota).unwrap();
+            assert_eq!(long.quota_after, Some(0));
+            assert_eq!(fee(long, rates), Decimal::new(close_long, 1));
+            assert_eq!(short.quota_after, Some(1));
+            let short_close = rules.allocate_commission(Offset::Close, 1, short.quota_after).unwrap();
+            assert_eq!(short_close.quota_after, Some(0));
+            assert_eq!(fee(short_close, rates), Decimal::new(close_short, 1));
+        }
+    }
+
+    #[test]
+    fn known_zero_quota_and_unknown_allocation_are_distinct() {
+        let rules = ExchangeRules::new(CtpExchange::Dce);
+        let unknown_plan = rules.allocate_commission(Offset::Close, 2, None).unwrap();
+        let zero = rules.allocate_commission(Offset::Close, 2, Some(0)).unwrap();
+        assert_eq!(unknown_plan.allocation, CommissionAllocation::UnallocatedClose(2));
+        assert_eq!(unknown_plan.quota_after, None);
+        assert_eq!(fee(zero, [unknown(),fixed(2),unknown()]), Decimal::new(4,1));
+        assert!(unknown_plan.allocation.estimate(Decimal::ONE,1,unknown(),fixed(2),fixed(1)).is_err());
+        assert_eq!(fee(unknown_plan, [unknown(),fixed(2),fixed(2)]), Decimal::new(4,1));
+        assert_eq!(rules.allocate_commission(Offset::Open,1,None).unwrap().quota_after,None);
+        assert!(rules.allocate_commission(Offset::Open,1,Some(u64::MAX)).is_err());
+        let equal = rules.allocate_commission(Offset::Close, 1, Some(2)).unwrap();
+        assert_eq!(fee(equal,[unknown(),fixed(2),fixed(2)]),Decimal::new(2,1));
+        assert_eq!(equal.quota_after,Some(1));
+        let gfex = ExchangeRules::new(CtpExchange::Gfex);
+        assert_eq!(gfex.allocate_commission(Offset::Close,1,Some(1)).unwrap().allocation,
+            CommissionAllocation::UnallocatedClose(1));
+    }
+
+    #[test]
+    fn fee_arithmetic_checks_missing_negative_zero_and_overflow() {
+        let plan = CommissionAllocation::Close { ordinary: 1, today: 2 };
+        let mixed = RateTerms { by_money: Some(Decimal::new(1,4)), by_volume: Some(Decimal::ONE) };
+        let price = Decimal::from(3000);
+        assert_eq!(plan.estimate(price,10,unknown(),mixed,fixed(5)).unwrap(),Decimal::from(5));
+        assert!(plan.estimate(price,10,unknown(),mixed,unknown()).is_err());
+        assert!(plan.estimate(price,10,unknown(),fixed(-1),fixed(1)).is_err());
+        assert_eq!(plan.estimate(price,10,unknown(),fixed(0),fixed(0)).unwrap(),Decimal::ZERO);
+        assert!(CommissionAllocation::Open(0).estimate(price,10,mixed,unknown(),unknown()).is_err());
+        assert!(CommissionAllocation::Close { ordinary: u32::MAX, today: 1 }
+            .estimate(price,10,unknown(),mixed,mixed).is_err());
+        assert!(CommissionAllocation::Open(2).estimate(Decimal::MAX,10,mixed,unknown(),unknown()).is_err());
+        let a = RateTerms { by_money: Some(Decimal::new(1,4)), by_volume: Some(Decimal::ZERO) };
+        assert_eq!(CommissionAllocation::UnallocatedClose(2).estimate(price,10,unknown(),a,fixed(30)).unwrap(),Decimal::from(6));
+        assert!(CommissionAllocation::UnallocatedClose(2).estimate(price+Decimal::ONE,10,unknown(),a,fixed(30)).is_err());
+    }
+
+    #[test]
+    fn position_consumption_and_quota_bound_hold_over_small_exhaustive_states() {
+        let rules = ExchangeRules::new(CtpExchange::Dce);
+        for t in 0..=8_u64 {
+            for y in 0..=8_u64 {
+                for a in 0..=t {
+                    for q in 1..=t+y {
+                        let p = rules.consume_position(Offset::Close,q as u32,t,y).unwrap();
+                        let plan = rules.allocate_commission(Offset::Close,q as u32,Some(a)).unwrap();
+                        assert_eq!(u64::from(p.today+p.yesterday),q);
+                        assert!(plan.quota_after.unwrap() <= t-u64::from(p.today));
+                    }
+                }
+            }
+        }
+        let shfe = ExchangeRules::new(CtpExchange::Shfe);
+        assert_eq!(shfe.consume_position(Offset::CloseToday,2,3,4).unwrap(),PositionConsumption {today:2,yesterday:0});
+        assert_eq!(shfe.consume_position(Offset::CloseYesterday,2,3,4).unwrap(),PositionConsumption {today:0,yesterday:2});
+        assert!(shfe.consume_position(Offset::CloseToday,4,3,4).is_err());
+        assert!(shfe.consume_position(Offset::Close,1,3,4).is_err());
+        assert!(rules.consume_position(Offset::Close,8,3,4).is_err());
+        assert!(rules.consume_position(Offset::CloseToday,1,3,4).is_err());
+    }
+}

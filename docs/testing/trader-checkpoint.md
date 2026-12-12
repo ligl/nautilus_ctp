@@ -555,3 +555,7 @@ RateFacts 在当前账户内按完整 InstrumentId 核对交易日和乘数。Co
 - `CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents` 对 ctp 和 openctp 各 9 项通过。GFEX 合成场景验证两个不同公式均得出每手 3.1372 元。单测验证仅取分后相等仍报错。
 
 未运行全量回归，未连接外部柜台，未核实真实结算或推断各市场今昨扣减规则。
+
+## ExchangeRules ER1/ER2 — 2026-12-13
+
+Implemented SDK-independent shared close allocation and raw fee arithmetic; existing explicit close API and observed-offset fee admission unchanged. Candidate market consumption/quota rules compiled only in tests; no new command permissions, runtime quota state or broker queries. Reduced external DCE/CZCE evidence and invariant/error cases encoded as tests, not executed here. See [design §8](../design/ctp-exchange-rules-design.md). Owner offline regression pending. ER3a native fact retention before runtime integration.

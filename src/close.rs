@@ -132,37 +132,9 @@ pub fn allocate_close(
     native_available: Option<(Quantity, Quantity)>,
     priority: ClosePriority,
 ) -> Result<Vec<(Offset, Quantity)>> {
-    let requested = request.as_decimal();
-    let logical = logical_available.as_decimal();
-    ensure!(requested > Decimal::ZERO && requested.fract().is_zero(),
-        "CTP close quantity must be positive whole lots");
-    ensure!(logical >= Decimal::ZERO && logical.fract().is_zero(),
-        "Invalid CTP logical close availability");
-    ensure!(requested <= logical, "CTP insufficient logical close availability");
-    let (today, yesterday) = native_available
-        .ok_or_else(|| anyhow::anyhow!("CTP physical inventory is not covered"))?;
-    let today = today.as_decimal();
-    let yesterday = yesterday.as_decimal();
-    ensure!(today >= Decimal::ZERO && yesterday >= Decimal::ZERO
-        && today.fract().is_zero() && yesterday.fract().is_zero(),
-        "Invalid CTP physical close availability");
-    let buckets = match priority {
-        ClosePriority::TodayOnly => [(Offset::CloseToday, today), (Offset::CloseYesterday, Decimal::ZERO)],
-        ClosePriority::YesterdayOnly => [(Offset::CloseYesterday, yesterday), (Offset::CloseToday, Decimal::ZERO)],
-        ClosePriority::TodayFirst => [(Offset::CloseToday, today), (Offset::CloseYesterday, yesterday)],
-        ClosePriority::YesterdayFirst => [(Offset::CloseYesterday, yesterday), (Offset::CloseToday, today)],
-    };
-    let mut remaining = requested;
-    let mut legs = Vec::with_capacity(2);
-    for (offset, available) in buckets {
-        let quantity = remaining.min(available);
-        if quantity > Decimal::ZERO {
-            legs.push((offset, Quantity::from_decimal_dp(quantity, 0)?));
-            remaining -= quantity;
-        }
-    }
-    ensure!(remaining.is_zero(), "CTP insufficient physical close availability");
-    Ok(legs)
+    crate::common::exchange_rules::allocate_dated_close(
+        request, logical_available, native_available, priority,
+    )
 }
 
 #[cfg(test)]
