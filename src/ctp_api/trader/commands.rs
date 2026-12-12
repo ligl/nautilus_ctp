@@ -809,9 +809,8 @@ impl FixtureCancelReceipt {
 
 #[cfg(test)]
 impl super::TraderSession {
-    /// One controlled fixture preparation. The fixture test commits the
-    /// returned native identity to the actual IntentStore before calling send.
-    /// A real admission owner must retain the allocator across all commands.
+    /// Controlled native protocol preparation, independent of Core persistence.
+    /// The reference allocator remains owned by this fixture session across preparations.
     pub(crate) fn prepare_fixture_insert(&mut self, coverage: &super::ExecutionCoverage,
         instrument: InstrumentId, side: OrderSide, offset: Offset, quantity: i32,
         price: Decimal,
