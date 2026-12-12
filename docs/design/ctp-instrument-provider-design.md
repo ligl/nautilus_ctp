@@ -97,3 +97,7 @@ I3 验收入口：fixture --discovery 执行512期货+10000期权+末条TTS外�
 用户报告 ctp/openctp --discovery fixture 均 PASS：512期货/10000期权/范围外末条过滤，重复/错误/溢出/空结果回滚，Native Release和flow清理。真实TTS通过正式 Provider load_all：initialized=true，880期货，CFFEX28/CZCE247/DCE250/GFEX54/INE63/SHFE238，23.252s，与研究样本数量一致。I3受控和TTS在线门禁通过；原厂在线仍BLOCKED；本次未提供两feature全量cargo test日志，不将其标为本轮全量回归通过。
 
 I4：增加混合Cache/查询结果的发布前校验测试：只返回缺失HC为pending，不写Core；模拟异步期间外部同定义写入，保留host ts_init且不重复发布；同ID市场事实冲突失败、Core保持不变。这是选择结果/发布计划的单元语义测试，不冒充实际混合Native连接。run-data-validation.sh 加入两feature Provider、Trader query及instrument capture单元门禁（ignored在线探针保持不运行）。继续使用真实TTS MD-only录制启动路径，移除Trader SDK/前置配置，确认预加载、MD订阅/故障恢复。完整Data回归及A/B仍待执行；原厂SimNow在线保持独立BLOCKED。无生产代码改动。
+
+### 原生报单数量约束（2026-12-12，联合研究 J2 后的候选实现）
+
+InstrumentField 的四个报单数量字段进入 Core FuturesContract.info.ctp_order_quantity_limits（原生字段名，缺失为 null；非正数保留原样，不判定为无限或禁用）。只将市价/限价两类型相同的正数上下限设置为 Core 通用 min_quantity/max_quantity；不同的正数约束保留原始 metadata，由受支持限价命令在新命令准入时检查，不以当前上限追溯否定旧订单。Provider 原有 Cache 优先及并发定义比较现在包含通用数量 bounds 与专有数量证据；不同事实不得被静默覆盖。旧 capture 缺少字段不补造，新采集保存实际字段，回放与预加载复用同一映射。无额外查询或生产能力扩展，未证实的零值/动态额度不作假设。相关单元与原生 fixture 测试已编写、尚未运行，见当前 checkpoint。
