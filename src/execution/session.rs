@@ -149,7 +149,8 @@ impl TraderWorker {
             // Once private reports are delivered, a lost session requires
             // standard reconciliation before a new private route is opened.
             // Do not silently resume after dropping unresolved economic facts.
-            if result.is_ok() || self.dispatch.is_some() || self.report_routes.is_active(epoch) {
+            if result.is_ok() || self.dispatch.is_some() || self.report_routes.is_active(epoch)
+                || self.report_routes.ensure_healthy(epoch).is_err() {
                 requests.close();
                 let pending = self.deny_unsent_requests(&mut requests);
                 let release = session.close().await;

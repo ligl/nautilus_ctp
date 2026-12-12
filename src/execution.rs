@@ -336,6 +336,8 @@ impl CtpExecutionClient {
     /// Public read-only startup uses the three standard report sources.
     /// A single native owner and bounded handoff require serial collection.
     async fn generate_read_only_mass(&self, generation: u64) -> Result<ExecutionMassStatus> {
+        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+            .clone().context("CTP Trader health unavailable")?;
         let observed_from = get_atomic_clock_realtime().get_time_ns();
         let orders = self.collect_mass_report_batch(ReportQuery::Orders(None)).await?;
         let trades = self.collect_mass_report_batch(ReportQuery::Trades).await?;
@@ -352,7 +354,9 @@ impl CtpExecutionClient {
         )?;
         ensure!(self.generation.load(Ordering::Acquire) == generation
             && self.has_initial_execution_evidence(), "CTP Trader session or evidence changed before reconciliation");
-        self.report_routes.activate(generation, &cache, &report, &native_orders, &native_trades, true)?;
+        self.report_routes.activate(generation, &self.generation, &health, &cache, &report, &native_orders, &native_trades, true)?;
+        ensure!(self.generation.load(Ordering::Acquire) == generation && health.is_transport_valid(),
+            "CTP Trader disconnected during report route activation");
         Ok(report)
     }
 
@@ -696,6 +700,8 @@ impl ExecutionClient for CtpExecutionClient {
         let coverage = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
+        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+            .clone().context("CTP Trader health unavailable")?;
         let (report, native, physical) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let report = reconciliation::project_mass_status(
@@ -712,7 +718,7 @@ impl ExecutionClient for CtpExecutionClient {
                     None
                 }
             };
-            self.report_routes.activate(generation, &cache, &report, &coverage.orders, &[], false)?;
+            self.report_routes.activate(generation, &self.generation, &health, &cache, &report, &coverage.orders, &[], false)?;
             (report, native, physical)
         };
         let (response, result) = oneshot::channel();

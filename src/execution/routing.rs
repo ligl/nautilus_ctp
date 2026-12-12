@@ -3,7 +3,7 @@
 //! The shared handoff contains definitions and proven Core attribution, never
 //! a copy of Order/Position state, a recovery baseline, or a Core apply ACK.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{cache::Cache, messages::{ExecutionReport, execution::CancelOrder}};
@@ -21,7 +21,7 @@ use nautilus_model::{
 use tokio::sync::Notify;
 
 use crate::{common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
-    ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession}};
+    ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession}};
 use super::reconciliation;
 
 const MAX_REPORT_TRADE_WITNESSES: usize = 16_384;
@@ -73,7 +73,8 @@ impl ReportRoutes {
     /// Called when a valid startup report has been composed, not after Core
     /// reconciliation. The worker may enqueue reports; Core applies them
     /// using its normal startup/runner ordering. No command gate opens here.
-    pub(super) fn activate(&self, generation: u64, cache: &Cache, mass: &ExecutionMassStatus,
+    pub(super) fn activate(&self, generation: u64, current: &AtomicU64, health: &TraderHealth,
+        cache: &Cache, mass: &ExecutionMassStatus,
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
         restore_known: bool) -> Result<()> {
         let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(),
@@ -125,6 +126,12 @@ impl ReportRoutes {
                 "CTP covered private trade witness capacity or identity conflict");
         }
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        // Serialize route installation with the worker's loss decision:
+        // the worker clears the generation before checking is_active.
+        // Either it observes our installed route and ends the worker, or
+        // we observe the expired generation here and never install it.
+        ensure!(generation != 0 && current.load(Ordering::Acquire) == generation && health.is_current(),
+            "CTP report route activation belongs to expired or changed native evidence");
         ensure!(active.is_none(), "CTP private report route already activated");
         *active = Some(routes);
         drop(active);
@@ -507,7 +514,7 @@ impl ActiveRoutes {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
+    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
     use nautilus_common::{cache::{Cache, CacheView},
         clock::VirtualClock, messages::ExecutionEvent, msgbus::get_message_bus};
     use nautilus_execution::engine::ExecutionEngine;
@@ -548,7 +555,10 @@ mod tests {
         let routes = Arc::clone(&adapter.report_routes);
         let at = reconciliation::event_time("20261201", "09:02:00")?;
         let mass = ExecutionMassStatus::new(client, account, ctp_venue(), at, None);
-        routes.activate(1, &cache.borrow(), &mass, &[], &[], true)?;
+        let health = TraderHealth::for_test();
+        assert!(routes.activate(2, &adapter.generation, &health, &cache.borrow(), &mass, &[], &[], true).is_err());
+        assert!(!routes.is_active(2));
+        routes.activate(1, &adapter.generation, &health, &cache.borrow(), &mass, &[], &[], true)?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         let mut emitter = adapter.emitter.clone();
         emitter.set_sender(tx);
