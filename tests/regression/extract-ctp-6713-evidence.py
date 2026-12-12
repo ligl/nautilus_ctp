@@ -37,7 +37,7 @@ ORDER = ("OrderStatus", "OrderSubmitStatus", "Direction", "CombOffsetFlag", "Com
          "IsAutoSuspend", "UserForceClose")
 POSITION = ("PosiDirection", "HedgeFlag", "PositionDate", "Position", "YdPosition", "TodayPosition",
             "LongFrozen", "ShortFrozen")
-TRADE = ("Direction", "OffsetFlag", "HedgeFlag", "Volume", "TradeDate", "TradeTime")
+TRADE = ("Direction", "OffsetFlag", "HedgeFlag", "Volume", "TradeDate", "TradeTime", "SequenceNo", "TradeSource")
 DETAIL = ("Direction", "HedgeFlag", "OpenDate", "Volume", "CloseVolume", "TimeFirstVolume",
           "TradeType", "SpecPosiType")
 SCOPE = ("InstrumentID", "ExchangeID", "TradingDay")
@@ -91,6 +91,8 @@ def observation(event, key, index):
                 out["data"][field + "_alias"] = alias(key, field, row[field])
         if kind in ("trade", "trade_update"):
             out["data"]["Price_alias"] = alias(key, "Price", row.get("Price"))
+            if "BrokerOrderSeq" in row:
+                out["data"]["BrokerOrderSeq_alias"] = alias(key, "BrokerOrderSeq", row["BrokerOrderSeq"])
     elif kind == "account":
         out["data"] = {**fields(row, ("TradingDay", "CurrencyID", "SettlementID")), **residual(row)}
     elif kind == "login":
@@ -110,6 +112,50 @@ def observation(event, key, index):
             out["data"]["identity_evidence"] = {k: v if v in ("MATCH", "DIFFERENT", "EMPTY", "UNVERIFIED") else "UNKNOWN" for k in ("broker", "subject_vs_login_user") for v in (evidence.get(k),)}
     return out
 
+def trade_sequence_counts(events):
+    """Count candidate sequence observations, never certify ordering/coverage.
+
+    Group by connection, raw contract, trading/civil date, second, hedge,
+    affected physical side. Separate query from private observations. No
+    identifiers or individual sequence numbers are returned by this summary.
+    Repeated callbacks can contribute to a group; counts are observations.
+    """
+    counts = Counter()
+    groups = {}
+    for event in events:
+        kind, row = event.get("kind"), event.get("data")
+        if event.get("domain") != "Trader" or kind not in ("trade", "trade_update") or not isinstance(row, dict):
+            continue
+        counts[(kind, "rows")] += 1
+        seq = row.get("SequenceNo")
+        if type(seq) is int:
+            counts[(kind, "integer_sequence")] += 1
+        if type(seq) is int and seq > 0:
+            counts[(kind, "positive_sequence")] += 1
+        offset, direction = row.get("OffsetFlag"), row.get("Direction")
+        if offset not in ("0", "1") or direction not in ("0", "1"):
+            continue
+        scope = tuple(row.get(k) for k in ("ExchangeID", "InstrumentID", "TradingDay", "TradeDate", "TradeTime", "HedgeFlag"))
+        if not all(isinstance(v, str) and v for v in scope):
+            continue
+        held_side = direction if offset == "0" else ("1" if direction == "0" else "0")
+        connection = event.get("connection")
+        if not isinstance(connection, str) or not connection:
+            continue
+        group = groups.setdefault((kind, connection, *scope, held_side), {"0": [], "1": []})
+        group[offset].append(seq)
+    for (kind, *_), group in groups.items():
+        if not group["0"] or not group["1"]:
+            continue
+        counts[(kind, "same_second_mixed_groups")] += 1
+        a, b = group["0"], group["1"]
+        if all(type(v) is int and v > 0 for v in a + b) and set(a).isdisjoint(b):
+            counts[(kind, "mixed_groups_with_distinct_positive_cross_offset_sequence")] += 1
+    return {kind: {name: counts[(kind, name)] for name in (
+        "rows", "integer_sequence", "positive_sequence", "same_second_mixed_groups",
+        "mixed_groups_with_distinct_positive_cross_offset_sequence"
+    )} for kind in ("trade", "trade_update")}
+
 def analyze(root, manifest):
     if manifest.get("schema") != 1 or not isinstance(manifest.get("runs"), list):
         raise ValueError("expected inventory schema 1")
@@ -119,6 +165,7 @@ def analyze(root, manifest):
     verified = []
     rejected = []
     detailed = {}
+    sequence_counts = {}
     for run in manifest["runs"]:
         if run.get("status") != "INVENTORIED" or run.get("provenance") not in ("HISTORICAL_LABEL_ONLY", "RUNTIME_VERSION_AND_HASH_REPORTED"):
             continue
@@ -140,6 +187,7 @@ def analyze(root, manifest):
             rejected.append(name)
             continue
         verified.append(name)
+        sequence_counts[name] = trade_sequence_counts(events)
         for event in events:
             data = event.get("data")
             if event.get("kind") not in ("order", "order_update") or event.get("domain") != "Trader" or not isinstance(data, dict):
@@ -158,6 +206,8 @@ def analyze(root, manifest):
             "missing_selected": sorted(SELECTED - detailed.keys()),
             "order_state_counts": [{"exchange": k[0], "kind": k[1], "order_status": k[2], "submit_status": k[3], "rows": v} for k, v in sorted(state_pairs.items())],
             "selected_runs": detailed, "alias_scope": "one output only, not evidence of uniqueness",
+            "trade_sequence_counts_by_run": sequence_counts,
+            "trade_sequence_semantics": "UNPROVEN; counts are observations, not causal order or coverage",
             "private_stream_coverage": "UNPROVEN", "global_identity_uniqueness": "UNPROVEN"}
 
 def self_test():
@@ -169,6 +219,21 @@ def self_test():
     assert "secret-id" not in json.dumps(result) and "private-broker" not in json.dumps(result)
     assert residual({"Balance": "100", "Available": "90", "CurrMargin": "10", "FrozenMargin": "0",
                      "FrozenCash": "0", "FrozenCommission": "0", "PositionProfit": "2"})["balance_minus_available_minus_actual_locks"] == "0"
+    base = {"ExchangeID": "DCE", "InstrumentID": "m2701", "TradingDay": "20261201",
+            "TradeDate": "20261201", "TradeTime": "09:00:01", "HedgeFlag": "1",
+            "TradeID": "secret-trade", "BrokerOrderSeq": 999, "Direction": "0", "OffsetFlag": "0", "SequenceNo": 7}
+    opened = {"kind": "trade", "domain": "Trader", "connection": "primary", "data": base}
+    closed = {**opened, "data": {**base, "Direction": "1", "OffsetFlag": "1", "SequenceNo": 8}}
+    result = trade_sequence_counts([opened, closed])
+    assert result["trade"]["same_second_mixed_groups"] == 1
+    assert result["trade"]["mixed_groups_with_distinct_positive_cross_offset_sequence"] == 1
+    assert result["trade_update"]["rows"] == 0
+    assert trade_sequence_counts([opened, {**closed, "data": {**closed["data"], "SequenceNo": 7}}])["trade"]["mixed_groups_with_distinct_positive_cross_offset_sequence"] == 0
+    assert trade_sequence_counts([opened, {**closed, "connection": "secondary"}])["trade"]["same_second_mixed_groups"] == 0
+    excerpt = observation(opened, key, 2)["data"]
+    assert excerpt["SequenceNo"] == 7 and "BrokerOrderSeq" not in excerpt
+    assert excerpt["BrokerOrderSeq_alias"] == alias(key, "BrokerOrderSeq", 999)
+    assert "secret-trade" not in json.dumps(excerpt)
     print("evidence excerpt self-test: PASS")
 
 if __name__ == "__main__":

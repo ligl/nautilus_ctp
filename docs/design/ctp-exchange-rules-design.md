@@ -168,3 +168,11 @@ OrderFilled 可表达未知费用而 FillReport 必须 Money；当前隔离本�
 本地 held 记录携带原生成交、首次接收时间与不可变 CommissionObservation（可知 Money / unknown、来源、费率观察时间）；从已知合约定义及原生 Offset 计算，不通过 OrderRef 推断唯一订单。直接关联与 held 首次观测复用 DispatchProfile::observe_commission；后续订单关联验证真实原生条款，释放已观测值，不按关联时间重新计价。原有外部 held 已保存 Money，不改变其报告语义。已存在 held 事实的重复回调不再触发交付，保留冲突检查；直接隔离 observe 也不重复入 held。仍由既有订单路径交付并维护物理量，不提前改变 reservation 或让 pending observation 产生虚假 Core 订单；held 时现行命令门禁保持。全部运行时原生 TradeID 构造迁移至共享 helper。新增聚焦测试通过变更隔离 fee oracle 验证 held 去重及首次费用不重算；尚未编译执行。
 
 这一步为未来在首次接收时推进额度提供接入点，但尚未接入动态 quota。当前 fixture 静态费率/独立 oracle 不证明原生 private stream 的经济顺序；完整 query/private 基准、同秒排序及正常 report 未知费用仍有限制。不得因为 held 已保存 fee 就宣称完成统一经济事实 owner。继续用标准 reconciliation，未新增独立经济账本或扩大准入。
+
+## 10. ER3b 第一切片：额度恢复及费率绑定
+
+实现纯计算 recover_quota（当前仅离线候选）：调用方提供同一作用域已证初始额度及完整唯一成交的有序组 (opened,closed)。已证单笔顺序可表示为一项为0的组；同秒内部顺序不明时按 §13.3 的上下界传播，末端收敛才给出 Some，否则 None。未知起点不假装0，GFEX/显式市场不使用此模型，不把历史每笔费用等同最终额度。已知零物理今仓可以在适用规则和可信覆盖成立时作为初始0，但当前运行时不自动推导。两个纯函数测试覆盖相同总量不同顺序、歧义后收敛、未知/溢出以及恢复后混合费用不可计算仍可推进额度。
+
+RateFacts::estimate_commission 委托给内部 estimate_allocation，后者使用唯一绑定合约的六费率、乘数、日期与观测时间计算一个金额；正常 observed-offset 交付仍使用原映射（generic Close 两档不等仍失败）。新增测试检查已提供分配时单笔混合金额、错误合约/日期/乘数及原 generic Close 门禁。不把候选规则用于当前已存在的报告或改写已入账手续费。
+
+证据获取：现有 ctp-capture 在 native diagnostics 时已经采集 Trade.SequenceNo。扩展 extract-ctp-6713-evidence.py，保留选定脱敏截面的 SequenceNo/TradeSource 与 BrokerOrderSeq alias；对所有 inventory hash 验证成功的 run 统计 query/private 各自正序号覆盖和同秒同合约/投保/被影响方向的混合开平候选组。跨连接不合并；不将正序号互异当作因果顺序证明，不做覆盖断言或新 identity，不暴露原交易/账户号。缺字段仍未知；只使用本机已有记录。当前 SDK QUICK、四流非原子覆盖与 query/private 交接没有证实额度基准，禁止向生产路径接入 known quota 或另建补偿账本。ER3b 的动态 owner 接入仍需证据或独立已证 fixture，不宣称完成。Rust 与实际本机采集数据均未验证，不改变生产准入。

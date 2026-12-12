@@ -218,6 +218,27 @@ impl ExchangeRules {
         Ok(PositionConsumption { today: t, yesterday: y })
     }
 
+    /// Recover only the current quota, not fees of individual historical
+    /// fills. The caller must prove a covered initial quota and complete
+    /// chronological groups of unique trades for one account/day/contract/
+    /// hedge/held side. A group is (opened, closed) with unknown internal
+    /// order; a verified individual trade is a group with one zero count.
+    /// No arbitrary TradeID or callback-order tie breaker is used.
+    fn recover_quota(
+        self, initial: Option<u64>, groups: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Result<Option<u64>> {
+        ensure!(self.quota_model(), "CTP quota recovery rule unavailable");
+        let Some(initial) = initial else { return Ok(None); };
+        let (mut low, mut high) = (initial, initial);
+        for (opened, closed) in groups {
+            low = low.checked_add(opened).context("CTP quota replay overflow")?
+                .saturating_sub(closed);
+            high = high.saturating_sub(closed).checked_add(opened)
+                .context("CTP quota replay overflow")?;
+        }
+        Ok((low == high).then_some(low))
+    }
+
     fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
         -> Result<CommissionPlan> {
         ensure!(qty > 0, "Invalid CTP commission quantity");
@@ -375,6 +396,38 @@ mod tests {
         let a = RateTerms { by_money: Some(Decimal::new(1,4)), by_volume: Some(Decimal::ZERO) };
         assert_eq!(CommissionAllocation::UnallocatedClose(2).estimate(price,10,unknown(),a,fixed(30)).unwrap(),Decimal::from(6));
         assert!(CommissionAllocation::UnallocatedClose(2).estimate(price+Decimal::ONE,10,unknown(),a,fixed(30)).is_err());
+    }
+
+    #[test]
+    fn quota_recovery_uses_only_proven_initial_value_and_order() {
+        let rules = ExchangeRules::new(CtpExchange::Dce);
+        // Identical open/close totals, different execution order.
+        assert_eq!(rules.recover_quota(Some(0), [(2, 0), (0, 2)]).unwrap(), Some(0));
+        assert_eq!(rules.recover_quota(Some(0), [(0, 2), (2, 0)]).unwrap(), Some(2));
+        assert_eq!(rules.recover_quota(Some(0), [(2, 2)]).unwrap(), None);
+        // A later close exhausts either possible quota; a later opening
+        // then creates a known quota even though earlier fees stay unknown.
+        assert_eq!(rules.recover_quota(Some(0), [(2, 2), (0, 2), (1, 0)]).unwrap(), Some(1));
+        assert_eq!(rules.recover_quota(Some(3), [(2, 1)]).unwrap(), Some(4));
+        assert_eq!(rules.recover_quota(None, [(2, 0), (0, 2)]).unwrap(), None);
+        assert!(rules.recover_quota(Some(u64::MAX), [(1, 0)]).is_err());
+        assert!(ExchangeRules::new(CtpExchange::Gfex).recover_quota(Some(0), []).is_err());
+        assert!(ExchangeRules::new(CtpExchange::Shfe).recover_quota(Some(0), []).is_err());
+    }
+
+    #[test]
+    fn recovered_quota_drives_next_fill_and_is_independent_of_fee_availability() {
+        let rules = ExchangeRules::new(CtpExchange::Czce);
+        // A proven zero basis, followed by covered trades. No fee inputs.
+        let recovered = rules.recover_quota(Some(0), [(2, 0), (0, 1)]).unwrap();
+        let next = rules.allocate_commission(Offset::Close, 2, recovered).unwrap();
+        assert_eq!(next.quota_after, Some(0));
+        assert_eq!(next.allocation, CommissionAllocation::Close { ordinary: 1, today: 1 });
+        assert!(next.allocation.estimate(Decimal::ONE, 1, unknown(), fixed(20), unknown()).is_err());
+        // The next allocation sees the real quota change, not the fee result.
+        let after = rules.allocate_commission(Offset::Close, 1, next.quota_after).unwrap();
+        assert_eq!(after.allocation, CommissionAllocation::Close { ordinary: 1, today: 0 });
+        assert_eq!(fee(after, [unknown(), fixed(20), unknown()]), Decimal::from(2));
     }
 
     #[test]

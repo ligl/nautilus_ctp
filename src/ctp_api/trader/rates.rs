@@ -72,13 +72,6 @@ pub(crate) struct CommissionRate {
 }
 
 impl CommissionRate {
-    /// Preserve the existing report scope: generic Close has no proven
-    /// allocation here, even if the isolated rule tests know a market model.
-    fn estimate(&self, offset: Offset, price: Decimal, multiplier: i32, quantity: u32) -> Result<Decimal> {
-        CommissionAllocation::from_observed_offset(offset, quantity)
-            .estimate(price, multiplier, self.open, self.close, self.close_today)
-    }
-
     fn validate_futures_scope(&self) -> Result<()> {
         // The exact instrument definition already establishes futures scope.
         // A missing BizType adds no information, but a conflicting code matters.
@@ -255,8 +248,23 @@ impl RateFacts {
         &self, instrument: InstrumentId, day: &str, offset: Offset,
         price: Decimal, multiplier: Decimal, quantity: u32,
     ) -> Result<(Decimal, u64)> {
+        // Existing live callers have no certified quota allocation. Retain
+        // the observed-offset behavior and all scope/time admission checks.
+        self.estimate_allocation(instrument, day, price, multiplier,
+            CommissionAllocation::from_observed_offset(offset, quantity))
+    }
+
+    /// Rate binding and arithmetic for a caller-proven allocation. This
+    /// does not establish that a mixed allocation is applicable to a market
+    /// or authorize any order; the execution owner must prove that separately.
+    fn estimate_allocation(
+        &self, instrument: InstrumentId, day: &str, price: Decimal,
+        multiplier: Decimal, allocation: CommissionAllocation,
+    ) -> Result<(Decimal, u64)> {
         let row = self.bound_contract(instrument, day, multiplier)?;
-        let amount = row.commission.rate.estimate(offset, price, row.multiplier, quantity)?;
+        let rate = &row.commission.rate;
+        let amount = allocation.estimate(price, row.multiplier,
+            rate.open, rate.close, rate.close_today)?;
         Ok((amount, row.commission.received_at_ns))
     }
 
@@ -450,6 +458,23 @@ mod tests {
         assert_eq!(estimate(Offset::CloseYesterday, "20261201").unwrap().0, Decimal::from(10));
         assert!(estimate(Offset::Close, "20261201").is_err());
         assert!(estimate(Offset::Open, "20261202").is_err());
+    }
+
+    #[test]
+    fn allocated_fee_uses_one_bound_contract_and_returns_one_amount() {
+        let rates = RateFacts::for_fee_test(123);
+        let id = "rb2701-XSGE.CTP".parse().unwrap();
+        // Arithmetic test, not a SHFE mixed-offset permission.
+        let allocation = CommissionAllocation::Close { ordinary: 1, today: 2 };
+        let estimate = |id, day, multiplier| rates.estimate_allocation(
+            id, day, Decimal::from(3100), multiplier, allocation);
+        assert_eq!(estimate(id, "20261201", Decimal::TEN).unwrap(), (Decimal::from(13), 123));
+        assert!(estimate(id, "20261202", Decimal::TEN).is_err());
+        assert!(estimate(id, "20261201", Decimal::ONE).is_err());
+        assert!(estimate("rb2702-XSGE.CTP".parse().unwrap(), "20261201", Decimal::TEN).is_err());
+        // Live callers still cannot infer the same split from generic Close.
+        assert!(rates.estimate_commission(id, "20261201", Offset::Close,
+            Decimal::from(3100), Decimal::TEN, 3).is_err());
     }
 
     #[test]

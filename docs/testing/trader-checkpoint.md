@@ -571,3 +571,7 @@ Consolidated native trade validation for typed local fills, external reports and
 ## ExchangeRules ER3a — first-observation local held commission
 
 Local trade-before-order records now retain the initially calculated commission/source (including explicit unknown), reuse the same local observed-offset arithmetic as immediate fills, and suppress exact pending repeats before association. No order is inferred from OrderRef; native association and standard event delivery remain unchanged. Added focused fixture-only regression, not compiled/executed here. Runtime quota and native sequence/coverage verification remain pending; no new production permissions. See design §9.2.
+
+## ExchangeRules ER3b — recovery arithmetic and allocation binding
+
+Encoded candidate quota recovery with complete chronological groups, no arbitrary tie-breaker and convergence of possible current quotas. Bound fee arithmetic accepts a supplied allocation internally while live observed-offset callers retain the existing gate. Added three Rust tests; not compiled/executed here. Extended the existing owner-local evidence extractor to retain diagnostic sequence fields and count same-second cross-offset evidence without treating it as proven order/coverage. No new runtime quota owner or admission. See design §10.
