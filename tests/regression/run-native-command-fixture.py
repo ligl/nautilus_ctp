@@ -10,6 +10,46 @@ import socket
 import subprocess
 import tempfile
 import time
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SDK_HEADERS = {
+    "ctp": "ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64",
+    "openctp": "ctp-dyn/api/ctp/v6.7.11/v6.7.11_20250617_api_traderapi_se_linux64",
+}
+
+
+def resolve_headers(family, override=None):
+    """Use the same locked checkout and header family as project validation."""
+    def valid(path):
+        return all((path / name).is_file() for name in
+                   ("ThostFtdcMdApi.h", "ThostFtdcTraderApi.h"))
+
+    env_key = "HEADERS_CTP" if family == "ctp" else "HEADERS_OPENCTP"
+    override = override or os.environ.get(env_key)
+    if override:
+        path = Path(override).expanduser().resolve()
+        if not valid(path):
+            raise ValueError(f"Missing {family} SDK headers in {path}")
+        return path
+    with (ROOT / "Cargo.toml").open("rb") as stream:
+        pin = tomllib.load(stream)["dependencies"]["ctp2rs"]["rev"]
+    cache = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "git/checkouts"
+    matches = set()
+    for checkout in cache.glob(f"ctp2rs-*/{pin[:7]}*"):
+        result = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--verify", "HEAD"],
+                                capture_output=True, text=True, check=False)
+        if result.returncode != 0 or result.stdout.strip() != pin:
+            continue
+        candidate = checkout / SDK_HEADERS[family]
+        if valid(candidate):
+            matches.add(candidate.resolve())
+    if len(matches) != 1:
+        raise ValueError(f"Cannot uniquely locate {family} SDK headers at ctp2rs {pin} "
+                         f"in {cache} (found {len(matches)}). Fetch locked Cargo dependencies "
+                         "or pass --headers with the correct SDK directory.")
+    return matches.pop()
 
 def run_persistence(args, env, directory, recovery_scenario):
     """Actual first-node execution and second-node load_cache, with isolated Redis."""
@@ -82,7 +122,7 @@ def run_persistence(args, env, directory, recovery_scenario):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--headers", required=True, type=Path)
+    parser.add_argument("--headers", help="SDK header directory; defaults to the pinned Cargo checkout")
     parser.add_argument("--family", required=True, choices=("ctp", "openctp"))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--lifecycle-only", action="store_true",
@@ -92,6 +132,11 @@ def main():
     modes.add_argument("--settlement-cents", action="store_true",
                        help="run only the synthetic settled-cent LiveNode round trip")
     args = parser.parse_args()
+    try:
+        headers = resolve_headers(args.family, args.headers)
+    except (ValueError, OSError, KeyError) as error:
+        parser.error(str(error))
+    print(f"SDK_HEADERS={headers}", flush=True)
     path = Path(__file__).with_name("tts-front-faults.py")
     spec = importlib.util.spec_from_file_location("ctp_fixture_helpers", path)
     helpers = importlib.util.module_from_spec(spec)
@@ -99,7 +144,7 @@ def main():
     # Do not inherit any real broker configuration or fixture fault settings.
     env = {key: value for key, value in os.environ.items() if not key.startswith("CTP_")}
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
-        library = helpers.compile_trader_fixture(args.headers.resolve(), Path(directory))
+        library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         if args.persistence:
             for scenario in ("r3-covered", "r4-rollover"):

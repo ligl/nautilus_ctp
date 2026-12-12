@@ -46,7 +46,9 @@ CANDIDATE_MATCH 表示选定样本中逐笔按额 half-up 至分再加按手费�
 
 ```bash
 cargo test --locked --no-default-features --features ctp --lib settlement_candidate
-python3 tests/regression/run-native-command-fixture.py --family ctp --headers "$HEADERS_CTP" --settlement-cents
+python3 tests/regression/run-native-command-fixture.py --family ctp --settlement-cents
 ```
 
 上述新增 Rust 和 SDK fixture 尚未运行；定点算术离线对照已完成。当前无原始本机采集，不重新发起真实交易。
+
+Native fixture 默认从 Cargo.toml 的 ctp2rs pin 自动定位对应 SDK 头文件；可通过非空 `--headers` 或对应 `HEADERS_CTP` / `HEADERS_OPENCTP` 显式覆盖。路径为空时自动定位，缺失/不唯一时在编译前报告原因。
