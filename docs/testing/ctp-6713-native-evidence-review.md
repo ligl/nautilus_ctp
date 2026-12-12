@@ -99,3 +99,30 @@ V5–V7: cross-session facts supported in V1 and day-bucket observations in V3, 
 
 Phase disposition: all supplied historical evidence and the targeted excerpts have been analyzed; one directly supported physical-constraint correction implemented. Further changes in V1/V2/V4–V7 depend on missing original terms/fees, real cabinet behavior or a genuine Core consumer requirement, not on repeating the same historical inventory. No need for another excerpt request. New code not compiled in this connector session. Owner next runs focused offline inventory unit test with existing project feature conventions or full offline `bash test.sh --full` once; the latter is the preferred integrated acceptance after runtime changes. Do not contact a front or place/cancel an actual order. Current production gate unchanged.
 
+
+## 历史手续费来源与结算正文离线复核（2026-12-12）
+
+本次从锁定 ctp2rs `2bad971` 的 Linux 头文件核查了 CTP 6.7.13 与 OpenCTP 6.7.11 的 Trader 查询接口及结构字段。两者在以下边界一致。
+
+| 来源 | 能证明的事实 | 不能从中推出的事实 |
+|---|---|---|
+| Trade、InvestorPositionDetail | 成交号、成交或开仓明细，Trade 还带 OrderSysID | 无逐笔手续费金额 |
+| TradingAccount、InvestorPosition 的 Commission | 账户或持仓分组的累计值 | 没有 TradeID，无法唯一分摊 |
+| InstrumentCommissionRate | 查询时观测到的费率 | 未证明过去成交时有效、取整方式或实际收取额 |
+| SettlementInfo.Content | 特定柜台返回的结算正文可能列出逐笔费用 | SDK 不保证正文格式、查询可见性、日期或逐笔对应关系 |
+| 已入账的 Core OrderFilled | 原先入账的金额，重放时保留其原有来源 | 已入账的费率估算不因此成为实收，也不能补另一笔成交 |
+
+复查[历史费用记录 038、054、062](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/ctp-fee-sources.md)。TTS 的 19 笔样本按两种顺序取分合计相差 0.01 元。SimNow 第一套曾由结算正文按成交号匹配两笔开仓费用，另一日 hc2701 三笔匹配开仓、平今和平昨；同账号另一套曾返回空正文。这些是历史报告，当前工作区未持有原始账单。既有摘录的 66 个非空分片均没有填写 TradingDay。登录日、请求日和结算正文涵盖日期须分别验证。
+
+### 本机私有文件校验
+
+[离线工具](../../tests/regression/check-ctp-settlement.py) 只读已有 ctp-capture 文件。将 EVENTS 指向对应 events.jsonl，BODY 指向采集时 CTP_SETTLEMENT_BODY_PATH 保存的原始字节文件，EVENTS_SHA256 取自此前独立留存的 inventory 对应记录。无需连接柜台或确认结算，不上传原文件。
+
+```bash
+python3 tests/regression/check-ctp-settlement.py --self-test
+python3 tests/regression/check-ctp-settlement.py --events "$EVENTS" --body "$BODY" --events-sha256 "$EVENTS_SHA256"
+```
+
+工具仅接受现有采集器的单次请求 17。按回调顺序检查请求、连接及分片范围、序号连续性、错误和终止标记、每片长度及 SHA-256、完整事件文件摘要和正文末尾。允许末片直接结束或空行结束。序号检查只用作本工具的保守筛查，不假定首个序号或跨请求连续性。空正文或不支持的形态返回 UNVERIFIED。BYTES_MATCH 仅说明本地文件与记录一致，不证明柜台发送完整、账户身份、账单日期或手续费归属；固定别名 A 也无法关联跨次采集的实际账户。
+
+后续需要在本机核对账单格式、实际账户、日期、币种和费用列语义，再用交易所、合约、成交号及方向、开平、数量、价格检验唯一对应。仅有汇总、歧义、缺行或来源不明时不生成费用。当前历史查询限登录交易日，次日取得的结算正文不能补齐断线当日实时对账。即使证明历史费用，仍需验证跨日成交覆盖、Core 身份和来源可追溯性。不得自动重写已入账事件。

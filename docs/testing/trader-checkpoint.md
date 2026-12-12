@@ -495,3 +495,9 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 - 对照组由测试显式输入带原始手续费和 CTP 元数据的 OrderFilled。两次重复快照和两次单笔报告重放后，订单保持一笔成交，持仓保持一个成交事件，数量、手续费和已实现盈亏不变。私有路由另测相同成交编号但数量冲突的回报，拒绝交付且不重新计费。
 
 最终日志位于 `target/validation/gap-final`。CTP、OpenCTP 依次运行 `cargo test --locked --offline --no-default-features --features <family> --lib execution::`，各 50 通过、0 失败、3 忽略、379 过滤。两套 SDK 分别离线运行 `run-native-command-fixture.py --lifecycle-only`，各 5/5 通过，无报单或撤单。项目布局检查与 git diff --check 通过。未执行全量回归或 release 构建，未连接柜台。
+
+## 历史手续费来源复核（2026-12-12）
+
+基线 `37272d2`。核对双 SDK 头文件与历史实证，见[费用来源及本机校验](ctp-6713-native-evidence-review.md#历史手续费来源与结算正文离线复核2026-12-12)。特定环境结算后存在逐笔金额的历史证据，未证明断线期间日内可得。新增离线原始字节校验，不解析费用、不接入运行时。未入账成交恢复仍为 DEFERRED。
+
+新工具合成自检 2 组匹配、15 组拒绝，另用临时文件验证 CLI 匹配、内容变化、无效 JSON 和输出脱敏。现有 inventory、extract 自检通过。工作区无实际结算正文，未重验原始账单。仅变更 Python 工具与文档，未运行 Cargo、release、全量回归、在线查询或结算确认。
