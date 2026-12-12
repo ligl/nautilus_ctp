@@ -1150,13 +1150,13 @@ impl TraderSession {
             let trades = self.query_trades(&mut on_private).await?;
             // The execution report and close constraints need no opening-lot
             // detail. The legacy diagnostic field is intentionally empty.
-            let position_details = Vec::new();
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok::<_, anyhow::Error>(ExecutionCoverage {
                 account: Some(account),
                 login_trading_day,
                 positions,
-                position_details,
+                #[cfg(test)]
+                position_details: Vec::new(),
                 orders,
                 trades,
                 health: self.health(),

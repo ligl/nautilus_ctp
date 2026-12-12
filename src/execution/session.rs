@@ -276,6 +276,35 @@ impl TraderWorker {
         }
     }
 
+    /// Independent position/order query. No execution history query and
+    /// no Core cache access in the native worker. Both collections must
+    /// remain in one unchanged local observation window.
+    async fn refresh_physical(&mut self, session: &mut TraderSession, epoch: u64) -> Result<()> {
+        let day = session.login_trading_day()?.to_owned();
+        let health = session.health();
+        let revision = health.activity_revision();
+        let dispatch = self.dispatch.as_mut().context("CTP physical refresh requires native command owner")?;
+        ensure!(dispatch.needs_physical_refresh(), "CTP physical refresh has unresolved native activity");
+        let (positions, orders) = {
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
+            let positions = session.collect_report(ReportQuery::Positions, self.config.connect_timeout, Some(&mut consume)).await?;
+            let orders = session.collect_report(ReportQuery::Orders(None), self.config.connect_timeout, Some(&mut consume)).await?;
+            (positions, orders)
+        };
+        ensure!(positions.trading_day == day && orders.trading_day == day
+            && self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid()
+            && health.activity_revision() == revision,
+            "CTP physical refresh crossed native activity or session scope");
+        let ReportRows::Positions(positions) = positions.rows else { return Err(anyhow!("CTP unexpected physical position response")); };
+        let observed = orders.observed;
+        let ReportRows::Orders(orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
+        let physical = super::inventory::project_close_rows(&day, &positions, &orders,
+            |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
+        ensure!(health.is_transport_valid() && health.activity_revision() == revision,
+            "CTP physical evidence changed before rebase");
+        dispatch.refresh_physical(&day, &orders, &physical, observed)
+    }
+
     async fn serve(
         &mut self,
         session: &mut TraderSession,
@@ -286,6 +315,7 @@ impl TraderWorker {
         // coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
         let mut last_attempt = session.health().activity_revision();
+        let mut last_physical_attempt = None;
         loop {
             self.report_routes.ensure_healthy(epoch)?;
             let report_active = self.report_routes.is_active(epoch);
@@ -300,6 +330,9 @@ impl TraderWorker {
             let auto_refresh = self.generation.load(Ordering::Acquire) == epoch
                 && (report_active || self.dispatch.as_ref().is_some_and(Dispatch::ready))
                 && session.health().activity_revision() != last_attempt;
+            let auto_physical = self.generation.load(Ordering::Acquire) == epoch
+                && self.dispatch.as_ref().is_some_and(Dispatch::needs_physical_refresh)
+                && last_physical_attempt != Some(session.health().activity_revision());
             let next_query = session.next_query_at();
             tokio::select! {
                 biased;
@@ -546,14 +579,21 @@ impl TraderWorker {
                 }
                 // Commands and private events outrank a background refresh
                 // while waiting for the native query interval. No extra task.
-                () = time::sleep_until(next_query), if auto_refresh => {
-                    last_attempt = session.health().activity_revision();
-                    if let Err(error) = self.refresh_report(session, epoch).await {
-                        log::warn!("CTP account refresh failed: {error:#}");
+                () = time::sleep_until(next_query), if auto_refresh || auto_physical => {
+                    if auto_refresh {
+                        last_attempt = session.health().activity_revision();
+                        if let Err(error) = self.refresh_report(session, epoch).await {
+                            log::warn!("CTP account refresh failed: {error:#}");
+                        }
+                    } else {
+                        last_physical_attempt = Some(session.health().activity_revision());
+                        if let Err(error) = self.refresh_physical(session, epoch).await {
+                            log::warn!("CTP physical availability refresh failed: {error:#}");
+                        }
                     }
                     ensure!(session.health().is_transport_valid()
                         && self.dispatch.as_ref().is_none_or(Dispatch::ready),
-                        "CTP account refresh lost transport or native coverage");
+                        "CTP account/physical refresh lost transport or native coverage");
                 }
             }
         }

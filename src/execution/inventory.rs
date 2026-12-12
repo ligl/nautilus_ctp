@@ -11,8 +11,8 @@ use rust_decimal::Decimal;
 
 use crate::{
     close::{CloseBucket, CloseInventory},
-    common::enums::{CtpExchange, split_future_id},
-    ctp_api::{CtpOrderSide, CtpPositionSide, ExecutionCoverage, Offset, OrderState, PositionBucket},
+    common::enums::{CtpExchange, UnknownCtpExchange, split_future_id},
+    ctp_api::{CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot, OrderState, PositionBucket, PositionSnapshot},
 };
 use super::reconciliation::{resolve_instrument, trading_date};
 
@@ -178,15 +178,24 @@ fn bucket_index(offset: Offset) -> Result<usize> {
 pub(super) fn project_close_constraints(coverage: &ExecutionCoverage, cache: &Cache)
     -> Result<Vec<CloseInventory>> {
     coverage.ensure_current()?;
-    let day = &coverage.login_trading_day;
+    let rows = project_close_rows(&coverage.login_trading_day, &coverage.positions, &coverage.orders,
+        |symbol, exchange| resolve_instrument(cache, symbol, exchange))?;
+    coverage.ensure_current()?;
+    Ok(rows)
+}
+
+pub(super) fn project_close_rows(
+    day: &str, positions: &[PositionSnapshot], orders: &[InvestorRow<OrderSnapshot>],
+    resolve: impl Fn(&str, &Result<CtpExchange, UnknownCtpExchange>) -> Result<InstrumentId>,
+) -> Result<Vec<CloseInventory>> {
     trading_date(day)?;
     let mut totals: HashMap<(InstrumentId, PositionSide), Totals> = HashMap::new();
-    for row in &coverage.positions {
+    for row in positions {
         // Non-SHFE flat rows do not constrain SHFE close admission.
         if row.exchange.as_ref().ok() != Some(&CtpExchange::Shfe) && !row.has_exposure() { continue; }
-        let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        let id = resolve(&row.instrument, &row.exchange)?;
         ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
-            && row.trading_day == *day && row.quantity >= 0 && row.today >= 0
+            && row.trading_day == day && row.quantity >= 0 && row.today >= 0
             && row.long_frozen >= 0 && row.short_frozen >= 0,
             "CTP unsupported or invalid physical position scope");
         let side = match row.side.context("Missing native position direction")? {
@@ -211,19 +220,21 @@ pub(super) fn project_close_constraints(coverage: &ExecutionCoverage, cache: &Ca
         t.frozen[bucket] = i64::from(frozen);
     }
     let mut seen_orders = HashSet::new();
-    for observation in &coverage.orders {
+    for observation in orders {
         let row = observation.order();
         // A completed order cannot reserve physical lots. Its historical
         // trade/lot representation is an independent report concern.
         if !matches!(row.state, Some(OrderState::Resting | OrderState::Partial)) {
-            ensure!(matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)),
+            ensure!(matches!(row.state, Some(OrderState::Filled | OrderState::Canceled))
+                || (row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8
+                    && row.system_id.is_empty() && row.traded == 0),
                 "CTP unknown native working-order state");
             continue;
         }
         let offset = row.offset.context("Missing CTP order offset")?;
         if offset == Offset::Open { continue; }
-        let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
-        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.trading_day == *day
+        let id = resolve(&row.instrument, &row.exchange)?;
+        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.trading_day == day
             && row.is_speculative_limit_day && row.quantity > 0 && row.traded >= 0
             && row.remaining > 0 && row.quantity.checked_sub(row.traded) == Some(row.remaining),
             "CTP unsupported close order inventory scope");
@@ -246,15 +257,13 @@ pub(super) fn project_close_constraints(coverage: &ExecutionCoverage, cache: &Ca
         result.push(CloseInventory { instrument_id, side, today: bucket(0)?, yesterday: bucket(1)? });
     }
     result.sort_unstable_by_key(|row| (row.instrument_id, row.side as u8));
-    coverage.ensure_current()?;
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctp_api::{PositionSnapshot, OrderSnapshot,
-        LocalOrderIdentity, TraderHealth};
+    use crate::ctp_api::{LocalOrderIdentity, TraderHealth};
 
     #[test]
     fn incremental_bucket_keeps_reservations_and_real_fills_conserved() {

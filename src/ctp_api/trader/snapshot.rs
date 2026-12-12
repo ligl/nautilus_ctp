@@ -22,6 +22,7 @@ pub(crate) struct ExecutionCoverage {
     pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,
     pub positions: Vec<PositionSnapshot>,
+    #[cfg(test)]
     pub position_details: Vec<PositionDetailSnapshot>,
     // Preserve the scoped native row, including original OrderSysID bytes.
     pub orders: Vec<InvestorRow<OrderSnapshot>>,
@@ -83,7 +84,10 @@ impl ExecutionCoverage {
             login_trading_day,
             positions,
             position_details: Vec::new(),
-            orders: orders.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
+            orders: orders.into_iter().map(|row| {
+                let raw = row.system_id.clone();
+                InvestorRow::order_for_test(row, "test", "investor", "funds", &raw)
+            }).collect(),
             trades: trades.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
             health,
             revision: (0, 0),

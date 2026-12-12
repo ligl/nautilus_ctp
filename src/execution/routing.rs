@@ -12,7 +12,7 @@ use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmi
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide},
     events::{OrderCancelRejected, OrderEventAny},
-    identifiers::{AccountId, TradeId, VenueOrderId},
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
@@ -20,7 +20,7 @@ use nautilus_model::{
 };
 use tokio::sync::Notify;
 
-use crate::{common::enums::{CtpExchange, ctp_venue, split_future_id},
+use crate::{common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession}};
 use super::reconciliation;
 
@@ -249,6 +249,17 @@ impl ReportRoutes {
     /// The serialized private consumer checks report-side claims before
     /// entering the local typed/held path. Report identity cannot migrate
     /// into an active local lifecycle on the strength of a later selector.
+    pub(super) fn resolve_native(&self, generation: u64, raw: &str,
+        exchange: &Result<CtpExchange, UnknownCtpExchange>) -> Result<InstrumentId> {
+        let exchange = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation)
+            .context("CTP physical projection outside active definition scope")?;
+        ensure!(routes.fault.is_none(), "CTP report route invalidated");
+        Ok(routes.definitions.get(&(exchange, raw.to_owned()))
+            .context("Missing native definition for physical projection")?.id())
+    }
+
     pub(super) fn ensure_unclaimed_trade(&self, generation: u64, trade: TradeId) -> Result<()> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)

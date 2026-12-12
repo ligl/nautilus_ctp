@@ -253,7 +253,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let bulk = (bulk_task.finish)().unwrap();
     assert_eq!(bulk.len(), 1);
     assert_eq!(bulk[0].venue_order_id, venue);
-    let fill_cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None, None, None, None);
+    let fill_cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None, None, None, None, None);
     let (fills, ()) = tokio::join!(client.generate_fill_reports(fill_cmd), async {
         let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected independent trade query") };

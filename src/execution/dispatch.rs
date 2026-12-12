@@ -499,6 +499,63 @@ impl Dispatch {
         Ok(())
     }
 
+    /// A snapshot cannot be rebased over an unresolved local submit,
+    /// cancel attempt, delayed fill, or held trade. No query is an ACK.
+    pub(super) fn needs_physical_refresh(&self) -> bool {
+        self.ready() && !self.inventory_valid && self.held.is_empty()
+            && self.orders.values().all(|order| order.venue.is_some()
+                && order.canceled.is_none() && order.cancel.is_none()
+                && !order.acceptance_report_pending)
+    }
+
+    /// Rebase only the four physical buckets. All tracked cumulative
+    /// executions must already be delivered, and every active local
+    /// commitment must occur in the same native order observation.
+    /// Retain the old contract scope so previously published rows can be
+    /// explicitly revalidated, including zero positions after a close.
+    pub(super) fn refresh_physical(&mut self, day: &str,
+        rows: &[InvestorRow<OrderSnapshot>], physical: &[crate::close::CloseInventory],
+        observed: UnixNanos) -> Result<()> {
+        ensure!(self.needs_physical_refresh() && self.baseline_day.as_deref() == Some(day),
+            "CTP physical rebase has unresolved native activity or stale day");
+        let mut by_local = HashMap::new();
+        for observation in rows {
+            let row = observation.order();
+            if !self.by_local.contains_key(&row.local) { continue; }
+            ensure!(by_local.insert(&row.local, observation).is_none(),
+                "CTP duplicate local order in physical rebase");
+        }
+        for order in self.orders.values() {
+            let observation = by_local.get(&order.local).context("CTP working local order absent from physical rebase")?;
+            let row = observation.order();
+            let (venue, prior) = order.venue.as_ref().context("CTP unbound local order during physical rebase")?;
+            let report = order_report(row, self.emitter.account_id(), observed, &order.instrument)?;
+            reconciliation::check_report_terms(&order.context, &report)?;
+            ensure!(row.trading_day == day && row.offset == Some(order.offset)
+                && report.venue_order_id == *venue && prior.raw_system_id() == observation.raw_system_id()
+                && i64::from(row.traded) == order.filled
+                && matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled),
+                "CTP physical rebase crosses undelivered or conflicting local execution facts");
+        }
+        for receipt in self.terminal.values() {
+            // A rejected unbound insert has no physical effects. All
+            // venue-bound terminal fills must be covered by the snapshot's
+            // cumulative state before future local deltas can be applied.
+            if receipt.rejected { continue; }
+            let observation = by_local.get(&receipt.local).context("CTP terminal local order absent from physical rebase")?;
+            receipt.verify_order(observation.order(), observed)?;
+            ensure!(receipt.venue.as_ref().is_some_and(|(_, prior)| prior.raw_system_id() == observation.raw_system_id())
+                && i64::from(observation.traded) == receipt.filled
+                && matches!(observation.state, Some(crate::ctp_api::OrderState::Filled | crate::ctp_api::OrderState::Canceled)),
+                "CTP terminal execution coverage changed before physical rebase");
+        }
+        let mut projection = PhysicalInventory::from_baseline(physical)?;
+        for id in self.inventory.instruments() { projection.ensure_contract(id); }
+        self.inventory = projection;
+        self.inventory_valid = true;
+        self.publish_availability()
+    }
+
     /// Physical admission reads the same incremental inventory as publication.
     /// No history scan. Unknown day or unassociated callback blocks sending.
     fn native_close_bucket(&self, instrument: InstrumentId, day: &str,

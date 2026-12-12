@@ -25,9 +25,9 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
+#[cfg(test)]
+use crate::close::CloseInventory;
 use crate::{
-    #[cfg(test)]
-    close::CloseInventory,
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
         CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
