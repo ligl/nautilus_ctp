@@ -201,7 +201,7 @@ impl DataActor for FixtureStrategy {
                 let cache = self.cache();
                 ["42", "43"].into_iter().map(|sys| -> Result<ClientOrderId> {
                     let venue = reconciliation::order_id(id, "20261201", sys)?;
-                    Ok(*cache.client_order_id(&venue).context("Missing external cancellation target")?)
+                    cache.client_order_id(&venue).context("Missing external cancellation target")
                 }).collect::<Result<Vec<_>>>()?
             };
             if self.scenario == "batch-cancel" {
@@ -288,7 +288,7 @@ nautilus_strategy!(FixtureStrategy, {
                 let status = |sys| {
                     let venue = reconciliation::order_id(id, "20261201", sys).unwrap();
                     let owner = cache.client_order_id(&venue).unwrap();
-                    cache.order(owner).unwrap().status()
+                    cache.order(&owner).unwrap().status()
                 };
                 assert_eq!(status("44"), OrderStatus::Accepted, "Non-target sell must remain working");
                 status("42") == OrderStatus::Canceled && status("43") == OrderStatus::Canceled
