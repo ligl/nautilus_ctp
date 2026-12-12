@@ -111,7 +111,7 @@ fn compose_mass_rows(
     // At the composition boundary (not granular reports), validate the
     // actual cross-source identity and quantity evidence, and derive avg_px
     // and last-fill timestamps only from real native trades.
-    let (mut orders, _) = validate_order_trade_rows(native_orders, native_trades, cache, account, observed)?;
+    let mut orders = validate_order_trade_rows(native_orders, native_trades, cache, account, observed)?;
     for report in &mut orders {
         correlate_cached_order(cache, client, report)?;
         if let Some(id) = report.client_order_id {
@@ -708,18 +708,18 @@ pub(super) fn trade_fact(
 /// cumulative order quantities. This is a transient validation index, not
 /// an OMS or an assertion of remote atomicity or complete historical data.
 #[cfg(test)]
-fn validate_order_trade_coverage<'a>(
-    coverage: &'a ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
-) -> Result<(Vec<OrderStatusReport>, Vec<ValidatedTrade<'a>>)> {
+fn validate_order_trade_coverage(
+    coverage: &ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
+) -> Result<Vec<OrderStatusReport>> {
     let result = validate_order_trade_rows(&coverage.orders, &coverage.trades, cache, account, observed)?;
     coverage.ensure_current()?;
     Ok(result)
 }
 
-fn validate_order_trade_rows<'a>(
-    native_orders: &'a [InvestorRow<OrderSnapshot>], native_trades: &'a [InvestorRow<TradeSnapshot>],
+fn validate_order_trade_rows(
+    native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
     cache: &Cache, account: AccountId, observed: UnixNanos,
-) -> Result<(Vec<OrderStatusReport>, Vec<ValidatedTrade<'a>>)> {
+) -> Result<Vec<OrderStatusReport>> {
     let mut orders = HashMap::with_capacity(native_orders.len());
     let mut reports = Vec::with_capacity(native_orders.len());
     let mut local_ids = HashSet::new();
@@ -736,7 +736,6 @@ fn validate_order_trade_rows<'a>(
         reports.push(report);
     }
     let mut trades = HashSet::with_capacity(native_trades.len());
-    let mut validated = Vec::with_capacity(native_trades.len());
     for row in native_trades {
         let instrument = resolve_instrument(cache, &row.instrument, &row.exchange)?;
         let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
@@ -744,7 +743,6 @@ fn validate_order_trade_rows<'a>(
             .context("CTP query trade has no native order")?;
         let (trade_id, price, at) = trade_fact(row, order, definition, observed)?;
         ensure!(trades.insert(trade_id), "CTP duplicate native trade identity");
-        validated.push(ValidatedTrade { row, instrument, venue, id: trade_id, price, at });
         *total = total.checked_add(i64::from(row.quantity)).context("CTP trade coverage overflow")?;
         ensure!(*total <= i64::from(order.traded), "CTP trade quantity exceeds queried cumulative fill");
         let value = price.as_decimal().checked_mul(Decimal::from(row.quantity))
@@ -765,7 +763,7 @@ fn validate_order_trade_rows<'a>(
             if report.order_status != OrderStatus::Canceled { report.ts_last = last_fill; }
         }
     }
-    Ok((reports, validated))
+    Ok(reports)
 }
 
 pub(super) fn order_report(
@@ -1004,7 +1002,7 @@ mod tests {
         let validate = |rows| {
             let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![order.clone()],
                 rows, crate::ctp_api::TraderHealth::for_test());
-            validate_order_trade_coverage(&coverage, &cache, account, observed).map(|(reports, _)| reports)
+            validate_order_trade_coverage(&coverage, &cache, account, observed)
         };
         let reports = validate(vec![trade.clone(), other.clone()]).unwrap();
         assert_eq!(reports[0].avg_px, Some(Decimal::from(3099)));
