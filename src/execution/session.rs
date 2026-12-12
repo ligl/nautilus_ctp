@@ -579,36 +579,21 @@ impl TraderWorker {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;
                     }
-                    let initial = request.initial;
+                    // The remaining coverage request is exclusively the
+                    // isolated startup native seed. Runtime reports and
+                    // physical refresh have independent query paths.
                     let result = async {
-                        if !initial {
-                            let coverage = if let Some(dispatch) = &mut self.dispatch {
-                                ensure!(dispatch.ready(), "CTP runtime coverage requires a valid native baseline");
-                                let day = session.login_trading_day()?.to_owned();
-                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
-                                session.collect_execution_coverage(self.config.connect_timeout, false, Some(&mut consume)).await?
-                            } else {
-                                session.collect_execution_coverage(self.config.connect_timeout, false, None).await?
-                            };
-                            coverage.ensure_current()?;
-                            if let Some(dispatch) = &mut self.dispatch {
-                                dispatch.observe_query_rows(coverage.orders.iter().map(|row| row.order()),
-                                    nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
-                            }
-                            return Ok(coverage);
-                        }
+                        ensure!(request.initial, "CTP bundled runtime coverage is unsupported");
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
                         coverage.ensure_current()?;
                         Ok::<_, anyhow::Error>(coverage)
                     }.await;
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
-                    let terminal = initial || !session.health().is_transport_valid()
-                        || self.dispatch.as_ref().is_some_and(|dispatch| !dispatch.ready());
-                    if failure.is_some() && terminal {
+                    if failure.is_some() {
                         self.generation.store(0, Ordering::Release);
                     }
                     let _ = request.response.send(result);
-                    if terminal && let Some(failure) = failure {
+                    if let Some(failure) = failure {
                         return Err(anyhow!(failure));
                     }
                 }
