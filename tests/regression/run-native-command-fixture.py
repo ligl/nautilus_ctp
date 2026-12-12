@@ -175,6 +175,11 @@ def main():
             actions = 2 if scenario in ("cancel-retry", "external-cancel-retry") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
+            if scenario in ("cancel-unknown", "insert-conflicting-reply"):
+                # Count entry before the native fixture's validation guards:
+                # a duplicate attempted send must fail even if rejected by the fixture.
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 1, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == actions, scenario
             if scenario == "cancel-unknown":
                 assert "Fixture Trader account observed after ambiguous action" in result.stdout, scenario
             if scenario in ("cancel-retry", "external-cancel-retry"):
