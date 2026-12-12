@@ -1331,6 +1331,7 @@ fn order_experiment(mode: &str) -> bool {
             | "--working-close-recovery"
             | "--order-memo-test"
             | "--order-identity-test"
+            | "--commission-test"
             | "--working-close-query-retry"
             | "--working-close-fill-retry"
             | "--partial-close-test"
@@ -1551,7 +1552,7 @@ fn run_collector(
             );
             login.Password.fill(0);
             collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
-            if cfg!(feature = "simnow") && order_experiment(mode) {
+            if cfg!(feature = "simnow") && order_experiment(mode) && mode != "--commission-test" {
                 // This mode has already verified the fixed SimNow test endpoints.
                 let mut confirm = CThostFtdcSettlementInfoConfirmField::default();
                 put(&mut confirm.BrokerID, &credentials.broker, "BrokerID")?;

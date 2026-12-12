@@ -98,3 +98,9 @@ Owner 使用 bbd7834 构建的 SimNow probe（ab08bb7 仅文档更新），CTP_C
 Owner 从 run-1797080621651294963-210209（events SHA256 6005458e9c4fb8867c3e96971accb7afa0c455002668670660649d0e7e0ebb3e）提取原始字段：request 14 精确 rb2701 SHFE ProductClass=1 VolumeMultiple=10 PriceTick=1，另包含 34 个同前缀期权行（不得将整个查询流视为同合约）；request 16 filter 明确 rb2701/SHFE，唯一终止费率行 InvestorRange=3、InvestUnitID=""、ExchangeID=""、BizType=""，三档 ByMoney=0.0001、ByVolume=0。此观察不等同 BizType=Future 的原生回报，也不证明投资者身份与生效时点。生产 rates.rs 的 query 层允许空 BizType，estimate 层要求明确 Future；保持生产门禁。离线研究 verifier 接受明确标记的 blank candidate，仅在同一请求 ID、先请求后响应、唯一 SHFE 期货定义及精确 symbol 成立时比较；错误 scope 不放行，结果继续 production_acceptance=false。
 
 以当日观测费率为示例，raw=P*Q/1000。优先自然出现 P%20=5 的单手成交（half-up vs half-even/truncate），P%10=5 的两手单笔（逐手 vs 逐成交），同一 OrderSysID 下两笔各一手且均有 0.005 元取分余数（逐委托 vs 逐成交）。具体价格为算术条件而非交易指令；不强求成交或人为对敲，不把无判别样本记为通过。三档费率完全相同，不能判别档位选择；另选实际费率不同的 SHFE 普通期货才可研究该问题，不为此无条件增加订单。后续以真实 Trader TradingDay 为准，交易前后只读查询费率，日终采集指定日结算正文；不把 20261211 费率当作以后交易日的有效费率。用户可通过其已配置的 SimNow 模拟客户端产生经授权的最小成交样本，无需复用带其他业务副作用的旧 order experiment。研究工具新增候选 scope 及逐笔算法判别统计，待本机自测。生产实现不变。
+
+### SimNow 两环境分工与日内费用实验（2026-12-12）
+
+Owner 已报告 c390332 verifier self-test PASS。纠正此前把期货交易时段限制套用整个 SimNow 的错误：公开接入资料（[ek-ctp 0.12.6](https://docs.rs/crate/ek-ctp/0.12.6)、[SimNow 说明转载](https://ctp.madongdong.com/6.7.11_API/CTP_SIMNOW.html)）区分第一套 30001/30011 完整仿真与第二套 40001/40011 7×24 API 测试；后者不保证结算，维护及当前可成交性以实测为准。官网本轮不可访问。历史本机记录中存在结算分片，不据此宣称第二套完整结算；不得跨环境混配成交与费率/账单。12月12日在线只读成功，故可继续日内测试，不必等待正常交易日。
+
+新增窄范围 `--commission-test` 复用现有 one_lot 原生回调与查询工具，仅允许固定第二套 SimNow 前置、rb2701、显式 CTP_CAPTURE_COMMISSION_TEST=1、独立 orders_enabled=true SDK profile；不自动确认结算。前置必须已平仓且无活动委托，按实际行情限价执行1手与2手各一次开平，最大常规敞口2手，无对敲、无目标价格强制成交。每个 leg 查询实际订单/成交/持仓/账户，若仍有活动委托仅取消当前 session 的本次委托并再次查询；若证据不足停止，不盲目重发。任何失败可能留下模拟仓位/委托，必须先只读核对并由操作者清理，不能直接重跑。费率查询46/48、起始账户44、各 leg 的 commission_leg_observation 标记最终账户/成交 request id。日内 Commission 差分是账户级观察，不是逐笔结算事实；只有独占账户、无其他成交、同交易日且完整查询时才进行候选比较。第二套测试成功不解除生产费用 gate；生产实现和原厂结算验证仍独立。未编译或在线执行本轮代码。

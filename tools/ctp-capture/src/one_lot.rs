@@ -289,6 +289,111 @@ impl Test<'_> {
         Ok(close)
     }
 
+    // This diagnostic uses the existing bounded simulator command path.
+    // Never infer per-fill settled fees from account-level Commission deltas.
+    #[cfg(feature = "simnow")]
+    fn commission_rate(&mut self, id: i32) -> Result<()> {
+        let mut request = CThostFtdcQryInstrumentCommissionRateField::default();
+        put(&mut request.BrokerID, &self.login.broker, "BrokerID")?;
+        put(&mut request.InvestorID, &self.login.user, "InvestorID")?;
+        put(&mut request.InstrumentID, self.symbol, "InstrumentID")?;
+        put(&mut request.ExchangeID, EXCHANGE, "ExchangeID")?;
+        std::thread::sleep(Duration::from_millis(1100));
+        self.collector.record(&json!({"kind":"commission_rate_filter","request_id":id,
+            "received_ns":now_ns().to_string(),
+            "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE}}))?;
+        let code = self.trader.api.req_qry_instrument_commission_rate(&mut request, id);
+        let rows = self.query_rows("commission_rate", id, code)?;
+        ensure!(matches!(rows.as_slice(), [r] if r["InstrumentID"] == self.symbol
+            && matches!(r["ExchangeID"].as_str(), Some("" | "SHFE"))
+            && matches!(r["BizType"].as_str(), Some("" | "1"))
+            && r["InvestorRange"] == "3" && r["InvestUnitID"] == ""),
+            "Commission test requires one exact candidate rate row");
+        Ok(())
+    }
+
+    #[cfg(feature = "simnow")]
+    fn commission_leg(&mut self, id: i32, quantity: i32, opening: bool)
+        -> Result<(String, Snapshot)> {
+        let quote = self.quote()?;
+        let (direction, offset, limit) = if opening {
+            let ask = price(&quote, "AskPrice1")?;
+            let ceiling = price(&quote, "UpperLimitPrice")?;
+            ensure!(ceiling >= ask, "Invalid upper limit");
+            (b'0', b'0', (ask + 2.0).min(ceiling))
+        } else {
+            let bid = price(&quote, "BidPrice1")?;
+            let floor = price(&quote, "LowerLimitPrice")?;
+            ensure!(floor <= bid, "Invalid lower limit");
+            (b'1', b'3', (bid - 2.0).max(floor))
+        };
+        let reference = self.submit_quantity(id, direction as i8, offset as i8, limit, quantity)?;
+        let callback = self.wait_order(&reference, true);
+        // Query authoritative current state even after an ambiguous callback.
+        // If this fails, stop: no blind retry, no inferred available inventory.
+        let mut snapshot_base = id + 2;
+        let mut snapshot = self.complete_snapshot(snapshot_base, |_| Ok(()))?;
+        let active: Vec<_> = snapshot.orders.iter().filter(|r| !terminal(r)).collect();
+        if !active.is_empty() {
+            ensure!(matches!(active.as_slice(), [r] if same_ref(r, &reference)
+                && r["ExchangeID"] == EXCHANGE && r["FrontID"] == self.session["FrontID"]
+                && r["SessionID"] == self.session["SessionID"]),
+                "Refusing to cancel an unrelated or ambiguous active order");
+            let row = (*active[0]).clone();
+            self.cancel(id + 1, &reference, Some(&row))?;
+            snapshot_base = id + 7;
+            snapshot = self.complete_snapshot(snapshot_base, |_| Ok(()))?;
+        }
+        ensure!(snapshot.orders.iter().all(terminal), "Active order remains after bounded leg");
+        ensure!(snapshot.orders.iter().filter(|r| same_ref(r, &reference)
+            && r["ExchangeID"] == EXCHANGE && r["FrontID"] == self.session["FrontID"]
+            && r["SessionID"] == self.session["SessionID"]).count() == 1,
+            "Order identity not established by final query");
+        self.collector.record(&json!({"kind":"commission_leg_observation","request_id":id,
+            "received_ns":now_ns().to_string(),"data":{"opening":opening,
+                "requested_quantity":quantity,"OrderRef":reference,
+                "callback_terminal_observed":callback.is_ok(),
+                "final_account_request_id":snapshot_base+4,
+                "final_trade_request_id":snapshot_base+3}}))?;
+        Ok((reference, snapshot))
+    }
+
+    #[cfg(feature = "simnow")]
+    fn commission_trial(&mut self) -> Result<()> {
+        self.commission_rate(46)?;
+        for (index, quantity) in [1_i32, 2].into_iter().enumerate() {
+            let id = 200 + i32::try_from(index)? * 40;
+            let (open, opened) = self.commission_leg(id, quantity, true)?;
+            let actual = today_long(&opened.positions)?;
+            let matching = opened.trades.iter().filter(|r| same_ref(r, &open))
+                .collect::<Vec<_>>();
+            ensure!(actual <= u64::try_from(quantity)? && matching.iter().all(|r|
+                r["ExchangeID"] == EXCHANGE && r["Direction"] == "0" && r["OffsetFlag"] == "0"
+                && r["TradingDay"] == self.session["TradingDay"]),
+                "Unexpected opening exposure or fill scope; stop and inspect account");
+            let filled = matching.iter().try_fold(0_u64, |sum, r| -> Result<u64> {
+                sum.checked_add(r["Volume"].as_u64().context("Missing trade volume")?)
+                    .context("Trade quantity overflow")
+            })?;
+            ensure!(actual > 0 && filled == actual, "No proved opening fill; stop without further order");
+            let (close, finished) = self.commission_leg(id + 20, i32::try_from(actual)?, false)?;
+            ensure!(today_long(&finished.positions)? == 0, "Commission test not flat; manual simulated cleanup required");
+            let closes = finished.trades.iter().filter(|r| same_ref(r, &close)).collect::<Vec<_>>();
+            ensure!(closes.iter().all(|r| r["ExchangeID"] == EXCHANGE && r["Direction"] == "1"
+                && r["OffsetFlag"] == "3" && r["TradingDay"] == self.session["TradingDay"]),
+                "Unexpected closing fill scope");
+            let closed = closes.iter().try_fold(0_u64, |sum, r| -> Result<u64> {
+                sum.checked_add(r["Volume"].as_u64().context("Missing trade volume")?)
+                    .context("Trade quantity overflow")
+            })?;
+            ensure!(closed == actual, "Closing fills do not reconcile");
+            println!("Commission trial: requested {quantity}, opened {actual}, closed {closed}, flat");
+            ensure!(actual == u64::try_from(quantity)?, "Partial open sample; flat but trial incomplete");
+        }
+        self.commission_rate(48)?;
+        Ok(())
+    }
+
     fn quote(&mut self) -> Result<Value> {
         self.quote_matching(Duration::from_secs(25), |_| true)
     }
@@ -1277,6 +1382,10 @@ pub(super) fn run(
         test.md.subscribe_market_data(&[test.symbol]) == 0,
         "Quote subscription request failed"
     );
+    #[cfg(feature = "simnow")]
+    if mode == "--commission-test" {
+        return test.commission_trial();
+    }
     if mode == "--rollover-open" {
         return rollover::open(&mut test, &rollover::directory()?);
     }

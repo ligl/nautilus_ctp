@@ -136,3 +136,7 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
 ```
 
 原始证据留本机，不上传 local.toml、events.jsonl 或结算正文；使用 verify-ctp-6713-commission.py 默认 inventory 输出脱敏候选清单。
+
+### SimNow 7×24 日内手续费研究（仅模拟，显式启用）
+
+`--commission-test` 使用已存在的 one_lot 命令和查询代码，只允许 182.254.243.31:40001 / :40011、rb2701、独立 SDK profile 的 orders_enabled=true 及 CTP_CAPTURE_COMMISSION_TEST=1。要求全账户无非零持仓和活动订单。按当前行情执行1手/2手开平，不自动结算确认；失败时不得直接重跑，应先只读查询持仓与委托、必要时手动清理模拟账户。采集包含私有账户/成交事实，只留本机。日内账户 Commission 不是逐笔结算手续费。若报单需要结算确认则按原厂拒绝结果记录，不自动更改账户确认状态。运行示例见 [费用研究](../../docs/testing/ctp-6713-commission-verification.md)。

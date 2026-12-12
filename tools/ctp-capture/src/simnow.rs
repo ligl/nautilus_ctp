@@ -119,6 +119,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     | "--read-only"
                     | "--market-data-only"
                     | "--order-memo-test"
+                    | "--commission-test"
                     | "--order-identity-test"
                     | "--strategy-bridge-test"
                     | "--partial-close-test"
@@ -132,7 +133,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             (sdk, Some(local), mode)
         }
         _ => bail!(
-            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
+            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
     let sdk_profile: SdkProfile = read_profile(sdk_path, "SimNow SDK 配置")?;
@@ -162,6 +163,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
         let local: LocalProfile = read_profile(path, "本机 SimNow 配置")?;
         let connection = local.connection.into_connection()?;
         if order_experiment(mode) {
+            if mode == "--commission-test" {
+                ensure!(env::var("CTP_CAPTURE_COMMISSION_TEST").as_deref() == Ok("1"),
+                    "Commission test requires explicit CTP_CAPTURE_COMMISSION_TEST=1");
+            }
             let thin_night = mode == "--partial-close-test"
                 && env::var("CTP_SIMNOW_INSTRUMENT").as_deref() == Ok("rb2709");
             let ownership = mode == "--ownership-ordering-test";
