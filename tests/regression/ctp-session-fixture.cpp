@@ -333,6 +333,15 @@ public:
         account.Balance = lifecycle_reopened() ? 1000001.0 : 1000000.0;
         account.Available = account.Balance;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        // Distinct reported account observation is a deterministic witness
+        // that the ambiguous action actually reached this native handle.
+        // It is not an order outcome or a cancellation acknowledgement.
+        if (scenario && std::strcmp(scenario, "cancel-unknown") == 0 && canceled_) {
+            account.Balance = 1000001.0;
+            account.Available = account.Balance;
+            std::puts("Fixture Trader account observed after ambiguous action");
+            std::fflush(stdout);
+        }
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || std::strcmp(scenario, "r3-seed") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
             const bool rates = mode && std::strcmp(mode, "rates") == 0;
