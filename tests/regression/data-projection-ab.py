@@ -173,7 +173,7 @@ def main():
         parser.error("Tracked source must be clean")
     commits = {label: capture(["git", "rev-parse", "--verify", ref + "^{commit}"])
                for label, ref in (("baseline", args.baseline), ("candidate", args.candidate))}
-    parent = args.output_parent.resolve() if args.output_parent else ROOT / "target/validation"
+    parent = args.output_parent.resolve() if args.output_parent else ROOT / "evidence/validation"
     parent.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="data-projection-ab.", dir=parent))
     print(f"Evidence directory: {out}", flush=True)

@@ -2,6 +2,7 @@
 # Offline dual-ABI MD regression and native fixture evidence. No Trader login.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
 if (( $# != 2 )); then echo "Usage: bash tests/regression/run-md-recovery-validation.sh CTP_HEADERS OPENCTP_HEADERS" >&2; exit 2; fi
@@ -11,7 +12,7 @@ for headers in "$ctp" "$openctp"; do
     [[ -f "$headers/ThostFtdcMdApi.h" && -f "$headers/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $headers" >&2; exit 2; }
 done
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
-parent="${CTP_VALIDATION_PARENT:-$root/target/validation}"
+parent="${CTP_VALIDATION_PARENT:-$root/evidence/validation}"
 mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/md-recovery.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1

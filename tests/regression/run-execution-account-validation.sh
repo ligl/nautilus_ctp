@@ -3,6 +3,7 @@
 # No actual broker connection or settlement confirmation; sends only to the compiled local SDK fixture.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
 if (( $# != 2 )) || [[ -z "$1" || -z "$2" ]]; then
@@ -15,7 +16,7 @@ for headers in "$ctp" "$openctp"; do
     [[ -f "$headers/ThostFtdcMdApi.h" && -f "$headers/ThostFtdcTraderApi.h" ]] || { echo "Missing SDK headers: $headers" >&2; exit 2; }
 done
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
-parent="${CTP_VALIDATION_PARENT:-$root/target/validation}"
+parent="${CTP_VALIDATION_PARENT:-$root/evidence/validation}"
 mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/execution-account.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1

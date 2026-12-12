@@ -3,6 +3,7 @@
 # No Trader login or online market endpoints.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
 if (( $# < 1 || $# > 3 )); then
@@ -18,7 +19,7 @@ if [[ -n "$capture" ]]; then
     [[ -f "$capture" ]] || exit 2
 fi
 git diff --quiet && git diff --cached --quiet || { echo "Tracked source must be clean" >&2; exit 2; }
-parent="${CTP_VALIDATION_PARENT:-$root/target/validation}"
+parent="${CTP_VALIDATION_PARENT:-$root/evidence/validation}"
 mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/data-closeout.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1

@@ -3,6 +3,7 @@
 # Optional argument: an EXISTING instrument-query recording for native replay.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
 if (( $# > 1 )); then echo "Usage: bash tests/regression/run-data-validation.sh [instrument-capture]" >&2; exit 2; fi
@@ -18,7 +19,7 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "Commit or stash tracked changes before collecting evidence." >&2
     exit 2
 fi
-parent="${CTP_DATA_VALIDATION_PARENT:-$root/target/validation}"
+parent="${CTP_DATA_VALIDATION_PARENT:-$root/evidence/validation}"
 mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/data-validation.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1

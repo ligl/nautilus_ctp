@@ -173,8 +173,8 @@ def self_test():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("inventory", nargs="?", type=Path, default=Path("target/validation/ctp-6713-inventory.json"))
-    parser.add_argument("--root", type=Path, default=Path("target/test-environment-state"))
+    parser.add_argument("inventory", nargs="?", type=Path, default=Path("evidence/validation/ctp-6713-inventory.json"))
+    parser.add_argument("--root", type=Path, default=Path("evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
