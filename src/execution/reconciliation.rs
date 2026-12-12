@@ -1425,6 +1425,7 @@ mod tests {
                 native_account_id: "funds".into(),
                 connect_timeout: std::time::Duration::from_secs(1),
                 rate_instruments: Vec::new(),
+                account_refresh_interval: None,
             },
         ).unwrap();
         let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));

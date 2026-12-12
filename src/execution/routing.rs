@@ -567,6 +567,7 @@ mod tests {
                 exchanges: vec![CtpExchange::Shfe], account_id: account,
                 investor_id: "investor".into(), native_account_id: "funds".into(),
                 connect_timeout: Duration::from_secs(1), rate_instruments: vec![],
+                account_refresh_interval: None,
             })?;
         adapter.generation.store(1, Ordering::Release);
         let routes = Arc::clone(&adapter.report_routes);
