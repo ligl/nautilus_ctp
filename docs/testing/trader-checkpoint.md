@@ -507,6 +507,12 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 
 依据锁定 Core 标准命令语义补齐两入口，具体契约 §13.29。新增 batch-cancel 和 cancel-all 两个独立 LiveNode 夹具场景：原生查询三条已受理 SHFE 外部开仓委托（两买一卖），由标准启动对账及外部订单注册建立归属；分别通过 Strategy.cancel_orders 和 Strategy.cancel_all_orders(Buy, strategy_only=false) 撤两笔买单。要求 native ReqOrderInsert 入口0次、ReqOrderAction入口恰好2次、两个独立原生 selector 各一次，非目标卖单保持 Accepted；Core 两条撤销事件、无成交/持仓、正常 Release。新增 --multi-cancel 专项，同时纳入默认命令 runner。没有真实柜台调用，无编译/运行证据，不能称为 PASS；仍需本机双 ABI 验证。现有费用算法、报告与生产放行门禁未改。
 
+## 批量撤单与 cancel-all 本机专项验收（2026-12-12）
+
+运行基线 `94d51e0`（Nautilus `663695d`）。修复仅涉及标准执行测试中 CacheView 与底层 Cache 的返回值/借用差异。Owner 本机执行 CTP `--lib execution::`：51 通过、0 失败、3 忽略、381 过滤。两套 SDK 的 `run-native-command-fixture.py --multi-cancel` 各 2/2 PASS：CTP 6.7.13 和 OpenCTP 6.7.11 的 batch-cancel、cancel-all(BUY) 共四个独立 LiveNode 场景通过。启动对账注册三笔外部订单，42/43 两笔买单均 Cancelled（Core Canceled），44 卖单保持 Accepted；每个场景原生撤单入口两次，正常 Release。退出时 44 号卖单 residual 警告为隔离测试的预期非目标保留。Fixture 内的撤销事件去重、无成交/持仓及 runner 原生调用计数断言均通过。
+
+接受 §13.29 的上述本地隔离场景；不扩展为混合失败、撤单与成交竞态、真实柜台或生产发送验收。本轮未执行全量回归、release 或性能测试；未连接真实/模拟柜台。此前未入账成交恢复及其他外部证据门禁保持原状态。本文档更新不改变运行时代码。
+
 ## 空 BizType 手续费估算（2026-12-12）
 
 基线 `94d51e0`。按实施契约 §13.9，精确期货及唯一费率行绑定后，估算不再要求显式 Future。查询层保留空值并拒绝冲突及未知非空编码。详见[手续费验证记录](ctp-6713-commission-verification.md)。未改变交易准入、费率生效时间或历史费用恢复条件。
