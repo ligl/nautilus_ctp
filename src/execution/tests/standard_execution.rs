@@ -175,6 +175,14 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-working" {
             return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
+        if self.scenario == "external-cancel-retry" {
+            let owner = {
+                let cache = self.cache();
+                let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
+                *cache.client_order_id(&venue).context("Missing startup external order")?
+            };
+            return self.cancel_order(owner, None, None);
+        }
         if matches!(self.scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
             anyhow::bail!("Recovery-conflict strategy must not start");
         }
@@ -232,9 +240,10 @@ nautilus_strategy!(FixtureStrategy, {
             self.advance_recovered_close_cancel().unwrap();
             return;
         }
-        if self.scenario == "r1-query-canceled" {
+        if matches!(self.scenario.as_str(), "r1-query-canceled" | "external-cancel-retry") {
             assert!(event.reconciliation, "terminal fact must enter through Core reconciliation");
         }
+        if self.scenario == "external-cancel-retry" { assert!(self.rejected_cancel.is_some()); }
         if self.scenario == "cancel-retry" {
             assert!(self.rejected_cancel.is_some());
             assert!(!event.reconciliation);
@@ -259,9 +268,9 @@ nautilus_strategy!(FixtureStrategy, {
     }
     fn on_order_rejected(&mut self, _: OrderRejected) { self.finish(OrderStatus::Rejected); }
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
-        assert!(matches!(self.scenario.as_str(), "cancel-error" | "cancel-retry"));
+        assert!(matches!(self.scenario.as_str(), "cancel-error" | "cancel-retry" | "external-cancel-retry"));
         let command = event.causation_id.expect("Cancel rejection has its original causation");
-        if self.scenario == "cancel-retry" {
+        if matches!(self.scenario.as_str(), "cancel-retry" | "external-cancel-retry") {
             assert!(self.rejected_cancel.replace(command).is_none(),
                 "A duplicate rejection must not affect the second command");
             self.cancel_order(event.client_order_id, None, None).unwrap();
@@ -338,7 +347,8 @@ async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let expected = match scenario.as_str() {
         "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query"
-            | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict" => OrderStatus::Canceled,
+            | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
+            | "external-cancel-retry" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
@@ -450,6 +460,10 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
+    if scenario == "external-cancel-retry" {
+        node.kernel().cache().borrow_mut().add_instrument(intent::tests::contract())?;
+        node.register_external_order_claims("FIXTURE-001".into(), &["rb2701-XSGE.CTP".parse()?])?;
+    }
     let handle = node.handle();
     node.add_strategy(FixtureStrategy {
         core: StrategyCore::new(StrategyConfig {
@@ -522,7 +536,11 @@ async fn native_live_node_orders() -> Result<()> {
     {
         let cache = cache.borrow();
         assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
-        let open = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing Core opening order")?;
+        let opening_id = if scenario == "external-cancel-retry" {
+            let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
+            *cache.client_order_id(&venue).context("Missing reconciled external order identity")?
+        } else { ClientOrderId::from("O-OPEN") };
+        let open = cache.order(&opening_id).context("Missing Core opening order")?;
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
         if scenario == "r3-working" {
             assert!(open.trade_ids().is_empty());

@@ -798,7 +798,7 @@ public:
             spi_->OnRspOrderAction(request, &info, id, true);
             return 0;
         }
-        if (std::strcmp(scenario, "cancel-retry") == 0) {
+        if (std::strcmp(scenario, "cancel-retry") == 0 || std::strcmp(scenario, "external-cancel-retry") == 0) {
             if (rejected_action_.RequestID == 0) {
                 rejected_action_ = *request;
                 canceled_ = false; // definite rejection leaves the order working
@@ -850,7 +850,7 @@ private:
 
     static bool working_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return scenario && std::strcmp(scenario, "r3-working") == 0;
+        return scenario && (std::strcmp(scenario, "r3-working") == 0 || std::strcmp(scenario, "external-cancel-retry") == 0);
     }
 
     static bool close_working_recovery() {

@@ -245,6 +245,18 @@ impl ReportRoutes {
         Ok(true)
     }
 
+    /// The serialized private consumer checks report-side claims before
+    /// entering the local typed/held path. Report identity cannot migrate
+    /// into an active local lifecycle on the strength of a later selector.
+    pub(super) fn ensure_unclaimed_trade(&self, generation: u64, trade: TradeId) -> Result<()> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation)
+            .context("CTP trade identity check outside active route")?;
+        ensure!(!routes.trades.contains_key(&trade) && !routes.held.contains_key(&trade),
+            "CTP trade identity already owned by standard report route; reconciliation required");
+        Ok(())
+    }
+
     fn project_order(&self, generation: u64, day: &str, account: AccountId,
         at: UnixNanos, observation: &InvestorRow<OrderSnapshot>) -> Result<OrderStatusReport> {
         let row = observation.order();
@@ -553,6 +565,14 @@ mod tests {
         assert_eq!(routes.project_order(1, "20261201", account, at,
             &InvestorRow::order_for_test(native.clone(), "test", "investor", "funds", "     42"))?.client_order_id, Some(owner));
 
+        let cmd = CancelOrder::new(trader, cache.borrow().order(&owner).unwrap().strategy_id(),
+            id, owner, Some(venue), UUID4::new(), at, Some(client), None);
+        {
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            assert_eq!(live.cancel_target("20261201", &cmd)?.raw_system_id(), Some("     42"));
+            assert!(live.cancel_target("20261202", &cmd).is_err());
+        }
         native.state = Some(OrderState::Canceled);
         native.order_status = b'5' as i8;
         native.cancel_time = "09:01:00".into();
@@ -564,6 +584,7 @@ mod tests {
         engine.reconcile_execution_report(&ExecutionReport::Order(canceled));
         assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Canceled);
         assert_eq!(cache.borrow().order(&owner).unwrap().filled_qty(), Quantity::from(0));
+        assert!(routes.active.lock().unwrap().as_ref().unwrap().cancel_target("20261201", &cmd).is_err());
 
         // Report-only attribution retains the actual Core identity for
         // late evidence; it does not retain a live command context.
@@ -610,6 +631,7 @@ mod tests {
         assert_eq!(fill.venue_order_id, venue);
         assert_eq!(fill.commission, fee);
         assert_eq!(fill.last_qty, Quantity::from(1));
+        assert!(routes.ensure_unclaimed_trade(1, fill.trade_id).is_err());
         // Proof dedup is shared by recovered and external report routes.
         routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Trade(at, observed_trade))?;
         assert!(rx.try_recv().is_err());

@@ -802,6 +802,7 @@ impl Dispatch {
                     "CTP private trade outside native day"),
                 TraderPrivateEvent::Command(..) => {},
             }
+            let tracked = self.owns_event(&event)?;
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -822,12 +823,43 @@ impl Dispatch {
                         return invalidated;
                     }
                     if let Some(owner) = self.trade_owner.get(&trade) {
-                        ensure!(self.by_venue.get(&venue) == Some(owner), "CTP trade identity conflicts across routing paths");
+                        ensure!(tracked && self.by_venue.get(&venue) == Some(owner), "CTP trade identity conflicts across routing paths");
+                    }
+                    // Local trade-before-order witnesses are also claims,
+                    // even though no typed event has been emitted yet.
+                    for (held_venue, held) in &self.held {
+                        for (_, prior) in held {
+                            let prior = prior.trade();
+                            if prior.exchange == row.exchange && prior.instrument == row.instrument
+                                && prior.trading_day == row.trading_day && prior.trade_id == row.trade_id
+                            {
+                                ensure!(tracked && *held_venue == venue && prior == row,
+                                    "CTP conflicting held local trade identity");
+                                if !self.by_venue.contains_key(&venue) { return Ok(()); }
+                            }
+                        }
+                    }
+                    if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
+                }
+            }
+            if let TraderPrivateEvent::Order(_, observation) = &event
+                && !observation.system_id.is_empty()
+                && let Ok(exchange) = observation.exchange.as_ref()
+                && let Some(instrument) = self.by_wire.get(&(*exchange, observation.instrument.clone()))
+            {
+                let venue = order_id(*instrument, &observation.trading_day, &observation.system_id)?;
+                if let Some(held) = self.held.get(&venue) {
+                    // An unproven pending trade may not silently change
+                    // routes when another order with the same ref appears.
+                    ensure!(tracked, "CTP pending trade/order attribution requires reconciliation");
+                    for (_, prior) in held {
+                        let trade = TradeId::new_checked(format!("{instrument}:{}:{}", prior.trading_day, prior.trade_id))?;
+                        routes.ensure_unclaimed_trade(epoch, trade)?;
                     }
                 }
             }
             if routes.observe_cancel_reply(epoch, &self.emitter, &event)? { return Ok(()); }
-            if self.owns_event(&event)? {
+            if tracked {
                 return self.observe(event);
             }
             // A zero-fill opening status has no close inventory effect.

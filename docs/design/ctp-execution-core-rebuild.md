@@ -127,3 +127,5 @@ E2 remains incomplete as an acceptance gate: external-order cancellation is not 
 Validation: local locked Cargo tests for each SDK feature and full offline regression, including the newly authored scenarios. No live or simulated front access authorized by this checkpoint.
 
 E2 外部撤单：report-owned order 保留完整 scoped InvestorRow（含原始 padded OrderSysID），Core 已注册身份与最新 native working status 校验后沿同一 TraderSession 原生 cancel；不重建 SubmitIntent、不改为 Tracked。单独 action request echo 关联、未决不重发、明确拒绝后可再次撤单、原生 terminal report 而非 action success 确认结果。生产仍 read-only；仅已有隔离 SDK profile 可发送。未执行测试。
+
+E2 跨路由成交身份：serialized owner 在进入 typed/held 路由前检查报告已交付/held trade identity，已有本地 trade_owner 不允许转外部，local held 重复/冲突在交付前验证，原生 Order 释放 held 之前再次核对报告 claim。未证 route migration 不猜归属，交由标准 reconciliation。新增 external-cancel-retry startup Core claim → 两次 action、第一次明确拒绝和迟到重复 → 第二次 terminal report 测试，预期 0 insert / 2 actions；原始 raw selector、跨日和 terminal cancel admission 负例。尚未运行。
