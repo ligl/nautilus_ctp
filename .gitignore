@@ -29,3 +29,7 @@ rustc-ice-*.txt
 /config/test-environments/simnow.local.toml
 
 __pycache__
+
+# Owner-local persistent evidence and SDK inputs
+/evidence/
+/local/sdk/

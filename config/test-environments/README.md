@@ -5,15 +5,15 @@
 - [TTS 7x24](tts-7x24.example.toml)是主要在线测试环境。6.7.11库加载、ctp2rs编译、双前置登录、只读查询以及一条回放行情采集已通过。[只读采集结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/tts-read-only.md)
 - [SimNow](simnow.example.toml)用于原厂 SDK 和柜台复验。6.7.13 已在第二套 API 测试环境通过双前置登录、查询和首条行情采集。[SimNow 只读结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
 
-路径均相对于仓库根目录。SDK、转码副本和探测二进制放在已忽略的 `target/` 下，不提交到源码仓库；移除 target 后需从已记录的包恢复。原始头文件不修改，UTF-8构建副本单独保存，校验值见[准备记录](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
+路径均相对于仓库根目录。SDK 与转码副本放在已忽略的 `local/sdk/`，采集状态在 `evidence/captures/`，仅可重建探测二进制放在 `target/`。旧本机自定义 profile 需同步更新。详见 [证据存储契约](../../docs/testing/evidence-storage.md)。原始头文件不修改，UTF-8构建副本单独保存，校验值见[准备记录](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
 
 复现已执行的库版本探测（只适用于已核对来源、哈希及导出签名的 Linux x86_64 库）：
 
 ```bash
 mkdir -p target
 rustc --edition=2024 tools/ctp-sdk-version.rs -o target/ctp-sdk-version
-timeout 15s target/ctp-sdk-version "$PWD/target/test-environments/simnow/6.7.13/lib/thostmduserapi_se.so" "$PWD/target/test-environments/simnow/6.7.13/lib/thosttraderapi_se.so" 6.7.13
-timeout 15s target/ctp-sdk-version "$PWD/target/test-environments/tts/6.7.11/lib/thostmduserapi_se.so" "$PWD/target/test-environments/tts/6.7.11/lib/thosttraderapi_se.so" 6.7.11
+timeout 15s target/ctp-sdk-version "$PWD/local/sdk/simnow/6.7.13/lib/thostmduserapi_se.so" "$PWD/local/sdk/simnow/6.7.13/lib/thosttraderapi_se.so" 6.7.13
+timeout 15s target/ctp-sdk-version "$PWD/local/sdk/tts/6.7.11/lib/thostmduserapi_se.so" "$PWD/local/sdk/tts/6.7.11/lib/thosttraderapi_se.so" 6.7.11
 ```
 
 工具会执行库的原生加载和 GetApiVersion，因此并非纯静态扫描；它不会创建 API 实例、调用 Init、登录或下单。通过仅证明这两个特定库在本机能加载并报告预期版本，不证明 ctp2rs 编译、完整 ABI、前置接受该版本或业务兼容。

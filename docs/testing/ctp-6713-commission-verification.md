@@ -7,7 +7,7 @@
 ```bash
 python3 tests/regression/verify-ctp-6713-commission.py --self-test
 python3 tests/regression/verify-ctp-6713-commission.py \
-  --root target/test-environment-state > /tmp/ctp-6713-commission-inventory.json
+  --root evidence/captures > /tmp/ctp-6713-commission-inventory.json
 ```
 
 只输出候选 run、Trader 登录日、合约、数量及 events 哈希；不输出原生交易号、结算正文或账户标识。原始数据保留 owner-local。历史 run 的 SDK 版本是 summary 声明，不等同 runtime ABI 认证；盘点不是验收。缺失或不合格 run 不列入候选；读取到但不合格的记录按原因计数。
@@ -33,3 +33,5 @@ python3 tests/regression/verify-ctp-6713-commission.py \
 CANDIDATE_MATCH 表示选定样本中逐笔按额 half-up 至分再加按手费用命中；不表示生产放行。还比较 half-even、截断、逐手与整笔合计舍入，并提供逐委托与全样本累计取分总额；当同一委托含多个成交时，只有总额候选产生不同结果才能判别粒度（相同则无判别力）。multi_fill_orders 为包含两笔或以上成交的唯一委托数量。费率查询时间、账户绑定和结算作用域仍需结合原始证据审查；查询时间同日不等于全日有效。不同 SDK、其他市场、普通 Close、组合及不明确投资单元不在此验证范围。
 
 本次未获取 owner-local 正文或执行新的柜台实验。工具自测仅是合成数据，需在本机执行；真实复算、locked Core 消费及生产柜台验收仍待完成。禁止把本工具当作生产结算 parser 或用结果解除未知费用 gate。
+
+根目录缺失为 BLOCKED，存在但无候选也返回 2。默认正文可由 `CTP_CAPTURE_SETTLEMENT_BODY=1` 显式保存在对应 run 的 `settlement.body`。

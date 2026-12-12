@@ -80,6 +80,7 @@ def complete_query(events, kind):
 
 
 def inventory(root):
+    require(root.is_dir(), "CAPTURE_ROOT_MISSING")
     report = []
     skipped = Counter()
     for p in sorted(root.glob("simnow*/run-*/events.jsonl")):
@@ -109,6 +110,7 @@ def inventory(root):
                                if isinstance(r.get("TradingDay"), str)
                                and DAY.fullmatch(r["TradingDay"])}),
                            "settlement_fragments": len(statements),
+                           "local_settlement_body_present": (p.parent / "settlement.body").is_file(),
                            "settlement_bytes": sum(int(r.get("content_bytes", 0))
                                                    for r in statements)})
         except EvidenceError as e:
@@ -279,6 +281,15 @@ def verify(args):
 
 
 def self_test():
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as temp:
+        try:
+            inventory(Path(temp) / "missing")
+        except EvidenceError as e:
+            assert str(e) == "CAPTURE_ROOT_MISSING"
+        else:
+            raise AssertionError("missing capture root accepted")
+        assert inventory(Path(temp))["candidate_runs"] == 0
     s = ("Transaction Record\n|Date|Exchange|Instrument|B/S|S/H|Price|Lots|O/C|Fee|TradeID|\n"
          "|20261201|上期所|rb2701|买|投机|3105|1|开|3.11|T1|\n"
          "|20261201|上期所|rb2701|买|投机|3104|1|开|3.10|T2|\n---SHFE\n")
@@ -315,7 +326,7 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("target/test-environment-state"))
+    parser.add_argument("--root", type=Path, default=Path("evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--trade-run", type=Path)
     parser.add_argument("--rate-run", type=Path)
@@ -338,6 +349,8 @@ def main():
         else:
             result = inventory(args.root)
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        if result.get("candidate_runs") == 0:
+            return 2
         return int(result.get("status") == "CANDIDATE_MISMATCH")
     except EvidenceError as e:
         print(json.dumps({"status": "BLOCKED", "reason": str(e)}))

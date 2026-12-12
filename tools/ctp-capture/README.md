@@ -9,7 +9,7 @@
 所有命令在仓库根目录执行。先按[环境记录](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.md)准备 SDK；配置中的库 SHA-256 必须匹配。工具独立锁定依赖与 SDK features，避免与 SimNow 6.7.13 混用。
 
 ```bash
-export CTP_API_INCLUDE_DIR="$PWD/target/test-environments/tts/6.7.11/build-include"
+export CTP_API_INCLUDE_DIR="$PWD/local/sdk/tts/6.7.11/build-include"
 export LIBCLANG_PATH=/usr/lib/llvm-18/lib
 export CARGO_TARGET_DIR="$PWD/target/tts-probe"
 CARGO_BUILD_JOBS=2 cargo build --locked --manifest-path tools/ctp-capture/Cargo.toml
@@ -54,7 +54,7 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 
 两套模拟 SDK 的只读采集均支持 `CTP_CAPTURE_MARGIN_RATE=1` 和 `CTP_CAPTURE_TRADING_PARAMS=1`，分别采集指定合约的投机保证金率及人民币柜台交易参数。保证金率查询需要指定合约。[实际保证金核对](https://github.com/ligl/nautilus_ctp/blob/980b0d1bb0b763574bde515dd5306ec04fd01831/docs/validation/results/tts-native-unknown-submit.md)
 
-每次运行在 `target/test-environment-state/tts-7x24/run-*/` 创建独立 MD/Trader 流目录、`events.jsonl` 和 `summary.json`。回调数据在返回前复制，保留空数据、错误码、request_id、is_last 以及原始开平/持仓方向字段；队列溢出使运行失败。记录中的资金/价格使用字符串，尚未进行 Nautilus 数值及无效值转换。账户以 A 代称，密码和原始错误文本不写入工具事件；原生 SDK 的流文件仍应按本地账户数据保管。硬超时或进程异常退出可能没有 summary，不能当作通过。
+每次运行在 `evidence/captures/tts-7x24/run-*/` 创建独立 MD/Trader 流目录、`events.jsonl` 和 `summary.json`。回调数据在返回前复制，保留空数据、错误码、request_id、is_last 以及原始开平/持仓方向字段；队列溢出使运行失败。记录中的资金/价格使用字符串，尚未进行 Nautilus 数值及无效值转换。账户以 A 代称，密码和原始错误文本不写入工具事件；原生 SDK 的流文件仍应按本地账户数据保管。硬超时或进程异常退出可能没有 summary，不能当作通过。
 
 此工具不接入 Nautilus，采集数据供离线回放、原生语义研究和对账验证使用。
 
@@ -63,7 +63,7 @@ unset CTP_TTS_USER_ID CTP_TTS_PASSWORD
 SimNow 与 TTS 共用回报采集器，分别构建对应 SDK 的二进制文件。在仓库根目录执行。
 
 ```bash
-CTP_API_INCLUDE_DIR="$PWD/target/test-environments/simnow/6.7.13/build-include" \
+CTP_API_INCLUDE_DIR="$PWD/local/sdk/simnow/6.7.13/build-include" \
 LIBCLANG_PATH=/usr/lib/llvm-18/lib CARGO_TARGET_DIR="$PWD/target/simnow-probe" \
 CARGO_BUILD_JOBS=2 cargo build --locked --offline --manifest-path tools/ctp-capture/Cargo.toml \
   --no-default-features --features simnow --bin nautilus-ctp-simnow-probe
@@ -79,7 +79,7 @@ timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
   config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
 ```
 
-用 `--connect-only` 可以单独验证前置连通。可选 `CTP_SIMNOW_INSTRUMENT` 增加合约查询和首条行情采集。运行目录在 `target/test-environment-state/simnow/`。[本地验证结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-sdk-smoke.md)
+用 `--connect-only` 可以单独验证前置连通。可选 `CTP_SIMNOW_INSTRUMENT` 增加合约查询和首条行情采集。运行目录在 `evidence/captures/simnow/`。[本地验证结果](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-sdk-smoke.md)
 
 指定合约后可用 `CTP_CAPTURE_FEE_RATE=1` 采集费率。可同时设置 `CTP_CAPTURE_FEE_EXCHANGE=SHFE` 在请求中带交易所，响应仍保留 SDK 的原始字段。[费率范围与复查](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/simnow-read-only.md)
 
@@ -99,3 +99,7 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 本轮仅以 SimNow 原厂 6.7.13 为研究范围。使用现有 `--read-only` 模式，不启用任何历史 order experiment。原始记录继续留在本机私有目录。组合采集的 summary 记录实际 MD/Trader GetApiVersion 和已验证库 SHA-256，以及当前 binding pin；版本与库哈希并不证明全部 ABI 或柜台行为。MD-only 历史输出无 summary，不自动升级证据等级。
 
 可选 `CTP_CAPTURE_NATIVE_DIAGNOSTICS=1` 记录登录后 GetFrontInfo 的 QryFreq/FTDPkgFreq（不记录地址），私有流处理前的序号，以及 Order/Trade 的原生 ID 字节、序号和订单时钟字段。序号不是已应用水位，两个流控数字的单位及共享范围仍须实证。OrderMemo/原始 OrderRef 的采集仍由原有显式开关控制，只读时仅观察已经存在的原生事实。不会因本开关发送报单、撤单或结算确认。详见 [实证复审](../../docs/testing/ctp-6713-native-evidence-review.md)。
+
+## 持久化原始证据
+
+默认 profile 使用 `evidence/captures/<environment>/run-*`，SDK 位于 `local/sdk/`，Cargo 产物仍在 `target/`。显式设置 `CTP_CAPTURE_SETTLEMENT_BODY=1` 且在 `--read-only` 模式指定 `CTP_CAPTURE_SETTLEMENT_DAY`，将在本次私有 run 下以 0600 创建 `settlement.body`。原有 `CTP_SETTLEMENT_BODY_PATH` 为显式替代路径，不与新开关同时使用，不得指向 Cargo 构建目录。未显式保存正文时仍只采集分片元数据。见 [证据存储契约](../../docs/testing/evidence-storage.md)。

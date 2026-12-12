@@ -1211,7 +1211,16 @@ fn run_collector(
             "OrderMemo test requires explicit CTP_CAPTURE_ORDER_MEMO=1");
     }
     let run_dir = prepare_run(&profile)?;
-    if let Some(path) = env::var_os("CTP_SETTLEMENT_BODY_PATH") {
+    let explicit_body = env::var_os("CTP_SETTLEMENT_BODY_PATH");
+    let run_body = env::var("CTP_CAPTURE_SETTLEMENT_BODY").as_deref() == Ok("1");
+    ensure!(
+        !(explicit_body.is_some() && run_body),
+        "Choose either CTP_SETTLEMENT_BODY_PATH or CTP_CAPTURE_SETTLEMENT_BODY"
+    );
+    let body_path = explicit_body.map(PathBuf::from).or_else(|| {
+        run_body.then(|| run_dir.join("settlement.body"))
+    });
+    if let Some(path) = body_path {
         ensure!(
             mode == "--read-only" && env::var_os("CTP_CAPTURE_SETTLEMENT_DAY").is_some(),
             "Private settlement capture requires a read-only settlement query"
