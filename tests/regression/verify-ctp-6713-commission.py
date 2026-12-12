@@ -7,6 +7,8 @@ import argparse
 from collections import Counter, defaultdict
 from decimal import Decimal, ROUND_HALF_UP, ROUND_HALF_EVEN, ROUND_DOWN, localcontext
 import hashlib
+import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -51,6 +53,14 @@ def load_run(run):
     events = [json.loads(line, parse_float=Decimal) for line in raw.splitlines()]
     require(summary.get("sdk_version") == "6.7.13" and
             summary.get("environment") in ("simnow", "simnow-first"), "OTHER_SDK_OR_ENV")
+    require(summary.get("binding_revision") == "f5d1e3244bb1e8831742e0efbe7a707780e39261"
+            and all(isinstance(summary.get(k), str) and re.match(r"^v6\.7\.13(?:$|[_ ])", summary[k])
+                    for k in ("md_api_version", "trader_api_version"))
+            and all(isinstance(summary.get(k), str) and HEX.fullmatch(summary[k])
+                    for k in ("md_library_sha256", "trader_library_sha256")),
+            "RUNTIME_PROVENANCE_MISSING")
+    require(summary.get("mode") == "--read-only" and summary.get("orders_submitted") == 0
+            and summary.get("settlement_confirmed") is False, "NOT_READ_ONLY_CAPTURE")
     require(summary.get("status") == "PASS" and len(events) == summary.get("event_count")
             and bool(events), "INCOMPLETE_RUN")
     require(all(isinstance(e, dict) for e in events), "INVALID_EVENT")
@@ -121,7 +131,7 @@ def inventory(root):
             "root_present": root.is_dir(), "candidate_runs": len(report), "skipped_counts": dict(skipped), "runs": report}
 
 
-def settlement_text(events, body, day):
+def settlement_text(events, body, day, raw=None, digest=None):
     requests = rows(events, "settlement_query")
     require(len(requests) == 1 and requests[0].get("TradingDay") == day
             and requests[0].get("CurrencyID") in ("", "CNY"), "SETTLEMENT_REQUEST_SCOPE")
@@ -129,6 +139,14 @@ def settlement_text(events, body, day):
     response_ids = {e.get("request_id") for e in events
                     if e.get("kind") == "settlement_statement"}
     require(response_ids == {query_events[0].get("request_id")}, "SETTLEMENT_REQUEST_ID")
+    if raw is not None:
+        spec = importlib.util.spec_from_file_location("settlement_integrity", Path(__file__).with_name("check-ctp-settlement.py"))
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        try:
+            checker.check(BytesIO(raw), BytesIO(body), digest)
+        except (ValueError, KeyError, TypeError):
+            raise EvidenceError("SETTLEMENT_INTEGRITY_FAILED") from None
     fragments = complete_query(events, "settlement_statement")
     require(bool(fragments), "EMPTY_SETTLEMENT")
     pos = 0
@@ -203,6 +221,8 @@ def compare(trades, statement, rates, multiplier):
     fixed_total = Decimal(0)
     matches = Counter()
     group = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    order_actual = defaultdict(Decimal)
+    order_fill_candidate = defaultdict(Decimal)
     fills_per_order = Counter()
     multi = 0
     for identity, date, direction, offset, p, q, fee in statement:
@@ -220,7 +240,10 @@ def compare(trades, statement, rates, multiplier):
         fixed_total += v
         group[t["OrderSysID"].strip()][0] += m
         group[t["OrderSysID"].strip()][1] += v
-        fills_per_order[t["OrderSysID"].strip()] += 1
+        order = t["OrderSysID"].strip()
+        order_actual[order] += fee
+        order_fill_candidate[order] += round_cent(m) + v
+        fills_per_order[order] += 1
         multi += q > 1
         for name, calc in {
             "per_fill_half_up": round_cent(m) + v,
@@ -231,7 +254,12 @@ def compare(trades, statement, rates, multiplier):
         }.items():
             matches[name] += calc == fee
     require(not lookup, "UNMATCHED_TRADES")
-    return {"matched_identities": len(statement), "multi_lot_fills": multi,
+    discriminating = [o for o, (m, v) in group.items()
+                      if order_fill_candidate[o] != round_cent(m) + v]
+    return {"matched_identities": len(statement),
+            "discriminating_orders": len(discriminating),
+            "discriminating_orders_match_per_fill": sum(order_actual[o] == order_fill_candidate[o] for o in discriminating),
+            "discriminating_orders_match_per_order": sum(order_actual[o] == round_cent(group[o][0]) + group[o][1] for o in discriminating), "multi_lot_fills": multi,
             "orders": len(group), "multi_fill_orders": sum(n > 1 for n in fills_per_order.values()),
             "algorithm_matches": dict(matches), "settlement_total": str(actual_total),
             "per_order_round_total": str(sum(round_cent(m) + v for m, v in group.values())),
@@ -266,7 +294,8 @@ def verify(args):
             and r.get("InvestUnitID") == "", "RATE_SCOPE_UNVERIFIED")
     rates = {k: decimal(r[k]) for k in RATE_FIELDS}
     body = args.body.read_bytes()
-    statement = statement_rows(settlement_text(se, body, args.day), args.instrument,
+    statement = statement_rows(settlement_text(se, body, args.day,
+                               (args.settlement_run / "events.jsonl").read_bytes(), sh), args.instrument,
                                args.trade_id_column)
     with localcontext() as ctx:
         ctx.prec = 100
@@ -331,7 +360,7 @@ def main():
     parser.add_argument("--trade-run", type=Path)
     parser.add_argument("--rate-run", type=Path)
     parser.add_argument("--settlement-run", type=Path)
-    parser.add_argument("--body", type=Path)
+    parser.add_argument("--body", type=Path, help="defaults to settlement.body in --settlement-run")
     parser.add_argument("--day")
     parser.add_argument("--instrument")
     parser.add_argument("--trade-id-column", default="TradeID")
@@ -343,6 +372,8 @@ def main():
             result = self_test()
         elif any((args.trade_run, args.rate_run, args.settlement_run, args.body,
                   args.day, args.instrument, args.same_account)):
+            if args.settlement_run and not args.body:
+                args.body = args.settlement_run / "settlement.body"
             require(all((args.trade_run, args.rate_run, args.settlement_run, args.body,
                          args.day, args.instrument)), "INCOMPLETE_EXPLICIT_CASE")
             result = verify(args)
