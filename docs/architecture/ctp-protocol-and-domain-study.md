@@ -15,9 +15,9 @@
 | C3 合约与市场 | H 初审，市场约束待证 |
 | C4 行情 | H 初审，既有样本版本/口径待证 |
 | C5 订单、成交与身份 | H 初审，状态组合、身份、回显与时间待证 |
-| C6 持仓与平仓 | 待研读 |
-| C7 账户、费用、结算 | 待研读 |
-| C8 恢复与正确性 | 初步问题，待专题 |
+| C6 持仓与平仓 | H 初审，市场分组和冻结规则待证 |
+| C7 账户、费用、结算 | H 初审，资金及费用实证待完成 |
+| C8 恢复与正确性 | H 初审，连续性及查询覆盖待证 |
 
 ## C1. API 边界与事实流
 
@@ -120,9 +120,84 @@ H：InputOrder、Order、InputOrderAction、OrderAction 均有 OrderMemo 与 Ses
 
 I：若 OrderMemo 在原生委托回报与后续查询中确实无损保存，有机会使用 Core 已持久化 ClientOrderId 的可逆/可验证关联，改善跨进程未决提交；不意味着可以存任意长度 ID，不使用截断或未经证明唯一的哈希直接归属，不为此建立平行持久化账本。SessionReqSeq 可能帮助同一会话命令关联，不是跨会话全局订单 ID。U：字段允许字符、编码、长度、回显覆盖、柜台/交易所传递范围、查询保留期限、被拒/已撤/已成交/跨进程/跨日及其他会话行为；必须有现代证据。C5 专题继续核实，并与锁定 Nautilus ClientOrderId/metadata/event 持久化能力对照。
 
+
+## C6. 持仓、平仓与交易数量约束（6.7.13）
+
+### C6.1 原生持仓是聚合事实，不是 Core Position
+
+H：Product/Instrument 的 PositionType（D 720–722 Net/Gross）、PositionDateType（D 630–632 UseHistory/NoUseHistory）与 InvestorPosition 的 PosiDirection（D 730–734 Net/Long/Short）、PositionDate（D 620–622 Today/History）是不同维度。InvestorPosition(S 736–839) 同时包含 BrokerID/InvestorID/ExchangeID/InstrumentID/InvestUnitID/HedgeFlag、TradingDay/SettlementID、YdPosition、Position、TodayPosition、开平数量/金额、PositionCost/OpenCost、盈亏、保证金、冻结、组合/TAS/期权字段。H：YdPosition 注释上日持仓，Position 与 TodayPosition 注释均为今日持仓；不足以确定各市场真实数量关系。不将 YdPosition 直接认作剩余昨仓，不从 PositionDateType 枚举推断所有市场的行拆分公式。
+
+InvestorPositionDetail(S 5584–5647) 有 OpenDate、TradeID、Direction、HedgeFlag、Volume、OpenPrice、CloseVolume/Amount、TimeFirstVolume（先开先平剩余数量）、两种盈亏、保证金、特殊/组合标志，无 Nautilus 逻辑 PositionId。明细不是完整历史成交或 Core 策略归属账本，不能用明细逐行建立策略 Position，也不能由 TimeFirstVolume 注释推断全部市场的平仓选择算法。QryInvestorPosition/Detail(S 2466–2479,5568–5581) 的作用域是 broker/investor/exchange/instrument/invest unit；无日期、账户或对账切点参数。真实返回行数、零持仓、省略语义、作用域与细分规则待证。
+
+现状对照：snapshot.rs 351–379 投影 Long/Short、Today/Yesterday、投机、Position/TodayPosition、LongFrozen/ShortFrozen；reconciliation.rs 250–300 仅支持 SHFE 非平持仓报告，检查同日及 bucket 数量一致，按 side 聚合；若同合约双侧非零则明确拒绝无 venue position identity 的标准表示。I：这个限制来自当前锁定的 Core 消费者及支持范围，不是 CTP 数据无效。持仓报告与命令准入的事实要求不同；不能让费用/冻结或明细查询阻断本来可表示的数量报告。后续验证其他市场的净/综合、今昨与投保分组；不虚构 PositionId 或用净值替代 gross。
+
+### C6.2 冻结、可平量与自动平仓
+
+H：LongFrozen/ShortFrozen、CombLongFrozen/CombShortFrozen、StrikeFrozen/AbandonFrozen/YdStrikeFrozen、FrozenMargin/FrozenCash/FrozenCommission 是不同字段（S 736–839）；名字并不能证明 LongFrozen 究竟冻结哪一侧持仓，也不能证明组合/执行冻结是独立或重叠集合。H：OffsetFlag 枚举含 Open/Close/ForceClose/CloseToday/CloseYesterday/ForceOff/LocalForceClose（D 850–862）；Product.CloseDealType 是 Normal/SpecFirst（D 5513–5515）。这些不构成各交易所今昨优先、普通 Close 的实际分配、强平权限或冻结占用公式。禁止用一个固定跨市场算法代替现行规则。
+
+现状对照：inventory.rs 187–258 限制 SHFE 投机、同日、明确今昨 bucket，长仓行使用 ShortFrozen、短仓行使用 LongFrozen，要求另一冻结字段为零；数量 Q 与冻结 F、活动平仓单剩余量匹配后才建立可增量维护的物理约束（available=Q-F），已有冻结不再次预留；失配仅使增量准入未知。该映射是已验隔离场景的约束，不是仅靠 H 证明的全市场公式。U：真实柜台各市场冻结方向、冻结更新时点、外部撤单、今昨分配、组合/特殊仓位。I：对普通期货的自动平仓只需要最小物理数量与占用约束，逻辑订单/Position 由 Core 所有；不用明细维护第二份经济账本。
+
+### C6.3 原生最大报单量是候选验证来源
+
+H：ReqQryMaxOrderVolume / OnRspQryMaxOrderVolume（T 707,88），QryMaxOrderVolume(S 2002–2023) 有 Direction、OffsetFlag、HedgeFlag、MaxVolume 和合约/投资者/投资单元选择器；MaxVolume 注释最大允许报单数量。不存在由 H 保证的“可平数量”公式、价格输入、有效期或原子 reservation。U：该查询是否返回配置静态上限、账户动态约束、当前可平量上限或其他含义，须 6.7.13 官方说明或真实观察；不能从接口名认定它可替代冻结计算。I：优先作为只读证据，与真实 position、冻结和 product/instrument 下单量对照；不引入逐笔同步查询依赖或假定通过查询就获得发送许可。不在本轮新增接口。旧版文档对 MaxVolume 的解释不纳入本研究。
+
+## C7. 账户、保证金、费用及结算（6.7.13）
+
+### C7.1 资金事实不等于统一权益公式
+
+H：TradingAccount(S 632–733) 明确区分 PreBalance（上次结算准备金）、Balance（期货结算准备金）、Available（可用资金）、WithdrawQuota（可取资金）、Reserve、CurrMargin、FrozenMargin/Cash/Commission、Commission、CloseProfit、PositionProfit、Credit/Mortgage、ExchangeMargin/DeliveryMargin、ReserveBalance、各类特殊产品、币种和业务类型。没有名为 Equity 的直接字段或头文件中的通用资金恒等式。Balance 不能仅凭英文名等同 Core cash total 或 Portfolio.equity；Available 不等于 WithdrawQuota。冻结、当前保证金与特殊产品字段之间是否有重叠及是否都应进入 Core locked 尚需实证。
+
+H：BrokerTradingParams(S 6670–6687; T 349,896) 有 MarginPriceType、Algorithm、AvailIncludeCloseProfit、CurrencyID、OptionRoyaltyPriceType、AccountID。D 2093–2099 的 Algorithm 四种注释为浮盈浮亏都计、仅计亏、仅计盈、都不计；D 2107–2109 平仓盈利包含/不包含；D 2439–2445 保证金计价：昨结算、最新、成交均价、开仓价（注意枚举名 SettlementPrice 的注释为最新价）。它们证明柜台具有相关算法参数，不证明各参数在 Available、WithdrawQuota、Balance 上的具体公式或实际配置。BrokerTradingAlgos(S 6702–6717) 另有按 exchange/instrument 的持仓、保证金率查找及资金处理算法编号（D 2475–2503）。不是可直接复制到 Core 的完整算法实现。
+
+现状对照：execution/account.rs 35–99 以 reported account 为准，free=Available，locked=CurrMargin+FrozenMargin+FrozenCash+FrozenCommission，total=free+locked；原生 Balance/PositionProfit 等置于 schema3 info，portfolio_equity_matches_broker=false；MarginBalance 为 account scope，preserve 负 Available，缺失或负占用不填零。I：这是 Core 恒等式下的受限资金投影而非已证明的 CTP 权益公式；实际锁定项是否独立、Currency/BizType/质押/交割/特殊产品等适用范围待查。继续用 reported account，绝不建立平行 calculated account。当前 rates.rs 185–228,273–315 已查询并记录 BrokerTradingParams，仅当 rate_instruments 非空进入该批次，未将参数当成资金计算引擎。不能再把相关接口列为尚未实现。
+
+### C7.2 保证金来源与估计
+
+H：Instrument 的 Long/ShortMarginRatio、MaxMarginSideAlgorithm；InstrumentMarginRate(S 842–869) 提供 InvestorRange、HedgeFlag、Long/Short 按金额及按数量保证金参数、IsRelative；ExchangeMarginRate/Adjust(S 1156–1211) 另含交易所及跟随/不跟随交易所参数；BrokerTradingParams 有价格基础；SDK 另提供产品组、组合/SPMM/RCAMS/RULE 等保证金查询（T 812–818,944–995）。IsRelative 注释是否相对交易所收取，不给相加或替换公式；查询字段不含有效日期。I：实时保证金占用采用实际账户/持仓事实，费率仅是有范围、时点及算法的估算输入；不把单一比例套用于所有订单、持仓、组合或价格基础，不将投机率推广到套保。U：相对率组合、单边大额算法、报价/成交基础、日内调整、有效时间、组/单一投资者优先与保证金释放。
+
+### C7.3 成交费用与报撤费用是不同经济事实
+
+H：InstrumentCommissionRate(S 872–901) 区分开仓、平仓、平今及各自按金额/数量的两个费率，另有 investor range、business type、invest unit 等；InstrumentOrderCommRate(S 4706–4731; T 220,839) 另有报单与撤单的 ByVolume/ByTrade 参数，含 hedge flag 等。Trade(S 1902–1969) 不含逐笔 Commission；OnRtnTrade 和 OnRspQryTrade 均使用该结构（T 130,271）。Position/Account 有聚合 Commission，不是逐笔费用分摊。SettlementInfo 有 Content 文本，不能假定一定含所需逐笔结构化字段。上述结论限定本研究的普通期货成交接口，不声称任意专用接口不存在费用信息。
+
+现状对照：rates.rs 40–65,248–270 计算未舍入估计 q*(p*multiplier*by_money+by_volume)，检查日、SHFE、合约和期货业务，区分 Open/CloseYesterday/CloseToday；generic Close 未分配拒绝。RateFacts.effective_time_verified=false（273–295），不是历史结算证据。reconciliation.rs 196–244,309–332 历史成交使用已证明原始 Core fill commission；未知费用不造零。I：保留原始费用事实与估算的明确区别；估算公式与生效时间须具体柜台核实。新增的研究点是独立报撤费用，未纳入现有成交费估算，不应把它强行分摊到 Fill；若市场确有该费且 Core 存在标准表示，再决定适配。U：真实费率 scope、日内调整、舍入/合计、零/缺失、平仓分配、是否收报撤费用与结算对照。无证据不改变已批准手续费策略。
+
+### C7.4 结算、确认与交易日
+
+H：SettlementInfo(S 1110–1127) 有 TradingDay、SettlementID、SequenceNo、Content、账户、币种；QrySettlementInfo(S 2748–2759) 明确有 TradingDay 查询字段，与 QryOrder/Trade 不同；SettlementInfoConfirm(S 2026–2041) 有 ConfirmDate、ConfirmTime、SettlementID 等，另有 QrySettlementInfoConfirm(S 5744–5753)，确认是独立主动业务。SDK 无完整的日结经济转移公式、留存范围、Content 格式、确认与交易许可关系、结算时间或跨夜规则保证。I：明确自然日、业务日、结算编号与确认日，不按自然午夜重置业务状态，不把确认请求纳入自动恢复。Core 的持仓经济历史与 CTP 逐日盯市不同，不得用结算价改写历史成交或补造经济事件；Live/Backtest 的结算模拟另行专题论证。U：需同一账户实际交易日边界观测及现行规则，结算内容只保留最少必要的脱敏证据；未经授权不确认结算。
+
+## C8. 恢复、覆盖与正确性（6.7.13）
+
+### C8.1 五层独立正确性
+
+H：通信自动重连、登录身份、私有流恢复模式及 OnRtnPrivateSeqNo 在处理前通知（C2），订单/成交/持仓/资金有各自查询接口及响应终止标记（C1/C5/C6/C7）。这些头文件未提供同时冻结多个业务查询的原子快照接口，也未给出跨接口统一事务版本或 Core 持久化 ACK。不能把 bIsLast 认作全账户一致性或全历史覆盖，不能因三次查询完成就推导原子快照；也不能从无文档推导柜台必然没有内部快照机制。每次查询的身份、范围、采集时点、终止和回报连续性须单独验证。
+
+I：区分 (1) transport/login 可用 (2) 原生事实接收与范围覆盖 (3) 标准报告可表达性 (4) Core 对账应用及持久化 (5) 具体命令发送许可。有效的外部差异是 reconciliation 输入，而非因与 Core 不等就判原生事实无效。私有流补齐可以改善第二层，不能替代第三至第五层。原生 Trade 没有逐笔费用或 Core PositionId，恢复序号不能创造缺失的经济/策略身份。
+
+现状对照：execution.rs 248–290 捕获 initiating generation 与 activity revision，查询投影前后核对；344–375 在同一 generation 收集三类独立报告，session/health/route activation 校验；reconciliation.rs 82–155 校验同一日、真实数量和身份，当前对无已知历史费用、gross 双侧、无法证明外部经济归属、已终结状态冲突仍 fail closed。session.rs 145–226：已启用路由失效终止并交由宿主标准重新对账；路由启用前可有限重新连接和上报新账户，不能跨代继续同一报告。I：这些是已验隔离策略，不是 SDK 要求 adapter 必须因任何回报终止。初始 activity==0 限制与顺序查询的严格性需在真实并发回报证据下复审，不扩展自有恢复引擎；尤其不能把“安静期间无本地回调”当作全局原子性证明。
+
+### C8.2 私有序号的验证门禁
+
+候选观察：同一原生身份/交易日下 sequence 的回调关联、是否连续、重复/多条映射、查询响应期间穿插、重连前后、交易日切换；明确序号到回调到 Core 应用的三层边界。若实际 SDK 支持且有收益，再考虑将 sequence 作为诊断/缺失证据，不建立独立持久化 cursor 或承诺无损自动重放。RESTART/RESUME_FROM_SEQ_NO 的准确边界、是否有末尾标志、跨日及跨中心范围均 U。真实 replay 可能带回私有账户数据，必须限定授权环境；不得在研究默认范围发送订单、撤单、确认结算或故意压测真实流控。
+
+## 初审汇总与后续工作（2026-12-12）
+
+C1–C8 已完成基于 6.7.13 原始头文件的首轮领域初审。未完成同版本官方业务说明、现行市场规则和实际柜台实证；不将初审等同生产验收。再次检索 6.7.13 官方完整说明仍未取得，旧版本、Mini、第三方 wrapper 不作为本研究事实证据。
+
+| 优先级 | 实证/联合审查题目 | 主要影响 |
+|---|---|---|
+| P0 | OrderMemo 回显与查询留存、原生 ID 作用域、SessionReqSeq | 未决提交关联与去重 |
+| P0 | OrderStatus × OrderSubmitStatus、跨自然日订单时间、查询覆盖 | 标准报告及命令结果 |
+| P0 | 各市场今昨数量/冻结方向、MaxVolume 实际含义 | 平仓约束与正确性 |
+| P0 | 原始费用、独立报撤费用、历史费率生效、账户资金投影 | FillReport、reported account |
+| P1 | GetFrontInfo 单位/作用域与私有流序号、重放界限 | 调度及恢复证据 |
+| P1 | 产品/合约量限、币种、状态通知、动态市场约束 | Instrument、Calendar、命令准入 |
+| P1 | 带明确 6.7.13 SDK 版本的 MD 采样与边界 | 既有 Data 证据的版本适用性 |
+
+P0/P1 指研究优先级而非已确认缺陷或编码计划。下一轮首先按当前锁定 Nautilus 的实际消费链确定哪些事实必须适配；再检查 ctp2rs 6.7.13 wrapper 对新接口的暴露；有可执行本地 fixture 或已授权既有样本时验证本方逻辑。真实柜台实证须独立授权，不能由 fixture 证明外部行为。保持当前所有验收门禁和生产只读，不因新增研究修改运行时实现。 
+
 ## 下一步与验证
 
-1. 继续 C6 持仓与平仓、C7 账户费用结算、C8 恢复与正确性；完成后统一联合审查。C3–C5 的 H 初审已记录；重新检索仍未取得完整 6.7.13 官方说明，旧版本搜索结果不纳入证据。
+1. C1–C8 H 初审已完成，进入上述问题的联合契约审查和证据收敛。完整 6.7.13 官方业务说明未取得；不得以旧版搜索结果补足。
 2. C2 未证问题建立只读观测计划：GetApiVersion、登录身份与 GetFrontInfo、实际序号回调、查询范围/终止；记录版本、环境、作用域、接收时间，不收集密码或个人敏感数据。
 3. OrderMemo 和回放行为先检查本地 SDK wrapper 与离线 fixture；fixture 只能证明本方处理正确，不能证明柜台行为。若确需真实交易/重传实验，单独获得用户授权，制定最小验证方案，不把任何实际发送、撤单、结算或超限测试纳入默认研究。
 4. 当前仅静态研究，无实现修改、无真实/模拟柜台连接、无新运行验收。上述潜在优化不是批准的重构任务。完整专题完成后再与 Nautilus 契约联合复审。
