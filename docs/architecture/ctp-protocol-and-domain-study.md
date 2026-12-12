@@ -19,6 +19,25 @@
 | C7 账户、费用、结算 | H 初审，资金及费用实证待完成 |
 | C8 恢复与正确性 | H 初审，连续性及查询覆盖待证 |
 
+### 0.1 中国期货市场重点第三方实证参考（2026-12-12）
+
+用户确认将 [futures-position-simulator-go](https://github.com/dream-until-dawn/futures-position-simulator-go) 纳入长期领域研究参考。已审阅基线 `c1a95625df7251e1ffb08073dc5464fc2a1075cf`；后续引用应记录具体 commit、文件、实验日期及环境，不以滚动分支替代可复核证据。
+
+该项目研究国内期货持仓、资金、费用与结算模拟，包含 CTP/SimNow 与快期模拟的对照、脱敏观测、反例和判别实验。优先查阅：
+
+| 资料 | 用途 |
+|---|---|
+| [cn-futures-rules.md](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/docs/cn-futures-rules.md) | 市场规则、实证与未解决问题，特别是 §13 #4/#5/#19/#21 |
+| [design.md](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/docs/design.md) | 持仓/资金/结算设计及决策演进；注意历史方案与后续更正 |
+| [probes.md](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/docs/probes.md) | 实验方法、柜台观测与判别条件 |
+| [silent-risks.md](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/docs/silent-risks.md) | 未覆盖场景与已知风险 |
+| [fee/fee.go](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/fee/fee.go)、[fee/basis.go](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/fee/basis.go) | 费用计算、计价基准和舍入候选 |
+| [结算与费率数据](https://github.com/dream-until-dawn/futures-position-simulator-go/tree/c1a95625df7251e1ffb08073dc5464fc2a1075cf/testdata/refdata) | 可复核的第三方脱敏样本 |
+
+证据契约补充：第三方观察记为 O-ext（外部观察），实现及作者推论记为 I-ext；与 H/M/R 和本项目 O 分开。它是重点研究参考而不是 6.7.13 协议依据、正式交易所规范、生产能力证明或运行时依赖。模拟柜台行为不自动外推生产柜台；SDK 版本、费率有效时间、账户适用范围、样本身份、数据覆盖和实验可判别性均须审查。优先复用公开实验方法与现有原始证据，而非照搬模拟结算内核、增加平行账本或修改 Nautilus Core。
+
+长期研究范围：手续费（费率、计价、舍入、日内/结算口径）、今昨仓与平仓分配、保证金与冻结、持仓成本与盈亏、逐日盯市及跨日、交易所差异与数量/价格约束。Nautilus 目标契约优先，仅实现 Adapter 所需能力。
+
 ## C1. API 边界与事实流
 
 H：MD 与 Trader 各自有 API/SPI、Create、RegisterFront、RegisterSpi、Init、Release、Join、GetTradingDay。MD 支持 UDP/组播创建选项，行情及询价订退订、深度行情通知（M 28–163）；Trader 支持认证、登录、通用合约查询、委托/成交/持仓/资金查询、私有及公共流（T 30–280, 575–800）。MD 的组播合约查询不是通用合约定义查询。Trader 的合约状态通知和一次性行情查询不等于 MD 实时行情订阅。两个 Create 都提供 production mode，选择的是 SDK 运行模式，不证明真实柜台许可。
@@ -309,3 +328,12 @@ b3ccbc4：仅扩大标准订单报告语义，不扩大原生发送能力。原�
 
 详见 [V1–V7 原生实证复审](../testing/ctp-6713-native-evidence-review.md#owner-local-targeted-excerpts--2026-12-12)。15 份本机脱敏摘录复核 048：rb2701 今多1、买开余1、LongFrozen=1/ShortFrozen=0；hc2701 今空1、买平今余1、同样冻结字段。旧同向冻结必须为零的前置约束过宽。3d8db43 仅允许同日 SHFE 普通单侧今仓、原生活动开仓数量和同向冻结完整一致时排除开仓占用；实际平仓冻结仍与明确今昨平仓承诺核对、仅扣一次。未知/重复/不符/昨仓与 gross 歧义仍 fail closed；不扩展其他市场、发送能力或维护开仓账本。镜像短头规则是受限推论，非实收短头开仓冻结正例。新合成测试未执行。身份证据支持既有 SHFE 限定映射，不证明全域唯一；37 条资金观察否定两种通用 Balance 恒等式，保持 reported projection；订单时钟和结算费用值仍缺失。剩余实际序号、流控、长期运行等 gate 保留，不重复历史采集。
 
+### J16. 费用外部实证复算与研究方向收敛（2026-12-12）
+
+使用 §0.1 外部项目锁定版本的 20260911/14/15/17/18/21/22 七张结算数据及 20260914/15 两份费率快照进行程序化离线复算。两次快照覆盖 62 个合约，六项参数一致；20260915 包含适用范围。共 108 条明细，总额 870.59 CNY，各日明细和结算总额一致。86 条具有对应合约费率且档位无歧义；8 条借用同品种费率且档位无歧义；这 94 条按候选算法全部匹配（64 条非零金额费用、30 条固定/零费用）。剩余 14 条为 DCE/CZCE 通用 Close 且今昨费率不同，均可由候选费率解释，但未独立确定分类，不计为预测命中。9 条记录缺直接合约费率（其中 1 条也属于上述 14 条）。跨日费率恒定未证，第三方 SDK 版本和生产适用性未证；公开明细缺完整 TradeID/OrderSysID，不能证明逐委托与逐成交的区别。
+
+定点复算：64 条金额费用，逐明细普通四舍五入 64/64，银行家舍入 56/64，向上取整 46/64，截断 23/64。阈值 1..10 匹配分别 46/49/57/60/64/56/51/41/30/23，唯阈值 5 全匹配。16 条多手金额费用，整条明细取分 16/16，逐手取分 6/16。关键反例 rb2701 3.104→3.10、3.105→3.11，j2701 35.685→35.69；见 [20260914 结算](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/testdata/refdata/ctp-settlement-20260914.json)、[20260921 结算](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/testdata/refdata/ctp-settlement-20260921.json)。两份费率快照无同档按额与按手同时非零样本，无法裁决分别舍入与合计舍入的差别。
+
+候选规则：以真实成交价、乘数、数量及适用投资者费率计算 `RoundHalfUp(price * multiplier * qty * by_money, 2) + qty * by_volume`；按额部分使用 checked Decimal、明确 midpoint-away-from-zero（非负费用）。将最终结算成交手续费作为 Nautilus 成交费用的计算目标，盘中资金预收与冻结继续由 Reported Account 交付。日终结算作为算法验证证据，不改写已发布成交，不重复扣款，不提前建立费用差额引擎。外部模拟数据的盘中额外 0.005/手不能外推生产、也不能作为结算公式附加项。通用 Close 的物理仓位消耗不必等同于费用分类，当前 SHFE 支持范围不因此扩大。
+
+本项目 6.7.13 SimNow 062 三笔 hc2701 按同候选复算匹配（费率跨日、不能区分逐笔与累计）；054 有权威结算匹配但本机原始正文未取回。038 的 6.7.11 样本排除出本研究裁决。下一步先复用 owner-local 原始成交、同日费率、结算记录，验证费率作用域与有效性、部分成交舍入粒度、locked Nautilus Money/Reported Account 消费；仅在现有样本不足时另行授权最小实验。现有未知费用门禁、支持边界和生产权限不变。本节只记录研究参考与候选，不修改运行时代码、不声明完成实证验收。
