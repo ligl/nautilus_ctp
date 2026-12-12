@@ -486,8 +486,9 @@ impl ReportRoutes {
             return Ok(());
         }
         ensure!(exchange == CtpExchange::Shfe && row.speculative && row.quantity > 0
-            && row.offset == Some(Offset::Open),
-            "CTP new external close or unsupported trade needs proven economic representation");
+            && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday)),
+            "CTP unsupported private trade or fee tier");
+        let offset = row.offset.context("Missing CTP private trade offset")?;
         ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         let side = reconciliation::nautilus_side(row.side.context("Missing CTP trade side")?);
@@ -504,7 +505,7 @@ impl ReportRoutes {
         let owner = recovered.as_ref().map(|(context, _)| context).or_else(|| routes.owners.get(&venue));
         if let Some(context) = owner {
             ensure!(context.identity.instrument_id == instrument && context.identity.order_side == side
-                && !context.is_reduce_only && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
+                && context.is_reduce_only == (offset != Offset::Open) && context.quantity.as_decimal() >= rust_decimal::Decimal::from(row.quantity)
                 && context.price.is_none_or(|limit| match side {
                     OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
                 }), "CTP private trade conflicts with registered order terms");
@@ -513,14 +514,7 @@ impl ReportRoutes {
             ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting held trade identity");
             prior.commission
         } else if let Some(rates) = live_rates {
-            // Only fresh private opens reach this branch. Never price queried
-            // history, recovered orders or a replay using bootstrap rates.
-            let (amount, observed) = rates.estimate_commission(instrument, day, Offset::Open,
-                price.as_decimal(), definition.multiplier().as_decimal(), row.quantity as u32)?;
-            let fee = live_commission(amount, observed, ts_event)?;
-            // FillReport has no info field. Correlate with reported ctp_rates.
-            log::info!("CTP trade {trade} commission_source=calculated_from_rate rate_received_at_ns={observed}");
-            fee
+            estimated_commission(rates, definition, day, offset, price, row.quantity as u32, ts_event, trade)?
         } else {
             original_fee(venue, trade).filter(|fee|
                 fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO)
@@ -548,6 +542,18 @@ impl ReportRoutes {
         routes.held.remove(&trade);
         Ok(())
     }
+}
+
+/// Shared by private callbacks and new native trades discovered by a query.
+/// The caller has already checked native scope, identity and positive volume.
+pub(super) fn estimated_commission(rates: &RateFacts, definition: &InstrumentAny, day: &str,
+    offset: Offset, price: nautilus_model::types::Price, quantity: u32, at: UnixNanos, trade: TradeId) -> Result<Money> {
+    let (amount, observed) = rates.estimate_commission(definition.id(), day, offset,
+        price.as_decimal(), definition.multiplier().as_decimal(), quantity)?;
+    let fee = live_commission(amount, observed, at)?;
+    // FillReport has no info field. Correlate with reported ctp_rates.
+    log::info!("CTP trade {trade} commission_source=calculated_from_rate rate_received_at_ns={observed}");
+    Ok(fee)
 }
 
 /// Native trade time has second precision. Even a same-second callback

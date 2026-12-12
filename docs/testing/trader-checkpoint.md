@@ -518,3 +518,15 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 基线 `4157477`。公开 TraderWorker 保留本代账户绑定费率，启动前重连替换整批观测。按实施契约 §13.9 对已配置合约的新 SHFE 投机开仓回报估算原始手续费，复用标准 FillReport 和 Core 去重、入账流程。成交秒起点须晚于费率观测，不能确定时序、缺费率或金额不可精确表示时返回错误。历史报告仍要求原始费用。未启用公开交易发送或外部平仓恢复。
 
 `cargo test --locked --offline --no-default-features --lib` 无 SDK 9 通过；分别追加 `--features ctp` 和 `--features openctp` 各 428 通过、0 失败、9 忽略。分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents`，每套 SDK 的两个隔离开平场景和一个公开客户端场景均通过，共 6/6。详见[公开客户端验证](ctp-6713-commission-verification.md)。未执行全量回归、在线查询或真实交易。
+
+## 公开 ExecutionClient 和 Reconciliation 手续费（2026-12-12）
+
+基线 `b5de1ed`，现行实施契约 §13.9 及 §13.28，详见[公开开平、查询与重放](ctp-6713-commission-verification.md)。公开实时回报和新查询成交使用同一连接的绑定费率。新增显式平今、平昨档位、会话内双边时间窗、真实成交覆盖的启动外部开仓，以及 Core 从 FillReport 生成且缺少专用 info 的原费用回放。推断成交因缺原生 offset 和交易日拒绝通用公式回退。未改变公开报单权限。
+
+离线结果如下。CTP 在新增费率分档测试前运行库测试 428 通过，补测后复跑如下。
+
+- `cargo check --locked --offline --no-default-features --features <family> --lib` 两套 SDK 均成功。
+- `cargo test --locked --offline --no-default-features --lib` 9 通过。分别追加 `--features ctp` 和 `--features openctp` 各 429 通过、0 失败、9 忽略。
+- `python3 tests/regression/run-native-command-fixture.py --family <family>` 分别追加 `--settlement-cents`、`--persistence` 和 `--lifecycle-only`，两套 SDK 各 4 个开平场景、3 组 Redis 双进程场景和 5 个生命周期场景通过。公开场景开仓 3.1062、平今 3.1372 元，持仓手续费 6.2434 元。重启后开仓费率改变，原成交金额未变，账户未重复扣费。首次 Redis 测试因合约未持久化失败，修正夹具的 DataEngine 发布时点后通过。
+
+显式平昨档位选择有单测，公开 LiveNode 验证开仓和平今。真实结算、日内变更、跨会话未入账且无历史费用证据的成交恢复和多重持仓归属仍未验收。断线部分成交和全部成交测试证明缺费时拒绝及已有原费用时正确重放，不能计作自动找回缺失费用。未运行全量回归或连接外部柜台。

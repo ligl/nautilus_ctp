@@ -31,7 +31,7 @@ use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
         CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
-        OrderState, PositionBucket, PositionSnapshot, ReportBatch, ReportRows, TradeSnapshot,
+        OrderState, PositionBucket, PositionSnapshot, RateFacts, ReportBatch, ReportRows, TradeSnapshot,
     },
 };
 
@@ -72,7 +72,7 @@ pub(super) fn project_mass_status(
     let report = compose_mass_rows(
         &coverage.login_trading_day, &coverage.orders, &coverage.trades, &coverage.positions,
         get_atomic_clock_realtime().get_time_ns(), cache, client_id, account, venue,
-        coverage.collected_from, &CancelTimes::new(),
+        coverage.collected_from, &CancelTimes::new(), None,
     )?;
     coverage.ensure_current()?;
     Ok(report)
@@ -92,14 +92,14 @@ pub(super) fn compose_read_only_mass(
     let ReportRows::Trades(native_trades) = &trade_batch.rows else { anyhow::bail!("CTP unexpected mass trade response"); };
     let ReportRows::Positions(native_positions) = &position_batch.rows else { anyhow::bail!("CTP unexpected mass position response"); };
     compose_mass_rows(day, native_orders, native_trades, native_positions,
-        observed, cache, client, account, venue, observed_from, cancellations)
+        observed, cache, client, account, venue, observed_from, cancellations, trade_batch.rates.as_deref())
 }
 
 fn compose_mass_rows(
     day: &str, native_orders: &[InvestorRow<OrderSnapshot>],
     native_trades: &[InvestorRow<TradeSnapshot>], native_positions: &[PositionSnapshot],
     observed: UnixNanos, cache: &Cache, client: ClientId, account: AccountId,
-    venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes,
+    venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes, rates: Option<&RateFacts>,
 ) -> Result<ExecutionMassStatus> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
@@ -121,15 +121,16 @@ fn compose_mass_rows(
             ensure!(!order.is_closed() || order.status() == report.order_status,
                 "CTP conflicting terminal Core order requires separate evidence");
         } else {
-            // Current external recovery is limited to proven resting orders.
-            ensure!(report.order_status == OrderStatus::Accepted && !report.reduce_only
-                && report.filled_qty.is_zero(), "CTP external economic order recovery is not covered");
+            // Unbound external openings require complete native order terms
+            // and real fills. Never synthesize a close position association.
+            ensure!(!report.reduce_only && (report.order_status == OrderStatus::Accepted
+                || (rates.is_some() && !report.filled_qty.is_zero())),
+                "CTP external economic order recovery is not covered");
         }
     }
-    let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, None, None)?;
+    let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, rates, FillScope::ValidatedMass)?;
     let positions = independent_position_reports(native_positions, day, observed, cache, account, None)?;
 
-    // The current fee policy cannot represent an unbooked historical fill.
     // Missing previously booked same-day fills also cannot certify complete
     // current-day evidence. This is not a status equality check.
     let reported_fills: HashSet<_> = fills.iter().map(|f| (f.venue_order_id, f.trade_id)).collect();
@@ -200,15 +201,28 @@ pub(super) fn independent_order_reports(
     Ok(reports)
 }
 
+pub(super) enum FillScope {
+    /// Only after validate_order_trade_rows has verified native order terms.
+    ValidatedMass,
+    Query {
+        instrument: Option<InstrumentId>,
+        venue: Option<VenueOrderId>,
+        window: Option<std::ops::RangeInclusive<UnixNanos>>,
+    },
+}
+
 /// Historical fill facts are independent of current order/position queries.
-/// The approved original-fee policy still requires a matching persisted fill
-/// until an authoritative fee source for new historical fills is established.
+/// An existing fill always wins. Only a trade executed after the bound
+/// observation can be newly estimated. Never infer an order from a trade.
 pub(super) fn independent_fill_reports(
     rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
-    cache: &Cache, client: ClientId, account: AccountId, scope: Option<InstrumentId>,
-    venue_scope: Option<VenueOrderId>,
+    cache: &Cache, client: ClientId, account: AccountId, rates: Option<&RateFacts>, selection: FillScope,
 ) -> Result<Vec<FillReport>> {
     trading_date(day)?;
+    let (scope, venue_scope, window) = match &selection {
+        FillScope::ValidatedMass => (None, None, None),
+        FillScope::Query { instrument, venue, window } => (*instrument, *venue, window.as_ref()),
+    };
     let scope = if let Some(venue) = venue_scope {
         let (instrument, target_day) = venue_scope_identity(venue, scope)?;
         ensure!(target_day == day, "CTP fill query outside login trading day");
@@ -216,6 +230,7 @@ pub(super) fn independent_fill_reports(
     } else { scope };
     let mut reports = Vec::new();
     let mut seen = HashSet::new();
+    let mut new_qty = HashMap::<VenueOrderId, Decimal>::new();
     for row in rows {
         if let Some(id) = scope
             && !matches_native(contract(cache, id)?, &row.instrument, &row.exchange)? {
@@ -225,6 +240,9 @@ pub(super) fn independent_fill_reports(
         ensure!(row.trading_day == day, "CTP fill report outside login trading day");
         let venue = order_id(id, &row.trading_day, &row.system_id)?;
         if venue_scope.is_some_and(|expected| expected != venue) { continue; }
+        let at = event_time(&row.date, &row.time)?;
+        ensure!(at <= observed, "CTP trade timestamp later than observation");
+        if window.is_some_and(|range| !range.contains(&at)) { continue; }
         ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
             && row.quantity > 0 && row.side.is_some()
             && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday)),
@@ -233,24 +251,45 @@ pub(super) fn independent_fill_reports(
         let trade_id = TradeId::new_checked(format!("{id}:{}:{}", row.trading_day, row.trade_id))?;
         ensure!(seen.insert(trade_id), "CTP duplicate native trade identity");
         let price = checked_price(row.price, contract(cache, id)?)?;
-        let at = event_time(&row.date, &row.time)?;
-        ensure!(at <= observed, "CTP trade timestamp later than observation");
-        let client_order = *cache.client_order_id(&venue).context("CTP historical fill has no proven identity or fee")?;
-        let order = cache.order(&client_order).context("CTP historical fill order missing")?;
-        ensure!(order.account_id() == Some(account) && order.instrument_id() == id
-            && cache.venue_order_id(&client_order) == Some(&venue)
-            && cache.client_id(&client_order).is_none_or(|owner| *owner == client),
-            "CTP historical fill identity or route mismatch");
-        let mut prior = None;
-        for event in order.events() {
-            if let OrderEventAny::Filled(fill) = event && fill.trade_id == trade_id {
-                ensure!(prior.is_none(), "CTP cached trade has multiple historical versions");
-                prior = Some(fill);
-            }
-        }
-        let prior = prior.context("CTP historical fill has no proven original commission")?;
         let trade = ValidatedTrade { row, instrument: id, venue, id: trade_id, price, at };
-        reports.push(covered_fill_report(&trade, prior, account, client_order, observed)?);
+        let client_order = cache.client_order_id(&venue).copied();
+        let side = nautilus_side(row.side.context("Missing CTP fill side")?);
+        let offset = row.offset.context("Missing CTP fill offset")?;
+        if let Some(owner) = client_order {
+            let order = cache.order(&owner).context("CTP historical fill order missing")?;
+            ensure!(order.account_id() == Some(account) && order.instrument_id() == id
+                && order.is_reduce_only() == (offset != Offset::Open) && order.order_side() == side
+                && order.venue_order_id() == Some(venue) && cache.venue_order_id(&owner) == Some(&venue)
+                && cache.client_id(&owner).is_none_or(|route| *route == client),
+                "CTP historical fill identity or route mismatch");
+            let mut prior = None;
+            for event in order.events() {
+                if let OrderEventAny::Filled(fill) = event && fill.trade_id == trade_id {
+                    ensure!(prior.is_none(), "CTP cached trade has multiple historical versions");
+                    prior = Some(fill);
+                }
+            }
+            if let Some(prior) = prior {
+                reports.push(covered_fill_report(&trade, prior, account, owner, observed)?);
+                continue;
+            }
+            let quantity = new_qty.entry(venue).or_default();
+            *quantity = quantity.checked_add(Decimal::from(row.quantity)).context("CTP queried fill quantity overflow")?;
+            ensure!(!order.is_closed() && *quantity <= order.leaves_qty().as_decimal()
+                && !order.trade_ids().contains(&&trade_id)
+                && order.price().is_some_and(|limit| match side {
+                    OrderSide::Buy => price <= limit, OrderSide::Sell => price >= limit,
+                }), "CTP new queried trade conflicts with Core order");
+        } else {
+            ensure!(matches!(selection, FillScope::ValidatedMass) && offset == Offset::Open,
+                "CTP fill report requires proven native order terms");
+        }
+        let commission = super::routing::estimated_commission(
+            rates.context("CTP historical fill has no proven original commission")?,
+            contract(cache, id)?, day, offset, price, row.quantity as u32, at, trade_id)?;
+        reports.push(FillReport::new(account, id, venue, trade_id, side,
+            Quantity::from(row.quantity as u64), price, commission, LiquiditySide::NoLiquiditySide,
+            client_order, None, at, observed, None));
     }
     // An empty trade query does not establish that a targeted order was
     // within the native history scope. Do not treat that as proven no fills.
@@ -334,7 +373,9 @@ fn covered_fill_report(
         && prior.trade_id == trade.id && prior.order_side == side
         && prior.last_qty == quantity && prior.last_px == trade.price && prior.ts_event == trade.at
         && prior.currency == Currency::CNY()
-        && prior.info.as_ref().is_some_and(|info|
+        // Core produces reconciled OrderFilled from FillReport without
+        // adapter info. The scoped IDs already encode the trading day.
+        && prior.info.as_ref().map_or(prior.reconciliation, |info|
             info.iter().any(|(k,v)| k.as_str() == "ctp.offset" && v.as_str() == expected_offset)
             && info.iter().any(|(k,v)| k.as_str() == "ctp.trading_day" && v.as_str() == row.trading_day)),
         "CTP cached historical fill conflicts with native trade evidence");
@@ -582,6 +623,22 @@ fn ensure_no_unverified_position_correction(cache: &Cache, report: &ExecutionMas
     for position in cache.positions_open_refs(None, None, None, account, None) {
         let value = gross.entry((position.instrument_id, position.side)).or_default();
         *value = value.checked_add(position.quantity.as_decimal()).context("CTP Core gross overflow")?;
+    }
+    // Compare the native gross with Core after only the actual missing
+    // fills in this batch. No synthetic position correction or cache writes.
+    let orders = report.order_reports();
+    for fill in report.fill_reports().values().flatten() {
+        let order = orders.get(&fill.venue_order_id).context("Missing native order for gross check")?;
+        if let Some(owner) = order.client_order_id
+            && cache.order(&owner).is_some_and(|order| order.trade_ids().contains(&&fill.trade_id)) {
+            continue;
+        }
+        let long = (fill.order_side == OrderSide::Buy) != order.reduce_only;
+        let side = if long { PositionSide::Long } else { PositionSide::Short };
+        let delta = fill.last_qty.as_decimal();
+        let value = gross.entry((fill.instrument_id, side)).or_default();
+        *value = value.checked_add(if order.reduce_only { -delta } else { delta })
+            .context("CTP fill gross overflow")?;
     }
     for row in report.position_reports().values().flatten() {
         if row.position_side == PositionSide::Flat {
@@ -1280,6 +1337,10 @@ mod tests {
         let report = covered_fill_report(&trade, &prior, account, client, at).unwrap();
         assert_eq!(report.commission, Money::from("2 CNY"));
         assert!(report.venue_position_id.is_none());
+        prior.info = None;
+        assert!(covered_fill_report(&trade, &prior, account, client, at).is_err());
+        prior.reconciliation = true;
+        assert_eq!(covered_fill_report(&trade, &prior, account, client, at).unwrap().commission, report.commission);
         prior.last_qty = Quantity::from(2);
         assert!(covered_fill_report(&trade, &prior, account, client, at).is_err());
     }
@@ -1324,6 +1385,10 @@ mod tests {
         ))).unwrap();
         let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
             .into_iter().collect();
+        let mut pending = Cache::default();
+        pending.add_instrument(instrument.clone()).unwrap();
+        pending.add_order(order.clone(), None, Some(client), false).unwrap();
+        pending.build_index();
         let fill = OrderFilled::new(trader, strategy, id, client_order, venue,
             account, trade_id, OrderSide::Buy, OrderType::Limit, Quantity::from(1), px,
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
@@ -1372,8 +1437,24 @@ mod tests {
         coverage.positions[0].short_frozen = 0;
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_ok());
         let observed = get_atomic_clock_realtime().get_time_ns();
+        let query = |instrument, venue| FillScope::Query { instrument, venue, window: None };
+        let rate = RateFacts::for_fee_test(accepted.as_u64());
+        let late = RateFacts::for_fee_test(at.as_u64() + 1);
+        let scoped_fees = |orders: &Cache, rates: &RateFacts| independent_fill_reports(
+            &coverage.trades, "20261201", observed, orders, client, account, Some(rates),
+            query(Some(id), Some(venue)));
+        assert_eq!(scoped_fees(&pending, &rate).unwrap()[0].commission.as_decimal(), Decimal::new(31062, 4));
+        assert!(scoped_fees(&pending, &late).is_err());
+        assert_eq!(scoped_fees(&cache, &rate).unwrap()[0].commission, Money::from("2 CNY"));
+        assert_eq!(scoped_fees(&cache, &late).unwrap()[0].commission, Money::from("2 CNY"));
         let independent = independent_fill_reports(&coverage.trades, "20261201", observed,
-            &cache, client, account, Some(id), Some(venue)).unwrap();
+            &cache, client, account, None, query(Some(id), Some(venue))).unwrap();
+        let windowed = |start, end| independent_fill_reports(&coverage.trades, "20261201", observed,
+            &cache, client, account, None, FillScope::Query {
+                instrument: Some(id), venue: None, window: Some(start..=end),
+            }).unwrap();
+        assert_eq!(windowed(at, at)[0].commission, Money::from("2 CNY"));
+        assert!(windowed(accepted, accepted).is_empty());
         assert_eq!(independent.len(), 1);
         assert_eq!(independent[0].commission, Money::from("2 CNY"));
         let mut mixed = coverage.trades.clone();
@@ -1381,16 +1462,16 @@ mod tests {
         unrelated.instrument = "rb2705".into();
         mixed.insert(0, InvestorRow::trade_for_test(unrelated, "test", "investor"));
         let scoped = independent_fill_reports(&mixed, "20261201", observed,
-            &cache, client, account, None, Some(venue)).unwrap();
+            &cache, client, account, None, query(None, Some(venue))).unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].trade_id, trade_id);
         assert_eq!(scoped[0].commission, Money::from("2 CNY"));
         assert!(independent_fill_reports(&mixed, "20261201", observed,
-            &cache, client, account, None, None).is_err());
+            &cache, client, account, None, query(None, None)).is_err());
         assert!(independent_fill_reports(&mixed, "20261201", observed,
-            &cache, client, account, Some("rb2705-XSGE.CTP".parse().unwrap()), Some(venue)).is_err());
+            &cache, client, account, None, query(Some("rb2705-XSGE.CTP".parse().unwrap()), Some(venue))).is_err());
         assert!(independent_fill_reports(&[], "20261201", observed,
-            &cache, client, account, Some(id), Some(venue)).is_err());
+            &cache, client, account, None, query(Some(id), Some(venue))).is_err());
 
         // Identity is proven, but the queried cumulative state differs from
         // Core's already filled order. This is a report, not a matching gate.
@@ -1427,7 +1508,7 @@ mod tests {
         assert!(independent_order_reports(&differing, "20261201", observed,
             &cache, client, account, Some(id), true, &CancelTimes::new()).is_err());
 
-        let batch = |rows| ReportBatch { trading_day: "20261201".into(), observed, rows };
+        let batch = |rows| ReportBatch { rates: None, bound_at: UnixNanos::default(), trading_day: "20261201".into(), observed, rows };
         let mass = compose_read_only_mass(
             &batch(ReportRows::Orders(coverage.orders.clone())),
             &batch(ReportRows::Trades(coverage.trades.clone())),

@@ -210,21 +210,24 @@ public:
             const char* send_scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
             const bool mixed_fill = send_scenario && std::strcmp(send_scenario, "private-worker-fill") == 0;
             const bool multi_order = send_scenario && std::strcmp(send_scenario, "private-worker-multi-order") == 0;
+            bool opening_sent = public_mass();
             while (!stop.stop_requested()) {
                 std::error_code error;
                 if (trade_trigger && std::filesystem::remove(trade_trigger, error)) {
-                    if (send_scenario && std::strcmp(send_scenario, "public-rates") == 0) {
+                    if (public_mass() || (send_scenario && std::strcmp(send_scenario, "public-rates") == 0)) {
                         auto trade = private_trade_row();
                         auto order = private_order_row(false, false, "27", "   123");
-                        const auto now = std::time(nullptr) + 8 * 3600;
-                        std::tm local{};
-                        gmtime_r(&now, &local);
-                        std::strftime(trade.TradeDate, sizeof(trade.TradeDate), "%Y%m%d", &local);
-                        std::strftime(trade.TradeTime, sizeof(trade.TradeTime), "%H:%M:%S", &local);
-                        std::strcpy(trade.TradingDay, std::getenv("CTP_FIXTURE_LOGIN_DAY"));
-                        std::strcpy(order.TradingDay, trade.TradingDay);
-                        std::strcpy(order.InsertDate, trade.TradeDate);
-                        std::strcpy(order.InsertTime, trade.TradeTime);
+                        if (opening_sent) {
+                            order = private_order_row(false, false, "28", "   124");
+                            std::strcpy(trade.OrderRef, "28");
+                            std::strcpy(trade.OrderSysID, "   124");
+                            std::strcpy(trade.TradeID, "74");
+                            order.Direction = trade.Direction = THOST_FTDC_D_Sell;
+                            order.CombOffsetFlag[0] = trade.OffsetFlag = THOST_FTDC_OF_CloseToday;
+                        }
+                        opening_sent = true;
+                        stamp_current(order, trade);
+                        if (public_mass()) spi_->OnRtnTrade(&queried_open_);
                         spi_->OnRtnOrder(&order);
                         spi_->OnRtnTrade(&trade);
                         spi_->OnRtnTrade(&trade);
@@ -449,7 +452,7 @@ public:
             // Synthetic amount-only rates, independent expected fees in tests:
             // 3100 * 10 * 0.0001002 = 3.1062 -> 3.11;
             // 3100 * 10 * 0.0001012 = 3.1372 -> 3.14.
-            row.OpenRatioByMoney = 0.0001002;
+            row.OpenRatioByMoney = std::getenv("CTP_FIXTURE_REPLAY_TIME") ? 0.0002 : 0.0001002;
             row.CloseTodayRatioByMoney = 0.0001012;
         } else if (mode) {
             row.OpenRatioByVolume = 0.005;
@@ -476,7 +479,7 @@ public:
             std::strcpy(row.InvestorID, "investor");
             std::strcpy(row.InstrumentID, instrument);
             std::strcpy(row.ExchangeID, "SHFE");
-            std::strcpy(row.TradingDay, overnight() ? "20261202" : "20261201");
+            std::strcpy(row.TradingDay, public_mass() ? queried_open_.TradingDay : (overnight() ? "20261202" : "20261201"));
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.PosiDirection = direction;
             row.PositionDate = overnight() ? THOST_FTDC_PSD_History : THOST_FTDC_PSD_Today;
@@ -485,6 +488,7 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
+        if (public_mass()) emit("rb2701", THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
@@ -558,6 +562,22 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (public_mass()) {
+            auto order = private_order_row(false, true, "27", "   123");
+            queried_open_ = private_trade_row();
+            stamp_current(order, queried_open_);
+            if (const auto replay = std::getenv("CTP_FIXTURE_REPLAY_TIME")) {
+                if (std::strlen(replay) != 16) return -1;
+                std::memcpy(queried_open_.TradeDate, replay, 8);
+                std::strcpy(queried_open_.TradeTime, replay + 8);
+                std::strcpy(order.InsertDate, queried_open_.TradeDate);
+                std::strcpy(order.InsertTime, queried_open_.TradeTime);
+            }
+            std::printf("Fixture public opening timestamp %s%s\n", queried_open_.TradeDate, queried_open_.TradeTime);
+            std::fflush(stdout);
+            spi_->OnRspQryOrder(&order, nullptr, id, true);
+            return 0;
+        }
         if (std::getenv("CTP_FIXTURE_SCOPED_ORDER_QUERY")) {
             if (request->InstrumentID[0] != '\0') {
                 if (std::strcmp(request->ExchangeID, "SHFE") != 0 ||
@@ -719,6 +739,10 @@ public:
         }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (public_mass()) {
+            spi_->OnRspQryTrade(&queried_open_, nullptr, id, true);
+            return 0;
+        }
         for (const auto& trade : trades()) {
             auto row = trade_row(trade);
             spi_->OnRspQryTrade(&row, nullptr, id, false);
@@ -958,6 +982,25 @@ public:
 #include "ctp-unimplemented.inc"
 
 private:
+    static bool public_mass() {
+        const auto scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && (std::strcmp(scenario, "public-mass") == 0 ||
+                            std::strcmp(scenario, "public-replay") == 0);
+    }
+
+    static void stamp_current(CThostFtdcOrderField& order, CThostFtdcTradeField& trade) {
+        const auto now = std::time(nullptr) + 8 * 3600;
+        std::tm local{};
+        gmtime_r(&now, &local);
+        std::strftime(trade.TradeDate, sizeof(trade.TradeDate), "%Y%m%d", &local);
+        std::strftime(trade.TradeTime, sizeof(trade.TradeTime), "%H:%M:%S", &local);
+        std::strcpy(trade.TradingDay, std::getenv("CTP_FIXTURE_LOGIN_DAY"));
+        std::strcpy(order.TradingDay, trade.TradingDay);
+        std::strcpy(order.InsertDate, trade.TradeDate);
+        std::strcpy(order.InsertTime, trade.TradeTime);
+    }
+
+    CThostFtdcTradeField queried_open_{};
     bool multi_canceled_[3]{};
     int multi_action_id_ = 0;
 

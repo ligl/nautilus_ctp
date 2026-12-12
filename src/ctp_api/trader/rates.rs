@@ -436,6 +436,39 @@ mod tests {
         row
     }
 
+    impl RateFacts {
+        pub(crate) fn for_fee_test(observed: u64) -> Self {
+            let id = "rb2701-XSGE.CTP".parse().unwrap();
+            let margin = row();
+            let raw = CThostFtdcInstrumentCommissionRateField {
+                BrokerID: margin.BrokerID, InvestorID: margin.InvestorID,
+                InstrumentID: margin.InstrumentID, InvestorRange: margin.InvestorRange,
+                OpenRatioByMoney: 0.0001002, CloseTodayRatioByVolume: 4.0,
+                CloseRatioByVolume: 5.0, ..Default::default()
+            };
+            let mut commission = ContractRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
+            commission.received_at_ns = observed;
+            let margin = ContractRateRow::from(&margin).bind(&login(), &binding(), id).unwrap();
+            Self {
+                schema_version: 1, login_trading_day: "20261201".into(), effective_time_verified: false,
+                broker_params: BrokerParamsRow::from(&CThostFtdcBrokerTradingParamsField::default()).params,
+                contracts: vec![ContractRates { instrument_id: id, multiplier: 10, margin, commission }],
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_shfe_fee_tiers_are_distinct_and_day_bound() {
+        let rates = RateFacts::for_fee_test(1);
+        let estimate = |offset, day| rates.estimate_commission("rb2701-XSGE.CTP".parse().unwrap(),
+            day, offset, Decimal::from(3100), Decimal::TEN, 2);
+        assert_eq!(estimate(Offset::Open, "20261201").unwrap().0, Decimal::new(62124, 4));
+        assert_eq!(estimate(Offset::CloseToday, "20261201").unwrap().0, Decimal::from(8));
+        assert_eq!(estimate(Offset::CloseYesterday, "20261201").unwrap().0, Decimal::from(10));
+        assert!(estimate(Offset::Close, "20261201").is_err());
+        assert!(estimate(Offset::Open, "20261202").is_err());
+    }
+
     #[test]
     fn commission_business_type_is_optional_but_must_not_conflict() {
         for (value, expected) in [(0, None), (b' ', None), (THOST_FTDC_BZTP_Future, Some('1'))] {

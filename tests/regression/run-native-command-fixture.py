@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import os
+import re
 from pathlib import Path
 import selectors
 import shutil
@@ -82,9 +83,16 @@ def run_persistence(args, env, directory, recovery_scenario):
                 output += chunk
         print(output.decode(errors="replace"), flush=True)
         env["CTP_FIXTURE_REDIS_PORT"] = str(port)
-        for scenario in ("r3-seed", recovery_scenario):
+        public = recovery_scenario == "public-replay"
+        if public:
+            env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
+            env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(directory / "replay-trade")
+        for scenario in ("public-mass" if public else "r3-seed", recovery_scenario):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
-            env.pop("CTP_FIXTURE_FEE_MODE", None)
+            if public:
+                env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
+            else:
+                env.pop("CTP_FIXTURE_FEE_MODE", None)
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                  "--lib", "execution::tests::standard_execution::native_live_node_orders",
@@ -95,7 +103,7 @@ def run_persistence(args, env, directory, recovery_scenario):
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            assert result.stdout.count("Fixture Trader received one order insert") == 1, scenario
+            assert result.stdout.count("Fixture Trader received one order insert") == (0 if public else 1), scenario
             assert result.stdout.count("Fixture Trader received one order action") == 0, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
@@ -106,6 +114,15 @@ def run_persistence(args, env, directory, recovery_scenario):
                 assert "Fixture Trader replayed covered historical trade" not in result.stdout
             if scenario == "r3-seed":
                 assert "Fixture Trader seed funds report" in result.stdout
+            if public:
+                assert result.stdout.count("commission_source=calculated_from_rate rate_received_at_ns=") == 1
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout
+                if scenario == "public-mass":
+                    stamp = re.search(r"Fixture public opening timestamp ([0-9]{8}[0-9:]{8})", result.stdout)
+                    assert stamp
+                    env["CTP_FIXTURE_REPLAY_TIME"] = stamp[1]
+                continue
             if scenario == recovery_scenario:
                 assert "Fixture Trader final funds report" in result.stdout
         print(f"standard Core persistence recovery {recovery_scenario}: PASS", flush=True)
@@ -149,7 +166,7 @@ def main():
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
         if args.persistence:
-            for scenario in ("r3-covered", "r4-rollover"):
+            for scenario in ("public-replay", "r3-covered", "r4-rollover"):
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
@@ -217,13 +234,13 @@ def main():
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in ((("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
-            (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates")) if args.settlement_cents else (
+            (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all")),
-            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("r1-partial", "unknown"),
+            ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
         )):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
-            if scenario == "public-rates":
+            if scenario in ("public-rates", "public-mass"):
                 env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
                 env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "public-trade")
             else:
@@ -248,7 +265,7 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("public-rates", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
             actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
@@ -293,10 +310,10 @@ def main():
                 assert "ERROR: recovered working-close scenario received an insert" not in result.stdout
             if scenario == "r3-close-working":
                 assert "Strategy observed recovered reservation released exactly once" in result.stdout
-            if scenario == "public-rates":
+            if scenario in ("public-rates", "public-mass"):
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
-                assert result.stdout.count("commission_source=calculated_from_rate rate_received_at_ns=") == 1, scenario
+                assert result.stdout.count("commission_source=calculated_from_rate rate_received_at_ns=") == 2, scenario
             if fee_mode in ("rates", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario

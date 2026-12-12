@@ -42,7 +42,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 | 启动与按需对账 | 公开只读客户端可按需重复生成无时间窗口的 MassStatus，同一连接只安装一次私有回报路由。支持已确认身份的订单状态差异，历史费用和双向持仓仍受限 |
 | Trader 断线重连 | 公开只读启动前重连刷新账户、隔离旧代。活动路由失联后由宿主显式重连并重新对账。已用双 SDK 验证同日离线撤单，不自动恢复交易 |
 | 今昨仓、实时可平量与自动平仓 | SHFE 四桶物理投影、标准 Cache 消费与独立平仓分配候选；仅隔离 SDK fixture，已取得有限场景离线证据 |
-| 实时成交手续费 | 公开 ExecutionClient 支持配置合约的 SHFE 投机开仓费率估算，经标准 FillReport 交给 Core |
+| 实时成交手续费 | 公开 ExecutionClient 支持配置合约的 SHFE 投机开仓、显式平今及平昨费率估算，经标准 FillReport 交给 Core |
 | 报单、撤单 | 仅隔离 SDK fixture，公开配置不开放发送 |
 | 委托、成交、持仓报告 | 独立标准 ExecutionReportTask；当前登录交易日、真实作用域及可表达事实，已取得有限场景离线证据 |
 | 单笔委托查询 | 标准 ExecutionReportTask 与 QueryOrder；已知柜台身份，隔离 fixture 还覆盖同代未决原生选择器，双 SDK 隔离验证通过 |
@@ -53,7 +53,11 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
-在 `CtpExecutionClientConfig.rate_instruments` 中列出需要估算的合约（例如 `rb2701-XSGE.CTP`）。启动时查询费率，空列表关闭查询。公开客户端只对本次连接、同一交易日、成交时间严格晚于费率观测的新增 SHFE 投机开仓回报计算原始费用。Core 按标准报告处理订单及持仓，账户资金以柜台报告为准。该估算使用观测费率，不能证明柜台日内未调费，也不用于补算历史成交。缺失必要费用时无法构造标准 FillReport，私有回报处理会报错并中止该会话。外部平仓成交的归属与费用仍受限。
+在 `CtpExecutionClientConfig.rate_instruments` 中列出需要估算的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭费率查询。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
+
+- 私有成交回报与对账查询共用同一连接的观测费率。只估算同一登录交易日、成交秒起点晚于费率观测的 SHFE 投机成交。显式 Open、CloseToday、CloseYesterday 分别取开仓、平今、平仓档。通用 Close 暂无可靠计费档。
+- Core 已入账的成交按原费用重放。独立成交查询要求已确认的委托身份，并支持当前会话内带起止时间的查询。MassStatus 可凭完整原生委托及成交信息报告新增外部开仓。外部平仓的逻辑持仓归属交给 Core，未证明归属的历史平仓仍受限。
+- 估算不能证明柜台日内未调费或结算实收。缺少必要费用时，标准 FillReport 无法表示未知金额，相关查询返回错误，私有回报处理失败会中止该会话。没有原费用的断线缺口不能用重连后的费率回填。
 
 ## Architecture
 

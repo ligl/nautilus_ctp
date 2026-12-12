@@ -166,7 +166,22 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
-        if self.scenario == "public-rates" {
+        if matches!(self.scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
+            if matches!(self.scenario.as_str(), "public-mass" | "public-replay") {
+                let cache = self.cache();
+                let positions = cache.positions_open(None, None, None, None, None);
+                ensure!(positions.len() == 1 && positions[0].quantity == Quantity::from(1)
+                    && positions[0].commissions() == vec![Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?],
+                    "Missing exact startup fee or opening position");
+                self.opening_position.replace(Some(positions[0].id));
+            }
+            if self.scenario == "public-mass" && std::env::var_os("CTP_FIXTURE_REDIS_PORT").is_some() {
+                // The database attaches after build. Publish the contract
+                // through DataEngine so the position can load on restart.
+                AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
+                self.finish(OrderStatus::Filled);
+                return Ok(());
+            }
             std::fs::write(std::env::var("CTP_FIXTURE_PRIVATE_TRADE_FILE")?, [])?;
             return Ok(());
         }
@@ -358,12 +373,21 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        if self.scenario == "public-rates" {
+        if matches!(self.scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
             assert!(event.reconciliation);
-            assert_eq!(event.commission, Some(Money::from_decimal_exact(
-                "3.1062".parse().unwrap(), Currency::CNY()).unwrap()));
+            let opening = event.order_side == OrderSide::Buy;
+            let amount = if opening { "3.1062" } else { "3.1372" };
+            assert_eq!(event.commission, Some(Money::from_decimal_exact(amount.parse().unwrap(), Currency::CNY()).unwrap()));
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
-            assert_eq!(snapshot.realized_pnls, vec![Money::from("-3.11 CNY")]);
+            assert_eq!(snapshot.realized_pnls, vec![Money::from(if opening { "-3.11 CNY" } else { "-6.24 CNY" })]);
+            if opening {
+                assert_ne!(self.scenario, "public-replay", "replayed opening charged again");
+                if self.scenario == "public-mass" { return; }
+                self.opening_position.replace(Some(event.position_id.unwrap()));
+                std::fs::write(std::env::var("CTP_FIXTURE_PRIVATE_TRADE_FILE").unwrap(), []).unwrap();
+                return;
+            }
+            assert_eq!(event.position_id, *self.opening_position.borrow());
             self.finish(OrderStatus::Filled);
             return;
         }
@@ -449,7 +473,7 @@ async fn native_live_node_orders() -> Result<()> {
         "cancel-error" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
-        "public-rates" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
+        "public-rates" | "public-mass" | "public-replay" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -469,10 +493,10 @@ async fn native_live_node_orders() -> Result<()> {
     };
     let routing = config.routing();
     let redis_port = std::env::var("CTP_FIXTURE_REDIS_PORT").ok().map(|value| value.parse::<u16>()).transpose()?;
-    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "r3-seed" | "r3-covered" | "r4-rollover"),
+    ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
-    let factory: Box<dyn ExecutionClientFactory> = if scenario == "public-rates" {
+    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
         ensure!(config.trader.front.library.is_absolute()
             && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
             "Isolated fixture required");
@@ -481,7 +505,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut builder = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
         .with_delay_post_stop_secs(0)
         .with_exec_engine_config(LiveExecutionEngineConfig {
-            reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "r3-covered" | "r4-rollover"),
+            reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
             generate_missing_orders: false, ..Default::default()
         })
         .add_exec_client_with_routing(Some("CTP".into()), factory, Box::new(config), routing)?;
@@ -564,7 +588,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if matches!(scenario.as_str(), "public-rates" | "external-cancel-retry" | "batch-cancel" | "cancel-all") {
+    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all") {
         node.kernel().cache().borrow_mut().add_instrument(intent::tests::contract())?;
         node.register_external_order_claims("FIXTURE-001".into(), &["rb2701-XSGE.CTP".parse()?])?;
     }
@@ -662,20 +686,24 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(detail.contains("unresolved"), "{detail}");
     } else { run?; }
     assert_eq!(*terminal.borrow(), Some(expected));
-    if scenario == "public-rates" {
+    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
         {
             let cache = cache.borrow();
             let orders = cache.orders_refs(None, None, None, None, None);
-            assert_eq!(orders.len(), 1);
-            let order = &orders[0];
-            assert_eq!(order.status(), OrderStatus::Filled);
-            assert_eq!(order.trade_ids().len(), 1);
-            let fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
-            assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
-            let positions = cache.positions_open_refs(None, None, None, None, None);
-            assert_eq!(positions.len(), 1);
-            assert_eq!(positions[0].commissions(), vec![fee]);
-            assert_eq!(positions[0].realized_pnl, Some(-fee));
+            let seed_only = scenario == "public-mass" && redis_port.is_some();
+            assert_eq!(orders.len(), if seed_only { 1 } else { 2 });
+            for order in orders {
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert_eq!(order.trade_ids().len(), 1);
+                let amount = if order.is_reduce_only() { "3.1372" } else { "3.1062" };
+                let fee = Money::from_decimal_exact(amount.parse()?, Currency::CNY())?;
+                assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+            }
+            let position = cache.position(&opening_position.borrow().unwrap()).unwrap();
+            assert_eq!(position.is_closed(), !seed_only);
+            let total = Money::from_decimal_exact(if seed_only { "3.1062" } else { "6.2434" }.parse()?, Currency::CNY())?;
+            assert_eq!(position.commissions(), vec![total]);
+            assert_eq!(position.realized_pnl, Some(-total));
             let account = cache.account(&AccountId::from("CTP-TEST")).unwrap();
             assert_eq!(account.balance_total(Some(Currency::CNY())), Some(Money::from("1000000 CNY")));
         }

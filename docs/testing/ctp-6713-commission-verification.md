@@ -150,3 +150,19 @@ Owner 本机 git pull 从 ebacf4b 到 a332400 成功；CTP feature 使用锁定 
 `python3 tests/regression/run-native-command-fixture.py --family ctp --settlement-cents` 和对应 openctp 命令均增加 public-rates。该场景使用公开 CtpExecutionClientFactory、配置 rate_instruments、标准启动对账和外部委托认领。原生夹具在策略启动后发送委托及两次完全相同的成交，未注入 DispatchProfile 或预设成交费用。测试复用 settlement-rates 的合成费率输入，公开路径执行未舍入公式。
 
 成交价 3100、乘数 10、数量 1、按金额费率 0.0001002、按手费率 0、BizType 空。两套 SDK 均验证仅计算一次，策略收到 Core 的 OrderFilled，Order 及 Position 手续费 3.1062 CNY，Position 已实现盈亏 -3.1062，Portfolio 快照 -3.11，报告型账户总余额保持 1000000 CNY。原生报单、撤单入口均为零次。仅证明标准消费及本地翻译，未验证日内调费、实际结算、外部平仓及缺失历史恢复。来源日志与启动账户观测的关联尚未验证跨重启持久化。
+
+### 公开客户端开平、查询与重放（2026-12-12，取代上一节的仅开仓范围）
+
+每套 SDK 分别执行以下离线入口。费率为合成输入，测试使用公开 CtpExecutionClientFactory 和标准 LiveNode。外部成交由编译后的本地 SDK 夹具注入，公开场景的原生报单和撤单入口均为零次。
+
+| 入口 | 核验内容 |
+| --- | --- |
+| `--settlement-cents` 中的 public-rates | 开仓和平今均走实时回报，各重复发送同一 Trade，Core 各入账一次。 |
+| `--settlement-cents` 中的 public-mass | 费率观测之后发生开仓，启动时由订单、成交、持仓查询发现。Core 取得一手多头和原始估算。再从私有流重放该开仓并平今。 |
+| `--persistence` 中的 public-mass → public-replay | 进程一仅完成启动开仓入账。进程二从隔离 Redis 加载 Core，原生查询返回相同交易日、成交号、价量和时间，合成开仓率改为 0.0002。原费用保留，私有流重放不再收费，仅为新增平今计算费用。 |
+
+两个方向均为 rb2701，成交价 3100、乘数 10、数量 1。开仓费率 0.0001002，手续费 3.1062 元；平今费率 0.0001012，手续费 3.1372 元。Core 关闭同一 Position，手续费合计 6.2434 元，已实现盈亏 -6.2434 元，Portfolio 快照 -6.24 元，报告型账户余额保持 1000000 元。该结果与隔离候选算法分别取分至 3.11、3.14 元的用例口径不同。
+
+初次 Redis 验证暴露了测试初始化顺序的问题。构建时预装的合约早于数据库绑定，第二进程找不到持仓对应的合约。现由首进程通过 DataEngine 发布合约后停止，第二进程使用标准 load_cache 恢复。没有手工写 Redis 或注入已成交订单。
+
+显式平昨费率选择由单测验证。当前未验证多重反向持仓的归属、费率变更时点或实际结算。锁定 Core 的 FillReport 无逐笔来源字段，能恢复金额，无法仅从该报告恢复估算标记。未入账且没有适用费用依据的断线成交继续报错。

@@ -66,6 +66,9 @@ pub(crate) enum ReportRows {
 }
 
 pub(crate) struct ReportBatch {
+    // Only trade queries may carry the same-generation bootstrap observation.
+    pub rates: Option<Arc<RateFacts>>,
+    pub bound_at: UnixNanos,
     pub trading_day: String,
     pub observed: UnixNanos,
     pub rows: ReportRows,
@@ -787,6 +790,7 @@ pub(crate) struct TraderSession {
     queries: QueryPacing,
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
+    bound_at: UnixNanos,
     command_revision: Arc<AtomicU64>,
     order_refs: Option<order_ref::OrderRefAllocator>,
     #[cfg(test)]
@@ -884,6 +888,7 @@ impl TraderSession {
             queries: QueryPacing::new(),
             login: None,
             account_binding: None,
+            bound_at: UnixNanos::default(),
             command_revision: Arc::new(AtomicU64::new(0)),
             order_refs: None,
             #[cfg(test)]
@@ -1029,6 +1034,7 @@ impl TraderSession {
             .await
             .context("CTP account query timed out")??;
         guard.complete()?;
+        self.bound_at = account.received_at;
         self.account_binding = Some(AccountBinding {
             investor_id: investor_id.to_owned(),
             account_id: native_account_id.to_owned(),
@@ -1197,7 +1203,7 @@ impl TraderSession {
         // replaced. It is not a statement of atomic remote snapshots.
         ensure!(health.activity_revision() == revision, "CTP private evidence changed during report query");
         Ok(ReportBatch {
-            trading_day,
+            rates: None, bound_at: self.bound_at, trading_day,
             observed: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
             rows,
         })

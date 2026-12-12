@@ -339,8 +339,12 @@ impl CtpExecutionClient {
     }
 
     fn prepare_fill_reports_task(&self, cmd: &GenerateFillReports) -> Result<ExecutionReportTask<Vec<FillReport>>> {
-        ensure!(cmd.start.is_none() && cmd.end.is_none() && cmd.params.is_none(),
-            "CTP historical fill windows are not covered");
+        ensure!(cmd.params.is_none(), "Unsupported CTP fill query parameters");
+        let window = match (cmd.start, cmd.end) {
+            (None, None) => None,
+            (Some(start), Some(end)) if start <= end => Some(start..=end),
+            _ => bail!("CTP fill query requires an ordered pair of time bounds"),
+        };
         let instrument = cmd.instrument_id;
         let venue = cmd.venue_order_id;
         if let Some(id) = instrument {
@@ -351,8 +355,15 @@ impl CtpExecutionClient {
         let client = self.client_id;
         self.prepare_report_task(ReportQuery::Trades, move |batch, cache, _| {
             let ReportRows::Trades(rows) = batch.rows else { bail!("CTP unexpected fill report response"); };
+            if let Some(range) = &window {
+                // A login day can span several civil dates. Use positive
+                // session evidence instead of assuming a midnight boundary.
+                ensure!(*range.start() >= batch.bound_at && *range.end() <= batch.observed,
+                    "CTP fill window outside observed session coverage");
+            }
             reconciliation::independent_fill_reports(&rows, &batch.trading_day, batch.observed,
-                cache, client, account, instrument, venue)
+                cache, client, account, batch.rates.as_deref(),
+                reconciliation::FillScope::Query { instrument, venue, window })
         })
     }
 
@@ -606,6 +617,14 @@ impl ExecutionClient for CtpExecutionClient {
         true
     }
 
+    // Inferred fills have no native offset or trading day. Never allow a
+    // generic maker/taker fallback to invent an economic CTP execution.
+    fn calculate_commission(&self, _: &nautilus_model::instruments::InstrumentAny,
+        _: nautilus_model::types::Quantity, _: nautilus_model::types::Price,
+        _: nautilus_model::enums::LiquiditySide) -> Result<Option<nautilus_model::types::Money>> {
+        bail!("CTP inferred fill lacks native offset and commission evidence")
+    }
+
     fn retain_unresolved_submissions(&self) -> bool {
         true
     }
@@ -679,7 +698,7 @@ impl ExecutionClient for CtpExecutionClient {
                 generation_sequence: Arc::clone(&self.generation_sequence),
                 health: Arc::clone(&self.health),
                 report_routes: Arc::clone(&self.report_routes),
-                report_rates: rates,
+                report_rates: rates.map(Arc::new),
                 dispatch,
             };
             // One actual native Trader endpoint. Account reports and

@@ -98,6 +98,10 @@ async fn startup_report_requires_complete_consistent_queries(
         },
     )
     .unwrap();
+    assert!(client.requires_authoritative_fills());
+    assert!(client.calculate_commission(&intent::tests::contract(),
+        nautilus_model::types::Quantity::from(1), nautilus_model::types::Price::from("3100"),
+        nautilus_model::enums::LiquiditySide::NoLiquiditySide).is_err());
     assert!(client.generate_mass_status(None).await.is_err());
 
     let (queries, mut requests) = mpsc::channel(1);
@@ -205,7 +209,7 @@ async fn startup_report_requires_complete_consistent_queries(
             .collect();
         let orders = ExecutionCoverage::for_test("20261116".into(), vec![],
             orders, vec![], TraderHealth::for_test()).orders;
-        let batch = |rows| ReportBatch { trading_day: "20261116".into(),
+        let batch = |rows| ReportBatch { rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
             observed: get_atomic_clock_realtime().get_time_ns(), rows };
         assert!(response.send(Ok(batch(ReportRows::Orders(orders)).into())).is_ok());
         let WorkerRequest::Report { generation, query: ReportQuery::Trades, response, .. } =
@@ -256,7 +260,7 @@ async fn startup_report_requires_complete_consistent_queries(
         assert!(matches!(query, ReportQuery::Orders(Some((id, raw))) if id == instrument && raw == "m2701"));
         let rows = ExecutionCoverage::for_test("20261116".into(), vec![],
             vec![make_row()], vec![], TraderHealth::for_test()).orders;
-        assert!(response.send(Ok(ReportBatch {
+        assert!(response.send(Ok(ReportBatch { rates: None, bound_at: UnixNanos::default(),
             trading_day: "20261116".into(), observed: get_atomic_clock_realtime().get_time_ns(),
             rows: ReportRows::Orders(rows),
         }.into())).is_ok());
@@ -268,10 +272,25 @@ async fn startup_report_requires_complete_consistent_queries(
     let (fills, ()) = tokio::join!(client.generate_fill_reports(fill_cmd), async {
         let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected independent trade query") };
-        assert!(response.send(Ok(ReportBatch { trading_day: "20261116".into(),
+        assert!(response.send(Ok(ReportBatch { rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
             observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Trades(vec![]) }.into())).is_ok());
     });
     assert!(fills.unwrap().is_empty());
+    // Runtime position reconciliation asks for both bounds. An empty
+    // response proves nothing outside the observed session.
+    for (start, end, covered) in [(10, 20, true), (9, 20, false), (10, 21, false)] {
+        let cmd = GenerateFillReports::new(uuid, ts, Some(instrument), None,
+            Some(UnixNanos::from(start as u64)), Some(UnixNanos::from(end as u64)), None, None);
+        let (result, ()) = tokio::join!(client.generate_fill_reports(cmd), async {
+            let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
+                requests.recv().await.unwrap() else { panic!("unexpected bounded trade query") };
+            assert!(response.send(Ok(ReportBatch {
+                rates: None, bound_at: UnixNanos::from(10_u64), trading_day: "20261116".into(),
+                observed: UnixNanos::from(20_u64), rows: ReportRows::Trades(vec![]),
+            }.into())).is_ok());
+        });
+        assert_eq!(result.is_ok(), covered);
+    }
     let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None, None);
     let (positions, ()) = tokio::join!(client.generate_position_status_reports(&position_cmd), async {
         let WorkerRequest::Report { query: ReportQuery::Positions, response, .. } =
@@ -318,7 +337,7 @@ async fn startup_report_requires_complete_consistent_queries(
                 first_request.get_or_insert_with(|| get_atomic_clock_realtime().get_time_ns());
                 let changed = interrupt && matches!(rows, ReportRows::Trades(_));
                 if changed { callback_health.mark_private_update_for_test(); }
-                assert!(response.send(Ok(ReportBatch { trading_day: "20261116".into(),
+                assert!(response.send(Ok(ReportBatch { rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
                     observed: get_atomic_clock_realtime().get_time_ns(), rows }.into())).is_ok());
                 if changed { break; }
             }
