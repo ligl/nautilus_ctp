@@ -66,8 +66,27 @@ impl TraderEvents {
         self.stream.ensure_session_valid()
     }
 
-    pub(super) fn take_private(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.private)
+    /// Retire only the prefix the downstream owner has accepted. A failed
+    /// delivery may have partially applied side effects; retain that event
+    /// and its untouched suffix, retire the generation, and require standard
+    /// reconciliation rather than retrying in this session.
+    pub(super) fn consume_private(
+        &mut self, mut consumer: impl FnMut(Event) -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_session_valid()?;
+        let mut consumed = 0;
+        let result = self.private.iter().try_for_each(|event| {
+            consumer(event.clone_private())?;
+            consumed += 1;
+            Ok(())
+        });
+        self.private.drain(..consumed);
+        if result.is_err() {
+            self.validity.invalidate();
+            log::warn!("CTP private delivery failed after {consumed} observations; {} retained for generation retirement",
+                self.private.len());
+        }
+        result
     }
 
     #[cfg(test)]

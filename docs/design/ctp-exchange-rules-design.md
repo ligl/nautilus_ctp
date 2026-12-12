@@ -150,3 +150,9 @@ ER1/ER2 可先验证纯函数，不以全六所原生证据为前提；fixture �
 ## 8. ER1/ER2 有界实现
 
 ER1/ER2 已编码：common/exchange_rules.rs 提取原有分桶平仓算法及 RateTerms::estimate；close.rs 旧入口/序列化不变；rates.rs 复用同一金额计算与 CommissionAllocation，原 observed-offset 规则仍为 generic Close 两档实际每手等价才可估算，显式档和隔离结算候选行为不变。CommissionRate 的原生 BizType 与作用域仍留在 rates.rs，不复制六费率 DTO。ER2 的 ExchangeRules/CloseCapacity/PositionConsumption/CommissionPlan 目前仅编入测试，以避免未使用的生产接口或提前启用未经实证的市场模型；ER3 实际消费者接入时解除相应 cfg(test) 并审查最终签名。固定参考截面缩减测试覆盖 DCE/CZCE 连续平仓、单笔混合量、方向隔离；另覆盖等价费用、unknown/zero、整手和物理限制、非负、溢出及小状态穷举 A<=T。未改动态状态、Provider、Core、SDK、公开 CustomData、权限或依赖。Rust 测试尚待 owner 本地执行，不宣称通过。ER3a 先处理原生事实保留/去重/失败边界，不抢先接入额度。
+
+## 9. ER3a 第一切片：原生交付失败边界
+
+统一 TraderEvents::consume_private 代替生产 take_private + collect/for 循环：正常 worker、资金查询、四流查询及 pacing 内私有事件使用同一前缀退休契约。scope 或下游 consumer 返回 Err 时，仅已成功接受的前缀移除，失败项和未处理后缀仍在原有 bounded session-local buffer，session validity 立即失效，不重试可能已经产生部分副作用的事件。原生 Trade-before-Order 的本地 held 批次同样仅退休成功前缀；外部 held 路径原先已逐条移除成功项，保持不变。未增加任何新账本、序号或持久化机制。
+
+这里的接受是当前下游处理成功（可能只是暂存 held 或事件入队），不是 Core 应用确认。失败会沿现有 generation 退休/标准 reconciliation 契约停止执行；原始 session-local buffer 在 SDK release 后随 generation 销毁，不能保证跨进程保留、远端历史完整性或恢复成功。不在错误后继续按不明顺序推进库存/额度，也不重送已可能交付的 fill。新增三个离线测试覆盖首/中/末行消费失败、scope 冲突与后续有效事件保留、pacing 失败不发送下一请求；原成功 pacing 测试改用新接口。尚未编译执行。ER3a 仍需闭合未知费用的合法事实表达及 query/reconciliation 恢复证据、统一已有 witness 的经济更新点；本切片不宣称全部解决或扩大生产准入。

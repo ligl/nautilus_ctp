@@ -1269,11 +1269,97 @@ async fn pacing_delivers_private_facts_before_the_next_query_send() {
         assert_eq!(delivered.load(Ordering::Acquire), 1);
         0
     }, &mut |events| {
-        for event in events.take_private() {
+        events.consume_private(|event| {
             assert!(matches!(event, Event::PrivateOrder(..)));
             delivered.fetch_add(1, Ordering::Release);
-        }
-        Ok(())
+            Ok(())
+        })
     }).await.unwrap();
     assert!(events.private_observations().is_empty());
+}
+
+#[tokio::test]
+async fn private_delivery_retires_only_successful_prefix_and_never_retries_failed_generation() {
+    for fail_at in [0, 1, 2] {
+        let (sink, stream) = callback_queue(8);
+        let validity = sink.validity();
+        validity.front_connected();
+        validity.confirm_login().unwrap();
+        let mut callbacks = Callbacks {
+            events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
+        };
+        let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+        for quantity in 1..=3 {
+            let trade = CThostFtdcTradeField { Volume: quantity, ..Default::default() };
+            callbacks.on_rtn_trade(Some(&trade));
+            assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+        }
+        let mut attempted = Vec::new();
+        let error = events.consume_private(|event| {
+            let Event::PrivateTrade(_, row) = event else { panic!("Expected trade") };
+            attempted.push(row.row.quantity);
+            ensure!(attempted.len() - 1 != fail_at, "injected delivery error");
+            Ok(())
+        }).unwrap_err();
+        assert!(error.to_string().contains("injected delivery error"));
+        assert_eq!(attempted, (1..=fail_at as i32 + 1).collect::<Vec<_>>());
+        assert_eq!(events.private_observations().iter().map(|event| {
+            let Event::PrivateTrade(_, row) = event else { panic!("Expected retained trade") };
+            row.row.quantity
+        }).collect::<Vec<_>>(), (fail_at as i32 + 1..=3).collect::<Vec<_>>());
+        assert!(!validity.is_valid());
+        assert!(events.consume_private(|_| panic!("Retired generation must not redeliver")).is_err());
+    }
+}
+
+#[tokio::test]
+async fn private_scope_failure_retains_bad_row_and_later_valid_trade() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let mut callbacks = Callbacks {
+        events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
+    };
+    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    for (quantity, investor) in [(1, "investor"), (2, "foreign"), (3, "investor")] {
+        let mut raw = CThostFtdcTradeField { Volume: quantity, ..Default::default() };
+        put(&mut raw.BrokerID, "9999", "BrokerID").unwrap();
+        put(&mut raw.InvestorID, investor, "InvestorID").unwrap();
+        callbacks.on_rtn_trade(Some(&raw));
+        assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
+    }
+    let mut delivered = Vec::new();
+    let error = events.consume_private(|event| {
+        let event = TraderSession::scope_private_event(event, "9999", "investor", "funds")?;
+        let TraderPrivateEvent::Trade(_, row) = event else { panic!("Expected trade") };
+        delivered.push(row.row.quantity);
+        Ok(())
+    }).unwrap_err();
+    assert!(error.to_string().contains("different investor"));
+    assert_eq!(delivered, vec![1]);
+    assert_eq!(events.private_observations().len(), 2);
+    assert!(matches!(&events.private_observations()[0], Event::PrivateTrade(_, row) if row.row.quantity == 2));
+    assert!(matches!(&events.private_observations()[1], Event::PrivateTrade(_, row) if row.row.quantity == 3));
+    assert!(!validity.is_valid());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pacing_failure_never_sends_next_query_or_retires_failed_fact() {
+    let (sink, stream) = callback_queue(8);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let mut callbacks = Callbacks {
+        events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
+    };
+    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut pacing = QueryPacing::new();
+    pacing.send(&mut events, "first", |_| 0).await.unwrap();
+    callbacks.on_rtn_trade(Some(&CThostFtdcTradeField { Volume: 1, ..Default::default() }));
+    let result = pacing.send_with(&mut events, "next", |_| panic!("Query must not be sent"),
+        &mut |events| events.consume_private(|_| anyhow::bail!("injected consumer failure"))).await;
+    assert!(result.is_err());
+    assert_eq!(events.private_observations().len(), 1);
+    assert!(!validity.is_valid());
 }

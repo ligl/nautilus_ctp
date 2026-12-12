@@ -391,13 +391,11 @@ impl TraderWorker {
                 // Once ready, drain retained facts before sleeping.
                 let day = session.login_trading_day()?.to_owned();
                 if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
-                    for event in session.take_private_events()? {
-                        dispatch.observe_routed(&self.report_routes, epoch, &day, event)?;
-                    }
+                    session.consume_private_events(|event|
+                        dispatch.observe_routed(&self.report_routes, epoch, &day, event))?;
                 } else if self.dispatch.is_none() {
-                    for event in session.take_private_events()? {
-                        self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_deref())?;
-                    }
+                    session.consume_private_events(|event|
+                        self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_deref()))?;
                 }
             }
             let account_active = self.generation.load(Ordering::Acquire) == epoch

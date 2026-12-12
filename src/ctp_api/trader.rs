@@ -351,7 +351,6 @@ enum Event {
 }
 
 impl Event {
-    #[cfg(test)]
     fn clone_private(&self) -> Self {
         match self {
             Self::PrivateOrder(at, row) => Self::PrivateOrder(*at, Arc::clone(row)),
@@ -1078,10 +1077,8 @@ impl TraderSession {
         put(&mut request.CurrencyID, "CNY", "CurrencyID")?;
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
             if let Some(consumer) = on_private.as_deref_mut() {
-                for event in events.take_private() {
-                    consumer(Self::scope_private_event(event, &login.broker_id,
-                        investor_id, native_account_id)?)?;
-                }
+                events.consume_private(|event| consumer(Self::scope_private_event(
+                    event, &login.broker_id, investor_id, native_account_id)?))?;
             }
             Ok(())
         };
@@ -1299,10 +1296,8 @@ impl TraderSession {
         let binding = self.account_binding.as_ref().context("CTP Trader account is not bound")?;
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
             if let Some(consumer) = on_private.as_deref_mut() {
-                for event in events.take_private() {
-                    consumer(Self::scope_private_event(event, &login.broker_id,
-                        &binding.investor_id, &binding.account_id)?)?;
-                }
+                events.consume_private(|event| consumer(Self::scope_private_event(
+                    event, &login.broker_id, &binding.investor_id, &binding.account_id)?))?;
             }
             Ok(())
         };
@@ -1346,16 +1341,18 @@ impl TraderSession {
         self.events.retire_private_order(batch, &health)
     }
 
-    /// Drain the single native queue. Validate account scope before handing
-    /// facts to the execution owner; a failure retires this generation.
-    pub(crate) fn take_private_events(&mut self) -> Result<Vec<TraderPrivateEvent>> {
+    /// Deliver retained facts in ingress order, validating scope one at a
+    /// time. Keep the failed event and suffix until generation retirement;
+    /// this is not a durable receipt or a Core application acknowledgement.
+    pub(crate) fn consume_private_events(
+        &mut self, mut consumer: impl FnMut(TraderPrivateEvent) -> Result<()>,
+    ) -> Result<()> {
         let (login, binding) = self.query_identity()?;
         let broker = login.broker_id.clone();
         let investor = binding.investor_id.clone();
         let account = binding.account_id.clone();
-        self.events.take_private().into_iter()
-            .map(|event| Self::scope_private_event(event, &broker, &investor, &account))
-            .collect()
+        self.events.consume_private(|event| consumer(Self::scope_private_event(
+            event, &broker, &investor, &account)?))
     }
 
     fn scope_private_event(event: Event, broker: &str, investor: &str, account: &str)

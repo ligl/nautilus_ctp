@@ -559,3 +559,7 @@ RateFacts 在当前账户内按完整 InstrumentId 核对交易日和乘数。Co
 ## ExchangeRules ER1/ER2 — 2026-12-13
 
 Implemented SDK-independent shared close allocation and raw fee arithmetic; existing explicit close API and observed-offset fee admission unchanged. Candidate market consumption/quota rules compiled only in tests; no new command permissions, runtime quota state or broker queries. Reduced external DCE/CZCE evidence and invariant/error cases encoded as tests, not executed here. See [design §8](../design/ctp-exchange-rules-design.md). Owner offline regression pending. ER3a native fact retention before runtime integration.
+
+## ExchangeRules ER3a — 2026-12-13 (retained prefix)
+
+Normal worker and query-time private event consumers now retire only successfully handled prefixes; failure retains current and unprocessed observations until generation retirement, invalidates the session and does not replay potentially partially applied effects. Local held trade-before-order batches likewise retire only their successful prefix. Existing external held path already retains unprocessed facts. No durable ledger, new native commands or broader admission. This is a session-local failure-boundary correction, not proof of complete native history or Core application/recovery. Three focused offline tests added; uncompiled/unexecuted here. Unknown fee fact representation and shared economic witness integration remain ER3 work. See [design §9](../design/ctp-exchange-rules-design.md).

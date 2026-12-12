@@ -1157,11 +1157,20 @@ impl Dispatch {
                         order.cancel_report = Some(report);
                     }
                 }
-                if let Some(held) = self.held.remove(&venue) {
-                    for (received, trade) in held {
+                if let Some(held) = self.held.get_mut(&venue) {
+                    // As with the native queue, retire only successfully
+                    // delivered facts. Do not lose the failed fill or later
+                    // held trades when one fill fails after partial effects.
+                    let mut consumed = 0;
+                    let result = held.iter().try_for_each(|(received, trade)| {
                         order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
-                            &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), received, trade)?;
-                    }
+                            &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), *received, Arc::clone(trade))?;
+                        consumed += 1;
+                        Ok::<(), anyhow::Error>(())
+                    });
+                    held.drain(..consumed);
+                    result?;
+                    self.held.remove(&venue);
                 }
                 order.publish_cancel(&self.emitter)?;
             }
