@@ -180,6 +180,9 @@ H：Instrument 的 Long/ShortMarginRatio、MaxMarginSideAlgorithm；InstrumentMa
 
 ### C7.3 成交费用与报撤费用是不同经济事实
 
+O（Owner 2026-12-12，原厂 SDK 6.7.13、第二套 SimNow、Trader TradingDay=20261211）：完成 rb2701 1手与2手各一次开平，前后六费率相同，四笔成交原始费3.036/3.035/6.072/6.070，日内账户 Commission 增量3.041/3.040/6.082/6.080（约 2e-15 浮点尾差），每手差0.005，复现 J16 外部盘中观察。两手均单笔成交；预测逐笔结算四舍五入合计18.22，逐手18.24，实际日内18.243，原始18.213。结算确认成功不等于结算单核验。该差分是同一模拟环境账户级观察，不能视作 Trade 自带 Commission 或生产实际收费，不推断0.005的经济性质。保留原有 Reported Account，结算费用候选与日内观测分开，不重复入账；目前不放开生产费用 gate。见 docs/testing/ctp-6713-commission-verification.md。
+
+
 O（2026-12-11 交易日，原厂 6.7.13，run-1797080621651294963-210209）：SHFE/rb2701 精确期货定义 ProductClass=1、乘数10，按金额三档均0.0001、按手均0；带 SHFE 的手续费请求16回报 ExchangeID/BizType 均空、InvestorRange=3、InvestUnitID 空。空不是明确 Future；研究可按请求关联及精确期货定义形成有标记候选，禁止伪造回报值。查询返回同前缀期权定义，须精确匹配合约。当前无成交或结算样本；保留生产业务类型及有效时间 gate。
 
 H：InstrumentCommissionRate(S 872–901) 区分开仓、平仓、平今及各自按金额/数量的两个费率，另有 investor range、business type、invest unit 等；InstrumentOrderCommRate(S 4706–4731; T 220,839) 另有报单与撤单的 ByVolume/ByTrade 参数，含 hedge flag 等。Trade(S 1902–1969) 不含逐笔 Commission；OnRtnTrade 和 OnRspQryTrade 均使用该结构（T 130,271）。Position/Account 有聚合 Commission，不是逐笔费用分摊。SettlementInfo 有 Content 文本，不能假定一定含所需逐笔结构化字段。上述结论限定本研究的普通期货成交接口，不声称任意专用接口不存在费用信息。

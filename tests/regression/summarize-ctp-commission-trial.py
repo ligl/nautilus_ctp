@@ -9,6 +9,11 @@ import json
 from pathlib import Path
 
 CENT = Decimal("0.01")
+# Diagnostic only: preserve the wire-derived Decimal delta verbatim. This
+# absolute tolerance distinguishes sub-cent model differences from the
+# tiny f64 representation residuals in the observed account snapshots.
+# It is not a settlement comparison or a production monetary rounding rule.
+OBSERVATION_TOLERANCE = Decimal("0.000000001")
 RATE_FIELDS = tuple(p + s for p in ("Open", "Close", "CloseToday")
                     for s in ("RatioByMoney", "RatioByVolume"))
 
@@ -179,17 +184,27 @@ def summarize(run):
             "per_lot_half_up":sum((f/q).quantize(CENT,rounding=ROUND_HALF_UP)*q
                                   for f,(_,q) in zip(raw_fees,parts)),
             "per_order_half_up":sum(raw_fees).quantize(CENT,rounding=ROUND_HALF_UP)}
+        # A prior external SimNow observation, independently reproduced in
+        # the owner's 20261211 trial. Not a declared fee or settlement rate.
+        candidates["raw_plus_half_cent_per_lot_observation"] = (
+            candidates["raw"] + Decimal("0.005") * quantity)
+        comparable = stable and previous_quiet and current_quiet
         legs.append({"offset":offset,"quantity":quantity,
                      "fills":[{"price":str(p),"quantity":int(q)} for p,q in parts],
                      "account_commission_delta":str(delta),
                      "query_cuts_quiet":previous_quiet and current_quiet,
                      "candidate_totals":{k:str(v) for k,v in candidates.items()} if stable else None,
                      "equal_candidates": [k for k,v in candidates.items() if delta==v]
-                         if stable and previous_quiet and current_quiet else None})
+                         if comparable else None,
+                     "near_candidates_diagnostic": [k for k,v in candidates.items()
+                         if abs(delta-v) <= OBSERVATION_TOLERANCE] if comparable else None,
+                     "delta_minus_raw_per_lot": str((delta-candidates["raw"])/quantity)
+                         if comparable else None})
         previous,previous_account,previous_quiet = current,total,current_quiet
     return {"status":"INTRADAY_OBSERVATION_ONLY","trading_day":day,"instrument":"rb2701",
             "events_sha256":hashlib.sha256(raw).hexdigest(),"rate_before_after_equal":stable,
             "rates_before":{k:str(v) for k,v in rates.items()},"legs":legs,
+            "near_candidate_absolute_tolerance_cny":str(OBSERVATION_TOLERANCE),
             "baseline_inventory_restored":True,"preserved_position_buckets":len(baseline),
             "settlement_confirmation_observed":summary["settlement_confirmed"],
             "settlement_verified":False,"rate_effective_time_verified":False,
