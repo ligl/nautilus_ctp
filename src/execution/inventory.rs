@@ -156,6 +156,8 @@ struct Totals {
     frozen: [i64; 2],
     position_seen: [bool; 2],
     active: [i64; 2],
+    opening_frozen: i64,
+    active_opening: i64,
 }
 
 fn opening_side(side: CtpOrderSide) -> PositionSide {
@@ -190,6 +192,8 @@ pub(super) fn project_close_rows(
 ) -> Result<Vec<CloseInventory>> {
     trading_date(day)?;
     let mut totals: HashMap<(InstrumentId, PositionSide), Totals> = HashMap::new();
+    // Temporary baseline evidence only; no opening order ledger or new reservation.
+    let mut opening_targets: HashMap<&str, (InstrumentId, PositionSide)> = HashMap::new();
     for row in positions {
         // Non-SHFE flat rows do not constrain SHFE close admission.
         if row.exchange.as_ref().ok() != Some(&CtpExchange::Shfe) && !row.has_exposure() { continue; }
@@ -207,17 +211,27 @@ pub(super) fn project_close_rows(
         };
         ensure!(row.today == if bucket == 0 { row.quantity } else { 0 },
             "CTP inconsistent PositionDate/TodayPosition");
-        let frozen = match side {
-            PositionSide::Long if row.long_frozen == 0 => row.short_frozen,
-            PositionSide::Short if row.short_frozen == 0 => row.long_frozen,
-            _ => anyhow::bail!("CTP unsupported physical freeze scope"),
+        let (frozen, same_side_frozen) = match side {
+            PositionSide::Long => (row.short_frozen, row.long_frozen),
+            PositionSide::Short => (row.long_frozen, row.short_frozen),
+            PositionSide::Flat => unreachable!("Native position direction is non-flat"),
         };
+        // SimNow 6.7.13 (048): rb2701 today-long with a working buy-open
+        // has LongFrozen=1, ShortFrozen=0. Only exempt a same-side freeze
+        // on the observed single-sided today scope, with full matching
+        // working opening quantity. Do not infer a general freeze formula.
+        if same_side_frozen != 0 {
+            ensure!(bucket == 0 && row.quantity > 0
+                && opening_targets.insert(row.instrument.as_str(), (id, side)).is_none(),
+                "CTP unsupported physical opening freeze scope");
+        }
         ensure!(frozen <= row.quantity, "CTP frozen quantity exceeds physical position");
         let t = totals.entry((id, side)).or_default();
         ensure!(!t.position_seen[bucket], "CTP duplicate physical position bucket");
         t.position_seen[bucket] = true;
         t.gross[bucket] = i64::from(row.quantity);
         t.frozen[bucket] = i64::from(frozen);
+        if bucket == 0 { t.opening_frozen = i64::from(same_side_frozen); }
     }
     let mut seen_orders = HashSet::new();
     for observation in orders {
@@ -231,7 +245,25 @@ pub(super) fn project_close_rows(
             continue;
         }
         let offset = row.offset.context("Missing CTP order offset")?;
-        if offset == Offset::Open { continue; }
+        if offset == Offset::Open {
+            let Some(&(id, target_side)) = opening_targets.get(row.instrument.as_str()) else {
+                continue;
+            };
+            // An unrelated, known market cannot explain this SHFE freeze.
+            if row.exchange.as_ref().is_ok_and(|market| *market != CtpExchange::Shfe) { continue; }
+            ensure!(resolve(&row.instrument, &row.exchange)? == id
+                && row.trading_day == day && row.is_speculative_limit_day
+                && row.quantity > 0 && row.traded >= 0 && row.remaining > 0
+                && row.quantity.checked_sub(row.traded) == Some(row.remaining),
+                "CTP unsupported opening freeze evidence");
+            let side = opening_side(row.side.context("Missing CTP opening order direction")?);
+            ensure!(side == target_side, "CTP ambiguous opening freeze direction");
+            ensure!(seen_orders.insert(super::reconciliation::order_id(id, day, &row.system_id)?),
+                "CTP duplicate native freeze commitment");
+            let active = &mut totals.get_mut(&(id, side)).context("Missing CTP opening freeze target")?.active_opening;
+            *active = active.checked_add(i64::from(row.remaining)).context("CTP opening freeze overflow")?;
+            continue;
+        }
         let id = resolve(&row.instrument, &row.exchange)?;
         ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.trading_day == day
             && row.is_speculative_limit_day && row.quantity > 0 && row.traded >= 0
@@ -243,6 +275,17 @@ pub(super) fn project_close_rows(
         let side = closing_side(row.side.context("Missing CTP close order direction")?);
         let active = &mut totals.entry((id, side)).or_default().active[bucket];
         *active = active.checked_add(i64::from(row.remaining)).context("CTP close commitment overflow")?;
+    }
+    for ((id, side), t) in &totals {
+        if t.opening_frozen == 0 { continue; }
+        let opposite = match side {
+            PositionSide::Long => PositionSide::Short,
+            PositionSide::Short => PositionSide::Long,
+            PositionSide::Flat => unreachable!("Native position direction is non-flat"),
+        };
+        ensure!(totals.get(&(*id, opposite)).is_none_or(|other| other.gross == [0, 0] && other.frozen == [0, 0]),
+            "CTP ambiguous gross opening freeze scope");
+        ensure!(t.opening_frozen == t.active_opening, "CTP physical opening freeze coverage mismatch");
     }
     let mut result = Vec::with_capacity(totals.len());
     for ((instrument_id, side), t) in totals {
@@ -289,6 +332,70 @@ mod tests {
         assert!(book.reserve(id, CtpOrderSide::Sell, Offset::CloseYesterday, 1).is_err());
         book.fill(id, CtpOrderSide::Sell, Offset::Open, 2).unwrap();
         assert_eq!(book.bucket(id, PositionSide::Short, Offset::CloseToday).unwrap().quantity, Quantity::from(2));
+    }
+
+    /// Reduced synthetic fixture reconstructed from hash-matched 048 rows
+    /// (original lines 84/85, 97/98; independent query lines 7/8, 10/11).
+    /// Original private identities are not persisted in the repository.
+    #[test]
+    fn shfe_same_side_opening_freeze_does_not_consume_close_quantity() {
+        let day = "20261130";
+        let rb: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
+        let hc: InstrumentId = "hc2701-XSGE.CTP".parse().unwrap();
+        let position = |symbol: &str, side| PositionSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: symbol.into(),
+            side: Some(side), bucket: Some(PositionBucket::Today), speculative: true,
+            quantity: 1, today: 1, long_frozen: 1, short_frozen: 0, trading_day: day.into(),
+        };
+        let positions = vec![position("rb2701", CtpPositionSide::Long), position("hc2701", CtpPositionSide::Short)];
+        let order = |symbol: &str, offset, native: &str| InvestorRow::order_for_test(OrderSnapshot {
+            local: LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: native.into() },
+            order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: symbol.into(), system_id: native.into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(offset),
+            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: day.into(),
+            insert_time: "13:30:22".into(), cancel_time: String::new(), trading_day: day.into(),
+        }, "test", "investor", "funds", native);
+        let open = order("rb2701", Offset::Open, "101");
+        let close = order("hc2701", Offset::CloseToday, "102");
+        let project = |positions: &[PositionSnapshot], orders: &[InvestorRow<OrderSnapshot>]| {
+            project_close_rows(day, positions, orders, |symbol, exchange| {
+                ensure!(exchange.as_ref().ok() == Some(&CtpExchange::Shfe), "Wrong exchange");
+                match symbol { "rb2701" => Ok(rb), "hc2701" => Ok(hc), _ => anyhow::bail!("Unknown instrument") }
+            })
+        };
+        let observations = project(&positions, &[open.clone(), close.clone()]).unwrap();
+        let long = observations.iter().find(|r| r.instrument_id == rb).unwrap();
+        let short = observations.iter().find(|r| r.instrument_id == hc).unwrap();
+        assert_eq!(long.today.available().unwrap(), Quantity::from(1));
+        assert_eq!(long.today.reserved, Quantity::from(0));
+        assert_eq!(short.today.available().unwrap(), Quantity::from(0));
+        assert_eq!(short.today.reserved, Quantity::from(1));
+        assert!(project(&positions, &[close.clone()]).is_err());
+        assert!(project(&positions, &[open.clone(), open.clone(), close.clone()]).is_err());
+        let mut wrong = open.clone();
+        wrong.quantity = 2;
+        wrong.remaining = 2;
+        assert!(project(&positions, &[wrong, close.clone()]).is_err());
+        let mut wrong = open.clone();
+        wrong.trading_day = "20261127".into();
+        assert!(project(&positions, &[wrong, close.clone()]).is_err());
+        let mut wrong = open.clone();
+        wrong.side = Some(CtpOrderSide::Sell);
+        assert!(project(&positions, &[wrong, close.clone()]).is_err());
+        let mut wrong = open.clone();
+        wrong.is_speculative_limit_day = false;
+        assert!(project(&positions, &[wrong, close.clone()]).is_err());
+        let mut wrong_bucket = positions.clone();
+        wrong_bucket[0].bucket = Some(PositionBucket::Yesterday);
+        wrong_bucket[0].today = 0;
+        assert!(project(&wrong_bucket, &[open.clone(), close.clone()]).is_err());
+        let mut gross = positions.clone();
+        let mut opposite = position("rb2701", CtpPositionSide::Short);
+        opposite.long_frozen = 0;
+        gross.push(opposite);
+        assert!(project(&gross, &[open, close]).is_err());
     }
 
     #[test]
