@@ -406,31 +406,47 @@ impl CtpDataClient {
         Ok(())
     }
 
-    fn change_subscriptions(
-        &self,
-        ids: &[InstrumentId],
-        mut change: impl FnMut(&mut Subscriptions) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(!ids.is_empty(), "CTP subscription has no instruments");
-        let commands = self.commands.as_ref().context("CTP MD is not started")?;
+    fn update_intent(&self, subscribe: bool, update: impl FnOnce(&mut SubscriptionSet) -> Result<()>) -> Result<()> {
+        let Some(commands) = &self.commands else {
+            // LiveNode can drain queued unsubscriptions after disconnect.
+            // Validate them normally, but there is no native intent left
+            // to release. Do not clear the host reset requirement here.
+            ensure!(!subscribe && self.restart_requires_reset && !self.tasks.is_open()
+                && self.tasks.is_empty(), "CTP MD is not started");
+            self.native_slot.ensure_idle()?;
+            return update(&mut SubscriptionSet::new());
+        };
         let mut requests = commands.borrow().as_ref().context("CTP MD is shutting down")?.clone();
-        for id in ids {
-            ensure!(
-                self.config.instrument_ids.binary_search(id).is_ok(),
-                "CTP instrument {id} is not configured"
-            );
-            change(requests.entry(*id).or_default())?;
-        }
+        update(&mut requests)?;
         commands.send(Some(requests))?;
         Ok(())
     }
 
+    fn change_subscriptions(
+        &self,
+        ids: &[InstrumentId],
+        subscribe: bool,
+        mut change: impl FnMut(&mut Subscriptions) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!ids.is_empty(), "CTP subscription has no instruments");
+        self.update_intent(subscribe, |requests| {
+            for id in ids {
+                ensure!(
+                    self.config.instrument_ids.binary_search(id).is_ok(),
+                    "CTP instrument {id} is not configured"
+                );
+                change(requests.entry(*id).or_default())?;
+            }
+            Ok(())
+        })
+    }
+
     fn set_subscription(&self, ids: &[InstrumentId], subscribe: bool) -> Result<()> {
-        self.change_subscriptions(ids, |requests| requests.set_quotes(subscribe))
+        self.change_subscriptions(ids, subscribe, |requests| requests.set_quotes(subscribe))
     }
 
     fn set_trade_subscription(&self, ids: &[InstrumentId], subscribe: bool) -> Result<()> {
-        self.change_subscriptions(ids, |requests| requests.set_trades(subscribe))
+        self.change_subscriptions(ids, subscribe, |requests| requests.set_trades(subscribe))
     }
 
     fn set_raw_subscription(&self, data_type: &DataType, subscribe: bool) -> Result<()> {
@@ -441,7 +457,7 @@ impl CtpDataClient {
             .copied()
             .find(|&id| *data_type == CtpTick::data_type(id))
             .context("Expected CtpTick for a configured CTP instrument")?;
-        self.change_subscriptions(&[id], |requests| requests.set_raw(subscribe))
+        self.change_subscriptions(&[id], subscribe, |requests| requests.set_raw(subscribe))
     }
 
     fn set_book_subscription(
@@ -450,7 +466,7 @@ impl CtpDataClient {
         channel: BookChannel,
         depth: Option<usize>,
     ) -> Result<()> {
-        self.change_subscriptions(ids, |requests| requests.set_book(channel, depth))
+        self.change_subscriptions(ids, depth.is_some(), |requests| requests.set_book(channel, depth))
     }
 
     fn require_exchange_calendar(&self, id: InstrumentId, period: BarPeriod) -> Result<()> {
@@ -469,23 +485,22 @@ impl CtpDataClient {
 
     fn set_bar_subscription(&self, types: &[BarType], subscribe: bool) -> Result<()> {
         ensure!(!types.is_empty(), "CTP bar subscription has no bar types");
-        let commands = self.commands.as_ref().context("CTP MD is not started")?;
-        let mut requests = commands.borrow().as_ref().context("CTP MD is shutting down")?.clone();
-        for &bar_type in types {
-            let id = bar_type.instrument_id();
-            ensure!(
-                self.config.instrument_ids.binary_search(&id).is_ok(),
-                "CTP instrument {id} is not configured"
-            );
-            let period = bars::period(bar_type, id)?;
-            let requests = requests.entry(id).or_default();
-            if subscribe {
-                self.require_exchange_calendar(id, period)?;
+        self.update_intent(subscribe, |requests| {
+            for &bar_type in types {
+                let id = bar_type.instrument_id();
+                ensure!(
+                    self.config.instrument_ids.binary_search(&id).is_ok(),
+                    "CTP instrument {id} is not configured"
+                );
+                let period = bars::period(bar_type, id)?;
+                let requests = requests.entry(id).or_default();
+                if subscribe {
+                    self.require_exchange_calendar(id, period)?;
+                }
+                requests.set_bar(bar_type, period, subscribe)?;
             }
-            requests.set_bar(bar_type, period, subscribe)?;
-        }
-        commands.send(Some(requests))?;
-        Ok(())
+            Ok(())
+        })
     }
 }
 

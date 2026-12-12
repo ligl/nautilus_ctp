@@ -462,3 +462,19 @@ Runtime baseline 4a2639e unchanged. Historical 6.7.13 SimNow records 001/031/043
 data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、全投影及多合约负载回放）。data-projection-benchmark 编译阶段 EXIT_101，rustc 写入 nautilus-common 和 nautilus-live 的 release 对象文件时目标路径不存在，未产生性能结果。按用户要求终止后续 release 构建，顶层进程退出 143。未完成日历性能、soak、独立 A/B 性能与整批校验，未达到全量验收。未连接真实或模拟柜台，未改变生产权限。
 
 独立 debug 补测（debug-followup）使用现有回放程序执行 storage-write 和 storage-read，均 EXIT_0。首次行情交付补测误用上轮 OpenCTP 程序配 CTP 测试库，版本检查拒绝，退出 1。用匹配的 CTP debug 程序重跑 md-live-recovery-fixture，退出 0。关闭阶段仍有 Unsubscribe CTP unreleased 日志，仅记录该脚本判据成功，未确认退订全部成功。补测不替代整批验收。
+
+## Trader 端到端专项审查及行情停机（2026-12-12）
+
+基线 `59dfdd4`。锁定上游 `663695d` 的 DataClientAdapter、LiveNode、ExecutionClient、ExecutionEngine、ExecutionManager 和本仓 session、routing、dispatch、inventory、account、reconciliation 对照结果见下表。两项修复的约束见实施契约 §13.26。
+
+| 路径 | 当前行为及边界 |
+|---|---|
+| 账户与连接 | 私有路由安装前只读连接可有限重试，重发 reported AccountState。旧代次的报告任务和跨代 mass 批次失效。安装后失联会停止 worker 并向宿主返回错误，不自动重开执行。没有跨断线回报完整性的证明。 |
+| 标准报告与 Core | 可交付已确认身份的订单状态差异。上游无 venue position ID 时按合约、账户合计比较，双向 gross 和未证明的持仓经济修正仍受限。未决提交缺原生身份时不能以查询缺行认定拒单或重发。 |
+| 实时与历史成交 | 本地暂存成交的身份检查原先晚于终态恢复分支。新增反例在修复前错误返回成功，修复后要求零成交交付、无报告去重记录且派发失效。Core 的订单内去重无法替代跨订单归属校验。 |
+| 物理可平量 | 隔离路径中，撤单仅释放原委托量减柜台累计成交量，未收到的成交仍占用预留。真实平仓成交同时扣减持仓和预留。失联或归属冲突时尝试发布不可用，后续准入关闭。未证明真实柜台多策略并发及跨日冻结全覆盖。 |
+| 费用与生产门禁 | 隔离路径中，本地确认成交缺费时仍交付 OrderFilled，费用保持未知，限制新开仓。公开历史与外部 FillReport 仍需可证的原始费用。费率估算不证明实收。真实回放覆盖、无绑定提交的权威关联、历史费用及资金口径仍缺外部证据，生产发送保持关闭。 |
+
+本轮 debug 离线证据位于 `target/validation/shutdown.lA3KlZ`，在上述基线的工作区修改上执行。CTP 和 OpenCTP 分别运行 `cargo test --locked --offline --no-default-features --features <family>`，各 423 库测试、44 集成测试通过，9 库测试和 1 性能测试默认忽略。无 SDK 库测试 9 通过。双 SDK 的 md-live-recovery-fixture 均通过，分别记录 9 个成功退订、0 个 unreleased。新增校验规则能拒绝上轮 9 个未释放错误的日志。校验器单元测试 17 通过。两套 SDK 分别运行独立回环 Redis 的 --persistence，r3-covered 和 r4-rollover 均成功。未运行 release、性能或全量回归，未连接任何柜台。
+
+双 SDK 的 run-native-command-fixture.py 各 EXIT_0，每套 SDK 包含 2 个 Trader 生命周期场景、9 个原生命令协议场景和 27 个标准 LiveNode 场景。验证同日及跨日代次隔离、活动路由断线、未决提交查询、撤单重试、迟到回报、手续费未知和费率估算、已覆盖成交重放、平仓预留释放及物理刷新。上述结果仅覆盖本地隔离场景。

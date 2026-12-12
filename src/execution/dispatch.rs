@@ -891,6 +891,20 @@ impl Dispatch {
                 if let Some(instrument) = self.by_wire.get(&(exchange, row.instrument.clone())) {
                     let venue = order_id(*instrument, &row.trading_day, &row.system_id)?;
                     let trade = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+                    // Local trade-before-order witnesses are also claims,
+                    // including before a late fill takes the terminal report path.
+                    for (held_venue, held) in &self.held {
+                        for (_, prior) in held {
+                            let prior = prior.trade();
+                            if prior.exchange == row.exchange && prior.instrument == row.instrument
+                                && prior.trading_day == row.trading_day && prior.trade_id == row.trade_id
+                            {
+                                ensure!(tracked && *held_venue == venue && prior == row,
+                                    "CTP conflicting held local trade identity");
+                                if !self.by_venue.contains_key(&venue) { return Ok(()); }
+                            }
+                        }
+                    }
                     if let Some(id) = self.by_venue.get(&venue)
                         && let Some(receipt) = self.terminal.get(id)
                         && !receipt.trades.contains_key(&trade)
@@ -906,20 +920,6 @@ impl Dispatch {
                     }
                     if let Some(owner) = self.trade_owner.get(&trade) {
                         ensure!(tracked && self.by_venue.get(&venue) == Some(owner), "CTP trade identity conflicts across routing paths");
-                    }
-                    // Local trade-before-order witnesses are also claims,
-                    // even though no typed event has been emitted yet.
-                    for (held_venue, held) in &self.held {
-                        for (_, prior) in held {
-                            let prior = prior.trade();
-                            if prior.exchange == row.exchange && prior.instrument == row.instrument
-                                && prior.trading_day == row.trading_day && prior.trade_id == row.trade_id
-                            {
-                                ensure!(tracked && *held_venue == venue && prior == row,
-                                    "CTP conflicting held local trade identity");
-                                if !self.by_venue.contains_key(&venue) { return Ok(()); }
-                            }
-                        }
                     }
                     if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
                 }
@@ -1414,6 +1414,79 @@ mod tests {
         orders::{LimitOrder, OrderAny},
         types::Price,
     };
+
+    #[test]
+    fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
+        use crate::ctp_api::{OrderState, TraderHealth};
+        use crate::execution::{intent::tests::contract, routing::ReportRoutes};
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
+        use std::sync::atomic::AtomicU64;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let instrument = contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let owner = ClientOrderId::from("O-CANCELED");
+        let day = "20261201";
+        let at = reconciliation::event_time(day, "09:02:00")?;
+        let venue = order_id(id, day, "42")?;
+        let trade = TradeId::from("rb2701-XSGE.CTP:20261201:75");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument)?;
+        let routes = ReportRoutes::default();
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
+        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], false)?;
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
+            account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let (data, _rx) = unbounded_channel::<DataEvent>();
+        let profile = DispatchProfile {
+            fees: HashMap::from([((venue, trade), Money::from("2 CNY"))]), use_observed_rates: false,
+        };
+        let mut dispatch = Dispatch::new(emitter, profile, None, data.into());
+        dispatch.baseline_day = Some(day.into());
+        dispatch.by_wire.insert((CtpExchange::Shfe, "rb2701".into()), id);
+        dispatch.by_venue.insert(venue, owner);
+        let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+            trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
+            Price::from("3100"), TimeInForce::Day, None, false, false, false,
+            None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), at,
+        )));
+        let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
+        let native = OrderSnapshot {
+            local: local.clone(), order_status: b'5' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+            cancel_time: "09:02:00".into(), trading_day: day.into(),
+        };
+        let native = InvestorRow::order_for_test(native, "test", "investor", "funds", "     42");
+        dispatch.terminal.insert(owner, TerminalReceipt {
+            context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1,
+            venue: Some((venue, Arc::new(native))), trades: HashMap::new(), filled: 0,
+            canceled: Some((0, at)), rejected: false, insert: None, cancel: None,
+            rejected_cancels: HashMap::new(),
+        });
+        let fill = |system: &str, reference: &str| Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
+            order_ref: reference.into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: system.into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+            date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+        }, "test", "investor"));
+        // The same TradeID is already awaiting an order with a different OrderSysID.
+        dispatch.held.insert(order_id(id, day, "43")?, vec![(at, fill("43", "102"))]);
+        let event = TraderPrivateEvent::Trade(at, fill("42", "101"));
+        let error = dispatch.observe_routed(&routes, 1, day, event).unwrap_err();
+        assert!(error.to_string().contains("conflicting held local trade identity"));
+        assert!(events.try_recv().is_err());
+        assert!(!dispatch.ready());
+        routes.ensure_unclaimed_trade(1, trade)?;
+        Ok(())
+    }
 
     #[test]
     fn prior_unknown_commission_survives_when_only_core_position_history_is_retained() {

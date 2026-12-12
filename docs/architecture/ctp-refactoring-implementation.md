@@ -669,3 +669,9 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 - 依据[锁定的 Adapter Developer Guide](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L808-L814)，MD 的重复 connect 仅在已连接时直接成功。原 worker 恢复或退出期间返回错误，保留订阅与原生所有权，由原 worker 继续恢复。
 - 单笔订单报告、QueryOrder 和包含终态的批量订单报告可复用当前代次已经证明的撤单时间。worker 仅随本次查询传递匹配记录的累计成交量与时间，核对原生身份、委托条件和插入时间，投影时复核撤单时钟、成交量及观测上界。没有证据时仍要求自然日唯一。只查活动订单无需终态时间。跨代次、重启均不继承此证据。
 - GenerateFillReports 仅提供 VenueOrderId 时，从规范身份校验合约和交易日，使用该合约定义筛选原生行后再解析目标成交。显式合约必须一致。全账户查询继续验证完整范围，未知市场、未证明的费用和目标缺行仍按既有规则处理。
+
+### 13.26 停机退订与迟到成交归属（2026-12-12）
+
+[LiveNode 停机](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L2524-L2602) 时，策略停止回调发出的退订可能晚于原生 Release 才到达客户端。[DataClientAdapter](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/client.rs#L806-L844) 依赖成功返回清除对应订阅。已丢弃订阅意图、命令通道已移除、任务组关闭且为空、原生资源槽已空闲时，MD 对有效退订按已释放处理。仍校验合约、数据类型和 Bar 周期。不得接受新订阅、跳过重新连接前的 DataEngine reset，或将该返回解释为柜台退订 ACK。活动 worker 的订阅和重连逻辑不变。
+
+[锁定的成交去重契约](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L1615-L1628) 要求实时派发与对账路径共享成交身份。隔离 Dispatch 收到终态订单的迟到成交时，必须先核对等待订单回报的本地成交。相同市场、合约、交易日和 TradeID 若已对应不同 OrderSysID 或原始成交事实冲突，停止本代派发并失效可平量，不向 Core 发送冲突成交。已有归属一致的重放、原始手续费和标准 FillReport 规则不变。

@@ -966,6 +966,8 @@ def summarize_delivery(lines, expected_counts):
 
 def verify_md_projection_fixture(lines, symbol, live_base=None):
     lines = [ANSI_CSI.sub("", line) for line in lines]
+    unreleased = [line for line in lines if "Unsubscribe CTP unreleased" in line]
+    assert not unreleased, unreleased
     live = live_base is not None
     base = live_base if live else int(datetime.fromisoformat("2026-11-30T21:01:00+08:00").timestamp()) * 10**9
     expected = [("attempt", 0), ("confirmed", 0), ("released", 0), ("lost", 0),

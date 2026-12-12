@@ -130,6 +130,7 @@ class TestFailoverEvidence(unittest.TestCase):
         result = probe.verify_md_projection_fixture(lines, SYMBOL, base)
         self.assertEqual(result["backoff_ms"], [1100,1200])
         for bad in [
+            lines + ["Client command failed: Unsubscribe CTP unreleased [Quotes]"],
             [line.replace("delay_ms=1200", "delay_ms=2200") for line in lines],
             [line.replace("uptime_ms=118000", "uptime_ms=29999") for line in lines],
             [line.replace(f"init_ns={base+122*10**9}", f"init_ns={base+121*10**9}") for line in lines],

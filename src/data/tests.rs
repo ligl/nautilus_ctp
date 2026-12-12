@@ -5072,6 +5072,15 @@ async fn live_shutdown_with_retained_intent_requires_host_reset() {
     client.shutdown_ack = Some(shutdown_ack);
     client.disconnect().await.unwrap();
     drop(ack);
+    // Core may dispatch the actor's queued unsubscriptions after stop.
+    client.stop().unwrap();
+    client.set_trade_subscription(&[id], false).unwrap();
+    client.set_subscription(&[id], false).unwrap();
+    client.set_raw_subscription(&CtpTick::data_type(id), false).unwrap();
+    client.set_book_subscription(&[id], BookChannel::Deltas, None).unwrap();
+    client.set_bar_subscription(&[test_bar_type(id, "1-MINUTE")], false).unwrap();
+    assert!(client.set_trade_subscription(&[id], true).is_err());
+    assert!(client.set_subscription(&["rb2705-XSGE.CTP".parse().unwrap()], false).is_err());
     assert!(client.restart_requires_reset);
     assert!(client.connect().await.unwrap_err().to_string().contains("reset DataEngine"));
     client.reset().unwrap();
