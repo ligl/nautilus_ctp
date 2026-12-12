@@ -205,10 +205,13 @@ pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId
     client: ClientId, account: AccountId) -> Result<()> {
     let order = cache.order(&cmd.client_order_id).context("Missing Core cancellation order")?;
     ensure!(cmd.trader_id == trader && cmd.client_id.is_none_or(|id| id == client)
+        && cmd.params.is_none()
         && order.trader_id() == trader && order.account_id() == Some(account)
         && cache.client_id(&cmd.client_order_id) == Some(&client)
         && order.strategy_id() == cmd.strategy_id && order.instrument_id() == cmd.instrument_id
-        && cmd.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id)),
+        && cmd.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id))
+        && order.venue_order_id().is_none_or(|venue| cache.venue_order_id(&cmd.client_order_id) == Some(&venue)
+            && cache.client_order_id(&venue) == Some(&cmd.client_order_id)),
         "CTP cancellation identity mismatch");
     Ok(())
 }

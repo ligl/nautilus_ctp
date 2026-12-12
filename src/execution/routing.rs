@@ -12,7 +12,7 @@ use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmi
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus},
     events::{OrderCancelRejected, OrderEventAny},
-    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
@@ -85,7 +85,8 @@ impl ReportRoutes {
         }
         for report in mass.order_reports().values() {
             if !restore_known && !reconciliation::report_owned(cache, report)? { continue; }
-            if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled) { continue; }
+            // Report-owned terminal identities may still produce new fill
+            // evidence. Retaining identity here never authorizes a command.
             if let Some(id) = report.client_order_id {
                 let order = cache.order(&id).context("Missing confirmed Core order for private report route")?;
                 let context = OrderContext::from(&*order);
@@ -565,13 +566,19 @@ mod tests {
         assert_eq!(routes.project_order(1, "20261201", account, at,
             &InvestorRow::order_for_test(native.clone(), "test", "investor", "funds", "     42"))?.client_order_id, Some(owner));
 
-        let cmd = CancelOrder::new(trader, cache.borrow().order(&owner).unwrap().strategy_id(),
-            id, owner, Some(venue), UUID4::new(), at, Some(client), None);
+        let cmd = CancelOrder::new(trader, Some(client), cache.borrow().order(&owner).unwrap().strategy_id(),
+            id, owner, Some(venue), UUID4::new(), at, None, None);
         {
             let active = routes.active.lock().unwrap();
             let live = active.as_ref().unwrap();
             assert_eq!(live.cancel_target("20261201", &cmd)?.raw_system_id(), Some("     42"));
             assert!(live.cancel_target("20261202", &cmd).is_err());
+            let mut foreign = cmd.clone();
+            foreign.client_order_id = "WRONG-ORDER".into();
+            assert!(live.cancel_target("20261201", &foreign).is_err());
+            foreign = cmd.clone();
+            foreign.venue_order_id = None;
+            assert!(live.cancel_target("20261201", &foreign).is_err());
         }
         native.state = Some(OrderState::Canceled);
         native.order_status = b'5' as i8;

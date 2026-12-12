@@ -1062,7 +1062,19 @@ mod tests {
         let mut unresolved_cache = Cache::default();
         unresolved_cache.add_order(unconfirmed, None, Some(client), false).unwrap();
         unresolved_cache.build_index();
+        // A new session/process has the persisted Core submission, but
+        // neither a native local selector nor a confirmed venue index.
+        // The same account, contract and economic terms do not prove identity.
         assert!(correlate_cached_order(&unresolved_cache, client, &mut report()).is_err());
+        let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
+        assert!(ensure_cache_covered(&unresolved_cache, &empty).is_err());
+        let cmd = GenerateOrderStatusReport::new(UUID4::new(), 0.into(), Some(instrument),
+            Some(id), None, None, None);
+        assert!(resolve_query_identity(&unresolved_cache, client, account, &cmd).is_err());
+        let pending = unresolved_cache.order(&id).unwrap();
+        assert_eq!(pending.status(), OrderStatus::Submitted);
+        assert!(pending.venue_order_id().is_none());
+        assert_eq!(pending.filled_qty(), Quantity::from(0));
         let mut unrelated_account = report();
         unrelated_account.account_id = AccountId::from("CTP-OTHER");
         correlate_cached_order(&unresolved_cache, client, &mut unrelated_account).unwrap();

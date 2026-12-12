@@ -515,7 +515,7 @@ async fn native_live_node_orders() -> Result<()> {
     if matches!(scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
         let error = run.expect_err("Conflicting Core recovery facts must block startup");
         let expected_error = if scenario == "r3-close-offset-conflict" {
-            "native order identity/offset"
+            "CTP active recovery native terms conflict with Core intent"
         } else {
             "Cached active CTP order is absent from the query batch"
         };
@@ -542,6 +542,13 @@ async fn native_live_node_orders() -> Result<()> {
         } else { ClientOrderId::from("O-OPEN") };
         let open = cache.order(&opening_id).context("Missing Core opening order")?;
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
+        if scenario == "external-cancel-retry" {
+            assert_eq!(open.strategy_id().as_str(), "FIXTURE-001");
+            assert!(open.events().iter().any(|event| matches!(event,
+                nautilus_model::events::OrderEventAny::Initialized(init) if init.reconciliation)));
+            assert!(open.trade_ids().is_empty());
+            assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
+        }
         if scenario == "r3-working" {
             assert!(open.trade_ids().is_empty());
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
