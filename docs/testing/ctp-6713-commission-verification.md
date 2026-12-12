@@ -84,3 +84,7 @@ Owner 在 4b96a33 本机执行恢复脚本：HISTORICAL_ARCHIVE_HASH_MATCH，12 
 ### 原厂 smoke SIGSEGV 定位（1dac490）
 
 Owner 重编译成功，日志确认 MD/Trader Create、RegisterSpi、GetApiVersion 均成功。MD Release begin 后崩溃；GDB: CFtdcMdApiImpl::Release -> CThostFtdcUserApiImplBase::Release -> CThread::Join -> __pthread_clockjoin_ex(threadid=0)，当前测试未调用 Init。故直接故障发生于原厂库内线程 join 而非卸载库；旧未 Init smoke 的生命周期前提不成立。当前修订为本机 loopback Init、观察 TCP accept、Release，不连柜台且无业务请求。采集器 pre-Init 失败路径保留不完整资源至进程退出，标记失败。待本机验收；生产正常路径已有 Init，但生产异常生命周期另需审查，不据此宣布全面安全。保持手续费实证门禁。
+
+### 原厂 SDK 生命周期实证通过（bbd7834）
+
+Owner 本机输出显示 SDK hashes verified，MD/Trader Create、RegisterSpi、GetApiVersion 均成功（v6.7.13_20260225 14:16:30.12079）；Init 后两条独立 loopback TCP 连接被接受；MD/Trader Release 均正常返回、wrapper 与 caller SPI dropped；最终 PASS。run: test_data/local/evidence/captures/simnow/run-1797080426381160367-209799。与 1dac490 GDB 栈对照，未 Init 的 MD Release 进入 threadid=0 的 join 是已观察故障路径，新初始化路径未复现。原厂 SDK 恢复与本地生命周期准备完成；本机 TCP 无 CTP 协议响应，未连接真实 SimNow 前置、未登录/查询/报单，不能认定费用公式已实证。生产现有两个入口源码检查具备同步 Init 和 unwind 隔离，不改生产代码。后续在柜台服务时段执行只读费率/成交采集。

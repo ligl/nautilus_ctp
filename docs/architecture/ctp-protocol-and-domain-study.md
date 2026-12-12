@@ -56,6 +56,10 @@ H：ReqAuthenticate 包含 BrokerID、UserID、UserProductInfo、AuthCode、AppI
 
 I：通信连接、认证、登录、账户绑定、报表可用、Core 对账、具体命令准入分别成立；API 自动重连不证明自动恢复以上各项。无必要建立并行领域状态机，但不得丢失原生代际与能力状态。结算确认是独立请求，另有查询接口；不自动确认，不从登录推导已确认或交易就绪（T 710, 800; S 2026–2041, 5744–5753）。
 
+**O（2026-12-12，原厂 6.7.13 实证）**：相同历史 SHA256 SDK、binding f5d1e32。在 1dac490 的未 Init smoke 中，MD/Trader Create、RegisterSpi、GetApiVersion 成功；MD Release 进入 CFtdcMdApiImpl::Release → CThostFtdcUserApiImplBase::Release → CThread::Join → pthread join(threadid=0)，SIGSEGV。在 bbd7834 的 loopback smoke 中，MD/Trader 均执行 Init，观察两个本机 TCP accept，随后两者 Release 返回、SPI wrapper 与调用者 SPI 析构成功。只证明该 SDK/主机组合、这两条测试路径；不证明未 Init Trader Release 必然崩溃，也不证明所有 Init 返回后的异步异常均可安全释放。未验证柜台握手、登录或业务。
+
+I：不得把 Create 后任意状态的 Release 当作安全兜底。原厂采集器在 Init 未正常返回时保留不完整 native generation 至进程退出并标记失败。生产源码复核：md.rs / trader.rs 的 Create 非空检查后立即交 NativeFront；initialize 同步闭包持有 API、SPI、flow 与 lease，执行注册/Init，无 await；unwind 时保留资源及占用 lease，正常返回才进入登录/查询路径。因此现有两条生产入口已具备该异常保护，无需为 smoke 改造生产路径。NativeFront 的泛型构造与 close 接口本身未显式编码 Init 状态；后续若新增构造入口必须维持此约束。当前仅源码复核，不宣称生产异常路径的原厂实测已通过。
+
 ### C2.2 身份与作用域
 
 H：RspUserLogin(S 60–99) 包含 TradingDay、LoginTime、BrokerID、UserID、FrontID、SessionID、MaxOrderRef、各交易所时间、SysVersion、LoginDRIdentityID、UserDRIdentityID、LastLoginTime。QryUserSession 与 UserSession(S 2594–2603, 1972–1999) 有独立会话查询与 LoginDate/Time。H：FrontID/SessionID 为 int（D 1129/1134），OrderRef 为 char[13]（D 59）。不将有符号 session 强制变为正数，不把 OrderRef 等同全局订单号或假定 MaxOrderRef 的跨进程/中心唯一性。LoginDate 不等同 TradingDay；各交易所时钟字段不是逐笔事件时间。

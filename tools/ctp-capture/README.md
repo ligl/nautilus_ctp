@@ -119,3 +119,20 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 ### 2026-12-12：修正原厂 SDK smoke 的生命周期前提
 
 Owner 在 1dac490 的 GDB 栈确认 MD Create、RegisterSpi 和两库 GetApiVersion 成功，随后 MD Release 在原厂 CThread::Join -> pthread_join(threadid=0) 触发 SIGSEGV。旧 smoke 从未 Init，故不是合法的线程生命周期验收；不归因于 dlclose 或 SPI 重复释放。新 smoke 仅绑定 127.0.0.1 的临时端口，执行 Init 并观察两条真实 TCP 连接（不提供协议响应），随后显式 Release。外部使用 timeout 约束进程运行；任何崩溃或超时均不算 PASS。SimNow 采集器另标记 Init 是否返回，失败的 pre-Init generation 保留 API、SPI 和库映射至进程退出并标记失败，而非调用已证实不安全的 Release。其他 SDK 家族和生产 Adapter 保持不变。新路径待本机编译/实测；TCP accept 不证明登录或业务兼容性，也未证明所有原厂 Release 场景。
+
+### 本机 loopback 验收结果
+
+bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trader Release 及 SPI 析构成功，最终 PASS（run-1797080426381160367-209799）。SDK smoke 已通过，不等同线上柜台验收。手续费只读采集示例（已配置本机 SimNow profile，柜台服务时段执行）：
+
+```bash
+(
+  umask 077
+  unset CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_SETTLEMENT_BODY_PATH
+  CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_FEE_RATE=1 \\
+  CTP_CAPTURE_FEE_EXCHANGE=SHFE CTP_CAPTURE_QUERY_ONLY=1 \\
+  timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \\
+    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+)
+```
+
+原始证据留本机，不上传 local.toml、events.jsonl 或结算正文；使用 verify-ctp-6713-commission.py 默认 inventory 输出脱敏候选清单。
