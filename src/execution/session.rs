@@ -66,11 +66,19 @@ pub(super) enum WorkerRequest {
 // Finite per-worker service recovery budget, not a broker schedule.
 const READ_ONLY_RECONNECT_ATTEMPTS: usize = 3;
 
+/// Nonzero native generations are monotonically allocated for this client;
+/// zero is reserved for disconnected admission. Exhaustion cannot wrap.
+pub(super) fn allocate_generation(sequence: &AtomicU64) -> Result<u64> {
+    sequence.try_update(Ordering::AcqRel, Ordering::Acquire, |old| old.checked_add(1))
+        .map(|old| old + 1).map_err(|_| anyhow!("CTP Trader native generation exhausted"))
+}
+
 pub(super) struct TraderWorker {
     pub config: CtpExecutionClientConfig,
     pub native_slot: NativeFrontSlot,
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
+    pub generation_sequence: Arc<AtomicU64>,
     pub health: Arc<Mutex<Option<TraderHealth>>>,
     pub report_routes: Arc<super::routing::ReportRoutes>,
     pub dispatch: Option<Dispatch>,
@@ -115,9 +123,9 @@ impl TraderWorker {
         mut session: TraderSession,
         mut requests: mpsc::Receiver<WorkerRequest>,
         status: &mut FrontStatus,
+        mut epoch: u64,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
-        let mut epoch = 1_u64;
         let mut reconnect_attempts = 0;
         let mut backoff = front_backoff()?;
         status.update(true);
@@ -175,20 +183,36 @@ impl TraderWorker {
                     result = self.reopen() => result,
                 };
                 match attempt {
-                    Ok(new_session) => {
-                        session = new_session;
-                        // Only the public read-only client reaches this path.
-                        // A bound transport can serve explicit queries, but
-                        // neither activates execution nor certifies recovery.
-                        epoch = epoch.checked_add(1)
-                            .context("CTP Trader session generations exhausted")?;
-                        let health = session.health();
-                        ensure!(health.is_transport_valid(), "CTP reconnected session is invalid");
-                        *self.health.lock().map_err(|_| anyhow!("CTP Trader health unavailable"))? = Some(health);
-                        self.generation.store(epoch, Ordering::Release);
-                        status.update(true);
-                        log::warn!("CTP Trader transport reconnected; execution unavailable pending standard reconciliation");
-                        break;
+                    Ok((new_session, account)) => {
+                        // No report route was active. Reopen only transport
+                        // and reported account; Core startup mass remains
+                        // the sole owner of execution reconciliation.
+                        let new_epoch = allocate_generation(&self.generation_sequence);
+                        let bootstrap = (|| -> Result<u64> {
+                            let epoch = new_epoch?;
+                            let health = new_session.health();
+                            ensure!(health.is_current(), "CTP reconnected account evidence changed during bootstrap");
+                            self.emitter.try_emit_account_state(
+                                vec![account.balance], vec![account.margin], true,
+                                account.received_at, Some(account.info),
+                            )?;
+                            *self.health.lock().map_err(|_| anyhow!("CTP Trader health unavailable"))? = Some(health);
+                            Ok(epoch)
+                        })();
+                        match bootstrap {
+                            Ok(new_epoch) => {
+                                session = new_session;
+                                epoch = new_epoch;
+                                self.generation.store(epoch, Ordering::Release);
+                                status.update(true);
+                                log::warn!("CTP Trader transport/account reconnected; execution unavailable pending standard reconciliation");
+                                break;
+                            }
+                            Err(error) => {
+                                new_session.close().await.with_context(|| format!("CTP Trader reconnect bootstrap failed: {error:#}"))?;
+                                return Err(error);
+                            }
+                        }
                     }
                     Err(error) => {
                         if error.downcast_ref::<NativeReleaseError>().is_some() {
@@ -233,11 +257,11 @@ impl TraderWorker {
         ensure!(self.generation.load(Ordering::Acquire) == epoch
             && health.is_transport_valid(), "CTP account refresh requires a current session");
         let revision = health.activity_revision();
-        let snapshot = if let Some(dispatch) = &mut self.dispatch {
+        let snapshot = if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
             let day = session.login_trading_day()?.to_owned();
             let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
-        } else if self.report_routes.is_active(epoch) {
+        } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
             let day = session.login_trading_day()?.to_owned();
             let mut consume = |event| self.report_routes.deliver(epoch, &day, &self.emitter, event);
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
@@ -321,12 +345,19 @@ impl TraderWorker {
         loop {
             self.report_routes.ensure_healthy(epoch)?;
             let report_active = self.report_routes.is_active(epoch);
-            if report_active && self.dispatch.is_none() {
-                // Activation can race a callback already retained during
-                // startup. Drain before waiting on the next native activity.
+            if report_active {
+                // Before installation, isolated private facts remain
+                // retained; no early external or tracked classification.
+                // Once ready, drain retained facts before sleeping.
                 let day = session.login_trading_day()?.to_owned();
-                for event in session.take_private_events()? {
-                    self.report_routes.deliver(epoch, &day, &self.emitter, event)?;
+                if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
+                    for event in session.take_private_events()? {
+                        dispatch.observe_routed(&self.report_routes, epoch, &day, event)?;
+                    }
+                } else if self.dispatch.is_none() {
+                    for event in session.take_private_events()? {
+                        self.report_routes.deliver(epoch, &day, &self.emitter, event)?;
+                    }
                 }
             }
             let auto_refresh = self.generation.load(Ordering::Acquire) == epoch
@@ -341,13 +372,9 @@ impl TraderWorker {
                 biased;
                 result = session.wait_for_private_activity() => {
                     result?;
-                    if let Some(dispatch) = &mut self.dispatch {
-                        let day = session.login_trading_day()?.to_owned();
-                        for event in session.take_private_events()? {
-                            dispatch.observe_routed(&self.report_routes, epoch, &day, event)?;
-                        }
-                    }
-                    // The public route drains at the top of the loop.
+                    // Drain only after report/native ownership is
+                    // installed, at the top of the loop. Before that the
+                    // native callback queue retains unclassified facts.
                 },
                 () = self.report_routes.wait_change() => {},
                 request = requests.recv() => {
@@ -360,11 +387,11 @@ impl TraderWorker {
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
-                                if let Some(dispatch) = &mut self.dispatch {
+                                if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
                                     let day = session.login_trading_day()?.to_owned();
                                     let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
                                     session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
-                                } else if self.report_routes.is_active(epoch) {
+                                } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
                                     let mut consume = |event| self.report_routes.deliver(epoch, &day, &self.emitter, event);
                                     session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
@@ -527,6 +554,7 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::QueryAccount { generation, command_id } => {
+                            let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch {
                                 last_attempt = session.health().activity_revision();
@@ -538,8 +566,8 @@ impl TraderWorker {
                                 log::warn!("CTP account query {command_id} failed: {error:#}");
                             }
                             ensure!(session.health().is_transport_valid()
-                        && self.dispatch.as_ref().is_none_or(Dispatch::ready),
-                        "CTP account refresh lost transport or native coverage");
+                                && (!had_dispatch || self.dispatch.as_ref().is_some_and(Dispatch::ready)),
+                                "CTP account refresh lost transport or active native coverage");
                             continue;
                         },
                     };
@@ -602,11 +630,22 @@ impl TraderWorker {
         }
     }
 
-    async fn reopen(&self) -> Result<TraderSession> {
-        // Keep native authentication, account binding, scope checks and
-        // release guarantees. Do not publish account facts or reports from a
-        // newly connected transport before standard execution recovery.
-        let (session, _) = open_account(&self.config, &self.native_slot).await?;
-        Ok(session)
+    async fn reopen(&self) -> Result<(TraderSession, AccountProjection)> {
+        open_account(&self.config, &self.native_slot).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_generation_never_reuses_disconnected_or_previous_identity() {
+        let sequence = AtomicU64::new(0);
+        assert_eq!(allocate_generation(&sequence).unwrap(), 1);
+        assert_eq!(allocate_generation(&sequence).unwrap(), 2);
+        sequence.store(u64::MAX, Ordering::Release);
+        assert!(allocate_generation(&sequence).is_err());
+        assert_eq!(sequence.load(Ordering::Acquire), u64::MAX);
     }
 }

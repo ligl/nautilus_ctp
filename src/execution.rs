@@ -63,6 +63,8 @@ pub(crate) struct CtpExecutionClient {
     cache: CacheView,
     emitter: ExecutionEventEmitter,
     generation: Arc<AtomicU64>,
+    // Never reuse an epoch when a new native handle replaces an old one.
+    generation_sequence: Arc<AtomicU64>,
     health: Arc<Mutex<Option<TraderHealth>>>,
     report_routes: Arc<routing::ReportRoutes>,
     tasks: TaskGroup,
@@ -126,6 +128,7 @@ impl CtpExecutionClient {
             cache,
             emitter,
             generation: Arc::new(AtomicU64::new(0)),
+            generation_sequence: Arc::new(AtomicU64::new(0)),
             health: Arc::new(Mutex::new(None)),
             report_routes: Arc::new(routing::ReportRoutes::default()),
             tasks: TaskGroup::new(),
@@ -137,7 +140,7 @@ impl CtpExecutionClient {
     }
 
     fn has_initial_execution_evidence(&self) -> bool {
-        self.generation.load(Ordering::Acquire) == 1
+        self.generation.load(Ordering::Acquire) != 0
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
     }
 
@@ -368,6 +371,7 @@ impl CtpExecutionClient {
             // to the release thread. Joining the task is not a release proof.
             // Use the same bounded completion notification as the MD client.
             self.native_slot.wait_idle(Duration::from_secs(2)).await?;
+            *self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = None;
             // TaskGroup joins tasks returning (), not their application Result.
             // Preserve the Trader worker's actual terminal result, including
             // a private callback conflict, after native resource release.
@@ -387,7 +391,9 @@ impl CtpExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for CtpExecutionClient {
     fn is_connected(&self) -> bool {
-        self.generation.load(Ordering::Acquire) != 0
+        self.tasks.is_open()
+            && self.worker_requests.as_ref().is_some_and(|requests| !requests.is_closed())
+            && self.generation.load(Ordering::Acquire) != 0
             && self
                 .health
                 .lock()
@@ -563,14 +569,13 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     async fn connect(&mut self) -> Result<()> {
-        if self
-            .worker_requests
-            .as_ref()
-            .is_some_and(|requests| !requests.is_closed())
-        {
-            return Ok(());
-        }
-        if !self.tasks.is_open() || !self.tasks.is_empty() {
+        if self.is_connected() { return Ok(()); }
+        // A retained sender is not proof of transport/account readiness.
+        // The existing worker owns native retry or shutdown; don't create a
+        // second handle and don't report a successful repeated connect.
+        ensure!(!self.worker_requests.as_ref().is_some_and(|requests| !requests.is_closed()),
+            "CTP Trader worker is recovering or shutting down; transport not connected");
+        if !self.tasks.is_open() || !self.tasks.is_empty() || self.worker_result.is_some() {
             self.begin_shutdown();
             self.drain().await?;
             self.tasks.start_generation()?;
@@ -579,6 +584,7 @@ impl ExecutionClient for CtpExecutionClient {
         // Each native worker gets a new attribution handoff. No old native
         // generation may receive a new registration after shutdown.
         self.report_routes = Arc::new(routing::ReportRoutes::default());
+        let epoch = session::allocate_generation(&self.generation_sequence)?;
         let config = &self.config;
         let (session, account) = session::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
@@ -607,6 +613,7 @@ impl ExecutionClient for CtpExecutionClient {
                 native_slot: self.native_slot.clone(),
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
+                generation_sequence: Arc::clone(&self.generation_sequence),
                 health: Arc::clone(&self.health),
                 report_routes: Arc::clone(&self.report_routes),
                 dispatch,
@@ -628,10 +635,10 @@ impl ExecutionClient for CtpExecutionClient {
         let (outcome, worker_result) = oneshot::channel();
         let generation = Arc::clone(&self.generation);
         let cancellation = self.tasks.cancellation_token();
-        self.generation.store(1, Ordering::Release);
+        self.generation.store(epoch, Ordering::Release);
         let result = self.tasks.spawn(async move {
             let result = worker
-                .run(session, requests, &mut status, cancellation.cancelled())
+                .run(session, requests, &mut status, epoch, cancellation.cancelled())
                 .await;
             generation.store(0, Ordering::Release);
             status.update(false);
@@ -668,6 +675,8 @@ impl ExecutionClient for CtpExecutionClient {
             generation != 0 && self.is_connected(),
             "CTP Trader is disconnected or recovering"
         );
+        ensure!(!self.report_routes.is_active(generation),
+            "CTP startup execution routes already installed for this generation");
         ensure!(self.has_initial_execution_evidence(),
             "CTP private execution state changed before reconciliation");
         if self.dispatch_profile.is_none() {
@@ -721,7 +730,7 @@ impl ExecutionClient for CtpExecutionClient {
     fn submit_order(&self, command: SubmitOrder) -> Result<()> {
         ensure!(self.dispatch_profile.is_some(), "CTP execution is read-only");
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation == 1 && self.is_connected(), "CTP execution session unavailable");
+        ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             dispatch::prepare_submit(&cache, &command, self.trader_id, self.client_id,
@@ -736,7 +745,7 @@ impl ExecutionClient for CtpExecutionClient {
     fn submit_order_list(&self, command: SubmitOrderList) -> Result<()> {
         ensure!(self.dispatch_profile.is_some(), "CTP execution is read-only");
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation == 1 && self.is_connected(), "CTP execution session unavailable");
+        ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             dispatch::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
@@ -763,7 +772,8 @@ impl ExecutionClient for CtpExecutionClient {
             }
         }
         let generation = self.generation.load(Ordering::Acquire);
-        if self.dispatch_profile.is_none() || generation != 1 || !self.is_connected() {
+        if self.dispatch_profile.is_none() || generation == 0 || !self.is_connected()
+            || !self.report_routes.is_active(generation) {
             return dispatch::deny_cancel(&self.emitter, &command, "CTP execution is read-only or unavailable");
         }
         let Some(sender) = &self.worker_requests else {
