@@ -1,6 +1,6 @@
 # Native SDK 原始回报采集
 
-此独立工具由历史 TTS 探针迁移，默认完整测试不构建、不启动它。在线连接必须经明确授权并仅使用已核对的测试环境。现存旧实验模式及共用代码暂保留以避免未经验证的代码切割，不属于当前验收或推荐使用入口；历史命令见 [归档 README](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/validation-probes/tts-probe/README.md)。注意：历史配置和采集器内 REVISION 常量仍记录旧 revision 2bad971，而当前 Cargo.toml 固定 f5d1e32；运行前须核实实际 ABI、配置、库哈希与记录身份，不应把旧指纹作为当前构建证据。本次迁移未重新验收在线采集器。
+此独立工具由历史 TTS 探针迁移，默认完整测试不构建、不启动它。在线连接必须经明确授权并仅使用已核对的测试环境。现存旧实验模式及共用代码暂保留以避免未经验证的代码切割，不属于当前验收或推荐使用入口；历史命令见 [归档 README](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/validation-probes/tts-probe/README.md)。注意：2026-12-12 已修正采集器及示例配置中与 Cargo.toml 不一致的旧 revision 标签，当前 pin 为 f5d1e32；历史记录不得回写或升级为当前构建证据。当前采集器尚待本地重新编译及离线 SDK smoke，运行前须核实实际 ABI、配置、库哈希与记录身份。
 
 该工具使用固定版本 ctp2rs 和 TTS 6.7.11 原生库直接连接前置。它为后续 CTP → Nautilus 映射提供真实输入，没有接入 Nautilus Engine，因此结果不能作为 CTP 业务兼容性结论。
 
@@ -93,3 +93,9 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
   --no-default-features --features simnow --bin nautilus-ctp-simnow-probe -- \\
   "$SIMNOW_SDK_PROFILE" "$SIMNOW_LOCAL_CONFIG" --market-data-only
 ```
+
+## 6.7.13 原生实证（新增只读诊断，待本地编译）
+
+本轮仅以 SimNow 原厂 6.7.13 为研究范围。使用现有 `--read-only` 模式，不启用任何历史 order experiment。原始记录继续留在本机私有目录。组合采集的 summary 记录实际 MD/Trader GetApiVersion 和已验证库 SHA-256，以及当前 binding pin；版本与库哈希并不证明全部 ABI 或柜台行为。MD-only 历史输出无 summary，不自动升级证据等级。
+
+可选 `CTP_CAPTURE_NATIVE_DIAGNOSTICS=1` 记录登录后 GetFrontInfo 的 QryFreq/FTDPkgFreq（不记录地址），私有流处理前的序号，以及 Order/Trade 的原生 ID 字节、序号和订单时钟字段。序号不是已应用水位，两个流控数字的单位及共享范围仍须实证。OrderMemo/原始 OrderRef 的采集仍由原有显式开关控制，只读时仅观察已经存在的原生事实。不会因本开关发送报单、撤单或结算确认。详见 [实证复审](../../docs/testing/ctp-6713-native-evidence-review.md)。

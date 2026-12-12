@@ -9,10 +9,10 @@ timezone = "Asia/Shanghai"
 
 [binding]
 package = "ctp2rs"
-revision = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9"
+revision = "f5d1e3244bb1e8831742e0efbe7a707780e39261"
 default_features = false
 features = ["v1alpha1", "ctp_v6_7_13"]
-build_status = "PASS_ISOLATED_SIMNOW_PROBE"
+build_status = "PENDING_CURRENT_PIN_REVALIDATION"
 
 [sdk]
 version = "6.7.13"

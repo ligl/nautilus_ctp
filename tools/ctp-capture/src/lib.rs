@@ -38,7 +38,23 @@ use sha2::{Digest, Sha256};
 #[cfg(not(feature = "localctp"))]
 use std::{collections::HashSet, os::unix::fs::DirBuilderExt, path::PathBuf};
 
-const REVISION: &str = "2bad971d48d30ee5923f75e82f39dd58b8fe0af9";
+const REVISION: &str = "f5d1e3244bb1e8831742e0efbe7a707780e39261";
+
+#[cfg(feature = "simnow")]
+fn native_diagnostics() -> bool {
+    env::var("CTP_CAPTURE_NATIVE_DIAGNOSTICS").as_deref() == Ok("1")
+}
+
+#[cfg(feature = "simnow")]
+fn native_id_bytes(raw: &[i8]) -> Vec<u8> {
+    raw.iter().take_while(|b| **b != 0).map(|b| *b as u8).collect()
+}
+
+#[cfg(feature = "simnow")]
+fn is_6713_version(version: &str) -> bool {
+    version.strip_prefix("v6.7.13").is_some_and(|suffix|
+        suffix.is_empty() || suffix.starts_with('_') || suffix.starts_with(' '))
+}
 
 #[cfg(feature = "tts")]
 #[derive(Deserialize)]
@@ -325,6 +341,14 @@ fn login_completed(event: &Value, domain: &str, request_id: i32) -> bool {
 
 struct TraderCallbacks(Sink);
 impl TraderSpi for TraderCallbacks {
+    #[cfg(feature = "simnow")]
+    fn on_rtn_private_seq_no(&mut self, seq_no: i32) {
+        if native_diagnostics() {
+            // This is a pre-processing notification, not a delivery/commit ACK.
+            self.0.emit("private_sequence", None, None, None,
+                Some(json!({"SequenceNo":seq_no,"boundary":"BEFORE_PRIVATE_PROCESSING"})));
+        }
+    }
     fn on_front_connected(&mut self) {
         self.0.emit("front_connected", None, None, None, None);
     }
@@ -702,6 +726,17 @@ fn order_data(r: &CThostFtdcOrderField) -> Value {
     #[cfg(not(feature = "localctp"))]
     capture_memo(&mut data, &r.OrderMemo);
     capture_order_request(&mut data, &r.OrderRef, r.RequestID);
+    #[cfg(feature = "simnow")]
+    if native_diagnostics() {
+        data["OrderSysIDBytes"] = json!(native_id_bytes(&r.OrderSysID));
+        data["OrderLocalIDBytes"] = json!(native_id_bytes(&r.OrderLocalID));
+        data["SessionReqSeq"] = json!(r.SessionReqSeq);
+        data["SequenceNo"] = json!(r.SequenceNo);
+        data["NotifySequence"] = json!(r.NotifySequence);
+        data["BrokerOrderSeq"] = json!(r.BrokerOrderSeq);
+        data["UpdateTime"] = json!(text(&r.UpdateTime));
+        data["ActiveTime"] = json!(text(&r.ActiveTime));
+    }
     data
 }
 fn trade_data(r: &CThostFtdcTradeField) -> Value {
@@ -711,6 +746,16 @@ fn trade_data(r: &CThostFtdcTradeField) -> Value {
         "Volume":r.Volume,"Price":r.Price.to_string(),"TradeDate":text(&r.TradeDate),"TradeTime":text(&r.TradeTime),
         "commission_source":"ABSENT_FROM_CTP_TRADE"});
     capture_order_reference(&mut data, &r.OrderRef);
+    #[cfg(feature = "simnow")]
+    if native_diagnostics() {
+        data["TradeIDBytes"] = json!(native_id_bytes(&r.TradeID));
+        data["OrderSysIDBytes"] = json!(native_id_bytes(&r.OrderSysID));
+        data["OrderLocalIDBytes"] = json!(native_id_bytes(&r.OrderLocalID));
+        data["SequenceNo"] = json!(r.SequenceNo);
+        data["BrokerOrderSeq"] = json!(r.BrokerOrderSeq);
+        data["TradeSource"] = json!(flag(r.TradeSource));
+        data["InvestUnitID"] = json!(text(&r.InvestUnitID));
+    }
     data
 }
 
@@ -1237,6 +1282,13 @@ fn run_collector(
         Some(execution_ingress.clone()),
         expected_identity,
     )?;
+    // Both configured library hashes were verified by prepare_run.
+    // Record runtime-reported versions rather than copying profile labels.
+    let md_api_version = md.api.get_api_version();
+    let trader_api_version = trader.api.get_api_version();
+    #[cfg(feature = "simnow")]
+    ensure!(is_6713_version(&md_api_version) && is_6713_version(&trader_api_version),
+        "SimNow probe requires original 6.7.13 version strings");
     let mut trader = Some(trader);
     let recovered = if let Some(sink) = recovery_sink {
         let flow = run_dir.join("trader-flow-recovery");
@@ -1320,6 +1372,18 @@ fn run_collector(
                 }
                 completed
             })?;
+            #[cfg(feature = "simnow")]
+            if mode == "--read-only" && native_diagnostics() {
+                let mut front = CThostFtdcFrontInfoField::default();
+                td.api.get_front_info(&mut front);
+                collector.record(&json!({
+                    "domain":"Trader","connection":"primary","kind":"front_info",
+                    "received_ns":now_ns().to_string(),"request_id":null,"is_last":null,"error_id":null,
+                    "data":{"FrontAddrPresent":!text(&front.FrontAddr).is_empty(),
+                        "QryFreq":front.QryFreq,"FTDPkgFreq":front.FTDPkgFreq,
+                        "boundary":"AFTER_LOGIN","units":"UNVERIFIED"}
+                }))?;
+            }
             ensure!(
                 md.api.req_user_login(&mut login, 2) == 0,
                 "MD login request failed"
@@ -1542,6 +1606,8 @@ fn run_collector(
         run_dir.join("summary.json"),
         serde_json::to_vec_pretty(&json!({
             "environment":profile.environment_id,"sdk_version":profile.sdk.version,"binding_revision":REVISION,
+            "md_api_version":md_api_version,"trader_api_version":trader_api_version,
+            "md_library_sha256":profile.sdk.md_sha256,"trader_library_sha256":profile.sdk.trader_sha256,
             "mode":mode,"status":if result.is_ok(){"PASS"}else{"FAIL"},"event_count":collector.events,
             "quote_snapshots_collected":quotes_collected,
             "nautilus_engine_involved":false,"ctp_business_compatibility":"UNVERIFIED",
@@ -1557,6 +1623,18 @@ fn run_collector(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_revision_matches_manifest_pin() {
+        assert!(include_str!("../Cargo.toml").contains(&format!("rev = \"{REVISION}\"")));
+    }
+    #[cfg(feature = "simnow")]
+    #[test]
+    fn original_version_and_native_id_bytes_are_not_guessed() {
+        assert!(is_6713_version("v6.7.13_20260225 14:16:30.12079"));
+        assert!(!is_6713_version("v6.7.130"));
+        assert!(!is_6713_version("v6.7.11"));
+        assert_eq!(native_id_bytes(&[32, 32, 49, 0, 50]), vec![32, 32, 49]);
+    }
     #[test]
     fn login_completion_matches_domain_and_final_payload() {
         let mut event = json!({
