@@ -1331,7 +1331,7 @@ impl TraderSession {
 
     /// Called only after an explicit Core application resolution. This
     /// discards an exact observation batch, not the account freshness
-    /// barrier, identity store, or a later callback.
+    /// barrier or a later callback.
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn retire_private_order(&mut self, batch: &PrivateBatch) -> Result<()> {
