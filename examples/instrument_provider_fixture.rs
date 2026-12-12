@@ -12,7 +12,8 @@ async fn main() -> anyhow::Result<()> {
     use nautilus_common::{clock::VirtualClock, providers::InstrumentProvider};
     use nautilus_ctp::{config::{CtpCredentials, CtpFrontConfig, CtpTraderConfig},
         provider::CtpInstrumentProvider};
-    use nautilus_model::identifiers::InstrumentId;
+    use nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny, types::Quantity};
+    use nautilus_ctp::instruments::CtpOrderQuantityLimits;
 
     let library = std::env::args_os().nth(1).context("Missing controlled fixture library")?;
     let mut provider = CtpInstrumentProvider::new(CtpTraderConfig {
@@ -33,6 +34,15 @@ async fn main() -> anyhow::Result<()> {
 
     provider.load(&rb, None).await?;
     ensure!(provider.store().count() == 1 && provider.store().contains(&rb));
+    let Some(InstrumentAny::FuturesContract(contract)) = provider.store().find(&rb) else {
+        anyhow::bail!("Missing fixture futures definition");
+    };
+    let limits = CtpOrderQuantityLimits::from_contract(contract)?.context("Missing native quantity evidence")?;
+    ensure!(limits.min_limit_order_volume == Some(1)
+        && limits.max_limit_order_volume == Some(100)
+        && limits.max_market_order_volume == Some(50)
+        && contract.min_quantity == Some(Quantity::from(1))
+        && contract.max_quantity.is_none(), "Incorrect native type-specific bounds");
     println!("PROVIDER initial loaded");
     if std::env::args().any(|arg| arg == "--discovery") {
         provider.load_all(None).await?;
@@ -41,6 +51,13 @@ async fn main() -> anyhow::Result<()> {
         ensure!(provider.store().is_initialized() && provider.store().count() == 512
             && !provider.store().contains(&rb)
             && expected.iter().all(|id| provider.store().contains(id)));
+        for id in &expected {
+            let Some(InstrumentAny::FuturesContract(contract)) = provider.store().find(id) else {
+                anyhow::bail!("Missing discovery futures definition");
+            };
+            ensure!(contract.max_quantity == Some(Quantity::from(200)),
+                "Incorrect common native quantity bound");
+        }
         println!("PROVIDER discovery loaded");
         for (marker, diagnostic) in [
             ("duplicate", "Duplicate CTP instrument query ID"),
