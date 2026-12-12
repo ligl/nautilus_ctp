@@ -4,7 +4,7 @@ use std::{fs::File, io::{BufRead, BufReader}, path::Path};
 use anyhow::{Context, Result, ensure};
 use nautilus_ctp::{
     exchange::future_id,
-    instruments::{CtpInstrument, parse_future},
+    instruments::{CtpInstrument, CtpOrderQuantityLimits, parse_future},
 };
 use nautilus_model::{identifiers::InstrumentId, instruments::FuturesContract};
 use serde_json::Value;
@@ -62,7 +62,7 @@ fn parse(reader: impl BufRead, ids: &[InstrumentId]) -> Result<Vec<FuturesContra
         let raw = &event["data"];
         let received: u64 = field(event, "received_ns")?.parse()?;
         ensure!(received > 0, "Invalid instrument receipt timestamp");
-        let definition = parse_future(CtpInstrument {
+        let mut definition = parse_future(CtpInstrument {
             instrument_id: field(raw, "InstrumentID")?,
             exchange_id: field(raw, "ExchangeID")?,
             product_id: field(raw, "ProductID")?,
@@ -74,6 +74,7 @@ fn parse(reader: impl BufRead, ids: &[InstrumentId]) -> Result<Vec<FuturesContra
             volume_multiple: integer(raw, "VolumeMultiple")?,
             price_tick: field(raw, "PriceTick")?.parse()?,
         }, received.into(), received.into())?;
+        CtpOrderQuantityLimits::from_capture(raw)?.apply_to(&mut definition)?;
         ensure!(definition.id == *id, "Captured instrument identity mismatch");
         Ok(definition)
     }).collect()
