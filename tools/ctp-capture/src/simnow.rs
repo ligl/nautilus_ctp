@@ -136,6 +136,11 @@ pub fn run(args: Vec<String>) -> Result<()> {
             "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
+    if env::var_os("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").is_some() {
+        ensure!(mode == "--commission-test"
+            && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1"),
+            "Settlement confirmation opt-in is only allowed for --commission-test with value 1");
+    }
     let sdk_profile: SdkProfile = read_profile(sdk_path, "SimNow SDK 配置")?;
     let expected = HashSet::from(["v1alpha1", "ctp_v6_7_13"]);
     ensure!(

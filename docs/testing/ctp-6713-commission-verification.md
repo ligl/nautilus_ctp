@@ -108,3 +108,7 @@ Owner 已报告 c390332 verifier self-test PASS。纠正此前把期货交易时
 ### 7×24 实验初始持仓阻断及修订
 
 Owner 在 4fbbde0 的 run-1797081796020577154-211338 连接成功，summary FAIL、orders_submitted=0，未进入费率及实验报单。请求40返回三条 SHFE 投机昨仓：bu2701 long 1、rb2701 long 2、hc2701 short 1，TodayPosition=0、LongFrozen=ShortFrozen=0，Trader TradingDay=20261211。旧 one_lot 的全账户 flat gate 过严。仅针对 commission-test 改为原始 SHFE 非目标今仓桶的数量基线校验，保留现有昨仓；目标 rb2701 投机多头今仓初始为0，Open 后仅允许其实际新增量，CloseToday 后必须恢复全部基线。拒绝活动委托、冻结、重复桶、跨日、未识别新增成交，成交通过本轮订单的 session/OrderSysID 与新增 TradeID 关联。零仓行不以遗留 YdPosition 判断实际库存。每腿脱敏总结独立复核基线；原测试保持原有空仓契约。不关闭原有昨仓或其他合约，不放宽生产 gate。新增 Rust fixture 使用 Owner 观察形态（合成无身份字段）；待本机验证。本次不证明 SimNow 已可成交。
+
+### 原厂结算确认门禁（2026-12-12）
+
+Owner 报告 02bb2b4 的 run-1797082414801961457-211928 在 position 等待阶段返回 SDK ErrorID=42，随后原生 API 正常释放。锁定原厂 6.7.13 [error.xml](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/error.xml) 定义 SETTLEMENT_INFO_NOT_CONFIRMED=42。日志未给出具体 callback request_id 或 submitted count；不预断零报单，重跑前必须核查本次私有 summary 与 test_insert。新增独立 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1，仅 --commission-test、固定第二套 SimNow 40001/40011、显式报单许可、原有 SDK 校验通过时允许复用既有 ReqSettlementInfoConfirm(19)，在任何实验查询及报单前等待成功响应，记录授权与回报。默认仍不确认；只读模式不得使用此授权开关。该操作是操作者主动授权模拟账户结算确认，不代表实际结算单内容已读取、核对或手续费已验证。脱敏摘要校验确认的授权与回报顺序，保留 settlement_verified=false。持仓基线约束不变。生产 Adapter 不改，本轮尚未本机编译/实测。

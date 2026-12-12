@@ -84,7 +84,7 @@ def summarize(run):
     summary = json.loads((run / "summary.json").read_bytes())
     require(summary.get("environment") == "simnow" and summary.get("mode") == "--commission-test"
             and summary.get("status") == "PASS" and summary.get("orders_submitted") == 4
-            and summary.get("settlement_confirmed") is False
+            and type(summary.get("settlement_confirmed")) is bool
             and summary.get("event_count") == len(events)
             and summary.get("binding_revision") == "f5d1e3244bb1e8831742e0efbe7a707780e39261"
             and summary.get("md_library_sha256") == "204ad48dd082b2282422c5826b3d006d7e865833ae91556d6cf7c6aea8c56a18"
@@ -92,6 +92,19 @@ def summarize(run):
             and all(summary.get(k) == "v6.7.13_20260225 14:16:30.12079"
                     for k in ("md_api_version", "trader_api_version")), "TRIAL_NOT_COMPLETE")
     require(not any(e.get("kind") == "front_disconnected" for e in events), "DISCONNECTED")
+    confirmations = [e for e in events if e.get("kind") == "settlement_confirmation"]
+    approvals = [e for e in events if e.get("kind") == "commission_settlement_confirmation_authorized"]
+    if summary["settlement_confirmed"]:
+        approval = only(approvals, "SETTLEMENT_OPT_IN")
+        require(approval.get("request_id") == 19 and approval.get("data") ==
+                {"environment":"simnow","mode":"--commission-test",
+                 "authorization":"EXPLICIT_OPERATOR_OPT_IN"}, "SETTLEMENT_OPT_IN")
+        only(query(events, "settlement_confirmation", 19), "SETTLEMENT_CONFIRMATION")
+        require(len(confirmations) == 1 and events.index(approval) < events.index(confirmations[0])
+                and all(events.index(confirmations[0]) < i for i,e in enumerate(events)
+                        if e.get("kind") == "test_insert"), "SETTLEMENT_CONFIRMATION_ORDER")
+    else:
+        require(not approvals and not confirmations, "UNEXPECTED_SETTLEMENT_CONFIRMATION")
     login = only(query(events, "login", 1), "TRADER_LOGIN")
     day = login["TradingDay"]
     require(len(day) == 8 and day.isdigit(), "LOGIN_DAY")
@@ -178,6 +191,7 @@ def summarize(run):
             "events_sha256":hashlib.sha256(raw).hexdigest(),"rate_before_after_equal":stable,
             "rates_before":{k:str(v) for k,v in rates.items()},"legs":legs,
             "baseline_inventory_restored":True,"preserved_position_buckets":len(baseline),
+            "settlement_confirmation_observed":summary["settlement_confirmed"],
             "settlement_verified":False,"rate_effective_time_verified":False,
             "production_acceptance":False}
 

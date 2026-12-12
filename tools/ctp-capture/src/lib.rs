@@ -1551,8 +1551,22 @@ fn run_collector(
             );
             login.Password.fill(0);
             collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
-            if cfg!(feature = "simnow") && order_experiment(mode) && mode != "--commission-test" {
+            let commission_confirm = mode == "--commission-test"
+                && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1");
+            if cfg!(feature = "simnow") && order_experiment(mode)
+                && (mode != "--commission-test" || commission_confirm)
+            {
                 // This mode has already verified the fixed SimNow test endpoints.
+                // Commission research requires a separate explicit operator opt-in.
+                if commission_confirm {
+                    collector.record(&json!({
+                        "kind":"commission_settlement_confirmation_authorized","request_id":19,
+                        "received_ns":now_ns().to_string(),
+                        "data":{"environment":"simnow","mode":"--commission-test",
+                            "authorization":"EXPLICIT_OPERATOR_OPT_IN"}
+                    }))?;
+                    println!("SimNow commission trial: explicitly authorized settlement confirmation");
+                }
                 let mut confirm = CThostFtdcSettlementInfoConfirmField::default();
                 put(&mut confirm.BrokerID, &credentials.broker, "BrokerID")?;
                 put(&mut confirm.InvestorID, &credentials.user, "InvestorID")?;
@@ -1562,12 +1576,16 @@ fn run_collector(
                 );
                 collector.wait("SimNow settlement confirmation", |e| {
                     e["domain"] == "Trader"
+                        && e["connection"] == "primary"
                         && e["kind"] == "settlement_confirmation"
                         && e["request_id"] == 19
                         && e["is_last"] == true
                         && e["data"].is_object()
                 })?;
                 settlement_confirmed = true;
+                if commission_confirm {
+                    println!("SimNow commission trial: settlement confirmation response accepted");
+                }
             }
             if order_experiment(mode) {
                 return one_lot::run(

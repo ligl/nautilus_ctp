@@ -142,3 +142,7 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
 `--commission-test` 使用已存在的 one_lot 命令和查询代码，只允许 182.254.243.31:40001 / :40011、rb2701、独立 SDK profile 的 orders_enabled=true 及 CTP_CAPTURE_COMMISSION_TEST=1。要求无活动订单及冻结，rb2701 投机多头今仓为零；允许已有 SHFE 持仓（包括 rb2701 昨仓），每次开平仓验证其余持仓数量不变。按当前行情执行1手/2手开平，不自动结算确认；失败时不得直接重跑，应先只读查询持仓与委托、必要时手动清理模拟账户。采集包含私有账户/成交事实，只留本机。日内账户 Commission 不是逐笔结算手续费。若报单需要结算确认则按原厂拒绝结果记录，不自动更改账户确认状态。运行示例见 [费用研究](../../docs/testing/ctp-6713-commission-verification.md)。
 
 2026-12-12 补充：4fbbde0 本机尝试被原全账户 flat gate 拒绝（orders_submitted=0）；已改为 commission-test 专用数量基线，试验关闭仅使用 CloseToday，不处理既有昨仓。任何不明变化均停止，不自动处理其他仓位。脱敏摘要独立核验各阶段持仓数量基线。
+
+### 仅 SimNow 模拟账户的结算确认授权
+
+原厂 ErrorID 42 = SETTLEMENT_INFO_NOT_CONFIRMED。默认手续费实验不确认结算。如果操作者确实同意确认该模拟账户的结算结果，可在 --commission-test 额外设置 `CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1`；该开关不适用于只读模式或其他环境，沿用固定第二套前置及显式报单许可门禁。请求19须成功才进行实验，记录授权和确认回报；这不等于已验证结算正文。失败后先检查既有 run 的提交记录及持仓，不自动重跑。
