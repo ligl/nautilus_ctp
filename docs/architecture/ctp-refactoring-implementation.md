@@ -659,3 +659,7 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚未执行；旧文件身份测试仅作为待退役证据，不属于生产。先在当前提交运行双 SDK 完整离线回归，核对标准场景的原生入口次数、Core 状态/经济不变量、释放证据；再删除旧测试模块及仅服务该模块的 helper/runner，复跑同一全量入口。不可把测试文件保留解释为允许独立持久化，也不可将未验证的替代覆盖当作已完成删除条件。
 
 集中验收使用 `git pull --ff-only origin main`、`bash test.sh --full`；记录实际 HEAD、环境、顶层及子项 status、日志及 DEFERRED 原因。无 SDK、CTP、OpenCTP、标准 Core 消费、隔离 SDK、Redis 进程恢复、Data/Calendar/Provider、历史回放及性能按现有统一 runner 的实际覆盖审查。Redis 缺失、fixture 未执行、编译失败及未验证业务一律不计 PASS。真实柜台及生产放行需要另外授权和证据。E5-D 静态收敛不等同于 E5 退出。
+
+### 13.24 E5-E 旧身份 fixture 退役与最终回归（2026-12-12）
+
+双 SDK 标准命令、独立进程 Redis 恢复与生命周期补测已取得替代执行证据（97dd8d3 与 dd78ca6），旧文件身份账本及其专用测试已退役。保留九个有独立价值的 SDK 协议诊断与原生回调顺序测试于 execution/tests/native_protocol.rs；不依赖独立经济状态或身份持久化。标准 LiveNode/Redis 路径不变。历史未验证业务仍显式 DEFERRED，不通过删除旧机制宣称支持任意历史成交、未知提交关联、gross 恢复或生产权限。旧部署记录不得自动删除。最后门禁为清理修订的完整本地离线回归及性能审查；目前尚无该修订的运行证据。详细见 Trader checkpoint。
