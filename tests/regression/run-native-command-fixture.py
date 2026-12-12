@@ -131,6 +131,8 @@ def main():
                         help="run only the two-process standard Core persistence case (isolated Redis)")
     modes.add_argument("--settlement-cents", action="store_true",
                        help="run only the synthetic settled-cent oracle and rate-estimate LiveNode round trips")
+    modes.add_argument("--multi-cancel", action="store_true",
+                       help="run only standard batch and side-filtered cancel-all scenarios")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -151,7 +153,7 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for case in (() if args.settlement_cents else ("same", "next", "explicit", "partial", "full")):
+        for case in (() if args.settlement_cents or args.multi_cancel else ("same", "next", "explicit", "partial", "full")):
             next_day = case == "next"
             explicit = case in ("explicit", "partial", "full")
             lifecycle_env = env.copy()
@@ -193,7 +195,7 @@ def main():
             return
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
-        for scenario in (() if args.settlement_cents else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
+        for scenario in (() if args.settlement_cents or args.multi_cancel else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response")):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -214,9 +216,10 @@ def main():
             assert f"native fixture protocol: {scenario} PASS" in result.stdout, scenario
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
-        for scenario, fee_mode in ((("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates")) if args.settlement_cents else (
+        for scenario, fee_mode in ((("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
+            (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all")),
             ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("r1-partial", "unknown"),
         )):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -239,9 +242,9 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
-            actions = 2 if scenario in ("cancel-retry", "external-cancel-retry") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
+            actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             if scenario in ("cancel-unknown", "insert-conflicting-reply"):
@@ -249,6 +252,12 @@ def main():
                 # a duplicate attempted send must fail even if rejected by the fixture.
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 1, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == actions, scenario
+            if scenario in ("batch-cancel", "cancel-all"):
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 2, scenario
+                assert result.stdout.count("Fixture Trader multi cancellation target 0") == 1, scenario
+                assert result.stdout.count("Fixture Trader multi cancellation target 1") == 1, scenario
+                assert "ERROR: invalid or duplicate multi cancellation selector" not in result.stdout, scenario
             if scenario == "cancel-unknown":
                 assert "Fixture Trader account observed after ambiguous action" in result.stdout, scenario
             if scenario in ("cancel-retry", "external-cancel-retry"):

@@ -195,6 +195,20 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-working" {
             return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
+        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all") {
+            let id = "rb2701-XSGE.CTP".parse()?;
+            let targets = {
+                let cache = self.cache();
+                ["42", "43"].into_iter().map(|sys| -> Result<ClientOrderId> {
+                    let venue = reconciliation::order_id(id, "20261201", sys)?;
+                    Ok(*cache.client_order_id(&venue).context("Missing external cancellation target")?)
+                }).collect::<Result<Vec<_>>>()?
+            };
+            if self.scenario == "batch-cancel" {
+                return self.cancel_orders(targets, None, None);
+            }
+            return self.cancel_all_orders(id, Some(OrderSide::Buy), None, false, None);
+        }
         if self.scenario == "external-cancel-retry" {
             let owner = {
                 let cache = self.cache();
@@ -266,6 +280,22 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
+        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all") {
+            let done = {
+                let cache = self.cache();
+                let id = "rb2701-XSGE.CTP".parse().unwrap();
+                assert!(event.reconciliation);
+                let status = |sys| {
+                    let venue = reconciliation::order_id(id, "20261201", sys).unwrap();
+                    let owner = cache.client_order_id(&venue).unwrap();
+                    cache.order(owner).unwrap().status()
+                };
+                assert_eq!(status("44"), OrderStatus::Accepted, "Non-target sell must remain working");
+                status("42") == OrderStatus::Canceled && status("43") == OrderStatus::Canceled
+            };
+            if done { self.finish(OrderStatus::Canceled); }
+            return;
+        }
         if self.scenario == "r3-close-working" {
             assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
             assert!(!event.reconciliation);
@@ -401,7 +431,7 @@ async fn native_live_node_orders() -> Result<()> {
     let expected = match scenario.as_str() {
         "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query"
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
-            | "external-cancel-retry" => OrderStatus::Canceled,
+            | "external-cancel-retry" | "batch-cancel" | "cancel-all" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
@@ -515,7 +545,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if scenario == "external-cancel-retry" {
+    if matches!(scenario.as_str(), "external-cancel-retry" | "batch-cancel" | "cancel-all") {
         node.kernel().cache().borrow_mut().add_instrument(intent::tests::contract())?;
         node.register_external_order_claims("FIXTURE-001".into(), &["rb2701-XSGE.CTP".parse()?])?;
     }
@@ -613,6 +643,28 @@ async fn native_live_node_orders() -> Result<()> {
         assert!(detail.contains("unresolved"), "{detail}");
     } else { run?; }
     assert_eq!(*terminal.borrow(), Some(expected));
+    if matches!(scenario.as_str(), "batch-cancel" | "cancel-all") {
+        {
+            let cache = cache.borrow();
+            let id = "rb2701-XSGE.CTP".parse()?;
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 3);
+            for (sys, status) in [("42", OrderStatus::Canceled), ("43", OrderStatus::Canceled), ("44", OrderStatus::Accepted)] {
+                let venue = reconciliation::order_id(id, "20261201", sys)?;
+                let owner = cache.client_order_id(&venue).context("Missing Core order")?;
+                let order = cache.order(owner).context("Missing Core order")?;
+                assert_eq!(order.status(), status);
+                assert!(order.trade_ids().is_empty());
+                let count = order.events().iter().filter(|event|
+                    matches!(event, nautilus_model::events::OrderEventAny::Canceled(_))).count();
+                assert_eq!(count, usize::from(status == OrderStatus::Canceled));
+            }
+            assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     {
         let cache = cache.borrow();
         assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });

@@ -139,6 +139,31 @@ impl CtpExecutionClient {
         })
     }
 
+    fn enqueue_cancels(&self, commands: Vec<CancelOrder>) -> Result<()> {
+        if commands.is_empty() { return Ok(()); }
+        let generation = self.generation.load(Ordering::Acquire);
+        let deny = |reason: &str| -> Result<()> {
+            for command in &commands {
+                dispatch::deny_cancel(&self.emitter, command, reason)?;
+            }
+            Ok(())
+        };
+        if self.dispatch_profile.is_none() || generation == 0 || !self.is_connected()
+            || !self.report_routes.is_active(generation) {
+            return deny("CTP execution is read-only or unavailable");
+        }
+        let Some(sender) = &self.worker_requests else {
+            return deny("CTP Trader is not connected");
+        };
+        // Reserve a single bounded channel slot before moving any members.
+        // A full/closed queue cannot partially enqueue the cancellation list.
+        match sender.try_reserve() {
+            Ok(permit) => permit.send(WorkerRequest::Cancel { generation, commands }),
+            Err(error) => return deny(&error.to_string()),
+        }
+        Ok(())
+    }
+
     fn has_initial_execution_evidence(&self) -> bool {
         self.generation.load(Ordering::Acquire) != 0
             && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
@@ -809,26 +834,43 @@ impl ExecutionClient for CtpExecutionClient {
                 command.venue_order_id = cache.order(&command.client_order_id).and_then(|order| order.venue_order_id());
             }
         }
-        let generation = self.generation.load(Ordering::Acquire);
-        if self.dispatch_profile.is_none() || generation == 0 || !self.is_connected()
-            || !self.report_routes.is_active(generation) {
-            return dispatch::deny_cancel(&self.emitter, &command, "CTP execution is read-only or unavailable");
-        }
-        let Some(sender) = &self.worker_requests else {
-            return dispatch::deny_cancel(&self.emitter, &command, "CTP Trader is not connected");
+        self.enqueue_cancels(vec![command])
+    }
+
+    fn cancel_all_orders(&self, command: CancelAllOrders) -> Result<()> {
+        // The pinned Core strategy_only=true path is expanded by Core.
+        // CancelAllOrders itself is venue/client/account/instrument scoped,
+        // including other strategies, with an optional side selector.
+        ensure!(command.trader_id == self.trader_id
+            && command.client_id.is_none_or(|id| id == self.client_id)
+            && command.params.is_none(), "CTP cancel-all identity or parameters mismatch");
+        let commands = {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            dispatch::prepare_cancel_all(&cache, &command, self.trader_id,
+                self.client_id, self.account_id())?
         };
-        if let Err(error) = sender.try_send(WorkerRequest::Cancel { generation, command: command.clone() }) {
-            return dispatch::deny_cancel(&self.emitter, &command, &error.to_string());
+        self.enqueue_cancels(commands)
+    }
+
+    fn batch_cancel_orders(&self, command: BatchCancelOrders) -> Result<()> {
+        ensure!(command.trader_id == self.trader_id
+            && command.client_id.is_none_or(|id| id == self.client_id)
+            && command.params.is_none(), "CTP batch cancel identity or parameters mismatch");
+        // Core may already have marked orders PendingCancel. Validate each
+        // exact member before sending any; report local denial for members
+        // whose identity was established if another member invalidates the batch.
+        let (commands, invalid) = {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            dispatch::prepare_cancel_batch(&cache, command, self.trader_id,
+                self.client_id, self.account_id())
+        };
+        if let Some(error) = invalid {
+            for command in &commands {
+                dispatch::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed")?;
+            }
+            return Err(error);
         }
-        Ok(())
-    }
-
-    fn cancel_all_orders(&self, _: CancelAllOrders) -> Result<()> {
-        bail!("CTP execution is read-only")
-    }
-
-    fn batch_cancel_orders(&self, _: BatchCancelOrders) -> Result<()> {
-        bail!("CTP execution is read-only")
+        self.enqueue_cancels(commands)
     }
 
     fn query_account(&self, command: QueryAccount) -> Result<()> {

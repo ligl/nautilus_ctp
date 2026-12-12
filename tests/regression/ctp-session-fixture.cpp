@@ -642,6 +642,12 @@ public:
             row.SessionID = -43;
             spi_->OnRspQryOrder(&row, nullptr, id, false);
         }
+        if (multi_cancel_fixture()) {
+            for (int i = 0; i < 3; ++i) {
+                auto row = multi_cancel_row(i);
+                spi_->OnRspQryOrder(&row, nullptr, id, false);
+            }
+        }
         if (working_recovery()) {
             if (!canceled_) {
                 active_order_ = private_order_row(false, false, "101", "     42");
@@ -842,6 +848,36 @@ public:
         std::puts("Fixture Trader entered ReqOrderAction");
         std::fflush(stdout);
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (multi_cancel_fixture()) {
+            int target = -1;
+            for (int i = 0; i < 3; ++i) {
+                const auto row = multi_cancel_row(i);
+                if (std::strcmp(request->OrderSysID, row.OrderSysID) == 0 &&
+                    std::strcmp(request->OrderRef, row.OrderRef) == 0) target = i;
+            }
+            if (target < 0 || target == 2 || multi_canceled_[target] || id <= multi_action_id_ ||
+                id != request->RequestID || id != request->OrderActionRef ||
+                request->ActionFlag != THOST_FTDC_AF_Delete || request->FrontID != 7 || request->SessionID != -43 ||
+                std::strcmp(request->BrokerID, "0000") != 0 ||
+                std::strcmp(request->InvestorID, "investor") != 0 ||
+                std::strcmp(request->UserID, "fixture") != 0 ||
+                std::strcmp(request->InstrumentID, "rb2701") != 0 ||
+                std::strcmp(request->ExchangeID, "SHFE") != 0) {
+                std::puts("ERROR: invalid or duplicate multi cancellation selector");
+                std::fflush(stdout);
+                return -98;
+            }
+            multi_action_id_ = id;
+            multi_canceled_[target] = true;
+            std::puts("Fixture Trader received one order action");
+            std::printf("Fixture Trader multi cancellation target %d\n", target);
+            std::fflush(stdout);
+            CThostFtdcRspInfoField info{};
+            spi_->OnRspOrderAction(request, &info, id, true);
+            auto row = multi_cancel_row(target);
+            spi_->OnRtnOrder(&row);
+            return 0;
+        }
         if (!scenario || (!inserted_ && !working_recovery() && !close_working_recovery()) || canceled_ || id <= insert_id_ ||
             id != request->RequestID || id != request->OrderActionRef ||
             request->ActionFlag != THOST_FTDC_AF_Delete ||
@@ -903,6 +939,23 @@ public:
 #include "ctp-unimplemented.inc"
 
 private:
+    bool multi_canceled_[3]{};
+    int multi_action_id_ = 0;
+
+    static bool multi_cancel_fixture() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && (std::strcmp(scenario, "batch-cancel") == 0 || std::strcmp(scenario, "cancel-all") == 0);
+    }
+
+    CThostFtdcOrderField multi_cancel_row(int i) const {
+        const char* refs[] = {"101", "102", "103"};
+        const char* ids[] = {"     42", "     43", "     44"};
+        auto row = private_order_row(multi_canceled_[i], false, refs[i], ids[i]);
+        row.SessionID = -43;
+        if (i == 2) row.Direction = THOST_FTDC_D_Sell;
+        return row;
+    }
+
     bool inserted_ = false;
     bool canceled_ = false;
     CThostFtdcInputOrderActionField rejected_action_{};

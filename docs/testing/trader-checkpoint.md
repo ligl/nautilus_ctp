@@ -501,3 +501,8 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 基线 `37272d2`。核对双 SDK 头文件与历史实证，见[费用来源及本机校验](ctp-6713-native-evidence-review.md#历史手续费来源与结算正文离线复核2026-12-12)。特定环境结算后存在逐笔金额的历史证据，未证明断线期间日内可得。新增离线原始字节校验，不解析费用、不接入运行时。未入账成交恢复仍为 DEFERRED。
 
 新工具合成自检 2 组匹配、15 组拒绝，另用临时文件验证 CLI 匹配、内容变化、无效 JSON 和输出脱敏。现有 inventory、extract 自检通过。工作区无实际结算正文，未重验原始账单。仅变更 Python 工具与文档，未运行 Cargo、release、全量回归、在线查询或结算确认。
+
+
+## 批量撤单与 cancel-all 隔离候选（2026-12-12）
+
+依据锁定 Core 标准命令语义补齐两入口，具体契约 §13.29。新增 batch-cancel 和 cancel-all 两个独立 LiveNode 夹具场景：原生查询三条已受理 SHFE 外部开仓委托（两买一卖），由标准启动对账及外部订单注册建立归属；分别通过 Strategy.cancel_orders 和 Strategy.cancel_all_orders(Buy, strategy_only=false) 撤两笔买单。要求 native ReqOrderInsert 入口0次、ReqOrderAction入口恰好2次、两个独立原生 selector 各一次，非目标卖单保持 Accepted；Core 两条撤销事件、无成交/持仓、正常 Release。新增 --multi-cancel 专项，同时纳入默认命令 runner。没有真实柜台调用，无编译/运行证据，不能称为 PASS；仍需本机双 ABI 验证。现有费用算法、报告与生产放行门禁未改。

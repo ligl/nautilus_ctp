@@ -4,7 +4,7 @@
 
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::{DataEvent, ExecutionReport, execution::{CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
+use nautilus_common::{cache::Cache, messages::{DataEvent, ExecutionReport, execution::{BatchCancelOrders, CancelAllOrders, CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
 use nautilus_model::{
@@ -237,6 +237,56 @@ pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId
             && cache.client_order_id(&venue) == Some(&cmd.client_order_id)),
         "CTP cancellation identity mismatch");
     Ok(())
+}
+
+// Only the Core's existing orders are candidates. A CancelAllOrders is
+// deliberately not a native account-wide broadcast and not a strategy filter.
+// Unbound submitted/local orders are not venue-cancel targets.
+pub(super) fn prepare_cancel_all(cache: &Cache, cmd: &CancelAllOrders, trader: TraderId,
+    client: ClientId, account: AccountId) -> Result<Vec<CancelOrder>> {
+    let mut commands = Vec::new();
+    for order in cache.orders_open_refs(None, Some(&cmd.instrument_id), None, Some(&account), cmd.order_side) {
+        let id = order.client_order_id();
+        if cache.client_id(&id) != Some(&client) || order.account_id() != Some(account) {
+            continue;
+        }
+        // Avoid a second action while a previous cancellation is in flight.
+        if order.status() == OrderStatus::PendingCancel { continue; }
+        let Some(venue) = order.venue_order_id() else { continue; };
+        let mut child = CancelOrder::new(trader, Some(client), order.strategy_id(),
+            order.instrument_id(), id, Some(venue), UUID4::new(), cmd.ts_init, None,
+            cmd.correlation_id.or(Some(cmd.command_id)));
+        child.causation_id = Some(cmd.command_id);
+        validate_cancel(cache, &child, trader, client, account)?;
+        commands.push(child);
+    }
+    commands.sort_unstable_by(|a, b| a.client_order_id.as_str().cmp(b.client_order_id.as_str()));
+    Ok(commands)
+}
+
+pub(super) fn prepare_cancel_batch(cache: &Cache, cmd: BatchCancelOrders, trader: TraderId,
+    client: ClientId, account: AccountId) -> (Vec<CancelOrder>, Option<anyhow::Error>) {
+    let mut seen = HashSet::new();
+    let mut commands = Vec::new();
+    let mut invalid = None;
+    for mut child in cmd.cancels {
+        // The child owns the original command causation. Do not substitute
+        // the parent's command_id or infer identity from another member.
+        let valid = (|| -> Result<()> {
+            ensure!(child.instrument_id == cmd.instrument_id, "CTP batch cancellation instrument mismatch");
+            validate_cancel(cache, &child, trader, client, account)?;
+            ensure!(seen.insert(child.client_order_id), "CTP duplicate batch cancellation target");
+            if child.venue_order_id.is_none() {
+                child.venue_order_id = cache.order(&child.client_order_id).and_then(|order| order.venue_order_id());
+            }
+            Ok(())
+        })();
+        match valid {
+            Ok(()) => commands.push(child),
+            Err(error) => { if invalid.is_none() { invalid = Some(error); } }
+        }
+    }
+    (commands, invalid)
 }
 
 fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }

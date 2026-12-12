@@ -45,7 +45,7 @@ pub(super) enum WorkerRequest {
         response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
-    Cancel { generation: u64, command: CancelOrder },
+    Cancel { generation: u64, commands: Vec<CancelOrder> },
     QueryOrders {
         generation: u64,
         instrument: InstrumentId,
@@ -265,8 +265,10 @@ impl TraderWorker {
                         dispatch::deny_submit(&self.emitter, &leg.context, reason)?;
                     }
                 }
-                WorkerRequest::Cancel { command, .. } => {
-                    dispatch::deny_cancel(&self.emitter, &command, reason)?;
+                WorkerRequest::Cancel { commands, .. } => {
+                    for command in commands {
+                        dispatch::deny_cancel(&self.emitter, &command, reason)?;
+                    }
                 }
                 _ => {} // Dropping response channels fails unconsumed queries.
             }
@@ -509,15 +511,30 @@ impl TraderWorker {
                             }
                             continue;
                         },
-                        WorkerRequest::Cancel { generation, command } => {
-                            if let Some(dispatch) = &mut self.dispatch
-                                && generation == epoch
-                                && self.generation.load(Ordering::Acquire) == epoch
-                                && session.health().is_transport_valid()
-                            {
-                                dispatch.cancel(session, &self.report_routes, epoch, command)?;
-                            } else {
-                                dispatch::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")?;
+                        WorkerRequest::Cancel { generation, commands } => {
+                            let mut commands = commands.into_iter();
+                            while let Some(command) = commands.next() {
+                                let result = if let Some(dispatch) = &mut self.dispatch
+                                    && generation == epoch
+                                    && self.generation.load(Ordering::Acquire) == epoch
+                                    && session.health().is_transport_valid()
+                                    && self.report_routes.ensure_healthy(epoch).is_ok()
+                                {
+                                    dispatch.cancel(session, &self.report_routes, epoch, command)
+                                } else {
+                                    dispatch::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")
+                                };
+                                if let Err(error) = result {
+                                    // A send/hand-off failure is not a terminal
+                                    // result for that member. Never retry it.
+                                    // Remaining members have not reached SDK.
+                                    for pending in commands {
+                                        if let Err(denied) = dispatch::deny_cancel(&self.emitter, &pending, "CTP cancellation batch interrupted before send") {
+                                            log::warn!("CTP could not deliver unsent cancellation denial: {denied:#}");
+                                        }
+                                    }
+                                    return Err(error);
+                                }
                             }
                             continue;
                         },
