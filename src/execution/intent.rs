@@ -78,7 +78,7 @@ impl SubmitIntent {
         );
         ensure!(command.exec_algorithm_id.is_none() && command.params.is_none(),
             "Unsupported CTP command attributes");
-        Self::from_initialization(init, command.position_id, exchanges, instrument)
+        Self::from_initialization(init, command.position_id, exchanges, instrument, true)
     }
 
     /// Recover original command attributes from a retained Core order.
@@ -151,7 +151,7 @@ impl SubmitIntent {
                 "CTP recovered opening order position assignment mismatch");
         }
         let instrument = cache.instrument(&init.instrument_id).context("Missing CTP Core contract")?;
-        Self::from_initialization(init, if init.reduce_only { position_id } else { None }, exchanges, instrument)
+        Self::from_initialization(init, if init.reduce_only { position_id } else { None }, exchanges, instrument, false)
     }
 
     fn from_initialization(
@@ -159,6 +159,7 @@ impl SubmitIntent {
         position_id: Option<PositionId>,
         exchanges: &[CtpExchange],
         instrument: &InstrumentAny,
+        check_current_quantity_limits: bool,
     ) -> Result<Self> {
         let InstrumentAny::FuturesContract(contract) = instrument else {
             bail!("CTP command requires a futures contract");
@@ -190,14 +191,19 @@ impl SubmitIntent {
         let increment = contract.size_increment.as_decimal();
         ensure!(
             quantity > Decimal::ZERO && quantity.fract().is_zero()
-                && increment > Decimal::ZERO && quantity % increment == Decimal::ZERO
-                && contract.min_quantity.is_none_or(|min| init.quantity >= min)
-                && contract.max_quantity.is_none_or(|max| init.quantity <= max),
+                && increment > Decimal::ZERO && quantity % increment == Decimal::ZERO,
             "Invalid CTP order quantity"
         );
         let quantity = quantity.to_i32().context("CTP order quantity exceeds native range")?;
-        if let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(contract)? {
-            limits.check_limit_quantity(quantity)?;
+        // Current instrument bounds constrain a new command, not the
+        // historical quantity of an already submitted/accepted order.
+        if check_current_quantity_limits {
+            ensure!(contract.min_quantity.is_none_or(|min| init.quantity >= min)
+                && contract.max_quantity.is_none_or(|max| init.quantity <= max),
+                "CTP order quantity outside instrument bounds");
+            if let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(contract)? {
+                limits.check_limit_quantity(quantity)?;
+            }
         }
         let price = init.price.context("CTP limit price required")?;
         let decimal = price.as_decimal();
@@ -289,6 +295,30 @@ pub(super) mod tests {
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
+    }
+
+    #[test]
+    fn current_native_limit_bounds_apply_to_new_commands_not_retained_order_facts() {
+        let mut definition = contract();
+        let InstrumentAny::FuturesContract(future) = &mut definition else { unreachable!() };
+        crate::common::parse::CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(2), max_limit_order_volume: Some(5),
+            min_market_order_volume: Some(1), max_market_order_volume: Some(100),
+        }.apply_to(future).unwrap();
+        let mut cmd = command();
+        let prepare = |cmd: &SubmitOrder| SubmitIntent::from_command(
+            cmd, cmd.trader_id, ClientId::from("CTP"), &[CtpExchange::Shfe], &definition);
+        assert!(prepare(&cmd).is_err());
+        assert!(SubmitIntent::from_initialization(&cmd.order_init, None,
+            &[CtpExchange::Shfe], &definition, false).is_ok());
+        for (qty, valid) in [(2, true), (5, true), (6, false)] {
+            cmd.order_init.quantity = Quantity::from(qty as u64);
+            assert_eq!(prepare(&cmd).is_ok(), valid);
+        }
+        cmd.order_init.reduce_only = true;
+        cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
+        cmd.position_id = Some(PositionId::new_checked("P-1").unwrap());
+        assert!(prepare(&cmd).is_err(), "physical limit also applies to close orders");
     }
 
     #[rstest]
