@@ -103,3 +103,7 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 ## 持久化原始证据
 
 默认 profile 使用 `test_data/local/evidence/captures/<environment>/run-*`，SDK 位于 `test_data/local/sdk/`，Cargo 产物仍在 `target/`。显式设置 `CTP_CAPTURE_SETTLEMENT_BODY=1` 且在 `--read-only` 模式指定 `CTP_CAPTURE_SETTLEMENT_DAY`，将在本次私有 run 下以 0600 创建 `settlement.body`。原有 `CTP_SETTLEMENT_BODY_PATH` 为显式替代路径，不与新开关同时使用，不得指向 Cargo 构建目录。未显式保存正文时仍只采集分片元数据。见 [证据存储契约](../../docs/testing/evidence-storage.md)。
+
+### 手续费研究：仅查询，不订阅行情
+
+`CTP_CAPTURE_QUERY_ONLY=1` 仅允许与 `--read-only` 同用。仍连接并登录 MD/Trader，执行原有资金、持仓、订单、成交及指定的合约和费率查询，但不订阅行情、不等待 tick。适用于柜台允许查询而行情静默的时段；不保证柜台非交易时段可登录。summary 记录 query_only=true，行情计数为零不表示行情验收。不开启报撤单及结算确认。

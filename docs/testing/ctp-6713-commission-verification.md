@@ -72,3 +72,7 @@ Owner 执行 `cargo test --locked --no-default-features --features ctp --lib set
 ### 候选算法本机回归补验
 
 Owner 随后执行 `cargo test --locked --no-default-features --features ctp --lib settlement_candidate`；两项 `settlement_candidate_rounds_per_fill_and_rejects_unverified_scope` 与 `settlement_candidate_external_observations` 均通过，2 passed / 0 failed / 432 filtered out，0.01s。至此公开算例和标准 Core 消费的本轮离线验证闭合。保留原厂 6.7.13 费率有效时间、结算正文关联、真实成交与委托舍入粒度的实证门禁，不将离线 fixture 当作柜台事实，不接入生产费用策略。
+
+### 原厂采集工具准备
+
+Owner 同步 281a633 后，`check-ctp-settlement.py --self-test`（2 matching / 15 rejected）与 `verify-ctp-6713-commission.py --self-test` 均通过；仅证明已覆盖的合成用例，不视为全部新字段契约已通过真实柜台验收。采集器增加显式 `CTP_CAPTURE_QUERY_ONLY=1`，只读查询不依赖行情 tick；仍要求 MD/Trader 登录，不能将其理解为全天可用。编译和 SDK smoke 待本机执行。柜台服务时段先查 `rb2701` 当日已有成交，使用 `CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_FEE_RATE=1 CTP_CAPTURE_FEE_EXCHANGE=SHFE CTP_CAPTURE_QUERY_ONLY=1` 与原 `--read-only` profile；不自动发送订单。日终按实际 Trader TradingDay 查询结算，正文只留本机。若当日无成交则不判为手续费失败。

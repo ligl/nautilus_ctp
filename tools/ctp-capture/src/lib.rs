@@ -1202,6 +1202,8 @@ fn run_collector(
     quote_count: usize,
     mode: &str,
 ) -> Result<()> {
+    let query_only = env::var("CTP_CAPTURE_QUERY_ONLY").as_deref() == Ok("1");
+    ensure!(!query_only || mode == "--read-only", "Query-only capture requires --read-only");
     if mode == "--order-identity-test" {
         ensure!(env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1"),
             "Order identity test requires explicit CTP_CAPTURE_ORDER_IDENTITY=1");
@@ -1546,6 +1548,11 @@ fn run_collector(
                         td.api.req_qry_instrument_commission_rate(&mut rate, 16),
                     )?;
                 }
+                if query_only {
+                    // Completed instrument/rate queries do not require a market tick.
+                    // The normal read-only tail drain and summary still run.
+                    return Ok(());
+                }
                 ensure!(
                     md.api
                         .subscribe_market_data(std::slice::from_ref(&instrument))
@@ -1618,7 +1625,7 @@ fn run_collector(
             "md_api_version":md_api_version,"trader_api_version":trader_api_version,
             "md_library_sha256":profile.sdk.md_sha256,"trader_library_sha256":profile.sdk.trader_sha256,
             "mode":mode,"status":if result.is_ok(){"PASS"}else{"FAIL"},"event_count":collector.events,
-            "quote_snapshots_collected":quotes_collected,
+            "quote_snapshots_collected":quotes_collected,"query_only":query_only,
             "nautilus_engine_involved":false,"ctp_business_compatibility":"UNVERIFIED",
             "settlement_confirmed":settlement_confirmed,"orders_submitted":orders_submitted,"credentials_recorded":false
         }))?,
