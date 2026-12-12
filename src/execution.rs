@@ -167,7 +167,8 @@ impl CtpExecutionClient {
         let epoch = self.generation.load(Ordering::Acquire);
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(epoch != 0 && health.is_transport_valid(), "CTP pending query requires current session");
+        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+            "CTP pending query requires current session");
         let revision = health.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
@@ -190,6 +191,8 @@ impl CtpExecutionClient {
                 && cache.venue_order_id(&id).is_none_or(|venue| *venue == report.venue_order_id)
                 && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id)
                 && report.client_order_id == Some(id), "CTP pending report Core identity changed");
+            ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid()
+                && health.activity_revision() == revision, "CTP pending query evidence changed");
             Ok(Some(report))
         }))
     }
@@ -212,7 +215,8 @@ impl CtpExecutionClient {
         let epoch = self.generation.load(Ordering::Acquire);
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(epoch != 0 && health.is_transport_valid(), "CTP order query requires a current session");
+        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+            "CTP order query requires a current session");
         let revision = health.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
@@ -236,6 +240,9 @@ impl CtpExecutionClient {
                 let report = reconciliation::targeted_order_report(
                     &cache, client, account, &cmd, instrument, venue, &rows,
                 )?;
+                ensure!(generation.load(Ordering::Acquire) == epoch
+                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    "CTP order query evidence changed");
                 Ok(Some(report))
             },
         ))
