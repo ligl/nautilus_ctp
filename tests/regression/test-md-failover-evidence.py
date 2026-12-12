@@ -8,7 +8,7 @@ spec = importlib.util.spec_from_file_location(
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
-SYMBOL = "rb2701.SHFE"
+SYMBOL = "rb2701-XSGE.CTP"
 
 
 def md(kind, index, extra=""):
