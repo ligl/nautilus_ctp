@@ -1,6 +1,6 @@
 //! Explicit SHFE command intent. This is preparation, not authorization.
 //! Core owns order lifecycle and strategy positions; the native intent only
-//! supplies transient native command attributes; persistence owns only identity.
+//! supplies transient native command attributes. Core owns persistence.
 
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_common::{cache::Cache, messages::execution::SubmitOrder};
