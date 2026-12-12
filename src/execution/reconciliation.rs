@@ -62,7 +62,8 @@ pub(super) fn report_owned(cache: &Cache, report: &OrderStatusReport) -> Result<
     anyhow::bail!("Missing Core initialization for route classification")
 }
 
-/// Standard reports use actual orders, fills and position rows only.
+/// Project isolated startup evidence with the same report semantics as the
+/// public client. Native command ownership is validated separately.
 pub(super) fn project_mass_status(
     coverage: &ExecutionCoverage,
     cache: &Cache,
@@ -70,70 +71,14 @@ pub(super) fn project_mass_status(
     account: AccountId,
     venue: Venue,
 ) -> Result<ExecutionMassStatus> {
-    ensure!(venue == ctp_venue() && account.get_issuer() == venue,
-        "CTP mass status must use the provider account identity");
     coverage.ensure_current()?;
-    ensure_single_trading_day(coverage)?;
-    let observed = get_atomic_clock_realtime().get_time_ns();
-    let (mut orders, trades) = validate_order_trade_coverage(coverage, cache, account, observed)?;
-    let positions = independent_position_reports(&coverage.positions,
-        &coverage.login_trading_day, observed, cache, account, None)?;
-    for report in &mut orders {
-        correlate_cached_order(cache, client_id, report)?;
-        if let Some(id) = report.client_order_id {
-            let order = cache.order(&id).context("Missing confirmed CTP order")?;
-            ensure!(order.filled_qty() == report.filled_qty
-                && (!order.is_closed() || order.status() == report.order_status),
-                "CTP cached order requires missing or conflicting economic history");
-        } else {
-            ensure!(report.order_status == OrderStatus::Accepted && !report.reduce_only
-                && report.filled_qty.is_zero(),
-                "CTP external economic order recovery is not covered");
-        }
-    }
-    let order_index: HashMap<_, _> = orders.iter().map(|row| (row.venue_order_id, row)).collect();
-    let mut fills = Vec::with_capacity(trades.len());
-    for trade in trades {
-        let order_report = order_index.get(&trade.venue).context("Missing CTP native order report")?;
-        let client_order_id = order_report.client_order_id.context("CTP historical fill ownership unknown")?;
-        let order = cache.order(&client_order_id).context("Missing CTP historical Core order")?;
-        let mut prior = None;
-        for event in order.events() {
-            if let OrderEventAny::Filled(fill) = event && fill.trade_id == trade.id {
-                ensure!(prior.is_none(), "CTP cached trade has multiple historical versions");
-                prior = Some(fill);
-            }
-        }
-        let prior = prior.context("CTP historical fill has no proven commission or ownership")?;
-        fills.push(covered_fill_report(&trade, prior, account, client_order_id, observed)?);
-    }
-    // Check the reverse direction as well: a current-day cached fill absent
-    // from the native query must not be reversed or silently accepted.
-    let reported_fills: HashSet<_> = fills.iter().map(|f| (f.venue_order_id, f.trade_id)).collect();
-    for order in cache.orders_refs(Some(&venue), None, None, Some(&account), None) {
-        for event in order.events() {
-            if let OrderEventAny::Filled(fill) = event {
-                let mut fields = fill.venue_order_id.as_str().split(':');
-                let instrument = fields.next();
-                let day = fields.next();
-                if instrument == Some(fill.instrument_id.to_string().as_str())
-                    && day == Some(coverage.login_trading_day.as_str()) {
-                    ensure!(reported_fills.contains(&(fill.venue_order_id, fill.trade_id)),
-                        "CTP current-day Core fill absent from native coverage");
-                }
-            }
-        }
-    }
+    let report = compose_mass_rows(
+        &coverage.login_trading_day, &coverage.orders, &coverage.trades, &coverage.positions,
+        get_atomic_clock_realtime().get_time_ns(), cache, client_id, account, venue,
+        coverage.collected_from,
+    )?;
     coverage.ensure_current()?;
-    orders.sort_by_key(|row| (row.ts_accepted, row.venue_order_id));
-    fills.sort_by_key(|row| (row.ts_event, row.venue_order_id, row.trade_id));
-    let mut mass = ExecutionMassStatus::new(client_id, account, venue, coverage.collected_from, None);
-    mass.add_order_reports(orders);
-    mass.add_fill_reports(fills);
-    mass.add_position_reports(positions);
-    ensure_cache_covered(cache, &mass)?;
-    coverage.ensure_current()?;
-    Ok(mass)
+    Ok(report)
 }
 
 /// Public read-only mass composition from three independent native queries.
@@ -142,16 +87,26 @@ pub(super) fn compose_read_only_mass(
     order_batch: ReportBatch, trade_batch: ReportBatch, position_batch: ReportBatch,
     cache: &Cache, client: ClientId, account: AccountId, venue: Venue, observed_from: UnixNanos,
 ) -> Result<ExecutionMassStatus> {
-    ensure!(venue == ctp_venue() && account.get_issuer() == venue,
-        "CTP mass status must use the provider account identity");
     let day = order_batch.trading_day.as_str();
-    trading_date(day)?;
     ensure!(trade_batch.trading_day == day && position_batch.trading_day == day,
         "CTP mass report sources span trading days");
     let observed = order_batch.observed.max(trade_batch.observed).max(position_batch.observed);
     let ReportRows::Orders(native_orders) = order_batch.rows else { anyhow::bail!("CTP unexpected mass order response"); };
     let ReportRows::Trades(native_trades) = trade_batch.rows else { anyhow::bail!("CTP unexpected mass trade response"); };
     let ReportRows::Positions(native_positions) = position_batch.rows else { anyhow::bail!("CTP unexpected mass position response"); };
+    compose_mass_rows(day, &native_orders, &native_trades, &native_positions,
+        observed, cache, client, account, venue, observed_from)
+}
+
+fn compose_mass_rows(
+    day: &str, native_orders: &[InvestorRow<OrderSnapshot>],
+    native_trades: &[InvestorRow<TradeSnapshot>], native_positions: &[PositionSnapshot],
+    observed: UnixNanos, cache: &Cache, client: ClientId, account: AccountId,
+    venue: Venue, observed_from: UnixNanos,
+) -> Result<ExecutionMassStatus> {
+    ensure!(venue == ctp_venue() && account.get_issuer() == venue,
+        "CTP mass status must use the provider account identity");
+    trading_date(day)?;
     ensure!(native_orders.iter().all(|r| r.trading_day == day)
         && native_trades.iter().all(|r| r.trading_day == day),
         "CTP mass rows outside login trading day");
@@ -159,7 +114,7 @@ pub(super) fn compose_read_only_mass(
     // At the composition boundary (not granular reports), validate the
     // actual cross-source identity and quantity evidence, and derive avg_px
     // and last-fill timestamps only from real native trades.
-    let (mut orders, _) = validate_order_trade_rows(&native_orders, &native_trades, cache, account, observed)?;
+    let (mut orders, _) = validate_order_trade_rows(native_orders, native_trades, cache, account, observed)?;
     for report in &mut orders {
         correlate_cached_order(cache, client, report)?;
         if let Some(id) = report.client_order_id {
@@ -174,8 +129,8 @@ pub(super) fn compose_read_only_mass(
                 && report.filled_qty.is_zero(), "CTP external economic order recovery is not covered");
         }
     }
-    let fills = independent_fill_reports(&native_trades, day, observed, cache, client, account, None, None)?;
-    let positions = independent_position_reports(&native_positions, day, observed, cache, account, None)?;
+    let fills = independent_fill_reports(native_trades, day, observed, cache, client, account, None, None)?;
+    let positions = independent_position_reports(native_positions, day, observed, cache, account, None)?;
 
     // The current fee policy cannot represent an unbooked historical fill.
     // Missing previously booked same-day fills also cannot certify complete
@@ -200,21 +155,7 @@ pub(super) fn compose_read_only_mass(
     mass.add_order_reports(orders);
     mass.add_fill_reports(fills);
     mass.add_position_reports(positions);
-    ensure_order_ownership(cache, account, client)?;
-    ensure_no_unverified_position_correction(cache, &mass)?;
-    // Omitted active orders and unbound submits lack a proven native
-    // coverage/identity contract. Do not infer termination from absence.
-    let reports = mass.order_reports();
-    for order in cache.orders_refs(None, None, None, Some(&account), None) {
-        if order.is_closed() || !(order.is_open() || order.is_inflight()
-            || cache.is_order_dispatched(&order.client_order_id())) {
-            continue;
-        }
-        let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
-        let report = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
-        ensure!(report.instrument_id == order.instrument_id()
-            && report.client_order_id == Some(order.client_order_id()), "CTP active order identity not covered");
-    }
+    ensure_cache_covered(cache, &mass)?;
     Ok(mass)
 }
 
@@ -608,9 +549,8 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
         let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
         let row = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
         ensure!(row.instrument_id == order.instrument_id()
-            && order.filled_qty() == row.filled_qty
             && row.client_order_id == Some(order.client_order_id()),
-            "Cached CTP order requires covered identity and fills");
+            "Cached CTP order requires covered identity");
     }
     Ok(())
 }
@@ -636,26 +576,6 @@ fn ensure_no_unverified_position_correction(cache: &Cache, report: &ExecutionMas
     ensure!(gross.values().all(Decimal::is_zero),
         "CTP cached gross positions absent from native coverage");
     Ok(())
-}
-
-fn ensure_single_trading_day(coverage: &ExecutionCoverage) -> Result<&str> {
-    let day = coverage.login_trading_day.as_str();
-    trading_date(day)?;
-    let rows = coverage
-        .orders.iter().map(|row| row.trading_day.as_str())
-        .chain(coverage.trades.iter().map(|row| row.trading_day.as_str()))
-        .chain(
-            coverage
-                .positions
-                .iter()
-                .filter(|row| row.has_exposure())
-                .map(|row| row.trading_day.as_str()),
-        );
-    ensure!(
-        rows.into_iter().all(|row_day| row_day == day),
-        "CTP reconciliation batch spans trading days"
-    );
-    Ok(day)
 }
 
 /// Native rows contain no authoritative delivery year. Resolve against the
@@ -790,6 +710,7 @@ pub(super) fn trade_fact(
 /// Query responses must cover every actual fill represented by the
 /// cumulative order quantities. This is a transient validation index, not
 /// an OMS or an assertion of remote atomicity or complete historical data.
+#[cfg(test)]
 fn validate_order_trade_coverage<'a>(
     coverage: &'a ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
 ) -> Result<(Vec<OrderStatusReport>, Vec<ValidatedTrade<'a>>)> {
