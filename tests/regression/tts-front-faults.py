@@ -1228,10 +1228,9 @@ async def run_trader_fixture(args):
         lines = []
         quotes = set()
         trigger_index = None
-        recovery_started = False
-        blocked = False
+        released_after_fault = False
         stop_sent = False
-        recovery_quotes = set()
+        surviving_quotes = set()
         required_quotes = {instrument}
         try:
             async with asyncio.timeout(55):
@@ -1242,22 +1241,21 @@ async def run_trader_fixture(args):
                         lines.append(line)
                         if " bid=" in line:
                             quotes.add(line.partition(" bid=")[0])
-                        if trigger_index is None and required_quotes <= quotes:
+                        if not startup_failure and trigger_index is None and required_quotes <= quotes:
                             trigger.touch()
                             trigger_index = len(lines)
                         if trigger_index is not None and not startup_failure and not stop_sent:
-                            if "CTP Trader session lost" in line:
-                                recovery_started = True
-                            if recovery_started:
-                                if "CTP Trader transport reconnected; execution unavailable pending standard reconciliation" in line:
-                                    blocked = True
-                                if blocked and " bid=" in line:
-                                    recovery_quotes.add(line.partition(" bid=")[0])
-                                if blocked and required_quotes <= recovery_quotes:
-                                    child.send_signal(signal.SIGUSR1)
-                                    stop_sent = True
+                            if "Fixture Trader released" in line:
+                                released_after_fault = True
+                            if released_after_fault and " bid=" in line:
+                                surviving_quotes.add(line.partition(" bid=")[0])
+                            if released_after_fault and required_quotes <= surviving_quotes:
+                                child.send_signal(signal.SIGUSR1)
+                                stop_sent = True
                 actual = await child.wait()
-                expected = 1 if startup_failure else 0
+                # Active report route loss is terminal and propagated by
+                # disconnect; the standard LiveNode must not reopen it.
+                expected = 1
                 assert actual == expected, (
                     f"Fixture node returned {actual}, expected {expected}; log: {args.log}\n"
                     + "".join(lines[-60:])
@@ -1286,57 +1284,39 @@ async def run_trader_fixture(args):
                            or "Mass status reconciliation complete" in line
                            or "CTP socket ctp-trader-front Connected" in line for line in lines)
         if with_trade:
-            queried = next(i for i, line in enumerate(lines) if "Fixture Trader position detail query completed" in line)
+            queried = next(i for i, line in enumerate(lines) if "Fixture Trader order query completed" in line)
             rejected = next(i for i, line in enumerate(lines) if startup_failure in line)
             assert queried < rejected
-            assert not any("Mass status reconciliation complete" in line for line in lines)
+            assert not any("Fixture Trader position detail query completed" in line for line in lines)
+            assert not any("Reconciliation for CTP succeeded" in line for line in lines)
+            assert not quotes, "Strategy must not start after unsupported economic recovery"
         print(f"{args.fault}: refused startup")
         return
-    assert stop_sent, (
-        f"Trader fixture did not reach its witnessed stop boundary; "
-        f"blocked={blocked}; see {args.log}"
+    assert stop_sent and released_after_fault and required_quotes <= surviving_quotes, (
+        f"MD must continue after active Trader release; see {args.log}"
     )
-    lost = next(i for i, line in enumerate(lines) if "CTP Trader session lost" in line)
-    assert any("CTP account facts visible in Nautilus" in line for line in lines[:lost]), (
-        "No Core-applied account observation before fault"
-    )
-    if with_rates:
-        assert any("CTP rate facts visible in Nautilus" in line for line in lines[:lost])
-    auth = next(i for i, line in enumerate(lines) if i > lost and "Fixture Trader authenticated" in line)
-    late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
-    assert lost < late < auth
-    releases = [i for i, line in enumerate(lines) if "Fixture Trader released" in line]
-    assert len(releases) == 3
-    shutdown = next(i for i, line in enumerate(lines) if i > releases[-1] and
-                    "CTP Trader native shutdown confirmed" in line)
-    assert not any("CTP Trader shutdown failed" in line for line in lines)
     assert trigger_index is not None
-    disconnected = next(i for i, line in enumerate(lines[trigger_index:], trigger_index) if
-                        "CTP socket ctp-trader-front Disconnected" in line)
-    blocked_at = next(i for i, line in enumerate(lines) if i > auth and
-                      "CTP Trader transport reconnected; execution unavailable pending standard reconciliation" in line)
-    stopped = next(i for i, line in enumerate(lines) if i > blocked_at and
-                   "CTP probe stop signal received" in line)
-    assert disconnected < auth < blocked_at < stopped < releases[-1] < shutdown
-    assert any("CTP socket ctp-trader-front Connected" in line for line in lines[auth:stopped])
+    assert any("CTP account facts visible in Nautilus" in line for line in lines[:trigger_index])
+    assert any("Reconciliation for CTP succeeded" in line for line in lines[:trigger_index])
+    if with_rates:
+        assert any("CTP rate facts visible in Nautilus" in line for line in lines[:trigger_index])
+    late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
+    releases = [i for i, line in enumerate(lines) if "Fixture Trader released" in line]
+    assert len(releases) == 1
+    assert sum("Fixture Trader authenticated" in line for line in lines) == 1
+    stopped = next(i for i, line in enumerate(lines) if "CTP probe stop signal received" in line)
+    failure = next(i for i, line in enumerate(lines) if "CTP Trader shutdown failed" in line)
+    assert trigger_index <= late < releases[0] < stopped < failure
+    assert not any("CTP Trader transport/account reconnected" in line for line in lines)
     assert not any("CTP socket ctp-trader-account " in line or
                    "CTP socket ctp-trader " in line for line in lines), "Fictitious Trader socket"
-    # A transport can reconnect while execution remains blocked. Do not
-    # encode account freshness or reconciliation as fictitious sockets.
-    assert not any("CTP socket ctp-trader Connected" in line or
-                   "CTP socket ctp-trader-account Connected" in line or
-                   "CTP Trader account reconciled after reconnect" in line or
-                   "Mass status reconciliation complete" in line or
-                   "Updated AccountState" in line for line in lines[auth:stopped])
-    detail_marker = "Fixture Trader position detail query completed"
-    assert sum(detail_marker in line for line in lines[:lost]) == 1
-    assert not any(detail_marker in line for line in lines[auth:stopped])
+    assert not any("Fixture Trader position detail query completed" in line for line in lines)
+    assert not any("Updated AccountState" in line for line in lines[releases[0]:stopped])
     if with_rates:
         for kind in ("broker params", "margin", "commission"):
             marker = f"Fixture Trader rate query {kind} completed"
-            assert sum(marker in line for line in lines[:lost]) == 1, kind
-            assert sum(marker in line for line in lines[auth:blocked_at]) == 1, kind
-    print(f"{args.fault}: startup verified, reconnect stayed execution-unavailable, native handles released")
+            assert sum(marker in line for line in lines) == 1, kind
+    print(f"{args.fault}: startup verified, active route loss propagated, MD survived, native handle released")
 
 
 def run_shutdown_loop(args):
