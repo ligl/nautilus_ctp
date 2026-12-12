@@ -566,13 +566,8 @@ impl DataClient for CtpDataClient {
             return Ok(());
         }
         // The running worker owns reconnects and the latest subscription intent.
-        if self
-            .commands
-            .as_ref()
-            .is_some_and(|commands| !commands.is_closed())
-        {
-            return Ok(());
-        }
+        ensure!(!self.commands.as_ref().is_some_and(|commands| !commands.is_closed()),
+            "CTP MD worker is recovering or shutting down; transport not connected");
         if !self.tasks.is_open() || self.commands.is_some() || self.egress_correlation.is_some() {
             self.begin_shutdown();
             self.drain().await?;

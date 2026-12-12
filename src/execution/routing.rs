@@ -148,6 +148,31 @@ impl ReportRoutes {
         Ok(())
     }
 
+    /// Read existing evidence under the route lock. Never carry a witness
+    /// across generations or install a new route from a query response.
+    pub(super) fn query_cancellations<'a>(&self, generation: u64,
+        rows: impl IntoIterator<Item = &'a OrderSnapshot>, dispatch: Option<&super::dispatch::Dispatch>,
+    ) -> Result<reconciliation::CancelTimes> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let mut times = reconciliation::CancelTimes::new();
+        let Some(routes) = active.as_ref() else { return Ok(times); };
+        ensure!(routes.generation == generation && routes.fault.is_none(), "CTP order query route expired");
+        for row in rows {
+            if row.state != Some(OrderState::Canceled) || row.system_id.is_empty() { continue; }
+            let Ok(exchange) = row.exchange.as_ref() else { continue; };
+            let Some(definition) = routes.definitions.get(&(*exchange, row.instrument.clone())) else { continue; };
+            let venue = reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?;
+            let prior = routes.native_orders.get(&venue)
+                .and_then(|w| Some((w.native.order(), w.canceled?)))
+                .or_else(|| dispatch?.query_cancellation(venue));
+            if let Some((native, canceled)) = prior {
+                check_native_terms(row, native)?;
+                times.insert(venue, canceled);
+            }
+        }
+        Ok(times)
+    }
+
     pub(super) fn is_active(&self, generation: u64) -> bool {
         self.active.lock().is_ok_and(|active| active.as_ref().is_some_and(|routes| routes.generation == generation))
     }
@@ -471,6 +496,15 @@ impl ReportRoutes {
     }
 }
 
+fn check_native_terms(row: &OrderSnapshot, prior: &OrderSnapshot) -> Result<()> {
+    ensure!(row.local == prior.local && row.exchange == prior.exchange
+        && row.instrument == prior.instrument && row.trading_day == prior.trading_day
+        && row.system_id == prior.system_id && row.side == prior.side && row.offset == prior.offset
+        && row.quantity == prior.quantity && row.price == prior.price && row.insert_date == prior.insert_date
+        && row.insert_time == prior.insert_time, "CTP conflicting native order terms");
+    Ok(())
+}
+
 impl ActiveRoutes {
     fn insert_definition(&mut self, definition: InstrumentAny) -> Result<()> {
         let InstrumentAny::FuturesContract(future) = &definition else { return Ok(()); };
@@ -490,11 +524,7 @@ impl ActiveRoutes {
         if let Some(prior) = self.native_orders.get(&venue) {
             let prior = &prior.native;
             ensure!(prior.raw_system_id() == observation.raw_system_id(), "CTP conflicting raw venue selector");
-            ensure!(row.local == prior.local && row.exchange == prior.exchange
-                && row.instrument == prior.instrument && row.trading_day == prior.trading_day
-                && row.side == prior.side && row.offset == prior.offset && row.quantity == prior.quantity
-                && row.price == prior.price && row.insert_date == prior.insert_date
-                && row.insert_time == prior.insert_time, "CTP conflicting report-owned native order terms");
+            check_native_terms(row, prior)?;
         } else {
             ensure!(self.native_orders.len() < MAX_REPORT_ORDER_WITNESSES,
                 "CTP native report order witness capacity exhausted");

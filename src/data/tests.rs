@@ -5059,6 +5059,13 @@ async fn live_shutdown_with_retained_intent_requires_host_reset() {
     client.commands = Some(commands);
     client.set_trade_subscription(&[id], true).unwrap();
     assert!(receiver.borrow().as_ref().unwrap()[&id].requires_market_data());
+    // Retained intent and an open worker channel do not establish login.
+    assert!(!client.is_connected());
+    assert!(client.connect().await.unwrap_err().to_string().contains("recovering"));
+    assert!(receiver.borrow().as_ref().unwrap()[&id].requires_market_data());
+    client.connected.store(true, Ordering::Release);
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
     // An explicit disconnect must remember the intent even after it
     // sends the terminal watch value. No native connection is needed.
     let (ack, shutdown_ack) = watch::channel(true);

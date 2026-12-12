@@ -25,9 +25,21 @@ pub(super) struct CoverageRequest {
     pub response: oneshot::Sender<Result<ExecutionCoverage>>,
 }
 
+pub(super) struct Observation<T> {
+    pub value: T,
+    pub cancellations: reconciliation::CancelTimes,
+}
+
+impl<T> From<T> for Observation<T> {
+    fn from(value: T) -> Self {
+        Self { value, cancellations: Default::default() }
+    }
+}
+
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
-    Report { generation: u64, query: ReportQuery, response: oneshot::Sender<Result<ReportBatch>> },
+    Report { generation: u64, query: ReportQuery, include_cancellations: bool,
+        response: oneshot::Sender<Result<Observation<ReportBatch>>> },
     InstallRoutes { generation: u64, coverage: Box<ExecutionCoverage>,
         native: Box<dispatch::NativeRouteSeed>, physical: Option<super::inventory::PhysicalInventory>,
         response: oneshot::Sender<Result<()>> },
@@ -38,8 +50,9 @@ pub(super) enum WorkerRequest {
         generation: u64,
         instrument: InstrumentId,
         raw_symbol: String,
+        venue: VenueOrderId,
         trading_day: String,
-        response: oneshot::Sender<Result<Vec<OrderSnapshot>>>,
+        response: oneshot::Sender<Result<Observation<Vec<OrderSnapshot>>>>,
     },
     QueryPending {
         generation: u64,
@@ -290,6 +303,15 @@ impl TraderWorker {
         )
     }
 
+    fn scoped_orders(&self, epoch: u64, venue: VenueOrderId, rows: Vec<OrderSnapshot>)
+        -> Result<Observation<Vec<OrderSnapshot>>> {
+        // Native query already checked the instrument and login trading day.
+        let system = venue.as_str().rsplit(':').next().unwrap_or_default();
+        let cancellations = self.report_routes.query_cancellations(epoch,
+            rows.iter().filter(|row| row.system_id == system), self.dispatch.as_ref())?;
+        Ok(Observation { value: rows, cancellations })
+    }
+
     async fn collect_order_rows(&mut self, session: &mut TraderSession,
         instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
         if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
@@ -398,7 +420,7 @@ impl TraderWorker {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
                         WorkerRequest::Coverage(request) => request,
-                        WorkerRequest::Report { generation, query, response } => {
+                        WorkerRequest::Report { generation, query, include_cancellations, response } => {
                             let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
@@ -418,6 +440,14 @@ impl TraderWorker {
                             } else {
                                 Err(anyhow!("CTP report query belongs to an unavailable or expired session"))
                             };
+                            let result = result.and_then(|batch| {
+                                let mut observation = Observation::from(batch);
+                                if include_cancellations && let ReportRows::Orders(rows) = &observation.value.rows {
+                                    observation.cancellations = self.report_routes.query_cancellations(epoch,
+                                        rows.iter().map(|row| row.order()), self.dispatch.as_ref())?;
+                                }
+                                Ok(observation)
+                            });
                             let _ = response.send(result);
                             // Read-only reports do not need dispatch readiness.
                             // A newly invalidated active dispatch still ends the
@@ -491,13 +521,14 @@ impl TraderWorker {
                             }
                             continue;
                         },
-                        WorkerRequest::QueryOrders { generation, instrument, raw_symbol, trading_day, response } => {
+                        WorkerRequest::QueryOrders { generation, instrument, raw_symbol, trading_day, venue, response } => {
                             let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
                                 self.collect_order_rows(session, instrument, &raw_symbol, &trading_day).await
+                                    .and_then(|rows| self.scoped_orders(epoch, venue, rows))
                             } else {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
                             };
@@ -554,8 +585,10 @@ impl TraderWorker {
                                 ensure!(self.generation.load(Ordering::Acquire) == epoch
                                     && health.is_transport_valid() && health.activity_revision() == revision,
                                     "CTP order query evidence changed");
+                                let observation = self.scoped_orders(epoch, venue, rows)?;
                                 let mut report = reconciliation::project_targeted_report(
-                                    self.emitter.account_id(), &definition, venue, &trading_day, &rows)?;
+                                    self.emitter.account_id(), &definition, venue, &trading_day, &observation.value,
+                                    &observation.cancellations, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
                                 reconciliation::check_report_terms(&context, &report)?;
                                 report.client_order_id = Some(context.identity.client_order_id);
                                 let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;

@@ -156,12 +156,15 @@ fn compose_mass_rows(
     Ok(mass)
 }
 
+/// Only the cancellation observations needed by one worker response.
+pub(super) type CancelTimes = HashMap<VenueOrderId, (i32, UnixNanos)>;
+
 /// Order reports do not depend on trades, positions, or physical availability.
 /// A confirmed identity may have a different cumulative fill/status in Core.
 pub(super) fn independent_order_reports(
     rows: &[InvestorRow<OrderSnapshot>], day: &str, observed: UnixNanos,
     cache: &Cache, client: ClientId, account: AccountId, scope: Option<InstrumentId>,
-    open_only: bool,
+    open_only: bool, cancellations: &CancelTimes,
 ) -> Result<Vec<OrderStatusReport>> {
     trading_date(day)?;
     let mut reports = Vec::new();
@@ -188,7 +191,8 @@ pub(super) fn independent_order_reports(
         if open_only && matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)) {
             continue;
         }
-        let mut report = order_report(row, account, observed, contract(cache, id)?)?;
+        let mut report = order_report_with_cancel_witness(row, account, observed,
+            contract(cache, id)?, cancellations.get(&venue).copied())?;
         correlate_cached_order(cache, client, &mut report)?;
         reports.push(report);
     }
@@ -205,6 +209,11 @@ pub(super) fn independent_fill_reports(
     venue_scope: Option<VenueOrderId>,
 ) -> Result<Vec<FillReport>> {
     trading_date(day)?;
+    let scope = if let Some(venue) = venue_scope {
+        let (instrument, target_day) = venue_scope_identity(venue, scope)?;
+        ensure!(target_day == day, "CTP fill query outside login trading day");
+        Some(instrument)
+    } else { scope };
     let mut reports = Vec::new();
     let mut seen = HashSet::new();
     for row in rows {
@@ -447,20 +456,25 @@ pub(super) fn resolve_query_identity(
     } else {
         cmd.venue_order_id.context("CTP order query requires an order identity")?
     };
-    let mut parts = venue.as_str().split(':');
-    let instrument: InstrumentId = parts.next().context("Missing CTP venue instrument")?.parse()?;
-    let day = parts.next().context("Missing CTP venue trading day")?;
-    let system = parts.next().context("Missing CTP native system ID")?;
-    ensure!(parts.next().is_none() && order_id(instrument, day, system)? == venue
-        && cmd.instrument_id.is_none_or(|given| given == instrument),
-        "CTP query venue identity mismatch");
-    split_future_id(&instrument)?;
+    let (instrument, day) = venue_scope_identity(venue, cmd.instrument_id)?;
     contract(cache, instrument)?;
     if let Some(id) = cmd.client_order_id {
         let order = cache.order(&id).context("Missing CTP Core order")?;
         ensure!(order.instrument_id() == instrument, "CTP query instrument mismatch");
     }
-    Ok((instrument, venue, day.to_owned()))
+    Ok((instrument, venue, day))
+}
+
+fn venue_scope_identity(venue: VenueOrderId, scope: Option<InstrumentId>) -> Result<(InstrumentId, String)> {
+    let mut parts = venue.as_str().split(':');
+    let instrument: InstrumentId = parts.next().context("Missing CTP venue instrument")?.parse()?;
+    let day = parts.next().context("Missing CTP venue trading day")?;
+    let system = parts.next().context("Missing CTP native system ID")?;
+    ensure!(parts.next().is_none() && order_id(instrument, day, system)? == venue
+        && scope.is_none_or(|given| given == instrument),
+        "CTP query venue identity mismatch");
+    split_future_id(&instrument)?;
+    Ok((instrument, day.to_owned()))
 }
 
 pub(super) fn targeted_order_report(
@@ -470,12 +484,13 @@ pub(super) fn targeted_order_report(
     cmd: &GenerateOrderStatusReport,
     instrument: InstrumentId,
     venue: VenueOrderId,
-    rows: &[OrderSnapshot],
+    rows: &[OrderSnapshot], cancellations: &CancelTimes,
 ) -> Result<OrderStatusReport> {
     // Recheck the Core association after awaiting the native query.
     let (current_instrument, current_venue, day) = resolve_query_identity(cache, client, account, cmd)?;
     ensure!(current_instrument == instrument && current_venue == venue, "CTP query identity changed");
-    let mut report = project_targeted_report(account, contract(cache, instrument)?, venue, &day, rows)?;
+    let mut report = project_targeted_report(account, contract(cache, instrument)?, venue, &day, rows, cancellations,
+        get_atomic_clock_realtime().get_time_ns())?;
     correlate_cached_order(cache, client, &mut report)?;
     ensure!(cmd.client_order_id.is_none_or(|id| report.client_order_id == Some(id)),
         "CTP targeted report client identity mismatch");
@@ -489,7 +504,7 @@ pub(super) fn project_targeted_report(
     definition: &InstrumentAny,
     venue: VenueOrderId,
     day: &str,
-    rows: &[OrderSnapshot],
+    rows: &[OrderSnapshot], cancellations: &CancelTimes, observed: UnixNanos,
 ) -> Result<OrderStatusReport> {
     let instrument = definition.id();
     let mut found = None;
@@ -503,8 +518,8 @@ pub(super) fn project_targeted_report(
             continue;
         }
         ensure!(found.is_none(), "CTP order query returned duplicate identity");
-        let report = order_report(row, account, get_atomic_clock_realtime().get_time_ns(),
-            definition)?;
+        let report = order_report_with_cancel_witness(row, account, observed,
+            definition, cancellations.get(&venue).copied())?;
         found = Some(report);
     }
     // No historical completeness proof for CTP. Absence is not evidence of
@@ -965,7 +980,30 @@ mod tests {
         let witness = Some((0, first.ts_last));
         let replay = order_report_with_cancel_witness(&row, account, later, &instrument, witness).unwrap();
         assert_eq!(replay.ts_last, first.ts_last);
+        let venue = first.venue_order_id;
+        let client = ClientId::from("CTP");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+        let mut mass = ExecutionMassStatus::new(client, account, ctp_venue(), later, None);
+        mass.add_order_reports(vec![first.clone()]);
+        let rows = [InvestorRow::order_for_test(row.clone(), "test", "investor", "funds", "     42")];
+        let routes = super::super::routing::ReportRoutes::default();
+        routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderHealth::for_test(),
+            &cache, &mass, &rows, &[], true).unwrap();
+        let times = routes.query_cancellations(1, [&row], None).unwrap();
+        assert!(routes.query_cancellations(2, [&row], None).is_err());
+        let mut foreign = row.clone();
+        foreign.local.order_ref = "102".into();
+        assert!(routes.query_cancellations(1, [&foreign], None).is_err());
+        let targeted = |row: &OrderSnapshot, times: &CancelTimes| project_targeted_report(
+            account, &instrument, venue, "20261202", std::slice::from_ref(row), times, later);
+        assert!(targeted(&row, &CancelTimes::new()).is_err());
+        assert_eq!(targeted(&row, &times).unwrap().ts_last, first.ts_last);
+        let bulk = independent_order_reports(&rows, "20261202", later, &cache,
+            client, account, None, false, &times).unwrap();
+        assert_eq!(bulk[0].ts_last, first.ts_last);
         row.cancel_time = "21:29:00".into();
+        assert!(targeted(&row, &times).is_err());
         assert!(order_report_with_cancel_witness(&row, account, later, &instrument, witness).is_err());
         row.cancel_time = "21:30:00".into();
         row.traded = 1;
@@ -1327,6 +1365,19 @@ mod tests {
             &cache, client, account, Some(id), Some(venue)).unwrap();
         assert_eq!(independent.len(), 1);
         assert_eq!(independent[0].commission, Money::from("2 CNY"));
+        let mut mixed = coverage.trades.clone();
+        let mut unrelated = mixed[0].trade().clone();
+        unrelated.instrument = "rb2705".into();
+        mixed.insert(0, InvestorRow::trade_for_test(unrelated, "test", "investor"));
+        let scoped = independent_fill_reports(&mixed, "20261201", observed,
+            &cache, client, account, None, Some(venue)).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].trade_id, trade_id);
+        assert_eq!(scoped[0].commission, Money::from("2 CNY"));
+        assert!(independent_fill_reports(&mixed, "20261201", observed,
+            &cache, client, account, None, None).is_err());
+        assert!(independent_fill_reports(&mixed, "20261201", observed,
+            &cache, client, account, Some("rb2705-XSGE.CTP".parse().unwrap()), Some(venue)).is_err());
         assert!(independent_fill_reports(&[], "20261201", observed,
             &cache, client, account, Some(id), Some(venue)).is_err());
 
@@ -1338,7 +1389,7 @@ mod tests {
         differing[0].traded = 0;
         differing[0].remaining = 1;
         let reports = independent_order_reports(&differing, "20261201", observed,
-            &cache, client, account, Some(id), false).unwrap();
+            &cache, client, account, Some(id), false, &CancelTimes::new()).unwrap();
         assert_eq!(reports[0].client_order_id, Some(client_order));
         assert_eq!(reports[0].order_status, OrderStatus::Accepted);
         assert_eq!(reports[0].filled_qty, Quantity::from(0));
@@ -1346,7 +1397,7 @@ mod tests {
             differing[0].state = None;
             differing[0].order_submit_status = submit_status as i8;
             let reports = independent_order_reports(&differing, "20261201", observed,
-                &cache, client, account, Some(id), true).unwrap();
+                &cache, client, account, Some(id), true, &CancelTimes::new()).unwrap();
             assert_eq!(reports[0].order_status, OrderStatus::Accepted);
             assert_eq!(reports[0].client_order_id, Some(client_order));
             assert_eq!(differing[0].state, None, "report does not imply native command eligibility");
@@ -1358,12 +1409,12 @@ mod tests {
         differing[0] = InvestorRow::order_for_test(differing[0].order().clone(),
             "test", "investor", "funds", "");
         assert!(independent_order_reports(&differing, "20261201", observed,
-            &cache, client, account, Some(id), true).unwrap().is_empty());
+            &cache, client, account, Some(id), true, &CancelTimes::new()).unwrap().is_empty());
         assert!(independent_order_reports(&differing, "20261201", observed,
-            &cache, client, account, Some(id), false).is_err());
+            &cache, client, account, Some(id), false, &CancelTimes::new()).is_err());
         differing[0].traded = 1;
         assert!(independent_order_reports(&differing, "20261201", observed,
-            &cache, client, account, Some(id), true).is_err());
+            &cache, client, account, Some(id), true, &CancelTimes::new()).is_err());
 
         let batch = |rows| ReportBatch { trading_day: "20261201".into(), observed, rows };
         let mass = compose_read_only_mass(

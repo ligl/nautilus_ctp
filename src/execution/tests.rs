@@ -133,14 +133,14 @@ async fn startup_report_requires_complete_consistent_queries(
         cancel_time: String::new(), trading_day: "20261116".into(),
     };
     let (targeted, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
-        let WorkerRequest::QueryOrders { generation, instrument: actual, raw_symbol, trading_day, response } =
+        let WorkerRequest::QueryOrders { generation, instrument: actual, raw_symbol, trading_day, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected order query request") };
         assert_eq!(generation, 1);
         assert_eq!(actual, instrument);
         assert_eq!(raw_symbol, "m2701");
         assert_eq!(trading_day, "20261116");
         let row = make_row();
-        assert!(response.send(Ok(vec![row])).is_ok());
+        assert!(response.send(Ok(vec![row].into())).is_ok());
     });
     let targeted = targeted.unwrap().unwrap();
     assert_eq!(targeted.venue_order_id, venue);
@@ -149,7 +149,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let (missing, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
         let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
             else { panic!("unexpected order query request") };
-        assert!(response.send(Ok(vec![])).is_ok());
+        assert!(response.send(Ok(vec![].into())).is_ok());
     });
     assert!(missing.is_err());
     // QueryAccount is a standard asynchronous command, not a mass report.
@@ -170,7 +170,7 @@ async fn startup_report_requires_complete_consistent_queries(
         _ => panic!("unexpected worker request"),
     }
     let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
-        let WorkerRequest::Report { generation, query: ReportQuery::Orders(None), response } =
+        let WorkerRequest::Report { generation, query: ReportQuery::Orders(None), response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected mass order source") };
         assert_eq!(generation, 1);
         let orders = (0..rows)
@@ -199,15 +199,15 @@ async fn startup_report_requires_complete_consistent_queries(
             orders, vec![], TraderHealth::for_test()).orders;
         let batch = |rows| ReportBatch { trading_day: "20261116".into(),
             observed: get_atomic_clock_realtime().get_time_ns(), rows };
-        assert!(response.send(Ok(batch(ReportRows::Orders(orders)))).is_ok());
-        let WorkerRequest::Report { generation, query: ReportQuery::Trades, response } =
+        assert!(response.send(Ok(batch(ReportRows::Orders(orders)).into())).is_ok());
+        let WorkerRequest::Report { generation, query: ReportQuery::Trades, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected mass trade source") };
         assert_eq!(generation, 1);
-        assert!(response.send(Ok(batch(ReportRows::Trades(vec![])))).is_ok());
-        let WorkerRequest::Report { generation, query: ReportQuery::Positions, response } =
+        assert!(response.send(Ok(batch(ReportRows::Trades(vec![])).into())).is_ok());
+        let WorkerRequest::Report { generation, query: ReportQuery::Positions, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected mass position source") };
         assert_eq!(generation, 1);
-        assert!(response.send(Ok(batch(ReportRows::Positions(vec![])))).is_ok());
+        assert!(response.send(Ok(batch(ReportRows::Positions(vec![])).into())).is_ok());
     });
     if !succeeds {
         assert!(report.is_err());
@@ -240,7 +240,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let cmd_bulk = GenerateOrderStatusReports::new(uuid, ts, true, Some(instrument), None, None, None, None);
     let bulk_task = client.generate_order_status_reports_task(&cmd_bulk).unwrap();
     let ((), ()) = tokio::join!(bulk_task.collection, async {
-        let WorkerRequest::Report { generation, query, response } = requests.recv().await.unwrap()
+        let WorkerRequest::Report { generation, query, include_cancellations: false, response } = requests.recv().await.unwrap()
             else { panic!("unexpected independent bulk order request") };
         assert_eq!(generation, 1);
         assert!(matches!(query, ReportQuery::Orders(Some((id, raw))) if id == instrument && raw == "m2701"));
@@ -249,7 +249,7 @@ async fn startup_report_requires_complete_consistent_queries(
         assert!(response.send(Ok(ReportBatch {
             trading_day: "20261116".into(), observed: get_atomic_clock_realtime().get_time_ns(),
             rows: ReportRows::Orders(rows),
-        })).is_ok());
+        }.into())).is_ok());
     });
     let bulk = (bulk_task.finish)().unwrap();
     assert_eq!(bulk.len(), 1);
@@ -259,7 +259,7 @@ async fn startup_report_requires_complete_consistent_queries(
         let WorkerRequest::Report { query: ReportQuery::Trades, response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected independent trade query") };
         assert!(response.send(Ok(ReportBatch { trading_day: "20261116".into(),
-            observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Trades(vec![]) })).is_ok());
+            observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Trades(vec![]) }.into())).is_ok());
     });
     assert!(fills.unwrap().is_empty());
     let position_cmd = GeneratePositionStatusReports::new(uuid, ts, Some(instrument), None, None, None, None);
@@ -277,7 +277,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let ((), ()) = tokio::join!(task.collection, async {
         let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
             else { panic!("unexpected order query request") };
-        assert!(response.send(Ok(vec![make_row()])).is_ok());
+        assert!(response.send(Ok(vec![make_row()].into())).is_ok());
     });
     callback_health.mark_private_update_for_test();
     let error = (task.finish)().unwrap_err();
@@ -287,7 +287,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let (report, ()) = tokio::join!(client.generate_order_status_report(&cmd), async {
         let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
             else { panic!("unexpected order query request") };
-        assert!(response.send(Ok(vec![make_row()])).is_ok());
+        assert!(response.send(Ok(vec![make_row()].into())).is_ok());
     });
     assert_eq!(report.unwrap().unwrap().venue_order_id, venue);
     assert!(!client.has_initial_execution_evidence());
@@ -305,7 +305,7 @@ async fn startup_report_requires_complete_consistent_queries(
         let WorkerRequest::QueryOrders { generation, response, .. } = requests.recv().await.unwrap()
             else { panic!("unexpected order query request") };
         assert_eq!(generation, 1);
-        assert!(response.send(Ok(vec![make_row()])).is_ok());
+        assert!(response.send(Ok(vec![make_row()].into())).is_ok());
     });
     client.generation.store(2, Ordering::Release);
     assert!((task.finish)().is_err());
@@ -384,7 +384,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     client.connect().await?;
     assert_eq!(client.generation.load(Ordering::Acquire), first);
 
-    let task = client.prepare_report_task(ReportQuery::Positions, |batch, _| Ok(batch))?;
+    let task = client.prepare_report_task(ReportQuery::Positions, |batch, _, _| Ok(batch))?;
     task.collection.await;
     std::fs::write(&phase, b"new account observation")?;
     std::fs::write(&disconnect, b"disconnect first native handle")?;

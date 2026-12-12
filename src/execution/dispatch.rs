@@ -740,6 +740,18 @@ impl Dispatch {
         Ok(report)
     }
 
+    pub(super) fn query_cancellation(&self, venue: VenueOrderId)
+        -> Option<(&OrderSnapshot, (i32, UnixNanos))> {
+        let id = self.by_venue.get(&venue)?;
+        let (native, canceled) = if let Some(order) = self.orders.get(id) {
+            (order.venue.as_ref()?, order.canceled?)
+        } else {
+            let receipt = self.terminal.get(id)?;
+            (receipt.venue.as_ref()?, receipt.canceled?)
+        };
+        Some((native.1.order(), canceled))
+    }
+
     pub(super) fn mark_pending_report_enqueued(&mut self, report: &OrderStatusReport) -> Result<()> {
         if let Some(id) = report.client_order_id
             && let Some(order) = self.orders.get_mut(&id)

@@ -228,7 +228,7 @@ impl CtpExecutionClient {
             async move {
                 let (sender, receiver) = oneshot::channel();
                 requests.try_send(WorkerRequest::QueryOrders {
-                    generation: epoch, instrument, raw_symbol, trading_day: day, response: sender,
+                    generation: epoch, instrument, raw_symbol, trading_day: day, venue, response: sender,
                 })?;
                 receiver.await.context("CTP Trader stopped during order query")?
             },
@@ -238,7 +238,7 @@ impl CtpExecutionClient {
                     "CTP order query evidence changed");
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
                 let report = reconciliation::targeted_order_report(
-                    &cache, client, account, &cmd, instrument, venue, &rows,
+                    &cache, client, account, &cmd, instrument, venue, &rows.value, &rows.cancellations,
                 )?;
                 ensure!(generation.load(Ordering::Acquire) == epoch
                     && health.is_transport_valid() && health.activity_revision() == revision,
@@ -252,16 +252,17 @@ impl CtpExecutionClient {
     fn prepare_report_task<T: 'static>(
         &self,
         query: ReportQuery,
-        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache) -> Result<T> + 'static,
+        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache, &reconciliation::CancelTimes) -> Result<T> + 'static,
     ) -> Result<ExecutionReportTask<T>> {
-        self.prepare_report_task_for_generation(self.generation.load(Ordering::Acquire), query, project)
+        self.prepare_report_task_for_generation(self.generation.load(Ordering::Acquire), query, false, project)
     }
 
     fn prepare_report_task_for_generation<T: 'static>(
         &self,
         epoch: u64,
         query: ReportQuery,
-        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache) -> Result<T> + 'static,
+        include_cancellations: bool,
+        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache, &reconciliation::CancelTimes) -> Result<T> + 'static,
     ) -> Result<ExecutionReportTask<T>> {
         ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch,
             "CTP report query belongs to an expired session");
@@ -276,7 +277,7 @@ impl CtpExecutionClient {
         Ok(ExecutionReportTask::new(
             async move {
                 let (response, receiver) = oneshot::channel();
-                requests.try_send(WorkerRequest::Report { generation: epoch, query, response })?;
+                requests.try_send(WorkerRequest::Report { generation: epoch, query, include_cancellations, response })?;
                 receiver.await.context("CTP Trader stopped during independent report query")?
             },
             move |batch| {
@@ -284,7 +285,7 @@ impl CtpExecutionClient {
                     && health.is_transport_valid() && health.activity_revision() == revision,
                     "CTP independent report query evidence changed");
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-                let result = project(batch, &cache)?;
+                let result = project(batch.value, &cache, &batch.cancellations)?;
                 ensure!(generation.load(Ordering::Acquire) == epoch
                     && health.is_transport_valid() && health.activity_revision() == revision,
                     "CTP independent report query evidence changed");
@@ -304,10 +305,11 @@ impl CtpExecutionClient {
         let open_only = cmd.open_only;
         let account = self.account_id();
         let client = self.client_id;
-        self.prepare_report_task(ReportQuery::Orders(scope), move |batch, cache| {
+        let generation = self.generation.load(Ordering::Acquire);
+        self.prepare_report_task_for_generation(generation, ReportQuery::Orders(scope), !open_only, move |batch, cache, cancellations| {
             let ReportRows::Orders(rows) = batch.rows else { bail!("CTP unexpected order report response"); };
             reconciliation::independent_order_reports(&rows, &batch.trading_day, batch.observed,
-                cache, client, account, instrument, open_only)
+                cache, client, account, instrument, open_only, cancellations)
         })
     }
 
@@ -322,7 +324,7 @@ impl CtpExecutionClient {
         }
         let account = self.account_id();
         let client = self.client_id;
-        self.prepare_report_task(ReportQuery::Trades, move |batch, cache| {
+        self.prepare_report_task(ReportQuery::Trades, move |batch, cache, _| {
             let ReportRows::Trades(rows) = batch.rows else { bail!("CTP unexpected fill report response"); };
             reconciliation::independent_fill_reports(&rows, &batch.trading_day, batch.observed,
                 cache, client, account, instrument, venue)
@@ -338,7 +340,7 @@ impl CtpExecutionClient {
             reconciliation::contract(&cache, id)?;
         }
         let account = self.account_id();
-        self.prepare_report_task(ReportQuery::Positions, move |batch, cache| {
+        self.prepare_report_task(ReportQuery::Positions, move |batch, cache, _| {
             let ReportRows::Positions(rows) = batch.rows else { bail!("CTP unexpected position report response"); };
             reconciliation::independent_position_reports(&rows, &batch.trading_day, batch.observed,
                 cache, account, instrument)
@@ -346,7 +348,7 @@ impl CtpExecutionClient {
     }
 
     async fn collect_mass_report_batch(&self, generation: u64, query: ReportQuery) -> Result<ReportBatch> {
-        let task = self.prepare_report_task_for_generation(generation, query, |batch, _| Ok(batch))?;
+        let task = self.prepare_report_task_for_generation(generation, query, false, |batch, _, _| Ok(batch))?;
         task.collection.await;
         (task.finish)()
     }

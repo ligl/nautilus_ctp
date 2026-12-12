@@ -663,3 +663,9 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 ### 13.24 E5-E 旧身份 fixture 退役与最终回归（2026-12-12）
 
 双 SDK 标准命令、独立进程 Redis 恢复与生命周期补测已取得替代执行证据（97dd8d3 与 dd78ca6），旧文件身份账本及其专用测试已退役。保留九个有独立价值的 SDK 协议诊断与原生回调顺序测试于 execution/tests/native_protocol.rs；不依赖独立经济状态或身份持久化。标准 LiveNode/Redis 路径不变。历史未验证业务仍显式 DEFERRED，不通过删除旧机制宣称支持任意历史成交、未知提交关联、gross 恢复或生产权限。旧部署记录不得自动删除。最后门禁为清理修订的完整本地离线回归及性能审查；目前尚无该修订的运行证据。详细见 Trader checkpoint。
+
+### 13.25 重复连接与定向查询（2026-12-12）
+
+- 依据[锁定的 Adapter Developer Guide](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L808-L814)，MD 的重复 connect 仅在已连接时直接成功。原 worker 恢复或退出期间返回错误，保留订阅与原生所有权，由原 worker 继续恢复。
+- 单笔订单报告、QueryOrder 和包含终态的批量订单报告可复用当前代次已经证明的撤单时间。worker 仅随本次查询传递匹配记录的累计成交量与时间，核对原生身份、委托条件和插入时间，投影时复核撤单时钟、成交量及观测上界。没有证据时仍要求自然日唯一。只查活动订单无需终态时间。跨代次、重启均不继承此证据。
+- GenerateFillReports 仅提供 VenueOrderId 时，从规范身份校验合约和交易日，使用该合约定义筛选原生行后再解析目标成交。显式合约必须一致。全账户查询继续验证完整范围，未知市场、未证明的费用和目标缺行仍按既有规则处理。
