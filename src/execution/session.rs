@@ -284,7 +284,8 @@ impl TraderWorker {
         let health = session.health();
         let revision = health.activity_revision();
         let dispatch = self.dispatch.as_mut().context("CTP physical refresh requires native command owner")?;
-        ensure!(dispatch.needs_physical_refresh(), "CTP physical refresh has unresolved native activity");
+        ensure!(dispatch.needs_physical_refresh() && self.report_routes.physical_refresh_safe(epoch),
+            "CTP physical refresh has unresolved native activity");
         let (positions, orders) = {
             let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
             let positions = session.collect_report(ReportQuery::Positions, self.config.connect_timeout, Some(&mut consume)).await?;
@@ -300,7 +301,8 @@ impl TraderWorker {
         let ReportRows::Orders(orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
         let physical = super::inventory::project_close_rows(&day, &positions, &orders,
             |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
-        ensure!(health.is_transport_valid() && health.activity_revision() == revision,
+        ensure!(health.is_transport_valid() && health.activity_revision() == revision
+            && self.report_routes.physical_refresh_safe(epoch),
             "CTP physical evidence changed before rebase");
         dispatch.refresh_physical(&day, &orders, &physical, observed)
     }
@@ -332,6 +334,7 @@ impl TraderWorker {
                 && session.health().activity_revision() != last_attempt;
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
                 && self.dispatch.as_ref().is_some_and(Dispatch::needs_physical_refresh)
+                && self.report_routes.physical_refresh_safe(epoch)
                 && last_physical_attempt != Some(session.health().activity_revision());
             let next_query = session.next_query_at();
             tokio::select! {

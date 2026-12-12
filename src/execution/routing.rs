@@ -246,9 +246,17 @@ impl ReportRoutes {
         Ok(true)
     }
 
-    /// The serialized private consumer checks report-side claims before
-    /// entering the local typed/held path. Report identity cannot migrate
-    /// into an active local lifecycle on the strength of a later selector.
+    /// Rebase cannot certify availability while an external economic fact
+    /// is still held, or while a report-owned native action has no outcome.
+    pub(super) fn physical_refresh_safe(&self, generation: u64) -> bool {
+        self.active.lock().is_ok_and(|active| active.as_ref().is_some_and(|routes|
+            routes.generation == generation && routes.fault.is_none() && routes.held.is_empty()
+                && routes.actions.values().all(|action| action.rejected.is_some()
+                    || routes.native_orders.get(&action.venue).is_some_and(|order|
+                        matches!(order.state, Some(OrderState::Filled | OrderState::Canceled))))))
+    }
+
+    /// Reuse the native definition index; no Core cache access on worker.
     pub(super) fn resolve_native(&self, generation: u64, raw: &str,
         exchange: &Result<CtpExchange, UnknownCtpExchange>) -> Result<InstrumentId> {
         let exchange = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -260,6 +268,9 @@ impl ReportRoutes {
             .context("Missing native definition for physical projection")?.id())
     }
 
+    /// The serialized private consumer checks report-side claims before
+    /// entering the local typed/held path. Report identity cannot migrate
+    /// into an active local lifecycle on the strength of a later selector.
     pub(super) fn ensure_unclaimed_trade(&self, generation: u64, trade: TradeId) -> Result<()> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)

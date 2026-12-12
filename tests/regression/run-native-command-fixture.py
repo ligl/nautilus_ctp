@@ -123,7 +123,7 @@ def main():
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "cancel-error", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "cancel-error", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict")),
             ("r1-fill", "rates"), ("r1-partial", "unknown"),
         ):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -158,8 +158,14 @@ def main():
             assert result.stdout.count("Fixture Trader released") == 1, scenario
             if scenario in ("r1-query", "r1-query-canceled"):
                 assert result.stdout.count("Fixture Trader received scoped query for accepted order") == 1, scenario
-            if scenario == "r2-availability":
+            if scenario in ("r2-availability", "r3-physical-refresh"):
                 assert "Strategy observed Core-cached native close availability and flat inventory" in result.stdout, scenario
+            if scenario == "r3-physical-refresh":
+                assert result.stdout.count("Fixture Trader initial physical freeze mismatch") == 1, scenario
+                assert result.stdout.count("Fixture Trader independently refreshed physical freeze") == 1, scenario
+                assert result.stdout.count("Fixture Trader physical scenario trade history query") == 1, scenario
+                assert "ERROR: physical refresh must not query opening lot history" not in result.stdout, scenario
+                assert "ERROR: close reached SDK before physical revalidation" not in result.stdout, scenario
             if scenario == "r2-close-yesterday-empty":
                 assert "ERROR: yesterday close reached native SDK" not in result.stdout, scenario
             if scenario in ("r1-fill", "r3-covered", "r4-rollover"):

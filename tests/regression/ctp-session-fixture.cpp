@@ -421,6 +421,13 @@ public:
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        ++position_queries_;
+        if (physical_refresh()) {
+            std::puts(position_queries_ == 1
+                ? "Fixture Trader initial physical freeze mismatch"
+                : "Fixture Trader independently refreshed physical freeze");
+            std::fflush(stdout);
+        }
         const auto emit = [&](const char* instrument, char direction, int quantity) {
             CThostFtdcInvestorPositionField row{};
             std::strcpy(row.BrokerID, "0000");
@@ -433,7 +440,7 @@ public:
             row.PositionDate = overnight() ? THOST_FTDC_PSD_History : THOST_FTDC_PSD_Today;
             row.Position = quantity;
             row.TodayPosition = overnight() ? 0 : quantity;
-            if (close_working_recovery() && !canceled_) row.ShortFrozen = 1;
+            if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
@@ -448,6 +455,11 @@ public:
         return 0;
     }
     int ReqQryInvestorPositionDetail(CThostFtdcQryInvestorPositionDetailField* request, int id) override {
+        if (physical_refresh()) {
+            std::puts("ERROR: physical refresh must not query opening lot history");
+            std::fflush(stdout);
+            return -98;
+        }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         if (recovery_fault_ == RecoveryFault::PendingDetail) {
@@ -636,6 +648,10 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
+        if (physical_refresh()) {
+            std::puts("Fixture Trader physical scenario trade history query");
+            std::fflush(stdout);
+        }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         for (const auto& trade : trades()) {
@@ -843,6 +859,7 @@ private:
     CThostFtdcInputOrderActionField rejected_action_{};
     int insert_id_ = 0;
     unsigned refresh_order_queries_ = 0;
+    unsigned position_queries_ = 0;
     CThostFtdcOrderField active_order_{};
     int close_count_ = (covered_recovery() || rollover_recovery()) ? 1 : 0;
     CThostFtdcOrderField close_orders_[2]{};
@@ -869,9 +886,14 @@ private:
         return rollover_recovery() || (scenario && std::strcmp(scenario, "r4-prior-active-conflict") == 0);
     }
 
+    static bool physical_refresh() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "r3-physical-refresh") == 0;
+    }
+
     static bool covered_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return close_working_recovery() || (scenario && std::strcmp(scenario, "r3-covered") == 0);
+        return close_working_recovery() || physical_refresh() || (scenario && std::strcmp(scenario, "r3-covered") == 0);
     }
 
     static CThostFtdcTradeField recovered_trade_row() {
@@ -890,6 +912,11 @@ private:
     }
 
     int r1_fill_insert(CThostFtdcInputOrderField* request, int id) {
+        if (physical_refresh() && position_queries_ < 2) {
+            std::puts("ERROR: close reached SDK before physical revalidation");
+            std::fflush(stdout);
+            return -98;
+        }
         const bool first = close_count_ == 0;
         if (close_count_ >= 2 || id <= insert_id_ || request->RequestID != id ||
             std::strcmp(request->BrokerID, "0000") != 0 ||

@@ -1272,6 +1272,14 @@ mod tests {
             trade_id: "75".into(), open_date: "20261201".into(), trading_day: "20261201".into(),
             remaining: 1, closed: 0, open_price: Some(Decimal::from(3100)),
         }];
+        // Missing freeze/order agreement cannot prevent a valid standard
+        // position report, and lot history is not a required input.
+        coverage.position_details.clear();
+        coverage.positions[0].short_frozen = 1;
+        assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_err());
+        assert!(project_mass_status(&coverage, &cache, client, account, ctp_venue()).is_ok());
+        coverage.positions[0].short_frozen = 0;
+        assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_ok());
         let observed = get_atomic_clock_realtime().get_time_ns();
         let independent = independent_fill_reports(&coverage.trades, "20261201", observed,
             &cache, client, account, Some(id), Some(venue)).unwrap();

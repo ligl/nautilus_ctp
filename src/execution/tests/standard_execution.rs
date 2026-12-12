@@ -28,9 +28,9 @@ impl ExecutionClientFactory for FixtureFactory {
         let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-seed") {
+        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed") {
             for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
-                .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered") { 2 } else { 1 }) {
+                .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered" | "r3-physical-refresh") { 2 } else { 1 }) {
                 let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
                 fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
             }
@@ -79,7 +79,7 @@ impl FixtureStrategy {
     // Core execution and DataEngine events have different queues. Consume
     // only after both the actual Core position and the native view exist.
     fn advance_availability(&mut self) -> Result<()> {
-        if self.scenario != "r2-availability" { return Ok(()); }
+        if !matches!(self.scenario.as_str(), "r2-availability" | "r3-physical-refresh") { return Ok(()); }
         let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
         let Some(data) = self.cache().custom_data(&data_type) else { return Ok(()) };
         let view = data.data.as_any().downcast_ref::<CloseAvailability>()
@@ -154,7 +154,7 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
-        if matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover") {
+        if matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover" | "r3-physical-refresh") {
             // In the persisted case this index MUST come from Core load_cache.
             let position = {
                 let cache = self.cache();
@@ -170,6 +170,14 @@ impl DataActor for FixtureStrategy {
                 position_id
             };
             self.opening_position.replace(Some(position));
+            if self.scenario == "r3-physical-refresh" {
+                let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
+                self.subscribe_data(data_type, None, None);
+                // Startup reconciliation succeeded even though physical
+                // coverage was initially inconsistent. No close until a
+                // valid, independent native projection reaches Core.
+                return self.advance_availability();
+            }
             return self.submit(Some(position));
         }
         if self.scenario == "r3-working" {
@@ -202,7 +210,7 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-close-working" {
             return self.advance_recovered_close_cancel();
         }
-        if self.scenario == "r2-availability" {
+        if matches!(self.scenario.as_str(), "r2-availability" | "r3-physical-refresh") {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
             assert_eq!(data.data_type, data_type);
             assert_eq!(self.cache().custom_data(&data_type).as_ref(), Some(data));
@@ -292,7 +300,7 @@ nautilus_strategy!(FixtureStrategy, {
     }
     fn on_order_filled(&mut self, event: &OrderFilled) {
         if event.client_order_id == ClientOrderId::from("O-OPEN") {
-            assert!(!matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover"),
+            assert!(!matches!(self.scenario.as_str(), "r3-covered" | "r4-rollover" | "r3-physical-refresh"),
                 "covered opening trade must never be delivered again");
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
@@ -352,7 +360,7 @@ async fn native_live_node_orders() -> Result<()> {
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "cancel-error" => OrderStatus::Accepted,
         "insert-unknown-no-reply" => OrderStatus::Submitted,
-        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
+        "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
@@ -394,7 +402,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut node = builder.build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict") {
+    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-physical-refresh" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -535,7 +543,7 @@ async fn native_live_node_orders() -> Result<()> {
     assert_eq!(*terminal.borrow(), Some(expected));
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
         let opening_id = if scenario == "external-cancel-retry" {
             let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
             *cache.client_order_id(&venue).context("Missing reconciled external order identity")?
@@ -553,7 +561,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert!(open.trade_ids().is_empty());
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
         }
-        if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered" | "r4-rollover") {
+        if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r4-rollover") {
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
             assert!(position.is_closed());
