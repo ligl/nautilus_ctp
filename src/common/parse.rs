@@ -3,7 +3,7 @@
 use anyhow::{Result, bail, ensure};
 use jiff::civil::Date;
 use nautilus_core::{
-    UnixNanos,
+    Params, UnixNanos,
     datetime::{get_timezone, try_datetime_to_unix_nanos},
 };
 use nautilus_model::{
@@ -13,6 +13,7 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
 use super::enums::{CtpExchange, future_id};
 
@@ -38,6 +39,70 @@ pub struct CtpInstrument<'a> {
     pub expire_date: &'a str,
     pub volume_multiple: i32,
     pub price_tick: Decimal,
+}
+
+/// Order-size observations from InstrumentField. Missing fields in old
+/// recordings and nonpositive SDK values are not asserted to be limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct CtpOrderQuantityLimits {
+    pub min_limit_order_volume: Option<i32>,
+    pub max_limit_order_volume: Option<i32>,
+    pub min_market_order_volume: Option<i32>,
+    pub max_market_order_volume: Option<i32>,
+}
+
+impl CtpOrderQuantityLimits {
+    const INFO_KEY: &'static str = "ctp_order_quantity_limits";
+
+    /// Read captured native fields, preserving missing vs observed zero.
+    pub fn from_capture(row: &serde_json::Value) -> Result<Self> {
+        ensure!(row.is_object(), "Invalid CTP instrument capture");
+        Ok(serde_json::from_value(row.clone())?)
+    }
+
+    /// Read only the adapter-owned metadata, not unrelated host fields.
+    pub fn from_contract(contract: &FuturesContract) -> Result<Option<Self>> {
+        contract.info.as_ref().and_then(|info| info.get(Self::INFO_KEY))
+            .map(|value| serde_json::from_value(value.clone()).map_err(Into::into))
+            .transpose()
+    }
+
+    fn common_positive(a: Option<i32>, b: Option<i32>) -> Option<Quantity> {
+        a.filter(|v| *v > 0 && Some(*v) == b)
+            .map(|v| Quantity::from(v as u64))
+    }
+
+    /// Only a proven common limit belongs in the generic Core quantity
+    /// fields. Distinct per-type values remain native metadata. Do not
+    /// interpret nonpositive values as an unlimited or disabled order type.
+    pub fn apply_to(self, contract: &mut FuturesContract) -> Result<()> {
+        if self == Self::default() {
+            return Ok(());
+        }
+        let min = Self::common_positive(self.min_limit_order_volume, self.min_market_order_volume);
+        let max = Self::common_positive(self.max_limit_order_volume, self.max_market_order_volume);
+        let min = min.or(contract.min_quantity);
+        let max = max.or(contract.max_quantity);
+        ensure!(!matches!((min, max), (Some(lo), Some(hi)) if lo > hi),
+            "Inconsistent common CTP quantity limits");
+        let mut info = contract.info.as_ref().map(|info| (**info).clone()).unwrap_or_default();
+        info.insert(Self::INFO_KEY.to_owned(), serde_json::to_value(self)?);
+        contract.min_quantity = min;
+        contract.max_quantity = max;
+        contract.info = Some(Params::new(info));
+        Ok(())
+    }
+
+    /// Check the currently supported limit-order command against observed
+    /// positive type-specific bounds, including full-position exits.
+    pub fn check_limit_quantity(self, quantity: i32) -> Result<()> {
+        ensure!(quantity > 0
+            && self.min_limit_order_volume.filter(|v| *v > 0).is_none_or(|v| quantity >= v)
+            && self.max_limit_order_volume.filter(|v| *v > 0).is_none_or(|v| quantity <= v),
+            "CTP limit order quantity outside native instrument bounds");
+        Ok(())
+    }
 }
 
 /// Converts a CTP SHFE futures definition to a checked Nautilus instrument.
@@ -128,5 +193,68 @@ fn asset_class(exchange: CtpExchange, product_id: &str) -> Result<AssetClass> {
         | CtpExchange::Dce
         | CtpExchange::Czce
         | CtpExchange::Gfex => Ok(AssetClass::Commodity),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contract() -> FuturesContract {
+        parse_future(CtpInstrument {
+            instrument_id: "rb2701", exchange_id: "SHFE", product_id: "rb",
+            product_class: "1", delivery_year: 2027, delivery_month: 1,
+            open_date: "20260102", expire_date: "20270115",
+            volume_multiple: 10, price_tick: Decimal::ONE,
+        }, 0.into(), 0.into()).unwrap()
+    }
+
+    #[test]
+    fn native_order_quantity_limits_distinguish_common_and_type_specific() {
+        let mut instrument = contract();
+        let common = CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(2), max_limit_order_volume: Some(100),
+            min_market_order_volume: Some(2), max_market_order_volume: Some(100),
+        };
+        common.apply_to(&mut instrument).unwrap();
+        assert_eq!(instrument.min_quantity, Some(Quantity::from(2)));
+        assert_eq!(instrument.max_quantity, Some(Quantity::from(100)));
+        assert_eq!(CtpOrderQuantityLimits::from_contract(&instrument).unwrap(), Some(common));
+        assert!(common.check_limit_quantity(2).is_ok());
+        assert!(common.check_limit_quantity(100).is_ok());
+        assert!(common.check_limit_quantity(1).is_err());
+        assert!(common.check_limit_quantity(101).is_err());
+
+        let mut instrument = contract();
+        let distinct = CtpOrderQuantityLimits {
+            min_market_order_volume: Some(1), max_market_order_volume: Some(0), ..common
+        };
+        distinct.apply_to(&mut instrument).unwrap();
+        assert_eq!(instrument.min_quantity, Some(Quantity::from(1)));
+        assert_eq!(instrument.max_quantity, None);
+        assert!(distinct.check_limit_quantity(101).is_err());
+        assert_eq!(CtpOrderQuantityLimits::from_contract(&instrument).unwrap(), Some(distinct));
+    }
+
+    #[test]
+    fn native_order_quantity_limits_preserve_unknown_capture_fields() {
+        let mut instrument = contract();
+        CtpOrderQuantityLimits::from_capture(&serde_json::json!({"InstrumentID":"rb2701"}))
+            .unwrap().apply_to(&mut instrument).unwrap();
+        assert!(CtpOrderQuantityLimits::from_contract(&instrument).unwrap().is_none());
+        let limits = CtpOrderQuantityLimits::from_capture(&serde_json::json!({
+            "MinLimitOrderVolume":0, "MaxLimitOrderVolume":100
+        })).unwrap();
+        limits.apply_to(&mut instrument).unwrap();
+        assert_eq!(limits.min_limit_order_volume, Some(0));
+        assert_eq!(limits.min_market_order_volume, None);
+        assert_eq!(instrument.max_quantity, None);
+        assert!(limits.check_limit_quantity(101).is_err());
+        assert!(CtpOrderQuantityLimits::from_capture(&serde_json::json!({"MaxLimitOrderVolume":"bad"})).is_err());
+        let invalid = CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(100), max_limit_order_volume: Some(2),
+            min_market_order_volume: Some(100), max_market_order_volume: Some(2),
+        };
+        assert!(invalid.apply_to(&mut contract()).is_err());
     }
 }
