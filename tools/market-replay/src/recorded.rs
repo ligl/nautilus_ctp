@@ -8,7 +8,7 @@ use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
     exchange::split_future_id,
-    instruments::{CtpInstrument, parse_future},
+    instruments::{CtpInstrument, CtpOrderQuantityLimits, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
     replay::{CtpBarClosePolicy, CtpReplayInput},
 };
@@ -55,7 +55,7 @@ fn definition(path: &Path, symbol: &str) -> Result<FuturesContract> {
         "No successful completed instrument query for {symbol}");
     let raw = &event["data"];
     ensure!(text(raw, "ExchangeID")? == "SHFE", "Unsupported replay exchange");
-    parse_future(CtpInstrument {
+    let mut instrument = parse_future(CtpInstrument {
         instrument_id: text(raw, "InstrumentID")?,
         exchange_id: text(raw, "ExchangeID")?,
         product_id: text(raw, "ProductID")?,
@@ -66,7 +66,9 @@ fn definition(path: &Path, symbol: &str) -> Result<FuturesContract> {
         expire_date: text(raw, "ExpireDate")?,
         volume_multiple: integer(raw, "VolumeMultiple")?,
         price_tick: text(raw, "PriceTick")?.parse()?,
-    }, 0.into(), 0.into())
+    }, 0.into(), 0.into())?;
+    CtpOrderQuantityLimits::from_capture(raw)?.apply_to(&mut instrument)?;
+    Ok(instrument)
 }
 
 fn level(raw: &Value, price: &str, volume: &str) -> Result<CtpMarketDataLevel> {
