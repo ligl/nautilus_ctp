@@ -447,3 +447,8 @@ Runtime baseline 4a2639e unchanged. Historical 6.7.13 SimNow records 001/031/043
 ## Owner-local inventory received (2026-12-12)
 
 120 runs, 69 structurally inventoried, 54 read-only candidates, 19/19 key historical captures retained, 9/9 published hashes match. Full JSON parsed; details and source hash in [native evidence review](ctp-6713-native-evidence-review.md#owner-local-inventory-intake--2026-12-12). Added targeted offline excerpts to recheck domain values without sharing native identifiers or private settlement text. No owner-local raw rows inspected here, no runtime changes or new cabinet connections. Full regression not repeated.
+
+## Owner-local targeted evidence and SHFE opening-freeze correction (2026-12-12)
+
+69/69 inventory hashes rechecked, 15/15 excerpts (1002 Trader events); SHA-256 and complete evidence disposition in [native review](ctp-6713-native-evidence-review.md#owner-local-targeted-excerpts--2026-12-12). 048 hash-matched active and independent query captures establish the earlier same-side-zero guard rejects valid physical observations. 3d8db43 narrows that guard with exact scoped working-opening evidence; no changes to standard reports, original close commitment equality, generation, production permissions, account/fees or Core. Reduced synthetic fixture reconstructs 048, with negative cases; uncompiled/unrun. Remaining V1/V2/V4–V7 uncertainties explicitly retained; no further historic inventory needed, no online experiments. Next local regression once; prior verified runtime baseline 4a2639e. Capture diagnostic tool remains a separate uncompiled change.
+
