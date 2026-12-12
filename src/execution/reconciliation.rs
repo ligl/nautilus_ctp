@@ -1354,6 +1354,9 @@ mod tests {
         differing[0].order_status = b'5' as i8;
         differing[0].order_submit_status = b'4' as i8;
         differing[0].system_id.clear();
+        // Construct an actual empty original selector as well as empty normalized ID.
+        differing[0] = InvestorRow::order_for_test(differing[0].order().clone(),
+            "test", "investor", "funds", "");
         assert!(independent_order_reports(&differing, "20261201", observed,
             &cache, client, account, Some(id), true).unwrap().is_empty());
         assert!(independent_order_reports(&differing, "20261201", observed,

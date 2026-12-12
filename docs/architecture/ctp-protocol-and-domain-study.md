@@ -288,3 +288,11 @@ MUST：查询范围与能力声明匹配。锁定 [ExecutionClient coverage hook
 ### J11. 首批局部实现（2026-12-12）
 
 以已通过完整离线回归的 4cc020c 为运行时代码基线。J5 的取消日期缺口先采用保守同业务日 DAY 订单候选集合：InsertDate..TradingDay 的全部自然日（包含非交易日，以避免将取消回报强制限定在计划撮合时段），再使用报单时间、接收/查询观测时间排除不可能候选，仅唯一时投影。跨午夜和可唯一确定的夜转日可处理；周末跨度与多解仍拒绝。该约束限定当前已声明支持的同业务日范围，并未证实 CTP 所有 CancelTime/TradingDay 行为，InsertTime 的接受语义仍待原生证据。J2 的原生四个数量字段已在 Provider、标准 Instrument、命令准入及录制/回放统一接入；只有两种类型共同的正数界限进入通用字段，其他正数界限只检查对应的限价新命令；不以当前限额否定历史事实，不猜测零/缺失。具体实现与测试待运行记录见 [checkpoint](../testing/trader-checkpoint.md)。未验证的外部事实继续保持 J9/J10 的门禁，不重开静态研究或扩大生产支持。
+
+### J12. 第二批局部实现：报告语义与资金时效（2026-12-12）
+
+7429f17：以 `account_refresh_interval: Option<Duration>` 明确可选空闲资金观测周期；None 保留原有活动触发及标准 QueryAccount。只在已激活会话使用同一 TraderWorker 与原生查询节流，按完成时点调度下一次，不积压，不新增定时任务，不由 MD Tick 触发。明确不是固定最大时延保证，继续以原生账户行接收时间表示观测时点，保留现有 generation/revision/scope 校验。新增 deadline 测试与隔离原生资金变化 fixture，未执行。资金经济投影及手续费策略不改变。
+
+b3ccbc4：仅扩大标准订单报告语义，不扩大原生发送能力。原生 NoTradeQueueing/PartTradedQueueing + CancelSubmitted/CancelRejected 且有 venue ID、数量及现有支持范围约束时，报告 Accepted/PartiallyFilled；不从提交状态推断某次取消结果。原生 command admission/恢复仍用原有严格 state；未知/NotQueueing/trigger 及其他终态仍待证。已观察形态 Canceled+InsertRejected、无 venue ID、无成交不属于 open-only 订单，完整历史报告仍不可表达，不能产生猜测的 VenueOrderId 或 Core 归属。统一时间投影的重复终态验证，复用有界 native witness 已证明的取消时间，仅同订单、同数量、同原生时钟且不晚于当前观测时使用；未证明的多义日期仍报错。未新增持久化状态。参见当前 checkpoint 的新测试和未运行限制。
+
+后续不重复静态研读：首要为本地双 SDK/no-SDK 回归，实证 gate 仍需单独授权环境和实际数据。6.7.13 研究基线不变；既有 OpenCTP 工程兼容范围不因此删除。

@@ -331,6 +331,10 @@ public:
         std::snprintf(account.TradingDay, sizeof(account.TradingDay), "%s", day ? day : ((new_day_recovery() || lifecycle_next_day()) ? "20261202" : "20261201"));
         std::strcpy(account.CurrencyID, "CNY");
         account.Balance = lifecycle_reopened() ? 1000001.0 : 1000000.0;
+        const char* idle_account = std::getenv("CTP_FIXTURE_IDLE_ACCOUNT_FILE");
+        if (idle_account && std::filesystem::exists(idle_account)) {
+            account.Balance = 1000002.0;
+        }
         account.Available = account.Balance;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         // Distinct reported account observation is a deterministic witness

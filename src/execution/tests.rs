@@ -337,6 +337,8 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     let phase = PathBuf::from(std::env::var("CTP_FIXTURE_LIFECYCLE_PHASE_FILE")?);
     ensure!(!disconnect.exists() && !phase.exists(), "Fixture trigger files must start absent");
     let expected_day = if std::env::var_os("CTP_FIXTURE_LIFECYCLE_NEXT_DAY").is_some() { "20261202" } else { "20261201" };
+    let idle_account = std::env::var_os("CTP_FIXTURE_IDLE_ACCOUNT_FILE").map(PathBuf::from);
+    ensure!(idle_account.as_ref().is_none_or(|path| !path.exists()), "Idle account marker must start absent");
     let (system_tx, mut systems) = tokio::sync::mpsc::unbounded_channel::<SystemEvent>();
     set_system_event_sender(system_tx);
     let (exec_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
@@ -349,7 +351,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
         connect_timeout: Duration::from_secs(20), rate_instruments: vec![],
-        account_refresh_interval: None,
+        account_refresh_interval: idle_account.as_ref().map(|_| Duration::from_secs(3)),
     };
     let mut client = CtpExecutionClient::new(TraderId::from("TESTER-001"), ClientId::from("CTP"),
         CacheView::new(Rc::new(RefCell::new(Cache::default()))), config)?;
@@ -408,6 +410,29 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     assert!(client.report_routes.is_active(second));
     assert!(client.generate_mass_status(None).await.is_err(), "do not reinstall live routes");
 
+    if let Some(marker) = idle_account {
+        let health = client.health.lock().unwrap().clone().unwrap();
+        let revision = health.activity_revision();
+        std::fs::write(&marker, b"new funds without order or trade activity")?;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let ExecutionEvent::Account(state) = events.recv().await.context("Missing idle account report")? else {
+                    anyhow::bail!("Unexpected execution event during idle account observation");
+                };
+                assert!(state.is_reported);
+                assert_eq!(state.info.as_ref().unwrap().get("ctp_account").unwrap()["trading_day"], expected_day);
+                if state.balances[0].total == Money::from("1000002 CNY") {
+                    assert_eq!(state.balances[0].free, Money::from("1000002 CNY"));
+                    break;
+                }
+                assert_eq!(state.balances[0].total, Money::from("1000001 CNY"));
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await??;
+        assert_eq!(client.generation.load(Ordering::Acquire), second);
+        assert_eq!(health.activity_revision(), revision);
+        println!("native Trader idle account observation: PASS");
+    }
     std::fs::write(&disconnect, b"disconnect activated native handle")?;
     socket(&mut systems, SocketState::Disconnected).await?;
     assert!(!client.is_connected());

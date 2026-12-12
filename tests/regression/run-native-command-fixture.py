@@ -108,6 +108,7 @@ def main():
             lifecycle_env["CTP_FIXTURE_LIFECYCLE_PHASE_FILE"] = str(Path(directory) / ("phase-next" if next_day else "phase-same"))
             if next_day:
                 lifecycle_env["CTP_FIXTURE_LIFECYCLE_NEXT_DAY"] = "1"
+                lifecycle_env["CTP_FIXTURE_IDLE_ACCOUNT_FILE"] = str(Path(directory) / "idle-account-next")
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                  "--lib", "execution::tests::native_trader_lifecycle_generation",
@@ -123,6 +124,10 @@ def main():
             assert "Fixture Trader received one order insert" not in result.stdout
             assert "Fixture Trader received one order action" not in result.stdout
             assert f"native Trader lifecycle generation {'20261202' if next_day else '20261201'}: PASS" in result.stdout
+            if next_day:
+                assert "native Trader idle account observation: PASS" in result.stdout
+            else:
+                assert "native Trader idle account observation: PASS" not in result.stdout
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",

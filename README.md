@@ -205,3 +205,7 @@ bash test.sh --full
 | [测试环境](docs/development/test-environments.md) | SimNow / TTS / LocalCTP 的适用范围 |
 
 本项目的目标是构建符合 CTP 业务语义、可维护且可验证的 NautilusTrader Adapter。开发验收、模拟环境验证和正式生产验收是不同的证据层级。
+
+### 账户观测配置
+
+`CtpExecutionClientConfig.account_refresh_interval` 为可选空闲资金观测周期。使用 `None` 保留既有活动触发和标准 QueryAccount；使用 `Some(Duration)` 时由已激活的 TraderWorker 在原有原生查询节流下进行周期观测，不能保证严格实时。配置示例中的 struct literal 须包含该字段。此功能处于局部修正后的待回归状态，非生产交易验收。
