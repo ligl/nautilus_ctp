@@ -13,7 +13,7 @@ use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 
-use crate::common::enums::{CtpExchange, native_future_symbol, split_future_id};
+use crate::common::enums::{native_future_symbol, split_future_id};
 
 use super::{AccountBinding, Event, Offset, TraderLogin, TraderSession, query::QueryGuard};
 use super::super::protocol::{Response, put, sdk_decimal, text};
@@ -32,7 +32,7 @@ fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Re
 }
 
 /// Both terms are required for an economic estimate; a known zero is valid.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct RateTerms {
     #[serde(serialize_with = "serialize_amount")]
     pub by_money: Option<Decimal>,
@@ -295,12 +295,15 @@ impl RateFacts {
         let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
             .context("Missing bound CTP commission rate")?;
         ensure!(Decimal::from(row.multiplier) == multiplier, "CTP commission multiplier mismatch");
-        ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe, "CTP commission offset scope unsupported");
         let terms = match offset {
             Offset::Open => row.commission.rate.open,
             Offset::CloseYesterday => row.commission.rate.close,
             Offset::CloseToday => row.commission.rate.close_today,
-            Offset::Close => anyhow::bail!("CTP generic close fee allocation unverified"),
+            // No bucket attribution is needed if every possible split
+            // yields the same formula. Both terms are validated by estimate.
+            Offset::Close if row.commission.rate.close == row.commission.rate.close_today =>
+                row.commission.rate.close,
+            Offset::Close => anyhow::bail!("CTP generic close has different fee tiers"),
         };
         Ok((terms, row.multiplier, row.commission.received_at_ns))
     }
@@ -467,6 +470,30 @@ mod tests {
         assert_eq!(estimate(Offset::CloseYesterday, "20261201").unwrap().0, Decimal::from(10));
         assert!(estimate(Offset::Close, "20261201").is_err());
         assert!(estimate(Offset::Open, "20261202").is_err());
+    }
+
+    #[test]
+    fn generic_close_requires_identical_complete_terms() {
+        let mut rates = RateFacts::for_fee_test(1);
+        let estimate = |rates: &RateFacts| rates.estimate_commission(
+            "rb2701-XSGE.CTP".parse().unwrap(), "20261201", Offset::Close,
+            Decimal::from(3100), Decimal::TEN, 2);
+        assert!(estimate(&rates).is_err()); // different fixed fees
+        let terms = RateTerms::from_sdk(0.0001, 1.0);
+        rates.contracts[0].commission.rate.close = terms;
+        rates.contracts[0].commission.rate.close_today = terms;
+        assert_eq!(estimate(&rates).unwrap().0, Decimal::new(82, 1));
+        rates.contracts[0].commission.rate.close_today.by_money = Some(Decimal::ZERO);
+        assert!(estimate(&rates).is_err());
+        for invalid in [RateTerms::from_sdk(f64::MAX, 1.0), RateTerms::from_sdk(0.0, -1.0)] {
+            rates.contracts[0].commission.rate.close = invalid;
+            rates.contracts[0].commission.rate.close_today = invalid;
+            assert!(estimate(&rates).is_err());
+        }
+        let zero = RateTerms::from_sdk(0.0, 0.0);
+        rates.contracts[0].commission.rate.close = zero;
+        rates.contracts[0].commission.rate.close_today = zero;
+        assert_eq!(estimate(&rates).unwrap().0, Decimal::ZERO);
     }
 
     #[test]

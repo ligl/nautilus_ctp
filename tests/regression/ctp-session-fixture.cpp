@@ -223,7 +223,8 @@ public:
                             std::strcpy(trade.OrderSysID, "   124");
                             std::strcpy(trade.TradeID, "74");
                             order.Direction = trade.Direction = THOST_FTDC_D_Sell;
-                            order.CombOffsetFlag[0] = trade.OffsetFlag = THOST_FTDC_OF_CloseToday;
+                            order.CombOffsetFlag[0] = trade.OffsetFlag = generic_fee_close()
+                                ? THOST_FTDC_OF_Close : THOST_FTDC_OF_CloseToday;
                         }
                         opening_sent = true;
                         stamp_current(order, trade);
@@ -328,7 +329,9 @@ public:
     int ReqQryInstrument(CThostFtdcQryInstrumentField* request, int id) override {
         CThostFtdcInstrumentField instrument{};
         std::strcpy(instrument.InstrumentID, request->InstrumentID);
-        std::strcpy(instrument.ExchangeID, "SHFE");
+        if (public_mass() && (std::strcmp(request->ExchangeID, fee_market()) != 0 ||
+            std::strcmp(request->InstrumentID, fee_symbol()) != 0)) return -1;
+        std::snprintf(instrument.ExchangeID, sizeof(instrument.ExchangeID), "%s", fee_market());
         std::memcpy(instrument.ProductID, request->InstrumentID, 2);
         instrument.DeliveryYear = 2027;
         instrument.DeliveryMonth = 1;
@@ -414,7 +417,7 @@ public:
     int ReqQryInstrumentMarginRate(CThostFtdcQryInstrumentMarginRateField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
-            std::strcmp(request->ExchangeID, "SHFE") != 0 ||
+            std::strcmp(request->ExchangeID, fee_market()) != 0 ||
             request->HedgeFlag != THOST_FTDC_HF_Speculation) return -1;
         CThostFtdcInstrumentMarginRateField row{};
         std::strcpy(row.BrokerID, "0000");
@@ -435,10 +438,10 @@ public:
     int ReqQryInstrumentCommissionRate(CThostFtdcQryInstrumentCommissionRateField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
-            std::strcmp(request->ExchangeID, "SHFE") != 0) return -1;
+            std::strcmp(request->ExchangeID, fee_market()) != 0) return -1;
         CThostFtdcInstrumentCommissionRateField row{};
         std::strcpy(row.BrokerID, "0000");
-        std::strcpy(row.ExchangeID, "SHFE");
+        std::snprintf(row.ExchangeID, sizeof(row.ExchangeID), "%s", fee_market());
         std::strcpy(row.InstrumentID, request->InstrumentID);
         row.InvestorRange = THOST_FTDC_IR_All;
         row.BizType = THOST_FTDC_BZTP_Future;
@@ -454,6 +457,7 @@ public:
             // 3100 * 10 * 0.0001012 = 3.1372 -> 3.14.
             row.OpenRatioByMoney = std::getenv("CTP_FIXTURE_REPLAY_TIME") ? 0.0002 : 0.0001002;
             row.CloseTodayRatioByMoney = 0.0001012;
+            if (generic_fee_close()) row.CloseRatioByMoney = row.CloseTodayRatioByMoney;
         } else if (mode) {
             row.OpenRatioByVolume = 0.005;
             row.CloseTodayRatioByVolume = 0.010;
@@ -477,8 +481,8 @@ public:
             CThostFtdcInvestorPositionField row{};
             std::strcpy(row.BrokerID, "0000");
             std::strcpy(row.InvestorID, "investor");
-            std::strcpy(row.InstrumentID, instrument);
-            std::strcpy(row.ExchangeID, "SHFE");
+            std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "%s", instrument);
+            std::snprintf(row.ExchangeID, sizeof(row.ExchangeID), "%s", fee_market());
             std::strcpy(row.TradingDay, public_mass() ? queried_open_.TradingDay : (overnight() ? "20261202" : "20261201"));
             row.HedgeFlag = THOST_FTDC_HF_Speculation;
             row.PosiDirection = direction;
@@ -488,7 +492,7 @@ public:
             if ((close_working_recovery() && !canceled_) || (physical_refresh() && position_queries_ == 1)) row.ShortFrozen = 1;
             spi_->OnRspQryInvestorPosition(&row, nullptr, id, false);
         };
-        if (public_mass()) emit("rb2701", THOST_FTDC_PD_Long, 1);
+        if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
         if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
@@ -982,6 +986,20 @@ public:
 #include "ctp-unimplemented.inc"
 
 private:
+    static const char* fee_market() {
+        const auto market = std::getenv("CTP_FIXTURE_FEE_MARKET");
+        return market ? market : "SHFE";
+    }
+
+    static const char* fee_symbol() {
+        const auto symbol = std::getenv("CTP_FIXTURE_FEE_SYMBOL");
+        return symbol ? symbol : "rb2701";
+    }
+
+    static bool generic_fee_close() {
+        return std::strcmp(fee_market(), "SHFE") != 0 && std::strcmp(fee_market(), "INE") != 0;
+    }
+
     static bool public_mass() {
         const auto scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && (std::strcmp(scenario, "public-mass") == 0 ||
@@ -989,6 +1007,10 @@ private:
     }
 
     static void stamp_current(CThostFtdcOrderField& order, CThostFtdcTradeField& trade) {
+        std::snprintf(order.ExchangeID, sizeof(order.ExchangeID), "%s", fee_market());
+        std::snprintf(order.InstrumentID, sizeof(order.InstrumentID), "%s", fee_symbol());
+        std::strcpy(trade.ExchangeID, order.ExchangeID);
+        std::strcpy(trade.InstrumentID, order.InstrumentID);
         const auto now = std::time(nullptr) + 8 * 3600;
         std::tm local{};
         gmtime_r(&now, &local);

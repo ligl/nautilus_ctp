@@ -530,3 +530,13 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 - `python3 tests/regression/run-native-command-fixture.py --family <family>` 分别追加 `--settlement-cents`、`--persistence` 和 `--lifecycle-only`，两套 SDK 各 4 个开平场景、3 组 Redis 双进程场景和 5 个生命周期场景通过。公开场景开仓 3.1062、平今 3.1372 元，持仓手续费 6.2434 元。重启后开仓费率改变，原成交金额未变，账户未重复扣费。首次 Redis 测试因合约未持久化失败，修正夹具的 DataEngine 发布时点后通过。
 
 显式平昨档位选择有单测，公开 LiveNode 验证开仓和平今。真实结算、日内变更、跨会话未入账且无历史费用证据的成交恢复和多重持仓归属仍未验收。断线部分成交和全部成交测试证明缺费时拒绝及已有原费用时正确重放，不能计作自动找回缺失费用。未运行全量回归或连接外部柜台。
+
+## 2026-12-12 六市场投机期货成交费用接入（基线 ed42d36）
+
+公开 ExecutionClient 私有回报、GenerateFillReports 和 MassStatus 对 SHFE、INE、DCE、CZCE、CFFEX、GFEX 共用费率选择与已入账费用重放。普通 Close 只在平仓和平今两档按额与按手参数分别相等且有效时估算。未知费用不填零。持仓报告对 SHFE、INE 校验今昨行，对另外四个市场按方向使用单行总量，拒绝重复行或今仓超过总量。未扩展原生交易命令准入。
+
+- `cargo check --locked --offline --no-default-features --features <family> --lib` 对 ctp 和 openctp 均通过。
+- `cargo test --locked --offline --no-default-features --lib` 通过 9 项。分别追加 `--features ctp` 和 `--features openctp` 各通过 431 项、失败 0 项、忽略 9 项。
+- `CARGO_NET_OFFLINE=true python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents` 两套 SDK 各通过 9 个场景。见[六市场验证记录](ctp-6713-commission-verification.md)。六个 public-mass 场景覆盖启动对账开仓、实时平仓及重复回报，合计费用 6.2434 元，账户未重复扣款。
+
+本次未运行全量回归、Redis 重启或断线专项，未连接外部柜台。六市场覆盖使用合成费率，未核实实际结算、不同费率下普通 Close 的今昨分配或跨会话缺失费用。

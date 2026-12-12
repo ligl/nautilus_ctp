@@ -152,7 +152,7 @@ H：Product/Instrument 的 PositionType（D 720–722 Net/Gross）、PositionDat
 
 InvestorPositionDetail(S 5584–5647) 有 OpenDate、TradeID、Direction、HedgeFlag、Volume、OpenPrice、CloseVolume/Amount、TimeFirstVolume（先开先平剩余数量）、两种盈亏、保证金、特殊/组合标志，无 Nautilus 逻辑 PositionId。明细不是完整历史成交或 Core 策略归属账本，不能用明细逐行建立策略 Position，也不能由 TimeFirstVolume 注释推断全部市场的平仓选择算法。QryInvestorPosition/Detail(S 2466–2479,5568–5581) 的作用域是 broker/investor/exchange/instrument/invest unit；无日期、账户或对账切点参数。真实返回行数、零持仓、省略语义、作用域与细分规则待证。
 
-现状对照：snapshot.rs 351–379 投影 Long/Short、Today/Yesterday、投机、Position/TodayPosition、LongFrozen/ShortFrozen；reconciliation.rs 250–300 仅支持 SHFE 非平持仓报告，检查同日及 bucket 数量一致，按 side 聚合；若同合约双侧非零则明确拒绝无 venue position identity 的标准表示。I：这个限制来自当前锁定的 Core 消费者及支持范围，不是 CTP 数据无效。持仓报告与命令准入的事实要求不同；不能让费用/冻结或明细查询阻断本来可表示的数量报告。后续验证其他市场的净/综合、今昨与投保分组；不虚构 PositionId 或用净值替代 gross。
+现状对照：snapshot.rs 351–379 投影 Long/Short、Today/Yesterday、投机、Position/TodayPosition、LongFrozen/ShortFrozen；reconciliation.rs 检查同日投机持仓。SHFE、INE 按方向汇总互不重复的今昨行，校验 TodayPosition 与分桶一致。DCE、CZCE、CFFEX、GFEX 每个方向只接收一行 Position 总量，要求 TodayPosition 在零与总量之间，不重复累加；若同合约双侧非零则明确拒绝无 venue position identity 的标准表示。I：这个限制来自当前锁定的 Core 消费者及支持范围，不是 CTP 数据无效。持仓报告与命令准入的事实要求不同；不能让费用/冻结或明细查询阻断本来可表示的数量报告。后续验证其他市场的净/综合、今昨与投保分组；不虚构 PositionId 或用净值替代 gross。
 
 ### C6.2 冻结、可平量与自动平仓
 
@@ -187,7 +187,7 @@ O（2026-12-11 交易日，原厂 6.7.13，run-1797080621651294963-210209）：S
 
 H：InstrumentCommissionRate(S 872–901) 区分开仓、平仓、平今及各自按金额/数量的两个费率，另有 investor range、business type、invest unit 等；InstrumentOrderCommRate(S 4706–4731; T 220,839) 另有报单与撤单的 ByVolume/ByTrade 参数，含 hedge flag 等。Trade(S 1902–1969) 不含逐笔 Commission；OnRtnTrade 和 OnRspQryTrade 均使用该结构（T 130,271）。Position/Account 有聚合 Commission，不是逐笔费用分摊。SettlementInfo 有 Content 文本，不能假定一定含所需逐笔结构化字段。上述结论限定本研究的普通期货成交接口，不声称任意专用接口不存在费用信息。
 
-现状对照：rates.rs 计算未舍入估计 q*(p*multiplier*by_money+by_volume)，检查交易日、SHFE、合约和乘数，区分 Open/CloseYesterday/CloseToday；generic Close 未分配拒绝。RateFacts.effective_time_verified=false，不是历史结算证据。reconciliation.rs 对已入账成交使用原 Core fill commission，新增成交仅按实施契约 §13.9 使用早于成交的本代观测，未知费用不造零。I：保留原始费用事实与估算的明确区别；估算公式与生效时间须具体柜台核实。新增的研究点是独立报撤费用，未纳入现有成交费估算，不应把它强行分摊到 Fill；若市场确有该费且 Core 存在标准表示，再决定适配。U：真实费率 scope、日内调整、舍入/合计、零/缺失、平仓分配、是否收报撤费用与结算对照。无证据不改变已批准手续费策略。
+现状对照：rates.rs 计算未舍入估计 q*(p*multiplier*by_money+by_volume)，六个市场均检查交易日、合约和乘数，区分 Open/CloseYesterday/CloseToday。普通 Close 仅在平仓、平今两档按额和按手参数分别相同且有效时估算。RateFacts.effective_time_verified=false，不是历史结算证据。reconciliation.rs 对已入账成交使用原 Core fill commission，新增成交仅按实施契约 §13.9 使用早于成交的本代观测，未知费用不造零。I：保留原始费用事实与估算的明确区别；估算公式与生效时间须具体柜台核实。新增的研究点是独立报撤费用，未纳入现有成交费估算，不应把它强行分摊到 Fill；若市场确有该费且 Core 存在标准表示，再决定适配。U：真实费率 scope、日内调整、舍入/合计、零/缺失、平仓分配、是否收报撤费用与结算对照。无证据不改变已批准手续费策略。
 
 ### C7.4 结算、确认与交易日
 

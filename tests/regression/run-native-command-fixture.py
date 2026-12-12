@@ -233,13 +233,22 @@ def main():
             assert f"native fixture protocol: {scenario} PASS" in result.stdout, scenario
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
-        for scenario, fee_mode in ((("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
+        scenarios = ((("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
             (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all")),
             ("r1-fill", "rates"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
-        )):
+        ))
+        # Synthetic multiplier/tick/rates, with native wire symbols and canonical IDs.
+        markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
+                   ("CZCE", "SR701"), ("CFFEX", "IF2701"), ("GFEX", "si2701"))
+        for scenario, fee_mode, (market, symbol) in (
+            (case, mode, pair) for case, mode in scenarios
+            for pair in (markets if case == "public-mass" else markets[:1])
+        ):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
+            env["CTP_FIXTURE_FEE_MARKET"] = market
+            env["CTP_FIXTURE_FEE_SYMBOL"] = symbol
             if scenario in ("public-rates", "public-mass"):
                 env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
                 env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "public-trade")
@@ -254,7 +263,7 @@ def main():
                 env["CTP_FIXTURE_SCOPED_ORDER_QUERY"] = "1"
             else:
                 env.pop("CTP_FIXTURE_SCOPED_ORDER_QUERY", None)
-            print(f"standard fixture {scenario}, fee mode={fee_mode or 'oracle'}", flush=True)
+            print(f"standard fixture {scenario}, market={market}, fee mode={fee_mode or 'oracle'}", flush=True)
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                  "--lib", "execution::tests::standard_execution::native_live_node_orders",

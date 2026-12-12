@@ -39,4 +39,4 @@ bash test.sh --full
 
 [CTP 6.7.13 原生实证复审](ctp-6713-native-evidence-review.md)：七个实证专题、既有 SimNow 样本和本机离线 inventory。未替代真实柜台验收。
 
-[CTP 6.7.13 SHFE 手续费离线验证](ctp-6713-commission-verification.md)：原生采集、结算候选及公开 LiveNode 费用验证。对 ctp、openctp 分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family>`，可用 `--settlement-cents`、`--persistence`、`--lifecycle-only` 分别检查实时开平和启动对账、隔离 Redis 重启、断线缺口与重放。
+[CTP 6.7.13 手续费验证与六市场离线回归](ctp-6713-commission-verification.md)：原生采集、结算候选及公开 LiveNode 费用验证。对 ctp、openctp 分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family>`，可用 `--settlement-cents`、`--persistence`、`--lifecycle-only` 分别检查实时开平和启动对账、隔离 Redis 重启、断线缺口与重放。

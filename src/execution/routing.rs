@@ -485,8 +485,7 @@ impl ReportRoutes {
             // Suppress; no second economic event or fee calculation.
             return Ok(());
         }
-        ensure!(exchange == CtpExchange::Shfe && row.speculative && row.quantity > 0
-            && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday)),
+        ensure!(row.speculative && row.quantity > 0,
             "CTP unsupported private trade or fee tier");
         let offset = row.offset.context("Missing CTP private trade offset")?;
         ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,

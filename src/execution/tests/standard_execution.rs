@@ -477,6 +477,14 @@ async fn native_live_node_orders() -> Result<()> {
         _ => anyhow::bail!("Unsupported R1 fixture scenario"),
     };
     let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
+    let market = std::env::var("CTP_FIXTURE_FEE_MARKET").unwrap_or_else(|_| "SHFE".into());
+    let symbol = std::env::var("CTP_FIXTURE_FEE_SYMBOL").unwrap_or_else(|_| "rb2701".into());
+    let definition = crate::common::parse::parse_future(crate::common::parse::CtpInstrument {
+        instrument_id: &symbol, exchange_id: &market, product_id: symbol.trim_end_matches(|c: char| c.is_ascii_digit()),
+        product_class: "1", delivery_year: 2027, delivery_month: 1, open_date: "20260102", expire_date: "20270115",
+        volume_multiple: 10, price_tick: Decimal::ONE,
+    }, UnixNanos::default(), UnixNanos::default())?;
+    let fee_id = definition.id;
     let config = CtpExecutionClientConfig {
         trader: CtpTraderConfig {
             front: CtpFrontConfig {
@@ -486,9 +494,9 @@ async fn native_live_node_orders() -> Result<()> {
             credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
             authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
         },
-        exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
+        exchanges: vec![market.parse()?], account_id: AccountId::from("CTP-TEST"),
         investor_id: "investor".into(), native_account_id: "funds".into(),
-        connect_timeout: Duration::from_secs(25), rate_instruments: if matches!(fee_mode.as_str(), "rates" | "settlement-rates") { vec!["rb2701-XSGE.CTP".parse()?] } else { vec![] },
+        connect_timeout: Duration::from_secs(25), rate_instruments: if matches!(fee_mode.as_str(), "rates" | "settlement-rates") { vec![fee_id] } else { vec![] },
         account_refresh_interval: None,
     };
     let routing = config.routing();
@@ -589,8 +597,8 @@ async fn native_live_node_orders() -> Result<()> {
         cache.build_index();
     }
     if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all") {
-        node.kernel().cache().borrow_mut().add_instrument(intent::tests::contract())?;
-        node.register_external_order_claims("FIXTURE-001".into(), &["rb2701-XSGE.CTP".parse()?])?;
+        node.kernel().cache().borrow_mut().add_instrument(definition.into())?;
+        node.register_external_order_claims("FIXTURE-001".into(), &[fee_id])?;
     }
     let handle = node.handle();
     node.add_strategy(FixtureStrategy {
@@ -693,6 +701,7 @@ async fn native_live_node_orders() -> Result<()> {
             let seed_only = scenario == "public-mass" && redis_port.is_some();
             assert_eq!(orders.len(), if seed_only { 1 } else { 2 });
             for order in orders {
+                assert_eq!(order.instrument_id(), fee_id);
                 assert_eq!(order.status(), OrderStatus::Filled);
                 assert_eq!(order.trade_ids().len(), 1);
                 let amount = if order.is_reduce_only() { "3.1372" } else { "3.1062" };

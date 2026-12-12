@@ -243,9 +243,9 @@ pub(super) fn independent_fill_reports(
         let at = event_time(&row.date, &row.time)?;
         ensure!(at <= observed, "CTP trade timestamp later than observation");
         if window.is_some_and(|range| !range.contains(&at)) { continue; }
-        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
+        ensure!(row.speculative
             && row.quantity > 0 && row.side.is_some()
-            && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday)),
+            && row.offset.is_some(),
             "CTP unsupported or invalid fill report");
         valid_native_id(&row.trade_id, "TradeID")?;
         let trade_id = TradeId::new_checked(format!("{id}:{}:{}", row.trading_day, row.trade_id))?;
@@ -315,21 +315,29 @@ pub(super) fn independent_position_reports(
         }
         let id = resolve_instrument(cache, &row.instrument, &row.exchange)?;
         contract(cache, id)?;
-        // Current supported non-flat position representation is SHFE only.
         // A valid explicit zero is not an assertion about an omitted instrument.
-        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
+        ensure!(row.speculative
             && row.trading_day == day && row.quantity >= 0 && row.today >= 0,
             "CTP unsupported or invalid position report scope");
         let side = match row.side.context("Missing native position direction")? {
             CtpPositionSide::Long => 0,
             CtpPositionSide::Short => 1,
         };
-        let bucket = match row.bucket.context("Missing native position bucket")? {
-            PositionBucket::Today => 0,
-            PositionBucket::Yesterday => 1,
+        let date = row.bucket.context("Missing native position bucket")?;
+        let bucket = match split_future_id(&id)?.1 {
+            CtpExchange::Shfe | CtpExchange::Ine => {
+                let today = date == PositionBucket::Today;
+                ensure!(row.today == if today { row.quantity } else { 0 },
+                    "CTP inconsistent PositionDate/TodayPosition");
+                u8::from(today)
+            }
+            // A single directional total can include earlier lots. Do not
+            // add TodayPosition or allow a second row to double-count it.
+            CtpExchange::Dce | CtpExchange::Czce | CtpExchange::Cffex | CtpExchange::Gfex => {
+                ensure!(row.today <= row.quantity, "CTP TodayPosition exceeds Position");
+                0
+            }
         };
-        ensure!(row.today == if bucket == 0 { row.quantity } else { 0 },
-            "CTP inconsistent PositionDate/TodayPosition");
         ensure!(seen.insert((id, side, bucket)), "CTP duplicate native position bucket");
         let total = &mut quantities.entry(id).or_default()[side];
         *total = total.checked_add(i64::from(row.quantity)).context("CTP position quantity overflow")?;
@@ -800,7 +808,7 @@ pub(super) fn trade_fact(
         && matches_native(instrument, &order.instrument, &order.exchange)?
         && row.speculative && order.is_speculative_limit_day
         && row.side.is_some() && row.side == order.side
-        && matches!(row.offset, Some(Offset::Open | Offset::CloseToday | Offset::CloseYesterday))
+        && row.offset.is_some()
         && row.offset == order.offset
         && row.quantity > 0 && row.quantity <= order.quantity
         && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
@@ -936,11 +944,6 @@ pub(super) fn order_report_with_cancel_witness(
             row.order_status, row.order_submit_status
         ),
     };
-    let shfe = split_future_id(&instrument_id)?.1 == CtpExchange::Shfe;
-    ensure!(
-        shfe || (offset == Offset::Open && status == OrderStatus::Accepted),
-        "CTP terminal order and close recovery is currently validated for SHFE"
-    );
     let accepted = event_time(&row.insert_date, &row.insert_time)?;
     let mut last = accepted;
     if status == OrderStatus::Canceled {
@@ -974,9 +977,7 @@ pub(super) fn order_report_with_cancel_witness(
         None,
     )
     .with_price(checked_price(row.price, instrument)?);
-    if shfe {
-        report.reduce_only = offset != Offset::Open;
-    }
+    report.reduce_only = offset != Offset::Open;
     Ok(report)
 }
 
@@ -1305,6 +1306,45 @@ mod tests {
         assert!(project(&[long.clone(), long.clone()]).is_err());
         let short = row(CtpPositionSide::Short, PositionBucket::Today, 1);
         assert!(project(&[long, short]).is_err());
+    }
+
+    #[test]
+    fn position_totals_are_never_added_to_their_today_component() {
+        use crate::common::parse::{CtpInstrument, parse_future};
+        for (exchange, raw, product) in [
+            (CtpExchange::Ine, "sc2701", "sc"), (CtpExchange::Dce, "jd2701", "jd"),
+            (CtpExchange::Czce, "SR701", "SR"), (CtpExchange::Cffex, "IF2701", "IF"),
+            (CtpExchange::Gfex, "si2701", "si"),
+        ] {
+            let definition = parse_future(CtpInstrument {
+                instrument_id: raw, exchange_id: exchange.as_str(), product_id: product, product_class: "1",
+                delivery_year: 2027, delivery_month: 1, open_date: "20260102", expire_date: "20270115",
+                volume_multiple: 10, price_tick: Decimal::ONE,
+            }, 1.into(), 1.into()).unwrap();
+            let id = definition.id;
+            let mut cache = Cache::default();
+            cache.add_instrument(definition.into()).unwrap();
+            let project = |rows: &[PositionSnapshot]| independent_position_reports(
+                rows, "20261201", 1.into(), &cache, AccountId::from("CTP-TEST"), Some(id));
+            let mut row = PositionSnapshot {
+                exchange: Ok(exchange), instrument: raw.into(), side: Some(CtpPositionSide::Long),
+                bucket: Some(PositionBucket::Today), speculative: true, quantity: 5, today: 2,
+                long_frozen: 0, short_frozen: 0, trading_day: "20261201".into(),
+            };
+            let old = PositionSnapshot { bucket: Some(PositionBucket::Yesterday), quantity: 3, today: 0, ..row.clone() };
+            if exchange == CtpExchange::Ine {
+                assert!(project(&[row.clone()]).is_err());
+                row.quantity = 2;
+                assert_eq!(project(&[row.clone(), old]).unwrap()[0].quantity, Quantity::from(5));
+            } else {
+                let report = project(&[row.clone()]).unwrap();
+                assert_eq!(report[0].instrument_id, id);
+                assert_eq!(report[0].quantity, Quantity::from(5));
+                assert!(project(&[row.clone(), old]).is_err());
+            }
+            row.today = 6;
+            assert!(project(&[row]).is_err());
+        }
     }
 
     #[test]

@@ -114,9 +114,10 @@ pub struct CtpExecutionClientConfig {
     /// Native CNY funds account identity, distinct from the login UserID.
     pub native_account_id: String,
     pub connect_timeout: Duration,
-    /// Query these contracts at bootstrap. For new SHFE speculative fills
+    /// Query these contracts at bootstrap. For new speculative futures fills
     /// executed after observation in this session, report the raw estimated
-    /// commission for Open, CloseToday or CloseYesterday. Never reprice booked fills.
+    /// commission for Open, CloseToday or CloseYesterday. Generic Close
+    /// requires identical close and close-today terms. Never reprice booked fills.
     /// Empty disables the queries; these are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
     /// Optional idle account observation interval. None preserves activity/on-demand refresh.

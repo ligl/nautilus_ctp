@@ -166,3 +166,20 @@ Owner 本机 git pull 从 ebacf4b 到 a332400 成功；CTP feature 使用锁定 
 初次 Redis 验证暴露了测试初始化顺序的问题。构建时预装的合约早于数据库绑定，第二进程找不到持仓对应的合约。现由首进程通过 DataEngine 发布合约后停止，第二进程使用标准 load_cache 恢复。没有手工写 Redis 或注入已成交订单。
 
 显式平昨费率选择由单测验证。当前未验证多重反向持仓的归属、费率变更时点或实际结算。锁定 Core 的 FillReport 无逐笔来源字段，能恢复金额，无法仅从该报告恢复估算标记。未入账且没有适用费用依据的断线成交继续报错。
+
+## 2026-12-12 六市场公开 ExecutionClient 与对账
+
+两套 SDK 分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents`。每套包含原有三个 SHFE 场景和六个 public-mass 场景。下表列出合成输入，合约乘数、价格和费率仅用于隔离验证。
+
+| 交易所 | 原生合约 | 启动对账 | 实时成交 |
+| --- | --- | --- | --- |
+| SHFE | rb2701 | Open | CloseToday |
+| INE | sc2701 | Open | CloseToday |
+| DCE | jd2701 | Open | Close |
+| CZCE | SR701 | Open | Close |
+| CFFEX | IF2701 | Open | Close |
+| GFEX | si2701 | Open | Close |
+
+MassStatus 将新增开仓交给 Core。重放开仓、实时平仓并重复平仓后，开仓费用为 3.1062 元，平仓费用为 3.1372 元。Position 共计 6.2434 元，已实现盈亏为 -6.2434 元，Portfolio 显示 -6.24 元。柜台报告余额保持 1000000 元。公开场景未发送报撤单。
+
+普通 Close 使用两档相同的合成费率。单测另验按额或按手不同、参数缺失、负值、明确零及按额与按手相加。这里没有验证各交易所真实今昨扣减顺序、合约规格或结算收费规则。持仓报告只验证数量表达，不扩展自动平仓或原生报单能力。
