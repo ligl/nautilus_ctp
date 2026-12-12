@@ -117,7 +117,7 @@ def config(environment):
             CTP_PASSWORD=credentials["password"],
             CTP_APP_ID=credentials["app_id"],
             CTP_AUTH_CODE=credentials["auth_code"],
-            CTP_INSTRUMENT="rb2701.SHFE",
+            CTP_INSTRUMENT="rb2701-XSGE.CTP",
         )
         return env, front
 
@@ -135,7 +135,7 @@ def config(environment):
         CTP_BROKER_ID=front["broker_id_published"],
         CTP_USER_ID=env[credentials["user_id_env"]],
         CTP_PASSWORD=env[credentials["password_env"]],
-        CTP_INSTRUMENT="rb2701.SHFE",
+        CTP_INSTRUMENT="rb2701-XSGE.CTP",
     )
     return env, front
 
@@ -143,7 +143,7 @@ def config(environment):
 async def run(args):
     env, front = config(args.environment)
     peer = getattr(args, "peer_instrument", None)
-    symbols = ("rb2701.SHFE", peer) if peer else ("rb2701.SHFE",)
+    symbols = ("rb2701-XSGE.CTP", peer) if peer else ("rb2701-XSGE.CTP",)
     if peer:
         env["CTP_EXTRA_INSTRUMENTS"] = peer
     relay = FrontRelay(front["md_front" if args.fault.startswith("md") else "trader_front"])
@@ -190,9 +190,9 @@ async def run(args):
                         if during_query:
                             marker = "Requesting mass status from"
                         elif subscription_timeout:
-                            marker = "Subscribed rb2701.SHFE quotes"
+                            marker = "Subscribed rb2701-XSGE.CTP quotes"
                         else:
-                            marker = "rb2701.SHFE bid="
+                            marker = "rb2701-XSGE.CTP bid="
                         if peer:
                             seen_quotes.update(symbol for symbol in symbols if line.startswith(f"{symbol} bid="))
                         trigger = len(seen_quotes) == len(symbols) if peer else marker in line
@@ -235,7 +235,7 @@ async def run(args):
                          or "CTP Trader account reconciled after reconnect" in line)
         assert lost < recovered, "Trader recovery did not follow the observed disconnect"
         assert any("CTP socket ctp-trader-front Disconnected" in line for line in following)
-        assert any(line.startswith("rb2701.SHFE bid=") for line in following[lost:]), "MD stopped with Trader"
+        assert any(line.startswith("rb2701-XSGE.CTP bid=") for line in following[lost:]), "MD stopped with Trader"
     elif during_query:
         assert any("Startup reconciliation failed" in line for line in following)
         failure = "CTP execution queries timed out" if holding else "CTP Trader disconnected"
@@ -243,7 +243,7 @@ async def run(args):
     elif subscription_timeout:
         lost = next(i for i, line in enumerate(following) if "CTP MD subscription acknowledgement timed out" in line)
         ack = next(i for i, line in enumerate(following) if "CTP MD subscription confirmed" in line and "true" in line)
-        after = next(i for i, line in enumerate(following) if line.startswith("rb2701.SHFE bid="))
+        after = next(i for i, line in enumerate(following) if line.startswith("rb2701-XSGE.CTP bid="))
         assert lost < ack < after, "A quote was delivered before a fresh subscription acknowledgement"
     else:
         component = "MD" if args.fault.startswith("md") else "Trader"
@@ -1089,7 +1089,7 @@ def run_md_login_fixture(args):
             "request_id": 1, "is_last": True, "error_id": 0,
             "received_ns": "1796717273230805297",
             "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE", "ProductID": "rb",
-                     "ProductClass": "1",
+                     "ProductClass": "1", "DeliveryYear": 2027, "DeliveryMonth": 1,
                      "OpenDate": (day - timedelta(days=1)).strftime("%Y%m%d") if live else "20260116",
                      "ExpireDate": (day + timedelta(days=1)).strftime("%Y%m%d") if live else "20270115",
                      "VolumeMultiple": 10, "PriceTick": "1"}
@@ -1097,7 +1097,7 @@ def run_md_login_fixture(args):
         env.update(CTP_MD_FRONT="tcp://127.0.0.1:1,tcp://127.0.0.1:2",
                    CTP_MD_LIBRARY=str(library), CTP_PRODUCTION_MODE="false",
                    CTP_BROKER_ID="0000", CTP_USER_ID="fixture", CTP_PASSWORD="fixture",
-                   CTP_INSTRUMENT="rb2701.SHFE", CTP_TEST_INSTRUMENT_CAPTURE=str(capture),
+                   CTP_INSTRUMENT="rb2701-XSGE.CTP", CTP_TEST_INSTRUMENT_CAPTURE=str(capture),
                    CTP_TEST_MARKET_DATA_MODE="historical-test",
                    CTP_TEST_RAW="1", CTP_TEST_BOOK_DEPTH="1", CTP_TEST_OBSERVE_SECS="35",
                    CTP_FIXTURE_MD_LOGIN_TIMEOUT_FRONT="tcp://127.0.0.1:1")
@@ -1127,10 +1127,10 @@ def run_md_login_fixture(args):
             else:
                 code = subprocess.run([args.binary], env=env, stdout=record,
                                       stderr=subprocess.STDOUT, timeout=60).returncode
-        assert code == 0, f"Fixture node exited {code}"
+        assert code == 0, f"Fixture node exited {code}\n{args.log.read_text()[-12000:]}"
         lines = args.log.read_text().splitlines()
         verify = verify_md_projection_fixture if projection else verify_md_login_fixture
-        result = verify(lines, "rb2701.SHFE", base * 10**9 if live else None) if projection else verify(lines, "rb2701.SHFE")
+        result = verify(lines, "rb2701-XSGE.CTP", base * 10**9 if live else None) if projection else verify(lines, "rb2701-XSGE.CTP")
         if live:
             result["delivery_timing"] = summarize_delivery(
                 [ANSI_CSI.sub("", line) for line in lines],
@@ -1156,17 +1156,17 @@ async def run_projection_fixture_child(binary, env, record, cut, base):
                 line = data.decode(errors="replace")
                 record.write(line)
                 record.flush()
-                if line.startswith("CTP trade rb2701.SHFE "):
+                if line.startswith("CTP trade rb2701-XSGE.CTP "):
                     trade_count += 1
                     if trade_count == (3 if base is not None else 2):
                         record.write("PROBE fixture_primary_cut\n")
                         record.flush()
                         cut.touch()
-                if line.startswith("CTP raw rb2701.SHFE "):
+                if line.startswith("CTP raw rb2701-XSGE.CTP "):
                     raw_count += 1
-                if line.startswith("CTP deltas rb2701.SHFE "):
+                if line.startswith("CTP deltas rb2701-XSGE.CTP "):
                     delta_count += 1
-                if base is not None and line.startswith("CTP bar rb2701.SHFE-1-MINUTE-LAST-EXTERNAL "):
+                if base is not None and line.startswith("CTP bar rb2701-XSGE.CTP-1-MINUTE-LAST-EXTERNAL "):
                     if f"event_ns={(base + 120) * 10**9} " in line:
                         record.write("PROBE fixture_backup_cut\n")
                         record.flush()
@@ -1191,7 +1191,7 @@ async def run_trader_fixture(args):
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:
         directory = Path(name)
         trigger = directory / "disconnect"
-        instrument = "hc2701.SHFE" if with_trade else "rb2701.SHFE"
+        instrument = "hc2701-XSGE.CTP" if with_trade else "rb2701-XSGE.CTP"
         library = str(compile_trader_fixture(args.headers, directory))
         env.update(
             CTP_MD_FRONT="tcp://127.0.0.1:1",
@@ -1358,7 +1358,7 @@ def run_shutdown_loop(args):
                 f"shutdown-loop: {run - 1} clean exits, run {run} exited {result.returncode}. See {path}"
             )
         evidence = path.read_text(errors="replace")
-        if "CTP MD subscription confirmed for rb2701.SHFE: false" not in evidence or "Event loop stopped" not in evidence:
+        if "CTP MD subscription confirmed for rb2701-XSGE.CTP: false" not in evidence or "Event loop stopped" not in evidence:
             raise SystemExit(f"shutdown-loop: incomplete shutdown evidence in {path}")
     print(f"shutdown-loop: {args.repeats} clean exits")
 
@@ -1387,7 +1387,7 @@ if __name__ == "__main__":
     parser.add_argument("--headers", type=Path, help="Linux CTP header directory matching the Trader fixture ABI")
     parser.add_argument("--repeats", type=int, default=40, help="Number of shutdown-loop runs")
     parser.add_argument("--peer-instrument", "--same-venue-peer", help="Also subscribe and recover another CTP instrument on the same MD front")
-    parser.add_argument("--instrument", default="rb2701.SHFE", help="Instrument for MD failover acceptance")
+    parser.add_argument("--instrument", default="rb2701-XSGE.CTP", help="Instrument for MD failover acceptance")
     parser.add_argument("--observe-secs", type=int, help="Node observation window (default 65s; soak derives from cycles)")
     parser.add_argument("--backup-md-front", help="Optional distinct MD endpoint of the same logical service")
     parser.add_argument("--cycles", type=int, default=12, help="Number of cuts in the native MD soak")
