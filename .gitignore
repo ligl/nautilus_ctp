@@ -30,6 +30,8 @@ rustc-ice-*.txt
 
 __pycache__
 
-# Owner-local persistent evidence and SDK inputs
+# Owner-local test data: persistent evidence and SDK inputs
+/test_data/local/
+# Transitional protection for earlier local-only paths; remove only after migration.
 /evidence/
 /local/sdk/

@@ -7,7 +7,7 @@
 ```bash
 python3 tests/regression/verify-ctp-6713-commission.py --self-test
 python3 tests/regression/verify-ctp-6713-commission.py \
-  --root evidence/captures > /tmp/ctp-6713-commission-inventory.json
+  --root test_data/local/evidence/captures > /tmp/ctp-6713-commission-inventory.json
 ```
 
 只输出候选 run、Trader 登录日、合约、数量及 events 哈希；不输出原生交易号、结算正文或账户标识。原始数据保留 owner-local。历史 run 的 SDK 版本是 summary 声明，不等同 runtime ABI 认证；盘点不是验收。缺失或不合格 run 不列入候选；读取到但不合格的记录按原因计数。

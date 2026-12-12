@@ -19,7 +19,7 @@ bash test.sh --no-default-features
 bash test.sh --full
 ```
 
-全量入口自动发现与根 Cargo.toml 锁定版本一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11）；仍允许 HEADERS_CTP / HEADERS_OPENCTP 环境变量或两个显式目录参数覆盖，随后两个可选参数分别为已有 instrument capture、CPU 编号。运行时保留实时终端输出、逐项日志、status.tsv、环境信息和 SHA256SUMS。新归档路径为 `evidence/validation`，历史报告中的旧路径保持原样。详见 [证据存储契约](evidence-storage.md)。默认离线回归不连接真实或模拟柜台，不报撤单。
+全量入口自动发现与根 Cargo.toml 锁定版本一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11）；仍允许 HEADERS_CTP / HEADERS_OPENCTP 环境变量或两个显式目录参数覆盖，随后两个可选参数分别为已有 instrument capture、CPU 编号。运行时保留实时终端输出、逐项日志、status.tsv、环境信息和 SHA256SUMS。新归档路径为 `test_data/local/evidence/validation`，历史报告中的旧路径保持原样。详见 [证据存储契约](evidence-storage.md)。默认离线回归不连接真实或模拟柜台，不报撤单。
 
 [Core 消费测试](../../tests/core-consumers/README.md) 与 [生产回放工具](../../tools/market-replay/Cargo.toml) 使用独立锁文件；[SDK 采集工具](../../tools/ctp-capture/README.md) 不属于默认回归，在线使用需独立授权。历史研究仅通过 [归档索引](history.md) 查询。
 

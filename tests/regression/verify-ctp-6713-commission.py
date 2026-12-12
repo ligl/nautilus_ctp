@@ -326,7 +326,7 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("evidence/captures"))
+    parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--trade-run", type=Path)
     parser.add_argument("--rate-run", type=Path)

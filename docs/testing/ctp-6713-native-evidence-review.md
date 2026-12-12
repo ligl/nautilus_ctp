@@ -53,9 +53,9 @@ F：当前 4a2639e 原生 lifecycle、断开释放、旧回调隔离和长期 Da
 ```bash
 git pull --ff-only origin main
 umask 077
-mkdir -p evidence/validation
+mkdir -p test_data/local/evidence/validation
 python3 tests/regression/inventory-ctp-6713-evidence.py --self-test
-python3 tests/regression/inventory-ctp-6713-evidence.py > evidence/validation/ctp-6713-inventory.json
+python3 tests/regression/inventory-ctp-6713-evidence.py > test_data/local/evidence/validation/ctp-6713-inventory.json
 ```
 
 若需现有 V3 结构/资金复核，针对 inventory 中 read_only_verifier_candidate=true 的具体目录执行原 [run-execution-evidence.sh](../../tests/regression/run-execution-evidence.sh)；输出含私有经济事实，仅本机保管。不要自动把全体 captures 都当通过或提交私有数据。新 Python 脚本的合成自检在本次工作容器执行 PASS（重复成交候选、输出脱敏、旧版本排除、计数冲突、缺失文件），空根对照 19 MISSING_EVENTS；这不是用户本机样本扫描。
@@ -79,7 +79,7 @@ Key 048 independent read-only run `simnow-first/run-1796016631944448946-137`: hi
 git pull --ff-only origin main
 umask 077
 python3 tests/regression/extract-ctp-6713-evidence.py --self-test
-python3 tests/regression/extract-ctp-6713-evidence.py > evidence/validation/ctp-6713-domain-evidence.json
+python3 tests/regression/extract-ctp-6713-evidence.py > test_data/local/evidence/validation/ctp-6713-domain-evidence.json
 ```
 
 No new online experiments or full offline runtime regression required for this evidence-only intake.
