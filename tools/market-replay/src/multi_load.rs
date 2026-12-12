@@ -222,7 +222,8 @@ pub(super) fn run(count: usize) -> Result<()> {
         let symbol = format!("rb{:02}{:02}", 27 + i / 12, 1 + i % 12);
         let instrument = parse_future(CtpInstrument {
             instrument_id: &symbol, exchange_id: "SHFE", product_id: "rb",
-            product_class: "1", open_date: "20260116", expire_date: "20281231",
+            product_class: "1", delivery_year: i32::try_from(2027 + i / 12)?,
+            delivery_month: i32::try_from(1 + i % 12)?, open_date: "20260116", expire_date: "20281231",
             volume_multiple: 10, price_tick: Decimal::ONE,
         }, 0.into(), 0.into())?;
         let id = instrument.id;
