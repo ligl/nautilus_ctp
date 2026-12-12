@@ -72,7 +72,7 @@ timeout 20s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
   config/test-environments/simnow.example.toml --sdk-smoke
 ```
 
-SDK smoke 校验两组库的哈希，创建、注册回调并释放 MD 和 Trader API，跳过 `Init`。在线运行需要在 `config/test-environments/simnow.local.toml` 填写同一环境的两个前置及明确的 `production_mode`。只读模式还需账户字段。填入 AppID 和 AuthCode 时先认证再登录，二者留空时直接尝试登录。
+SDK smoke 校验两组库的哈希，创建、注册回调，在本机回环 TCP 前置执行 Init 并观察两端连接后释放 MD 和 Trader API。不连接柜台、不登录、不报单；不验证 CTP 协议握手。在线运行需要在 `config/test-environments/simnow.local.toml` 填写同一环境的两个前置及明确的 `production_mode`。只读模式还需账户字段。填入 AppID 和 AuthCode 时先认证再登录，二者留空时直接尝试登录。
 
 ```bash
 timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
@@ -115,3 +115,7 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 ### 原厂 SDK 生命周期 smoke（当前 pin）
 
 本机 4b96a33 原包恢复成功、12 个文件与历史哈希匹配、采集器编译成功，但 `--sdk-smoke` SIGSEGV，尚无原生调用栈。生产 Adapter 已使用显式 Release 及进程级 SDK 映射保留；SimNow 独立采集器原先走 ctp2rs 默认 Drop（先 RegisterSpi(NULL)、Release，再卸载库）。本次将 SimNow 采集器对齐到相同生命周期原则，保留调用者 SPI 至 Release 返回，且新增 hash / Create / RegisterSpi / GetApiVersion / Release / wrapper-drop 边界日志。TTS 与 localctp 的释放策略不改。此为有源码依据的生命周期修正，不是已定位 SIGSEGV 根因。依赖 libloading 沿用既有锁定 0.9.1，无需升级 binding 或改变 SDK 哈希。须重新编译执行 smoke；若仍 SIGSEGV，用 gdb 在相同离线命令下采集 `thread apply all bt`，不附账户凭据或上传 core dump。通过后再考虑只读连接。
+
+### 2026-12-12：修正原厂 SDK smoke 的生命周期前提
+
+Owner 在 1dac490 的 GDB 栈确认 MD Create、RegisterSpi 和两库 GetApiVersion 成功，随后 MD Release 在原厂 CThread::Join -> pthread_join(threadid=0) 触发 SIGSEGV。旧 smoke 从未 Init，故不是合法的线程生命周期验收；不归因于 dlclose 或 SPI 重复释放。新 smoke 仅绑定 127.0.0.1 的临时端口，执行 Init 并观察两条真实 TCP 连接（不提供协议响应），随后显式 Release。外部使用 timeout 约束进程运行；任何崩溃或超时均不算 PASS。SimNow 采集器另标记 Init 是否返回，失败的 pre-Init generation 保留 API、SPI 和库映射至进程退出并标记失败，而非调用已证实不安全的 Release。其他 SDK 家族和生产 Adapter 保持不变。新路径待本机编译/实测；TCP accept 不证明登录或业务兼容性，也未证明所有原厂 Release 场景。

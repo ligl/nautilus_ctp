@@ -514,7 +514,7 @@ impl Test<'_> {
     }
 
     fn replace_trader(&mut self, next: TraderConnection) -> Result<()> {
-        next.api.init();
+        next.init();
         self.collector.wait("replacement Trader connect", |event| {
             event["domain"] == "Trader" && event["connection"] == "replacement"
                 && event["kind"] == "front_connected"

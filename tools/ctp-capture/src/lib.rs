@@ -759,21 +759,64 @@ fn trade_data(r: &CThostFtdcTradeField) -> Value {
     data
 }
 
-// Keep the caller's SPI trait object alive through the native Release and
-// the binding's SPI wrapper destruction. SimNow explicitly releases before
-// the binding Drop; historical TTS/localctp paths remain unchanged.
+// SimNow 6.7.13 Release before Init is not safe on the measured host.
+// Keep API + caller SPI together; only a returned Init permits Release.
+// If setup fails before Init, retain the incomplete native generation
+// until this one-shot process exits and fail the capture.
 #[cfg(not(feature = "localctp"))]
 struct MdConnection {
+    #[cfg(not(feature = "simnow"))]
     api: MdApi,
+    #[cfg(feature = "simnow")]
+    api: std::mem::ManuallyDrop<MdApi>,
+    #[cfg(not(feature = "simnow"))]
     _callbacks: Box<dyn MdSpi>,
     #[cfg(feature = "simnow")]
-    library_path: PathBuf,
-}
-struct TraderConnection {
-    api: TraderApi,
-    _callbacks: Box<dyn TraderSpi>,
+    _callbacks: std::mem::ManuallyDrop<Box<dyn MdSpi>>,
     #[cfg(feature = "simnow")]
     library_path: PathBuf,
+    #[cfg(feature = "simnow")]
+    initialized: std::cell::Cell<bool>,
+    #[cfg(feature = "simnow")]
+    failed: Arc<AtomicBool>,
+}
+struct TraderConnection {
+    #[cfg(not(feature = "simnow"))]
+    api: TraderApi,
+    #[cfg(feature = "simnow")]
+    api: std::mem::ManuallyDrop<TraderApi>,
+    #[cfg(not(feature = "simnow"))]
+    _callbacks: Box<dyn TraderSpi>,
+    #[cfg(feature = "simnow")]
+    _callbacks: std::mem::ManuallyDrop<Box<dyn TraderSpi>>,
+    #[cfg(feature = "simnow")]
+    library_path: PathBuf,
+    #[cfg(feature = "simnow")]
+    initialized: std::cell::Cell<bool>,
+    #[cfg(feature = "simnow")]
+    failed: Arc<AtomicBool>,
+}
+
+#[cfg(not(feature = "localctp"))]
+impl MdConnection {
+    fn init(&self) {
+        #[cfg(feature = "simnow")]
+        assert!(!self.initialized.get(), "MD Init cannot repeat");
+        self.api.init();
+        #[cfg(feature = "simnow")]
+        self.initialized.set(true);
+    }
+}
+
+impl TraderConnection {
+    #[cfg(not(feature = "localctp"))]
+    fn init(&self) {
+        #[cfg(feature = "simnow")]
+        assert!(!self.initialized.get(), "Trader Init cannot repeat");
+        self.api.init();
+        #[cfg(feature = "simnow")]
+        self.initialized.set(true);
+    }
 }
 
 // Match the production Adapter's original SDK lifetime contract: keep the
@@ -793,9 +836,21 @@ fn keep_simnow_sdk_loaded(path: &Path, library: Option<libloading::Library>) {
 impl Drop for MdConnection {
     fn drop(&mut self) {
         keep_simnow_sdk_loaded(&self.library_path, self.api.dynlib.take());
+        if !self.initialized.get() {
+            self.failed.store(true, Ordering::Release);
+            eprintln!("SimNow SDK MD: BLOCKED incomplete native generation; no Release before Init");
+            return;
+        }
         eprintln!("SimNow SDK MD: Release begin");
         self.api.release();
         eprintln!("SimNow SDK MD: Release returned");
+        // SAFETY: Init and native Release both returned; the pinned binding's
+        // Drop only destroys its SPI wrapper now. The caller's trait object
+        // remains alive until after that wrapper is destroyed.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.api);
+            std::mem::ManuallyDrop::drop(&mut self._callbacks);
+        }
     }
 }
 
@@ -803,9 +858,21 @@ impl Drop for MdConnection {
 impl Drop for TraderConnection {
     fn drop(&mut self) {
         keep_simnow_sdk_loaded(&self.library_path, self.api.dynlib.take());
+        if !self.initialized.get() {
+            self.failed.store(true, Ordering::Release);
+            eprintln!("SimNow SDK Trader: BLOCKED incomplete native generation; no Release before Init");
+            return;
+        }
         eprintln!("SimNow SDK Trader: Release begin");
         self.api.release();
         eprintln!("SimNow SDK Trader: Release returned");
+        // SAFETY: Init and native Release both returned; the pinned binding's
+        // Drop only destroys its SPI wrapper now. The caller's trait object
+        // remains alive until after that wrapper is destroyed.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut self.api);
+            std::mem::ManuallyDrop::drop(&mut self._callbacks);
+        }
     }
 }
 
@@ -1003,16 +1070,29 @@ fn make_md(profile: &TransportProfile, flow_dir: &Path, sink: Sink) -> Result<Md
     );
     #[cfg(feature = "simnow")]
     eprintln!("SimNow SDK MD: Create returned, RegisterSpi begin");
-    let mut callbacks = Box::new(MdCallbacks(sink)) as Box<dyn MdSpi>;
-    md_api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
     #[cfg(feature = "simnow")]
-    eprintln!("SimNow SDK MD: RegisterSpi returned");
-    Ok(MdConnection {
+    let failed = sink.failed.clone();
+    let callbacks = Box::new(MdCallbacks(sink)) as Box<dyn MdSpi>;
+    let mut connection = MdConnection {
+        #[cfg(not(feature = "simnow"))]
         api: md_api,
+        #[cfg(feature = "simnow")]
+        api: std::mem::ManuallyDrop::new(md_api),
+        #[cfg(not(feature = "simnow"))]
         _callbacks: callbacks,
         #[cfg(feature = "simnow")]
+        _callbacks: std::mem::ManuallyDrop::new(callbacks),
+        #[cfg(feature = "simnow")]
         library_path,
-    })
+        #[cfg(feature = "simnow")]
+        initialized: std::cell::Cell::new(false),
+        #[cfg(feature = "simnow")]
+        failed,
+    };
+    connection.api.register_spi(std::ptr::from_mut(connection._callbacks.as_mut()));
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK MD: RegisterSpi returned");
+    Ok(connection)
 }
 
 #[cfg(not(feature = "localctp"))]
@@ -1037,16 +1117,28 @@ fn make_trader(
     );
     #[cfg(feature = "simnow")]
     eprintln!("SimNow SDK Trader: Create returned, RegisterSpi begin");
-    let mut callbacks = Box::new(TraderCallbacks(sink)) as Box<dyn TraderSpi>;
-    trader_api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
     #[cfg(feature = "simnow")]
-    eprintln!("SimNow SDK Trader: RegisterSpi returned");
-    let trader = TraderConnection {
+    let failed = sink.failed.clone();
+    let callbacks = Box::new(TraderCallbacks(sink)) as Box<dyn TraderSpi>;
+    let mut trader = TraderConnection {
+        #[cfg(not(feature = "simnow"))]
         api: trader_api,
+        #[cfg(feature = "simnow")]
+        api: std::mem::ManuallyDrop::new(trader_api),
+        #[cfg(not(feature = "simnow"))]
         _callbacks: callbacks,
         #[cfg(feature = "simnow")]
+        _callbacks: std::mem::ManuallyDrop::new(callbacks),
+        #[cfg(feature = "simnow")]
         library_path,
+        #[cfg(feature = "simnow")]
+        initialized: std::cell::Cell::new(false),
+        #[cfg(feature = "simnow")]
+        failed,
     };
+    trader.api.register_spi(std::ptr::from_mut(trader._callbacks.as_mut()));
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK Trader: RegisterSpi returned");
     Ok(trader)
 }
 
@@ -1104,7 +1196,7 @@ impl FrontSession {
         let md = self.md.as_ref().context("MD API already released")?;
         md.api.register_front(&self.profile.connection.md_front);
         self.md_initialized = true;
-        md.api.init();
+        md.init();
         Ok(())
     }
     pub fn init_trader(&mut self) -> Result<()> {
@@ -1119,7 +1211,7 @@ impl FrontSession {
         td.api.register_front(&self.profile.connection.trader_front);
         subscribe_quick(&td.api);
         self.trader_initialized = true;
-        td.api.init();
+        td.init();
         Ok(())
     }
     pub fn poll(&self) -> Result<Option<Value>> {
@@ -1412,8 +1504,8 @@ fn run_collector(
         } else {
             subscribe_quick(&td.api);
         }
-        md.api.init();
-        td.api.init();
+        md.init();
+        td.init();
         let mut connected = HashSet::new();
         collector.wait("connect", |e| {
             if e["kind"] == "front_connected" {

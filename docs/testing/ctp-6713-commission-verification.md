@@ -80,3 +80,7 @@ Owner 同步 281a633 后，`check-ctp-settlement.py --self-test`（2 matching / 
 ### SDK 恢复及原生 smoke 阻断
 
 Owner 在 4b96a33 本机执行恢复脚本：HISTORICAL_ARCHIVE_HASH_MATCH，12 files，历史原包与库及构建头哈希匹配；锁定 ctp2rs 与 SimNow probe 编译通过（17.79s）；离线 smoke SIGSEGV，无栈。已证实 SDK 文件恢复，不等同原生 API 生命周期通过。采集器生命周期与生产 Adapter 存在差异，先对齐显式 Release 和保留动态库映射，增加边界诊断；直接崩溃位置仍未知，须本机补验。生产代码未修改。未连接柜台，原厂手续费实证继续 BLOCKED。
+
+### 原厂 smoke SIGSEGV 定位（1dac490）
+
+Owner 重编译成功，日志确认 MD/Trader Create、RegisterSpi、GetApiVersion 均成功。MD Release begin 后崩溃；GDB: CFtdcMdApiImpl::Release -> CThostFtdcUserApiImplBase::Release -> CThread::Join -> __pthread_clockjoin_ex(threadid=0)，当前测试未调用 Init。故直接故障发生于原厂库内线程 join 而非卸载库；旧未 Init smoke 的生命周期前提不成立。当前修订为本机 loopback Init、观察 TCP accept、Release，不连柜台且无业务请求。采集器 pre-Init 失败路径保留不完整资源至进程退出，标记失败。待本机验收；生产正常路径已有 Init，但生产异常生命周期另需审查，不据此宣布全面安全。保持手续费实证门禁。

@@ -97,6 +97,18 @@ fn read_profile<T: serde::de::DeserializeOwned>(path: &str, label: &str) -> Resu
     })
 }
 
+// A raw local TCP endpoint proves transport-worker startup, not a CTP
+// handshake. Never reply to the SDK or supply login credentials.
+fn smoke_front() -> Result<(String, Receiver<std::io::Result<std::net::TcpStream>>)> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = format!("tcp://{}", listener.local_addr()?);
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("sdk-smoke-loopback".into()).spawn(move || {
+        let _ = tx.send(listener.accept().map(|(stream, _)| stream));
+    })?;
+    Ok((address, rx))
+}
+
 pub fn run(args: Vec<String>) -> Result<()> {
     let (sdk_path, local_path, mode) = match args.as_slice() {
         [sdk, mode] if mode == "--sdk-smoke" => (sdk, None, mode),
@@ -203,20 +215,35 @@ pub fn run(args: Vec<String>) -> Result<()> {
         eprintln!("SimNow SDK smoke: verify library hashes and prepare private flow directories");
         let dir = prepare_run(&transport)?;
         eprintln!("SimNow SDK smoke: hashes verified");
-        let (tx, _rx) = mpsc::sync_channel(8);
+        let (md_front, md_peer) = smoke_front()?;
+        let (trader_front, trader_peer) = smoke_front()?;
+        let (tx, _rx) = mpsc::sync_channel(64);
+        let failed = Arc::new(AtomicBool::new(false));
         let (md, trader) =
-            make_connections(&transport, &dir, tx, Arc::new(AtomicBool::new(false)), None, None)?;
+            make_connections(&transport, &dir, tx, failed.clone(), None, None)?;
         eprintln!("SimNow SDK smoke: GetApiVersion begin");
         let md_version = md.api.get_api_version();
         let trader_version = trader.api.get_api_version();
         ensure!(is_6713_version(&md_version) && is_6713_version(&trader_version),
             "SimNow smoke requires original 6.7.13 version strings");
         eprintln!("SimNow SDK smoke: MD={md_version}; Trader={trader_version}");
+        md.api.register_front(&md_front);
+        trader.api.register_front(&trader_front);
+        eprintln!("SimNow SDK smoke: Init on isolated loopback fronts");
+        md.init();
+        trader.init();
+        let md_stream = md_peer.recv_timeout(Duration::from_secs(15))
+            .context("MD loopback transport not observed")??;
+        let trader_stream = trader_peer.recv_timeout(Duration::from_secs(15))
+            .context("Trader loopback transport not observed")??;
+        eprintln!("SimNow SDK smoke: both local TCP connections accepted; no protocol replies");
         drop(md);
         eprintln!("SimNow SDK smoke: MD wrapper and caller SPI dropped");
         drop(trader);
         eprintln!("SimNow SDK smoke: Trader wrapper and caller SPI dropped");
-        println!("SimNow 6.7.13 MD and Trader API instances created and released without Init");
+        drop((md_stream, trader_stream));
+        ensure!(!failed.load(Ordering::Acquire), "Native smoke capture incomplete");
+        println!("PASS: SimNow 6.7.13 loopback Init and Release; no broker login or orders");
         println!("Flow directory: {}", dir.display());
         return Ok(());
     }
@@ -294,7 +321,7 @@ fn capture_market_data(
         observed_rejection: None,
     };
     md.api.register_front(&profile.connection.md_front);
-    md.api.init();
+    md.init();
     collector.wait("MD connect", |e| e["kind"] == "front_connected")?;
     let mut login = CThostFtdcReqUserLoginField::default();
     put(&mut login.BrokerID, &credentials.broker, "BrokerID")?;
