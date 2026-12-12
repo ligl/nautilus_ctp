@@ -759,16 +759,54 @@ fn trade_data(r: &CThostFtdcTradeField) -> Value {
     data
 }
 
-// Field drop order is intentional: API Drop unregisters/releases before the trait box is freed.
-// At the pinned revision the binding owns its SPI wrapper, not the caller's trait object.
+// Keep the caller's SPI trait object alive through the native Release and
+// the binding's SPI wrapper destruction. SimNow explicitly releases before
+// the binding Drop; historical TTS/localctp paths remain unchanged.
 #[cfg(not(feature = "localctp"))]
 struct MdConnection {
     api: MdApi,
     _callbacks: Box<dyn MdSpi>,
+    #[cfg(feature = "simnow")]
+    library_path: PathBuf,
 }
 struct TraderConnection {
     api: TraderApi,
     _callbacks: Box<dyn TraderSpi>,
+    #[cfg(feature = "simnow")]
+    library_path: PathBuf,
+}
+
+// Match the production Adapter's original SDK lifetime contract: keep the
+// native code mapped for the process lifetime, not just the API generation.
+#[cfg(feature = "simnow")]
+fn keep_simnow_sdk_loaded(path: &Path, library: Option<libloading::Library>) {
+    use std::{collections::BTreeMap, sync::{Mutex, OnceLock}};
+    static LIBRARIES: OnceLock<Mutex<BTreeMap<PathBuf, libloading::Library>>> = OnceLock::new();
+    if let Some(library) = library {
+        LIBRARIES.get_or_init(Mutex::default)
+            .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(path.to_path_buf()).or_insert(library);
+    }
+}
+
+#[cfg(feature = "simnow")]
+impl Drop for MdConnection {
+    fn drop(&mut self) {
+        keep_simnow_sdk_loaded(&self.library_path, self.api.dynlib.take());
+        eprintln!("SimNow SDK MD: Release begin");
+        self.api.release();
+        eprintln!("SimNow SDK MD: Release returned");
+    }
+}
+
+#[cfg(feature = "simnow")]
+impl Drop for TraderConnection {
+    fn drop(&mut self) {
+        keep_simnow_sdk_loaded(&self.library_path, self.api.dynlib.take());
+        eprintln!("SimNow SDK Trader: Release begin");
+        self.api.release();
+        eprintln!("SimNow SDK Trader: Release returned");
+    }
 }
 
 struct Collector {
@@ -949,6 +987,10 @@ fn make_connections(
 
 #[cfg(not(feature = "localctp"))]
 fn make_md(profile: &TransportProfile, flow_dir: &Path, sink: Sink) -> Result<MdConnection> {
+    #[cfg(feature = "simnow")]
+    let library_path = profile.sdk.md_library.canonicalize()?;
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK MD: Create begin");
     let md_api = MdApiBuilder::new()
         .with_dynlib(&profile.sdk.md_library)
         .flow_path(format!("{}/", flow_dir.display()))
@@ -959,11 +1001,17 @@ fn make_md(profile: &TransportProfile, flow_dir: &Path, sink: Sink) -> Result<Md
         !md_api.api_ptr.is_null(),
         "MD API constructor returned null"
     );
-    let md_raw = Box::into_raw(Box::new(MdCallbacks(sink)) as Box<dyn MdSpi>);
-    md_api.register_spi(md_raw);
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK MD: Create returned, RegisterSpi begin");
+    let mut callbacks = Box::new(MdCallbacks(sink)) as Box<dyn MdSpi>;
+    md_api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK MD: RegisterSpi returned");
     Ok(MdConnection {
         api: md_api,
-        _callbacks: unsafe { Box::from_raw(md_raw) },
+        _callbacks: callbacks,
+        #[cfg(feature = "simnow")]
+        library_path,
     })
 }
 
@@ -973,6 +1021,10 @@ fn make_trader(
     flow_dir: &Path,
     sink: Sink,
 ) -> Result<TraderConnection> {
+    #[cfg(feature = "simnow")]
+    let library_path = profile.sdk.trader_library.canonicalize()?;
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK Trader: Create begin");
     let trader_api = TraderApiBuilder::new()
         .with_dynlib(&profile.sdk.trader_library)
         .flow_path(format!("{}/", flow_dir.display()))
@@ -983,11 +1035,17 @@ fn make_trader(
         !trader_api.api_ptr.is_null(),
         "Trader API constructor returned null"
     );
-    let td_raw = Box::into_raw(Box::new(TraderCallbacks(sink)) as Box<dyn TraderSpi>);
-    trader_api.register_spi(td_raw);
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK Trader: Create returned, RegisterSpi begin");
+    let mut callbacks = Box::new(TraderCallbacks(sink)) as Box<dyn TraderSpi>;
+    trader_api.register_spi(std::ptr::from_mut(callbacks.as_mut()));
+    #[cfg(feature = "simnow")]
+    eprintln!("SimNow SDK Trader: RegisterSpi returned");
     let trader = TraderConnection {
         api: trader_api,
-        _callbacks: unsafe { Box::from_raw(td_raw) },
+        _callbacks: callbacks,
+        #[cfg(feature = "simnow")]
+        library_path,
     };
     Ok(trader)
 }

@@ -111,3 +111,7 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 ### 恢复本机 SimNow 6.7.13 SDK
 
 `python3 tools/ctp-capture/restore-simnow-sdk.py` 优先读取历史 `~/Downloads/v6.7.13_20260225_trader.zip`（也可 `--archive` 指定），校验原包、原始成员及 UTF-8 构建头的历史 SHA256。默认原包不存在时，从锁定的 ctp2rs Git checkout 读取提交中的 Linux 6.7.13 库及 UTF-8 头；两库必须匹配历史 SHA256。后者只恢复构建头，不声称恢复原始头文件；原包如存在但哈希不匹配则拒绝，不自动降级。工具不联网、不执行 SDK、不覆盖不同的本机文件。恢复后仍需 build 与 SDK smoke。历史基线见 [ENV-PREP-001](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
+
+### 原厂 SDK 生命周期 smoke（当前 pin）
+
+本机 4b96a33 原包恢复成功、12 个文件与历史哈希匹配、采集器编译成功，但 `--sdk-smoke` SIGSEGV，尚无原生调用栈。生产 Adapter 已使用显式 Release 及进程级 SDK 映射保留；SimNow 独立采集器原先走 ctp2rs 默认 Drop（先 RegisterSpi(NULL)、Release，再卸载库）。本次将 SimNow 采集器对齐到相同生命周期原则，保留调用者 SPI 至 Release 返回，且新增 hash / Create / RegisterSpi / GetApiVersion / Release / wrapper-drop 边界日志。TTS 与 localctp 的释放策略不改。此为有源码依据的生命周期修正，不是已定位 SIGSEGV 根因。依赖 libloading 沿用既有锁定 0.9.1，无需升级 binding 或改变 SDK 哈希。须重新编译执行 smoke；若仍 SIGSEGV，用 gdb 在相同离线命令下采集 `thread apply all bt`，不附账户凭据或上传 core dump。通过后再考虑只读连接。

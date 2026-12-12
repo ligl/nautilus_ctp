@@ -76,3 +76,7 @@ Owner 随后执行 `cargo test --locked --no-default-features --features ctp --l
 ### 原厂采集工具准备
 
 Owner 同步 281a633 后，`check-ctp-settlement.py --self-test`（2 matching / 15 rejected）与 `verify-ctp-6713-commission.py --self-test` 均通过；仅证明已覆盖的合成用例，不视为全部新字段契约已通过真实柜台验收。采集器增加显式 `CTP_CAPTURE_QUERY_ONLY=1`，只读查询不依赖行情 tick；仍要求 MD/Trader 登录，不能将其理解为全天可用。编译和 SDK smoke 待本机执行。柜台服务时段先查 `rb2701` 当日已有成交，使用 `CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_FEE_RATE=1 CTP_CAPTURE_FEE_EXCHANGE=SHFE CTP_CAPTURE_QUERY_ONLY=1` 与原 `--read-only` profile；不自动发送订单。日终按实际 Trader TradingDay 查询结算，正文只留本机。若当日无成交则不判为手续费失败。
+
+### SDK 恢复及原生 smoke 阻断
+
+Owner 在 4b96a33 本机执行恢复脚本：HISTORICAL_ARCHIVE_HASH_MATCH，12 files，历史原包与库及构建头哈希匹配；锁定 ctp2rs 与 SimNow probe 编译通过（17.79s）；离线 smoke SIGSEGV，无栈。已证实 SDK 文件恢复，不等同原生 API 生命周期通过。采集器生命周期与生产 Adapter 存在差异，先对齐显式 Release 和保留动态库映射，增加边界诊断；直接崩溃位置仍未知，须本机补验。生产代码未修改。未连接柜台，原厂手续费实证继续 BLOCKED。

@@ -200,12 +200,22 @@ pub fn run(args: Vec<String>) -> Result<()> {
         state: sdk_profile.state,
     };
     if mode == "--sdk-smoke" {
+        eprintln!("SimNow SDK smoke: verify library hashes and prepare private flow directories");
         let dir = prepare_run(&transport)?;
+        eprintln!("SimNow SDK smoke: hashes verified");
         let (tx, _rx) = mpsc::sync_channel(8);
         let (md, trader) =
             make_connections(&transport, &dir, tx, Arc::new(AtomicBool::new(false)), None, None)?;
+        eprintln!("SimNow SDK smoke: GetApiVersion begin");
+        let md_version = md.api.get_api_version();
+        let trader_version = trader.api.get_api_version();
+        ensure!(is_6713_version(&md_version) && is_6713_version(&trader_version),
+            "SimNow smoke requires original 6.7.13 version strings");
+        eprintln!("SimNow SDK smoke: MD={md_version}; Trader={trader_version}");
         drop(md);
+        eprintln!("SimNow SDK smoke: MD wrapper and caller SPI dropped");
         drop(trader);
+        eprintln!("SimNow SDK smoke: Trader wrapper and caller SPI dropped");
         println!("SimNow 6.7.13 MD and Trader API instances created and released without Init");
         println!("Flow directory: {}", dir.display());
         return Ok(());
