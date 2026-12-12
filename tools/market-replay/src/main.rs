@@ -108,6 +108,8 @@ fn synthetic() -> Result<()> {
         exchange_id: "SHFE",
         product_id: "rb",
         product_class: "1",
+        delivery_year: 2027,
+        delivery_month: 1,
         open_date: "20260116",
         expire_date: "20270115",
         volume_multiple: 10,
