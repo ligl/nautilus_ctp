@@ -1,0 +1,75 @@
+# ExchangeRules 交易所领域规则研究
+
+2026-12-13：用户确认先研究 Adapter 所需的交易所规则，再设计 ExchangeRules；不先建立占位接口。本文件汇总前三轮研究，属于进行中的领域研究，不是现行实现契约、生产准入或验收声明。基线 Adapter `d1da448d4e6a5bd87800218361b1e39196b46412`；CTP 6.7.13、ctp2rs `f5d1e3244bb1e8831742e0efbe7a707780e39261`；Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`。遵循 [CTP 协议研读](ctp-protocol-and-domain-study.md) 与 [Nautilus 契约研读](nautilus-adapter-contract-study.md)。
+
+## 1. 范围与证据
+
+仅普通单腿期货、投机、Nautilus 标准执行/对账/自动平仓及成交费用；不建立完整柜台结算、资金、保证金或逻辑持仓引擎；reported account 不变。不修改 Core、ctp2rs、依赖或已有生产权限。H=锁定 SDK 声明；M=同版本官方说明；R=交易所正式规则；O=本项目观察；O-ext=外部柜台观察；S=第三方业务说明（含交易所规则转载）；I=推导/候选；U=待证。头文件不能代替行为保证，第三方模拟环境不能代替生产证据。旧版 CTP 说明仅为线索，不作 6.7.13 协议依据。
+
+主要可复核来源（本轮仅资料和静态源码研究）：
+- H：锁定 SDK [结构](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h)、[类型](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiDataType.h)、[Trader API](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h)。
+- O-ext/I-ext：[futures-position-simulator-go，固定 c1a9562](https://github.com/dream-until-dawn/futures-position-simulator-go/tree/c1a95625df7251e1ffb08073dc5464fc2a1075cf)，[规则 §13 #4/#5/#8/#21/#23/#25](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/docs/cn-futures-rules.md#L1076-L1097)、[quota.go](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/quota.go)、[trade.go](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/trade.go)、[费用回归](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/conformance/ctpfixture/quota_test.go)、[额度测试](https://github.com/dream-until-dawn/futures-position-simulator-go/blob/c1a95625df7251e1ffb08073dc5464fc2a1075cf/quota_test.go)。
+- S：[快期交易所平仓规则](https://www.shinnytech.com/articles/use-case/q72/v2-exchange-open-close-rules)、[申银万国六所计费说明（2026-07-03）](https://funds.sywgqh.com.cn/Pc/Customer_Service/Help_center/jsjg/124301.html)、[海证转载中金所平今计费说明](https://www.hicend.com/Pc/CustomerService/HelpCenter/2198)、[中银国际大商所日内费用（2024-09-12）](https://www.bocifco.com/newsinfo.aspx?cid=3&id=42143)、[易达 API](https://www.hanlinit.com/docs/programming-guide/)（YDPositionForCommission、CloseTodayFirst，非 CTP 契约）。中金所[原文入口](http://www.cffex.com.cn/cn/hs300wd/20180202/21454.html)、大商所[原文入口](http://www.dce.com.cn/dalianshangpin/ywfw/ywzy/jsywzy/498141/6266385/index.html)仍须取得直接现行规则。没有找到同版本 CTP 六所完整业务说明；GFEX 混合计费原始规则待证。
+- O：[本项目 6.7.13 手续费实证](../testing/ctp-6713-commission-verification.md)，盘中观察与结算候选不可混用。
+
+## 2. 六所规则矩阵（限定研究范围）
+
+| 市场 | Offset / 实际持仓消耗 | 持仓表示候选 | 平仓计费 | 冻结候选 | 证据/缺口 |
+|---|---|---|---|---|---|
+| SHFE | 显式平今/平昨，普通 Close 按昨 | 分日期 | 对应 Offset | 分桶 | S、O（本项目 SHFE 隔离场景），6.7.13 普通 Close 语义待直接证据 |
+| INE | 同 SHFE | 分日期 | 对应 Offset | 分桶 | S，待本项目实证 |
+| DCE | 普通 Close，昨优先 | 合并 | 当日开仓额度；日内开仓费用另有调整 | 总量 | S、O-ext，显式平今/平昨改写见下；盘中客户费率口径待证 |
+| CZCE | 普通 Close，同一投保属性内先开先平 | 合并 | 当日开仓额度 | 总量 | S、O-ext；投机优先规则对混合投保的影响超出本轮 |
+| CFFEX | 普通 Close，先开先平 | 合并 | 当日开仓额度 | 总量 | S（含交易所规则转载），本项目实证待补 |
+| GFEX | 普通 Close，先开先平 | 合并 | 平今档存在，额度规则候选 | 总量 | S，混合计费规则 U |
+
+矩阵是研究分类，不是全市场命令准入。普通 Close 不会因混合费用而被拆成两份 Core fill：原生成交身份、数量与价格不变。DCE/CZCE 外部实证显示显式平今报单回报可被改写为 Close（交易日 20260924）；DCE 显式平昨亦见改写（20260917）；不能外推到所有交易所/版本或强平。自动平仓选择顺序（先今、先昨、低费用等）属于客户端意图/策略的候选，不能把它误作交易所强制消耗规则。
+
+## 3. 原生参数与事实
+
+H：Product (S380–423) 与 Instrument (S426–497) 含 PositionType、PositionDateType、VolumeMultiple、PriceTick、最小/最大限价/市价数量；CloseDealType 仅 Product 有。PositionDateType UseHistory='1'/NoUseHistory='2'（D630–632）；PositionType Net/Gross（D720–722）；CloseDealType Normal/SpecFirst（D5513–5515），仅描述投机优先，不给出今昨或手续费分配。优先读取适用原生参数，不能仅由枚举名推出完整持仓表示或冲突时 Product/Instrument 优先级。
+
+H：ReqQryBrokerTradingAlgos (T899) / OnRspQryBrokerTradingAlgos (T352)，请求按 Broker/Exchange/Instrument (S6690–6699)，返回 HandlePositionAlgoID、FindMarginRateAlgoID、HandleTradingAccountAlgoID (S6702–6717)，三类编号均 Base='1'、DCE='2'、CZCE='3' (D2475–2505)。没有算法正文或手续费算法 ID；BrokerTradingParams 的资金/保证金参数也非手续费分配规范。不为未知含义新增运行时查询依赖。QryMaxOrderVolume 有 MaxVolume 及方向、Offset、Hedge 等选择器 (S2002–2023)，是否代表动态可平量仍 U。
+
+H：Trade (S1902–1969) 有 OffsetFlag/Price/Volume，没有逐笔 Commission、平今计费手数或实际今昨扣减量。InvestorPosition (S736–839) 含 Position/TodayPosition/YdPosition/OpenVolume/CloseVolume/LongFrozen/ShortFrozen/Commission 等；PositionDetail (S5584–5647) 有 OpenDate、Volume、CloseVolume、TimeFirstVolume 等，非策略 Position 或逐笔手续费账本。合并口径候选 today=TodayPosition、yesterday=Position-TodayPosition，须验证非负及作用域；分离口径按 PositionDate 分桶，避免重复合计。O-ext 20260915 DCE.m2701 平掉昨仓后 YdPosition 仍为 1，故不可直接认作当前剩余昨仓。
+
+## 4. 持仓消耗与手续费必须分离
+
+O-ext：DCE/CZCE 交易日 20260921（预登记 ca0f3d4，夹具 ctp-slices-20260921 系列）：昨1，开今2，连续 Close1 三次。实际消耗 昨/今/今，费用档 今/今/昨；m2701 0.1/0.1/0.2，MA701 6/6/2。按实际消耗计费及按平仓前 TodayPosition 计费均被反例否定。20260923 多手外推：m2703 一条 Close2 费用0.3，MA703 一条 Close2 费用8；额度分方向外推 m2705 0.2、MA705 2。20260924 显式平今改写后额度耗尽仍收普通档。皆单一外部模拟柜台证据。
+
+I：在已经验证采用额度规则的范围内，令 A 为当日尚未匹配的开仓手数。开仓 A+=Q；普通平仓 fee_today=min(A,Q)，fee_history=Q-fee_today，A-=fee_today。按账户、交易日、合约、投保属性、被平持仓方向隔离。卖平使用多头额度，买平使用空头额度。每笔 O(1)；状态不是物理持仓。实际先昨消耗时 close_history=min(Y,Q)，close_today=Q-close_history。例：今3昨4、额度3、Close5，则消耗昨4今1、计费今3昨2，剩今2昨0额度0。不得推断真实生产柜台必然如此。
+
+费用候选为各档 Q*(P*M*ratio_by_money+ratio_by_volume) 之和；使用实际成交价格、乘数、适用账户费率及已验证计价基准。零费率与缺失不同。混合计费不改变原生 TradeID，不分裂 fill。参考实现同档费率时跳过额度消耗，若日内费率变化可能影响之后恢复；I：额度更新独立于金额是否相等。尚无实证的显式平今、强平、费率切换与舍入方式不得猜测。按笔与按段舍入可能不同，参考项目也保留此歧义。既有 SHFE 0.005/手盘中残差、实际结算差异不强行解释；保留估算来源。DCE 日内配对可同时改变开仓和平仓最终费率（S）；盘中预收策略与实际客户费率 U。不能承诺开仓时知道最终费用。参见上游 [#5904](https://github.com/nautechsystems/nautilus_trader/issues/5904)；不自行实现费用修正经济账本。
+
+## 5. 冻结和可平约束
+
+I：显式今昨市场分别计算可平今、昨；普通平仓市场候选只维护方向总平仓冻结，不预先为每笔订单固定今昨仓，成交时按实际规则扣减。今3昨4，活动 Close2 和 Close3，候选总可平2。参考项目 trade.go:259–270 采用扣掉其他挂单冻结后先昨分配，明确有挂单时该顺序为推导，不是实测；不可直接照搬其模拟账簿。
+
+O：本项目仅 SHFE 投机隔离场景的冻结/订单匹配及物理准入获得证据；原生 LongFrozen/ShortFrozen 不等同 Core 的平仓冻结，且可能包含开仓等语义（见协议 C6）。其余市场的方向映射、冻结总量与活动委托剩余、部分成交/撤单/外部委托并发、同日恢复尚 U。总可平公式仅在确认 F 为同一作用域、无重复且纯平仓冻结时成立。标准数量报告不依赖冻结准入成功。
+
+## 6. 跨日及额度恢复
+
+I：额度从当前 TradingDay 起重放完整原生成交，按已证先后顺序且去重，一次构建 O(n)，正常增量 O(1)。同日恢复不滚仓；业务日切换重建物理今昨、清零额度（新日从零开始重放）、按活动单重新核冻结、验证适用费率；不可按自然午夜或登录次数清零，不改写 Core 经济历史。无需额外永久经济账本。完整覆盖和可靠切点未证时不宣称恢复成功。
+
+反例：日初昨2，A=开2再平2，B=平2再开2；最终今2昨0，OpenVolume=CloseVolume=2，但额度分别0和2。累计量与当前持仓不足以恢复额度。不同合约/方向的事件可独立；同方向连续开仓或连续平仓对最终额度可交换，开平交错不可交换；恢复各历史成交费用时连续平仓的顺序也可能影响金额。
+
+H：QryTrade (S2444–2463) 无 TradingDay 参数，有 Broker/Investor/Exchange/Instrument/TradeID/TradeTimeStart/End/InvestUnit；bIsLast 不证明完整历史或与私有流原子切点。TradeTime 秒级、TradeID 身份不保证排序、SequenceNo 只有序号注释、BrokerOrderSeq 非已证成交排序。OnRtnPrivateSeqNo (T52) 为处理前序号；SubscribePrivateTopic (T630–638) 有 RESTART/RESUME/QUICK/RESUME_FROM_SEQ_NO，未证重传终点、序号与成交关联、跨中心及查询排序。现有 TradeSnapshot 未保留 SequenceNo（src/ctp_api/trader/snapshot.rs:192–206,354–373），TraderSession QUICK 且按账户查询交易（trader.rs:878,1237–1247），reconciliation.rs:298 按时间和 ID 排序非柜台真实顺序保证。后续核查原生顺序、覆盖、查询与流去重/交接；仅在影响计费的局部键需顺序，不建立全账户严格排序系统。
+
+## 7. 领域边界与不变量（设计输入，不是接口）
+
+ExchangeRules 集中表达规则，尽量无状态；不维护每个 Instrument 的费率、物理数量、订单或账户。Instrument/Product 提供合约属性，RateFacts 提供适用费率，PhysicalInventory 持有物理数量/占用；计费额度属于动态事实（最终归属待设计），Execution 协调增量、恢复与去重，TraderSession 提供原生事实，Calendar/TradingDay 界定业务时间，Core 持有标准订单/逻辑持仓/Portfolio。规则粒度可能为 Exchange/Product/Instrument，账户费率是参数非交易所规则。先研究再决定 enum/trait/函数及输入输出，不预建六个 Policy。
+
+普通单腿、有效独立作用域下的候选不变量：P=T+Y；A>=0 且 A<=当日开仓累计；有效平仓的实际今昨扣减之和=成交量；计费档位数量之和=成交量；只有纯平仓冻结约束已成立时 Available+Frozen=P。计费额度不恒等于 TodayPosition，计费今仓数量不恒等于实际平今数量。重复成交、拒单、撤单不消耗计费额度；费用未能表示也不应丢弃合法原生成交事实。
+
+## 8. 下一轮与验收门槛
+
+| 事项 | 当前证据状态 / 后续 |
+|---|---|
+| 自动平仓 | 待查 Nautilus 锁定 reduce_only 实际调用与用户意图，区分交易所强制规则与客户端选择；不自行决定手续费优先 |
+| 六所官方依据 | 补齐 GFEX 混合计费、DCE 盘中收费与各市场原始现行规范；CFFEX 直接原文、6.7.13 改写与字段行为 |
+| 冻结 | 优先利用既有记录与离线夹具，验证总量模型及同方向多单/部分成交/撤单，非 SHFE 不扩大准入 |
+| 恢复 | 验证原生顺序/覆盖/去重/并发切点；含同秒开平、重连、跨日、外部成交、零与费率变化 |
+| 费用 | 确定原始 fee 计算与金额表示；DCE 最终调整与报撤费用单独处理，不猜、不重复扣款 |
+| 设计实现 | 规则证据和实际 Core 需求闭合之后再定义接口、审查现有实现并给出聚焦测试 |
+
+目前未完成六所生产规则证明、未运行新增测试、未接触柜台、未修改任何实现。以上仅研究阶段记录。未经明确授权不进行实际报撤单、结算确认或联系柜台。
