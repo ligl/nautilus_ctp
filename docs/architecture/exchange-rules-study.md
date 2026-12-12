@@ -65,7 +65,7 @@ ExchangeRules 集中表达规则，尽量无状态；不维护每个 Instrument 
 
 | 事项 | 当前证据状态 / 后续 |
 |---|---|
-| 自动平仓 | 待查 Nautilus 锁定 reduce_only 实际调用与用户意图，区分交易所强制规则与客户端选择；不自行决定手续费优先 |
+| 自动平仓 | §9 已区分强制约束与选择偏好，并核对 Core 消费者；跨桶标准拆单及 MarketOrder 契约待验证 |
 | 六所官方依据 | 补齐 GFEX 混合计费、DCE 盘中收费与各市场原始现行规范；CFFEX 直接原文、6.7.13 改写与字段行为 |
 | 冻结 | 优先利用既有记录与离线夹具，验证总量模型及同方向多单/部分成交/撤单，非 SHFE 不扩大准入 |
 | 恢复 | 验证原生顺序/覆盖/去重/并发切点；含同秒开平、重连、跨日、外部成交、零与费率变化 |
@@ -73,3 +73,45 @@ ExchangeRules 集中表达规则，尽量无状态；不维护每个 Instrument 
 | 设计实现 | 规则证据和实际 Core 需求闭合之后再定义接口、审查现有实现并给出聚焦测试 |
 
 目前未完成六所生产规则证明、未运行新增测试、未接触柜台、未修改任何实现。以上仅研究阶段记录。未经明确授权不进行实际报撤单、结算确认或联系柜台。
+
+## 9. 自动平仓与 Nautilus 订单身份（2026-12-13，第四轮）
+
+### 9.1 交易所约束与客户端选择
+
+S：软件厂商自身手册，而非交易所业务规范：
+- [WH6 使用指南](https://www.wenhua.com.cn/new_guide/Wh6/)：优先平今品种设置。品种级偏好是客户端行为。
+- [博易大师 7 三键下单](https://www.pobo.net.cn/helponline7/byds/help_10-2.html)：SHFE/INE 支持平今或平昨优先。
+- [快期专业版自动开平](https://publish2.shinnytech.com/doc/qpro/latest/autotrade/auto_open.html)：SHFE/INE 优先低费仓，查询不到费率时默认平今；CFFEX 可设避免平今而反向开仓。后者是锁仓策略，绝非 reduce_only。
+- [TqSdk TargetPosTask](https://doc.shinnytech.com/tqsdk/latest/usage/targetpostask.html)：offset_priority 可选择今、昨、开仓顺序；NoUseHistory 无法靠显式 Offset 指定实际今昨消耗。该工具是目标净仓管理，不等价于单笔减少逻辑持仓的标准订单。
+
+I：交易所决定允许的 native offset 与实际消耗；客户端在允许的选择空间中决定优先级。两类规则不得混淆。普通 Close 市场无需提供虚假的“平今/平昨优先”控制。ExchangeRules 可以接收选择意图并计算合法分配，但不能擅自制定策略偏好。默认优先级未获用户确认；不照搬快期缺费率默认平今或反向锁仓策略。显式合法 offset 的调用意图不得静默覆盖；明确不能执行时在发送前拒绝，不把未平量转成开仓。
+
+### 9.2 锁定 Core 实际消费者
+
+Nautilus revision 663695d39621a249858e2e05c64b1e2035d5b803：
+- [Strategy::close_position](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/strategy/mod.rs#L1180-L1218) 从逻辑 Position 获取反向、可交易数量，创建 MarketOrder，reduce_only 默认 true，携带 PositionId 调 submit_order；无 CTP 今昨标签要求。
+- [Order::would_reduce_only](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/model/src/orders/mod.rs#L1839-L1851) 判断方向与 leaves_qty 是否减少非 Flat 持仓。[RiskEngine](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/risk/src/engine/mod.rs#L603-L630) 对带 PositionId 的 reduce_only 检查对应持仓；风险校验不能替代账户物理可平检查。
+- [ExecutionEngine](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L4085-L4120) 对无明确归属的 hedging reduce_only fill 可尝试唯一同账户/策略/合约的反向 Position；多个候选则不能推断。不得为 CTP 随意选逻辑仓。
+- [ExecutionAlgorithm 文档](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/concepts/execution/algorithms.md#L89-L144) 提供 primary/spawned 订单、独立 ID、扣减 primary 余量、未成交恢复和晚到成交处理；[Rust TWAP](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/algorithm/twap.rs) 是实际实现。可作为跨桶拆单的候选标准机制，不代表 CTP 自动接入已验证；当前执行入口对 exec_algorithm_id/exec_spawn_id 有隔离限制，算法注册、参数、PositionId 传递、生命周期和撤改单仍需专题核实。
+
+当前 Adapter 基线 4c854fd 的源码与 d1da448 一致：intent.rs:31–48 强制 ctp.offset 标签，180–251 要求 limit price、reduce_only 与 offset 一致，SHFE 显式桶且 PositionId；dispatch.rs:142–180 支持 Core 已创建的至多两个独立显式桶的 OrderList，先校验逻辑总量；184–226 从 Core 逻辑持仓扣除已 dispatch/live/inflight 的其它减仓订单；608–700 从 worker 物理约束检查及 reserve；execution.rs:814–840 仍是隔离 dispatch_profile 门禁。标准 close_position 默认 MarketOrder 与当前仅限价的限制也是独立缺口。不能将临时准入限制升级为目标语义，也不能未经证据直接移除。reduce_only=false 不是对所有 OMS/净持仓意图一概“开仓”的充分证明；非 reduce_only 的翻仓/净额目标须独立研究，不纳入本轮。
+
+### 9.3 最小平仓分配（I，不是已选接口）
+
+明确被平逻辑仓与物理账户方向；有效请求量 Q 必须同时不超过逻辑可用量和适用物理可用量。逻辑可用从 Core 的仓与未完成减仓承诺获得；物理可用从 native position/冻结和已发送未反映的本地占用获得，不重复扣减。若请求过量，不静默缩量、反向开仓或撤销其它策略委托。
+
+| 市场 | 有效数量约束 | 原生委托分配 |
+|---|---|---|
+| 普通 Close | Q<=对应方向总可平（总量模型待证） | 单个 Close |
+| 显式今昨，单桶可满足且选中 | Q<=所选桶可平 | 单个 CloseToday/CloseYesterday |
+| 显式今昨，需跨桶 | Q<=两桶可平总和 | 按已选择优先级分为两条原生委托 |
+
+例：多今3、昨4，各桶无冻结，卖平5。今优先 => 今3/昨2；昨优先 => 昨4/今1。两种均减少逻辑仓5。优先低费候选比较相同价格、乘数下完整的每手按额+按量费率；若差值随成交价格变化可能改变排序，限价并非实际成交价，不宣称必然最低；缺失费率与平费的回退策略待用户选择。分配输出是计划，不发送订单、不持有动态状态。数量、价格及各腿交易所最小/最大报单量仍需分别检查。
+
+### 9.4 一笔 Core 订单跨两个原生订单是执行契约问题
+
+单桶/普通 Close 可一对一翻译；跨桶分配不能简单复用同一个 ClientOrderId 对应两个独立 OrderSysID，不能伪造一个 venue id 或吞掉单腿拒绝/撤单/部分成交。两条 native 指令没有已证原子性。所有腿在首次发送前完成适用规则、数量、费率、作用域及可用量检查仍不保证两腿均成交；第一腿成功第二腿失败必须如实处理。现有显式 OrderList 已使用标准独立 Core order 身份，可作为当前边界；但不能假定单笔标准 reduce_only 会自动变成 OrderList。ExecutionAlgorithm 的 primary/spawn 机制是下一步优先验证的候选，不立即决定落在哪个 crate、不要求修改 Core。目标是让常规 Nautilus 平仓请求可以表达和执行，且不破坏撤单、恢复、reconciliation、fill commission 与逻辑 Position 归属。
+
+### 9.5 本轮结论与下一步
+
+自动平仓的领域选择空间已经明确；ExchangeRules 负责合法分配，选择偏好属于调用方/配置的候选，不持有账户状态。需继续验证锁定 Core 标准拆单机制、MarketOrder 适用性和多腿失败语义，之后才决定完整 API。待补证的 GFEX、其他市场冻结、计费顺序/覆盖和 DCE 盘中费用仍保持开放。本轮仅源码及厂商文档研究，无运行/交易测试，无实现或生产权限变化。
