@@ -124,13 +124,14 @@ def main():
             assert "Fixture Trader received one order action" not in result.stdout
             assert f"native Trader lifecycle generation {'20261202' if next_day else '20261201'}: PASS" in result.stdout
 
+        # Native SDK callback, selector and revision diagnostics; no file ledger.
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response"):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
-                 "--lib", "execution::legacy_identity_fixture::tests::native_fixture_command_lifecycle",
+                 "--lib", "execution::tests::native_protocol::native_fixture_protocol",
                  "--", "--exact", "--ignored", "--nocapture"],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,
@@ -142,7 +143,7 @@ def main():
             actions = 1 if scenario in ("success", "cancel-unknown", "cancel-error") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             assert result.stdout.count("Fixture Trader released") == 1, scenario
-            assert f"native fixture command lifecycle: {scenario} PASS" in result.stdout, scenario
+            assert f"native fixture protocol: {scenario} PASS" in result.stdout, scenario
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         for scenario, fee_mode in (
