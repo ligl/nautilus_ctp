@@ -1483,6 +1483,75 @@ mod tests {
     };
 
     #[test]
+    fn cancel_collection_preserves_core_scope_and_member_identity() -> Result<()> {
+        let instrument = crate::execution::intent::tests::contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let client = ClientId::from("CTP");
+        let initiator = StrategyId::from("S-001");
+        let at = reconciliation::event_time("20261201", "09:00:00")?;
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument)?;
+        for (name, system, strategy, side, owner, route) in [
+            ("O-A", "42", initiator, OrderSide::Buy, account, client),
+            ("O-B", "43", StrategyId::from("S-002"), OrderSide::Buy, account, client),
+            ("O-C", "44", initiator, OrderSide::Sell, account, client),
+            ("O-D", "45", initiator, OrderSide::Buy, account, ClientId::from("OTHER")),
+            ("O-E", "46", initiator, OrderSide::Buy, AccountId::from("CTP-OTHER"), client),
+        ] {
+            let order_id = ClientOrderId::from(name);
+            let venue = reconciliation::order_id(id, "20261201", system)?;
+            let mut order = OrderAny::Limit(LimitOrder::new(
+                trader, strategy, id, order_id, side, Quantity::from(1),
+                Price::from("3100"), TimeInForce::Day, None, false, false, false,
+                None, None, None, None, None, None, None, None, None, None,
+                None, UUID4::new(), at,
+            ));
+            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                trader, strategy, id, order_id, owner, UUID4::new(), at, at,
+            )))?;
+            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader, strategy, id, order_id, venue, owner, UUID4::new(), at, at, false,
+            )))?;
+            cache.add_order(order, None, Some(route), false)?;
+        }
+        cache.build_index();
+        let parent = CancelAllOrders::new(trader, Some(client), initiator, id,
+            Some(OrderSide::Buy), UUID4::new(), at, None, None);
+        let targets = prepare_cancel_all(&cache, &parent, trader, client, account)?;
+        assert_eq!(targets.iter().map(|c| c.client_order_id.as_str()).collect::<Vec<_>>(),
+            vec!["O-A", "O-B"]);
+        assert_eq!(targets[1].strategy_id, StrategyId::from("S-002"));
+        assert_ne!(targets[0].command_id, targets[1].command_id);
+        for target in &targets {
+            assert_eq!(target.correlation_id, Some(parent.command_id));
+            assert_eq!(target.causation_id, Some(parent.command_id));
+            assert!(target.venue_order_id.is_some());
+        }
+        let make_batch = |cancels| BatchCancelOrders::new(trader, Some(client), initiator, id,
+            cancels, UUID4::new(), at, None, None);
+        let mut missing_venue = targets[0].clone();
+        missing_venue.venue_order_id = None;
+        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
+            missing_venue, targets[1].clone()]), trader, client, account);
+        assert!(invalid.is_none());
+        assert_eq!(planned[0], targets[0]);
+        assert_eq!(planned[1], targets[1]);
+        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
+            targets[0].clone(), targets[0].clone(), targets[1].clone()]), trader, client, account);
+        assert!(invalid.unwrap().to_string().contains("duplicate"));
+        assert_eq!(planned, targets); // only unique, identity-proven denial targets
+        let mut wrong = targets[1].clone();
+        wrong.venue_order_id = targets[0].venue_order_id;
+        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
+            targets[0].clone(), wrong]), trader, client, account);
+        assert!(invalid.is_some());
+        assert_eq!(planned, vec![targets[0].clone()]);
+        Ok(())
+    }
+
+    #[test]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
         use crate::ctp_api::{OrderState, TraderHealth};
         use crate::execution::{intent::tests::contract, routing::ReportRoutes};
