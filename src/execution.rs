@@ -2,8 +2,8 @@
 
 mod account;
 mod dispatch;
-// E3 preparation only: no native command is admitted until the remaining
-// account reflection and recovery contracts are implemented.
+// Transient native order preparation. Public factory remains read-only;
+// the isolated SDK fixture exercises the standard command path.
 #[allow(dead_code)]
 mod intent;
 mod inventory;
@@ -714,7 +714,6 @@ impl ExecutionClient for CtpExecutionClient {
             .context("CTP Trader is not connected")?
             .try_send(WorkerRequest::Coverage(CoverageRequest {
                 generation,
-                initial: true,
                 response: sender,
             }))?;
         let coverage = receiver
