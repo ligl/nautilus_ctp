@@ -14,6 +14,7 @@ use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore}, nautil
 use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
+    exchange::{CtpExchange, split_future_id},
     instruments::{CtpInstrument, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
     replay::{CtpBarClosePolicy, CtpReplayDataClient, CtpReplayDriver, CtpReplayInput},
@@ -63,11 +64,15 @@ fn ts(time: &str) -> Result<UnixNanos> {
 
 fn input(id: InstrumentId, time: &str, volume: i32) -> Result<CtpReplayInput> {
     let at = ts(time)?;
+    // These synthetic definitions are ordinary SHFE contracts, whose
+    // fixture RawSymbol is exactly the normalized contract component.
+    let (raw_symbol, exchange) = split_future_id(&id)?;
+    ensure!(exchange == CtpExchange::Shfe, "Synthetic replay requires SHFE");
     let absent = CtpMarketDataLevel { price: None, volume: 0 };
     Ok(CtpReplayInput(CtpTick {
         instrument_id: id,
-        sdk_instrument_id: id.symbol.to_string(),
-        exchange_id: id.venue.to_string(),
+        sdk_instrument_id: raw_symbol.to_owned(),
+        exchange_id: exchange.as_str().to_owned(),
         exchange_instrument_id: String::new(),
         trading_day: "20261008".into(),
         action_day: "20261008".into(),
