@@ -88,3 +88,7 @@ Owner 重编译成功，日志确认 MD/Trader Create、RegisterSpi、GetApiVers
 ### 原厂 SDK 生命周期实证通过（bbd7834）
 
 Owner 本机输出显示 SDK hashes verified，MD/Trader Create、RegisterSpi、GetApiVersion 均成功（v6.7.13_20260225 14:16:30.12079）；Init 后两条独立 loopback TCP 连接被接受；MD/Trader Release 均正常返回、wrapper 与 caller SPI dropped；最终 PASS。run: test_data/local/evidence/captures/simnow/run-1797080426381160367-209799。与 1dac490 GDB 栈对照，未 Init 的 MD Release 进入 threadid=0 的 join 是已观察故障路径，新初始化路径未复现。原厂 SDK 恢复与本地生命周期准备完成；本机 TCP 无 CTP 协议响应，未连接真实 SimNow 前置、未登录/查询/报单，不能认定费用公式已实证。生产现有两个入口源码检查具备同步 Init 和 unwind 隔离，不改生产代码。后续在柜台服务时段执行只读费率/成交采集。
+
+### 原厂在线只读采集通过；无成交样本（2026-12-12）
+
+Owner 使用 bbd7834 构建的 SimNow probe（ab08bb7 仅文档更新），CTP_CAPTURE_QUERY_ONLY=1、rb2701、CTP_CAPTURE_FEE_RATE=1、CTP_CAPTURE_FEE_EXCHANGE=SHFE 完成只读采集。前置连接、登录及 account/position/order/trade 查询流完成，MD/Trader Release 均返回。脱敏 inventory：root_present=true，candidate_runs=1，skipped_counts={}，run=simnow/run-1797080621651294963-210209，Trader TradingDay=20261211，events_sha256=6005458e9c4fb8867c3e96971accb7afa0c455002668670660649d0e7e0ebb3e，rate_symbols=[rb2701]，multiplier_symbols=[rb2701]，trade_query_rows=0，private_trade_rows=0，settlement_fragments=0（未查询正文）。DMI/dev/mem/virbr0 警告未阻断此次查询；不建议为此提权。inventory 仅证明存在候选费率与定义，具体六项费率、scope、乘数及有效时间尚未从本轮脱敏输出核对。无成交不属于手续费算法失败，不证明当前允许交易，不解除生产门禁。优先从本次现存 events 提取六项费率与定义，不需重新采集。下一有效交易日若费率条件合适，另行执行经授权的 SimNow 最小模拟成交实验；不得把 20261211 观察值直接当作下一交易日适用费率。
