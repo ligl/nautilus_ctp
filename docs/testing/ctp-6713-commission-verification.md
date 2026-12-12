@@ -92,3 +92,9 @@ Owner 本机输出显示 SDK hashes verified，MD/Trader Create、RegisterSpi、
 ### 原厂在线只读采集通过；无成交样本（2026-12-12）
 
 Owner 使用 bbd7834 构建的 SimNow probe（ab08bb7 仅文档更新），CTP_CAPTURE_QUERY_ONLY=1、rb2701、CTP_CAPTURE_FEE_RATE=1、CTP_CAPTURE_FEE_EXCHANGE=SHFE 完成只读采集。前置连接、登录及 account/position/order/trade 查询流完成，MD/Trader Release 均返回。脱敏 inventory：root_present=true，candidate_runs=1，skipped_counts={}，run=simnow/run-1797080621651294963-210209，Trader TradingDay=20261211，events_sha256=6005458e9c4fb8867c3e96971accb7afa0c455002668670660649d0e7e0ebb3e，rate_symbols=[rb2701]，multiplier_symbols=[rb2701]，trade_query_rows=0，private_trade_rows=0，settlement_fragments=0（未查询正文）。DMI/dev/mem/virbr0 警告未阻断此次查询；不建议为此提权。inventory 仅证明存在候选费率与定义，具体六项费率、scope、乘数及有效时间尚未从本轮脱敏输出核对。无成交不属于手续费算法失败，不证明当前允许交易，不解除生产门禁。优先从本次现存 events 提取六项费率与定义，不需重新采集。下一有效交易日若费率条件合适，另行执行经授权的 SimNow 最小模拟成交实验；不得把 20261211 观察值直接当作下一交易日适用费率。
+
+### 20261211 原厂费率形态与最后一轮实验约束
+
+Owner 从 run-1797080621651294963-210209（events SHA256 6005458e9c4fb8867c3e96971accb7afa0c455002668670660649d0e7e0ebb3e）提取原始字段：request 14 精确 rb2701 SHFE ProductClass=1 VolumeMultiple=10 PriceTick=1，另包含 34 个同前缀期权行（不得将整个查询流视为同合约）；request 16 filter 明确 rb2701/SHFE，唯一终止费率行 InvestorRange=3、InvestUnitID=""、ExchangeID=""、BizType=""，三档 ByMoney=0.0001、ByVolume=0。此观察不等同 BizType=Future 的原生回报，也不证明投资者身份与生效时点。生产 rates.rs 的 query 层允许空 BizType，estimate 层要求明确 Future；保持生产门禁。离线研究 verifier 接受明确标记的 blank candidate，仅在同一请求 ID、先请求后响应、唯一 SHFE 期货定义及精确 symbol 成立时比较；错误 scope 不放行，结果继续 production_acceptance=false。
+
+以当日观测费率为示例，raw=P*Q/1000。优先自然出现 P%20=5 的单手成交（half-up vs half-even/truncate），P%10=5 的两手单笔（逐手 vs 逐成交），同一 OrderSysID 下两笔各一手且均有 0.005 元取分余数（逐委托 vs 逐成交）。具体价格为算术条件而非交易指令；不强求成交或人为对敲，不把无判别样本记为通过。三档费率完全相同，不能判别档位选择；另选实际费率不同的 SHFE 普通期货才可研究该问题，不为此无条件增加订单。后续以真实 Trader TradingDay 为准，交易前后只读查询费率，日终采集指定日结算正文；不把 20261211 费率当作以后交易日的有效费率。用户可通过其已配置的 SimNow 模拟客户端产生经授权的最小成交样本，无需复用带其他业务副作用的旧 order experiment。研究工具新增候选 scope 及逐笔算法判别统计，待本机自测。生产实现不变。

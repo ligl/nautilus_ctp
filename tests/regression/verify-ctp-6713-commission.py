@@ -225,6 +225,8 @@ def compare(trades, statement, rates, multiplier):
     order_fill_candidate = defaultdict(Decimal)
     fills_per_order = Counter()
     multi = 0
+    discriminating_fills = Counter()
+    discriminating_matches = Counter()
     for identity, date, direction, offset, p, q, fee in statement:
         require(identity in lookup, "UNMATCHED_OR_DUPLICATE_STATEMENT_TRADE")
         t, price, qty = lookup.pop(identity)
@@ -245,14 +247,19 @@ def compare(trades, statement, rates, multiplier):
         order_fill_candidate[order] += round_cent(m) + v
         fills_per_order[order] += 1
         multi += q > 1
-        for name, calc in {
+        candidates = {
             "per_fill_half_up": round_cent(m) + v,
             "per_fill_half_even": round_cent(m, ROUND_HALF_EVEN) + v,
             "per_fill_truncate": round_cent(m, ROUND_DOWN) + v,
             "per_lot_half_up": round_cent(m / q) * q + v,
             "round_combined": round_cent(m + v),
-        }.items():
+        }
+        for name, calc in candidates.items():
             matches[name] += calc == fee
+            if calc != candidates["per_fill_half_up"]:
+                discriminating_fills[name] += 1
+                discriminating_matches[name + "_match_candidate"] += fee == calc
+                discriminating_matches[name + "_match_per_fill_half_up"] += fee == candidates["per_fill_half_up"]
     require(not lookup, "UNMATCHED_TRADES")
     discriminating = [o for o, (m, v) in group.items()
                       if order_fill_candidate[o] != round_cent(m) + v]
@@ -261,10 +268,49 @@ def compare(trades, statement, rates, multiplier):
             "discriminating_orders_match_per_fill": sum(order_actual[o] == order_fill_candidate[o] for o in discriminating),
             "discriminating_orders_match_per_order": sum(order_actual[o] == round_cent(group[o][0]) + group[o][1] for o in discriminating), "multi_lot_fills": multi,
             "orders": len(group), "multi_fill_orders": sum(n > 1 for n in fills_per_order.values()),
-            "algorithm_matches": dict(matches), "settlement_total": str(actual_total),
+            "algorithm_matches": dict(matches),
+            "discriminating_fills": dict(discriminating_fills),
+            "discriminating_matches": dict(discriminating_matches),
+            "settlement_total": str(actual_total),
             "per_order_round_total": str(sum(round_cent(m) + v for m, v in group.values())),
             "aggregate_round_total": str(round_cent(raw_total) + fixed_total),
             "rate_effective_time": "UNPROVEN", "production_acceptance": False}
+
+
+def rate_observation(events, instrument):
+    """Bound research candidate; missing response scope is never promoted to reported."""
+    definitions = [r for r in complete_query(events, "instrument")
+                   if r.get("InstrumentID") == instrument and r.get("ExchangeID") == "SHFE"]
+    require(len(definitions) == 1 and definitions[0].get("ProductClass") == "1",
+            "INSTRUMENT_FUTURE_SCOPE")
+    multiplier = decimal(definitions[0]["VolumeMultiple"])
+    require(multiplier > 0 and multiplier == multiplier.to_integral_value(), "INVALID_MULTIPLIER")
+    rate_rows = complete_query(events, "commission_rate")
+    require(len(rate_rows) == 1, "RATE_ROW_COUNT")
+    r = rate_rows[0]
+    filters = [(i, e) for i, e in enumerate(events)
+               if e.get("kind") == "commission_rate_filter"]
+    responses = [(i, e) for i, e in enumerate(events)
+                 if e.get("kind") == "commission_rate"]
+    filter_bound = (len(filters) == 1 and
+                    filters[0][0] < responses[0][0] and
+                    type(filters[0][1].get("request_id")) is int and
+                    filters[0][1]["request_id"] == responses[0][1].get("request_id") and
+                    filters[0][1].get("data") == {"InstrumentID": instrument, "ExchangeID": "SHFE"})
+    require(r.get("InstrumentID") == instrument and
+            r.get("ExchangeID") in ("SHFE", "") and
+            r.get("InvestorRange") == "3" and r.get("BizType") in ("1", "") and
+            r.get("InvestUnitID") == "", "RATE_SCOPE_UNVERIFIED")
+    if r["ExchangeID"] == "" or r["BizType"] == "":
+        require(filter_bound, "RATE_REQUEST_SCOPE_UNVERIFIED")
+    rates = {k: decimal(r[k]) for k in RATE_FIELDS}
+    return rates, multiplier, {
+        "exchange": "REPORTED_SHFE" if r["ExchangeID"] else "BLANK_BOUND_REQUEST_CANDIDATE",
+        "business_type": "REPORTED_FUTURE" if r["BizType"] else "BLANK_EXACT_FUTURE_CANDIDATE",
+        "investor_range": "SINGLE",
+        "investor_identity": "NOT_RECORDED_IN_RATE_ROW",
+        "request_filter_bound": filter_bound,
+    }
 
 
 def verify(args):
@@ -277,22 +323,7 @@ def verify(args):
     trades = [r for r in complete_query(te, "trade") if
               r.get("InstrumentID") == args.instrument and r.get("ExchangeID") == "SHFE"]
     require(trades and all(t.get("TradingDay") == args.day for t in trades), "TRADE_DAY_SCOPE")
-    definitions = [r for r in complete_query(revents, "instrument")
-                   if r.get("InstrumentID") == args.instrument and r.get("ExchangeID") == "SHFE"]
-    require(len(definitions) == 1, "INSTRUMENT_MULTIPLIER_SCOPE")
-    multiplier = decimal(definitions[0]["VolumeMultiple"])
-    require(multiplier > 0 and multiplier == multiplier.to_integral_value(), "INVALID_MULTIPLIER")
-    rate_rows = complete_query(revents, "commission_rate")
-    require(len(rate_rows) == 1, "RATE_ROW_COUNT")
-    r = rate_rows[0]
-    filters = rows(revents, "commission_rate_filter")
-    exchange_bound = r.get("ExchangeID") == "SHFE" or (
-        r.get("ExchangeID") == "" and any(f.get("InstrumentID") == args.instrument
-                                        and f.get("ExchangeID") == "SHFE" for f in filters))
-    require(r.get("InstrumentID") == args.instrument and exchange_bound
-            and r.get("InvestorRange") == "3" and r.get("BizType") == "1"
-            and r.get("InvestUnitID") == "", "RATE_SCOPE_UNVERIFIED")
-    rates = {k: decimal(r[k]) for k in RATE_FIELDS}
+    rates, multiplier, rate_scope = rate_observation(revents, args.instrument)
     body = args.body.read_bytes()
     statement = statement_rows(settlement_text(se, body, args.day,
                                (args.settlement_run / "events.jsonl").read_bytes(), sh), args.instrument,
@@ -302,6 +333,7 @@ def verify(args):
         result = compare(trades, statement, rates, multiplier)
     return {**result, "instrument": args.instrument, "trading_day": args.day,
             "rate_observation_day": rd, "same_day_rate": rd == args.day,
+            "rate_scope": rate_scope,
             "account_linkage": "OPERATOR_ATTESTED_NOT_RAW_PROVEN",
             "settlement_login_day": sd, "events_sha256": [th, rh, sh],
             "statement_sha256": hashlib.sha256(body).hexdigest(),
@@ -319,6 +351,32 @@ def self_test():
         else:
             raise AssertionError("missing capture root accepted")
         assert inventory(Path(temp))["candidate_runs"] == 0
+    # Mirror the observed 20261211 SHFE rate shape without raw account data.
+    observed = {"InstrumentID": "rb2701", "ExchangeID": "", "InvestorRange": "3",
+                "BizType": "", "InvestUnitID": "",
+                **{k: "0.0001" if k.endswith("Money") else "0" for k in RATE_FIELDS}}
+    instrument = {"kind": "instrument", "domain": "Trader", "connection": "primary",
+                  "request_id": 14, "error_id": None, "is_last": True,
+                  "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE",
+                           "ProductClass": "1", "VolumeMultiple": 10}}
+    request = {"kind": "commission_rate_filter", "request_id": 16,
+               "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE"}}
+    response = {"kind": "commission_rate", "domain": "Trader", "connection": "primary",
+                "request_id": 16, "error_id": None, "is_last": True, "data": observed}
+    _, multiplier, scope = rate_observation([instrument, request, response], "rb2701")
+    assert multiplier == 10 and scope["business_type"] == "BLANK_EXACT_FUTURE_CANDIDATE"
+    assert scope["exchange"] == "BLANK_BOUND_REQUEST_CANDIDATE"
+    for bad in ([instrument, response], [instrument, dict(request, request_id=99), response],
+                [instrument, response, request],
+                [dict(instrument, data={**instrument["data"], "ProductClass": "2"}), request, response],
+                [instrument, request, dict(response, data={**observed, "BizType": "2"})],
+                [instrument, request, dict(response, data={**observed, "ExchangeID": "DCE"})]):
+        try:
+            rate_observation(bad, "rb2701")
+        except EvidenceError:
+            pass
+        else:
+            raise AssertionError("invalid research rate scope accepted")
     s = ("Transaction Record\n|Date|Exchange|Instrument|B/S|S/H|Price|Lots|O/C|Fee|TradeID|\n"
          "|20261201|上期所|rb2701|买|投机|3105|1|开|3.11|T1|\n"
          "|20261201|上期所|rb2701|买|投机|3104|1|开|3.10|T2|\n---SHFE\n")
@@ -330,6 +388,8 @@ def self_test():
     assert result["algorithm_matches"]["per_fill_half_up"] == 2
     assert result["algorithm_matches"]["per_fill_half_even"] == 1
     assert result["multi_fill_orders"] == 1
+    assert result["discriminating_fills"]["per_fill_half_even"] == 1
+    assert result["discriminating_matches"]["per_fill_half_even_match_per_fill_half_up"] == 1
     for bad in (s.replace("3.11|T1", "3.11|T2"), s.replace("3105|1", "3106|1")):
         try:
             compare(trades, statement_rows(bad, "rb2701", "TradeID"), rate, Decimal(10))

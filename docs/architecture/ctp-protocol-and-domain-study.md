@@ -180,6 +180,8 @@ H：Instrument 的 Long/ShortMarginRatio、MaxMarginSideAlgorithm；InstrumentMa
 
 ### C7.3 成交费用与报撤费用是不同经济事实
 
+O（2026-12-11 交易日，原厂 6.7.13，run-1797080621651294963-210209）：SHFE/rb2701 精确期货定义 ProductClass=1、乘数10，按金额三档均0.0001、按手均0；带 SHFE 的手续费请求16回报 ExchangeID/BizType 均空、InvestorRange=3、InvestUnitID 空。空不是明确 Future；研究可按请求关联及精确期货定义形成有标记候选，禁止伪造回报值。查询返回同前缀期权定义，须精确匹配合约。当前无成交或结算样本；保留生产业务类型及有效时间 gate。
+
 H：InstrumentCommissionRate(S 872–901) 区分开仓、平仓、平今及各自按金额/数量的两个费率，另有 investor range、business type、invest unit 等；InstrumentOrderCommRate(S 4706–4731; T 220,839) 另有报单与撤单的 ByVolume/ByTrade 参数，含 hedge flag 等。Trade(S 1902–1969) 不含逐笔 Commission；OnRtnTrade 和 OnRspQryTrade 均使用该结构（T 130,271）。Position/Account 有聚合 Commission，不是逐笔费用分摊。SettlementInfo 有 Content 文本，不能假定一定含所需逐笔结构化字段。上述结论限定本研究的普通期货成交接口，不声称任意专用接口不存在费用信息。
 
 现状对照：rates.rs 40–65,248–270 计算未舍入估计 q*(p*multiplier*by_money+by_volume)，检查日、SHFE、合约和期货业务，区分 Open/CloseYesterday/CloseToday；generic Close 未分配拒绝。RateFacts.effective_time_verified=false（273–295），不是历史结算证据。reconciliation.rs 196–244,309–332 历史成交使用已证明原始 Core fill commission；未知费用不造零。I：保留原始费用事实与估算的明确区别；估算公式与生效时间须具体柜台核实。新增的研究点是独立报撤费用，未纳入现有成交费估算，不应把它强行分摊到 Fill；若市场确有该费且 Core 存在标准表示，再决定适配。U：真实费率 scope、日内调整、舍入/合计、零/缺失、平仓分配、是否收报撤费用与结算对照。无证据不改变已批准手续费策略。
