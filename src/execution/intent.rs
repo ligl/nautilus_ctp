@@ -196,6 +196,9 @@ impl SubmitIntent {
             "Invalid CTP order quantity"
         );
         let quantity = quantity.to_i32().context("CTP order quantity exceeds native range")?;
+        if let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(contract)? {
+            limits.check_limit_quantity(quantity)?;
+        }
         let price = init.price.context("CTP limit price required")?;
         let decimal = price.as_decimal();
         let tick = contract.price_increment.as_decimal();
