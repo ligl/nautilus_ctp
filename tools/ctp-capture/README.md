@@ -107,3 +107,7 @@ CTP_SIMNOW_INSTRUMENT=rb2701,rb2709 CTP_CAPTURE_QUOTE_SECONDS=1800 \\
 ### 手续费研究：仅查询，不订阅行情
 
 `CTP_CAPTURE_QUERY_ONLY=1` 仅允许与 `--read-only` 同用。仍连接并登录 MD/Trader，执行原有资金、持仓、订单、成交及指定的合约和费率查询，但不订阅行情、不等待 tick。适用于柜台允许查询而行情静默的时段；不保证柜台非交易时段可登录。summary 记录 query_only=true，行情计数为零不表示行情验收。不开启报撤单及结算确认。
+
+### 恢复本机 SimNow 6.7.13 SDK
+
+`python3 tools/ctp-capture/restore-simnow-sdk.py` 优先读取历史 `~/Downloads/v6.7.13_20260225_trader.zip`（也可 `--archive` 指定），校验原包、原始成员及 UTF-8 构建头的历史 SHA256。默认原包不存在时，从锁定的 ctp2rs Git checkout 读取提交中的 Linux 6.7.13 库及 UTF-8 头；两库必须匹配历史 SHA256。后者只恢复构建头，不声称恢复原始头文件；原包如存在但哈希不匹配则拒绝，不自动降级。工具不联网、不执行 SDK、不覆盖不同的本机文件。恢复后仍需 build 与 SDK smoke。历史基线见 [ENV-PREP-001](https://github.com/ligl/nautilus_ctp/blob/aeedb8c0251cfa6c3f7fef65cbedf99bc482ba7f/docs/validation/results/environment-preparation.json)。
