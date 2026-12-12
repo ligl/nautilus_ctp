@@ -247,10 +247,21 @@ impl CtpExecutionClient {
         query: ReportQuery,
         project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache) -> Result<T> + 'static,
     ) -> Result<ExecutionReportTask<T>> {
-        let epoch = self.generation.load(Ordering::Acquire);
+        self.prepare_report_task_for_generation(self.generation.load(Ordering::Acquire), query, project)
+    }
+
+    fn prepare_report_task_for_generation<T: 'static>(
+        &self,
+        epoch: u64,
+        query: ReportQuery,
+        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache) -> Result<T> + 'static,
+    ) -> Result<ExecutionReportTask<T>> {
+        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch,
+            "CTP report query belongs to an expired session");
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(epoch != 0 && health.is_transport_valid(), "CTP report query requires a current session");
+        ensure!(self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+            "CTP report query requires a current session");
         let revision = health.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
@@ -327,8 +338,8 @@ impl CtpExecutionClient {
         })
     }
 
-    async fn collect_mass_report_batch(&self, query: ReportQuery) -> Result<ReportBatch> {
-        let task = self.prepare_report_task(query, |batch, _| Ok(batch))?;
+    async fn collect_mass_report_batch(&self, generation: u64, query: ReportQuery) -> Result<ReportBatch> {
+        let task = self.prepare_report_task_for_generation(generation, query, |batch, _| Ok(batch))?;
         task.collection.await;
         (task.finish)()
     }
@@ -339,9 +350,11 @@ impl CtpExecutionClient {
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader health unavailable")?;
         let observed_from = get_atomic_clock_realtime().get_time_ns();
-        let orders = self.collect_mass_report_batch(ReportQuery::Orders(None)).await?;
-        let trades = self.collect_mass_report_batch(ReportQuery::Trades).await?;
-        let positions = self.collect_mass_report_batch(ReportQuery::Positions).await?;
+        // The whole mass belongs to the initiating generation; a retry on a
+        // replacement native handle must start a new mass, not continue this one.
+        let orders = self.collect_mass_report_batch(generation, ReportQuery::Orders(None)).await?;
+        let trades = self.collect_mass_report_batch(generation, ReportQuery::Trades).await?;
+        let positions = self.collect_mass_report_batch(generation, ReportQuery::Positions).await?;
         let ReportRows::Orders(native_orders) = &orders.rows else { bail!("CTP unexpected order batch"); };
         let native_orders = native_orders.clone();
         let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
