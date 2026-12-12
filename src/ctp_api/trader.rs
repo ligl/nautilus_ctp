@@ -1118,24 +1118,16 @@ impl TraderSession {
         ))
     }
 
+    /// Isolated startup collection: no private route is installed yet.
+    /// Independent runtime reports and physical refresh use collect_report.
+    /// The zero-activity witness does not certify atomic remote data.
     pub(crate) async fn execution_coverage(
         &mut self,
         timeout: Duration,
     ) -> Result<ExecutionCoverage> {
-        self.collect_execution_coverage(timeout, true, None).await
-    }
-
-    /// Initial coverage retains the original zero-activity latch. A runtime
-    /// read uses a captured revision and delivers all private callbacks while
-    /// native queries are paced/collected. Neither certifies atomic remote data.
-    pub(crate) async fn collect_execution_coverage(
-        &mut self, timeout: Duration, initial: bool,
-        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<ExecutionCoverage> {
-        let revision = if initial { (0, 0) } else { self.health().activity_revision() };
+        let revision = (0, 0);
         let collected_from = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
-        ensure!(initial || on_private.is_some() || self.health().is_current(),
-            "CTP runtime coverage has unconsumed private facts");
+        let mut on_private = None;
         let (login, binding) = self.query_identity()?;
         let login_trading_day = login.trading_day.clone();
         let account = snapshot::CoverageAccount {
