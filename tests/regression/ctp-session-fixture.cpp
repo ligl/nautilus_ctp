@@ -427,6 +427,8 @@ public:
         row.CloseTodayRatioByMoney = 0.000101;
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
         if (mode && std::strcmp(mode, "settlement-rates") == 0) {
+            // Original 6.7.13 returned an empty BizType for an exact futures query.
+            row.BizType = '\0';
             // Synthetic amount-only rates, independent expected fees in tests:
             // 3100 * 10 * 0.0001002 = 3.1062 -> 3.11;
             // 3100 * 10 * 0.0001012 = 3.1372 -> 3.14.

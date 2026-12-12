@@ -98,6 +98,16 @@ pub(crate) struct CommissionRate {
     pub business_type: Option<char>,
 }
 
+impl CommissionRate {
+    fn validate_futures_scope(&self) -> Result<()> {
+        // The exact instrument definition already establishes futures scope.
+        // A missing BizType adds no information, but a conflicting code matters.
+        ensure!(self.business_type.is_none_or(|code| code == char::from(THOST_FTDC_BZTP_Future)),
+            "CTP commission business type mismatch");
+        Ok(())
+    }
+}
+
 pub(super) struct ContractRateRow<T> {
     broker_id: String,
     investor_id: String,
@@ -143,7 +153,11 @@ impl From<&CThostFtdcInstrumentCommissionRateField> for ContractRateRow<Commissi
                 open: RateTerms::from_sdk(row.OpenRatioByMoney, row.OpenRatioByVolume),
                 close: RateTerms::from_sdk(row.CloseRatioByMoney, row.CloseRatioByVolume),
                 close_today: RateTerms::from_sdk(row.CloseTodayRatioByMoney, row.CloseTodayRatioByVolume),
-                business_type: code(row.BizType),
+                // Do not collapse malformed nonblank bytes into an absent code.
+                business_type: match row.BizType as u8 {
+                    0 | b' ' => None,
+                    value => Some(char::from(value)),
+                },
             },
         }
     }
@@ -282,8 +296,6 @@ impl RateFacts {
             .context("Missing bound CTP commission rate")?;
         ensure!(Decimal::from(row.multiplier) == multiplier, "CTP commission multiplier mismatch");
         ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe, "CTP commission offset scope unsupported");
-        ensure!(row.commission.rate.business_type == Some(char::from(THOST_FTDC_BZTP_Future)),
-            "CTP commission business type unverified");
         let terms = match offset {
             Offset::Open => row.commission.rate.open,
             Offset::CloseYesterday => row.commission.rate.close,
@@ -375,8 +387,7 @@ impl TraderSession {
         let row = self.collect_single_rate(id, "commission rate query", |event| match event {
             Event::CommissionRate(response, row) => Some((response, row)), _ => None,
         }).await?;
-        ensure!(row.rate.business_type.is_none_or(|code| code == char::from(THOST_FTDC_BZTP_Future)),
-            "CTP commission business type mismatch");
+        row.rate.validate_futures_scope()?;
         let (login, binding) = self.query_identity()?;
         row.bind(login, binding, instrument)
     }
@@ -423,6 +434,20 @@ mod tests {
         row.ShortMarginRatioByMoney = 0.07;
         row.ShortMarginRatioByVolume = f64::MAX;
         row
+    }
+
+    #[test]
+    fn commission_business_type_is_optional_but_must_not_conflict() {
+        for (value, expected) in [(0, None), (b' ', None), (THOST_FTDC_BZTP_Future, Some('1'))] {
+            let raw = CThostFtdcInstrumentCommissionRateField { BizType: value as i8, ..Default::default() };
+            let rate = ContractRateRow::from(&raw).rate;
+            rate.validate_futures_scope().unwrap();
+            assert_eq!(rate.business_type, expected);
+        }
+        for value in [THOST_FTDC_BZTP_Stock, b'?', 0xff] {
+            let raw = CThostFtdcInstrumentCommissionRateField { BizType: value as i8, ..Default::default() };
+            assert!(ContractRateRow::from(&raw).rate.validate_futures_scope().is_err());
+        }
     }
 
     #[test]

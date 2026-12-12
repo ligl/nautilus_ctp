@@ -506,3 +506,9 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 ## 批量撤单与 cancel-all 隔离候选（2026-12-12）
 
 依据锁定 Core 标准命令语义补齐两入口，具体契约 §13.29。新增 batch-cancel 和 cancel-all 两个独立 LiveNode 夹具场景：原生查询三条已受理 SHFE 外部开仓委托（两买一卖），由标准启动对账及外部订单注册建立归属；分别通过 Strategy.cancel_orders 和 Strategy.cancel_all_orders(Buy, strategy_only=false) 撤两笔买单。要求 native ReqOrderInsert 入口0次、ReqOrderAction入口恰好2次、两个独立原生 selector 各一次，非目标卖单保持 Accepted；Core 两条撤销事件、无成交/持仓、正常 Release。新增 --multi-cancel 专项，同时纳入默认命令 runner。没有真实柜台调用，无编译/运行证据，不能称为 PASS；仍需本机双 ABI 验证。现有费用算法、报告与生产放行门禁未改。
+
+## 空 BizType 手续费估算（2026-12-12）
+
+基线 `94d51e0`。按实施契约 §13.9，精确期货及唯一费率行绑定后，估算不再要求显式 Future。查询层保留空值并拒绝冲突及未知非空编码。详见[手续费验证记录](ctp-6713-commission-verification.md)。未改变交易准入、费率生效时间或历史费用恢复条件。
+
+离线 `cargo test --locked --offline --no-default-features --lib` 无 SDK 9 通过，分别追加 `--features ctp` 和 `--features openctp` 各 427 通过、0 失败、9 忽略。分别运行 `python3 tests/regression/run-native-command-fixture.py --family <family> --settlement-cents`，两套 SDK 的 settlement-cents 与空 BizType 的 settlement-rates 各通过一次，开仓和平今费用 3.11、3.14 元，已实现盈亏 -6.25 元。未执行全量回归或连接柜台。
