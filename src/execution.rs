@@ -7,10 +7,6 @@ mod dispatch;
 #[allow(dead_code)]
 mod intent;
 mod inventory;
-// Historical offline SDK fixture only; never part of the runtime client.
-#[cfg(all(test, unix))]
-#[allow(dead_code)]
-mod legacy_identity_fixture;
 mod reconciliation;
 mod routing;
 mod session;
