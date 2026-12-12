@@ -156,3 +156,9 @@ ER1/ER2 已编码：common/exchange_rules.rs 提取原有分桶平仓算法及 R
 统一 TraderEvents::consume_private 代替生产 take_private + collect/for 循环：正常 worker、资金查询、四流查询及 pacing 内私有事件使用同一前缀退休契约。scope 或下游 consumer 返回 Err 时，仅已成功接受的前缀移除，失败项和未处理后缀仍在原有 bounded session-local buffer，session validity 立即失效，不重试可能已经产生部分副作用的事件。原生 Trade-before-Order 的本地 held 批次同样仅退休成功前缀；外部 held 路径原先已逐条移除成功项，保持不变。未增加任何新账本、序号或持久化机制。
 
 这里的接受是当前下游处理成功（可能只是暂存 held 或事件入队），不是 Core 应用确认。失败会沿现有 generation 退休/标准 reconciliation 契约停止执行；原始 session-local buffer 在 SDK release 后随 generation 销毁，不能保证跨进程保留、远端历史完整性或恢复成功。不在错误后继续按不明顺序推进库存/额度，也不重送已可能交付的 fill。新增三个离线测试覆盖首/中/末行消费失败、scope 冲突与后续有效事件保留、pacing 失败不发送下一请求；原成功 pacing 测试改用新接口。尚未编译执行。ER3a 仍需闭合未知费用的合法事实表达及 query/reconciliation 恢复证据、统一已有 witness 的经济更新点；本切片不宣称全部解决或扩大生产准入。
+
+### 9.1 统一原生成交基础验证（ER3a 第二切片）
+
+复用 reconciliation::ValidatedTrade，增加唯一 validated_trade 构造及 trade_id 编码辅助。local trade_fact、external deliver_trade 与 independent_fill_reports 共用合约、原生身份、方向、offset、数量、价格、时间和当前已支持投保范围的检查。保留各自 native order 关联、当前登录日、查询过滤、历史费优先、交付去重及 Core 报告条件；未把有效原生事实的表达能力扩展到当前不支持的 scope，也不把该构造误称为全市场事实合法性判断。重复 report 仍先以原 witness 检查冲突并禁止重新计费。新增 focused test 验证基础事实与费用/订单归属无关及异常输入。
+
+OrderFilled 可表达未知费用而 FillReport 必须 Money；当前隔离本地异常仍保留 None 和 exposure gate，正常已证费用路径不变；报告路径无可证费用仍返回 Err，经 §9 退休当前 generation，不虚构零或用 typed event 伪装 report。不能仅靠共享构造就推进额度：当前 local held、external held、query recovery 的经济覆盖和时序仍未统一。ER3a 第二切片仅消除重复验证，不建立第三个 witness 表，不宣称未知费用可恢复、全部事实跨进程保留或唯一经济更新点已完成。未执行 Rust 测试。

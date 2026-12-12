@@ -563,3 +563,7 @@ Implemented SDK-independent shared close allocation and raw fee arithmetic; exis
 ## ExchangeRules ER3a — 2026-12-13 (retained prefix)
 
 Normal worker and query-time private event consumers now retire only successfully handled prefixes; failure retains current and unprocessed observations until generation retirement, invalidates the session and does not replay potentially partially applied effects. Local held trade-before-order batches likewise retire only their successful prefix. Existing external held path already retains unprocessed facts. No durable ledger, new native commands or broader admission. This is a session-local failure-boundary correction, not proof of complete native history or Core application/recovery. Three focused offline tests added; uncompiled/unexecuted here. Unknown fee fact representation and shared economic witness integration remain ER3 work. See [design §9](../design/ctp-exchange-rules-design.md).
+
+## ExchangeRules ER3a — shared validated trade facts
+
+Consolidated native trade validation for typed local fills, external reports and query reports. Original route identity/coverage, fee representability, report admission and generation-retirement behavior remain. Added a focused validation test; uncompiled/unexecuted. No runtime quota state, new production permission or history recovery guarantee. See design §9.1.

@@ -475,9 +475,7 @@ impl ReportRoutes {
             .context("Missing definition for CTP private trade")?;
         let instrument = definition.id();
         let venue = reconciliation::order_id(instrument, day, &row.system_id)?;
-        ensure!(!row.trade_id.is_empty() && row.trade_id.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
-            "Invalid CTP private TradeID");
-        let trade = TradeId::new_checked(format!("{instrument}:{day}:{}", row.trade_id))?;
+        let trade = reconciliation::trade_id(instrument, day, &row.trade_id)?;
         if let Some(witness) = routes.trades.get(&trade) {
             ensure!(witness.native == *row && witness.report.venue_order_id == venue,
                 "CTP conflicting replayed private trade");
@@ -485,15 +483,13 @@ impl ReportRoutes {
             // Suppress; no second economic event or fee calculation.
             return Ok(());
         }
-        ensure!(row.speculative && row.quantity > 0,
-            "CTP unsupported private trade or fee tier");
+        let fact = reconciliation::validated_trade(row, definition, at)?;
         let offset = row.offset.context("Missing CTP private trade offset")?;
         ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         let side = reconciliation::nautilus_side(row.side.context("Missing CTP trade side")?);
-        let price = reconciliation::checked_price(row.price, definition)?;
-        let ts_event = reconciliation::event_time(&row.date, &row.time)?;
-        ensure!(ts_event <= at, "CTP private trade timestamp later than observation");
+        let price = fact.price;
+        let ts_event = fact.at;
         let native_order = recovered.as_ref().map(|(_, native)| *native)
             .or_else(|| routes.native_orders.get(&venue).map(|row| row.native.order()));
         if let Some(native_order) = native_order {
@@ -651,6 +647,34 @@ mod tests {
         assert_eq!(live_commission(fee, before, at)?.as_decimal(), fee);
         assert_eq!(live_commission(Decimal::ZERO, before, at)?.as_decimal(), Decimal::ZERO);
         assert!(live_commission(Decimal::new(1, 20), before, at).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_trade_validation_is_independent_of_fee_and_order_attribution() -> Result<()> {
+        let definition = contract();
+        let observed = reconciliation::event_time("20261201", "09:02:00")?;
+        let row = TradeSnapshot {
+            order_ref: "101".into(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+            offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+            date: "20261201".into(), time: "09:01:00".into(), trading_day: "20261201".into(),
+        };
+        let fact = reconciliation::validated_trade(&row, &definition, observed)?;
+        assert_eq!(fact.id, reconciliation::trade_id(definition.id(), "20261201", "75")?);
+        assert_eq!(fact.venue, reconciliation::order_id(definition.id(), "20261201", "42")?);
+        assert_eq!(fact.price.as_decimal(), Decimal::from(3100));
+        assert_eq!(fact.at, reconciliation::event_time("20261201", "09:01:00")?);
+        for invalid in [
+            TradeSnapshot { quantity: 0, ..row.clone() },
+            TradeSnapshot { trade_id: "a:b".into(), ..row.clone() },
+            TradeSnapshot { price: None, ..row.clone() },
+            TradeSnapshot { offset: None, ..row.clone() },
+            TradeSnapshot { time: "09:03:00".into(), ..row.clone() },
+            TradeSnapshot { instrument: "other".into(), ..row.clone() },
+        ] {
+            assert!(reconciliation::validated_trade(&invalid, &definition, observed).is_err());
+        }
         Ok(())
     }
 

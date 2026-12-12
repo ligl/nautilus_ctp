@@ -243,15 +243,10 @@ pub(super) fn independent_fill_reports(
         let at = event_time(&row.date, &row.time)?;
         ensure!(at <= observed, "CTP trade timestamp later than observation");
         if window.is_some_and(|range| !range.contains(&at)) { continue; }
-        ensure!(row.speculative
-            && row.quantity > 0 && row.side.is_some()
-            && row.offset.is_some(),
-            "CTP unsupported or invalid fill report");
-        valid_native_id(&row.trade_id, "TradeID")?;
-        let trade_id = TradeId::new_checked(format!("{id}:{}:{}", row.trading_day, row.trade_id))?;
+        let trade = validated_trade(row, contract(cache, id)?, observed)?;
+        let trade_id = trade.id;
+        let price = trade.price;
         ensure!(seen.insert(trade_id), "CTP duplicate native trade identity");
-        let price = checked_price(row.price, contract(cache, id)?)?;
-        let trade = ValidatedTrade { row, instrument: id, venue, id: trade_id, price, at };
         let client_order = cache.client_order_id(&venue).copied();
         let side = nautilus_side(row.side.context("Missing CTP fill side")?);
         let offset = row.offset.context("Missing CTP fill offset")?;
@@ -356,13 +351,38 @@ pub(super) fn independent_position_reports(
     Ok(reports)
 }
 
-struct ValidatedTrade<'a> {
+/// Native execution facts shared by the typed, report and query paths.
+/// This establishes neither order attribution nor history coverage, and
+/// does not require commission or a matching Core economic state.
+pub(super) struct ValidatedTrade<'a> {
     row: &'a TradeSnapshot,
     instrument: InstrumentId,
-    venue: VenueOrderId,
-    id: TradeId,
-    price: Price,
-    at: UnixNanos,
+    pub(super) venue: VenueOrderId,
+    pub(super) id: TradeId,
+    pub(super) price: Price,
+    pub(super) at: UnixNanos,
+}
+
+pub(super) fn trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<TradeId> {
+    trading_date(day)?;
+    valid_native_id(id, "TradeID")?;
+    Ok(TradeId::new_checked(format!("{instrument}:{day}:{id}"))?)
+}
+
+pub(super) fn validated_trade<'a>(
+    row: &'a TradeSnapshot, instrument: &InstrumentAny, observed: UnixNanos,
+) -> Result<ValidatedTrade<'a>> {
+    let id = instrument.id();
+    ensure!(matches_native(instrument, &row.instrument, &row.exchange)?,
+        "CTP trade instrument mismatch");
+    ensure!(row.speculative && row.quantity > 0 && row.side.is_some() && row.offset.is_some(),
+        "CTP unsupported or invalid fill report");
+    let venue = order_id(id, &row.trading_day, &row.system_id)?;
+    let trade = trade_id(id, &row.trading_day, &row.trade_id)?;
+    let price = checked_price(row.price, instrument)?;
+    let at = event_time(&row.date, &row.time)?;
+    ensure!(at <= observed, "CTP trade timestamp later than observation");
+    Ok(ValidatedTrade { row, instrument: id, venue, id: trade, price, at })
 }
 
 /// Existing Core fill is the evidence for its original historical fee.
@@ -816,18 +836,16 @@ pub(super) fn trade_fact(
         && order_id(id, &row.trading_day, &row.system_id)?
             == order_id(id, &order.trading_day, &order.system_id)?,
         "CTP trade facts conflict with associated native order");
-    valid_native_id(&row.trade_id, "TradeID")?;
-    let trade_id = TradeId::new_checked(format!("{id}:{}:{}", row.trading_day, row.trade_id))?;
-    let price = checked_price(row.price, instrument)?;
+    let trade = validated_trade(row, instrument, observed)?;
+    let price = trade.price;
     let limit = checked_price(order.price, instrument)?;
     match row.side.context("Missing CTP trade direction")? {
         CtpOrderSide::Buy => ensure!(price <= limit, "CTP buy exceeds limit"),
         CtpOrderSide::Sell => ensure!(price >= limit, "CTP sell below limit"),
     }
-    let at = event_time(&row.date, &row.time)?;
     let accepted = event_time(&order.insert_date, &order.insert_time)?;
-    ensure!(accepted <= at && at <= observed, "CTP trade timestamp outside native order/observation");
-    Ok((trade_id, price, at))
+    ensure!(accepted <= trade.at, "CTP trade timestamp outside native order/observation");
+    Ok((trade.id, price, trade.at))
 }
 
 /// Query responses must cover every actual fill represented by the
