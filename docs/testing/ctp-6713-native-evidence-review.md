@@ -67,3 +67,19 @@ python3 tests/regression/inventory-ctp-6713-evidence.py > target/validation/ctp-
 ## 阶段裁决
 
 七个实证专题的现有证据复审及采集准备完成；V1/V2/V3/V4/V5 有范围明确的 O-report，V6/V7 尚无足够真实运行证据。历史报告、原始路径、现有本地工具、新增诊断与每项必要门禁已收敛，不重复研究或无证扩大支持。不能从远程仓库获得 owner-local 原始私有数据，也没有本次在线授权/环境；因此不宣称全部实证通过，不解除 gross/历史/生产门禁。首要本地操作为一次性 inventory，不要求重跑 4a2639e 全量回归。新 capture 工具未编译、未运行 SDK smoke 或任何原生连接；Python self-test 仅合成。运行时代码、Core、依赖 pin、生产权限保持不变。
+
+
+## Owner-local inventory intake — 2026-12-12
+
+Owner provided `ctp-6713-inventory.json`, SHA-256 a1dd2607ec47efebb995659d04cae0d7eb94c05f1255bd777924417cdf1f87e7. Parsed full JSON. 120 runs, 69 INVENTORIED, 51 INCOMPLETE_OR_CONFLICT (33 empty, 18 nonempty); 22,882 event records, zero malformed rows. All 19 referenced captures INVENTORIED; nine published hashes MATCH, ten without published hashes. 54 read-only verifier candidates. 110 HISTORICAL_LABEL_ONLY, ten UNATTESTED_OR_OTHER_VERSION; no newly attested runtime version+hash captures. Zero within-run candidate trade-key conflicts (320 per-run observed keys summed across 69 complete runs, 52 across incomplete runs; not unique across runs). Four order status/submit pairs in complete captures: 0/0 649 rows, a/0 89, 5/3 45, 3/3 15. Counts include repeats/query and callback, not distinct orders. 0/0 corresponds to already-supported SHFE exception only when other native identity/fill checks hold; inventory does not classify by exchange. No positive partial/queued cancel-submitted/cancel-rejected pair. 117 settlement callbacks, 104 rows with content hash and SequenceNo; this is settlement fragmentation, not private replay sequencing. No front_info/private_sequence or new raw ID byte fields. No basis to widen command admission.
+
+Key 048 independent read-only run `simnow-first/run-1796016631944448946-137`: historical hash MATCH, 16 events, four order rows, two position rows and two trade rows. Original active opening/closing capture also MATCH. 054 rollover/independent closeout, settlement, and ownership/cold-recovery runs are structurally present. 043 funds sample MATCH. All raw owner-local data remain off-repository. This inventory establishes availability and hash checks, not actual position field values/fee attribution or cross-session identity semantics. Remaining V1–V5 source review is deliberately targeted: new `extract-ctp-6713-evidence.py` rechecks all complete inventory-labeled hashes, reports state counts by actual exchange and query/private source, excerpts 15 preselected raw captures with request/terminal/callback chronology, quantities and direction/offset, per-invocation HMAC aliases for native order/trade/local identities, account lock residuals (not balances), and settlement fragment metadata (not body). It does not parse settlement text, prove identity or replay coverage, or mutate the original input. It is a diagnostic extraction, not a replacement for V3 verification or current Core tests. Review output before sharing; trading dates, contract IDs and quantities are still business facts. Newly added Python script not yet executed in owner environment or against the actual raw data; no new Rust/runtime change. One local batch:
+
+```bash
+git pull --ff-only origin main
+umask 077
+python3 tests/regression/extract-ctp-6713-evidence.py --self-test
+python3 tests/regression/extract-ctp-6713-evidence.py > target/validation/ctp-6713-domain-evidence.json
+```
+
+No new online experiments or full offline runtime regression required for this evidence-only intake.
