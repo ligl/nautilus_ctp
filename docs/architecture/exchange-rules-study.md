@@ -115,3 +115,31 @@ Nautilus revision 663695d39621a249858e2e05c64b1e2035d5b803：
 ### 9.5 本轮结论与下一步
 
 自动平仓的领域选择空间已经明确；ExchangeRules 负责合法分配，选择偏好属于调用方/配置的候选，不持有账户状态。需继续验证锁定 Core 标准拆单机制、MarketOrder 适用性和多腿失败语义，之后才决定完整 API。待补证的 GFEX、其他市场冻结、计费顺序/覆盖和 DCE 盘中费用仍保持开放。本轮仅源码及厂商文档研究，无运行/交易测试，无实现或生产权限变化。
+
+## 10. 跨桶拆单的标准机制复审（2026-12-13，第五轮）
+
+锁定 Nautilus 663695d39621a249858e2e05c64b1e2035d5b803。以下为源码事实与设计推导，不是已运行验收。
+
+### 10.1 实际路由与能力
+
+- [Strategy::submit_order_native](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/strategy/mod.rs#L2447-L2538) 先在 Cache 登记 order/position/client，再按 emulation_trigger、exec_algorithm_id 或默认 risk 路由。普通 close_position（§9.2）不设置算法 ID。ExecutionAlgorithm 不是自动拦截所有 CTP reduce_only 的机制；不改 Core 路由、不从 Adapter 重入 Strategy 或伪造订单。
+- [spawn_market / spawn_limit](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/algorithm/mod.rs#L448-L586) 生成独立 ClientOrderId、沿用 trader/strategy/instrument/side，允许设置 reduce_only 和独立 tags，设置 exec_algorithm_id/exec_spawn_id；可扣减 primary 数量并登记 pending reduction。价格和有效期须保持用户意图，不能任意把市价变成限价。
+- [ExecutionAlgorithm::submit_order](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/algorithm/mod.rs#L1027-L1103) 显式接收 position_id/client_id，登记 Cache、发布初始化、构造 SubmitOrder、进入 RiskEngine 队列；params 从 primary 获取。子单不再由 Strategy 按算法 ID 重路由。应明确传递逻辑 PositionId 与 CTP client，不依赖 fill 后的推断。ExecutionEngine:3950–3977 另有从 spawn 向 primary 传播 PositionId 的机制，不替代提交前逻辑校验。
+- [reduce_primary_order / restore_primary_order_quantity](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/algorithm/mod.rs#L678-L804)：通过 OrderUpdated 扣减 primary 数量；拒绝/撤销/过期等未成交量恢复只在 primary 仍 active-local 且未 handoff 时成立。晚到成交处理及测试位于同文件 885 起、4899 起；不能把数量恢复理解成自动重试或保证原请求全部成交。
+- [Strategy::cancel_order](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/strategy/mod.rs#L616-L688) 仅 active-local 算法订单路由给算法；已交付子单走 ExecutionEngine。[默认算法 handle_cancel_order](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/algorithm/mod.rs#L255-L312) 只取消所指本地订单，不遍历子单。不能假定撤销 primary 会自动撤销全部 CTP 子单。若选算法路径，需要明确组撤单、停止后不再派单、晚到成交与恢复的语义；TWAP 的调度恢复不是进程崩溃恢复证明。
+
+### 10.2 三种路径与选择边界
+
+| 路径 | 适用 | 评价 |
+|---|---|---|
+| 原生单笔翻译 | 普通 Close 或显式市场单桶足够 | 最小适配；一 Core order 对一原生 order |
+| Core OrderList（调用方创建） | 显式市场跨桶且调用方可表达多单 | 已有隔离实现保留独立身份，先检查总逻辑量及各腿；非原子，逐腿事件，不保证全部成功 |
+| Core ExecutionAlgorithm（调用方显式选择） | 需要可复用的主订单拆分/调度 | 有标准 spawn 机制，但需验证算法注册、提交参数、主单终态、撤单、重启以及持仓归属；不透明接管普通订单 |
+
+拒绝在 Adapter 内将两个 OrderSysID 冒充同一 venue identity，或建立自制 parent-child 经济订单系统。单桶翻译和跨桶拆单是不同职责；ExchangeRules 只返回合法分配计划。I：优先保留现有 OrderList 作为最小跨桶机制，若实际 Nautilus/Capitus 使用场景需要主单拆分再验证 ExecutionAlgorithm，尚未决定最终公开 API 或 crate 归属。现有 intent/dispatch 限制算法字段且只支持显式 SHFE 限价；不得把它当作未来强制领域规则，但本研究不移除门禁。普通无算法 ID 的跨桶 reduce_only 仍存在标准接口表达缺口，不能宣称已支持。
+
+若使用算法，应独立验证全部数量 spawn 后 primary 的状态（不假设零数量/终态合法）、剩余 primary 的 offset 表达（OrderUpdated 并未更新 tags）、子单失败/晚到成交、组取消与 restart，以及 worker 并发中两个桶预检与原生发送的非原子性；不在研究阶段选择实现细节。没有足够可用量时不静默缩量或反向开仓。禁止在未证策略默认值时选择平今/平昨/低费优先。
+
+### 10.3 研究收敛与后续
+
+跨桶问题属于 Core 订单表达/执行边界，而非交易所规则本身。停止为 ExchangeRules 扩展订单生命周期职责。回到领域主线：优先补齐 GFEX 计费规则、普通市场冻结证据和当日成交顺序/覆盖；明确 DCE 盘中费率适用。再以实际消费需求确定最小规则方法及状态输入。此后单独验证标准拆单路线，不阻塞单笔规则研究。本轮未修改代码、未执行测试或接触柜台。
