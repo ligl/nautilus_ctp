@@ -22,7 +22,6 @@ use crate::{
 
 pub(super) struct CoverageRequest {
     pub generation: u64,
-    pub initial: bool,
     pub response: oneshot::Sender<Result<ExecutionCoverage>>,
 }
 
@@ -326,7 +325,8 @@ impl TraderWorker {
         let ReportRows::Orders(orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
         let physical = super::inventory::project_close_rows(&day, &positions, &orders,
             |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
-        ensure!(health.is_transport_valid() && health.activity_revision() == revision
+        ensure!(self.generation.load(Ordering::Acquire) == epoch
+            && health.is_transport_valid() && health.activity_revision() == revision
             && self.report_routes.physical_refresh_safe(epoch),
             "CTP physical evidence changed before rebase");
         dispatch.refresh_physical(&day, &orders, &physical, observed)
@@ -583,7 +583,8 @@ impl TraderWorker {
                     // isolated startup native seed. Runtime reports and
                     // physical refresh have independent query paths.
                     let result = async {
-                        ensure!(request.initial, "CTP bundled runtime coverage is unsupported");
+                        ensure!(self.dispatch.is_some() && !self.report_routes.is_active(epoch),
+                            "CTP bundled coverage is restricted to isolated startup");
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
                         coverage.ensure_current()?;
                         Ok::<_, anyhow::Error>(coverage)
