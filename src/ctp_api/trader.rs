@@ -109,6 +109,7 @@ pub(crate) struct InstrumentDefinition {
     pub expire_date: String,
     pub volume_multiple: i32,
     pub price_tick: Option<Decimal>,
+    pub quantity_limits: crate::common::parse::CtpOrderQuantityLimits,
 }
 
 /// Retain the original identity when exchange decoding fails. Discovery
