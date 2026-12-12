@@ -675,3 +675,12 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 [LiveNode 停机](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L2524-L2602) 时，策略停止回调发出的退订可能晚于原生 Release 才到达客户端。[DataClientAdapter](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/client.rs#L806-L844) 依赖成功返回清除对应订阅。已丢弃订阅意图、命令通道已移除、任务组关闭且为空、原生资源槽已空闲时，MD 对有效退订按已释放处理。仍校验合约、数据类型和 Bar 周期。不得接受新订阅、跳过重新连接前的 DataEngine reset，或将该返回解释为柜台退订 ACK。活动 worker 的订阅和重连逻辑不变。
 
 [锁定的成交去重契约](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L1615-L1628) 要求实时派发与对账路径共享成交身份。隔离 Dispatch 收到终态订单的迟到成交时，必须先核对等待订单回报的本地成交。相同市场、合约、交易日和 TradeID 若已对应不同 OrderSysID 或原始成交事实冲突，停止本代派发并失效可平量，不向 Core 发送冲突成交。已有归属一致的重放、原始手续费和标准 FillReport 规则不变。
+
+### 13.27 活动路由失联后的显式对账与重复只读快照（2026-12-12）
+
+锁定上游的 [LiveNode 启动对账](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L927-L1058) 由 ExecutionManager 消费。运行时宿主也可以按[标准测试机制](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/testing.rs#L422-L440)请求 ExecutionEngine.generate_mass_status，随后调用 [ExecutionEngine.reconcile_execution_mass_status](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L1975-L2034)。后者没有启动流程的全部检查，运行时 MassStatus 也不会触发 LiveNode 重跑启动流程。Adapter 只返回报告，Cache 更新归 Core。
+
+- 活动路由失联继续结束原 worker。宿主须处理 disconnect 暴露的原始失败，确认释放后才能显式重连并请求新快照。新的 AccountState 只表明新连接的账户观测。没有自动重新发单、自动对账或交易恢复。
+- 公开只读客户端首次生成快照仍需初始证据未变，成功时安装一次路由。同代重复请求使用原路由，直接读取订单、成交、持仓，不重装路由、不清空去重记录、不重新绑定订单。隔离命令路径仍只允许一次启动安装。
+- 每次快照在首个请求前记录 ts_init，三次采集及投影须处于同一连接代次和同一活动版本。之前已处理的私有活动不阻止新的只读查询。校验已有原生身份、终态、累计成交和重复成交内容，复用已证撤单时间。失联、路由故障或采集期间活动变化使本次请求失败。该检查无法证明远端快照原子性或断线区间完整性。
+- 离线实证限于同一进程、同一交易日、已知交易所订单身份的未成交挂单离线撤销。跨日启动前连接恢复、历史费用缺失、未决提交和双向持仓仍遵守各自门禁。

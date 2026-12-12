@@ -84,7 +84,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--headers", required=True, type=Path)
     parser.add_argument("--family", required=True, choices=("ctp", "openctp"))
-    parser.add_argument("--persistence", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--lifecycle-only", action="store_true",
+                       help="run only reconnect and explicit Core reconciliation scenarios")
+    modes.add_argument("--persistence", action="store_true",
                         help="run only the two-process standard Core persistence case (isolated Redis)")
     args = parser.parse_args()
     path = Path(__file__).with_name("tts-front-faults.py")
@@ -101,11 +104,14 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for next_day in (False, True):
+        for case in ("same", "next", "explicit"):
+            next_day = case == "next"
             lifecycle_env = env.copy()
             lifecycle_env["CTP_FIXTURE_SEND_SCENARIO"] = "lifecycle"
-            lifecycle_env["CTP_FIXTURE_DISCONNECT_FILE"] = str(Path(directory) / ("cut-next" if next_day else "cut-same"))
-            lifecycle_env["CTP_FIXTURE_LIFECYCLE_PHASE_FILE"] = str(Path(directory) / ("phase-next" if next_day else "phase-same"))
+            lifecycle_env["CTP_FIXTURE_DISCONNECT_FILE"] = str(Path(directory) / f"cut-{case}")
+            lifecycle_env["CTP_FIXTURE_LIFECYCLE_PHASE_FILE"] = str(Path(directory) / f"phase-{case}")
+            if case == "explicit":
+                lifecycle_env["CTP_FIXTURE_EXPLICIT_RECONCILIATION"] = "1"
             if next_day:
                 lifecycle_env["CTP_FIXTURE_LIFECYCLE_NEXT_DAY"] = "1"
                 lifecycle_env["CTP_FIXTURE_IDLE_ACCOUNT_FILE"] = str(Path(directory) / "idle-account-next")
@@ -116,18 +122,25 @@ def main():
                 env=lifecycle_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
             )
             print(result.stdout, flush=True)
-            assert result.returncode == 0, next_day
+            assert result.returncode == 0, case
             assert "1 passed; 0 failed" in result.stdout
             assert result.stdout.count("Fixture Trader authenticated") == 2
             assert result.stdout.count("Fixture Trader released") == 2
-            assert result.stdout.count("Fixture Trader emitted late callbacks") == 2
+            assert result.stdout.count("Fixture Trader emitted late callbacks") == (1 if case == "explicit" else 2)
             assert "Fixture Trader received one order insert" not in result.stdout
             assert "Fixture Trader received one order action" not in result.stdout
+            if case == "explicit":
+                assert "explicit Core reconciliation after active disconnect: PASS" in result.stdout
+                assert result.stdout.count("Fixture Trader order query completed") == 3
+                continue
             assert f"native Trader lifecycle generation {'20261202' if next_day else '20261201'}: PASS" in result.stdout
             if next_day:
                 assert "native Trader idle account observation: PASS" in result.stdout
             else:
                 assert "native Trader idle account observation: PASS" not in result.stdout
+
+        if args.lifecycle_only:
+            return
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
         for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",

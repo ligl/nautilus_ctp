@@ -478,3 +478,11 @@ data-closeout 未完成。data-validation 前 19 项 EXIT_0（含 Core 消费、
 本轮 debug 离线证据位于 `target/validation/shutdown.lA3KlZ`，在上述基线的工作区修改上执行。CTP 和 OpenCTP 分别运行 `cargo test --locked --offline --no-default-features --features <family>`，各 423 库测试、44 集成测试通过，9 库测试和 1 性能测试默认忽略。无 SDK 库测试 9 通过。双 SDK 的 md-live-recovery-fixture 均通过，分别记录 9 个成功退订、0 个 unreleased。新增校验规则能拒绝上轮 9 个未释放错误的日志。校验器单元测试 17 通过。两套 SDK 分别运行独立回环 Redis 的 --persistence，r3-covered 和 r4-rollover 均成功。未运行 release、性能或全量回归，未连接任何柜台。
 
 双 SDK 的 run-native-command-fixture.py 各 EXIT_0，每套 SDK 包含 2 个 Trader 生命周期场景、9 个原生命令协议场景和 27 个标准 LiveNode 场景。验证同日及跨日代次隔离、活动路由断线、未决提交查询、撤单重试、迟到回报、手续费未知和费率估算、已覆盖成交重放、平仓预留释放及物理刷新。上述结果仅覆盖本地隔离场景。
+
+## 活动路由失联后的显式 Core 对账（2026-12-12）
+
+基线 `9d83f1d`。修复前，CTP 离线场景在重连后的第二次快照请求报错 `CTP startup execution routes already installed for this generation`。修复后，同代只读查询复用路由。采集期间连接代次、活动版本或已知事实出现冲突时拒绝交付该批快照。详见实施契约 §13.27。
+
+新增场景中，活动连接失联并释放后，宿主显式重连，调用 ExecutionEngine 获取并应用快照。Core 将同日已知 SHFE 挂单从 Accepted 更新为 Canceled。重复对账后仍只有一笔订单和一个撤销事件，原生报单和撤单次数均为零。此证据不覆盖断线期间成交完整性、跨日活动订单恢复或 LiveNode 自动重启对账。生产发送仍关闭。
+
+本轮离线日志位于 `target/validation/reconcile.oH7G9h`。CTP 和 OpenCTP 分别执行 `cargo test --locked --offline --no-default-features --features <family> --lib`，各 423 通过、0 失败、9 忽略，两套 SDK 的 dev 库构建均通过。无 SDK 库测试 9 通过。两套 SDK 的 `run-native-command-fixture.py --lifecycle-only` 各通过 3 个场景，覆盖路由安装前同日及跨日重连、活动路由失联后显式对账。本轮未跑全量回归、Redis 持久化、性能或 release 构建，未连接柜台。

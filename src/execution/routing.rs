@@ -173,6 +173,41 @@ impl ReportRoutes {
         Ok(times)
     }
 
+    /// Compare a repeat observation with native evidence already delivered
+    /// in this generation. No route mutation or inferred Core application.
+    pub(super) fn validate_repeat_snapshot(&self, generation: u64,
+        orders: &[InvestorRow<OrderSnapshot>], trades: &[InvestorRow<TradeSnapshot>],
+    ) -> Result<reconciliation::CancelTimes> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|r| r.generation == generation && r.fault.is_none())
+            .context("CTP mass report route expired")?;
+        let mut times = reconciliation::CancelTimes::new();
+        for row in orders {
+            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+            let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
+                .context("Missing CTP mass order definition")?;
+            let venue = reconciliation::order_id(instrument.id(), &row.trading_day, &row.system_id)?;
+            if let Some(prior) = routes.native_orders.get(&venue) {
+                routes.check_order_witness(venue, row)?;
+                ensure!(row.traded >= prior.native.traded, "CTP mass order regresses known fills");
+                if matches!(prior.native.state, Some(OrderState::Canceled | OrderState::Filled)) {
+                    ensure!(row.state == prior.native.state && row.traded == prior.native.traded,
+                        "CTP mass order contradicts terminal observation");
+                }
+                if let Some(canceled) = prior.canceled { times.insert(venue, canceled); }
+            }
+        }
+        for row in trades {
+            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+            let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
+                .context("Missing CTP mass trade definition")?;
+            let trade = TradeId::new_checked(format!("{}:{}:{}", instrument.id(), row.trading_day, row.trade_id))?;
+            ensure!(routes.trades.get(&trade).is_none_or(|prior| prior.native == *row.trade()),
+                "CTP mass trade contradicts delivered evidence");
+        }
+        Ok(times)
+    }
+
     pub(super) fn is_active(&self, generation: u64) -> bool {
         self.active.lock().is_ok_and(|active| active.as_ref().is_some_and(|routes| routes.generation == generation))
     }

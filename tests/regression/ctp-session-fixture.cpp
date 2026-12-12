@@ -617,6 +617,13 @@ public:
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
         }
+        const char* recovery = std::getenv("CTP_FIXTURE_EXPLICIT_RECONCILIATION");
+        if (recovery) {
+            // An external resting order is canceled while this client is offline.
+            auto row = private_order_row(lifecycle_reopened(), false, "101", "     42");
+            row.SessionID = -43;
+            spi_->OnRspQryOrder(&row, nullptr, id, false);
+        }
         if (working_recovery()) {
             if (!canceled_) {
                 active_order_ = private_order_row(false, false, "101", "     42");

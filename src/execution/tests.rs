@@ -169,10 +169,18 @@ async fn startup_report_requires_complete_consistent_queries(
         }
         _ => panic!("unexpected worker request"),
     }
-    let (report, ()) = tokio::join!(client.generate_mass_status(None), async {
+    // No installed route can account for callbacks before the first snapshot.
+    let dirty = TraderHealth::for_test();
+    dirty.mark_private_update_for_test();
+    *client.health.lock().unwrap() = Some(dirty);
+    assert!(client.generate_mass_status(None).await.is_err());
+    assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    *client.health.lock().unwrap() = Some(TraderHealth::for_test());
+    let (report, first_request) = tokio::join!(client.generate_mass_status(None), async {
         let WorkerRequest::Report { generation, query: ReportQuery::Orders(None), response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected mass order source") };
         assert_eq!(generation, 1);
+        let first_request = get_atomic_clock_realtime().get_time_ns();
         let orders = (0..rows)
             .map(|index| OrderSnapshot {
                 local: crate::ctp_api::LocalOrderIdentity::default(),
@@ -208,12 +216,14 @@ async fn startup_report_requires_complete_consistent_queries(
             requests.recv().await.unwrap() else { panic!("unexpected mass position source") };
         assert_eq!(generation, 1);
         assert!(response.send(Ok(batch(ReportRows::Positions(vec![])).into())).is_ok());
+        first_request
     });
     if !succeeds {
         assert!(report.is_err());
         return;
     }
     let report = report.unwrap().unwrap();
+    assert!(report.ts_init <= first_request && report.ts_init.as_u64() > 0);
     assert_eq!(report.account_id, account_id);
     assert_eq!(report.client_id, ClientId::from("CTP"));
     assert_eq!(report.venue, Venue::from("CTP"));
@@ -297,7 +307,31 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(matches!(requests.try_recv(), Ok(WorkerRequest::QueryAccount { generation: 1, .. })));
     assert!(!client.has_initial_execution_evidence());
     assert!(client.get_account().is_none()); // no account was added to this mock Core cache
-    assert!(client.generate_mass_status(None).await.is_err());
+    // A repeat observation may start after private activity. Activity
+    // during collection invalidates the batch without removing the route.
+    for interrupt in [true, false] {
+        let (mass, first_request) = tokio::join!(client.generate_mass_status(None), async {
+            let mut first_request = None;
+            for rows in [ReportRows::Orders(vec![]), ReportRows::Trades(vec![]), ReportRows::Positions(vec![])] {
+                let WorkerRequest::Report { response, .. } = requests.recv().await.unwrap()
+                    else { panic!("unexpected repeat mass request") };
+                first_request.get_or_insert_with(|| get_atomic_clock_realtime().get_time_ns());
+                let changed = interrupt && matches!(rows, ReportRows::Trades(_));
+                if changed { callback_health.mark_private_update_for_test(); }
+                assert!(response.send(Ok(ReportBatch { trading_day: "20261116".into(),
+                    observed: get_atomic_clock_realtime().get_time_ns(), rows }.into())).is_ok());
+                if changed { break; }
+            }
+            first_request.unwrap()
+        });
+        if interrupt {
+            assert!(mass.unwrap_err().to_string().contains("evidence changed"));
+        } else {
+            let mass = mass.unwrap().unwrap();
+            assert!(mass.ts_init <= first_request && mass.ts_init.as_u64() > 0);
+        }
+        assert!(client.report_routes.is_active(1));
+    }
     // A collected targeted order report also expires across generations,
     // independently of whether the old transport's invalidation has arrived.
     let task = client.generate_order_status_report_task(&cmd).unwrap();
@@ -353,8 +387,10 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         connect_timeout: Duration::from_secs(20), rate_instruments: vec![],
         account_refresh_interval: idle_account.as_ref().map(|_| Duration::from_secs(3)),
     };
-    let mut client = CtpExecutionClient::new(TraderId::from("TESTER-001"), ClientId::from("CTP"),
-        CacheView::new(Rc::new(RefCell::new(Cache::default()))), config)?;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let trader = nautilus_common::msgbus::get_message_bus().borrow().trader_id;
+    let client_id = ClientId::from("CTP");
+    let mut client = CtpExecutionClient::new(trader, client_id, CacheView::new(cache.clone()), config)?;
     client.emitter.set_sender(exec_tx);
 
     async fn socket(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SystemEvent>, expected: SocketState) -> Result<()> {
@@ -374,6 +410,62 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         assert_eq!(state.balances[0].total, funds);
         assert_eq!(state.info.as_ref().unwrap().get("ctp_account").unwrap()["trading_day"], day);
         Ok(())
+    }
+    if std::env::var_os("CTP_FIXTURE_EXPLICIT_RECONCILIATION").is_some() {
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_execution::engine::ExecutionEngine;
+
+        let instrument = intent::tests::contract();
+        let venue = reconciliation::order_id(instrument.id(), "20261201", "42")?;
+        cache.borrow_mut().add_instrument(instrument)?;
+        let generation = Arc::clone(&client.generation);
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(client))?;
+        engine.connect().await?;
+        socket(&mut systems, SocketState::Connected).await?;
+        account(&mut events, "20261201", Money::from("1000000 CNY")).await?;
+        let first = generation.load(Ordering::Acquire);
+        let initial = engine.generate_mass_status(&client_id, None).await?.context("Missing initial mass")?;
+        engine.reconcile_execution_mass_status(&initial);
+        let owner = *cache.borrow().client_order_id(&venue).context("Missing external order")?;
+        assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Accepted);
+
+        std::fs::write(&disconnect, b"disconnect active route")?;
+        socket(&mut systems, SocketState::Disconnected).await?;
+        assert!(engine.check_disconnected());
+        assert!(engine.generate_mass_status(&client_id, None).await.is_err());
+        assert!(engine.disconnect().await.is_err(), "active loss must reach the host");
+        assert!(events.try_recv().is_err() && systems.try_recv().is_err());
+        std::fs::write(&phase, b"venue canceled the order during the gap")?;
+        engine.connect().await?;
+        socket(&mut systems, SocketState::Connected).await?;
+        account(&mut events, "20261201", Money::from("1000001 CNY")).await?;
+        let second = generation.load(Ordering::Acquire);
+        assert!(second > first);
+        for expected in [OrderStatus::Accepted, OrderStatus::Canceled] {
+            let start = get_atomic_clock_realtime().get_time_ns();
+            let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing new mass")?;
+            assert!(mass.ts_init >= start);
+            assert_eq!(mass.order_reports().len(), 1);
+            let row = &mass.order_reports()[&venue];
+            assert_eq!(row.client_order_id, Some(owner));
+            assert_eq!(row.order_status, OrderStatus::Canceled);
+            assert!(mass.ts_init <= row.ts_init);
+            assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
+            assert_eq!(cache.borrow().order(&owner).unwrap().status(), expected);
+            engine.reconcile_execution_mass_status(&mass);
+            assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Canceled);
+            assert_eq!(cache.borrow().orders_refs(None, None, None, None, None).len(), 1);
+            assert_eq!(cache.borrow().order(&owner).unwrap().events().into_iter()
+                .filter(|event| matches!(event, nautilus_model::events::OrderEventAny::Canceled(_))).count(), 1);
+            assert_eq!(generation.load(Ordering::Acquire), second);
+        }
+        engine.disconnect().await?;
+        socket(&mut systems, SocketState::Disconnected).await?;
+        assert!(events.try_recv().is_err() && systems.try_recv().is_err());
+        println!("explicit Core reconciliation after active disconnect: PASS");
+        return Ok(());
     }
     client.connect().await?;
     socket(&mut systems, SocketState::Connected).await?;
@@ -408,7 +500,10 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     assert!(mass.fill_reports().is_empty());
     assert!(mass.position_reports().is_empty());
     assert!(client.report_routes.is_active(second));
-    assert!(client.generate_mass_status(None).await.is_err(), "do not reinstall live routes");
+    let repeated = client.generate_mass_status(None).await?.context("Missing repeat status")?;
+    assert!(repeated.ts_init >= mass.ts_init);
+    assert!(client.report_routes.is_active(second));
+    assert_eq!(client.generation.load(Ordering::Acquire), second);
 
     if let Some(marker) = idle_account {
         let health = client.health.lock().unwrap().clone().unwrap();

@@ -72,7 +72,7 @@ pub(super) fn project_mass_status(
     let report = compose_mass_rows(
         &coverage.login_trading_day, &coverage.orders, &coverage.trades, &coverage.positions,
         get_atomic_clock_realtime().get_time_ns(), cache, client_id, account, venue,
-        coverage.collected_from,
+        coverage.collected_from, &CancelTimes::new(),
     )?;
     coverage.ensure_current()?;
     Ok(report)
@@ -81,25 +81,25 @@ pub(super) fn project_mass_status(
 /// Public read-only mass composition from three independent native queries.
 /// No position detail, physical inventory, or dispatch baseline is used.
 pub(super) fn compose_read_only_mass(
-    order_batch: ReportBatch, trade_batch: ReportBatch, position_batch: ReportBatch,
-    cache: &Cache, client: ClientId, account: AccountId, venue: Venue, observed_from: UnixNanos,
+    order_batch: &ReportBatch, trade_batch: &ReportBatch, position_batch: &ReportBatch,
+    cache: &Cache, client: ClientId, account: AccountId, venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes,
 ) -> Result<ExecutionMassStatus> {
     let day = order_batch.trading_day.as_str();
     ensure!(trade_batch.trading_day == day && position_batch.trading_day == day,
         "CTP mass report sources span trading days");
     let observed = order_batch.observed.max(trade_batch.observed).max(position_batch.observed);
-    let ReportRows::Orders(native_orders) = order_batch.rows else { anyhow::bail!("CTP unexpected mass order response"); };
-    let ReportRows::Trades(native_trades) = trade_batch.rows else { anyhow::bail!("CTP unexpected mass trade response"); };
-    let ReportRows::Positions(native_positions) = position_batch.rows else { anyhow::bail!("CTP unexpected mass position response"); };
-    compose_mass_rows(day, &native_orders, &native_trades, &native_positions,
-        observed, cache, client, account, venue, observed_from)
+    let ReportRows::Orders(native_orders) = &order_batch.rows else { anyhow::bail!("CTP unexpected mass order response"); };
+    let ReportRows::Trades(native_trades) = &trade_batch.rows else { anyhow::bail!("CTP unexpected mass trade response"); };
+    let ReportRows::Positions(native_positions) = &position_batch.rows else { anyhow::bail!("CTP unexpected mass position response"); };
+    compose_mass_rows(day, native_orders, native_trades, native_positions,
+        observed, cache, client, account, venue, observed_from, cancellations)
 }
 
 fn compose_mass_rows(
     day: &str, native_orders: &[InvestorRow<OrderSnapshot>],
     native_trades: &[InvestorRow<TradeSnapshot>], native_positions: &[PositionSnapshot],
     observed: UnixNanos, cache: &Cache, client: ClientId, account: AccountId,
-    venue: Venue, observed_from: UnixNanos,
+    venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes,
 ) -> Result<ExecutionMassStatus> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
@@ -111,7 +111,7 @@ fn compose_mass_rows(
     // At the composition boundary (not granular reports), validate the
     // actual cross-source identity and quantity evidence, and derive avg_px
     // and last-fill timestamps only from real native trades.
-    let mut orders = validate_order_trade_rows(native_orders, native_trades, cache, account, observed)?;
+    let mut orders = validate_order_trade_rows(native_orders, native_trades, cache, account, observed, cancellations)?;
     for report in &mut orders {
         correlate_cached_order(cache, client, report)?;
         if let Some(id) = report.client_order_id {
@@ -772,21 +772,23 @@ pub(super) fn trade_fact(
 fn validate_order_trade_coverage(
     coverage: &ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
 ) -> Result<Vec<OrderStatusReport>> {
-    let result = validate_order_trade_rows(&coverage.orders, &coverage.trades, cache, account, observed)?;
+    let result = validate_order_trade_rows(&coverage.orders, &coverage.trades, cache, account, observed, &CancelTimes::new())?;
     coverage.ensure_current()?;
     Ok(result)
 }
 
 fn validate_order_trade_rows(
     native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
-    cache: &Cache, account: AccountId, observed: UnixNanos,
+    cache: &Cache, account: AccountId, observed: UnixNanos, cancellations: &CancelTimes,
 ) -> Result<Vec<OrderStatusReport>> {
     let mut orders = HashMap::with_capacity(native_orders.len());
     let mut reports = Vec::with_capacity(native_orders.len());
     let mut local_ids = HashSet::new();
     for row in native_orders {
         let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
-        let report = order_report(row, account, observed, instrument)?;
+        let venue = order_id(instrument.id(), &row.trading_day, &row.system_id)?;
+        let report = order_report_with_cancel_witness(row, account, observed, instrument,
+            cancellations.get(&venue).copied())?;
         ensure!(orders.insert(report.venue_order_id,
             (row, instrument, reports.len(), 0_i64, Decimal::ZERO, report.ts_accepted)).is_none(),
             "CTP duplicate native order identity");
@@ -827,7 +829,8 @@ fn validate_order_trade_rows(
     Ok(reports)
 }
 
-pub(super) fn order_report(
+#[cfg(test)]
+fn order_report(
     row: &OrderSnapshot,
     account: AccountId,
     observed: UnixNanos,
@@ -991,6 +994,14 @@ mod tests {
         routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderHealth::for_test(),
             &cache, &mass, &rows, &[], true).unwrap();
         let times = routes.query_cancellations(1, [&row], None).unwrap();
+        let snapshot = routes.validate_repeat_snapshot(1, &rows, &[]).unwrap();
+        assert_eq!(snapshot, times);
+        let repeated = validate_order_trade_rows(&rows, &[], &cache, account, later, &snapshot).unwrap();
+        assert_eq!(repeated[0].ts_last, first.ts_last);
+        let mut stale = rows.clone();
+        stale[0].state = Some(OrderState::Resting);
+        assert!(routes.validate_repeat_snapshot(1, &stale, &[]).is_err());
+        assert!(routes.validate_repeat_snapshot(2, &rows, &[]).is_err());
         assert!(routes.query_cancellations(2, [&row], None).is_err());
         let mut foreign = row.clone();
         foreign.local.order_ref = "102".into();
@@ -1418,10 +1429,10 @@ mod tests {
 
         let batch = |rows| ReportBatch { trading_day: "20261201".into(), observed, rows };
         let mass = compose_read_only_mass(
-            batch(ReportRows::Orders(coverage.orders.clone())),
-            batch(ReportRows::Trades(coverage.trades.clone())),
-            batch(ReportRows::Positions(coverage.positions.clone())),
-            &cache, client, account, ctp_venue(), observed,
+            &batch(ReportRows::Orders(coverage.orders.clone())),
+            &batch(ReportRows::Trades(coverage.trades.clone())),
+            &batch(ReportRows::Positions(coverage.positions.clone())),
+            &cache, client, account, ctp_venue(), observed, &CancelTimes::new(),
         ).unwrap();
         // Retain raw sources for the later forward-status case, not a
         // second runtime state. The legacy fixture remains separately tested.
@@ -1549,10 +1560,10 @@ mod tests {
             isolated.positions = native_positions.clone();
             let isolated_mass = project_mass_status(&isolated, &cache, client, account, ctp_venue()).unwrap();
             let public_mass = compose_read_only_mass(
-                batch(ReportRows::Orders(native_orders)),
-                batch(ReportRows::Trades(native_trades)),
-                batch(ReportRows::Positions(native_positions)),
-                &cache, client, account, ctp_venue(), observed,
+                &batch(ReportRows::Orders(native_orders)),
+                &batch(ReportRows::Trades(native_trades)),
+                &batch(ReportRows::Positions(native_positions)),
+                &cache, client, account, ctp_venue(), observed, &CancelTimes::new(),
             ).unwrap();
             // Different collection timestamps are expected; the native
             // economic facts and forward status must agree.
