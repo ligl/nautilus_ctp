@@ -38,3 +38,5 @@ bash test.sh --full
 旧统一回归 58bada0 顶层 12 项 EXIT_0，性能审查已通过 S 清理范围。E1–E5 集中本地回归在 `97dd8d3` 取得双 SDK 标准执行与 Redis 恢复证据，`dd78ca6` 的四项空仓/费率活动路由失效补测通过；旧文件身份测试已退役，最终清理修订 `4cc020c` 全量离线回归 12/12、执行账户 17/17 项实际命令 EXIT_0（project.dCjtBK）；后续联合研究 J11/J12 局部修正 `4a2639e` 同样通过完整离线回归 12/12、执行账户 17/17（project.bQIfmA）；性能审查、延期/阻塞及证据限制详见当前 checkpoint。独立 SDK 协议诊断保留于 `src/execution/tests/native_protocol.rs`，不拥有 Core 经济状态或持久化。EXIT_0 仅代表实际命令成功，DEFERRED 不计通过，生产交易仍关闭。记录实际 commit、环境、锁、输入、判据与结果，不通过删除安全断言取得绿色结果。
 
 [CTP 6.7.13 原生实证复审](ctp-6713-native-evidence-review.md)：七个实证专题、既有 SimNow 样本和本机离线 inventory。未替代真实柜台验收。
+
+[CTP 6.7.13 SHFE 手续费离线验证](ctp-6713-commission-verification.md)：既有采集盘点、结算分片哈希核对及逐笔费用候选复算；仅本机研究，不解除生产门禁。

@@ -69,7 +69,8 @@ def rows(events, kind):
 def complete_query(events, kind):
     group = [e for e in events if e.get("kind") == kind]
     require(bool(group), "MISSING_" + kind.upper())
-    require(len({(e.get("domain"), e.get("connection"), e.get("request_id"))
+    require(all(e.get("domain") == "Trader" for e in group)
+            and len({(e.get("domain"), e.get("connection"), e.get("request_id"))
                  for e in group}) == 1 and group[0].get("request_id") is not None
             and all(e.get("error_id") in (None, 0) for e in group)
             and group[-1].get("is_last") is True
@@ -80,6 +81,7 @@ def complete_query(events, kind):
 
 def inventory(root):
     report = []
+    skipped = Counter()
     for p in sorted(root.glob("simnow*/run-*/events.jsonl")):
         try:
             events, day, digest = load_run(p.parent)
@@ -109,17 +111,22 @@ def inventory(root):
                            "settlement_fragments": len(statements),
                            "settlement_bytes": sum(int(r.get("content_bytes", 0))
                                                    for r in statements)})
-        except (EvidenceError, OSError, ValueError, KeyError, TypeError, ArithmeticError):
-            # Do not echo exception text: capture fields may contain private data.
-            continue
+        except EvidenceError as e:
+            skipped[str(e)] += 1  # Fixed diagnostic labels only.
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            skipped["INVALID_OR_UNAVAILABLE_CAPTURE"] += 1
     return {"scope": "candidate inventory only; account linkage and rate effective time unproven",
-            "root_present": root.is_dir(), "candidate_runs": len(report), "runs": report}
+            "root_present": root.is_dir(), "candidate_runs": len(report), "skipped_counts": dict(skipped), "runs": report}
 
 
 def settlement_text(events, body, day):
     requests = rows(events, "settlement_query")
     require(len(requests) == 1 and requests[0].get("TradingDay") == day
             and requests[0].get("CurrencyID") in ("", "CNY"), "SETTLEMENT_REQUEST_SCOPE")
+    query_events = [e for e in events if e.get("kind") == "settlement_query"]
+    response_ids = {e.get("request_id") for e in events
+                    if e.get("kind") == "settlement_statement"}
+    require(response_ids == {query_events[0].get("request_id")}, "SETTLEMENT_REQUEST_ID")
     fragments = complete_query(events, "settlement_statement")
     require(bool(fragments), "EMPTY_SETTLEMENT")
     pos = 0
@@ -194,6 +201,7 @@ def compare(trades, statement, rates, multiplier):
     fixed_total = Decimal(0)
     matches = Counter()
     group = defaultdict(lambda: [Decimal(0), Decimal(0)])
+    fills_per_order = Counter()
     multi = 0
     for identity, date, direction, offset, p, q, fee in statement:
         require(identity in lookup, "UNMATCHED_OR_DUPLICATE_STATEMENT_TRADE")
@@ -210,6 +218,7 @@ def compare(trades, statement, rates, multiplier):
         fixed_total += v
         group[t["OrderSysID"].strip()][0] += m
         group[t["OrderSysID"].strip()][1] += v
+        fills_per_order[t["OrderSysID"].strip()] += 1
         multi += q > 1
         for name, calc in {
             "per_fill_half_up": round_cent(m) + v,
@@ -221,7 +230,7 @@ def compare(trades, statement, rates, multiplier):
             matches[name] += calc == fee
     require(not lookup, "UNMATCHED_TRADES")
     return {"matched_identities": len(statement), "multi_lot_fills": multi,
-            "orders": len(group), "multi_fill_orders": len(statement) - len(group),
+            "orders": len(group), "multi_fill_orders": sum(n > 1 for n in fills_per_order.values()),
             "algorithm_matches": dict(matches), "settlement_total": str(actual_total),
             "per_order_round_total": str(sum(round_cent(m) + v for m, v in group.values())),
             "aggregate_round_total": str(round_cent(raw_total) + fixed_total),
@@ -289,8 +298,9 @@ def self_test():
         else:
             raise AssertionError("invalid identity or terms accepted")
     raw = s.encode("gb18030")
-    events = [{"kind": "settlement_query", "data": {"TradingDay": "20261201", "CurrencyID": "CNY"}},
-              {"kind": "settlement_statement", "request_id": 17, "is_last": True,
+    events = [{"kind": "settlement_query", "request_id": 17,
+               "data": {"TradingDay": "20261201", "CurrencyID": "CNY"}},
+              {"kind": "settlement_statement", "domain": "Trader", "request_id": 17, "is_last": True,
                "data": {"TradingDay": "", "CurrencyID": "CNY", "content_bytes": len(raw),
                         "content_sha256": hashlib.sha256(raw).hexdigest()}}]
     assert settlement_text(events, raw, "20261201") == s
