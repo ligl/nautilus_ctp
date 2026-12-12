@@ -617,7 +617,11 @@ async fn native_live_node_orders() -> Result<()> {
             let close = cache.order(&ClientOrderId::from("O-CLOSE")).context("Missing Core closing order")?;
             assert!(position.is_closed());
             assert_eq!(position.quantity, Quantity::from(0));
-            assert_eq!(position.realized_pnl, Some(Money::from(if fee_mode == "rates" { "-6.25 CNY" } else { "-5 CNY" })));
+            // Position retains exact commissions; Portfolio snapshot and broker cash use currency cents.
+            let realized = if fee_mode == "rates" {
+                Money::from_decimal_exact("-6.246".parse()?, Currency::CNY())?
+            } else { Money::from("-5 CNY") };
+            assert_eq!(position.realized_pnl, Some(realized));
             assert_eq!(close.status(), OrderStatus::Filled);
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);
