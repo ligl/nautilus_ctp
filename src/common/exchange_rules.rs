@@ -5,20 +5,25 @@
 //! deliberately exercised only by tests until their execution consumers and
 //! native evidence are available.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
+use anyhow::Context;
 use nautilus_model::types::Quantity;
 use rust_decimal::Decimal;
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 use serde::{Serialize, Serializer};
 
 use crate::{close::ClosePriority, common::enums::Offset};
 #[cfg(test)]
 use crate::common::enums::CtpExchange;
 
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
     value.map(|amount| amount.to_string()).serialize(serializer)
 }
 
 /// Both terms are required for an economic estimate; a known zero is valid.
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct RateTerms {
     #[serde(serialize_with = "serialize_amount")]
@@ -27,6 +32,7 @@ pub(crate) struct RateTerms {
     pub by_volume: Option<Decimal>,
 }
 
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 impl RateTerms {
     /// An unrounded estimate, never a settlement amount. The caller must
     /// establish direction/offset, price basis, rate scope and effective time.
@@ -41,7 +47,6 @@ impl RateTerms {
             .and_then(|amount| amount.checked_mul(Decimal::from(quantity)))
             .context("Rate estimate exceeds Decimal bounds")
     }
-
 }
 
 fn checked_close_request(request: Quantity, logical_available: Quantity) -> Result<Decimal> {
@@ -89,6 +94,7 @@ pub(crate) fn allocate_dated_close(
 }
 
 // This allocation is an internal value, not an order or fee ledger.
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommissionAllocation {
     Open(u32),
@@ -96,6 +102,7 @@ pub(crate) enum CommissionAllocation {
     UnallocatedClose(u32),
 }
 
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 impl CommissionAllocation {
     /// Translation of the existing observed-offset estimate. No new market
     /// rules or history/command admission are implied by this mapping.
