@@ -108,6 +108,20 @@ mod tests {
     }
 
     #[test]
+    fn capture_preserves_native_quantity_facts_without_fabricating_missing_values() {
+        let old = read(&[sample()]).unwrap().pop().unwrap();
+        assert!(CtpOrderQuantityLimits::from_contract(&old).unwrap().is_none());
+        let mut recorded = sample();
+        recorded["data"]["MinLimitOrderVolume"] = json!(2);
+        recorded["data"]["MinMarketOrderVolume"] = json!(2);
+        recorded["data"]["MaxLimitOrderVolume"] = json!(100);
+        recorded["data"]["MaxMarketOrderVolume"] = json!(100);
+        let definition = read(&[recorded]).unwrap().pop().unwrap();
+        assert_eq!(definition.min_quantity, Some(nautilus_model::types::Quantity::from(2)));
+        assert_eq!(definition.max_quantity, Some(nautilus_model::types::Quantity::from(100)));
+    }
+
+    #[test]
     fn rejects_incomplete_failed_duplicate_or_wrong_identity() {
         let mut incomplete = sample();
         incomplete["is_last"] = json!(false);
