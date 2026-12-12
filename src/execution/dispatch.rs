@@ -589,7 +589,14 @@ impl Dispatch {
         }
     }
 
-    pub(super) fn cancel(&mut self, session: &mut TraderSession, cmd: CancelOrder) -> Result<()> {
+    pub(super) fn cancel(&mut self, session: &mut TraderSession, routes: &super::routing::ReportRoutes,
+        epoch: u64, cmd: CancelOrder) -> Result<()> {
+        if self.ready() && !self.orders.contains_key(&cmd.client_order_id)
+            && !self.terminal.contains_key(&cmd.client_order_id)
+        {
+            let day = self.baseline_day.as_deref().context("CTP execution not ready")?;
+            return routes.cancel(epoch, day, session, &self.emitter, cmd);
+        }
         let result = (|| -> Result<i32> {
             ensure!(self.ready(), "CTP execution not ready");
             ensure!(self.by_request.len() < MAX_COMMAND_ATTEMPTS,
@@ -819,6 +826,7 @@ impl Dispatch {
                     }
                 }
             }
+            if routes.observe_cancel_reply(epoch, &self.emitter, &event)? { return Ok(()); }
             if self.owns_event(&event)? {
                 return self.observe(event);
             }

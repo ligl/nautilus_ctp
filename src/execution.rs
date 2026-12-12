@@ -747,10 +747,13 @@ impl ExecutionClient for CtpExecutionClient {
         bail!("CTP execution is read-only")
     }
 
-    fn cancel_order(&self, command: CancelOrder) -> Result<()> {
+    fn cancel_order(&self, mut command: CancelOrder) -> Result<()> {
         {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             dispatch::validate_cancel(&cache, &command, self.trader_id, self.client_id, self.account_id())?;
+            if command.venue_order_id.is_none() {
+                command.venue_order_id = cache.order(&command.client_order_id).and_then(|order| order.venue_order_id());
+            }
         }
         let generation = self.generation.load(Ordering::Acquire);
         if self.dispatch_profile.is_none() || generation != 1 || !self.is_connected() {

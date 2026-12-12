@@ -6,11 +6,12 @@
 use std::{collections::HashMap, sync::Mutex};
 
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::ExecutionReport};
-use nautilus_core::UnixNanos;
+use nautilus_common::{cache::Cache, messages::{ExecutionReport, execution::CancelOrder}};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus},
+    events::{OrderCancelRejected, OrderEventAny},
     identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
@@ -20,12 +21,21 @@ use nautilus_model::{
 use tokio::sync::Notify;
 
 use crate::{common::enums::{CtpExchange, ctp_venue, split_future_id},
-    ctp_api::{InvestorRow, Offset, OrderSnapshot, TradeSnapshot, TraderPrivateEvent}};
+    ctp_api::{CommandAttempt, InvestorRow, Offset, OrderSnapshot, OrderState, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession}};
 use super::reconciliation;
 
 const MAX_REPORT_TRADE_WITNESSES: usize = 16_384;
 const MAX_REPORT_ORDER_WITNESSES: usize = 4096;
 const MAX_HELD_REPORT_TRADES: usize = 256;
+const MAX_REPORT_CANCEL_ATTEMPTS: usize = 8192;
+
+// Native action correlation only. Report-owned orders remain report-owned.
+struct ReportCancel {
+    command: CancelOrder,
+    venue: VenueOrderId,
+    attempt: CommandAttempt,
+    rejected: Option<i32>,
+}
 
 #[derive(Clone)]
 struct HeldTrade {
@@ -51,7 +61,8 @@ struct ActiveRoutes {
     generation: u64,
     definitions: HashMap<(CtpExchange, String), InstrumentAny>,
     owners: HashMap<VenueOrderId, OrderContext>,
-    native_orders: HashMap<VenueOrderId, OrderSnapshot>,
+    native_orders: HashMap<VenueOrderId, InvestorRow<OrderSnapshot>>,
+    actions: HashMap<i32, ReportCancel>,
     held: HashMap<TradeId, HeldTrade>,
     next_held_sequence: u64,
     trades: HashMap<TradeId, TradeWitness>,
@@ -66,7 +77,7 @@ impl ReportRoutes {
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
         restore_known: bool) -> Result<()> {
         let mut routes = ActiveRoutes { generation, definitions: HashMap::new(), owners: HashMap::new(),
-            native_orders: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), fault: None };
+            native_orders: HashMap::new(), actions: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(reconciliation::contract(cache, definition.id())?.clone())?;
@@ -90,11 +101,10 @@ impl ReportRoutes {
                 .context("Missing definition for report-owned order")?;
             let venue = reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("Missing report-owned native order")?;
-            if matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
-                && (restore_known || reconciliation::report_owned(cache, report)?)
+            if restore_known || reconciliation::report_owned(cache, report)?
             {
-                routes.check_order_witness(venue, row)?;
-                routes.native_orders.insert(venue, row.clone());
+                routes.check_order_witness(venue, native)?;
+                routes.native_orders.insert(venue, native.clone());
             }
         }
         let fills: HashMap<_, _> = mass.fill_reports().into_values().flatten().map(|report| (report.trade_id, report)).collect();
@@ -173,6 +183,68 @@ impl ReportRoutes {
         routes.register(venue, context)
     }
 
+    /// The original scoped native row is the only cancel selector. A Core
+    /// venue ID is not a substitute for the raw padded OrderSysID.
+    pub(super) fn cancel(&self, generation: u64, day: &str, session: &mut TraderSession,
+        emitter: &ExecutionEventEmitter, cmd: CancelOrder) -> Result<()> {
+        let result = (|| -> Result<i32> {
+            let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+            let routes = active.as_mut().filter(|routes| routes.generation == generation)
+                .context("CTP report-owned cancel outside active route")?;
+            ensure!(routes.fault.is_none(), "CTP report route invalidated");
+            let venue = cmd.venue_order_id.context("Missing confirmed Core venue order identity")?;
+            let native = routes.cancel_target(day, &cmd)?.clone();
+            ensure!(routes.actions.len() < MAX_REPORT_CANCEL_ATTEMPTS,
+                "CTP report cancel correlation capacity exhausted");
+            session.dispatch_cancel(&native, cmd.instrument_id, &native.instrument, |attempt| {
+                routes.actions.insert(attempt.id(), ReportCancel {
+                    command: cmd.clone(), venue, attempt, rejected: None,
+                });
+            })
+        })();
+        match result {
+            Ok(0) => Ok(()),
+            Ok(code) => {
+                log::warn!("CTP report-owned cancel {} unresolved: native result {code}", cmd.command_id);
+                Ok(())
+            }
+            Err(error) => super::dispatch::deny_cancel(emitter, &cmd, &error.to_string()),
+        }
+    }
+
+    /// A command reply has its own request ownership, irrespective of
+    /// the order's report ownership. Success is not terminal evidence.
+    pub(super) fn observe_cancel_reply(&self, generation: u64, emitter: &ExecutionEventEmitter,
+        event: &TraderPrivateEvent) -> Result<bool> {
+        let TraderPrivateEvent::Command(at, reply) = event else { return Ok(false); };
+        let Some(request) = reply.payload_id() else { return Ok(false); };
+        let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let Some(routes) = active.as_mut().filter(|routes| routes.generation == generation) else { return Ok(false); };
+        let Some(action) = routes.actions.get_mut(&request) else { return Ok(false); };
+        ensure!(routes.fault.is_none(), "CTP report route invalidated");
+        let evidence = action.attempt.verify(reply)?;
+        if let Some(code) = action.rejected {
+            ensure!(matches!(evidence, ReplyEvidence::Incomplete) || evidence == ReplyEvidence::ReportedError(code),
+                "CTP conflicting repeated report cancel rejection");
+            return Ok(true);
+        }
+        if let ReplyEvidence::ReportedError(code) = evidence {
+            let terminal = routes.native_orders.get(&action.venue)
+                .is_some_and(|row| matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)));
+            if !terminal {
+                let cmd = &action.command;
+                let mut event = OrderCancelRejected::new(emitter.trader_id(), cmd.strategy_id,
+                    cmd.instrument_id, cmd.client_order_id, format!("CTP action error {code}").as_str().into(),
+                    UUID4::new(), *at, get_atomic_clock_realtime().get_time_ns(), false,
+                    Some(action.venue), Some(emitter.account_id()));
+                event.causation_id = Some(cmd.command_id);
+                emitter.try_send_order_event(OrderEventAny::CancelRejected(event))?;
+            }
+            action.rejected = Some(code);
+        }
+        Ok(true)
+    }
+
     fn project_order(&self, generation: u64, day: &str, account: AccountId,
         at: UnixNanos, observation: &InvestorRow<OrderSnapshot>) -> Result<OrderStatusReport> {
         let row = observation.order();
@@ -225,9 +297,26 @@ impl ReportRoutes {
             let routes = active.as_mut().filter(|routes| routes.generation == generation)
                 .context("CTP private order outside active report route")?;
             ensure!(routes.fault.is_none(), "CTP report route invalidated");
-            routes.check_order_witness(venue, observation.order())?;
+            routes.check_order_witness(venue, &observation)?;
+            // Do not regress a confirmed terminal selector or cumulative
+            // native quantity on a replay. New economic facts use reports.
+            if let Some(prior) = routes.native_orders.get(&venue) {
+                let terminal = matches!(prior.state, Some(OrderState::Filled | OrderState::Canceled));
+                if terminal && !matches!(observation.state, Some(OrderState::Filled | OrderState::Canceled)) {
+                    ensure!(observation.traded <= prior.traded, "CTP stale order contains new economic facts");
+                    return Ok(());
+                }
+                if terminal {
+                    ensure!(prior.state == observation.state && prior.traded == observation.traded
+                        && prior.cancel_time == observation.cancel_time, "CTP conflicting terminal report status");
+                } else if observation.traded < prior.traded {
+                    ensure!(!matches!(observation.state, Some(OrderState::Filled | OrderState::Canceled)),
+                        "CTP regressing terminal report quantity");
+                    return Ok(());
+                }
+            }
             emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
-            routes.native_orders.entry(venue).or_insert_with(|| observation.order().clone());
+            routes.native_orders.insert(venue, observation.as_ref().clone());
             let mut held = routes.held.values().filter(|trade| trade.venue == venue).cloned().collect::<Vec<_>>();
             held.sort_unstable_by_key(|trade| trade.sequence);
             held
@@ -279,7 +368,7 @@ impl ReportRoutes {
         let ts_event = reconciliation::event_time(&row.date, &row.time)?;
         ensure!(ts_event <= at, "CTP private trade timestamp later than observation");
         let native_order = recovered.as_ref().map(|(_, native)| *native)
-            .or_else(|| routes.native_orders.get(&venue));
+            .or_else(|| routes.native_orders.get(&venue).map(|row| row.order()));
         if let Some(native_order) = native_order {
             let (id, actual_px, actual_at) = reconciliation::trade_fact(row, native_order, definition, at)?;
             ensure!(id == trade && actual_px == price && actual_at == ts_event,
@@ -337,8 +426,12 @@ impl ActiveRoutes {
         Ok(())
     }
 
-    fn check_order_witness(&self, venue: VenueOrderId, row: &OrderSnapshot) -> Result<()> {
+    fn check_order_witness(&self, venue: VenueOrderId, observation: &InvestorRow<OrderSnapshot>) -> Result<()> {
+        let row = observation.order();
+        ensure!(observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
+            "CTP report-owned order lacks original venue selector");
         if let Some(prior) = self.native_orders.get(&venue) {
+            ensure!(prior.raw_system_id() == observation.raw_system_id(), "CTP conflicting raw venue selector");
             ensure!(row.local == prior.local && row.exchange == prior.exchange
                 && row.instrument == prior.instrument && row.trading_day == prior.trading_day
                 && row.side == prior.side && row.offset == prior.offset && row.quantity == prior.quantity
@@ -349,6 +442,20 @@ impl ActiveRoutes {
                 "CTP native report order witness capacity exhausted");
         }
         Ok(())
+    }
+
+    fn cancel_target(&self, day: &str, cmd: &CancelOrder) -> Result<&InvestorRow<OrderSnapshot>> {
+        let venue = cmd.venue_order_id.context("Missing confirmed Core venue order identity")?;
+        let owner = self.owners.get(&venue).context("Missing registered Core report order attribution")?;
+        ensure!(owner.identity.client_order_id == cmd.client_order_id
+            && owner.identity.strategy_id == cmd.strategy_id && owner.identity.instrument_id == cmd.instrument_id,
+            "CTP report-owned cancel identity mismatch");
+        let row = self.native_orders.get(&venue).context("Missing native report order selector")?;
+        ensure!(row.trading_day == day && row.local.is_complete()
+            && matches!(row.state, Some(OrderState::Resting | OrderState::Partial))
+            && !self.actions.values().any(|action| action.venue == venue && action.rejected.is_none()),
+            "CTP report-owned order has no current cancelable selector or an unresolved cancel");
+        Ok(row)
     }
 
     fn register(&mut self, venue: VenueOrderId, context: OrderContext) -> Result<()> {

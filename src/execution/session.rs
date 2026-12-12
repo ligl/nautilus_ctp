@@ -405,7 +405,7 @@ impl TraderWorker {
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
-                                dispatch.cancel(session, command)?;
+                                dispatch.cancel(session, &self.report_routes, epoch, command)?;
                             } else {
                                 dispatch::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")?;
                             }
