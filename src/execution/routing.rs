@@ -10,7 +10,7 @@ use nautilus_common::{cache::Cache, messages::{ExecutionReport, execution::Cance
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_model::{
-    enums::{LiquiditySide, OrderSide, OrderStatus},
+    enums::{LiquiditySide, OrderSide},
     events::{OrderCancelRejected, OrderEventAny},
     identifiers::{AccountId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -489,12 +489,12 @@ mod tests {
     use nautilus_common::{cache::{Cache, CacheView},
         clock::VirtualClock, messages::ExecutionEvent, msgbus::get_message_bus};
     use nautilus_execution::engine::ExecutionEngine;
-    use nautilus_model::identifiers::{ClientId, TraderId};
+    use nautilus_model::{enums::OrderStatus, identifiers::{ClientId, TraderId}};
     use rust_decimal::Decimal;
     use super::*;
     use crate::{
         config::{CtpCredentials, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig},
-        ctp_api::{CtpOrderSide, LocalOrderIdentity, OrderState},
+        ctp_api::{CtpOrderSide, LocalOrderIdentity},
         execution::{CtpExecutionClient, intent::tests::contract},
     };
 
