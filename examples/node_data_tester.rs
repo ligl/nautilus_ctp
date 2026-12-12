@@ -398,13 +398,15 @@ mod native {
                         .context("Missing CTP account metadata")?;
                     ensure!(
                         state.is_reported
-                            && raw["schema_version"] == 2
+                            && raw["schema_version"] == 3
                             && raw["currency_id"] == "CNY"
                             && raw["received_at_ns"].as_u64() == Some(state.ts_event.as_u64())
                             && raw["balance"].is_string()
                             && raw["available"].is_string()
                             && raw["position_profit"].is_string()
-                            && raw["margin_projection"] == "unmapped",
+                            && raw["balance_projection"] == "available_plus_actual_locks"
+                            && raw["portfolio_equity_matches_broker"] == false
+                            && raw["margin_projection"] == "account_scope",
                         "CTP account observation changed across the Core boundary"
                     );
                     println!("CTP account facts visible in Nautilus");
