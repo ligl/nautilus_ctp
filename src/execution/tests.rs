@@ -297,6 +297,17 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(!client.has_initial_execution_evidence());
     assert!(client.get_account().is_none()); // no account was added to this mock Core cache
     assert!(client.generate_mass_status(None).await.is_err());
+    // A collected targeted order report also expires across generations,
+    // independently of whether the old transport's invalidation has arrived.
+    let task = client.generate_order_status_report_task(&cmd).unwrap();
+    let ((), ()) = tokio::join!(task.collection, async {
+        let WorkerRequest::QueryOrders { generation, response, .. } = requests.recv().await.unwrap()
+            else { panic!("unexpected order query request") };
+        assert_eq!(generation, 1);
+        assert!(response.send(Ok(vec![make_row()])).is_ok());
+    });
+    client.generation.store(2, Ordering::Release);
+    assert!((task.finish)().is_err());
     callback_health.invalidate_for_test();
     assert!(client.query_account(query).is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
