@@ -585,7 +585,7 @@ async fn native_live_node_orders() -> Result<()> {
         assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
         let opening_id = if scenario == "external-cancel-retry" {
             let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
-            cache.client_order_id(&venue).context("Missing reconciled external order identity")?
+            *cache.client_order_id(&venue).context("Missing reconciled external order identity")?
         } else { ClientOrderId::from("O-OPEN") };
         let open = cache.order(&opening_id).context("Missing Core opening order")?;
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
