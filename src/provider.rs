@@ -16,7 +16,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    common::{enums::{CtpExchange, future_id, split_future_id}, parse::{CtpInstrument, parse_future}},
+    common::{enums::{CtpExchange, future_id, split_future_id}, parse::{CtpInstrument, CtpOrderQuantityLimits, parse_future}},
     config::CtpTraderConfig,
     ctp_api::{InstrumentDefinition, NativeFrontSlot, discover_instruments, query_instruments},
 };
@@ -83,7 +83,7 @@ pub(crate) fn checked_batch(
     ensure!(rows.len() == ids.len(), "Incomplete CTP instrument query");
     ids.iter().copied().zip(rows).map(|(id, row)| {
         let product_class = char::from(row.product_class as u8).to_string();
-        let instrument = parse_future(CtpInstrument {
+        let mut instrument = parse_future(CtpInstrument {
             instrument_id: &row.instrument_id,
             exchange_id: row.exchange.as_str(),
             product_id: &row.product_id,
@@ -95,6 +95,7 @@ pub(crate) fn checked_batch(
             volume_multiple: row.volume_multiple,
             price_tick: row.price_tick.context("invalid CTP PriceTick")?,
         }, timestamp, timestamp)?;
+        row.quantity_limits.apply_to(&mut instrument)?;
         ensure!(instrument.id == id, "CTP instrument definition differs from {id}");
         validate_definition(id, &instrument)?;
         Ok(InstrumentAny::from(instrument))
@@ -212,6 +213,10 @@ pub(crate) fn same_market_definition(a: &FuturesContract, b: &FuturesContract) -
         && a.size_precision == b.size_precision
         && a.size_increment == b.size_increment
         && a.lot_size == b.lot_size
+        && a.min_quantity == b.min_quantity
+        && a.max_quantity == b.max_quantity
+        && matches!((CtpOrderQuantityLimits::from_contract(a), CtpOrderQuantityLimits::from_contract(b)),
+            (Ok(left), Ok(right)) if left == right)
         && a.multiplier == b.multiplier
         && a.tick_scheme == b.tick_scheme
         && a.activation_ns == b.activation_ns
@@ -251,6 +256,7 @@ mod tests {
             expire_date: "20270115".into(),
             volume_multiple: 10,
             price_tick: Some(Decimal::ONE),
+            quantity_limits: CtpOrderQuantityLimits::default(),
         }
     }
 
@@ -268,6 +274,27 @@ mod tests {
         invalid.price_tick = None;
         assert!(checked_batch(&ids, vec![row("rb2701"), invalid], 11.into()).is_err());
         assert_eq!(provider.store().count(), 2);
+    }
+
+    #[test]
+    fn native_quantity_limits_are_published_and_compared_as_market_facts() {
+        let id = "rb2701-XSGE.CTP".parse().unwrap();
+        let mut native = row("rb2701");
+        native.quantity_limits = CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(2), max_limit_order_volume: Some(100),
+            min_market_order_volume: Some(2), max_market_order_volume: Some(100),
+        };
+        let batch = checked_batch(&[id], vec![native], 10.into()).unwrap();
+        let bounded = cached_future(id, &batch[0]).unwrap();
+        assert_eq!(bounded.min_quantity, Some(Quantity::from(2)));
+        assert_eq!(bounded.max_quantity, Some(Quantity::from(100)));
+        let mut changed = bounded.clone();
+        changed.max_quantity = Some(Quantity::from(101));
+        assert!(!same_market_definition(&bounded, &changed));
+        changed = bounded.clone();
+        changed.info = None;
+        assert!(!same_market_definition(&bounded, &changed));
+        assert!(same_market_definition(&bounded, &bounded));
     }
 
     #[test]
