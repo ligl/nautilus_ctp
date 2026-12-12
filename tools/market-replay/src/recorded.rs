@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
+    exchange::split_future_id,
     instruments::{CtpInstrument, parse_future},
     market_data::{CtpMarketDataLevel, CtpTick, CTP_BOOK_LEVELS},
     replay::{CtpBarClosePolicy, CtpReplayInput},
@@ -79,9 +80,10 @@ fn load_input(event: &Value, instrument: &FuturesContract) -> Result<CtpReplayIn
     let raw = &event["data"];
     let id = instrument.id;
     let exchange = text(raw, "ExchangeID")?;
+    let (_, market) = split_future_id(&id)?;
     ensure!(event["kind"] == "quote_snapshot"
-        && text(raw, "InstrumentID")? == id.symbol.as_str()
-        && (exchange.is_empty() || exchange == id.venue.as_str()), "Unexpected snapshot identity");
+        && text(raw, "InstrumentID")? == instrument.raw_symbol.as_str()
+        && (exchange.is_empty() || exchange == market.as_str()), "Unexpected snapshot identity");
     let at = UnixNanos::from(text(event, "received_ns")?.parse::<u64>()?);
     let absent = CtpMarketDataLevel { price: None, volume: 0 };
     let mut bids = [absent; CTP_BOOK_LEVELS];
@@ -90,7 +92,7 @@ fn load_input(event: &Value, instrument: &FuturesContract) -> Result<CtpReplayIn
     asks[0] = level(raw, "AskPrice1", "AskVolume1")?;
     Ok(CtpReplayInput(CtpTick {
         instrument_id: id,
-        sdk_instrument_id: id.symbol.to_string(),
+        sdk_instrument_id: instrument.raw_symbol.to_string(),
         exchange_id: exchange.to_owned(),
         exchange_instrument_id: String::new(),
         trading_day: text(raw, "TradingDay")?.into(),
