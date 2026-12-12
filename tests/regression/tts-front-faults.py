@@ -1301,17 +1301,30 @@ async def run_trader_fixture(args):
     if with_rates:
         assert any("CTP rate facts visible in Nautilus" in line for line in lines[:trigger_index])
     late = next(i for i, line in enumerate(lines) if "Fixture Trader emitted late callbacks" in line)
+    # The DataClient uses a separate temporary Trader handle to acquire
+    # the instrument definition. It authenticates and releases before the
+    # first strategy quote; only the ExecutionClient is active at the cut.
     releases = [i for i, line in enumerate(lines) if "Fixture Trader released" in line]
-    assert len(releases) == 1
-    assert sum("Fixture Trader authenticated" in line for line in lines) == 1
+    auths = [i for i, line in enumerate(lines) if "Fixture Trader authenticated" in line]
+    before = [i for i in releases if i < trigger_index]
+    after = [i for i in releases if i >= trigger_index]
+    assert len(before) == 1 and len(after) == 1, (
+        f"Expected one provider release and one execution release; "
+        f"before={before}, after={after}; log: {args.log}"
+    )
+    assert len(auths) == 2 and all(i < trigger_index for i in auths), (
+        f"Expected provider and execution authentication before fault, "
+        f"no replacement session; auths={auths}; log: {args.log}"
+    )
+    assert min(auths) < before[0], f"Provider must authenticate before release; log: {args.log}"
     stopped = next(i for i, line in enumerate(lines) if "CTP probe stop signal received" in line)
     failure = next(i for i, line in enumerate(lines) if "CTP Trader shutdown failed" in line)
-    assert trigger_index <= late < releases[0] < stopped < failure
+    assert trigger_index <= late < after[0] < stopped < failure
     assert not any("CTP Trader transport/account reconnected" in line for line in lines)
     assert not any("CTP socket ctp-trader-account " in line or
                    "CTP socket ctp-trader " in line for line in lines), "Fictitious Trader socket"
     assert not any("Fixture Trader position detail query completed" in line for line in lines)
-    assert not any("Updated AccountState" in line for line in lines[releases[0]:stopped])
+    assert not any("Updated AccountState" in line for line in lines[after[0]:stopped])
     if with_rates:
         for kind in ("broker params", "margin", "commission"):
             marker = f"Fixture Trader rate query {kind} completed"
