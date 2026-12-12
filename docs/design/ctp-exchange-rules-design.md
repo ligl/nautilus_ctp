@@ -1,0 +1,134 @@
+# CTP ExchangeRules 详细设计草案
+
+2026-12-13，基线 Adapter `a298ba8750a9135016837885c7fc49618361a712`、Nautilus `663695d39621a249858e2e05c64b1e2035d5b803`、CTP 6.7.13。依据 [领域研究 §§1–14](../architecture/exchange-rules-study.md)、[总规范 §13.7/13.9](../architecture/ctp-refactoring-implementation.md)、[Execution 重建设计](ctp-execution-core-rebuild.md) 与实际源码。以下是待审查的接口及迁移方案，不覆盖既有已批准契约，不表示编码、柜台或生产验收。普通单腿投机期货范围；预收、日终调整及费用修正不纳入。不改 Core、ctp2rs 或依赖。
+
+## 1. 最小模块边界
+
+候选 src/common/exchange_rules.rs（无 SDK feature 依赖），复用 common::enums::{CtpExchange, Offset}。ExchangeRules 是仅含 CtpExchange 的轻量 Copy 值，不是一个服务、每合约实例表、Actor、单例、六种 trait 或状态容器。必要时从已验证 InstrumentId 的市场属性构造；实际产品/合约的原生属性、费率和数量由调用者传入。不要维护与 CtpExchange 重复的市场身份枚举。公共使用面仍从 src/close.rs 开始，内部规则无需全量公开；如果下游确有直接计算需求再审查可见性。
+
+| 模块 | 职责 |
+|---|---|
+| common/exchange_rules.rs | 纯规则及计算：合法分配、物理消耗、计费分配与金额；已知数量限制的应用 |
+| close.rs | 公开账户作用域可平观察、CustomData、策略分配入口；委托调用共同分配算法 |
+| ctp_api/trader/rates.rs | 原生字段解析、查询、账户/合约/日期绑定、原始费率及观测时间；不选择计费档位 |
+| execution/inventory.rs | 唯一物理量及有效占用，应用规则返回的扣减，输出覆盖状态 |
+| Execution 已有串行原生事实处理 owner | 当日计费额度、已有身份去重及覆盖；协调计算与交付，不建经济账本 |
+| Provider / Core | 合约参考事实；标准逻辑持仓、订单、风险及 reconciliation。一个 Core order 一原生 order |
+
+先前已批准的 close::allocate_close 并非待实现功能：src/close.rs:113–163 已有 SDK-independent 显式桶分配，ClosePriority 无默认值，逻辑/物理数量独立校验，返回 1–2 条腿。保留原公开签名及行为，把现有算法提取为同一私有纯函数供旧入口和新规则入口使用；不新增重复实现。保留 close::Offset 和 ClosePriority 的 import path（若移动定义则 re-export）。Data/Calendar/Provider 的无关接口不变。
+
+## 2. 候选 Rust 接口
+
+以下代码是设计签名，不是提交的 Rust 实现；Visibility 与类型具体位置在实现前核对消费方。Quantity 沿用 Nautilus 公共接口，内部计量用经验证的整手和 checked 算术；原生单笔数量 u32，累计额度 u64（不受单笔数量上限），金额 Decimal。
+
+```rust
+struct ExchangeRules {
+    exchange: CtpExchange,
+}
+
+enum CloseCapacity {
+    Dated { today: Quantity, yesterday: Quantity },
+    Undated { total: Quantity },
+}
+
+struct PositionConsumption {
+    today: u32,
+    yesterday: u32,
+}
+
+enum CommissionAllocation {
+    Open(u32),
+    Close { ordinary: u32, today: u32 },
+    UnallocatedClose(u32),
+}
+
+struct CommissionPlan {
+    allocation: CommissionAllocation,
+    quota_after: Option<u64>,
+}
+
+impl ExchangeRules {
+    fn new(exchange: CtpExchange) -> Self;
+
+    fn allocate_close(
+        &self,
+        request: Quantity,
+        logical_available: Quantity,
+        native_available: Option<CloseCapacity>,
+        priority: Option<ClosePriority>,
+    ) -> Result<Vec<(Offset, Quantity)>>;
+
+    fn consume_position(
+        &self,
+        offset: Offset,
+        qty: u32,
+        today: u64,
+        yesterday: u64,
+    ) -> Result<PositionConsumption>;
+
+    fn allocate_commission(
+        &self,
+        offset: Offset,
+        qty: u32,
+        quota_before: Option<u64>,
+    ) -> Result<CommissionPlan>;
+
+    fn calculate_commission(
+        plan: &CommissionPlan,
+        price: Decimal,
+        multiplier: i32,
+        rates: &CommissionRate,
+    ) -> Result<Decimal>;
+}
+```
+
+calculate_commission 是关联函数而非持有状态的计算器；计划已包含选中的计费档位，计算不再需要交易所、物理仓或原生会话。CommissionPlan 不是需要持久化的新账本，仅为一次纯计算结果；quota_after 在有额度模型的市场中表示已知新值或 unknown，非额度市场不使用该值。UnallocatedClose 是明确未知的档位分配而不是虚构的 ordinary 档；只在原生 Close 合法且实际费用两档等值时可算金额。无有效 offset、零数量等输入错误不能利用该分支绕过。若未来可证部分分配，优先复用现有类型而非增加泛用策略框架。
+
+订单数量方法的契约为 validate_order_quantity(order_type, offset, qty, observed_limits[, proven_offset_limit])；当前 CtpOrderQuantityLimits::check_limit_quantity 已承担已观察 Limit 类型的检查。开平差异的原生表达和适用时点未证，不预建 offset 限制表、市场公告数据库或空的实现；等有实际参数及 Core consumer 再落实统一签名。合法历史成交绝不受当前报单限制反向校验。
+
+## 3. 自动平仓及物理消耗
+
+Dated 容量（SHFE/INE 候选）要求显式 priority，复用 TodayOnly/YesterdayOnly/TodayFirst/YesterdayFirst：严格优先、无默认、无静默缩量或换档、逻辑量与物理量均校验；不为低费用预设选择策略。返回与请求合计相等的非零腿。Undated 容量（其余四所候选）只接受普通 Close 语义，priority=None 表示无日期选择而非默认优先级，明确日期请求不能静默改写成普通 Close；调用方明确选择合法意图。市场与容量种类不匹配时返回错误。None 容量是未知，不是零；总量不足失败。规则输出仅计划，不负责下单、撤单、订单合并/拆分身份或并发占用。
+
+物理消耗只作用在有效原生平仓：CloseToday -> (Q,0)；CloseYesterday -> (0,Q)；已证普通 Close 先昨 -> y=min(Y,Q),t=Q-y。检查 Q>0、t<=T、y<=Y、整手守恒、checked arithmetic。SHFE/INE 普通 Close 作为昨仓语义的支持按实证单独验证，不直接因 fee 等值就准入普通命令。Open 时增加对应方向今仓，沿用 inventory，无需包装恒等算法。买开/卖开分别增加多/空今仓；卖平/买平分别减少多/空仓。未证原生语义或基准未知 -> 局部投影不可确定；不能据此拒绝合法事实本身。
+
+PhysicalInventory 当前 [PhysicalBucket;4]（src/execution/inventory.rs:23–145）只表达显式分桶。未来普通市场可按方向维护同一事实的 today、yesterday、总 reservation，显式市场保留两个 bucket 的 reservation。保持 reservation 定义（有效承诺，含未反映本地请求），不再额外扣 native Frozen；按订单实际覆盖变更释放。外部成交未必消耗本地订单预约；只有已归属且未被基准覆盖的实际平仓扣其对应 reservation；否则重建/失效受影响局部，不伪造关联。对显式模型 P_t>=R_t、P_y>=R_y；对总量模型 T+Y>=R。Open/close 原生事实有效、报告可表示、物理投影、费计算与新命令准入分开。
+
+### 3.1 公共策略观察兼容性
+
+目前 CloseInventory 只有 today/yesterday 两个 CloseBucket，CloseAvailability::available 返回 Option<(Quantity,Quantity)>。这个 API 不能真实表达只知道总 reservation 的普通市场；不能为了兼容把总冻结硬分给某桶或发布虚假可平今昨。现阶段保持已有公开合同，不在无 SDK 纯规则切片内改变序列化格式。普通市场集成切片中审查实际 Capitus/其他消费者，再选择以一个同源 enum 表示分桶/总量（候选 Dated {today: CloseBucket,yesterday: CloseBucket} / Undated {today: Quantity,yesterday: Quantity,reserved: Quantity}），统一派生 CloseCapacity；旧分桶访问对总量返回不可表示，而非猜测。任何 public struct 字段/CustomData JSON 变更必须明确迁移、旧记录兼容、DataType 及消费者测试；尚未选定公共 API 版本方案。不另发一套平仓行情、不扩展 Core Cache。
+
+## 4. 手续费计算与额度
+
+复用 rates.rs:34–75 的 RateTerms 以及 CommissionRate 的六费率值，不创建第二份收费表。候选将 SDK-independent RateTerms/CommissionRate 类型及未舍入 estimate 移到 common 内，原 serde 字段和值表示保持一致；from_sdk、BizType 和 scope 检查、receipt time 与 RateFacts::bound_contract 保留 SDK 查询边界。既有 fixture settlement_candidate 仍为隔离历史验证，不纳入 ExchangeRules 生产规则。RateFacts 提供适用只读费率及观测时间；调用方仍建立实际适用时间、合约乘数、账号、交易日等证据，不因提取类型降低门禁。费用计算不依赖 PhysicalInventory。
+
+| 原生事实 | 计费分配（按已证能力） | 额度变化 |
+|---|---|---|
+| Open | Open(Q) | 额度市场 A'=A+Q；未知仍未知 |
+| 显式 CloseToday | Close {ordinary:0,today:Q} | 显式市场不维护额度 |
+| 显式 CloseYesterday | Close {ordinary:Q,today:0} | 同上 |
+| 普通 Close，已证额度 | Close {ordinary:Q-min(A,Q),today:min(A,Q)} | A'=A-min(A,Q) |
+| 普通 Close，分配无法确定 | UnallocatedClose(Q) | unknown，不推断为0 |
+
+DCE/CZCE 已有单一外部柜台实证支持额度算法作为离线候选；CFFEX 公开规则转载为支持；GFEX 仍待证，不默认按额度或 ordinary 费率。显式平今/平昨出现在普通市场的原生成交中的语义须独立证明，不能仅由客户端发送标签推断额度消耗；未证分配不更新成假已知额度。明确可证的原生 Open 费用可独立于额度是否完整计算。只对有效、唯一、已覆盖事实推进额度；开仓/平仓不依赖费率等值与否。已知的数量状态应先提交给事实 owner，即使后续费用缺失或金额无法表达也不回滚真实成交；不允许把相同 Trade 再次推进。
+
+计算阶段对非零档复用 checked Q*(P*M*r_money+r_volume)，两项有效且非负，精确 Decimal，不舍入；累计相加同样 checked。已知零有效，缺失不是零；零手档不要求其费率。UnallocatedClose 只有两档在实际成交价下每手原始金额相同（非仅舍入后相同）且两费率完整有效，才返回等值总额；仍保持未知分配。该数值独立性不授权原生交易或证明额度模型。Money::from_decimal_exact、CNY、实际时间验证及费率观察来源保持标准报告边界。Open、显式 close 的正常 fee 交付不得变为 None；未知情况不能造0，原始事实应可恢复。已提交历史费用不重算；预收/结算/退补费不实施。
+
+## 5. 唯一状态更新点与恢复
+
+本次核对 session.rs:394–400：有 Dispatch 时 observe_routed；无 Dispatch 时 ReportRoutes::deliver_live。dispatch.rs:946–1008 还有 recovered/held 处理；1425–1469 当前 local fill 先应用库存，后计算费及交付；routing.rs:464–545 external/held 有独立 witness 与费路径；reconciliation.rs:217–300 按请求窗口筛选及排序生成 reports。不能只在 local OrderFilled 或 report 发送时扣额度，否则漏外部成交、重放或 held 二次扣除；也不能让两条路各持一份额度。
+
+目标为已有 Trader worker 的一次原生经济事实处理步骤（不是新增服务）：在已验证账户/合约/日/投保/方向、稳定 TradeId、正数量且归属/覆盖确认后、local/external/held 路径最终发事件前，复用已有 witness/去重判据确定唯一新成交；从同一额度取得 CommissionPlan，更新该键额度一次，更新可确定物理量，尝试确定费用，再走原标准交付路径。对 trade-before-order，已能证明经济身份/覆盖且顺序时即处理额度并保留已算 fee/计划供后续关联，不能按 Order 到达次序重排交易经济顺序；若不能证明，局部额度 unknown，保留事实。现有两路径分散 witness 的精确归并点需实现切片验证；不以新增第三份去重/订单账本掩盖。明确区分已观察、已应用投影、已入队、Core 已应用，投影更新与交付失败不得互相伪装。现有 session 的批量 drain 中错误传播可能丢剩余未处理事实，必须在接入新额度之前闭合事实保留/错误隔离与恢复契约，禁止仅将 None 改 Err 后停止 worker。不能要求独立仓位报告通过费用前置检查。
+
+额度键：已有 worker 的账户/交易日边界内按 InstrumentId 与被影响方向（目前仅 speculation）保存 u64/unknown；未来支持其他投保属性时必须独立键。当前日曾有额度的键不能因物理仓归零、撤单、无活动单而自动删除，日切时重建；未覆盖合约的缺行不等于初始0。可以先通过完整原生当日序列重建临时 projection，再原子安装已证基准。Query fill report 的范围过滤不允许截断用于恢复额度的历史前缀；覆盖、排序、query/private 交接及重复身份必须独立证实。局部顺序无歧义判据见研究 §13.3；排序不可由 arbitrary TradeID 代替。SequenceNo 如保留，需验证 query/private 语义及去重比较，不作为新 identity 或 watermark。已入 Core 的原 fee 用于报告，原始 trade 仍参与一次历史额度重放，不重算原 fee。查询不应每笔刷新或改变 active owner 的状态；对账选择窗口不等于完整额度基准。当前不可证明覆盖时限制相应费用和命令能力，不设计全账户原子水位或 durable cursor。
+
+## 6. 实施顺序与最小测试
+
+| 切片 | 目标 | 验收范围 |
+|---|---|---|
+| ER1 | 提取 SDK-independent 纯计算，复用 Offset、RateTerms 和已有 close 分配 | 无 SDK 既有 close 测试不变；零/未知、整手、逻辑与物理不足、显式两腿、普通总量候选；不变原公开 API |
+| ER2 | 纯计费和扣仓规则 | DCE/CZCE 参考原始数据固定夹具：三次 Close、跨额度单笔 Close2、方向隔离；已知等价、不同档未知、零手、混合按额按手、overflow；已知 SHFE 显式费路径不变 |
+| ER3 | 单一事实 owner 与费率绑定接入 | local/external/held/query/原已入账 replay；部分成交、撤单、发送失败、重复与冲突、同日恢复、跨日、无费用原生事实保留、无新经济账本；双 SDK 离线 |
+| ER4 | 普通市场物理可平与真实规则覆盖 | 原生总量与订单 leaves 校验、并发、开/平数量限制、GFEX 分配、排序和覆盖；明确 public consumer 迁移及多腿非原子性 |
+
+ER1/ER2 可先验证纯函数，不以全六所原生证据为前提；fixture 证明算法表达/回归而不是生产支持。ER3/ER4 只有在对应原生证据和真实 Core 消费者验证成立后才扩大能力。保留现有受限 profile、reported account、无 SDK/ctp/openctp 的 feature 约束。未选择平仓默认优先级；无意改变原 §13.9 费用契约。用户确认设计后开始编码，最终使用原工程 cargo --locked / 双 SDK / bash test.sh --full 离线测试；本轮仅设计与源码审查，无编译或实盘测试。

@@ -15,4 +15,6 @@
 
 [CTP Execution Core 重建设计](ctp-execution-core-rebuild.md)：已同意范围路线后的具体职责、切片契约及验收候选，尚非冻结编码规范或运行验收；有效裁定在冻结后合入总规范 §13。
 
+[ExchangeRules 详细设计草案](ctp-exchange-rules-design.md)：依据交易所领域研究及现有 close/rates/inventory 消费者提出最小接口、调用时序和分阶段验证；待审查，未改变现行契约或支持范围。
+
 [返回文档总索引](../README.md)
