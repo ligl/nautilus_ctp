@@ -620,34 +620,13 @@ impl ExecutionRoutes {
         Ok(())
     }
 
+    #[cfg(test)]
     fn project_order(&self, generation: u64, day: &str, account: AccountId,
         at: UnixNanos, observation: &InvestorRow<OrderSnapshot>) -> Result<OrderStatusReport> {
-        let row = observation.order();
-        ensure!(row.trading_day == day, "CTP private order outside current login trading day");
-        let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-        ensure!(observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
-            "CTP private order has no proven venue identity");
-        // The standard status report is a real native fact, even when its
-        // cumulative quantity differs from Core. requires_authoritative_fills
-        // makes Core defer fill-dependent transitions; it cannot create fees.
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
             .context("CTP private order outside active report route")?;
-        ensure!(routes.fault.is_none(), "CTP private report route has conflicting Core attribution");
-        let definition = routes.definition(exchange, &row.instrument)
-            .context("Missing definition for CTP private order")?;
-        let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
-        routes.check_order_witness(venue, observation)?;
-        let canceled = routes.native_orders.get(&venue).and_then(|prior| prior.canceled);
-        let mut report = reports::order_report_with_cancel_witness(row, account, at, definition, canceled)?;
-        if let Some(context) = routes.core_attributions.get(&report.venue_order_id) {
-            reports::check_report_terms(context, &report)?;
-            report.client_order_id = Some(context.identity.client_order_id);
-        }
-        // Unbound public orders take the normal external report route.
-        // This client has no local send path; initial mass composition
-        // rejects ambiguous unresolved local identities before activation.
-        Ok(report)
+        routes.project_order(day, account, at, observation)
     }
 
     pub(super) fn deliver_live(&self, generation: u64, day: &str,
@@ -666,8 +645,6 @@ impl ExecutionRoutes {
             }
             TraderPrivateEvent::Command(..) => anyhow::bail!("Unexpected CTP private command reply on report route"),
         };
-        let report = self.project_order(generation, day, emitter.account_id(), at, &observation)?;
-        let venue = report.venue_order_id;
         // Establish the actual limit-order terms before allowing fill-only
         // ingress to Core. CTP exposes an order channel: do not accidentally
         // materialize a Market order from a trade that arrived first.
@@ -675,8 +652,10 @@ impl ExecutionRoutes {
             let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
             let routes = active.as_mut().filter(|routes| routes.generation == generation)
                 .context("CTP private order outside active report route")?;
-            ensure!(routes.fault.is_none(), "CTP report route invalidated");
-            routes.check_order_witness(venue, &observation)?;
+            // Project, validate the witness, and enqueue under one route
+            // revision. Core attribution cannot change between those steps.
+            let report = routes.project_order(day, emitter.account_id(), at, &observation)?;
+            let venue = report.venue_order_id;
             routes.check_pending_owner(venue, false)?;
             // Do not regress a confirmed terminal selector or cumulative
             // native quantity on a replay. New economic facts use reports.
@@ -839,6 +818,34 @@ impl ExecutionRoutes {
 }
 
 impl ActiveExecutionRoutes {
+    fn project_order(&self, day: &str, account: AccountId,
+        at: UnixNanos, observation: &InvestorRow<OrderSnapshot>) -> Result<OrderStatusReport> {
+        let row = observation.order();
+        ensure!(row.trading_day == day, "CTP private order outside current login trading day");
+        let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+        ensure!(observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
+            "CTP private order has no proven venue identity");
+        // The standard status report is a real native fact, even when its
+        // cumulative quantity differs from Core. requires_authoritative_fills
+        // makes Core defer fill-dependent transitions; it cannot create fees.
+        ensure!(self.fault.is_none() && self.account == account,
+            "CTP private report route has conflicting Core attribution or account");
+        let definition = self.definition(exchange, &row.instrument)
+            .context("Missing definition for CTP private order")?;
+        let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
+        self.check_order_witness(venue, observation)?;
+        let canceled = self.native_orders.get(&venue).and_then(|prior| prior.canceled);
+        let mut report = reports::order_report_with_cancel_witness(row, account, at, definition, canceled)?;
+        if let Some(context) = self.core_attributions.get(&report.venue_order_id) {
+            reports::check_report_terms(context, &report)?;
+            report.client_order_id = Some(context.identity.client_order_id);
+        }
+        // Unbound public orders take the normal external report route.
+        // This client has no local send path; initial mass composition
+        // rejects ambiguous unresolved local identities before activation.
+        Ok(report)
+    }
+
     fn check_pending_owner(&self, venue: VenueOrderId, local: bool) -> Result<()> {
         if let Some(ids) = self.held.get(&venue) {
             let prior = self.trades.get(&ids[0]).context("Missing CTP pending trade witness")?;
