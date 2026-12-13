@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Ordinary Cargo tests by default; --full runs the complete offline suite.
+# Ordinary Cargo tests by default; --full runs offline correctness checks.
+# --full --release additionally runs Release performance and soak checks.
 set -euo pipefail
 export NAUTILUS_LOG="stdout=Warn;is_colored=false"
 
@@ -28,6 +29,11 @@ console_logs() {
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 if [[ "${1:-}" == "--full" ]]; then
     shift
+    export CTP_TEST_RELEASE=0
+    if [[ "${1:-}" == "--release" ]]; then
+        shift
+        export CTP_TEST_RELEASE=1
+    fi
     bash tests/regression/run-project-validation.sh "$@" 2>&1 | console_logs
 else
     cargo test --locked "$@" 2>&1 | console_logs

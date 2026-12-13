@@ -3,6 +3,12 @@
 # Optional argument: an EXISTING instrument-query recording for native replay.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+# Release-only performance evidence is opt-in, even for direct invocation.
+export CTP_TEST_RELEASE="${CTP_TEST_RELEASE:-0}"
+if [[ "$CTP_TEST_RELEASE" != 0 && "$CTP_TEST_RELEASE" != 1 ]]; then
+    echo "CTP_TEST_RELEASE must be 0 or 1" >&2
+    exit 2
+fi
 umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
@@ -36,6 +42,7 @@ replay="$root/tools/market-replay/Cargo.toml"
     command -v lscpu >/dev/null && lscpu
     printf 'CARGO_TARGET_DIR=%s\n' "$CARGO_TARGET_DIR"
     printf 'NAUTILUS_LOG=%s\n' "$NAUTILUS_LOG"
+    printf 'CTP_TEST_RELEASE=%s\n' "$CTP_TEST_RELEASE"
     git status --porcelain
 } > "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
@@ -70,16 +77,26 @@ run calendar-unit cargo test --locked --no-default-features --test calendar
 run data-core-consumers cargo run --locked --manifest-path "$semantic" --bin market-consumers -- "$out/market-consumers.json"
 run production-replay-synthetic cargo run --locked --manifest-path "$replay"
 run production-replay-all-projections cargo run --locked --manifest-path "$replay" -- all-projections
-run production-replay-multi-load cargo run --locked --release --manifest-path "$replay" -- multi-load 12
+profile=()
+[[ "$CTP_TEST_RELEASE" == 0 ]] || profile+=(--release)
+# The multi-load oracle checks correctness in either profile. Only
+# Release timings are eligible for comparison with Release baselines.
+run production-replay-multi-load cargo run --locked "${profile[@]}" --manifest-path "$replay" -- multi-load 12
 for probe in tests/regression/test-compare-joinquant-wh6.py tests/regression/test-research-native-boundary-latency.py tests/regression/test-research-native-close-policies.py tests/regression/test-research-native-clock-offsets.py tests/regression/test-research-joinquant-boundaries.py tests/regression/test-md-failover-evidence.py tests/regression/test-data-projection-ab.py; do
     run "$(basename "$probe" .py)" python3 "$probe"
 done
-run data-projection-benchmark cargo test --locked --release --lib 'data::tests::benchmark_data_projection_profiles' -- --ignored --nocapture --test-threads=1
-run calendar-benchmark cargo test --locked --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1
-run data-projection-soak cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
-run data-subscription-soak cargo test --locked --release --lib 'data::tests::soak_data_subscription_lifecycle' -- --ignored --nocapture --test-threads=1
+if [[ "$CTP_TEST_RELEASE" == 1 ]]; then
+    run data-projection-benchmark cargo test --locked --release --lib 'data::tests::benchmark_data_projection_profiles' -- --ignored --nocapture --test-threads=1
+    run calendar-benchmark cargo test --locked --release --no-default-features --test calendar_performance -- --ignored --nocapture --test-threads=1
+    run data-projection-soak cargo test --locked --release --lib 'data::tests::soak_data_projection_state' -- --ignored --nocapture --test-threads=1
+    run data-subscription-soak cargo test --locked --release --lib 'data::tests::soak_data_subscription_lifecycle' -- --ignored --nocapture --test-threads=1
+else
+    for case in data-projection-benchmark calendar-benchmark data-projection-soak data-subscription-soak; do
+        defer "$case" DEFERRED_RELEASE_OPT_IN
+    done
+fi
 if [[ -n "$instrument_capture" ]]; then
-    run native-rb2701 python3 tests/regression/accept-native-rb2701.py --instrument-capture "$instrument_capture" --output "$out/native-rb2701"
+    run native-rb2701 python3 tests/regression/accept-native-rb2701.py "${profile[@]}" --instrument-capture "$instrument_capture" --output "$out/native-rb2701"
 else
     defer native-rb2701 DEFERRED_EXISTING_CAPTURE
 fi

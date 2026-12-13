@@ -186,13 +186,16 @@ bash test.sh --no-default-features --features openctp
 bash test.sh --no-default-features
 ```
 
-`test.sh` 转发 Cargo/test 参数，默认将 Nautilus 日志设为 WARN。可通过 `NAUTILUS_LOG` 覆盖。
+`test.sh` 转发 Cargo/test 参数，终端 Nautilus 日志保留 WARN/ERROR；默认使用 Debug（Cargo dev/test profile）。
 
 完整离线回归：
 
 ```bash
-bash test.sh --full
+bash test.sh --full            # Debug 正确性回归，不编译 Release
+bash test.sh --full --release  # 额外启用 Release 性能基准和 Soak
 ```
+
+默认全量回归保留多合约回放及已有录制数据的正确性测试；Release 专用性能/Soak 标记为 `DEFERRED_RELEASE_OPT_IN`，不视为通过。
 
 默认自动定位锁定版本的双 ABI SDK headers，实时输出测试进度并保存日志。正式测试位于 `tests/regression/` 与 `tests/core-consumers/`；生产回放位于 `tools/market-replay/`。原生采集工具独立于默认测试。详见 [测试规范](docs/testing/README.md) 与 [历史归档](docs/testing/history.md)。EXIT_0 不等同生产可用，DEFERRED 不计通过。未经明确授权不得执行真实模拟或生产报撤单。
 

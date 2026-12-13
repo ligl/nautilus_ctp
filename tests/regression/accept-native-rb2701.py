@@ -38,6 +38,7 @@ def run(command, log):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--release", action="store_true", help="Use the optimized Cargo profile (default: debug)")
     p.add_argument("--instrument-capture", required=True, type=Path)
     p.add_argument("--capture-root", type=Path, default=ROOT / "test_data/local/evidence/validation")
     for name, *_ in SLICES:
@@ -58,6 +59,7 @@ def main():
     evidence = {
         "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
+        "cargo_profile": "release" if args.release else "dev",
         "inputs": {name: {"path": str(path), "sha256": sha(path)} for name, path in inputs.items()},
     }
     with (output / "inputs.json").open("x", encoding="utf-8") as stream:
@@ -68,7 +70,7 @@ def main():
             stem = output / f"{policy}-{name}"
             bars = stem.with_suffix(".bars.csv")
             comparison = stem.with_suffix(".comparison.csv")
-            code = run(["cargo", "run", "--release", "--manifest-path",
+            code = run(["cargo", "run", "--locked", *(["--release"] if args.release else []), "--manifest-path",
                         str(ROOT / "tools/market-replay/Cargo.toml"),
                         "--", "recorded", str(captures[name]), str(metadata),
                         "rb2701", str(bars), "--ordinary-ms", str(ordinary),

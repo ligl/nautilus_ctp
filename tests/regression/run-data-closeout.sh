@@ -3,6 +3,12 @@
 # No Trader login or online market endpoints.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+# Release-only performance evidence is opt-in, even for direct invocation.
+export CTP_TEST_RELEASE="${CTP_TEST_RELEASE:-0}"
+if [[ "$CTP_TEST_RELEASE" != 0 && "$CTP_TEST_RELEASE" != 1 ]]; then
+    echo "CTP_TEST_RELEASE must be 0 or 1" >&2
+    exit 2
+fi
 umask 077
 root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)" || exit 1
 cd "$root" || exit 1
@@ -25,6 +31,7 @@ out="$(mktemp -d "$parent/data-closeout.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
 printf 'HEAD=%s\nCTP_HEADERS=%s\n' "$head" "$headers" > "$out/environment.txt"
+printf 'CTP_TEST_RELEASE=%s\n' "$CTP_TEST_RELEASE" >> "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
 failed=0
@@ -50,7 +57,11 @@ args=()
 run data-regression env CTP_DATA_VALIDATION_PARENT="$out" bash tests/regression/run-data-validation.sh "${args[@]}"
 ab=(--output-parent "$out")
 [[ -z "$cpu" ]] || ab+=(--cpu "$cpu")
-run performance-ab python3 tests/regression/data-projection-ab.py "${ab[@]}"
+if [[ "$CTP_TEST_RELEASE" == 1 ]]; then
+    run performance-ab python3 tests/regression/data-projection-ab.py "${ab[@]}"
+else
+    printf 'performance-ab\tDEFERRED_RELEASE_OPT_IN\t-\n' >> "$out/status.tsv"
+fi
 if run native-build cargo build --locked --example node_data_tester --no-default-features --features ctp; then
     run native-delivery-timing python3 tests/regression/tts-front-faults.py md-live-recovery-fixture "$out/native-delivery.native.log" --headers "$headers"
 else

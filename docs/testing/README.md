@@ -1,6 +1,6 @@
 # 工程测试与验收
 
-统一入口：仓库根目录执行 `bash test.sh --full`。常规 Rust 回归仍使用 `bash test.sh [Cargo test 参数]`。
+统一入口：仓库根目录执行 `bash test.sh --full`（默认 Debug 正确性回归），`bash test.sh --full --release` 额外执行 Release 专用性能与 Soak。常规 Rust 回归仍使用 `bash test.sh [Cargo test 参数]`。
 
 | 范围 | 长期入口 | 验证边界 |
 | --- | --- | --- |
@@ -17,7 +17,10 @@ bash test.sh
 bash test.sh --no-default-features --features openctp
 bash test.sh --no-default-features
 bash test.sh --full
+bash test.sh --full --release
 ```
+
+默认不编译 Release；多合约回放与可选原始录制回放使用 Debug，耗时不能与 Release 基线比较。性能 A/B、两项 benchmark 及两项 soak 默认记录 `DEFERRED_RELEASE_OPT_IN`；显式开启后才执行。直接调用 project/data shell 脚本可设置 `CTP_TEST_RELEASE=1`；环境证据记录该选择。
 
 全量入口自动发现与根 Cargo.toml 锁定版本一致的 Linux SDK headers（CTP 6.7.13 / OpenCTP 6.7.11）；仍允许 HEADERS_CTP / HEADERS_OPENCTP 环境变量或两个显式目录参数覆盖，随后两个可选参数分别为已有 instrument capture、CPU 编号。运行时保留实时终端输出、逐项日志、status.tsv、环境信息和 SHA256SUMS。新归档路径为 `test_data/local/evidence/validation`，历史报告中的旧路径保持原样。详见 [证据存储契约](evidence-storage.md)。默认离线回归不连接真实或模拟柜台，不报撤单。
 

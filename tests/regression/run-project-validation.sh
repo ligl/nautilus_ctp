@@ -3,6 +3,12 @@
 # No broker login, real market connection, or real order submission.
 set -u -o pipefail
 export PYTHONUNBUFFERED=1
+# Release-only performance evidence is opt-in, even for direct invocation.
+export CTP_TEST_RELEASE="${CTP_TEST_RELEASE:-0}"
+if [[ "$CTP_TEST_RELEASE" != 0 && "$CTP_TEST_RELEASE" != 1 ]]; then
+    echo "CTP_TEST_RELEASE must be 0 or 1" >&2
+    exit 2
+fi
 umask 077
 if (( $# > 4 )); then
     echo "Usage: $0 [CTP_HEADERS [OPENCTP_HEADERS [instrument-capture [CPU]]]]" >&2
@@ -60,6 +66,7 @@ export CTP_VALIDATION_PARENT="$out"
 export CARGO_TARGET_DIR="$root/target"
 export CARGO_TERM_COLOR=never
 printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\nINSTRUMENT_CAPTURE=%s\nCPU=%s\n' "$head" "$ctp" "$openctp" "$capture" "$cpu" > "$out/environment.txt"
+printf 'CTP_TEST_RELEASE=%s\n' "$CTP_TEST_RELEASE" >> "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
 cargo -V >> "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"
@@ -119,5 +126,5 @@ printf '\nEvidence directory: %s\n' "$out"
 cat "$out/status.tsv"
 printf '\nNested status reports:\n'
 find "$out" -mindepth 2 -name status.tsv -type f -print | sort
-printf 'Performance requires review. Deferred cases are not passed.\n'
+printf 'Release performance enabled: %s. Deferred cases are not passed.\n' "$CTP_TEST_RELEASE"
 exit "$failed"
