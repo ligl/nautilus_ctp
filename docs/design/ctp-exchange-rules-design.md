@@ -515,3 +515,11 @@ Owner fc49ef1：两个 Python self-test PASS，SimNow lib 15/15 PASS，probe bui
 显式日结算 run-1797156784536126791-357951，events SHA256 6fa02462fad3b702ce0f4fa4b67877ea7a438d5c2607a14099e509e54d81f5df，requested/login day 均20261211，capture PASS、terminal true、errors=[]、fragments=0、body_bytes=0，COMPLETE_EMPTY。不是结算失败，也不是实际费用结算验证；同一第二套固定日不再重复请求，待真实交易日及结算正文。
 
 复查 project_close_rows 已只累计 Resting/Partial，终态即使 remaining>0 也不占用；dated/undated 分别对冻结与 working leaves 做完整交叉校验。扩展现有 six_market_native_projection_cross_checks_working_leaves 测试，用此次原生一手形状覆盖可平候选1→0→1，终态 leaves=1 仍存在且旧冻结未释放时拒绝投影。生产算法无需修改；新 Rust 回归待本机验证。下一必要外部事实为第一套 SimNow 跨日混仓，非零冻结基本子阶段不再重跑；不开放生产门禁。
+
+## 44. 双 SDK 库存验收及单次跨日 A/B/C/D 组合实验（2026-12-13）
+
+Owner e250627 在 CTP 6.7.13 / OpenCTP 6.7.11 分别运行 six_market_native_projection_cross_checks_working_leaves，均1/1 PASS；首次 OpenCTP E0061 由 SimNow 6.7.13 header override 混用导致，更换 6.7.11 头并隔离 CARGO_TARGET_DIR 后通过。基本非零冻结子阶段闭合，不重复。生产算法不变。
+
+新增独立 --m3-path-seed/resume/finish，不改变原先一手 mixed 模式。四个普通 Close 差档合约每次只选择一个，第一套固定 SimNow 前置，隔离账户、明确两手隔夜及结算许可。A: D1 从空仓未交易目标依次两次单手 Open，记录稳定原生查询与原始成交身份，故意保留2手；D2 必须实际 Trader day 增加、两手昨仓及两条原始 trade 匹配的 position details、当日目标未成交。B: D2 Open1→Close1 (观察物理日期变化与实际费用)→Close2 (将两个候选额度均消耗为0)。C: 再 Open1，形成当日累计 Open=2、Close=2；累计差候选额度0、按顺序饱和递推候选1。此刻总持仓2，实际今昨结构不预设；如果物理先昨则两手都为今仓，仍可区分候选，不声称此刻一定混仓。D: 关闭订单会话，保存 hash-bound checkpoint；同一交易日两独立 read-only QUICK/RESTART，对照两轮目标 position/order/trade 与 checkpoint、private 回放集合。再建立独立 QUICK order session，严格核实 prior cut、原订单/成交集合、全账户数量、Commission、目标累计字段及精确费率相同，才依次 Close3/Close4，每手测费用，恢复目标平仓。若回放不同，保留诊断，不宣称覆盖；新命令只依赖重新确认的原生事实，非 replay-complete。任何证据无效或命令状态不确定，停止、人工核查；禁止自动重报或补量。实际交易日跨度及费用生效/结算仍以真实证据为准。
+
+原生观察记录每腿物理数量、持仓/账户费用差及候选原始费率残差；不使用半分钱或一元常数选定费档，不引入生产 quota。组合序列提供路径判别而非证明一般公式，也不能单凭两个快照匹配证明未来私有流覆盖。新候选代码未本机验证，未实际下单。

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Explicit isolated first SimNow account only. Never retry a failed phase.
+set -euo pipefail
+usage() { echo 'Usage: run-m3-path.sh --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
+[[ $# -ge 4 && "$2" == --confirm-settlement ]] || usage
+phase="$1"; symbol="$3"; local_profile="$4"
+case "$symbol" in m2701|MA701|IF2701|ps2701) ;; *) usage ;; esac
+case "$phase" in
+    --seed) [[ $# == 4 ]] || usage; mode=--m3-path-seed ;;
+    --resume|--finish) [[ $# == 6 && "$6" =~ ^[0-9a-f]{64}$ && -f "$5/events.jsonl" && -f "$5/summary.json" ]] || usage
+        mode="--m3-path-${phase#--}" ;;
+    *) usage ;;
+esac
+umask 077
+unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST \
+      CTP_CAPTURE_M3_MIXED_TEST CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 \
+      CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 CTP_CAPTURE_M3_PATH_SOURCE CTP_CAPTURE_M3_PATH_SHA256 \
+      CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_SETTLEMENT_BODY_PATH \
+      CTP_CAPTURE_QUERY_ONLY CTP_CAPTURE_QUOTA_EVIDENCE CTP_CAPTURE_FEE_PRODUCT CTP_CAPTURE_FEE_EMPTY \
+      CTP_CAPTURE_FEE_RATE CTP_CAPTURE_FEE_EXCHANGE CTP_CAPTURE_ORDER_FEE_RATE CTP_CAPTURE_POSITION_DETAIL \
+      CTP_CAPTURE_MARGIN_RATE CTP_CAPTURE_TRADING_PARAMS CTP_CAPTURE_ORDER_MEMO CTP_CAPTURE_ORDER_IDENTITY
+probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
+[[ -x "$probe" && -f "$local_profile" ]] || { echo 'Missing probe or first private TOML'; exit 2; }
+python3 - "$local_profile" <<'PY'
+import sys,tomllib
+try:
+    c=tomllib.load(open(sys.argv[1],"rb"))["connection"]
+    assert c["trader_front"]=="tcp://182.254.243.31:30001" and c["md_front"]=="tcp://182.254.243.31:30011"
+except (OSError,ValueError,KeyError,AssertionError):
+    raise SystemExit("Invalid first SimNow endpoint profile") from None
+PY
+export CTP_CAPTURE_M3_PATH_TEST=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_SIMNOW_INSTRUMENT="$symbol"
+export CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1
+mkdir -p test_data/local/evidence/validation
+out=$(mktemp -d test_data/local/evidence/validation/m3-path.XXXXXX)
+profile="$out/orders-profile.toml"
+python3 - "$profile" <<'PY'
+from pathlib import Path
+import sys
+s=Path("config/test-environments/simnow.example.toml").read_text()
+assert s.count("orders_enabled = false")==1
+Path(sys.argv[1]).write_text(s.replace("orders_enabled = false","orders_enabled = true"))
+PY
+trap 'rm -f "$profile"' EXIT
+verifier=tests/regression/verify-m3-path.py
+python3 "$verifier" --self-test
+args=()
+if [[ "$phase" == --seed ]]; then
+    echo 'SEED: TWO simulated long lots intentionally carried; do not repeat.'
+else
+    actual=$(sha256sum "$5/events.jsonl")
+    [[ "${actual%% *}" == "$6" ]] || { echo 'Source hash mismatch; STOP'; exit 2; }
+    export CTP_CAPTURE_M3_PATH_SOURCE="$5" CTP_CAPTURE_M3_PATH_SHA256="$6"
+    args+=(--source "$5")
+fi
+echo "Results: $out"
+# Two independent read-only sessions precede the final order session.
+# Record differences, but do not treat replay completeness as established.
+if [[ "$phase" == --finish ]]; then
+    (
+        unset CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT CTP_CAPTURE_M3_PATH_TEST
+        export CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_QUOTA_EVIDENCE=1 CTP_CAPTURE_POSITION_DETAIL=1
+        for private in QUICK RESTART; do
+            unset CTP_PRIVATE_REPLAY
+            [[ "$private" != RESTART ]] || export CTP_PRIVATE_REPLAY=1
+            echo "========== $private (same day checkpoint) =========="
+            timeout 210s "$probe" config/test-environments/simnow.example.toml "$local_profile" --read-only 2>&1 | tee "$out/$private.log" || exit 2
+            observed=$(sed -n 's/^Evidence directory: //p' "$out/$private.log" | tail -n1)
+            [[ -n "$observed" && -f "$observed/summary.json" ]] || exit 2
+            python3 "$verifier" "$observed" --source "$5" --replay "$private" | tee "$out/$private.json" || exit 2
+        done
+    ) || { echo 'STOP: checkpoint read-only observation failed; no final orders sent.'; exit 2; }
+fi
+set +e
+timeout 420s "$probe" "$profile" "$local_profile" "$mode" 2>&1 | tee "$out/experiment.log"
+codes=("${PIPESTATUS[@]}")
+set -e
+run=$(sed -n 's/^Evidence directory: //p' "$out/experiment.log" | tail -n1)
+status=2
+if [[ -n "$run" && -f "$run/summary.json" ]]; then
+    status=0
+    python3 "$verifier" "$run" "${args[@]}" > "$out/observation.json" || status=$?
+    cat "$out/observation.json"
+    echo "Capture: $run"
+fi
+if [[ "${codes[0]}" != 0 || "${codes[1]}" != 0 || "$status" != 0 ]]; then
+    echo 'STOP: inspect simulated account; do not rerun phase.'; exit 2
+fi

@@ -3,6 +3,12 @@ use super::*;
 
 #[path = "m3_freeze.rs"]
 mod m3_freeze;
+#[path = "m3_path.rs"]
+mod m3_path;
+
+pub(super) fn run_path(test: &mut Test<'_>, mode: &str) -> Result<()> {
+    m3_path::run(test,mode)
+}
 
 pub(super) fn run_freeze(test: &mut Test<'_>) -> Result<()> {
     m3_freeze::run(test)

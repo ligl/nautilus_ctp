@@ -124,6 +124,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     | "--m3-mixed-seed"
                     | "--m3-mixed-resume"
                     | "--m3-freeze-test"
+                    | "--m3-path-seed"
+                    | "--m3-path-resume"
+                    | "--m3-path-finish"
                     | "--order-identity-test"
                     | "--strategy-bridge-test"
                     | "--partial-close-test"
@@ -137,11 +140,12 @@ pub fn run(args: Vec<String>) -> Result<()> {
             (sdk, Some(local), mode)
         }
         _ => bail!(
-            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--m3-commission-test|--m3-mixed-seed|--m3-mixed-resume|--m3-freeze-test|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
+            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--m3-commission-test|--m3-mixed-seed|--m3-mixed-resume|--m3-freeze-test|--m3-path-seed|--m3-path-resume|--m3-path-finish|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
     if env::var_os("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").is_some() {
-        ensure!(matches!(mode.as_str(), "--commission-test" | "--m3-commission-test" | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test")
+        ensure!(matches!(mode.as_str(), "--commission-test" | "--m3-commission-test" | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test"
+            | "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish")
             && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1"),
             "Settlement confirmation opt-in requires a commission experiment with value 1");
     }
@@ -187,6 +191,17 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1"),
                     "Freeze trial requires explicit isolated simulation and settlement opt-in");
             }
+            let path_trial = matches!(mode.as_str(), "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish");
+            if path_trial {
+                ensure!(env::var("CTP_CAPTURE_M3_PATH_TEST").as_deref()==Ok("1")
+                    && native_diagnostics()
+                    && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref()==Ok("1"),
+                    "Path trial requires explicit isolated SimNow carry and settlement opt-in");
+                let source=env::var_os("CTP_CAPTURE_M3_PATH_SOURCE").is_some();
+                let hash=env::var_os("CTP_CAPTURE_M3_PATH_SHA256").is_some();
+                ensure!(if mode=="--m3-path-seed" {!source && !hash} else {source && hash},
+                    "Path source gate");
+            }
             let mixed = matches!(mode.as_str(), "--m3-mixed-seed" | "--m3-mixed-resume");
             if mixed {
                 ensure!(env::var("CTP_CAPTURE_M3_MIXED_TEST").as_deref() == Ok("1")
@@ -205,7 +220,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 mode.as_str(),
                 "--multi-rollover-open" | "--multi-rollover-resume" | "--multi-reserve-open"
             );
-            let (trader, md) = if multi || thin_night || ownership || mixed {
+            let (trader, md) = if multi || thin_night || ownership || mixed || path_trial {
                 ("tcp://182.254.243.31:30001", "tcp://182.254.243.31:30011")
             } else {
                 ("tcp://182.254.243.31:40001", "tcp://182.254.243.31:40011")
@@ -220,7 +235,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     Ok("ps2701") => "ps2701",
                     _ => bail!("Freeze trial requires an explicitly supported contract"),
                 }
-            } else if mixed {
+            } else if mixed || path_trial {
                 match env::var("CTP_SIMNOW_INSTRUMENT").as_deref() {
                     Ok("m2701") => "m2701",
                     Ok("MA701") => "MA701",

@@ -1426,6 +1426,10 @@ pub(super) fn run(
     if matches!(mode, "--m3-mixed-seed" | "--m3-mixed-resume") {
         return m3_commission::run_mixed(&mut test, mode == "--m3-mixed-seed");
     }
+    #[cfg(feature = "simnow")]
+    if matches!(mode, "--m3-path-seed" | "--m3-path-resume" | "--m3-path-finish") {
+        return m3_commission::run_path(&mut test, mode);
+    }
     if mode == "--strategy-bridge-restart" {
         let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")
             .map(PathBuf::from)
