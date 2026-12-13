@@ -675,3 +675,8 @@ Existing bootstrap full rate diagnostics preserved. Added independent exact cont
 ## 2026-12-13 主线：手续费采集阻塞与不支持改单的命令闭合
 
 101eaa2 双 SDK --on-demand-rates 各 r1-fill 与 commission-empty PASS（4/4）；de57b3d 原厂 6.7.13 采集器本地 build 和 Python --self-test PASS。原生采集 run-1797142893005123354-328187 和 connect-only run-1797143155073127601-328326 未收到 front_connected，用户本机 182.254.243.31:40001/40011/30001/30011 TCP 均 Connection refused，实际 local profile 为 40011/40001, production_mode=true。柜台费率实证 BLOCKED，非费率查询失败；具体服务拒绝原因未独立确认，不更改 SDK/前置。依据实施契约 §13.30 修正不支持改单的标准 OrderModifyDenied（单笔及批量）；新增 --modify-denied，未编译/运行。费用、数据、Core 和生产发送权限不变。
+
+
+### 单笔及批量改单本地验证（2026-12-13）
+
+Owner 报告 3aaf5dd 双 SDK `--modify-denied` 共四场景 PASS：CTP 6.7.13 / OpenCTP 6.7.11 各单笔、批量 1 passed / 0 failed。Core 收到对应 OrderModifyDenied，三笔原始挂单均保持 Accepted、价格 3100，原始 command causation 断言及零原生报撤单断言通过，Trader 正常 Release。Residual LimitOrder 为测试预期保留的挂单。接受 §13.30 的上述隔离场景；未执行全量回归、异常身份混合批次专项或真实柜台测试，不扩大改单或生产交易权限。
