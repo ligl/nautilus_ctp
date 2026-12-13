@@ -2,7 +2,7 @@
 # Explicitly authorized SimNow-only one-lot trial. Stop on first incomplete leg.
 set -euo pipefail
 usage() {
-    echo 'Usage: bash tests/regression/run-m3-simnow.sh --preflight-only | --execute [--confirm-settlement] [--remaining] (exclusive SimNow account only)' >&2
+    echo 'Usage: bash tests/regression/run-m3-simnow.sh --preflight-only | --execute [--confirm-settlement] [--remaining] [--resume-dce RUN SHA256] (exclusive SimNow account only)' >&2
     exit 2
 }
 mode="${1:-}"
@@ -10,13 +10,26 @@ case "$mode" in --execute|--preflight-only) ;; *) usage ;; esac
 shift
 confirm=0
 remaining=0
-for arg in "$@"; do
-    case "$arg" in
-        --confirm-settlement) [[ "$mode" == "--execute" && "$confirm" == 0 ]] || usage; confirm=1 ;;
-        --remaining) [[ "$mode" == "--execute" && "$remaining" == 0 ]] || usage; remaining=1 ;;
+resume=
+resume_sha=
+while (( $# )); do
+    case "$1" in
+        --confirm-settlement) [[ "$mode" == "--execute" && "$confirm" == 0 ]] || usage; confirm=1; shift ;;
+        --remaining) [[ "$mode" == "--execute" && "$remaining" == 0 ]] || usage; remaining=1; shift ;;
+        --resume-dce)
+            [[ "$mode" == "--execute" && -z "$resume" && $# -ge 3 ]] || usage
+            resume="$2"; resume_sha="$3"; shift 3
+            [[ -f "$resume/events.jsonl" && -f "$resume/summary.json" && "$resume_sha" =~ ^[0-9a-f]{64}$ ]] || usage
+            ;;
         *) usage ;;
     esac
 done
+if [[ -n "$resume" ]]; then
+    [[ "$remaining" == 1 ]] || usage
+    actual_sha=$(sha256sum "$resume/events.jsonl")
+    [[ "${actual_sha%% *}" == "$resume_sha" ]] || { echo "Prior capture hash mismatch; STOP"; exit 2; }
+fi
+unset CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256
 umask 077
 unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
       CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_SETTLEMENT_BODY_PATH \
@@ -48,7 +61,9 @@ CTP_CAPTURE_QUERY_ONLY=1 timeout 210s "$probe" \
     2>&1 | tee "$out/preflight.log"
 run=$(sed -n 's/^Evidence directory: //p' "$out/preflight.log" | tail -n1)
 [[ -n "$run" && -f "$run/summary.json" ]] || { echo "Missing preflight evidence; STOP"; exit 2; }
-python3 tests/regression/verify-m3-simnow-trial.py --preflight "$run" > "$out/preflight.json" || {
+preflight_args=(--preflight)
+[[ -z "$resume" ]] || preflight_args+=(--allow-dce-residual)
+python3 tests/regression/verify-m3-simnow-trial.py "${preflight_args[@]}" "$run" > "$out/preflight.json" || {
     cat "$out/preflight.json"
     echo "Preflight blocked; inspect simulated positions/orders/trades; STOP"
     exit 2
@@ -65,15 +80,23 @@ fi
 for item in "${targets[@]}"; do
     echo "========== $item =========="
     set +e
+    if [[ "$item" == "m2701" && -n "$resume" ]]; then
+        export CTP_CAPTURE_M3_RESUME_DCE="$resume" CTP_CAPTURE_M3_RESUME_SHA256="$resume_sha"
+    fi
     CTP_SIMNOW_INSTRUMENT="$item" timeout 240s "$probe" "$profile" "$local_profile" --m3-commission-test \
         2>&1 | tee "$out/$item.log"
     statuses=("${PIPESTATUS[@]}")
+    unset CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256
     set -e
     run=$(sed -n 's/^Evidence directory: //p' "$out/$item.log" | tail -n1)
     verified=2
     if [[ -n "$run" && -f "$run/summary.json" ]]; then
         verified=0
-        python3 tests/regression/verify-m3-simnow-trial.py "$run" > "$out/$item.json" || verified=$?
+        verify_args=()
+        if [[ "$item" == "m2701" && -n "$resume" ]]; then
+            verify_args+=(--resume-source "$resume")
+        fi
+        python3 tests/regression/verify-m3-simnow-trial.py "${verify_args[@]}" "$run" > "$out/$item.json" || verified=$?
         cat "$out/$item.json"
     fi
     if [[ "${statuses[0]}" != 0 || "${statuses[1]}" != 0 || "$verified" != 0 ]]; then

@@ -806,3 +806,7 @@ Owner 本机 e7d199c：SimNow capture target_and_inventory_guards 1 passed / 0 f
 ### M3 INE 纯今仓原生验收与 DCE 查询竞态（2026-12-13）
 
 Owner 8c5fd13 build/self-test PASS；preflight CLEAR，INE sc2701 2 inserts/0 errors、Open 569.7 x1 Commission +20 CNY、CloseToday 569.5 x1 +0 CNY，与原生 raw 完全一致，baseline_restored=true、settlement_verified=false。DCE m2701 1 insert/0 errors、execution activity during cut，未获可接受成交/库存观测，不断言零成交；后续未执行。证据 run ID/hash 及设计见 ExchangeRules §35。新增 post-command bounded requery（最多3个全新完整切面）、dirty cut 丢弃与独立 marker、非本次订单和历史成交不变检查、脱敏 cut diagnostics、--remaining / --preflight-only；不重发命令，不放宽原有 epoch gate，不使用失败旧截面进行自动清理。待本机验证。INE 已验日内样本不重复；M3 其他证据仍缺。
+
+### M3 DCE 原生竞态确认及同日续测（2026-12-13）
+
+Owner f5854c0 自测及编译通过，M3 2/2。原 DCE cut202 3→4，观察到1次迟到 TradeUpdate；新 preflight m2701=1、其他目标空、冻结/活动单/特殊仓0，3条查询成交，按保护停止。原持仓归属尚需核验。新增显式 hash-bound 研究续测（仅 m2701、旧 quiet cut 与同日新完整 query 交叉验证，旧 dirty cut 不使用），若成立只发一手普通 Close，并继续 CZCE/CFFEX；保留默认全空与失败停止，不能仅凭一手数量进行清理。详见 ExchangeRules §36。本次候选未本机编译或实际运行，M3/生产准入状态不变。

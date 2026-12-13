@@ -114,11 +114,15 @@ fn rates(test: &mut Test<'_>, id: i32) -> Result<Value> {
     Ok(row.clone())
 }
 
-fn own_order(test: &Test<'_>, row: &Value, reference: &str) -> bool {
+fn order_in_session(test: &Test<'_>, row: &Value, reference: &str, session: &Value) -> bool {
     identity(row) && symbol_ref(row, test.symbol, reference)
-        && row["ExchangeID"] == test.exchange && row["TradingDay"] == test.session["TradingDay"]
-        && row["FrontID"] == test.session["FrontID"] && row["SessionID"] == test.session["SessionID"]
+        && row["ExchangeID"] == test.exchange && row["TradingDay"] == session["TradingDay"]
+        && row["FrontID"] == session["FrontID"] && row["SessionID"] == session["SessionID"]
         && row["InvestUnitID"] == ""
+}
+
+fn own_order(test: &Test<'_>, row: &Value, reference: &str) -> bool {
+    order_in_session(test, row, reference, &test.session)
 }
 
 fn unrelated_orders(rows: &[Value], mut exclude: impl FnMut(&Value) -> bool) -> Result<Vec<String>> {
@@ -136,19 +140,19 @@ fn unrelated_orders(rows: &[Value], mut exclude: impl FnMut(&Value) -> bool) -> 
 // native command. Preserve actual offset; do not assume requested offset is
 // the fee allocation returned by the exchange.
 fn fills(test: &Test<'_>, previous: &Snapshot, current: &Snapshot,
-    reference: &str, direction: &str) -> Result<Vec<Value>> {
+    reference: &str, direction: &str, session: &Value) -> Result<Vec<Value>> {
     let old = commission_trade_map(&previous.trades)?;
     let new = commission_trade_map(&current.trades)?;
     ensure!(old.iter().all(|(k,v)| new.get(k) == Some(v)), "Previous trade facts changed");
     ensure!(current.orders.iter().all(terminal), "Active order remains");
     // An otherwise quiet retry is not permission to ignore unrelated orders.
     // Compare all queried non-command order rows, including terminal orders.
-    ensure!(!previous.orders.iter().any(|r| own_order(test,r,reference)),
+    ensure!(!previous.orders.iter().any(|r| order_in_session(test,r,reference,session)),
         "Current command identity already existed");
     let old_orders = unrelated_orders(&previous.orders, |_| false)?;
-    let current_orders = unrelated_orders(&current.orders, |r| own_order(test,r,reference))?;
+    let current_orders = unrelated_orders(&current.orders, |r| order_in_session(test,r,reference,session))?;
     ensure!(old_orders == current_orders, "Unrelated order facts changed");
-    let matching: Vec<_> = current.orders.iter().filter(|r| own_order(test,r,reference)).collect();
+    let matching: Vec<_> = current.orders.iter().filter(|r| order_in_session(test,r,reference,session)).collect();
     ensure!(matching.len() == 1 && matching[0]["VolumeTotalOriginal"] == 1
         && matching[0]["VolumeTraded"] == 1 && matching[0]["OrderStatus"] == "0",
         "One-lot fill not established by terminal order");
@@ -158,7 +162,7 @@ fn fills(test: &Test<'_>, previous: &Snapshot, current: &Snapshot,
     for (key, row) in new {
         if old.contains_key(&key) { continue; }
         ensure!(identity(row) && symbol_ref(row,test.symbol,reference) && row["ExchangeID"] == test.exchange
-            && row["TradingDay"] == test.session["TradingDay"] && row["InvestUnitID"] == ""
+            && row["TradingDay"] == session["TradingDay"] && row["InvestUnitID"] == ""
             && row["OrderSysID"].as_str().map(str::trim) == Some(sys)
             && row["HedgeFlag"] == "1" && row["Direction"] == direction && row["Volume"] == 1
             && if direction == "0" { row["OffsetFlag"] == "0" }
@@ -198,6 +202,102 @@ fn leg(test: &mut Test<'_>, id: i32, opening: bool, offset: i8, epoch: u64) -> R
     Ok((reference,snapshot,cut_epoch))
 }
 
+// Recovery of an interrupted research trial only. The old cut at base
+// 202 was rejected; never use it for quantities or Commission. Reuse only
+// the locally quiet pre-command cut, original intent and private trade.
+struct ResumeProof {
+    hash: String,
+    fills: Vec<Value>,
+    fee_before: Value,
+}
+
+fn recorded_rows(events: &[Value], kind: &str, id: i32) -> Result<Vec<Value>> {
+    let group: Vec<_> = events.iter().filter(|e| e["kind"] == kind && e["request_id"] == id).collect();
+    ensure!(!group.is_empty() && group.iter().all(|e| e["domain"] == "Trader"
+        && e["connection"] == "primary" && (e["error_id"].is_null() || e["error_id"] == 0))
+        && group.last().is_some_and(|e| e["is_last"] == true)
+        && group.iter().filter(|e| e["is_last"] == true).count() == 1,
+        "Prior query incomplete");
+    Ok(group.into_iter().filter(|e| !e["data"].is_null()).map(|e| e["data"].clone()).collect())
+}
+
+fn resume_open(test: &Test<'_>, current: &Snapshot, rate: &Value, multiplier: u64,
+    path: &Path) -> Result<ResumeProof> {
+    let expected = env::var("CTP_CAPTURE_M3_RESUME_SHA256").context("Missing prior capture hash")?;
+    let raw = fs::read(path.join("events.jsonl"))?;
+    let hash = format!("{:x}", Sha256::digest(&raw));
+    ensure!(hash == expected, "Prior capture hash mismatch");
+    let summary: Value = serde_json::from_slice(&fs::read(path.join("summary.json"))?)?;
+    let events: Vec<Value> = std::str::from_utf8(&raw)?.lines()
+        .map(serde_json::from_str).collect::<std::result::Result<_,_>>()?;
+    ensure!(summary["environment"] == "simnow" && summary["sdk_version"] == "6.7.13"
+        && summary["binding_revision"] == REVISION && summary["mode"] == "--m3-commission-test"
+        && summary["status"] == "FAIL" && summary["orders_submitted"] == 1
+        && summary["settlement_confirmed"] == true && summary["event_count"] == events.len()
+        && summary["md_api_version"].as_str().is_some_and(is_6713_version)
+        && summary["trader_api_version"].as_str().is_some_and(is_6713_version)
+        && !events.iter().any(|e| e["kind"] == "test_cancel" || e["kind"] == "m3_fee_observation"
+            || e["kind"] == "m3_resumed_open" || e["kind"] == "front_disconnected"
+            || e["error_id"].as_i64().is_some_and(|n| n != 0)),
+        "Prior capture is not an interrupted one-open trial");
+    let inserts: Vec<_> = events.iter().enumerate().filter(|(_,e)| e["kind"] == "test_insert").collect();
+    ensure!(inserts.len() == 1 && inserts[0].1["request_id"] == 200, "Prior insert is not unique");
+    let (insert_idx, event) = inserts[0];
+    let intent = &event["data"];
+    let reference = intent["OrderRef"].as_str().filter(|v| !v.is_empty()).context("Missing prior OrderRef")?;
+    let day = &test.session["TradingDay"];
+    ensure!(intent["InstrumentID"] == test.symbol && intent["ExchangeID"] == test.exchange
+        && intent["TradingDay"] == *day && intent["Direction"] == "0"
+        && intent["CombOffsetFlag"] == "0" && intent["VolumeTotalOriginal"] == 1
+        && intent["FrontID"].is_i64() && intent["SessionID"].is_i64(),
+        "Prior intent does not match current day and target");
+    let before_events = &events[..insert_idx];
+    let begin: Vec<_> = before_events.iter().enumerate().filter(|(_,e)|
+        e["kind"] == "test_query_cut_begin" && e["request_id"] == 100).collect();
+    let end: Vec<_> = before_events.iter().enumerate().filter(|(_,e)|
+        e["kind"] == "test_query_cut_end" && e["request_id"] == 100).collect();
+    ensure!(begin.len() == 1 && end.len() == 1 && begin[0].0 < end[0].0
+        && end[0].1["data"]["same_session"] == true
+        && end[0].1["data"]["epoch_unchanged"] == true
+        && end[0].1["data"]["queue_and_epoch_valid"] == true
+        && [begin[0].1,end[0].1].iter().all(|e| e["data"]["trading_day"] == *day
+            && e["data"]["front_id"] == intent["FrontID"]
+            && e["data"]["session_id"] == intent["SessionID"]),
+        "Prior pre-command cut was not stable");
+    let cut = &before_events[begin[0].0+1..end[0].0];
+    ensure!(!cut.iter().any(|e| matches!(e["kind"].as_str(), Some("order_update" | "trade_update"))),
+        "Prior pre-command cut contained private activity");
+    let prior = Snapshot {
+        positions: recorded_rows(cut,"position",100)?,
+        details: recorded_rows(cut,"position_detail",101)?,
+        orders: recorded_rows(cut,"order",102)?,
+        trades: recorded_rows(cut,"trade",103)?,
+        accounts: recorded_rows(cut,"account",104)?,
+    };
+    let prior_rates = recorded_rows(before_events,"commission_rate",46)?;
+    let prior_instrument = recorded_rows(before_events,"instrument",45)?;
+    ensure!(matches!(prior_rates.as_slice(), [r] if r == rate)
+        && prior_instrument.iter().filter(|r| r["InstrumentID"] == test.symbol
+            && r["ExchangeID"] == test.exchange && r["VolumeMultiple"] == multiplier).count() == 1,
+        "Prior fee/contract facts differ");
+    let (baseline,qty) = inventory(&prior.positions,test.symbol,test.exchange,day)?;
+    let (actual,current_qty) = inventory(&current.positions,test.symbol,test.exchange,day)?;
+    ensure!(qty == 0 && current_qty == 1 && baseline == actual && prior.orders.iter().all(terminal),
+        "Prior and current inventory cannot be reconciled");
+    let proven = fills(test,&prior,current,reference,"0",intent)?;
+    let previous_trades = commission_trade_map(&prior.trades)?;
+    let current_trades = commission_trade_map(&current.trades)?;
+    let added: Vec<_> = current_trades.iter().filter(|(k,_)| !previous_trades.contains_key(*k)).collect();
+    let private: Vec<_> = events[insert_idx+1..].iter().filter(|e| e["kind"] == "trade_update"
+        && e["domain"] == "Trader" && e["connection"] == "primary").collect();
+    ensure!(added.len() == 1 && private.len() == 1 && identity(&private[0]["data"])
+        && ["TradingDay","ExchangeID","InstrumentID","TradeID","OrderSysID","OrderRef",
+            "Direction","OffsetFlag","HedgeFlag","Volume","Price","InvestUnitID"]
+            .iter().all(|k| private[0]["data"][*k] == added[0].1[*k]),
+        "Prior private trade does not match the fresh query");
+    Ok(ResumeProof { hash, fills: proven, fee_before: account_fee(&prior,day)? })
+}
+
 pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
     let symbol = env::var("CTP_SIMNOW_INSTRUMENT")?;
     let (symbol,exchange,close) = target(&symbol)?;
@@ -221,24 +321,40 @@ pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
         "Current fee terms do not discriminate close tiers; no orders submitted");
     let (before,epoch) = stable_snapshot(test,100,false)?;
     let (baseline,qty) = inventory(&before.positions,symbol,exchange,&day)?;
-    ensure!(qty == 0 && before.orders.iter().all(terminal), "Target must be flat and account have no active orders");
-    let fee_before = account_fee(&before,&day)?;
+    ensure!(before.orders.iter().all(terminal), "Account has active orders");
     for order in &before.orders {
         if let Some(reference) = order["OrderRef"].as_str().and_then(|v|v.trim().parse::<u64>().ok()) {
             test.next_ref = test.next_ref.max(reference);
         }
     }
-    ensure!(test.collector.can_publish_execution(epoch), "Baseline changed before subscription");
-    ensure!(test.md.subscribe_market_data(&[symbol]) == 0, "Quote subscription failed");
-    let (open_ref,opened,epoch) = leg(test,200,true,b'0' as i8,epoch)?;
-    let (other,qty) = inventory(&opened.positions,symbol,exchange,&day)?;
-    ensure!(other == baseline && qty == 1, "Opening inventory not proven; inspect simulated account");
-    let open_fills = fills(test,&before,&opened,&open_ref,"0")?;
+    // Resume only the explicitly supplied, hash-bound failed opening. In
+    // normal mode the original target-flat gate is unchanged.
+    let resume = env::var_os("CTP_CAPTURE_M3_RESUME_DCE");
+    let (opened,epoch,open_fills,fee_before) = if let Some(path) = resume {
+        ensure!(symbol == "m2701" && qty == 1, "Resume requires exactly one target today lot");
+        let proof = resume_open(test,&before,&first_rate,multiplier,Path::new(&path))?;
+        ensure!(test.collector.can_publish_execution(epoch), "Recovery cut changed; no command");
+        test.collector.record(&json!({"kind":"m3_resumed_open","data":{
+            "prior_events_sha256":proof.hash,"instrument":symbol,"trading_day":day,
+            "open_fills":proof.fills,"prior_baseline_verified":true}}))?;
+        ensure!(test.md.subscribe_market_data(&[symbol]) == 0, "Quote subscription failed");
+        (before,epoch,proof.fills,proof.fee_before)
+    } else {
+        ensure!(qty == 0, "Target must be flat");
+        let fee_before = account_fee(&before,&day)?;
+        ensure!(test.collector.can_publish_execution(epoch), "Baseline changed before subscription");
+        ensure!(test.md.subscribe_market_data(&[symbol]) == 0, "Quote subscription failed");
+        let (open_ref,opened,epoch) = leg(test,200,true,b'0' as i8,epoch)?;
+        let (other,qty) = inventory(&opened.positions,symbol,exchange,&day)?;
+        ensure!(other == baseline && qty == 1, "Opening inventory not proven; inspect simulated account");
+        let open_fills = fills(test,&before,&opened,&open_ref,"0",&test.session)?;
+        (opened,epoch,open_fills,fee_before)
+    };
     let fee_open = account_fee(&opened,&day)?;
     let (close_ref,finished,epoch) = leg(test,240,false,close.as_bytes()[0] as i8,epoch)?;
     let (other,qty) = inventory(&finished.positions,symbol,exchange,&day)?;
     ensure!(other == baseline && qty == 0, "Baseline not restored; inspect simulated account");
-    let close_fills = fills(test,&opened,&finished,&close_ref,"1")?;
+    let close_fills = fills(test,&opened,&finished,&close_ref,"1",&test.session)?;
     let fee_close = account_fee(&finished,&day)?;
     let last_rate = rates(test,48)?;
     ensure!(first_rate == last_rate && test.collector.can_publish_execution(epoch),

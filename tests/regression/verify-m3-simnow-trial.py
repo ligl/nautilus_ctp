@@ -106,7 +106,7 @@ def read_capture(run):
     return raw, events, s
 
 
-def preflight(run):
+def preflight(run, allow_dce_residual=False):
     raw, events, s = read_capture(run)
     require(s["mode"] == "--read-only" and s["query_only"] is True
             and s["status"] == "PASS" and s["settlement_confirmed"] is False
@@ -146,8 +146,16 @@ def preflight(run):
               for symbol in TARGETS}
     frozen = sum(r["LongFrozen"] + r["ShortFrozen"] for r in positions)
     special = sum(r["CombPosition"] + r["TasPosition"] for r in positions)
-    ok = not any(target.values()) and working == frozen == special == 0
+    expected = {symbol: int(allow_dce_residual and symbol == "m2701") for symbol in TARGETS}
+    if allow_dce_residual:
+        residual = [r for r in positions if r.get("InstrumentID") == "m2701" and r["Position"]]
+        require(len(residual) == 1 and residual[0].get("ExchangeID") == "DCE"
+                and residual[0].get("Position") == residual[0].get("TodayPosition") == 1
+                and residual[0].get("PosiDirection") == "2" and residual[0].get("HedgeFlag") == "1"
+                and residual[0].get("YdPosition") == 0, "NOT_ONE_DCE_TODAY_LONG")
+    ok = target == expected and working == frozen == special == 0
     return {"status": "PREFLIGHT_CLEAR" if ok else "PREFLIGHT_BLOCKED",
+            "resume_dce_requested": allow_dce_residual,
             "trading_day": day, "target_positions": target, "active_orders": working,
             "frozen_quantity": frozen, "special_quantity": special, "query_trade_rows": len(trades),
             "events_sha256": hashlib.sha256(raw).hexdigest(),
@@ -184,7 +192,7 @@ def cut_diagnostics(events):
             "private_trade_updates": sum(e.get("kind") == "trade_update" for e in events)}
 
 
-def summarize(run):
+def summarize(run, resume_source=None):
     raw, events, s = read_capture(run)
     require(s["mode"] == "--m3-commission-test", "INVALID_TRIAL_MODE")
     confirmation = confirm_evidence(events, s)
@@ -199,8 +207,33 @@ def summarize(run):
     result.update(confirmation)
     result.update(cut_diagnostics(events))
     if s["status"] == "PASS":
-        require(len(markers) == 1 and s["orders_submitted"] == 2 and result["insert_attempts"] == 2
-                and not errors, "PASS_WITHOUT_COMPLETE_TRIAL")
+        resumes = [(i, e["data"]) for i, e in enumerate(events) if e["kind"] == "m3_resumed_open"]
+        expected_inserts = 1 if resumes else 2
+        require(len(markers) == 1 and s["orders_submitted"] == expected_inserts
+                and result["insert_attempts"] == expected_inserts and not errors,
+                "PASS_WITHOUT_COMPLETE_TRIAL")
+        if resumes:
+            require(len(resumes) == 1 and resume_source is not None, "MISSING_RESUME_SOURCE")
+            i, proof = resumes[0]
+            inserts = [(j, e["data"]) for j, e in enumerate(events) if e["kind"] == "test_insert"]
+            source_raw, source_events, source_summary = read_capture(resume_source)
+            require(proof.get("prior_events_sha256") == hashlib.sha256(source_raw).hexdigest()
+                    and proof.get("prior_baseline_verified") is True
+                    and proof.get("instrument") == markers[0]["instrument"] == "m2701"
+                    and proof.get("trading_day") == markers[0]["trading_day"]
+                    and proof.get("open_fills") == markers[0]["open_fills"]
+                    and source_summary["status"] == "FAIL"
+                    and source_summary["mode"] == "--m3-commission-test"
+                    and source_summary["orders_submitted"] == 1
+                    and inserts[0][0] > i and inserts[0][1].get("InstrumentID") == "m2701"
+                    and inserts[0][1].get("CombOffsetFlag") == "1"
+                    and inserts[0][1].get("Direction") == "1"
+                    and inserts[0][1].get("VolumeTotalOriginal") == 1,
+                    "UNPROVEN_CLOSE_ONLY_RESUME")
+            result["prior_events_sha256"] = proof["prior_events_sha256"]
+            result["resumed_open"] = True
+        else:
+            require(resume_source is None, "RESUME_EXPECTED_BUT_NOT_OBSERVED")
         result.update(observation(markers[0]))
         result["status"] = "INTRADAY_OBSERVATION_ONLY"
     return result
@@ -255,10 +288,14 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--preflight", action="store_true")
+    p.add_argument("--allow-dce-residual", action="store_true")
+    p.add_argument("--resume-source", type=Path)
     p.add_argument("run", type=Path, nargs="?")
     a = p.parse_args()
     try:
-        result = self_test() if a.self_test else preflight(a.run) if a.preflight else summarize(a.run)
+        require(not a.allow_dce_residual or a.preflight, "RESIDUAL_ONLY_FOR_PREFLIGHT")
+        result = (self_test() if a.self_test else preflight(a.run, a.allow_dce_residual)
+                  if a.preflight else summarize(a.run, a.resume_source))
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         # Never echo private raw data or account identifiers.
         result = {"status": "BLOCKED_INVALID_OR_MISSING_CAPTURE", "production_admission": "NONE"}
