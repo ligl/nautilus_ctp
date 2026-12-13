@@ -599,6 +599,25 @@ impl TraderSpi for TraderCallbacks {
             }),
         );
     }
+    #[cfg(feature = "simnow")]
+    fn on_rsp_qry_settlement_info_confirm(
+        &mut self,
+        row: Option<&CThostFtdcSettlementInfoConfirmField>,
+        info: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        self.0.emit("settlement_confirmation_status", Some(id), Some(last), info,
+            row.map(|r| json!({
+                "identity_evidence":self.0.identity(&r.BrokerID, &r.InvestorID),
+                "account_vs_login_user":identity_relation(&r.AccountID,
+                    self.0.expected_identity.as_deref().map(|e| e.1.as_str())),
+                "CurrencyID":text(&r.CurrencyID),
+                "ConfirmDate":text(&r.ConfirmDate),
+                "ConfirmTime":text(&r.ConfirmTime),
+                "SettlementID":r.SettlementID,
+            })));
+    }
     fn on_rsp_qry_settlement_info(
         &mut self,
         row: Option<&CThostFtdcSettlementInfoField>,
@@ -1401,6 +1420,13 @@ fn run_collector(
 ) -> Result<()> {
     let query_only = env::var("CTP_CAPTURE_QUERY_ONLY").as_deref() == Ok("1");
     ensure!(!query_only || mode == "--read-only", "Query-only capture requires --read-only");
+    // Diagnostic only: the SimNow probe's identity profile uses the same
+    // user for login, investor and funds selectors. Do not generalize it
+    // to production accounts with independent investor/account IDs.
+    let settlement_status = env::var("CTP_CAPTURE_SETTLEMENT_STATUS").as_deref() == Ok("1");
+    ensure!(!settlement_status || (cfg!(feature = "simnow") && query_only
+        && mode == "--read-only" && credentials.is_some()),
+        "Settlement status evidence requires SimNow 6.7.13 read-only query-only capture");
     // Explicit opt-in to compare a contract query against a product query.
     // The product selector is supplied separately, never guessed from a
     // contract's digits. Raw instrument metadata also records ProductID.
@@ -1724,6 +1750,22 @@ fn run_collector(
                     15
                 );
             }
+            #[cfg(feature = "simnow")]
+            if settlement_status {
+                std::thread::sleep(Duration::from_millis(1100));
+                let mut req = CThostFtdcQrySettlementInfoConfirmField::default();
+                put(&mut req.BrokerID, &credentials.broker, "BrokerID")?;
+                put(&mut req.InvestorID, &credentials.user, "InvestorID")?;
+                put(&mut req.AccountID, &credentials.user, "AccountID")?;
+                put(&mut req.CurrencyID, "CNY", "CurrencyID")?;
+                collector.record(&json!({
+                    "kind":"settlement_confirmation_status_query","domain":"Trader",
+                    "connection":"primary","request_id":27,"received_ns":now_ns().to_string(),
+                    "data":{"scope":"SIMNOW_LOGIN_USER_AS_INVESTOR_AND_ACCOUNT","CurrencyID":"CNY"},
+                }))?;
+                collector.query("settlement_confirmation_status", 27,
+                    td.api.req_qry_settlement_info_confirm(&mut req, 27))?;
+            }
             if let Ok(day) = env::var("CTP_CAPTURE_SETTLEMENT_DAY") {
                 let latest = day == "LATEST";
                 ensure!(
@@ -1926,6 +1968,7 @@ fn run_collector(
             "mode":mode,"status":if result.is_ok(){"PASS"}else{"FAIL"},"event_count":collector.events,
             "quote_snapshots_collected":quotes_collected,"query_only":query_only,"quota_evidence":quota_evidence,
             "nautilus_engine_involved":false,"ctp_business_compatibility":"UNVERIFIED",
+            "settlement_status_query":settlement_status,
             "settlement_confirmed":settlement_confirmed,"orders_submitted":orders_submitted,"credentials_recorded":false
         }))?,
     )?;
@@ -1938,6 +1981,45 @@ fn run_collector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "simnow")]
+    #[test]
+    fn settlement_status_callback_preserves_scope_and_empty_terminal() -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut callbacks = TraderCallbacks(Sink {
+            domain: "Trader", connection: "primary", tx, failed: failed.clone(),
+            execution_ingress: None,
+            expected_identity: Some(Arc::new(("9999".into(), "private-user".into()))),
+        });
+        let mut row = CThostFtdcSettlementInfoConfirmField::default();
+        put(&mut row.BrokerID, "9999", "BrokerID")?;
+        put(&mut row.InvestorID, "private-user", "InvestorID")?;
+        put(&mut row.AccountID, "private-user", "AccountID")?;
+        put(&mut row.CurrencyID, "CNY", "CurrencyID")?;
+        put(&mut row.ConfirmDate, "20261211", "ConfirmDate")?;
+        put(&mut row.ConfirmTime, "20:30:00", "ConfirmTime")?;
+        callbacks.on_rsp_qry_settlement_info_confirm(Some(&row), None, 27, false);
+        put(&mut row.AccountID, "other-account", "AccountID")?;
+        callbacks.on_rsp_qry_settlement_info_confirm(Some(&row), None, 27, false);
+        callbacks.on_rsp_qry_settlement_info_confirm(None, None, 27, true);
+        let matched = rx.try_recv()?;
+        assert_eq!(matched["data"]["identity_evidence"]["broker"], "MATCH");
+        assert_eq!(matched["data"]["identity_evidence"]["subject_vs_login_user"], "MATCH");
+        assert_eq!(matched["data"]["account_vs_login_user"], "MATCH");
+        assert_eq!(matched["data"]["ConfirmDate"], "20261211");
+        assert!(!matched.to_string().contains("private-user"));
+        let foreign = rx.try_recv()?;
+        assert_eq!(foreign["data"]["account_vs_login_user"], "DIFFERENT");
+        assert!(!foreign.to_string().contains("other-account"));
+        let terminal = rx.try_recv()?;
+        assert_eq!(terminal["request_id"], 27);
+        assert_eq!(terminal["is_last"], true);
+        assert!(terminal["data"].is_null());
+        assert!(!failed.load(Ordering::Acquire));
+        Ok(())
+    }
+
     #[test]
     fn replay_rejection_is_not_current_query_or_login_error() {
         let e = json!({"domain":"Trader","connection":"primary","kind":"insert_error",
