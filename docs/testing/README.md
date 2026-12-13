@@ -34,6 +34,7 @@ bash test.sh --full --release
 
 - [Data 验收契约与剩余覆盖](data-acceptance.md)
 - [Trader 阶段记录](trader-checkpoint.md)
+- [系统集成与剩余验收复审（2026-12-14）](system-integration-review-20261214.md)
 - [S 性能审查](s-performance-review-20261210.md)
 - [记录模板](record-template.md)
 - [文档总索引](../README.md)
@@ -46,4 +47,4 @@ bash test.sh --full --release
 
 ### M5 性能基线（独立、显式 Release）
 
-运行 `python3 tests/regression/run-m5-baseline.py`（默认 CTP/OpenCTP 各5次局部 Execution 测量，第一 SDK 5次现有 Data projection benchmark）；可选 `--cpu N`（必须属于 affinity）、`--family ctp|openctp|both`、`--repeats N`（>=3）、`--skip-data`。输出独立 m5-baseline.* evidence directory，report.json 为局部样本摘要，Data 原始日志另存。不连接柜台；不测 Core 实际应用和 SDK RTT。详见实施契约 §13.50；性能结论待实际数据和相同负载 A/B。
+此入口不包含在 `test.sh --full --release` 中，须独立执行。运行 `python3 tests/regression/run-m5-baseline.py`（默认 CTP/OpenCTP 各5次局部 Execution 测量，第一 SDK 5次现有 Data projection benchmark）；可选 `--cpu N`（必须属于 affinity）、`--family ctp|openctp|both`、`--repeats N`（>=3）、`--skip-data`。输出独立 m5-baseline.* evidence directory，report.json 为局部样本摘要，Data 原始日志另存。不连接柜台；不测 Core 实际应用和 SDK RTT。详见实施契约 §13.50；性能结论待实际数据和相同负载 A/B。

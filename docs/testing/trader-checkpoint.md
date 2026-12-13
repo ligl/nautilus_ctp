@@ -892,3 +892,7 @@ Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode �
 #### dd4a03b 本机首轮验收：编译阻断
 
 用户本机日志确认 layout、no-sdk、A/B verifier 及 execution verifier 通过；双 SDK unit/build/native/persistence 均因同一源码编译问题阻断，后续 MD 回归被手动中止。修复两处 InvestorRow 测试构造缺失账户字段、未使用 venue 解构，删除无生产消费的命令回执附加描述字段（不影响请求 echo、ErrorID、回执来源、终结标记或原生身份验证），并修正 test.sh Git executable mode。仍需本机重新运行双 SDK 回归；无运行通过声明。
+
+### 2026-12-13：4c3c7a4 结构收敛后的双 SDK 回归验收
+
+Owner ./test.sh --full --release：Execution/Account 17/17 实际命令 EXIT_0（project.sF79oe/execution-account.oBxS9m），18 项旧恢复入口 DEFERRED；双 SDK 各459 unit passed/0 failed/13 ignored。native-commands、trader-rates、trader-rates-wrong-scope 三项修复通过。CTP MD 三项 fixture PASS；OpenCTP MD unit 编译时 Ctrl+C，全量离线及 Release 性能未完成。MD fixture 输出确认 HEAD 4c3c7a4。2026-12-14 静态复审、剩余验收与 Capitus 接入前置见 [系统集成与剩余验收复审](system-integration-review-20261214.md)。不改变生产准入，不将 DEFERRED 计入通过。
