@@ -69,6 +69,7 @@ impl Probe {
                 execution_ingress,
                 bridge: false,
                 observed_rejection: None,
+                read_only_restart: false,
             },
             session: Value::Null,
         };

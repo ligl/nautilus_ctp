@@ -364,6 +364,7 @@ fn capture_market_data(
         execution_ingress: Arc::new(AtomicU64::new(0)),
         bridge: false,
         observed_rejection: None,
+        read_only_restart: false,
     };
     md.api.register_front(&profile.connection.md_front);
     md.init();
