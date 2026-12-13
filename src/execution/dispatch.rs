@@ -2,7 +2,7 @@
 //! configuration, and normal factories cannot enable it.
 //! Core owns Order/Position state; retain native attribution and emitted facts only.
 
-use std::{collections::{HashMap, HashSet}, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{messages::{DataEvent, ExecutionReport, execution::CancelOrder}, live::sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
@@ -22,7 +22,7 @@ use crate::{close::CloseAvailability, common::enums::{CtpExchange, split_future_
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{commission::{CommissionObservation, CommissionPolicy}, commands::{PreparedOrder, deny_submit, deny_cancel},
-    inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::ReportRoutes};
+    inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::{ReportRoutes, TradeCoverage}};
 
 /// Keep the isolated native command subset independent of broader report
 /// representability. A readable order status is not a new send permission.
@@ -83,8 +83,8 @@ struct Tracked {
     query_binding: bool,
     acceptance_report_pending: bool,
     cancel_report: Option<OrderStatusReport>,
-    // Successfully enqueued typed fills, not another native fact map.
-    trades: HashSet<TradeId>,
+    // Count only successfully enqueued typed fills for the per-order bound.
+    fill_count: usize,
     filled: i64,
     canceled: Option<(i32, UnixNanos)>,
     cancel_emitted: bool,
@@ -367,7 +367,7 @@ impl Dispatch {
                 context, offset, native_quantity, instrument, local: insert.local().clone(),
                 insert: Some(insert), cancel: None, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
-                trades: HashSet::new(), filled: 0, canceled: None, cancel_emitted: false, rejected: false,
+                fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
                 rejected_cancels: HashMap::new(),
             });
             Ok(())
@@ -625,18 +625,17 @@ impl Dispatch {
                     let trade = reconciliation::trade_id(*instrument, &row.trading_day, &row.trade_id)?;
                     // Local trade-before-order witnesses are also claims,
                     // including before a late fill takes the terminal report path.
-                    if !self.held.is_empty()
-                        && routes.matches_held_local(epoch, self.emitter.account_id(), trade, venue, row)?
-                    {
+                    let coverage = routes.trade_coverage(epoch, self.emitter.account_id(), trade, venue, row)?;
+                    if matches!(coverage, Some(TradeCoverage::HeldLocal { .. })) {
                         ensure!(tracked && self.held.get(&venue).is_some_and(|ids| ids.contains(&trade)),
                             "CTP conflicting held local trade identity");
                         return Ok(());
                     }
                     if let Some(id) = self.by_venue.get(&venue)
                         && let Some(receipt) = self.terminal.get(id)
-                        && !receipt.trades.contains(&trade)
+                        && coverage != Some(TradeCoverage::LocalEnqueued)
                     {
-                        ensure!(!routes.verify_local_trade(epoch, self.emitter.account_id(), trade, venue, row)?,
+                        ensure!(!coverage.is_some_and(TradeCoverage::is_local),
                             "CTP recovered trade conflicts with tracked trade identity");
                         let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
                         let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
@@ -647,7 +646,7 @@ impl Dispatch {
                         result?;
                         return invalidated;
                     }
-                    if routes.verify_local_trade(epoch, self.emitter.account_id(), trade, venue, row)? {
+                    if coverage.is_some_and(TradeCoverage::is_local) {
                         ensure!(tracked, "CTP trade identity conflicts across routing paths");
                     }
                     if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
@@ -836,7 +835,6 @@ impl Dispatch {
                         order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid,
                             &mut self.unknown_fee, &self.profile, rate_facts,
                             received, &row, Some(commission), routes)?;
-                        routes.0.finish_held_local(routes.1, self.emitter.account_id(), trade, venue)?;
                         consumed += 1;
                         Ok::<(), anyhow::Error>(())
                     });
@@ -867,8 +865,8 @@ impl Dispatch {
                             && !order.rejected && order.local.order_ref == row.order_ref)
                         .context("CTP unassociated trade has no pending instrument definition")?.instrument;
                     let fact = reconciliation::validated_trade(row, definition, at)?;
-                    ensure!(!routes.0.verify_local_trade(routes.1, self.emitter.account_id(),
-                        fact.id, fact.venue, row)?, "CTP pending trade conflicts with delivered identity");
+                    ensure!(routes.0.trade_coverage(routes.1, self.emitter.account_id(),
+                        fact.id, fact.venue, row)?.is_none(), "CTP pending trade conflicts with delivered identity");
                     ensure!(self.held.values().map(Vec::len).sum::<usize>() < MAX_HELD_TRADES,
                         "CTP unassociated trade capacity exceeded");
                     let offset = row.offset.context("Missing CTP pending trade offset")?;
@@ -895,7 +893,6 @@ struct TerminalReceipt {
     offset: Offset,
     native_quantity: i32,
     venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
-    trades: HashSet<TradeId>,
     filled: i64,
     canceled: Option<(i32, UnixNanos)>,
     rejected: bool,
@@ -908,7 +905,7 @@ impl From<Tracked> for TerminalReceipt {
     fn from(order: Tracked) -> Self {
         Self { context: order.context, raw_symbol: order.instrument.raw_symbol().to_string(),
             local: order.local, offset: order.offset,
-            native_quantity: order.native_quantity, venue: order.venue, trades: order.trades,
+            native_quantity: order.native_quantity, venue: order.venue,
             filled: order.filled, canceled: order.canceled, rejected: order.rejected,
             insert: order.insert, cancel: order.cancel, rejected_cancels: order.rejected_cancels }
     }
@@ -972,8 +969,8 @@ impl TerminalReceipt {
                 let row = observation.trade();
                 let id = reconciliation::trade_id(self.context.identity.instrument_id, &row.trading_day, &row.trade_id)?;
                 let venue = self.venue.as_ref().context("CTP terminal trade has no native venue")?.0;
-                ensure!(self.trades.contains(&id) && routes.0.verify_local_trade(
-                    routes.1, account, id, venue, row)?,
+                ensure!(routes.0.trade_coverage(routes.1, account, id, venue, row)?
+                    == Some(TradeCoverage::LocalEnqueued),
                     "CTP new or conflicting terminal trade; standard fill reconciliation required");
                 Ok(())
             }
@@ -1106,15 +1103,15 @@ impl Tracked {
             && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
             "CTP trade facts conflict with associated Core order");
         routes.0.ensure_unclaimed_trade(routes.1, trade_id)?;
-        let retained = routes.0.verify_local_trade(routes.1, emitter.account_id(), trade_id, venue, row)?;
-        if self.trades.contains(&trade_id) {
-            ensure!(retained, "Missing CTP delivered trade witness");
+        let coverage = routes.0.trade_coverage(routes.1, emitter.account_id(), trade_id, venue, row)?;
+        if coverage == Some(TradeCoverage::LocalEnqueued) {
             return Ok(());
         }
-        ensure!(!retained || observed_commission.is_some(),
+        ensure!(matches!((coverage, observed_commission),
+            (None, None) | (Some(TradeCoverage::HeldLocal { .. }), Some(_))),
             "CTP local trade already observed without pending association");
         let total = self.filled.checked_add(i64::from(row.quantity)).context("CTP native fill overflow")?;
-        ensure!(!self.rejected && self.trades.len() < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
+        ensure!(!self.rejected && self.fill_count < MAX_TRADES_PER_ORDER && total <= i64::from(self.native_quantity)
             && self.canceled.is_none_or(|(traded, _)| total <= i64::from(traded)),
             "CTP trade capacity or quantity conflict");
         // Native inventory advances on the authoritative fact, before
@@ -1127,7 +1124,6 @@ impl Tracked {
         let CommissionObservation { fee, source, rate_received } = observed_commission
             .unwrap_or_else(|| profile.observe_commission(rate_facts, &self.instrument, row, self.offset,
                 venue, trade_id, price, at));
-        routes.0.retain_local_commission(routes.1, emitter.account_id(), trade_id, venue, row, fee)?;
         if fee.is_none() {
             *unknown_fee = true;
             log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
@@ -1141,14 +1137,14 @@ impl Tracked {
             info.push(("ctp.rate_received_at_ns", observed.to_string()));
         }
         let info = info.into_iter().map(|(key, value)| (key.into(), value.as_str().into())).collect();
-        emitter.try_send_order_event(OrderEventAny::Filled(OrderFilled::new(
+        routes.0.enqueue_local_fill(routes.1, emitter, row, OrderFilled::new(
             emitter.trader_id(), i.strategy_id, instrument, i.client_order_id, venue, emitter.account_id(),
             trade_id, i.order_side, i.order_type, Quantity::from(row.quantity as u64), price,
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, now(), false,
             None, fee, Some(info),
-        )))?;
+        ))?;
         self.filled = total;
-        self.trades.insert(trade_id);
+        self.fill_count += 1;
         Ok(())
     }
 }
@@ -1285,7 +1281,7 @@ mod tests {
         let native = InvestorRow::order_for_test(native, "test", "investor", "funds", "     42");
         dispatch.terminal.insert(owner, TerminalReceipt {
             context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1,
-            venue: Some((venue, Arc::new(native))), trades: HashSet::new(), filled: 0,
+            venue: Some((venue, Arc::new(native))), filled: 0,
             canceled: Some((0, at)), rejected: false, insert: None, cancel: None,
             rejected_cancels: HashMap::new(),
         });
@@ -1355,7 +1351,7 @@ mod tests {
             context, offset: Offset::Open, native_quantity: 1, instrument,
             local: local.clone(), insert: None, cancel: None, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
-            trades: HashSet::new(), filled: 0, canceled: None, cancel_emitted: false,
+            fill_count: 0, filled: 0, canceled: None, cancel_emitted: false,
             rejected: false, rejected_cancels: HashMap::new(),
         });
         let row = Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
@@ -1408,16 +1404,17 @@ mod tests {
         let mut unknown = row.trade().clone();
         unknown.trade_id = "76".into();
         let unknown_id = reconciliation::trade_id(id, day, "76")?;
-        routes.retain_local_commission(1, account, unknown_id, venue, &unknown, None)?;
+        routes.retain_held_local(1, account, unknown_id, venue, &unknown, at, CommissionObservation::unknown())?;
         assert!(routes.query_commission(1, account, unknown_id, venue, &unknown).is_err());
-        assert!(routes.retain_local_commission(1, account, unknown_id, venue, &unknown, Some(fee)).is_err());
+        assert!(routes.retain_held_local(1, account, unknown_id, venue, &unknown, at,
+            CommissionObservation { fee: Some(fee), ..CommissionObservation::unknown() }).is_err());
         dispatch.observe_routed(&routes, 1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)), None)?;
         assert!(events.try_recv().is_err());
-        assert!(routes.verify_local_trade(1, account, trade_id, venue, row.trade())?);
+        assert_eq!(routes.trade_coverage(1, account, trade_id, venue, row.trade())?, Some(TradeCoverage::LocalEnqueued));
         let mut conflict = row.trade().clone();
         conflict.quantity = 2;
-        assert!(routes.verify_local_trade(1, account, trade_id, venue, &conflict).is_err());
-        assert!(routes.verify_local_trade(1, account, trade_id, order_id(id, day, "43")?, row.trade()).is_err());
+        assert!(routes.trade_coverage(1, account, trade_id, venue, &conflict).is_err());
+        assert!(routes.trade_coverage(1, account, trade_id, order_id(id, day, "43")?, row.trade()).is_err());
         Ok(())
     }
 
