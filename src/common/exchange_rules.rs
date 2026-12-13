@@ -241,6 +241,25 @@ impl ExchangeRules {
         Ok((low == high).then_some(low))
     }
 
+    /// Candidate interval propagation, not a certified runtime seed.
+    /// An allocation can be unique even when the remaining quota is not.
+    /// Reuse the exact allocation at both endpoints; monotonicity makes
+    /// equal endpoint allocations sufficient. A fee failure cannot change
+    /// the interval implied by the observed quantity.
+    #[cfg(test)]
+    fn allocate_commission_bounds(self, offset: Offset, qty: u32, bounds: (u64, u64))
+        -> Result<(CommissionAllocation, (u64, u64))> {
+        ensure!(self.quota_model() && bounds.0 <= bounds.1
+            && matches!(offset, Offset::Open | Offset::Close),
+            "CTP commission quota interval unavailable");
+        let low = self.allocate_commission(offset, qty, Some(bounds.0))?;
+        let high = self.allocate_commission(offset, qty, Some(bounds.1))?;
+        let allocation = if low.allocation == high.allocation { low.allocation }
+            else { CommissionAllocation::UnallocatedClose(qty) };
+        Ok((allocation, (low.quota_after.context("Missing lower quota")?,
+            high.quota_after.context("Missing upper quota")?)))
+    }
+
     #[cfg(any(test, feature = "ctp", feature = "openctp"))]
     pub(crate) fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
         -> Result<CommissionPlan> {
@@ -444,6 +463,46 @@ mod tests {
         let after = rules.allocate_commission(Offset::Close, 1, next.quota_after).unwrap();
         assert_eq!(after.allocation, CommissionAllocation::Close { ordinary: 1, today: 0 });
         assert_eq!(fee(after, [unknown(), fixed(20), unknown()]), Decimal::from(2));
+    }
+
+    #[test]
+    fn quota_bounds_preserve_unique_allocations_and_converge_after_exhaustion() {
+        for exchange in [CtpExchange::Dce, CtpExchange::Czce, CtpExchange::Cffex] {
+            let rules = ExchangeRules::new(exchange);
+            let (allocation, after) = rules.allocate_commission_bounds(Offset::Close, 1, (2, 5)).unwrap();
+            assert_eq!(allocation, CommissionAllocation::Close { ordinary: 0, today: 1 });
+            assert_eq!(after, (1, 4));
+            let (allocation, after) = rules.allocate_commission_bounds(Offset::Close, 4, after).unwrap();
+            assert_eq!(allocation, CommissionAllocation::UnallocatedClose(4));
+            assert_eq!(after, (0, 0));
+            let (allocation, after) = rules.allocate_commission_bounds(Offset::Open, 2, after).unwrap();
+            assert_eq!(allocation, CommissionAllocation::Open(2));
+            assert_eq!(after, (2, 2));
+            for lo in 0..=8_u64 {
+                for hi in lo..=8 {
+                    for qty in 1..=9_u32 {
+                        for offset in [Offset::Open, Offset::Close] {
+                            let (allocation, after) = rules.allocate_commission_bounds(offset, qty, (lo, hi)).unwrap();
+                            let plans: Vec<_> = (lo..=hi).map(|a|
+                                rules.allocate_commission(offset, qty, Some(a)).unwrap()).collect();
+                            assert_eq!(after, (plans.first().unwrap().quota_after.unwrap(),
+                                plans.last().unwrap().quota_after.unwrap()));
+                            if plans.iter().all(|p| p.allocation == plans[0].allocation) {
+                                assert_eq!(allocation, plans[0].allocation);
+                            } else {
+                                assert_eq!(allocation, CommissionAllocation::UnallocatedClose(qty));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rules = ExchangeRules::new(CtpExchange::Dce);
+        assert!(rules.allocate_commission_bounds(Offset::Close, 1, (2, 1)).is_err());
+        assert!(rules.allocate_commission_bounds(Offset::Open, 1, (0, u64::MAX)).is_err());
+        assert!(rules.allocate_commission_bounds(Offset::Close, 0, (0, 1)).is_err());
+        assert!(ExchangeRules::new(CtpExchange::Gfex)
+            .allocate_commission_bounds(Offset::Close, 1, (0, 1)).is_err());
     }
 
     #[test]

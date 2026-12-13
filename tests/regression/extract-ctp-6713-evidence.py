@@ -338,6 +338,8 @@ def quota_recovery_candidates(events):
             market = scope[0]
             counter = by_market[market]
             counter["candidate_scopes"] += 1
+            bounds = None
+            totals_match = False
             if scope in position_rows:
                 row = position_rows[scope]
                 status, bounds = position_counter_quota_bounds(row)
@@ -345,7 +347,8 @@ def quota_recovery_candidates(events):
                 if bounds is not None:
                     opened = sum(x[0] for x in groups.get(scope, {}).values())
                     closed = sum(x[1] for x in groups.get(scope, {}).values())
-                    if (opened, closed) == (row["OpenVolume"], row["CloseVolume"]):
+                    totals_match = (opened, closed) == (row["OpenVolume"], row["CloseVolume"])
+                    if totals_match:
                         counter["position_counter_matches_trade_totals"] += 1
                     else:
                         counter["position_counter_conflicts_with_trade_totals"] += 1
@@ -359,6 +362,29 @@ def quota_recovery_candidates(events):
                 low = max(low + opened - closed, 0)
                 high = max(high - closed, 0) + opened
             counter["same_second_order_ambiguous" if low != high else "conditional_replay_exact"] += 1
+            # Joint inference only when the independent position counters
+            # agree with the entire query's trade totals. Missing or
+            # mismatched totals do not justify replaying a partial history.
+            if bounds is not None and totals_match:
+                physical_yesterday = row["YdPosition"]
+                physical_today = 0
+                feasible = True
+                for opened, closed in (groups.get(scope, {})[k] for k in sorted(groups.get(scope, {}))):
+                    if closed > physical_yesterday + physical_today + opened:
+                        feasible = False
+                        break
+                    physical_today += opened - max(closed - physical_yesterday, 0)
+                    physical_yesterday = max(physical_yesterday - closed, 0)
+                joint_low, joint_high = max(low, bounds[0]), min(high, bounds[1])
+                if (feasible and physical_today == row["TodayPosition"] and
+                        physical_yesterday + physical_today == row["Position"] and joint_low <= joint_high):
+                    counter["joint_conditional_exact" if joint_low == joint_high else "joint_conditional_range"] += 1
+                    if joint_low > 0:
+                        counter["joint_at_least_one_today_fee_lot"] += 1
+                else:
+                    counter["joint_conflict"] += 1
+            else:
+                counter["joint_not_established"] += 1
             today = today_by_scope.get(scope)
             if today is None:
                 counter["missing_explicit_today_position"] += 1
@@ -600,8 +626,9 @@ def self_test():
                  "request_id": request, "is_last": i == len(rows) - 1, "error_id": 0,
                  "data": row} for i, row in enumerate(rows)]
     login = {"domain": "Trader", "connection": "primary", "kind": "login",
-             "data": {"TradingDay": "20261201"}, "error_id": 0}
-    positions = [{**common, "PosiDirection": "2", "HedgeFlag": "1", "Position": 2, "TodayPosition": 2}]
+             "data": {"TradingDay": "20261201"}, "error_id": 0, "received_ns": "0"}
+    positions = [{**common, "PosiDirection": "2", "HedgeFlag": "1", "PositionDate": "1",
+                  "Position": 2, "TodayPosition": 2}]
     orders = [{**common, "OrderSysID": "private-open", "Direction": "0",
                "CombOffsetFlag": "0", "CombHedgeFlag": "1", "VolumeTraded": 2},
               {**common, "OrderSysID": "private-close", "Direction": "1",
@@ -635,11 +662,24 @@ def self_test():
     assert position_counter_quota_bounds({**counter_row, "TasPosition": 1}) == ("SPECIAL_POSITION", None)
     assert position_counter_quota_bounds(positions[0]) == ("MISSING_FIELDS", None)
     counter_events = [login] + query("position", 1, [counter_row]) + query("order", 2, orders) + query("trade", 3, trades)
-    assert quota_recovery_candidates(counter_events)["markets"]["DCE"]["position_counter_matches_trade_totals"] == 1
+    combined = quota_recovery_candidates(counter_events)["markets"]["DCE"]
+    assert combined["position_counter_matches_trade_totals"] == 1
+    assert combined["joint_conditional_range"] == 1
+    close_first = [trades[0], {**trades[1], "TradeTime": "09:00:00"}]
+    ordered_events = [login] + query("position", 1, [counter_row]) + query("order", 2, orders) + query("trade", 3, close_first)
+    combined = quota_recovery_candidates(ordered_events)["markets"]["DCE"]
+    assert combined["joint_conditional_exact"] == 1
+    assert combined["joint_at_least_one_today_fee_lot"] == 1
+    impossible_row = {**counter_row, "YdPosition": 0, "Position": 0, "TodayPosition": 0}
+    impossible = [login] + query("position", 1, [impossible_row]) + query("order", 2, orders) + query("trade", 3, close_first)
+    assert quota_recovery_candidates(impossible)["markets"]["DCE"]["joint_conflict"] == 1
     mismatch = [login] + query("position", 1, [{**counter_row, "OpenVolume": 3,
         "CloseVolume": 3}]) + query("order", 2, orders) + query("trade", 3, trades)
     # Under FIFO, closing 3 consumes both old lots and one today, leaving 2.
-    assert quota_recovery_candidates(mismatch)["markets"]["DCE"]["position_counter_conflicts_with_trade_totals"] == 1
+    combined = quota_recovery_candidates(mismatch)["markets"]["DCE"]
+    assert combined["position_counter_conflicts_with_trade_totals"] == 1
+    assert combined["joint_not_established"] == 1
+    assert "joint_conditional_exact" not in combined
     # Explicit round boundaries; stable data alone never proves server coverage.
     def marker(kind, round, ns, epoch=0):
         return {"kind": "quota_query_round_" + kind, "domain": "Trader",

@@ -650,3 +650,8 @@ After §21, actual generation activation still has no certified quota. Added opt
 ## Trader mainline — independent position-counter quota bounds
 
 Pinned SDK 6.7.13 header exposes OpenVolume/CloseVolume/CombPosition/TasPosition; capture now records them and aggregate extractor checks conditional inventory identities, quota bounds and query trade totals. Missing fields, invalid fields and special positions are distinguished from known zero. Independent exhaustive mathematical enumeration: 165 quantity tuples, all reachable quota sets match bounds (75 exact, 90 ranges); no native validation. No production seed or trading scope changes. New Python self-tests and probe build still pending. See design §23.
+
+
+## Trader mainline — joint quota constraints and interval allocation
+
+Aggregate diagnostics now separate joint position-counter/replay inference from individually conditional results, require matching open/close totals and physically feasible chronological group prefixes, and flag conflicts. Fixed two missing fields in the synthetic handoff fixture (PositionDate, login received_ns). Test-only interval allocation reuses exact ExchangeRules endpoint calculations; unknown quota can still imply a unique allocation, and exhaustion may restore known zero. Independent 2875 small-state group enumeration passed (unit sequences only); Rust and Python test execution pending. Production seed remains absent. Next gate is actual read-only native evidence rather than further speculative model additions. See §24.
