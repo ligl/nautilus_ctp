@@ -13,7 +13,7 @@ use nautilus_model::{
     events::{OrderCancelDenied, OrderDenied, OrderEventAny, OrderFilled, OrderInitialized},
     orders::Order,
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId},
-    instruments::{Instrument, InstrumentAny},
+    instruments::InstrumentAny,
     position::Position,
     types::{Currency, Price},
 };
@@ -574,7 +574,7 @@ pub(super) mod tests {
     }
 
     use crate::common::parse::{CtpInstrument, parse_future};
-    use nautilus_model::{enums::{LiquiditySide, OmsType}, events::{OrderAccepted, OrderCanceled, OrderSubmitted},
+    use nautilus_model::{instruments::Instrument, enums::{LiquiditySide, OmsType}, events::{OrderAccepted, OrderCanceled, OrderSubmitted},
         identifiers::{TradeId, VenueOrderId}, orders::{LimitOrder, OrderAny}, types::{Money, Quantity}};
     use rstest::rstest;
 

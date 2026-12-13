@@ -870,3 +870,7 @@ Owner 2ceb10d run-m5-baseline.py 双 SDK 各5轮 Execution、CTP 5轮 Data 完�
 ### M5 前跨模块复审（2026-12-13）
 
 Owner 同意彻底删除 Dispatch 抽象。实施契约 §13.52 记录 Data 中间行情重复身份验证及候选收敛、独立投影/订阅进度保留、Bar schedule 与 Calendar 边界、CTP API 原生资源/证据语义、test-only PrivateBatch、Close 公共模型和旧 Exchange→Venue 转换冲突。已验证生产算法不重写，公开 API/serde 迁移另审，M3/M4/生产发送门禁不变。仅文档，无生产改动或新测试。
+
+### M5 结构复审第一切片（2026-12-13）
+
+Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode 离线回归通过。OpenCTP 初次构建的头文件/缓存混用在 unset CTP_API_INCLUDE_DIR + cargo clean -p ctp2rs 后消失。新候选 0a5acee/763189d/0f60a8d：费率快照唯一 Worker 所有权、移除无消费者 position detail 查询及失效 intent path、移除宽泛 dead_code allow、命令准备/恢复检查/确定未发送拒绝从 Dispatch 移至 commands.rs，测试随职责迁移。详见实施契约 §13.53。候选仅静态检查，尚未编译测试；CommissionPolicy fixture 路径与 Dispatch/ReportRoutes 状态收敛未完成，生产准入及 M3 外部证据门禁保持。
