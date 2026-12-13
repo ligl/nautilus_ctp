@@ -287,3 +287,12 @@ Dispatch 的 isolated typed 路径和 ReportRoutes / Reconciliation 的标准报
 离线 extractor 对每轮使用已有 coverage/同秒边界诊断，额外比较位置数量/订单/成交经济事实（不比较浮动估值），核查四个 ingress 水位与边界时间内的实际活动；比较本次查询和私有成交的相同、缺失、冲突与重复计数，区分 LOCALLY_STABLE / LOCALLY_CHANGED_OR_CONFLICT / UNUSABLE。即使两轮稳定、RESTART 完全匹配，也不直接设定 production seed。--quota-only 输出仅 aggregate，不含原始标识和所选详细 excerpts。合成测试覆盖稳定、计数变化、缺结束边界、回放匹配/冲突、两轮位置变化及迟写入回调；未在本机执行。
 
 验收顺序：先本地编译及离线自测；对已有当日真实成交的 SimNow 账户采集 QUICK/RESTART 只读对照，不制造交易。若只有 SHFE 或空账户，则不足以支持普通市场额度，需另行授权最小仿真交易实验（DCE/CZCE/CFFEX 各自真实隔夜持仓+当日开仓+多笔普通平仓，记录每次前后仓/费率/成交/账户费用；GFEX 先验证费档归属）。同秒混合的个别成交费用不能仅用最终额度确定。恢复基准需覆盖真实交易日、作用域、全部必要成交、顺序或唯一约束，并有可证的后续连续性，否则保持 unknown；不修改生产准入。不得将对照实验结果外推为所有交易所、柜台或生产覆盖。
+
+
+## 23. 由持仓累计量约束计费额度（2026-12-13）
+
+核对当前绑定 pin f5d1e3244bb1e8831742e0efbe7a707780e39261 的原厂 6.7.13 (20260225 Linux) ThostFtdcUserApiStruct.h：InvestorPositionField 提供 OpenVolume/CloseVolume、YdPosition/Position/TodayPosition、CombPosition/TasPosition；同 pin 6.7.11 与 legacy capture 6.7.2 头文件均存在这四个新增采集字段。InvestorPositionDetailField 的 TimeFirstVolume 注释为先开先平剩余数量，不能直接解释为计费额度。头文件不保证开平累计字段对全部业务/柜台的当日覆盖。旧版 CTP 客户端指南 §4.2.4（https://github.com/ctp-api/CTP-Quantitative-Trading/blob/main/CTP%20Client%20Development%20Guide.md）仅作语义线索，不作为 6.7.13 新行为验证。
+
+在已研究的普通平仓 FIFO + 日内额度模型成立、单合约单方向普通投机期货无组合/TAS 等特殊变化、且同日开平累计完整的条件下，记 Y0 为昨收仓、O/C 为今日累计开/平数量、P/T 为当前总仓/今仓、A 为剩余计费额度。P=Y0+O-C，P-T=max(Y0-C,0)，0<=T<=O，max(O-C,0)<=A<=min(O,T)。下界相当于所有开仓先发生，上界受物理可行性和今仓约束；只有上下界相同才可从持仓数量直接确定当前额度的条件候选。例：Y0=2,O=2,C=2,P=T=2，A 可为0、1、2；仅知道当前仓位及开平累计仍不能决定费用。C=0 时 A=O，T=0 时 A=0（在上述前提下）。当前额度唯一也不代表历史各笔费用唯一。独立穷举 Y0=0..4、O=0..5、C=0..Y0+O 的 165 个有效数量组合及所有不超物理仓位的单位开平序列，75 个唯一、90 个区间，全部实际可达值集合符合上下界。仅为模型数学验证，不是柜台验证。
+
+本轮新增原生 OpenVolume/CloseVolume/CombPosition/TasPosition 采集及 inventory 字段统计。离线 position_counter_quota_bounds 与原有成交序列候选独立：缺字段不置零、无效字段或非零特殊仓不使用公式、数量/FIFO 矛盾单独计数；与实际成交汇总 O/C 比较，报告匹配或冲突；双轮位置比较同时覆盖这些字段。输出仅聚合诊断，不输出具体账户/合约额度；不能将匹配计数或条件唯一直接用于生产 seed。未证明适用的期货类别、柜台累计重置、三流切面和后续连续性，仍需真实证据。GFEX 继续独立待证，SHFE/INE 不采用该额度候选。生产 PositionSnapshot、PhysicalInventory、ReportRoutes 及报单 gate 不变。新增 Python 自检未在本机执行，Rust 未编译。

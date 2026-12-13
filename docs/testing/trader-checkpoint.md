@@ -645,3 +645,8 @@ Existing TradeWitness carries native row, venue, optional commission and Query/R
 ## Trader mainline — quota initialization evidence
 
 After §21, actual generation activation still has no certified quota. Added opt-in read-only SimNow double query round with local ingress markers, existing QUICK/RESTART comparison and aggregate-only extractor output. Local stable observations do not certify remote history, order or handoff. No production quota seed or change to trading. Offline Python self-tests and Rust probe build pending; cumulative §18–21 Rust regression pending. Existing historical captures lack ordinary-market scopes; any new order experiments need separate authorization. See design §22.
+
+
+## Trader mainline — independent position-counter quota bounds
+
+Pinned SDK 6.7.13 header exposes OpenVolume/CloseVolume/CombPosition/TasPosition; capture now records them and aggregate extractor checks conditional inventory identities, quota bounds and query trade totals. Missing fields, invalid fields and special positions are distinguished from known zero. Independent exhaustive mathematical enumeration: 165 quantity tuples, all reachable quota sets match bounds (75 exact, 90 ranges); no native validation. No production seed or trading scope changes. New Python self-tests and probe build still pending. See design §23.

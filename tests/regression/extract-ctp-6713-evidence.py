@@ -36,7 +36,7 @@ ORDER = ("OrderStatus", "OrderSubmitStatus", "Direction", "CombOffsetFlag", "Com
          "OrderPriceType", "TimeCondition", "VolumeCondition", "ContingentCondition", "ForceCloseReason",
          "IsAutoSuspend", "UserForceClose")
 POSITION = ("PosiDirection", "HedgeFlag", "PositionDate", "Position", "YdPosition", "TodayPosition",
-            "LongFrozen", "ShortFrozen")
+            "LongFrozen", "ShortFrozen", "OpenVolume", "CloseVolume", "CombPosition", "TasPosition")
 TRADE = ("Direction", "OffsetFlag", "HedgeFlag", "Volume", "TradeDate", "TradeTime", "SequenceNo", "TradeSource")
 DETAIL = ("Direction", "HedgeFlag", "OpenDate", "Volume", "CloseVolume", "TimeFirstVolume",
           "TradeType", "SpecPosiType")
@@ -155,6 +155,33 @@ def trade_sequence_counts(events):
         "rows", "integer_sequence", "positive_sequence", "same_second_mixed_groups",
         "mixed_groups_with_distinct_positive_cross_offset_sequence"
     )} for kind in ("trade", "trade_update")}
+
+def position_counter_quota_bounds(row):
+    """Conditional on same-day directional counters and the studied FIFO/quota
+    model for plain speculative futures. No remote continuity is implied.
+    Missing counters are not zero; special positions are outside this model.
+    """
+    fields = ("YdPosition", "Position", "TodayPosition", "OpenVolume",
+              "CloseVolume", "CombPosition", "TasPosition")
+    if any(k not in row for k in fields):
+        return "MISSING_FIELDS", None
+    values = [row[k] for k in fields]
+    if any(type(v) is not int or v < 0 for v in values):
+        return "INVALID_FIELDS", None
+    yesterday, total, today, opened, closed, combined, tas = values
+    if combined or tas:
+        return "SPECIAL_POSITION", None
+    if yesterday + opened - closed != total or today > total or today > opened:
+        return "POSITION_CONFLICT", None
+    # Under FIFO with only plain opens and closes, yesterday is consumed
+    # first. This is a conditional cross-check, not a universal CTP identity.
+    if total - today != max(yesterday - closed, 0):
+        return "POSITION_CONFLICT", None
+    low, high = max(opened - closed, 0), min(opened, today)
+    if low > high:
+        return "POSITION_CONFLICT", None
+    return "CONDITIONAL_EXACT" if low == high else "CONDITIONAL_RANGE", (low, high)
+
 
 def quota_recovery_candidates(events):
     """Aggregate only; never certify remote history or an economic cut.
@@ -282,6 +309,7 @@ def quota_recovery_candidates(events):
                 raise ValueError("cumulative trade coverage mismatch")
 
             today_by_scope = {}
+            position_rows = {}
             for row in positions:
                 scope_check(row, day)
                 market = row.get("ExchangeID")
@@ -300,6 +328,7 @@ def quota_recovery_candidates(events):
                 if scope in today_by_scope:
                     raise ValueError("duplicate combined position")
                 today_by_scope[scope] = today
+                position_rows[scope] = row
         except (ValueError, TypeError, KeyError):
             counts["unusable_connections"] += 1
             continue
@@ -309,6 +338,19 @@ def quota_recovery_candidates(events):
             market = scope[0]
             counter = by_market[market]
             counter["candidate_scopes"] += 1
+            if scope in position_rows:
+                row = position_rows[scope]
+                status, bounds = position_counter_quota_bounds(row)
+                counter["position_counter_" + status.lower()] += 1
+                if bounds is not None:
+                    opened = sum(x[0] for x in groups.get(scope, {}).values())
+                    closed = sum(x[1] for x in groups.get(scope, {}).values())
+                    if (opened, closed) == (row["OpenVolume"], row["CloseVolume"]):
+                        counter["position_counter_matches_trade_totals"] += 1
+                    else:
+                        counter["position_counter_conflicts_with_trade_totals"] += 1
+            else:
+                counter["position_counter_missing_row"] += 1
             # Conditional on full current-day coverage, A starts at zero.
             # Same-second execution order remains unknown. Do not use
             # callback ordering, TradeID or SequenceNo as a tie-breaker.
@@ -579,6 +621,25 @@ def self_test():
     zero = [login] + query("position", 1, [{**positions[0], "TodayPosition": 0}]) + query("order", 2, orders) + query("trade", 3, trades)
     assert quota_recovery_candidates(zero)["markets"]["DCE"]["conditional_current_quota_exact"] == 1
     assert quota_recovery_candidates(zero)["production_quota_seed"] == "NONE"
+    # Same current physical inventory and aggregate counters can hide
+    # different economic order. The range does not imply individual fees.
+    counter_row = {**positions[0], "YdPosition": 2, "OpenVolume": 2,
+                   "CloseVolume": 2, "CombPosition": 0, "TasPosition": 0}
+    assert position_counter_quota_bounds(counter_row) == ("CONDITIONAL_RANGE", (0, 2))
+    assert position_counter_quota_bounds({**counter_row, "YdPosition": 0,
+        "Position": 0, "TodayPosition": 0}) == ("CONDITIONAL_EXACT", (0, 0))
+    assert position_counter_quota_bounds({**counter_row, "CloseVolume": 0,
+        "Position": 4}) == ("CONDITIONAL_EXACT", (2, 2))
+    assert position_counter_quota_bounds({**counter_row, "Position": 3}) == ("POSITION_CONFLICT", None)
+    assert position_counter_quota_bounds({**counter_row, "TodayPosition": 1}) == ("POSITION_CONFLICT", None)
+    assert position_counter_quota_bounds({**counter_row, "TasPosition": 1}) == ("SPECIAL_POSITION", None)
+    assert position_counter_quota_bounds(positions[0]) == ("MISSING_FIELDS", None)
+    counter_events = [login] + query("position", 1, [counter_row]) + query("order", 2, orders) + query("trade", 3, trades)
+    assert quota_recovery_candidates(counter_events)["markets"]["DCE"]["position_counter_matches_trade_totals"] == 1
+    mismatch = [login] + query("position", 1, [{**counter_row, "OpenVolume": 3,
+        "CloseVolume": 3}]) + query("order", 2, orders) + query("trade", 3, trades)
+    # Under FIFO, closing 3 consumes both old lots and one today, leaving 2.
+    assert quota_recovery_candidates(mismatch)["markets"]["DCE"]["position_counter_conflicts_with_trade_totals"] == 1
     # Explicit round boundaries; stable data alone never proves server coverage.
     def marker(kind, round, ns, epoch=0):
         return {"kind": "quota_query_round_" + kind, "domain": "Trader",

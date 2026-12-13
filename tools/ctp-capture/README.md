@@ -174,3 +174,6 @@ python3 tests/regression/extract-ctp-6713-evidence.py --quota-only \
 ```
 
 仅共享最后的 aggregate JSON（先检查）；不共享原始回调、账户身份或结算正文。两轮一致与回放集合匹配不是远端完整性证明，不启用生产额度。若无 DCE/CZCE/CFFEX 有效 scope，不能验证普通平仓计费额度。GFEX 单独验证规则。详见 [设计 §22](../../docs/design/ctp-exchange-rules-design.md)。
+
+
+两轮额度诊断同时采集持仓的 OpenVolume、CloseVolume、CombPosition、TasPosition。分析脚本输出 position_counter_* 聚合计数，区分字段缺失、非法、特殊仓、数量矛盾、条件唯一/区间、与成交累计匹配/冲突；旧 capture 缺字段不补零。该诊断依赖普通期货 FIFO/计费模型等前提，不能代替柜台覆盖证明。具体推导见 [设计 §23](../../docs/design/ctp-exchange-rules-design.md)。

@@ -424,6 +424,8 @@ impl TraderSpi for TraderCallbacks {
             "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),"identity_subject":"InvestorID",
             "TradingDay":text(&r.TradingDay),"PosiDirection":flag(r.PosiDirection),"HedgeFlag":flag(r.HedgeFlag),"PositionDate":flag(r.PositionDate),
             "Position":r.Position,"YdPosition":r.YdPosition,"TodayPosition":r.TodayPosition,
+            "OpenVolume":r.OpenVolume,"CloseVolume":r.CloseVolume,
+            "CombPosition":r.CombPosition,"TasPosition":r.TasPosition,
             "LongFrozen":r.LongFrozen,"ShortFrozen":r.ShortFrozen,
             "PositionCost":r.PositionCost.to_string(),"OpenCost":r.OpenCost.to_string(),
             "PreSettlementPrice":r.PreSettlementPrice.to_string(),"SettlementPrice":r.SettlementPrice.to_string(),
