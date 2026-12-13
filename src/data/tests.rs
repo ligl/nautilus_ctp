@@ -3688,7 +3688,9 @@ valid_until = 2027-01-01
 #[test]
 #[ignore = "release-mode data-path benchmark"]
 fn benchmark_data_projection_profiles() {
-    use std::{hint::black_box, time::Instant};
+    use std::hint::black_box;
+    #[cfg(not(feature = "hotpath-alloc"))]
+    use std::time::Instant;
     const FRAMES: usize = 3600;
     let calendar = test_calendar();
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -3741,6 +3743,14 @@ fn benchmark_data_projection_profiles() {
             assert!(market.process_frame(frame("08:59:00", 0, 1), |_| Ok(true)).unwrap());
             let mut counts = [0_usize; 5]; // raw, quote, trade, depth, deltas
             let mut volume_by_bar = BTreeMap::<BarType, (usize, Decimal)>::new();
+            // In allocation mode exclude test sink's first map insertion
+            // and constant Price construction; output destruction is included.
+            #[cfg(feature = "hotpath-alloc")]
+            if bars_on {
+                for kind in kinds { volume_by_bar.insert(kind, (0, Decimal::ZERO)); }
+            }
+            #[cfg(feature = "hotpath-alloc")]
+            let expected_price = Price::from("3100");
             let mut trade_volume = Decimal::ZERO;
             let mut sink = |data: Data| -> Result<bool> {
                 match black_box(data) {
@@ -3756,18 +3766,26 @@ fn benchmark_data_projection_profiles() {
                         let total = volume_by_bar.entry(bar.bar_type).or_default();
                         total.0 += 1;
                         total.1 += bar.volume.as_decimal();
-                        assert_eq!(bar.open, Price::from("3100"));
-                        assert_eq!(bar.close, Price::from("3100"));
+                        #[cfg(not(feature = "hotpath-alloc"))]
+                        let expected_price = Price::from("3100");
+                        assert_eq!(bar.open, expected_price);
+                        assert_eq!(bar.close, expected_price);
                     }
                     _ => panic!("unexpected market output"),
                 }
                 Ok(true)
             };
+            #[cfg(not(feature = "hotpath-alloc"))]
             let mut samples = Vec::with_capacity(FRAMES);
+            #[cfg(not(feature = "hotpath-alloc"))]
             let start = Instant::now();
+            #[cfg(feature = "hotpath-alloc")]
+            let mut allocations = crate::hotpath_alloc::Counts::default();
             for input in inputs {
                 let receipt = input.ts_init;
+                #[cfg(not(feature = "hotpath-alloc"))]
                 let began = Instant::now();
+                let process = || {
                 // Strictly earlier deadline first; equal receipt
                 // prefix is admitted before close, as in replay.
                 while let Some(deadline) = market.next_deadline().filter(|d| *d < receipt.as_u64()) {
@@ -3776,13 +3794,24 @@ fn benchmark_data_projection_profiles() {
                 }
                 assert!(market.process_frame(input, &mut sink).unwrap());
                 assert!(market.close_due(receipt, receipt, &mut sink).unwrap());
-                samples.push(began.elapsed().as_nanos());
+                };
+                #[cfg(feature = "hotpath-alloc")]
+                {
+                    let ((), counts) = crate::hotpath_alloc::measure(process);
+                    allocations.add(counts);
+                }
+                #[cfg(not(feature = "hotpath-alloc"))]
+                {
+                    process();
+                    samples.push(began.elapsed().as_nanos());
+                }
             }
             let cutoff = at("10:00:02");
             while let Some(deadline) = market.next_deadline().filter(|d| *d <= cutoff.as_u64()) {
                 let deadline = UnixNanos::new(deadline);
                 assert!(market.close_due(deadline, deadline, &mut sink).unwrap());
             }
+            #[cfg(not(feature = "hotpath-alloc"))]
             let elapsed = start.elapsed();
             drop(sink);
             assert!(market.next_deadline().is_none());
@@ -3803,12 +3832,17 @@ fn benchmark_data_projection_profiles() {
                     assert_eq!(d.pending_quantity + d.invalidated_quantity + d.late_quantity + d.unallocated_quantity, 0);
                 }
             }
+            #[cfg(feature = "hotpath-alloc")]
+            crate::hotpath_alloc::report(&format!("data_projection_{profile}"), round, FRAMES, allocations);
+            #[cfg(not(feature = "hotpath-alloc"))]
+            {
             samples.sort_unstable();
             let percentile = |p: usize| samples[(samples.len() - 1) * p / 100];
             // Round zero is warm-up. No machine-specific speed gate.
             println!("DATA_BENCH profile={profile} round={round} frames={FRAMES} elapsed_ns={} frames_per_sec={:.0} p50_ns={} p95_ns={} p99_ns={} max_ns={} output_counts={counts:?}",
                 elapsed.as_nanos(), FRAMES as f64 / elapsed.as_secs_f64(),
                 percentile(50), percentile(95), percentile(99), samples[FRAMES - 1]);
+            }
         }
     }
 }
