@@ -447,7 +447,11 @@ impl TraderWorker {
         // One worker-local attempt cursor, not a balance cache. New activity
         // coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
-        let mut last_attempt = session.session_evidence().activity_revision();
+        // These handles and the login day belong to this native session;
+        // serve exits before any replacement session is installed.
+        let session_evidence = session.session_evidence();
+        let login_day = session.login_trading_day()?.to_owned();
+        let mut last_attempt = session_evidence.activity_revision();
         let mut next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
         let mut last_physical_attempt = None;
         let timeout = self.config.connect_timeout;
@@ -458,19 +462,18 @@ impl TraderWorker {
                 // Before installation, isolated private facts remain
                 // retained; no early external or tracked classification.
                 // Once ready, drain retained facts before sleeping.
-                let day = session.login_trading_day()?.to_owned();
                 if self.consumes_private(epoch) {
-                    session.consume_private_events(|event| self.observe_private(epoch, &day, event))?;
+                    session.consume_private_events(|event| self.observe_private(epoch, &login_day, event))?;
                 }
             }
             let account_active = self.generation.load(Ordering::Acquire) == epoch
                 && (report_active || self.ready());
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
                 && self.needs_physical_refresh() && self.report_refresh_safe(epoch)
-                && last_physical_attempt != Some(session.session_evidence().activity_revision());
+                && last_physical_attempt != Some(session_evidence.activity_revision());
             let next_query = session.next_query_at();
             let account_deadline = account_refresh_deadline(account_active,
-                session.session_evidence().activity_revision() != last_attempt, next_poll, next_query);
+                session_evidence.activity_revision() != last_attempt, next_poll, next_query);
             let refresh_deadline = if auto_physical { next_query }
                 else { account_deadline.unwrap_or(next_query) };
             tokio::select! {
@@ -491,7 +494,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
-                                && session.session_evidence().is_transport_valid()
+                                && session_evidence.is_transport_valid()
                             {
                                 if self.consumes_private(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
@@ -518,7 +521,7 @@ impl TraderWorker {
                             // Read-only reports do not need native command readiness.
                             // A newly invalidated active native coverage still ends the
                             // isolated trading worker, as on other query paths.
-                            ensure!(session.session_evidence().is_transport_valid()
+                            ensure!(session_evidence.is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP report query lost transport or active native coverage");
                             continue;
@@ -574,7 +577,7 @@ impl TraderWorker {
                                 let result = if self.physical.is_some()
                                     && generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.session_evidence().is_transport_valid()
+                                    && session_evidence.is_transport_valid()
                                     && self.execution_routes.ensure_healthy(epoch).is_ok()
                                 {
                                     self.cancel(session, epoch, command)
@@ -598,7 +601,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
-                                && session.session_evidence().is_transport_valid()
+                                && session_evidence.is_transport_valid()
                             {
                                 read_until_stop!(self.collect_order_rows(session, instrument, &raw_symbol, &trading_day))
                                     .and_then(|rows| self.scoped_orders(epoch, venue, rows))
@@ -606,7 +609,7 @@ impl TraderWorker {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
                             };
                             let _ = response.send(result);
-                            ensure!(session.session_evidence().is_transport_valid()
+                            ensure!(session_evidence.is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP order query lost transport or active native coverage");
                             continue;
@@ -615,7 +618,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = read_until_stop!(async {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.session_evidence().is_transport_valid(), "CTP pending query belongs to expired session");
+                                    && session_evidence.is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
                                 ensure!(self.ready(), "CTP pending query has no local native submit owner");
                                 let mut consume = |event| self.observe_private(epoch, &day, event);
@@ -626,7 +629,7 @@ impl TraderWorker {
                                     return Err(anyhow!("CTP unexpected pending order response"));
                                 };
                                 ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.session_evidence().is_transport_valid(), "CTP pending order query scope changed");
+                                    && session_evidence.is_transport_valid(), "CTP pending order query scope changed");
                                 self.project_pending_query(&context, &rows, &day, batch.observed, epoch)
                             });
                             if let Some(response) = response {
@@ -640,7 +643,7 @@ impl TraderWorker {
                                     Err(error) => log::warn!("CTP pending order query {command_id} unresolved: {error:#}"),
                                 }
                             }
-                            ensure!(session.session_evidence().is_transport_valid()
+                            ensure!(session_evidence.is_transport_valid()
                                 && (!had_native_coverage || self.ready()), "CTP pending query lost native session");
                             continue;
                         },
@@ -649,9 +652,8 @@ impl TraderWorker {
                             let result: Result<()> = read_until_stop!(async {
                                 ensure!(generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.session_evidence().is_transport_valid(),
+                                    && session_evidence.is_transport_valid(),
                                     "CTP order query belongs to an unavailable or expired session");
-                                let session_evidence = session.session_evidence();
                                 let revision = session_evidence.activity_revision();
                                 let rows = self.collect_order_rows(session, definition.id(),
                                     definition.raw_symbol().as_str(), &trading_day).await?;
@@ -674,7 +676,7 @@ impl TraderWorker {
                             if let Err(error) = result {
                                 log::warn!("CTP order query {command_id} failed: {error:#}");
                             }
-                            ensure!(session.session_evidence().is_transport_valid()
+                            ensure!(session_evidence.is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP order query lost transport or active native coverage");
                             continue;
@@ -683,7 +685,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch {
-                                last_attempt = session.session_evidence().activity_revision();
+                                last_attempt = session_evidence.activity_revision();
                                 let result = read_until_stop!(self.refresh_report(session, epoch));
                                 next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                                 result
@@ -693,7 +695,7 @@ impl TraderWorker {
                             if let Err(error) = result {
                                 log::warn!("CTP account query {command_id} failed: {error:#}");
                             }
-                            ensure!(session.session_evidence().is_transport_valid()
+                            ensure!(session_evidence.is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP account refresh lost transport or active native coverage");
                             continue;
@@ -727,19 +729,19 @@ impl TraderWorker {
                 // while waiting for the native query interval. No extra task.
                 () = time::sleep_until(refresh_deadline), if account_deadline.is_some() || auto_physical => {
                     if account_deadline.is_some_and(|due| due <= time::Instant::now()) {
-                        last_attempt = session.session_evidence().activity_revision();
+                        last_attempt = session_evidence.activity_revision();
                         if let Err(error) = read_until_stop!(self.refresh_report(session, epoch)) {
                             log::warn!("CTP account refresh failed: {error:#}");
                         }
                         // A failed attempt also consumes the interval; no tight polling loop.
                         next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                     } else {
-                        last_physical_attempt = Some(session.session_evidence().activity_revision());
+                        last_physical_attempt = Some(session_evidence.activity_revision());
                         if let Err(error) = read_until_stop!(self.refresh_physical(session, epoch)) {
                             log::warn!("CTP physical availability refresh failed: {error:#}");
                         }
                     }
-                    ensure!(session.session_evidence().is_transport_valid()
+                    ensure!(session_evidence.is_transport_valid()
                         && (self.physical.is_none() || self.ready()),
                         "CTP account/physical refresh lost transport or native coverage");
                 }
