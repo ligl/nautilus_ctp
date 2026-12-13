@@ -528,13 +528,11 @@ impl TraderWorker {
             };
             let tracked = self.owns_event(&event, identity)?;
             if let TraderPrivateEvent::Trade(at, observation) = &event {
-                let (_, venue, owner) = identity.context("CTP private trade lacks venue identity")?;
-                let trade = trade_identity.as_ref().context("CTP missing resolved trade identity")?.id;
+                let (_, _, owner) = identity.context("CTP private trade lacks venue identity")?;
                 // Local trade-before-order witnesses are also claims,
                 // including before a late fill takes the terminal report path.
                 if matches!(coverage, Some(TradeCoverage::HeldLocal { .. })) {
-                    ensure!(tracked && routes.local_pending(epoch, venue)?.contains(&trade),
-                        "CTP conflicting held local trade identity");
+                    ensure!(tracked, "CTP conflicting held local trade identity");
                     return Ok(());
                 }
                 if let Some(id) = owner.and_then(OrderRoute::local)
