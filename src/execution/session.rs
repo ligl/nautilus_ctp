@@ -371,7 +371,7 @@ impl TraderWorker {
         let revision = health.activity_revision();
         let dispatch = self.dispatch.as_mut().context("CTP physical refresh requires native command owner")?;
         let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
-        ensure!(dispatch.needs_physical_refresh(physical) && self.report_routes.physical_refresh_safe(epoch),
+        ensure!(dispatch.needs_physical_refresh(physical) && dispatch.report_refresh_safe(&self.report_routes, epoch),
             "CTP physical refresh has unresolved native activity");
         let (positions, orders) = {
             let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref(), physical);
@@ -390,7 +390,7 @@ impl TraderWorker {
             |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch
             && health.is_transport_valid() && health.activity_revision() == revision
-            && self.report_routes.physical_refresh_safe(epoch),
+            && dispatch.report_refresh_safe(&self.report_routes, epoch),
             "CTP physical evidence changed before rebase");
         dispatch.refresh_physical(&day, &orders, &physical_rows, observed, physical)
     }
@@ -477,8 +477,8 @@ impl TraderWorker {
                 && (report_active || self.dispatch.as_ref().is_some_and(Dispatch::ready));
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
                 && self.dispatch.as_ref().zip(self.physical.as_ref())
-                    .is_some_and(|(dispatch, physical)| dispatch.needs_physical_refresh(physical))
-                && self.report_routes.physical_refresh_safe(epoch)
+                    .is_some_and(|(dispatch, physical)| dispatch.needs_physical_refresh(physical)
+                        && dispatch.report_refresh_safe(&self.report_routes, epoch))
                 && last_physical_attempt != Some(session.health().activity_revision());
             let next_query = session.next_query_at();
             let account_deadline = account_refresh_deadline(account_active,

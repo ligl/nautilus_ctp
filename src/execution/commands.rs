@@ -3,24 +3,124 @@
 //! Core owns order lifecycle and strategy positions; the native intent only
 //! supplies transient native command attributes. Core owns persistence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_common::{cache::Cache, messages::execution::{BatchCancelOrders, CancelAllOrders, CancelOrder, SubmitOrder, SubmitOrderList}};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
-    events::{OrderCancelDenied, OrderDenied, OrderEventAny, OrderFilled, OrderInitialized},
+    events::{OrderCancelDenied, OrderCancelRejected, OrderDenied, OrderEventAny, OrderFilled, OrderInitialized},
     orders::Order,
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, TraderId, VenueOrderId},
     instruments::InstrumentAny,
     position::Position,
     types::{Currency, Price},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{NativeLimitOrder, Offset, CtpOrderSide}};
+use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent}};
 use super::reconciliation::{self, order_id};
+
+// A generation owns native requests, not another logical order lifecycle.
+// Preserve each original echo until that native generation ends.
+const MAX_LOCAL_ATTEMPTS: usize = 8192;
+const MAX_REPORT_ATTEMPTS: usize = 8192;
+
+#[derive(Clone, Copy)]
+pub(super) struct CancelCorrelation {
+    pub client_order_id: ClientOrderId,
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    pub venue: VenueOrderId,
+    command_id: UUID4,
+}
+
+impl CancelCorrelation {
+    pub(super) fn new(cmd: &CancelOrder, venue: VenueOrderId) -> Self {
+        Self { client_order_id: cmd.client_order_id, strategy_id: cmd.strategy_id,
+            instrument_id: cmd.instrument_id, venue, command_id: cmd.command_id }
+    }
+
+    pub(super) fn reject(self, emitter: &ExecutionEventEmitter, at: UnixNanos, code: i32) -> Result<()> {
+        let mut event = OrderCancelRejected::new(emitter.trader_id(), self.strategy_id,
+            self.instrument_id, self.client_order_id, format!("CTP action error {code}").as_str().into(),
+            UUID4::new(), at, get_atomic_clock_realtime().get_time_ns(), false,
+            Some(self.venue), Some(emitter.account_id()));
+        event.causation_id = Some(self.command_id);
+        emitter.try_send_order_event(OrderEventAny::CancelRejected(event))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CommandKind {
+    Insert(ClientOrderId),
+    LocalCancel(CancelCorrelation),
+    ReportCancel(CancelCorrelation),
+}
+
+struct AttemptRecord {
+    native: CommandAttempt,
+    kind: CommandKind,
+    rejected: Option<i32>,
+}
+
+#[derive(Default)]
+pub(super) struct CommandAttempts {
+    by_request: HashMap<i32, AttemptRecord>,
+    local_count: usize,
+    report_count: usize,
+}
+
+impl CommandAttempts {
+    pub(super) fn is_empty(&self) -> bool { self.by_request.is_empty() }
+    pub(super) fn local_capacity(&self) -> bool { self.local_count < MAX_LOCAL_ATTEMPTS }
+    pub(super) fn report_capacity(&self) -> bool { self.report_count < MAX_REPORT_ATTEMPTS }
+    pub(super) fn contains(&self, request: i32) -> bool { self.by_request.contains_key(&request) }
+
+    /// The native session allocates unique positive request IDs before
+    /// invoking the synchronous before-send hook. This is never a retry.
+    pub(super) fn register(&mut self, native: CommandAttempt, kind: CommandKind) {
+        let id = native.id();
+        let report = matches!(kind, CommandKind::ReportCancel(_));
+        assert!(!self.contains(id), "CTP duplicate native request allocation");
+        if report {
+            assert!(self.report_capacity());
+            self.report_count += 1;
+        } else {
+            assert!(self.local_capacity());
+            self.local_count += 1;
+        }
+        self.by_request.insert(id, AttemptRecord { native, kind, rejected: None });
+    }
+
+    pub(super) fn verify(&self, event: &TraderPrivateEvent)
+        -> Result<(i32, CommandKind, ReplyEvidence, bool)> {
+        let TraderPrivateEvent::Command(_, reply) = event else {
+            bail!("Expected native command response");
+        };
+        let id = reply.payload_id().context("CTP command reply lacks identity")?;
+        let record = self.by_request.get(&id).context("CTP command reply has no registered request")?;
+        let evidence = record.native.verify(reply)?;
+        if let Some(code) = record.rejected {
+            ensure!(matches!(evidence, ReplyEvidence::Incomplete)
+                || evidence == ReplyEvidence::ReportedError(code),
+                "CTP contradictory reply to a rejected cancel attempt");
+        }
+        Ok((id, record.kind, evidence, record.rejected.is_some()))
+    }
+
+    pub(super) fn mark_rejected(&mut self, request: i32, code: i32) {
+        self.by_request.get_mut(&request).expect("verified native command request").rejected = Some(code);
+    }
+
+    pub(super) fn pending_report_cancels(&self) -> impl Iterator<Item = VenueOrderId> + '_ {
+        self.by_request.values().filter_map(|record| match record.kind {
+            CommandKind::ReportCancel(cancel) if record.rejected.is_none() => Some(cancel.venue),
+            _ => None,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmitIntent {
