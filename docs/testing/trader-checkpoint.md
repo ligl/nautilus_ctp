@@ -862,3 +862,7 @@ Owner 明确目标 CTP 柜台定时开放，性能优先于单连接长期运行
 ### M5-A Release 局部基准候选（2026-12-13）
 
 新增 benchmark_m5_submit_and_inventory_publication、benchmark_m5_inventory_deltas、benchmark_m5_report_delivery 及独立双 SDK run-m5-baseline.py，保留 Data Release benchmark，详见实施契约 §13.50。默认五次重复，按 SDK header 隔离、可选 CPU pin、输出 28 个局部测量组合/次及 raw logs；不连接柜台、不调用原生报撤单、不改生产逻辑。尚未本机编译和测量，MEASURED_REVIEW_REQUIRED 也不等于验收 PASS。M5-B/C 等待基线，M3 与停机限制不变。
+
+### M5 暂停优化，领域结构复审（2026-12-13）
+
+Owner 2ceb10d run-m5-baseline.py 双 SDK 各5轮 Execution、CTP 5轮 Data 完成，上传 summary 为 MEASURED_REVIEW_REQUIRED。保留 2ceb10d 和 m5-baseline.0coheqnq 作重构前局部基线；未取得 Data 原始日志/环境完整分析或端到端预算。按 Owner 请求先审查领域模型、命名、职责及必要抽象。实施契约 §13.51 记录 Execution 核心实际调用链与候选收敛方向，保持标准 Core 消费契约、M3 阻塞及 M4 已验收基线。此次仅设计文档，无生产代码、SDK pin、测试结果或交易门禁变更；尚未实施候选。
