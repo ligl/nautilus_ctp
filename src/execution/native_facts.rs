@@ -37,7 +37,7 @@ pub(super) fn trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<
 /// additional native facts and binds the canonical IDs to this exact row.
 pub(super) struct TradeIdentity<'a> {
     row: &'a TradeSnapshot,
-    instrument: InstrumentId,
+    pub(super) instrument: InstrumentId,
     pub(super) venue: VenueOrderId,
     pub(super) id: TradeId,
 }
