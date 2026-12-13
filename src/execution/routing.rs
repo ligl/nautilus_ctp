@@ -95,7 +95,8 @@ struct ActiveRoutes {
     owners: HashMap<VenueOrderId, OrderContext>,
     native_orders: HashMap<VenueOrderId, NativeOrderWitness>,
     report_order_count: usize,
-    // Pending standard-report delivery index, in native arrival order per venue.
+    // One pending index for both delivery paths, in native arrival order.
+    // held_count counts only report-held entries for the original report bound.
     held: HashMap<VenueOrderId, Vec<TradeId>>,
     held_count: usize,
     trades: HashMap<TradeId, TradeWitness>,
@@ -283,9 +284,14 @@ impl ReportRoutes {
             .context("CTP held local trade outside active isolated route")?;
         let coverage = TradeCoverage::HeldLocal { received, source: observation.source,
             rate_received: observation.rate_received };
+        let new = !routes.trades.contains_key(&trade);
         ensure!(routes.trades.get(&trade).is_none_or(|prior| prior.coverage == coverage),
             "CTP conflicting held local trade state");
+        routes.check_pending_owner(venue, true)?;
         routes.retain_local_witness(trade, venue, row, observation.fee, coverage)?;
+        if new {
+            routes.held.entry(venue).or_default().push(trade);
+        }
         Ok(())
     }
 
@@ -302,14 +308,35 @@ impl ReportRoutes {
         ensure!(routes.trades.get(&fill.trade_id).is_none_or(|prior|
             matches!(prior.coverage, TradeCoverage::HeldLocal { .. })),
             "CTP local fill already observed without pending association");
-        let witness = routes.retain_local_witness(fill.trade_id, fill.venue_order_id, row,
+        let trade = fill.trade_id;
+        let venue = fill.venue_order_id;
+        let was_held = routes.trades.contains_key(&trade);
+        if was_held {
+            ensure!(routes.held.get(&venue).is_some_and(|ids| ids.contains(&trade)),
+                "Missing CTP held local delivery index");
+        }
+        let witness = routes.retain_local_witness(trade, venue, row,
             fill.commission, TradeCoverage::LocalObserved)?;
         emitter.try_send_order_event(OrderEventAny::Filled(fill))?;
         witness.coverage = TradeCoverage::LocalEnqueued;
+        if was_held { routes.remove_pending(venue, trade); }
         Ok(())
     }
 
-    /// The worker owns the wait order, not another copy of the economic fact.
+    /// The same pending index serves both delivery paths. A local order
+    /// may release only the FIFO whose witnesses were retained as local.
+    pub(super) fn local_pending(&self, generation: u64, venue: VenueOrderId) -> Result<Vec<TradeId>> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation
+            && routes.fault.is_none()).context("CTP pending order outside active route")?;
+        let Some(ids) = routes.held.get(&venue) else { return Ok(Vec::new()); };
+        let first = routes.trades.get(&ids[0]).context("Missing CTP pending trade witness")?;
+        if !matches!(first.coverage, TradeCoverage::HeldLocal { .. }) {
+            return Ok(Vec::new());
+        }
+        Ok(ids.clone())
+    }
+
     pub(super) fn held_local(&self, generation: u64, account: AccountId,
         trade: TradeId, venue: VenueOrderId)
         -> Result<(TradeSnapshot, UnixNanos, commission::CommissionObservation)> {
@@ -840,6 +867,7 @@ impl ReportRoutes {
             ensure!(was_held || routes.held_count < MAX_HELD_REPORT_TRADES,
                 "CTP external trade-before-order holding capacity exhausted");
             if !was_held {
+                routes.check_pending_owner(venue, false)?;
                 let coverage = TradeCoverage::HeldReport { received: at };
                 if let Some(witness) = routes.trades.get_mut(&trade) {
                     witness.coverage = coverage;
@@ -868,10 +896,7 @@ impl ReportRoutes {
         witness.coverage = TradeCoverage::ReportEnqueued;
         if was_held {
             // Checked above before enqueue. Preserve the remaining FIFO suffix.
-            let ids = routes.held.get_mut(&venue).expect("validated held report venue");
-            let index = ids.iter().position(|id| *id == trade).expect("validated held report trade");
-            ids.remove(index);
-            if ids.is_empty() { routes.held.remove(&venue); }
+            routes.remove_pending(venue, trade);
             routes.held_count -= 1;
         }
         if let Some(after) = quota_after {
@@ -891,6 +916,23 @@ fn check_native_terms(row: &OrderSnapshot, prior: &OrderSnapshot) -> Result<()> 
 }
 
 impl ActiveRoutes {
+    fn check_pending_owner(&self, venue: VenueOrderId, local: bool) -> Result<()> {
+        if let Some(ids) = self.held.get(&venue) {
+            let prior = self.trades.get(&ids[0]).context("Missing CTP pending trade witness")?;
+            ensure!(if local { matches!(prior.coverage, TradeCoverage::HeldLocal { .. }) }
+                else { matches!(prior.coverage, TradeCoverage::HeldReport { .. }) },
+                "CTP conflicting pending order ownership");
+        }
+        Ok(())
+    }
+
+    fn remove_pending(&mut self, venue: VenueOrderId, trade: TradeId) {
+        let ids = self.held.get_mut(&venue).expect("validated pending venue");
+        let index = ids.iter().position(|id| *id == trade).expect("validated pending trade");
+        ids.remove(index);
+        if ids.is_empty() { self.held.remove(&venue); }
+    }
+
     fn retain_local_witness(&mut self, trade: TradeId, venue: VenueOrderId,
         row: &TradeSnapshot, fee: Option<Money>, coverage: TradeCoverage) -> Result<&mut TradeWitness> {
         ensure!(fee.is_none_or(|fee| fee.currency == Currency::CNY()
