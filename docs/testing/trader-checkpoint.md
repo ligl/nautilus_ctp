@@ -720,3 +720,8 @@ Owner 本机基线 99f058d，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 pass
 ### §13.34 首轮失败与上游停机契约（2026-12-13）
 
 Owner 7ed8e92 CTP 6.7.13 已编译；commission-shutdown FAIL：已进入手续费查询等待、Trader 正常 Release、Strategy 收到 OrderDenied，Core 返回 Submission recovery incomplete at shutdown: unresolved client order IDs ["O-OPEN"]。原 run? 提前返回，最终 cache 未验证，后续两混合撤单场景和 OpenCTP 未执行。源码确认锁定 Core 在断开客户端前冻结 unresolved snapshot，晚到事件不能更改停机结论。§13.35 记录 clean shutdown BLOCKED，测试仅精确验证该错误与最终 Denied cache 的组合，不关闭保护、不绕过 Core。修改后待双 SDK --command-races；无生产代码或权限变化。
+
+
+### §13.34–13.35 命令竞态本地专项验收（2026-12-13）
+
+Owner 本机基线 fd1e20c，CTP 6.7.13 / OpenCTP 6.7.11 各 --command-races 3/3 PASS，合计 6/6。commission-shutdown：原生费率查询已进入且故意无终结响应，Trader Release，最终 Core Cache 一笔 Denied 且唯一未发拒绝、零 Submitted/venue/trade/position、零原生报撤单；精确复现 Core 在断开之前冻结未决清单的错误判定，clean shutdown 仍 BLOCKED，不能以测试 PASS 表示正常停机。batch-cancel-rejected：第一笔 error 32、重复拒绝在第二笔发送期间抵达，42 Accepted、43 Canceled、44 Accepted，拒绝 causation 与原 PendingCancel 一致、仅一拒绝、无 CancelDenied/重发。batch-cancel-late：第一笔 immediate -1 未决，第二笔发送期间收到重复的第一笔取消及第二笔取消回报，42/43 各唯一 Canceled，44 Accepted，原命令身份不变；两批次各两次 SDK action、零 insert，正常 Release。接受上述隔离场景，不泛化至任意回报交错、批量报单停机、全量回归或生产验收。生产权限、手续费事实及上游限制不变。
