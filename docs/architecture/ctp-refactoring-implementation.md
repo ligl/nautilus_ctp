@@ -842,3 +842,20 @@ Owner 在 `797946b` 运行 extractor 与 inventory self-test 均 PASS；SimNow 6
 M3 已覆盖六所精确费率、纯今费用、非空回放、单手非零冻结/释放；双 SDK 六所库存投影回归通过。真实日切 path 工具本机编译/自测通过，第一套 connect timeout，零交易，见 ExchangeRules §43–45。计费分配/有效期、实际结算仍未闭合，不初始化 quota，不放宽 native send。
 
 M4 初步源代码复查：execution.rs generate_mass_status 先统一 project_mass_status，再安装独立 command_seed 和 report owner；cancel_order 本身按 Core Cache identity/venue ID 校验，不直接计算 fee，但 startup report 若因无权威历史费而失败，仍无法据此声称可恢复撤单。保留标准启动 Err 与完整报告要求，不以虚构费用或部分 MassStatus 绕过。standard_execution.rs r3-working/r3-close-working 验证的是已恢复工作单撤单；r3-covered/r3-physical-refresh 验证历史已覆盖后的新交易，不等同已恢复原工作单的后续成交。下一独立验收优先验证已恢复工作单在真实 LiveNode 标准消费者上的后续原生 fill、重复回调、原始费用不变、订单/Position/Account 和物理投影收敛，使用明确隔离且已知的 fee evidence，不依赖 M3 未证额度。此处只记录检查与下一验收范围，尚未新增该 fixture 或改变生产算法。M5 和上游 gross/停机限制不变。
+
+### 13.47 M4 标准恢复支持范围与剩余消费者验收（2026-12-13）
+
+以锁定 Nautilus 663695d39621a249858e2e05c64b1e2035d5b803 为准。复读 `crates/live/src/execution/manager.rs` create_order_fill：FillReport 通过原 order identity 转成 reconciliation=true 的 OrderFilled，fee=Some(report.commission)，venue_position_id 取实际 report，按 account/instrument/trade key 去重；不得制造 venue_position_id 或补写原始 commission。Adapter `reconciliation.rs` independent_*、compose_mass_rows、ensure_cache_covered；`execution.rs` report tasks/coverage flags、generate_mass_status/cancel_order；`routing.rs` deliver_trade/covered replay；`session.rs` independent physical refresh：保留原生事实、report 表达、Core 应用及命令准入四个独立责任。
+
+| 恢复范围 | 当前契约/证据 |
+| --- | --- |
+| 已绑定当日原生订单 | 标准单笔/批量报告；有效订单事实不要求持仓或费用匹配；Core identity 校验，不按价格/量猜测订单 |
+| 已知历史成交 | 原始已入账 commission 优先，真实 identity/offset/数量/价格一致；首次 witness 与原费冲突拒绝；不重新计价 |
+| 缺失真实成交 | 可表达的原生 fill + 权威费用（或严格早于成交的适用 rate）进入标准 Core 报告；未证 M3 分档或费率有效期保持 unknown，不能使用零/当前费率补造 |
+| 工作单恢复后撤单 | r3-working/r3-close-working 已有本机 fixture；单独 cancel 不依赖重新计算成交手续费；但完整 startup mass 失败仍不能启用 native send，未证明未知历史经济下可启动并撤单 |
+| 已恢复工作单后续成交 | 新增 r3-recovered-close-fill：历史开仓 1 手/原费2 CNY，旧 session 工作平今单冻结1；在标准 LiveNode on_start/有效可平观察后通过 fixture trigger 发送旧成交重放、新平今真实成交两次、终态订单。Fixture 以明确 test-only original fee oracle 3 CNY，非真实市场费率；复用 ReportRoutes，无新 typed command/原生 insert/action。Core 必须保持历史开仓1次/2 CNY、新平仓1次/3 CNY、同一原逻辑 PositionId、flat、realized PnL -5 CNY；只在标准账户报告 total/free=999995、locked=0 且原生物理可用量投影重新有效且 flat 时停止。fixture 原生查询与状态切换以 atomic flag 关联；不在生产增加 sleep、状态账本或测试入口。 |
+| 标准持仓报告 | 方向 gross、显式零；SHFE/INE dated rows 合计，其余 total 不重复加 TodayPosition；无稳定 venue_position_id 的双向 gross startup 保持拒绝，不用 net/伪造 ID/tolerance 绕过；无历史不能推回策略归属 |
+| 查询历史覆盖 | mass lookback、order/position 时间窗口未覆盖；fill 仅支持当前 login day 与经过证明的 session 内时间范围；supports_order_status_query / provides_bulk_position_coverage 仍 false，缺行不承诺 flat 或订单终态 |
+| 进程恢复 | 复用 Core Cache/Redis 持久化测试（public-replay/r3-covered/r4-rollover），不另建账本；无可信 venue identity 的未决提交、缺经济历史和双向 gross 仍不可完整恢复 |
+
+验收入口：两 SDK 的 reconciliation::/routing::/inventory:: 单元测试，`run-native-command-fixture.py --working-recovery`（含上述新场景及五个已有回归），`--lifecycle-only` 与 `--persistence` 复核标准恢复及跨进程边界。新场景加入默认完整 fixture 套件。M4 本轮完成源代码边界复查和独立场景候选实现；尚未在 owner 本机运行新回归，不能标记 M4 验收 PASS；仍有外部费用、历史窗口、gross 和未知提交原生事实/上游可表达性限制。生产算法及发送门禁不变，M3 真实跨日阻塞不解除，M5 不冒充完成。

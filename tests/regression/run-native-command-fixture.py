@@ -162,7 +162,7 @@ def main():
     modes.add_argument("--command-races", action="store_true",
                        help="run withheld pre-send rate shutdown and mixed native cancel outcomes")
     modes.add_argument("--working-recovery", action="store_true",
-                       help="run recovered working open/close and conflicting recovery cases")
+                       help="run recovered working open/close, subsequent fill, and conflicting recovery cases")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -251,10 +251,10 @@ def main():
             (("modify-denied", ""), ("batch-modify-denied", "")) if args.modify_denied else
             (("cancel-denied", ""), ("batch-cancel-denied", "")) if args.cancel_denied else
             (("commission-shutdown", "rates-on-demand"), ("batch-cancel-rejected", ""), ("batch-cancel-late", "")) if args.command_races else
-            (("r3-working", ""), ("r3-close-working", ""), ("r3-close-offset-conflict", ""), ("r4-prior-active-conflict", ""), ("r3-physical-refresh", "")) if args.working_recovery else
+            (("r3-working", ""), ("r3-close-working", ""), ("r3-recovered-close-fill", ""), ("r3-close-offset-conflict", ""), ("r4-prior-active-conflict", ""), ("r3-physical-refresh", "")) if args.working_recovery else
             (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied", "batch-cancel-rejected", "batch-cancel-late")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-recovered-close-fill", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied", "batch-cancel-rejected", "batch-cancel-late")),
             ("r1-fill", "rates"), ("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand"), ("commission-shutdown", "rates-on-demand"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates"), ("r1-partial", "unknown"),
         ))
         # Synthetic multiplier/tick/rates, with native wire symbols and canonical IDs.
@@ -273,6 +273,10 @@ def main():
             else:
                 env.pop("CTP_FIXTURE_LOGIN_DAY", None)
                 env.pop("CTP_FIXTURE_PRIVATE_TRADE_FILE", None)
+            if scenario == "r3-recovered-close-fill":
+                marker = Path(directory) / "recovered-close-fill"
+                marker.unlink(missing_ok=True)
+                env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(marker)
             if scenario == "commission-shutdown":
                 env["CTP_FIXTURE_COMMISSION_WAIT_FILE"] = str(Path(directory) / "commission-wait")
             else:
@@ -299,7 +303,7 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("commission-bootstrap-empty", "commission-shutdown", "batch-cancel-rejected", "batch-cancel-late", "commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("commission-bootstrap-empty", "commission-shutdown", "batch-cancel-rejected", "batch-cancel-late", "commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-recovered-close-fill", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
             actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all", "batch-cancel-rejected", "batch-cancel-late") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
@@ -347,6 +351,11 @@ def main():
                 assert "ERROR: recovered working-close scenario received an insert" not in result.stdout
             if scenario == "r3-close-working":
                 assert "Strategy observed recovered reservation released exactly once" in result.stdout
+            if scenario == "r3-recovered-close-fill":
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
+                assert result.stdout.count("Fixture Trader recovered close filled with duplicate and covered history") == 1, scenario
+                assert "Fixture Trader final funds report" in result.stdout, scenario
             if scenario in ("public-rates", "public-mass"):
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario

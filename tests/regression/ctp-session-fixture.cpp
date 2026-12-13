@@ -2,6 +2,7 @@
 #include "ThostFtdcTraderApi.h"
 #include "ThostFtdcMdApi.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -214,7 +215,20 @@ public:
             while (!stop.stop_requested()) {
                 std::error_code error;
                 if (trade_trigger && std::filesystem::remove(trade_trigger, error)) {
-                    if (public_mass() || (send_scenario && std::strcmp(send_scenario, "public-rates") == 0)) {
+                    if (recovered_close_fill()) {
+                        // The strategy signals only after Core owns the recovered working
+                        // order and its reserved lot. No current-session native command.
+                        auto trade = recovered_close_trade();
+                        auto order = recovered_close_order(true);
+                        recovered_close_filled_.store(true);
+                        auto opening = recovered_trade_row();
+                        spi_->OnRtnTrade(&opening);
+                        spi_->OnRtnTrade(&trade);
+                        spi_->OnRtnTrade(&trade);
+                        spi_->OnRtnOrder(&order);
+                        std::puts("Fixture Trader recovered close filled with duplicate and covered history");
+                        std::fflush(stdout);
+                    } else if (public_mass() || (send_scenario && std::strcmp(send_scenario, "public-rates") == 0)) {
                         auto trade = private_trade_row();
                         auto order = private_order_row(false, false, "27", "   123");
                         if (opening_sent) {
@@ -381,7 +395,8 @@ public:
             // Independent, explicit broker report oracle, in CNY cents.
             const bool settlement_cents = mode && (std::strcmp(mode, "settlement-cents") == 0
                 || std::strcmp(mode, "settlement-rates") == 0);
-            account.Commission = close_count_ == 1 ? (settlement_cents ? 3.11 : rates ? 3.10 : 2.0)
+            const bool closed = close_count_ == 2 || (recovered_close_fill() && recovered_close_filled_.load());
+            account.Commission = !closed ? (settlement_cents ? 3.11 : rates ? 3.10 : 2.0)
                 : ((rates || settlement_cents) ? 6.25 : 5.0);
             account.Balance = 1000000.0 - account.Commission;
             if (rollover_recovery()) {
@@ -390,9 +405,9 @@ public:
                 account.Commission = close_count_ == 1 ? 0.0 : 3.0;
                 account.Balance = account.PreBalance - account.Commission;
             }
-            account.CurrMargin = close_count_ == 1 ? 3100.0 : 0.0;
+            account.CurrMargin = !closed ? 3100.0 : 0.0;
             account.Available = account.Balance - account.CurrMargin;
-            if (close_count_ == 2) {
+            if (closed) {
                 std::puts("Fixture Trader final funds report");
                 std::fflush(stdout);
             } else if (std::strcmp(scenario, "r3-seed") == 0) {
@@ -543,7 +558,8 @@ public:
         };
         if (public_mass()) emit(fee_symbol(), THOST_FTDC_PD_Long, 1);
         if (const int quantity = gap_quantity()) emit("rb2701", THOST_FTDC_PD_Long, quantity);
-        if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
+        if ((worker_close() || covered_recovery() || rollover_recovery()) && close_count_ < 2
+            && !(recovered_close_fill() && recovered_close_filled_.load())) emit("rb2701", THOST_FTDC_PD_Long, 2 - close_count_);
         if (with_settled_trade()) {
             emit("hc2701", THOST_FTDC_PD_Short, 1);
             if (multiple()) {
@@ -580,8 +596,9 @@ public:
             row.Direction = THOST_FTDC_D_Buy;
             row.TradeType = '0';
             row.SpecPosiType = '#';
-            row.Volume = 2 - close_count_;
-            row.CloseVolume = (covered_recovery() || rollover_recovery()) ? close_count_ - 1 : close_count_;
+            const bool recovered_closed = recovered_close_fill() && recovered_close_filled_.load();
+            row.Volume = recovered_closed ? 0 : 2 - close_count_;
+            row.CloseVolume = recovered_closed ? 1 : (covered_recovery() || rollover_recovery()) ? close_count_ - 1 : close_count_;
             row.OpenPrice = 3100;
             spi_->OnRspQryInvestorPositionDetail(&row, nullptr, id, false);
         }
@@ -750,7 +767,10 @@ public:
         if (covered_recovery()) {
             auto seed = private_order_row(false, true, "101", "     42");
             spi_->OnRspQryOrder(&seed, nullptr, id, false);
-            if (close_working_recovery()) {
+            if (recovered_close_fill()) {
+                auto row = recovered_close_order(recovered_close_filled_.load());
+                spi_->OnRspQryOrder(&row, nullptr, id, false);
+            } else if (close_working_recovery()) {
                 if (!canceled_) {
                     active_order_ = private_order_row(false, false, "102", "     43");
                     active_order_.SessionID = -43;
@@ -811,7 +831,10 @@ public:
         if (covered_recovery()) {
             auto seed = recovered_trade_row();
             spi_->OnRspQryTrade(&seed, nullptr, id, false);
-            if (close_count_ == 2) spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
+            if (recovered_close_fill() && recovered_close_filled_.load()) {
+                auto close = recovered_close_trade();
+                spi_->OnRspQryTrade(&close, nullptr, id, false);
+            } else if (close_count_ == 2) spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
         }
         if (rollover_recovery() && close_count_ == 2) {
             spi_->OnRspQryTrade(&close_trades_[0], nullptr, id, false);
@@ -1131,10 +1154,37 @@ private:
         return scenario && (std::strcmp(scenario, "r3-working") == 0 || std::strcmp(scenario, "external-cancel-retry") == 0);
     }
 
+    std::atomic<bool> recovered_close_filled_{false};
+
+    static bool recovered_close_fill() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "r3-recovered-close-fill") == 0;
+    }
+
+    static CThostFtdcOrderField recovered_close_order(bool filled) {
+        auto row = private_order_row(false, filled, "102", "     43");
+        row.SessionID = -43;
+        row.Direction = THOST_FTDC_D_Sell;
+        row.CombOffsetFlag[0] = THOST_FTDC_OF_CloseToday;
+        std::strcpy(row.InsertTime, "09:01:00");
+        return row;
+    }
+
+    static CThostFtdcTradeField recovered_close_trade() {
+        auto row = recovered_trade_row();
+        std::strcpy(row.OrderRef, "102");
+        std::strcpy(row.OrderSysID, "     43");
+        std::strcpy(row.TradeID, "76");
+        std::strcpy(row.TradeTime, "09:01:01");
+        row.Direction = THOST_FTDC_D_Sell;
+        row.OffsetFlag = THOST_FTDC_OF_CloseToday;
+        return row;
+    }
+
     static bool close_working_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return scenario && (std::strcmp(scenario, "r3-close-working") == 0 ||
-                            std::strcmp(scenario, "r3-close-offset-conflict") == 0);
+        return recovered_close_fill() || (scenario && (std::strcmp(scenario, "r3-close-working") == 0 ||
+                            std::strcmp(scenario, "r3-close-offset-conflict") == 0));
     }
 
     static bool rollover_recovery() {

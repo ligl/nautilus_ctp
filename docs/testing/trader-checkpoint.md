@@ -846,3 +846,7 @@ Owner e250627 六市场库存投影 CTP/OpenCTP 各1/1 PASS；首次 OpenCTP 头
 ### M3 跨日组合工具本机通过，第一套连接阻塞（2026-12-13）
 
 Owner 69bb6e7 Python self-test PASS、SimNow lib 15/15 PASS、build PASS。第一套只读及 seed 均 connect timeout，seed 零报撤单、零私有回报、零查询截面、未结算确认，未建立隔夜仓。详见 ExchangeRules §45。失败不能作为跨日证据，不重复连接或以第二套替代；保留 M3 外部事实门禁。独立 M4 标准恢复审查可并行。
+
+### M4 已恢复工作单后续成交验收候选（2026-12-13）
+
+新增 `r3-recovered-close-fill` 纳入默认 native fixture 与 --working-recovery：从标准 LiveNode 恢复已知 opening + 原费2 CNY 及旧工作 close，确认冻结1；由本地 SDK fixture 主动送出 covered opening replay / 新 close fill×2 / filled order，零 ReqOrderInsert/ReqOrderAction；Core 两笔各一次、原费用不重算、close fee3 CNY（明确 test oracle）、同 PositionId 平仓及 -5 CNY realized、reported account total/free=999995 locked=0，物理重新投影有效且 flat 才停止。详见实施契约 §13.47 支持矩阵。当前候选尚未本机验证；不宣称 M4 全部可表达，不改变生产算法或门禁。
