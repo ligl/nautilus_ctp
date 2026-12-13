@@ -859,7 +859,6 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     let mut err_action = CThostFtdcOrderActionField::default();
     err_action.RequestID = 42;
     err_action.OrderActionRef = 3;
-    err_action.OrderActionStatus = b'c' as i8;
     callbacks.on_err_rtn_order_action(Some(&err_action), Some(&info));
     callbacks.on_rsp_order_insert(None, None, 57, true);
     assert!(!health.is_current());
@@ -891,7 +890,8 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     assert_eq!(cancel_error.source, CommandSource::CancelError);
     assert_eq!(cancel_error.error_id, Some(31));
     let Some(CommandPayload::Cancel(cancel)) = &cancel_error.payload else { panic!("missing cancel error echo") };
-    assert_eq!(cancel.action_status, Some(b'c' as i8));
+    assert_eq!(cancel.request_id, 42);
+    assert_eq!(cancel.action_ref, 3);
     assert_eq!(no_row.api_request_id, Some(57));
     assert!(no_row.payload.is_none());
     assert!(health.is_transport_valid());

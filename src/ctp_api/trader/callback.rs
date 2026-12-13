@@ -91,7 +91,6 @@ impl Callbacks {
             Arc::new(CommandObservation {
                 source, api_request_id, last,
                 error_id: info.map(|row| row.ErrorID),
-                error_message: info.map(|row| row.ErrorMsg.to_vec()),
                 payload: payload(),
             }),
         ));

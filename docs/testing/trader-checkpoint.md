@@ -888,3 +888,7 @@ Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode �
 ### 2026-12-13：M5 结构收敛候选
 
 对应设计 §13.56。订单、请求、待关联成交与费率证据已完成源码层面的职责收敛，删除 Dispatch 与 fixture-only 手续费策略分叉。**待本机验收**：当前 commit 无 Rust 编译、双 SDK native fixture、完整离线回归或 Release A/B 结果；e706512 的历史通过证据不得继承。生产交易门禁及 M3 外部事实限制保持原状。建议在 clean checkout 上运行 `./test.sh --full`，随后 `./test.sh --full --release`（同一台机器、相同 SDK/CPU 与前基线）；保存实际 HEAD/status.tsv 和性能样本，失败不标记 PASS。
+
+#### dd4a03b 本机首轮验收：编译阻断
+
+用户本机日志确认 layout、no-sdk、A/B verifier 及 execution verifier 通过；双 SDK unit/build/native/persistence 均因同一源码编译问题阻断，后续 MD 回归被手动中止。修复两处 InvestorRow 测试构造缺失账户字段、未使用 venue 解构，删除无生产消费的命令回执附加描述字段（不影响请求 echo、ErrorID、回执来源、终结标记或原生身份验证），并修正 test.sh Git executable mode。仍需本机重新运行双 SDK 回归；无运行通过声明。

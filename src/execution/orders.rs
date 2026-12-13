@@ -801,7 +801,7 @@ impl TraderWorker {
                 let row = observation.trade();
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str()),
                     "CTP private trade outside current native day");
-                let (instrument, venue, owner) = identity.context("CTP private trade lacks venue identity")?;
+                let (instrument, _, owner) = identity.context("CTP private trade lacks venue identity")?;
                 if let Some(id) = owner.and_then(OrderOwner::local) {
                     let order = self.local_orders.orders.get_mut(&id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, physical,
@@ -1141,7 +1141,7 @@ mod tests {
             cancel_time: String::new(), trading_day: day.into(),
         };
         let event = |row| TraderPrivateEvent::Order(at, Arc::new(
-            InvestorRow::order_for_test(row, "test", "investor", "     42")));
+            InvestorRow::order_for_test(row, "test", "investor", "funds", "     42")));
         // The same serialized callback path first sees an external order.
         worker.observe_private(1, day, event(native.clone()))?;
         let venue = order_id(id, day, "42")?;

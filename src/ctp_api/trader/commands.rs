@@ -148,7 +148,6 @@ pub(crate) struct CommandObservation {
     pub(super) api_request_id: Option<i32>,
     pub(super) last: Option<bool>,
     pub(super) error_id: Option<i32>,
-    pub(super) error_message: Option<Vec<i8>>,
     pub(super) payload: Option<CommandPayload>,
 }
 
@@ -223,14 +222,10 @@ pub(super) struct CancelEcho {
     pub action_flag: i8,
     pub limit_price: Option<Decimal>,
     pub volume_change: i32,
-    pub action_status: Option<i8>,
-    pub action_date: Option<String>,
-    pub action_time: Option<String>,
-    pub status_message: Option<Vec<i8>>,
 }
 
 macro_rules! cancel_fields {
-    ($row:ident, $status:expr, $date:expr, $time:expr, $message:expr) => {
+    ($row:ident) => {
         CancelEcho {
             broker: text(&$row.BrokerID), investor: text(&$row.InvestorID), user: text(&$row.UserID),
             invest_unit: text(&$row.InvestUnitID),
@@ -242,21 +237,19 @@ macro_rules! cancel_fields {
             request_id: $row.RequestID, action_ref: $row.OrderActionRef,
             action_flag: $row.ActionFlag, limit_price: sdk_decimal($row.LimitPrice),
             volume_change: $row.VolumeChange,
-            action_status: $status, action_date: $date, action_time: $time, status_message: $message,
         }
     }
 }
 
 impl From<&CThostFtdcInputOrderActionField> for CancelEcho {
     fn from(row: &CThostFtdcInputOrderActionField) -> Self {
-        cancel_fields!(row, None, None, None, None)
+        cancel_fields!(row)
     }
 }
 
 impl From<&CThostFtdcOrderActionField> for CancelEcho {
     fn from(row: &CThostFtdcOrderActionField) -> Self {
-        cancel_fields!(row, Some(row.OrderActionStatus), Some(text(&row.ActionDate)),
-            Some(text(&row.ActionTime)), Some(row.StatusMsg.to_vec()))
+        cancel_fields!(row)
     }
 }
 
@@ -592,7 +585,7 @@ mod tests {
         // Explicitly distinct IDs, as observed in the historical SDK probe.
         let mut reply = CommandObservation {
             source: CommandSource::InsertResponse, api_request_id: Some(81), last: Some(true),
-            error_id: None, error_message: None,
+            error_id: None,
             payload: Some(CommandPayload::Insert(InsertEcho::from(&request))),
         };
         assert_eq!(reply.verify_insert_reply(&request, 81).unwrap(), ReplyEvidence::Incomplete);
@@ -626,7 +619,7 @@ mod tests {
         let request = cancel_request(&login(), &binding(), &target, 71, 4).unwrap();
         let mut reply = CommandObservation {
             source: CommandSource::CancelResponse, api_request_id: Some(81), last: Some(true),
-            error_id: Some(0), error_message: None,
+            error_id: Some(0),
             payload: Some(CommandPayload::Cancel(CancelEcho::from(&request))),
         };
         assert_eq!(reply.verify_cancel_reply(&request, 81).unwrap(), ReplyEvidence::ResponseOk);
@@ -664,7 +657,6 @@ mod tests {
         assert_eq!(echo.action_flag as u8, b'0');
         assert_eq!(echo.limit_price, Some(Decimal::ZERO));
         assert_eq!(echo.volume_change, 0);
-        assert!(echo.action_status.is_none());
         target.raw_system_id = None;
         let row = cancel_request(&login(), &binding(), &target, 82, 6).unwrap();
         assert!(text(&row.OrderSysID).is_empty());

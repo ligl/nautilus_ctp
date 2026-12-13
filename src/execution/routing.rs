@@ -1760,7 +1760,7 @@ mod tests {
         // without becoming an enqueue proof or allowing a second estimate.
         let failed_venue = reconciliation::order_id(id, "20261201", "45")?;
         routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Order(at,
-            Arc::new(InvestorRow::order_for_test(failed_order, "test", "investor", "     45"))))?;
+            Arc::new(InvestorRow::order_for_test(failed_order, "test", "investor", "funds", "     45"))))?;
         assert!(matches!(rx.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
         drop(rx);
         let mut failed_trade = trade.clone();
