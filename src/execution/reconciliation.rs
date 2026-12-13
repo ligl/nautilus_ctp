@@ -426,7 +426,11 @@ fn position_reports(
     let mut scopes = HashSet::new();
     for row in baseline {
         ensure!(scopes.insert((row.instrument_id, row.side)), "Duplicate CTP position direction");
-        let qty = row.today.quantity.as_decimal().checked_add(row.yesterday.quantity.as_decimal())
+        let (today, yesterday) = match row.position {
+            crate::close::ClosePosition::Dated { today, yesterday } => (today.quantity, yesterday.quantity),
+            crate::close::ClosePosition::Undated { today, yesterday, .. } => (today, yesterday),
+        };
+        let qty = today.as_decimal().checked_add(yesterday.as_decimal())
             .context("CTP position quantity overflow")?;
         let sides = quantities.entry(row.instrument_id).or_default();
         match row.side {
@@ -1280,8 +1284,10 @@ mod tests {
         let account = AccountId::from("CTP-TEST");
         let row = |side, lots| CloseInventory {
             instrument_id: id, side,
-            today: CloseBucket { quantity: Quantity::from(lots), reserved: Quantity::from(0) },
-            yesterday: CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) },
+            position: crate::close::ClosePosition::Dated {
+                today: CloseBucket { quantity: Quantity::from(lots), reserved: Quantity::from(0) },
+                yesterday: CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) },
+            },
         };
         let long = row(PositionSide::Long, 3_u64);
         let short = row(PositionSide::Short, 2_u64);

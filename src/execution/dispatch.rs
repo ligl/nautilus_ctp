@@ -19,7 +19,7 @@ use nautilus_model::{
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
-use crate::{close::{CloseAvailability, CloseBucket}, common::enums::{CtpExchange, split_future_id}, ctp_api::{
+use crate::{close::CloseAvailability, common::enums::{CtpExchange, split_future_id}, ctp_api::{
     CommandAttempt, CtpOrderSide, InvestorRow, LocalOrderIdentity, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
@@ -607,7 +607,7 @@ impl Dispatch {
         let mut instruments: Vec<_> = changed.into_iter().collect();
         instruments.sort_unstable();
         for instrument_id in instruments {
-            let inventory = if valid {
+            let inventory = if valid && self.inventory.has_contract(instrument_id) {
                 Some(self.inventory.observation(instrument_id)?)
             } else { None };
             let at = now();
@@ -676,7 +676,7 @@ impl Dispatch {
                 "CTP terminal execution coverage changed before physical rebase");
         }
         let mut projection = PhysicalInventory::from_baseline(physical)?;
-        for id in self.inventory.instruments() { projection.ensure_contract(id); }
+        for id in self.inventory.instruments() { projection.retain_publication_scope(id); }
         self.inventory = projection;
         self.inventory_valid = true;
         self.publish_availability()
@@ -684,11 +684,11 @@ impl Dispatch {
 
     /// Physical admission reads the same incremental inventory as publication.
     /// No history scan. Unknown day or unassociated callback blocks sending.
-    fn native_close_bucket(&self, instrument: InstrumentId, day: &str,
-        side: CtpOrderSide, offset: Offset) -> Result<CloseBucket> {
+    fn native_close_available(&self, instrument: InstrumentId, day: &str,
+        side: CtpOrderSide, offset: Offset) -> Result<Quantity> {
         ensure!(self.baseline_day.as_deref() == Some(day)
             && self.inventory_valid && self.held.is_empty(), "CTP physical inventory is not covered");
-        self.inventory.bucket(instrument, closing_side(side), offset)
+        self.inventory.available(instrument, closing_side(side), offset)
     }
 
     pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
@@ -709,8 +709,7 @@ impl Dispatch {
         }
         let offset = native.offset;
         if offset != Offset::Open {
-            match self.native_close_bucket(instrument.id(), session.login_trading_day()?, native.side, offset)
-                .and_then(|bucket| bucket.available()) {
+            match self.native_close_available(instrument.id(), session.login_trading_day()?, native.side, offset) {
                 Ok(available) if available.as_decimal() >= Decimal::from(native.quantity) => {}
                 Ok(_) => return deny_submit(&self.emitter, &context, "CTP insufficient physical close availability"),
                 Err(error) => return deny_submit(&self.emitter, &context, &error.to_string()),

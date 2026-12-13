@@ -125,8 +125,9 @@ impl FixtureStrategy {
             let rows = view.inventory.as_ref().context("Missing native inventory")?;
             let row = rows.iter().find(|row| row.instrument_id == instrument
                 && row.side == PositionSide::Long).context("Missing long inventory")?;
-            if row.today.quantity == Quantity::from(0) {
-                assert_eq!(row.today.reserved, Quantity::from(0));
+            let (today_bucket, _) = row.dated_buckets()?;
+            if today_bucket.quantity == Quantity::from(0) {
+                assert_eq!(today_bucket.reserved, Quantity::from(0));
                 assert_eq!(today, Quantity::from(0));
                 assert_eq!(yesterday, Quantity::from(0));
                 println!("Strategy observed Core-cached native close availability and flat inventory");
@@ -143,15 +144,16 @@ impl FixtureStrategy {
         let view = data.data.as_any().downcast_ref::<CloseAvailability>().context("Unexpected recovery availability")?;
         let Some(rows) = &view.inventory else { return Ok(()) };
         let row = rows.iter().find(|row| row.side == PositionSide::Long).context("Missing recovered long inventory")?;
-        assert_eq!(row.today.quantity, Quantity::from(1));
-        assert_eq!(row.yesterday.quantity, Quantity::from(0));
+        let (today, yesterday) = row.dated_buckets()?;
+        assert_eq!(today.quantity, Quantity::from(1));
+        assert_eq!(yesterday.quantity, Quantity::from(0));
         if !self.availability_close_sent {
-            assert_eq!(row.today.reserved, Quantity::from(1));
-            assert_eq!(row.today.available()?, Quantity::from(0));
+            assert_eq!(today.reserved, Quantity::from(1));
+            assert_eq!(today.available()?, Quantity::from(0));
             self.availability_close_sent = true;
             self.cancel_order(ClientOrderId::from("O-CLOSE"), None, None)?;
-        } else if *self.terminal.borrow() == Some(OrderStatus::Canceled) && row.today.reserved == Quantity::from(0) {
-            assert_eq!(row.today.available()?, Quantity::from(1));
+        } else if *self.terminal.borrow() == Some(OrderStatus::Canceled) && today.reserved == Quantity::from(0) {
+            assert_eq!(today.available()?, Quantity::from(1));
             println!("Strategy observed recovered reservation released exactly once");
             self.handle.stop();
         }

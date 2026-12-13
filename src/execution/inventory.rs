@@ -1,4 +1,4 @@
-//! Physical SHFE close constraints from current native position/freeze
+//! Physical CTP close constraints from current native position/freeze
 //! facts and scoped working close orders. No lot or trade-history rebuild.
 
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    close::{CloseBucket, CloseInventory},
+    close::{CloseBucket, CloseInventory, ClosePosition},
+    common::exchange_rules::ExchangeRules,
     common::enums::{CtpExchange, UnknownCtpExchange, split_future_id},
     ctp_api::{CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot, OrderState, PositionBucket, PositionSnapshot},
 };
@@ -20,7 +21,7 @@ use super::reconciliation::{resolve_instrument, trading_date};
 /// share the same covered baseline; no independent order or lot ledger.
 #[derive(Default)]
 pub(super) struct PhysicalInventory {
-    contracts: HashMap<InstrumentId, [PhysicalPosition; 2]>,
+    contracts: HashMap<InstrumentId, [Option<PhysicalPosition>; 2]>,
     changed: HashSet<InstrumentId>,
 }
 
@@ -49,9 +50,7 @@ impl PhysicalBucket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhysicalPosition {
     Dated([PhysicalBucket; 2]),
-    // Candidate total-freeze model. No live native projection can certify
-    // this baseline yet; never expose it as dated CloseInventory.
-    #[cfg(test)]
+    // A covered total reservation is not a dated allocation.
     Undated { today: i64, yesterday: i64, reserved: i64 },
 }
 
@@ -65,7 +64,6 @@ impl PhysicalPosition {
     fn bucket(self, offset: Offset) -> Result<PhysicalBucket> {
         match self {
             Self::Dated(buckets) => Ok(buckets[bucket_index(offset)?]),
-            #[cfg(test)]
             Self::Undated { .. } => anyhow::bail!("CTP total close reservation has no dated allocation"),
         }
     }
@@ -77,21 +75,18 @@ impl PhysicalPosition {
                 buckets[index] = buckets[index].adjust(quantity, reserved)?;
                 Ok(())
             }
-            #[cfg(test)]
             Self::Undated { .. } => anyhow::bail!("CTP explicit close bucket unavailable"),
         }
     }
 
-    #[cfg(test)]
-    fn undated(today: i64, yesterday: i64, frozen: i64, covered_leaves: i64) -> Result<Self> {
-        ensure!(today >= 0 && yesterday >= 0 && frozen >= 0 && frozen == covered_leaves,
-            "CTP total freeze/working close coverage mismatch");
+    fn undated(today: i64, yesterday: i64, reserved: i64) -> Result<Self> {
+        ensure!(today >= 0 && yesterday >= 0 && reserved >= 0,
+            "Invalid CTP total inventory");
         let total = today.checked_add(yesterday).context("CTP physical quantity overflow")?;
-        ensure!(frozen <= total, "CTP total freeze exceeds position");
-        Ok(Self::Undated { today, yesterday, reserved: frozen })
+        ensure!(reserved <= total, "CTP total reservation exceeds position");
+        Ok(Self::Undated { today, yesterday, reserved })
     }
 
-    #[cfg(test)]
     fn total_available(self) -> Result<i64> {
         match self {
             Self::Undated { today, yesterday, reserved } => today.checked_add(yesterday)
@@ -99,6 +94,20 @@ impl PhysicalPosition {
                 .context("CTP total close availability overflow"),
             Self::Dated(_) => anyhow::bail!("CTP total-only availability not applicable"),
         }
+    }
+
+    fn observation(self) -> Result<ClosePosition> {
+        let quantity = |value: i64| -> Result<Quantity> {
+            Ok(Quantity::from_decimal_dp(Decimal::from(value), 0)?)
+        };
+        Ok(match self {
+            Self::Dated([today, yesterday]) => ClosePosition::Dated {
+                today: today.observation()?, yesterday: yesterday.observation()?,
+            },
+            Self::Undated { today, yesterday, reserved } => ClosePosition::Undated {
+                today: quantity(today)?, yesterday: quantity(yesterday)?, reserved: quantity(reserved)?,
+            },
+        })
     }
 
     fn reserve(&mut self, offset: Offset, quantity: i64) -> Result<()> {
@@ -112,17 +121,16 @@ impl PhysicalPosition {
     fn change_reservation(&mut self, offset: Offset, delta: i64) -> Result<()> {
         match self {
             Self::Dated(_) => self.adjust_dated(offset, 0, delta),
-            #[cfg(test)]
             Self::Undated { today, yesterday, reserved } => {
                 ensure!(offset == Offset::Close, "CTP ordinary close required");
                 let next = reserved.checked_add(delta).context("CTP commitment overflow")?;
-                *self = Self::undated(*today, *yesterday, next, next)?;
+                *self = Self::undated(*today, *yesterday, next)?;
                 Ok(())
             }
         }
     }
 
-    fn fill(&mut self, _id: InstrumentId, offset: Offset, quantity: i64) -> Result<()> {
+    fn fill(&mut self, id: InstrumentId, offset: Offset, quantity: i64) -> Result<()> {
         match self {
             Self::Dated(_) => {
                 if offset == Offset::Open {
@@ -131,18 +139,17 @@ impl PhysicalPosition {
                     self.adjust_dated(offset, -quantity, -quantity)
                 }
             }
-            #[cfg(test)]
             Self::Undated { today, yesterday, reserved } => {
                 let (t, y, r) = if offset == Offset::Open {
                     (today.checked_add(quantity).context("CTP physical quantity overflow")?, *yesterday, *reserved)
                 } else {
-                    let rule = crate::common::exchange_rules::ExchangeRules::new(split_future_id(&_id)?.1);
+                    let rule = ExchangeRules::new(split_future_id(&id)?.1);
                     let consumed = rule.consume_position(offset, u32::try_from(quantity)?,
                         u64::try_from(*today)?, u64::try_from(*yesterday)?)?;
                     (*today - i64::from(consumed.today), *yesterday - i64::from(consumed.yesterday),
                         reserved.checked_sub(quantity).context("CTP commitment overflow")?)
                 };
-                *self = Self::undated(t, y, r, r)?;
+                *self = Self::undated(t, y, r)?;
                 Ok(())
             }
         }
@@ -158,19 +165,33 @@ impl PhysicalInventory {
         let mut inventory = Self::default();
         let mut seen = HashSet::new();
         for row in rows {
-            ensure!(split_future_id(&row.instrument_id)?.1 == CtpExchange::Shfe,
-                "CTP dated physical baseline outside supported scope");
+            row.capacity()?;
             ensure!(seen.insert((row.instrument_id, row.side)), "CTP duplicate inventory baseline direction");
-            inventory.ensure_contract(row.instrument_id);
-            for (offset, bucket) in [(Offset::CloseToday, &row.today), (Offset::CloseYesterday, &row.yesterday)] {
-                bucket.available()?;
-                let quantity = bucket.quantity.as_decimal().to_i64().context("CTP baseline quantity overflow")?;
-                let reserved = bucket.reserved.as_decimal().to_i64().context("CTP baseline reservation overflow")?;
-                inventory.mutate(row.instrument_id, row.side, |position|
-                    position.adjust_dated(offset, quantity, reserved))?;
-            }
+            let lots = |value: Quantity| value.as_decimal().to_i64().context("CTP baseline quantity overflow");
+            let position = match row.position {
+                ClosePosition::Dated { today, yesterday } => {
+                    let bucket = |value: CloseBucket| -> Result<PhysicalBucket> {
+                        Ok(PhysicalBucket::default().adjust(lots(value.quantity)?, lots(value.reserved)?)?)
+                    };
+                    PhysicalPosition::Dated([bucket(today)?, bucket(yesterday)?])
+                }
+                ClosePosition::Undated { today, yesterday, reserved } =>
+                    PhysicalPosition::undated(lots(today)?, lots(yesterday)?, lots(reserved)?)?,
+            };
+            let index = Self::direction(row.side)?;
+            let empty = Self::empty_directions(row.instrument_id)?;
+            inventory.contracts.entry(row.instrument_id).or_insert(empty)[index] = Some(position);
+            inventory.changed.insert(row.instrument_id);
         }
         Ok(inventory)
+    }
+
+    fn empty_directions(id: InstrumentId) -> Result<[Option<PhysicalPosition>; 2]> {
+        // Preserve the original complete SHFE zero-scope contract.
+        // Elsewhere a missing row is not a certified direction.
+        Ok(if split_future_id(&id)?.1 == CtpExchange::Shfe {
+            [Some(PhysicalPosition::default()); 2]
+        } else { [None; 2] })
     }
 
     fn direction(side: PositionSide) -> Result<usize> {
@@ -184,7 +205,7 @@ impl PhysicalInventory {
     fn position(&self, id: InstrumentId, side: PositionSide) -> Result<PhysicalPosition> {
         let index = Self::direction(side)?;
         if let Some(positions) = self.contracts.get(&id) {
-            return Ok(positions[index]);
+            return positions[index].context("CTP physical direction is not covered");
         }
         // The covered SHFE projection can represent absent rows as zero.
         // A route/order definition for another market is not zero evidence.
@@ -204,8 +225,28 @@ impl PhysicalInventory {
             return;
         }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.contracts.entry(id) {
-            entry.insert([PhysicalPosition::default(); 2]);
+            entry.insert([Some(PhysicalPosition::default()); 2]);
             self.changed.insert(id);
+        }
+    }
+
+    pub(super) fn has_contract(&self, id: InstrumentId) -> bool {
+        self.contracts.contains_key(&id)
+    }
+
+    /// Preserve publication scope across a rebase without inventing absent
+    /// non-SHFE positions. The publisher emits None for a lost scope.
+    pub(super) fn retain_publication_scope(&mut self, id: InstrumentId) {
+        self.ensure_contract(id);
+        self.changed.insert(id);
+    }
+
+    pub(super) fn available(&self, id: InstrumentId, side: PositionSide, offset: Offset) -> Result<Quantity> {
+        if offset == Offset::Close {
+            let total = self.position(id, side)?.total_available()?;
+            Ok(Quantity::from_decimal_dp(Decimal::from(total), 0)?)
+        } else {
+            self.bucket(id, side, offset)?.available()
         }
     }
 
@@ -226,7 +267,8 @@ impl PhysicalInventory {
         let mut next = prior;
         change(&mut next)?;
         if next != prior {
-            self.contracts.entry(id).or_default()[index] = next;
+            let empty = Self::empty_directions(id)?;
+            self.contracts.entry(id).or_insert(empty)[index] = Some(next);
             self.changed.insert(id);
         }
         Ok(())
@@ -258,11 +300,11 @@ impl PhysicalInventory {
     }
 
     pub(super) fn observation(&self, id: InstrumentId) -> Result<Vec<CloseInventory>> {
-        [PositionSide::Long, PositionSide::Short].into_iter().map(|side| {
-            Ok(CloseInventory { instrument_id: id, side,
-                today: self.bucket(id, side, Offset::CloseToday)?,
-                yesterday: self.bucket(id, side, Offset::CloseYesterday)? })
-        }).collect()
+        let directions = self.contracts.get(&id).copied().context("CTP physical contract is not covered")?;
+        [PositionSide::Long, PositionSide::Short].into_iter().zip(directions)
+            .filter_map(|(side, position)| position.map(|position| {
+                Ok(CloseInventory { instrument_id: id, side, position: position.observation()? })
+            })).collect()
     }
 }
 
@@ -276,6 +318,8 @@ struct Totals {
     frozen: [i64; 2],
     position_seen: [bool; 2],
     active: [i64; 2],
+    total_frozen: i64,
+    total_active: i64,
     opening_frozen: i64,
     active_opening: i64,
 }
@@ -313,12 +357,17 @@ pub(super) fn project_close_rows(
     trading_date(day)?;
     let mut totals: HashMap<(InstrumentId, PositionSide), Totals> = HashMap::new();
     // Temporary baseline evidence only; no opening order ledger or new reservation.
-    let mut opening_targets: HashMap<&str, (InstrumentId, PositionSide)> = HashMap::new();
+    let mut opening_targets: HashMap<(CtpExchange, &str), (InstrumentId, PositionSide)> = HashMap::new();
     for row in positions {
-        // Non-SHFE flat rows do not constrain SHFE close admission.
-        if row.exchange.as_ref().ok() != Some(&CtpExchange::Shfe) && !row.has_exposure() { continue; }
-        let id = resolve(&row.instrument, &row.exchange)?;
-        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.speculative
+        // An unmapped zero row cannot create a covered contract.
+        let id = match resolve(&row.instrument, &row.exchange) {
+            Ok(id) => id,
+            Err(_) if !row.has_exposure() => continue,
+            Err(error) => return Err(error),
+        };
+        let market = split_future_id(&id)?.1;
+        let dated = ExchangeRules::new(market).dated();
+        ensure!(row.exchange.as_ref().ok() == Some(&market) && row.speculative
             && row.trading_day == day && row.quantity >= 0 && row.today >= 0
             && row.long_frozen >= 0 && row.short_frozen >= 0,
             "CTP unsupported or invalid physical position scope");
@@ -326,11 +375,16 @@ pub(super) fn project_close_rows(
             CtpPositionSide::Long => PositionSide::Long,
             CtpPositionSide::Short => PositionSide::Short,
         };
-        let bucket = match row.bucket.context("Missing native position bucket")? {
-            PositionBucket::Today => 0, PositionBucket::Yesterday => 1,
+        let date = row.bucket.context("Missing native position bucket")?;
+        let bucket = if dated {
+            let bucket = match date { PositionBucket::Today => 0, PositionBucket::Yesterday => 1 };
+            ensure!(row.today == if bucket == 0 { row.quantity } else { 0 },
+                "CTP inconsistent PositionDate/TodayPosition");
+            bucket
+        } else {
+            ensure!(row.today <= row.quantity, "CTP TodayPosition exceeds Position");
+            0
         };
-        ensure!(row.today == if bucket == 0 { row.quantity } else { 0 },
-            "CTP inconsistent PositionDate/TodayPosition");
         let (frozen, same_side_frozen) = match side {
             PositionSide::Long => (row.short_frozen, row.long_frozen),
             PositionSide::Short => (row.long_frozen, row.short_frozen),
@@ -341,17 +395,22 @@ pub(super) fn project_close_rows(
         // on the observed single-sided today scope, with full matching
         // working opening quantity. Do not infer a general freeze formula.
         if same_side_frozen != 0 {
-            ensure!(bucket == 0 && row.quantity > 0
-                && opening_targets.insert(row.instrument.as_str(), (id, side)).is_none(),
+            ensure!(market == CtpExchange::Shfe && bucket == 0 && row.quantity > 0
+                && opening_targets.insert((market, row.instrument.as_str()), (id, side)).is_none(),
                 "CTP unsupported physical opening freeze scope");
         }
         ensure!(frozen <= row.quantity, "CTP frozen quantity exceeds physical position");
         let t = totals.entry((id, side)).or_default();
         ensure!(!t.position_seen[bucket], "CTP duplicate physical position bucket");
         t.position_seen[bucket] = true;
-        t.gross[bucket] = i64::from(row.quantity);
-        t.frozen[bucket] = i64::from(frozen);
-        if bucket == 0 { t.opening_frozen = i64::from(same_side_frozen); }
+        if dated {
+            t.gross[bucket] = i64::from(row.quantity);
+            t.frozen[bucket] = i64::from(frozen);
+            if bucket == 0 { t.opening_frozen = i64::from(same_side_frozen); }
+        } else {
+            t.gross = [i64::from(row.today), i64::from(row.quantity - row.today)];
+            t.total_frozen = i64::from(frozen);
+        }
     }
     let mut seen_orders = HashSet::new();
     for observation in orders {
@@ -366,11 +425,17 @@ pub(super) fn project_close_rows(
         }
         let offset = row.offset.context("Missing CTP order offset")?;
         if offset == Offset::Open {
-            let Some(&(id, target_side)) = opening_targets.get(row.instrument.as_str()) else {
+            let market = match row.exchange.as_ref() {
+                Ok(market) => *market,
+                Err(_) => {
+                    ensure!(!opening_targets.keys().any(|(_, raw)| *raw == row.instrument.as_str()),
+                        "CTP ambiguous opening freeze exchange");
+                    continue;
+                }
+            };
+            let Some(&(id, target_side)) = opening_targets.get(&(market, row.instrument.as_str())) else {
                 continue;
             };
-            // An unrelated, known market cannot explain this SHFE freeze.
-            if row.exchange.as_ref().is_ok_and(|market| *market != CtpExchange::Shfe) { continue; }
             ensure!(resolve(&row.instrument, &row.exchange)? == id
                 && row.trading_day == day && row.is_speculative_limit_day
                 && row.quantity > 0 && row.traded >= 0 && row.remaining > 0
@@ -385,15 +450,19 @@ pub(super) fn project_close_rows(
             continue;
         }
         let id = resolve(&row.instrument, &row.exchange)?;
-        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe && row.trading_day == day
-            && row.is_speculative_limit_day && row.quantity > 0 && row.traded >= 0
+        let market = split_future_id(&id)?.1;
+        let rules = ExchangeRules::new(market);
+        ensure!(row.exchange.as_ref().ok() == Some(&market) && rules.accepts_order_offset(offset)
+            && row.trading_day == day && row.is_speculative_limit_day && row.quantity > 0 && row.traded >= 0
             && row.remaining > 0 && row.quantity.checked_sub(row.traded) == Some(row.remaining),
             "CTP unsupported close order inventory scope");
         ensure!(seen_orders.insert(super::reconciliation::order_id(id, day, &row.system_id)?),
             "CTP duplicate native close commitment");
-        let bucket = bucket_index(offset)?;
         let side = closing_side(row.side.context("Missing CTP close order direction")?);
-        let active = &mut totals.entry((id, side)).or_default().active[bucket];
+        let t = totals.entry((id, side)).or_default();
+        let active = if rules.dated() {
+            &mut t.active[bucket_index(offset)?]
+        } else { &mut t.total_active };
         *active = active.checked_add(i64::from(row.remaining)).context("CTP close commitment overflow")?;
     }
     for ((id, side), t) in &totals {
@@ -409,14 +478,20 @@ pub(super) fn project_close_rows(
     }
     let mut result = Vec::with_capacity(totals.len());
     for ((instrument_id, side), t) in totals {
-        ensure!(t.frozen == t.active, "CTP physical freeze/working close coverage mismatch");
-        let bucket = |i: usize| -> Result<CloseBucket> {
-            Ok(CloseBucket {
-                quantity: Quantity::from_decimal_dp(Decimal::from(t.gross[i]), 0)?,
-                reserved: Quantity::from_decimal_dp(Decimal::from(t.frozen[i]), 0)?,
-            })
+        let rules = ExchangeRules::new(split_future_id(&instrument_id)?.1);
+        let position = if rules.dated() {
+            ensure!(t.frozen == t.active, "CTP physical freeze/working close coverage mismatch");
+            PhysicalPosition::Dated([
+                PhysicalBucket::default().adjust(t.gross[0], t.frozen[0])?,
+                PhysicalBucket::default().adjust(t.gross[1], t.frozen[1])?,
+            ])
+        } else {
+            ensure!(t.total_frozen == t.total_active, "CTP total freeze/working close coverage mismatch");
+            // Cross-check a complete set of ordinary close leaves rather
+            // than inferring any date split from the raw frozen fields.
+            PhysicalPosition::undated(t.gross[0], t.gross[1], t.total_active)?
         };
-        result.push(CloseInventory { instrument_id, side, today: bucket(0)?, yesterday: bucket(1)? });
+        result.push(CloseInventory { instrument_id, side, position: position.observation()? });
     }
     result.sort_unstable_by_key(|row| (row.instrument_id, row.side as u8));
     Ok(result)
@@ -460,12 +535,12 @@ mod tests {
         let mut book = PhysicalInventory::default();
         // Synthetic covered facts; not an assertion about native freeze
         // fields or production admission in DCE.
-        let long = PhysicalPosition::undated(3, 4, 2, 2)?;
-        let short = PhysicalPosition::undated(0, 0, 0, 0)?;
-        book.contracts.insert(id, [long, short]);
+        let long = PhysicalPosition::undated(3, 4, 2)?;
+        let short = PhysicalPosition::undated(0, 0, 0)?;
+        book.contracts.insert(id, [Some(long), Some(short)]);
         let state = |book: &PhysicalInventory| book.position(id, PositionSide::Long).unwrap();
         assert_eq!(state(&book).total_available()?, 5);
-        assert!(book.observation(id).is_err(), "Do not fabricate dated reservation");
+        assert!(book.observation(id)?[0].dated_buckets().is_err(), "Do not fabricate dated reservation");
         assert!(book.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1).is_err());
         book.reserve(id, CtpOrderSide::Sell, Offset::Close, 3)?;
         assert_eq!(state(&book).total_available()?, 2);
@@ -474,10 +549,10 @@ mod tests {
         // separate three-lot order, crossing the remaining date boundary.
         // Each fill consumes only its own previously covered commitment.
         book.fill(id, CtpOrderSide::Sell, Offset::Close, 2)?;
-        assert_eq!(state(&book), PhysicalPosition::undated(3, 2, 3, 3)?);
+        assert_eq!(state(&book), PhysicalPosition::undated(3, 2, 3)?);
         assert_eq!(state(&book).total_available()?, 2);
         book.fill(id, CtpOrderSide::Sell, Offset::Close, 3)?;
-        assert_eq!(state(&book), PhysicalPosition::undated(2, 0, 0, 0)?);
+        assert_eq!(state(&book), PhysicalPosition::undated(2, 0, 0)?);
         assert_eq!(state(&book).total_available()?, 2);
         let prior = state(&book);
         assert!(book.fill(id, CtpOrderSide::Sell, Offset::Close, 1).is_err());
@@ -485,14 +560,14 @@ mod tests {
         book.reserve(id, CtpOrderSide::Sell, Offset::Close, 2)?;
         book.fill(id, CtpOrderSide::Sell, Offset::Close, 1)?;
         book.release(id, CtpOrderSide::Sell, Offset::Close, 1)?;
-        assert_eq!(state(&book), PhysicalPosition::undated(1, 0, 0, 0)?);
+        assert_eq!(state(&book), PhysicalPosition::undated(1, 0, 0)?);
         book.fill(id, CtpOrderSide::Sell, Offset::Open, 2)?;
-        assert_eq!(book.position(id, PositionSide::Short)?, PhysicalPosition::undated(2, 0, 0, 0)?);
+        assert_eq!(book.position(id, PositionSide::Short)?, PhysicalPosition::undated(2, 0, 0)?);
         assert_eq!(state(&book).total_available()?, 1);
         assert_eq!(book.take_changes(), HashSet::from([id]));
-        assert!(PhysicalPosition::undated(3, 4, 2, 3).is_err());
-        assert!(PhysicalPosition::undated(3, 4, 8, 8).is_err());
-        assert!(PhysicalPosition::undated(i64::MAX, 1, 0, 0).is_err());
+        assert!(PhysicalPosition::undated(3, 4, -1).is_err());
+        assert!(PhysicalPosition::undated(3, 4, 8).is_err());
+        assert!(PhysicalPosition::undated(i64::MAX, 1, 0).is_err());
         Ok(())
     }
 
@@ -543,10 +618,10 @@ mod tests {
         let observations = project(&positions, &[open.clone(), close.clone()]).unwrap();
         let long = observations.iter().find(|r| r.instrument_id == rb).unwrap();
         let short = observations.iter().find(|r| r.instrument_id == hc).unwrap();
-        assert_eq!(long.today.available().unwrap(), Quantity::from(1));
-        assert_eq!(long.today.reserved, Quantity::from(0));
-        assert_eq!(short.today.available().unwrap(), Quantity::from(0));
-        assert_eq!(short.today.reserved, Quantity::from(1));
+        assert_eq!(long.dated_buckets().unwrap().0.available().unwrap(), Quantity::from(1));
+        assert_eq!(long.dated_buckets().unwrap().0.reserved, Quantity::from(0));
+        assert_eq!(short.dated_buckets().unwrap().0.available().unwrap(), Quantity::from(0));
+        assert_eq!(short.dated_buckets().unwrap().0.reserved, Quantity::from(1));
         assert!(project(&positions, &[close.clone()]).is_err());
         assert!(project(&positions, &[open.clone(), open.clone(), close.clone()]).is_err());
         let mut wrong = open.clone();
@@ -571,6 +646,72 @@ mod tests {
         opposite.long_frozen = 0;
         gross.push(opposite);
         assert!(project(&gross, &[open, close]).is_err());
+    }
+
+    #[test]
+    fn six_market_native_projection_cross_checks_working_leaves() -> Result<()> {
+        use crate::close::CloseCapacity;
+        let day = "20261201";
+        for (market, symbol, canonical) in [
+            (CtpExchange::Shfe, "rb2701", "rb2701-XSGE.CTP"),
+            (CtpExchange::Ine, "sc2701", "sc2701-XINE.CTP"),
+            (CtpExchange::Dce, "m2701", "m2701-XDCE.CTP"),
+            (CtpExchange::Czce, "MA701", "MA2701-XZCE.CTP"),
+            (CtpExchange::Cffex, "IF2701", "IF2701-CCFX.CTP"),
+            (CtpExchange::Gfex, "si2701", "si2701-GFEX.CTP"),
+        ] {
+            let id: InstrumentId = canonical.parse()?;
+            let dated = ExchangeRules::new(market).dated();
+            let position = |bucket, quantity, today, frozen| PositionSnapshot {
+                exchange: Ok(market), instrument: symbol.into(), side: Some(CtpPositionSide::Long),
+                bucket: Some(bucket), speculative: true, quantity, today,
+                long_frozen: 0, short_frozen: frozen, trading_day: day.into(),
+            };
+            let mut positions = if dated {
+                vec![position(PositionBucket::Today, 3, 3, 2),
+                    position(PositionBucket::Yesterday, 4, 0, 0)]
+            } else { vec![position(PositionBucket::Today, 7, 3, 2)] };
+            let order = InvestorRow::order_for_test(OrderSnapshot {
+                local: LocalOrderIdentity { front_id: 1, session_id: 2, order_ref: "102".into() },
+                order_status: b'1' as i8, order_submit_status: b'3' as i8,
+                exchange: Ok(market), instrument: symbol.into(), system_id: "43".into(),
+                side: Some(CtpOrderSide::Sell), state: Some(OrderState::Partial),
+                offset: Some(if dated { Offset::CloseToday } else { Offset::Close }),
+                is_speculative_limit_day: true, quantity: 3, traded: 1, remaining: 2,
+                price: Some(Decimal::from(3100)), insert_date: day.into(),
+                insert_time: "09:00:00".into(), cancel_time: String::new(), trading_day: day.into(),
+            }, "test", "investor", "funds", "43");
+            let project = |positions: &[PositionSnapshot], orders: &[InvestorRow<OrderSnapshot>]| {
+                project_close_rows(day, positions, orders, |raw, exchange| {
+                    ensure!(raw == symbol && exchange.as_ref().ok() == Some(&market), "Wrong contract");
+                    Ok(id)
+                })
+            };
+            let rows = project(&positions, &[order.clone()])?;
+            let capacity = rows[0].capacity()?;
+            assert_eq!(capacity, if dated {
+                CloseCapacity::Dated { today: Quantity::from(1), yesterday: Quantity::from(4) }
+            } else { CloseCapacity::Undated { total: Quantity::from(5) } });
+            let mut book = PhysicalInventory::from_baseline(&rows)?;
+            assert_eq!(book.observation(id)?[0], rows[0]);
+            let offset = if dated { Offset::CloseToday } else { Offset::Close };
+            let available = if dated { 1 } else { 5 };
+            assert_eq!(book.available(id, PositionSide::Long, offset)?, Quantity::from(available));
+            book.fill(id, CtpOrderSide::Sell, offset, 1)?;
+            assert_eq!(book.available(id, PositionSide::Long, offset)?, Quantity::from(available));
+            book.release(id, CtpOrderSide::Sell, offset, 1)?;
+            assert_eq!(book.available(id, PositionSide::Long, offset)?, Quantity::from(available + 1));
+            assert!(project(&positions, &[]).is_err());
+            assert!(project(&positions, &[order.clone(), order.clone()]).is_err());
+            positions[0].short_frozen = 1;
+            assert!(project(&positions, &[order.clone()]).is_err());
+            positions[0].short_frozen = 2;
+            if !dated {
+                positions[0].today = 8;
+                assert!(project(&positions, &[order]).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -600,8 +741,8 @@ mod tests {
             vec![order], vec![], TraderHealth::for_test());
         let rows = project_close_constraints(&coverage, &cache).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].today.available().unwrap(), Quantity::from(1));
-        assert_eq!(rows[0].yesterday.available().unwrap(), Quantity::from(2));
+        assert_eq!(rows[0].dated_buckets().unwrap().0.available().unwrap(), Quantity::from(1));
+        assert_eq!(rows[0].dated_buckets().unwrap().1.available().unwrap(), Quantity::from(2));
         // Install the exact validated observations into the same projection
         // used by live admission. Existing frozen lots are already reserved.
         let id = rows[0].instrument_id;
@@ -616,10 +757,11 @@ mod tests {
         assert_eq!(today.available().unwrap(), Quantity::from(1));
         inventory.release(id, CtpOrderSide::Sell, Offset::CloseToday, 1).unwrap();
         assert_eq!(inventory.bucket(id, PositionSide::Long, Offset::CloseToday).unwrap().available().unwrap(), Quantity::from(2));
-        assert_eq!(inventory.bucket(id, PositionSide::Long, Offset::CloseYesterday).unwrap(), rows[0].yesterday);
+        assert_eq!(inventory.bucket(id, PositionSide::Long, Offset::CloseYesterday).unwrap(), rows[0].dated_buckets().unwrap().1);
         assert!(PhysicalInventory::from_baseline(&[rows[0].clone(), rows[0].clone()]).is_err());
         let mut invalid = rows[0].clone();
-        invalid.today.reserved = Quantity::from(4);
+        let ClosePosition::Dated { today, .. } = &mut invalid.position else { unreachable!() };
+        today.reserved = Quantity::from(4);
         assert!(PhysicalInventory::from_baseline(&[invalid]).is_err());
         coverage.positions[0].short_frozen = 1;
         assert!(project_close_constraints(&coverage, &cache).is_err());

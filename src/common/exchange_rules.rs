@@ -12,9 +12,7 @@ use rust_decimal::Decimal;
 #[cfg(any(test, feature = "ctp", feature = "openctp"))]
 use serde::{Serialize, Serializer};
 
-use crate::{close::ClosePriority, common::enums::Offset};
-#[cfg(any(test, feature = "ctp", feature = "openctp"))]
-use crate::common::enums::CtpExchange;
+use crate::{close::{CloseCapacity, ClosePriority}, common::enums::{CtpExchange, Offset}};
 
 #[cfg(any(test, feature = "ctp", feature = "openctp"))]
 fn serialize_amount<S: Serializer>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -139,20 +137,12 @@ impl CommissionAllocation {
 }
 
 // Internal rule selection, not an execution admission mechanism.
-#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExchangeRules {
     exchange: CtpExchange,
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloseCapacity {
-    Dated { today: Quantity, yesterday: Quantity },
-    Undated { total: Quantity },
-}
-
-#[cfg(test)]
+#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PositionConsumption {
     pub(crate) today: u32,
@@ -166,11 +156,10 @@ pub(crate) struct CommissionPlan {
     pub(crate) quota_after: Option<u64>,
 }
 
-#[cfg(any(test, feature = "ctp", feature = "openctp"))]
 impl ExchangeRules {
     pub(crate) fn new(exchange: CtpExchange) -> Self { Self { exchange } }
 
-    fn dated(self) -> bool {
+    pub(crate) fn dated(self) -> bool {
         matches!(self.exchange, CtpExchange::Shfe | CtpExchange::Ine)
     }
 
@@ -187,16 +176,16 @@ impl ExchangeRules {
 
     // Only these candidate quota algorithms have external evidence sufficient
     // for ER2. GFEX remains unallocated; none of these are production gates.
+    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
     fn quota_model(self) -> bool {
         matches!(self.exchange, CtpExchange::Dce | CtpExchange::Czce | CtpExchange::Cffex)
     }
 
-    #[cfg(test)]
-    fn allocate_close(
+    pub(crate) fn allocate_close(
         self, request: Quantity, logical_available: Quantity,
         native_available: Option<CloseCapacity>, priority: Option<ClosePriority>,
     ) -> Result<Vec<(Offset, Quantity)>> {
-        match (self.dated(), native_available, priority) {
+        match (self.accepts_order_offset(Offset::CloseToday), native_available, priority) {
             (true, Some(CloseCapacity::Dated { today, yesterday }), Some(priority)) =>
                 allocate_dated_close(request, logical_available, Some((today, yesterday)), priority),
             (false, Some(CloseCapacity::Undated { total }), None) => {
@@ -211,16 +200,17 @@ impl ExchangeRules {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
     pub(crate) fn consume_position(self, offset: Offset, qty: u32, today: u64, yesterday: u64)
         -> Result<PositionConsumption> {
         ensure!(qty > 0, "Invalid CTP close quantity");
         let y = match (self.dated(), offset) {
             (true, Offset::CloseToday) => 0,
             (true, Offset::CloseYesterday) => qty,
-            // SHFE/INE generic Close and GFEX consumption remain separate
-            // evidence gates; don't silently admit either here.
-            (false, Offset::Close) if self.quota_model() => yesterday.min(u64::from(qty)) as u32,
+            // Physical consumption and commission quota are independent.
+            // The ordinary-market FIFO candidate does not certify a fee
+            // model or permission to send, including for GFEX.
+            (false, Offset::Close) => yesterday.min(u64::from(qty)) as u32,
             _ => anyhow::bail!("CTP position consumption rule unavailable"),
         };
         let t = qty - y;
@@ -251,6 +241,7 @@ impl ExchangeRules {
         Ok((low == high).then_some(low))
     }
 
+    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
     pub(crate) fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
         -> Result<CommissionPlan> {
         ensure!(qty > 0, "Invalid CTP commission quantity");

@@ -587,3 +587,7 @@ Shared per-direction PhysicalPosition storage replaces the four-bucket array; ex
 ## ExchangeRules — all six markets are the design target
 
 User explicitly rejected SHFE-only scope. Canonical intent and pure native encoding now select market and offset across all six exchanges; ordinary Close callback echo mapped. The existing SHFE isolated send/recovery admission remains a clearly separated temporary boundary, not the domain rule. No new actual command permission. Added market/offset intent and wire tests, not executed. Native ordinary freeze and public availability migration, certified quota recovery, GFEX fee and market-specific quantity limits still pending. See design §12.
+
+## ExchangeRules — six-market close availability and baseline projection
+
+Unified public dated/total inventory representation, market-aware allocator, preserved legacy dated JSON and data type, migrated known Rust field consumers. Six-market cross-checked physical baseline and availability arithmetic implemented, including missing direction/scope handling; existing SHFE-specific isolated native-send gate unchanged. Added two multi-market tests (synthetic evidence only), Rust compilation and offline regressions pending. See design §13.

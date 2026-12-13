@@ -205,3 +205,11 @@ SHFE 是当前受控 native command 验证样本，不是 CTP adapter 的领域�
 此表定义 adapter 选择的 canonical command offsets，不否定交易所可能接受其他原生 offset 拼写；未知/未证原生事实不静默改写为 canonical 命令。命令意图与历史报告独立。Open 六所都可表达；普通 Close 必须 reduce_only 且与逻辑 PositionId 一致，显式今昨同样受约束。共享 ExchangeRules::accepts_order_offset 用于 SubmitIntent 与 wire encoding。实际 SDK insert/cancel 编码取 InstrumentId 中的真实市场与调用方已验证 RawSymbol（CZCE 示例 MA2701 -> MA701），不能硬编码 SHFE。原生回报匹配支持普通 Close 的 SDK flag 1。跨市场相同品种代码不会合并。
 
 实际实现：移除纯 intent 和 SDK request encoder 中的 SHFE-only 域限制，六所统一命令结构检查及双方向/四档组合与撤单 wire tests；单一 isolated dispatch profile 的实际 send 和 working-local recovery 门禁仍明确保留在消费者边界，未授权或未验证其他市场不发单，标准 read-only report 路径不新增门禁。旧 SHFE-only wire 负例改为非 CTP identity；原 SHFE generic Close 负例保留。此变更没有自动开启生产交易。剩余执行计划不能再以 SHFE 为默认：先把 public CloseAvailability 做同源 dated/total 表达与兼容迁移，再将原生冻结解析按 scope/capability 核实后接入两种库存状态；按六所逐一完成实际 native limits、命令/回报、混合 fee、序列/恢复、Core consumer 及两 SDK 离线测试。现有 test-only ordinary 状态、真实 quota 初始基准、GFEX fee 与开平不同限制仍未完成，不以合成 fixture 或规则表冒充验收。没有运行 SDK 或 Rust 测试。
+
+## 13. 六所统一可平量及原生投影
+
+CloseInventory 改为 instrument_id/side + ClosePosition（Dated 两个 CloseBucket，Undated 两个 gross Quantity 和单一 reserved）。Serde untagged/flatten 保留原 dated JSON 的 today/yesterday 字段；普通总量使用 today_quantity/yesterday_quantity/reserved，不伪造旧格式。CloseAvailability 的 DataType、账户作用域、订阅及 Cache 机制不变；新 capacity() 返回 Dated/Undated 或 unknown；旧 available() 只返回可表达的分桶量。公开 Rust struct 字段迁移为 position；旧源码直接访问 today/yesterday 的消费者使用 dated_buckets()，不是源码完全兼容变更。旧 allocate_close 仍保留，新增 allocate_close_for_market 使用统一 market/priority/capacity 校验，所有六所均无 SDK 可计算分配。没有第二种消息类型或库存账本。
+
+PhysicalInventory 接入两种运行时表示及 available(offset)，按已有覆盖证据建立方向状态。非 SHFE 缺行不构造已知零，重建丢失的已发布 contract scope 发布 None。原生 project_close_rows 使用六所相同位置/订单作用域与有效 leaves 核对：SHFE/INE 逐桶；其他四所单方向合计 Position、TodayPosition、Position-TodayPosition 与总有效 Close leaves；双向和重复行分别验证，不把总占用拆到日期。普通总冻结与有效 working leaves 一致才建立增量基准；同向冻结非零仅保持已有 SHFE 窄实证豁免，其他市场拒绝未知组合。未映射零行不建立基准。物理普通先昨候选与计费 quota 模型分离，GFEX 物理扣仓不再依赖 GFEX fee 能力。实际 native submit/cancel/recovery 仍受 §12 的隔离门禁；六所合成原生字段 cross-check 不等同真实柜台证据，不因此开启非 SHFE 交易或声称所有冻结组合已确认。标准仓位报告独立，现有全账户库存投影失败范围仍待进一步按 scope 收敛。
+
+新增六所 public capacity、分配、JSON/CustomData round-trip 与六所 native position/working-order 投影、部分成交及释放测试；已有 SHFE consumer 和测试迁移到新字段接口。未运行 Rust 或柜台测试。实际普通市场 freeze、原生覆盖、GFEX 费用、offset 数量限制仍为独立验证任务。
