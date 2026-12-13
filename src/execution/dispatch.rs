@@ -498,7 +498,7 @@ impl NativeRouteSeed {
 pub(super) struct Dispatch {
     emitter: ExecutionEventEmitter,
     profile: DispatchProfile,
-    rate_facts: Option<RateFacts>,
+    rate_facts: Option<Arc<RateFacts>>,
     baseline_day: Option<String>,
     inventory: PhysicalInventory,
     inventory_valid: bool,
@@ -548,7 +548,7 @@ struct Tracked {
 }
 
 impl Dispatch {
-    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<RateFacts>,
+    pub(super) fn new(emitter: ExecutionEventEmitter, profile: DispatchProfile, rate_facts: Option<Arc<RateFacts>>,
         data_sender: EventSender<DataEvent>) -> Self {
         Self { emitter, profile, rate_facts, baseline_day: None, inventory: PhysicalInventory::default(), inventory_valid: false, data_sender, published_day: None, published_valid: false,
             orders: HashMap::new(), terminal: HashMap::new(), by_local: HashMap::new(), by_request: HashMap::new(),
@@ -634,7 +634,7 @@ impl Dispatch {
                 && !order.acceptance_report_pending)
     }
 
-    /// Rebase only the four physical buckets. All tracked cumulative
+    /// Rebase only the covered physical directions. All tracked cumulative
     /// executions must already be delivered, and every active local
     /// commitment must occur in the same native order observation.
     /// Retain the old contract scope so previously published rows can be
@@ -719,7 +719,7 @@ impl Dispatch {
             return deny_submit(&self.emitter, &context, "CTP prior commission unknown");
         }
         if self.profile.use_observed_rates && offset == Offset::Open {
-            let applicable = self.rate_facts.as_ref().context("Missing CTP rate observations")
+            let applicable = self.rate_facts.as_deref().context("Missing CTP rate observations")
                 .and_then(|rates| self.profile.estimate_commission(rates, native.instrument,
                     session.login_trading_day()?,
                     offset, native.price, instrument.multiplier().as_decimal(), native.quantity as u32));
@@ -1071,8 +1071,13 @@ impl Dispatch {
                 TraderPrivateEvent::Trade(..) => true,
                 TraderPrivateEvent::Command(..) => false,
             };
+            // A new external private trade can use the same observed
+            // contract rates as a local fill, subject to the report path's
+            // stricter execution-time proof. The isolated settlement
+            // arithmetic is never a fallback for external reports.
             let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,
-                |venue, trade| self.profile.fees.get(&(venue, trade)).copied());
+                |venue, trade| self.profile.fees.get(&(venue, trade)).copied(),
+                self.rate_facts.as_deref());
             let invalidated = if affects_inventory { self.suspend_inventory() } else { Ok(()) };
             delivery?;
             invalidated
@@ -1219,7 +1224,7 @@ impl Dispatch {
                     let mut consumed = 0;
                     let result = held.iter().try_for_each(|pending| {
                         order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
-                            &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(),
+                            &mut self.unknown_fee, &self.profile, self.rate_facts.as_deref(),
                             pending.received, Arc::clone(&pending.observation), Some(pending.commission))?;
                         consumed += 1;
                         Ok::<(), anyhow::Error>(())
@@ -1241,7 +1246,7 @@ impl Dispatch {
                 if let Some(id) = self.by_venue.get(&venue) {
                     let order = self.orders.get_mut(id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
-                        &mut self.unknown_fee, &self.profile, self.rate_facts.as_ref(), at, observation, None)?;
+                        &mut self.unknown_fee, &self.profile, self.rate_facts.as_deref(), at, observation, None)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
                     // This selects a known instrument definition, not an
@@ -1268,7 +1273,7 @@ impl Dispatch {
                     ensure!(self.held.values().map(Vec::len).sum::<usize>() < MAX_HELD_TRADES,
                         "CTP unassociated trade capacity exceeded");
                     let offset = row.offset.context("Missing CTP pending trade offset")?;
-                    let commission = self.profile.observe_commission(self.rate_facts.as_ref(),
+                    let commission = self.profile.observe_commission(self.rate_facts.as_deref(),
                         definition, row, offset, fact.venue, fact.id, fact.price);
                     if commission.fee.is_none() { self.unknown_fee = true; }
                     self.held.entry(venue).or_default().push(HeldLocalTrade {

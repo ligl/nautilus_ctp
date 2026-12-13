@@ -394,25 +394,23 @@ impl ReportRoutes {
 
     pub(super) fn deliver_live(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent, rates: Option<&RateFacts>) -> Result<()> {
-        if let TraderPrivateEvent::Trade(at, observation) = event {
-            return self.deliver_trade(generation, day, emitter, at, observation.trade(), None,
-                |_, _| None, rates);
-        }
-        self.deliver(generation, day, emitter, event)
+        self.deliver_with_fee(generation, day, emitter, event, |_, _| None, rates)
     }
 
+    #[cfg(test)]
     pub(super) fn deliver(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent) -> Result<()> {
-        self.deliver_with_fee(generation, day, emitter, event, |_, _| None)
+        self.deliver_live(generation, day, emitter, event, None)
     }
 
     pub(super) fn deliver_with_fee(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent,
-        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
+        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
+        live_rates: Option<&RateFacts>) -> Result<()> {
         let (at, observation) = match event {
             TraderPrivateEvent::Order(at, observation) => (at, observation),
             TraderPrivateEvent::Trade(at, observation) => {
-                return self.deliver_trade(generation, day, emitter, at, observation.trade(), None, original_fee, None);
+                return self.deliver_trade(generation, day, emitter, at, observation.trade(), None, original_fee, live_rates);
             }
             TraderPrivateEvent::Command(..) => anyhow::bail!("Unexpected CTP private command reply on report route"),
         };
@@ -541,12 +539,14 @@ impl ReportRoutes {
             } else {
                 CommissionAllocation::from_observed_offset(offset, row.quantity as u32)
             };
-            if let Some(rates) = live_rates {
+            if let Some(fee) = original_fee(venue, trade) {
+                ensure!(fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO,
+                    "CTP invalid original commission");
+                fee
+            } else if let Some(rates) = live_rates {
                 estimated_allocated_commission(rates, definition, day, allocation, price, ts_event, trade)?
             } else {
-                original_fee(venue, trade).filter(|fee|
-                    fee.currency == Currency::CNY() && fee.as_decimal() >= rust_decimal::Decimal::ZERO)
-                    .context("CTP new historical/external fill has no proven original commission")?
+                anyhow::bail!("CTP new historical/external fill has no proven original commission")
             }
         };
         if native_order.is_none() {
@@ -694,6 +694,95 @@ mod tests {
         assert_eq!(live_commission(fee, before, at)?.as_decimal(), fee);
         assert_eq!(live_commission(Decimal::ZERO, before, at)?.as_decimal(), Decimal::ZERO);
         assert!(live_commission(Decimal::new(1, 20), before, at).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn all_market_external_private_fee_shares_bound_rates_without_repricing() -> Result<()> {
+        use crate::common::parse::{CtpInstrument, parse_future};
+        use nautilus_model::enums::AccountType;
+        use nautilus_common::messages::ExecutionEvent;
+        let day = "20261201";
+        let at = reconciliation::event_time(day, "09:05:00")?;
+        let executed = reconciliation::event_time(day, "09:01:00")?;
+        let account = AccountId::from("CTP-TEST");
+        for (market, raw, product) in [
+            (CtpExchange::Shfe, "rb2701", "rb"), (CtpExchange::Ine, "sc2701", "sc"),
+            (CtpExchange::Dce, "m2701", "m"), (CtpExchange::Czce, "MA701", "MA"),
+            (CtpExchange::Cffex, "IF2701", "IF"), (CtpExchange::Gfex, "si2701", "si"),
+        ] {
+            let definition: InstrumentAny = parse_future(CtpInstrument {
+                instrument_id: raw, exchange_id: market.as_str(), product_id: product,
+                product_class: "1", delivery_year: 2027, delivery_month: 1,
+                open_date: "20260102", expire_date: "20270115",
+                volume_multiple: 10, price_tick: Decimal::ONE,
+            }, UnixNanos::default(), UnixNanos::default())?.into();
+            let id = definition.id();
+            let mut cache = Cache::default();
+            cache.add_instrument(definition)?;
+            let routes = ReportRoutes::default();
+            let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
+            routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+            let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+                TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+            emitter.set_sender(tx);
+            let rates = RateFacts::for_fee_test_contract(executed.as_u64() - 1, id);
+            let late = RateFacts::for_fee_test_contract(executed.as_u64(), id);
+            let row = TradeSnapshot {
+                order_ref: "101".into(), exchange: Ok(market), instrument: raw.into(),
+                system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+                offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+                date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+            };
+            let event = |row: &TradeSnapshot| TraderPrivateEvent::Trade(at, Arc::new(
+                InvestorRow::trade_for_test(row.clone(), "test", "investor")));
+            // A rate observed too late is not a fee witness.
+            assert!(routes.deliver_with_fee(1, day, &emitter, event(&row), |_, _| None, Some(&late)).is_err());
+            assert!(events.try_recv().is_err());
+            assert!(routes.active.lock().unwrap().as_ref().unwrap().held.is_empty());
+            // This fresh isolated call supplies a verified earlier rate;
+            // production worker would retire the failed generation instead.
+            routes.deliver_with_fee(1, day, &emitter, event(&row), |_, _| None, Some(&rates))?;
+            assert!(events.try_recv().is_err());
+            let trade = reconciliation::trade_id(id, day, "75")?;
+            let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
+            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.get(&trade).unwrap().commission, expected);
+            routes.deliver_with_fee(1, day, &emitter, event(&row),
+                |_, _| panic!("Held fee must not be recalculated"), Some(&late))?;
+            let native = OrderSnapshot {
+                local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: row.order_ref.clone() },
+                order_status: b'3' as i8, order_submit_status: b'3' as i8,
+                exchange: Ok(market), instrument: raw.into(), system_id: row.system_id.clone(),
+                side: row.side, offset: row.offset, state: Some(OrderState::Resting),
+                is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+                price: row.price, insert_date: day.into(), insert_time: "09:00:00".into(),
+                cancel_time: String::new(), trading_day: day.into(),
+            };
+            routes.deliver_live(1, day, &emitter, TraderPrivateEvent::Order(at, Arc::new(
+                InvestorRow::order_for_test(native, "test", "investor", "funds", "42"))), Some(&late))?;
+            let ExecutionEvent::Report(ExecutionReport::Order(_)) = events.try_recv()? else {
+                anyhow::bail!("Expected order report");
+            };
+            let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected held fill");
+            };
+            assert_eq!(fill.commission, expected);
+            assert_eq!(fill.instrument_id, id);
+            assert_eq!(fill.trade_id, trade);
+            routes.deliver_with_fee(1, day, &emitter, event(&row),
+                |_, _| panic!("Delivered fee must not be recalculated"), Some(&late))?;
+            assert!(events.try_recv().is_err());
+            // An actual original witness is retained even if the rate is
+            // unfit for a new calculation; recovered historical path remains
+            // original-fee-only. The amount below is a fixture oracle.
+            let other = TradeSnapshot { system_id: "43".into(), order_ref: "102".into(),
+                trade_id: "76".into(), ..row };
+            routes.deliver_with_fee(1, day, &emitter, event(&other), |_, _| Some(Money::from("2 CNY")), Some(&late))?;
+            let other_id = reconciliation::trade_id(id, day, "76")?;
+            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.get(&other_id).unwrap().commission,
+                Money::from("2 CNY"));
+        }
         Ok(())
     }
 
@@ -996,7 +1085,7 @@ mod tests {
         later_trade.trade_id = "76".into();
         let later_venue = reconciliation::order_id(id, "20261201", "44")?;
         routes.deliver_with_fee(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
-            Arc::new(InvestorRow::trade_for_test(later_trade, "test", "investor"))), |_, _| Some(fee))?;
+            Arc::new(InvestorRow::trade_for_test(later_trade, "test", "investor"))), |_, _| Some(fee), None)?;
         assert!(rx.try_recv().is_err(), "trade without order must not materialize an invented Market order");
         routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Order(at,
             Arc::new(InvestorRow::order_for_test(later_order, "test", "investor", "funds", "     44"))))?;
@@ -1014,7 +1103,7 @@ mod tests {
         conflict.quantity += 1;
         let error = routes.deliver_with_fee(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
             Arc::new(InvestorRow::trade_for_test(conflict, "test", "investor"))),
-            |_, _| panic!("replay must not reprice the original commission")).unwrap_err();
+            |_, _| panic!("replay must not reprice the original commission"), None).unwrap_err();
         assert!(error.to_string().contains("conflicting replayed private trade"));
         assert!(rx.try_recv().is_err());
         routes.record_fault(1, "conflicting attribution".into());

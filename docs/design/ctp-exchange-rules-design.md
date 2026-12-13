@@ -213,3 +213,9 @@ CloseInventory 改为 instrument_id/side + ClosePosition（Dated 两个 CloseBuc
 PhysicalInventory 接入两种运行时表示及 available(offset)，按已有覆盖证据建立方向状态。非 SHFE 缺行不构造已知零，重建丢失的已发布 contract scope 发布 None。原生 project_close_rows 使用六所相同位置/订单作用域与有效 leaves 核对：SHFE/INE 逐桶；其他四所单方向合计 Position、TodayPosition、Position-TodayPosition 与总有效 Close leaves；双向和重复行分别验证，不把总占用拆到日期。普通总冻结与有效 working leaves 一致才建立增量基准；同向冻结非零仅保持已有 SHFE 窄实证豁免，其他市场拒绝未知组合。未映射零行不建立基准。物理普通先昨候选与计费 quota 模型分离，GFEX 物理扣仓不再依赖 GFEX fee 能力。实际 native submit/cancel/recovery 仍受 §12 的隔离门禁；六所合成原生字段 cross-check 不等同真实柜台证据，不因此开启非 SHFE 交易或声称所有冻结组合已确认。标准仓位报告独立，现有全账户库存投影失败范围仍待进一步按 scope 收敛。
 
 新增六所 public capacity、分配、JSON/CustomData round-trip 与六所 native position/working-order 投影、部分成交及释放测试；已有 SHFE consumer 和测试迁移到新字段接口。未运行 Rust 或柜台测试。实际普通市场 freeze、原生覆盖、GFEX 费用、offset 数量限制仍为独立验证任务。
+
+## 14. 六所统一执行中的费率所有权与交付路径
+
+实际发现：connect bootstrap 把 AccountProjection.rate_facts 通过 take 移入 Dispatch 后，TraderWorker.report_rates 变成 None；同时 Dispatch 的非本地成交路由只提供隔离 oracle，不提供 observed rates，独立查询和外部成交无法复用已取得费率。现改为一份 Arc<RateFacts> 只读事实，由 Dispatch、worker/report query 共用；非本地新私有成交进入原有 ReportRoutes 时带同一 rate 引用，已知原始费用（隔离 oracle）优先，缺原始费用时才按严格早于成交的费率观察及 exact Money 表达估算，通用 Close 仍需有证额度或实际金额等价。延迟订单关联与重复回报使用已保存金额，不重计。未知/无效费用不冒充零；原 terminal historical recovery 仍要求原费用而不从当前费率猜测。隔离 settlement cents 不推广到外部报告；生产工厂/原生 send gate 不改变。账户重连仅限未开通命令/报告 owner 的只读状态，原有逻辑为新 generation 取新 rate facts，无旧代 Arc 复用。
+
+新增六所同一标准 external FillReport 路径的合成测试（开仓费、过晚费率、held/replay 保持及原费用优先），验证不依赖 SHFE 本地订单。该测试直接调用隔离路由，不等同 worker 失效后重试授权或实际 Core application。Rust 未编译执行。仍待证：真实六所初始/增量 quota coverage、按实际市场规则的冻结及 offset 量限制、非 SHFE native dispatch 和恢复、真实 LiveNode 全生命周期。当前未解除隔离发送限制或改变历史费用。

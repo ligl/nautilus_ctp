@@ -591,3 +591,7 @@ User explicitly rejected SHFE-only scope. Canonical intent and pure native encod
 ## ExchangeRules — six-market close availability and baseline projection
 
 Unified public dated/total inventory representation, market-aware allocator, preserved legacy dated JSON and data type, migrated known Rust field consumers. Six-market cross-checked physical baseline and availability arithmetic implemented, including missing direction/scope handling; existing SHFE-specific isolated native-send gate unchanged. Added two multi-market tests (synthetic evidence only), Rust compilation and offline regressions pending. See design §13.
+
+## ExchangeRules — one rate observation across typed and report routes
+
+Fixed rate ownership split at bootstrap (shared immutable Arc instead of taking the rate facts into Dispatch). New external private reports use same bound rates and strict pre-execution observation/exact Money; independent query retains the same snapshot, original oracle and held/replayed fees take precedence, historical recovered fee requirement unchanged. Added all-six-market report-route synthetic regression, not executed here. Production send scope unchanged. See design §14.
