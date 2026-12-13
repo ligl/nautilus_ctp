@@ -142,7 +142,7 @@ fn distinguishes_a_missing_exchange_from_an_unknown_code() {
     assert_eq!(raw_snapshot(&sdk, 100.into()).exchange().unwrap(), Some(CtpExchange::Dce));
     put(&mut sdk.ExchangeID, "X", "ExchangeID").unwrap();
     let raw = raw_snapshot(&sdk, 100.into());
-    assert_eq!(raw.exchange_id, "X");
+    assert_eq!(raw.exchange_id.as_str(), "X");
     assert!(raw.exchange().is_err());
 }
 
@@ -170,8 +170,8 @@ async fn depth_callback_transfers_one_owned_raw_event_per_callback() {
     let Event::Md(MdEvent::Quote(raw)) = events.next().await.unwrap() else {
         panic!("Expected one owned MD callback");
     };
-    assert_eq!(raw.sdk_instrument_id, "rb2701");
-    assert_eq!(raw.exchange_id, "X");
+    assert_eq!(raw.sdk_instrument_id.as_str(), "rb2701");
+    assert_eq!(raw.exchange_id.as_str(), "X");
     assert!(raw.exchange().is_err());
     assert_eq!(raw.last_price, Some(3100.0));
     assert_eq!(raw.volume, 42);
@@ -182,7 +182,7 @@ async fn depth_callback_transfers_one_owned_raw_event_per_callback() {
     let Event::Md(MdEvent::Quote(next)) = events.next().await.unwrap() else {
         panic!("Expected second owned MD callback");
     };
-    assert_eq!(next.sdk_instrument_id, raw.sdk_instrument_id);
+    assert_eq!(next.sdk_instrument_id.as_str(), raw.sdk_instrument_id.as_str());
     assert_eq!(next.last_price, Some(3101.0));
     assert_eq!(next.volume, 43);
     assert_eq!(events.queued(), 0);
