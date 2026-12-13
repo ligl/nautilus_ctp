@@ -658,6 +658,38 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
 
 // Shared test-only measurement. Sample timings include Instant overhead;
 // never subtract an assumed timer cost or treat sampled rate as end-to-end throughput.
+// Keep the original Vec/timing implementation in ordinary builds. The
+// allocation build runs the same operations but emits no latency claims.
+#[cfg(not(feature = "hotpath-alloc"))]
+pub(super) type M5Samples = Vec<u64>;
+
+#[cfg(feature = "hotpath-alloc")]
+pub(super) struct M5Samples {
+    samples: usize,
+    counts: crate::hotpath_alloc::Counts,
+}
+
+#[cfg(feature = "hotpath-alloc")]
+impl M5Samples {
+    pub(super) fn with_capacity(_: usize) -> Self {
+        Self { samples: 0, counts: Default::default() }
+    }
+}
+
+#[cfg(feature = "hotpath-alloc")]
+pub(super) fn m5_samples(path: &str, scale: usize, samples: &mut M5Samples) {
+    crate::hotpath_alloc::report(path, scale, samples.samples, samples.counts);
+}
+
+#[cfg(feature = "hotpath-alloc")]
+pub(super) fn m5_measure<T>(samples: &mut M5Samples, f: impl FnOnce() -> T) -> T {
+    let (result, counts) = crate::hotpath_alloc::measure(f);
+    samples.samples += 1;
+    samples.counts.add(counts);
+    result
+}
+
+#[cfg(not(feature = "hotpath-alloc"))]
 pub(super) fn m5_samples(path: &str, scale: usize, samples: &mut [u64]) {
     assert!(!samples.is_empty());
     samples.sort_unstable();
@@ -672,6 +704,7 @@ pub(super) fn m5_samples(path: &str, scale: usize, samples: &mut [u64]) {
     }));
 }
 
+#[cfg(not(feature = "hotpath-alloc"))]
 pub(super) fn m5_measure<T>(samples: &mut Vec<u64>, f: impl FnOnce() -> T) -> T {
     let start = std::time::Instant::now();
     let result = std::hint::black_box(f());
