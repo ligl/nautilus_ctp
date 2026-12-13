@@ -765,3 +765,8 @@ Owner 本机基线 dd1e894，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 pass
 ## 2026-12-13 M2 第三批 — 删除 NativeRouteSeed
 
 §13.40 候选：所有首次恢复订单/成交走共同 ReportRoutes，Dispatch 不再重建历史关联；只保留工作单原意图安全检查、OrderRef 分配、unknown fee gate 和物理范围。恢复工作单标准撤单与原生物理重查；--working-recovery 聚合已有场景。待本机双 SDK；无真实连接、生产权限或 Core 修改，恢复后新增成交独立集成尚待证据。
+
+
+### §13.40 M2 第三批本机验收（2026-12-13）
+
+Owner 本机基线 756caff，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 passed / 0 failed / 3 ignored；--working-recovery 5/5（r3-working、r3-close-working、r3-close-offset-conflict、r4-prior-active-conflict、r3-physical-refresh），--persistence 三组双进程 public-replay / r3-covered / r4-rollover 各六次实际 Rust fixture 全部通过。总计 156 次通过、零失败，6 个 ignored 入口不计入。两 SDK 恢复工作单各一次 native action；恢复平仓单经 native order/position 重查释放预留一次；初始物理冻结不一致保持报告有效，独立刷新后新平仓及覆盖历史成交回放正常，最终 Core 可平量及 flat inventory 断言通过。原开平属性与跨日活动单冲突继续阻断；Core 持久化恢复及跨日 CloseYesterday 通过。Redis overcommit/无认证本地 fixture 提示、预期 residual position、注入 immediate -1 不构成测试失败。接受删除 NativeRouteSeed 与恢复订单标准报告归属；未独立验证已恢复工作单在新会话继续产生新增成交的完整 LiveNode 场景，未证明长期容量、真实经济事实、全量生产或 §13.35 正常停机。下一批仅收敛运行时原生事实所有权及 fixture profile 与生产路径边界，不扩展同类恢复测试，生产发送不开放。
