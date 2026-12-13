@@ -92,7 +92,7 @@ struct ActiveExecutionRoutes {
     // The worker owns local typed delivery. Both routes retain
     // native fees here, but only public report routes retain query-first fees.
     public_report_scope: bool,
-    definitions: HashMap<(CtpExchange, String), InstrumentAny>,
+    definitions: HashMap<CtpExchange, HashMap<String, InstrumentAny>>,
     core_attributions: HashMap<VenueOrderId, OrderContext>,
     native_orders: HashMap<VenueOrderId, NativeOrderWitness>,
     report_order_count: usize,
@@ -135,7 +135,7 @@ impl ExecutionRoutes {
         for native in native_orders {
             let row = native.order();
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+            let definition = routes.definition(exchange, &row.instrument)
                 .context("Missing definition for report-owned order")?;
             let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("Missing report-owned native order")?;
@@ -149,7 +149,7 @@ impl ExecutionRoutes {
         for native in native_trades {
             let row = native.trade();
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+            let definition = routes.definition(exchange, &row.instrument)
                 .context("Missing definition for covered private trade")?;
             let trade = native_facts::trade_id(definition.id(), &row.trading_day, &row.trade_id)?;
             let report = fills.get(&trade).context("Missing covered private fill report")?;
@@ -188,7 +188,7 @@ impl ExecutionRoutes {
         for row in rows {
             if row.state != Some(OrderState::Canceled) || row.system_id.is_empty() { continue; }
             let Ok(exchange) = row.exchange.as_ref() else { continue; };
-            let Some(definition) = routes.definitions.get(&(*exchange, row.instrument.clone())) else { continue; };
+            let Some(definition) = routes.definition(*exchange, &row.instrument) else { continue; };
             let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let prior = routes.native_orders.get(&venue)
                 .and_then(|w| {
@@ -391,7 +391,7 @@ impl ExecutionRoutes {
         let mut order_ids = std::collections::HashSet::new();
         for row in orders {
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
+            let instrument = routes.definition(exchange, &row.instrument)
                 .context("Missing CTP mass order definition")?;
             let venue = native_facts::order_id(instrument.id(), &row.trading_day, &row.system_id)?;
             ensure!(order_ids.insert(venue), "CTP duplicate mass order identity");
@@ -413,7 +413,7 @@ impl ExecutionRoutes {
         let mut trade_ids = std::collections::HashSet::new();
         for row in trades {
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
+            let instrument = routes.definition(exchange, &row.instrument)
                 .context("Missing CTP mass trade definition")?;
             let trade = native_facts::trade_id(instrument.id(), &row.trading_day, &row.trade_id)?;
             ensure!(trade_ids.insert(trade), "CTP duplicate mass trade identity");
@@ -534,7 +534,7 @@ impl ExecutionRoutes {
             TraderPrivateEvent::Order(_, observation) => {
                 let row = observation.order();
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-                let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+                let definition = routes.definition(exchange, &row.instrument)
                     .context("Missing definition for report replay")?;
                 let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
                 Ok(routes.native_orders.get(&venue).is_some_and(|prior|
@@ -544,7 +544,7 @@ impl ExecutionRoutes {
             TraderPrivateEvent::Trade(_, observation) => {
                 let row = observation.trade();
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-                let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+                let definition = routes.definition(exchange, &row.instrument)
                     .context("Missing definition for report replay")?;
                 let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
                 let trade = native_facts::trade_id(definition.id(), &row.trading_day, &row.trade_id)?;
@@ -634,7 +634,7 @@ impl ExecutionRoutes {
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
             .context("CTP private order outside active report route")?;
         ensure!(routes.fault.is_none(), "CTP private report route has conflicting Core attribution");
-        let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+        let definition = routes.definition(exchange, &row.instrument)
             .context("Missing definition for CTP private order")?;
         let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
         routes.check_order_witness(venue, observation)?;
@@ -741,7 +741,7 @@ impl ExecutionRoutes {
             .context("CTP private trade outside active report route")?;
         ensure!(routes.fault.is_none() && routes.account == emitter.account_id(),
             "CTP private trade route has conflicting attribution or account");
-        let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+        let definition = routes.definition(exchange, &row.instrument)
             .context("Missing definition for CTP private trade")?;
         let instrument = definition.id();
         let venue = native_facts::order_id(instrument, day, &row.system_id)?;
@@ -877,18 +877,30 @@ impl ActiveExecutionRoutes {
     fn resolve_native(&self, raw: &str, exchange: &Result<CtpExchange, UnknownCtpExchange>)
         -> Result<InstrumentId> {
         let exchange = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-        Ok(self.definitions.get(&(exchange, raw.to_owned()))
+        Ok(self.definition(exchange, raw)
             .context("Missing native instrument definition")?.id())
+    }
+
+    // The physical market partitions the native symbol namespace.
+    // Borrow the symbol for lookup, never allocate a temporary key.
+    fn definition(&self, exchange: CtpExchange, raw: &str) -> Option<&InstrumentAny> {
+        self.definitions.get(&exchange)?.get(raw)
     }
 
     fn insert_definition(&mut self, definition: InstrumentAny) -> Result<()> {
         let InstrumentAny::FuturesContract(future) = &definition else { return Ok(()); };
         if future.id.venue != ctp_venue() { return Ok(()); }
         crate::common::parse::validate_definition(future.id, future)?;
-        let key = (split_future_id(&future.id)?.1, definition.raw_symbol().to_string());
-        ensure!(self.definitions.get(&key).is_none_or(|prior| prior.id() == definition.id()),
+        let exchange = split_future_id(&future.id)?.1;
+        let raw = definition.raw_symbol();
+        let definitions = self.definitions.entry(exchange).or_default();
+        ensure!(definitions.get(raw.as_str()).is_none_or(|prior| prior.id() == definition.id()),
             "Ambiguous CTP private report native instrument");
-        self.definitions.insert(key, definition);
+        if let Some(prior) = definitions.get_mut(raw.as_str()) {
+            *prior = definition;
+        } else {
+            definitions.insert(raw.to_string(), definition);
+        }
         Ok(())
     }
 
