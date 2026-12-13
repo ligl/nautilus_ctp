@@ -124,10 +124,14 @@ pub struct CtpExecutionClientConfig {
     /// requires the same unrounded fee per lot at the fill price under both
     /// close tiers. Never reprice booked fills.
     /// Empty disables prefetch; a completed empty response leaves the rate unknown.
+    /// Missing or inapplicable opening rates deny submission locally, never
+    /// trigger a native query during order admission.
     /// These observations are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
-    /// Optional idle account observation interval. None preserves activity/on-demand refresh.
-    /// Runs on the existing native query owner, subject to pacing and command priority.
+    /// Optional automatic account refresh interval. Some coalesces activity
+    /// into periodic refreshes; None retains activity-driven refresh only.
+    /// Explicit QueryAccount remains independent. Runs on the existing native
+    /// query owner, subject to pacing and command priority; not a freshness guarantee.
     pub account_refresh_interval: Option<Duration>,
 }
 
