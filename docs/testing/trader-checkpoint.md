@@ -900,3 +900,7 @@ Owner ./test.sh --full --release：Execution/Account 17/17 实际命令 EXIT_0�
 ### 2026-12-14：恢复 M5 结构审查（静态候选）
 
 见总规范 §13.57。b170606 删除无生产 seed 的 commission_quotas 与泛型费率残余，c6d0588 收敛 Data 所有权/投影模块及 canonical identity，8a58d36 明确 session evidence 和 commission observation 语义；本提交继续合并 Provider 重复 native symbol 转换。保留首费、原生 scope、所有实际覆盖、public JSON 和发送门禁；研究性 quota 算法仍在 tests，不把测试注入视作生产能力。在线环境无 rustc/cargo/rustfmt，未执行新版本测试。Owner 暂不可操作电脑，无需立即验证。恢复后统一 ./test.sh --full --release 及独立 run-m5-baseline.py，按实际 commit、双 ABI 与 2ceb10d 同机测量核对。全工程结构终审仍进行中。
+
+### 2026-12-14：结构终审续（静态候选）
+
+见总规范 §13.58。3908d43 拆分 native_facts/reports，7434423 收敛 ValidatedTrade 的关联验证，ae24f65 明确 Bar 聚合日计划和 dispatcher publication，5fd2a05 明确 Local/Report 是 ExecutionRoutes 交付路径而非 Core order ownership。公共 API 暂保留兼容、明确市场与 venue 边界；RawMarketData/CtpTick 29 个共享字段静态逐一核对及新增全字段测试。无 Rust 编译器或 SDK 验证，未将历史 PASS 计入这些 commit。Owner 当前无需操作本机，最终集中验证仍为 ./test.sh --full --release 与独立 run-m5-baseline.py；全工程终审尚未结束。

@@ -196,6 +196,8 @@ pub enum ClosePriority {
 /// constraints when it takes over the actual standard orders.
 ///
 /// Returns the legs in priority order, with no zero quantities.
+/// This dated-bucket helper does not select a market's close rules. Prefer
+/// allocate_close_for_market when constructing orders for a known instrument.
 pub fn allocate_close(
     request: Quantity,
     logical_available: Quantity,

@@ -243,3 +243,58 @@ impl CustomDataTrait for CtpTick {
         other.as_any().downcast_ref::<Self>() == Some(self)
     }
 }
+
+#[cfg(all(test, any(feature = "ctp", feature = "openctp")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_tick_round_trip_preserves_every_wire_field() {
+        let instrument_id: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
+        let tick = CtpTick {
+            instrument_id,
+            sdk_instrument_id: "rb2701".into(),
+            exchange_id: "SHFE".into(),
+            exchange_instrument_id: "wire-instrument".into(),
+            trading_day: "20261202".into(),
+            action_day: "20261201".into(),
+            update_time: "21:00:00".into(),
+            update_millis: 500,
+            last_price: Some(3101.0),
+            prev_settlement_price: Some(3102.0),
+            prev_close_price: Some(3103.0),
+            prev_open_interest: Some(3104.0),
+            open_price: Some(3105.0),
+            highest_price: Some(3106.0),
+            lowest_price: Some(3107.0),
+            volume: 3108,
+            turnover: Some(3109.0),
+            open_interest: Some(3110.0),
+            close_price: Some(3111.0),
+            settlement_price: Some(3112.0),
+            upper_limit_price: Some(3113.0),
+            lower_limit_price: Some(3114.0),
+            prev_delta: Some(3115.0),
+            curr_delta: Some(3116.0),
+            bids: std::array::from_fn(|i| CtpMarketDataLevel {
+                price: Some(3100.0 - i as f64), volume: i as i32 + 1,
+            }),
+            asks: std::array::from_fn(|i| CtpMarketDataLevel {
+                price: Some(3102.0 + i as f64), volume: i as i32 + 6,
+            }),
+            average_price: Some(f64::MAX),
+            banding_upper_price: Some(3118.0),
+            banding_lower_price: None,
+            exchange_timestamp: Some(123_u64.into()),
+            ts_init: 456_u64.into(),
+        };
+        let raw = RawMarketData::from_tick(tick.clone(), 17_u64);
+        assert_eq!(raw.received_at, 17);
+        assert_eq!(raw.exchange().unwrap(), Some(crate::exchange::CtpExchange::Shfe));
+        // The caller supplies the identity and newly resolved exchange time.
+        // Replay must not inherit the previously parsed timestamp.
+        let mut expected = tick;
+        expected.exchange_timestamp = None;
+        assert_eq!(raw.into_tick(instrument_id, None), expected);
+    }
+}

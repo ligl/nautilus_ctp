@@ -111,6 +111,7 @@ impl CtpOrderQuantityLimits {
 ///
 /// The exchange dates carry no time of day. The definition uses Shanghai
 /// calendar bounds. The trading calendar governs session and order cutoffs.
+/// Legacy SHFE-specific validation entry. Use parse_future for all markets.
 pub fn parse_shfe_future(
     row: CtpInstrument<'_>,
     ts_event: UnixNanos,

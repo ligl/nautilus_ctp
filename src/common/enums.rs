@@ -65,12 +65,17 @@ impl FromStr for CtpExchange {
     }
 }
 
+// Legacy physical-market label conversion retained for source compatibility.
+// Not the adapter venue: use ctp_venue() for routing and future_id()/mic()
+// for contract identity. The legacy conversion must not authorize a route.
 impl From<CtpExchange> for Venue {
     fn from(exchange: CtpExchange) -> Self {
         Self::from(exchange.as_str())
     }
 }
 
+// Inverse of the legacy physical-market label only. A CTP Venue has no
+// unique exchange; recover that attribute from the instrument identity.
 impl TryFrom<Venue> for CtpExchange {
     type Error = UnknownCtpExchange;
 

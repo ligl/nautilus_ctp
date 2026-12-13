@@ -55,7 +55,7 @@
 
 交易日历按交易所给出品种的计划时段和交易日归属。年度文件记录交易日及可选的夜盘起始自然日，品种的历史时段类别由 `schedule.toml` 指定。普通周五夜盘可跨午夜并归入后续业务日。临时休市、夜盘取消及调休开市以文件中的明确事实为准。 [交易日历文件格式](trading-calendar-format.md)
 
-`src/calendar/` 负责把本地文件编译为可查询的绝对时段。`src/data/sessions.rs` 将连续交易阶段转换为 K 线聚合时间轴，根据行情规则处理竞价基线、收盘 Tick 和交易段之间的窗口衔接。行情侧核对 CTP `TradingDay`，覆盖不足或归属冲突时跳过相应 K 线输入并记录原因。
+`src/calendar/` 负责把本地文件编译为可查询的绝对时段。`src/data/bar_schedule.rs` 将连续交易阶段转换为 K 线聚合时间轴，根据行情规则处理竞价基线、收盘 Tick 和交易段之间的窗口衔接。行情侧核对 CTP `TradingDay`，覆盖不足或归属冲突时跳过相应 K 线输入并记录原因。
 
 日内周期只累计当前业务日开放的交易时间，在实际收盘时结算剩余窗口。已知休市不补零量线，节前未满的日内窗口在节前业务日完成，节后首个业务日重新计时。
 
@@ -296,3 +296,7 @@ RB2709 v4 固定范围复验：168根一致、92根缺失、1560个双方无输�
 ### 2026-12-14 结构收敛
 
 c6d0588 将原 trade_snapshots.rs 的 Bar 输入归属迁入 src/data/bar_observation.rs、TradeTick 独立投影迁入 src/data/trade_ticks.rs、共同竞价归属迁入 src/data/observation.rs。BarObservationState 不持有第二份累计计数器，BarSeries 不依赖合成 TradeTick；InstrumentData 集中拥有各独立消费者进度。MarketSnapshot 经过 native symbol/exchange 验证后仅保留 canonical InstrumentId；TimedSnapshot 校验其与定义一致并解析时间。聚合规则、默认发布延迟、订阅代次、原始 tick/标准数据边界不变；新版本编译、回归与性能待本机验收。
+
+### 2026-12-14 聚合时间与发布模块命名
+
+ae24f65：bar_schedule.rs 表达 BarSession、BarDayPlan、BarWindow；不替代 calendar::TradingSession，不改变聚合策略。publication.rs 的 DataPublisher/DispatcherAck 仅表达标准数据的有界发布与 dispatcher 标记进度，确认不是 Core 策略应用 ACK；原回放/实盘算法及发布时间边界不变。静态实施候选，待完整双 SDK 测试及同机 Release 复核。
