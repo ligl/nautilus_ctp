@@ -253,3 +253,12 @@ Owner supplied the aggregate ctp-6713-quota-evidence.json after reporting extrac
 本轮在 ReportRoutes 现有 witness 上提供只读 query_commission：限定 generation、无 route fault、完整 native TradeSnapshot 和 venue identity 相等，已交付 report 还检查 account。held 范围继承单账户代次绑定。independent_fill_reports 在 scope/time/identity/native validation 后取得首次费用，并继续执行原有 Core 归属、订单条件及数量检查；Core 已有成交保持其原始 commission，若与 witness 矛盾拒绝报告，不修改任何历史；新报告优先复用 witness，再走原有严格 rate 估算。granular fill query 与 public mass 均接入，startup isolated 路径不变。读取不建立 quota、不改变 held 状态、不宣称 Core 已应用、不抑制后续私有回报、不扩大外部 close 或实际 SDK 报单范围。六所外部私有成交合成测试增加 held/已交付但未入账的查询重用、缺失或晚到 rate、冲突及 generation 检查。尚未执行本机 Rust 测试。
 
 边界：仅覆盖已有 report-route 原生 witness 的查询复用，不是所有经济路径的最终单一所有者。首次来自查询而未由 Core 应用或私有流见证的成交、isolated Dispatch 的本地费用见证、quota 的真实初始化与 handoff 仍需收敛；不得将查询直接插入“已交付” witness 以抑制合法 callback。GFEX 混合费用模型仍待证。现有外部经济订单的 mass admission 条件和 SHFE isolated command gate 不变。
+
+
+## 19. 查询首次发现成交与私有流交付分离（2026-12-13）
+
+Public report route 已有 TradeWitness 增加 delivery_covered：startup mass 覆盖或成功私有 FillReport 入队为 true；活跃 public route 中首次由查询确定费用为 false。仍为同一 bounded native witness map，不建立 fee/position/order 账本。账户 identity 固定于 activation，查询/私有成交检查 generation 与 account。查询投影继续使用原有 native identity/terms/Core ownership/quantity/rate evidence 检查；整组选定 fill 投影成功后，锁内复核已有费用与原生事实、容量，再保留首次费用。若私有观察先于锁内复核则必须一致，否则查询失败；失败的多行 fill projection 不留下部分新费用。该费用 witness 是已验证成交的费用观察，不是整个 mass 成功、查询已返回、Core 已应用或私有流 ACK；后续 position/mass validation 或 activity barrier 失败不撤销已经成立的费用事实。
+
+发现此前未见的有效 query trade 即清除 public route 已认证额度，即使后续缺 rate 或 projection 失败；不依据查询增量推进额度。重复查询复用首次费用，之后私有 callback 仍进行正常 native order/owner validation 并交付；无 order 时转移至现有 held 状态，释放后变 delivery_covered=true；仅后者可抑制相同私有回报。不得依赖 adapter 内部状态假定 Core 已经入账，query 与 private report 都走标准 Core reconciliation/dedup 机制。查询/私有竞态中冲突不得用后一次金额覆盖前一次。
+
+此阶段仅对 public report-owned route 保留新 query-only witness；isolated Dispatch 路径（restore_known=false）仍不记录新 query-only witness，避免冒领本地 typed lifecycle 成交。原有 report-route witness 查询复用保持。启动时 active route 不存在，仍由原 activation 接收完整 mass witness；不扩大外部 close report、生产报单权限，不安装动态额度 seed。六所 fixture 扩展 query-first、无 rate 重查、错账户、重复行不部分提交、private-before-order 正常交付及 dedup；DCE fixture 检查 query discovery 即使 rate 不合格也清空额度。尚未执行 Rust 测试。下一步是明确 isolated Dispatch 费用与 public route 的共同决策边界，不新增独立所有者；实际动态额度初始化仍需原生覆盖证据。

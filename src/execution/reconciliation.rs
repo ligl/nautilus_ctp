@@ -232,6 +232,7 @@ pub(super) fn independent_fill_reports(
         Some(instrument)
     } else { scope };
     let mut reports = Vec::new();
+    let mut native_facts = Vec::new();
     let mut seen = HashSet::new();
     let mut new_qty = HashMap::<VenueOrderId, Decimal>::new();
     for row in rows {
@@ -273,6 +274,7 @@ pub(super) fn independent_fill_reports(
                 let report = covered_fill_report(&trade, prior, account, owner, observed)?;
                 ensure!(witnessed.is_none_or(|fee| fee == report.commission),
                     "CTP historical commission conflicts with first native observation");
+                native_facts.push(row.trade());
                 reports.push(report);
                 continue;
             }
@@ -294,6 +296,7 @@ pub(super) fn independent_fill_reports(
                 rates.context("CTP historical fill has no proven original commission")?,
                 contract(cache, id)?, day, offset, price, row.quantity as u32, at, trade_id)?
         };
+        native_facts.push(row.trade());
         reports.push(FillReport::new(account, id, venue, trade_id, side,
             Quantity::from(row.quantity as u64), price, commission, LiquiditySide::NoLiquiditySide,
             client_order, None, at, observed, None));
@@ -302,6 +305,9 @@ pub(super) fn independent_fill_reports(
     // within the native history scope. Do not treat that as proven no fills.
     ensure!(venue_scope.is_none() || !reports.is_empty(),
         "CTP targeted fill order has no observed trade; coverage unresolved");
+    if let Some((routes, generation)) = routes {
+        routes.retain_query_commissions(generation, account, native_facts.into_iter().zip(&reports))?;
+    }
     reports.sort_by_key(|row| (row.ts_event, row.venue_order_id, row.trade_id));
     Ok(reports)
 }

@@ -625,3 +625,8 @@ Evidence: project.pChU0C, execution-account.uSi4Yu, md-recovery.B6Rq6r, data-clo
 ## Return to Trader mainline — owner targeted capture result
 
 Owner reported instrument_capture tests 3/3 for each SDK after b320598. Previous full run plus targeted fixes cover the reported failures; exact latest full run remains outstanding, and Release is now opt-in. Mainline next slice reuses existing report-route first commission across granular and mass query projection, including pre-Core-apply observations. Six-market fixture assertions extended; no new ledger, quota seed, production admission, or upstream Core modification. New Rust tests not executed in connector session. See ExchangeRules design §18.
+
+
+## Trader mainline — query-first fee witness
+
+Public report route retains immutable query-first commission in existing TradeWitness with delivery_covered=false. Validated query discovery invalidates certified quota even if fee projection fails; full selected fill projection is rechecked atomically before new fee witnesses are retained. No callback suppression before actual report coverage; held transition and subsequent private delivery retain the first amount. Account and generation checks; no new query-only claims on isolated Dispatch. Expanded six-market test plus failed DCE query invalidation assertion. No Rust execution in connector session; no new production scope. See design §19.
