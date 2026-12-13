@@ -25,7 +25,7 @@ use crate::{common::{enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_f
     ctp_api::{InvestorRow, Offset, OrderSnapshot, OrderState, CommissionRateObservations, TradeSnapshot, TraderSessionEvidence, TraderPrivateEvent, TraderSession}};
 use super::{commands::{CancelCorrelation, CommandAttempts, CommandKind}, commission, native_facts, reports};
 
-const MAX_REPORT_TRADE_WITNESSES: usize = 16_384;
+const MAX_TRADE_WITNESSES: usize = 16_384;
 const MAX_REPORT_ORDER_WITNESSES: usize = 4096;
 const MAX_HELD_REPORT_TRADES: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +97,8 @@ struct ActiveExecutionRoutes {
     native_orders: HashMap<VenueOrderId, NativeOrderWitness>,
     report_order_count: usize,
     // One pending index for both delivery paths, in native arrival order.
-    // held_count counts only report-held entries for the original report bound.
+    // Report-held entries have a separate burst bound but reserve a slot
+    // in the shared trade witness budget before delivery.
     held: HashMap<VenueOrderId, Vec<TradeId>>,
     held_count: usize,
     trades: HashMap<TradeId, TradeWitness>,
@@ -156,7 +157,7 @@ impl ExecutionRoutes {
                 "CTP covered trade identity conflict");
             ensure!(routes.native_orders.contains_key(&report.venue_order_id),
                 "CTP covered report trade has no native order witness");
-            ensure!(routes.trades.len() - routes.held_count < MAX_REPORT_TRADE_WITNESSES
+            ensure!(routes.trades.len() < MAX_TRADE_WITNESSES
                 && routes.trades.insert(trade, TradeWitness { native: row.clone(), venue: report.venue_order_id,
                     commission: Some(report.commission), coverage: TradeCoverage::Startup }).is_none(),
                 "CTP covered private trade witness capacity or identity conflict");
@@ -366,7 +367,7 @@ impl ExecutionRoutes {
                 additions.push((row, report));
             }
         }
-        ensure!((routes.trades.len() - routes.held_count).saturating_add(additions.len()) <= MAX_REPORT_TRADE_WITNESSES,
+        ensure!((routes.trades.len()).saturating_add(additions.len()) <= MAX_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         for (row, report) in additions {
             routes.trades.insert(report.trade_id, TradeWitness {
@@ -490,7 +491,7 @@ impl ExecutionRoutes {
             let native = routes.cancel_target(day, &cmd, attempts)?.clone();
             ensure!(attempts.report_capacity(), "CTP report cancel correlation capacity exhausted");
             session.dispatch_cancel(&native, cmd.instrument_id, &native.instrument, |attempt| {
-                attempts.register(attempt, CommandKind::ReportCancel(CancelCorrelation::new(&cmd, venue)));
+                attempts.register(attempt, CommandKind::ReportCancel(CancelCorrelation::new(&cmd, venue)), false);
             })
         })();
         match result {
@@ -761,7 +762,7 @@ impl ExecutionRoutes {
         } else { None };
         let fact = native_facts::validated_trade(row, definition, at)?;
         let offset = row.offset.context("Missing CTP private trade offset")?;
-        ensure!(queried_fee.is_some() || routes.trades.len() - routes.held_count < MAX_REPORT_TRADE_WITNESSES,
+        ensure!(routes.trades.contains_key(&trade) || routes.trades.len() < MAX_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         let side = native_facts::nautilus_side(row.side.context("Missing CTP trade side")?);
         let price = fact.price;
@@ -858,7 +859,7 @@ impl ActiveExecutionRoutes {
         row: &TradeSnapshot, fee: Option<Money>, coverage: TradeCoverage) -> Result<&mut TradeWitness> {
         ensure!(fee.is_none_or(|fee| fee.currency == Currency::CNY()
             && fee.as_decimal() >= rust_decimal::Decimal::ZERO), "CTP invalid local commission");
-        let has_capacity = self.trades.len() - self.held_count < MAX_REPORT_TRADE_WITNESSES;
+        let has_capacity = self.trades.len() < MAX_TRADE_WITNESSES;
         match self.trades.entry(trade) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 let prior = entry.into_mut();
