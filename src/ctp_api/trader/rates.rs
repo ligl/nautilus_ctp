@@ -18,7 +18,7 @@ use crate::common::exchange_rules::{RateTerms, CommissionAllocation};
 
 use super::{AccountBinding, Event, Offset, TraderLogin, TraderPrivateEvent, TraderSession,
     query::{QueryGuard, TraderEvents}};
-use super::super::protocol::{Response, put, sdk_decimal, text};
+use super::super::protocol::{put, sdk_decimal, text};
 
 fn receipt_ns() -> u64 {
     get_atomic_clock_realtime().get_time_ns().as_u64()
@@ -56,7 +56,7 @@ impl CommissionRate {
     }
 }
 
-pub(super) struct ContractRateRow<T> {
+pub(super) struct CommissionRateRow {
     broker_id: String,
     investor_id: String,
     instrument: String,
@@ -64,10 +64,10 @@ pub(super) struct ContractRateRow<T> {
     invest_unit_id: String,
     investor_range: i8,
     received_at_ns: u64,
-    rate: T,
+    rate: CommissionRate,
 }
 
-impl From<&CThostFtdcInstrumentCommissionRateField> for ContractRateRow<CommissionRate> {
+impl From<&CThostFtdcInstrumentCommissionRateField> for CommissionRateRow {
     fn from(row: &CThostFtdcInstrumentCommissionRateField) -> Self {
         Self {
             broker_id: text(&row.BrokerID),
@@ -92,18 +92,18 @@ impl From<&CThostFtdcInstrumentCommissionRateField> for ContractRateRow<Commissi
 }
 
 #[derive(Clone, Serialize)]
-struct ObservedRate<T> {
+struct ObservedCommissionRate {
     investor_range: InvestorRange,
     exchange_reported: bool,
     received_at_ns: u64,
-    rate: T,
+    rate: CommissionRate,
 }
 
-impl<T> ContractRateRow<T> {
+impl CommissionRateRow {
     /// The caller must already have established a unique exact instrument
     /// definition in this session, including the exchange. This is why an
     /// empty response ExchangeID does not become an invented venue.
-    fn bind(self, login: &TraderLogin, binding: &AccountBinding, instrument: InstrumentId) -> Result<ObservedRate<T>> {
+    fn bind(self, login: &TraderLogin, binding: &AccountBinding, instrument: InstrumentId) -> Result<ObservedCommissionRate> {
         ensure!(self.broker_id == login.broker_id, "CTP rate broker mismatch");
         ensure!(self.instrument == native_future_symbol(&instrument)?.as_ref(), "CTP rate instrument mismatch");
         ensure!(self.exchange.is_empty() || self.exchange == split_future_id(&instrument)?.1.as_str(), "CTP rate exchange mismatch");
@@ -120,7 +120,7 @@ impl<T> ContractRateRow<T> {
             }
             _ => anyhow::bail!("CTP rate investor range cannot be verified"),
         };
-        Ok(ObservedRate {
+        Ok(ObservedCommissionRate {
             investor_range, exchange_reported: !self.exchange.is_empty(),
             received_at_ns: self.received_at_ns, rate: self.rate,
         })
@@ -133,7 +133,7 @@ struct ContractRates {
     multiplier: i32,
     // Preserve the existing schema-2 diagnostic key as JSON null.
     margin: (),
-    commission: ObservedRate<CommissionRate>,
+    commission: ObservedCommissionRate,
 }
 
 /// An observed set, not an account-level margin model or a readiness receipt.
@@ -275,7 +275,7 @@ impl TraderSession {
 
     async fn query_commission_rate(&mut self, instrument: InstrumentId,
         mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<Option<ObservedRate<CommissionRate>>> {
+    ) -> Result<Option<ObservedCommissionRate>> {
         let (login, binding) = self.query_identity()?;
         let mut request = CThostFtdcQryInstrumentCommissionRateField::default();
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
@@ -294,27 +294,24 @@ impl TraderSession {
         let id = self.queries.send_with(&mut self.events, "commission rate query", |id| {
             api.req_qry_instrument_commission_rate(&mut request, id)
         }, &mut deliver_private).await?;
-        let row = self.collect_single_rate_with(id, "commission rate query", |event| match event {
-            Event::CommissionRate(response, row) => Some((response, row)), _ => None,
-        }, &mut deliver_private).await?;
+        let row = self.collect_commission_row(id, &mut deliver_private).await?;
         let Some(row) = row else { return Ok(None); };
         row.rate.validate_futures_scope()?;
         let (login, binding) = self.query_identity()?;
         row.bind(login, binding, instrument).map(Some)
     }
 
-    async fn collect_single_rate_with<T>(&mut self, id: i32, operation: &str,
-        extract: impl Fn(Event) -> Option<(Response, Option<T>)>,
+    async fn collect_commission_row(&mut self, id: i32,
         deliver_private: &mut (impl FnMut(&mut TraderEvents) -> Result<()> + Send),
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<CommissionRateRow>> {
         let mut result = None;
         loop {
             let event = self.next(id).await;
             deliver_private(&mut self.events)?;
-            if let Some((response, row)) = extract(event?) && response.request_id == id {
-                response.check(operation)?;
+            if let Event::CommissionRate(response, row) = event? && response.request_id == id {
+                response.check("commission rate query")?;
                 if let Some(row) = row {
-                    ensure!(result.is_none(), "CTP returned duplicate rows for {operation}");
+                    ensure!(result.is_none(), "CTP returned duplicate rows for commission rate query");
                     result = Some(row);
                 }
                 if response.last {
@@ -415,7 +412,7 @@ mod tests {
             raw.CloseTodayRatioByMoney = 0.0;
             raw.CloseTodayRatioByVolume = 4.0;
             raw.CloseRatioByVolume = 5.0;
-            let mut commission = ContractRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
+            let mut commission = CommissionRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
             commission.received_at_ns = observed;
             Self {
                 schema_version: 2, login_trading_day: "20261201".into(), effective_time_verified: false,
@@ -539,13 +536,13 @@ mod tests {
     fn commission_business_type_is_optional_but_must_not_conflict() {
         for (value, expected) in [(0, None), (b' ', None), (THOST_FTDC_BZTP_Future, Some('1'))] {
             let raw = CThostFtdcInstrumentCommissionRateField { BizType: value as i8, ..Default::default() };
-            let rate = ContractRateRow::from(&raw).rate;
+            let rate = CommissionRateRow::from(&raw).rate;
             rate.validate_futures_scope().unwrap();
             assert_eq!(rate.business_type, expected);
         }
         for value in [THOST_FTDC_BZTP_Stock, b'?', 0xff] {
             let raw = CThostFtdcInstrumentCommissionRateField { BizType: value as i8, ..Default::default() };
-            assert!(ContractRateRow::from(&raw).rate.validate_futures_scope().is_err());
+            assert!(CommissionRateRow::from(&raw).rate.validate_futures_scope().is_err());
         }
     }
 
@@ -553,7 +550,7 @@ mod tests {
     fn scope_and_missing_exchange_are_explicit() {
         let mut raw = row();
         let id: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
-        let fact = ContractRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
+        let fact = CommissionRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
         assert_eq!(fact.investor_range, InvestorRange::Single);
         assert!(!fact.exchange_reported);
         assert_eq!(fact.rate.open.by_money, Some(Decimal::new(16, 2)));
@@ -561,15 +558,15 @@ mod tests {
         assert!(fact.rate.close_today.estimate(Decimal::from(3079), 10, 1).is_err());
         assert_eq!(fact.rate.open.estimate(Decimal::from(3079), 10, 1).unwrap(), Decimal::new(492640, 2));
         put(&mut raw.ExchangeID, "DCE", "ExchangeID").unwrap();
-        assert!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
+        assert!(CommissionRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
         put(&mut raw.ExchangeID, "SHFE", "ExchangeID").unwrap();
         put(&mut raw.InvestorID, "other", "InvestorID").unwrap();
-        assert!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
+        assert!(CommissionRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
         put(&mut raw.InvestorID, "", "InvestorID").unwrap();
         raw.InvestorRange = INVESTOR_RANGE_ALL as i8;
-        assert_eq!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).unwrap().investor_range, InvestorRange::All);
+        assert_eq!(CommissionRateRow::from(&raw).bind(&login(), &binding(), id).unwrap().investor_range, InvestorRange::All);
         raw.InvestorRange = THOST_FTDC_IR_Group as i8;
-        assert!(ContractRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
+        assert!(CommissionRateRow::from(&raw).bind(&login(), &binding(), id).is_err());
     }
 
     #[test]

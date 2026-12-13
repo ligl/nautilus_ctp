@@ -149,13 +149,6 @@ pub(crate) struct PositionConsumption {
     pub(crate) yesterday: u32,
 }
 
-#[cfg(any(test, feature = "ctp", feature = "openctp"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CommissionPlan {
-    pub(crate) allocation: CommissionAllocation,
-    pub(crate) quota_after: Option<u64>,
-}
-
 impl ExchangeRules {
     pub(crate) fn new(exchange: CtpExchange) -> Self { Self { exchange } }
 
@@ -172,13 +165,6 @@ impl ExchangeRules {
             Offset::Close => !self.dated(),
             Offset::CloseToday | Offset::CloseYesterday => self.dated(),
         }
-    }
-
-    // Only these candidate quota algorithms have external evidence sufficient
-    // for ER2. GFEX remains unallocated; none of these are production gates.
-    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
-    fn quota_model(self) -> bool {
-        matches!(self.exchange, CtpExchange::Dce | CtpExchange::Czce | CtpExchange::Cffex)
     }
 
     pub(crate) fn allocate_close(
@@ -219,33 +205,7 @@ impl ExchangeRules {
         Ok(PositionConsumption { today: t, yesterday: y })
     }
 
-    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
-    pub(crate) fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
-        -> Result<CommissionPlan> {
-        ensure!(qty > 0, "Invalid CTP commission quantity");
-        let (allocation, quota_after) = match offset {
-            Offset::Open => {
-                let after = if self.quota_model() {
-                    quota_before.map(|a| a.checked_add(u64::from(qty))
-                        .context("CTP commission quota overflow")).transpose()?
-                } else { None };
-                (CommissionAllocation::Open(qty), after)
-            }
-            Offset::Close if self.quota_model() => {
-                if let Some(a) = quota_before {
-                    let today = a.min(u64::from(qty)) as u32;
-                    (CommissionAllocation::Close { ordinary: qty - today, today }, Some(a - u64::from(today)))
-                } else {
-                    (CommissionAllocation::UnallocatedClose(qty), None)
-                }
-            }
-            Offset::Close => (CommissionAllocation::UnallocatedClose(qty), None),
-            Offset::CloseToday | Offset::CloseYesterday if self.dated() =>
-                (CommissionAllocation::from_observed_offset(offset, qty), None),
-            _ => anyhow::bail!("CTP commission allocation rule unavailable"),
-        };
-        Ok(CommissionPlan { allocation, quota_after })
-    }
+
 }
 
 #[cfg(test)]
@@ -253,7 +213,46 @@ mod tests {
     use super::*;
 
     // Research candidates, not runtime exchange rules.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CommissionPlan {
+        allocation: CommissionAllocation,
+        quota_after: Option<u64>,
+    }
+
     impl ExchangeRules {
+        // Only these candidate quota algorithms have external evidence sufficient
+        // for ER2. GFEX remains unallocated; none of these are production gates.
+        fn quota_model(self) -> bool {
+            matches!(self.exchange, CtpExchange::Dce | CtpExchange::Czce | CtpExchange::Cffex)
+        }
+
+        fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
+            -> Result<CommissionPlan> {
+            ensure!(qty > 0, "Invalid CTP commission quantity");
+            let (allocation, quota_after) = match offset {
+                Offset::Open => {
+                    let after = if self.quota_model() {
+                        quota_before.map(|a| a.checked_add(u64::from(qty))
+                            .context("CTP commission quota overflow")).transpose()?
+                    } else { None };
+                    (CommissionAllocation::Open(qty), after)
+                }
+                Offset::Close if self.quota_model() => {
+                    if let Some(a) = quota_before {
+                        let today = a.min(u64::from(qty)) as u32;
+                        (CommissionAllocation::Close { ordinary: qty - today, today }, Some(a - u64::from(today)))
+                    } else {
+                        (CommissionAllocation::UnallocatedClose(qty), None)
+                    }
+                }
+                Offset::Close => (CommissionAllocation::UnallocatedClose(qty), None),
+                Offset::CloseToday | Offset::CloseYesterday if self.dated() =>
+                    (CommissionAllocation::from_observed_offset(offset, qty), None),
+                _ => anyhow::bail!("CTP commission allocation rule unavailable"),
+            };
+            Ok(CommissionPlan { allocation, quota_after })
+        }
+
         /// Recover only the current quota, not fees of individual historical
         /// fills. The caller must prove a covered initial quota and complete
         /// chronological groups of unique trades for one account/day/contract/
