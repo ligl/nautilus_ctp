@@ -31,7 +31,7 @@ impl ExecutionClientFactory for FixtureFactory {
         client.native_send_enabled = true;
         // Historical wire fixtures provide synthetic rate facts, never a fee
         // oracle or a special production arithmetic/time-admission policy.
-        if !matches!(fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-rates") {
+        if !matches!(fee_mode.as_str(), "rates" | "rates-missing" | "settlement-rates") {
             let day = if scenario == "r4-rollover" { "20261202" } else { "20261201" };
             let time = if fee_mode == "unknown" { "09:00:02" } else { "08:59:59" };
             let (open, close) = if fee_mode == "settlement-cents" {
@@ -406,13 +406,8 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
-        if self.scenario == "commission-shutdown" {
-            assert_eq!(event.client_order_id, ClientOrderId::from("O-OPEN"));
-            assert_eq!(event.reason.as_str(), "CTP shutdown before native send");
-            return;
-        }
         if self.scenario == "commission-empty" {
-            assert_eq!(event.reason.as_str(), "CTP commission query completed without a rate");
+            assert_eq!(event.reason.as_str(), "CTP opening commission rate unavailable");
             if event.client_order_id == ClientOrderId::from("O-OPEN") {
                 self.submit(None).unwrap();
             } else {
@@ -524,7 +519,7 @@ nautilus_strategy!(FixtureStrategy, {
                 "covered opening trade must never be delivered again");
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
-                "rates" | "rates-on-demand" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
+                "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
                 "settlement-rates" => Some(Money::from_decimal_exact("3.1062".parse().unwrap(), Currency::CNY()).unwrap()),
                 "settlement-cents" => Some(Money::from("3.11 CNY")),
                 "unknown" => None,
@@ -552,7 +547,7 @@ nautilus_strategy!(FixtureStrategy, {
                 self.terminal.replace(Some(OrderStatus::Filled));
             }
         } else {
-            let expected = if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand") {
+            let expected = if matches!(self.fee_mode.as_str(), "rates") {
                 Money::from_decimal_exact("3.141".parse().unwrap(), Currency::CNY()).unwrap()
             } else if self.fee_mode == "settlement-rates" { Money::from_decimal_exact("3.1372".parse().unwrap(), Currency::CNY()).unwrap() }
             else if self.fee_mode == "settlement-cents" { Money::from("3.14 CNY") }
@@ -571,7 +566,7 @@ nautilus_strategy!(FixtureStrategy, {
                 assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261202:76");
             }
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
-            assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "settlement-rates" { "-6.24 CNY" } else if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-cents") { "-6.25 CNY" } else { "-5 CNY" })]);
+            assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "settlement-rates" { "-6.24 CNY" } else if matches!(self.fee_mode.as_str(), "rates" | "settlement-cents") { "-6.25 CNY" } else { "-5 CNY" })]);
             // The final real fill must reach Core before the authoritative
             // funds report; the account-state subscriber stops the node.
             self.terminal.replace(Some(OrderStatus::Filled));
@@ -592,7 +587,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" | "commission-shutdown" | "commission-bootstrap-empty" => OrderStatus::Denied,
+        "commission-empty" | "commission-bootstrap-empty" => OrderStatus::Denied,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
@@ -742,7 +737,7 @@ async fn native_live_node_orders() -> Result<()> {
     // The standard Portfolio account-state topic is published only after
     // Core applies the report. No polling, artificial delay or shadow ledger.
     let seed = scenario == "r3-seed";
-    let final_balance = Money::from(if seed { "999998 CNY" } else if matches!(fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-cents" | "settlement-rates") { "999993.75 CNY" } else { "999995 CNY" });
+    let final_balance = Money::from(if seed { "999998 CNY" } else if matches!(fee_mode.as_str(), "rates" | "settlement-cents" | "settlement-rates") { "999993.75 CNY" } else { "999995 CNY" });
     let final_free = if seed { Money::from("996898 CNY") } else { final_balance };
     let final_locked = Money::from(if seed { "3100 CNY" } else { "0 CNY" });
     let report_seen = Rc::new(RefCell::new(false));
@@ -803,29 +798,7 @@ async fn native_live_node_orders() -> Result<()> {
         msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
         handler
     });
-    let run = if scenario == "commission-shutdown" {
-        let marker = PathBuf::from(std::env::var("CTP_FIXTURE_COMMISSION_WAIT_FILE")?);
-        ensure!(!marker.exists(), "Commission wait marker must start absent");
-        // Test-only handshake: the withheld response makes the wait deterministic.
-        let driver = async {
-            let observed = tokio::time::timeout(Duration::from_secs(20), async {
-                while !marker.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await;
-            handle.stop();
-            observed.context("Native commission query did not enter the wait")?;
-            Ok::<(), anyhow::Error>(())
-        };
-        let (run, observed) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)),
-            driver
-        );
-        observed?;
-        run
-    } else {
-        tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await
-    };
+    let run = tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await;
     if let Some(handler) = &ambiguous_cancel_handler {
         msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
     }
@@ -853,34 +826,6 @@ async fn native_live_node_orders() -> Result<()> {
         }
         node.dispose();
         drop(node);
-        println!("standard LiveNode execution: {scenario} PASS");
-        return Ok(());
-    }
-    if scenario == "commission-shutdown" {
-        // The pinned LiveNode freezes unresolved submissions at the end
-        // of the grace period, BEFORE disconnect signals this worker.
-        // Preserve its conservative shutdown failure, but independently
-        // require the final drain to apply our definitely-unsent denial.
-        let error = run.expect_err("Pinned Core must retain the grace-period recovery failure");
-        assert_eq!(format!("{error:#}"),
-            "Submission recovery incomplete at shutdown: unresolved client order IDs [\"O-OPEN\"]");
-        {
-            let cache = cache.borrow();
-            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 1);
-            let order = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing stopped Core order")?;
-            assert_eq!(order.status(), OrderStatus::Denied);
-            assert!(order.venue_order_id().is_none());
-            assert!(order.trade_ids().is_empty());
-            use nautilus_model::events::OrderEventAny;
-            assert!(!order.events().iter().any(|event| matches!(event, OrderEventAny::Submitted(_))));
-            assert_eq!(order.events().iter().filter(|event| matches!(event, OrderEventAny::Denied(_))).count(), 1);
-            assert_eq!(order.events().iter().filter(|event| matches!(event, OrderEventAny::Denied(denied)
-                if denied.reason.as_str() == "CTP shutdown before native send")).count(), 1);
-            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
-        }
-        node.dispose();
-        drop(node);
-        println!("Fixture Core shutdown retained unresolved verdict; final unsent denial applied");
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
@@ -1031,6 +976,8 @@ async fn native_live_node_orders() -> Result<()> {
                 assert!(order.venue_order_id().is_none());
                 assert!(order.trade_ids().is_empty());
                 assert!(order.commissions().is_empty());
+                assert!(!order.events().iter().any(|event| matches!(event,
+                    nautilus_model::events::OrderEventAny::Submitted(_))));
             }
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
         }
@@ -1063,7 +1010,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert!(position.is_closed());
             assert_eq!(position.quantity, Quantity::from(0));
             // Position retains exact commissions; Portfolio snapshot and broker cash use currency cents.
-            let realized = if matches!(fee_mode.as_str(), "rates" | "rates-on-demand") {
+            let realized = if matches!(fee_mode.as_str(), "rates") {
                 Money::from_decimal_exact("-6.246".parse()?, Currency::CNY())?
             } else if fee_mode == "settlement-rates" { Money::from_decimal_exact("-6.2434".parse()?, Currency::CNY())? }
             else if fee_mode == "settlement-cents" { Money::from("-6.25 CNY") }
