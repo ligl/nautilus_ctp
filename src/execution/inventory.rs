@@ -744,6 +744,23 @@ mod tests {
     }
 
     #[test]
+    fn failed_publication_is_not_a_published_watermark() -> Result<()> {
+        let account = AccountId::from("CTP-TEST");
+        let id: InstrumentId = "rb2701-XSGE.CTP".parse()?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let mut physical = PhysicalAvailability::new(account, tx.into());
+        physical.install(Some(PhysicalInventory::default()), [id]);
+        drop(rx);
+        assert!(physical.publish(Some("20261201"), true).is_err());
+        // The native observation is valid, but its publication failed.
+        // The command caller ends the generation; publication is not an ACK.
+        assert!(physical.is_valid());
+        assert!(physical.published_day.is_none());
+        assert!(!physical.published_valid);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_inventory_deltas() -> Result<()> {
         use super::super::tests::{m5_measure, m5_samples};

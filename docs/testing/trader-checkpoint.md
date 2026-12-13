@@ -880,3 +880,7 @@ Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode �
 基线 6648a47。7ed0e52/58e6bf0/81343dc 与后续测试修改：唯一 TradeWitness 保存原生事实及首次费用；本地/报告 pending 队列只保留 VenueOrderId -> TradeId FIFO；Query/Startup/LocalObserved/LocalEnqueued/ReportEnqueued 及 pending 分开表达，删除 per-order 成交 ID 集合，保留已入队笔数限额。新增关闭发送通道及同 venue 两笔 FIFO 断言；原费与未知费不因关联/重放修改。详见 §13.54。未编译、未执行；此前 e706512 的 PASS 不覆盖本轮候选。未修改生产准入、费用计算规则或 Core；后续仍须消除 Dispatch 剩余订单/命令关联与库存发布，并解决 CommissionPolicy 测试路径。
 
 补充 ReportObserved 与直接报告闭通道反例；不改变 Core apply 或重新连接契约，未执行。
+
+### M5 物理可平状态及定义收敛第三切片（2026-12-13）
+
+基线 bb2ff51；78cae80/24011ba/415e66a/cf6ffe4：Worker 独立拥有物理可平状态及发布水位，原投影/数量不变；删除 Dispatch.by_wire、统一定义/原生 venue 解析、补本地/报告归属冲突及 pending query 绑定门禁；benchmark 按职责迁移但保持原测量集合。新增库存覆盖、发布失败、同 venue 冲突反例；详见 §13.55。静态候选，未 Rust 编译/回归；e706512 PASS 不覆盖后续实现。无生产准入变化，M3、订单关联与命令相关性最终收敛、CommissionPolicy 和 Dispatch 删除仍未完成。

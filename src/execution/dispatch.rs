@@ -1120,6 +1120,80 @@ mod tests {
     };
 
     #[test]
+    fn report_owned_venue_cannot_be_bound_by_local_selector() -> Result<()> {
+        use crate::ctp_api::{OrderState, TraderHealth};
+        use crate::execution::commands::tests::contract;
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
+        use std::sync::atomic::AtomicU64;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        let instrument = contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let owner = ClientOrderId::from("O-LOCAL");
+        let day = "20261201";
+        let at = reconciliation::event_time(day, "09:02:00")?;
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone())?;
+        let routes = ReportRoutes::default();
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
+        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], false)?;
+        let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
+            account, AccountType::Margin, Some(Currency::CNY()));
+        let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
+        emitter.set_sender(tx);
+        let (data, _rx) = unbounded_channel::<DataEvent>();
+        let mut physical = PhysicalAvailability::new(account, data.into());
+        let mut dispatch = Dispatch::new(emitter, CommissionPolicy::offline(HashMap::new(), false));
+        dispatch.baseline_day = Some(day.into());
+        let native = OrderSnapshot {
+            local: LocalOrderIdentity { front_id: 2, session_id: 3, order_ref: "99".into() },
+            order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+            side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+            is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+            price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+            cancel_time: String::new(), trading_day: day.into(),
+        };
+        let event = |row| TraderPrivateEvent::Order(at, Arc::new(
+            InvestorRow::order_for_test(row, "test", "investor", "     42")));
+        // The same serialized callback path first sees an external order.
+        dispatch.observe_routed(&routes, 1, day, event(native.clone()), None, &mut physical)?;
+        let venue = order_id(id, day, "42")?;
+        let ExecutionEvent::Report(ExecutionReport::Order(report)) = events.try_recv()? else {
+            anyhow::bail!("Expected external order report");
+        };
+        assert_eq!(report.venue_order_id, venue);
+        assert!(dispatch.by_venue.is_empty());
+
+        // A different local selector cannot subsequently claim that venue.
+        let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
+        let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+            trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
+            Price::from("3100"), TimeInForce::Day, None, false, false, false,
+            None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), at,
+        )));
+        dispatch.by_local.insert(local.clone(), owner);
+        dispatch.orders.insert(owner, Tracked {
+            context, offset: Offset::Open, native_quantity: 1, instrument,
+            local: local.clone(), insert: None, cancel: None, venue: None,
+            query_binding: false, acceptance_report_pending: false, cancel_report: None,
+            fill_count: 0, filled: 0, canceled: None, cancel_emitted: false,
+            rejected: false, rejected_cancels: HashMap::new(),
+        });
+        let conflicting = OrderSnapshot { local, ..native };
+        let error = dispatch.observe_routed(&routes, 1, day, event(conflicting), None, &mut physical).unwrap_err();
+        assert!(error.to_string().contains("conflicting native owners"));
+        assert!(!dispatch.ready());
+        assert!(dispatch.by_venue.is_empty());
+        assert!(dispatch.orders[&owner].venue.is_none());
+        assert!(events.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
         use crate::ctp_api::{OrderState, TraderHealth};
         use crate::execution::{commands::tests::contract, routing::ReportRoutes};
