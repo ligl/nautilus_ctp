@@ -367,7 +367,7 @@ impl ExecutionRoutes {
                 additions.push((row, report));
             }
         }
-        ensure!((routes.trades.len()).saturating_add(additions.len()) <= MAX_TRADE_WITNESSES,
+        ensure!(routes.trades.len().saturating_add(additions.len()) <= MAX_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         for (row, report) in additions {
             routes.trades.insert(report.trade_id, TradeWitness {
@@ -1345,6 +1345,31 @@ mod tests {
             InvestorRow::trade_for_test(row.clone(), "test", "investor")).collect::<Vec<_>>();
         routes.validate_repeat_snapshot(1, &[], &held_rows)?;
         assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held_count, 2);
+        // Fill the remaining shared witness slots with isolated synthetic
+        // occupancy, not delivered economic facts. Held trades already own
+        // their slots and must be deliverable even at the exact limit.
+        let filler_ids = {
+            let mut active = routes.active.lock().unwrap();
+            let live = active.as_mut().unwrap();
+            let mut filler_ids = Vec::new();
+            for i in 0..(MAX_TRADE_WITNESSES - live.trades.len()) {
+                let raw_id = (1000 + i).to_string();
+                let mut row = opening.clone();
+                row.trade_id = raw_id.clone();
+                let tid = native_facts::trade_id(id, day, &raw_id)?;
+                assert!(live.trades.insert(tid, TradeWitness {
+                    native: row, venue: native_facts::order_id(id, day, "42")?,
+                    commission: Some(Money::from("2 CNY")), coverage: TradeCoverage::Query,
+                }).is_none());
+                filler_ids.push(tid);
+            }
+            assert_eq!(live.trades.len(), MAX_TRADE_WITNESSES);
+            filler_ids
+        };
+        let overflow = trade("44", "103", "77", CtpOrderSide::Buy, Offset::Open, 1, "09:03:00");
+        let error = routes.deliver_live(1, day, &emitter, event(&overflow), Some(&rates)).unwrap_err();
+        assert!(error.to_string().contains("trade witness capacity exhausted"));
+        assert!(events.try_recv().is_err());
         // Associate in reverse order: the first fee must remain unchanged.
         for row in [&closing, &opening] {
             let native = OrderSnapshot {
@@ -1372,9 +1397,15 @@ mod tests {
             assert!(events.try_recv().is_err());
         }
         {
-            let active = routes.active.lock().unwrap();
-            let live = active.as_ref().unwrap();
+            let mut active = routes.active.lock().unwrap();
+            let live = active.as_mut().unwrap();
             assert!(live.held.is_empty());
+            assert_eq!(live.held_count, 0);
+            assert_eq!(live.trades.len(), MAX_TRADE_WITNESSES);
+            for tid in filler_ids {
+                assert!(live.trades.remove(&tid).is_some());
+            }
+            assert_eq!(live.trades.len(), 2);
         }
         // An account-wide repeat query must cover each previously witnessed
         // native order and trade. It must not re-apply existing fills.
