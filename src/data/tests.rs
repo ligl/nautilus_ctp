@@ -3766,10 +3766,16 @@ fn benchmark_data_projection_profiles() {
                         let total = volume_by_bar.entry(bar.bar_type).or_default();
                         total.0 += 1;
                         total.1 += bar.volume.as_decimal();
+                        #[cfg(feature = "hotpath-alloc")]
+                        {
+                            assert_eq!(bar.open, expected_price);
+                            assert_eq!(bar.close, expected_price);
+                        }
                         #[cfg(not(feature = "hotpath-alloc"))]
-                        let expected_price = Price::from("3100");
-                        assert_eq!(bar.open, expected_price);
-                        assert_eq!(bar.close, expected_price);
+                        {
+                            assert_eq!(bar.open, Price::from("3100"));
+                            assert_eq!(bar.close, Price::from("3100"));
+                        }
                     }
                     _ => panic!("unexpected market output"),
                 }
