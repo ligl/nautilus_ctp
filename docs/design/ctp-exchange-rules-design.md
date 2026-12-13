@@ -262,3 +262,10 @@ Public report route 已有 TradeWitness 增加 delivery_covered：startup mass �
 发现此前未见的有效 query trade 即清除 public route 已认证额度，即使后续缺 rate 或 projection 失败；不依据查询增量推进额度。重复查询复用首次费用，之后私有 callback 仍进行正常 native order/owner validation 并交付；无 order 时转移至现有 held 状态，释放后变 delivery_covered=true；仅后者可抑制相同私有回报。不得依赖 adapter 内部状态假定 Core 已经入账，query 与 private report 都走标准 Core reconciliation/dedup 机制。查询/私有竞态中冲突不得用后一次金额覆盖前一次。
 
 此阶段仅对 public report-owned route 保留新 query-only witness；isolated Dispatch 路径（restore_known=false）仍不记录新 query-only witness，避免冒领本地 typed lifecycle 成交。原有 report-route witness 查询复用保持。启动时 active route 不存在，仍由原 activation 接收完整 mass witness；不扩大外部 close report、生产报单权限，不安装动态额度 seed。六所 fixture 扩展 query-first、无 rate 重查、错账户、重复行不部分提交、private-before-order 正常交付及 dedup；DCE fixture 检查 query discovery 即使 rate 不合格也清空额度。尚未执行 Rust 测试。下一步是明确 isolated Dispatch 费用与 public route 的共同决策边界，不新增独立所有者；实际动态额度初始化仍需原生覆盖证据。
+
+
+## 20. 成交费用决策统一（2026-12-13）
+
+Dispatch 的 isolated typed 路径和 ReportRoutes / Reconciliation 的标准报告路径之前共用 RateFacts 绑定与底层算术，但独立处理 original fee 优先级、Money 精确转换、费率证据及失败。新增 execution/commission.rs 作为无状态费用决策边界，CommissionObservation 从 Dispatch 移入该模块。resolve 保留有效 original fee（包括已知零）；若原始值非 CNY 或负数，视作冲突，不再像原 isolated 路径那样悄悄回退到新费率。标准 report_fee 要求确定金额；RateEvidence::PriorTo 要求成交原生时间严格晚于费率观察（时间必要条件，不证明柜台有效期），金额为非负、可精确表示的 CNY Money。isolated fixture 的稳定费率和结算分位实验通过显式独立证据模式进入同一金额验证；结算候选不能通过 raw allocation API 伪装为普通算术，不能成为标准报告 fallback。原有 source 字符串及计算费率日志保留。开仓前 rate applicability 预检、ExchangeRules allocation、RateFacts 绑定职责不变；隔离 typed 测试的 unknown fee 仍使新 exposure 受限，标准 FillReport 不允许 None。
+
+本轮是费用决策函数统一，不是动态经济状态所有权的最终统一。Dispatch / ReportRoutes 仍按既有原生成交归属保存各自首个见证，Core 持有订单/持仓。无新账本，无新生产准入，无真实 quota seed。后续重点：isolated typed 已交付首个费用对查询的可见性与本地 query-first 竞态；不应为了 test-only scope 引入第二套经济状态或改 Core。新增纯决策测试覆盖已知零、无效 original 禁止 fallback、严格时间、负数、不可精确表示以及 fixture 与标准路径的共同金额语义；未执行 Rust 编译与测试。§18–19 新增测试亦待合并回归。

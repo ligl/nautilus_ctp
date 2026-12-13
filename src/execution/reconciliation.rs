@@ -292,9 +292,9 @@ pub(super) fn independent_fill_reports(
         let commission = if let Some(fee) = witnessed {
             fee
         } else {
-            super::routing::estimated_commission(
-                rates.context("CTP historical fill has no proven original commission")?,
-                contract(cache, id)?, day, offset, price, row.quantity as u32, at, trade_id)?
+            super::commission::report_fee(None, rates, contract(cache, id)?, day,
+                crate::common::exchange_rules::CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
+                price, at, trade_id)?
         };
         native_facts.push(row.trade());
         reports.push(FillReport::new(account, id, venue, trade_id, side,

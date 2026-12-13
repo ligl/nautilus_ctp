@@ -23,7 +23,9 @@ use crate::{close::CloseAvailability, common::enums::{CtpExchange, split_future_
     CommandAttempt, CtpOrderSide, InvestorRow, LocalOrderIdentity, NativeLimitOrder, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
-use super::{intent::SubmitIntent, inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}};
+use super::{commission::{self, CommissionObservation, RateEvidence}, intent::SubmitIntent,
+    inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}};
+use crate::common::exchange_rules::CommissionAllocation;
 
 /// Keep the isolated native command subset independent of broader report
 /// representability. A readable order status is not a new send permission.
@@ -41,15 +43,6 @@ const MAX_TRADES_PER_ORDER: usize = 4096;
 // Temporary isolated-profile bound, not an eviction policy. Unresolved
 // attempts and verified rejection witnesses are never evicted by time.
 const MAX_COMMAND_ATTEMPTS: usize = MAX_ORDERS * 2;
-
-/// Immutable result of one observed-offset calculation. Unknown is not
-/// zero; only the isolated typed-event path can carry None.
-#[derive(Clone, Copy)]
-struct CommissionObservation {
-    fee: Option<Money>,
-    source: &'static str,
-    rate_received: Option<u64>,
-}
 
 struct HeldLocalTrade {
     received: UnixNanos,
@@ -80,31 +73,28 @@ impl DispatchProfile {
     fn observe_commission(&self, rate_facts: Option<&RateFacts>, definition: &InstrumentAny,
         row: &TradeSnapshot, offset: Offset, venue: VenueOrderId, trade_id: TradeId,
         price: nautilus_model::types::Price) -> CommissionObservation {
-        let instrument = definition.id();
-        // Fee failure is not trade failure. The fixture's independent oracle
-        // and its explicitly stable rate observations exercise separate paths.
-        let (fee, source, rate_received) = if let Some(fee) = self.fees.get(&(venue, trade_id))
-            .filter(|fee| fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO) {
-            (Some(*fee), "fixture_oracle", None)
-        } else if self.use_observed_rates {
-            match rate_facts.context("Missing CTP rate observations").and_then(|rates| {
-                let (amount, observed) = self.estimate_commission(rates, instrument, &row.trading_day,
-                    offset, price.as_decimal(), definition.multiplier().as_decimal(),
-                    row.quantity as u32)?;
-                Ok((Money::from_decimal_exact(amount, Currency::CNY())?, observed))
-            }) {
-                Ok((fee, observed)) => (Some(fee), if self.settlement_cents {
-                    "settlement_estimate_from_rate"
-                } else { "calculated_from_rate" }, Some(observed)),
-                Err(error) => {
-                    log::warn!("CTP commission unavailable for {trade_id}: {error:#}");
-                    (None, "unknown", None)
-                }
+        // Fee failure is not trade failure in this isolated fixture.
+        // Original evidence and exact Money validation are shared with
+        // standard reports; stable rates/settlement are fixture-only.
+        let result = commission::resolve(self.fees.get(&(venue, trade_id)).copied(), || {
+            if !self.use_observed_rates { return Ok(CommissionObservation::unknown()); }
+            let rates = rate_facts.context("Missing CTP rate observations")?;
+            if self.settlement_cents {
+                commission::isolated_settlement(rates, definition, &row.trading_day,
+                    offset, price, row.quantity as u32)
+            } else {
+                commission::from_rate(rates, definition, &row.trading_day,
+                    CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
+                    price, RateEvidence::IsolatedStable)
             }
-        } else {
-            (None, "unknown", None)
-        };
-        CommissionObservation { fee, source, rate_received }
+        });
+        match result {
+            Ok(observation) => observation,
+            Err(error) => {
+                log::warn!("CTP commission unavailable for {trade_id}: {error:#}");
+                CommissionObservation::unknown()
+            }
+        }
     }
 
     fn estimate_commission(&self, rates: &RateFacts, instrument: InstrumentId, day: &str,

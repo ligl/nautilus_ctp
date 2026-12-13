@@ -630,3 +630,8 @@ Owner reported instrument_capture tests 3/3 for each SDK after b320598. Previous
 ## Trader mainline — query-first fee witness
 
 Public report route retains immutable query-first commission in existing TradeWitness with delivery_covered=false. Validated query discovery invalidates certified quota even if fee projection fails; full selected fill projection is rechecked atomically before new fee witnesses are retained. No callback suppression before actual report coverage; held transition and subsequent private delivery retain the first amount. Account and generation checks; no new query-only claims on isolated Dispatch. Expanded six-market test plus failed DCE query invalidation assertion. No Rust execution in connector session; no new production scope. See design §19.
+
+
+## Trader mainline — stateless commission decision
+
+Unified original-fee precedence, exact nonnegative CNY conversion and explicit rate-evidence modes in execution/commission.rs; standard private and queried reports use report_fee, isolated Dispatch uses the same decision/amount validation and retains its fixture-specific rate/settlement evidence and unknown-fee behavior. Invalid supplied original fees no longer silently fall back in isolated Dispatch. Existing fee source labels and report log evidence preserved. No change to quota ownership, native send gate, production scope or Core. Two pure decision tests replace prior routing-only time/precision test. Rust compile/regression not run here; prior §18–19 changes still await owner tests.
