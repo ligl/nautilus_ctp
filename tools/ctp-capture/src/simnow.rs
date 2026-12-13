@@ -138,9 +138,9 @@ pub fn run(args: Vec<String>) -> Result<()> {
         ),
     };
     if env::var_os("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").is_some() {
-        ensure!(mode == "--commission-test"
+        ensure!(matches!(mode.as_str(), "--commission-test" | "--m3-commission-test")
             && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1"),
-            "Settlement confirmation opt-in is only allowed for --commission-test with value 1");
+            "Settlement confirmation opt-in requires a commission experiment with value 1");
     }
     let sdk_profile: SdkProfile = read_profile(sdk_path, "SimNow SDK 配置")?;
     let expected = HashSet::from(["v1alpha1", "ctp_v6_7_13"]);

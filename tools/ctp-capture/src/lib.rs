@@ -1573,11 +1573,11 @@ fn run_collector(
             );
             login.Password.fill(0);
             collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
-            let commission_confirm = mode == "--commission-test"
+            let commission_experiment = matches!(mode, "--commission-test" | "--m3-commission-test");
+            let commission_confirm = commission_experiment
                 && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1");
             if cfg!(feature = "simnow") && order_experiment(mode)
-                && mode != "--m3-commission-test"
-                && (mode != "--commission-test" || commission_confirm)
+                && (!commission_experiment || commission_confirm)
             {
                 // This mode has already verified the fixed SimNow test endpoints.
                 // Commission research requires a separate explicit operator opt-in.
@@ -1585,7 +1585,7 @@ fn run_collector(
                     collector.record(&json!({
                         "kind":"commission_settlement_confirmation_authorized","request_id":19,
                         "received_ns":now_ns().to_string(),
-                        "data":{"environment":"simnow","mode":"--commission-test",
+                        "data":{"environment":"simnow","mode":mode,
                             "authorization":"EXPLICIT_OPERATOR_OPT_IN"}
                     }))?;
                     println!("SimNow commission trial: explicitly authorized settlement confirmation");

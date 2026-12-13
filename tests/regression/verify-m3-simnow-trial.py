@@ -63,17 +63,101 @@ def observation(data):
             "settlement_verified": False, "production_admission": "NONE"}
 
 
-def summarize(run):
+def confirm_evidence(events, summary):
+    """Authorization and terminal callback are separate from settlement verification."""
+    auth = [(i, e) for i, e in enumerate(events)
+            if e.get("kind") == "commission_settlement_confirmation_authorized"]
+    replies = [(i, e) for i, e in enumerate(events)
+               if e.get("kind") == "settlement_confirmation"]
+    inserts = [i for i, e in enumerate(events) if e.get("kind") == "test_insert"]
+    confirmed = summary.get("settlement_confirmed")
+    require(isinstance(confirmed, bool), "INVALID_CONFIRM_FLAG")
+    if not auth:
+        require(not replies and not confirmed, "UNAUTHORIZED_SETTLEMENT_CONFIRMATION")
+        return {"settlement_confirmation_authorized": False, "settlement_confirmed": False}
+    require(len(auth) == 1 and auth[0][1].get("request_id") == 19
+            and auth[0][1].get("data") == {"environment": "simnow", "mode": "--m3-commission-test",
+                                          "authorization": "EXPLICIT_OPERATOR_OPT_IN"},
+            "INVALID_CONFIRM_AUTHORIZATION")
+    successes = [(i, e) for i, e in replies
+                 if e.get("domain") == "Trader" and e.get("connection") == "primary"
+                 and e.get("request_id") == 19 and e.get("is_last") is True
+                 and e.get("error_id") in (None, 0) and isinstance(e.get("data"), dict)]
+    require(all(i > auth[0][0] and e.get("domain") == "Trader"
+                and e.get("connection") == "primary" and e.get("request_id") == 19
+                for i, e in replies), "INVALID_CONFIRM_RESPONSE_ORDER")
+    require(confirmed == (len(successes) == 1)
+            and (not confirmed or len(replies) == 1)
+            and (not inserts or confirmed and min(inserts) > successes[0][0]),
+            "CONFIRM_NOT_ESTABLISHED_BEFORE_INSERT")
+    return {"settlement_confirmation_authorized": True, "settlement_confirmed": confirmed}
+
+
+def read_capture(run):
     raw = (run / "events.jsonl").read_bytes()
     events = [json.loads(line) for line in raw.splitlines()]
     s = json.loads((run / "summary.json").read_bytes())
     require(s["environment"] == "simnow" and s["sdk_version"] == "6.7.13"
             and s["binding_revision"] == "f5d1e3244bb1e8831742e0efbe7a707780e39261"
-            and s["mode"] == "--m3-commission-test" and s["settlement_confirmed"] is False
             and s["event_count"] == len(events)
             and all(s[k].startswith("v6.7.13") for k in ("md_api_version", "trader_api_version"))
             and all(len(s[k]) == 64 and all(c in "0123456789abcdef" for c in s[k])
                     for k in ("md_library_sha256", "trader_library_sha256")), "INVALID_CAPTURE")
+    return raw, events, s
+
+
+def preflight(run):
+    raw, events, s = read_capture(run)
+    require(s["mode"] == "--read-only" and s["query_only"] is True
+            and s["status"] == "PASS" and s["settlement_confirmed"] is False
+            and s["orders_submitted"] == 0
+            and not any(e.get("kind") in ("test_insert", "test_cancel", "settlement_confirmation",
+                        "order_update", "trade_update", "commission_settlement_confirmation_authorized")
+                        for e in events), "NOT_QUIET_READ_ONLY_CAPTURE")
+    days = {e["data"].get("TradingDay") for e in events if e.get("kind") == "login"
+            and e.get("domain") == "Trader" and isinstance(e.get("data"), dict)}
+    require(len(days) == 1 and all(isinstance(d, str) and len(d) == 8 and d.isdigit() for d in days),
+            "AMBIGUOUS_LOGIN_DAY")
+    day = next(iter(days))
+
+    def rows(kind, req):
+        group = [e for e in events if e.get("kind") == kind]
+        require(group and all(e.get("domain") == "Trader" and e.get("connection") == "primary"
+                and e.get("request_id") == req and e.get("error_id") in (None, 0) for e in group)
+                and group[-1].get("is_last") is True
+                and sum(e.get("is_last") is True for e in group) == 1, "INCOMPLETE_" + kind.upper())
+        result = [e["data"] for e in group if e.get("data") is not None]
+        require(all(isinstance(r, dict) and r.get("account_alias") == "A"
+                and r.get("TradingDay") == day
+                and r.get("identity_evidence", {}).get("broker") == "MATCH"
+                and r.get("identity_evidence", {}).get("subject_vs_login_user") == "MATCH"
+                for r in result), "UNPROVEN_" + kind.upper() + "_SCOPE")
+        return result
+
+    positions, orders, trades = rows("position", 11), rows("order", 12), rows("trade", 13)
+    for r in positions:
+        require(all(type(r.get(k)) is int and r[k] >= 0 for k in
+                    ("Position", "TodayPosition", "LongFrozen", "ShortFrozen", "CombPosition", "TasPosition"))
+                and r["TodayPosition"] <= r["Position"] and r.get("InvestUnitID") == "",
+                "INVALID_POSITION_SCOPE")
+    working = sum(r.get("OrderStatus") not in ("0", "2", "4", "5")
+                  and r.get("OrderSubmitStatus") != "4" for r in orders)
+    target = {symbol: sum(r["Position"] for r in positions if r.get("InstrumentID") == symbol)
+              for symbol in TARGETS}
+    frozen = sum(r["LongFrozen"] + r["ShortFrozen"] for r in positions)
+    special = sum(r["CombPosition"] + r["TasPosition"] for r in positions)
+    ok = not any(target.values()) and working == frozen == special == 0
+    return {"status": "PREFLIGHT_CLEAR" if ok else "PREFLIGHT_BLOCKED",
+            "trading_day": day, "target_positions": target, "active_orders": working,
+            "frozen_quantity": frozen, "special_quantity": special, "query_trade_rows": len(trades),
+            "events_sha256": hashlib.sha256(raw).hexdigest(),
+            "remote_snapshot_atomicity": "UNPROVEN", "production_admission": "NONE"}
+
+
+def summarize(run):
+    raw, events, s = read_capture(run)
+    require(s["mode"] == "--m3-commission-test", "INVALID_TRIAL_MODE")
+    confirmation = confirm_evidence(events, s)
     markers = [e["data"] for e in events if e["kind"] == "m3_fee_observation"]
     errors = sorted({e["error_id"] for e in events if isinstance(e.get("error_id"), int) and e["error_id"] != 0})
     result = {"capture_status": s["status"], "orders_submitted": s["orders_submitted"],
@@ -82,6 +166,7 @@ def summarize(run):
               "working_cuts": sum(e["kind"] == "m3_working_cut" for e in events),
               "error_ids": errors, "events_sha256": hashlib.sha256(raw).hexdigest(),
               "status": "INCOMPLETE_OBSERVATION", "production_admission": "NONE"}
+    result.update(confirmation)
     if s["status"] == "PASS":
         require(len(markers) == 1 and s["orders_submitted"] == 2 and result["insert_attempts"] == 2
                 and not errors, "PASS_WITHOUT_COMPLETE_TRIAL")
@@ -108,19 +193,35 @@ def self_test():
         pass
     else:
         raise AssertionError("baseline guard failed")
+    assert confirm_evidence([], {"settlement_confirmed": False})["settlement_confirmed"] is False
+    auth = {"kind": "commission_settlement_confirmation_authorized", "request_id": 19,
+            "data": {"environment": "simnow", "mode": "--m3-commission-test",
+                     "authorization": "EXPLICIT_OPERATOR_OPT_IN"}}
+    reply = {"kind": "settlement_confirmation", "domain": "Trader", "connection": "primary",
+             "request_id": 19, "is_last": True, "error_id": 0, "data": {}}
+    insert = {"kind": "test_insert"}
+    assert confirm_evidence([auth, reply, insert], {"settlement_confirmed": True})["settlement_confirmed"]
+    for bad in ([reply, insert], [auth, insert, reply], [auth, insert]):
+        try:
+            confirm_evidence(bad, {"settlement_confirmed": True})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("confirmation guard failed")
     return {"self_test": "PASS"}
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
+    p.add_argument("--preflight", action="store_true")
     p.add_argument("run", type=Path, nargs="?")
     a = p.parse_args()
     try:
-        result = self_test() if a.self_test else summarize(a.run)
+        result = self_test() if a.self_test else preflight(a.run) if a.preflight else summarize(a.run)
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         # Never echo private raw data or account identifiers.
         result = {"status": "BLOCKED_INVALID_OR_MISSING_CAPTURE", "production_admission": "NONE"}
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result.get("self_test") == "PASS" or
-                     result.get("status") == "INTRADAY_OBSERVATION_ONLY" else 2)
+                     result.get("status") in ("INTRADAY_OBSERVATION_ONLY", "PREFLIGHT_CLEAR") else 2)

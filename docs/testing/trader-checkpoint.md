@@ -798,3 +798,7 @@ Owner 本机 `797946b`：extract-ctp-6713-evidence.py --self-test、inventory-ct
 ### M3 纯今仓差档实验候选（2026-12-13）
 
 见 ExchangeRules §33 与 ctp-capture README。仅四个明确差档合约、独立 SimNow-only 原生工具、单手开平、无结算确认、每腿稳定查询及非目标仓保护；失败即停止。新增 Rust scope/inventory 单测和 Python aggregate-only exporter self-test，批量脚本首失败即停止。尚未执行本机编译/SDK 测试/报撤单，未证真实收费、混仓、非零冻结、GFEX 或生产准入。Owner 使用 --execute 显式发起模拟实验前须独占账户；保留实际证据及未通过结果。
+
+### M3 纯今仓实验首次本机结果与结算确认前置（2026-12-13）
+
+Owner 本机 e7d199c：SimNow capture target_and_inventory_guards 1 passed / 0 failed、probe build、Python self-test PASS。首次 sc2701 run-1797153997239736648-352491 两前置连接及 Release 正常，SDK error 42 during position，summary FAIL、orders_submitted=1、insert_attempts=1、cancel_attempts=0、working_cuts=0，events SHA256=de549ceec876846c250cbeb630f1cfd90f02c53923f569d921188468c2757d3c。42 为原厂 SETTLEMENT_INFO_NOT_CONFIRMED（既有 SHFE 研究同错误），等待 position 阶段并不证明该查询自身失败。没有提供本次错误 callback 原始身份/成交事实，不能断言实际零成交。后续三所未执行。复用既有显式结算确认门禁，默认不变；批量脚本新增 --confirm-settlement 仅由 Owner 明确选择，执行前先一次独立 read-only preflight 验证四目标全空、账户无活动委托/冻结/特殊仓、同日完整本地查询，再允许四所单手实验；每次实际报单仍受原 scope/epoch gate 约束。确认授权/成功响应/报单顺序由脱敏 verifier 区分，不等于结算内容核对。此修改未在本机编译或实际连接；不开放生产权限。

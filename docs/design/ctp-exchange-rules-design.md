@@ -428,3 +428,7 @@ Owner 在 `797946b` 报告两个 evidence Python self-test PASS。随后在 SimN
 ## 33. M3 纯今仓判别工具（2026-12-13）
 
 基于 §32 四个已观察差档合约新增隔离 `--m3-commission-test`，不扩展原 SHFE commission-test 或生产发送。仅一手目标全空到纯今仓再回原基线；INE 显式 CloseToday，DCE/CZCE/CFFEX 普通 Close。固定 SimNow 7x24 前置、显式许可、独立 profile，无自动结算确认。精确原生合约及当前差档费率、正乘数、合法候选最小限价量、同日/账户/无活动单/冻结/特殊仓、非目标实际数量保护、完整本地稳定查询、native session/order/trade 身份、已证实际新增成交、费率前后对照。新入口复用已有原生 command/query/cancel，公共 helper 仅使用 Test.exchange（原路径默认 SHFE）。限价用实际对手最优价，不盲重发；工作单只允许取消本轮已归属订单，失败需人工检查。日内 Commission 的 Decimal 差分及 raw ordinary/today 候选、残差和 0.005/手诊断由私有 capture 的 aggregate-only exporter 给出；不宣称后者为必然费率。非零冻结仅在自然发生工作单时采集，未设计故意挂单的覆盖保证。纯今样本不能推导混仓额度、真实结算或私有流完整性。GFEX 等档样本不发送；M3 仍 EVIDENCE BLOCKED。未执行本机 Rust 或在线交易，待 Owner 自测/授权运行；不改生产 Rust、Core、SDK pin 或其他 crate。
+
+## 34. M3 结算确认前置补证（2026-12-13）
+
+e7d199c 原生 sc2701 首轮 error 42、1 次 SDK insert、无 cancel；详见 trader-checkpoint。保留默认不确认和失败停止。已有 SHFE 专用显式结算确认路径扩展到同样受固定 SimNow 第二套前置、独立 orders profile、目标 allowlist、显式实验许可约束的 M3；不增加新生产接口，不将确认当作费率/结算实证。脚本 --execute --confirm-settlement 是明确操作授权，先只读检查四目标/全账户活动单及冻结，再允许确认与实验；不是失败后自动重试。每个 session 的确认必须有请求19的成功终结才进入交易实验。verifier 检查授权、响应及报单先后；实际日内费用与真实结算仍独立。此前编译和自测已通过，本修订待本机验证。

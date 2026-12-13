@@ -228,3 +228,7 @@ python3 tests/regression/extract-ctp-6713-evidence.py --m3-only \
 新增 `--m3-commission-test`，固定第二套 40001/40011、独立 orders_enabled=true profile、CTP_CAPTURE_M3_TEST=1、CTP_CAPTURE_NATIVE_DIAGNOSTICS=1，目标仅 sc2701 / m2701 / MA701 / IF2701。显式授权且独占模拟账户才运行。先精确合约/费率查询（当前 Close 与 CloseToday 必须有差档），确认目标全空、无全账户活动单/冻结/特殊仓，保留其他仓位数量；单手限价 Open 后只有实际确认一手纯今投机多头和同一新成交才发一手 CloseToday（INE）或 Close（DCE/CZCE/CFFEX）。采用实际最优对手报价，不人为制造成交或指定偏移价格。不自动确认结算。工作单仅取消本次命令的已证原生归属；任何失败停止，不自动重试或发送未证清理单。完整查询、同一交易日、本地 ingress 稳定切面、身份与成交归属检查、基线恢复和前后费率一致后才输出观察 marker。已有非目标仓不要求平仓，但必须可核对；失败可能留下模拟仓/委托，先人工只读检查，不能直接重跑。
 
 按前文 build，运行 `cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml --no-default-features --features simnow --lib m3_commission` 和 `python3 tests/regression/verify-m3-simnow-trial.py --self-test`。明确接受上述模拟报撤单后，在仓库根目录 `bash tests/regression/run-m3-simnow.sh --execute`，串行四所且首个失败即停止，输出目录 m3-trades.*。仅分享各 JSON 摘要（不要上传原始 logs/flow/配置）。该出口是日内差分与候选估算观察，不是逐笔结算证明。0.005/手仅保留为历史诊断候选、不加入生产算法。只读重复/非零冻结/部分成交、今昨混仓、GFEX 差档、RESTART 有成交覆盖和最终结算仍须独立验证；不保证每个限价命令成交或出现工作单。工具候选尚待 Owner 本机编译运行。
+
+#### M3 结算确认前置（2026-12-13）
+
+首次 sc2701 实验收到原厂 ErrorID 42（SETTLEMENT_INFO_NOT_CONFIRMED）；SDK insert 已尝试一次，不能仅凭错误推断实际成交状态。新增批量只读 preflight，先检查四目标均无持仓、全账户无活动委托/冻结/特殊仓及完整同日查询，不满足即停止。若操作者同意确认**该 SimNow 模拟账户**的结算结果，重新构建后显式运行 `bash tests/regression/run-m3-simnow.sh --execute --confirm-settlement`；普通 --execute 保持不确认。脚本忽略外部遗留确认变量，只在上述参数存在且 preflight 通过后设置原有 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1。每次新会话须收到请求19的成功终结才进入原试验；不代表已核对结算单，也不用于真实交易环境。任何失败仍停止，禁止盲目重试。本次工具修订待本机测试。
