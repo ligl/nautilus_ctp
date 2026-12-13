@@ -88,7 +88,7 @@ pub(super) fn contract(cache: &Cache, id: InstrumentId) -> Result<&InstrumentAny
     let InstrumentAny::FuturesContract(future) = instrument else {
         anyhow::bail!("CTP execution requires a futures contract");
     };
-    crate::provider::validate_definition(id, future)?;
+    crate::common::parse::validate_definition(id, future)?;
     Ok(instrument)
 }
 

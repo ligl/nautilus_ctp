@@ -18,13 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::enums::{CtpExchange, future_id};
 
 #[cfg(any(feature = "openctp", feature = "ctp"))]
-pub(crate) fn sdk_decimal(value: f64) -> Option<Decimal> {
-    // CTP exposes these fields as doubles and can return DBL_MAX for a missing price.
-    if !value.is_finite() || value == f64::MAX || value == -f64::MAX {
-        return None;
-    }
-    value.to_string().parse().ok()
-}
+use {super::enums::{native_future_symbol, split_future_id}, nautilus_model::{identifiers::InstrumentId, instruments::InstrumentAny}};
 
 /// Instrument fields shared by the supported CTP SDK versions.
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +191,77 @@ fn asset_class(exchange: CtpExchange, product_id: &str) -> Result<AssetClass> {
         | CtpExchange::Czce
         | CtpExchange::Gfex => Ok(AssetClass::Commodity),
     }
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract) -> Result<()> {
+    ensure!(
+        instrument.id == id,
+        "CTP instrument identity mismatch for {id}"
+    );
+    let (_, market) = split_future_id(&id)?;
+    let expected = native_future_symbol(&id)?;
+    ensure!(instrument.raw_symbol.as_str() == expected.as_ref(), "CTP raw symbol mismatch for {id}");
+    ensure!(
+        instrument.exchange.as_ref().is_some_and(|exchange| exchange.as_str() == market.mic())
+            && instrument.currency == Currency::CNY(),
+        "Invalid CTP instrument exchange or currency for {id}"
+    );
+    ensure!(
+        instrument.price_increment.as_decimal() > Decimal::ZERO
+            && instrument.price_precision == instrument.price_increment.precision
+            && instrument.size_precision == 0
+            && instrument.size_increment == Quantity::from(1)
+            && instrument.lot_size == Quantity::from(1)
+            && instrument.multiplier.as_decimal() > Decimal::ZERO
+            && instrument.multiplier.as_decimal().fract().is_zero()
+            && instrument.tick_scheme.is_none()
+            && instrument.activation_ns <= instrument.expiration_ns,
+        "Invalid CTP futures metadata for {id}"
+    );
+    for quantity in [instrument.min_quantity, instrument.max_quantity].into_iter().flatten() {
+        ensure!(quantity.as_decimal() > Decimal::ZERO && quantity.as_decimal().fract().is_zero(),
+            "Invalid CTP instrument quantity bounds for {id}");
+    }
+    ensure!(!matches!((instrument.min_quantity, instrument.max_quantity),
+        (Some(min), Some(max)) if min > max), "Inconsistent CTP instrument quantity bounds for {id}");
+    // A host may supply other metadata or stricter bounds. Validate only
+    // the shape of CTP's own evidence; absent observations stay absent.
+    let _ = CtpOrderQuantityLimits::from_contract(instrument)?;
+    Ok(())
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+pub(crate) fn cached_future(id: InstrumentId, instrument: &InstrumentAny) -> Result<FuturesContract> {
+    let InstrumentAny::FuturesContract(future) = instrument else {
+        anyhow::bail!("CTP cached instrument is not a futures contract: {id}");
+    };
+    validate_definition(id, future)?;
+    Ok(future.clone())
+}
+
+/// FuturesContract equality is identity-based; compare the market facts instead.
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+pub(crate) fn same_market_definition(a: &FuturesContract, b: &FuturesContract) -> bool {
+    a.id == b.id
+        && a.raw_symbol == b.raw_symbol
+        && a.exchange == b.exchange
+        && a.asset_class == b.asset_class
+        && a.underlying == b.underlying
+        && a.currency == b.currency
+        && a.price_precision == b.price_precision
+        && a.price_increment == b.price_increment
+        && a.size_precision == b.size_precision
+        && a.size_increment == b.size_increment
+        && a.lot_size == b.lot_size
+        && a.min_quantity == b.min_quantity
+        && a.max_quantity == b.max_quantity
+        && matches!((CtpOrderQuantityLimits::from_contract(a), CtpOrderQuantityLimits::from_contract(b)),
+            (Ok(left), Ok(right)) if left == right)
+        && a.multiplier == b.multiplier
+        && a.tick_scheme == b.tick_scheme
+        && a.activation_ns == b.activation_ns
+        && a.expiration_ns == b.expiration_ns
 }
 
 #[cfg(test)]

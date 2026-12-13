@@ -883,7 +883,7 @@ impl ActiveExecutionRoutes {
     fn insert_definition(&mut self, definition: InstrumentAny) -> Result<()> {
         let InstrumentAny::FuturesContract(future) = &definition else { return Ok(()); };
         if future.id.venue != ctp_venue() { return Ok(()); }
-        crate::provider::validate_definition(future.id, future)?;
+        crate::common::parse::validate_definition(future.id, future)?;
         let key = (split_future_id(&future.id)?.1, definition.raw_symbol().to_string());
         ensure!(self.definitions.get(&key).is_none_or(|prior| prior.id() == definition.id()),
             "Ambiguous CTP private report native instrument");

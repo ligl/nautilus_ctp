@@ -85,7 +85,7 @@ async fn md_front_sweep_does_not_rotate_on_local_or_fatal_failure() {
 
 use nautilus_model::types::Quantity;
 use crate::{calendar::TradingCalendar, common::parse::{CtpInstrument, parse_future},
-    provider::validate_definition};
+    common::parse::validate_definition};
 
 fn test_calendar() -> TradingCalendar {
     TradingCalendar::load(std::path::Path::new("test_data/trading-calendar")).unwrap()

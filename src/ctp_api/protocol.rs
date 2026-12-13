@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use ctp2rs::v1alpha1::{CThostFtdcReqUserLoginField, CThostFtdcRspInfoField};
 
 use crate::common::credential::CtpCredentials;
-pub(super) use crate::common::parse::sdk_decimal;
+pub(super) use crate::common::sdk_decimal;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Response {

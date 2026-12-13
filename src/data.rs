@@ -60,14 +60,14 @@ use tokio::sync::watch;
 use crate::{
     calendar::ExchangeCalendar,
     common::enums::{CtpExchange, ctp_venue, split_future_id},
-    common::parse::sdk_decimal,
+    common::{sdk_decimal, parse::{cached_future, same_market_definition}},
     common::reconnect::{FrontSelection, FrontStatus, front_backoff, reset_md_backoff_after_session},
     config::{CtpDataClientConfig, CtpMarketDataMode},
     ctp_api::{
         MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot,
     },
     market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData},
-    provider::{CtpInstrumentProvider, cached_future, same_market_definition},
+    provider::CtpInstrumentProvider,
 };
 
 use self::{
