@@ -874,3 +874,7 @@ Owner 同意彻底删除 Dispatch 抽象。实施契约 §13.52 记录 Data 中�
 ### M5 结构复审第一切片（2026-12-13）
 
 Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode 离线回归通过。OpenCTP 初次构建的头文件/缓存混用在 unset CTP_API_INCLUDE_DIR + cargo clean -p ctp2rs 后消失。新候选 0a5acee/763189d/0f60a8d：费率快照唯一 Worker 所有权、移除无消费者 position detail 查询及失效 intent path、移除宽泛 dead_code allow、命令准备/恢复检查/确定未发送拒绝从 Dispatch 移至 commands.rs，测试随职责迁移。详见实施契约 §13.53。候选仅静态检查，尚未编译测试；CommissionPolicy fixture 路径与 Dispatch/ReportRoutes 状态收敛未完成，生产准入及 M3 外部证据门禁保持。
+
+### M5 成交见证收敛第二切片（2026-12-13）
+
+基线 6648a47。7ed0e52/58e6bf0/81343dc 与后续测试修改：唯一 TradeWitness 保存原生事实及首次费用；本地/报告 pending 队列只保留 VenueOrderId -> TradeId FIFO；Query/Startup/LocalObserved/LocalEnqueued/ReportEnqueued 及 pending 分开表达，删除 per-order 成交 ID 集合，保留已入队笔数限额。新增关闭发送通道及同 venue 两笔 FIFO 断言；原费与未知费不因关联/重放修改。详见 §13.54。未编译、未执行；此前 e706512 的 PASS 不覆盖本轮候选。未修改生产准入、费用计算规则或 Core；后续仍须消除 Dispatch 剩余订单/命令关联与库存发布，并解决 CommissionPolicy 测试路径。

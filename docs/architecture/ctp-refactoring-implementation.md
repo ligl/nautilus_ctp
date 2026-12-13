@@ -944,3 +944,11 @@ MarketObservationState 是唯一 source watermark/counter owner；CounterSample/
 下一切片继续落实唯一 native association 和 scoped TradeId witness。当前 by_wire 与 definitions 并不完全同义（前者仅本代提交过的合约，后者覆盖 Core 已登记定义）；不可直接替换并增加热路径锁访问而忽略 pending/local selector 归属。命令相关性需统一 request id 的 native echo 与 causation，不能把报单/撤单尝试终结等同订单终结。held 本地队列与 report 队列仅保留一次事实及一次首次 fee 观察，独立表达等待关联与 enqueue 进度；禁止以 Core apply ACK 代替。现有 CommissionPolicy oracle/IsolatedStable/settlement candidate 仍未清理：固定历史 fixture 时间与真实 rate receipt 不满足 prior-time 约束，需改造 fixture 真实输入及预期，不用 cfg(test) 跳过生产算法、不把未验证结算候选变成生产计算；历史恢复场景保留 Core 原始手续费证据。未完成 Dispatch 删除，不改生产发送门禁、M3 实盘事实门禁、Core 或 SDK pin。
 
 验证：先本机双 SDK lib 与全 native command fixture，切换 SDK 时取消头文件 override 或用各自头文件/独立 target；最终完整离线套件及同机 Release A/B 仍按 §13.51 执行。
+
+### 13.54 成交事实与首次费用唯一所有权（2026-12-13）
+
+基线 6648a47，承接 §13.51–13.53。候选 7ed0e52/58e6bf0/81343dc：删除 HeldLocalTrade/HeldTrade 独立事实结构，唯一 scoped TradeId -> TradeWitness 保存原生行、venue 与首次费用（含 unknown）。本地及报告等待集合仅以 VenueOrderId -> Vec<TradeId> 保留到达顺序；报告路径不再全表扫描待关联成交、分配全局 sequence 或排序。报告 held_count 仅维护原容量约束，非第二份事实；保留原 16384 已留存见证、256 report pending、256 local pending 与每单 4096 本地已入队成交约束。订单关联继续用现有精确原生选择器；不得因 pending 发现而重新分配订单归属。Query-first 到 held 再到报告入队直接推进原 witness，不复制/替换已知费用或重算 quota。
+
+TradeCoverage 明确 Query、Startup、HeldReport、ReportEnqueued、HeldLocal、LocalObserved、LocalEnqueued；前二项分别是查询首见/启动报告覆盖，均非 private enqueue，更非 Core apply ACK。LocalObserved 是已保存原生行及费用而未成功入队；HeldLocal 保存原观察时刻与 fee source/rate_received，释放时从同一 witness 取得。原生行及费用的查询与本地交付一致；持有既有同步 route lock 的一次短非 await enqueue 成功才推进到 LocalEnqueued，发送失败保留证据并阻断重复尝试。移除 Tracked.trades 和 TerminalReceipt.trades HashSet，活动单仅保留成功入队笔数维持 per-order 容量，已入队 TradeId 证明由唯一 witness 给出。局部物理数量与 Core 经济状态所有权不变，不增加独立订单/成交账本。
+
+扩展既有 local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice，覆盖失败通道保留首次费用及禁止重复尝试；runtime_external_order_uses_core_registration_before_acceptance 追加同 venue 非按 TradeId 排序的两笔 pending FIFO、费用和计数归零断言；保留 quota、query-first、历史覆盖、迟到回报及身份冲突既有测试。所有候选尚未 Rust 编译或运行。Mutex 持锁时间及 enum 存储布局的实际性能影响需同机 M5 Release A/B，不能只凭删除 HashSet 宣称更快。仍未消除订单关联/命令尝试两路径及 Dispatch 容器；物理库存发布与 CommissionPolicy fixture 收敛继续按 §13.51。M3 外部证据、Core、SDK pin、production gate 不变。

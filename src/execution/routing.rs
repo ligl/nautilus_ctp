@@ -1609,13 +1609,28 @@ mod tests {
         later_order.state = Some(OrderState::Resting);
         later_order.order_status = b'3' as i8;
         later_order.cancel_time.clear();
+        later_order.quantity = 2;
+        later_order.remaining = 2;
         let mut later_trade = trade.clone();
         later_trade.order_ref = "104".into();
         later_trade.system_id = "44".into();
         later_trade.trade_id = "76".into();
         let later_venue = reconciliation::order_id(id, "20261201", "44")?;
+        let first_pending = reconciliation::trade_id(id, "20261201", "76")?;
+        let mut second_trade = later_trade.clone();
+        second_trade.trade_id = "74".into();
+        let second_pending = reconciliation::trade_id(id, "20261201", "74")?;
+        let second_fee = Money::from("3 CNY");
         routes.deliver_with_fee(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
             Arc::new(InvestorRow::trade_for_test(later_trade, "test", "investor"))), |_, _| Some(fee), None)?;
+        routes.deliver_with_fee(1, "20261201", &emitter, TraderPrivateEvent::Trade(at,
+            Arc::new(InvestorRow::trade_for_test(second_trade, "test", "investor"))), |_, _| Some(second_fee), None)?;
+        {
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            assert_eq!(live.held_count, 2);
+            assert_eq!(live.held[&later_venue], vec![first_pending, second_pending]);
+        }
         assert!(rx.try_recv().is_err(), "trade without order must not materialize an invented Market order");
         routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Order(at,
             Arc::new(InvestorRow::order_for_test(later_order, "test", "investor", "funds", "     44"))))?;
@@ -1627,7 +1642,20 @@ mod tests {
             anyhow::bail!("Expected released held fill report");
         };
         assert_eq!(fill.venue_order_id, later_venue);
+        assert_eq!(fill.trade_id, first_pending);
         assert_eq!(fill.commission, fee);
+        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.try_recv()? else {
+            anyhow::bail!("Expected second held fill in native arrival order");
+        };
+        assert_eq!(fill.venue_order_id, later_venue);
+        assert_eq!(fill.trade_id, second_pending);
+        assert_eq!(fill.commission, second_fee);
+        {
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            assert!(live.held.is_empty());
+            assert_eq!(live.held_count, 0);
+        }
         // Same identity with changed economics cannot be silently deduplicated.
         let mut conflict = trade.clone();
         conflict.quantity += 1;
