@@ -6,6 +6,23 @@
 
 正式期货公司 CTP 柜台是本项目唯一最终生产交付目标。SimNow 是原厂仿真验证，不是正式生产验收；TTS/LocalCTP 是测试兼容环境，不决定生产 SDK 或公共接口。目标构建契约以 [实施规范 §9.4](https://github.com/ligl/nautilus_ctp/blob/46c9e5c4a147585b48922dec8b357eb091de4722/docs/ctp-refactoring-implementation.md#94-sdk-构建诊断与独立验收) 为准：默认原厂 6.7.13 候选 SDK，OpenCTP 6.7.11 显式测试兼容构建，无 SDK 路径仅用于独立模块验证。ABI 相容时，原厂模拟/测评/正式柜台使用同一原厂构建产物，通过运行时配置决定连接，正式接入需独立核实期货公司认可的 SDK、前置、认证与适用终端信息采集要求；实盘交易须另行授权并通过业务安全门禁。当前正式柜台尚无验收证据；P1.1 实现候选已切换根 feature，待本地编译验证。
 
+### 正式接入与交易准入（2026-12-14，静态复审）
+
+固定 Adapter 基线 ea997f3，Core 663695d。正式柜台接入不引入第三个 SDK family，也不复制一套 Trader。环境、SDK ABI、SDK production mode、行情时钟语义、Nautilus Environment 与交易授权分别表达，不能相互推导。
+
+| 边界 | 当前实际实现 | 生产验收要求 |
+| --- | --- | --- |
+| 原生连接 | SDK path、单 Trader front、可选认证、登录身份、每 handle 有效性与释放门禁 | 期货公司认可库/前置/认证及终端采集要求，真实服务时间与身份；原厂模拟不替代正式环境 |
+| 账户初始化 | 原生 CNY account binding、reported AccountState；可选当代费率观测 | Core 实际消费账户报告；资金账户/投资者作用域明确。发布报告不等同 Core 已应用，费率查询不等同实际收费 |
+| 标准对账 | 收集完整 MassStatus，安装 ExecutionRoutes 后将报告交给 Core；Core 随后应用报告、初始化 Portfolio、启动策略 | 保持标准 reconciliation；无 lookback，关闭全局 synthetic missing orders（参见系统集成复审 §2.1）。routes active 只证明回报交付路径，不证明 Core 已完成对账 |
+| 原生命令准入 | 公共构造只读，隔离 fixture 才开放 native sends；worker 还核对代次、session validity、route health、物理约束和经济事实 | 独立明确授权、真实结算确认状态和费用/物理事实、Core 启动完成契约、命令与停机边界、双 SDK/原厂及 Release 验收全部满足后才考虑开放。当前不满足 |
+
+源码：[SDK constructor](https://github.com/ligl/nautilus_ctp/blob/ea997f39e823e84482dd0391d0833fadbe75ea84/src/ctp_api/trader.rs#L413-L470)、[connect / MassStatus](https://github.com/ligl/nautilus_ctp/blob/ea997f39e823e84482dd0391d0833fadbe75ea84/src/execution.rs#L647-L835)、[Core startup](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L535-L565)、[Core report apply](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L935-L1068)。
+
+**最小实现原则：** 不建立四状态的额外枚举/状态账本，不向 SocketState 添加虚拟连接，不把账户 Cache 存在或策略 on_start 当作每次重连均已对账的证明。连接失效沿既有 generation/NativeSessionValidity 关闭准入；活动 route 失联后由宿主显式重连与标准对账。当前公开 Execution 不执行结算确认，不擅自替用户确认结算；生产相关的 settlement status/confirmation 需要先研究正式柜台授权流程、真实状态来源与实际 SDK 契约，不能将 SimNow 实验的显式确认工具迁入自动 bootstrap。交易时段和可连接时段分别由市场日历与实际柜台约束决定；不新增定时登录器、自动报撤单或无限重试。正式部署须独立隔离账户/Cache 持久化命名空间、SDK 包与证据，凭据仅存本机，不提交密码/AuthCode/真实资金账户/原始回报。
+
+**当前实施：** [0cd8cbd](https://github.com/ligl/nautilus_ctp/commit/0cd8cbd7c318e05d54a469745c2287ae5f4d53cb) 将现有 native_send_enabled 可变字段限制于 cfg(test)，非测试构建由私有方法恒返回 false；[5a76b18](https://github.com/ligl/nautilus_ctp/commit/5a76b182004d14d3de2fab5a3a79434f53925de1) 澄清 production_mode 文档。保留既有 fixture 权限、现有查询/回报路径及公开配置结构。不新增可配置发送开关。此次静态候选未编译，待集中双 SDK/无 SDK 及隔离命令回归，不是生产验收。M3 实际计费/跨日/结算、M4 历史覆盖、上游 clean shutdown、M5 性能及当前全量回归仍未闭合；不连接任何柜台。
+
 下文为历史环境选择及证据分工，保留既有测试记录的适用范围；旧 feature/命令只对应当时基线。“最终原厂验证环境”仅指模拟环境中的原厂复验，不是生产交付终点。
 
 ## 选择结论
