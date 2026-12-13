@@ -26,9 +26,15 @@ fn identity(row: &Value) -> bool {
 // actual quantities, not mark-dependent economics or zero-row artifacts.
 fn inventory(rows: &[Value], symbol: &str, exchange: &str, day: &Value)
     -> Result<(Vec<String>, u64)> {
+    let (other, buckets) = inventory_buckets(rows,symbol,exchange,day,true)?;
+    Ok((other,buckets[0]))
+}
+
+fn inventory_buckets(rows: &[Value], symbol: &str, exchange: &str, day: &Value, pure_today: bool)
+    -> Result<(Vec<String>, [u64;2])> {
     let mut other = Vec::new();
     let mut keys = HashSet::new();
-    let mut today = 0;
+    let mut buckets = [0,0];
     for row in rows {
         ensure!(identity(row) && row["TradingDay"] == *day
             && row["InvestUnitID"] == "" && row["LongFrozen"] == 0 && row["ShortFrozen"] == 0
@@ -48,15 +54,16 @@ fn inventory(rows: &[Value], symbol: &str, exchange: &str, day: &Value)
         ensure!(keys.insert(key.clone()), "Duplicate position bucket");
         if name == symbol && venue == exchange {
             ensure!(row["PosiDirection"] == "2" && row["HedgeFlag"] == "1"
-                && row["PositionDate"] == "1" && qty == td && row["YdPosition"] == 0
-                && today == 0, "Target inventory is not pure today speculative long");
-            today = qty;
+                && row["PositionDate"] == "1" && buckets == [0,0]
+                && (!pure_today || (qty == td && row["YdPosition"] == 0)),
+                "Target inventory is not in the supported speculative long scope");
+            buckets = [td,qty-td];
         } else {
             other.push(serde_json::to_string(&json!([key,qty,td,row["YdPosition"]]))?);
         }
     }
     other.sort_unstable();
-    Ok((other,today))
+    Ok((other,buckets))
 }
 
 // A post-command cut can race with the command's own delayed private
@@ -177,7 +184,26 @@ fn fills(test: &Test<'_>, previous: &Snapshot, current: &Snapshot,
 }
 
 fn leg(test: &mut Test<'_>, id: i32, opening: bool, offset: i8, epoch: u64) -> Result<(String,Snapshot,u64)> {
-    let quote = test.quote()?;
+    leg_with_quote(test,id,opening,offset,epoch,false)
+}
+
+fn fresh_normal_quote(test: &mut Test<'_>) -> Result<Value> {
+    let day = test.session["TradingDay"].clone();
+    test.quote_matching(Duration::from_secs(25), |q| {
+        let Some(time) = q["UpdateTime"].as_str() else { return false; };
+        let parts: Vec<_> = time.split(':').map(str::parse::<u64>).collect();
+        let [Ok(h),Ok(m),Ok(s)] = parts.as_slice() else { return false; };
+        if *h >= 24 || *m >= 60 || *s >= 60 || q["TradingDay"] != day { return false; }
+        let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false; };
+        let seconds = (now.as_secs()+8*3600)%86400;
+        let tick = *h*3600+*m*60+*s;
+        (seconds+86400-tick)%86400 <= 20
+    })
+}
+
+fn leg_with_quote(test: &mut Test<'_>, id: i32, opening: bool, offset: i8, epoch: u64,
+    normal_front: bool) -> Result<(String,Snapshot,u64)> {
+    let quote = if normal_front { fresh_normal_quote(test)? } else { test.quote()? };
     let limit = price(&quote, if opening {"AskPrice1"} else {"BidPrice1"})?;
     ensure!(limit >= price(&quote,"LowerLimitPrice")? && limit <= price(&quote,"UpperLimitPrice")?,
         "Quote outside price limits");
@@ -299,12 +325,9 @@ fn resume_open(test: &Test<'_>, current: &Snapshot, rate: &Value, multiplier: u6
     Ok(ResumeProof { hash, fills: proven, fee_before: account_fee(&prior,day)? })
 }
 
-pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
-    let symbol = env::var("CTP_SIMNOW_INSTRUMENT")?;
-    let (symbol,exchange,close) = target(&symbol)?;
-    test.symbol = symbol;
-    test.exchange = exchange;
-    let day = test.session["TradingDay"].clone();
+fn prepare_contract(test: &mut Test<'_>) -> Result<u64> {
+    let symbol = test.symbol;
+    let exchange = test.exchange;
     let mut req = CThostFtdcQryInstrumentField::default();
     put(&mut req.InstrumentID,symbol,"InstrumentID")?;
     put(&mut req.ExchangeID,exchange,"ExchangeID")?;
@@ -315,7 +338,16 @@ pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
     ensure!(matches!(selected.as_slice(), [r] if r["ProductClass"] == "1"
         && r["MinLimitOrderVolume"] == 1 && r["MaxLimitOrderVolume"].as_i64().is_some_and(|v|v>=1)),
         "One-lot limit order not supported by exact definition");
-    let multiplier = selected[0]["VolumeMultiple"].as_u64().filter(|v|*v>0).context("Invalid multiplier")?;
+    selected[0]["VolumeMultiple"].as_u64().filter(|v|*v>0).context("Invalid multiplier")
+}
+
+pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
+    let symbol = env::var("CTP_SIMNOW_INSTRUMENT")?;
+    let (symbol,exchange,close) = target(&symbol)?;
+    test.symbol = symbol;
+    test.exchange = exchange;
+    let day = test.session["TradingDay"].clone();
+    let multiplier = prepare_contract(test)?;
     let first_rate = rates(test,46)?;
     ensure!(first_rate["CloseRatioByMoney"] != first_rate["CloseTodayRatioByMoney"]
         || first_rate["CloseRatioByVolume"] != first_rate["CloseTodayRatioByVolume"],
@@ -372,6 +404,163 @@ pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
     Ok(())
 }
 
+// Research only: a real Trader-day rollover on the first SimNow fronts.
+// Do not derive a physical date from a fee or assume a FIFO/quota model.
+fn same_target(test: &Test<'_>, r: &Value) -> bool {
+    r["InstrumentID"] == test.symbol && r["ExchangeID"] == test.exchange
+}
+
+fn mixed_cut(test: &mut Test<'_>, snap: &Snapshot, label: &str, buckets: [u64;2],
+    fill: &[Value]) -> Result<()> {
+    let day = &test.session["TradingDay"];
+    let fee = account_fee(snap,day)?;
+    let positions: Vec<_> = snap.positions.iter().filter(|r| same_target(test,r)).map(|r| json!({
+        "position":r["Position"],"today":r["TodayPosition"],"yd_field":r["YdPosition"],
+        "open_volume":r["OpenVolume"],"close_volume":r["CloseVolume"],
+        "commission":r["Commission"],"frozen_commission":r["FrozenCommission"]})).collect();
+    let details: Vec<_> = snap.details.iter().filter(|r| same_target(test,r)).map(|r| json!({
+        "open_date":r["OpenDate"],"volume":r["Volume"],"close_volume":r["CloseVolume"],
+        "time_first_volume":r["TimeFirstVolume"]})).collect();
+    test.collector.record(&json!({"kind":"m3_mixed_cut","data":{"label":label,
+        "today":buckets[0],"yesterday":buckets[1],"account_commission":fee,
+        "positions":positions,"details":details,"fill":fill}}))
+}
+
+fn valid_day(s: &str) -> bool { s.len()==8 && s.bytes().all(|b| b.is_ascii_digit()) }
+
+// The marker is in the hash-bound source capture, never an order ledger.
+// Check the original insert, one actual query trade and its exact surviving
+// native position detail on the new day before any new command.
+fn carry_proof(test: &Test<'_>, current: &Snapshot) -> Result<String> {
+    let dir = PathBuf::from(env::var_os("CTP_CAPTURE_M3_MIXED_SOURCE").context("Missing seed run")?);
+    let raw = fs::read(dir.join("events.jsonl"))?;
+    let hash = format!("{:x}",Sha256::digest(&raw));
+    ensure!(hash == env::var("CTP_CAPTURE_M3_MIXED_SHA256")?, "Seed capture hash mismatch");
+    let s: Value = serde_json::from_slice(&fs::read(dir.join("summary.json"))?)?;
+    let events: Vec<Value> = std::str::from_utf8(&raw)?.lines()
+        .map(serde_json::from_str).collect::<std::result::Result<_,_>>()?;
+    ensure!(s["environment"]=="simnow" && s["sdk_version"]=="6.7.13"
+        && s["binding_revision"]==REVISION && s["mode"]=="--m3-mixed-seed"
+        && s["status"]=="PASS" && s["settlement_confirmed"]==true
+        && s["orders_submitted"]==1 && s["event_count"]==events.len()
+        && s["md_api_version"].as_str().is_some_and(is_6713_version)
+        && s["trader_api_version"].as_str().is_some_and(is_6713_version)
+        && !events.iter().any(|e| e["kind"]=="test_cancel" || e["kind"]=="front_disconnected"
+            || e["error_id"].as_i64().is_some_and(|v|v!=0)), "Invalid seed capture");
+    let markers: Vec<_> = events.iter().filter(|e|e["kind"]=="m3_mixed_seed").collect();
+    let [marker] = markers.as_slice() else { bail!("Expected unique completed seed"); };
+    let m = &marker["data"];
+    let old = m["trading_day"].as_str().filter(|d|valid_day(d)).context("Invalid seed day")?;
+    let new = test.session["TradingDay"].as_str().filter(|d|valid_day(d)).context("Invalid current day")?;
+    ensure!(new > old && m["instrument"]==test.symbol && m["exchange"]==test.exchange,
+        "Resume requires a later actual Trader day and matching contract");
+    let inserts: Vec<_> = events.iter().filter(|e|e["kind"]=="test_insert").collect();
+    ensure!(matches!(inserts.as_slice(),[e] if e["request_id"]==200
+        && e["data"]["TradingDay"]==old && same_target(test,&e["data"])
+        && e["data"]["CombOffsetFlag"]=="0" && e["data"]["Direction"]=="0"
+        && e["data"]["VolumeTotalOriginal"]==1 && e["data"]["OrderRef"]==m["order_ref"]),
+        "Seed command identity not proven");
+    let accepted: Vec<_> = events.iter().filter(|e|e["kind"]=="m3_stable_cut"
+        && e["data"]["logical_base"]==202).collect();
+    ensure!(accepted.len()==1, "Missing unique accepted seed cut");
+    let base = i32::try_from(accepted[0]["request_id"].as_i64().context("Invalid seed cut")?)?;
+    let orders = recorded_rows(&events,"order",base+2)?;
+    let trades = recorded_rows(&events,"trade",base+3)?;
+    let intent = &inserts[0]["data"];
+    let reference = m["order_ref"].as_str().context("Missing seed ref")?;
+    let trade_id = m["trade_id"].as_str().filter(|v|!v.trim().is_empty()).context("Missing seed trade identity")?;
+    ensure!(orders.iter().filter(|r|order_in_session(test,r,reference,intent)
+        && r["OrderStatus"]=="0" && r["VolumeTraded"]==1
+        && r["VolumeTotalOriginal"]==1 && r["OrderSysID"]==m["order_sys_id"]).count()==1
+        && trades.iter().filter(|r|identity(r) && same_target(test,r) && r["TradeID"]==trade_id
+            && r["OrderSysID"]==m["order_sys_id"] && r["TradingDay"]==old && r["OrderRef"]==reference
+            && r["OffsetFlag"]=="0" && r["Direction"]=="0" && r["HedgeFlag"]=="1"
+            && r["InvestUnitID"]=="" && r["Volume"]==1).count()==1,
+        "Seed terminal order/trade not proven");
+    let details: Vec<_> = current.details.iter().filter(|r|same_target(test,r)
+        && r["Volume"].as_u64().is_some_and(|v|v>0)).collect();
+    ensure!(matches!(details.as_slice(),[r] if identity(r) && r["TradingDay"]==new
+        && r["OpenDate"]==old && r["TradeID"]==trade_id && r["Volume"]==1
+        && r["Direction"]=="0" && r["HedgeFlag"]=="1" && r["InvestUnitID"]==""),
+        "Seed lot not uniquely observed in current position detail");
+    Ok(hash)
+}
+
+pub(super) fn run_mixed(test: &mut Test<'_>, seed: bool) -> Result<()> {
+    let name = env::var("CTP_SIMNOW_INSTRUMENT")?;
+    let (symbol,exchange,close) = target(&name)?;
+    ensure!(close=="1","Mixed trial only supports ordinary Close");
+    test.symbol=symbol;
+    test.exchange=exchange;
+    let day=test.session["TradingDay"].clone();
+    ensure!(day.as_str().is_some_and(valid_day),"Invalid Trader day");
+    let multiplier=prepare_contract(test)?;
+    let first_rate=rates(test,46)?;
+    ensure!(first_rate["CloseRatioByMoney"]!=first_rate["CloseTodayRatioByMoney"]
+        || first_rate["CloseRatioByVolume"]!=first_rate["CloseTodayRatioByVolume"],
+        "Current fee terms do not discriminate tiers");
+    let (before,epoch)=stable_snapshot(test,100,false)?;
+    let (baseline,buckets)=inventory_buckets(&before.positions,symbol,exchange,&day,false)?;
+    ensure!(before.orders.iter().all(terminal) && !before.trades.iter().any(|r|same_target(test,r)),
+        "Target already traded on this day or account has active orders");
+    let source = if seed {
+        ensure!(buckets==[0,0],"Seed requires flat target");
+        None
+    } else {
+        ensure!(buckets==[0,1],"Resume requires exactly one yesterday lot");
+        Some(carry_proof(test,&before)?)
+    };
+    mixed_cut(test,&before,"before",buckets,&[])?;
+    for order in &before.orders {
+        if let Some(reference)=order["OrderRef"].as_str().and_then(|v|v.trim().parse::<u64>().ok()) {
+            test.next_ref=test.next_ref.max(reference);
+        }
+    }
+    ensure!(test.collector.can_publish_execution(epoch),"Baseline changed");
+    ensure!(test.md.subscribe_market_data(&[symbol])==0,"Quote subscription failed");
+    let (reference,opened,epoch)=leg_with_quote(test,200,true,b'0' as i8,epoch,true)?;
+    let (other,buckets)=inventory_buckets(&opened.positions,symbol,exchange,&day,false)?;
+    ensure!(other==baseline && buckets==if seed {[1,0]} else {[1,1]},"Opening inventory mismatch");
+    let open=fills(test,&before,&opened,&reference,"0",&test.session)?;
+    mixed_cut(test,&opened,"opened",buckets,&open)?;
+    if seed {
+        let old=commission_trade_map(&before.trades)?;
+        let new=commission_trade_map(&opened.trades)?;
+        let added: Vec<_>=new.iter().filter(|(k,_)|!old.contains_key(*k)).collect();
+        ensure!(added.len()==1 && test.collector.can_publish_execution(epoch),"Seed changed");
+        let trade=added[0].1;
+        let last=rates(test,48)?;
+        ensure!(first_rate==last && test.collector.can_publish_execution(epoch),"Seed fee or activity changed");
+        test.collector.record(&json!({"kind":"m3_mixed_seed","data":{
+            "instrument":symbol,"exchange":exchange,"trading_day":day,
+            "order_ref":reference,"trade_id":trade["TradeID"],"order_sys_id":trade["OrderSysID"],
+            "quantity":1,"multiplier":multiplier,"open_fills":open,
+            "carry_intentionally_open":true,"settlement_verified":false}}))?;
+        println!("M3 mixed seed complete: ONE SIMULATED LOT INTENTIONALLY CARRIED");
+        return Ok(());
+    }
+    let (ref1,closed1,epoch)=leg_with_quote(test,240,false,b'1' as i8,epoch,true)?;
+    let (other,buckets)=inventory_buckets(&closed1.positions,symbol,exchange,&day,false)?;
+    ensure!(other==baseline && matches!(buckets,[1,0]|[0,1]),"First close physical result not established");
+    let fill1=fills(test,&opened,&closed1,&ref1,"1",&test.session)?;
+    mixed_cut(test,&closed1,"close1",buckets,&fill1)?;
+    let (ref2,closed2,epoch)=leg_with_quote(test,280,false,b'1' as i8,epoch,true)?;
+    let (other,buckets)=inventory_buckets(&closed2.positions,symbol,exchange,&day,false)?;
+    ensure!(other==baseline && buckets==[0,0],"Final inventory not flat");
+    let fill2=fills(test,&closed1,&closed2,&ref2,"1",&test.session)?;
+    mixed_cut(test,&closed2,"close2",buckets,&fill2)?;
+    let last=rates(test,48)?;
+    ensure!(first_rate==last && test.collector.can_publish_execution(epoch),"Fee or activity changed");
+    let terms: serde_json::Map<String,Value>=RATE_FIELDS.iter()
+        .map(|field|(field.to_string(),first_rate[*field].clone())).collect();
+    test.collector.record(&json!({"kind":"m3_mixed_observation","data":{
+        "instrument":symbol,"exchange":exchange,"trading_day":day,"source_sha256":source,
+        "multiplier":multiplier,"rates":terms,"target_flat":true,"non_target_preserved":true,
+        "settlement_verified":false,"rate_effective_time":"UNPROVEN"}}))?;
+    println!("M3 mixed trial complete; target flat and other positions preserved");
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn target_and_inventory_guards() {
@@ -388,7 +577,12 @@ fn target_and_inventory_guards() {
     assert_eq!(inventory(&[row.clone()],"m2701","DCE",&day).unwrap().1,1);
     let mut old = row.clone();
     old["TodayPosition"] = json!(0);
-    assert!(inventory(&[old],"m2701","DCE",&day).is_err());
+    assert!(inventory(&[old.clone()],"m2701","DCE",&day).is_err());
+    assert_eq!(inventory_buckets(&[old],"m2701","DCE",&day,false).unwrap().1,[0,1]);
+    let mut both=row.clone();
+    both["Position"]=json!(2);
+    both["YdPosition"]=json!(1);
+    assert_eq!(inventory_buckets(&[both],"m2701","DCE",&day,false).unwrap().1,[1,1]);
     let mut frozen = row;
     frozen["ShortFrozen"] = json!(1);
     assert!(inventory(&[frozen],"m2701","DCE",&day).is_err());

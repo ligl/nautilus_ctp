@@ -76,7 +76,7 @@ def confirm_evidence(events, summary):
         require(not replies and not confirmed, "UNAUTHORIZED_SETTLEMENT_CONFIRMATION")
         return {"settlement_confirmation_authorized": False, "settlement_confirmed": False}
     require(len(auth) == 1 and auth[0][1].get("request_id") == 19
-            and auth[0][1].get("data") == {"environment": "simnow", "mode": "--m3-commission-test",
+            and auth[0][1].get("data") == {"environment": "simnow", "mode": summary.get("mode", "--m3-commission-test"),
                                           "authorization": "EXPLICIT_OPERATOR_OPT_IN"},
             "INVALID_CONFIRM_AUTHORIZATION")
     successes = [(i, e) for i, e in replies
@@ -272,6 +272,94 @@ def summarize(run, resume_source=None):
     return result
 
 
+def mixed_observations(cuts, marker, seed):
+    labels = ["before", "opened"] if seed else ["before", "opened", "close1", "close2"]
+    require([c["label"] for c in cuts] == labels, "MIXED_CUT_SEQUENCE")
+    buckets = [(c["today"], c["yesterday"]) for c in cuts]
+    require(buckets == [(0,0),(1,0)] if seed else
+            buckets[:2] == [(0,1),(1,1)] and buckets[2] in ((1,0),(0,1))
+            and buckets[3] == (0,0), "MIXED_INVENTORY_SEQUENCE")
+    require(cuts[0]["fill"] == [], "MIXED_BASELINE_FILL")
+    for i,c in enumerate(cuts[1:],1):
+        fills = c["fill"]
+        require(len(fills)==1 and fills[0]["quantity"]==1 and dec(fills[0]["price"])>0
+                and (fills[0]["offset"]=="0" if i==1 else fills[0]["offset"] in ("1","3","4")),
+                "MIXED_FILL")
+    # No position row at baseline is NOT an observed cumulative zero.
+    previous = dec(cuts[0]["account_commission"])
+    legs = []
+    for i,c in enumerate(cuts[1:],1):
+        now = dec(c["account_commission"])
+        delta = now - previous
+        previous = now
+        result = {"leg":c["label"],"account_commission_delta":str(delta),
+                  "fill":c["fill"],"physical_before":{"today":buckets[i-1][0],"yesterday":buckets[i-1][1]},
+                  "physical_after":{"today":buckets[i][0],"yesterday":buckets[i][1]}}
+        if not seed:
+            f=c["fill"][0]
+            terms=marker["rates"]
+            candidates={}
+            for tier in (("Open",) if i==1 else ("Close","CloseToday")):
+                raw=dec(f["price"])*dec(marker["multiplier"])*dec(terms[tier+"RatioByMoney"])+dec(terms[tier+"RatioByVolume"])
+                residual=delta-raw
+                candidates[tier]={"raw":str(raw),"residual":str(residual),
+                    "matches_raw":abs(residual)<=EPS,
+                    "matches_raw_plus_half_cent":abs(residual-Decimal("0.005"))<=EPS,
+                    "matches_raw_plus_one_and_half_cent":abs(residual-Decimal("1.005"))<=EPS}
+            result["candidates"]=candidates
+        legs.append(result)
+    return legs
+
+
+def summarize_mixed(run, source=None):
+    raw, events, s = read_capture(run)
+    seed = s["mode"] == "--m3-mixed-seed"
+    require(seed or s["mode"]=="--m3-mixed-resume","INVALID_MIXED_MODE")
+    result = {"capture_status":s["status"],"orders_submitted":s["orders_submitted"],
+              "events_sha256":hashlib.sha256(raw).hexdigest(),"status":"INCOMPLETE_OBSERVATION",
+              "production_admission":"NONE",**confirm_evidence(events,s),**cut_diagnostics(events)}
+    errors=sorted({e["error_id"] for e in events if isinstance(e.get("error_id"),int) and e["error_id"]!=0})
+    result["error_ids"]=errors
+    result["insert_attempts"]=sum(e["kind"]=="test_insert" for e in events)
+    result["cancel_attempts"]=sum(e["kind"]=="test_cancel" for e in events)
+    cuts=[e["data"] for e in events if e["kind"]=="m3_mixed_cut"]
+    result["observed_cut_labels"]=[c["label"] for c in cuts]
+    if s["status"]!="PASS":
+        return result
+    markers=[e["data"] for e in events if e["kind"]==("m3_mixed_seed" if seed else "m3_mixed_observation")]
+    require(len(markers)==1 and not errors and result["settlement_confirmed"]
+            and result["orders_submitted"]==result["insert_attempts"]==(1 if seed else 3),
+            "INCOMPLETE_MIXED_OBSERVATION")
+    marker=markers[0]
+    symbol,exchange,day=marker["instrument"],marker["exchange"],marker["trading_day"]
+    require(symbol in ("m2701","MA701","IF2701","ps2701") and TARGETS[symbol]==(exchange,"1")
+            and isinstance(day,str) and len(day)==8 and day.isdigit()
+            and dec(marker["multiplier"])>0 and marker["settlement_verified"] is False,
+            "INVALID_MIXED_MARKER")
+    if seed:
+        require(source is None and marker["carry_intentionally_open"] is True and marker["quantity"]==1,
+                "INVALID_CARRY")
+        result["status"]="SIMULATED_CARRY_SEEDED"
+        result["carry_intentionally_open"]=True
+    else:
+        require(source is not None and marker["target_flat"] is True and marker["non_target_preserved"] is True,
+                "MISSING_CARRY_SOURCE")
+        previous=summarize_mixed(source)
+        require(previous["status"]=="SIMULATED_CARRY_SEEDED"
+                and previous["events_sha256"]==marker["source_sha256"]
+                and previous["instrument"]==symbol and previous["exchange"]==exchange
+                and previous["trading_day"]<day,"CARRY_SOURCE_MISMATCH")
+        result["source_sha256"]=marker["source_sha256"]
+        result["source_trading_day"]=previous["trading_day"]
+        result["status"]="MIXED_INTRADAY_OBSERVATION_ONLY"
+        result["rates"]=marker["rates"]
+    result.update({"instrument":symbol,"exchange":exchange,"trading_day":day,"multiplier":marker["multiplier"],
+                   "cuts":cuts,"legs":mixed_observations(cuts,marker,seed),
+                   "remote_snapshot_atomicity":"UNPROVEN","settlement_verified":False,
+                   "rate_effective_time":"UNPROVEN"})
+    return result
+
+
 def self_test():
     d = {"instrument": "m2701", "exchange": "DCE", "requested_close_offset": "1",
          "trading_day": "20261211", "multiplier": 10, "baseline_restored": True,
@@ -330,6 +418,14 @@ def self_test():
         {"kind":"m3_stable_cut","request_id":100}]
     c = commission_cuts(accepted,"IF2701","CFFEX")
     assert c[0]["account_commission"] == "1" and c[0]["target_position_rows"] == []
+    sample=[{"label":label,"today":t,"yesterday":y,"account_commission":fee,
+             "fill":[] if i==0 else [{"price":"100","quantity":1,"offset":"0" if i==1 else "1"}]}
+            for i,(label,t,y,fee) in enumerate([("before",0,1,"0"),("opened",1,1,"0.2"),
+                                                 ("close1",1,0,"0.3"),("close2",0,0,"0.5")])]
+    legs=mixed_observations(sample,{"multiplier":10,"rates":d["rates"]},False)
+    assert legs[1]["candidates"]["CloseToday"]["matches_raw"]
+    assert legs[2]["candidates"]["Close"]["matches_raw"]
+    assert legs[1]["physical_after"]=={"today":1,"yesterday":0}
     return {"self_test": "PASS"}
 
 
@@ -337,6 +433,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--preflight", action="store_true")
+    p.add_argument("--mixed", action="store_true")
     p.add_argument("--allow-dce-residual", action="store_true")
     p.add_argument("--resume-source", type=Path)
     p.add_argument("run", type=Path, nargs="?")
@@ -344,10 +441,12 @@ if __name__ == "__main__":
     try:
         require(not a.allow_dce_residual or a.preflight, "RESIDUAL_ONLY_FOR_PREFLIGHT")
         result = (self_test() if a.self_test else preflight(a.run, a.allow_dce_residual)
-                  if a.preflight else summarize(a.run, a.resume_source))
+                  if a.preflight else summarize_mixed(a.run,a.resume_source) if a.mixed
+                  else summarize(a.run, a.resume_source))
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         # Never echo private raw data or account identifiers.
         result = {"status": "BLOCKED_INVALID_OR_MISSING_CAPTURE", "production_admission": "NONE"}
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result.get("self_test") == "PASS" or
-                     result.get("status") in ("INTRADAY_OBSERVATION_ONLY", "PREFLIGHT_CLEAR") else 2)
+                     result.get("status") in ("INTRADAY_OBSERVATION_ONLY", "PREFLIGHT_CLEAR",
+                                              "SIMULATED_CARRY_SEEDED","MIXED_INTRADAY_OBSERVATION_ONLY") else 2)

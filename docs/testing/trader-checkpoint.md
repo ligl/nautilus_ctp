@@ -818,3 +818,7 @@ Owner aacd042 自测/编译通过。DCE 原生续测只发送一次 Close、基�
 ### M3 CFFEX 报撤单费率实证与 GFEX 候选（2026-12-13）
 
 Owner 7fe44a4 build/self-test PASS、3只读 probe/tee=0。IF 原生 OrderCommRate 返回 All/product IF、三 hedge scope、0/0/1/1，支持1元额外项候选，不证明实际应用或最终结算；0.005仍未知。ps2701 三档按额0.0001/0.0001/0，乘数3、native limit min=1；lc2701 三档相同，无判别力。run ID/hash 见 ExchangeRules §38。新增 --gfex-only 复用现有一手实验，预检五目标空仓，原生定义/费率及所有身份/库存/epoch guard 不变。IF 旧 capture 只读输出 accepted-cut 账户/仓位费用字段，不新增 CFFEX 报单。待本机验证；不修改生产 Adapter。
+
+### M3 六所日内样本阶段完成（2026-12-13）
+
+Owner 69ba673 自测、M3 2/2、build PASS，GFEX ps2701 Open 9.9275、Close 0.005，相对 Open/CloseToday raw 各+0.005，2 inserts、3 accepted cut、基线恢复。IF 旧 accepted cuts 账户与仓位增量比较支持每腿额外账户1元候选（源 hash 不变）；初始仓位缺行不是累计费用0。见 ExchangeRules §39。下一步并行（串行登录）只读现有成交 QUICK/RESTART 对照及真实交易日混仓 seed/resume 候选，固定第一套 SimNow 前置、明确隔离模拟账户和留仓授权，禁止重复 seed/报单。新工具未本机验证，M3/生产准入不关闭。
