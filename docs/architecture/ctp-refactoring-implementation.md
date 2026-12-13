@@ -1034,3 +1034,13 @@ TradeCoverage 明确 Query、Startup、HeldReport、ReportObserved、ReportEnque
 新单接纳后必须保留完成既有事实交付所需资源；容量耗尽不应首先在正常终态迁移才被发现。本轮增加 admitted_order_reserves_its_terminal_receipt 测试：半数直接迁移、半数延迟迁移，预算满时拒绝新增，已有订单均可迁移且总量不增长。该测试仅为静态候选，未执行 Rust。无新增生产交易权限。该修改不保证 TradeWitness 或 CommandAttempts 等其他有限容量可覆盖任意工作负载；尤其不能把拒绝撤单当作生产安全方案。应在实际负载及风险约束明确后，验证按单会话最坏可接受订单量、撤单次数、partial fills 和 callback burst 的容量；保留失败证据并依标准对账恢复。
 
 后续性能测量关注 pending_report_cancels 对整个 attempts map 的扫描、core_attributions 的唯一性扫描、native definitions 的字符串 lookup、全批 snapshot 校验及 mutex 持有时间。现阶段不增加反向索引、LRU、TTL、后台清理任务或重复经济账本。既有 M5 同机 Release 与全量测试待本机恢复；M3/M4、Core clean shutdown、生产门禁不变。
+
+### 13.62 首次撤单与待关联成交容量不变量（2026-12-14）
+
+基线 e9f7c4b，延续 §13.61，不扩大任一原有上限。
+
+- Local CommandAttempts 的 8192 容量原来由 insert 和 cancel 共同消耗；反复收到撤单拒绝的历史 attempt 可能挤占其他尚未撤单订单的首次撤单空间。现有 typed local 路径在报单接纳前同时检查 insert slot 和首次 cancel slot，实际 before-send 关联提交时预留；每个 Tracked 只持有一个 first_cancel_reserved 标志。首次 native cancel handoff 消耗自己的预留（无论即时返回成功与否）；已收到明确拒绝后的后续撤单只能使用未预留空间，不能占用其他订单的预留。未消耗预留而进入终态时释放该 slot；所有已经发出的原始 command echo 仍保留。局部不变量为 local_count + reserved_local_cancels <= 8192。两个独立的 local/report attempt 预算仍保留。见 9e73f52、7629392、bb08e15（共同构成接口迁移；中间提交不可单独作为构建基线）。
+- TradeWitness 原先以 trades.len() - held_count 检查 16384 上限，report-held 转为已交付时可能耗尽空间。现统一以 trades.len() 为主预算，含 local-held、report-held、query、startup、observed 与 enqueued；report-held 256 及 local-held 256 瞬时限制保留。已有 witness 通过状态转换交付或重复校验不需再获取一个 slot；新身份在容量满时拒绝，原始费用保持。总预算仍为 16384（较旧 report-held 附加容量保守收紧最多 256）。不删除真实历史，不改 Core 应用语义。
+- 增加 local_attempt_budget_protects_first_cancels_from_other_retries（预算状态转换测试），扩展 held_report_preserves_original_fee_and_never_infers_mixed_close_allocation（以测试专用 synthetic occupancy 填满共享 map，验证新 TradeID 拒绝、两条既有 held 成交仍交付、原费及去重不变，移除仅测试填充后继续原始 repeat snapshot 验证）。源文件及调用点已静态核对，未执行 Rust 编译/测试。
+
+限制：首次撤单预留只保障已接纳的本地订单拥有相应关联容量，不能保障 SDK 接受、连接有效、任意次数重试或已恢复/外部 report order 的撤单容量。报告撤单 8192 预算、未知外部成交量、累计 TradeWitness 和单笔最多 4096 个 typed fill 的限制仍未得到生产负载证明；不承诺已接纳订单的未来所有成交均可容纳。若需要按数量预留部分成交，需先确定真实合约数量限制、整数手最小成交、账户外部活动与可接受的拒单策略，不以任意固定配额或另建经济账本冒充安全闭合。后续同机 Release M5、完整双 SDK/no SDK、正式柜台证明仍独立待验；native_send_enabled 生产常量 false 不变。
