@@ -615,6 +615,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "opt-in Release M5 local path benchmark"]
+    fn benchmark_m5_submit_prepare() -> Result<()> {
+        use super::super::tests::{m5_measure, m5_samples};
+        let cmd = command();
+        let trader = cmd.trader_id;
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let instrument = contract();
+        let id = instrument.id();
+        let at = UnixNanos::default();
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument)?;
+        let order = OrderAny::Limit(LimitOrder::new(
+            trader, cmd.strategy_id, id, cmd.client_order_id, OrderSide::Buy,
+            Quantity::from(1), Price::from("3100"), TimeInForce::Day, None,
+            false, false, false, None, None, None, None, None, None, None,
+            None, None, None, cmd.order_init.tags.clone(), UUID4::new(), at,
+        ));
+        cache.add_order(order, None, Some(client), false)?;
+        cache.build_index();
+        let prepare = || prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe]);
+        for _ in 0..1024 { std::hint::black_box(prepare()?); }
+        let mut timings = Vec::with_capacity(20_000);
+        for _ in 0..20_000 {
+            let prepared = m5_measure(&mut timings, prepare)?;
+            assert_eq!(prepared.native.quantity, 1);
+        }
+        m5_samples("submit_prepare_open", 1, &mut timings);
+        Ok(())
+    }
+
+    #[test]
     fn configured_markets_share_the_same_intent_contract() {
         for (market, raw, product) in [
             (CtpExchange::Shfe, "rb2701", "rb"), (CtpExchange::Ine, "sc2701", "sc"),

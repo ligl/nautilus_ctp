@@ -610,6 +610,141 @@ mod tests {
 
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
+    fn benchmark_m5_inventory_publication() -> Result<()> {
+        use super::super::tests::{m5_measure, m5_samples};
+        let account = AccountId::from("CTP-TEST");
+        for scale in [1_usize, 32, 128] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+            let mut physical = PhysicalAvailability::new(account, tx.into());
+            let ids: Vec<InstrumentId> = (0..scale).map(|i|
+                format!("rb{:02}{:02}-XSGE.CTP", 27+i/12, 1+i%12).parse().unwrap()).collect();
+            physical.install(Some(PhysicalInventory::default()), ids.iter().copied());
+            physical.publish(Some("20261201"), true)?;
+            for _ in &ids { rx.try_recv()?; }
+            assert!(rx.try_recv().is_err());
+            let mut samples = Vec::with_capacity(20_000);
+            for i in 0..21_024 {
+                let id = ids[(i/2)%scale];
+                if i%2==0 {
+                    physical.observe_fill(id, CtpOrderSide::Buy, Offset::Open, 1);
+                } else {
+                    physical.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1)?;
+                    physical.observe_fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1);
+                }
+                assert!(physical.is_valid());
+                if i<1024 { physical.publish(Some("20261201"), true)?; }
+                else { m5_measure(&mut samples, || physical.publish(Some("20261201"), true))?; }
+                assert!(matches!(rx.try_recv()?, DataEvent::Data(Data::Custom(_))));
+                assert!(rx.try_recv().is_err(), "ordinary delta publishes just the changed instrument");
+            }
+            assert_eq!(physical.inventory.instruments().count(), scale);
+            for id in ids {
+                assert_eq!(physical.available(id, PositionSide::Long, Offset::CloseToday)?, Quantity::from(0));
+            }
+            m5_samples("inventory_delta_publish", scale, &mut samples);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn availability_publication_distinguishes_coverage_pending_and_changed_contracts() -> Result<()> {
+        let account = AccountId::from("CTP-TEST");
+        let a: InstrumentId = "rb2701-XSGE.CTP".parse()?;
+        let b: InstrumentId = "rb2702-XSGE.CTP".parse()?;
+        let day = Some("20261201");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let mut physical = PhysicalAvailability::new(account, tx.into());
+        let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>| -> Result<Vec<CloseAvailability>> {
+            let mut views = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                let DataEvent::Data(Data::Custom(data)) = event else {
+                    anyhow::bail!("Expected close availability publication");
+                };
+                let view = data.data.as_any().downcast_ref::<CloseAvailability>()
+                    .context("Unexpected custom data")?;
+                assert_eq!(view.account_id, account);
+                assert_eq!(view.trading_day, "20261201");
+                assert_eq!(view.ts_event, view.ts_init);
+                views.push(view.clone());
+            }
+            Ok(views)
+        };
+        let both = |views: &[CloseAvailability], known: bool| {
+            assert_eq!(views.len(), 2);
+            assert_eq!(views.iter().map(|view| view.instrument_id).collect::<HashSet<_>>(),
+                HashSet::from([a,b]));
+            assert!(views.iter().all(|view| view.inventory.is_some() == known));
+        };
+        let one = |views: &[CloseAvailability], available: u64| -> Result<()> {
+            assert_eq!(views.len(), 1);
+            assert_eq!(views[0].instrument_id, a);
+            assert_eq!(views[0].available(a, PositionSide::Long)?,
+                Some((Quantity::from(available), Quantity::from(0))));
+            Ok(())
+        };
+
+        // Unknown is not zero, even when the contract scope is known.
+        physical.publish(None, true)?;
+        assert!(drain(&mut rx)?.is_empty());
+        physical.install(None, [a,b]);
+        physical.publish(day, true)?;
+        both(&drain(&mut rx)?, false);
+        assert!(physical.available(a, PositionSide::Long, Offset::CloseToday).is_err());
+
+        // The caller supplies an independently verified empty SHFE baseline.
+        physical.rebase(&[])?;
+        physical.publish(day, true)?;
+        both(&drain(&mut rx)?, true);
+        physical.observe_fill(a, CtpOrderSide::Buy, Offset::Open, 3);
+        physical.publish(day, true)?;
+        one(&drain(&mut rx)?, 3)?;
+        physical.reserve(a, CtpOrderSide::Sell, Offset::CloseToday, 2)?;
+        physical.publish(day, true)?;
+        one(&drain(&mut rx)?, 1)?;
+        physical.rollback_reservation(a, CtpOrderSide::Sell, Offset::CloseToday, 2)?;
+        physical.publish(day, true)?;
+        one(&drain(&mut rx)?, 3)?;
+
+        // An unresolved trade suspends publication without changing the
+        // underlying physical projection. Repeated suspension is silent.
+        physical.publish(day, false)?;
+        both(&drain(&mut rx)?, false);
+        assert!(physical.is_valid());
+        physical.publish(day, false)?;
+        assert!(drain(&mut rx)?.is_empty());
+        physical.publish(day, true)?;
+        both(&drain(&mut rx)?, true);
+
+        // Impossible native delta invalidates coverage, does not fabricate
+        // a quantity or apply later deltas against the invalid baseline.
+        physical.observe_release(a, CtpOrderSide::Sell, Offset::CloseToday, 1);
+        assert!(!physical.is_valid());
+        physical.observe_fill(a, CtpOrderSide::Buy, Offset::Open, 5);
+        assert_eq!(physical.inventory.available(a, PositionSide::Long, Offset::CloseToday)?, Quantity::from(3));
+        physical.publish(day, true)?;
+        both(&drain(&mut rx)?, false);
+        assert!(physical.available(a, PositionSide::Long, Offset::CloseToday).is_err());
+
+        let mut fresh = PhysicalInventory::default();
+        fresh.fill(a, CtpOrderSide::Buy, Offset::Open, 1)?;
+        physical.rebase(&fresh.observation(a)?)?;
+        physical.publish(day, true)?;
+        let views = drain(&mut rx)?;
+        both(&views, true);
+        assert_eq!(physical.available(a, PositionSide::Long, Offset::CloseToday)?, Quantity::from(1));
+        assert_eq!(physical.available(b, PositionSide::Long, Offset::CloseToday)?, Quantity::from(0));
+
+        // Generation loss invalidates the last published trading day.
+        physical.invalidate();
+        physical.publish(None, true)?;
+        both(&drain(&mut rx)?, false);
+        physical.publish(None, true)?;
+        assert!(drain(&mut rx)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_inventory_deltas() -> Result<()> {
         use super::super::tests::{m5_measure, m5_samples};
         for scale in [1_usize, 32, 128] {

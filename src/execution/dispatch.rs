@@ -129,7 +129,6 @@ impl Dispatch {
         let result = physical.publish(self.baseline_day.as_deref(), self.held.is_empty());
         if result.is_err() {
             self.baseline_day = None;
-            physical.invalidate();
         }
         result
     }
@@ -1110,78 +1109,14 @@ impl Tracked {
 #[cfg(test)]
 mod tests {
     use nautilus_common::{cache::Cache, messages::DataEvent};
-    use nautilus_model::{data::Data, types::Money};
+    use nautilus_model::types::Money;
     use super::*;
-    use super::super::commands::prepare_submit;
     use nautilus_model::{
-        enums::{PositionSide, TimeInForce},
+        enums::TimeInForce,
         identifiers::{ClientId, StrategyId, TraderId},
         orders::{LimitOrder, OrderAny},
         types::Price,
     };
-
-    #[test]
-    #[ignore = "opt-in Release M5 local path benchmark"]
-    fn benchmark_m5_submit_and_inventory_publication() -> Result<()> {
-        use super::super::tests::{m5_measure, m5_samples};
-        use crate::execution::commands::tests::{command, contract};
-        let cmd = command();
-        let trader = cmd.trader_id;
-        let client = ClientId::from("CTP");
-        let account = AccountId::from("CTP-TEST");
-        let instrument = contract();
-        let id = instrument.id();
-        let at = UnixNanos::default();
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument)?;
-        let order = OrderAny::Limit(LimitOrder::new(
-            trader, cmd.strategy_id, id, cmd.client_order_id, OrderSide::Buy,
-            Quantity::from(1), Price::from("3100"), TimeInForce::Day, None,
-            false, false, false, None, None, None, None, None, None, None,
-            None, None, None, cmd.order_init.tags.clone(), UUID4::new(), at,
-        ));
-        cache.add_order(order, None, Some(client), false)?;
-        cache.build_index();
-        let prepare = || prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe]);
-        for _ in 0..1024 { std::hint::black_box(prepare()?); }
-        let mut timings = Vec::with_capacity(20_000);
-        for _ in 0..20_000 {
-            let prepared = m5_measure(&mut timings, prepare)?;
-            assert_eq!(prepared.native.quantity, 1);
-        }
-        m5_samples("submit_prepare_open", 1, &mut timings);
-
-        for scale in [1_usize, 32, 128] {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-            let mut physical = PhysicalAvailability::new(account, tx.into());
-            let ids: Vec<InstrumentId> = (0..scale).map(|i|
-                format!("rb{:02}{:02}-XSGE.CTP", 27+i/12, 1+i%12).parse().unwrap()).collect();
-            physical.install(Some(PhysicalInventory::default()), ids.iter().copied());
-            physical.publish(Some("20261201"), true)?;
-            for _ in &ids { rx.try_recv()?; }
-            assert!(rx.try_recv().is_err());
-            let mut samples = Vec::with_capacity(20_000);
-            for i in 0..21_024 {
-                let id = ids[(i/2)%scale];
-                if i%2==0 {
-                    physical.observe_fill(id, CtpOrderSide::Buy, Offset::Open, 1);
-                } else {
-                    physical.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1)?;
-                    physical.observe_fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1);
-                }
-                assert!(physical.is_valid());
-                if i<1024 { physical.publish(Some("20261201"), true)?; }
-                else { m5_measure(&mut samples, || physical.publish(Some("20261201"), true))?; }
-                assert!(matches!(rx.try_recv()?, DataEvent::Data(Data::Custom(_))));
-                assert!(rx.try_recv().is_err(), "ordinary delta publishes just the changed instrument");
-            }
-            for id in ids {
-                assert_eq!(physical.available(id, PositionSide::Long, Offset::CloseToday)?, Quantity::from(0));
-            }
-            m5_samples("inventory_delta_publish", scale, &mut samples);
-        }
-        Ok(())
-    }
 
     #[test]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
