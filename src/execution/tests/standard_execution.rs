@@ -777,7 +777,7 @@ async fn native_live_node_orders() -> Result<()> {
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
         if scenario == "commission-empty" {
             let retry = cache.order(&ClientOrderId::from("O-RETRY")).context("Missing second denied order")?;
-            for order in [open, retry] {
+            for order in [&open, &retry] {
                 assert_eq!(order.status(), OrderStatus::Denied);
                 assert!(order.venue_order_id().is_none());
                 assert!(order.trade_ids().is_empty());
