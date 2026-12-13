@@ -476,3 +476,9 @@ preflight run-1797155257096414198-355601 hash f6ea6b21742cd39efa1b8e2dcabd426a33
 ### 混仓判别协议（第一套 SimNow，候选工具）
 
 7x24 当前为20261211，不能以重连伪造交易日。先利用当前10笔预期日内成交进行现有 QUICK/RESTART 两轮只读对照（实际数量以原生查询为准），不扩大生产准入。混仓另用固定第一套前置，操作者显式选择隔离模拟账户及一个普通 Close 差档合约 m2701/MA701/IF2701/ps2701；同日 seed 目标全空且未交易，查询精确费率、合约、库存、稳定截面、fresh Trader-day quote 后仅一手 Open，故意保留一手模拟仓到下一真实 Trader day。只用真实 capture，不建独立订单账本。resume 必须 supplied original run hash、PASS seed、旧 native terminal order/trade identity、当前唯一相符 PositionDetail.OpenDate/TradeID 和1手纯昨仓、新日目标未交易、其他原生保护成立。当天再开1手，得到 [today=1,yesterday=1]；普通 Close 1手并观察余仓（允许[1,0]或[0,1]）、再 Close 1手直至0；每腿各自稳定完整截面，保存账户费用、仓位费用、OpenVolume/CloseVolume 与 PositionDetail.TimeFirstVolume 原值，不把后者推定为额度。候选 raw 及 residual，不预设先昨/计费先今；费率差档当日重新核实，若不同则按本日真实值。各腿原生归属及非目标仓/其他订单成交不变，dirty cut 整体重取不重发命令；任何异常停止人工核实。新日必须大于 seed Trader day，不使用系统日期代替。故意留仓需明确操作者授权，跨日不是立即可完成验证；GFEX 一手不被允许则停止不加量。现仅工具/离线候选，未本机编译、未连接第一套或实证，不修改生产算法。冻结/真实结算/远端覆盖仍独立未证。
+
+## 40. RESTART 历史错误回报隔离及混仓入口诊断（2026-12-13）
+
+Owner e941f9a self-test PASS、M3 2/2、build PASS。第二套 SimNow QUICK run-1797155863561224491-356386 两轮 position/order/trade 及 detail 完成；RESTART run-1797155874934056863-356414 在 wait MD login 期间 SDK error42 停止，尚未取得原始 error callback 类型/作用域，不能断言是 MD login 或已证明历史 insert rejection。Collector wait_for 原先无条件检查任意回调 error_id，可能把其他业务的错误错归当前 phase。新增仅 SimNow read-only query-only RESTART 的 typed Trader primary insert_response/insert_error/cancel_response/cancel_error 非零错误观察分支：此会话不发送报撤单，保留 raw callback 和脱敏分类 marker，继续等待实际登录/查询响应；不宣称历史身份/日覆盖，通用 error、MD、login、query、断连和 queue failure 仍停止，不重发/确认结算。增加 unit test 覆盖分类边界，错误日志明确 domain/kind/request_id。生产路径不变。脚本可复用已完成 QUICK，RESTART 即使失败也导出独立 capture 状态及错误回调统计，不丢弃 QUICK；局部比较不提升 production seed。旧 RESTART callback 须通过本机原始文件脱敏核实。
+
+混仓脚本本次仅输出 Usage，probe 已构建，可能是示例 first profile 不存在（仍需本机路径确认）。新增独立 binary/profile 缺失诊断；不自动复制凭据、更换前置或报单。第一套正常交易前置不可用时不执行 seed。真实混仓和回放证据尚未闭合，候选修订未本机编译运行。

@@ -24,7 +24,12 @@ unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_M3_TEST \
       CTP_CAPTURE_MARGIN_RATE CTP_CAPTURE_TRADING_PARAMS CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 \
       CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
-[[ -x "$probe" && -f "$local_profile" ]] || usage
+[[ -x "$probe" ]] || { echo "Missing probe: $probe; build first" >&2; exit 2; }
+[[ -f "$local_profile" ]] || {
+    echo "Missing private first-environment TOML: $local_profile" >&2
+    echo "Select the actual local SimNow first-front profile; no credentials or profile are copied automatically." >&2
+    exit 2
+}
 export CTP_CAPTURE_M3_MIXED_TEST=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1
 export CTP_SIMNOW_INSTRUMENT="$symbol"
 mkdir -p test_data/local/evidence/validation

@@ -822,3 +822,7 @@ Owner 7fe44a4 build/self-test PASS、3只读 probe/tee=0。IF 原生 OrderCommRa
 ### M3 六所日内样本阶段完成（2026-12-13）
 
 Owner 69ba673 自测、M3 2/2、build PASS，GFEX ps2701 Open 9.9275、Close 0.005，相对 Open/CloseToday raw 各+0.005，2 inserts、3 accepted cut、基线恢复。IF 旧 accepted cuts 账户与仓位增量比较支持每腿额外账户1元候选（源 hash 不变）；初始仓位缺行不是累计费用0。见 ExchangeRules §39。下一步并行（串行登录）只读现有成交 QUICK/RESTART 对照及真实交易日混仓 seed/resume 候选，固定第一套 SimNow 前置、明确隔离模拟账户和留仓授权，禁止重复 seed/报单。新工具未本机验证，M3/生产准入不关闭。
+
+### M3 RESTART 错误归属修订（2026-12-13）
+
+Owner e941f9a 自测及编译通过。QUICK 两轮完成；RESTART error42 during MD login，真实 callback 类型待核实。新增严格只读 RESTART typed command rejection 观察、其余错误仍 fail-closed、脱敏分类和复用 QUICK/失败导出；详见 ExchangeRules §40。mixed seed Usage 后退出，未看到连接或订单证据；修正缺少本地 first profile 的诊断。待本机验证，不改变生产门禁。

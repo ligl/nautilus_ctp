@@ -899,6 +899,15 @@ impl Drop for TraderConnection {
     }
 }
 
+fn replay_command_rejection(read_only_restart: bool, event: &Value) -> bool {
+    read_only_restart
+        && event["domain"] == "Trader"
+        && event["connection"] == "primary"
+        && matches!(event["kind"].as_str(),
+            Some("insert_response" | "insert_error" | "cancel_response" | "cancel_error"))
+        && event["error_id"].as_i64().is_some_and(|code| code != 0)
+}
+
 struct Collector {
     rx: Receiver<Value>,
     failed: Arc<AtomicBool>,
@@ -907,6 +916,7 @@ struct Collector {
     execution_ingress: Arc<AtomicU64>,
     bridge: bool,
     observed_rejection: Option<(i32, String)>,
+    read_only_restart: bool,
 }
 impl Collector {
     fn record(&mut self, e: &Value) -> Result<()> {
@@ -978,6 +988,17 @@ impl Collector {
                 e["kind"] != "front_disconnected",
                 "Front disconnected during {phase}"
             );
+            if replay_command_rejection(self.read_only_restart, &e) {
+                // This process has no order command path. Preserve the typed
+                // rejection and its phase without treating it as the response
+                // to our current login/query. Its historical identity and
+                // server replay coverage are NOT established by this fact.
+                self.record(&json!({"kind":"read_only_replayed_command_error_observed",
+                    "received_ns":now_ns().to_string(),"request_id":e["request_id"],
+                    "data":{"phase":phase,"callback_kind":e["kind"],"error_id":e["error_id"],
+                        "historical_identity":"UNPROVEN"}}))?;
+                continue;
+            }
             if let Some(code) = e["error_id"].as_i64() {
                 ensure!(
                     code == 0
@@ -995,7 +1016,8 @@ impl Collector {
                                         || e["data"]["OrderRef"].as_str().map(str::trim)
                                             == Some(reference))
                             }),
-                    "SDK reported error {code} during {phase}; raw error text suppressed"
+                    "SDK reported error {code} during {phase} (domain={}, kind={}, request_id={}); raw error text suppressed",
+                    e["domain"], e["kind"], e["request_id"]
                 );
             }
             if done(&e) {
@@ -1527,6 +1549,8 @@ fn run_collector(
             || (mode == "--ownership-ordering-test"
                 && env::var("CTP_OWNERSHIP_BRIDGE").as_deref() == Ok("1")),
         observed_rejection: None,
+        read_only_restart: cfg!(feature="simnow") && query_only && mode == "--read-only"
+            && env::var("CTP_PRIVATE_REPLAY").as_deref() == Ok("1"),
     };
     let mut quotes_collected = 0;
     #[allow(unused_mut)]
@@ -1912,6 +1936,27 @@ fn run_collector(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_rejection_is_not_current_query_or_login_error() {
+        let e = json!({"domain":"Trader","connection":"primary","kind":"insert_error",
+            "request_id":200,"error_id":42});
+        assert!(replay_command_rejection(true,&e));
+        assert!(!replay_command_rejection(false,&e));
+        for kind in ["login","error","position","authenticate","front_disconnected"] {
+            let mut other=e.clone();
+            other["kind"]=json!(kind);
+            assert!(!replay_command_rejection(true,&other));
+        }
+        let mut md=e.clone();
+        md["domain"]=json!("MD");
+        assert!(!replay_command_rejection(true,&md));
+        let mut other=e.clone();
+        other["connection"]=json!("other");
+        assert!(!replay_command_rejection(true,&other));
+        let mut ok=e;
+        ok["error_id"]=json!(0);
+        assert!(!replay_command_rejection(true,&ok));
+    }
     #[test]
     fn capture_revision_matches_manifest_pin() {
         assert!(include_str!("../Cargo.toml").contains(&format!("rev = \"{REVISION}\"")));
