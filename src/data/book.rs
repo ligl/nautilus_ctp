@@ -168,17 +168,6 @@ impl ValidatedBook {
     }
 }
 
-#[cfg(test)]
-impl TimedSnapshot<'_> {
-    pub(super) fn book_depth(
-        &self,
-        instrument: &FuturesContract,
-        depth: usize,
-    ) -> Result<OrderBookDepth> {
-        ValidatedBook::new(self, instrument)?.depth(self, instrument, depth)
-    }
-}
-
 fn side(
     levels: &[BookLevel; CTP_BOOK_LEVELS],
     side: OrderSide,

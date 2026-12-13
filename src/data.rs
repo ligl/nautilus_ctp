@@ -22,8 +22,6 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-#[cfg(test)]
-use jiff::civil::Date;
 use jiff::civil::DateTime;
 use nautilus_common::{
     cache::CacheView,
@@ -1609,14 +1607,6 @@ fn validated_price(value: Option<Decimal>, instrument: &FuturesContract) -> Opti
         return None;
     }
     Price::from_decimal_dp(price, instrument.price_precision).ok()
-}
-
-#[cfg(test)]
-fn parse_quote(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<QuoteTick> {
-    let snapshot = TimedSnapshot::new(row, instrument)?;
-    ValidatedBook::new(&snapshot, instrument)?
-        .quote(&snapshot, instrument)?
-        .context("CTP quote requires both valid sides")
 }
 
 fn snapshot_datetime(row: &QuoteSnapshot) -> Result<DateTime> {

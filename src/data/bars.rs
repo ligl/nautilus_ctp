@@ -184,12 +184,6 @@ impl BarSeries {
         }
     }
 
-    // Structural evidence for the streaming soak; never a production API.
-    #[cfg(test)]
-    pub(super) fn pending_storage(&self) -> (usize, usize) {
-        (self.windows.len(), self.windows.capacity())
-    }
-
     /// Admission belongs to each subscription, not to the shared counter.
     pub(super) fn admit_source(
         &mut self,
@@ -708,15 +702,6 @@ impl BarSeries {
         log::warn!("CTP bar {} quantity exceeds u64 for window ending at {end}", self.bar_type);
     }
 
-    #[cfg(test)]
-    pub(super) fn close(
-        &mut self,
-        now: UnixNanos,
-        instrument: &FuturesContract,
-    ) -> Result<Option<Bar>> {
-        self.close_at(now, now, instrument)
-    }
-
     /// Eligibility is fixed at the FIFO cutoff; ts_init remains the actual
     /// publication time. A later deadline requires a new cutoff.
     pub(super) fn close_at(
@@ -805,6 +790,26 @@ impl Ohlcv {
             early_close_at: None,
             clock_deadline: 0,
             day_extrema: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl BarSeries {
+        // Structural evidence for the streaming soak; never a production API.
+        pub(in crate::data) fn pending_storage(&self) -> (usize, usize) {
+            (self.windows.len(), self.windows.capacity())
+        }
+
+        pub(in crate::data) fn close(
+            &mut self,
+            now: UnixNanos,
+            instrument: &FuturesContract,
+        ) -> Result<Option<Bar>> {
+            self.close_at(now, now, instrument)
         }
     }
 }

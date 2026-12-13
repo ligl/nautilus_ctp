@@ -93,10 +93,6 @@ impl Egress {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn ready(&self) -> bool {
-        self.batch_size < BATCH_SIZE || !self.receipt.awaiting_ack.load(Ordering::Acquire)
-    }
 }
 
 /// Host-owned registration cleanup. Retain the correlation until the host
@@ -135,6 +131,13 @@ fn arm_ack(correlation: UUID4, receipt: Weak<DispatcherReceipt>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Egress {
+        fn ready(&self) -> bool {
+            self.batch_size < BATCH_SIZE || !self.receipt.awaiting_ack.load(Ordering::Acquire)
+        }
+    }
+
     use nautilus_model::{
         data::QuoteTick,
         types::{Price, Quantity},

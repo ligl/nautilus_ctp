@@ -623,12 +623,6 @@ impl ReportRoutes {
         self.deliver_with_fee(generation, day, emitter, event, |_, _| None, rates)
     }
 
-    #[cfg(test)]
-    pub(super) fn deliver(&self, generation: u64, day: &str,
-        emitter: &ExecutionEventEmitter, event: TraderPrivateEvent) -> Result<()> {
-        self.deliver_live(generation, day, emitter, event, None)
-    }
-
     pub(super) fn deliver_with_fee(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
@@ -881,6 +875,13 @@ impl ActiveRoutes {
 
 #[cfg(test)]
 mod tests {
+    impl ReportRoutes {
+        fn deliver(&self, generation: u64, day: &str,
+            emitter: &ExecutionEventEmitter, event: TraderPrivateEvent) -> Result<()> {
+            self.deliver_live(generation, day, emitter, event, None)
+        }
+    }
+
     use nautilus_model::orders::Order;
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
     use nautilus_common::{cache::{Cache, CacheView},

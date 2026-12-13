@@ -3,6 +3,24 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
+use jiff::civil::Date;
+
+fn parse_quote(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<QuoteTick> {
+    let snapshot = TimedSnapshot::new(row, instrument)?;
+    ValidatedBook::new(&snapshot, instrument)?
+        .quote(&snapshot, instrument)?
+        .context("CTP quote requires both valid sides")
+}
+
+impl TimedSnapshot<'_> {
+    fn book_depth(
+        &self,
+        instrument: &FuturesContract,
+        depth: usize,
+    ) -> Result<OrderBookDepth> {
+        ValidatedBook::new(self, instrument)?.depth(self, instrument, depth)
+    }
+}
 
 fn scripted_recovery_action(error: &anyhow::Error) -> MdRecoveryAction {
     use std::io::ErrorKind;
