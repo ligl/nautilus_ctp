@@ -428,8 +428,6 @@ enum TraderSessionPurpose {
     InstrumentQuery,
     InstrumentDiscovery,
     Execution,
-    #[cfg(test)]
-    InstrumentDiscoveryProbe,
 }
 
 pub(crate) struct TraderSession {
@@ -466,18 +464,12 @@ impl TraderSession {
     }
 
     fn open(front: &CtpFrontConfig, slot: &NativeFrontSlot,
-            purpose: TraderSessionPurpose) -> Result<Self> {
+            purpose: TraderSessionPurpose, capacity: usize) -> Result<Self> {
         let address = front.single_address()?;
         let flow = tempfile::Builder::new()
             .prefix("nautilus-ctp-td-")
             .tempdir()?;
         let path = sdk_path(&front.library)?;
-        let capacity = match purpose {
-            TraderSessionPurpose::InstrumentDiscovery => DISCOVERY_QUEUE_CAPACITY,
-            #[cfg(test)]
-            TraderSessionPurpose::InstrumentDiscoveryProbe => 65_536,
-            _ => 128,
-        };
         let (sender, events) = callback_queue(capacity);
         let private_revision = Arc::new(AtomicU64::new(0));
         let session_valid = sender.validity();
@@ -543,7 +535,7 @@ impl TraderSession {
         timeout: Duration,
         slot: &NativeFrontSlot,
     ) -> Result<Self> {
-        Self::connect_for(config, timeout, slot, TraderSessionPurpose::Execution).await
+        Self::connect_for(config, timeout, slot, TraderSessionPurpose::Execution, 128).await
     }
 
     async fn connect_for(
@@ -551,8 +543,9 @@ impl TraderSession {
         timeout: Duration,
         slot: &NativeFrontSlot,
         purpose: TraderSessionPurpose,
+        capacity: usize,
     ) -> Result<Self> {
-        let mut session = Self::open(&config.front, slot, purpose)?;
+        let mut session = Self::open(&config.front, slot, purpose, capacity)?;
         let result = time::timeout(timeout, session.login(config))
             .await
             .context("CTP Trader login timed out")
@@ -804,15 +797,12 @@ impl TraderSession {
             let orders = self.query_orders(None, &mut on_private).await?;
             let trades = self.query_trades(&mut on_private).await?;
             let positions = self.query_positions(&mut on_private).await?;
-            // The execution report and close constraints need no opening-lot
-            // detail. The legacy diagnostic field is intentionally empty.
+            // The execution report and close constraints need no opening-lot detail.
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
             Ok::<_, anyhow::Error>(ExecutionCoverage {
                 account: Some(account),
                 login_trading_day,
                 positions,
-                #[cfg(test)]
-                position_details: Vec::new(),
                 orders,
                 trades,
                 health: self.health(),
@@ -1069,7 +1059,7 @@ pub(crate) async fn query_instruments(
     slot: &NativeFrontSlot,
 ) -> Result<Vec<InstrumentDefinition>> {
     let mut session = TraderSession::connect_for(
-        config, timeout, slot, TraderSessionPurpose::InstrumentQuery,
+        config, timeout, slot, TraderSessionPurpose::InstrumentQuery, 128,
     ).await?;
     let result = async {
         let mut definitions = Vec::with_capacity(instrument_ids.len());
@@ -1094,7 +1084,7 @@ pub(crate) async fn discover_instruments(
     slot: &NativeFrontSlot,
 ) -> Result<Vec<InstrumentDefinition>> {
     let mut session = TraderSession::connect_for(
-        config, timeout, slot, TraderSessionPurpose::InstrumentDiscovery,
+        config, timeout, slot, TraderSessionPurpose::InstrumentDiscovery, DISCOVERY_QUEUE_CAPACITY,
     ).await?;
     let result = time::timeout(timeout, async {
         let mut request = CThostFtdcQryInstrumentField::default();

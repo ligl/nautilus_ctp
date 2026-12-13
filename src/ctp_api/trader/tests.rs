@@ -460,7 +460,7 @@ async fn instrument_discovery_native_probe() -> Result<()> {
     let slot = NativeFrontSlot::default();
     let mut session = TraderSession::connect_for(
         &config, Duration::from_secs(12), &slot,
-        TraderSessionPurpose::InstrumentDiscoveryProbe,
+        TraderSessionPurpose::InstrumentQuery, 65_536,
     ).await?;
     let exchange_filter = env::var("CTP_DISCOVERY_EXCHANGE").unwrap_or_default();
     if !exchange_filter.is_empty() {

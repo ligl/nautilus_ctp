@@ -19,5 +19,3 @@ pub(crate) use trader::{
     ReportBatch, ReportQuery, ReportRows, PositionSnapshot,
     discover_instruments, query_instruments,
 };
-#[cfg(test)]
-pub(crate) use trader::PositionDetailSnapshot;

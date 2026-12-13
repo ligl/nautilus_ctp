@@ -25,8 +25,6 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-#[cfg(test)]
-use crate::close::CloseInventory;
 use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
@@ -34,18 +32,6 @@ use crate::{
         OrderState, PositionBucket, PositionSnapshot, RateFacts, ReportBatch, ReportRows, TradeSnapshot,
     },
 };
-
-/// Test helper for the shared startup report projection.
-#[cfg(test)]
-pub(super) fn build_mass_status(
-    coverage: ExecutionCoverage,
-    cache: &Cache,
-    client_id: ClientId,
-    account: AccountId,
-    venue: Venue,
-) -> Result<ExecutionMassStatus> {
-    project_mass_status(&coverage, cache, client_id, account, venue, None)
-}
 
 /// Distinguish restored Core submit intent from reconciliation-created
 /// orders for the isolated working-order safety check, not report ownership.
@@ -436,44 +422,6 @@ fn covered_fill_report(
     Ok(FillReport::new(account, trade.instrument, trade.venue, trade.id, side,
         quantity, trade.price, commission, LiquiditySide::NoLiquiditySide,
         Some(client_order_id), None, trade.at, observed, None))
-}
-
-/// Current Core startup compares each no-ID hedge report with aggregate net.
-/// Emit one truthful direction per contract only when that representation
-/// is lossless. Do not manufacture IDs, net opposing lots, or invent costs.
-#[cfg(test)]
-fn position_reports(
-    baseline: &[CloseInventory], account: AccountId, observed: UnixNanos,
-) -> Result<Vec<PositionStatusReport>> {
-    let mut quantities = HashMap::<InstrumentId, [Decimal; 2]>::new();
-    let mut scopes = HashSet::new();
-    for row in baseline {
-        ensure!(scopes.insert((row.instrument_id, row.side)), "Duplicate CTP position direction");
-        let (today, yesterday) = match row.position {
-            crate::close::ClosePosition::Dated { today, yesterday } => (today.quantity, yesterday.quantity),
-            crate::close::ClosePosition::Undated { today, yesterday, .. } => (today, yesterday),
-        };
-        let qty = today.as_decimal().checked_add(yesterday.as_decimal())
-            .context("CTP position quantity overflow")?;
-        let sides = quantities.entry(row.instrument_id).or_default();
-        match row.side {
-            PositionSide::Long => sides[0] = qty,
-            PositionSide::Short => sides[1] = qty,
-            PositionSide::Flat => anyhow::bail!("CTP inventory direction must be long or short"),
-        }
-    }
-    let mut reports = Vec::with_capacity(quantities.len());
-    for (id, [long, short]) in quantities {
-        ensure!(long.is_zero() || short.is_zero(),
-            "CTP gross dual-sided position cannot be reconciled without venue position identity");
-        let (side, qty) = if !long.is_zero() { (PositionSide::Long, long) }
-            else if !short.is_zero() { (PositionSide::Short, short) }
-            else { (PositionSide::Flat, Decimal::ZERO) };
-        reports.push(PositionStatusReport::new(account, id, side, Quantity::from_decimal_dp(qty, 0)?,
-            observed, observed, None, None, None));
-    }
-    reports.sort_by_key(|row| row.instrument_id);
-    Ok(reports)
 }
 
 /// Restore an already established order association from the standard Core
@@ -875,18 +823,6 @@ pub(super) fn trade_fact(
     Ok((trade.id, price, trade.at))
 }
 
-/// Query responses must cover every actual fill represented by the
-/// cumulative order quantities. This is a transient validation index, not
-/// an OMS or an assertion of remote atomicity or complete historical data.
-#[cfg(test)]
-fn validate_order_trade_coverage(
-    coverage: &ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
-) -> Result<Vec<OrderStatusReport>> {
-    let result = validate_order_trade_rows(&coverage.orders, &coverage.trades, cache, account, observed, &CancelTimes::new())?;
-    coverage.ensure_current()?;
-    Ok(result)
-}
-
 fn validate_order_trade_rows(
     native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
     cache: &Cache, account: AccountId, observed: UnixNanos, cancellations: &CancelTimes,
@@ -937,16 +873,6 @@ fn validate_order_trade_rows(
         }
     }
     Ok(reports)
-}
-
-#[cfg(test)]
-fn order_report(
-    row: &OrderSnapshot,
-    account: AccountId,
-    observed: UnixNanos,
-    instrument: &InstrumentAny,
-) -> Result<OrderStatusReport> {
-    order_report_with_cancel_witness(row, account, observed, instrument, None)
 }
 
 /// Repeated terminal evidence may be observed after another civil date has
@@ -1029,6 +955,37 @@ pub(super) fn order_report_with_cancel_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test helper for the shared startup report projection.
+    fn build_mass_status(
+        coverage: ExecutionCoverage,
+        cache: &Cache,
+        client_id: ClientId,
+        account: AccountId,
+        venue: Venue,
+    ) -> Result<ExecutionMassStatus> {
+        project_mass_status(&coverage, cache, client_id, account, venue, None)
+    }
+
+    /// Query responses must cover every actual fill represented by the
+    /// cumulative order quantities. This is a transient validation index, not
+    /// an OMS or an assertion of remote atomicity or complete historical data.
+    fn validate_order_trade_coverage(
+        coverage: &ExecutionCoverage, cache: &Cache, account: AccountId, observed: UnixNanos,
+    ) -> Result<Vec<OrderStatusReport>> {
+        let result = validate_order_trade_rows(&coverage.orders, &coverage.trades, cache, account, observed, &CancelTimes::new())?;
+        coverage.ensure_current()?;
+        Ok(result)
+    }
+
+    fn order_report(
+        row: &OrderSnapshot,
+        account: AccountId,
+        observed: UnixNanos,
+        instrument: &InstrumentAny,
+    ) -> Result<OrderStatusReport> {
+        order_report_with_cancel_witness(row, account, observed, instrument, None)
+    }
 
     #[test]
     fn cancellation_date_requires_a_unique_supported_candidate() {
@@ -1302,25 +1259,27 @@ mod tests {
 
     #[test]
     fn position_report_does_not_net_or_invent_venue_identity() {
-        use crate::close::CloseBucket;
-        let id = "rb2701-XSGE.CTP".parse().unwrap();
+        let definition = crate::execution::intent::tests::contract();
         let account = AccountId::from("CTP-TEST");
-        let row = |side, lots| CloseInventory {
-            instrument_id: id, side,
-            position: crate::close::ClosePosition::Dated {
-                today: CloseBucket { quantity: Quantity::from(lots), reserved: Quantity::from(0) },
-                yesterday: CloseBucket { quantity: Quantity::from(0), reserved: Quantity::from(0) },
-            },
+        let mut cache = Cache::default();
+        cache.add_instrument(definition).unwrap();
+        let row = |side, quantity| PositionSnapshot {
+            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+            side: Some(side), bucket: Some(PositionBucket::Today), speculative: true,
+            quantity, today: quantity, long_frozen: 0, short_frozen: 0,
+            trading_day: "20261201".into(),
         };
-        let long = row(PositionSide::Long, 3_u64);
-        let short = row(PositionSide::Short, 2_u64);
-        let reports = position_reports(&[long.clone()], account, 1.into()).unwrap();
+        let long = row(CtpPositionSide::Long, 3);
+        let short = row(CtpPositionSide::Short, 2);
+        let project = |rows: &[PositionSnapshot]| independent_position_reports(
+            rows, "20261201", 1.into(), &cache, account, None);
+        let reports = project(&[long.clone()]).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].quantity, Quantity::from(3));
         assert_eq!(reports[0].position_side, PositionSide::Long);
         assert!(reports[0].venue_position_id.is_none() && reports[0].avg_px_open.is_none());
-        assert!(position_reports(&[long.clone(), short], account, 1.into()).is_err());
-        assert!(position_reports(&[long.clone(), long], account, 1.into()).is_err());
+        assert!(project(&[long.clone(), short]).is_err());
+        assert!(project(&[long.clone(), long]).is_err());
         let mut mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
         mass.add_position_reports(reports);
         assert!(ensure_cache_covered(&Cache::default(), &mass).is_err());
@@ -1443,7 +1402,7 @@ mod tests {
             position::Position,
             types::Money,
         };
-        use crate::ctp_api::{CtpPositionSide, PositionBucket, PositionDetailSnapshot, PositionSnapshot, TraderHealth};
+        use crate::ctp_api::{CtpPositionSide, PositionBucket, PositionSnapshot, TraderHealth};
         let instrument = crate::execution::intent::tests::contract();
         let id = instrument.id();
         let account = AccountId::from("CTP-TEST");
@@ -1509,15 +1468,8 @@ mod tests {
             bucket: Some(PositionBucket::Today), speculative: true, quantity: 1, today: 1,
             long_frozen: 0, short_frozen: 0, trading_day: "20261201".into(),
         }], vec![native_order], vec![trade], TraderHealth::for_test());
-        coverage.position_details = vec![PositionDetailSnapshot {
-            exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), side: Some(CtpOrderSide::Buy),
-            speculative: true, trade_type: b'0' as i8, spec_posi_type: 0, combination: String::new(),
-            trade_id: "75".into(), open_date: "20261201".into(), trading_day: "20261201".into(),
-            remaining: 1, closed: 0, open_price: Some(Decimal::from(3100)),
-        }];
         // Missing freeze/order agreement cannot prevent a valid standard
         // position report, and lot history is not a required input.
-        coverage.position_details.clear();
         coverage.positions[0].short_frozen = 1;
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_err());
         assert!(project_mass_status(&coverage, &cache, client, account, ctp_venue(), None).is_ok());

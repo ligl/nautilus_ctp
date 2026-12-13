@@ -22,8 +22,6 @@ pub(crate) struct ExecutionCoverage {
     pub(super) account: Option<CoverageAccount>,
     pub login_trading_day: String,
     pub positions: Vec<PositionSnapshot>,
-    #[cfg(test)]
-    pub position_details: Vec<PositionDetailSnapshot>,
     // Preserve the scoped native row, including original OrderSysID bytes.
     pub orders: Vec<InvestorRow<OrderSnapshot>>,
     pub trades: Vec<InvestorRow<TradeSnapshot>>,
@@ -61,39 +59,6 @@ impl ExecutionCoverage {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_account_for_test(mut self, broker: &str, investor: &str, funds: &str) -> Self {
-        self.account = Some(CoverageAccount {
-            broker_id: broker.into(),
-            investor_id: investor.into(),
-            funds_account_id: funds.into(),
-        });
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        login_trading_day: String,
-        positions: Vec<PositionSnapshot>,
-        orders: Vec<OrderSnapshot>,
-        trades: Vec<TradeSnapshot>,
-        health: TraderHealth,
-    ) -> Self {
-        Self {
-            account: None,
-            login_trading_day,
-            positions,
-            position_details: Vec::new(),
-            orders: orders.into_iter().map(|row| {
-                let raw = row.system_id.clone();
-                InvestorRow::order_for_test(row, "test", "investor", "funds", &raw)
-            }).collect(),
-            trades: trades.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
-            health,
-            revision: (0, 0),
-            collected_from: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,6 +369,39 @@ impl From<&CThostFtdcInvestorPositionField> for PositionSnapshot {
 
 #[cfg(test)]
 mod tests {
+    impl ExecutionCoverage {
+    pub(crate) fn with_account_for_test(mut self, broker: &str, investor: &str, funds: &str) -> Self {
+        self.account = Some(CoverageAccount {
+            broker_id: broker.into(),
+            investor_id: investor.into(),
+            funds_account_id: funds.into(),
+        });
+        self
+    }
+
+    pub(crate) fn for_test(
+        login_trading_day: String,
+        positions: Vec<PositionSnapshot>,
+        orders: Vec<OrderSnapshot>,
+        trades: Vec<TradeSnapshot>,
+        health: TraderHealth,
+    ) -> Self {
+        Self {
+            account: None,
+            login_trading_day,
+            positions,
+            orders: orders.into_iter().map(|row| {
+                let raw = row.system_id.clone();
+                InvestorRow::order_for_test(row, "test", "investor", "funds", &raw)
+            }).collect(),
+            trades: trades.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
+            health,
+            revision: (0, 0),
+            collected_from: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+        }
+    }
+    }
+
     use rstest::rstest;
 
     use super::*;

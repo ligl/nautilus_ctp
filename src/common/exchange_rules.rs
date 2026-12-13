@@ -219,47 +219,6 @@ impl ExchangeRules {
         Ok(PositionConsumption { today: t, yesterday: y })
     }
 
-    /// Recover only the current quota, not fees of individual historical
-    /// fills. The caller must prove a covered initial quota and complete
-    /// chronological groups of unique trades for one account/day/contract/
-    /// hedge/held side. A group is (opened, closed) with unknown internal
-    /// order; a verified individual trade is a group with one zero count.
-    /// No arbitrary TradeID or callback-order tie breaker is used.
-    #[cfg(test)]
-    fn recover_quota(
-        self, initial: Option<u64>, groups: impl IntoIterator<Item = (u64, u64)>,
-    ) -> Result<Option<u64>> {
-        ensure!(self.quota_model(), "CTP quota recovery rule unavailable");
-        let Some(initial) = initial else { return Ok(None); };
-        let (mut low, mut high) = (initial, initial);
-        for (opened, closed) in groups {
-            low = low.checked_add(opened).context("CTP quota replay overflow")?
-                .saturating_sub(closed);
-            high = high.saturating_sub(closed).checked_add(opened)
-                .context("CTP quota replay overflow")?;
-        }
-        Ok((low == high).then_some(low))
-    }
-
-    /// Candidate interval propagation, not a certified runtime seed.
-    /// An allocation can be unique even when the remaining quota is not.
-    /// Reuse the exact allocation at both endpoints; monotonicity makes
-    /// equal endpoint allocations sufficient. A fee failure cannot change
-    /// the interval implied by the observed quantity.
-    #[cfg(test)]
-    fn allocate_commission_bounds(self, offset: Offset, qty: u32, bounds: (u64, u64))
-        -> Result<(CommissionAllocation, (u64, u64))> {
-        ensure!(self.quota_model() && bounds.0 <= bounds.1
-            && matches!(offset, Offset::Open | Offset::Close),
-            "CTP commission quota interval unavailable");
-        let low = self.allocate_commission(offset, qty, Some(bounds.0))?;
-        let high = self.allocate_commission(offset, qty, Some(bounds.1))?;
-        let allocation = if low.allocation == high.allocation { low.allocation }
-            else { CommissionAllocation::UnallocatedClose(qty) };
-        Ok((allocation, (low.quota_after.context("Missing lower quota")?,
-            high.quota_after.context("Missing upper quota")?)))
-    }
-
     #[cfg(any(test, feature = "ctp", feature = "openctp"))]
     pub(crate) fn allocate_commission(self, offset: Offset, qty: u32, quota_before: Option<u64>)
         -> Result<CommissionPlan> {
@@ -292,6 +251,49 @@ impl ExchangeRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Research candidates, not runtime exchange rules.
+    impl ExchangeRules {
+        /// Recover only the current quota, not fees of individual historical
+        /// fills. The caller must prove a covered initial quota and complete
+        /// chronological groups of unique trades for one account/day/contract/
+        /// hedge/held side. A group is (opened, closed) with unknown internal
+        /// order; a verified individual trade is a group with one zero count.
+        /// No arbitrary TradeID or callback-order tie breaker is used.
+        fn recover_quota(
+            self, initial: Option<u64>, groups: impl IntoIterator<Item = (u64, u64)>,
+        ) -> Result<Option<u64>> {
+            ensure!(self.quota_model(), "CTP quota recovery rule unavailable");
+            let Some(initial) = initial else { return Ok(None); };
+            let (mut low, mut high) = (initial, initial);
+            for (opened, closed) in groups {
+                low = low.checked_add(opened).context("CTP quota replay overflow")?
+                    .saturating_sub(closed);
+                high = high.saturating_sub(closed).checked_add(opened)
+                    .context("CTP quota replay overflow")?;
+            }
+            Ok((low == high).then_some(low))
+        }
+    
+        /// Candidate interval propagation, not a certified runtime seed.
+        /// An allocation can be unique even when the remaining quota is not.
+        /// Reuse the exact allocation at both endpoints; monotonicity makes
+        /// equal endpoint allocations sufficient. A fee failure cannot change
+        /// the interval implied by the observed quantity.
+        fn allocate_commission_bounds(self, offset: Offset, qty: u32, bounds: (u64, u64))
+            -> Result<(CommissionAllocation, (u64, u64))> {
+            ensure!(self.quota_model() && bounds.0 <= bounds.1
+                && matches!(offset, Offset::Open | Offset::Close),
+                "CTP commission quota interval unavailable");
+            let low = self.allocate_commission(offset, qty, Some(bounds.0))?;
+            let high = self.allocate_commission(offset, qty, Some(bounds.1))?;
+            let allocation = if low.allocation == high.allocation { low.allocation }
+                else { CommissionAllocation::UnallocatedClose(qty) };
+            Ok((allocation, (low.quota_after.context("Missing lower quota")?,
+                high.quota_after.context("Missing upper quota")?)))
+        }
+    }
+
     fn fixed(tenths: i64) -> RateTerms {
         RateTerms { by_money: Some(Decimal::ZERO), by_volume: Some(Decimal::new(tenths, 1)) }
     }
