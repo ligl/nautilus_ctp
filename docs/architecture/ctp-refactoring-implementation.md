@@ -720,3 +720,8 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 ### 13.32 已处理业务拒绝与未发送队列收敛（2026-12-13）
 
 §13.31 本机双 SDK 14/14 PASS，批量参数拒绝后 Core 仍记录 Err。锁定上游命令结果政策及 OKX/Bybit batch cancellation 按各成员交付 NotSent outcome；这里 Ok 仅表示处理完成。全批每个原始成员均有唯一已验证归属且本地 CancelDenied 全部成功入队时返回 Ok；缺失/重复归属、空且非法批次或事件交付失败仍 Err。不改变原生权限。复用 attempt_all 尝试所有独立未发成员并保留首个交付错误。用于 admission 拒绝、当前批次失败后尚未发送的后缀和退出队列。正常终止的 worker 关闭 mpsc admission 后以 recv 至 None 取完缓冲与已有 permit，不能将 try_recv Empty 当作终结。既有 TaskGroup 有界停机不变；原始 worker 错误仍保留。不重放已送或可能已送成员。新增确定性 permit/交付错误单测及遍历单测；未本机执行。此修正仅闭合仍在队列及显式处理失败后的后缀，外层 shutdown select 中断正在 await 的预发送费率查询/已取出批次仍需单独解决，不能宣称所有停机路径已闭合。
+
+
+### 13.33 Worker 停机与异步预发送准备（2026-12-13）
+
+§13.32 本机已通过。原 run 用 shutdown select 直接取消整个 serve，异步缺失手续费查询期间会丢掉已出队的订单和批次后缀。现在停机选择下移到 serve 的等待、只读查询/刷新和显式 prepare_submission_rates；费率准备与同步 submit 分离，前者不调用 ReqOrderInsert，后者保持原生关联/Submitted/SDK 手续的无 await 边界。submit_one 在准备取消后仅对此确定未送订单发布 OrderDenied；批次后缀逐个拒绝，不拒绝已完成 handoff 的成员。准备返回后再检查 generation、transport 和 route，关闭 admission 时不继续新发送；已开始同步 handoff 的并发停机仍属于原生未决证据，不声称全局原子停机。只读查询取消保持响应通道关闭及既有 QueryGuard 失效机制，既有 TaskGroup 停机上限不变。新增确定性 pre-send future drop 与优先停机选择单测；实际异步费率查询中断与 Core 停机事件消费仍需专项集成验证。无新任务、账本或 Core/费率算法/生产权限变更。

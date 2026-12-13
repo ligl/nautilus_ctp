@@ -75,6 +75,19 @@ pub(super) enum WorkerRequest {
     },
 }
 
+// Only read-only/pre-send futures are passed here. None means the future
+// was dropped before its result was used, never that a native send failed.
+async fn before_shutdown<T>(
+    shutdown: &mut (impl Future<Output = ()> + Unpin),
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = &mut *shutdown => None,
+        result = operation => Some(result),
+    }
+}
+
 // Close rejects new reservations, but an outstanding synchronous permit
 // may still enqueue. recv() reaches None only after those permits and all
 // buffered requests are gone. The outer TaskGroup retains its shutdown bound.
@@ -175,11 +188,9 @@ impl TraderWorker {
         status.update(true);
         tokio::pin!(shutdown);
         loop {
-            let result = tokio::select! {
-                biased;
-                _ = &mut shutdown => Ok(()),
-                result = self.serve(&mut session, &mut requests, epoch) => result,
-            };
+            // serve owns command completion. Do not drop its entire future
+            // when an already-dequeued submit is waiting on rate evidence.
+            let result = self.serve(&mut session, &mut requests, epoch, &mut shutdown).await;
             self.generation.store(0, Ordering::Release);
             if let Some(dispatch) = &mut self.dispatch
                 && let Err(error) = dispatch.invalidate_availability() {
@@ -378,12 +389,60 @@ impl TraderWorker {
         dispatch.refresh_physical(&day, &orders, &physical, observed)
     }
 
+    /// Returns true only when shutdown was observed and this unsent
+    /// command's denial was attempted successfully. No native send future
+    /// can be dropped by the shutdown selector.
+    async fn submit_one(&mut self, session: &mut TraderSession, epoch: u64,
+        generation: u64, prepared: PreparedOrder,
+        shutdown: &mut (impl Future<Output = ()> + Unpin),
+    ) -> Result<bool> {
+        let Some(dispatch) = self.dispatch.as_mut().filter(|_| generation == epoch
+            && self.generation.load(Ordering::Acquire) == epoch
+            && session.health().is_transport_valid()
+            && self.report_routes.ensure_healthy(epoch).is_ok())
+        else {
+            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+            return Ok(false);
+        };
+        let result = before_shutdown(shutdown, dispatch.prepare_submission_rates(
+            session, &prepared, &self.report_routes, epoch, &mut self.report_rates,
+            self.config.connect_timeout)).await;
+        let Some(result) = result else {
+            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP shutdown before native send")?;
+            return Ok(true);
+        };
+        if !result? { return Ok(false); }
+        // The client closes admission before signalling shutdown. Recheck
+        // it after the awaited query; a synchronous handoff that already
+        // started is owned by the native attempt, not by cancellation.
+        if self.generation.load(Ordering::Acquire) != epoch
+            || !session.health().is_transport_valid()
+            || self.report_routes.ensure_healthy(epoch).is_err() {
+            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+            return Ok(false);
+        }
+        dispatch.submit(session, prepared)?;
+        Ok(false)
+    }
+
     async fn serve(
         &mut self,
         session: &mut TraderSession,
         requests: &mut mpsc::Receiver<WorkerRequest>,
         epoch: u64,
+        shutdown: &mut (impl Future<Output = ()> + Unpin),
     ) -> Result<()> {
+        // Preserve cancellation of read-only queries/refreshes without
+        // cancelling the enclosing command owner. Dropping their response
+        // sender signals failure, as before; no order outcome is invented.
+        macro_rules! read_until_stop {
+            ($operation:expr) => {
+                match before_shutdown(shutdown, $operation).await {
+                    Some(result) => result,
+                    None => return Ok(()),
+                }
+            };
+        }
         // One worker-local attempt cursor, not a balance cache. New activity
         // coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
@@ -419,6 +478,7 @@ impl TraderWorker {
                 else { account_deadline.unwrap_or(next_query) };
             tokio::select! {
                 biased;
+                _ = &mut *shutdown => return Ok(()),
                 result = session.wait_for_private_activity() => {
                     result?;
                     // Drain only after report/native ownership is
@@ -439,13 +499,13 @@ impl TraderWorker {
                                 if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
                                     let day = session.login_trading_day()?.to_owned();
                                     let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
-                                    session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
+                                    read_until_stop!(session.collect_report(query, self.config.connect_timeout, Some(&mut consume)))
                                 } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
                                     let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_deref());
-                                    session.collect_report(query, self.config.connect_timeout, Some(&mut consume)).await
+                                    read_until_stop!(session.collect_report(query, self.config.connect_timeout, Some(&mut consume)))
                                 } else {
-                                    session.collect_report(query, self.config.connect_timeout, None).await
+                                    read_until_stop!(session.collect_report(query, self.config.connect_timeout, None))
                                 }
                             } else {
                                 Err(anyhow!("CTP report query belongs to an unavailable or expired session"))
@@ -486,15 +546,8 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::Submit { generation, prepared } => {
-                            if let Some(dispatch) = &mut self.dispatch
-                                && generation == epoch
-                                && self.generation.load(Ordering::Acquire) == epoch
-                                && session.health().is_transport_valid()
-                            {
-                                dispatch.submit(session, prepared, &self.report_routes, epoch,
-                                    &mut self.report_rates, self.config.connect_timeout).await?;
-                            } else {
-                                dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+                            if self.submit_one(session, epoch, generation, prepared, shutdown).await? {
+                                return Ok(());
                             }
                             continue;
                         },
@@ -503,24 +556,22 @@ impl TraderWorker {
                             // receives its own result. No atomic SDK list guarantee.
                             let mut legs = prepared.into_iter();
                             while let Some(leg) = legs.next() {
-                                let result = if let Some(dispatch) = &mut self.dispatch
-                                    && generation == epoch
-                                    && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.health().is_transport_valid()
-                                {
-                                    dispatch.submit(session, leg, &self.report_routes, epoch,
-                                        &mut self.report_rates, self.config.connect_timeout).await
-                                } else {
-                                    dispatch::deny_submit(&self.emitter, &leg.context, "CTP execution unavailable before send")
-                                };
-                                if let Err(error) = result {
-                                    // Do not deny the current potentially handed-off
-                                    // leg or undo a previous accepted leg.
-                                    if let Err(denied) = dispatch::attempt_all(legs, |unsent|
-                                        dispatch::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")) {
-                                        log::warn!("CTP interrupted list denial failed: {denied:#}");
+                                match self.submit_one(session, epoch, generation, leg, shutdown).await {
+                                    Ok(false) => {}
+                                    Ok(true) => {
+                                        dispatch::attempt_all(legs, |unsent|
+                                            dispatch::deny_submit(&self.emitter, &unsent.context, "CTP shutdown before native send"))?;
+                                        return Ok(());
                                     }
-                                    return Err(error);
+                                    Err(error) => {
+                                        // The current member may already be handed off.
+                                        // Only the remaining suffix is definitely unsent.
+                                        if let Err(denied) = dispatch::attempt_all(legs, |unsent|
+                                            dispatch::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")) {
+                                            log::warn!("CTP interrupted list denial failed: {denied:#}");
+                                        }
+                                        return Err(error);
+                                    }
                                 }
                             }
                             continue;
@@ -557,7 +608,7 @@ impl TraderWorker {
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
-                                self.collect_order_rows(session, instrument, &raw_symbol, &trading_day).await
+                                read_until_stop!(self.collect_order_rows(session, instrument, &raw_symbol, &trading_day))
                                     .and_then(|rows| self.scoped_orders(epoch, venue, rows))
                             } else {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
@@ -570,7 +621,7 @@ impl TraderWorker {
                         },
                         WorkerRequest::QueryPending { generation, context, definition, response, command_id } => {
                             let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
-                            let result = async {
+                            let result = read_until_stop!(async {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
@@ -585,7 +636,7 @@ impl TraderWorker {
                                 ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(), "CTP pending order query scope changed");
                                 dispatch.project_pending_query(&context, &rows, &day, batch.observed)
-                            }.await;
+                            });
                             if let Some(response) = response {
                                 let _ = response.send(result);
                             } else {
@@ -603,7 +654,7 @@ impl TraderWorker {
                         },
                         WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
                             let had_dispatch = self.dispatch.as_ref().is_some_and(Dispatch::ready);
-                            let result: Result<()> = async {
+                            let result: Result<()> = read_until_stop!(async {
                                 ensure!(generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(),
@@ -627,7 +678,7 @@ impl TraderWorker {
                                     dispatch.mark_query_cancel_enqueued(venue)?;
                                 }
                                 Ok(())
-                            }.await;
+                            });
                             if let Err(error) = result {
                                 log::warn!("CTP order query {command_id} failed: {error:#}");
                             }
@@ -641,7 +692,7 @@ impl TraderWorker {
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch {
                                 last_attempt = session.health().activity_revision();
-                                let result = self.refresh_report(session, epoch).await;
+                                let result = read_until_stop!(self.refresh_report(session, epoch));
                                 next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                                 result
                             } else {
@@ -663,13 +714,13 @@ impl TraderWorker {
                     // The remaining coverage request is exclusively the
                     // isolated startup native seed. Runtime reports and
                     // physical refresh have independent query paths.
-                    let result = async {
+                    let result = read_until_stop!(async {
                         ensure!(self.dispatch.is_some() && !self.report_routes.is_active(epoch),
                             "CTP bundled coverage is restricted to isolated startup");
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
                         coverage.ensure_current()?;
                         Ok::<_, anyhow::Error>(coverage)
-                    }.await;
+                    });
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                     if failure.is_some() {
                         self.generation.store(0, Ordering::Release);
@@ -684,14 +735,14 @@ impl TraderWorker {
                 () = time::sleep_until(refresh_deadline), if account_deadline.is_some() || auto_physical => {
                     if account_deadline.is_some_and(|due| due <= time::Instant::now()) {
                         last_attempt = session.health().activity_revision();
-                        if let Err(error) = self.refresh_report(session, epoch).await {
+                        if let Err(error) = read_until_stop!(self.refresh_report(session, epoch)) {
                             log::warn!("CTP account refresh failed: {error:#}");
                         }
                         // A failed attempt also consumes the interval; no tight polling loop.
                         next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                     } else {
                         last_physical_attempt = Some(session.health().activity_revision());
-                        if let Err(error) = self.refresh_physical(session, epoch).await {
+                        if let Err(error) = read_until_stop!(self.refresh_physical(session, epoch)) {
                             log::warn!("CTP physical availability refresh failed: {error:#}");
                         }
                     }
@@ -711,6 +762,41 @@ impl TraderWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_drops_preparation_before_handoff() {
+        use std::sync::atomic::AtomicBool;
+        struct Witness<'a>(&'a AtomicBool);
+        impl Drop for Witness<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let dropped = AtomicBool::new(false);
+        let (started, start) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
+        let shutdown = async { let _ = stopped.await; };
+        tokio::pin!(shutdown);
+        let (result, ()) = tokio::join!(
+            before_shutdown(&mut shutdown, async {
+                let _witness = Witness(&dropped);
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }),
+            async {
+                start.await.unwrap();
+                stop.send(()).unwrap();
+            }
+        );
+        assert!(result.is_none());
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn pre_send_completion_and_ready_shutdown_have_distinct_results() {
+        let mut shutdown = std::future::pending::<()>();
+        assert_eq!(before_shutdown(&mut shutdown, std::future::ready(7)).await, Some(7));
+        let mut shutdown = std::future::ready(());
+        assert_eq!(before_shutdown(&mut shutdown, std::future::ready(7)).await, None);
+    }
 
     #[tokio::test]
     async fn closed_queue_drains_outstanding_permit_after_delivery_failure() {

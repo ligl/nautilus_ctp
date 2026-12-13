@@ -700,3 +700,8 @@ Owner 本机基线 1694512，CTP 6.7.13 / OpenCTP 6.7.11 各 cancel_collection_p
 ### 批量拒绝返回及关闭队列本地验收（2026-12-13）
 
 Owner 本机基线 cbccf3c，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 65 passed / 0 failed / 3 ignored（需隔离 fixture 的入口），--cancel-denied 各单笔/批量 2/2 PASS，合计 134 项实际执行全部通过。新增 unsent_denial_attempts_all_members_after_delivery_error 与 closed_queue_drains_outstanding_permit_after_delivery_failure 双 SDK 通过；批量拒绝仍逐笔恢复 Accepted，原 Core Error batch canceling orders 日志不再出现，零 native 请求断言通过。接受 §13.32 已验证范围。尚未验收 shutdown 中断已取出异步预发送请求的路径；非全仓库、真实柜台或生产验收。
+
+
+## 2026-12-13 主线：已出队预发送命令的取消安全性
+
+依据 §13.33 拆分异步只读费率准备与同步发送；取消不再丢弃整个 serve，明确拒绝未发当前订单及批次后缀，准备后复核 admission，已开始原生 handoff 不撤销、不重试。新增 shutdown_drops_preparation_before_handoff / pre_send_completion_and_ready_shutdown_have_distinct_results。待本机验证；单测只验证选择及 future drop，未证明真实 LiveNode 停机期间 Core 已消费拒绝事件。

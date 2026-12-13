@@ -713,10 +713,12 @@ impl Dispatch {
         self.inventory.available(instrument, closing_side(side), offset)
     }
 
-    pub(super) async fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder,
+    /// Only read-only rate acquisition may suspend. A false result means
+    /// the command already received its local denial; no native send follows.
+    pub(super) async fn prepare_submission_rates(&mut self, session: &mut TraderSession, prepared: &PreparedOrder,
         routes: &ReportRoutes, epoch: u64, report_rates: &mut Option<Arc<RateFacts>>,
         timeout: std::time::Duration,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let day = session.login_trading_day()?.to_owned();
         // First acquire missing facts for a previously unconfigured
         // contract, before an opening order in the existing observed-rate
@@ -761,7 +763,7 @@ impl Dispatch {
                     routes.ensure_healthy(epoch)?;
                     ensure!(session.health().is_transport_valid() && self.ready(),
                         "CTP session changed during empty commission query");
-                    return self.publish_availability();
+                    return self.publish_availability().map(|()| false);
                 }
                 Err(error) => {
                     // No insert has been attempted for the current order.
@@ -771,10 +773,17 @@ impl Dispatch {
                         || routes.ensure_healthy(epoch).is_err() {
                         return Err(error);
                     }
-                    return self.publish_availability();
+                    return self.publish_availability().map(|()| false);
                 }
             }
         }
+        Ok(true)
+    }
+
+    /// Synchronous handoff: no await between the native association,
+    /// Submitted event and SDK call. Never cancel or retry this operation
+    /// based on a shutdown signal after it has started.
+    pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
         // Re-evaluate the original admission conditions after queries and
         // private callbacks. This is not an admission bypass.
         self.submit_inner(session, prepared)?;
