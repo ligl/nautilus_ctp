@@ -695,3 +695,8 @@ Owner 本机基线 1694512，CTP 6.7.13 / OpenCTP 6.7.11 各 cancel_collection_p
 ## 2026-12-13 主线：批量拒绝返回及关闭队列
 
 实现契约 §13.32：完全归属且已入队的全批本地拒绝返回 Ok，非完整结果仍 Err；未发事件逐个尝试并保留首错，关闭 channel 后接收至 None，覆盖已获得 permit 的尾部请求。新增两个无柜台单测，待本机双 SDK 及 --cancel-denied 回归。尚未闭合正在执行的异步预发送查询被 shutdown 中断的路径；未改变生产权限、手续费、Core 或 SDK。
+
+
+### 批量拒绝返回及关闭队列本地验收（2026-12-13）
+
+Owner 本机基线 cbccf3c，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 65 passed / 0 failed / 3 ignored（需隔离 fixture 的入口），--cancel-denied 各单笔/批量 2/2 PASS，合计 134 项实际执行全部通过。新增 unsent_denial_attempts_all_members_after_delivery_error 与 closed_queue_drains_outstanding_permit_after_delivery_failure 双 SDK 通过；批量拒绝仍逐笔恢复 Accepted，原 Core Error batch canceling orders 日志不再出现，零 native 请求断言通过。接受 §13.32 已验证范围。尚未验收 shutdown 中断已取出异步预发送请求的路径；非全仓库、真实柜台或生产验收。
