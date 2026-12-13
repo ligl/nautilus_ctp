@@ -908,11 +908,12 @@ impl TraderSession {
     pub(crate) fn consume_private_events(
         &mut self, consumer: impl FnMut(TraderPrivateEvent) -> Result<()>,
     ) -> Result<()> {
-        let (login, binding) = self.query_identity()?;
-        let broker = login.broker_id.clone();
-        let investor = binding.investor_id.clone();
-        let account = binding.account_id.clone();
-        self.events.consume_scoped_private(&broker, &investor, &account, consumer)
+        // Borrow the immutable scope and the separate event queue directly.
+        // Keep the same validity and identity checks as query_identity().
+        ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        let login = self.login.as_ref().context("CTP Trader is not logged in")?;
+        let binding = self.account_binding.as_ref().context("CTP Trader account is not bound")?;
+        self.events.consume_scoped_private(&login.broker_id, &binding.investor_id, &binding.account_id, consumer)
     }
 
     /// Return on newly retained private activity; transport failures are
