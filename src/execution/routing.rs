@@ -250,6 +250,13 @@ impl ExecutionRoutes {
         let identity = native_facts::TradeIdentity::new(row, instrument)?;
         let owner = routes.native_orders.get(&identity.venue).map(|witness| witness.route);
         let coverage = routes.trade_coverage(identity.id, identity.venue, row)?;
+        if matches!(coverage, Some(TradeCoverage::HeldLocal { .. })) {
+            // Verify the actual held membership under the same lock. Do
+            // not clone the pending FIFO to check one repeated callback.
+            routes.check_pending_owner(identity.venue, true)?;
+            ensure!(routes.held.get(&identity.venue).is_some_and(|ids| ids.contains(&identity.id)),
+                "CTP conflicting held local trade identity");
+        }
         Ok((identity, owner, coverage))
     }
 
