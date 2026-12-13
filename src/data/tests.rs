@@ -385,6 +385,28 @@ fn normalization_preserves_inline_labels_and_skips_unused_price_fields() {
 }
 
 #[test]
+fn live_bar_deadline_cache_only_rescans_when_earliest_owner_is_retired_or_postponed() {
+    let a: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
+    let b: InstrumentId = "cu2701-XSGE.CTP".parse().unwrap();
+    let mut current = update_bar_deadline(None, a, Some(100), || panic!("empty minimum"));
+    assert_eq!(current, Some((100, a)));
+    current = update_bar_deadline(current, b, Some(110), || panic!("later non-owner"));
+    assert_eq!(current, Some((100, a)));
+    current = update_bar_deadline(current, b, Some(100), || panic!("equal non-owner"));
+    assert_eq!(current, Some((100, a)));
+    current = update_bar_deadline(current, b, Some(90), || panic!("earlier non-owner"));
+    assert_eq!(current, Some((90, b)));
+    current = update_bar_deadline(current, b, Some(80), || panic!("earlier owner"));
+    assert_eq!(current, Some((80, b)));
+    current = update_bar_deadline(current, b, Some(120), || Some((100, a)));
+    assert_eq!(current, Some((100, a)));
+    current = update_bar_deadline(current, b, None, || panic!("removed non-owner"));
+    assert_eq!(current, Some((100, a)));
+    current = update_bar_deadline(current, a, None, || None);
+    assert_eq!(current, None);
+}
+
+#[test]
 fn inline_timestamp_matches_legacy_formatter() {
     let mut row = captured_quote();
     for day in ["20261214", "20260229", "20240229", "2026", "2026-12-14", "99991231"] {
