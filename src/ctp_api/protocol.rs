@@ -77,12 +77,16 @@ pub(super) fn put(field: &mut [i8], value: &str, label: &str) -> Result<()> {
 }
 
 pub(super) fn text(field: &[i8]) -> String {
-    let bytes = field
-        .iter()
-        .take_while(|byte| **byte != 0)
-        .map(|byte| *byte as u8)
-        .collect::<Vec<_>>();
-    String::from_utf8_lossy(&bytes).trim_end().to_owned()
+    // Allocate the owned wire text once. Valid UTF-8 reuses the byte
+    // buffer, instead of allocating a temporary Vec and then a String.
+    let end = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
+    let bytes: Vec<u8> = field[..end].iter().map(|&byte| byte as u8).collect();
+    let mut text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    text.truncate(text.trim_end().len());
+    text
 }
 
 pub(super) fn user_login(credentials: &CtpCredentials) -> Result<CThostFtdcReqUserLoginField> {
@@ -124,6 +128,19 @@ mod tests {
         put(&mut field, "a", "test").unwrap();
         assert_eq!(field, [97, 0, 0, 0]);
         assert_eq!(text(&[32, 97, 32, 0, 98]), " a");
+    }
+
+    #[test]
+    fn wire_text_preserves_previous_lossy_and_trim_semantics() {
+        for field in [
+            &[][..], &[0, 97], &[97, 98], &[32, 97, 32, 0, 98],
+            &[-1, 32, 0], &[-30, -128, -125, 0], &[97, 9, 10, 0],
+        ] {
+            let bytes = field.iter().take_while(|&&byte| byte != 0)
+                .map(|&byte| byte as u8).collect::<Vec<_>>();
+            let expected = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+            assert_eq!(text(field), expected);
+        }
     }
 
     #[test]
