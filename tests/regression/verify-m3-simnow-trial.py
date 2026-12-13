@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 TARGETS = {"sc2701": ("INE", "3"), "m2701": ("DCE", "1"),
-           "MA701": ("CZCE", "1"), "IF2701": ("CFFEX", "1")}
+           "MA701": ("CZCE", "1"), "IF2701": ("CFFEX", "1"), "ps2701": ("GFEX", "1")}
 EPS = Decimal("1e-9")  # wire-f64 diagnostic, not a settlement tolerance
 
 
@@ -192,6 +192,38 @@ def cut_diagnostics(events):
             "private_trade_updates": sum(e.get("kind") == "trade_update" for e in events)}
 
 
+def commission_cuts(events, symbol, exchange):
+    """Compare raw account and position Commission in accepted query cuts.
+
+    A position row can disappear when flat. Do not treat missing rows as
+    zero cumulative fees or use position changes as proof of a fee charge.
+    """
+    result = []
+    for cut in cut_diagnostics(events)["query_cuts"]:
+        if cut["acceptance_marker"] != "ACCEPTED" or cut["queue_and_epoch_valid"] is not True:
+            continue
+        base = cut["base"]
+        account = [e["data"] for e in events if e.get("kind") == "account"
+                   and e.get("request_id") == base + 4 and isinstance(e.get("data"),dict)
+                   and e["data"].get("CurrencyID") == "CNY"]
+        positions = [e["data"] for e in events if e.get("kind") == "position"
+                     and e.get("request_id") == base and isinstance(e.get("data"),dict)
+                     and e["data"].get("InstrumentID") == symbol
+                     and e["data"].get("ExchangeID") == exchange]
+        def amount(row, field):
+            try:
+                return str(dec(row[field]))
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                return None
+        result.append({"base":base,"account_commission":amount(account[0],"Commission") if len(account)==1 else None,
+                       "account_frozen_commission":amount(account[0],"FrozenCommission") if len(account)==1 else None,
+                       "target_position_rows":[{"position":r.get("Position"),"today_position":r.get("TodayPosition"),
+                           "commission":amount(r,"Commission"),"frozen_commission":amount(r,"FrozenCommission")}
+                           for r in positions],
+                       "fee_component_attribution":"UNPROVEN"})
+    return result
+
+
 def summarize(run, resume_source=None):
     raw, events, s = read_capture(run)
     require(s["mode"] == "--m3-commission-test", "INVALID_TRIAL_MODE")
@@ -235,6 +267,7 @@ def summarize(run, resume_source=None):
         else:
             require(resume_source is None, "RESUME_EXPECTED_BUT_NOT_OBSERVED")
         result.update(observation(markers[0]))
+        result["commission_cuts"] = commission_cuts(events, result["instrument"], result["exchange"])
         result["status"] = "INTRADAY_OBSERVATION_ONLY"
     return result
 
@@ -250,6 +283,13 @@ def self_test():
     r = observation(d)
     assert r["close_candidates"]["today"]["near_raw_plus_half_cent"]
     assert not r["close_candidates"]["ordinary"]["near_raw"]
+    gfex = {**d, "instrument":"ps2701","exchange":"GFEX","multiplier":3,
+            "rates":{**d["rates"],"OpenRatioByMoney":"0.0001","OpenRatioByVolume":"0",
+                     "CloseRatioByMoney":"0.0001","CloseRatioByVolume":"0",
+                     "CloseTodayRatioByMoney":"0","CloseTodayRatioByVolume":"0"},
+            "account_commission_open":"0.9","account_commission_close":"0.9"}
+    assert observation(gfex)["close_candidates"]["today"]["near_raw"]
+    assert not observation(gfex)["close_candidates"]["ordinary"]["near_raw"]
     d["baseline_restored"] = False
     try:
         observation(d)
@@ -281,6 +321,15 @@ def self_test():
     assert cut["query_cuts"][0]["trade_updates_drained"] == 1
     assert cut["query_cuts"][0]["acceptance_marker"] == "DISCARDED"
     assert cut["accepted_query_cuts"] == 0
+    assert commission_cuts([], "IF2701", "CFFEX") == []
+    accepted = [
+        {"kind":"test_query_cut_begin","request_id":100,"data":{"execution_epoch":0}},
+        {"kind":"account","request_id":104,"data":{"CurrencyID":"CNY","Commission":"1"}},
+        {"kind":"test_query_cut_end","request_id":100,
+         "data":{"execution_epoch":0,"epoch_unchanged":True,"queue_and_epoch_valid":True}},
+        {"kind":"m3_stable_cut","request_id":100}]
+    c = commission_cuts(accepted,"IF2701","CFFEX")
+    assert c[0]["account_commission"] == "1" and c[0]["target_position_rows"] == []
     return {"self_test": "PASS"}
 
 

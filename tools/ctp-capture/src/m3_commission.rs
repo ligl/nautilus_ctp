@@ -10,6 +10,7 @@ fn target(symbol: &str) -> Result<(&'static str, &'static str, &'static str)> {
         "m2701" => ("m2701", "DCE", "1"),
         "MA701" => ("MA701", "CZCE", "1"),
         "IF2701" => ("IF2701", "CFFEX", "1"),
+        "ps2701" => ("ps2701", "GFEX", "1"),
         _ => bail!("Unsupported M3 target"),
     })
 }
@@ -376,6 +377,8 @@ pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
 fn target_and_inventory_guards() {
     assert_eq!(target("IF2701").unwrap(),("IF2701","CFFEX","1"));
     assert_eq!(target("sc2701").unwrap().2,"3");
+    assert_eq!(target("ps2701").unwrap(),("ps2701","GFEX","1"));
+    assert!(target("lc2701").is_err());
     assert!(target("rb2701").is_err());
     let day = json!("20261211");
     let row = json!({"account_alias":"A","identity_evidence":{"broker":"MATCH","subject_vs_login_user":"MATCH"},

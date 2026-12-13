@@ -2,7 +2,7 @@
 # Explicitly authorized SimNow-only one-lot trial. Stop on first incomplete leg.
 set -euo pipefail
 usage() {
-    echo 'Usage: bash tests/regression/run-m3-simnow.sh --preflight-only | --execute [--confirm-settlement] [--remaining] [--resume-dce RUN SHA256] (exclusive SimNow account only)' >&2
+    echo 'Usage: bash tests/regression/run-m3-simnow.sh --preflight-only | --execute [--confirm-settlement] [--remaining|--gfex-only] [--resume-dce RUN SHA256] (exclusive SimNow account only)' >&2
     exit 2
 }
 mode="${1:-}"
@@ -10,12 +10,14 @@ case "$mode" in --execute|--preflight-only) ;; *) usage ;; esac
 shift
 confirm=0
 remaining=0
+gfex=0
 resume=
 resume_sha=
 while (( $# )); do
     case "$1" in
         --confirm-settlement) [[ "$mode" == "--execute" && "$confirm" == 0 ]] || usage; confirm=1; shift ;;
-        --remaining) [[ "$mode" == "--execute" && "$remaining" == 0 ]] || usage; remaining=1; shift ;;
+        --remaining) [[ "$mode" == "--execute" && "$remaining" == 0 && "$gfex" == 0 ]] || usage; remaining=1; shift ;;
+        --gfex-only) [[ "$mode" == "--execute" && "$remaining" == 0 && "$gfex" == 0 ]] || usage; gfex=1; shift ;;
         --resume-dce)
             [[ "$mode" == "--execute" && -z "$resume" && $# -ge 3 ]] || usage
             resume="$2"; resume_sha="$3"; shift 3
@@ -35,7 +37,8 @@ unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONF
       CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_SETTLEMENT_BODY_PATH \
       CTP_CAPTURE_QUERY_ONLY CTP_CAPTURE_QUOTA_EVIDENCE CTP_CAPTURE_FEE_PRODUCT CTP_CAPTURE_FEE_EMPTY \
       CTP_CAPTURE_FEE_RATE CTP_CAPTURE_FEE_EXCHANGE CTP_CAPTURE_ORDER_MEMO CTP_CAPTURE_ORDER_IDENTITY \
-      CTP_SIMNOW_INSTRUMENT CTP_CAPTURE_POSITION_DETAIL CTP_CAPTURE_MARGIN_RATE CTP_CAPTURE_TRADING_PARAMS
+      CTP_SIMNOW_INSTRUMENT CTP_CAPTURE_POSITION_DETAIL CTP_CAPTURE_MARGIN_RATE CTP_CAPTURE_TRADING_PARAMS \
+      CTP_CAPTURE_ORDER_FEE_RATE
 export CTP_CAPTURE_M3_TEST=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
 local_profile=config/test-environments/simnow.local.toml
@@ -76,6 +79,8 @@ fi
 targets=(sc2701 m2701 MA701 IF2701)
 if [[ "$remaining" == 1 ]]; then
     targets=(m2701 MA701 IF2701)
+elif [[ "$gfex" == 1 ]]; then
+    targets=(ps2701)
 fi
 for item in "${targets[@]}"; do
     echo "========== $item =========="

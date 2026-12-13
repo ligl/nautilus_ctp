@@ -195,6 +195,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     Ok("m2701") => "m2701",
                     Ok("MA701") => "MA701",
                     Ok("IF2701") => "IF2701",
+                    Ok("ps2701") => "ps2701",
                     _ => bail!("M3 requires an explicitly supported discriminator contract"),
                 }
             } else if ownership {

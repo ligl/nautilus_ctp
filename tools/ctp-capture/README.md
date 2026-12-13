@@ -244,3 +244,7 @@ INE sc2701 首次实际日内差档通过（Open 20 CNY，CloseToday 0）；DCE 
 #### M3 CFFEX 费用残差与 GFEX 差档筛选
 
 DCE/CZCE/INE 已有纯今费率匹配实证，CFFEX 两腿残差约1.005 CNY；本阶段不重复报单。新增 SimNow-only `CTP_CAPTURE_ORDER_FEE_RATE=1`（仅 IF2701、--read-only query-only、普通费率查询同时开启），原生 ReqQryInstrumentOrderCommRate 请求26，响应四个报撤单费字段独立于成交费率。使用 `bash tests/regression/run-m3-rate-investigation.sh` 集中只读采集 IF2701、ps2701、lc2701 精确/产品/重复费率、native数量字段、IF报撤单费；任何一项失败记录退出码并继续其他只读项。无结算确认、报撤单。仅分享脱敏 JSON 和 results.txt。返回值不直接决定实际生效规则、offset-specific 最小开仓量或结算费用；新增工具待本机编译测试。
+
+#### GFEX discriminator / CFFEX fee diagnostics
+
+原生 ps2701 当前差档（Open/Close 0.0001、CloseToday 0）与合约数量字段已查询。仅固定第二套 SimNow 隔离账户、操作者明确授权时运行 `bash tests/regression/run-m3-simnow.sh --execute --confirm-settlement --gfex-only`。复用一手开/普通平，预检包括 ps2701；不推导生产 offset-specific 最小开仓量，不在失败后自动加量/重报。原有批量选择保持不变。IF2701 旧 capture 可直接使用 verify-m3-simnow-trial.py 再导出 accepted-cut 的账户 Commission/FrozenCommission 和目标仓位对应字段，缺失仓位行不等于累计费用0；不需要新报单。当前报撤单费率0/0/1/1仅为额外1元候选，剩余0.005不作常数。待本机测试。

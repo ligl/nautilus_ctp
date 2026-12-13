@@ -814,3 +814,7 @@ Owner f5854c0 自测及编译通过，M3 2/2。原 DCE cut202 3→4，观察到1
 ### M3 纯今仓差档三所完成（2026-12-13）
 
 Owner aacd042 自测/编译通过。DCE 原生续测只发送一次 Close、基线恢复，Open 0.2 / Close 0.1；CZCE 2 / 6；CFFEX 28.23378 / 409.4573999999999，相较 Open raw、CloseToday raw 各差约1.005元。三市场 OffsetFlag=1。CFFEX 两个 dirty cut discard 并重取，未重复命令。详见 ExchangeRules §37 的 run IDs/hash。下一步 IF2701 独立报撤单费率和 GFEX ps2701/lc2701 当前差档及 native quantity 只读采集，新增 callback/脚本/verifier，尚待本机测试。不重复已完成开平，不增加常数，不修改生产 Adapter 或准入。
+
+### M3 CFFEX 报撤单费率实证与 GFEX 候选（2026-12-13）
+
+Owner 7fe44a4 build/self-test PASS、3只读 probe/tee=0。IF 原生 OrderCommRate 返回 All/product IF、三 hedge scope、0/0/1/1，支持1元额外项候选，不证明实际应用或最终结算；0.005仍未知。ps2701 三档按额0.0001/0.0001/0，乘数3、native limit min=1；lc2701 三档相同，无判别力。run ID/hash 见 ExchangeRules §38。新增 --gfex-only 复用现有一手实验，预检五目标空仓，原生定义/费率及所有身份/库存/epoch guard 不变。IF 旧 capture 只读输出 accepted-cut 账户/仓位费用字段，不新增 CFFEX 报单。待本机验证；不修改生产 Adapter。
