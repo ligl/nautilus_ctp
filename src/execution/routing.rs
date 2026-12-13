@@ -235,16 +235,22 @@ impl ExecutionRoutes {
         let routes = active.as_ref().filter(|routes| routes.generation == generation
             && routes.account == account && routes.fault.is_none())
             .context("CTP trade verification outside active route")?;
-        if let Some(prior) = routes.trades.get(&trade) {
-            if prior.native.trade() != row || prior.venue != venue {
-                if matches!(prior.coverage, TradeCoverage::HeldLocal { .. }) {
-                    anyhow::bail!("CTP conflicting held local trade identity");
-                }
-                anyhow::bail!("CTP conflicting native trade identity");
-            }
-            return Ok(Some(prior.coverage));
-        }
-        Ok(None)
+        routes.trade_coverage(trade, venue, row)
+    }
+
+    /// Resolve identity, owner and first-observation coverage from a single
+    /// route revision. The borrowed TradeIdentity stays bound to this row.
+    pub(super) fn resolve_native_trade<'a>(&self, generation: u64, account: AccountId,
+        row: &'a TradeSnapshot) -> Result<(native_facts::TradeIdentity<'a>, Option<OrderRoute>, Option<TradeCoverage>)> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation
+            && routes.account == account && routes.fault.is_none())
+            .context("CTP trade verification outside active route")?;
+        let instrument = routes.resolve_native(&row.instrument, &row.exchange)?;
+        let identity = native_facts::TradeIdentity::new(row, instrument)?;
+        let owner = routes.native_orders.get(&identity.venue).map(|witness| witness.route);
+        let coverage = routes.trade_coverage(identity.id, identity.venue, row)?;
+        Ok((identity, owner, coverage))
     }
 
     /// Isolated typed delivery owns its order lifecycle. Before a native
@@ -824,6 +830,19 @@ impl ExecutionRoutes {
 }
 
 impl ActiveExecutionRoutes {
+    fn trade_coverage(&self, trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot) -> Result<Option<TradeCoverage>> {
+        if let Some(prior) = self.trades.get(&trade) {
+            if prior.native.trade() != row || prior.venue != venue {
+                if matches!(prior.coverage, TradeCoverage::HeldLocal { .. }) {
+                    anyhow::bail!("CTP conflicting held local trade identity");
+                }
+                anyhow::bail!("CTP conflicting native trade identity");
+            }
+            return Ok(Some(prior.coverage));
+        }
+        Ok(None)
+    }
+
     fn project_order(&self, day: &str, account: AccountId,
         at: UnixNanos, observation: &InvestorRow<OrderSnapshot>) -> Result<OrderStatusReport> {
         let row = observation.order();
@@ -1063,8 +1082,6 @@ mod tests {
                     InvestorRow::order_for_test(terminal, "test", "investor", "funds", &system)));
                 m5_measure(&mut terminal_samples, || routes.deliver_live(1, day, &emitter, end, Some(&rates)))?;
                 assert!(matches!(events.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
-                assert!(Arc::ptr_eq(&routes.active.lock().unwrap().as_ref().unwrap()
-                    .trades.get(&fill.trade_id).unwrap().native, &observation));
                 let replay = TraderPrivateEvent::Trade(at, observation);
                 m5_measure(&mut replay_samples, || routes.deliver_live(1, day, &emitter, replay, None))?;
                 assert!(events.try_recv().is_err(), "duplicate fill must not be published");
@@ -1130,9 +1147,13 @@ mod tests {
             assert!(routes.active.lock().unwrap().as_ref().unwrap().held.is_empty());
             // This fresh isolated call supplies a verified earlier rate;
             // production worker would retire the failed generation instead.
-            routes.deliver_with_fee(1, day, &emitter, event(&row), |_, _| None, Some(&rates))?;
+            let observation = Arc::new(InvestorRow::trade_for_test(row.clone(), "test", "investor"));
+            routes.deliver_with_fee(1, day, &emitter, TraderPrivateEvent::Trade(at, Arc::clone(&observation)),
+                |_, _| None, Some(&rates))?;
             assert!(events.try_recv().is_err());
             let trade = native_facts::trade_id(id, day, "75")?;
+            assert!(Arc::ptr_eq(&routes.active.lock().unwrap().as_ref().unwrap()
+                .trades.get(&trade).unwrap().native, &observation));
             let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
             assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().trades.get(&trade).unwrap().commission, Some(expected));
             let venue = native_facts::order_id(id, day, "42")?;
