@@ -67,6 +67,7 @@ struct Tracked {
     local: LocalOrderIdentity,
     insert: Option<i32>,
     cancel: Option<i32>,
+    first_cancel_reserved: bool,
     venue: Option<(VenueOrderId, Arc<InvestorRow<OrderSnapshot>>)>,
     // A query can prove a native selector without proving that Core has
     // consumed its report. Subsequent acceptance/cancel status uses the
@@ -206,7 +207,7 @@ impl TraderWorker {
             && self.baseline_day.as_deref() == Some(day.as_str())
             && !self.unknown_fee && self.pending_local == 0
             && self.local_orders.can_admit()
-            && self.attempts.local_capacity()
+            && self.attempts.local_submit_capacity()
             && !self.local_orders.orders.contains_key(&prepared.context.identity.client_order_id)
             && !self.local_orders.terminal.contains_key(&prepared.context.identity.client_order_id)
             && !self.rates.as_deref().is_some_and(|rates| rates.has_contract(id, &day))
@@ -272,7 +273,7 @@ impl TraderWorker {
         ensure!(!self.local_orders.orders.contains_key(&i.client_order_id) && !self.local_orders.terminal.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
             || self.pending_local != 0 || !self.local_orders.can_admit()
-            || !self.attempts.local_capacity() {
+            || !self.attempts.local_submit_capacity() {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
@@ -318,11 +319,11 @@ impl TraderWorker {
             }
             let request = insert.id();
             let local = insert.local().clone();
-            self.attempts.register(insert, CommandKind::Insert(i.client_order_id));
+            self.attempts.register(insert, CommandKind::Insert(i.client_order_id), false);
             self.local_orders.by_local.insert(local.clone(), i.client_order_id);
             self.local_orders.orders.insert(i.client_order_id, Tracked {
                 context, offset, native_quantity, instrument, local,
-                insert: Some(request), cancel: None, venue: None,
+                insert: Some(request), cancel: None, first_cancel_reserved: true, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
                 fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
             });
@@ -353,9 +354,9 @@ impl TraderWorker {
         }
         let result = (|| -> Result<i32> {
             ensure!(self.ready(), "CTP execution not ready");
-            ensure!(self.attempts.local_capacity(),
-                "CTP native command correlation capacity exhausted");
             let order = self.local_orders.orders.get_mut(&cmd.client_order_id).context("Missing native order association")?;
+            ensure!(self.attempts.local_cancel_capacity(order.first_cancel_reserved),
+                "CTP native cancel correlation capacity exhausted");
             ensure!(order.context.identity.strategy_id == cmd.strategy_id
                 && order.context.identity.instrument_id == cmd.instrument_id
                 && !order.rejected && order.canceled.is_none()
@@ -368,7 +369,8 @@ impl TraderWorker {
             session.dispatch_cancel(observation, cmd.instrument_id, raw_symbol.as_str(), |attempt| {
                 // Request IDs are allocated monotonically by the native session.
                 order.cancel = Some(attempt.id());
-                self.attempts.register(attempt, CommandKind::LocalCancel(CancelCorrelation::new(&cmd, *venue)));
+                self.attempts.register(attempt, CommandKind::LocalCancel(CancelCorrelation::new(&cmd, *venue)), order.first_cancel_reserved);
+                order.first_cancel_reserved = false;
             })
         })();
         match result {
@@ -518,6 +520,9 @@ impl TraderWorker {
             ensure!(self.local_orders.orders.len() + self.local_orders.terminal.len() <= MAX_LOCAL_ORDER_WITNESSES,
                 "CTP local order witness budget invariant violated");
             let order = self.local_orders.orders.remove(&id).expect("selected terminal order");
+            if order.first_cancel_reserved {
+                self.attempts.release_local_cancel_reservation();
+            }
             self.local_orders.terminal.insert(id, TerminalReceipt::from(order));
         }
         Ok(())
@@ -1134,7 +1139,7 @@ mod tests {
             let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: i.to_string() };
             worker.local_orders.orders.insert(owner, Tracked {
                 context, offset: Offset::Open, native_quantity: 1, instrument: instrument.clone(),
-                local, insert: None, cancel: None, venue: None,
+                local, insert: None, cancel: None, first_cancel_reserved: false, venue: None,
                 query_binding: false, acceptance_report_pending: false, cancel_report: None,
                 fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: true,
             });
@@ -1211,7 +1216,7 @@ mod tests {
         worker.local_orders.by_local.insert(local.clone(), owner);
         worker.local_orders.orders.insert(owner, Tracked {
             context, offset: Offset::Open, native_quantity: 1, instrument,
-            local: local.clone(), insert: None, cancel: None, venue: None,
+            local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
             fill_count: 0, filled: 0, canceled: None, cancel_emitted: false,
             rejected: false,
@@ -1341,7 +1346,7 @@ mod tests {
         worker.local_orders.by_local.insert(local.clone(), owner);
         worker.local_orders.orders.insert(owner, Tracked {
             context, offset: Offset::Open, native_quantity: 1, instrument,
-            local: local.clone(), insert: None, cancel: None, venue: None,
+            local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
             query_binding: false, acceptance_report_pending: false, cancel_report: None,
             fill_count: 0, filled: 0, canceled: None, cancel_emitted: false,
             rejected: false,
