@@ -859,3 +859,11 @@ M4 初步源代码复查：execution.rs generate_mass_status 先统一 project_m
 | 进程恢复 | 复用 Core Cache/Redis 持久化测试（public-replay/r3-covered/r4-rollover），不另建账本；无可信 venue identity 的未决提交、缺经济历史和双向 gross 仍不可完整恢复 |
 
 验收入口：两 SDK 的 reconciliation::/routing::/inventory:: 单元测试，`run-native-command-fixture.py --working-recovery`（含上述新场景及五个已有回归），`--lifecycle-only` 与 `--persistence` 复核标准恢复及跨进程边界。新场景加入默认完整 fixture 套件。M4 本轮完成源代码边界复查和独立场景候选实现；尚未在 owner 本机运行新回归，不能标记 M4 验收 PASS；仍有外部费用、历史窗口、gross 和未知提交原生事实/上游可表达性限制。生产算法及发送门禁不变，M3 真实跨日阻塞不解除，M5 不冒充完成。
+
+### 13.48 M4 双 SDK 集中回归验收（2026-12-13）
+
+Owner 本机 qcore、HEAD 7960d4a、Nautilus crates 0.70.0、Cargo.lock ca778b70，提交的完整终端记录 SHA256 f5dfdef75bdf4769c569c5d96e52a5b1168b5a13cc0699a8c9178a9c0dadc72b（私有原始日志不入 Git）。CTP 6.7.13 与 OpenCTP 6.7.11 各 execution:: 67 PASS/0 FAIL/3 ignored（需独立 SDK fixture 的入口）；--working-recovery 6/6、--lifecycle-only 5/5、--persistence 3/3（每个跨进程场景两次 Rust test invocation）全部通过。合计134个单元测试通过及28个逻辑集成场景通过，34次独立单测试运行成功。新增 r3-recovered-close-fill 双 SDK 各 PASS，原生重复/历史回报、零新报撤单、同 PositionId 原始费用2/新增3/累计5 CNY、flat 原生库存及 reported funds 断言通过。原生释放完成。public-replay 同日重启 mass report in_sync=1、fills=0，后续实际 close fee 3.1372 与原 3.1062 保持，realized -6.2434 CNY；r3-covered、r4-rollover 两进程均 PASS。Core 的 Generated inferred fill 日志不能单独作为实际合成成交入账证据；最终 OrderFilled 使用原生 TradeID/fee。残留多仓 warning 属故意保留仓位的 cancel/seed fixture；seed immediate -1 ambiguous 后原生回报完成；physical freeze mismatch 后独立刷新；Redis overcommit 和本地无认证为环境告警，不是这次恢复回归失败，生产部署仍需独立审查。
+
+裁定：M4 §13.47 已定义可实现范围 OFFLINE_ACCEPTED；不继续增加同类 fixture 或另建恢复账本，不把历史窗口、未知原始手续费/未绑定订单身份或无可用 venue position identity 的 gross 限制标成已支持。生产发送门禁不变，M3 真实跨日仍 BLOCKED_EXTERNAL_ENVIRONMENT。
+
+M5 接续：初步复核当前 dispatch.rs::retire 仅把 active Tracked 转入 TerminalReceipt，by_local/by_venue/by_request 关联仍需服务迟到回报；4096 terminal receipts、8192 command attempts；routing.rs 4096 order witnesses、16384 trade witnesses、8192 cancel attempts、256 held report trades 是失效保护而非安全退休协议。下一步以原生 session/replay/迟到事实为约束，区分未决命令、已终态关联、已交付 trade identity/fee、Core 应用及可重建证据，先判断可安全退休的最小范围，再测容量边界及长会话。未证同日迟到上界或 replay cursor 时不使用 TTL/清空集合/盲目扩大 cap；保留 §13.35 upstream clean shutdown BLOCKED。全量双 SDK/no SDK、Core persistence、长运行资源/性能及真实柜台验收独立，不把本轮 M4 PASS 外推为 M5 或生产可用。
