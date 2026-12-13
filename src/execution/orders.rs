@@ -555,7 +555,11 @@ impl TraderWorker {
                 if coverage.is_some_and(TradeCoverage::is_local) {
                     ensure!(tracked, "CTP trade identity conflicts across routing paths");
                 }
-                if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
+                // trade_coverage already verified exact native facts under
+                // the route lock. A report-owned claim cannot enter typed
+                // processing; later enqueue still rechecks the witness.
+                ensure!(!tracked || coverage.is_none_or(TradeCoverage::is_local),
+                    "CTP trade identity already owned by standard report route; reconciliation required");
             }
             if self.pending_local != 0 && matches!(&event, TraderPrivateEvent::Order(..))
                 && let Some((_, venue, _)) = identity
@@ -966,8 +970,9 @@ impl Tracked {
             && row.order_ref == self.local.order_ref
             && trade.venue == venue,
             "CTP trade facts conflict with associated Core order");
-        routes.0.ensure_unclaimed_trade(routes.1, trade_id)?;
         let coverage = routes.0.trade_coverage(routes.1, emitter.account_id(), trade_id, venue, row)?;
+        ensure!(coverage.is_none_or(TradeCoverage::is_local),
+            "CTP trade identity already owned by standard report route; reconciliation required");
         if coverage == Some(TradeCoverage::LocalEnqueued) {
             return Ok(());
         }
