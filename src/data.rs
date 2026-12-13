@@ -3,11 +3,11 @@
 mod bar_observation;
 mod bars;
 mod book;
-mod egress;
+mod publication;
 mod observation;
 mod periods;
 pub mod replay;
-mod sessions;
+mod bar_schedule;
 mod trade_ticks;
 
 use std::{
@@ -73,7 +73,7 @@ use crate::{
 use self::{
     bars::{BarPeriod, BarSeries},
     book::{BookSnapshots, ValidatedBook},
-    egress::Egress,
+    publication::DataPublisher,
     bar_observation::BarObservationState,
     observation::{CounterIssue, MarketObservationState, auction_trade},
     trade_ticks::TradeTicks,
@@ -94,13 +94,13 @@ pub(crate) struct CtpDataClient {
     // destroyed worker cannot silently restart with empty subscription state.
     restart_requires_reset: bool,
     shutdown_ack: Option<watch::Receiver<bool>>,
-    egress_correlation: Option<nautilus_core::UUID4>,
+    dispatcher_correlation: Option<nautilus_core::UUID4>,
 }
 
 type SubscriptionSet = BTreeMap<InstrumentId, Subscriptions>;
 
 // Bound recovery's wait for the actual dispatcher acknowledgement.
-const EGRESS_RECOVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const DISPATCHER_RECOVERY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
 struct Subscriptions {
@@ -290,7 +290,7 @@ impl CtpDataClient {
             commands: None,
             restart_requires_reset: false,
             shutdown_ack: None,
-            egress_correlation: None,
+            dispatcher_correlation: None,
         })
     }
 
@@ -385,7 +385,7 @@ impl CtpDataClient {
         self.tasks
             .finish_shutdown(Duration::from_secs(3), Duration::from_secs(2))
             .await?;
-        egress::remove_handler(&mut self.egress_correlation)?;
+        publication::remove_handler(&mut self.dispatcher_correlation)?;
         // A cancelled reconnect can drop the NativeFront before its native
         // release worker returns. Joining the MD task is not sufficient.
         let md_release = self.native_slot.wait_idle(Duration::from_secs(2)).await;
@@ -542,12 +542,12 @@ impl DataClient for CtpDataClient {
 
     fn stop(&mut self) -> Result<()> {
         self.begin_shutdown();
-        egress::remove_handler(&mut self.egress_correlation)
+        publication::remove_handler(&mut self.dispatcher_correlation)
     }
 
     fn reset(&mut self) -> Result<()> {
         self.begin_shutdown();
-        egress::remove_handler(&mut self.egress_correlation)?;
+        publication::remove_handler(&mut self.dispatcher_correlation)?;
         // DataEngine clears its retained subscription ownership on a
         // successful client reset. Native cleanup still gates connect().
         self.restart_requires_reset = false;
@@ -556,7 +556,7 @@ impl DataClient for CtpDataClient {
 
     fn dispose(&mut self) -> Result<()> {
         self.begin_shutdown();
-        egress::remove_handler(&mut self.egress_correlation)
+        publication::remove_handler(&mut self.dispatcher_correlation)
     }
 
     fn is_connected(&self) -> bool {
@@ -574,7 +574,7 @@ impl DataClient for CtpDataClient {
         // The running worker owns reconnects and the latest subscription intent.
         ensure!(!self.commands.as_ref().is_some_and(|commands| !commands.is_closed()),
             "CTP MD worker is recovering or shutting down; transport not connected");
-        if !self.tasks.is_open() || self.commands.is_some() || self.egress_correlation.is_some() {
+        if !self.tasks.is_open() || self.commands.is_some() || self.dispatcher_correlation.is_some() {
             self.begin_shutdown();
             self.drain().await?;
             ensure!(!self.restart_requires_reset,
@@ -621,7 +621,7 @@ impl DataClient for CtpDataClient {
         .inspect_err(|error| {
             log::error!("CTP MD bootstrap failed for {}: {error:#}", self.client_id);
         })?;
-        let bootstrap = (|| -> Result<Egress> {
+        let bootstrap = (|| -> Result<DataPublisher> {
             let pending = self.pending_definitions(&mut definitions, &missing)?;
             session.ensure_valid()?;
             for id in pending {
@@ -632,10 +632,10 @@ impl DataClient for CtpDataClient {
                     ))
                     .map_err(|_| anyhow::anyhow!("Nautilus instrument receiver closed"))?;
             }
-            Egress::new(sender)
+            DataPublisher::new(sender)
         })();
-        let egress = match bootstrap {
-            Ok(egress) => egress,
+        let publisher = match bootstrap {
+            Ok(publisher) => publisher,
             Err(error) => {
                 session
                     .close()
@@ -644,7 +644,7 @@ impl DataClient for CtpDataClient {
                 return Err(error);
             }
         };
-        self.egress_correlation = Some(egress.correlation());
+        self.dispatcher_correlation = Some(publisher.correlation());
         self.definitions = definitions.clone();
         let (commands, requests) = watch::channel(Some(SubscriptionSet::new()));
         let (ack, shutdown_ack) = watch::channel(false);
@@ -663,7 +663,7 @@ impl DataClient for CtpDataClient {
                 &config,
                 &native_slot,
                 &connected,
-                egress,
+                publisher,
                 &mut status,
                 ack,
                 cancellation.cancelled(),
@@ -677,7 +677,7 @@ impl DataClient for CtpDataClient {
         });
         if result.is_err() {
             self.begin_shutdown();
-            if let Err(error) = egress::remove_handler(&mut self.egress_correlation) {
+            if let Err(error) = publication::remove_handler(&mut self.dispatcher_correlation) {
                 log::warn!("CTP dispatcher registration cleanup pending: {error:#}");
             }
         }
@@ -1000,7 +1000,7 @@ async fn run_md(
     config: &CtpDataClientConfig,
     native_slot: &NativeFrontSlot,
     connected: &AtomicBool,
-    mut egress: Egress,
+    mut publisher: DataPublisher,
     status: &mut FrontStatus,
     shutdown_ack: watch::Sender<bool>,
     shutdown: impl Future<Output = ()>,
@@ -1028,7 +1028,7 @@ async fn run_md(
             _ = &mut shutdown => Ok(()),
             result = run_md_session(
                 &mut session, &mut requests, &mut markets,
-                &mut egress, &shutdown_ack,
+                &mut publisher, &shutdown_ack,
             ) => result,
         };
         let session_ended = std::time::Instant::now();
@@ -1065,7 +1065,7 @@ async fn run_md(
         tokio::select! {
             biased;
             _ = &mut shutdown => return Ok(()),
-            result = time::timeout(EGRESS_RECOVERY_DRAIN_TIMEOUT, egress.drain()) => {
+            result = time::timeout(DISPATCHER_RECOVERY_DRAIN_TIMEOUT, publisher.drain()) => {
                 result.context("CTP dispatcher recovery drain timed out")??;
             }
         }
@@ -1114,7 +1114,7 @@ async fn run_md_session(
     session: &mut MdSession,
     requests: &mut watch::Receiver<Option<SubscriptionSet>>,
     markets: &mut BTreeMap<String, InstrumentData<'_>>,
-    egress: &mut Egress,
+    publisher: &mut DataPublisher,
     shutdown_ack: &watch::Sender<bool>,
 ) -> Result<()> {
     // MdSession owns the one in-flight native subscription and its reply.
@@ -1185,7 +1185,7 @@ async fn run_md_session(
                 session.ensure_valid()?;
                 let now = get_atomic_clock_realtime().get_time_ns();
                 for market in markets.values_mut() {
-                    if !market.close_due(cutoff, now, |data| egress.publish(data))? {
+                    if !market.close_due(cutoff, now, |data| publisher.publish(data))? {
                         return Ok(());
                     }
                 }
@@ -1211,7 +1211,7 @@ async fn run_md_session(
                         if let Some(market) = markets.get_mut(&raw.sdk_instrument_id)
                             && market.desired.requires_market_data()
                         {
-                            if !market.process(raw, egress)? {
+                            if !market.process(raw, publisher)? {
                                 return Ok(());
                             }
                         }
@@ -1227,16 +1227,16 @@ impl InstrumentData<'_> {
     fn process(
         &mut self,
         input: RawMarketData,
-        egress: &mut Egress,
+        publisher: &mut DataPublisher,
     ) -> Result<bool> {
-        self.process_frame(input, |data| egress.publish(data))
+        self.process_frame(input, |data| publisher.publish(data))
     }
 }
 
 impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
     // The caller owns callback admission order and the publication boundary.
     // Processing delay alone is not an interruption. The bounded native
-    // callback queue and Egress detect actual delivery failures.
+    // callback queue and DataPublisher detect actual delivery failures.
     // Market observations and projections are shared.
     fn process_frame(
         &mut self,

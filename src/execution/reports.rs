@@ -764,7 +764,6 @@ pub(super) fn order_report_with_cancel_witness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::native_facts::trade_id;
     use crate::ctp_api::CtpOrderSide;
     use nautilus_model::{identifiers::TradeId, types::Price};
 
@@ -1302,7 +1301,7 @@ mod tests {
             external_trade.system_id = "43".into();
             external_trade.trade_id = "76".into();
             let external_venue = order_id(id, "20261201", "43").unwrap();
-            let external_id = trade_id(id, "20261201", "76").unwrap();
+            let external_id = super::super::native_facts::trade_id(id, "20261201", "76").unwrap();
             let mut positions = coverage.positions.clone();
             positions[0].quantity = 2;
             positions[0].today = 2;

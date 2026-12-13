@@ -8,32 +8,32 @@ use crate::calendar::{TradingPhase, TradingSession};
 pub(super) const SECOND: u64 = 1_000_000_000;
 pub(super) const MINUTE: u64 = 60 * SECOND;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Session {
+pub(super) struct BarSession {
     pub start: u64,
     pub end: u64,
     pub trading_day: Date,
 }
 
-pub(super) struct TradingDay {
-    segments: Vec<TradingSegment>,
+pub(super) struct BarDayPlan {
+    segments: Vec<BarSegment>,
     duration: u64,
 }
 
-struct TradingSegment {
-    session: Session,
+struct BarSegment {
+    session: BarSession,
     offset: u64,
     opening_auction: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Window {
+pub(super) struct BarWindow {
     pub start: u64,
     pub end: u64,
     pub elapsed: u64,
     pub ends_at_phase_close: bool,
 }
 
-impl TradingDay {
+impl BarDayPlan {
     pub fn new(sessions: &[TradingSession]) -> Result<Self> {
         // A valid calendar can contain schedules unsupported by this Bar
         // profile. Do not silently drop an unmatched auction.
@@ -51,7 +51,7 @@ impl TradingDay {
         let mut duration = 0_u64;
         let mut segments = Vec::new();
         for (index, phase) in sessions.iter().enumerate().filter(|(_, phase)| phase.is_continuous()) {
-            let session = Session {
+            let session = BarSession {
                 start: phase.start.as_u64(),
                 end: phase.end.as_u64(),
                 trading_day: phase.trading_day,
@@ -62,7 +62,7 @@ impl TradingDay {
                 .is_some_and(|previous| previous.phase == TradingPhase::AuctionMatching
                     && previous.end == phase.start
                     && previous.trading_day == phase.trading_day);
-            segments.push(TradingSegment { session, offset: duration, opening_auction });
+            segments.push(BarSegment { session, offset: duration, opening_auction });
             duration = duration.checked_add(session.end - session.start)
                 .context("CTP trading day duration overflows")?;
         }
@@ -70,7 +70,7 @@ impl TradingDay {
         Ok(Self { segments, duration })
     }
 
-    pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(Session, bool)> {
+    pub fn session_for_phase(&self, phase: &TradingSession) -> Option<(BarSession, bool)> {
         let (start, auction) = match phase.phase {
             TradingPhase::Continuous => (phase.start, false),
             TradingPhase::AuctionMatching => (phase.end, true),
@@ -83,23 +83,23 @@ impl TradingDay {
             .map(|session| (session, auction))
     }
 
-    pub fn adjacent(&self, previous: Session, current: Session) -> bool {
+    pub fn adjacent(&self, previous: BarSession, current: BarSession) -> bool {
         self.segments
             .windows(2)
             .any(|pair| pair[0].session == previous && pair[1].session == current)
     }
 
-    pub fn has_opening_auction(&self, session: Session) -> bool {
+    pub fn has_opening_auction(&self, session: BarSession) -> bool {
         self.segments.iter().any(|segment| segment.session == session && segment.opening_auction)
     }
 
-    pub fn is_first(&self, session: Session) -> bool {
+    pub fn is_first(&self, session: BarSession) -> bool {
         self.segments
             .first()
             .is_some_and(|first| first.session == session)
     }
 
-    pub fn window(&self, session: Session, timestamp: u64, width: u64) -> Option<Window> {
+    pub fn window(&self, session: BarSession, timestamp: u64, width: u64) -> Option<BarWindow> {
         if width == 0 || !(session.start..=session.end).contains(&timestamp) {
             return None;
         }
@@ -149,7 +149,7 @@ impl TradingDay {
                     .then(|| segment.session.start + (end_offset - segment.offset))
             })?
         };
-        Some(Window {
+        Some(BarWindow {
             start,
             end,
             elapsed,

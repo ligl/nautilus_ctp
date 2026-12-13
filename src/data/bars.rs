@@ -21,7 +21,7 @@ use crate::{
 use super::{
     observation::{CounterChange, CounterObservation},
     periods::{CalendarPeriod, CalendarWindow},
-    sessions::{SECOND, Session, TradingDay, Window},
+    bar_schedule::{SECOND, BarSession, BarDayPlan, BarWindow},
     bar_observation::{BarActivity, BarObservation},
 };
 pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
@@ -137,7 +137,7 @@ pub(super) struct BarSeries {
 struct CoverageProgress {
     end: u64,
     elapsed: u64,
-    session: Session,
+    session: BarSession,
     timestamp: u64,
     // Sticky for this window, even when it has no OHLCV.
     incomplete: bool,
@@ -304,7 +304,7 @@ impl BarSeries {
         self.skip_opening_auction = false;
     }
 
-    pub(super) fn ingest_on_day(&mut self, observation: BarObservation, plan: &TradingDay) {
+    pub(super) fn ingest_on_day(&mut self, observation: BarObservation, plan: &BarDayPlan) {
         let BarPeriod::Intraday(width) = self.period else {
             unreachable!("intraday aggregation requires an intraday period")
         };
@@ -332,7 +332,7 @@ impl BarSeries {
     /// A retired publication window can still contain newly admitted source
     /// endpoints after a discontinuity. Keep only coverage coordinates, never
     /// OHLCV, reference prices or a timer. Do not replace newer live progress.
-    fn observe_retired_intraday(&mut self, observation: &BarObservation, window: Window) {
+    fn observe_retired_intraday(&mut self, observation: &BarObservation, window: BarWindow) {
         if !self.source_primed
             || window.end > self.closed_through
             || matches!(observation.activity, BarActivity::Unallocated { .. })
@@ -356,7 +356,7 @@ impl BarSeries {
     pub(super) fn ingest_planned(
         &mut self,
         observation: BarObservation,
-        plan: &TradingDay,
+        plan: &BarDayPlan,
         calendar: &ExchangeCalendar,
         product: &str,
         instrument: &FuturesContract,
@@ -411,7 +411,7 @@ impl BarSeries {
     //
     // Empty windows do not schedule timers. Derive their retirement lazily
     // from receipt time (not worker processing time); equality is admitted.
-    fn reject_retired_or_late(&mut self, observation: &BarObservation, window: Window) -> bool {
+    fn reject_retired_or_late(&mut self, observation: &BarObservation, window: BarWindow) -> bool {
         let end = window.end;
         let deadline = end.saturating_add(self.close_policy.budget(self.period, window.ends_at_phase_close));
         let pending = self.windows.back().is_some_and(|(window_end, _)| *window_end == end);
@@ -467,7 +467,7 @@ impl BarSeries {
         );
     }
 
-    fn ingest_window(&mut self, observation: BarObservation, window: Window) {
+    fn ingest_window(&mut self, observation: BarObservation, window: BarWindow) {
         let BarObservation {
             session,
             timestamp,
@@ -478,7 +478,7 @@ impl BarSeries {
             day_extrema,
             received,
         } = observation;
-        let Window {
+        let BarWindow {
             start,
             end,
             elapsed,

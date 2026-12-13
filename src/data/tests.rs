@@ -550,7 +550,7 @@ struct TestBarObservations {
 }
 
 impl TestBarObservations {
-    fn plan(&self) -> Option<&sessions::TradingDay> {
+    fn plan(&self) -> Option<&bar_schedule::BarDayPlan> {
         self.projection.plan()
     }
 
@@ -688,7 +688,7 @@ fn trade_ticks_use_first_and_post_reconnect_rows_as_baselines_without_bar_deadli
         if !price_valid {
             row.last_price = None;
         }
-        row.received = UnixNanos::new(row.received.as_u64() + 10 * sessions::SECOND);
+        row.received = UnixNanos::new(row.received.as_u64() + 10 * bar_schedule::SECOND);
         if reconnect {
             stream.request_rebase();
         }
@@ -1034,8 +1034,8 @@ fn bar_and_trade_tick_share_auction_and_continuous_counter_facts() {
     let mut state = MarketObservationState::default();
     let mut ticks = TradeTicks::default();
     let mut projection = BarObservationState::default();
-    let mut early = BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(sessions::MINUTE));
-    let mut late = BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(sessions::MINUTE));
+    let mut early = BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(bar_schedule::MINUTE));
+    let mut late = BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(bar_schedule::MINUTE));
     let context = (exchange, "RB");
     for (index, (time, volume, amount)) in [
         ("20:58:59", 0, 0),
@@ -1439,7 +1439,7 @@ fn late_bar_frame_advances_counter_without_attributing_its_trades_to_next_window
     let mut snapshots = TestBarObservations::default();
     let mut bars = BarSeries::new(
         test_bar_type(instrument.id, "1-MINUTE"),
-        BarPeriod::Intraday(sessions::MINUTE),
+        BarPeriod::Intraday(bar_schedule::MINUTE),
     );
     let row =
         |clock, volume, price| trade_snapshot("20261008", "20261009", clock, volume, price);
@@ -1505,8 +1505,8 @@ fn delayed_minute_increment_remains_available_to_open_parent_window() {
     let instrument = instrument();
     let mut source = TestBarObservations::default();
     let mut series = [
-        ("1", BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(sessions::MINUTE))),
-        ("5", BarSeries::new(test_bar_type(instrument.id, "5-MINUTE"), BarPeriod::Intraday(5 * sessions::MINUTE))),
+        ("1", BarSeries::new(test_bar_type(instrument.id, "1-MINUTE"), BarPeriod::Intraday(bar_schedule::MINUTE))),
+        ("5", BarSeries::new(test_bar_type(instrument.id, "5-MINUTE"), BarPeriod::Intraday(5 * bar_schedule::MINUTE))),
     ];
     let row = |clock, volume| {
         let mut frame = trade_snapshot("20261008", "20261008", clock, volume, 100);
@@ -1777,10 +1777,10 @@ fn invalid_window_inputs_and_quantity_overflow_cannot_produce_a_bar() {
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let phase = phases.iter().find(|phase| phase.is_continuous()).unwrap();
     let (session, _) = plan.session_for_phase(phase).unwrap();
-    let width = sessions::MINUTE;
+    let width = bar_schedule::MINUTE;
     assert!(plan.window(session, session.start - 1, width).is_none());
     assert!(plan.window(session, session.end + 1, width).is_none());
     assert!(plan.window(session, session.start, 0).is_none());
@@ -1798,10 +1798,10 @@ fn invalid_window_inputs_and_quantity_overflow_cannot_produce_a_bar() {
     // Synthetic internal range test, not a claim about native i32 Volume.
     bar.ingest_on_day(observe(0, u64::MAX), &plan);
     assert!(bar.deadline().is_some());
-    bar.ingest_on_day(observe(sessions::SECOND, 1), &plan);
-    bar.ingest_on_day(observe(2 * sessions::SECOND, 2), &plan);
+    bar.ingest_on_day(observe(bar_schedule::SECOND, 1), &plan);
+    bar.ingest_on_day(observe(2 * bar_schedule::SECOND, 2), &plan);
     assert!(bar.deadline().is_none());
-    assert!(bar.close((session.start + width + 2 * sessions::SECOND).into(), &instrument).unwrap().is_none());
+    assert!(bar.close((session.start + width + 2 * bar_schedule::SECOND).into(), &instrument).unwrap().is_none());
 }
 
 #[rstest]
@@ -1816,14 +1816,14 @@ fn incomplete_progress_is_sticky_until_a_new_window(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |second: u64, activity| BarObservation {
         session,
-        timestamp: session.start + second * sessions::SECOND,
-        received: (session.start + second * sessions::SECOND).into(),
+        timestamp: session.start + second * bar_schedule::SECOND,
+        received: (session.start + second * bar_schedule::SECOND).into(),
         activity,
         continuous_delta: None,
         opening_prefix: false, opening_auction: None,
@@ -1836,7 +1836,7 @@ fn incomplete_progress_is_sticky_until_a_new_window(
     bars.ingest_on_day(observe(59, BarActivity::NoTrade), &plan);
     bars.ingest_on_day(observe(60, BarActivity::Rebase), &plan);
     bars.ingest_on_day(observe(61, trade), &plan);
-    let first_end = session.start + 60 * sessions::SECOND;
+    let first_end = session.start + 60 * bar_schedule::SECOND;
     let first = bars.close((first_end + bars::CLOSE_DELAY).into(), &instrument).unwrap().unwrap();
     assert_eq!(first.ts_event.as_u64(), first_end);
     assert_eq!(first.volume, Quantity::from(2));
@@ -1851,7 +1851,7 @@ fn incomplete_progress_is_sticky_until_a_new_window(
     assert!(bars.deadline().is_none());
     bars.ingest_on_day(observe(120, trade), &plan);
     bars.ingest_on_day(observe(179, BarActivity::NoTrade), &plan);
-    let end = session.start + 180 * sessions::SECOND;
+    let end = session.start + 180 * bar_schedule::SECOND;
     let recovered = bars.close((end + bars::CLOSE_DELAY).into(), &instrument).unwrap().unwrap();
     assert_eq!(recovered.ts_event.as_u64(), end);
     assert_eq!(recovered.volume, Quantity::from(2));
@@ -1946,7 +1946,7 @@ fn ordinary_planned_bar_does_not_require_tail_evidence(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
@@ -1961,19 +1961,19 @@ fn ordinary_planned_bar_does_not_require_tail_evidence(
     };
     bars.ingest_on_day(first, &plan);
     let tail = BarObservation {
-        timestamp: session.start + last_second * sessions::SECOND,
+        timestamp: session.start + last_second * bar_schedule::SECOND,
         activity: BarActivity::NoTrade,
         ..first
     };
     if last_second != 0 {
         bars.ingest_on_day(tail, &plan);
     }
-    let end = session.start + sessions::MINUTE;
+    let end = session.start + bar_schedule::MINUTE;
     assert!(bars.close(end.into(), &instrument).unwrap().is_none());
     let bar = bars.close((end + bars::CLOSE_DELAY).into(), &instrument).unwrap();
     assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(2)));
     // Neither a published nor a retired incomplete window can reopen.
-    bars.ingest_on_day(BarObservation { timestamp: end - sessions::SECOND, ..first }, &plan);
+    bars.ingest_on_day(BarObservation { timestamp: end - bar_schedule::SECOND, ..first }, &plan);
     assert!(bars.deadline().is_none());
 }
 
@@ -1995,7 +1995,7 @@ fn bar_spanning_a_recess_requires_independent_phase_edges(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let mut sessions = phases.iter().filter(|phase| phase.is_continuous())
         .map(|phase| plan.session_for_phase(phase).unwrap().0);
     let morning = sessions.next().unwrap();
@@ -2006,8 +2006,8 @@ fn bar_spanning_a_recess_requires_independent_phase_edges(
         session, timestamp, received: timestamp.into(), activity, continuous_delta: None, opening_prefix: false, opening_auction: None, day_extrema: None,
     };
     let trade = BarActivity::Trade { price: Price::from("100"), quantity: 1 };
-    let minute = sessions::MINUTE;
-    let second = sessions::SECOND;
+    let minute = bar_schedule::MINUTE;
+    let second = bar_schedule::SECOND;
     // 10:00..10:15 + 10:30..10:45: one 30-minute trading-time window.
     let start = morning.end - 15 * minute;
     for timestamp in (start..morning.end).step_by(minute as usize) {
@@ -2055,7 +2055,7 @@ fn ordinary_prior_window_is_unchanged_by_following_sampled_increment(
     let mut boundary = row(if millis == 500 { "09:00:59" } else { "09:01:00" }, 1 + increment, 101);
     boundary.update_millis = millis;
     boundary.received = snapshot_timestamp(snapshot_datetime(&boundary).unwrap()).unwrap();
-    boundary.received = UnixNanos::new(boundary.received.as_u64() + receive_delay * sessions::SECOND);
+    boundary.received = UnixNanos::new(boundary.received.as_u64() + receive_delay * bar_schedule::SECOND);
     boundary.turnover = known_turnover.then_some(Decimal::from(1000 + 1010 * increment));
     let mut tail = row("09:01:59", 1 + increment, 101);
     tail.turnover = boundary.turnover;
@@ -2101,7 +2101,7 @@ fn located_segment_window_keeps_exact_recess_and_half_second_boundaries(
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let row = |time: &str| trade_snapshot("20261008", "20261008", time, 0, 100);
     let mut frame = row(clock);
     frame.update_millis = millis;
@@ -2109,7 +2109,7 @@ fn located_segment_window_keeps_exact_recess_and_half_second_boundaries(
     let phase = phases.iter().find(|phase| phase.is_continuous()
         && (phase.start.as_u64()..=phase.end.as_u64()).contains(&timestamp)).unwrap();
     let (session, _) = plan.session_for_phase(phase).unwrap();
-    let window = plan.window(session, timestamp, minutes * sessions::MINUTE).unwrap();
+    let window = plan.window(session, timestamp, minutes * bar_schedule::MINUTE).unwrap();
     assert_eq!(window.start, row(start).received.as_u64());
     assert_eq!(window.end, row(end).received.as_u64());
 }
@@ -2127,9 +2127,9 @@ fn native_half_second_windows_are_monotone_on_observed_coordinate_domain(
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let day = "2026-10-09".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
-    let step = sessions::SECOND / 2;
-    let width = minutes * sessions::MINUTE;
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
+    let step = bar_schedule::SECOND / 2;
+    let width = minutes * bar_schedule::MINUTE;
     let mut previous = None;
     for phase in phases.iter().filter(|phase| phase.is_continuous()) {
         let (session, _) = plan.session_for_phase(phase).unwrap();
@@ -2301,13 +2301,13 @@ fn direct_bar_ohlc_excludes_carried_prices_when_the_window_has_trades(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let mut series = ["1-MINUTE", "5-MINUTE"].map(|period| {
         let kind = test_bar_type(instrument.id, period);
         BarSeries::new(kind, bars::period(kind, instrument.id).unwrap())
     });
-    let second = sessions::SECOND;
+    let second = bar_schedule::SECOND;
     let observe = |offset: u64, activity| BarObservation {
         session,
         timestamp: session.start + offset * second,
@@ -2383,11 +2383,11 @@ fn ordered_pending_windows_preserve_unaffected_prefix_and_recovery() {
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
-    let second = sessions::SECOND;
+    let second = bar_schedule::SECOND;
     let observe = |offset: u64, activity| BarObservation {
         session,
         timestamp: session.start + offset * second,
@@ -2437,23 +2437,23 @@ fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     for second in [0, 59, 60, 119] {
         bars.ingest_on_day(BarObservation {
             session,
-            timestamp: session.start + second * sessions::SECOND,
-            received: (session.start + second * sessions::SECOND).into(),
+            timestamp: session.start + second * bar_schedule::SECOND,
+            received: (session.start + second * bar_schedule::SECOND).into(),
             activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
             continuous_delta: None,
             opening_prefix: false, opening_auction: None,
             day_extrema: None,
         }, &plan);
     }
-    let first_end = session.start + sessions::MINUTE;
-    let second_end = first_end + sessions::MINUTE;
+    let first_end = session.start + bar_schedule::MINUTE;
+    let second_end = first_end + bar_schedule::MINUTE;
     let cutoff = UnixNanos::new(first_end + bars::CLOSE_DELAY);
     let now = UnixNanos::new(second_end + bars::CLOSE_DELAY);
     let first = bars.close_at(cutoff, now, &instrument).unwrap().unwrap();
@@ -2474,14 +2474,14 @@ fn ordinary_later_window_does_not_require_near_start_snapshot() {
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |second: u64, activity| BarObservation {
         session,
-        timestamp: session.start + second * sessions::SECOND,
-        received: (session.start + second * sessions::SECOND).into(),
+        timestamp: session.start + second * bar_schedule::SECOND,
+        received: (session.start + second * bar_schedule::SECOND).into(),
         activity,
         continuous_delta: None,
         opening_prefix: false, opening_auction: None,
@@ -2501,13 +2501,13 @@ fn ordinary_later_window_does_not_require_near_start_snapshot() {
     bars.ingest_on_day(observe(119, BarActivity::NoTrade), &plan);
     bars.ingest_on_day(observe(120, trade), &plan);
     bars.ingest_on_day(observe(179, BarActivity::NoTrade), &plan);
-    let now = (session.start + 182 * sessions::SECOND).into();
+    let now = (session.start + 182 * bar_schedule::SECOND).into();
     let first = bars.close(now, &instrument).unwrap().unwrap();
     let second = bars.close(now, &instrument).unwrap().unwrap();
     let recovered = bars.close(now, &instrument).unwrap().unwrap();
-    assert_eq!(first.ts_event.as_u64(), session.start + 60 * sessions::SECOND);
-    assert_eq!(second.ts_event.as_u64(), session.start + 120 * sessions::SECOND);
-    assert_eq!(recovered.ts_event.as_u64(), session.start + 180 * sessions::SECOND);
+    assert_eq!(first.ts_event.as_u64(), session.start + 60 * bar_schedule::SECOND);
+    assert_eq!(second.ts_event.as_u64(), session.start + 120 * bar_schedule::SECOND);
+    assert_eq!(recovered.ts_event.as_u64(), session.start + 180 * bar_schedule::SECOND);
     assert_eq!(first.volume, Quantity::from(1));
     assert_eq!(second.volume, Quantity::from(1));
     assert_eq!(recovered.volume, Quantity::from(1));
@@ -2651,7 +2651,7 @@ fn shfe_bar_attribution_moves_the_last_half_second_at_an_interior_minute() {
     let phase = calendar.session_at("RB", timestamp).unwrap().unwrap();
     let (session, _) = plan.session_for_phase(phase).unwrap();
     let closing = plan
-        .window(session, timestamp.as_u64(), sessions::MINUTE)
+        .window(session, timestamp.as_u64(), bar_schedule::MINUTE)
         .unwrap();
     assert_eq!(closing.end, row("10:15:00", 0, 1).received.as_u64());
 }
@@ -2698,7 +2698,7 @@ fn opening_bar_requires_verified_auction_and_supported_attribution(
     let calendar = calendar.exchange(CtpExchange::Shfe).unwrap();
     let instrument = instrument();
     let bar_type = test_bar_type(instrument.id, "1-MINUTE");
-    let mut bars = BarSeries::new(bar_type, BarPeriod::Intraday(sessions::MINUTE));
+    let mut bars = BarSeries::new(bar_type, BarPeriod::Intraday(bar_schedule::MINUTE));
     let mut trades = TestBarObservations::default();
     let row = |time, volume, price| trade_snapshot(civil_day, "20261009", time, volume, price);
     let before_time = if auction == "20:59:00" { "20:58:59" } else { "08:58:59" };
@@ -2753,13 +2753,13 @@ fn ingest_calendar_days(
     for (index, day) in days.iter().enumerate() {
         let day = day.parse::<Date>().unwrap();
         let phases = exchange.sessions("RB", day).unwrap();
-        let plan = sessions::TradingDay::new(phases).unwrap();
+        let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
         let price = Price::from_decimal_dp(Decimal::from(100 + index as u64), 0).unwrap();
         let low = Price::from_decimal_dp(Decimal::from(90 + index as u64), 0).unwrap();
         let high = Price::from_decimal_dp(Decimal::from(120 - index as u64), 0).unwrap();
         for phase in phases.iter().filter(|phase| phase.is_continuous()) {
             let (session, _) = plan.session_for_phase(phase).unwrap();
-            for timestamp in (session.start..session.end).step_by(sessions::MINUTE as usize) {
+            for timestamp in (session.start..session.end).step_by(bar_schedule::MINUTE as usize) {
                 let auction = plan.is_first(session) && timestamp == session.start;
                 bars.ingest_planned(
                     BarObservation {
@@ -2894,9 +2894,9 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
     let phases = exchange
         .sessions(&product, captured.session.trading_day)
         .unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let mut quantity = 0_u64;
-    let captured_minute = captured.timestamp / sessions::MINUTE * sessions::MINUTE;
+    let captured_minute = captured.timestamp / bar_schedule::MINUTE * bar_schedule::MINUTE;
     series[1].ingest_on_day(
         BarObservation {
             timestamp: captured_minute,
@@ -2910,12 +2910,12 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
     );
     series[1].ingest_on_day(captured, &plan);
     series[1].ingest_on_day(
-        BarObservation { timestamp: captured_minute + 59 * sessions::SECOND, ..captured },
+        BarObservation { timestamp: captured_minute + 59 * bar_schedule::SECOND, ..captured },
         &plan,
     );
     for phase in phases.iter().filter(|phase| phase.is_continuous()) {
         let (session, _) = plan.session_for_phase(phase).unwrap();
-        for timestamp in (session.start..session.end).step_by(sessions::MINUTE as usize) {
+        for timestamp in (session.start..session.end).step_by(bar_schedule::MINUTE as usize) {
             series[0]
                 .ingest_planned(
                     BarObservation {
@@ -3028,7 +3028,7 @@ fn calendar_week_starts_with_the_friday_night_of_the_following_business_week() {
     let night_start = snapshot_timestamp("2026-10-09T21:00:00".parse().unwrap()).unwrap();
     let phase = exchange.session_at("RB", night_start).unwrap().unwrap();
     assert_eq!(phase.trading_day, monday);
-    let plan = sessions::TradingDay::new(exchange.sessions("RB", monday).unwrap()).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(exchange.sessions("RB", monday).unwrap()).unwrap();
     let (session, _) = plan.session_for_phase(phase).unwrap();
     let calendar_window = periods::CalendarWindow::new(
         periods::CalendarPeriod::Weeks(1),
@@ -3057,7 +3057,7 @@ fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
     let calendar = test_calendar();
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let phases = exchange.sessions("RB", "2026-10-08".parse().unwrap()).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(phases.iter().find(|phase| phase.is_continuous()).unwrap()).unwrap();
     let start = session.start;
     let trade = |timestamp| BarObservation {
@@ -3069,21 +3069,21 @@ fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
         continuous_delta: None,
         opening_prefix: false, opening_auction: None,
     };
-    let first_end = start + sessions::MINUTE;
-    let second_end = first_end + sessions::MINUTE;
+    let first_end = start + bar_schedule::MINUTE;
+    let second_end = first_end + bar_schedule::MINUTE;
     series.ingest_on_day(trade(start), &plan);
-    series.ingest_on_day(trade(first_end - sessions::SECOND), &plan);
-    assert!(series.close((first_end + 2 * sessions::SECOND).into(), &instrument).unwrap().is_some());
-    series.ingest_on_day(trade(first_end + 3 * sessions::SECOND), &plan);
+    series.ingest_on_day(trade(first_end - bar_schedule::SECOND), &plan);
+    assert!(series.close((first_end + 2 * bar_schedule::SECOND).into(), &instrument).unwrap().is_some());
+    series.ingest_on_day(trade(first_end + 3 * bar_schedule::SECOND), &plan);
     assert!(series.deadline().is_some());
     series.interrupt();
     assert!(series.deadline().is_none());
     series.ingest_on_day(trade(start), &plan);
-    series.ingest_on_day(trade(first_end + 5 * sessions::SECOND), &plan);
+    series.ingest_on_day(trade(first_end + 5 * bar_schedule::SECOND), &plan);
     assert!(series.deadline().is_none());
     series.ingest_on_day(trade(second_end), &plan);
-    series.ingest_on_day(trade(second_end + 59 * sessions::SECOND), &plan);
-    assert!(series.close((second_end + sessions::MINUTE + 2 * sessions::SECOND).into(), &instrument).unwrap().is_some());
+    series.ingest_on_day(trade(second_end + 59 * bar_schedule::SECOND), &plan);
+    assert!(series.close((second_end + bar_schedule::MINUTE + 2 * bar_schedule::SECOND).into(), &instrument).unwrap().is_some());
 }
 
 #[test]
@@ -3267,7 +3267,7 @@ fn validates_bar_durations_from_the_nautilus_spec(
     let id = instrument().id;
     assert_eq!(
         bars::period(test_bar_type(id, period), id).ok(),
-        expected_seconds.map(|seconds| BarPeriod::Intraday(seconds * sessions::SECOND))
+        expected_seconds.map(|seconds| BarPeriod::Intraday(seconds * bar_schedule::SECOND))
     );
 }
 
@@ -3635,7 +3635,7 @@ valid_until = 2027-01-01
 }
 
 // Benchmark the shared production market path, without SDK callback
-// copying, queueing, Egress or Core. Inputs are prebuilt; no real sleeps.
+// copying, queueing, DataPublisher or Core. Inputs are prebuilt; no real sleeps.
 // This is a correctness-checked microbenchmark, not a live latency SLA.
 #[test]
 #[ignore = "release-mode data-path benchmark"]
@@ -3774,7 +3774,7 @@ fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() 
     let period = bars::period(kind, instrument.id).unwrap();
     let mut market = InstrumentData::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
-    let mut egress = Egress::new(sender.into()).unwrap();
+    let mut publisher = DataPublisher::new(sender.into()).unwrap();
     let now = std::time::Instant::now();
     let mut desired = Subscriptions::default();
     desired.bars.insert(kind, BarSubscription { period, instance: 1 });
@@ -3794,7 +3794,7 @@ fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() 
     ] {
         let mut raw = worker_test_frame("20261008", clock, volume, now);
         let normalized = MarketSnapshot::from_raw(&mut raw, &instrument, true, false, true, false).unwrap();
-        assert!(market.process(raw, &mut egress).unwrap());
+        assert!(market.process(raw, &mut publisher).unwrap());
         ingest_recorded_bar_frame(&mut source, &mut replay, &normalized, &instrument, exchange, "RB").unwrap();
         assert_eq!(market.next_deadline(), replay[0].1.deadline());
         if matches!(clock, "09:00:59" | "09:01:59" | "09:02:59") {
@@ -3815,7 +3815,7 @@ fn worker_and_recorded_replay_agree_on_bar_admission_and_counter_interruption() 
     assert!(market.next_deadline().is_none());
     assert!(replay[0].1.deadline().is_none());
     assert!(events.is_empty());
-    egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    publication::remove_handler(&mut Some(publisher.correlation())).unwrap();
 }
 
 #[rstest]
@@ -3831,7 +3831,7 @@ fn planned_window_deadlines_use_actual_calendar_end_class(
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let instrument = instrument();
     let phases = exchange.sessions("RB", "2026-10-08".parse().unwrap()).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(
         phases.iter().find(|phase| phase.is_continuous()).unwrap(),
     ).unwrap();
@@ -3843,15 +3843,15 @@ fn planned_window_deadlines_use_actual_calendar_end_class(
         ("30-MINUTE", 30, 60, 105, ordinary),
     ] {
         let kind = test_bar_type(instrument.id, period);
-        let mut bars = BarSeries::new(kind, BarPeriod::Intraday(width * sessions::MINUTE))
+        let mut bars = BarSeries::new(kind, BarPeriod::Intraday(width * bar_schedule::MINUTE))
             .with_close_policy(policy);
-        let at = session.start + start * sessions::MINUTE;
+        let at = session.start + start * bar_schedule::MINUTE;
         bars.ingest_on_day(BarObservation {
             session, timestamp: at, received: at.into(),
             activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
             continuous_delta: None, opening_prefix: false, opening_auction: None, day_extrema: None,
         }, &plan);
-        assert_eq!(bars.deadline(), Some(session.start + end * sessions::MINUTE + budget * 1_000_000));
+        assert_eq!(bars.deadline(), Some(session.start + end * bar_schedule::MINUTE + budget * 1_000_000));
     }
 }
 
@@ -3872,7 +3872,7 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(
         phases.iter().find(|phase| phase.is_continuous()).unwrap(),
     ).unwrap();
@@ -3888,7 +3888,7 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
         day_extrema: None,
     };
     bars.ingest_on_day(first, &plan);
-    let end = session.start + sessions::MINUTE;
+    let end = session.start + bar_schedule::MINUTE;
     assert_eq!(bars.deadline(), Some(end + bars::CLOSE_DELAY));
     let receipt = session.start + (source_ms + receipt_delay_ms) * 1_000_000;
     bars.ingest_on_day(BarObservation {
@@ -3907,7 +3907,7 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
     assert_eq!(bar.ts_init.as_u64(), receipt.max(expected));
     assert_eq!(bar.volume, Quantity::from(2));
     assert_eq!(bar.close, Price::from("100"));
-    let next = bars.close((end + sessions::MINUTE + bars::CLOSE_DELAY).into(), &instrument).unwrap();
+    let next = bars.close((end + bar_schedule::MINUTE + bars::CLOSE_DELAY).into(), &instrument).unwrap();
     assert_eq!(next.map(|bar| (bar.volume, bar.open)),
         positive.then_some((Quantity::from(3), Price::from("105"))));
     assert!(bars.deadline().is_none());
@@ -4037,13 +4037,13 @@ fn empty_window_uses_receipt_deadline_even_without_timer(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(
         phases.iter().find(|phase| phase.is_continuous()).unwrap(),
     ).unwrap();
     let kind = test_bar_type(instrument.id, "1-MINUTE");
     let mut series = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
-    let end = session.start + sessions::MINUTE;
+    let end = session.start + bar_schedule::MINUTE;
     let cutoff = end + bars::CLOSE_DELAY;
     let first = BarObservation {
         session,
@@ -4057,7 +4057,7 @@ fn empty_window_uses_receipt_deadline_even_without_timer(
     series.ingest_on_day(first, &plan);
     assert!(series.deadline().is_none());
     series.ingest_on_day(BarObservation {
-        timestamp: end - sessions::SECOND,
+        timestamp: end - bar_schedule::SECOND,
         received: (cutoff + beyond_cutoff_ns).into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
         ..first
@@ -4238,7 +4238,7 @@ fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
     // native connection or a real monotonic clock.
     let mut replay = InstrumentData::<u64>::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let mut egress = Egress::new(sender.into()).unwrap();
+    let mut publisher = DataPublisher::new(sender.into()).unwrap();
     let now = std::time::Instant::now();
     let mut desired = Subscriptions::default();
     desired.bars.insert(kind, BarSubscription { period, instance: 1 });
@@ -4249,7 +4249,7 @@ fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
         ("08:59:00", 0), ("09:00:00", 1), ("09:03:00", 1),
         ("09:03:30", 2),
     ].into_iter().enumerate() {
-        assert!(live.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
+        assert!(live.process(worker_test_frame("20261008", clock, volume, now), &mut publisher).unwrap());
         assert!(replay.process_frame(worker_test_frame("20261008", clock, volume, i as u64 + 1), |data| {
             output.push(data);
             Ok(true)
@@ -4259,7 +4259,7 @@ fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
     assert!(output.is_empty());
     assert!(events.is_empty());
     let cutoff = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
-    assert!(live.close_due(cutoff, cutoff, |data| egress.publish(data)).unwrap());
+    assert!(live.close_due(cutoff, cutoff, |data| publisher.publish(data)).unwrap());
     assert!(replay.close_due(cutoff, cutoff, |data| {
         output.push(data);
         Ok(true)
@@ -4280,7 +4280,7 @@ fn replay_receipt_order_uses_the_same_market_processing_and_close_as_live() {
     assert!(events.is_empty());
     assert!(live.next_deadline().is_none());
     assert!(replay.next_deadline().is_none());
-    egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    publication::remove_handler(&mut Some(publisher.correlation())).unwrap();
 }
 
 #[rstest]
@@ -4299,7 +4299,7 @@ fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
     let period = bars::period(kind, instrument.id).unwrap();
     let mut market = InstrumentData::new(instrument.clone(), MarketCalendar::Borrowed(exchange));
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
-    let mut egress = Egress::new(sender.into()).unwrap();
+    let mut publisher = DataPublisher::new(sender.into()).unwrap();
     // Model a callback already waiting in the FIFO without sleeping or
     // altering its captured wall-clock receipt or source time.
     let now = std::time::Instant::now() - Duration::from_secs(queue_age_secs);
@@ -4308,7 +4308,7 @@ fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
     market.configure(desired, now - Duration::from_millis(1));
 
     for (clock, volume) in [("08:59:00", 0), ("09:00:00", 1)] {
-        assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
+        assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut publisher).unwrap());
     }
     let deadline = market.next_deadline().unwrap();
     // No observation is not an interruption. The next source timestamp
@@ -4321,7 +4321,7 @@ fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
     }
 
     for (clock, volume) in [("09:03:00", 1), ("09:03:30", 2), ("09:04:59", 2)] {
-        assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut egress).unwrap());
+        assert!(market.process(worker_test_frame("20261008", clock, volume, now), &mut publisher).unwrap());
     }
     let cutoff = trade_snapshot("20261008", "20261008", "09:05:02", 2, 3100).received;
     let bar = market.bars.get_mut(&kind).unwrap().1.close_at(cutoff, cutoff, &instrument).unwrap();
@@ -4330,7 +4330,7 @@ fn worker_sparse_silence_is_not_a_counter_or_bar_interruption(
                                 Price::from("3100"), Price::from("3100"))));
     assert!(market.next_deadline().is_none());
     assert!(events.is_empty());
-    egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    publication::remove_handler(&mut Some(publisher.correlation())).unwrap();
 }
 
 #[rstest]
@@ -4343,7 +4343,7 @@ fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recove
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let mut market = InstrumentData::new(instrument(), MarketCalendar::Borrowed(exchange));
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let mut egress = Egress::new(sender.into()).unwrap();
+    let mut publisher = DataPublisher::new(sender.into()).unwrap();
     // Preserve the exact relative subscription boundaries even when all
     // frames have waited longer than the former queue-age threshold.
     let now = std::time::Instant::now() - Duration::from_secs(queue_age_secs);
@@ -4357,7 +4357,7 @@ fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recove
     market.configure(desired.clone(), original);
 
     let mut frame = |market: &mut InstrumentData<'_>, raw: RawMarketData| {
-        assert!(market.process(raw, &mut egress).unwrap());
+        assert!(market.process(raw, &mut publisher).unwrap());
         let mut data = Vec::new();
         while let Ok(event) = events.try_recv() {
             let DataEvent::Data(event) = event else { panic!("unexpected dispatcher marker") };
@@ -4396,7 +4396,7 @@ fn worker_preserves_counter_facts_across_subscriptions_invalid_prices_and_recove
     let recovery = frame(&mut market, raw("09:00:09", 130, now));
     assert!(matches!(recovery.as_slice(), [Data::Custom(_), Data::Quote(_), Data::BookDeltas(_)]));
     assert_eq!(trades(&frame(&mut market, raw("09:00:10", 132, now))), vec![Quantity::from(2)]);
-    egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    publication::remove_handler(&mut Some(publisher.correlation())).unwrap();
 }
 
 #[test]
@@ -4405,7 +4405,7 @@ fn worker_rejects_out_of_lifetime_frames_before_advancing_standard_watermark() {
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let mut market = InstrumentData::new(instrument(), MarketCalendar::Borrowed(exchange));
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let mut egress = Egress::new(sender.into()).unwrap();
+    let mut publisher = DataPublisher::new(sender.into()).unwrap();
     let now = std::time::Instant::now();
     let mut desired = Subscriptions::default();
     desired.set_raw(true).unwrap();
@@ -4415,16 +4415,16 @@ fn worker_rejects_out_of_lifetime_frames_before_advancing_standard_watermark() {
     market.configure(desired, now - Duration::from_millis(1));
     let expired = worker_test_frame("20270116", "09:00:00", 500, now);
     assert!(expired.ts_init > market.instrument.expiration_ns);
-    assert!(market.process(expired, &mut egress).unwrap());
+    assert!(market.process(expired, &mut publisher).unwrap());
     assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Custom(_))));
     assert!(events.is_empty());
     let valid = worker_test_frame("20261130", "09:00:00", 100, now);
-    assert!(market.process(valid, &mut egress).unwrap());
+    assert!(market.process(valid, &mut publisher).unwrap());
     assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Custom(_))));
     assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::Quote(_))));
     assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(Data::BookDepth(_))));
     assert!(events.is_empty());
-    egress::remove_handler(&mut Some(egress.correlation())).unwrap();
+    publication::remove_handler(&mut Some(publisher.correlation())).unwrap();
 }
 
 #[test]
@@ -4906,10 +4906,10 @@ fn bar_day_plan_rejects_unmatched_auction_without_rewriting_calendar_semantics()
     };
     let matching = phase(10, 20, TradingPhase::AuctionMatching);
     let continuous = phase(30, 40, TradingPhase::Continuous);
-    assert!(sessions::TradingDay::new(&[matching, continuous]).is_err());
+    assert!(bar_schedule::BarDayPlan::new(&[matching, continuous]).is_err());
     let continuous = phase(20, 40, TradingPhase::Continuous);
-    assert!(sessions::TradingDay::new(&[matching, continuous]).is_ok());
-    assert!(sessions::TradingDay::new(&[]).is_err());
+    assert!(bar_schedule::BarDayPlan::new(&[matching, continuous]).is_ok());
+    assert!(bar_schedule::BarDayPlan::new(&[]).is_err());
 }
 
 #[test]
@@ -5000,7 +5000,7 @@ fn failed_calendar_plan_remains_a_failure_on_the_same_day() {
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let phase = phases.iter().find(|phase| phase.is_continuous()).unwrap();
     let (session, _) = plan.session_for_phase(phase).unwrap();
     let bar_type = test_bar_type(instrument.id, "1-DAY");
@@ -5301,7 +5301,7 @@ fn standard_bar_commands_track_each_subscription_independently() {
     assert!(reader()[&id].bars[&short].instance > initial);
     assert_eq!(
         reader()[&id].bars[&long].period,
-        BarPeriod::Intraday(3600 * sessions::SECOND)
+        BarPeriod::Intraday(3600 * bar_schedule::SECOND)
     );
     clock.borrow_mut().advance_time(
         trade_snapshot("20261231", "20261231", "09:00:00", 0, 100).received,
@@ -5323,12 +5323,12 @@ fn planned_periods_follow_compressed_business_day_not_session_reset(
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let timestamp = |time| trade_snapshot("20261008", "20261008", time, 0, 100).received;
     let reopen = timestamp("10:30:00");
     let phase = exchange.session_at("RB", reopen).unwrap().unwrap();
     let (session, _) = plan.session_for_phase(phase).unwrap();
-    let window = plan.window(session, reopen.as_u64(), minutes * sessions::MINUTE).unwrap();
+    let window = plan.window(session, reopen.as_u64(), minutes * bar_schedule::MINUTE).unwrap();
     assert_eq!(window.start, timestamp(expected_start).as_u64());
     assert_eq!(window.end, timestamp(expected_end).as_u64());
 }
@@ -5870,7 +5870,7 @@ fn clock_close_distinguishes_final_phase_silence_from_unobserved_phase(
     let instrument = instrument();
     let day = "2026-10-08".parse().unwrap();
     let phases = exchange.sessions("RB", day).unwrap();
-    let plan = sessions::TradingDay::new(phases).unwrap();
+    let plan = bar_schedule::BarDayPlan::new(phases).unwrap();
     let (session, _) = plan.session_for_phase(
         phases.iter().find(|phase| phase.is_continuous()).unwrap(),
     ).unwrap();

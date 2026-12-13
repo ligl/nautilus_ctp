@@ -10,12 +10,12 @@ use crate::calendar::{ExchangeCalendar, TradingPhase};
 use super::{
     TimedSnapshot, validated_price,
     observation::{AuctionTrade, CounterChange, CounterObservation},
-    sessions::{MINUTE, Session, TradingDay},
+    bar_schedule::{MINUTE, BarSession, BarDayPlan},
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct BarObservation {
-    pub session: Session,
+    pub session: BarSession,
     pub timestamp: u64,
     pub received: UnixNanos,
     pub activity: BarActivity,
@@ -42,7 +42,7 @@ pub(super) struct BarObservation {
 /// the observed quantity is sampled at LastPrice, not reconstructed fills.
 #[derive(Clone, Copy)]
 pub(super) struct ContinuousDeltaEvidence {
-    pub previous_session: Session,
+    pub previous_session: BarSession,
     pub previous_timestamp: u64,
 }
 
@@ -55,14 +55,14 @@ pub(super) enum BarActivity {
     /// attribution across a planned recess cannot be established.
     Unallocated {
         quantity: u64,
-        previous_session: Session,
+        previous_session: BarSession,
         previous_timestamp: u64,
     },
 }
 
 // A carried zero-counter proof may join only adjacent continuous phases
 // of the same business day, without an intervening opening auction.
-fn plan_zero_recess_bridge(plan: Option<&TradingDay>, last: LocatedSample, session: Session) -> bool {
+fn plan_zero_recess_bridge(plan: Option<&BarDayPlan>, last: LocatedSample, session: BarSession) -> bool {
     !last.auction && last.session.trading_day == session.trading_day
         && plan.is_some_and(|plan| plan.adjacent(last.session, session)
             && !plan.has_opening_auction(session))
@@ -78,12 +78,12 @@ pub(super) struct BarObservationState {
     // The compiled calendar is immutable for this market. Cache both
     // outcomes by business day; an unsupported plan is not retryable
     // on every snapshot, and a prior day's plan is not a fallback.
-    plan: Option<(Date, std::result::Result<TradingDay, String>)>,
+    plan: Option<(Date, std::result::Result<BarDayPlan, String>)>,
 }
 
 #[derive(Clone, Copy)]
 struct LocatedSample {
-    session: Session,
+    session: BarSession,
     timestamp: UnixNanos,
     auction: bool,
     opening_auction: Option<AuctionTrade>,
@@ -96,7 +96,7 @@ impl BarObservationState {
         self.off_session_zero = None;
     }
 
-    pub(super) fn plan(&self) -> Option<&TradingDay> {
+    pub(super) fn plan(&self) -> Option<&BarDayPlan> {
         self.plan.as_ref().and_then(|(_, plan)| plan.as_ref().ok())
     }
 
@@ -119,8 +119,8 @@ impl BarObservationState {
         }
         let day = phase.trading_day;
         if self.plan.as_ref().is_none_or(|(cached, _)| *cached != day) {
-            let result = (|| -> Result<TradingDay> {
-                TradingDay::new(calendar.sessions(product, day)?)
+            let result = (|| -> Result<BarDayPlan> {
+                BarDayPlan::new(calendar.sessions(product, day)?)
             })();
             if result.is_err() {
                 // A rejected day supplies no located endpoint or carried
@@ -180,7 +180,7 @@ impl BarObservationState {
         observed: CounterObservation,
         matched: Option<AuctionTrade>,
         instrument: &FuturesContract,
-        session: Session,
+        session: BarSession,
         auction: bool,
     ) -> Option<BarObservation> {
         let timestamp = snapshot.timestamp.as_u64();

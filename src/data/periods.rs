@@ -7,7 +7,7 @@ use nautilus_model::instruments::FuturesContract;
 
 use crate::calendar::ExchangeCalendar;
 
-use super::sessions::{Session, Window};
+use super::bar_schedule::{BarSession, BarWindow};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CalendarPeriod {
@@ -105,7 +105,7 @@ impl CalendarWindow {
         (self.first_day..=self.last_day).contains(&day)
     }
 
-    pub(super) fn window(&self, session: Session, timestamp: u64) -> Result<Window> {
+    pub(super) fn window(&self, session: BarSession, timestamp: u64) -> Result<BarWindow> {
         let index = self
             .segments
             .binary_search_by_key(&session.start, |segment| segment.source_start)
@@ -116,7 +116,7 @@ impl CalendarWindow {
             (segment.start..=segment.end).contains(&timestamp),
             "snapshot outside its contract window"
         );
-        Ok(Window {
+        Ok(BarWindow {
             start: self.start,
             end: self.end,
             elapsed: segment.elapsed + (timestamp - segment.start),

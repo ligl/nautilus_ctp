@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 const BATCH_SIZE: usize = 256;
 
 #[derive(Default)]
-struct DispatcherReceipt {
+struct DispatcherAck {
     awaiting_ack: AtomicBool,
     acknowledged: Notify,
 }
@@ -26,17 +26,17 @@ struct DispatcherReceipt {
 /// A private dispatcher acknowledgement travels on the same FIFO as the data.
 /// Waiting for it before issuing a second marker bounds two batches in flight.
 /// A stalled dispatcher is treated as a feed gap so deltas and bars can rebase.
-pub(super) struct Egress {
+pub(super) struct DataPublisher {
     sender: EventSender<DataEvent>,
     correlation: UUID4,
-    receipt: Arc<DispatcherReceipt>,
+    receipt: Arc<DispatcherAck>,
     batch_size: usize,
 }
 
-impl Egress {
+impl DataPublisher {
     pub(super) fn new(sender: EventSender<DataEvent>) -> Result<Self> {
         let correlation = UUID4::new();
-        let receipt = Arc::new(DispatcherReceipt::default());
+        let receipt = Arc::new(DispatcherAck::default());
         arm_ack(correlation, Arc::downgrade(&receipt))?;
         Ok(Self {
             sender,
@@ -107,7 +107,7 @@ pub(super) fn remove_handler(correlation: &mut Option<UUID4>) -> Result<()> {
     Ok(())
 }
 
-fn arm_ack(correlation: UUID4, receipt: Weak<DispatcherReceipt>) -> Result<()> {
+fn arm_ack(correlation: UUID4, receipt: Weak<DispatcherAck>) -> Result<()> {
     let handler = TypedHandler::from(move |_: &DataResponseEnvelope| {
         if let Some(ack) = receipt.upgrade() {
             // A terminal envelope removes its handler before invoking it.
@@ -132,7 +132,7 @@ fn arm_ack(correlation: UUID4, receipt: Weak<DispatcherReceipt>) -> Result<()> {
 mod tests {
     use super::*;
 
-    impl Egress {
+    impl DataPublisher {
         fn ready(&self) -> bool {
             self.batch_size < BATCH_SIZE || !self.receipt.awaiting_ack.load(Ordering::Acquire)
         }
@@ -146,8 +146,8 @@ mod tests {
     #[test]
     fn handler_cleanup_retains_correlation_on_borrow_conflict() {
         let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
-        let egress = Egress::new(sender.into()).unwrap();
-        let id = egress.correlation();
+        let publisher = DataPublisher::new(sender.into()).unwrap();
+        let id = publisher.correlation();
         let mut correlation = Some(id);
         let bus = msgbus::get_message_bus();
         let borrowed = bus.borrow_mut();
@@ -165,16 +165,16 @@ mod tests {
     async fn recovery_drains_unmarked_tail_after_the_outstanding_ack() {
         use std::{future::{Future, poll_fn}, task::Poll};
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let mut egress = Egress::new(sender.into()).unwrap();
+        let mut publisher = DataPublisher::new(sender.into()).unwrap();
         let quote = QuoteTick::new(
             "rb2701.SHFE".parse().unwrap(),
             Price::from("3100"), Price::from("3101"),
             Quantity::from(1), Quantity::from(1), 1.into(), 1.into(),
         );
         for _ in 0..BATCH_SIZE + 2 {
-            assert!(egress.publish(quote.into()).unwrap());
+            assert!(publisher.publish(quote.into()).unwrap());
         }
-        let mut drain = Box::pin(egress.drain());
+        let mut drain = Box::pin(publisher.drain());
         poll_fn(|cx| {
             assert!(drain.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -199,13 +199,13 @@ mod tests {
         assert!(events.is_empty());
         msgbus::send_response_envelope(&tail);
         drain.await.unwrap();
-        assert!(egress.publish(quote.into()).unwrap());
+        assert!(publisher.publish(quote.into()).unwrap());
     }
 
     #[test]
     fn dispatcher_stall_limits_queued_events_and_ack_allows_progress() {
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let mut egress = Egress::new(sender.into()).unwrap();
+        let mut publisher = DataPublisher::new(sender.into()).unwrap();
         let quote = QuoteTick::new(
             "rb2701.SHFE".parse().unwrap(),
             Price::from("3100"),
@@ -216,11 +216,11 @@ mod tests {
             1.into(),
         );
         for _ in 0..2 * BATCH_SIZE {
-            assert!(egress.publish(quote.into()).unwrap());
+            assert!(publisher.publish(quote.into()).unwrap());
         }
         assert_eq!(events.len(), 2 * BATCH_SIZE + 1);
-        assert!(!egress.ready());
-        assert!(egress.publish(quote.into()).is_err());
+        assert!(!publisher.ready());
+        assert!(publisher.publish(quote.into()).is_err());
         for _ in 0..BATCH_SIZE {
             assert!(matches!(events.try_recv().unwrap(), DataEvent::Data(_)));
         }
@@ -228,7 +228,7 @@ mod tests {
             panic!("expected dispatcher marker")
         };
         msgbus::send_response_envelope(&ack);
-        assert!(egress.ready());
-        assert!(egress.publish(quote.into()).unwrap());
+        assert!(publisher.ready());
+        assert!(publisher.publish(quote.into()).unwrap());
     }
 }
