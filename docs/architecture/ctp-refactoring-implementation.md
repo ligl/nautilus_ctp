@@ -1145,3 +1145,23 @@ python3 tests/regression/run-hotpath-alloc.py --family both --repeats 3
 python3 tests/regression/compare-m5-baselines.py BASELINE_EVIDENCE CANDIDATE_EVIDENCE
 ```
 同机 A/B 两组需使用相同可选 --cpu N（N 在实际 affinity 内）。P0 --rate-admission 仍独立验证隐式 instrument/commission query count；自动资金/恢复 query 的实际 RTT、命令排队 age、MD callback queue 到 Core apply、锁等待/持有时长、native SDK/其他线程分配和实际峰值内存均不在本轮 benchmark scope，须另有证据后才能声称完整 hot path 性能通过。P3 工具候选完成，实际性能验收未完成；不继续无 profile 依据的大规模结构重构。
+
+### 13.69 Hot path 第二轮复审（2026-12-14）
+
+基线 8ad8e87。重新检查 native callback、MD worker、projection/publication、Core command preparation、Trader worker、typed/report ingress、native handoff 及锁定 Core 类型。以下是静态审查；P0–P3 新代码尚无统一编译或实测验收，不把无显式分配等同于整个链路零分配。
+
+本轮明确收敛：
+- [642deff](https://github.com/ligl/nautilus_ctp/commit/642defffa475d4a420811ddefcd342395cfb0fa1) report-owned cancel 直接借用已验证的原始 InvestorRow，不深拷贝 String 字段。保留 route lock 覆盖 synchronous SDK handoff 的语义；不宣称缩短 SDK 阻塞时间。
+- [084ba1e](https://github.com/ligl/nautilus_ctp/commit/084ba1ef9a158404c6f03a202e496196c4654d9d)、[50e56e3](https://github.com/ligl/nautilus_ctp/commit/50e56e39af69439d3e15ab25b703aab6f976d3aa)、[1722c7c](https://github.com/ligl/nautilus_ctp/commit/1722c7c8750ba4807b3c39ea237ac080a0971cb2) single cancel inline，real batch 仍保留 Vec；同一队列 reservation、原顺序、每成员 generation admission 和未发送 suffix denial；补充 single/batch/empty iterator 等价测试。WorkerRequest inline payload 尺寸需测量，不宣称总体内存下降。
+- [d23d3af](https://github.com/ligl/nautilus_ctp/commit/d23d3afcc77ac0dbedb0b92b9e4a3edb220ef179)、[215a8fa](https://github.com/ligl/nautilus_ctp/commit/215a8fa3fe0bf67c177239c15c81302154023e06) serve loop 读取同一代 route health/active 一次锁，已确认 active 后不再重复查询；具体 delivery/send 的独立代次/故障检查保持。相同 Core attribution 直接返回，首次注册仍查重；不建立第二个 attribution index。
+- [e7bd3c02](https://github.com/ligl/nautilus_ctp/commit/e7bd3c02f4414f5483d38e923f16ca8f8dcd075a) report_count=0 时不扫描 local command attempt witnesses；存在 report-owned attempts 时仍保留原有检查，不能据此声称所有撤单 O(1)。
+- [dafb20b](https://github.com/ligl/nautilus_ctp/commit/dafb20b165965518915feb4d9ee1b766a0403c8b) 锁定 Core TradeId(StackStr) 最大 36 bytes，snapshot-derived synthetic ID 正常 native volume 来源 i32，使用栈上 36-byte buffer 与 TradeId::from_bytes，消除 format! 临时 String；保持 CTP-hex timestamp-hex volume 文本、错误拒绝和去重语义；新增与旧 formatter 的边界等价测试。此结论不适用于 Core VenueOrderId(Ustr)。
+
+仍需处理/实证：
+1. P0 仅保证正常同步报撤单不主动查询；account_refresh_interval=None 仍由 command/private revision 触发 account query，Some 按周期合并，明确 QueryAccount 不受周期限制。异常 physical rebase 串行两次 query。优先级 shutdown > native private > route change > request > automatic refresh；持续私有回报、已发 query/pacing 均可能延迟新命令。不能删掉 Reported Account 的事实来源，也不能未验证 CTP 请求/响应相关性就并发、抢占或增开 native session。下一步实测 query count、RTT、queue age、priority starvation；不改变当前刷新策略。
+2. Core logical_close_available 调用 pinned Cache::orders_for_position 返回 Vec<OrderRef> 且扫描历史关联订单；当前无已确认的等价只读 iterator API。不能以另建 Adapter logical position ledger 绕开 Core。多腿 prepare_close_list 仍有重复逻辑检查；先用 close/list benchmark 测量，区别 physical reserve O(1) 与 Core logical validation O(n)。
+3. Submit prepare 持有/clone InstrumentAny，入口另 clone 给 on_instrument；动态 definition handoff 与真实订单约束不能省略。Report trade witness 首次深拷贝完整 native TradeSnapshot，held replay 还会复制；后续评估沿现有 Arc<InvestorRow<TradeSnapshot>> 统一持有，而非第二份事实表。Local typed trade 多次 identity format / lock，标准 order report 仍有两处 canonical VenueOrderId 构造；保留跨路径验证，未做盲目合并。Core Ustr 的 venue/metadata interning 亦不等于无分配。
+4. MD P1 消除明确文本分配及全市场 per-tick deadline scan，不证明 Jiff parser、mpsc block、Core dispatcher marker、CustomData、Deltas、状态扩容无分配。Depth 和 Deltas 同档订阅时重复 depth projection；五档有界，待 profile 决定是否共享。DataPublisher 每 256 events marker/handler rearm 有控制事件和分配，正常 publish 无 await；不得删除 backlog/gap 证据来优化。Callback queue 及 worker select 仍有同步、原子和 timer 成本，无 per-tick spawn。
+5. 额外正确性发现（独立于性能）：Core TradeId 36-byte limit；SDK 6.7.13 ThostFtdcTradeIDType[21] 可容纳最多 20 字节常规 NUL-terminated ID。当前 canonical instrument:day:trade 格式如 rb2701-XSGE.CTP:20261214:... 固定前缀 25 字节，剩余 11；无法由 header 证明所有柜台 TradeID 都满足该限制。当前超长会 fail closed，非已观察实际柜台错误。需要六市场真实 TradeID 长度/唯一性契约与向后兼容 identity 研究；不得截断、任意 hash 或改写已持久化 ID。本轮仅修复 synthetic MD ID 的临时分配。
+
+P3 measurement boundary 复审：现有 M5 28 execution keys 不是完整命令 handoff（submit_prepare_open 不包括 native insert/cancel 或 Core apply），16 Data round 不包括实际 SPI queue/worker deadline/dispatcher；2 strict zero keys 仅 raw_snapshot copy 与 unchanged inventory。无 lock wait/hold、native query RTT、queue age、peak RSS 证据；后续补真实 workload/同机对比，再决定结构级优化。当前容器 command -v rustc/cargo 均无结果，本轮未编译、未运行 Rust tests、未进行性能实测。多文件提交为一组候选，以最终 main 验收；不改变生产 send gate、不修改 Core、不增加异步任务/原生请求。
