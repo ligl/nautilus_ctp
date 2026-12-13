@@ -136,7 +136,7 @@ pub(super) struct TraderWorker {
     pub generation: Arc<AtomicU64>,
     pub generation_sequence: Arc<AtomicU64>,
     pub session_evidence: Arc<Mutex<Option<TraderSessionEvidence>>>,
-    pub report_routes: Arc<super::routing::ReportRoutes>,
+    pub execution_routes: Arc<super::routing::ExecutionRoutes>,
     pub rates: Option<Arc<crate::ctp_api::CommissionRateObservations>>,
     pub local_orders: LocalOrders,
     pub physical: Option<PhysicalAvailability>,
@@ -208,8 +208,8 @@ impl TraderWorker {
             // Once private reports are delivered, a lost session requires
             // standard reconciliation before a new private route is opened.
             // Do not silently resume after dropping unresolved economic facts.
-            if result.is_ok() || self.physical.is_some() || self.report_routes.is_active(epoch)
-                || self.report_routes.ensure_healthy(epoch).is_err() {
+            if result.is_ok() || self.physical.is_some() || self.execution_routes.is_active(epoch)
+                || self.execution_routes.ensure_healthy(epoch).is_err() {
                 let pending = self.deny_unsent_requests(&mut requests).await;
                 let release = session.close().await;
                 if let Err(error) = result {
@@ -331,7 +331,7 @@ impl TraderWorker {
         -> Result<Observation<Vec<OrderSnapshot>>> {
         // Native query already checked the instrument and login trading day.
         let system = venue.as_str().rsplit(':').next().unwrap_or_default();
-        let cancellations = self.report_routes.query_cancellations(epoch,
+        let cancellations = self.execution_routes.query_cancellations(epoch,
             rows.iter().filter(|row| row.system_id == system), Some(&self.local_orders))?;
         Ok(Observation { value: rows, cancellations })
     }
@@ -377,7 +377,7 @@ impl TraderWorker {
         let observed = orders.observed;
         let ReportRows::Orders(orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
         let physical_rows = super::inventory::project_close_rows(&day, &positions, &orders,
-            |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
+            |raw, exchange| self.execution_routes.resolve_native(epoch, raw, exchange))?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch
             && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision
             && self.report_refresh_safe(epoch),
@@ -395,7 +395,7 @@ impl TraderWorker {
         if self.physical.is_none() || generation != epoch
             || self.generation.load(Ordering::Acquire) != epoch
             || !session.session_evidence().is_transport_valid()
-            || self.report_routes.ensure_healthy(epoch).is_err()
+            || self.execution_routes.ensure_healthy(epoch).is_err()
         {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
@@ -413,7 +413,7 @@ impl TraderWorker {
         // started is owned by the native attempt, not by cancellation.
         if self.generation.load(Ordering::Acquire) != epoch
             || !session.session_evidence().is_transport_valid()
-            || self.report_routes.ensure_healthy(epoch).is_err() {
+            || self.execution_routes.ensure_healthy(epoch).is_err() {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
         }
@@ -447,8 +447,8 @@ impl TraderWorker {
         let mut last_physical_attempt = None;
         let timeout = self.config.connect_timeout;
         loop {
-            self.report_routes.ensure_healthy(epoch)?;
-            let report_active = self.report_routes.is_active(epoch);
+            self.execution_routes.ensure_healthy(epoch)?;
+            let report_active = self.execution_routes.is_active(epoch);
             if report_active {
                 // Before installation, isolated private facts remain
                 // retained; no early external or tracked classification.
@@ -477,7 +477,7 @@ impl TraderWorker {
                     // installed, at the top of the loop. Before that the
                     // native callback queue retains unclassified facts.
                 },
-                () = self.report_routes.wait_change() => {},
+                () = self.execution_routes.wait_change() => {},
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()) };
                     let request = match request {
@@ -504,7 +504,7 @@ impl TraderWorker {
                                     observation.value.rates.clone_from(&self.rates);
                                 }
                                 if include_cancellations && let ReportRows::Orders(rows) = &observation.value.rows {
-                                    observation.cancellations = self.report_routes.query_cancellations(epoch,
+                                    observation.cancellations = self.execution_routes.query_cancellations(epoch,
                                         rows.iter().map(|row| row.order()), Some(&self.local_orders))?;
                                 }
                                 Ok(observation)
@@ -570,7 +570,7 @@ impl TraderWorker {
                                     && generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session.session_evidence().is_transport_valid()
-                                    && self.report_routes.ensure_healthy(epoch).is_ok()
+                                    && self.execution_routes.ensure_healthy(epoch).is_ok()
                                 {
                                     self.cancel(session, epoch, command)
                                 } else {
@@ -702,7 +702,7 @@ impl TraderWorker {
                     // reports and isolated commands. Runtime reports and
                     // physical refresh remain independent queries.
                     let result = read_until_stop!(async {
-                        ensure!(!self.report_routes.is_active(epoch),
+                        ensure!(!self.execution_routes.is_active(epoch),
                             "CTP initial execution coverage requires inactive report routes");
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
                         coverage.ensure_account(&self.config.trader.credentials.broker_id,

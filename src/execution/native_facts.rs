@@ -207,3 +207,14 @@ impl ValidatedTrade<'_> {
         Ok(())
     }
 }
+
+/// Compare stable native order identity and terms; cumulative execution
+/// and report delivery state are checked by their respective consumers.
+pub(super) fn check_native_order_terms(row: &OrderSnapshot, prior: &OrderSnapshot) -> Result<()> {
+    ensure!(row.local == prior.local && row.exchange == prior.exchange
+        && row.instrument == prior.instrument && row.trading_day == prior.trading_day
+        && row.system_id == prior.system_id && row.side == prior.side && row.offset == prior.offset
+        && row.quantity == prior.quantity && row.price == prior.price && row.insert_date == prior.insert_date
+        && row.insert_time == prior.insert_time, "CTP conflicting native order terms");
+    Ok(())
+}

@@ -21,7 +21,7 @@ use crate::{common::enums::split_future_id, ctp_api::{
     CommissionRateObservations, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{commission::{self, CommissionObservation}, commands::{CancelCorrelation, CommandKind, PreparedOrder, deny_submit, deny_cancel},
-    inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, native_facts::{self, order_id}, reports, routing::{OrderOwner, ReportRoutes, TradeCoverage}, worker::TraderWorker};
+    inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, native_facts::{self, order_id}, reports, routing::{OrderRoute, ExecutionRoutes, TradeCoverage}, worker::TraderWorker};
 
 /// Keep the isolated native command subset independent of broader report
 /// representability. A readable order status is not a new send permission.
@@ -82,7 +82,7 @@ impl TraderWorker {
     pub(super) fn ready(&self) -> bool { self.baseline_day.is_some() }
 
     pub(super) fn consumes_private(&self, epoch: u64) -> bool {
-        self.ready() || (self.physical.is_none() && self.report_routes.is_active(epoch))
+        self.ready() || (self.physical.is_none() && self.execution_routes.is_active(epoch))
     }
 
     /// Isolated send admission, independent of restored order ownership.
@@ -217,7 +217,7 @@ impl TraderWorker {
             };
             match result {
                 Ok(Some(facts)) => {
-                    if let Err(error) = self.report_routes.ensure_healthy(epoch) {
+                    if let Err(error) = self.execution_routes.ensure_healthy(epoch) {
                         deny_submit(&self.emitter, &prepared.context, "CTP route changed during commission query")?;
                         return Err(error);
                     }
@@ -230,7 +230,7 @@ impl TraderWorker {
                 Ok(None) => {
                     deny_submit(&self.emitter, &prepared.context, "CTP commission query completed without a rate")?;
                     log::warn!("CTP commission query completed without a rate for {id}");
-                    self.report_routes.ensure_healthy(epoch)?;
+                    self.execution_routes.ensure_healthy(epoch)?;
                     ensure!(session.session_evidence().is_transport_valid() && self.ready(),
                         "CTP session changed during empty commission query");
                     return self.publish_availability().map(|()| false);
@@ -240,7 +240,7 @@ impl TraderWorker {
                     deny_submit(&self.emitter, &prepared.context, "CTP independent commission query failed")?;
                     log::warn!("CTP commission acquisition failed for {id}: {error:#}");
                     if !session.session_evidence().is_transport_valid() || !self.ready()
-                        || self.report_routes.ensure_healthy(epoch).is_err() {
+                        || self.execution_routes.ensure_healthy(epoch).is_err() {
                         return Err(error);
                     }
                     return self.publish_availability().map(|()| false);
@@ -345,7 +345,7 @@ impl TraderWorker {
             && !self.local_orders.terminal.contains_key(&cmd.client_order_id)
         {
             let day = self.baseline_day.as_deref().context("CTP execution not ready")?;
-            return self.report_routes.cancel(epoch, day, session, &self.emitter, cmd, &mut self.attempts);
+            return self.execution_routes.cancel(epoch, day, session, &self.emitter, cmd, &mut self.attempts);
         }
         let result = (|| -> Result<i32> {
             ensure!(self.ready(), "CTP execution not ready");
@@ -384,7 +384,7 @@ impl TraderWorker {
     pub(super) fn project_pending_query(&mut self, context: &OrderContext,
         rows: &[InvestorRow<OrderSnapshot>], day: &str, observed: UnixNanos,
         epoch: u64) -> Result<OrderStatusReport> {
-        let routes = &*self.report_routes;
+        let routes = &*self.execution_routes;
         let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
         let id = context.identity.client_order_id;
         ensure!(self.baseline_day.as_deref() == Some(day), "CTP pending query outside native generation");
@@ -406,7 +406,7 @@ impl TraderWorker {
         let (instrument, resolved, owner) = routes.resolve_native_order(epoch,
             &row.instrument, &row.exchange, &row.trading_day, &row.system_id)?;
         ensure!(instrument == order.instrument.id() && resolved == venue
-            && owner.is_none_or(|owner| owner == OrderOwner::Local(id)),
+            && owner.is_none_or(|owner| owner == OrderRoute::Local(id)),
             "CTP pending query conflicts with report-owned venue or definition");
         ensure!(routes.local_pending(epoch, venue)?.is_empty(), "CTP pending query overlaps unresolved native trade or other owner");
         if let Some((bound, prior)) = &order.venue {
@@ -499,7 +499,7 @@ impl TraderWorker {
     /// standard QueryOrder report has actually been enqueued and every
     /// cumulative fill is already covered by real native trades.
     pub(super) fn mark_query_cancel_enqueued(&mut self, venue: VenueOrderId, epoch: u64) -> Result<()> {
-        let owner = self.report_routes.order_owner(epoch, venue)?.and_then(OrderOwner::local);
+        let owner = self.execution_routes.order_route(epoch, venue)?.and_then(OrderRoute::local);
         if let Some(order) = owner.and_then(|id| self.local_orders.orders.get_mut(&id))
             && order.canceled.is_some_and(|(c, _)| i64::from(c) == order.filled)
         {
@@ -522,14 +522,14 @@ impl TraderWorker {
     /// absence of a tracked association is not evidence of external
     /// ownership when a pending submit or conflicting selector exists.
     fn owns_event(&self, event: &TraderPrivateEvent,
-        identity: Option<(InstrumentId, VenueOrderId, Option<OrderOwner>)>) -> Result<bool> {
+        identity: Option<(InstrumentId, VenueOrderId, Option<OrderRoute>)>) -> Result<bool> {
         match event {
             TraderPrivateEvent::Command(..) => Ok(true),
             TraderPrivateEvent::Order(_, observation) => {
                 let row = observation.order();
                 if let Some(&id) = self.local_orders.by_local.get(&row.local) {
                     ensure!(identity.is_none_or(|(_, _, owner)|
-                        owner.is_none_or(|owner| owner == OrderOwner::Local(id))),
+                        owner.is_none_or(|owner| owner == OrderRoute::Local(id))),
                         "CTP venue has conflicting native owners");
                     return Ok(true);
                 }
@@ -554,10 +554,10 @@ impl TraderWorker {
     /// The same worker consumes private facts in public and isolated mode.
     pub(super) fn observe_private(&mut self, epoch: u64, day: &str, event: TraderPrivateEvent) -> Result<()> {
         if self.physical.is_none() {
-            return self.report_routes.deliver_live(epoch, day, &self.emitter, event, self.rates.as_deref());
+            return self.execution_routes.deliver_live(epoch, day, &self.emitter, event, self.rates.as_deref());
         }
         let result = (|| -> Result<()> {
-            let routes = &*self.report_routes;
+            let routes = &*self.execution_routes;
             ensure!(self.baseline_day.as_deref() == Some(day), "CTP private event before isolated startup or outside native day");
             match &event {
                 TraderPrivateEvent::Order(_, observation) => ensure!(observation.trading_day == day,
@@ -591,7 +591,7 @@ impl TraderWorker {
                         "CTP conflicting held local trade identity");
                     return Ok(());
                 }
-                if let Some(id) = owner.and_then(OrderOwner::local)
+                if let Some(id) = owner.and_then(OrderRoute::local)
                     && let Some(receipt) = self.local_orders.terminal.get(&id)
                     && coverage != Some(TradeCoverage::LocalEnqueued)
                 {
@@ -659,7 +659,7 @@ impl TraderWorker {
         match kind {
             CommandKind::ReportCancel(cancel) => {
                 if let ReplyEvidence::ReportedError(code) = evidence {
-                    if !self.report_routes.report_order_terminal(epoch, cancel.venue)? {
+                    if !self.execution_routes.report_order_terminal(epoch, cancel.venue)? {
                         cancel.reject(&self.emitter, *at, code)?;
                     }
                     self.attempts.mark_rejected(request, code);
@@ -700,20 +700,20 @@ impl TraderWorker {
     }
 
     pub(super) fn report_refresh_safe(&self, epoch: u64) -> bool {
-        self.report_routes.physical_refresh_safe(epoch, &self.attempts)
+        self.execution_routes.physical_refresh_safe(epoch, &self.attempts)
     }
 
-    fn observe(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId, Option<OrderOwner>)>, epoch: u64) -> Result<()> {
+    fn observe(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId, Option<OrderRoute>)>, epoch: u64) -> Result<()> {
         // A failed native fact must never leave an apparently valid inventory
         // even if a caller is in the middle of a query and catches the error.
         let owner = match &event {
             TraderPrivateEvent::Command(..) => unreachable!("command replies use the request table"),
             TraderPrivateEvent::Order(_, observation) => self.local_orders.by_local.get(&observation.local).copied(),
             TraderPrivateEvent::Trade(..) => identity
-                .and_then(|(_, _, owner)| owner.and_then(OrderOwner::local)),
+                .and_then(|(_, _, owner)| owner.and_then(OrderRoute::local)),
         };
         let result = if let Some(receipt) = owner.and_then(|id| self.local_orders.terminal.get(&id)) {
-            receipt.verify_duplicate(&event, (&self.report_routes, epoch), self.emitter.account_id())
+            receipt.verify_duplicate(&event, (&self.execution_routes, epoch), self.emitter.account_id())
         } else {
             self.observe_inner(event, identity, epoch).and_then(|()| {
                 if let Some(id) = owner { self.retire(id)?; }
@@ -727,10 +727,10 @@ impl TraderWorker {
         self.publish_availability()
     }
 
-    fn observe_inner(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId, Option<OrderOwner>)>, epoch: u64) -> Result<()> {
+    fn observe_inner(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId, Option<OrderRoute>)>, epoch: u64) -> Result<()> {
         ensure!(self.ready(), "CTP private event before isolated startup");
         let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
-        let routes = (&*self.report_routes, epoch);
+        let routes = (&*self.execution_routes, epoch);
         let rate_facts = self.rates.as_deref();
         match event {
             TraderPrivateEvent::Command(..) => unreachable!("command replies use the request table"),
@@ -744,7 +744,7 @@ impl TraderWorker {
                     "CTP private order native instrument mismatch");
                 let instrument = tracked.instrument.id();
                 ensure!(identity.is_none_or(|(instrument_id, _, owner)| instrument_id == instrument
-                    && owner.is_none_or(|owner| owner == OrderOwner::Local(id))),
+                    && owner.is_none_or(|owner| owner == OrderRoute::Local(id))),
                     "CTP resolved native instrument or venue conflicts with local order");
                 let venue = identity.map(|(_, venue, _)| venue);
                 let order = self.local_orders.orders.get_mut(&id).expect("registered order");
@@ -802,7 +802,7 @@ impl TraderWorker {
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str()),
                     "CTP private trade outside current native day");
                 let (instrument, _, owner) = identity.context("CTP private trade lacks venue identity")?;
-                if let Some(id) = owner.and_then(OrderOwner::local) {
+                if let Some(id) = owner.and_then(OrderRoute::local) {
                     let order = self.local_orders.orders.get_mut(&id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, physical,
                         &mut self.unknown_fee, rate_facts, at, row, None, routes)?;
@@ -902,7 +902,7 @@ impl TerminalReceipt {
         Ok(())
     }
 
-    fn verify_duplicate(&self, event: &TraderPrivateEvent, routes: (&ReportRoutes, u64), account: AccountId) -> Result<()> {
+    fn verify_duplicate(&self, event: &TraderPrivateEvent, routes: (&ExecutionRoutes, u64), account: AccountId) -> Result<()> {
         match event {
             TraderPrivateEvent::Order(at, observation) => {
                 self.verify_order(observation.order(), *at)?;
@@ -1006,7 +1006,7 @@ impl Tracked {
     fn fill(&mut self, emitter: &ExecutionEventEmitter, physical: &mut PhysicalAvailability,
         unknown_fee: &mut bool,
         rate_facts: Option<&CommissionRateObservations>, received: UnixNanos, row: &TradeSnapshot,
-        observed_commission: Option<CommissionObservation>, routes: (&ReportRoutes, u64)) -> Result<()> {
+        observed_commission: Option<CommissionObservation>, routes: (&ExecutionRoutes, u64)) -> Result<()> {
         let i = self.context.identity;
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
         let venue = *venue;
@@ -1082,7 +1082,7 @@ mod tests {
     };
 
     fn test_worker(emitter: ExecutionEventEmitter, rates: Option<CommissionRateObservations>,
-        routes: Arc<ReportRoutes>, physical: PhysicalAvailability) -> TraderWorker {
+        routes: Arc<ExecutionRoutes>, physical: PhysicalAvailability) -> TraderWorker {
         TraderWorker {
             config: CtpExecutionClientConfig {
                 trader: CtpTraderConfig {
@@ -1098,7 +1098,7 @@ mod tests {
             },
             native_slot: Default::default(), emitter, generation: Arc::new(AtomicU64::new(1)),
             generation_sequence: Arc::new(AtomicU64::new(1)), session_evidence: Arc::new(Mutex::new(None)),
-            report_routes: routes, rates: rates.map(Arc::new), local_orders: LocalOrders::default(),
+            execution_routes: routes, rates: rates.map(Arc::new), local_orders: LocalOrders::default(),
             physical: Some(physical), attempts: CommandAttempts::default(),
             baseline_day: None, unknown_fee: false, pending_local: 0,
         }
@@ -1121,7 +1121,7 @@ mod tests {
         let at = native_facts::event_time(day, "09:02:00")?;
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone())?;
-        let routes = Arc::new(ReportRoutes::default());
+        let routes = Arc::new(ExecutionRoutes::default());
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
         routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
@@ -1150,7 +1150,7 @@ mod tests {
             anyhow::bail!("Expected external order report");
         };
         assert_eq!(report.venue_order_id, venue);
-        assert_eq!(routes.order_owner(1, venue)?, Some(OrderOwner::Report));
+        assert_eq!(routes.order_route(1, venue)?, Some(OrderRoute::Report));
 
         // A different local selector cannot subsequently claim that venue.
         let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
@@ -1171,7 +1171,7 @@ mod tests {
         let error = worker.observe_private(1, day, event(conflicting)).unwrap_err();
         assert!(error.to_string().contains("conflicting native owners"));
         assert!(!worker.ready());
-        assert_eq!(routes.order_owner(1, venue)?, Some(OrderOwner::Report));
+        assert_eq!(routes.order_route(1, venue)?, Some(OrderRoute::Report));
         assert!(worker.local_orders.orders[&owner].venue.is_none());
         assert!(events.try_recv().is_err());
         Ok(())
@@ -1180,7 +1180,7 @@ mod tests {
     #[test]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
         use crate::ctp_api::{OrderState, TraderSessionEvidence};
-        use crate::execution::{commands::tests::contract, routing::ReportRoutes};
+        use crate::execution::{commands::tests::contract, routing::ExecutionRoutes};
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
             use tokio::sync::mpsc::unbounded_channel;
@@ -1196,7 +1196,7 @@ mod tests {
         let trade = TradeId::from("rb2701-XSGE.CTP:20261201:75");
         let mut cache = Cache::default();
         cache.add_instrument(instrument)?;
-        let routes = Arc::new(ReportRoutes::default());
+        let routes = Arc::new(ExecutionRoutes::default());
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
         routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
@@ -1271,7 +1271,7 @@ mod tests {
         let fee = Money::from("2 CNY");
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone())?;
-        let routes = Arc::new(ReportRoutes::default());
+        let routes = Arc::new(ExecutionRoutes::default());
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
         routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,

@@ -75,7 +75,7 @@ pub(super) fn project_mass_status(
 pub(super) fn compose_read_only_mass(
     order_batch: &ReportBatch, trade_batch: &ReportBatch, position_batch: &ReportBatch,
     cache: &Cache, client: ClientId, account: AccountId, venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes,
-    routes: Option<(&super::routing::ReportRoutes, u64)>,
+    routes: Option<(&super::routing::ExecutionRoutes, u64)>,
 ) -> Result<ExecutionMassStatus> {
     let day = order_batch.trading_day.as_str();
     ensure!(trade_batch.trading_day == day && position_batch.trading_day == day,
@@ -93,7 +93,7 @@ fn compose_mass_rows(
     native_trades: &[InvestorRow<TradeSnapshot>], native_positions: &[PositionSnapshot],
     observed: UnixNanos, cache: &Cache, client: ClientId, account: AccountId,
     venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes, rates: Option<&CommissionRateObservations>,
-    routes: Option<(&super::routing::ReportRoutes, u64)>,
+    routes: Option<(&super::routing::ExecutionRoutes, u64)>,
 ) -> Result<ExecutionMassStatus> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
         "CTP mass status must use the provider account identity");
@@ -211,7 +211,7 @@ pub(super) enum FillScope {
 pub(super) fn independent_fill_reports(
     rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
     cache: &Cache, client: ClientId, account: AccountId, rates: Option<&CommissionRateObservations>,
-    routes: Option<(&super::routing::ReportRoutes, u64)>, selection: FillScope,
+    routes: Option<(&super::routing::ExecutionRoutes, u64)>, selection: FillScope,
 ) -> Result<Vec<FillReport>> {
     trading_date(day)?;
     let (scope, venue_scope, window) = match &selection {
@@ -861,7 +861,7 @@ mod tests {
         let mut mass = ExecutionMassStatus::new(client, account, ctp_venue(), later, None);
         mass.add_order_reports(vec![first.clone()]);
         let rows = [InvestorRow::order_for_test(row.clone(), "test", "investor", "funds", "     42")];
-        let routes = super::super::routing::ReportRoutes::default();
+        let routes = super::super::routing::ExecutionRoutes::default();
         routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderSessionEvidence::for_test(),
             &cache, &mass, &rows, &[], true).unwrap();
         let times = routes.query_cancellations(1, [&row], None).unwrap();
@@ -1314,7 +1314,7 @@ mod tests {
             let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate)).unwrap();
             assert!(!super::super::commands::validate_recovered_commands(&mixed, &cache, &mass,
                 trader, client, account, &[CtpExchange::Shfe]).unwrap());
-            let routes = super::super::routing::ReportRoutes::default();
+            let routes = super::super::routing::ExecutionRoutes::default();
             routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &session_evidence, &cache, &mass,
                 &mixed.orders, &mixed.trades, false).unwrap();
             assert_eq!(routes.query_commission(1, account, external_id, external_venue, &external_trade).unwrap(),
@@ -1322,9 +1322,9 @@ mod tests {
             assert_eq!(routes.query_commission(1, account, trade_id, venue, mixed.trades[0].trade()).unwrap(),
                 Some(Money::from("2 CNY")));
             assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
-                "20261201", "42").unwrap(), (id, venue, Some(super::super::routing::OrderOwner::Report)));
+                "20261201", "42").unwrap(), (id, venue, Some(super::super::routing::OrderRoute::Report)));
             assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
-                "20261201", "43").unwrap(), (id, external_venue, Some(super::super::routing::OrderOwner::Report)));
+                "20261201", "43").unwrap(), (id, external_venue, Some(super::super::routing::OrderRoute::Report)));
             assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
                 "20261201", "44").unwrap(), (id, order_id(id, "20261201", "44").unwrap(), None));
             assert!(routes.resolve_native_order(2, "rb2701", &Ok(CtpExchange::Shfe),

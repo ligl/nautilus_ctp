@@ -354,7 +354,7 @@ async fn startup_report_requires_complete_consistent_queries(
             assert!(mass.ts_init <= first_request && mass.ts_init.as_u64() > 0);
             assert_eq!(mass.order_reports().len(), initial_orders.len());
         }
-        assert!(client.report_routes.is_active(1));
+        assert!(client.execution_routes.is_active(1));
     }
     // A collected targeted order report also expires across generations,
     // independently of whether the old transport's invalidation has arrived.
@@ -609,16 +609,16 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     // generation, even when both sessions belong to the same trading day.
     assert!(client.collect_mass_report_batch(first, ReportQuery::Trades).await.is_err());
     assert!(client.collect_mass_report_batch(0, ReportQuery::Positions).await.is_err());
-    assert!(!client.report_routes.is_active(second), "account bootstrap is not execution recovery");
+    assert!(!client.execution_routes.is_active(second), "account bootstrap is not execution recovery");
 
     let mass = client.generate_mass_status(None).await?.context("Missing fresh startup mass")?;
     assert!(mass.order_reports().is_empty());
     assert!(mass.fill_reports().is_empty());
     assert!(mass.position_reports().is_empty());
-    assert!(client.report_routes.is_active(second));
+    assert!(client.execution_routes.is_active(second));
     let repeated = client.generate_mass_status(None).await?.context("Missing repeat status")?;
     assert!(repeated.ts_init >= mass.ts_init);
-    assert!(client.report_routes.is_active(second));
+    assert!(client.execution_routes.is_active(second));
     assert_eq!(client.generation.load(Ordering::Acquire), second);
 
     if let Some(marker) = idle_account {

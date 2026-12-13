@@ -63,7 +63,7 @@ pub(crate) struct CtpExecutionClient {
     // Never reuse an epoch when a new native handle replaces an old one.
     generation_sequence: Arc<AtomicU64>,
     session_evidence: Arc<Mutex<Option<TraderSessionEvidence>>>,
-    report_routes: Arc<routing::ReportRoutes>,
+    execution_routes: Arc<routing::ExecutionRoutes>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
@@ -133,7 +133,7 @@ impl CtpExecutionClient {
             generation: Arc::new(AtomicU64::new(0)),
             generation_sequence: Arc::new(AtomicU64::new(0)),
             session_evidence: Arc::new(Mutex::new(None)),
-            report_routes: Arc::new(routing::ReportRoutes::default()),
+            execution_routes: Arc::new(routing::ExecutionRoutes::default()),
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
@@ -151,7 +151,7 @@ impl CtpExecutionClient {
             commands::attempt_all(&commands, |command| commands::deny_cancel(&self.emitter, command, reason))
         };
         if !self.native_send_enabled || generation == 0 || !self.is_connected()
-            || !self.report_routes.is_active(generation) {
+            || !self.execution_routes.is_active(generation) {
             return deny("CTP execution is read-only or unavailable");
         }
         let Some(sender) = &self.worker_requests else {
@@ -355,7 +355,7 @@ impl CtpExecutionClient {
         }
         let account = self.account_id();
         let client = self.client_id;
-        let routes = Arc::clone(&self.report_routes);
+        let routes = Arc::clone(&self.execution_routes);
         let generation = self.generation.load(Ordering::Acquire);
         self.prepare_report_task_for_generation(generation, ReportQuery::Trades, false, move |batch, cache, _| {
             let ReportRows::Trades(rows) = batch.rows else { bail!("CTP unexpected fill report response"); };
@@ -399,13 +399,13 @@ impl CtpExecutionClient {
         let observed_from = get_atomic_clock_realtime().get_time_ns();
         let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader session evidence unavailable")?;
-        ensure!(self.report_routes.is_active(generation), "CTP repeat mass requires active report routes");
+        ensure!(self.execution_routes.is_active(generation), "CTP repeat mass requires active report routes");
         let revision = session_evidence.activity_revision();
         let check_snapshot = || -> Result<()> {
             ensure!(self.generation.load(Ordering::Acquire) == generation
                 && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                 "CTP Trader session or evidence changed during mass collection");
-            self.report_routes.ensure_healthy(generation)
+            self.execution_routes.ensure_healthy(generation)
         };
         check_snapshot()?;
         let orders = self.collect_mass_report_batch(generation, ReportQuery::Orders(None)).await?;
@@ -414,11 +414,11 @@ impl CtpExecutionClient {
         check_snapshot()?;
         let ReportRows::Orders(native_orders) = &orders.rows else { bail!("CTP unexpected order batch"); };
         let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
-        let cancellations = self.report_routes.validate_repeat_snapshot(generation, native_orders, native_trades)?;
+        let cancellations = self.execution_routes.validate_repeat_snapshot(generation, native_orders, native_trades)?;
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
         let report = reports::compose_read_only_mass(
             &orders, &trades, &positions, &cache, self.client_id, self.account_id(), self.venue(),
-            observed_from, &cancellations, Some((&self.report_routes, generation)),
+            observed_from, &cancellations, Some((&self.execution_routes, generation)),
         )?;
         check_snapshot()?;
         Ok(report)
@@ -488,7 +488,7 @@ impl ExecutionClient for CtpExecutionClient {
     fn register_external_order(&self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId,
         instrument_id: InstrumentId, strategy_id: StrategyId, _ts_init: UnixNanos) {
         let generation = self.generation.load(Ordering::Acquire);
-        if !self.report_routes.is_active(generation) { return; }
+        if !self.execution_routes.is_active(generation) { return; }
         let result = (|| -> Result<()> {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let order = cache.order(&client_order_id).context("Missing Core external order")?;
@@ -505,21 +505,21 @@ impl ExecutionClient for CtpExecutionClient {
                 "CTP external order registration conflicts with Core identity");
             if order.is_closed() { return Ok(()); }
             let definition = native_facts::contract(&cache, instrument_id)?.clone();
-            self.report_routes.register(generation, venue_order_id,
+            self.execution_routes.register(generation, venue_order_id,
                 nautilus_live::execution::context::OrderContext::from(&*order), definition)
         })();
         if let Err(error) = result {
             // This trait hook has no Result; do not guess ownership on failure.
             log::error!("CTP external order registration failed for {venue_order_id}: {error:#}");
-            self.report_routes.record_fault(generation, format!("{error:#}"));
+            self.execution_routes.record_fault(generation, format!("{error:#}"));
         }
     }
 
     fn on_instrument(&mut self, instrument: nautilus_model::instruments::InstrumentAny) {
         let generation = self.generation.load(Ordering::Acquire);
-        if let Err(error) = self.report_routes.on_instrument(generation, instrument) {
+        if let Err(error) = self.execution_routes.on_instrument(generation, instrument) {
             log::error!("CTP private report instrument handoff failed: {error:#}");
-            self.report_routes.record_fault(generation, format!("{error:#}"));
+            self.execution_routes.record_fault(generation, format!("{error:#}"));
         }
     }
 
@@ -659,7 +659,7 @@ impl ExecutionClient for CtpExecutionClient {
         self.native_slot.ensure_idle()?;
         // Each native worker gets a new attribution handoff. No old native
         // generation may receive a new registration after shutdown.
-        self.report_routes = Arc::new(routing::ReportRoutes::default());
+        self.execution_routes = Arc::new(routing::ExecutionRoutes::default());
         let epoch = worker::allocate_generation(&self.generation_sequence)?;
         let config = &self.config;
         let (session, account) = worker::open_account(config, &self.native_slot).await?;
@@ -699,7 +699,7 @@ impl ExecutionClient for CtpExecutionClient {
                 generation: Arc::clone(&self.generation),
                 generation_sequence: Arc::clone(&self.generation_sequence),
                 session_evidence: Arc::clone(&self.session_evidence),
-                report_routes: Arc::clone(&self.report_routes),
+                execution_routes: Arc::clone(&self.execution_routes),
                 rates,
                 local_orders: orders::LocalOrders::default(),
                 physical,
@@ -766,7 +766,7 @@ impl ExecutionClient for CtpExecutionClient {
             "CTP Trader is disconnected or recovering"
         );
         let isolated = self.native_send_enabled;
-        if self.report_routes.is_active(generation) {
+        if self.execution_routes.is_active(generation) {
             ensure!(!isolated, "CTP startup execution routes already installed for this generation");
             return self.generate_repeat_mass(generation).await.map(Some);
         }
@@ -815,7 +815,7 @@ impl ExecutionClient for CtpExecutionClient {
             // All startup facts use the same report owner. Dispatch starts
             // with no restored typed orders or terminal receipts.
             coverage.ensure_current()?;
-            self.report_routes.activate(generation, &self.generation, &session_evidence, &cache, &report,
+            self.execution_routes.activate(generation, &self.generation, &session_evidence, &cache, &report,
                 &coverage.orders, &coverage.trades, !isolated)?;
             (report, command_seed)
         };
@@ -839,13 +839,13 @@ impl ExecutionClient for CtpExecutionClient {
     fn submit_order(&self, command: SubmitOrder) -> Result<()> {
         ensure!(self.native_send_enabled, "CTP execution is read-only");
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
+        ensure!(generation != 0 && self.is_connected() && self.execution_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             commands::prepare_submit(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
-        self.report_routes.on_instrument(generation, prepared.instrument.clone())?;
+        self.execution_routes.on_instrument(generation, prepared.instrument.clone())?;
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::Submit { generation, prepared })?;
         Ok(())
@@ -854,14 +854,14 @@ impl ExecutionClient for CtpExecutionClient {
     fn submit_order_list(&self, command: SubmitOrderList) -> Result<()> {
         ensure!(self.native_send_enabled, "CTP execution is read-only");
         let generation = self.generation.load(Ordering::Acquire);
-        ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
+        ensure!(generation != 0 && self.is_connected() && self.execution_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             commands::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
         for order in &prepared {
-            self.report_routes.on_instrument(generation, order.instrument.clone())?;
+            self.execution_routes.on_instrument(generation, order.instrument.clone())?;
         }
         self.worker_requests.as_ref().context("CTP Trader is not connected")?
             .try_send(WorkerRequest::SubmitList { generation, prepared })?;
