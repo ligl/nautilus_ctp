@@ -36,6 +36,30 @@ impl<T> From<T> for Observation<T> {
     }
 }
 
+/// Keep the ordinary one-order cancellation inline. A real batch retains
+/// its existing owned Vec and a single bounded worker queue reservation.
+pub(super) enum CancelCommands {
+    One(CancelOrder),
+    Batch(Vec<CancelOrder>),
+}
+
+impl CancelCommands {
+    pub(super) fn as_slice(&self) -> &[CancelOrder] {
+        match self {
+            Self::One(command) => std::slice::from_ref(command),
+            Self::Batch(commands) => commands,
+        }
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = CancelOrder> {
+        let (one, batch) = match self {
+            Self::One(command) => (Some(command), Vec::new()),
+            Self::Batch(commands) => (None, commands),
+        };
+        one.into_iter().chain(batch)
+    }
+}
+
 pub(super) enum WorkerRequest {
     Coverage(CoverageRequest),
     Report { generation: u64, query: ReportQuery, include_cancellations: bool,
@@ -45,7 +69,7 @@ pub(super) enum WorkerRequest {
         response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
-    Cancel { generation: u64, commands: Vec<CancelOrder> },
+    Cancel { generation: u64, commands: CancelCommands },
     QueryOrders {
         generation: u64,
         instrument: InstrumentId,
@@ -304,7 +328,7 @@ impl TraderWorker {
             WorkerRequest::SubmitList { prepared, .. } =>
                 commands::attempt_all(prepared, |leg| commands::deny_submit(&self.emitter, &leg.context, reason)),
             WorkerRequest::Cancel { commands, .. } =>
-                commands::attempt_all(commands, |command| commands::deny_cancel(&self.emitter, &command, reason)),
+                commands::attempt_all(commands.into_iter(), |command| commands::deny_cancel(&self.emitter, &command, reason)),
             _ => Ok(()), // Dropping response channels fails unconsumed queries.
         }).await
     }
