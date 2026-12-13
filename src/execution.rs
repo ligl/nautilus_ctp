@@ -51,7 +51,7 @@ use crate::{
     ctp_api::{NativeFrontSlot, ReportBatch, ReportQuery, ReportRows, TraderSessionEvidence},
 };
 
-use worker::{CoverageRequest, TraderWorker, WorkerRequest};
+use worker::{CancelCommands, CoverageRequest, TraderWorker, WorkerRequest};
 
 pub(crate) struct CtpExecutionClient {
     client_id: ClientId,
@@ -154,11 +154,11 @@ impl CtpExecutionClient {
         { false }
     }
 
-    fn enqueue_cancels(&self, commands: Vec<CancelOrder>) -> Result<()> {
-        if commands.is_empty() { return Ok(()); }
+    fn enqueue_cancels(&self, commands: CancelCommands) -> Result<()> {
+        if commands.as_slice().is_empty() { return Ok(()); }
         let generation = self.generation.load(Ordering::Acquire);
         let deny = |reason: &str| -> Result<()> {
-            commands::attempt_all(&commands, |command| commands::deny_cancel(&self.emitter, command, reason))
+            commands::attempt_all(commands.as_slice(), |command| commands::deny_cancel(&self.emitter, command, reason))
         };
         if !self.native_send_enabled() || generation == 0 || !self.is_connected()
             || !self.execution_routes.is_active(generation) {
@@ -940,7 +940,7 @@ impl ExecutionClient for CtpExecutionClient {
         if command.params.as_ref().is_some_and(|params| !params.is_empty()) {
             return commands::deny_cancel(&self.emitter, &command, "Unsupported CTP cancellation parameters");
         }
-        self.enqueue_cancels(vec![command])
+        self.enqueue_cancels(CancelCommands::One(command))
     }
 
     fn cancel_all_orders(&self, command: CancelAllOrders) -> Result<()> {
@@ -955,7 +955,7 @@ impl ExecutionClient for CtpExecutionClient {
             commands::prepare_cancel_all(&cache, &command, self.trader_id,
                 self.client_id, self.account_id())?
         };
-        self.enqueue_cancels(commands)
+        self.enqueue_cancels(CancelCommands::Batch(commands))
     }
 
     fn batch_cancel_orders(&self, command: BatchCancelOrders) -> Result<()> {
@@ -981,7 +981,7 @@ impl ExecutionClient for CtpExecutionClient {
             }
             return Err(error);
         }
-        self.enqueue_cancels(commands)
+        self.enqueue_cancels(CancelCommands::Batch(commands))
     }
 
     fn query_account(&self, command: QueryAccount) -> Result<()> {
