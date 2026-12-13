@@ -9,6 +9,8 @@ publish = false
 unsafe_op_in_unsafe_fn = "deny"
 
 [features]
+# Opt-in unit-test allocator instrumentation; no production allocator changes.
+hotpath-alloc = []
 # Stable SDK-family names; the ABI version is selected by ctp2rs features below.
 default = ["ctp"]
 openctp = ["dep:async-trait", "dep:ctp2rs", "dep:libloading", "dep:log", "dep:nautilus-network", "dep:tokio", "ctp2rs/openctp", "ctp2rs/ctp_v6_7_11"]
