@@ -1,6 +1,49 @@
 use super::*;
 use super::query::{FIRST_QUERY_ID, MAX_PRIVATE_OBSERVATIONS, QUERY_INTERVAL};
 
+impl<T> std::ops::DerefMut for InvestorRow<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.row
+    }
+}
+
+impl InvestorRow<TradeSnapshot> {
+    pub(crate) fn trade_for_test(row: TradeSnapshot, broker: &str, investor: &str) -> Self {
+        Self { broker_id: broker.into(), investor_id: investor.into(), invest_unit_id: String::new(),
+            account_id: None, currency_id: None, raw_system_id: None, row }
+    }
+}
+
+impl InvestorRow<OrderSnapshot> {
+    pub(crate) fn order_for_test(row: OrderSnapshot, broker: &str, investor: &str,
+        account: &str, raw_system_id: &str) -> Self {
+        Self {
+            broker_id: broker.into(), investor_id: investor.into(), invest_unit_id: String::new(),
+            account_id: Some(account.into()), currency_id: Some("CNY".into()),
+            raw_system_id: Some(raw_system_id.into()), row,
+        }
+    }
+}
+
+impl TraderHealth {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            command_revision: Arc::new(AtomicU64::new(0)),
+            private_revision: Arc::new(AtomicU64::new(0)),
+            session_valid: Arc::new(NativeSessionValidity::valid_for_test()),
+        }
+    }
+
+    pub(crate) fn invalidate_for_test(&self) {
+        self.session_valid.invalidate();
+    }
+
+    pub(crate) fn mark_private_update_for_test(&self) {
+        self.private_revision.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+
 #[tokio::test]
 async fn funds_and_investor_rows_require_the_explicit_native_binding() {
     let (sink, mut events) = callback_queue(4);

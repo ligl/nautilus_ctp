@@ -414,18 +414,20 @@ impl NativeSessionValidity {
         self.state.load(Ordering::Acquire) == Self::LOGGED_IN
     }
 
-    #[cfg(test)]
-    pub(super) fn valid_for_test() -> Self {
-        let state = Self::new();
-        state.front_connected();
-        state.confirm_login().unwrap();
-        state
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl NativeSessionValidity {
+        pub(in crate::ctp_api) fn valid_for_test() -> Self {
+            let state = Self::new();
+            state.front_connected();
+            state.confirm_login().unwrap();
+            state
+        }
+    }
 
     #[test]
     fn native_disconnect_reason_survives_generic_invalidation_and_reconnect_callback() {

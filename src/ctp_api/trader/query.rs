@@ -54,15 +54,6 @@ impl TraderEvents {
         result
     }
 
-    #[cfg(test)]
-    pub(super) fn outstanding(&self) -> usize {
-        self.stream.outstanding()
-    }
-
-    #[cfg(test)]
-    pub(super) fn private_observations(&self) -> &[Event] {
-        &self.private
-    }
 
     pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {
         match next_event(&mut self.stream, request_id).await? {
@@ -239,6 +230,21 @@ impl QueryPacing {
             }
             check_send(code, operation)?;
             return Ok(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl TraderEvents {
+        pub(in crate::ctp_api::trader) fn outstanding(&self) -> usize {
+            self.stream.outstanding()
+        }
+    
+        pub(in crate::ctp_api::trader) fn private_observations(&self) -> &[Event] {
+            &self.private
         }
     }
 }

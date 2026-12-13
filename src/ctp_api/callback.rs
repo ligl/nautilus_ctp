@@ -96,11 +96,6 @@ impl<T> CallbackStream<T> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn queued(&self) -> usize {
-        self.receiver.len()
-    }
-
     /// Includes reserved slots whose callback payload has not been sent yet.
     pub(super) fn outstanding(&self) -> usize {
         self.receiver.max_capacity() - self.receiver.capacity()
@@ -131,6 +126,12 @@ impl<T> Drop for CallbackStream<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<T> CallbackStream<T> {
+        pub(in crate::ctp_api) fn queued(&self) -> usize {
+            self.receiver.len()
+        }
+    }
 
     #[tokio::test]
     async fn front_callbacks_and_overflow_share_one_generation() {

@@ -2,8 +2,6 @@
 
 use anyhow::{Result, ensure};
 use ctp2rs::v1alpha1::{CThostFtdcReqUserLoginField, CThostFtdcRspInfoField};
-#[cfg(test)]
-use rust_decimal::Decimal;
 
 use crate::common::credential::CtpCredentials;
 pub(super) use crate::common::parse::sdk_decimal;
@@ -101,6 +99,7 @@ pub(super) fn user_login(credentials: &CtpCredentials) -> Result<CThostFtdcReqUs
 
 #[cfg(test)]
 mod tests {
+    use rust_decimal::Decimal;
     use super::*;
 
     #[rstest::rstest]
