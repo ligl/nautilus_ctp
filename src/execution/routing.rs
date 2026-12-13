@@ -41,6 +41,7 @@ struct ReportCancel {
 pub(super) enum TradeCoverage {
     Query,
     Startup,
+    ReportObserved,
     ReportEnqueued,
     HeldReport { received: UnixNanos },
     LocalObserved,
@@ -748,6 +749,8 @@ impl ReportRoutes {
                 // report. Only this state suppresses a repeated callback.
                 return Ok(());
             }
+            ensure!(witness.coverage != TradeCoverage::ReportObserved,
+                "CTP report trade already observed without successful enqueue");
             if witness.coverage == TradeCoverage::Query {
                 Some(witness.commission.context("CTP query witness missing commission")?)
             } else { None }
@@ -839,15 +842,13 @@ impl ReportRoutes {
         let report = FillReport::new(emitter.account_id(), instrument, venue, trade, side,
             Quantity::from(row.quantity as u64), price, fee, LiquiditySide::NoLiquiditySide,
             owner.map(|context| context.identity.client_order_id), None, ts_event, at, None);
-        // Record the dedup witness only after the report has reached the
-        // standard execution channel. This is not an apply acknowledgement.
+        // Preserve first native facts even if the channel fails. Only a
+        // successful enqueue advances delivery progress; this is not a Core ACK.
+        let witness = routes.trades.entry(trade).or_insert_with(|| TradeWitness {
+            native: row.clone(), venue, commission: Some(fee), coverage: TradeCoverage::ReportObserved,
+        });
         emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)))?;
-        if let Some(witness) = routes.trades.get_mut(&trade) {
-            witness.coverage = TradeCoverage::ReportEnqueued;
-        } else {
-            routes.trades.insert(trade, TradeWitness { native: row.clone(), venue,
-                commission: Some(fee), coverage: TradeCoverage::ReportEnqueued });
-        }
+        witness.coverage = TradeCoverage::ReportEnqueued;
         if was_held {
             // Checked above before enqueue. Preserve the remaining FIFO suffix.
             let ids = routes.held.get_mut(&venue).expect("validated held report venue");
@@ -1611,6 +1612,11 @@ mod tests {
         later_order.cancel_time.clear();
         later_order.quantity = 2;
         later_order.remaining = 2;
+        let mut failed_order = later_order.clone();
+        failed_order.system_id = "45".into();
+        failed_order.local.order_ref = "105".into();
+        failed_order.quantity = 1;
+        failed_order.remaining = 1;
         let mut later_trade = trade.clone();
         later_trade.order_ref = "104".into();
         later_trade.system_id = "44".into();
@@ -1664,6 +1670,26 @@ mod tests {
             |_, _| panic!("replay must not reprice the original commission"), None).unwrap_err();
         assert!(error.to_string().contains("conflicting replayed private trade"));
         assert!(rx.try_recv().is_err());
+        // A new report observation survives a closed delivery channel,
+        // without becoming an enqueue proof or allowing a second estimate.
+        let failed_venue = reconciliation::order_id(id, "20261201", "45")?;
+        routes.deliver(1, "20261201", &emitter, TraderPrivateEvent::Order(at,
+            Arc::new(InvestorRow::order_for_test(failed_order, "test", "investor", "     45"))))?;
+        assert!(matches!(rx.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
+        drop(rx);
+        let mut failed_trade = trade.clone();
+        failed_trade.system_id = "45".into();
+        failed_trade.order_ref = "105".into();
+        failed_trade.trade_id = "79".into();
+        let failed_id = reconciliation::trade_id(id, "20261201", "79")?;
+        let event = || TraderPrivateEvent::Trade(at, Arc::new(
+            InvestorRow::trade_for_test(failed_trade.clone(), "test", "investor")));
+        assert!(routes.deliver_with_fee(1, "20261201", &emitter, event(), |_, _| Some(fee), None).is_err());
+        assert_eq!(routes.trade_coverage(1, account, failed_id, failed_venue, &failed_trade)?,
+            Some(TradeCoverage::ReportObserved));
+        assert_eq!(routes.query_commission(1, account, failed_id, failed_venue, &failed_trade)?, Some(fee));
+        assert!(routes.deliver_with_fee(1, "20261201", &emitter, event(),
+            |_, _| panic!("Failed report must not be repriced or resent"), None).is_err());
         routes.record_fault(1, "conflicting attribution".into());
         assert!(routes.ensure_healthy(1).is_err());
         Ok(())

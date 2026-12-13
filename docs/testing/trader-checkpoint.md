@@ -878,3 +878,5 @@ Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode �
 ### M5 成交见证收敛第二切片（2026-12-13）
 
 基线 6648a47。7ed0e52/58e6bf0/81343dc 与后续测试修改：唯一 TradeWitness 保存原生事实及首次费用；本地/报告 pending 队列只保留 VenueOrderId -> TradeId FIFO；Query/Startup/LocalObserved/LocalEnqueued/ReportEnqueued 及 pending 分开表达，删除 per-order 成交 ID 集合，保留已入队笔数限额。新增关闭发送通道及同 venue 两笔 FIFO 断言；原费与未知费不因关联/重放修改。详见 §13.54。未编译、未执行；此前 e706512 的 PASS 不覆盖本轮候选。未修改生产准入、费用计算规则或 Core；后续仍须消除 Dispatch 剩余订单/命令关联与库存发布，并解决 CommissionPolicy 测试路径。
+
+补充 ReportObserved 与直接报告闭通道反例；不改变 Core apply 或重新连接契约，未执行。
