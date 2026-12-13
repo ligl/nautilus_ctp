@@ -755,3 +755,8 @@ Owner 本机基线 e448ec3，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 pass
 ## 2026-12-13 M2 第二批 — 标准首次报告费率与历史归属统一
 
 §13.39：共同初次 MassStatus 使用相同 scoped rate/original fee；移除 NativeRouteSeed 对已通过标准报告的外部经济历史的重复限制，全部 native trades 依订单归属种入 ReportRoutes 或保留于 Dispatch。已有本地 intent、身份、历史和物理保护保持；新增既有单元测试内混合历史断言，不添加新 fixture 体系。待双 SDK 本机，未解决完整未知费启动与本地恢复耦合，不扩大生产权限。
+
+
+### §13.39 M2 第二批本机验收（2026-12-13）
+
+Owner 本机基线 dd1e894，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 passed / 0 failed / 3 ignored，--settlement-cents 10/10（两种隔离 round trip、公开实时费用、六所 MassStatus、启动空费率），--persistence 三组双进程 public-replay / r3-covered / r4-rollover 各六次实际 Rust fixture 执行全部通过。合计 166 次测试通过、零失败，6 个 ignored 入口不计入。扩展的 complete_native_batch_projects_original_core_history_without_economic_reconstruction 混合本地/外部历史断言通过两 SDK，原费和外部 report-owned witness 保持。混合历史本身为单元级验证，不是新增完整 LiveNode 场景；接受本批重构与既有 Core 路径回归，不宣称本地恢复耦合、运行时状态所有权、真实经济事实或生产发送已闭合。既有 fixture immediate -1 与无行情 mark-to-market 警告不构成本轮测试失败。下一批继续 M2 本地恢复命令关联，避免重复同类测试。
