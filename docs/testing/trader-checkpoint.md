@@ -670,3 +670,8 @@ Pinned 6.7.13 headers and current adapter reviewed. Mirrored 6.7.11 release note
 ## Trader mainline — independent missing commission acquisition
 
 Existing bootstrap full rate diagnostics preserved. Added independent exact contract lookup/commission observation in same Trader query owner with private callback consumption. Missing contract in isolated observed-rate opening now queries before send; original admission rechecked, old observations not replaced, shared immutable snapshot updated for dispatch and reports. Failure is explicit denial before native insert; existing generation retirement contract retained. New schema 2 only when extending with fee-only row, absent diagnostics null. Added append test and double SDK rates-on-demand round-trip fixture rejecting unrelated margin/broker-param requests. Run `python3 tests/regression/run-native-command-fixture.py --family ctp --on-demand-rates` and equivalent openctp. Rust and fixture not executed in connector environment. Product/group/empty-selector and refresh semantics still require native evidence, no production scope or quota change. See design §27.
+
+
+## 2026-12-13 主线：手续费采集阻塞与不支持改单的命令闭合
+
+101eaa2 双 SDK --on-demand-rates 各 r1-fill 与 commission-empty PASS（4/4）；de57b3d 原厂 6.7.13 采集器本地 build 和 Python --self-test PASS。原生采集 run-1797142893005123354-328187 和 connect-only run-1797143155073127601-328326 未收到 front_connected，用户本机 182.254.243.31:40001/40011/30001/30011 TCP 均 Connection refused，实际 local profile 为 40011/40001, production_mode=true。柜台费率实证 BLOCKED，非费率查询失败；具体服务拒绝原因未独立确认，不更改 SDK/前置。依据实施契约 §13.30 修正不支持改单的标准 OrderModifyDenied（单笔及批量）；新增 --modify-denied，未编译/运行。费用、数据、Core 和生产发送权限不变。

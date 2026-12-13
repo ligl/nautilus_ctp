@@ -27,7 +27,7 @@ use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     live::runner::{get_exec_event_sender, try_get_exec_event_sender, try_get_data_event_sender},
     messages::execution::{
-        BatchCancelOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder,
+        BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder, QueryAccount, QueryOrder,
         SubmitOrder, SubmitOrderList, GenerateOrderStatusReport, GenerateOrderStatusReports,
         GenerateFillReports, GeneratePositionStatusReports,
     },
@@ -848,8 +848,56 @@ impl ExecutionClient for CtpExecutionClient {
         Ok(())
     }
 
-    fn modify_order(&self, _: ModifyOrder) -> Result<()> {
-        bail!("CTP execution is read-only")
+    fn modify_order(&self, command: ModifyOrder) -> Result<()> {
+        // The locked Core marks PendingUpdate before dispatch and only logs
+        // a returned error. This command is definitively not sent. Publish
+        // its local outcome only after establishing the exact Core identity.
+        let venue = {
+            let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            let order = cache.order(&command.client_order_id).context("Missing Core modification order")?;
+            ensure!(command.trader_id == self.trader_id
+                && command.client_id.is_none_or(|id| id == self.client_id)
+                && order.trader_id() == self.trader_id && order.account_id() == Some(self.account_id())
+                && cache.client_id(&command.client_order_id) == Some(&self.client_id)
+                && order.strategy_id() == command.strategy_id && order.instrument_id() == command.instrument_id
+                && command.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id))
+                && order.venue_order_id().is_none_or(|id| cache.venue_order_id(&command.client_order_id) == Some(&id)
+                    && cache.client_order_id(&id) == Some(&command.client_order_id)),
+                "CTP modification identity mismatch");
+            order.venue_order_id()
+        };
+        use nautilus_model::events::{OrderEventAny, OrderModifyDenied};
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let mut event = OrderModifyDenied::new(self.trader_id, command.strategy_id,
+            command.instrument_id, command.client_order_id, "CTP order modification unsupported".into(),
+            nautilus_core::UUID4::new(), at, at, venue, Some(self.account_id()));
+        event.causation_id = Some(command.command_id);
+        self.emitter.try_send_order_event(OrderEventAny::ModifyDenied(event))
+    }
+
+    fn batch_modify_orders(&self, command: BatchModifyOrders) -> Result<()> {
+        ensure!(command.trader_id == self.trader_id
+            && command.client_id.is_none_or(|id| id == self.client_id),
+            "CTP batch modification route mismatch");
+        // No child can be transmitted. Do not let one unattributable child
+        // strand the valid siblings in PendingUpdate.
+        let mut failure = None;
+        for child in command.modifies {
+            let result = if child.instrument_id == command.instrument_id
+                && child.strategy_id == command.strategy_id {
+                self.modify_order(child)
+            } else {
+                Err(anyhow::anyhow!("CTP batch modification child identity mismatch"))
+            };
+            if let Err(error) = result {
+                log::warn!("CTP batch modification denial unavailable: {error:#}");
+                if failure.is_none() { failure = Some(error); }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn cancel_order(&self, mut command: CancelOrder) -> Result<()> {

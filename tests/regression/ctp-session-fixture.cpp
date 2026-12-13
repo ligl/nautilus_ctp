@@ -1064,7 +1064,8 @@ private:
 
     static bool multi_cancel_fixture() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return scenario && (std::strcmp(scenario, "batch-cancel") == 0 || std::strcmp(scenario, "cancel-all") == 0);
+        return scenario && (std::strcmp(scenario, "batch-cancel") == 0 || std::strcmp(scenario, "cancel-all") == 0
+            || std::strcmp(scenario, "modify-denied") == 0 || std::strcmp(scenario, "batch-modify-denied") == 0);
     }
 
     CThostFtdcOrderField multi_cancel_row(int i) const {

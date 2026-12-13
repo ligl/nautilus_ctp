@@ -155,6 +155,8 @@ def main():
                        help="run only the independent pre-send commission acquisition scenario")
     modes.add_argument("--multi-cancel", action="store_true",
                        help="run only standard batch and side-filtered cancel-all scenarios")
+    modes.add_argument("--modify-denied", action="store_true",
+                       help="run single and batch unsupported-modification outcomes")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -175,7 +177,7 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates else ("same", "next", "explicit", "partial", "full")):
+        for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied else ("same", "next", "explicit", "partial", "full")):
             next_day = case == "next"
             explicit = case in ("explicit", "partial", "full")
             lifecycle_env = env.copy()
@@ -217,7 +219,7 @@ def main():
             return
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
-        for scenario in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
+        for scenario in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response")):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -240,9 +242,10 @@ def main():
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
         scenarios = ((("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand")) if args.on_demand_rates else
             (("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
+            (("modify-denied", ""), ("batch-modify-denied", "")) if args.modify_denied else
             (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all")),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied")),
             ("r1-fill", "rates"), ("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
         ))
         # Synthetic multiplier/tick/rates, with native wire symbols and canonical IDs.
@@ -283,11 +286,14 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
             actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
+            if scenario in ("modify-denied", "batch-modify-denied"):
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
             if scenario in ("cancel-unknown", "insert-conflicting-reply"):
                 # Count entry before the native fixture's validation guards:
                 # a duplicate attempted send must fail even if rejected by the fixture.
