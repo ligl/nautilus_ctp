@@ -2,14 +2,14 @@
 
 mod account;
 mod commission;
-mod dispatch;
+mod orders;
 // Transient native order preparation. Public factory remains read-only;
 // the isolated SDK fixture exercises the standard command path.
 mod commands;
 mod inventory;
 mod reconciliation;
 mod routing;
-mod session;
+mod worker;
 
 use std::{
     sync::{
@@ -50,7 +50,7 @@ use crate::{
     ctp_api::{NativeFrontSlot, ReportBatch, ReportQuery, ReportRows, TraderHealth},
 };
 
-use session::{CoverageRequest, TraderWorker, WorkerRequest};
+use worker::{CoverageRequest, TraderWorker, WorkerRequest};
 
 pub(crate) struct CtpExecutionClient {
     client_id: ClientId,
@@ -659,9 +659,9 @@ impl ExecutionClient for CtpExecutionClient {
         // Each native worker gets a new attribution handoff. No old native
         // generation may receive a new registration after shutdown.
         self.report_routes = Arc::new(routing::ReportRoutes::default());
-        let epoch = session::allocate_generation(&self.generation_sequence)?;
+        let epoch = worker::allocate_generation(&self.generation_sequence)?;
         let config = &self.config;
-        let (session, account) = session::open_account(config, &self.native_slot).await?;
+        let (session, account) = worker::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
             let health = session.health();
             ensure!(
@@ -679,17 +679,16 @@ impl ExecutionClient for CtpExecutionClient {
             // One immutable, account/day-bound rate observation shared by
             // typed dispatch, live reports and independent report queries.
             let rates = account.rate_facts.map(Arc::new);
-            let (dispatch, physical) = if self.native_send_enabled {
-                #[cfg(test)]
-                let profile = self.fixture_commission.clone();
-                #[cfg(not(test))]
-                let profile = commission::CommissionPolicy::default();
+            #[cfg(test)]
+            let profile = self.fixture_commission.clone();
+            #[cfg(not(test))]
+            let profile = commission::CommissionPolicy::default();
+            let physical = if self.native_send_enabled {
                 let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
                 nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
-                (Some(dispatch::Dispatch::new(self.emitter.clone(), profile)),
-                    Some(inventory::PhysicalAvailability::new(self.emitter.account_id(), sender)))
+                Some(inventory::PhysicalAvailability::new(self.emitter.account_id(), sender))
             } else {
-                (None, None)
+                None
             };
             let worker = TraderWorker {
                 config: config.clone(),
@@ -700,8 +699,13 @@ impl ExecutionClient for CtpExecutionClient {
                 health: Arc::clone(&self.health),
                 report_routes: Arc::clone(&self.report_routes),
                 rates,
-                dispatch,
+                local_orders: orders::LocalOrders::default(),
                 physical,
+                attempts: commands::CommandAttempts::default(),
+                baseline_day: None,
+                unknown_fee: false,
+                pending_local: 0,
+                profile,
             };
             // One actual native Trader endpoint. Account reports and
             // reconciliation readiness are not socket transports.

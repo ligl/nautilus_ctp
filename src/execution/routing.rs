@@ -88,7 +88,7 @@ struct NativeOrderWitness {
 struct ActiveRoutes {
     generation: u64,
     account: AccountId,
-    // Isolated Dispatch owns local typed delivery. Both routes retain
+    // The worker owns local typed delivery. Both routes retain
     // native fees here, but only public report routes retain query-first fees.
     public_report_scope: bool,
     definitions: HashMap<(CtpExchange, String), InstrumentAny>,
@@ -182,7 +182,7 @@ impl ReportRoutes {
     /// Read existing evidence under the route lock. Never carry a witness
     /// across generations or install a new route from a query response.
     pub(super) fn query_cancellations<'a>(&self, generation: u64,
-        rows: impl IntoIterator<Item = &'a OrderSnapshot>, dispatch: Option<&super::dispatch::Dispatch>,
+        rows: impl IntoIterator<Item = &'a OrderSnapshot>, local_orders: Option<&super::orders::LocalOrders>,
     ) -> Result<reconciliation::CancelTimes> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let mut times = reconciliation::CancelTimes::new();
@@ -196,7 +196,7 @@ impl ReportRoutes {
             let prior = routes.native_orders.get(&venue)
                 .and_then(|w| {
                     let canceled = match w.owner {
-                        OrderOwner::Local(id) => dispatch?.query_cancellation(id)?,
+                        OrderOwner::Local(id) => local_orders?.query_cancellation(id)?,
                         OrderOwner::Report => w.canceled?,
                     };
                     Some((w.native.order(), canceled))
