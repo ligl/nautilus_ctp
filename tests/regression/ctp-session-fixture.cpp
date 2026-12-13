@@ -343,14 +343,10 @@ public:
     int ReqQryInstrument(CThostFtdcQryInstrumentField* request, int id) override {
         CThostFtdcInstrumentField instrument{};
         std::strcpy(instrument.InstrumentID, request->InstrumentID);
-        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        const bool on_demand = mode && std::strcmp(mode, "rates-on-demand") == 0;
-        if ((public_mass() || on_demand) && (std::strcmp(request->ExchangeID, fee_market()) != 0 ||
+        std::puts("Fixture Trader entered ReqQryInstrument");
+        std::fflush(stdout);
+        if (public_mass() && (std::strcmp(request->ExchangeID, fee_market()) != 0 ||
             std::strcmp(request->InstrumentID, fee_symbol()) != 0)) return -1;
-        if (on_demand) {
-            std::puts("Fixture Trader on-demand exact instrument lookup");
-            std::fflush(stdout);
-        }
         std::snprintf(instrument.ExchangeID, sizeof(instrument.ExchangeID), "%s", fee_market());
         std::memcpy(instrument.ProductID, request->InstrumentID, 2);
         instrument.DeliveryYear = 2027;
@@ -391,7 +387,7 @@ public:
         }
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || std::strcmp(scenario, "r3-seed") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-            const bool rates = mode && (std::strcmp(mode, "rates") == 0 || std::strcmp(mode, "rates-on-demand") == 0);
+            const bool rates = mode && (std::strcmp(mode, "rates") == 0);
             // Independent, explicit broker report oracle, in CNY cents.
             const bool settlement_cents = mode && (std::strcmp(mode, "settlement-cents") == 0
                 || std::strcmp(mode, "settlement-rates") == 0);
@@ -421,7 +417,7 @@ public:
     int ReqQryBrokerTradingParams(CThostFtdcQryBrokerTradingParamsField* request, int id) override {
         // The on-demand case must not depend on unrelated rate requests.
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && (std::strcmp(mode, "rates-on-demand") == 0 || std::strcmp(mode, "rates") == 0
+        if (mode && (std::strcmp(mode, "rates") == 0
             || std::strcmp(mode, "settlement-rates") == 0)) {
             std::puts("ERROR: on-demand commission entered broker params query");
             std::fflush(stdout);
@@ -446,7 +442,7 @@ public:
     int ReqQryInstrumentMarginRate(CThostFtdcQryInstrumentMarginRateField* request, int id) override {
         // The on-demand case must not depend on unrelated rate requests.
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && (std::strcmp(mode, "rates-on-demand") == 0 || std::strcmp(mode, "rates") == 0
+        if (mode && (std::strcmp(mode, "rates") == 0
             || std::strcmp(mode, "settlement-rates") == 0)) {
             std::puts("ERROR: on-demand commission entered margin query");
             std::fflush(stdout);
@@ -474,27 +470,14 @@ public:
     }
     int ReqQryInstrumentCommissionRate(CThostFtdcQryInstrumentCommissionRateField* request, int id) override {
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        const bool on_demand = mode && std::strcmp(mode, "rates-on-demand") == 0;
-        if (on_demand) {
-            std::puts("Fixture Trader entered on-demand commission query");
-            std::fflush(stdout);
-        }
+        std::puts("Fixture Trader entered ReqQryInstrumentCommissionRate");
+        std::fflush(stdout);
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->ExchangeID, fee_market()) != 0 ||
             (mode && (std::strcmp(request->InstrumentID, fee_symbol()) != 0 ||
                 request->InvestUnitID[0] != '\0'))) return -1;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        if (scenario && std::strcmp(scenario, "commission-shutdown") == 0) {
-            const char* marker = std::getenv("CTP_FIXTURE_COMMISSION_WAIT_FILE");
-            if (!marker) return -98;
-            auto* file = std::fopen(marker, "wb");
-            if (!file) return -98;
-            std::fclose(file);
-            std::puts("Fixture Trader commission response withheld for shutdown");
-            std::fflush(stdout);
-            return 0;
-        }
         if (scenario && (std::strcmp(scenario, "commission-empty") == 0
             || std::strcmp(scenario, "commission-bootstrap-empty") == 0)) {
             std::puts("Fixture Trader commission query completed empty");
@@ -1294,7 +1277,7 @@ private:
         trade.Direction = request->Direction;
         trade.OffsetFlag = request->CombOffsetFlag[0];
         const auto mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && (!std::strcmp(mode, "rates") || !std::strcmp(mode, "rates-on-demand")
+        if (mode && (!std::strcmp(mode, "rates")
                     || !std::strcmp(mode, "settlement-rates"))) {
             // Native wire times have second precision. The real SDK rate
             // callback must precede the simulated execution, not vice versa.
