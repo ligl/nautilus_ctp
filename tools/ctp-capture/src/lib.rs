@@ -677,6 +677,26 @@ impl TraderSpi for TraderCallbacks {
         );
     }
 
+    #[cfg(feature = "simnow")]
+    fn on_rsp_qry_instrument_order_comm_rate(
+        &mut self,
+        row: Option<&CThostFtdcInstrumentOrderCommRateField>,
+        info: Option<&CThostFtdcRspInfoField>,
+        id: i32,
+        last: bool,
+    ) {
+        self.0.emit("order_commission_rate", Some(id), Some(last), info, row.map(|r| json!({
+            "account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
+            "InvestorRange":flag(r.InvestorRange),"HedgeFlag":flag(r.HedgeFlag),
+            "InvestUnitID":text(&r.InvestUnitID),
+            "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),"identity_subject":"InvestorID",
+            "OrderCommByVolume":r.OrderCommByVolume.to_string(),
+            "OrderActionCommByVolume":r.OrderActionCommByVolume.to_string(),
+            "OrderCommByTrade":r.OrderCommByTrade.to_string(),
+            "OrderActionCommByTrade":r.OrderActionCommByTrade.to_string()
+        })));
+    }
+
     fn on_rsp_qry_instrument_commission_rate(
         &mut self,
         row: Option<&CThostFtdcInstrumentCommissionRateField>,
@@ -1369,6 +1389,12 @@ fn run_collector(
             && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s| !s.is_empty()),
             "Fee product comparison requires SimNow read-only query-only, a contract, distinct product, fee-rate and exchange selectors");
     }
+    let order_fee = env::var("CTP_CAPTURE_ORDER_FEE_RATE").as_deref() == Ok("1");
+    ensure!(!order_fee || (cfg!(feature = "simnow") && query_only && mode == "--read-only"
+        && credentials.is_some() && instrument.as_deref() == Some("IF2701")
+        && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
+        && env::var("CTP_CAPTURE_FEE_EXCHANGE").as_deref() == Ok("CFFEX")),
+        "Order fee evidence requires exact IF2701 read-only SimNow query");
     let fee_empty = env::var("CTP_CAPTURE_FEE_EMPTY").as_deref() == Ok("1");
     ensure!(!fee_empty || fee_product.is_some(),
         "Empty fee selector requires the explicit read-only product comparison");
@@ -1776,6 +1802,22 @@ fn run_collector(
                             "request_id":request_id,"received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
                         collector.query("commission_rate", request_id, code)?;
                     }
+                }
+                #[cfg(feature = "simnow")]
+                if order_fee {
+                    // The native request has no ExchangeID or HedgeFlag selector.
+                    // Preserve all returned rows, including distinct hedge scopes.
+                    std::thread::sleep(Duration::from_millis(1100));
+                    let mut req = CThostFtdcQryInstrumentOrderCommRateField::default();
+                    put(&mut req.BrokerID, &credentials.broker, "BrokerID")?;
+                    put(&mut req.InvestorID, &credentials.user, "InvestorID")?;
+                    put(&mut req.InstrumentID, &instrument, "InstrumentID")?;
+                    collector.record(&json!({"kind":"order_commission_rate_filter","request_id":26,
+                        "received_ns":now_ns().to_string(),"data":{"InstrumentID":instrument}}))?;
+                    let code = td.api.req_qry_instrument_order_comm_rate(&mut req, 26);
+                    collector.record(&json!({"kind":"order_commission_rate_submission","request_id":26,
+                        "received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
+                    collector.query("order_commission_rate", 26, code)?;
                 }
                 if query_only {
                     // Completed instrument/rate queries do not require a market tick.

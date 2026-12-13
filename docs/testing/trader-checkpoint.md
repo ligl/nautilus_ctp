@@ -810,3 +810,7 @@ Owner 8c5fd13 build/self-test PASS；preflight CLEAR，INE sc2701 2 inserts/0 er
 ### M3 DCE 原生竞态确认及同日续测（2026-12-13）
 
 Owner f5854c0 自测及编译通过，M3 2/2。原 DCE cut202 3→4，观察到1次迟到 TradeUpdate；新 preflight m2701=1、其他目标空、冻结/活动单/特殊仓0，3条查询成交，按保护停止。原持仓归属尚需核验。新增显式 hash-bound 研究续测（仅 m2701、旧 quiet cut 与同日新完整 query 交叉验证，旧 dirty cut 不使用），若成立只发一手普通 Close，并继续 CZCE/CFFEX；保留默认全空与失败停止，不能仅凭一手数量进行清理。详见 ExchangeRules §36。本次候选未本机编译或实际运行，M3/生产准入状态不变。
+
+### M3 纯今仓差档三所完成（2026-12-13）
+
+Owner aacd042 自测/编译通过。DCE 原生续测只发送一次 Close、基线恢复，Open 0.2 / Close 0.1；CZCE 2 / 6；CFFEX 28.23378 / 409.4573999999999，相较 Open raw、CloseToday raw 各差约1.005元。三市场 OffsetFlag=1。CFFEX 两个 dirty cut discard 并重取，未重复命令。详见 ExchangeRules §37 的 run IDs/hash。下一步 IF2701 独立报撤单费率和 GFEX ps2701/lc2701 当前差档及 native quantity 只读采集，新增 callback/脚本/verifier，尚待本机测试。不重复已完成开平，不增加常数，不修改生产 Adapter 或准入。

@@ -240,3 +240,7 @@ INE sc2701 首次实际日内差档通过（Open 20 CNY，CloseToday 0）；DCE 
 #### DCE interrupted-open continuation
 
 若当前仅有上一轮中断实验的 m2701 一手纯今多仓，使用 `--execute --confirm-settlement --remaining --resume-dce RUN SHA256`（RUN 为本机旧 capture 目录，SHA256 为其 events.jsonl 已观察哈希）。仅在同一隔离 SimNow 账户、同一交易日使用。原始 pre-command cut、原生 intent 与唯一新增 trade、费率、非目标仓与其他委托/成交必须和本次稳定查询一致；旧 dirty cut 不作依据。只有核验成立才提交一手 Close；不重新 Open。输出包含原 capture hash。失败仍停止并人工核对，禁止直接重试。常规入口全空限制不变。
+
+#### M3 CFFEX 费用残差与 GFEX 差档筛选
+
+DCE/CZCE/INE 已有纯今费率匹配实证，CFFEX 两腿残差约1.005 CNY；本阶段不重复报单。新增 SimNow-only `CTP_CAPTURE_ORDER_FEE_RATE=1`（仅 IF2701、--read-only query-only、普通费率查询同时开启），原生 ReqQryInstrumentOrderCommRate 请求26，响应四个报撤单费字段独立于成交费率。使用 `bash tests/regression/run-m3-rate-investigation.sh` 集中只读采集 IF2701、ps2701、lc2701 精确/产品/重复费率、native数量字段、IF报撤单费；任何一项失败记录退出码并继续其他只读项。无结算确认、报撤单。仅分享脱敏 JSON 和 results.txt。返回值不直接决定实际生效规则、offset-specific 最小开仓量或结算费用；新增工具待本机编译测试。

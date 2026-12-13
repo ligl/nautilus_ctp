@@ -444,3 +444,19 @@ Owner 本机 8c5fd13 编译/自测 PASS，read-only preflight run-17971541475630
 Owner 本机 f5854c0：Python self-test PASS、M3 2 passed/0 failed、probe build PASS。原 run-1797154177796953757-353079 重新分析确认 cut100 epoch=0→0，cut202 epoch=3→4，期间 drain 一次 TradeUpdate、零 OrderUpdate/Disconnect；全 run 3 次 OrderUpdate、1 次 TradeUpdate。preflight run-1797154413207292835-353722（events SHA256 71eb3e4f5e223116633a613df919f921a2b2be7053fab0a5d08898366921d841）交易日20261211，m2701=1，其他三目标0，活动单/冻结/特殊仓均0，query trade rows=3，正确阻断重复开仓；尚未仅凭数量认定该手归属。
 
 不为重复开仓而机械清仓。新增研究工具显式 --remaining --resume-dce RUN SHA256，仅固定第二套 SimNow、原 M3 opt-in、m2701 单手纯今多仓、操作者指定同一账户/同日旧 run；验证旧原始 events hash、SDK/模式/单 insert、未 cancel/无错误、原始 pre-command quiet cut100、精确费率及乘数、旧 intent session/orderref、唯一新增 TradeID/OrderSysID 与原私有成交一致、其余订单/成交/库存保持，使用本次新稳定完整查询。不得采用旧 dirty cut202 的仓量或资金；账户身份脱敏别名不构成独立跨账户身份凭证，须为同一隔离模拟账户，且原生订单/成交关联必须成功。预检仅允许一个 DCE 纯今投机多头残仓，不能替代实际恢复验证。恢复验证通过才允许只发一手普通 Close，当前日内 open delta 由旧初始资金与本次稳定资金差分，close delta 由本次前后资金差分；恢复原有仓位基线后输出旧证据 hash 和本次 fee marker。若原生事实改变或条件缺失，停止，不自动重发开仓、不推算逐笔实际结算。其他两市场仍走原完整一手实验，普通入口仍要求全空。此为采集工具中断续测，不引入生产 OMS/经济账本或修改 Core；待本机编译/实证。
+
+## 37. DCE/CZCE/CFFEX 纯今仓差档原生实证（2026-12-13）
+
+Owner 本机 aacd042 自测 PASS、M3 2/2、build PASS。preflight run-1797154599322827396-354343（e8983d346c6217e778a48691b0edb3aec008afe82522755d180ea59e5163c1bd），Trader TradingDay=20261211；续测 m2701 一手，其余目标0，无活动单/冻结/特殊仓。以下同为第二套 SimNow 6.7.13 日内账户 Commission 差分，均恢复基线、无 error/cancel，非实际结算。
+
+| 合约 | Open 成交价/乘数 | Close 成交价 | 原生 Open/Close/CloseToday 费率 | Open raw/观测 | Close ordinary raw/today raw/观测 |
+| --- | --- | --- | --- | --- | --- |
+| m2701 DCE | 3159/10 | 3157 | 0.2/0.2/0.1 元每手 | 0.2/0.2 | 0.2/0.1/0.1 |
+| MA701 CZCE | 3310/10 | 3309 | 2/2/6 元每手 | 2/2 | 2/6/6 |
+| IF2701 CFFEX | 3946.2/300 | 3946.4 | 0.000023/0.000023/0.000345 按额 | 27.22878/28.23378 | 27.23016/408.4524/409.4573999999999 |
+
+三者均原生成交 OffsetFlag=1（Close），请求亦为1。DCE/CZCE 纯今费用精确匹配 CloseToday；CFFEX 两腿分别残差1.005/1.0049999999999，支持今仓档加未知额外项的候选解释，不能证明额外项或混仓规则。INE 上轮20/0，SHFE 上轮半分差异，不存在已证普适附加费。DCE resume 仅1次 close insert，原失败 open hash adb2a4e7a6dfb3b9f3c3a155e139096501dd32803b879e9cb479887cdc4583c1；本次 run-1797154605265791874-354372 hash cafd01584a1c10f11feb5d7b8d9d57f5e6bc209be51e8a20401c2ca1719d05c5，2 accepted cut。CZCE run-1797154622289968672-354398 hash 3f66577141be31680cc470ee51b3350f3e2a0bb3fef32556f191ff509c2c9633，3 accepted cut。CFFEX run-1797154645301153379-354436 hash 512a3e796166e5e17d42863b87e58fcb3fce873f27e4129774fe7ca098c82e88，202/242 两个 dirty cut 丢弃，12025/12425 重取接受，总3 accepted cut；两次 insert，未重复命令。证明本地查询竞态收敛，不证明远端原子性。
+
+### CFFEX 差额和 GFEX 下一步只读证据
+
+旧股指每笔1元申报费规则不可直接使用：[中金所2026-04-30通知](http://www.cffex.com.cn/cn/jystz/20260430/47723.html)（[五矿期货转载](https://www.wkjyqh.com/main/a/20260507/82113.shtml)）自2026-06-01起实施梯度申报费，1–2000笔免收，按日结算；[中信期货2026-05-28通知](https://www.citicsf.com/e-futures/content/000204/823129)说明盘中申报费前端扣除可以体现在手续费、结算按实际出入金处理。不能把 SimNow 单手+1.005认作生产规则。锁定 SDK [6.7.13 UserApiStruct](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h) 的独立 ReqQryInstrumentOrderCommRate 查询仅 BrokerID/InvestorID/InstrumentID，响应包含 OrderCommByVolume/OrderActionCommByVolume/OrderCommByTrade/OrderActionCommByTrade，另有 HedgeFlag/InvestorRange/ExchangeID/InvestUnitID。先原样采集四字段、作用域及完成/错误/空响应，不把报撤单费混入成交佣金。即使观测到1也仍需区分盘中与结算、报单/按手/成交语义及其生效条件。GFEX [国元期货转载2026-07-09调整通知](https://www.guoyuanqh.com/notice/details_616_30879.html) 提供 PS2701、LC2701 差档候选，但不代表当前 SimNow 费率或生产有效值；先查询两合约实际费率和 native quantity fields，不自动报单，尤其不能将 generic MinLimitOrderVolume 当成 offset-specific 开仓下限。新增只读采集与脱敏导出，待本机编译实测。M3 尚未关闭；混仓、非零冻结、真实结算、RESTART有成交覆盖和GFEX仍缺，不修改生产规则。

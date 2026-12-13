@@ -432,12 +432,94 @@ def rate_scope_capture(events):
                    and isinstance(r.get("ProductID"), str)
                    and re.fullmatch(r"[A-Za-z0-9]*", r["ProductID"])
                    and r.get("ExchangeID") in ("SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX")]
-    return {"status": "OBSERVATIONS_ONLY", "queries": result, "instrument_definitions": definitions,
-            "exact_repeat_same_rows": same, "rate_effective_time": "UNPROVEN",
-            "production_acceptance": False}
+    result = {"status": "OBSERVATIONS_ONLY", "queries": result, "instrument_definitions": definitions,
+              "exact_repeat_same_rows": same, "rate_effective_time": "UNPROVEN",
+              "production_acceptance": False}
+    order = order_fee_observation(events)
+    if order is not None:
+        result["order_fee_observation"] = order
+    quantities = instrument_quantity_observations(events)
+    if quantities:
+        result["instrument_quantity_observations"] = quantities
+    return result
+
+
+ORDER_RATE_FIELDS = ("OrderCommByVolume", "OrderActionCommByVolume",
+                     "OrderCommByTrade", "OrderActionCommByTrade")
+
+
+def order_fee_observation(events):
+    filters = [(i,e) for i,e in enumerate(events) if e.get("kind") == "order_commission_rate_filter"]
+    if not filters:
+        return None
+    require(len(filters) == 1 and filters[0][1].get("request_id") == 26
+            and filters[0][1].get("data") == {"InstrumentID":"IF2701"}, "INVALID_ORDER_RATE_FILTER")
+    start = filters[0][0]
+    submissions = [(i,e) for i,e in enumerate(events)
+                   if e.get("kind") == "order_commission_rate_submission" and e.get("request_id") == 26]
+    require(len(submissions) <= 1 and all(i > start for i,_ in submissions), "INVALID_ORDER_RATE_SUBMISSION")
+    code = submissions[0][1]["data"]["return_code"] if submissions else None
+    require(code is None or type(code) is int, "INVALID_ORDER_RATE_RETURN_CODE")
+    responses = [(i,e) for i,e in enumerate(events) if e.get("domain") == "Trader"
+                 and e.get("request_id") == 26 and e.get("kind") in ("order_commission_rate","error")]
+    require(all(i > (submissions[0][0] if submissions else start)
+                and e.get("connection") == "primary" for i,e in responses), "INVALID_ORDER_RATE_RESPONSE")
+    terminal = [i for i,e in responses if e.get("is_last") is True]
+    complete = bool(responses) and terminal == [responses[-1][0]]
+    errors = [e["error_id"] for _,e in responses if e.get("error_id") not in (None,0)]
+    records = []
+    for _,e in responses:
+        row = e.get("data")
+        if e["kind"] != "order_commission_rate" or row is None:
+            continue
+        require(isinstance(row,dict), "INVALID_ORDER_RATE_ROW")
+        values = {}
+        for key in ORDER_RATE_FIELDS:
+            try:
+                values[key] = str(decimal(row[key]))
+            except (EvidenceError, ValueError, KeyError, ArithmeticError, TypeError):
+                values[key] = None
+        relation = row.get("identity_evidence", {})
+        identity = {k:v for k,v in relation.items() if k in ("broker","subject_vs_login_user")
+                    and v in ("MATCH","DIFFERENT","EMPTY","UNVERIFIED")} if isinstance(relation,dict) else {}
+        symbol = row.get("InstrumentID")
+        records.append({"instrument":symbol if isinstance(symbol,str) and re.fullmatch(r"[A-Za-z0-9]*",symbol) else None,
+                        "exchange":row.get("ExchangeID") if row.get("ExchangeID") in ("","CFFEX") else None,
+                        "hedge_flag":row.get("HedgeFlag") if row.get("HedgeFlag") in ("","1","2","3","5","6","7") else None,
+                        "investor_range":row.get("InvestorRange") if row.get("InvestorRange") in ("","1","2","3") else None,
+                        "investment_unit_present":bool(row.get("InvestUnitID")),
+                        "identity":identity,"rates":values})
+    status = ("SUBMISSION_ERROR" if code not in (None,0) else
+              "RESPONSE_ERROR" if errors or any(e["kind"]=="error" for _,e in responses) else
+              "INCOMPLETE" if not complete or code != 0 else
+              "COMPLETE_ROWS" if records else "COMPLETE_EMPTY")
+    return {"instrument":"IF2701","request_id":26,"submission_code":code,
+            "terminal_observed":complete,"error_ids":errors,"status":status,"rows":records,
+            "fee_application":"UNPROVEN","production_acceptance":False}
+
+
+def instrument_quantity_observations(events):
+    # Reuse native definition rows, not a derived order minimum by offset.
+    return [{"instrument":r["InstrumentID"],"exchange":r["ExchangeID"],
+             **{k:r.get(k) for k in ("MinLimitOrderVolume","MaxLimitOrderVolume",
+                                     "MinMarketOrderVolume","MaxMarketOrderVolume","VolumeMultiple")}}
+            for r in rows(events,"instrument") if r.get("InstrumentID") in ("IF2701","ps2701","lc2701","PS2701","LC2701")
+            and r.get("ExchangeID") in ("CFFEX","GFEX")]
 
 
 def self_test():
+    request = {"kind":"order_commission_rate_filter","request_id":26,"data":{"InstrumentID":"IF2701"}}
+    sent = {"kind":"order_commission_rate_submission","request_id":26,"data":{"return_code":0}}
+    response = {"kind":"order_commission_rate","domain":"Trader","connection":"primary","request_id":26,
+                "is_last":True,"error_id":0,"data":{"InstrumentID":"IF2701","ExchangeID":"CFFEX",
+                "HedgeFlag":"1","InvestorRange":"3","InvestUnitID":"",
+                "identity_evidence":{"broker":"MATCH","subject_vs_login_user":"MATCH"},
+                **{k:"1" for k in ORDER_RATE_FIELDS}}}
+    assert order_fee_observation([]) is None
+    assert order_fee_observation([request,sent,response])["status"] == "COMPLETE_ROWS"
+    assert order_fee_observation([request,sent,{**response,"data":None}])["status"] == "COMPLETE_EMPTY"
+    assert order_fee_observation([request,sent,{**response,"error_id":42}])["status"] == "RESPONSE_ERROR"
+    assert order_fee_observation([request,sent])["status"] == "INCOMPLETE"
     from tempfile import TemporaryDirectory
     with TemporaryDirectory() as temp:
         try:
