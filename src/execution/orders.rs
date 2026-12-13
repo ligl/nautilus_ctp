@@ -10,7 +10,7 @@ use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmi
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus},
     events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::OrderStatusReport,
     types::{Currency, Quantity},
@@ -784,7 +784,7 @@ impl TraderWorker {
 /// attribute late callbacks until a safe replay-retirement contract exists.
 struct TerminalReceipt {
     context: OrderContext,
-    raw_symbol: String,
+    raw_symbol: Symbol,
     local: LocalOrderIdentity,
     offset: Offset,
     native_quantity: i32,
@@ -796,7 +796,7 @@ struct TerminalReceipt {
 
 impl From<Tracked> for TerminalReceipt {
     fn from(order: Tracked) -> Self {
-        Self { context: order.context, raw_symbol: order.instrument.raw_symbol().to_string(),
+        Self { context: order.context, raw_symbol: order.instrument.raw_symbol(),
             local: order.local, offset: order.offset,
             native_quantity: order.native_quantity, venue: order.venue,
             filled: order.filled, canceled: order.canceled, rejected: order.rejected }
@@ -807,7 +807,7 @@ impl TerminalReceipt {
     fn verify_order(&self, row: &OrderSnapshot, observed: UnixNanos) -> Result<()> {
         let i = self.context.identity;
         ensure!(row.local == self.local && row.offset == Some(self.offset)
-            && row.instrument == self.raw_symbol && row.exchange.as_ref().ok() == Some(&split_future_id(&i.instrument_id)?.1)
+            && row.instrument == self.raw_symbol.as_str() && row.exchange.as_ref().ok() == Some(&split_future_id(&i.instrument_id)?.1)
             && row.quantity == self.native_quantity && row.is_speculative_limit_day
             && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
             && row.price == self.context.price.map(|p| p.as_decimal()),
