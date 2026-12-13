@@ -687,6 +687,7 @@ impl TraderSpi for TraderCallbacks {
         self.0.emit("commission_rate", Some(id), Some(last), info, row.map(|r| json!({
             "account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
             "InvestorRange":flag(r.InvestorRange),"BizType":flag(r.BizType),"InvestUnitID":text(&r.InvestUnitID),
+            "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),"identity_subject":"InvestorID",
             "OpenRatioByMoney":r.OpenRatioByMoney.to_string(),"OpenRatioByVolume":r.OpenRatioByVolume.to_string(),
             "CloseRatioByMoney":r.CloseRatioByMoney.to_string(),"CloseRatioByVolume":r.CloseRatioByVolume.to_string(),
             "CloseTodayRatioByMoney":r.CloseTodayRatioByMoney.to_string(),"CloseTodayRatioByVolume":r.CloseTodayRatioByVolume.to_string()
@@ -1356,6 +1357,18 @@ fn run_collector(
 ) -> Result<()> {
     let query_only = env::var("CTP_CAPTURE_QUERY_ONLY").as_deref() == Ok("1");
     ensure!(!query_only || mode == "--read-only", "Query-only capture requires --read-only");
+    // Explicit opt-in to compare a contract query against a product query.
+    // The product selector is supplied separately, never guessed from a
+    // contract's digits. Raw instrument metadata also records ProductID.
+    let fee_product = env::var("CTP_CAPTURE_FEE_PRODUCT").ok();
+    if let Some(product) = fee_product.as_ref() {
+        ensure!(cfg!(feature = "simnow") && query_only && mode == "--read-only"
+            && credentials.is_some() && instrument.as_ref().is_some_and(|s| s != product)
+            && !product.is_empty() && product.bytes().all(|b| b.is_ascii_alphanumeric())
+            && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
+            && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s| !s.is_empty()),
+            "Fee product comparison requires SimNow read-only query-only, a contract, distinct product, fee-rate and exchange selectors");
+    }
     let quota_evidence = env::var("CTP_CAPTURE_QUOTA_EVIDENCE").as_deref() == Ok("1");
     ensure!(!quota_evidence || (cfg!(feature = "simnow") && query_only && native_diagnostics()
         && credentials.is_some() && mode == "--read-only"),
@@ -1733,6 +1746,28 @@ fn run_collector(
                         16,
                         td.api.req_qry_instrument_commission_rate(&mut rate, 16),
                     )?;
+                }
+                if let Some(product) = fee_product.as_ref() {
+                    let exchange = env::var("CTP_CAPTURE_FEE_EXCHANGE")?;
+                    // IDs 16, 116, 216 distinguish the first contract
+                    // observation, product response and repeat contract.
+                    // No new command/settlement operation is introduced.
+                    for (selector, request_id, scope) in [
+                        (product.as_str(), 116, "PRODUCT"),
+                        (instrument.as_str(), 216, "CONTRACT_REPEAT"),
+                    ] {
+                        std::thread::sleep(Duration::from_millis(1100));
+                        let mut req = CThostFtdcQryInstrumentCommissionRateField::default();
+                        put(&mut req.BrokerID, &credentials.broker, "BrokerID")?;
+                        put(&mut req.InvestorID, &credentials.user, "InvestorID")?;
+                        put(&mut req.InstrumentID, selector, "InstrumentID")?;
+                        put(&mut req.ExchangeID, &exchange, "ExchangeID")?;
+                        collector.record(&json!({"kind":"commission_rate_filter",
+                            "request_id":request_id,"received_ns":now_ns().to_string(),
+                            "data":{"InstrumentID":selector,"ExchangeID":exchange,"scope":scope}}))?;
+                        collector.query("commission_rate", request_id,
+                            td.api.req_qry_instrument_commission_rate(&mut req, request_id))?;
+                    }
                 }
                 if query_only {
                     // Completed instrument/rate queries do not require a market tick.

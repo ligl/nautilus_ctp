@@ -318,3 +318,35 @@ Dispatch 的 isolated typed 路径和 ReportRoutes / Reconciliation 的标准报
 锁定原厂 SDK 6.7.13 TraderApi/UserApiStruct 核对：普通期货 ReqQryInstrumentCommissionRate 提供六档费率字段；ReqQryInstrumentOrderCommRate、MM/option 费率是不同业务，不能混用。ReqQryInvestorPosition 提供开平累计、今昨仓与累计费用；ReqQryInvestorPositionDetail 提供开仓明细和 TimeFirstVolume；ReqQryTrade/OnRtnTrade 无逐笔 Commission 或显式平今计费手数。ReqQryBrokerTradingAlgos 提供持仓、保证金查找、资金处理算法编号，ReqQryBrokerTradingParams 提供相关参数，不直接返回已证明的剩余计费额度。当前已审查接口中未找到专用剩余计费额度字段/查询；这只是公开 SDK 结构的否定性观察，不证明柜台内部采用何种状态、不证明无法由其他原生事实直接得到适用计费档位。需继续验证原生接口语义、字段使用与真实返回；“quota”暂为解释部分外部观察的候选概念，不能预设为柜台实际维护的独立状态。
 
 后续按顺序执行：1. 建立手续费所需原生事实、对应接口与现有实现覆盖清单；2. 修正 Adapter 自己造成的获取缺口，证实可获取事实的范围、时间与生命周期；3. 查明每个交易所/账户真正的计费依据及无法直接获取的必要状态，并区分未查询、未验证、确实不暴露；4. 只有确认必要事实不能直接取得后，才评估最小本地推导/维护及恢复契约；5. 验证标准 Nautilus 成交处理与柜台约束。此前用户排除复现预收/日终调整、自建经济账本及修改 Core 的约束保持。停止继续扩展额度区间算法、生产 seed 或报单门禁。实际原生证据及 Rust/Python 回归仍未完成。
+
+
+## 26. 原生费率查询能力与获取生命周期（2026-12-13）
+
+来源层级：H = 项目锁定 6.7.13 原始 TraderApi/UserApiStruct/UserApiDataType 头文件（ctp2rs f5d1e3244bb1e8831742e0efbe7a707780e39261，20260225 Linux）；D = [6.7.11 版本更新说明 §1.2 镜像](https://ctpdoc.jedore.top/6.7.11/6.7.11BBGXSM/)（非本次 6.7.13 运行证据）；O-report = [本项目历史 SimNow 费率记录](../testing/ctp-6713-native-evidence-review.md#v4-费用保证金资金)；I = 待验证的设计推论。研究基准仍为 6.7.13，不退回旧 SDK，也不把旧版产品查询 FAQ 的返回规则作为 6.7.13 行为。
+
+D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，并允许以产品代码查询品种费率及该品种不同于品种设置的合约费率。保证金查询也有相似改进。H：6.7.13 ReqQryInstrumentCommissionRate 仍以 BrokerID、InvestorID、InstrumentID、ExchangeID、InvestUnitID 为 selector；响应含六费率、InvestorRange、BizType、同作用域字段，无生效日期/版本号。6.7.13 InvestorRange 枚举包含 All='1'、Group='2'、Single='3'；InvestorField 有 InvestorGroupID/CommModelID。仅有模板编号不能推出实际费率或动态收费状态，不为此默认采集 InvestorField 中的个人资料。公开 TraderApi 未发现普通期货费率变更主动通知；不因此断言柜台不会在日内改变费率。O-report：既有 rb2701 单合约返回 Single、六费率完整、ExchangeID 为空（请求已指定 SHFE）。不得把缺 ExchangeID 直接解释为无效费率，亦不能跨任意交易所绑定。
+
+### 已定位的 Adapter 获取缺口
+
+| 源码事实（f34302c） | 影响 |
+|---|---|
+| config.rate_instruments 显式列表，execution.rs 限定配置路由 | 查询覆盖被人工静态列表限制，不能代表全账户成交作用域 |
+| session::open_account 调用 query_rate_facts | 仅 bootstrap/reopen 获取；空列表完全不请求 |
+| query_rate_facts 串行 broker params、lookup、margin、commission | 与手续费无关的查询失败也可能阻断费率获取；reported funds 的有效性不应等同某合约 fee readiness |
+| query_commission_rate + collect_single_rate + bind | 只接受单合约单行；合法品种多行与 Group 目前未支持 |
+| RateFacts login day、contract multiplier、receipt time | 观测不是 effective interval，effective_time_verified=false；当前共享 Arc 没有同日刷新 |
+| session worker report/typed callback 与 ReportBatch 读取既有 rates | 新合约、未配置合约、外部成交不会主动补充；普通 account refresh 不刷新费率 |
+
+因此不能把 Missing bound CTP commission rate 等错误笼统归为柜台缺少数据。区分未请求、native send 失败、响应错误、完整空响应、返回范围不匹配、数值未知、尚无生效时点依据以及已取得但算法不适用。当前收集器对范围不确定的严格拒绝保留，不能直接扩大 All/Group 或把产品行复制为所有合约费率。
+
+### 下一步获取契约（I，待实际响应验证后实现）
+
+1. 原生手续费率请求独立于保证金/资金查询；账户 reported funds 仍由自身事实决定，手续费就绪由实际合约、账户与适用证据决定。复用同一 Trader query owner、既有 pacing/timeout/private callback handling；不新增独立 Trader session 或静态预收模型。
+2. 以实际请求和响应作用域决定缓存：优先验证 6.7.13 单合约精确结果；若品种批量和特殊合约覆盖实证成立，可采用品种默认 + 合约 override。品种归属来自原生 Instrument.ProductID、ExchangeID，不截取数字推断；先证明覆盖与优先级，不能用无行或失败代表缺省。Group 作用域待证原生返回与投资者身份语义；不主动扩大接受范围。
+3. 初始化覆盖真实交易/持仓/待处理成交所需合约；本地新合约在发送前完成必要费率准备，禁止用成交后取得的当前费率倒填此前未知的费用。已有历史费用保持原值；外部已成交的原生事实不能因缺费率而消失，是否能生成标准有效费用报告须单独判定。不要为获取费率阻塞/丢弃 private stream。
+4. 同一账户/交易日的费率需有明确的观察、刷新、失效及变更契约；交易日切换与新 generation 重新取得适用事实。当前没有已证日内费率通知/生效水位，不能规定“查一次全日有效”，也不能用任意 TTL 声称有效期。先验证柜台变化语义及实际消费需求再确定刷新策略。
+5. 保留 Reported Account、标准 Nautilus 订单/成交/恢复及 Core 费用不重定价约束。费率取得完整不等于计费规则/金额已完整，继续原生状态审查，待确实确认必要事实不暴露后才决定最小本地维护。
+
+### 本轮最小直接验证入口
+
+复用现有只读采集器，增加 CTP_CAPTURE_FEE_PRODUCT 显式开关（SimNow 6.7.13，query-only、指定真实合约及交易所、开启 fee rate）；同会话先精确合约（16）、品种（116）、再精确合约（216），保留现有 instrument metadata 和实际 response rows、请求 selector、InvestorRange/BizType/投资单元/身份关系及六费率。身份仅记录关系，不写入 BrokerID/InvestorID；需核对 ProductID 与显式品种 selector。保留空响应、错误和多行原始事实，重复查询一致仅说明观测一致，不证明生效期间。该最小对照不发送报撤单，不确认结算，不改变生产请求路径，不新增数学模型。已确认 SDK 请求字段存在；尚未取得 6.7.13 此对照的实际响应、未编译运行；当前不能承诺品种批量或 Group 支持。下一轮首先根据原生结果决定 acquisition 实现，不继续扩展 quota。

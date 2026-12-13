@@ -177,3 +177,24 @@ python3 tests/regression/extract-ctp-6713-evidence.py --quota-only \
 
 
 两轮额度诊断同时采集持仓的 OpenVolume、CloseVolume、CombPosition、TasPosition。分析脚本输出 position_counter_* 聚合计数，区分字段缺失、非法、特殊仓、数量矛盾、条件唯一/区间、与成交累计匹配/冲突；旧 capture 缺字段不补零。该诊断依赖普通期货 FIFO/计费模型等前提，不能代替柜台覆盖证明。具体推导见 [设计 §23](../../docs/design/ctp-exchange-rules-design.md)。
+
+
+### 手续费率来源：精确合约 / 品种查询对照
+
+在已授权的 SimNow 6.7.13 只读环境，沿用前述 Debug build 与 SDK smoke。显式指定实际存在的合约、原生品种代码及交易所；示例 rb2701/rb/SHFE，需确认运行时合约定义。不要启用其他交易实验或结算确认。新增开关 CTP_CAPTURE_FEE_PRODUCT 只在 query-only 且明确设置 fee-rate/ExchangeID/合约时接受。
+
+```bash
+(
+  umask 077
+  unset CTP_PRIVATE_REPLAY CTP_CAPTURE_QUOTA_EVIDENCE
+  unset CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT
+  unset CTP_CAPTURE_SETTLEMENT_BODY CTP_CAPTURE_SETTLEMENT_DAY CTP_SETTLEMENT_BODY_PATH
+  CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_FEE_RATE=1 \
+  CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_FEE_EXCHANGE=SHFE \
+  CTP_CAPTURE_FEE_PRODUCT=rb \
+  timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
+    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+)
+```
+
+在本机 events.jsonl 中核对 instrument 查询(14)的 ProductID/ExchangeID、commission_rate_filter 与 commission_rate 请求16/116/216的全部回报：原生 InstrumentID、ExchangeID、InvestorRange、BizType、InvestUnitID、identity_evidence、六费率、error_id、is_last。先检查实际品种归属及请求完成；空响应与多行均保留，不能自动以品种默认补零或推断有效时点。只共享必要脱敏的费率响应，不共享全量账户/成交原始文件。当前生产代码仍不接受品种批量返回；验证依据见 [设计 §26](../../docs/design/ctp-exchange-rules-design.md)。
