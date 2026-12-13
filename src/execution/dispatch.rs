@@ -1,5 +1,5 @@
-//! Standard command/event translation. The offline admission profile is not
-//! public configuration, and normal factories cannot enable it.
+//! Standard command/event translation. Native-send admission is not public
+//! configuration, and normal factories cannot enable it.
 //! Core owns Order/Position state; retain native attribution and emitted facts only.
 
 use std::{collections::{HashMap, HashSet}, sync::Arc};
@@ -16,7 +16,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny}, orders::Order,
     position::Position,
     reports::OrderStatusReport,
-    types::{Currency, Money, Quantity},
+    types::{Currency, Quantity},
 };
 use rust_decimal::Decimal;
 use crate::{close::CloseAvailability, common::enums::{CtpExchange, split_future_id}, ctp_api::{
@@ -1513,6 +1513,7 @@ impl Tracked {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::types::Money;
     use super::*;
     use nautilus_model::{
         enums::{OmsType, OrderType, TimeInForce},

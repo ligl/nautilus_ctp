@@ -775,3 +775,10 @@ Owner 本机基线 756caff，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 pass
 ## 2026-12-13 M2 第四批 — 原生成交 witness 共用 / fixture 费用隔离
 
 §13.41 候选：ReportRoutes 保留共同 first native trade/fee witness，Dispatch 仅持有已入队 typed fill ID/累计量及命令相关状态，去除重复 trade_owner 和完整已交付原生行。CommissionPolicy 默认 PriorTo，fixture oracle/稳定假定/分级舍入仅 test 编译；native_send_enabled 独立且公开构造固定 false。已有重复、held、terminal late fill、未知费与恢复保护保持，待双 SDK check/unit/native fixture 全量回归。本批架构候选不等于真实六所发送或经济事实验收，query-first 隔离保护仍在；无真实连接或生产权限变化。
+
+
+### §13.41–13.42 M2 第四批本机验收与阶段收口（2026-12-13）
+
+Owner 本机 `5e729d6`，CTP 6.7.13 / OpenCTP 6.7.11 各 cargo check 成功、execution:: 67 passed / 0 failed / 3 ignored、默认 native command fixture 62 次实际 Rust 测试 PASS、--persistence 6 次实际 Rust 测试 PASS（public-replay、r3-covered、r4-rollover 各双进程）。总计 270 次实际测试通过、零失败；两个 check 不计为测试，6 个 ignored 入口不计入，外层 PASS 不重复计数。双 SDK check 有同一 Money 未使用导入 warning，本提交移入测试模块，未重新运行本机编译。六所 public-mass、公开 private fee、空费率及按需查询、生命周期与各命令竞态、原费/重复及已覆盖 Core 恢复通过已测断言。SHFE public-rates 开/平为 3.1062/3.1372 CNY，原价往返 Core realized_pnl=-6.2434 CNY；仅为隔离输入与 Core 消费证据，不等同真实结算。注入协议冲突的 shutdown error、预期未决停机、residual position/order、无行情估值 warning 不误记为测试失败；§13.35 clean shutdown 仍 BLOCKED。
+
+接受 M2 架构收敛及已覆盖离线回归：统一启动、历史 report owner、共同 native trade/first-fee witness、test-only fixture fee 与 native admission 分离。保留实际新命令 typed correlation，非 Core 第二账本。当前仅补警告和状态文档，不改变业务行为；集中双 SDK check/execution:: 复验后确认清理提交。下一主线 M3 六所实际约束，M1 原生事实证据、M4 恢复后新增工作单成交及历史表达边界、M5 长期容量/退休与全量生产验收仍未完成。公开生产发送关闭，不变更上游、SDK pin 或柜台权限。
