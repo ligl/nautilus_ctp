@@ -166,10 +166,10 @@ impl MarketObservationState {
         }
         let domain = (|| -> Result<_> {
             ensure!(
-                row.trading_day.len() == 8 && row.trading_day.bytes().all(|byte| byte.is_ascii_digit()),
+                row.trading_day.as_str().len() == 8 && row.trading_day.as_str().bytes().all(|byte| byte.is_ascii_digit()),
                 "invalid CTP TradingDay"
             );
-            let day = Date::strptime("%Y%m%d", &row.trading_day).context("invalid CTP TradingDay")?;
+            let day = Date::strptime("%Y%m%d", row.trading_day.as_str()).context("invalid CTP TradingDay")?;
             let phase = resolve(self, day)?;
             Ok((day, phase))
         })();
