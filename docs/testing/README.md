@@ -49,4 +49,4 @@ bash test.sh --full --release
 
 ### M5 性能基线（独立、显式 Release）
 
-此入口不包含在 `test.sh --full --release` 中，须独立执行。运行 `python3 tests/regression/run-m5-baseline.py`（默认 CTP/OpenCTP 各5次局部 Execution 测量，第一 SDK 5次现有 Data projection benchmark）；可选 `--cpu N`（必须属于 affinity）、`--family ctp|openctp|both`、`--repeats N`（>=3）、`--skip-data`。输出独立 m5-baseline.* evidence directory，report.json 为局部样本摘要，Data 原始日志另存。不连接柜台；不测 Core 实际应用和 SDK RTT。详见实施契约 §13.50；性能结论待实际数据和相同负载 A/B。
+此入口不包含在 `test.sh --full --release` 中，须独立执行。运行 `python3 tests/regression/run-m5-baseline.py`（默认 CTP/OpenCTP 各5次局部 Execution 测量，第一 SDK 5次现有 Data projection benchmark）；可选 `--cpu N`（必须属于 affinity）、`--family ctp|openctp|both`、`--repeats N`（>=3）、`--skip-data`。输出独立 m5-baseline.* evidence directory，report.json 为局部样本摘要，Data 原始日志另存。不连接柜台；不测 Core 实际应用和 SDK RTT。详见实施契约 §13.50；性能结论待实际数据和相同负载 A/B。每轮必须与 2ceb10d 的 28 个 `(path, scale)` 组合及样本数完全一致，拒绝重复、缺失、替代组合和无效延迟分位数。可先运行 `python3 tests/regression/run-m5-baseline.py --self-test` 检查解析器，不需要 Rust 或 SDK；这不是实际性能结果。
