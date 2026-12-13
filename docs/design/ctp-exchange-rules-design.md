@@ -496,3 +496,22 @@ DCE/CZCE/CFFEX 各一个当日 scope，两轮均 position counter matches trade 
 不重复 §41 的非空回放及六所纯今费用研究。现缺少实际 working close 非零冻结、混仓真实计费和结算。新增隔离 --m3-freeze-test，仅固定第二套 SimNow 前置、显式授权、native diagnostics、全账户无活动单/冻结/特殊仓、目标平仓及一手候选合法数量。六所各一合约（SHFE rb2709 避免既有 rb2701 仓，其余 sc2701/m2701/MA701/IF2701/ps2701）。先核实精确定义和存在可区分被动价的报价，开一手，使用当次报价 UpperLimitPrice 且严格高于 bid/ask 发送一手卖出平仓（SHFE/INE CloseToday、普通所 Close）。该价格仅是研究挂单价，无法保证不成交。查询唯一工作单与完整本地截面，保存 Position/TodayPosition/PositionDate/LongFrozen/ShortFrozen/FrozenCommission 与原生 leaves，不强制冻结量等于 leaves 才采集；非目标实际数量、原订单/成交集合必须不变。只撤本实验的已证唯一订单，重取截面、确认零成交撤销及冻结释放后才最后平一手。若被动单已成交或撤单过程中已实际成交并能严格确认归属及空仓，不再发送平仓；无工作样本或无法观察释放不能标为非零冻结通过。任何未确认状态、非目标变化、拒绝、断连停止，不重报。新增脱敏 exporter --freeze，输出 working/cancel/release 原值及候选量而非生产规则。仅最小一手投机多仓，不能证实短仓、同向开仓冻结、混仓、多单/部分成交或 offset-specific 最小量。
 
 另新增只读明确交易日 settlement availability 检查（第二套已知 20261211 可尝试）。复用已有 ReqQrySettlementInfo 和 private body/hash checker；区分 COMPLETE_EMPTY、INCOMPLETE_OBSERVATION、BODY_BYTES_MATCH，后者仅证明字节与原生回调完整相符，非逐笔费率结算验证；不输出正文、账户、原生订单/成交 ID，不确认结算。若返回真实非空结算正文，再针对实际格式及同日真实成交逐笔对齐，现有 SHFE-only parser 不推广至六所。混仓 exporter 增加同 scope 唯一仓位行 Commission 差分和账户差，缺行仍 unknown；物理库存、计费分配和报撤单费用仍独立。第一套真实跨日仍需要可用交易时段和 owner 执行。仅候选工具和诊断，不变更生产 Rust/费用/准入，未在本机编译、未报单或查询柜台。
+
+## 43. 六所非零冻结及 CFFEX 未成交收费实证（2026-12-13）
+
+Owner fc49ef1：两个 Python self-test PASS，SimNow lib 15/15 PASS，probe build PASS。第二套 SimNow 6.7.13，Trader day 20261211，六所各 3 insert / 1 cancel / 2 private trade updates，5 accepted query cuts；合计18/6/12、30 accepted / 4 discarded，无 SDK errors，六目标最终平仓且非目标仓保持。原生单手投机多仓的卖平工作单均 OrderStatus=3、OrderSubmitStatus=3、VolumeTraded=0、VolumeTotal=1，Position=TodayPosition=1、LongFrozen=0、ShortFrozen=1；撤单后 status=5、VolumeTotal 仍1，ShortFrozen=0、FrozenCommission=0，Position 仍1；最终平仓 Position=0。支持按工作状态过滤 leaves、反向冻结的现有 PhysicalInventory 契约；非零冻结样本只覆盖单手多仓、单一今仓和单工作单，不推广为短仓/混仓/部分成交实证。
+
+| 交易所/合约 | run | events SHA256 | working FrozenCommission | Account.Commission 变化（挂单/撤单/最终平仓，CNY，约） |
+| --- | --- | --- | --- | --- |
+| DCE m2701 | run-1797156803036445603-357989 | aa487b5bcb1301703556690305b317237f888d4a6e568cf4d90c99fa88f14d6d | 0.2 | 0/0/0.1 |
+| CZCE MA701 | run-1797156842454867869-358020 | 9796478f8f477f3254495f07c1b04f8eb9792318c0fa812b63827bbdb58362d6 | 2 | 0/0/6 |
+| CFFEX IF2701 | run-1797156881242199369-358062 | d410d4b01a98b41f4b9a376ef543cf520d64dcfaeb58f0d788b63ff45d1ef2ed | 30.1994 | 1/1/409.6851 |
+| GFEX ps2701 | run-1797156917575874619-358102 | d0a362bb16df5f6d98630f205e1de48bf2b26341c1bf6c134fea6d0025867050 | 10.629500000000002 | 0/0/0.005 |
+| INE sc2701 | run-1797156960960128340-358129 | 69ded0594486954a559f5f48d3f7b8de6c39192722151f6042ed81598dd46643 | 20 | 0/0/0 |
+| SHFE rb2709 | run-1797156994952020984-358168 | 9d7bffad78ad656e1e631b83958efd1b9cf65762d5349c5008062b88b1fab96c | 3.176 | 0/0/2.991 |
+
+冻结手续费不是最终成交佣金；DCE 0.2 vs 0.1、CZCE 2 vs 6、INE 显式平今仍冻结20而成交费用0。挂单价与成交价不同，金额档不可仅由差额推断冻结算法。CFFEX 账户在无成交挂单和撤单各增1 CNY，与 §38 独立报撤单费率吻合，实证支持盘中独立费用而非 Fill commission；最终平仓增量仍含其他费用候选，真实结算未证。Reported account 承接账户报告，不把独立报撤单费虚构成成交或将累计账户费用分摊到 FillReport。半分残差仍未证。当前不引入新账户账本或收费公式。
+
+显式日结算 run-1797156784536126791-357951，events SHA256 6fa02462fad3b702ce0f4fa4b67877ea7a438d5c2607a14099e509e54d81f5df，requested/login day 均20261211，capture PASS、terminal true、errors=[]、fragments=0、body_bytes=0，COMPLETE_EMPTY。不是结算失败，也不是实际费用结算验证；同一第二套固定日不再重复请求，待真实交易日及结算正文。
+
+复查 project_close_rows 已只累计 Resting/Partial，终态即使 remaining>0 也不占用；dated/undated 分别对冻结与 working leaves 做完整交叉校验。扩展现有 six_market_native_projection_cross_checks_working_leaves 测试，用此次原生一手形状覆盖可平候选1→0→1，终态 leaves=1 仍存在且旧冻结未释放时拒绝投影。生产算法无需修改；新 Rust 回归待本机验证。下一必要外部事实为第一套 SimNow 跨日混仓，非零冻结基本子阶段不再重跑；不开放生产门禁。

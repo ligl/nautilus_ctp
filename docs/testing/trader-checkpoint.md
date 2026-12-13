@@ -834,3 +834,7 @@ Owner f88c35e replay_rejection 1/1、build PASS。QUICK/RESTART 两个 capture P
 ### M3 非零冻结与结算可获得性准备（2026-12-13）
 
 新增 --m3-freeze-test 和 run-m3-freeze.sh，六所逐合约只在明确授权隔离 SimNow 中执行，一手开/被动平/撤/最终平（若被动已实际成交且归属唯一则不重平），观察 LongFrozen/ShortFrozen/working leaves/释放；不因预期量不匹配而抹去证据，未取得 working/释放不算通过。新增 run-m3-settlement.sh 显式日只读查询及 availability 摘要，BODY_BYTES_MATCH 不等同实际费用结算，空正文仍缺证。混仓补充仓位费用差分。详见 ExchangeRules §42，候选未本机验证，生产准入及 M4/M5 不变。
+
+### M3 六所单手冻结与撤单释放实证（2026-12-13）
+
+Owner fc49ef1：Python 2/2、Rust 15/15、build PASS；六所 6/6 working/cancel/release，18 insert、6 cancel、12 fills、30 accepted/4 discarded cuts，无 errors，目标恢复。多仓 ShortFrozen 0→1→0；撤单原生 leaves 仍1、status5。CFFEX 无成交挂单/撤单 Account.Commission 各+1，独立费用与成交佣金不可混同。冻结手续费不等于最终费用。结算 20261211 terminal COMPLETE_EMPTY、0 bytes，不证明结算。详见 ExchangeRules §43 run/hash。补充 production projection 六所原生形状回归，算法不变，待本机双 SDK 测试。混仓跨日、结算有效期和其他数量/冻结范围仍待事实，不重复当前实验。

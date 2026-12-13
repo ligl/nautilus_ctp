@@ -693,6 +693,32 @@ mod tests {
             combined_positions.extend(positions.iter().cloned());
             combined_orders.push(order.clone());
             definitions.insert((market, symbol), id);
+            // SimNow 6.7.13 native six-market one-lot close/cancel observation:
+            // VolumeTotal remains 1 on a canceled order; it is not active leaves.
+            let mut single = vec![position(PositionBucket::Today, 1, 1, 0)];
+            let mut native = order.order().clone();
+            native.order_status = b'3' as i8;
+            native.state = Some(OrderState::Resting);
+            native.quantity = 1;
+            native.traded = 0;
+            native.remaining = 1;
+            let working = InvestorRow::order_for_test(native.clone(), "test", "investor", "funds", "43");
+            let offset = native.offset.unwrap();
+            let before = project(&single, &[])?;
+            assert_eq!(PhysicalInventory::from_baseline(&before)?.available(id, PositionSide::Long, offset)?, Quantity::from(1));
+            single[0].short_frozen = 1;
+            let held = project(&single, &[working])?;
+            assert_eq!(PhysicalInventory::from_baseline(&held)?.available(id, PositionSide::Long, offset)?, Quantity::from(0));
+            native.order_status = b'5' as i8;
+            native.state = Some(OrderState::Canceled);
+            let canceled = InvestorRow::order_for_test(native, "test", "investor", "funds", "43");
+            // A terminal row must not be counted as a working reservation,
+            // including while a stale freeze is still visible.
+            assert!(project(&single, &[canceled.clone()]).is_err());
+            single[0].short_frozen = 0;
+            let released = project(&single, &[canceled])?;
+            assert_eq!(PhysicalInventory::from_baseline(&released)?.available(id, PositionSide::Long, offset)?, Quantity::from(1));
+
             let rows = project(&positions, &[order.clone()])?;
             let capacity = rows[0].capacity()?;
             assert_eq!(capacity, if dated {
