@@ -1654,7 +1654,16 @@ fn snapshot_datetime(row: &MarketSnapshot) -> Result<DateTime> {
 }
 
 fn snapshot_timestamp(local: DateTime) -> Result<UnixNanos> {
-    let timezone = get_timezone("Asia/Shanghai")?;
+    // The locked Core uses an immutable bundled IANA database. Cache only
+    // this constant timezone, never a calendar, offset or trading date.
+    static SHANGHAI: std::sync::OnceLock<jiff::tz::TimeZone> = std::sync::OnceLock::new();
+    let timezone = match SHANGHAI.get() {
+        Some(timezone) => timezone,
+        None => {
+            let _ = SHANGHAI.set(get_timezone("Asia/Shanghai")?);
+            SHANGHAI.get().expect("initialized bundled CTP timezone")
+        }
+    };
     try_datetime_to_unix_nanos(timezone.to_ambiguous_timestamp(local).unambiguous()?)
 }
 
