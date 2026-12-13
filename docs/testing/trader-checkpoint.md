@@ -705,3 +705,8 @@ Owner 本机基线 cbccf3c，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 65 pass
 ## 2026-12-13 主线：已出队预发送命令的取消安全性
 
 依据 §13.33 拆分异步只读费率准备与同步发送；取消不再丢弃整个 serve，明确拒绝未发当前订单及批次后缀，准备后复核 admission，已开始原生 handoff 不撤销、不重试。新增 shutdown_drops_preparation_before_handoff / pre_send_completion_and_ready_shutdown_have_distinct_results。待本机验证；单测只验证选择及 future drop，未证明真实 LiveNode 停机期间 Core 已消费拒绝事件。
+
+
+### Worker 预发送取消安全性本地回归（2026-12-13）
+
+Owner 本机基线 99f058d，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 passed / 0 failed / 3 ignored（隔离 fixture 入口），--lifecycle-only 5/5、--on-demand-rates 2/2、--multi-cancel 2/2，合计 152 次实际执行全部 PASS。新增 shutdown_drops_preparation_before_handoff 与 pre_send_completion_and_ready_shutdown_have_distinct_results 双 SDK 通过。同日/跨日会话、明确 Core reconciliation、partial/full gap、费率先于 insert、空费率两次拒绝、批量/按侧撤单维持既有断言。r1-fill 的 immediate insert -1 是原有 fixture 注入且最终 PASS。接受 §13.33 已覆盖回归；尚无真实 fee query 等待期间主动 shutdown 且 Core 消费 OrderDenied 的专项集成证据。非全仓库或生产验收，不扩大生产权限。
