@@ -1,6 +1,6 @@
 //! Real Nautilus LiveNode with the compiled local CTP SDK fixture.
 //! No alternative OMS, independent identity files, or public test commands.
-use std::{collections::HashMap, path::PathBuf};
+use std::path::PathBuf;
 use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
     factories::{ClientConfig, ExecutionClientFactory}, messages::DataEvent,
     msgbus::{self, TypedHandler}};

@@ -962,3 +962,13 @@ TradeCoverage 明确 Query、Startup、HeldReport、ReportObserved、ReportEnque
 415e66a/cf6ffe4：删除 Dispatch.by_wire 第二份合约索引。submit_order/list 已在 Core 同步 handoff 通过 on_instrument 登记定义，现从唯一 generation-scoped ReportRoutes.definitions 解析有 OrderSysID 的私有回报。resolve_native_order 同一次短锁内给出 canonical InstrumentId、VenueOrderId 及报告侧原生订单见证是否存在；本地 callback routing 及 local observe 复用该 identity，不重复本地 wire 查找，未获 OrderSysID 的本地回复保留原 local selector，绝不构造假 venue。Report projection 仍独立验证条款及身份。明确拒绝本地与报告路径同时声明同一 venue 的冲突，pending order query 在绑定前使用同一映射和归属检查。无 Core cache 跨 worker 或新的持久 OMS。
 
 验证候选：availability_publication_distinguishes_coverage_pending_and_changed_contracts、failed_publication_is_not_a_published_watermark、report_owned_venue_cannot_be_bound_by_local_selector；扩展混合恢复 test 的当前/未知/过期 generation 和 report venue 声明断言。原 benchmark_m5_submit_and_inventory_publication 拆成 commands::tests::benchmark_m5_submit_prepare 和 inventory::tests::benchmark_m5_inventory_publication，28 个原 path/scale、样本数、热循环、库存范围和每次 changed contract 断言保留；run-m5-baseline.py 使用 benchmark_m5_ substring，无需修改。尚未编译、执行或测量，特别是共享定义访问和物理借用边界需完整双 SDK 回归及同机 Release A/B。剩余：本地/报告订单关联及 request correlation 单一所有权、待关联索引最终合一、CommissionPolicy fixture 分叉和 Dispatch 删除。保持 M3 外部证据及生产发送 gate，未修改 SDK pin 或 Core。
+
+### 13.56 结构收敛实施终点（2026-12-13，静态候选）
+
+- 删除 `Dispatch` 与 `execution/dispatch.rs`，原 `session.rs` 收敛为 `worker.rs`。TraderWorker 直接拥有运行期资源、费率、物理可平状态、命令相关性和本地交付记录；同一个 private consumer 服务公共只读与隔离发送，后者仍须通过启动覆盖及发送门禁。不得重新引入总控包装。
+- `commands::CommandAttempts` 为 generation 内唯一 request-id 表，保留原生请求 echo、命令类型及撤单 causation。已拒绝尝试仍保留以验证重复回报，不把同步返回码视为业务终结；本地记录仅引用请求号，原有容量分别保持。
+- `routing::NativeOrderWitness` 统一已证明的 VenueOrderId 归属和原生 selector，`OrderOwner` 区分 Local(ClientOrderId)/Report。LocalOrders 只维护尚无 venue 的精确 local selector 和本地交付所需进度；已证明的原生 row 用同一 Arc。TerminalReceipt 不持有命令尝试副本。不得用 OrderRef 单独建立成交归属，不制造原生 selector。
+- 一个 TradeWitness 表及一个 venue -> 待关联 FIFO；原生到达顺序保持；成功 enqueue 后才删除待关联索引，失败不得宣称 Core 已应用。首个费用证据（包括未知）不覆盖、不重复计费；独立查询与私有事实不得暗中切换归属。
+- 删除 `CommissionPolicy`、`RateEvidence`、稳定费率时间绕过及隔离结算舍入分支；真实费率推导在 typed/report 路径统一采用 `observed < executed` 与精确 Decimal Money。已知原始费用仍优先，未知 typed fee 仍限制新敞口，标准 FillReport 不允许未知费用。研究性结算候选仅保留在测试中。
+- 历史离线 fixture 注入测试专用 RateFacts 而非指定 TradeId 的费用 oracle；真实 SDK rate fixture 的成交采用当日 wire 时间，并保证秒精度的执行时间晚于回调接收时间。settlement-rates 场景精确费用 3.1062/3.1372，Core Position 合计 -6.2434，Portfolio 币种精度 -6.24；独立柜台资金 999993.75 不改写 Core 成交。settlement-cents 场景以合成按量费率验证 3.11/3.14。此为合成样例，不是实际期货公司结算规则验证。
+- 状态：实施候选静态收敛；本轮环境没有 Rust 编译器/SDK 依赖，未运行 Rust、native fixture 或性能 A/B。先前 e706512 双 SDK 通过证据不覆盖本候选。必须在本机对当前 commit 执行完整双 SDK 离线回归和同机 Release 性能复核；不扩大真实柜台生产发送门禁，不修改 Core 或依赖 pin。

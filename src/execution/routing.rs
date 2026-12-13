@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}
 
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{cache::Cache, messages::{ExecutionReport, execution::CancelOrder}};
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::UnixNanos;
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide},
@@ -625,6 +625,9 @@ impl ReportRoutes {
             && routes.fault.is_none() && !routes.public_report_scope)
             .context("CTP local association outside active isolated route")?;
         ensure!(!routes.native_orders.contains_key(&venue), "CTP venue already has a native owner");
+        routes.check_pending_owner(venue, true)?;
+        ensure!(routes.owners.get(&venue).is_none_or(|context| context.identity.client_order_id == owner),
+            "CTP local order conflicts with registered Core attribution");
         let row = native.order();
         ensure!(native.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
             "CTP local order lacks original venue selector");
@@ -713,6 +716,7 @@ impl ReportRoutes {
                 .context("CTP private order outside active report route")?;
             ensure!(routes.fault.is_none(), "CTP report route invalidated");
             routes.check_order_witness(venue, &observation)?;
+            routes.check_pending_owner(venue, false)?;
             // Do not regress a confirmed terminal selector or cumulative
             // native quantity on a replay. New economic facts use reports.
             if let Some(prior) = routes.native_orders.get(&venue) {
@@ -1011,6 +1015,10 @@ impl ActiveRoutes {
     }
 
     fn register(&mut self, venue: VenueOrderId, context: OrderContext) -> Result<()> {
+        if let Some(OrderOwner::Local(id)) = self.native_orders.get(&venue).map(|witness| witness.owner) {
+            ensure!(id == context.identity.client_order_id, "CTP external attribution conflicts with local order");
+            return Ok(());
+        }
         ensure!(self.owners.contains_key(&venue) || self.owners.len() < MAX_REPORT_ORDER_WITNESSES,
             "CTP report attribution capacity exhausted");
         ensure!(self.owners.get(&venue).is_none_or(|prior| *prior == context)
@@ -1031,6 +1039,7 @@ mod tests {
         }
     }
 
+    use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
     use nautilus_model::orders::Order;
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
     use nautilus_common::{cache::{Cache, CacheView},

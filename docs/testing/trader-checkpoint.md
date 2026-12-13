@@ -884,3 +884,7 @@ Owner e706512 双 SDK unit 各456 PASS/0 FAIL/12 ignored，Native SDK/LiveNode �
 ### M5 物理可平状态及定义收敛第三切片（2026-12-13）
 
 基线 bb2ff51；78cae80/24011ba/415e66a/cf6ffe4：Worker 独立拥有物理可平状态及发布水位，原投影/数量不变；删除 Dispatch.by_wire、统一定义/原生 venue 解析、补本地/报告归属冲突及 pending query 绑定门禁；benchmark 按职责迁移但保持原测量集合。新增库存覆盖、发布失败、同 venue 冲突反例；详见 §13.55。静态候选，未 Rust 编译/回归；e706512 PASS 不覆盖后续实现。无生产准入变化，M3、订单关联与命令相关性最终收敛、CommissionPolicy 和 Dispatch 删除仍未完成。
+
+### 2026-12-13：M5 结构收敛候选
+
+对应设计 §13.56。订单、请求、待关联成交与费率证据已完成源码层面的职责收敛，删除 Dispatch 与 fixture-only 手续费策略分叉。**待本机验收**：当前 commit 无 Rust 编译、双 SDK native fixture、完整离线回归或 Release A/B 结果；e706512 的历史通过证据不得继承。生产交易门禁及 M3 外部事实限制保持原状。建议在 clean checkout 上运行 `./test.sh --full`，随后 `./test.sh --full --release`（同一台机器、相同 SDK/CPU 与前基线）；保存实际 HEAD/status.tsv 和性能样本，失败不标记 PASS。

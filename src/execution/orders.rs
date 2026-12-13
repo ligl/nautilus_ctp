@@ -10,7 +10,7 @@ use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmi
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus},
     events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::OrderStatusReport,
     types::{Currency, Quantity},
@@ -263,7 +263,7 @@ impl TraderWorker {
     fn submit_inner(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
         let PreparedOrder { context, native, instrument } = prepared;
         let i = context.identity;
-        // Core normally prevents duplicate worker. A duplicate here must
+        // Core normally prevents duplicate dispatch. A duplicate here must
         // never emit a Denied event against the already-dispatched order.
         ensure!(!self.local_orders.orders.contains_key(&i.client_order_id) && !self.local_orders.terminal.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
@@ -634,10 +634,8 @@ impl TraderWorker {
                 TraderPrivateEvent::Trade(..) => true,
                 TraderPrivateEvent::Command(..) => false,
             } && !routes.is_covered_replay(epoch, &event)?;
-            // A new external private trade can use the same observed
-            // contract rates as a local fill, subject to the report path's
-            // stricter execution-time proof. The isolated settlement
-            // arithmetic is never a fallback for external reports.
+            // External and local fills require the same strict prior
+            // rate evidence. Reports additionally require a known fee.
             let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,
                 |_, _| None,
                 self.rates.as_deref());
@@ -769,12 +767,12 @@ impl TraderWorker {
                     ensure!(*bound == venue && prior.raw_system_id() == observation.raw_system_id(),
                         "CTP order venue identity changed");
                 } else {
+                    routes.0.bind_local_order(routes.1, venue, id, Arc::clone(&observation))?;
+                    order.venue = Some((venue, Arc::clone(&observation)));
                     self.emitter.try_send_order_event(OrderEventAny::Accepted(OrderAccepted::new(
                         self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
                         venue, self.emitter.account_id(), UUID4::new(), report.ts_accepted, now(), false,
                     )))?;
-                    routes.0.bind_local_order(routes.1, venue, id, Arc::clone(&observation))?;
-                    order.venue = Some((venue, Arc::clone(&observation)));
                 }
                 order.ensure_query_acceptance(&self.emitter, at)?;
                 if report.order_status == OrderStatus::Canceled {
@@ -1077,7 +1075,7 @@ mod tests {
     use super::*;
     use nautilus_model::{
         enums::TimeInForce,
-        identifiers::{ClientId, StrategyId, TraderId},
+        identifiers::{ClientId, StrategyId, TradeId, TraderId},
         orders::{LimitOrder, OrderAny},
         types::Price,
     };
