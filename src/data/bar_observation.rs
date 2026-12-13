@@ -1,32 +1,24 @@
-//! Normalize one CTP cumulative market-data stream into observed trade increments.
+//! Bar-specific source attribution and continuity; not a second cumulative counter.
 
 use anyhow::Result;
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
-use nautilus_model::{
-    data::TradeTick,
-    enums::AggressorSide,
-    identifiers::TradeId,
-    instruments::FuturesContract,
-    types::{Price, Quantity},
-};
+use nautilus_model::{instruments::FuturesContract, types::Price};
 use rust_decimal::Decimal;
 
 use crate::calendar::{ExchangeCalendar, TradingPhase};
-
 use super::{
     TimedSnapshot, validated_price,
-    observation::{CounterChange, CounterObservation},
-    sessions::{MINUTE, SECOND, Session, TradingDay},
+    observation::{AuctionTrade, CounterChange, CounterObservation},
+    sessions::{MINUTE, Session, TradingDay},
 };
 
-pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
 #[derive(Clone, Copy)]
-pub(super) struct Observation {
+pub(super) struct BarObservation {
     pub session: Session,
     pub timestamp: u64,
     pub received: UnixNanos,
-    pub activity: Activity,
+    pub activity: BarActivity,
     pub continuous_delta: Option<ContinuousDeltaEvidence>,
     // The first business-day opening prefix can be established even
     // when the verified matching quantity is zero.
@@ -55,13 +47,7 @@ pub(super) struct ContinuousDeltaEvidence {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct AuctionTrade {
-    pub price: Price,
-    pub quantity: u64,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Activity {
+pub(super) enum BarActivity {
     Rebase,
     NoTrade,
     Trade { price: Price, quantity: u64 },
@@ -74,124 +60,6 @@ pub(super) enum Activity {
     },
 }
 
-#[derive(Default)]
-pub(super) struct TradeTicks {
-    primed: bool,
-}
-
-impl TradeTicks {
-    pub(super) fn request_rebase(&mut self) {
-        self.primed = false;
-    }
-
-    pub(super) fn consume(
-        &mut self,
-        snapshot: &TimedSnapshot<'_>,
-        observed: CounterObservation,
-        auction: Option<AuctionTrade>,
-        instrument: &FuturesContract,
-    ) -> Result<Option<TradeTick>> {
-        let Some(current) = observed.current else {
-            return Ok(None);
-        };
-        if !std::mem::replace(&mut self.primed, true) {
-            return Ok(None);
-        }
-        let ordinary = || {
-            let CounterChange::Delta(delta) = observed.change else { return None };
-            if delta.quantity == 0 {
-                return None;
-            }
-            let current_phase = current.phase?;
-            let previous_phase = delta.previous.phase?;
-            // Same-phase cumulative observations remain valid through normal
-            // silence; actual interruptions never produce CounterChange::Delta.
-            let same_continuous_phase = previous_phase == current_phase
-                && current_phase.is_continuous();
-            // Adjacent matching and continuous phases contain no intervening
-            // non-trading interval. A trusted delta can be sampled at the
-            // current coordinate regardless of silence duration. This does
-            // not identify the matching/continuous split or actual fills.
-            let auction_to_open = previous_phase.phase == TradingPhase::AuctionMatching
-                && current_phase.is_continuous()
-                && previous_phase.trading_day == current_phase.trading_day
-                && previous_phase.end == current_phase.start;
-            if !same_continuous_phase && !auction_to_open {
-                return None;
-            }
-            Some((snapshot.trade_price()?, delta.quantity))
-        };
-        let trade = match observed.phase.map(|phase| phase.phase) {
-            Some(TradingPhase::AuctionMatching) => auction.map(|trade| (trade.price, trade.quantity)),
-            Some(TradingPhase::Continuous) => ordinary(),
-            _ => None,
-        };
-        let Some((price, quantity)) = trade else { return Ok(None) };
-        let size = Quantity::from_decimal_dp(quantity.into(), instrument.size_precision)?;
-        let id = TradeId::new_checked(format!("CTP-{:x}-{:x}", current.ts_event.as_u64(), current.volume))?;
-        Ok(Some(TradeTick::new_checked(
-            instrument.id, price, size, AggressorSide::NoAggressor,
-            id, current.ts_event, snapshot.raw.received,
-        )?))
-    }
-}
-
-/// Shared auction attribution candidate. Coverage and allocation to a Bar
-/// remain distinct consumer policies.
-pub(super) fn auction_trade(
-    snapshot: &TimedSnapshot<'_>,
-    observed: CounterObservation,
-    instrument: &FuturesContract,
-    (calendar, product): (&ExchangeCalendar, &str),
-) -> Option<AuctionTrade> {
-    let current = observed.current?;
-    let matching = observed.phase.filter(|phase| phase.phase == TradingPhase::AuctionMatching)?;
-    let (previous, ordinary) = match observed.change {
-        CounterChange::Delta(delta) => (delta.previous, Some(delta)),
-        CounterChange::Baseline { previous_day: Some(previous) } => (previous, None),
-        _ => return None,
-    };
-    let same_matching_or_ordering = previous.phase.is_some_and(|phase| {
-        phase == matching
-            || (phase.trading_day == matching.trading_day
-                && matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
-                && phase.end == matching.start)
-    });
-    let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|_| same_matching_or_ordering) {
-        (delta.quantity, delta.turnover)
-    } else {
-        let phases = calendar.sessions(product, current.trading_day).ok()?;
-        let first_trading_phase = phases.iter().find(|phase| {
-            matches!(phase.phase, TradingPhase::AuctionMatching | TradingPhase::Continuous)
-        });
-        let prior_continuous = phases.iter().rev()
-            .find(|phase| phase.is_continuous() && phase.end <= matching.start);
-        if (current.trading_day > previous.trading_day
-            || (previous.volume == 0 && previous.turnover == Some(Decimal::ZERO)))
-            && previous.ts_event < matching.start
-            && first_trading_phase == Some(&matching)
-        {
-            (current.volume, current.turnover)
-        } else if let Some(delta) = ordinary.filter(|_| {
-            prior_continuous.is_some_and(|prior| {
-                // The last second of continuous trading is still a trading
-                // interval. A positive difference may contain its trades
-                // even when the amount equals the later matching price.
-                previous.phase == Some(*prior)
-                    && previous.ts_event == prior.end
-            })
-        }) {
-            (delta.quantity, delta.turnover)
-        } else {
-            return None;
-        }
-    };
-    let price = snapshot.trade_price().filter(|_| quantity > 0)?;
-    let amount = price.as_decimal().checked_mul(Decimal::from(quantity))?
-        .checked_mul(instrument.multiplier.as_decimal())?;
-    (turnover_delta == Some(amount)).then_some(AuctionTrade { price, quantity })
-}
-
 // A carried zero-counter proof may join only adjacent continuous phases
 // of the same business day, without an intervening opening auction.
 fn plan_zero_recess_bridge(plan: Option<&TradingDay>, last: LocatedSample, session: Session) -> bool {
@@ -202,7 +70,7 @@ fn plan_zero_recess_bridge(plan: Option<&TradingDay>, last: LocatedSample, sessi
 
 /// Bar-specific phase and attribution state. Does not own cumulative counters.
 #[derive(Default)]
-pub(super) struct BarObservations {
+pub(super) struct BarObservationState {
     last: Option<LocatedSample>,
     // Right endpoint of a directly evidenced zero-counter chain from
     // last through off-session snapshots. This is NOT a located sample.
@@ -222,7 +90,7 @@ struct LocatedSample {
     auction_incomplete: bool,
 }
 
-impl BarObservations {
+impl BarObservationState {
     pub(super) fn interrupt(&mut self) {
         self.last = None;
         self.off_session_zero = None;
@@ -240,7 +108,7 @@ impl BarObservations {
         instrument: &FuturesContract,
         calendar: &ExchangeCalendar,
         product: &str,
-    ) -> Result<Option<Observation>> {
+    ) -> Result<Option<BarObservation>> {
         let Some(phase) = observed.phase else {
             self.extend_off_session_zero(observed);
             return Ok(None);
@@ -314,7 +182,7 @@ impl BarObservations {
         instrument: &FuturesContract,
         session: Session,
         auction: bool,
-    ) -> Option<Observation> {
+    ) -> Option<BarObservation> {
         let timestamp = snapshot.timestamp.as_u64();
         let row = snapshot.raw;
         if auction && timestamp < session.start.saturating_sub(MINUTE) {
@@ -434,7 +302,7 @@ impl BarObservations {
                         || plan.is_some_and(|plan| !plan.adjacent(last.session, session)
                             || plan.has_opening_auction(session))) =>
             {
-                Some(Activity::Unallocated {
+                Some(BarActivity::Unallocated {
                     quantity: delta.quantity,
                     previous_session: last.session,
                     previous_timestamp: last.timestamp.as_u64(),
@@ -490,25 +358,25 @@ impl BarObservations {
             last.session == session && last.auction && last.auction_incomplete
         });
         let activity = if incomplete_auction {
-            Activity::Rebase
+            BarActivity::Rebase
         } else {
             unallocated.unwrap_or_else(|| match delta {
-                Some(0) => Activity::NoTrade,
-                Some(quantity) => snapshot.trade_price().map_or(Activity::Rebase, |price| Activity::Trade { price, quantity }),
-                None => Activity::Rebase,
+                Some(0) => BarActivity::NoTrade,
+                Some(quantity) => snapshot.trade_price().map_or(BarActivity::Rebase, |price| BarActivity::Trade { price, quantity }),
+                None => BarActivity::Rebase,
             })
         };
         let day_extrema = (|| {
             // A minute/hour-only consumer supplies neither field. Check
             // both before performing price-grid conversion for either.
             let (low, high) = (row.day_low?, row.day_high?);
-            if observed.current?.volume == 0 || matches!(activity, Activity::Rebase | Activity::Unallocated { .. }) {
+            if observed.current?.volume == 0 || matches!(activity, BarActivity::Rebase | BarActivity::Unallocated { .. }) {
                 return None;
             }
             let low = validated_price(Some(low), instrument)?;
             let high = validated_price(Some(high), instrument)?;
             let last_price = match activity {
-                Activity::Trade { price, .. } => price,
+                BarActivity::Trade { price, .. } => price,
                 _ => snapshot.trade_price()?,
             };
             (low <= last_price && last_price <= high).then_some((low, high))
@@ -519,9 +387,9 @@ impl BarObservations {
             .and_then(|last| last.opening_auction);
         let continuous_delta = match direct {
             Some((last, delta))
-                if ((matches!(activity, Activity::Trade { .. })
+                if ((matches!(activity, BarActivity::Trade { .. })
                         && (last.session == session || plan.is_some()))
-                    || (matches!(activity, Activity::NoTrade)
+                    || (matches!(activity, BarActivity::NoTrade)
                         && delta.quantity == 0
                         && (delta.turnover == Some(Decimal::ZERO) || zero_recess_bridge)
                         && (last.session == session || plan.is_some())))
@@ -536,7 +404,7 @@ impl BarObservations {
             }
             _ => None,
         };
-        Some(Observation {
+        Some(BarObservation {
             session, timestamp, received: row.received, activity, continuous_delta, day_extrema,
             opening_prefix: auction_prefix, opening_auction,
         })

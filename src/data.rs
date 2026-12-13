@@ -1,5 +1,6 @@
 //! Nautilus market data client for CTP.
 
+mod bar_observation;
 mod bars;
 mod book;
 mod egress;
@@ -7,7 +8,7 @@ mod observation;
 mod periods;
 pub mod replay;
 mod sessions;
-mod trade_snapshots;
+mod trade_ticks;
 
 use std::{
     cell::{OnceCell, RefCell},
@@ -73,8 +74,9 @@ use self::{
     bars::{BarPeriod, BarSeries},
     book::{BookSnapshots, ValidatedBook},
     egress::Egress,
-    observation::{CounterIssue, MarketObservationState},
-    trade_snapshots::{BarObservations, TradeTicks, auction_trade},
+    bar_observation::BarObservationState,
+    observation::{CounterIssue, MarketObservationState, auction_trade},
+    trade_ticks::TradeTicks,
 };
 
 pub(crate) struct CtpDataClient {
@@ -222,15 +224,6 @@ struct BookSubscription {
 struct BarSubscription {
     period: BarPeriod,
     instance: u64,
-}
-
-#[derive(Default)]
-struct MarketStreams {
-    bars: BTreeMap<BarType, (BarSubscription, BarSeries)>,
-    bar_observations: BarObservations,
-    trade_ticks: TradeTicks,
-    books: BookSnapshots,
-    book_deltas: BookSnapshots,
 }
 
 #[derive(Clone, Copy)]
@@ -813,7 +806,7 @@ impl MarketCalendar<'_> {
     }
 }
 
-struct ActiveMarket<'a, Admission = std::time::Instant> {
+struct InstrumentData<'a, Admission = std::time::Instant> {
     calendar: MarketCalendar<'a>,
     bar_close_policy: bars::CtpBarClosePolicy,
     instrument: FuturesContract,
@@ -823,11 +816,15 @@ struct ActiveMarket<'a, Admission = std::time::Instant> {
     admitted_after: BTreeMap<u64, Admission>,
     last_quote: Option<QuoteTick>,
     observation: MarketObservationState,
-    streams: MarketStreams,
+    bars: BTreeMap<BarType, (BarSubscription, BarSeries)>,
+    bar_observations: BarObservationState,
+    trade_ticks: TradeTicks,
+    books: BookSnapshots,
+    book_deltas: BookSnapshots,
     calendar_error: Option<String>,
 }
 
-impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
+impl<'a, Admission: Copy + Ord> InstrumentData<'a, Admission> {
     fn new(
         instrument: FuturesContract,
         calendar: MarketCalendar<'a>,
@@ -844,7 +841,11 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
             admitted_after: BTreeMap::new(),
             last_quote: None,
             observation: MarketObservationState::default(),
-            streams: MarketStreams::default(),
+            bars: BTreeMap::new(),
+            bar_observations: BarObservationState::default(),
+            trade_ticks: TradeTicks::default(),
+            books: BookSnapshots::default(),
+            book_deltas: BookSnapshots::default(),
             calendar_error: None,
         }
     }
@@ -859,26 +860,24 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
             self.last_quote = None;
         }
         if self.desired.trade_ticks != desired.trade_ticks {
-            self.streams.trade_ticks.request_rebase();
+            self.trade_ticks.request_rebase();
         }
         if self.desired.book_depth != desired.book_depth {
-            self.streams.books.request_snapshot();
+            self.books.request_snapshot();
         }
         if self.desired.book_deltas != desired.book_deltas {
-            self.streams.book_deltas.request_snapshot();
+            self.book_deltas.request_snapshot();
         }
-        self.streams
-            .bars
+        self.bars
             .retain(|bar_type, (subscription, _)| desired.bars.get(bar_type) == Some(subscription));
         for (&bar_type, &subscription) in &desired.bars {
-            self.streams
-                .bars
+            self.bars
                 .entry(bar_type)
                 .or_insert_with(|| (subscription, BarSeries::new(bar_type, subscription.period)
                     .with_close_policy(self.bar_close_policy)));
         }
-        if self.streams.bars.is_empty() {
-            self.streams.bar_observations = BarObservations::default();
+        if self.bars.is_empty() {
+            self.bar_observations = BarObservationState::default();
             self.calendar_error = None;
         }
         if !desired.requires_market_data() {
@@ -890,11 +889,11 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
     fn interrupt_streams(&mut self) {
         self.observation.interrupt(CounterIssue::ContinuityLost);
         self.last_quote = None;
-        self.streams.trade_ticks.request_rebase();
-        self.streams.books.request_snapshot();
-        self.streams.book_deltas.request_snapshot();
-        self.streams.bar_observations.interrupt();
-        for (_, series) in self.streams.bars.values_mut() {
+        self.trade_ticks.request_rebase();
+        self.books.request_snapshot();
+        self.book_deltas.request_snapshot();
+        self.bar_observations.interrupt();
+        for (_, series) in self.bars.values_mut() {
             series.interrupt();
         }
     }
@@ -905,8 +904,7 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
     }
 
     fn next_deadline(&self) -> Option<u64> {
-        self.streams
-            .bars
+        self.bars
             .values()
             .filter_map(|(_, series)| series.deadline())
             .min()
@@ -920,7 +918,7 @@ impl<'a, Admission: Copy + Ord> ActiveMarket<'a, Admission> {
         now: UnixNanos,
         mut publish: impl FnMut(Data) -> Result<bool>,
     ) -> Result<bool> {
-        for (_, bars) in self.streams.bars.values_mut() {
+        for (_, bars) in self.bars.values_mut() {
             // Drain every window eligible under this same frozen cutoff.
             // An invalid/empty retired window must not block its successor,
             // and processing time must not expand the admitted FIFO horizon.
@@ -1016,7 +1014,7 @@ async fn run_md(
         let exchange_calendar = calendar.exchange(exchange).context("Missing CTP exchange calendar")?;
         markets.insert(
             instrument.raw_symbol.to_string(),
-            ActiveMarket::new(instrument, MarketCalendar::Borrowed(exchange_calendar)),
+            InstrumentData::new(instrument, MarketCalendar::Borrowed(exchange_calendar)),
         );
     }
     tokio::pin!(shutdown);
@@ -1115,7 +1113,7 @@ async fn run_md(
 async fn run_md_session(
     session: &mut MdSession,
     requests: &mut watch::Receiver<Option<SubscriptionSet>>,
-    markets: &mut BTreeMap<String, ActiveMarket<'_>>,
+    markets: &mut BTreeMap<String, InstrumentData<'_>>,
     egress: &mut Egress,
     shutdown_ack: &watch::Sender<bool>,
 ) -> Result<()> {
@@ -1153,7 +1151,7 @@ async fn run_md_session(
 
         let bar_at = markets
             .values()
-            .filter_map(ActiveMarket::next_deadline)
+            .filter_map(InstrumentData::next_deadline)
             .min();
         tokio::select! {
             biased;
@@ -1225,7 +1223,7 @@ async fn run_md_session(
     }
 }
 
-impl ActiveMarket<'_> {
+impl InstrumentData<'_> {
     fn process(
         &mut self,
         input: RawMarketData,
@@ -1235,7 +1233,7 @@ impl ActiveMarket<'_> {
     }
 }
 
-impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
+impl<Admission: Copy + Ord> InstrumentData<'_, Admission> {
     // The caller owns callback admission order and the publication boundary.
     // Processing delay alone is not an interruption. The bounded native
     // callback queue and Egress detect actual delivery failures.
@@ -1256,10 +1254,10 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         let needs_book = admitted(self.desired.quotes)
             || admitted(self.desired.book_depth.map(|book| book.instance))
             || admitted(self.desired.book_deltas.map(|book| book.instance));
-        let needs_bar = !self.streams.bars.is_empty();
+        let needs_bar = !self.bars.is_empty();
         let needs_trade = admitted(self.desired.trade_ticks) || needs_bar;
         let needs_day_extrema = self.desired.needs_day_extrema(|instance| admitted(Some(instance)));
-        let raw = match QuoteSnapshot::from_raw(
+        let raw = match MarketSnapshot::from_raw(
             &mut input, instrument, publish_raw, needs_book, needs_trade, needs_day_extrema,
         ) {
             Ok(raw) => raw,
@@ -1313,13 +1311,13 @@ impl<Admission: Copy + Ord> ActiveMarket<'_, Admission> {
         };
         // Maintain the common observation even with only Raw or Quote demand.
         // Independent field failures retain their existing projection policies.
-        let MarketStreams {
-            bars,
-            bar_observations,
-            trade_ticks,
-            books,
-            book_deltas,
-        } = &mut self.streams;
+        let (bars, bar_observations, trade_ticks, books, book_deltas) = (
+            &mut self.bars,
+            &mut self.bar_observations,
+            &mut self.trade_ticks,
+            &mut self.books,
+            &mut self.book_deltas,
+        );
         if bars.is_empty() {
             self.calendar_error = None;
         }
@@ -1492,9 +1490,9 @@ impl BookLevel {
 }
 
 #[derive(Clone)]
-struct QuoteSnapshot {
-    pub instrument_id: String,
-    pub exchange: Option<CtpExchange>,
+struct MarketSnapshot {
+    // Canonical identity established against the authoritative definition.
+    pub instrument_id: InstrumentId,
     pub action_day: String,
     pub trading_day: String,
     pub update_time: String,
@@ -1512,7 +1510,7 @@ struct QuoteSnapshot {
 // Short-lived normalized input for the instrument worker. The callback
 // queue owns only RawMarketData; the counter has one independent owner.
 // The normalized fields are not retained as another raw market cache.
-impl QuoteSnapshot {
+impl MarketSnapshot {
     fn from_raw<Receipt>(
         raw: &mut RawMarketData<Receipt>,
         instrument: &FuturesContract,
@@ -1537,8 +1535,7 @@ impl QuoteSnapshot {
             if preserve_raw { field.clone() } else { std::mem::take(field) }
         };
         Ok(Self {
-            instrument_id: text(&mut raw.sdk_instrument_id),
-            exchange,
+            instrument_id: instrument.id,
             action_day: text(&mut raw.action_day),
             trading_day: text(&mut raw.trading_day),
             update_time: text(&mut raw.update_time),
@@ -1555,22 +1552,8 @@ impl QuoteSnapshot {
     }
 }
 
-fn check_instrument(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<()> {
-    let market = split_future_id(&instrument.id)?.1;
-    ensure!(
-        row.instrument_id == instrument.raw_symbol.as_str(),
-        "CTP quote instrument mismatch"
-    );
-    ensure!(
-        row.exchange
-            .is_none_or(|exchange| exchange == market),
-        "CTP quote exchange mismatch"
-    );
-    Ok(())
-}
-
 struct TimedSnapshot<'a> {
-    raw: &'a QuoteSnapshot,
+    raw: &'a MarketSnapshot,
     instrument: &'a FuturesContract,
     local: DateTime,
     timestamp: UnixNanos,
@@ -1580,8 +1563,8 @@ struct TimedSnapshot<'a> {
 }
 
 impl<'a> TimedSnapshot<'a> {
-    fn new(raw: &'a QuoteSnapshot, instrument: &'a FuturesContract) -> Result<Self> {
-        check_instrument(raw, instrument)?;
+    fn new(raw: &'a MarketSnapshot, instrument: &'a FuturesContract) -> Result<Self> {
+        ensure!(raw.instrument_id == instrument.id, "CTP snapshot instrument mismatch");
         let local = snapshot_datetime(raw)?;
         let timestamp = snapshot_timestamp(local)?;
         Ok(Self {
@@ -1609,7 +1592,7 @@ fn validated_price(value: Option<Decimal>, instrument: &FuturesContract) -> Opti
     Price::from_decimal_dp(price, instrument.price_precision).ok()
 }
 
-fn snapshot_datetime(row: &QuoteSnapshot) -> Result<DateTime> {
+fn snapshot_datetime(row: &MarketSnapshot) -> Result<DateTime> {
     ensure!(
         (0..1000).contains(&row.update_millis),
         "Invalid CTP UpdateMillisec"

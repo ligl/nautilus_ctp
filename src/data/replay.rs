@@ -12,7 +12,7 @@ pub use driver::{CtpReplayDriver, CtpReplayInput, CtpReplayStatus};
 pub use super::bars::{CtpBarClosePolicy, CtpBarDiagnostics};
 
 struct ReplayState {
-    markets: BTreeMap<InstrumentId, ActiveMarket<'static, u64>>,
+    markets: BTreeMap<InstrumentId, InstrumentData<'static, u64>>,
     sequence: u64,
     started: bool,
     retired_bars: BTreeMap<BarType, CtpBarDiagnostics>,
@@ -63,7 +63,7 @@ impl CtpReplayDataClient {
             let definition = calendar.exchange(exchange).context("Missing replay exchange calendar")?;
             ensure!(definition.timezone() == "Asia/Shanghai", "Invalid CTP calendar timezone");
             require_market_product(&instrument, definition)?;
-            let mut market = ActiveMarket::<u64>::new(instrument, MarketCalendar::Shared(calendar.clone(), exchange));
+            let mut market = InstrumentData::<u64>::new(instrument, MarketCalendar::Shared(calendar.clone(), exchange));
             market.bar_close_policy = policy;
             ensure!(markets.insert(id, market).is_none(), "Duplicate replay instrument {id}");
         }
@@ -78,7 +78,7 @@ impl CtpReplayDataClient {
     fn change(
         &self,
         ids: &[InstrumentId],
-        mut apply: impl FnMut(&ActiveMarket<'static, u64>, &mut Subscriptions) -> Result<()>,
+        mut apply: impl FnMut(&InstrumentData<'static, u64>, &mut Subscriptions) -> Result<()>,
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "CTP replay subscription has no instruments");
         let mut state = self.state.borrow_mut();
@@ -118,7 +118,7 @@ impl CtpReplayDataClient {
             // not the retired subscription or its windows.
             let state = &mut *state;
             let market = state.markets.get_mut(&id).expect("validated instrument");
-            for (&kind, (subscription, series)) in &market.streams.bars {
+            for (&kind, (subscription, series)) in &market.bars {
                 if desired.bars.get(&kind) != Some(subscription) {
                     let mut snapshot = series.diagnostics();
                     // Explicit cancellation discards pending windows.
@@ -171,7 +171,7 @@ impl DataClient for CtpReplayDataClient {
         state.sequence = 0;
         state.retired_bars.clear();
         for market in state.markets.values_mut() {
-            let mut next = ActiveMarket::<u64>::new(market.instrument.clone(), market.calendar.clone());
+            let mut next = InstrumentData::<u64>::new(market.instrument.clone(), market.calendar.clone());
             next.bar_close_policy = market.bar_close_policy;
             *market = next;
         }
@@ -262,7 +262,7 @@ impl CtpReplayFeed {
         let state = self.state.borrow();
         let mut totals = state.retired_bars.clone();
         for market in state.markets.values() {
-            for (&kind, (_, bars)) in &market.streams.bars {
+            for (&kind, (_, bars)) in &market.bars {
                 accumulate(totals.entry(kind).or_default(), bars.diagnostics());
             }
         }
@@ -272,7 +272,7 @@ impl CtpReplayFeed {
     /// Earliest pending production close deadline, in virtual time.
     #[must_use]
     pub fn next_deadline(&self) -> Option<UnixNanos> {
-        self.state.borrow().markets.values().filter_map(ActiveMarket::next_deadline).min().map(Into::into)
+        self.state.borrow().markets.values().filter_map(InstrumentData::next_deadline).min().map(Into::into)
     }
 
     /// Admit one snapshot at its virtual receipt timestamp. At an equal-time
@@ -306,7 +306,7 @@ impl CtpReplayFeed {
         let mut state = self.state.borrow_mut();
         ensure!(state.started, "CTP replay client not started");
         let mut output = Vec::new();
-        if let Some(deadline) = state.markets.values().filter_map(ActiveMarket::next_deadline).min() {
+        if let Some(deadline) = state.markets.values().filter_map(InstrumentData::next_deadline).min() {
             if deadline <= now.as_u64() {
                 ensure!(deadline == now.as_u64(), "CTP replay close timer fired late");
                 for market in state.markets.values_mut() {

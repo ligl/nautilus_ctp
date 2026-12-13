@@ -3,10 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use jiff::civil::Date;
 use nautilus_core::UnixNanos;
-use nautilus_model::instruments::FuturesContract;
+use nautilus_model::{instruments::FuturesContract, types::Price};
 use rust_decimal::Decimal;
 
-use crate::calendar::{CalendarQueryError, ExchangeCalendar, TradingSession};
+use crate::calendar::{CalendarQueryError, ExchangeCalendar, TradingPhase, TradingSession};
 
 use super::TimedSnapshot;
 
@@ -274,6 +274,68 @@ impl MarketObservationState {
         self.counter = CounterState::Anchored(current);
         (Some(current), change)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AuctionTrade {
+    pub price: Price,
+    pub quantity: u64,
+}
+
+/// Shared auction attribution candidate. Coverage and allocation to a Bar
+/// remain distinct consumer policies.
+pub(super) fn auction_trade(
+    snapshot: &TimedSnapshot<'_>,
+    observed: CounterObservation,
+    instrument: &FuturesContract,
+    (calendar, product): (&ExchangeCalendar, &str),
+) -> Option<AuctionTrade> {
+    let current = observed.current?;
+    let matching = observed.phase.filter(|phase| phase.phase == TradingPhase::AuctionMatching)?;
+    let (previous, ordinary) = match observed.change {
+        CounterChange::Delta(delta) => (delta.previous, Some(delta)),
+        CounterChange::Baseline { previous_day: Some(previous) } => (previous, None),
+        _ => return None,
+    };
+    let same_matching_or_ordering = previous.phase.is_some_and(|phase| {
+        phase == matching
+            || (phase.trading_day == matching.trading_day
+                && matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
+                && phase.end == matching.start)
+    });
+    let (quantity, turnover_delta) = if let Some(delta) = ordinary.filter(|_| same_matching_or_ordering) {
+        (delta.quantity, delta.turnover)
+    } else {
+        let phases = calendar.sessions(product, current.trading_day).ok()?;
+        let first_trading_phase = phases.iter().find(|phase| {
+            matches!(phase.phase, TradingPhase::AuctionMatching | TradingPhase::Continuous)
+        });
+        let prior_continuous = phases.iter().rev()
+            .find(|phase| phase.is_continuous() && phase.end <= matching.start);
+        if (current.trading_day > previous.trading_day
+            || (previous.volume == 0 && previous.turnover == Some(Decimal::ZERO)))
+            && previous.ts_event < matching.start
+            && first_trading_phase == Some(&matching)
+        {
+            (current.volume, current.turnover)
+        } else if let Some(delta) = ordinary.filter(|_| {
+            prior_continuous.is_some_and(|prior| {
+                // The last second of continuous trading is still a trading
+                // interval. A positive difference may contain its trades
+                // even when the amount equals the later matching price.
+                previous.phase == Some(*prior)
+                    && previous.ts_event == prior.end
+            })
+        }) {
+            (delta.quantity, delta.turnover)
+        } else {
+            return None;
+        }
+    };
+    let price = snapshot.trade_price().filter(|_| quantity > 0)?;
+    let amount = price.as_decimal().checked_mul(Decimal::from(quantity))?
+        .checked_mul(instrument.multiplier.as_decimal())?;
+    (turnover_delta == Some(amount)).then_some(AuctionTrade { price, quantity })
 }
 
 #[cfg(test)]

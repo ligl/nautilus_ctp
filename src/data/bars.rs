@@ -21,9 +21,11 @@ use crate::{
 use super::{
     observation::{CounterChange, CounterObservation},
     periods::{CalendarPeriod, CalendarWindow},
-    sessions::{Session, TradingDay, Window},
-    trade_snapshots::{Activity, CLOSE_DELAY, Observation},
+    sessions::{SECOND, Session, TradingDay, Window},
+    bar_observation::{BarActivity, BarObservation},
 };
+pub(super) const CLOSE_DELAY: u64 = 2 * SECOND;
+
 pub(super) fn supports_instrument(instrument: InstrumentId) -> bool {
     let Ok((contract, CtpExchange::Shfe)) = split_future_id(&instrument) else {
         return false;
@@ -188,8 +190,8 @@ impl BarSeries {
     pub(super) fn admit_source(
         &mut self,
         observed: CounterObservation,
-        observation: Option<Observation>,
-    ) -> Option<Observation> {
+        observation: Option<BarObservation>,
+    ) -> Option<BarObservation> {
         let was_primed = self.source_primed;
         if was_primed && observation.is_none() {
             self.observe_off_session(observed);
@@ -208,7 +210,7 @@ impl BarSeries {
         // an actual positive auction carry-in risks importing quantity
         // observed before this subscription was primed.
         if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
-            observation.activity = Activity::Rebase;
+            observation.activity = BarActivity::Rebase;
             observation.continuous_delta = None;
             observation.opening_prefix = false;
             observation.opening_auction = None;
@@ -221,7 +223,7 @@ impl BarSeries {
         // from its diagnostics. Historical pre-baseline quantity and
         // discontinuous differences are outside this accounting step.
         if was_primed
-            && matches!(observation.activity, Activity::Rebase)
+            && matches!(observation.activity, BarActivity::Rebase)
             && let CounterChange::Delta(delta) = observed.change
         {
             self.diagnostics.invalidated_quantity += u128::from(delta.quantity);
@@ -302,7 +304,7 @@ impl BarSeries {
         self.skip_opening_auction = false;
     }
 
-    pub(super) fn ingest_on_day(&mut self, observation: Observation, plan: &TradingDay) {
+    pub(super) fn ingest_on_day(&mut self, observation: BarObservation, plan: &TradingDay) {
         let BarPeriod::Intraday(width) = self.period else {
             unreachable!("intraday aggregation requires an intraday period")
         };
@@ -312,7 +314,7 @@ impl BarSeries {
             // source coordinate, independent of period or elapsed silence.
             // Only the projection's genuinely unresolved cross-phase
             // increments invalidate affected windows.
-            if let Activity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
+            if let BarActivity::Unallocated { quantity, previous_session, previous_timestamp } = observation.activity {
                 let previous = plan.window(previous_session, previous_timestamp, width);
                 let first_end = previous.map_or(window.end, |previous| previous.end);
                 self.invalidate_unallocated(first_end, window.end, quantity);
@@ -330,10 +332,10 @@ impl BarSeries {
     /// A retired publication window can still contain newly admitted source
     /// endpoints after a discontinuity. Keep only coverage coordinates, never
     /// OHLCV, reference prices or a timer. Do not replace newer live progress.
-    fn observe_retired_intraday(&mut self, observation: &Observation, window: Window) {
+    fn observe_retired_intraday(&mut self, observation: &BarObservation, window: Window) {
         if !self.source_primed
             || window.end > self.closed_through
-            || matches!(observation.activity, Activity::Unallocated { .. })
+            || matches!(observation.activity, BarActivity::Unallocated { .. })
             || self.progress.as_ref().is_some_and(|prior| {
                 !prior.incomplete || prior.end > self.closed_through
                     || window.end < prior.end
@@ -353,7 +355,7 @@ impl BarSeries {
 
     pub(super) fn ingest_planned(
         &mut self,
-        observation: Observation,
+        observation: BarObservation,
         plan: &TradingDay,
         calendar: &ExchangeCalendar,
         product: &str,
@@ -391,7 +393,7 @@ impl BarSeries {
             .unwrap()
             .window(observation.session, observation.timestamp)?;
         let rejected = self.reject_retired_or_late(&observation, window);
-        if let Activity::Unallocated { quantity, .. } = observation.activity {
+        if let BarActivity::Unallocated { quantity, .. } = observation.activity {
             // Both endpoints are within the same business day. The calendar
             // window's total is known, but its sampled OHLC/coverage is not.
             self.invalidate_unallocated(window.end, window.end, quantity);
@@ -409,7 +411,7 @@ impl BarSeries {
     //
     // Empty windows do not schedule timers. Derive their retirement lazily
     // from receipt time (not worker processing time); equality is admitted.
-    fn reject_retired_or_late(&mut self, observation: &Observation, window: Window) -> bool {
+    fn reject_retired_or_late(&mut self, observation: &BarObservation, window: Window) -> bool {
         let end = window.end;
         let deadline = end.saturating_add(self.close_policy.budget(self.period, window.ends_at_phase_close));
         let pending = self.windows.back().is_some_and(|(window_end, _)| *window_end == end);
@@ -418,16 +420,16 @@ impl BarSeries {
             || (!pending && observation.received.as_u64() > deadline);
         if rejected {
             match observation.activity {
-                Activity::Trade { quantity, .. } => self.diagnostics.late_quantity += u128::from(quantity),
+                BarActivity::Trade { quantity, .. } => self.diagnostics.late_quantity += u128::from(quantity),
                 // Unallocated is counted once by invalidate_unallocated,
                 // independently of the right endpoint's admission.
-                Activity::Unallocated { .. } => {},
+                BarActivity::Unallocated { .. } => {},
                 _ => {}
             }
             if let Some(auction) = observation.opening_auction {
                 self.diagnostics.late_quantity += u128::from(auction.quantity);
             }
-            if let Activity::Trade { quantity, .. } | Activity::Unallocated { quantity, .. } = observation.activity {
+            if let BarActivity::Trade { quantity, .. } | BarActivity::Unallocated { quantity, .. } = observation.activity {
                 log::warn!("CTP bar {} rejected observed {quantity} contracts for retired or late window ending at {end}, receipt={}",
                     self.bar_type, observation.received);
             }
@@ -465,8 +467,8 @@ impl BarSeries {
         );
     }
 
-    fn ingest_window(&mut self, observation: Observation, window: Window) {
-        let Observation {
+    fn ingest_window(&mut self, observation: BarObservation, window: Window) {
+        let BarObservation {
             session,
             timestamp,
             activity,
@@ -494,9 +496,9 @@ impl BarSeries {
         // and the entire positive delta. Zero can establish a later prefix
         // without moving the auction volume forward.
         let auction_prefix = opening_prefix
-            && matches!(activity, Activity::Trade { .. } | Activity::NoTrade);
+            && matches!(activity, BarActivity::Trade { .. } | BarActivity::NoTrade);
         let unresolved_auction = auction_prefix && start > session.start
-            && matches!(activity, Activity::Trade { .. });
+            && matches!(activity, BarActivity::Trade { .. });
         if start > session.start
             && let Some(auction) = opening_auction.take()
         {
@@ -507,9 +509,9 @@ impl BarSeries {
             );
         }
         match activity {
-            Activity::Trade { price, .. } => self.reference = Some((session.trading_day, price)),
-            Activity::Rebase | Activity::Unallocated { .. } => self.reference = None,
-            Activity::NoTrade => {
+            BarActivity::Trade { price, .. } => self.reference = Some((session.trading_day, price)),
+            BarActivity::Rebase | BarActivity::Unallocated { .. } => self.reference = None,
+            BarActivity::NoTrade => {
                 if let Some(trade) = opening_auction {
                     self.reference = Some((session.trading_day, trade.price));
                 }
@@ -532,12 +534,12 @@ impl BarSeries {
                     && timestamp >= prior.timestamp
                     && elapsed >= prior.elapsed
             });
-        let zero_bridge = direct_bridge && matches!(activity, Activity::NoTrade);
+        let zero_bridge = direct_bridge && matches!(activity, BarActivity::NoTrade);
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
         // Positive increments from the exact prior close can be sampled
         // only if the entire right-phase prefix fits this period's window.
         // Require this subscription's own admitted left endpoint.
-        let cross_phase_positive = matches!(activity, Activity::Trade { .. })
+        let cross_phase_positive = matches!(activity, BarActivity::Trade { .. })
             && continuous_delta.is_some_and(|evidence| evidence.previous_session != session);
         let reopen_bridge = cross_phase_positive && direct_bridge
             && start <= session.start
@@ -588,7 +590,7 @@ impl BarSeries {
                 || next_start != Some(prior.elapsed)
         });
         let projected_quantity = match activity {
-            Activity::Trade { quantity, .. } => u128::from(quantity),
+            BarActivity::Trade { quantity, .. } => u128::from(quantity),
             _ => 0,
         } + opening_auction.map_or(0, |auction| u128::from(auction.quantity));
         if unresolved_reopen || unresolved_auction {
@@ -600,7 +602,7 @@ impl BarSeries {
             );
             return;
         }
-        if matches!(activity, Activity::Rebase | Activity::Unallocated { .. })
+        if matches!(activity, BarActivity::Rebase | BarActivity::Unallocated { .. })
             || missing_start
             || lost_coverage
         {
@@ -637,8 +639,8 @@ impl BarSeries {
         // (including an admitted opening auction). No carried-price seed.
         if self.windows.back().is_none_or(|(last_end, _)| *last_end != end) {
             let seed = opening_auction.map(|trade| trade.price).or_else(|| match activity {
-                Activity::Trade { price, .. } => Some(price),
-                Activity::NoTrade | Activity::Rebase | Activity::Unallocated { .. } => None,
+                BarActivity::Trade { price, .. } => Some(price),
+                BarActivity::NoTrade | BarActivity::Rebase | BarActivity::Unallocated { .. } => None,
             });
             let Some(price) = seed else { return };
             debug_assert!(self.windows.back().is_none_or(|(last_end, _)| *last_end < end));
@@ -652,11 +654,11 @@ impl BarSeries {
             self.invalidate_overflow(end);
             return;
         }
-        if let Activity::Trade { price, quantity } = activity
+        if let BarActivity::Trade { price, quantity } = activity
             && !window.add_trade(price, quantity)
         {
             // The auction (if present) is already in the pending volume.
-            if let Activity::Trade { quantity, .. } = activity {
+            if let BarActivity::Trade { quantity, .. } = activity {
                 self.diagnostics.invalidated_quantity += u128::from(quantity);
             }
             self.invalidate_overflow(end);
