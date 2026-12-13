@@ -35,12 +35,13 @@ pub(super) struct PhysicalAvailability {
     sender: EventSender<DataEvent>,
     published_day: Option<String>,
     published_valid: bool,
+    publication_scope: Vec<InstrumentId>,
 }
 
 impl PhysicalAvailability {
     pub(super) fn new(account_id: AccountId, sender: EventSender<DataEvent>) -> Self {
         Self { account_id, inventory: PhysicalInventory::default(), valid: false, sender,
-            published_day: None, published_valid: false }
+            published_day: None, published_valid: false, publication_scope: Vec::new() }
     }
 
     pub(super) fn install(&mut self, inventory: Option<PhysicalInventory>,
@@ -105,27 +106,43 @@ impl PhysicalAvailability {
     /// Publish only changed contracts unless the day/validity changes.
     pub(super) fn publish(&mut self, day: Option<&str>, no_pending_trades: bool) -> Result<()> {
         let valid = day.is_some() && self.valid && no_pending_trades;
-        let Some(day) = day.or(self.published_day.as_deref()).map(str::to_owned) else {
+        let Some(day) = day.or(self.published_day.as_deref()) else {
             return Ok(());
         };
-        let mut changed = self.inventory.take_changes();
-        if valid != self.published_valid || self.published_day.as_deref() != Some(day.as_str()) {
-            changed.extend(self.inventory.instruments());
+        let day_changed = self.published_day.as_deref() != Some(day);
+        let full = day_changed || valid != self.published_valid;
+        if !full && self.inventory.changed.is_empty() {
+            return Ok(());
         }
-        let mut instruments: Vec<_> = changed.into_iter().collect();
-        instruments.sort_unstable();
-        for instrument_id in instruments {
+
+        // Preserve capacity across ordinary deltas. Changes remain pending
+        // until the complete publication succeeds; a failure is still a
+        // generation failure, not permission to retry a partial delivery.
+        self.publication_scope.clear();
+        self.publication_scope.extend(self.inventory.changed.iter().copied());
+        if full {
+            self.publication_scope.extend(self.inventory.instruments());
+        }
+        self.publication_scope.sort_unstable();
+        if full {
+            self.publication_scope.dedup();
+        }
+        for &instrument_id in &self.publication_scope {
             let inventory = if valid && self.inventory.has_contract(instrument_id) {
                 Some(self.inventory.observation(instrument_id)?)
             } else { None };
             let at = get_atomic_clock_realtime().get_time_ns();
             let observation = CloseAvailability {
                 account_id: self.account_id, instrument_id,
-                trading_day: day.clone(), inventory, ts_event: at, ts_init: at,
+                trading_day: day.to_owned(), inventory, ts_event: at, ts_init: at,
             };
             self.sender.send(DataEvent::Data(Data::Custom(observation.into_custom_data())))?;
         }
-        self.published_day = Some(day);
+        self.inventory.changed.clear();
+        self.publication_scope.clear();
+        if day_changed {
+            self.published_day = Some(day.to_owned());
+        }
         self.published_valid = valid;
         Ok(())
     }
@@ -360,6 +377,7 @@ impl PhysicalInventory {
         self.contracts.keys().copied()
     }
 
+    #[cfg(test)]
     pub(super) fn take_changes(&mut self) -> HashSet<InstrumentId> {
         std::mem::take(&mut self.changed)
     }
@@ -698,9 +716,18 @@ mod tests {
         physical.observe_fill(a, CtpOrderSide::Buy, Offset::Open, 3);
         physical.publish(day, true)?;
         one(&drain(&mut rx)?, 3)?;
+        let changed_capacity = physical.inventory.changed.capacity();
+        let scope_capacity = physical.publication_scope.capacity();
+        let day_ptr = physical.published_day.as_ref().unwrap().as_ptr();
+        physical.publish(day, true)?;
+        assert!(drain(&mut rx)?.is_empty());
+        assert_eq!(physical.published_day.as_ref().unwrap().as_ptr(), day_ptr);
         physical.reserve(a, CtpOrderSide::Sell, Offset::CloseToday, 2)?;
         physical.publish(day, true)?;
         one(&drain(&mut rx)?, 1)?;
+        assert_eq!(physical.inventory.changed.capacity(), changed_capacity);
+        assert_eq!(physical.publication_scope.capacity(), scope_capacity);
+        assert_eq!(physical.published_day.as_ref().unwrap().as_ptr(), day_ptr);
         physical.rollback_reservation(a, CtpOrderSide::Sell, Offset::CloseToday, 2)?;
         physical.publish(day, true)?;
         one(&drain(&mut rx)?, 3)?;
@@ -757,6 +784,7 @@ mod tests {
         assert!(physical.is_valid());
         assert!(physical.published_day.is_none());
         assert!(!physical.published_valid);
+        assert!(physical.inventory.changed.contains(&id));
         Ok(())
     }
 
