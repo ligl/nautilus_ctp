@@ -464,13 +464,12 @@ impl TraderWorker {
         let mut last_physical_attempt = None;
         let timeout = self.config.connect_timeout;
         loop {
-            self.execution_routes.ensure_healthy(epoch)?;
-            let report_active = self.execution_routes.is_active(epoch);
+            let report_active = self.execution_routes.healthy_active(epoch)?;
             if report_active {
                 // Before installation, isolated private facts remain
                 // retained; no early external or tracked classification.
                 // Once ready, drain retained facts before sleeping.
-                if self.consumes_private(epoch) {
+                if self.ready() || self.physical.is_none() {
                     session.consume_private_events(|event| self.observe_private(epoch, &login_day, event))?;
                 }
             }
