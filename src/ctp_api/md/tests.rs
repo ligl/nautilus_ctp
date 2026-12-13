@@ -342,6 +342,30 @@ fn native_subscription_intents_coalesce_without_a_request_queue() {
 }
 
 #[test]
+fn stable_subscription_scan_can_be_cleared_until_actual_intent_changes() {
+    let mut state = MdSubscriptions::default();
+    assert!(!state.dirty);
+    state.set_desired("rb2701", Some(1));
+    assert!(state.dirty);
+    begin_subscription(&mut state);
+    state.acknowledge(true, terminal_subscription_response(0), None).unwrap();
+    assert!(state.dirty);
+    assert_eq!(state.next_change(), None);
+    // The actual sender clears dirty only after a complete no-diff scan.
+    state.dirty = false;
+    state.set_desired("rb2701", Some(1));
+    state.set_desired("m2701", None);
+    assert!(!state.dirty);
+    assert!(state.accepts("rb2701"));
+    state.set_desired("rb2701", Some(2));
+    assert!(state.dirty);
+    assert_eq!(state.next_change(), None);
+    state.dirty = false;
+    state.set_desired("rb2701", None);
+    assert_eq!(state.next_change(), Some(("rb2701", false)));
+}
+
+#[test]
 fn subscription_rejection_is_local_and_duplicate_intent_does_not_retry() {
     let mut state = MdSubscriptions::default();
     state.set_desired("rb2701", Some(1));
