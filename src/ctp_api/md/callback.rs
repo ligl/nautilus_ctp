@@ -3,7 +3,7 @@
 use ctp2rs::v1alpha1::*;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 
-use crate::market_data::{CtpMarketDataLevel, RawMarketData};
+use crate::market_data::{CtpMarketDataLevel, RawMarketData, WireText};
 
 use super::{Event, MdEvent, MdLogin};
 use super::super::{
@@ -100,12 +100,12 @@ pub(super) fn raw_snapshot(
         volume,
     };
     RawMarketData {
-        sdk_instrument_id: text(&quote.InstrumentID),
-        exchange_id: text(&quote.ExchangeID),
-        exchange_instrument_id: text(&quote.ExchangeInstID),
-        trading_day: text(&quote.TradingDay),
-        action_day: text(&quote.ActionDay),
-        update_time: text(&quote.UpdateTime),
+        sdk_instrument_id: WireText::from_sdk(&quote.InstrumentID),
+        exchange_id: WireText::from_sdk(&quote.ExchangeID),
+        exchange_instrument_id: WireText::from_sdk(&quote.ExchangeInstID),
+        trading_day: WireText::from_sdk(&quote.TradingDay),
+        action_day: WireText::from_sdk(&quote.ActionDay),
+        update_time: WireText::from_sdk(&quote.UpdateTime),
         update_millis: quote.UpdateMillisec,
         volume: quote.Volume,
         last_price: finite(quote.LastPrice),
