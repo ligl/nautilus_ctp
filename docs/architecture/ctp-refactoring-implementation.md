@@ -715,3 +715,8 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 ### 13.31 撤单身份与本地请求拒绝分离（2026-12-13）
 
 锁定 Strategy.cancel_order / cancel_orders 在命令发出前写入 PendingCancel；ExecutionEngine.handle_cancel_order / handle_batch_cancel_orders 的 Err 只记日志。原 validate_cancel 把身份与 params 混合验证，导致身份已明但不支持参数的单笔/批量撤单未送 SDK 且未产生 CancelDenied。现在校验订单归属和双向索引后单笔非空参数明确拒绝；批量父/子非空参数使全批未发送，仍收集所有唯一且身份明确的 denial targets，保留各子 command_id，发送 CancelDenied，不能确定归属的不伪造事件。空参数等同无参数。批量拒绝交付失败不阻断后续成员尝试。原子性仅限本地未发，原生部分失败及未决结果处理不变；不更改 cancel-all 的无逐单 pending parent 语义。新增参数负例规划测试、单笔/批量 LiveNode PendingCancel → Accepted、原命令因果、零 native 请求断言。待本地验证，生产权限及手续费不变。
+
+
+### 13.32 已处理业务拒绝与未发送队列收敛（2026-12-13）
+
+§13.31 本机双 SDK 14/14 PASS，批量参数拒绝后 Core 仍记录 Err。锁定上游命令结果政策及 OKX/Bybit batch cancellation 按各成员交付 NotSent outcome；这里 Ok 仅表示处理完成。全批每个原始成员均有唯一已验证归属且本地 CancelDenied 全部成功入队时返回 Ok；缺失/重复归属、空且非法批次或事件交付失败仍 Err。不改变原生权限。复用 attempt_all 尝试所有独立未发成员并保留首个交付错误。用于 admission 拒绝、当前批次失败后尚未发送的后缀和退出队列。正常终止的 worker 关闭 mpsc admission 后以 recv 至 None 取完缓冲与已有 permit，不能将 try_recv Empty 当作终结。既有 TaskGroup 有界停机不变；原始 worker 错误仍保留。不重放已送或可能已送成员。新增确定性 permit/交付错误单测及遍历单测；未本机执行。此修正仅闭合仍在队列及显式处理失败后的后缀，外层 shutdown select 中断正在 await 的预发送费率查询/已取出批次仍需单独解决，不能宣称所有停机路径已闭合。

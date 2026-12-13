@@ -144,10 +144,7 @@ impl CtpExecutionClient {
         if commands.is_empty() { return Ok(()); }
         let generation = self.generation.load(Ordering::Acquire);
         let deny = |reason: &str| -> Result<()> {
-            for command in &commands {
-                dispatch::deny_cancel(&self.emitter, command, reason)?;
-            }
-            Ok(())
+            dispatch::attempt_all(&commands, |command| dispatch::deny_cancel(&self.emitter, command, reason))
         };
         if self.dispatch_profile.is_none() || generation == 0 || !self.is_connected()
             || !self.report_routes.is_active(generation) {
@@ -935,16 +932,20 @@ impl ExecutionClient for CtpExecutionClient {
         // Core may already have marked orders PendingCancel. Validate each
         // exact member before sending any; report local denial for members
         // whose identity was established if another member invalidates the batch.
+        let requested = command.cancels.len();
         let (commands, invalid) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             dispatch::prepare_cancel_batch(&cache, command, self.trader_id,
                 self.client_id, self.account_id())
         };
         if let Some(error) = invalid {
-            for command in &commands {
-                if let Err(denied) = dispatch::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed") {
-                    log::warn!("CTP could not deliver unsent cancellation denial: {denied:#}");
-                }
+            dispatch::attempt_all(&commands, |command|
+                dispatch::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed"))?;
+            // All members were attributed and their local outcomes were
+            // delivered to the event queue. This is a handled rejection,
+            // not a failed adapter invocation or a successful cancellation.
+            if requested != 0 && commands.len() == requested {
+                return Ok(());
             }
             return Err(error);
         }

@@ -690,3 +690,8 @@ Owner 报告 3aaf5dd 双 SDK `--modify-denied` 共四场景 PASS：CTP 6.7.13 / 
 ### 撤单参数拒绝与命令专项本地回归（2026-12-13）
 
 Owner 本机基线 1694512，CTP 6.7.13 / OpenCTP 6.7.11 各 cancel_collection_preserves_core_scope_and_member_identity 单测 1/1、--cancel-denied / --modify-denied / --multi-cancel 各 2/2，合计 14/14 PASS。单笔/批量非空参数撤单明确未发送，目标各恢复 Accepted，原命令因果及原生入口零调用断言通过。正常 batch-cancel 与 cancel-all 各两次 ReqOrderAction，目标 42/43 取消，非目标 44 保留；所有场景正常 Release。两次批量拒绝产生 Core Error batch canceling orders 日志，源于已发 CancelDenied 后返回 Err，不是状态恢复或测试失败；返回契约语义需进一步审查。Residual LimitOrder 是预期保留。未执行全量回归、真实柜台或 release 性能测试。接受 §13.31 此次隔离范围，不扩大生产权限。
+
+
+## 2026-12-13 主线：批量拒绝返回及关闭队列
+
+实现契约 §13.32：完全归属且已入队的全批本地拒绝返回 Ok，非完整结果仍 Err；未发事件逐个尝试并保留首错，关闭 channel 后接收至 None，覆盖已获得 permit 的尾部请求。新增两个无柜台单测，待本机双 SDK 及 --cancel-denied 回归。尚未闭合正在执行的异步预发送查询被 shutdown 中断的路径；未改变生产权限、手续费、Core 或 SDK。

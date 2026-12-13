@@ -75,6 +75,25 @@ pub(super) enum WorkerRequest {
     },
 }
 
+// Close rejects new reservations, but an outstanding synchronous permit
+// may still enqueue. recv() reaches None only after those permits and all
+// buffered requests are gone. The outer TaskGroup retains its shutdown bound.
+async fn drain_closed_requests<T>(requests: &mut mpsc::Receiver<T>,
+    mut deny: impl FnMut(T) -> Result<()>) -> Result<()> {
+    requests.close();
+    let mut first = None;
+    while let Some(request) = requests.recv().await {
+        if let Err(error) = deny(request) {
+            log::warn!("CTP queued command denial failed: {error:#}");
+            if first.is_none() { first = Some(error); }
+        }
+    }
+    match first {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 // Finite per-worker service recovery budget, not a broker schedule.
 const READ_ONLY_RECONNECT_ATTEMPTS: usize = 3;
 
@@ -176,8 +195,7 @@ impl TraderWorker {
             // Do not silently resume after dropping unresolved economic facts.
             if result.is_ok() || self.dispatch.is_some() || self.report_routes.is_active(epoch)
                 || self.report_routes.ensure_healthy(epoch).is_err() {
-                requests.close();
-                let pending = self.deny_unsent_requests(&mut requests);
+                let pending = self.deny_unsent_requests(&mut requests).await;
                 let release = session.close().await;
                 if let Err(error) = result {
                     if let Err(drain_error) = pending {
@@ -255,27 +273,17 @@ impl TraderWorker {
     /// The caller has already closed admission. Only queued, unconsumed
     /// commands can be denied here; previously dispatched native attempts
     /// remain unresolved until authoritative evidence determines the result.
-    fn deny_unsent_requests(&self, requests: &mut mpsc::Receiver<WorkerRequest>) -> Result<()> {
+    async fn deny_unsent_requests(&self, requests: &mut mpsc::Receiver<WorkerRequest>) -> Result<()> {
         let reason = "CTP worker ended before native send";
-        while let Ok(request) = requests.try_recv() {
-            match request {
-                WorkerRequest::Submit { prepared, .. } => {
-                    dispatch::deny_submit(&self.emitter, &prepared.context, reason)?;
-                }
-                WorkerRequest::SubmitList { prepared, .. } => {
-                    for leg in prepared {
-                        dispatch::deny_submit(&self.emitter, &leg.context, reason)?;
-                    }
-                }
-                WorkerRequest::Cancel { commands, .. } => {
-                    for command in commands {
-                        dispatch::deny_cancel(&self.emitter, &command, reason)?;
-                    }
-                }
-                _ => {} // Dropping response channels fails unconsumed queries.
-            }
-        }
-        Ok(())
+        drain_closed_requests(requests, |request| match request {
+            WorkerRequest::Submit { prepared, .. } =>
+                dispatch::deny_submit(&self.emitter, &prepared.context, reason),
+            WorkerRequest::SubmitList { prepared, .. } =>
+                dispatch::attempt_all(prepared, |leg| dispatch::deny_submit(&self.emitter, &leg.context, reason)),
+            WorkerRequest::Cancel { commands, .. } =>
+                dispatch::attempt_all(commands, |command| dispatch::deny_cancel(&self.emitter, &command, reason)),
+            _ => Ok(()), // Dropping response channels fails unconsumed queries.
+        }).await
     }
 
     /// Publish the standard reported account, never an execution recovery
@@ -508,8 +516,9 @@ impl TraderWorker {
                                 if let Err(error) = result {
                                     // Do not deny the current potentially handed-off
                                     // leg or undo a previous accepted leg.
-                                    for unsent in legs {
-                                        dispatch::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")?;
+                                    if let Err(denied) = dispatch::attempt_all(legs, |unsent|
+                                        dispatch::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")) {
+                                        log::warn!("CTP interrupted list denial failed: {denied:#}");
                                     }
                                     return Err(error);
                                 }
@@ -533,10 +542,9 @@ impl TraderWorker {
                                     // A send/hand-off failure is not a terminal
                                     // result for that member. Never retry it.
                                     // Remaining members have not reached SDK.
-                                    for pending in commands {
-                                        if let Err(denied) = dispatch::deny_cancel(&self.emitter, &pending, "CTP cancellation batch interrupted before send") {
-                                            log::warn!("CTP could not deliver unsent cancellation denial: {denied:#}");
-                                        }
+                                    if let Err(denied) = dispatch::attempt_all(commands, |pending|
+                                        dispatch::deny_cancel(&self.emitter, &pending, "CTP cancellation batch interrupted before send")) {
+                                        log::warn!("CTP interrupted cancellation denial failed: {denied:#}");
                                     }
                                     return Err(error);
                                 }
@@ -703,6 +711,28 @@ impl TraderWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closed_queue_drains_outstanding_permit_after_delivery_failure() {
+        let (sender, mut receiver) = mpsc::channel(2);
+        sender.try_send(1).unwrap();
+        let permit = sender.try_reserve().unwrap();
+        let mut attempted = Vec::new();
+        let (result, ()) = tokio::join!(
+            drain_closed_requests(&mut receiver, |id| {
+                attempted.push(id);
+                if id == 1 { anyhow::bail!("first handoff failed"); }
+                Ok(())
+            }),
+            async {
+                sender.closed().await;
+                assert!(sender.try_send(3).is_err());
+                permit.send(2);
+            }
+        );
+        assert_eq!(attempted, [1, 2]);
+        assert_eq!(result.unwrap_err().to_string(), "first handoff failed");
+    }
 
     #[test]
     fn idle_account_refresh_is_optional_paced_and_generation_local() {

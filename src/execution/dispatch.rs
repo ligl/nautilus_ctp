@@ -344,6 +344,23 @@ pub(super) fn prepare_cancel_batch(cache: &Cache, cmd: BatchCancelOrders, trader
     (commands, invalid)
 }
 
+/// Every independently attributable, definitely unsent command gets a
+/// delivery attempt. A failed event handoff must not hide later outcomes.
+pub(super) fn attempt_all<T>(items: impl IntoIterator<Item = T>,
+    mut attempt: impl FnMut(T) -> Result<()>) -> Result<()> {
+    let mut first = None;
+    for item in items {
+        if let Err(error) = attempt(item) {
+            log::warn!("CTP unsent command denial delivery failed: {error:#}");
+            if first.is_none() { first = Some(error); }
+        }
+    }
+    match first {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
 
 pub(super) fn deny_submit(emitter: &ExecutionEventEmitter, context: &OrderContext, reason: &str) -> Result<()> {
@@ -1633,6 +1650,18 @@ mod tests {
         orders::{LimitOrder, OrderAny},
         types::Price,
     };
+
+    #[test]
+    fn unsent_denial_attempts_all_members_after_delivery_error() {
+        let mut attempted = Vec::new();
+        let result = attempt_all([1, 2, 3], |id| {
+            attempted.push(id);
+            if id != 2 { anyhow::bail!("delivery {id} failed"); }
+            Ok(())
+        });
+        assert_eq!(attempted, [1, 2, 3]);
+        assert_eq!(result.unwrap_err().to_string(), "delivery 1 failed");
+    }
 
     #[test]
     fn cancel_collection_preserves_core_scope_and_member_identity() -> Result<()> {
