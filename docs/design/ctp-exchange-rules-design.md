@@ -307,3 +307,14 @@ Dispatch 的 isolated typed 路径和 ReportRoutes / Reconciliation 的标准报
 候选 Rust allocate_commission_bounds 仅 cfg(test)，复用现有精确分配函数的两个端点而非新增状态容器；三所 2430 组合单元测试覆盖区间内全部精确额度、收敛、错误和溢出，尚未运行 Rust。另以独立穷举 2875 组初始 Y/T/A 与组内 O/C 的合法单位成交顺序，验证分组范围 [max(A+O-C,0),min(max(A-C,0)+O,T_after)]，仅为数学结果。离线 extractor 增加 joint_conditional_exact/range、joint_conflict、joint_not_established、joint_at_least_one_today_fee_lot 聚合诊断；测试构造累计匹配但时间路径不可行、累计不匹配、顺序消歧等，并修正原双轮合成测试缺失 PositionDate 和 login received_ns 的问题。Python 自检仍待本地运行。未修改生产额度、Core、原生交易门禁。
 
 **研究收敛点**：现有候选算法足以处理精确/不精确初始化及下一笔费用，后续应先获取真实原生数据验证模型和连续性，不再无证据扩展额度算法。只读对照使用 §22–23 采集命令；需要普通平仓实证时仅在明确授权的仿真环境执行，若无数据则记录阻塞，不能宣告六所生产完成。
+
+
+## 25. 研究顺序纠正：柜台事实优先（2026-12-13）
+
+用户明确指出：正确计算与逻辑完整是不同问题。首先查明为什么未取得柜台费率/计费状态，不能把缺失直接当作外部接口限制，再以推导绕过。此节修正 §§22–24 的后续工作优先级；既有数学结果仅为条件候选，不是生产设计决策。
+
+本轮源码核对（a034245）：CtpExecutionClientConfig.rate_instruments 是显式启动查询列表，空列表禁用查询；execution/session.rs::open_account 在 bind_account 后仅查询该列表，RateFacts::query_rate_facts 先查 broker params，再逐合约 lookup、margin、commission，单请求仅接受一行；RateFacts 按 login TradingDay/合约/乘数绑定，effective_time_verified=false；同代次 Arc 共享，不是已经完整实现的按需费率获取及有效期维护。未配置合约、查询无行、返回作用域不适用、数值无效、时点不适用应分别诊断；这些问题不能一概归因于 SDK 不提供费率。应先审查请求 selector（BrokerID/InvestorID/InstrumentID/ExchangeID/InvestUnitID）、合法返回行、产品与合约层级、InvestorRange、有效性及 native query pacing/生命周期，按 Nautilus 实际消费需求确定获取/刷新契约，而非先扩大估算适用范围。不要任意缓存旧日费率或添加猜测加收。
+
+锁定原厂 SDK 6.7.13 TraderApi/UserApiStruct 核对：普通期货 ReqQryInstrumentCommissionRate 提供六档费率字段；ReqQryInstrumentOrderCommRate、MM/option 费率是不同业务，不能混用。ReqQryInvestorPosition 提供开平累计、今昨仓与累计费用；ReqQryInvestorPositionDetail 提供开仓明细和 TimeFirstVolume；ReqQryTrade/OnRtnTrade 无逐笔 Commission 或显式平今计费手数。ReqQryBrokerTradingAlgos 提供持仓、保证金查找、资金处理算法编号，ReqQryBrokerTradingParams 提供相关参数，不直接返回已证明的剩余计费额度。当前已审查接口中未找到专用剩余计费额度字段/查询；这只是公开 SDK 结构的否定性观察，不证明柜台内部采用何种状态、不证明无法由其他原生事实直接得到适用计费档位。需继续验证原生接口语义、字段使用与真实返回；“quota”暂为解释部分外部观察的候选概念，不能预设为柜台实际维护的独立状态。
+
+后续按顺序执行：1. 建立手续费所需原生事实、对应接口与现有实现覆盖清单；2. 修正 Adapter 自己造成的获取缺口，证实可获取事实的范围、时间与生命周期；3. 查明每个交易所/账户真正的计费依据及无法直接获取的必要状态，并区分未查询、未验证、确实不暴露；4. 只有确认必要事实不能直接取得后，才评估最小本地推导/维护及恢复契约；5. 验证标准 Nautilus 成交处理与柜台约束。此前用户排除复现预收/日终调整、自建经济账本及修改 Core 的约束保持。停止继续扩展额度区间算法、生产 seed 或报单门禁。实际原生证据及 Rust/Python 回归仍未完成。
