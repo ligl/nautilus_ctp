@@ -725,3 +725,8 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 ### 13.33 Worker 停机与异步预发送准备（2026-12-13）
 
 §13.32 本机已通过。原 run 用 shutdown select 直接取消整个 serve，异步缺失手续费查询期间会丢掉已出队的订单和批次后缀。现在停机选择下移到 serve 的等待、只读查询/刷新和显式 prepare_submission_rates；费率准备与同步 submit 分离，前者不调用 ReqOrderInsert，后者保持原生关联/Submitted/SDK 手续的无 await 边界。submit_one 在准备取消后仅对此确定未送订单发布 OrderDenied；批次后缀逐个拒绝，不拒绝已完成 handoff 的成员。准备返回后再检查 generation、transport 和 route，关闭 admission 时不继续新发送；已开始同步 handoff 的并发停机仍属于原生未决证据，不声称全局原子停机。只读查询取消保持响应通道关闭及既有 QueryGuard 失效机制，既有 TaskGroup 停机上限不变。新增确定性 pre-send future drop 与优先停机选择单测；实际异步费率查询中断与 Core 停机事件消费仍需专项集成验证。无新任务、账本或 Core/费率算法/生产权限变更。
+
+
+### 13.34 停机和混合撤单私有回报专项证据（2026-12-13）
+
+锁定 LiveNode run_with_mode 在 finalize_stop 断开客户端后执行 drain_final_channels；不把 adapter event enqueue 当成 Core 消费证明。新增 --command-races 三个真实 LiveNode 隔离场景：commission-shutdown（原生手续费查询已进入，fixture marker 握手后主动 stop，故意不返回终结响应；断言 run 成功、最终 Core Denied、无 Submitted/venue/trade、零原生报撤单）；batch-cancel-rejected（第一笔柜台拒绝且在第二笔请求期间重复同一拒绝，第二笔取消并重复回报，第一笔恢复 Accepted，第二笔 Canceled）；batch-cancel-late（第一笔 immediate -1 未决，第二笔请求期间收到第一笔权威取消且重复，两笔各 Canceled 一次）。两批次保留第三笔非目标订单，检查原 PendingCancel causation、拒绝只对应第一命令、零 CancelDenied/重发。仅测试 fixture 的事件握手使用定时轮询，生产不新增等待或状态。待双 SDK 本机执行，未证明任意回报交错、批量报单停机或生产行为。

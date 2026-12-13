@@ -159,6 +159,8 @@ def main():
                        help="run single and batch unsupported-modification outcomes")
     modes.add_argument("--cancel-denied", action="store_true",
                        help="run single and batch unsupported-cancellation-parameter outcomes")
+    modes.add_argument("--command-races", action="store_true",
+                       help="run withheld pre-send rate shutdown and mixed native cancel outcomes")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -179,7 +181,7 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied else ("same", "next", "explicit", "partial", "full")):
+        for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races else ("same", "next", "explicit", "partial", "full")):
             next_day = case == "next"
             explicit = case in ("explicit", "partial", "full")
             lifecycle_env = env.copy()
@@ -221,7 +223,7 @@ def main():
             return
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
-        for scenario in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
+        for scenario in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response")):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -246,10 +248,11 @@ def main():
             (("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
             (("modify-denied", ""), ("batch-modify-denied", "")) if args.modify_denied else
             (("cancel-denied", ""), ("batch-cancel-denied", "")) if args.cancel_denied else
+            (("commission-shutdown", "rates-on-demand"), ("batch-cancel-rejected", ""), ("batch-cancel-late", "")) if args.command_races else
             (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
-                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied")),
-            ("r1-fill", "rates"), ("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
+                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied", "batch-cancel-rejected", "batch-cancel-late")),
+            ("r1-fill", "rates"), ("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand"), ("commission-shutdown", "rates-on-demand"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
         ))
         # Synthetic multiplier/tick/rates, with native wire symbols and canonical IDs.
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
@@ -267,6 +270,10 @@ def main():
             else:
                 env.pop("CTP_FIXTURE_LOGIN_DAY", None)
                 env.pop("CTP_FIXTURE_PRIVATE_TRADE_FILE", None)
+            if scenario == "commission-shutdown":
+                env["CTP_FIXTURE_COMMISSION_WAIT_FILE"] = str(Path(directory) / "commission-wait")
+            else:
+                env.pop("CTP_FIXTURE_COMMISSION_WAIT_FILE", None)
             if fee_mode:
                 env["CTP_FIXTURE_FEE_MODE"] = fee_mode
             else:
@@ -289,9 +296,9 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("commission-shutdown", "batch-cancel-rejected", "batch-cancel-late", "commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
-            actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
+            actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all", "batch-cancel-rejected", "batch-cancel-late") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
             assert result.stdout.count("Fixture Trader received one order action") == actions, scenario
             if scenario in ("modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied"):
@@ -302,7 +309,7 @@ def main():
                 # a duplicate attempted send must fail even if rejected by the fixture.
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 1, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == actions, scenario
-            if scenario in ("batch-cancel", "cancel-all"):
+            if scenario in ("batch-cancel", "cancel-all", "batch-cancel-rejected", "batch-cancel-late"):
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 2, scenario
                 assert result.stdout.count("Fixture Trader multi cancellation target 0") == 1, scenario
@@ -341,7 +348,20 @@ def main():
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
                 assert result.stdout.count("commission_source=calculated_from_rate rate_received_at_ns=") == 2, scenario
-            if scenario == "commission-empty":
+            if scenario == "batch-cancel-rejected":
+                assert result.stdout.count("Fixture Trader duplicate first batch rejection during second action") == 1, scenario
+            if scenario == "batch-cancel-late":
+                assert result.stdout.count("Fixture Trader late first batch cancellation during second action") == 1, scenario
+            if scenario == "commission-shutdown":
+                assert result.stdout.count("Fixture Trader on-demand exact instrument lookup") == 1, scenario
+                assert result.stdout.count("Fixture Trader entered on-demand commission query") == 1, scenario
+                assert result.stdout.count("Fixture Trader commission response withheld for shutdown") == 1, scenario
+                assert result.stdout.count("Fixture Trader rate query commission completed") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
+                assert "ERROR: on-demand commission entered broker params query" not in result.stdout, scenario
+                assert "ERROR: on-demand commission entered margin query" not in result.stdout, scenario
+            elif scenario == "commission-empty":
                 assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
                 assert result.stdout.count("Fixture Trader entered on-demand commission query") == 2, scenario
                 assert result.stdout.count("Fixture Trader commission query completed empty") == 2, scenario
@@ -352,7 +372,7 @@ def main():
                 assert "ERROR: on-demand commission entered margin query" not in result.stdout, scenario
             elif fee_mode in ("rates", "rates-on-demand", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
-            if fee_mode == "rates-on-demand" and scenario != "commission-empty":
+            if fee_mode == "rates-on-demand" and scenario not in ("commission-empty", "commission-shutdown"):
                 # Count attempted SDK entries, not merely successful responses.
                 # An invalid selector must not be hidden by echoing it in a row.
                 assert "ERROR: on-demand commission entered broker params query" not in result.stdout, scenario

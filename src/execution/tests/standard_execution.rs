@@ -164,6 +164,22 @@ impl FixtureStrategy {
         Ok(())
     }
 
+    fn finish_mixed_cancel(&self) {
+        let done = {
+            let cache = self.cache();
+            let id = "rb2701-XSGE.CTP".parse().unwrap();
+            let status = |sys| {
+                let venue = reconciliation::order_id(id, "20261201", sys).unwrap();
+                let owner = cache.client_order_id(&venue).unwrap();
+                cache.order(&owner).unwrap().status()
+            };
+            assert_eq!(status("44"), OrderStatus::Accepted);
+            status("42") == OrderStatus::Accepted && status("43") == OrderStatus::Canceled
+                && self.rejected_cancel.is_some()
+        };
+        if done { self.finish(OrderStatus::Canceled); }
+    }
+
     fn finish(&self, status: OrderStatus) {
         self.terminal.replace(Some(status));
         self.handle.stop();
@@ -220,7 +236,7 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-working" {
             return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
-        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
+        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
             let id = "rb2701-XSGE.CTP".parse()?;
             let targets = {
                 let cache = self.cache();
@@ -244,7 +260,7 @@ impl DataActor for FixtureStrategy {
                 return self.modify_orders(targets.into_iter().map(|id|
                     (id, None, Some(Price::from("3101")), None)).collect(), None, None);
             }
-            if self.scenario == "batch-cancel" {
+            if matches!(self.scenario.as_str(), "batch-cancel" | "batch-cancel-rejected" | "batch-cancel-late") {
                 return self.cancel_orders(targets, None, None);
             }
             return self.cancel_all_orders(id, Some(OrderSide::Buy), None, false, None);
@@ -320,7 +336,12 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_canceled(&mut self, event: &OrderCanceled) {
-        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all") {
+        if self.scenario == "batch-cancel-rejected" {
+            assert!(event.reconciliation);
+            self.finish_mixed_cancel();
+            return;
+        }
+        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all" | "batch-cancel-late") {
             let done = {
                 let cache = self.cache();
                 let id = "rb2701-XSGE.CTP".parse().unwrap();
@@ -358,6 +379,11 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
+        if self.scenario == "commission-shutdown" {
+            assert_eq!(event.client_order_id, ClientOrderId::from("O-OPEN"));
+            assert_eq!(event.reason.as_str(), "CTP shutdown before native send");
+            return;
+        }
         if self.scenario == "commission-empty" {
             assert_eq!(event.reason.as_str(), "CTP commission query completed without a rate");
             if event.client_order_id == ClientOrderId::from("O-OPEN") {
@@ -402,6 +428,12 @@ nautilus_strategy!(FixtureStrategy, {
     }
     fn on_order_rejected(&mut self, _: OrderRejected) { self.finish(OrderStatus::Rejected); }
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
+        if self.scenario == "batch-cancel-rejected" {
+            assert_eq!(event.venue_order_id, Some(reconciliation::order_id("rb2701-XSGE.CTP".parse().unwrap(), "20261201", "42").unwrap()));
+            assert!(self.rejected_cancel.replace(event.causation_id.expect("Original cancel causation")).is_none());
+            self.finish_mixed_cancel();
+            return;
+        }
         assert!(matches!(self.scenario.as_str(), "cancel-error" | "cancel-retry" | "external-cancel-retry"));
         let command = event.causation_id.expect("Cancel rejection has its original causation");
         if matches!(self.scenario.as_str(), "cancel-retry" | "external-cancel-retry") {
@@ -520,9 +552,9 @@ async fn native_live_node_orders() -> Result<()> {
     let expected = match scenario.as_str() {
         "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query"
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
-            | "external-cancel-retry" | "batch-cancel" | "cancel-all" => OrderStatus::Canceled,
+            | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" => OrderStatus::Denied,
+        "commission-empty" | "commission-shutdown" => OrderStatus::Denied,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
@@ -656,7 +688,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
+    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
         node.kernel().cache().borrow_mut().add_instrument(definition.into())?;
         node.register_external_order_claims("FIXTURE-001".into(), &[fee_id])?;
     }
@@ -722,7 +754,29 @@ async fn native_live_node_orders() -> Result<()> {
         msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
         handler
     });
-    let run = tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await;
+    let run = if scenario == "commission-shutdown" {
+        let marker = PathBuf::from(std::env::var("CTP_FIXTURE_COMMISSION_WAIT_FILE")?);
+        ensure!(!marker.exists(), "Commission wait marker must start absent");
+        // Test-only handshake: the withheld response makes the wait deterministic.
+        let driver = async {
+            let observed = tokio::time::timeout(Duration::from_secs(20), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+            handle.stop();
+            observed.context("Native commission query did not enter the wait")?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let (run, observed) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)),
+            driver
+        );
+        observed?;
+        run
+    } else {
+        tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await
+    };
     if let Some(handler) = &ambiguous_cancel_handler {
         msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
     }
@@ -731,6 +785,26 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario == "commission-shutdown" {
+        run?;
+        {
+            let cache = cache.borrow();
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 1);
+            let order = cache.order(&ClientOrderId::from("O-OPEN")).context("Missing stopped Core order")?;
+            assert_eq!(order.status(), OrderStatus::Denied);
+            assert!(order.venue_order_id().is_none());
+            assert!(order.trade_ids().is_empty());
+            use nautilus_model::events::OrderEventAny;
+            assert!(!order.events().iter().any(|event| matches!(event, OrderEventAny::Submitted(_))));
+            assert_eq!(order.events().iter().filter(|event| matches!(event, OrderEventAny::Denied(denied)
+                if denied.reason.as_str() == "CTP shutdown before native send")).count(), 1);
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if matches!(scenario.as_str(), "r3-close-offset-conflict" | "r4-prior-active-conflict") {
         let error = run.expect_err("Conflicting Core recovery facts must block startup");
         let expected_error = if scenario == "r3-close-offset-conflict" {
@@ -819,12 +893,13 @@ async fn native_live_node_orders() -> Result<()> {
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
-    if matches!(scenario.as_str(), "batch-cancel" | "cancel-all") {
+    if matches!(scenario.as_str(), "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late") {
         {
             let cache = cache.borrow();
             let id = "rb2701-XSGE.CTP".parse()?;
             assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 3);
-            for (sys, status) in [("42", OrderStatus::Canceled), ("43", OrderStatus::Canceled), ("44", OrderStatus::Accepted)] {
+            let first_status = if scenario == "batch-cancel-rejected" { OrderStatus::Accepted } else { OrderStatus::Canceled };
+            for (sys, status) in [("42", first_status), ("43", OrderStatus::Canceled), ("44", OrderStatus::Accepted)] {
                 let venue = reconciliation::order_id(id, "20261201", sys)?;
                 let owner = cache.client_order_id(&venue).context("Missing Core order")?;
                 let order = cache.order(owner).context("Missing Core order")?;
@@ -833,6 +908,26 @@ async fn native_live_node_orders() -> Result<()> {
                 let count = order.events().iter().filter(|event|
                     matches!(event, nautilus_model::events::OrderEventAny::Canceled(_))).count();
                 assert_eq!(count, usize::from(status == OrderStatus::Canceled));
+                if matches!(scenario.as_str(), "batch-cancel-rejected" | "batch-cancel-late") {
+                    use nautilus_model::events::OrderEventAny;
+                    let events = order.events();
+                    let pending: Vec<_> = events.iter().filter_map(|event| match event {
+                        OrderEventAny::PendingCancel(event) => Some(event.causation_id),
+                        _ => None,
+                    }).collect();
+                    let rejected: Vec<_> = events.iter().filter_map(|event| match event {
+                        OrderEventAny::CancelRejected(event) => Some(event.causation_id),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(pending.len(), usize::from(sys != "44"));
+                    assert!(pending.iter().all(Option::is_some));
+                    if sys == "42" && scenario == "batch-cancel-rejected" {
+                        assert_eq!(rejected, pending);
+                    } else {
+                        assert!(rejected.is_empty());
+                    }
+                    assert!(!events.iter().any(|event| matches!(event, OrderEventAny::CancelDenied(_))));
+                }
             }
             assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
         }

@@ -710,3 +710,8 @@ Owner 本机基线 cbccf3c，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 65 pass
 ### Worker 预发送取消安全性本地回归（2026-12-13）
 
 Owner 本机基线 99f058d，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 passed / 0 failed / 3 ignored（隔离 fixture 入口），--lifecycle-only 5/5、--on-demand-rates 2/2、--multi-cancel 2/2，合计 152 次实际执行全部 PASS。新增 shutdown_drops_preparation_before_handoff 与 pre_send_completion_and_ready_shutdown_have_distinct_results 双 SDK 通过。同日/跨日会话、明确 Core reconciliation、partial/full gap、费率先于 insert、空费率两次拒绝、批量/按侧撤单维持既有断言。r1-fill 的 immediate insert -1 是原有 fixture 注入且最终 PASS。接受 §13.33 已覆盖回归；尚无真实 fee query 等待期间主动 shutdown 且 Core 消费 OrderDenied 的专项集成证据。非全仓库或生产验收，不扩大生产权限。
+
+
+## 2026-12-13 主线：停机与混合撤单专项集成候选
+
+依据 §13.34 增加 --command-races 三个 LiveNode 隔离场景（commission-shutdown、batch-cancel-rejected、batch-cancel-late），覆盖实际费率等待后停机的最终 Core cache、明确拒绝和未决后迟到回报与其他撤单成员的交错、重复回报与原始命令身份。尚未本机编译/执行；无生产源码、费率或权限改动。

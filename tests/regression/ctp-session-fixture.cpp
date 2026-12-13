@@ -468,6 +468,16 @@ public:
             (on_demand && (std::strcmp(request->InstrumentID, fee_symbol()) != 0 ||
                 request->InvestUnitID[0] != '\0'))) return -1;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (scenario && std::strcmp(scenario, "commission-shutdown") == 0) {
+            const char* marker = std::getenv("CTP_FIXTURE_COMMISSION_WAIT_FILE");
+            if (!marker) return -98;
+            auto* file = std::fopen(marker, "wb");
+            if (!file) return -98;
+            std::fclose(file);
+            std::puts("Fixture Trader commission response withheld for shutdown");
+            std::fflush(stdout);
+            return 0;
+        }
         if (scenario && std::strcmp(scenario, "commission-empty") == 0) {
             std::puts("Fixture Trader commission query completed empty");
             std::fflush(stdout);
@@ -951,14 +961,37 @@ public:
                 return -98;
             }
             multi_action_id_ = id;
-            multi_canceled_[target] = true;
             std::puts("Fixture Trader received one order action");
             std::printf("Fixture Trader multi cancellation target %d\n", target);
             std::fflush(stdout);
             CThostFtdcRspInfoField info{};
+            if (std::strcmp(scenario, "batch-cancel-rejected") == 0) {
+                if (target == 0) {
+                    rejected_action_ = *request;
+                    info.ErrorID = 32;
+                    spi_->OnRspOrderAction(request, &info, id, true);
+                    return 0;
+                }
+                CThostFtdcRspInfoField rejected{};
+                rejected.ErrorID = 32;
+                spi_->OnRspOrderAction(&rejected_action_, &rejected, rejected_action_.RequestID, true);
+                std::puts("Fixture Trader duplicate first batch rejection during second action");
+            } else if (std::strcmp(scenario, "batch-cancel-late") == 0) {
+                if (target == 0) return -1;
+                multi_canceled_[0] = true;
+                auto late = multi_cancel_row(0);
+                spi_->OnRtnOrder(&late);
+                spi_->OnRtnOrder(&late);
+                std::puts("Fixture Trader late first batch cancellation during second action");
+            }
+            multi_canceled_[target] = true;
             spi_->OnRspOrderAction(request, &info, id, true);
             auto row = multi_cancel_row(target);
             spi_->OnRtnOrder(&row);
+            if (std::strcmp(scenario, "batch-cancel-rejected") == 0 || std::strcmp(scenario, "batch-cancel-late") == 0) {
+                spi_->OnRtnOrder(&row);
+            }
+            std::fflush(stdout);
             return 0;
         }
         if (!scenario || (!inserted_ && !working_recovery() && !close_working_recovery()) || canceled_ || id <= insert_id_ ||
@@ -1066,7 +1099,8 @@ private:
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         return scenario && (std::strcmp(scenario, "batch-cancel") == 0 || std::strcmp(scenario, "cancel-all") == 0
             || std::strcmp(scenario, "modify-denied") == 0 || std::strcmp(scenario, "batch-modify-denied") == 0
-            || std::strcmp(scenario, "cancel-denied") == 0 || std::strcmp(scenario, "batch-cancel-denied") == 0);
+            || std::strcmp(scenario, "cancel-denied") == 0 || std::strcmp(scenario, "batch-cancel-denied") == 0
+            || std::strcmp(scenario, "batch-cancel-rejected") == 0 || std::strcmp(scenario, "batch-cancel-late") == 0);
     }
 
     CThostFtdcOrderField multi_cancel_row(int i) const {
