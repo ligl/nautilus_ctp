@@ -447,14 +447,19 @@ impl ExecutionRoutes {
         self.activation.notify_one();
     }
 
-    pub(super) fn ensure_healthy(&self, generation: u64) -> Result<()> {
+    pub(super) fn healthy_active(&self, generation: u64) -> Result<bool> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
-        if let Some(routes) = active.as_ref().filter(|routes| routes.generation == generation)
-            && let Some(reason) = &routes.fault
-        {
+        let Some(routes) = active.as_ref().filter(|routes| routes.generation == generation) else {
+            return Ok(false);
+        };
+        if let Some(reason) = &routes.fault {
             anyhow::bail!("CTP private report route invalidated: {reason}");
         }
-        Ok(())
+        Ok(true)
+    }
+
+    pub(super) fn ensure_healthy(&self, generation: u64) -> Result<()> {
+        self.healthy_active(generation).map(|_| ())
     }
 
     /// An explicit definition handoff from Core. If a definition is not
@@ -483,8 +488,8 @@ impl ExecutionRoutes {
     pub(super) fn cancel(&self, generation: u64, day: &str, session: &mut TraderSession,
         emitter: &ExecutionEventEmitter, cmd: CancelOrder, attempts: &mut CommandAttempts) -> Result<()> {
         let result = (|| -> Result<i32> {
-            let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
-            let routes = active.as_mut().filter(|routes| routes.generation == generation)
+            let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+            let routes = active.as_ref().filter(|routes| routes.generation == generation)
                 .context("CTP report-owned cancel outside active route")?;
             ensure!(routes.fault.is_none(), "CTP report route invalidated");
             let venue = cmd.venue_order_id.context("Missing confirmed Core venue order identity")?;
@@ -957,11 +962,14 @@ impl ActiveExecutionRoutes {
             ensure!(id == context.identity.client_order_id, "CTP external attribution conflicts with local order");
             return Ok(());
         }
-        ensure!(self.core_attributions.contains_key(&venue) || self.core_attributions.len() < MAX_REPORT_ORDER_WITNESSES,
+        if let Some(prior) = self.core_attributions.get(&venue) {
+            ensure!(*prior == context, "Conflicting CTP Core external order attribution");
+            return Ok(());
+        }
+        ensure!(self.core_attributions.len() < MAX_REPORT_ORDER_WITNESSES,
             "CTP report attribution capacity exhausted");
-        ensure!(self.core_attributions.get(&venue).is_none_or(|prior| *prior == context)
-            && self.core_attributions.iter().all(|(id, prior)| *id == venue
-                || prior.identity.client_order_id != context.identity.client_order_id),
+        ensure!(self.core_attributions.values().all(|prior|
+                prior.identity.client_order_id != context.identity.client_order_id),
             "Conflicting CTP Core external order attribution");
         self.core_attributions.insert(venue, context);
         Ok(())
