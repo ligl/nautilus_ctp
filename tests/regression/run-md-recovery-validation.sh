@@ -17,7 +17,7 @@ mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/md-recovery.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
-export NAUTILUS_LOG="stdout=Info;is_colored=false"
+export NAUTILUS_LOG="${NAUTILUS_LOG:-stdout=Warn;is_colored=false}"
 printf 'HEAD=%s\nCTP_HEADERS=%s\nOPENCTP_HEADERS=%s\n' "$head" "$ctp" "$openctp" > "$out/environment.txt"
 rustc -Vv >> "$out/environment.txt" 2>&1
 printf 'case\tstatus\texit\n' > "$out/status.tsv"

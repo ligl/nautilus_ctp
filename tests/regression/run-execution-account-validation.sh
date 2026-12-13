@@ -21,7 +21,7 @@ mkdir -p "$parent" || exit 1
 out="$(mktemp -d "$parent/execution-account.XXXXXX")" || exit 1
 head="$(git rev-parse HEAD)" || exit 1
 export CARGO_TARGET_DIR="$root/target"
-export NAUTILUS_LOG="stdout=Info;is_colored=false"
+export NAUTILUS_LOG="${NAUTILUS_LOG:-stdout=Warn;is_colored=false}"
 # Treat rustc warnings as errors without discarding caller flags.
 # Cargo gives encoded flags precedence over RUSTFLAGS.
 export CARGO_TERM_COLOR=never
