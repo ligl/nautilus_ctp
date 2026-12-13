@@ -199,7 +199,7 @@ impl TraderWorker {
         tokio::pin!(shutdown);
         loop {
             // serve owns command completion. Do not drop its entire future
-            // when an already-dequeued submit is waiting on rate evidence.
+            // while it owns a dequeued native command.
             let result = self.serve(&mut session, &mut requests, epoch, &mut shutdown).await;
             self.generation.store(0, Ordering::Release);
             if let Err(error) = self.invalidate_availability() {
@@ -390,40 +390,20 @@ impl TraderWorker {
         self.install_physical_refresh(&day, &orders, &physical_rows, observed)
     }
 
-    /// Returns true only when shutdown was observed and this unsent
-    /// command's denial was attempted successfully. No native send future
-    /// can be dropped by the shutdown selector.
-    async fn submit_one(&mut self, session: &mut TraderSession, epoch: u64,
-        generation: u64, prepared: PreparedOrder,
-        shutdown: &mut (impl Future<Output = ()> + Unpin),
-    ) -> Result<bool> {
+    /// A dequeued submit is either denied locally or synchronously handed
+    /// off to the SDK. There is no query or async preparation on this path.
+    fn submit_one(&mut self, session: &mut TraderSession, epoch: u64,
+        generation: u64, prepared: PreparedOrder) -> Result<()> {
+        // begin_shutdown closes generation admission before signalling the
+        // worker. Check every member of a batch, not only its first member.
         if self.physical.is_none() || generation != epoch
             || self.generation.load(Ordering::Acquire) != epoch
             || !session.session_evidence().is_transport_valid()
             || self.execution_routes.ensure_healthy(epoch).is_err()
         {
-            commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
-            return Ok(false);
+            return commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send");
         }
-        let timeout = self.config.connect_timeout;
-        let result = before_shutdown(shutdown, self.prepare_submission_rates(
-            session, &prepared, epoch, timeout)).await;
-        let Some(result) = result else {
-            commands::deny_submit(&self.emitter, &prepared.context, "CTP shutdown before native send")?;
-            return Ok(true);
-        };
-        if !result? { return Ok(false); }
-        // The client closes admission before signalling shutdown. Recheck
-        // it after the awaited query; a synchronous handoff that already
-        // started is owned by the native attempt, not by cancellation.
-        if self.generation.load(Ordering::Acquire) != epoch
-            || !session.session_evidence().is_transport_valid()
-            || self.execution_routes.ensure_healthy(epoch).is_err() {
-            commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
-            return Ok(false);
-        }
-        self.submit(session, prepared)?;
-        Ok(false)
+        self.submit(session, prepared)
     }
 
     async fn serve(
@@ -541,9 +521,7 @@ impl TraderWorker {
                             continue;
                         },
                         WorkerRequest::Submit { generation, prepared } => {
-                            if self.submit_one(session, epoch, generation, prepared, shutdown).await? {
-                                return Ok(());
-                            }
+                            self.submit_one(session, epoch, generation, prepared)?;
                             continue;
                         },
                         WorkerRequest::SubmitList { generation, prepared } => {
@@ -551,13 +529,8 @@ impl TraderWorker {
                             // receives its own result. No atomic SDK list guarantee.
                             let mut legs = prepared.into_iter();
                             while let Some(leg) = legs.next() {
-                                match self.submit_one(session, epoch, generation, leg, shutdown).await {
-                                    Ok(false) => {}
-                                    Ok(true) => {
-                                        commands::attempt_all(legs, |unsent|
-                                            commands::deny_submit(&self.emitter, &unsent.context, "CTP shutdown before native send"))?;
-                                        return Ok(());
-                                    }
+                                match self.submit_one(session, epoch, generation, leg) {
+                                    Ok(()) => {}
                                     Err(error) => {
                                         // The current member may already be handed off.
                                         // Only the remaining suffix is definitely unsent.
