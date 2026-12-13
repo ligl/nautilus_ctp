@@ -908,6 +908,9 @@ impl ExecutionClient for CtpExecutionClient {
                 command.venue_order_id = cache.order(&command.client_order_id).and_then(|order| order.venue_order_id());
             }
         }
+        if command.params.as_ref().is_some_and(|params| !params.is_empty()) {
+            return dispatch::deny_cancel(&self.emitter, &command, "Unsupported CTP cancellation parameters");
+        }
         self.enqueue_cancels(vec![command])
     }
 
@@ -928,8 +931,7 @@ impl ExecutionClient for CtpExecutionClient {
 
     fn batch_cancel_orders(&self, command: BatchCancelOrders) -> Result<()> {
         ensure!(command.trader_id == self.trader_id
-            && command.client_id.is_none_or(|id| id == self.client_id)
-            && command.params.is_none(), "CTP batch cancel identity or parameters mismatch");
+            && command.client_id.is_none_or(|id| id == self.client_id), "CTP batch cancel route mismatch");
         // Core may already have marked orders PendingCancel. Validate each
         // exact member before sending any; report local denial for members
         // whose identity was established if another member invalidates the batch.
@@ -940,7 +942,9 @@ impl ExecutionClient for CtpExecutionClient {
         };
         if let Some(error) = invalid {
             for command in &commands {
-                dispatch::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed")?;
+                if let Err(denied) = dispatch::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed") {
+                    log::warn!("CTP could not deliver unsent cancellation denial: {denied:#}");
+                }
             }
             return Err(error);
         }

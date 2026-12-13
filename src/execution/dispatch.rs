@@ -276,7 +276,6 @@ pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId
     client: ClientId, account: AccountId) -> Result<()> {
     let order = cache.order(&cmd.client_order_id).context("Missing Core cancellation order")?;
     ensure!(cmd.trader_id == trader && cmd.client_id.is_none_or(|id| id == client)
-        && cmd.params.is_none()
         && order.trader_id() == trader && order.account_id() == Some(account)
         && cache.client_id(&cmd.client_order_id) == Some(&client)
         && order.strategy_id() == cmd.strategy_id && order.instrument_id() == cmd.instrument_id
@@ -316,7 +315,10 @@ pub(super) fn prepare_cancel_batch(cache: &Cache, cmd: BatchCancelOrders, trader
     client: ClientId, account: AccountId) -> (Vec<CancelOrder>, Option<anyhow::Error>) {
     let mut seen = HashSet::new();
     let mut commands = Vec::new();
-    let mut invalid = None;
+    // Parameter support is distinct from identity: an attributable child
+    // remains a denial target even when the parent or its own params fail.
+    let mut invalid = cmd.params.as_ref().filter(|params| !params.is_empty())
+        .map(|_| anyhow::anyhow!("Unsupported CTP batch cancellation parameters"));
     for mut child in cmd.cancels {
         // The child owns the original command causation. Do not substitute
         // the parent's command_id or infer identity from another member.
@@ -330,7 +332,12 @@ pub(super) fn prepare_cancel_batch(cache: &Cache, cmd: BatchCancelOrders, trader
             Ok(())
         })();
         match valid {
-            Ok(()) => commands.push(child),
+            Ok(()) => {
+                if child.params.as_ref().is_some_and(|params| !params.is_empty()) && invalid.is_none() {
+                    invalid = Some(anyhow::anyhow!("Unsupported CTP cancellation parameters"));
+                }
+                commands.push(child);
+            }
             Err(error) => { if invalid.is_none() { invalid = Some(error); } }
         }
     }
@@ -1693,6 +1700,18 @@ mod tests {
             targets[0].clone(), wrong]), trader, client, account);
         assert!(invalid.is_some());
         assert_eq!(planned, vec![targets[0].clone()]);
+        let params = nautilus_core::Params::new([("unsupported".to_owned(), serde_json::json!(true))].into());
+        let mut parameterized = targets[0].clone();
+        parameterized.params = Some(params.clone());
+        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
+            parameterized.clone(), targets[1].clone()]), trader, client, account);
+        assert!(invalid.unwrap().to_string().contains("parameters"));
+        assert_eq!(planned, vec![parameterized, targets[1].clone()]);
+        let mut parent = make_batch(targets.clone());
+        parent.params = Some(params);
+        let (planned, invalid) = prepare_cancel_batch(&cache, parent, trader, client, account);
+        assert!(invalid.unwrap().to_string().contains("parameters"));
+        assert_eq!(planned, targets);
         Ok(())
     }
 

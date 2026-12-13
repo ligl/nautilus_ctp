@@ -7,7 +7,7 @@ use nautilus_common::{actor::DataActor, clock::Clock, enums::Environment,
 use nautilus_live::{config::LiveExecutionEngineConfig, node::{LiveNode, LiveNodeHandle, NodeRunMode},
     runner::AsyncRunner};
 use nautilus_model::{accounts::Account, data::{CustomData, Data}, enums::{PositionSide, TimeInForce},
-    events::{AccountState, OrderAccepted, OrderCanceled, OrderCancelRejected, OrderDenied, OrderFilled, OrderModifyDenied, OrderRejected, OrderSubmitted},
+    events::{AccountState, OrderAccepted, OrderCanceled, OrderCancelDenied, OrderCancelRejected, OrderDenied, OrderFilled, OrderModifyDenied, OrderRejected, OrderSubmitted},
     identifiers::{ClientOrderId, PositionId, TradeId}, orders::Order, types::{Money, Price}};
 use nautilus_trading::{nautilus_strategy, strategy::{Strategy, StrategyConfig, StrategyCore}};
 use super::*;
@@ -71,7 +71,7 @@ struct FixtureStrategy {
     terminal: Rc<RefCell<Option<OrderStatus>>>,
     availability_close_sent: bool,
     rejected_cancel: Option<nautilus_core::UUID4>,
-    modify_denials: usize,
+    local_denials: usize,
 }
 
 impl FixtureStrategy {
@@ -220,7 +220,7 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "r3-working" {
             return self.cancel_order(ClientOrderId::from("O-OPEN"), None, None);
         }
-        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all" | "modify-denied" | "batch-modify-denied") {
+        if matches!(self.scenario.as_str(), "batch-cancel" | "cancel-all" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
             let id = "rb2701-XSGE.CTP".parse()?;
             let targets = {
                 let cache = self.cache();
@@ -229,6 +229,14 @@ impl DataActor for FixtureStrategy {
                     cache.client_order_id(&venue).context("Missing external cancellation target")
                 }).collect::<Result<Vec<_>>>()?
             };
+            if matches!(self.scenario.as_str(), "cancel-denied" | "batch-cancel-denied") {
+                let params = Some(nautilus_core::Params::new([("unsupported".to_owned(), serde_json::json!(true))].into()));
+                return if self.scenario == "cancel-denied" {
+                    self.cancel_order(targets[0], None, params)
+                } else {
+                    self.cancel_orders(targets, None, params)
+                };
+            }
             if self.scenario == "modify-denied" {
                 return self.modify_order(targets[0], None, Some(Price::from("3101")), None, None, None);
             }
@@ -371,12 +379,24 @@ nautilus_strategy!(FixtureStrategy, {
         assert_eq!(event.reason.as_str(), "CTP prior commission unknown");
         self.finish(OrderStatus::Canceled);
     }
+    fn on_order_cancel_denied(&mut self, event: OrderCancelDenied) {
+        assert!(matches!(self.scenario.as_str(), "cancel-denied" | "batch-cancel-denied"));
+        let reason = if self.scenario == "cancel-denied" {
+            "Unsupported CTP cancellation parameters"
+        } else { "CTP batch cancellation validation failed" };
+        assert_eq!(event.reason.as_str(), reason);
+        assert!(event.causation_id.is_some());
+        self.local_denials += 1;
+        if self.local_denials == if self.scenario == "cancel-denied" { 1 } else { 2 } {
+            self.finish(OrderStatus::Accepted);
+        }
+    }
     fn on_order_modify_denied(&mut self, event: OrderModifyDenied) {
         assert!(matches!(self.scenario.as_str(), "modify-denied" | "batch-modify-denied"));
         assert_eq!(event.reason.as_str(), "CTP order modification unsupported");
         assert!(event.causation_id.is_some());
-        self.modify_denials += 1;
-        if self.modify_denials == if self.scenario == "modify-denied" { 1 } else { 2 } {
+        self.local_denials += 1;
+        if self.local_denials == if self.scenario == "modify-denied" { 1 } else { 2 } {
             self.finish(OrderStatus::Accepted);
         }
     }
@@ -503,7 +523,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "commission-empty" => OrderStatus::Denied,
-        "cancel-error" | "modify-denied" | "batch-modify-denied" => OrderStatus::Accepted,
+        "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
         "public-rates" | "public-mass" | "public-replay" | "r1-fill" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r4-rollover" => OrderStatus::Filled,
@@ -636,7 +656,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "modify-denied" | "batch-modify-denied") {
+    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
         node.kernel().cache().borrow_mut().add_instrument(definition.into())?;
         node.register_external_order_claims("FIXTURE-001".into(), &[fee_id])?;
     }
@@ -646,7 +666,7 @@ async fn native_live_node_orders() -> Result<()> {
             strategy_id: Some("FIXTURE-001".into()), order_id_tag: Some("001".into()), ..Default::default()
         }),
         handle: handle.clone(), scenario: scenario.clone(), fee_mode: fee_mode.clone(), opening_position: opening_position.clone(),
-        terminal: terminal.clone(), availability_close_sent: false, rejected_cancel: None, modify_denials: 0,
+        terminal: terminal.clone(), availability_close_sent: false, rejected_cancel: None, local_denials: 0,
     })?;
     let cache = node.kernel().cache();
     // The standard Portfolio account-state topic is published only after
@@ -761,8 +781,9 @@ async fn native_live_node_orders() -> Result<()> {
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }
-    if matches!(scenario.as_str(), "modify-denied" | "batch-modify-denied") {
+    if matches!(scenario.as_str(), "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
         {
+            let cancel = matches!(scenario.as_str(), "cancel-denied" | "batch-cancel-denied");
             use nautilus_model::events::OrderEventAny;
             let cache = cache.borrow();
             let id = "rb2701-XSGE.CTP".parse()?;
@@ -777,14 +798,16 @@ async fn native_live_node_orders() -> Result<()> {
                 assert!(order.trade_ids().is_empty());
                 let events = order.events();
                 let pending: Vec<_> = events.iter().filter_map(|event| match event {
-                    OrderEventAny::PendingUpdate(event) => Some(event.causation_id),
+                    OrderEventAny::PendingUpdate(event) if !cancel => Some(event.causation_id),
+                    OrderEventAny::PendingCancel(event) if cancel => Some(event.causation_id),
                     _ => None,
                 }).collect();
                 let denied: Vec<_> = events.iter().filter_map(|event| match event {
-                    OrderEventAny::ModifyDenied(event) => Some(event.causation_id),
+                    OrderEventAny::ModifyDenied(event) if !cancel => Some(event.causation_id),
+                    OrderEventAny::CancelDenied(event) if cancel => Some(event.causation_id),
                     _ => None,
                 }).collect();
-                let target = sys == "42" || (sys == "43" && scenario == "batch-modify-denied");
+                let target = sys == "42" || (sys == "43" && matches!(scenario.as_str(), "batch-modify-denied" | "batch-cancel-denied"));
                 assert_eq!(pending.len(), usize::from(target));
                 assert_eq!(denied, pending, "Denial must resolve the same Core command");
                 assert!(denied.iter().all(Option::is_some));

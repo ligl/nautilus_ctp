@@ -710,3 +710,8 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 ### 13.30 不支持改单的标准命令结果（2026-12-13）
 
 锁定的 [Strategy.modify_order / modify_orders](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/trading/src/strategy/mod.rs#L353-L580) 在发出命令前生成 PendingUpdate；[ExecutionEngine.handle_modify_order / handle_batch_modify_orders](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L2865-L2893) 的 Err 只记录日志。按[上游命令结果契约](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/docs/developer_guide/adapters.md#L1665-L1684)，确定未发送且可归属的改单，需发布带原 command_id 的 OrderModifyDenied。Core 负责消解对应 PendingUpdate，adapter 不修改订单状态。验证现有订单的 client/trader/strategy/account/instrument 及双向 venue index；不明身份只报错、不伪造事件。BatchModifyOrders 显式遍历同父作用域下的各独立 child，不以某 child 失败阻断可归属 sibling 的本地拒绝。所有改单仍不支持，不进入 worker、不发原生请求、不做 cancel-replace、不放开生产 gate。单笔/批量 LiveNode fixture 复用三笔外部挂单，断言原始 command causation、原价格及身份、Accepted 恢复、非目标不变，零 insert/action。待本地双 SDK 验证。
+
+
+### 13.31 撤单身份与本地请求拒绝分离（2026-12-13）
+
+锁定 Strategy.cancel_order / cancel_orders 在命令发出前写入 PendingCancel；ExecutionEngine.handle_cancel_order / handle_batch_cancel_orders 的 Err 只记日志。原 validate_cancel 把身份与 params 混合验证，导致身份已明但不支持参数的单笔/批量撤单未送 SDK 且未产生 CancelDenied。现在校验订单归属和双向索引后单笔非空参数明确拒绝；批量父/子非空参数使全批未发送，仍收集所有唯一且身份明确的 denial targets，保留各子 command_id，发送 CancelDenied，不能确定归属的不伪造事件。空参数等同无参数。批量拒绝交付失败不阻断后续成员尝试。原子性仅限本地未发，原生部分失败及未决结果处理不变；不更改 cancel-all 的无逐单 pending parent 语义。新增参数负例规划测试、单笔/批量 LiveNode PendingCancel → Accepted、原命令因果、零 native 请求断言。待本地验证，生产权限及手续费不变。

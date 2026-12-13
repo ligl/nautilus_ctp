@@ -680,3 +680,8 @@ Existing bootstrap full rate diagnostics preserved. Added independent exact cont
 ### 单笔及批量改单本地验证（2026-12-13）
 
 Owner 报告 3aaf5dd 双 SDK `--modify-denied` 共四场景 PASS：CTP 6.7.13 / OpenCTP 6.7.11 各单笔、批量 1 passed / 0 failed。Core 收到对应 OrderModifyDenied，三笔原始挂单均保持 Accepted、价格 3100，原始 command causation 断言及零原生报撤单断言通过，Trader 正常 Release。Residual LimitOrder 为测试预期保留的挂单。接受 §13.30 的上述隔离场景；未执行全量回归、异常身份混合批次专项或真实柜台测试，不扩大改单或生产交易权限。
+
+
+## 2026-12-13 主线：不支持撤单参数的本地拒绝
+
+依据 §13.31 修复单笔/批量撤单在 unsupported params 时仅 Err 导致 PendingCancel 残留的路径。身份验证和参数支持分离，保留已确认身份的拒绝目标，批量仍在本地全拒绝，不改原生动作及未知结果。新增 --cancel-denied 与批量规划负例；待双 SDK 本机验证。无柜台访问、费用和权限变更。
