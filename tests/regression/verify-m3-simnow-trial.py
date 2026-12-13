@@ -295,6 +295,18 @@ def mixed_observations(cuts, marker, seed):
         result = {"leg":c["label"],"account_commission_delta":str(delta),
                   "fill":c["fill"],"physical_before":{"today":buckets[i-1][0],"yesterday":buckets[i-1][1]},
                   "physical_after":{"today":buckets[i][0],"yesterday":buckets[i][1]}}
+        # Compare only a uniquely observed same-scope position row. A missing
+        # baseline (or missing final row) is not an observed zero Commission.
+        prior_rows=cuts[i-1]["positions"] if "positions" in cuts[i-1] else []
+        current_rows=c["positions"] if "positions" in c else []
+        if len(prior_rows)==len(current_rows)==1:
+            try:
+                result["position_commission_delta"]=str(dec(current_rows[0]["commission"])-dec(prior_rows[0]["commission"]))
+                result["account_minus_position_delta"]=str(delta-dec(result["position_commission_delta"]))
+            except (KeyError,ValueError,TypeError,ArithmeticError):
+                result["position_commission_delta"]=None
+        else:
+            result["position_commission_delta"]=None
         if not seed:
             f=c["fill"][0]
             terms=marker["rates"]
@@ -357,6 +369,56 @@ def summarize_mixed(run, source=None):
                    "cuts":cuts,"legs":mixed_observations(cuts,marker,seed),
                    "remote_snapshot_atomicity":"UNPROVEN","settlement_verified":False,
                    "rate_effective_time":"UNPROVEN"})
+    return result
+
+
+def summarize_freeze(run):
+    raw, events, s = read_capture(run)
+    require(s["mode"]=="--m3-freeze-test","INVALID_FREEZE_MODE")
+    result={"capture_status":s["status"],"events_sha256":hashlib.sha256(raw).hexdigest(),
+            "orders_submitted":s["orders_submitted"],"status":"INCOMPLETE_OBSERVATION",
+            "production_admission":"NONE",**confirm_evidence(events,s),**cut_diagnostics(events)}
+    result["error_ids"]=sorted({e["error_id"] for e in events if type(e.get("error_id")) is int and e["error_id"]!=0})
+    result["insert_attempts"]=sum(e["kind"]=="test_insert" for e in events)
+    result["cancel_attempts"]=sum(e["kind"]=="test_cancel" for e in events)
+    cuts=[e["data"] for e in events if e["kind"]=="m3_freeze_cut"]
+    result["cuts"]=cuts
+    if s["status"]!="PASS":
+        return result
+    markers=[e["data"] for e in events if e["kind"]=="m3_freeze_result"]
+    require(len(markers)==1 and not result["error_ids"] and result["settlement_confirmed"]
+            and result["insert_attempts"]==s["orders_submitted"],"INVALID_FREEZE_OBSERVATION")
+    m=markers[0]
+    symbol,exchange=m["instrument"],m["exchange"]
+    target=({"rb2709":("SHFE","3")}|TARGETS).get(symbol)
+    require(target is not None and target[0]==exchange and m["target_flat"] is True
+            and m["non_target_preserved"] is True,"INVALID_FREEZE_TARGET")
+    labels=[c["label"] for c in cuts]
+    expected={"NO_WORKING_SAMPLE":(["before_passive","passive_filled"],2,0),
+              "WORKING_THEN_FILLED":(["before_passive","working","filled_during_cancel"],2,1),
+              "WORKING_CANCEL_RELEASE_OBSERVED":(["before_passive","working","released","closed"],3,1)}
+    seq,inserts,cancels=expected[m["status"]]
+    # Existing marketable leg can have its own cancellation on failure; a
+    # complete success must have exactly the described command history.
+    require(labels==seq and result["insert_attempts"]==inserts
+            and result["cancel_attempts"]==cancels,"FREEZE_CUT_SEQUENCE")
+    working=next((c for c in cuts if c["label"]=="working"),None)
+    if working:
+        order=working["order"]
+        require(order["status"]=="3" and order["quantity"]==order["leaves"]==1
+                and order["traded"]==0 and order["offset"]==target[1]
+                and order["direction"]=="1","INVALID_WORKING_ORDER")
+        r=working["positions"]
+        require(sum(p["position"] for p in r)==1 and sum(p["today"] for p in r)==1,
+                "INVALID_WORKING_POSITION")
+        short=sum(p["short_frozen"] for p in r if p["direction"]=="2" and p["hedge"]=="1")
+        long=sum(p["long_frozen"] for p in r if p["direction"]=="2" and p["hedge"]=="1")
+        result["working_observation"]={"close_leaves":1,"long_position_short_frozen":short,
+            "long_position_long_frozen":long,"close_freeze_equals_leaves":short==1,
+            "native_reported_closable_candidate":1-short if short<=1 else None}
+    result.update({"status":"FREEZE_OBSERVATION_ONLY","outcome":m["status"],
+                   "instrument":symbol,"exchange":exchange,"trading_day":m["trading_day"],
+                   "remote_snapshot_atomicity":"UNPROVEN","settlement_verified":False})
     return result
 
 
@@ -434,6 +496,7 @@ if __name__ == "__main__":
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--preflight", action="store_true")
     p.add_argument("--mixed", action="store_true")
+    p.add_argument("--freeze", action="store_true")
     p.add_argument("--allow-dce-residual", action="store_true")
     p.add_argument("--resume-source", type=Path)
     p.add_argument("run", type=Path, nargs="?")
@@ -441,7 +504,7 @@ if __name__ == "__main__":
     try:
         require(not a.allow_dce_residual or a.preflight, "RESIDUAL_ONLY_FOR_PREFLIGHT")
         result = (self_test() if a.self_test else preflight(a.run, a.allow_dce_residual)
-                  if a.preflight else summarize_mixed(a.run,a.resume_source) if a.mixed
+                  if a.preflight else summarize_freeze(a.run) if a.freeze else summarize_mixed(a.run,a.resume_source) if a.mixed
                   else summarize(a.run, a.resume_source))
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
         # Never echo private raw data or account identifiers.
@@ -449,4 +512,4 @@ if __name__ == "__main__":
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result.get("self_test") == "PASS" or
                      result.get("status") in ("INTRADAY_OBSERVATION_ONLY", "PREFLIGHT_CLEAR",
-                                              "SIMULATED_CARRY_SEEDED","MIXED_INTRADAY_OBSERVATION_ONLY") else 2)
+                                              "SIMULATED_CARRY_SEEDED","MIXED_INTRADAY_OBSERVATION_ONLY","FREEZE_OBSERVATION_ONLY") else 2)

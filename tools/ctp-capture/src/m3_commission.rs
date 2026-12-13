@@ -1,6 +1,13 @@
 //! Isolated one-lot pure-today commission discriminator. Not a production execution path.
 use super::*;
 
+#[path = "m3_freeze.rs"]
+mod m3_freeze;
+
+pub(super) fn run_freeze(test: &mut Test<'_>) -> Result<()> {
+    m3_freeze::run(test)
+}
+
 const RATE_FIELDS: [&str; 6] = ["OpenRatioByMoney", "OpenRatioByVolume",
     "CloseRatioByMoney", "CloseRatioByVolume", "CloseTodayRatioByMoney", "CloseTodayRatioByVolume"];
 

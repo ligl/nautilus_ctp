@@ -830,3 +830,7 @@ Owner e941f9a 自测及编译通过。QUICK 两轮完成；RESTART error42 durin
 ### M3 非空回放对照验收（2026-12-13）
 
 Owner f88c35e replay_rejection 1/1、build PASS。QUICK/RESTART 两个 capture PASS、各两轮本地稳定一致；QUICK 10 query/0 private，RESTART 10 query/10 private/10 match、零差异或重复、43 private sequence notifications；实际观察到 Trader insert_error request_id=200/error42 一次，不是本次命令，分类记录一次。DCE/CZCE/CFFEX 各1个日内已平仓 scope 条件额度一致，不等于混仓实证。六所零冻结共32次方向 scope 观察（重复样本）。见 ExchangeRules §41 完整 run/hash；不认定全日覆盖、后续交接或生产 seed。无需重跑此子阶段，第一套真实跨日混仓仍等待本地配置和交易时段。无生产修改。
+
+### M3 非零冻结与结算可获得性准备（2026-12-13）
+
+新增 --m3-freeze-test 和 run-m3-freeze.sh，六所逐合约只在明确授权隔离 SimNow 中执行，一手开/被动平/撤/最终平（若被动已实际成交且归属唯一则不重平），观察 LongFrozen/ShortFrozen/working leaves/释放；不因预期量不匹配而抹去证据，未取得 working/释放不算通过。新增 run-m3-settlement.sh 显式日只读查询及 availability 摘要，BODY_BYTES_MATCH 不等同实际费用结算，空正文仍缺证。混仓补充仓位费用差分。详见 ExchangeRules §42，候选未本机验证，生产准入及 M4/M5 不变。

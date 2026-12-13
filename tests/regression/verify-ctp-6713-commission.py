@@ -596,7 +596,90 @@ def self_test():
         pass
     else:
         raise AssertionError("invalid statement body accepted")
+    with TemporaryDirectory() as temp:
+        root=Path(temp)
+        empty=[{"kind":"login","domain":"Trader","data":{"TradingDay":"20261211"}},
+               {"kind":"settlement_query","request_id":17,"data":{"TradingDay":"20261211","CurrencyID":""}},
+               {"kind":"settlement_statement","domain":"Trader","connection":"primary","request_id":17,
+                "is_last":True,"error_id":None,"data":None}]
+        summary={"sdk_version":"6.7.13","environment":"simnow",
+                 "binding_revision":"f5d1e3244bb1e8831742e0efbe7a707780e39261",
+                 "md_api_version":"v6.7.13","trader_api_version":"v6.7.13",
+                 "md_library_sha256":"0"*64,"trader_library_sha256":"1"*64,
+                 "mode":"--read-only","query_only":True,"orders_submitted":0,
+                 "settlement_confirmed":False,"status":"PASS","event_count":len(empty)}
+        def store(records,body):
+            (root/"events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in records))
+            (root/"summary.json").write_text(json.dumps({**summary,"event_count":len(records)}))
+            (root/"settlement.body").write_bytes(body)
+        store(empty,b"")
+        assert settlement_availability(root,"20261211")["status"]=="COMPLETE_EMPTY"
+        body=b"synthetic"
+        response={**empty[-1],"data":{"TradingDay":"20261211","CurrencyID":"",
+                  "SettlementID":1,"SequenceNo":1,"account_alias":"A","content_bytes":len(body),
+                  "content_sha256":hashlib.sha256(body).hexdigest()}}
+        store([*empty[:-1],response],body)
+        assert settlement_availability(root,"20261211")["status"]=="BODY_BYTES_MATCH"
+        store([*empty[:-1],response],body+b"x")
+        try:
+            settlement_availability(root,"20261211")
+        except EvidenceError:
+            pass
+        else:
+            raise AssertionError("invalid settlement body accepted")
+        store([*empty[:-1],{**empty[-1],"is_last":False}],b"")
+        assert settlement_availability(root,"20261211")["status"]=="INCOMPLETE_OBSERVATION"
     return {"self_test": "PASS"}
+
+
+def settlement_availability(run, requested_day):
+    """Prove only query completion and body integrity, not fee allocation."""
+    require(isinstance(requested_day,str) and DAY.fullmatch(requested_day),"INVALID_SETTLEMENT_DAY")
+    events, login_day, digest=load_run(run,allow_failed_scope_capture=True)
+    summary=json.loads((run/"summary.json").read_bytes())
+    query=[(i,e) for i,e in enumerate(events) if e.get("kind")=="settlement_query"]
+    responses=[(i,e) for i,e in enumerate(events) if e.get("kind")=="settlement_statement"]
+    errors=sorted({e["error_id"] for e in events if type(e.get("error_id")) is int and e["error_id"]!=0})
+    result={"status":"INCOMPLETE_OBSERVATION","capture_status":summary["status"],
+            "requested_day":requested_day,"login_day":login_day,"events_sha256":digest,
+            "error_ids":errors,"settlement_verified":False,"production_acceptance":False}
+    if not query:
+        return result
+    require(len(query)==1 and query[0][1].get("request_id")==17
+            and query[0][1].get("data",{}).get("TradingDay")==requested_day
+            and query[0][1]["data"].get("CurrencyID") in ("","CNY"),"INVALID_SETTLEMENT_QUERY")
+    require(all(i>query[0][0] and e.get("domain")=="Trader"
+                and e.get("connection")=="primary" and e.get("request_id")==17
+                for i,e in responses),"INVALID_SETTLEMENT_RESPONSE_SCOPE")
+    terminal=[i for i,e in responses if e.get("is_last") is True]
+    result["terminal_observed"]=bool(responses) and terminal==[responses[-1][0]]
+    if errors or summary["status"]!="PASS" or not result["terminal_observed"]:
+        return result
+    fragments=complete_query(events,"settlement_statement")
+    require(all(r.get("TradingDay") in ("",requested_day) and r.get("CurrencyID") in ("","CNY")
+                and type(r.get("content_bytes")) is int and r["content_bytes"]>=0
+                for r in fragments),"INVALID_SETTLEMENT_FRAGMENT")
+    body=(run/"settlement.body").read_bytes()
+    result.update({"fragments":len(fragments),"body_bytes":len(body),
+                   "body_sha256":hashlib.sha256(body).hexdigest()})
+    if not body:
+        require(not any(r["content_bytes"] for r in fragments)
+                and all(r.get("content_sha256")==hashlib.sha256(b"").hexdigest()
+                        for r in fragments),"EMPTY_BODY_CONFLICT")
+        result["status"]="COMPLETE_EMPTY"
+    else:
+        spec=importlib.util.spec_from_file_location("settlement_integrity",Path(__file__).with_name("check-ctp-settlement.py"))
+        checker=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        with (run/"events.jsonl").open("rb") as stream:
+            try:
+                result["integrity"]=checker.check(stream,BytesIO(body),digest)
+            except (ValueError,KeyError,TypeError):
+                raise EvidenceError("SETTLEMENT_INTEGRITY_FAILED") from None
+        result["status"]="BODY_BYTES_MATCH"
+        # No text/body/account/row IDs in the export. Actual trade matching
+        # must be a separate, scope-aware verification with the local body.
+    return result
 
 
 def main():
@@ -604,6 +687,8 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--rate-scope-run", type=Path, help="summarize one read-only query-only rate comparison, including failed captures")
+    parser.add_argument("--settlement-availability-run",type=Path,
+                        help="check an explicit-day private settlement capture without exporting body or rows")
     parser.add_argument("--trade-run", type=Path)
     parser.add_argument("--rate-run", type=Path)
     parser.add_argument("--settlement-run", type=Path)
@@ -621,6 +706,8 @@ def main():
             events, day, digest = load_run(args.rate_scope_run, allow_failed_scope_capture=True)
             result = {**rate_scope_capture(events), "login_day": day, "events_sha256": digest,
                       "capture_status": json.loads((args.rate_scope_run / "summary.json").read_bytes())["status"]}
+        elif args.settlement_availability_run:
+            result=settlement_availability(args.settlement_availability_run,args.day)
         elif any((args.trade_run, args.rate_run, args.settlement_run, args.body,
                   args.day, args.instrument, args.same_account)):
             if args.settlement_run and not args.body:
@@ -633,7 +720,7 @@ def main():
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if result.get("candidate_runs") == 0:
             return 2
-        return int(result.get("status") == "CANDIDATE_MISMATCH")
+        return int(result.get("status") in ("CANDIDATE_MISMATCH","INCOMPLETE_OBSERVATION"))
     except EvidenceError as e:
         print(json.dumps({"status": "BLOCKED", "reason": str(e)}))
         return 2

@@ -1369,7 +1369,7 @@ fn prepare_run(profile: &TransportProfile) -> Result<PathBuf> {
 #[cfg(not(feature = "localctp"))]
 fn order_experiment(mode: &str) -> bool {
     (cfg!(feature = "simnow") && matches!(mode, "--commission-test" | "--m3-commission-test"
-        | "--m3-mixed-seed" | "--m3-mixed-resume")) || matches!(
+        | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test")) || matches!(
         mode,
         "--strategy-bridge-test"
             | "--strategy-bridge-restart"
@@ -1625,7 +1625,7 @@ fn run_collector(
             login.Password.fill(0);
             collector.wait("MD login", |e| login_completed(e, "MD", 2))?;
             let commission_experiment = matches!(mode, "--commission-test" | "--m3-commission-test"
-                | "--m3-mixed-seed" | "--m3-mixed-resume");
+                | "--m3-mixed-seed" | "--m3-mixed-resume" | "--m3-freeze-test");
             let commission_confirm = commission_experiment
                 && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1");
             if cfg!(feature = "simnow") && order_experiment(mode)

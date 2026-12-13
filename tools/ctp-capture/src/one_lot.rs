@@ -1419,6 +1419,10 @@ pub(super) fn run(
         return m3_commission::run(&mut test);
     }
     #[cfg(feature = "simnow")]
+    if mode == "--m3-freeze-test" {
+        return m3_commission::run_freeze(&mut test);
+    }
+    #[cfg(feature = "simnow")]
     if matches!(mode, "--m3-mixed-seed" | "--m3-mixed-resume") {
         return m3_commission::run_mixed(&mut test, mode == "--m3-mixed-seed");
     }
