@@ -735,3 +735,39 @@ E5-C 已增加九个历史命令场景的标准 LiveNode 对应候选，但尚�
 ### 13.35 停机判定与最后事件排空的上游契约限制（2026-12-13）
 
 Owner 7ed8e92 CTP 6.7.13 commission-shutdown 首次运行：查询已进入并故意不返回、Trader Release、Strategy 收到 OrderDenied(CTP shutdown before native send)，但 LiveNode 返回 Submission recovery incomplete at shutdown: unresolved client order IDs ["O-OPEN"]；原 run? 断言失败，未执行后续 cache 检查、混合撤单和 OpenCTP。锁定 663695d Core crates/live/src/node/mod.rs initiate_shutdown (2524)、finalize_stop (2555–2625) 在停止策略及 grace period 后、disconnect_clients 前截取 unresolved_submission_ids，注释明确后续 drain 不得使此次 incomplete 判定变成成功；run_with_mode 在 finalize_stop 后 drain_final_channels (1898–1901)。manager.rs 369–411 将 Denied 视为已确认，但只能在事件已应用后生效。system/src/kernel.rs stop_trader (905–915) 只停止 Trader 组件，disconnect_clients (1232) 之后才调用 Adapter disconnect；ExecutionClient 无独立的 pre-grace 停机通知。Adapter 继续保留 retain_unresolved_submissions=true、标准 emitter、现有停机时限，不添加 Core 旁路、伪造 Submitted/Denied、关闭未决保护或延长等待。专项验收改为精确断言唯一上游错误，随后独立断言最终 Core Cache 一笔 Denied、唯一原生未发拒绝、零 Submitted/venue/trade/position 与零 SDK 报撤单；测试 PASS 仅表示复现兼容性限制且拒绝正确落地，不代表 LiveNode 正常停机。真正的 clean shutdown 仍 BLOCKED：需上游在冻结判定前提供明确的停止接单/未发命令收敛及事件消费阶段，或等价标准契约；待本机双 SDK 验证最终 cache 与混合撤单。
+
+### 13.36 Execution 主线收敛裁定（2026-12-13）
+
+基线 `f6034a087bdf9275b1fa20f0559a7e37e48c3800`，Nautilus pin `663695d39621a249858e2e05c64b1e2035d5b803`，CTP 6.7.13 / OpenCTP 6.7.11，ctp2rs pin 不变。依据 AGENTS、§13.22、E1–E5、ExchangeRules §25–29、当前源码及本机 checkpoint。此节是余下主线优先级及边界裁定，不宣称已实施生产路径。§13.34–35 双 SDK 专项 6/6 证明所测局部命令及未发拒绝；正常停机限制保持 BLOCKED。停止将隔离 fixture 命令组合当作当前主线。
+
+**已建立且保留：** 单一 CTP Venue/账户、Nautilus 标准 reported account、独立 granular reports、标准 Reconciliation 与 Core 持久化、标准命令/事件相关性、native callback/资源 owner、六所 canonical intent/wire 与 dated/undated close representation。Data/Calendar/Provider 冻结。历史 E1–E5 重构不再从头重做；现有报告适用范围和独立证据仍有效，不等于全量生产。
+
+#### 当前真实断点（P0 是生产必要条件，非已发生事故）
+
+| ID | 源码实况（基线相对路径） | 主线裁定 |
+| --- | --- | --- |
+| M1 原生经济事实 P0 | execution/session.rs::open_account 只在 rate_instruments 非空时执行组合 query_rate_facts；ctp_api/trader/rates.rs:327–388 组合 broker params/lookup/margin/commission 与独立缺失费率查询并存，后者仅由隔离 Dispatch::prepare_submission_rates 调用；RateFacts 有作用域、收取时点、无已证 effective interval。 | 第一优先。按 ExchangeRules §25–29 查明未请求、完整空、错误、错域、多行和有效时点区别。独立手续费取得不依赖保证金/账户诊断；保留已有配置及诊断消费契约，下一实现批次分离两类需求，不能无视 QueryGuard 失效而声称仍连接。确有原生行为证据才改变 selector/缓存/刷新；不再扩大额度数学候选。 |
+| M2 生产命令所有权 P0 | factories.rs 的公开 factory 不产生 DispatchProfile；execution.rs:750–845 public generate_read_only_mass 与隔离 Coverage/InstallRoutes 两路，submit/list 检查 profile；dispatch.rs:54–105 oracle/stable/cents 仅 fixture，prepare_member:132、NativeRouteSeed::prepare:453 显式 SHFE gate。 | 不能直接把 fixture profile 暴露为生产配置。目标为一个原生 session、一个标准 report/reconciliation 流程及最小 native command association；独立附加命令约束。先消除临时匹配式 seed 作为生产命令前提；将 fixture 的注入事实限定在 test，实际生产费用来源使用与报告一致的证据契约。不能把标准报告/命令事件入队当 Core apply ACK。 |
+| M3 计费/物理约束 P0 | common/exchange_rules.rs 和 execution/inventory.rs 支持 dated/undated；routing.rs:102–108 生产 activation 的 commission_quotas 空，:706–757 仅证实额度或金额等价才可计费。现有本地 typed 路仍用隔离费用及显式 offset。 | SHFE/INE、DCE/CZCE、CFFEX、GFEX 逐类核对原生计费档与实际持仓/冻结、数量限制；不能因为 SHFE fixture 工作就推广到六所。普通 Close 的 quota 只是条件模型，先证明必要事实不能直接取得、模型适用和连续性，再决定最小状态维护；GFEX 未证规则保持独立。PhysicalInventory 只保留实际可平量与未反映承诺，不成为策略持仓。 |
+| M4 恢复可表达性 P0 | execution.rs:320–385 拒绝部分 history window，:531–543 两个 Core 自动 coverage 能力仍 false；reconciliation.rs:675–705 gross 保护；历史费用、未绑定跨进程 submit 缺原生关联，FillReport 必需 Money。 | 统一以 Core report/identity/reconciliation 消费者为准。只要求各命令/报告真正依赖的事实；已确认身份的撤单不应被无关经济历史阻断。缺失原生事实保持未知，已入账费用不改，双向 gross 不伪造 ID，不重新引入身份/费用账本。明确受支持的恢复范围与不可表达限制。 |
+| M5 生产资源/验收 P1（开放前必做） | dispatch.rs:39–45、800–801、1044–1050 终态收据/请求容量会阻断长期新命令；routing.rs:27–30、448、793–814 report witness/action 容量；§13.35 已证上游停机限制。 | 在统一路径确定后，按真实 native replay/迟到边界论证退休和长会话容量；不直接提高 cap 或删除去重证据。正常停机限制独立跟踪，不关闭 retain_unresolved_submissions；全量双 SDK/no SDK、Core persistence、性能和获授权柜台证据各自验收。 |
+
+#### 状态所有权裁定
+
+| 对象 | 所有者/用途 | 处理 |
+| --- | --- | --- |
+| Account、Order、Position、策略经济与持久化 | Nautilus | KEEP，不再维护同义 ledger |
+| AccountProjection | CTP 真实资金字段到 reported account 的 transient mapping | KEEP；free/locked/total 并非宣称 Portfolio equity 与柜台恒等；可选费率诊断不应是所有资金报告的业务前提 |
+| RateFacts + Commission | 当前代次/账户的原生观察与首次金额决策 | KEEP 证据；消除获取策略受 fixture profile 限定的目标缺口，不另建 FeeLedger 或日终补账 |
+| Dispatch / ReportRoutes / NativeRouteSeed | SDK request/local/venue correlation、回报去重、held facts、标准事件/报告路径 | CONSOLIDATE 按真实消费边界；原始 request identity、raw selector 和未决证据不能删除；NativeRouteSeed 当前整历史预匹配属于隔离门禁，不是生产目标。禁止为了复用名称就把两个历史 owner 合成更大 OMS |
+| PhysicalInventory / ExchangeRules | 真实市场今昨/方向、冻结、开平及计费约束 | KEEP 物理与逻辑区分；ExchangeRules 不承担费率查询/订单生命周期，不为未证 quota 新增状态 |
+| TraderWorker | 单原生 owner、查询 pacing、生命周期 | KEEP，已验证 cancellation/queue/causation 契约；不新增任务/连接来绕开查询 |
+
+#### 实施顺序与停止条件
+
+1. **M1 柜台事实优先**：复用既有 6.7.13 selector 采集工具与现有证据；上次 SimNow 连接拒绝，未取得新响应，未在此轮连接或验证服务器状态。精确合约先行，品种/空 selector/Group/重复有效性待实际结果。工程上可独立处理获取与诊断的耦合，但不能猜测实际费档或有效区间。真实额度来源不明则记录 BLOCKED，不扩展数学推导。
+2. **M2/M3 统一纵向执行**：从一个标准真实命令到原生 attempt、typed event/report、Core Cache/Position/Account，使用真实已证费率与适用规则。先设计清除隔离 profile 的生产前提、明确 startup report 与 native association 独立所需事实，再编码；生产发送保持关闭。全六所为最终范围，分组验证而非改变领域目标。
+3. **M4/M5**：在共同纵向路径上验证实际恢复差异、物理约束、长期身份容量和上游停机边界；统一全量回归后再进入授权的模拟/生产验收。无证据不得放行。
+4. **延后项**：原生改单支持（当前标准拒绝已验）、更多等价 fixture 排列、额外 wrapper/registry、任意缓存/账本、历史手续费修正能力（现有上游限制独立跟踪）。仅当具体消费需求或新证据改变主线条件才重新纳入。
+
+本轮仅做基线整体复审及更新现有权威契约/README/checkpoint；不新增平行计划文档，不修改 Rust/SDK/Core/依赖、生产权限，不运行编译或柜台。下一工作批次从 M1/M2 交界的真实获取契约和统一启动边界开始，不再从命令生命周期派生局部工作。

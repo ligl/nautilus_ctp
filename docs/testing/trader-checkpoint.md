@@ -725,3 +725,8 @@ Owner 7ed8e92 CTP 6.7.13 已编译；commission-shutdown FAIL：已进入手续�
 ### §13.34–13.35 命令竞态本地专项验收（2026-12-13）
 
 Owner 本机基线 fd1e20c，CTP 6.7.13 / OpenCTP 6.7.11 各 --command-races 3/3 PASS，合计 6/6。commission-shutdown：原生费率查询已进入且故意无终结响应，Trader Release，最终 Core Cache 一笔 Denied 且唯一未发拒绝、零 Submitted/venue/trade/position、零原生报撤单；精确复现 Core 在断开之前冻结未决清单的错误判定，clean shutdown 仍 BLOCKED，不能以测试 PASS 表示正常停机。batch-cancel-rejected：第一笔 error 32、重复拒绝在第二笔发送期间抵达，42 Accepted、43 Canceled、44 Accepted，拒绝 causation 与原 PendingCancel 一致、仅一拒绝、无 CancelDenied/重发。batch-cancel-late：第一笔 immediate -1 未决，第二笔发送期间收到重复的第一笔取消及第二笔取消回报，42/43 各唯一 Canceled，44 Accepted，原命令身份不变；两批次各两次 SDK action、零 insert，正常 Release。接受上述隔离场景，不泛化至任意回报交错、批量报单停机、全量回归或生产验收。生产权限、手续费事实及上游限制不变。
+
+
+## 2026-12-13 主线复位 — §13.36
+
+基线 f6034a0。命令生命周期已测范围收束，停止继续扩展同类 fixture。整体源码复审确认公开只读与隔离 Dispatch 的生产断点；M1 原生费率/计费事实获取优先，M2/M3 统一生产命令/报告/物理与六所约束，M4/M5 标准恢复、长期容量及综合验收。保留 Data/Calendar/Provider、Core 所有权及既有已验契约。真实 selector 证据仍缺失，§13.35 clean shutdown BLOCKED，历史费用/身份/双向 gross 限制不抹去。详见总规范 §13.36；此轮文档及静态审查，无运行证据、无需重新测试、不开放生产。
