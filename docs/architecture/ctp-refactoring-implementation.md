@@ -750,7 +750,7 @@ Owner 7ed8e92 CTP 6.7.13 commission-shutdown 首次运行：查询已进入并�
 | M2 生产命令所有权 P0 | factories.rs 的公开 factory 不产生 DispatchProfile；execution.rs:750–845 public generate_read_only_mass 与隔离 Coverage/InstallRoutes 两路，submit/list 检查 profile；dispatch.rs:54–105 oracle/stable/cents 仅 fixture，prepare_member:132、NativeRouteSeed::prepare:453 显式 SHFE gate。 | 不能直接把 fixture profile 暴露为生产配置。目标为一个原生 session、一个标准 report/reconciliation 流程及最小 native command association；独立附加命令约束。先消除临时匹配式 seed 作为生产命令前提；将 fixture 的注入事实限定在 test，实际生产费用来源使用与报告一致的证据契约。不能把标准报告/命令事件入队当 Core apply ACK。 |
 | M3 计费/物理约束 P0 | common/exchange_rules.rs 和 execution/inventory.rs 支持 dated/undated；routing.rs:102–108 生产 activation 的 commission_quotas 空，:706–757 仅证实额度或金额等价才可计费。现有本地 typed 路仍用隔离费用及显式 offset。 | SHFE/INE、DCE/CZCE、CFFEX、GFEX 逐类核对原生计费档与实际持仓/冻结、数量限制；不能因为 SHFE fixture 工作就推广到六所。普通 Close 的 quota 只是条件模型，先证明必要事实不能直接取得、模型适用和连续性，再决定最小状态维护；GFEX 未证规则保持独立。PhysicalInventory 只保留实际可平量与未反映承诺，不成为策略持仓。 |
 | M4 恢复可表达性 P0 | execution.rs:320–385 拒绝部分 history window，:531–543 两个 Core 自动 coverage 能力仍 false；reconciliation.rs:675–705 gross 保护；历史费用、未绑定跨进程 submit 缺原生关联，FillReport 必需 Money。 | 统一以 Core report/identity/reconciliation 消费者为准。只要求各命令/报告真正依赖的事实；已确认身份的撤单不应被无关经济历史阻断。缺失原生事实保持未知，已入账费用不改，双向 gross 不伪造 ID，不重新引入身份/费用账本。明确受支持的恢复范围与不可表达限制。 |
-| M5 生产资源/验收 P1（开放前必做） | dispatch.rs:39–45、800–801、1044–1050 终态收据/请求容量会阻断长期新命令；routing.rs:27–30、448、793–814 report witness/action 容量；§13.35 已证上游停机限制。 | 在统一路径确定后，按真实 native replay/迟到边界论证退休和长会话容量；不直接提高 cap 或删除去重证据。正常停机限制独立跟踪，不关闭 retain_unresolved_submissions；全量双 SDK/no SDK、Core persistence、性能和获授权柜台证据各自验收。 |
+| M5 生产资源/验收 P1（开放前必做） | dispatch.rs:39–45、800–801、1044–1050 终态收据/请求容量会阻断长期新命令；routing.rs:27–30、448、793–814 report witness/action 容量；§13.35 已证上游停机限制。 | 按 §13.49，以交易时段内性能和峰值负载为优先；资源生命周期以原生 session/generation 为边界，保留必要的迟到/重放证据，容量须覆盖目标会话负载，不直接提高 cap 或删除去重证据。正常停机限制独立跟踪，不关闭 retain_unresolved_submissions；全量双 SDK/no SDK、Core persistence、性能和获授权柜台证据各自验收。 |
 
 #### 状态所有权裁定
 
@@ -867,3 +867,14 @@ Owner 本机 qcore、HEAD 7960d4a、Nautilus crates 0.70.0、Cargo.lock ca778b70
 裁定：M4 §13.47 已定义可实现范围 OFFLINE_ACCEPTED；不继续增加同类 fixture 或另建恢复账本，不把历史窗口、未知原始手续费/未绑定订单身份或无可用 venue position identity 的 gross 限制标成已支持。生产发送门禁不变，M3 真实跨日仍 BLOCKED_EXTERNAL_ENVIRONMENT。
 
 M5 接续：初步复核当前 dispatch.rs::retire 仅把 active Tracked 转入 TerminalReceipt，by_local/by_venue/by_request 关联仍需服务迟到回报；4096 terminal receipts、8192 command attempts；routing.rs 4096 order witnesses、16384 trade witnesses、8192 cancel attempts、256 held report trades 是失效保护而非安全退休协议。下一步以原生 session/replay/迟到事实为约束，区分未决命令、已终态关联、已交付 trade identity/fee、Core 应用及可重建证据，先判断可安全退休的最小范围，再测容量边界及长会话。未证同日迟到上界或 replay cursor 时不使用 TTL/清空集合/盲目扩大 cap；保留 §13.35 upstream clean shutdown BLOCKED。全量双 SDK/no SDK、Core persistence、长运行资源/性能及真实柜台验收独立，不把本轮 M4 PASS 外推为 M5 或生产可用。
+
+### 13.49 M5 优先级调整：交易时段内性能优先（2026-12-13）
+
+Owner 明确 CTP 目标部署约束：柜台按日定时开放，不以持续多日的原生连接为运行目标。因此修正 §13.48 的 M5 工作顺序：**交易时段内性能优先于单会话长期驻留优化**。这不是所有 CTP 柜台开放时段或连接上界的实证；具体开放、夜盘、断线和交易日边界依实际配置与原生事实。LiveNode 进程生命周期、原生 MD/Trader session/generation 生命周期、TradingDay 不等同；不能以午夜、休市、预计时段结束或重连自动判定未决命令已终结，也不能清除 Core 经济历史。
+
+1. 先建立 Release 可重复性能基线，保留现有 Data/Calendar/Provider 正确性。优先量化原生行情 callback→队列→解析/投影→标准发布，以及交易命令准备/校验→SDK 入口、原生 order/trade callback→归属/费用/物理投影→标准 event/report 入队与 Core 消费；分别记录真实端到端和 adapter 局部耗时，不把柜台网络延迟、查询节流或 Core 应用时间当成 adapter CPU 耗时。测吞吐、p50/p95/p99/max、队列峰值/积压、分配/复制、CPU 与内存峰值；记录负载、样本、硬件、SDK、commit、编译配置，重复同机 A/B。无已约定数字预算前不虚构通过阈值。
+2. 静态审查和 profiling 结合，定位热点上的锁竞争、全历史/全账户扫描、无必要复制/分配及重复投影；先测量再修改，不为理论上的长期内存节省增加每笔事件成本。保留既有状态正确性、标准消费者、原生查询完整性及必要的有界队列。Data 已有 Release A/B/soak，先复用并核对当前基线；Execution 性能另建立独立覆盖，不以 debug 功能测试或柜台 RTT 代替。
+3. 以目标单次交易会话的峰值累计报撤单/成交与突发回调为容量设计输入（具体峰值待测/确定）；验证运行中的延迟退化、内存增长斜率、队列积压及容量边界 fail-closed。终态收据与 first-fee/native identity witness 若当代仍可能迟到或重放则保留；在 native release/代次隔离及未决状态交接契约确认后释放代次私有资源，由 Core 持久化和标准 reconciliation 恢复。不增加日内 TTL/LRU、凭日期清空或仅为长期运行构建复杂退休系统；如当前容量不足以覆盖实际单会话目标，依据测量及证明再设计最小修正，不能假定现有 4096/16384 等上限已足够。
+4. 保留重复正常交易会话/断线的释放、代次隔离和资源回收测试，以发现跨代泄漏；不再将连续多日不间断 Trader 连接或无限历史驻留列为优先目标。既有 §13.35 上游 clean shutdown 限制、M3 外部证据阻塞、M4 表达边界、全量双 SDK/no SDK 回归与生产发送门禁不变。
+
+本节仅调整 M5 优先级和验收目标，未执行 benchmark、未修改生产实现、未确定交易负载数值或生产性能预算。

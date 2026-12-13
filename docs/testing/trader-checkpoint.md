@@ -854,3 +854,7 @@ Owner 69bb6e7 Python self-test PASS、SimNow lib 15/15 PASS、build PASS。第�
 ### M4 双 SDK 离线验收通过（2026-12-13）
 
 Owner 7960d4a 集中回归：CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 PASS/0 FAIL/3 ignored，working-recovery 6/6、lifecycle-only 5/5、persistence 3/3（两进程/场景）PASS。新增 r3-recovered-close-fill 两套 SDK 均通过，历史/重复成交不重入，原始费用保持、同逻辑仓位 flat、reported funds 及有效物理库存归零、零新报撤单。接受 M4 §13.47 覆盖的离线范围，保留历史费用/身份/时间窗口/gross 限制；详见实施契约 §13.48。M3 真实跨日仍阻塞，M5 长会话退休和上游停机/全量验收为后续主线，生产门禁不变。此次仅文档记录，无需重跑。
+
+### M5 性能优先与会话级资源边界（2026-12-13）
+
+Owner 明确目标 CTP 柜台定时开放，性能优先于单连接长期运行。依实施契约 §13.49，先建立 Release 行情及 Execution 热点路径基线、同机 A/B 和峰值负载指标；资源验收聚焦单会话容量、峰值/增长及跨 session/generation 的正确释放，不为连续多日连接引入 TTL/LRU/复杂退休系统。交易日不等同 session，未决命令、迟到回报和 first fee 不凭时间清空。当前只调整计划，无性能实测、代码修改或生产门禁变更。
