@@ -1188,6 +1188,11 @@ async def run_projection_fixture_child(binary, env, record, cut, base):
 
 async def run_trader_fixture(args):
     env = clean_environment()
+    # Both positive and negative assertions depend on Core Info evidence
+    # (reconciliation, AccountState, connection lifecycle). Capture it in
+    # the child log regardless of the outer console policy; never weaken
+    # the assertions when test.sh requests Warn.
+    env["NAUTILUS_LOG"] = "stdout=Info;is_colored=false"
     with_trade = args.fault == "trader-nonempty-rejected"
     startup_failure = STARTUP_FAILURES.get(args.fault)
     with tempfile.TemporaryDirectory(prefix="ctp-session-fixture-") as name:

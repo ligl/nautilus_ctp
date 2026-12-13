@@ -180,35 +180,35 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.generate_mass_status(None).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     *client.health.lock().unwrap() = Some(TraderHealth::for_test());
+    let initial_orders: Vec<OrderSnapshot> = (0..rows)
+        .map(|index| OrderSnapshot {
+            local: crate::ctp_api::LocalOrderIdentity::default(),
+            order_status: b'3' as i8,
+            order_submit_status: b'3' as i8,
+            exchange: Ok(if with_peer && index == 1 { CtpExchange::Shfe } else { exchange }),
+            instrument: if with_peer && index == 1 { "rb2701" } else { "m2701" }.into(),
+            system_id: "123".into(),
+            side: Some(CtpOrderSide::Sell),
+            state: Some(OrderState::Resting),
+            offset: Some(Offset::Open),
+            is_speculative_limit_day: true,
+            quantity: 2,
+            traded,
+            remaining: 2 - traded,
+            price: Some(Decimal::from(3238)),
+            insert_date: "20261113".into(),
+            insert_time: "21:00:00".into(),
+            cancel_time: String::new(),
+            trading_day: "20261116".into(),
+        })
+        .collect();
     let (report, first_request) = tokio::join!(client.generate_mass_status(None), async {
         let WorkerRequest::Report { generation, query: ReportQuery::Orders(None), response, .. } =
             requests.recv().await.unwrap() else { panic!("unexpected mass order source") };
         assert_eq!(generation, 1);
         let first_request = get_atomic_clock_realtime().get_time_ns();
-        let orders = (0..rows)
-            .map(|index| OrderSnapshot {
-                local: crate::ctp_api::LocalOrderIdentity::default(),
-                order_status: b'3' as i8,
-                order_submit_status: b'3' as i8,
-                exchange: Ok(if with_peer && index == 1 { CtpExchange::Shfe } else { exchange }),
-                instrument: if with_peer && index == 1 { "rb2701" } else { "m2701" }.into(),
-                system_id: "123".into(),
-                side: Some(CtpOrderSide::Sell),
-                state: Some(OrderState::Resting),
-                offset: Some(Offset::Open),
-                is_speculative_limit_day: true,
-                quantity: 2,
-                traded,
-                remaining: 2 - traded,
-                price: Some(Decimal::from(3238)),
-                insert_date: "20261113".into(),
-                insert_time: "21:00:00".into(),
-                cancel_time: String::new(),
-                trading_day: "20261116".into(),
-            })
-            .collect();
         let orders = ExecutionCoverage::for_test("20261116".into(), vec![],
-            orders, vec![], TraderHealth::for_test()).orders;
+            initial_orders.clone(), vec![], TraderHealth::for_test()).orders;
         let batch = |rows| ReportBatch { rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
             observed: get_atomic_clock_realtime().get_time_ns(), rows };
         assert!(response.send(Ok(batch(ReportRows::Orders(orders)).into())).is_ok());
@@ -328,10 +328,21 @@ async fn startup_report_requires_complete_consistent_queries(
     assert!(client.get_account().is_none()); // no account was added to this mock Core cache
     // A repeat observation may start after private activity. Activity
     // during collection invalidates the batch without removing the route.
-    for interrupt in [true, false] {
+    // A quiet account-wide query still has to include retained order IDs,
+    // including the peer exchange's order with the same raw OrderSysID.
+    for (interrupt, omit_order) in [(true, false), (false, true), (false, false)] {
+        if omit_order && initial_orders.is_empty() {
+            continue;
+        }
+        let mut repeated = initial_orders.clone();
+        if omit_order {
+            repeated.pop();
+        }
+        let repeat_orders = ExecutionCoverage::for_test("20261116".into(), vec![],
+            repeated, vec![], TraderHealth::for_test()).orders;
         let (mass, first_request) = tokio::join!(client.generate_mass_status(None), async {
             let mut first_request = None;
-            for rows in [ReportRows::Orders(vec![]), ReportRows::Trades(vec![]), ReportRows::Positions(vec![])] {
+            for rows in [ReportRows::Orders(repeat_orders), ReportRows::Trades(vec![]), ReportRows::Positions(vec![])] {
                 let WorkerRequest::Report { response, .. } = requests.recv().await.unwrap()
                     else { panic!("unexpected repeat mass request") };
                 first_request.get_or_insert_with(|| get_atomic_clock_realtime().get_time_ns());
@@ -345,9 +356,12 @@ async fn startup_report_requires_complete_consistent_queries(
         });
         if interrupt {
             assert!(mass.unwrap_err().to_string().contains("evidence changed"));
+        } else if omit_order {
+            assert!(mass.unwrap_err().to_string().contains("CTP repeat mass omits a retained native order"));
         } else {
             let mass = mass.unwrap().unwrap();
             assert!(mass.ts_init <= first_request && mass.ts_init.as_u64() > 0);
+            assert_eq!(mass.order_reports().len(), initial_orders.len());
         }
         assert!(client.report_routes.is_active(1));
     }
