@@ -361,3 +361,10 @@ D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，�
 接入实际已有的 isolated observed-rate Dispatch 开仓路径：不要求 rate_instruments 预配置该合约；在原有基础准入条件成立且该合约未覆盖时，先主动查询，再执行原 submit_inner 的完整准入验证。查询期间仍按原先 rate snapshot 处理回调，不使用正在获取的费率对已消费的成交重定价；成功后同一 Arc 同时更新 Dispatch 和 worker report_rates；若 route/transport 失效或查询失败，未发送的订单明确 denied，现有 QueryGuard 失效/标准恢复契约保留。无独立账本，不改变公开 report-only/native-send gate；关闭/平仓的既有保护处理不改，不强制因新费率查询延迟风险退出。已获取但无效的费率、同日费率刷新/生效版本、历史外部成交及真实生产 command admission 仍待设计验证。isolated stable rate 证据仍是 fixture 专用，不能推到生产时点；尚未独立证明跨查询边界的柜台费率有效期。后续动态快照尚未重新发布到 AccountState.info；既有首次费用见证与 report 使用的 snapshot 不变。
 
 回归：新增 RateFacts 纯测试检查新合约 append、已观测行和时间不变、缺失诊断明确、跨日及重复拒绝；native command fixture 新增 rates-on-demand case（配置空 rate_instruments，实际 opening 前精确查询一次，C++ mock 拒绝保证金/参数查询，正常开平与费用/资金断言复用），默认 full 包含，并提供 --on-demand-rates 单独运行。先验证此获取链路，再研究其适用范围和刷新；不是宣布完整生命周期已完成。未运行 Rust 或 native fixture，本轮无真实柜台连接或交易，不改 Core 或额度算法。
+
+
+## 28. 独立手续费查询的空终结响应（2026-12-13）
+
+精确手续费查询在同一 request ID 收到 ErrorID=0、bIsLast=true 且全程无 row 时，返回 Ok(None)，完成 QueryGuard；不产生 RateFacts、不缓存缺失为零、不发送当前订单，原有费率快照不变，且仍须验证 route/generation 有效。独立开仓路径明确 Denied；下一独立订单可以重新查询。现有 bootstrap 全量诊断保持严格要求有 row；instrument lookup、重复或错域响应、业务错误、未完成响应、超时及通用 OnRspError 的保守失效契约不变。
+
+新增 native fixture commission-empty：两个不同 Core client order IDs，均收到完整空费率响应，均 Denied；断言一次认证、两次查询、零报撤单、无成交/持仓/费用。纳入两 SDK 的 --on-demand-rates 和默认 full；尚未编译运行，不证明真实柜台在何种条件下返回空记录。不改变生产 gate、Core、费率公式或额度算法。

@@ -336,7 +336,8 @@ impl TraderSession {
                 ensure!(definition.product_class as u8 == THOST_FTDC_PC_Futures && definition.volume_multiple > 0,
                     "CTP rate query requires a futures contract");
                 let margin = self.query_margin_rate(instrument).await?;
-                let commission = self.query_commission_rate(instrument, None).await?;
+                let commission = self.query_commission_rate(instrument, None).await?
+                    .context("CTP returned no row for commission rate query")?;
                 contracts.push(ContractRates { instrument_id: instrument, multiplier: definition.volume_multiple,
                     margin: Some(margin), commission });
             }
@@ -357,7 +358,7 @@ impl TraderSession {
     pub(crate) async fn query_missing_commission(&mut self, prior: Option<&RateFacts>,
         instrument: InstrumentId, timeout: Duration,
         on_private: &mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send),
-    ) -> Result<RateFacts> {
+    ) -> Result<Option<RateFacts>> {
         let day = self.query_identity()?.0.trading_day.clone();
         if let Some(prior) = prior {
             ensure!(prior.login_trading_day == day && !prior.has_contract(instrument, &day),
@@ -369,11 +370,15 @@ impl TraderSession {
             ensure!(definition.product_class as u8 == THOST_FTDC_PC_Futures && definition.volume_multiple > 0,
                 "CTP commission query requires a futures contract");
             let commission = self.query_commission_rate(instrument, Some(&mut *on_private)).await?;
-            Ok::<_, anyhow::Error>(ContractRates { instrument_id: instrument,
-                multiplier: definition.volume_multiple, margin: None, commission })
+            Ok::<_, anyhow::Error>(commission.map(|commission| ContractRates {
+                instrument_id: instrument, multiplier: definition.volume_multiple,
+                margin: None, commission,
+            }))
         }).await.context("CTP independent commission query timed out")??;
+        // A successful terminal response without a row completes the
+        // query without establishing a rate or invalidating transport.
         guard.complete()?;
-        RateFacts::append_commission(prior, day, row)
+        row.map(|row| RateFacts::append_commission(prior, day, row)).transpose()
     }
 
     async fn query_broker_params(&mut self) -> Result<BrokerParams> {
@@ -416,7 +421,7 @@ impl TraderSession {
 
     async fn query_commission_rate(&mut self, instrument: InstrumentId,
         mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<ObservedRate<CommissionRate>> {
+    ) -> Result<Option<ObservedRate<CommissionRate>>> {
         let (login, binding) = self.query_identity()?;
         let mut request = CThostFtdcQryInstrumentCommissionRateField::default();
         put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
@@ -438,20 +443,22 @@ impl TraderSession {
         let row = self.collect_single_rate_with(id, "commission rate query", |event| match event {
             Event::CommissionRate(response, row) => Some((response, row)), _ => None,
         }, &mut deliver_private).await?;
+        let Some(row) = row else { return Ok(None); };
         row.rate.validate_futures_scope()?;
         let (login, binding) = self.query_identity()?;
-        row.bind(login, binding, instrument)
+        row.bind(login, binding, instrument).map(Some)
     }
 
     async fn collect_single_rate<T>(&mut self, id: i32, operation: &str,
         extract: impl Fn(Event) -> Option<(Response, Option<T>)>) -> Result<T> {
-        self.collect_single_rate_with(id, operation, extract, &mut |_| Ok(())).await
+        self.collect_single_rate_with(id, operation, extract, &mut |_| Ok(())).await?
+            .with_context(|| format!("CTP returned no row for {operation}"))
     }
 
     async fn collect_single_rate_with<T>(&mut self, id: i32, operation: &str,
         extract: impl Fn(Event) -> Option<(Response, Option<T>)>,
         deliver_private: &mut (impl FnMut(&mut TraderEvents) -> Result<()> + Send),
-    ) -> Result<T> {
+    ) -> Result<Option<T>> {
         let mut result = None;
         loop {
             let event = self.next(id).await;
@@ -463,7 +470,7 @@ impl TraderSession {
                     result = Some(row);
                 }
                 if response.last {
-                    return result.with_context(|| format!("CTP returned no row for {operation}"));
+                    return Ok(result);
                 }
             }
         }

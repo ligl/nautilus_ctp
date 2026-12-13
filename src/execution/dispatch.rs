@@ -718,7 +718,7 @@ impl Dispatch {
                 session.query_missing_commission(prior.as_deref(), id, timeout, &mut consume).await
             };
             match result {
-                Ok(facts) => {
+                Ok(Some(facts)) => {
                     if let Err(error) = routes.ensure_healthy(epoch) {
                         deny_submit(&self.emitter, &prepared.context, "CTP route changed during commission query")?;
                         return Err(error);
@@ -730,6 +730,14 @@ impl Dispatch {
                     let facts = Arc::new(facts);
                     self.rate_facts = Some(Arc::clone(&facts));
                     *report_rates = Some(facts);
+                }
+                Ok(None) => {
+                    deny_submit(&self.emitter, &prepared.context, "CTP commission query completed without a rate")?;
+                    log::warn!("CTP commission query completed without a rate for {id}");
+                    routes.ensure_healthy(epoch)?;
+                    ensure!(session.health().is_transport_valid() && self.ready(),
+                        "CTP session changed during empty commission query");
+                    return self.publish_availability();
                 }
                 Err(error) => {
                     // No insert has been attempted for the current order.

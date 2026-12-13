@@ -76,6 +76,9 @@ struct FixtureStrategy {
 impl FixtureStrategy {
     fn submit(&mut self, position: Option<PositionId>) -> Result<()> {
         let opening = position.is_none();
+        let retry = opening && (self.opening_position.borrow().is_some()
+            || (self.scenario == "commission-empty"
+                && self.cache().order(&ClientOrderId::from("O-OPEN")).is_some()));
         let order = self.order().limit(
             "rb2701-XSGE.CTP".parse()?, if opening { OrderSide::Buy } else { OrderSide::Sell },
             Quantity::from(if self.scenario == "r1-partial" { 2 } else { 1 }),
@@ -84,7 +87,7 @@ impl FixtureStrategy {
             Some(vec![if opening { "ctp.offset=OPEN".into() }
                 else if matches!(self.scenario.as_str(), "r2-close-yesterday-empty" | "r4-rollover") { "ctp.offset=CLOSE_YESTERDAY".into() }
                 else { "ctp.offset=CLOSE_TODAY".into() }]),
-            Some(ClientOrderId::from(if opening && self.opening_position.borrow().is_some() { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
+            Some(ClientOrderId::from(if retry { "O-RETRY" } else if opening { "O-OPEN" } else { "O-CLOSE" })),
         );
         self.submit_order(order, position, None, None)
     }
@@ -339,6 +342,16 @@ nautilus_strategy!(FixtureStrategy, {
         }
     }
     fn on_order_denied(&mut self, event: OrderDenied) {
+        if self.scenario == "commission-empty" {
+            assert_eq!(event.reason.as_str(), "CTP commission query completed without a rate");
+            if event.client_order_id == ClientOrderId::from("O-OPEN") {
+                self.submit(None).unwrap();
+            } else {
+                assert_eq!(event.client_order_id, ClientOrderId::from("O-RETRY"));
+                self.finish(OrderStatus::Denied);
+            }
+            return;
+        }
         if self.scenario == "r2-close-yesterday-empty" {
             assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
             assert_eq!(event.reason.as_str(), "CTP insufficient physical close availability");
@@ -472,6 +485,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
+        "commission-empty" => OrderStatus::Denied,
         "cancel-error" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
@@ -754,13 +768,23 @@ async fn native_live_node_orders() -> Result<()> {
     }
     {
         let cache = cache.borrow();
-        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
+        assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "commission-empty" | "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover") || fee_mode == "unknown" { 2 } else { 1 });
         let opening_id = if scenario == "external-cancel-retry" {
             let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
             *cache.client_order_id(&venue).context("Missing reconciled external order identity")?
         } else { ClientOrderId::from("O-OPEN") };
         let open = cache.order(&opening_id).context("Missing Core opening order")?;
         assert_eq!(open.status(), if scenario == "r3-close-working" { OrderStatus::Filled } else { expected });
+        if scenario == "commission-empty" {
+            let retry = cache.order(&ClientOrderId::from("O-RETRY")).context("Missing second denied order")?;
+            for order in [open, retry] {
+                assert_eq!(order.status(), OrderStatus::Denied);
+                assert!(order.venue_order_id().is_none());
+                assert!(order.trade_ids().is_empty());
+                assert!(order.commissions().is_empty());
+            }
+            assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
+        }
         if matches!(scenario.as_str(), "insert-conflicting-reply" | "cancel-unknown") {
             use nautilus_model::events::OrderEventAny;
             assert!(open.trade_ids().is_empty());

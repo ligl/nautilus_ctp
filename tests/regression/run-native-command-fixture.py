@@ -238,12 +238,12 @@ def main():
             assert f"native fixture protocol: {scenario} PASS" in result.stdout, scenario
 
         # Standard public LiveNode lifecycle: same compiled SDK, no identity files.
-        scenarios = ((("r1-fill", "rates-on-demand"),) if args.on_demand_rates else
+        scenarios = ((("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand")) if args.on_demand_rates else
             (("batch-cancel", ""), ("cancel-all", "")) if args.multi_cancel else
             (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all")),
-            ("r1-fill", "rates"), ("r1-fill", "rates-on-demand"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
+            ("r1-fill", "rates"), ("r1-fill", "rates-on-demand"), ("commission-empty", "rates-on-demand"), ("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("r1-partial", "unknown"),
         ))
         # Synthetic multiplier/tick/rates, with native wire symbols and canonical IDs.
         markets = (("SHFE", "rb2701"), ("INE", "sc2701"), ("DCE", "jd2701"),
@@ -283,7 +283,7 @@ def main():
             print(result.stdout, flush=True)
             assert result.returncode == 0, (scenario, result.returncode)
             assert "1 passed; 0 failed" in result.stdout, scenario
-            inserts = 0 if scenario in ("public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
+            inserts = 0 if scenario in ("commission-empty", "public-rates", "public-mass", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-prior-active-conflict", "external-cancel-retry", "batch-cancel", "cancel-all") else 2 if scenario in ("r1-fill", "r2-availability") else 1
             assert result.stdout.count("Fixture Trader received one order insert") == inserts, scenario
             actions = 2 if scenario in ("cancel-retry", "external-cancel-retry", "batch-cancel", "cancel-all") else 1 if scenario in ("success", "cancel-error", "cancel-unknown", "r1-partial",
                                         "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "r3-working", "r3-close-working") else 0
@@ -332,9 +332,18 @@ def main():
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
                 assert result.stdout.count("commission_source=calculated_from_rate rate_received_at_ns=") == 2, scenario
-            if fee_mode in ("rates", "rates-on-demand", "settlement-rates"):
+            if scenario == "commission-empty":
+                assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
+                assert result.stdout.count("Fixture Trader entered on-demand commission query") == 2, scenario
+                assert result.stdout.count("Fixture Trader commission query completed empty") == 2, scenario
+                assert result.stdout.count("Fixture Trader rate query commission completed") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0, scenario
+                assert "ERROR: on-demand commission entered broker params query" not in result.stdout, scenario
+                assert "ERROR: on-demand commission entered margin query" not in result.stdout, scenario
+            elif fee_mode in ("rates", "rates-on-demand", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
-            if fee_mode == "rates-on-demand":
+            if fee_mode == "rates-on-demand" and scenario != "commission-empty":
                 # Count attempted SDK entries, not merely successful responses.
                 # An invalid selector must not be hidden by echoing it in a row.
                 assert "ERROR: on-demand commission entered broker params query" not in result.stdout, scenario

@@ -467,6 +467,13 @@ public:
             std::strcmp(request->ExchangeID, fee_market()) != 0 ||
             (on_demand && (std::strcmp(request->InstrumentID, fee_symbol()) != 0 ||
                 request->InvestUnitID[0] != '\0'))) return -1;
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        if (scenario && std::strcmp(scenario, "commission-empty") == 0) {
+            std::puts("Fixture Trader commission query completed empty");
+            std::fflush(stdout);
+            spi_->OnRspQryInstrumentCommissionRate(nullptr, nullptr, id, true);
+            return 0;
+        }
         CThostFtdcInstrumentCommissionRateField row{};
         std::strcpy(row.BrokerID, "0000");
         std::snprintf(row.ExchangeID, sizeof(row.ExchangeID), "%s", fee_market());
