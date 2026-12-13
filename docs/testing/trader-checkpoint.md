@@ -583,3 +583,7 @@ Existing report route holds certified quotas only; real startup always unknown. 
 ## ExchangeRules ER4 — internal physical position representation
 
 Shared per-direction PhysicalPosition storage replaces the four-bucket array; existing SHFE dated behavior and public observation schema retained. Test-only ordinary total-reservation variant consumes mixed lots via shared rule, with atomic checked changes and no fabricated dated availability. Non-SHFE route definitions do not seed dated zero. Added two offline tests, uncompiled/unexecuted. Ordinary native freeze projection, actual quota baseline/stream ordering, GFEX fee and offset-specific quantity limits remain evidence-blocked. See design §11.
+
+## ExchangeRules — all six markets are the design target
+
+User explicitly rejected SHFE-only scope. Canonical intent and pure native encoding now select market and offset across all six exchanges; ordinary Close callback echo mapped. The existing SHFE isolated send/recovery admission remains a clearly separated temporary boundary, not the domain rule. No new actual command permission. Added market/offset intent and wire tests, not executed. Native ordinary freeze and public availability migration, certified quota recovery, GFEX fee and market-specific quantity limits still pending. See design §12.

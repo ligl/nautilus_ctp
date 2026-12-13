@@ -188,3 +188,20 @@ Added focused test using DCE synthetic definition, separate long/short zero base
 Replaced flat four-bucket storage with one PhysicalPosition per held direction, retaining the exact two dated buckets in the existing SHFE production path. PhysicalInventory::mutate checks and commits a complete direction change once, so failure cannot partially change quantity/reservation. Candidate Undated {today,yesterday,reserved} uses a single covered total close reservation and the shared ExchangeRules position consumption, with a synthetic baseline requiring frozen == covered working leaves and frozen <= today+yesterday. This variant is compiled only in unit tests; native freeze mapping, ordinary-market command admission and public observation migration remain unverified. No independent second inventory, no arbitrary dated allocation. Existing CloseInventory/CloseAvailability/CustomData and strategy API remain unchanged. Added a concrete scope correction: recovered non-SHFE order definitions no longer cause dated-zero inventory publication or implicit zero bucket access; only the current SHFE covered projection may default absent buckets to zero. Dated baselines remain SHFE-only. No change to native position reports or broker facts.
 
 Tests: total availability with mixed holdings, two commitments, cross-bucket consumption, failed mutation preservation, partial fill and release, direction isolation, incompatible offsets, mismatch/overflow, and unsupported market no fabricated zero. Synthetic assumptions are not native evidence; do not interpret the shared aggregate reservation as permission to consume another order's reservation. Existing serialized caller must establish ownership and exactly-once coverage. Prior external and historical report paths unchanged. No runtime ordinary-market baseline or public payload schema introduced; future activation requires real native freeze/working order evidence, supported ordinary commands and compatible strategy consumer migration. Open/close-dependent instrument limits and GFEX fee model remain evidence-blocked. Rust compile/test not executed here.
+
+## 12. 全六所目标范围与临时验证边界（2026-12-13，用户明确）
+
+SHFE 是当前受控 native command 验证样本，不是 CTP adapter 的领域边界。目标覆盖 SHFE、INE、DCE、CZCE、CFFEX、GFEX；设计、规则分类、原生身份/编码、回报语义、库存、手续费和恢复须按六所统一检查。不能将未验收等同于不属于领域。所有适用普通单腿投机合约使用同一 Nautilus Venue=CTP；真实交易所仍为 Instrument 的 native route 属性。
+
+| 市场 | canonical close command | 持仓与 reservation 目标 | 手续费目标/证据边界 |
+|---|---|---|---|
+| SHFE | CloseToday/CloseYesterday | dated / 每桶占用 | 显式档；原生冻结已有窄范围实证 |
+| INE | CloseToday/CloseYesterday | dated / 每桶占用 | 显式档；不可把 SHFE 冻结实证直接声称为 INE 验收 |
+| DCE | Close | ordinary / 方向总量占用 | quota，外部混合计费样本已复核；目标柜台覆盖待证 |
+| CZCE | Close | ordinary / 方向总量占用 | quota，同上；其他 hedge/SpecFirst 不在普通投机范围 |
+| CFFEX | Close | ordinary / 方向总量占用 | quota 候选，官方原文/柜台证据未闭合 |
+| GFEX | Close | ordinary / 方向总量占用 | 不同档匹配待证；不擅自按普通费率或复制 DCE |
+
+此表定义 adapter 选择的 canonical command offsets，不否定交易所可能接受其他原生 offset 拼写；未知/未证原生事实不静默改写为 canonical 命令。命令意图与历史报告独立。Open 六所都可表达；普通 Close 必须 reduce_only 且与逻辑 PositionId 一致，显式今昨同样受约束。共享 ExchangeRules::accepts_order_offset 用于 SubmitIntent 与 wire encoding。实际 SDK insert/cancel 编码取 InstrumentId 中的真实市场与调用方已验证 RawSymbol（CZCE 示例 MA2701 -> MA701），不能硬编码 SHFE。原生回报匹配支持普通 Close 的 SDK flag 1。跨市场相同品种代码不会合并。
+
+实际实现：移除纯 intent 和 SDK request encoder 中的 SHFE-only 域限制，六所统一命令结构检查及双方向/四档组合与撤单 wire tests；单一 isolated dispatch profile 的实际 send 和 working-local recovery 门禁仍明确保留在消费者边界，未授权或未验证其他市场不发单，标准 read-only report 路径不新增门禁。旧 SHFE-only wire 负例改为非 CTP identity；原 SHFE generic Close 负例保留。此变更没有自动开启生产交易。剩余执行计划不能再以 SHFE 为默认：先把 public CloseAvailability 做同源 dated/total 表达与兼容迁移，再将原生冻结解析按 scope/capability 核实后接入两种库存状态；按六所逐一完成实际 native limits、命令/回报、混合 fee、序列/恢复、Core consumer 及两 SDK 离线测试。现有 test-only ordinary 状态、真实 quota 初始基准、GFEX fee 与开平不同限制仍未完成，不以合成 fixture 或规则表冒充验收。没有运行 SDK 或 Rust 测试。

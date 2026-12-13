@@ -136,6 +136,11 @@ fn prepare_member(
 ) -> Result<PreparedOrder> {
     let instrument = reconciliation::contract(cache, command.instrument_id)?;
     let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
+    // This is the isolated native-dispatch profile, not the domain of a
+    // valid CTP intent or a standard report. Do not widen it until the
+    // market-specific physical, fee and recovery consumers are verified.
+    ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
+        "CTP native submit outside validated isolated fixture scope");
     let order = cache.order(&command.client_order_id).context("Missing Core order")?;
     let context = OrderContext::from(&*order);
     ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
@@ -423,6 +428,8 @@ impl NativeRouteSeed {
                 // Only a working local order needs the original submit
                 // contract. Terminal facts already passed report validation.
                 let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
+                ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
+                    "CTP isolated local command recovery outside validated fixture scope");
                 ensure!(intent.instrument_id == id && offset == intent.offset
                     && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
                     "CTP active recovery native terms conflict with Core intent");

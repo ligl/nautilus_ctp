@@ -1,4 +1,4 @@
-//! Explicit SHFE command intent. This is preparation, not authorization.
+//! Canonical CTP command intent for all six markets. Preparation, not authorization.
 //! Core owns order lifecycle and strategy positions; the native intent only
 //! supplies transient native command attributes. Core owns persistence.
 
@@ -14,7 +14,7 @@ use nautilus_model::{
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
-use crate::{common::enums::{CtpExchange, split_future_id}, ctp_api::Offset};
+use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::Offset};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SubmitIntent {
@@ -36,6 +36,7 @@ fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Offse
             ensure!(offset.is_none(), "Duplicate CTP offset tag");
             offset = Some(match value {
                 "OPEN" => Offset::Open,
+                "CLOSE" => Offset::Close,
                 "CLOSE_TODAY" => Offset::CloseToday,
                 "CLOSE_YESTERDAY" => Offset::CloseYesterday,
                 _ => bail!("Unsupported CTP offset"),
@@ -164,12 +165,9 @@ impl SubmitIntent {
         let InstrumentAny::FuturesContract(contract) = instrument else {
             bail!("CTP command requires a futures contract");
         };
-        ensure!(
-            contract.id == init.instrument_id
-                && split_future_id(&contract.id)?.1 == CtpExchange::Shfe
-                && exchanges.contains(&CtpExchange::Shfe),
-            "CTP command is outside the supported SHFE route"
-        );
+        let exchange = split_future_id(&contract.id)?.1;
+        ensure!(contract.id == init.instrument_id && exchanges.contains(&exchange),
+            "CTP command is outside the configured exchange route");
         ensure!(
             init.order_type == OrderType::Limit && init.time_in_force == TimeInForce::Day
                 && !init.post_only && !init.quote_quantity && !init.reconciliation
@@ -237,15 +235,15 @@ impl SubmitIntent {
     // Current strategy ownership, close availability and funds remain separate.
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
-            split_future_id(&self.instrument_id)?.1 == CtpExchange::Shfe
+            ExchangeRules::new(split_future_id(&self.instrument_id)?.1)
+                .accepts_order_offset(self.offset)
                 && self.quantity > 0 && self.limit_price.as_decimal() > Decimal::ZERO,
-            "Invalid CTP order intent"
+            "Invalid CTP order intent or market offset"
         );
         ensure!(
             match self.offset {
                 Offset::Open => self.position_id.is_none(),
-                Offset::CloseToday | Offset::CloseYesterday => self.position_id.is_some(),
-                Offset::Close => false,
+                Offset::Close | Offset::CloseToday | Offset::CloseYesterday => self.position_id.is_some(),
             },
             "CTP position identity and offset disagree"
         );
@@ -295,6 +293,43 @@ pub(super) mod tests {
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
+    }
+
+    #[test]
+    fn configured_markets_share_the_same_intent_contract() {
+        for (market, raw, product) in [
+            (CtpExchange::Shfe, "rb2701", "rb"), (CtpExchange::Ine, "sc2701", "sc"),
+            (CtpExchange::Dce, "m2701", "m"), (CtpExchange::Czce, "MA701", "MA"),
+            (CtpExchange::Cffex, "IF2701", "IF"), (CtpExchange::Gfex, "si2701", "si"),
+        ] {
+            let definition: InstrumentAny = parse_future(CtpInstrument {
+                instrument_id: raw, exchange_id: market.as_str(), product_id: product,
+                product_class: "1", delivery_year: 2027, delivery_month: 1,
+                open_date: "20260102", expire_date: "20270115",
+                volume_multiple: 10, price_tick: Decimal::ONE,
+            }, UnixNanos::default(), UnixNanos::default()).unwrap().into();
+            let id = match &definition {
+                InstrumentAny::FuturesContract(future) => future.id,
+                _ => unreachable!(),
+            };
+            let dated = matches!(market, CtpExchange::Shfe | CtpExchange::Ine);
+            for (tag, closing, valid) in [
+                ("OPEN", false, true), ("CLOSE", true, !dated),
+                ("CLOSE_TODAY", true, dated), ("CLOSE_YESTERDAY", true, dated),
+            ] {
+                let mut cmd = command();
+                cmd.instrument_id = id;
+                cmd.order_init.instrument_id = id;
+                cmd.order_init.tags = Some(vec![format!("ctp.offset={tag}").as_str().into()]);
+                cmd.order_init.reduce_only = closing;
+                cmd.position_id = closing.then(|| PositionId::new_checked("P-1").unwrap());
+                let actual = SubmitIntent::from_command(&cmd, cmd.trader_id,
+                    ClientId::from("CTP"), &[market], &definition);
+                assert_eq!(actual.is_ok(), valid, "{market:?}/{tag}: {actual:?}");
+                assert!(SubmitIntent::from_command(&cmd, cmd.trader_id,
+                    ClientId::from("CTP"), &[], &definition).is_err());
+            }
+        }
     }
 
     #[test]

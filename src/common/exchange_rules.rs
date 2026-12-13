@@ -174,6 +174,17 @@ impl ExchangeRules {
         matches!(self.exchange, CtpExchange::Shfe | CtpExchange::Ine)
     }
 
+    /// The adapter's intended canonical command offsets for ordinary
+    /// speculative single-leg futures. This is structural translation,
+    /// not broker admission, fee evidence or a physical inventory receipt.
+    pub(crate) fn accepts_order_offset(self, offset: Offset) -> bool {
+        match offset {
+            Offset::Open => true,
+            Offset::Close => !self.dated(),
+            Offset::CloseToday | Offset::CloseYesterday => self.dated(),
+        }
+    }
+
     // Only these candidate quota algorithms have external evidence sufficient
     // for ER2. GFEX remains unallocated; none of these are production gates.
     fn quota_model(self) -> bool {
@@ -279,6 +290,19 @@ mod tests {
     }
     fn fee(plan: CommissionPlan, rates: [RateTerms; 3]) -> Decimal {
         plan.allocation.estimate(Decimal::ONE, 1, rates[0], rates[1], rates[2]).unwrap()
+    }
+
+    #[test]
+    fn canonical_command_offsets_cover_every_ctp_exchange() {
+        for market in [CtpExchange::Shfe, CtpExchange::Ine, CtpExchange::Dce,
+            CtpExchange::Czce, CtpExchange::Cffex, CtpExchange::Gfex] {
+            let rules = ExchangeRules::new(market);
+            let explicit = matches!(market, CtpExchange::Shfe | CtpExchange::Ine);
+            assert!(rules.accepts_order_offset(Offset::Open));
+            assert_eq!(rules.accepts_order_offset(Offset::Close), !explicit);
+            assert_eq!(rules.accepts_order_offset(Offset::CloseToday), explicit);
+            assert_eq!(rules.accepts_order_offset(Offset::CloseYesterday), explicit);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use super::{AccountBinding, LocalOrderIdentity, Offset, OrderSide, TraderLogin};
 use super::super::protocol::{put, sdk_decimal, text};
-use crate::common::enums::{CtpExchange, split_future_id};
+use crate::common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules};
 #[cfg(test)]
 use crate::common::enums::native_future_symbol;
 
@@ -49,9 +49,10 @@ fn reference(local: &LocalOrderIdentity) -> Result<()> {
     Ok(())
 }
 
-fn shfe(instrument: InstrumentId) -> Result<()> {
+// Temporary native-send fixture boundary, not an exchange domain rule.
+fn ensure_isolated_send_scope(instrument: InstrumentId) -> Result<()> {
     ensure!(split_future_id(&instrument)?.1 == CtpExchange::Shfe,
-        "Unsupported CTP command contract");
+        "CTP native send outside validated isolated fixture scope");
     Ok(())
 }
 
@@ -61,7 +62,9 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
     order: &LimitOrder<'_>, request_id: i32,
 ) -> Result<CThostFtdcInputOrderField> {
     scope(login, binding)?;
-    shfe(order.instrument)?;
+    let exchange = split_future_id(&order.instrument)?.1;
+    ensure!(ExchangeRules::new(exchange).accepts_order_offset(order.offset),
+        "CTP command offset not applicable to market");
     reference(order.local)?;
     ensure!(order.local.front_id == login.front_id && order.local.session_id == login.session_id,
         "CTP submit identity is not from the current native session");
@@ -73,7 +76,7 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
         Offset::Open => THOST_FTDC_OF_Open,
         Offset::CloseToday => THOST_FTDC_OF_CloseToday,
         Offset::CloseYesterday => THOST_FTDC_OF_CloseYesterday,
-        Offset::Close => anyhow::bail!("CTP command requires an explicit close bucket"),
+        Offset::Close => THOST_FTDC_OF_Close,
     };
     let mut row = CThostFtdcInputOrderField::default();
     put(&mut row.BrokerID, &login.broker_id, "BrokerID")?;
@@ -81,7 +84,7 @@ pub(super) fn insert_request(login: &TraderLogin, binding: &AccountBinding,
     put(&mut row.InvestorID, &binding.investor_id, "InvestorID")?;
     put(&mut row.AccountID, &binding.account_id, "AccountID")?;
     put(&mut row.CurrencyID, "CNY", "CurrencyID")?;
-    put(&mut row.ExchangeID, CtpExchange::Shfe.as_str(), "ExchangeID")?;
+    put(&mut row.ExchangeID, exchange.as_str(), "ExchangeID")?;
     ensure!(!order.raw_symbol.is_empty(), "Missing CTP native instrument symbol");
     put(&mut row.InstrumentID, order.raw_symbol, "InstrumentID")?;
     put(&mut row.OrderRef, &order.local.order_ref, "OrderRef")?;
@@ -110,7 +113,7 @@ pub(super) fn cancel_request(login: &TraderLogin, binding: &AccountBinding,
     target: &CancelTarget<'_>, request_id: i32, action_ref: i32,
 ) -> Result<CThostFtdcInputOrderActionField> {
     scope(login, binding)?;
-    shfe(target.instrument)?;
+    let exchange = split_future_id(&target.instrument)?.1;
     reference(target.local)?;
     ensure!(target.trading_day == login.trading_day && request_id > 0 && action_ref > 0,
         "Invalid CTP cancel day or request identity");
@@ -118,7 +121,7 @@ pub(super) fn cancel_request(login: &TraderLogin, binding: &AccountBinding,
     put(&mut row.BrokerID, &login.broker_id, "BrokerID")?;
     put(&mut row.UserID, &login.user_id, "UserID")?;
     put(&mut row.InvestorID, &binding.investor_id, "InvestorID")?;
-    put(&mut row.ExchangeID, CtpExchange::Shfe.as_str(), "ExchangeID")?;
+    put(&mut row.ExchangeID, exchange.as_str(), "ExchangeID")?;
     ensure!(!target.raw_symbol.is_empty(), "Missing CTP native instrument symbol");
     put(&mut row.InstrumentID, target.raw_symbol, "InstrumentID")?;
     put(&mut row.OrderRef, &target.local.order_ref, "OrderRef")?;
@@ -428,7 +431,7 @@ impl CommandAttempt {
                         Offset::Open => echo.offsets.first().copied() == Some(THOST_FTDC_OF_Open as i8),
                         Offset::CloseToday => echo.offsets.first().copied() == Some(THOST_FTDC_OF_CloseToday as i8),
                         Offset::CloseYesterday => echo.offsets.first().copied() == Some(THOST_FTDC_OF_CloseYesterday as i8),
-                        Offset::Close => false,
+                        Offset::Close => echo.offsets.first().copied() == Some(THOST_FTDC_OF_Close as i8),
                     }) && row.is_speculative_limit_day,
                     "CTP command attempt economics conflict with native order");
                 Ok(outcome.is_some_and(|outcome| self.accepts_outcome(outcome, evidence)))
@@ -487,6 +490,7 @@ impl super::TraderSession {
         raw_symbol: &str,
         before_send: impl FnOnce(CommandAttempt) -> Result<()>,
     ) -> Result<i32> {
+        ensure_isolated_send_scope(order.instrument)?;
         let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
         let order_ref = allocator.allocate()?;
         let id = self.queries.reserve_id()?;
@@ -512,12 +516,14 @@ impl super::TraderSession {
         raw_symbol: &str,
         before_send: impl FnOnce(CommandAttempt),
     ) -> Result<i32> {
+        ensure_isolated_send_scope(instrument)?;
+        let exchange = split_future_id(&instrument)?.1;
         let (login, binding) = self.query_identity()?;
         observation.validate(login, binding)?;
         let row = observation.order();
         let raw_system_id = observation.raw_system_id().context("Missing original CTP OrderSysID")?;
         ensure!(row.instrument == raw_symbol
-            && row.exchange.as_ref().ok() == Some(&CtpExchange::Shfe)
+            && row.exchange.as_ref().ok() == Some(&exchange)
             && raw_system_id.trim() == row.system_id && !row.system_id.is_empty(),
             "CTP cancellation target identity mismatch");
         let id = self.queries.reserve_id()?;
@@ -593,6 +599,49 @@ mod tests {
     }
 
     #[test]
+    fn wire_encoding_uses_actual_exchange_and_raw_symbol_for_all_markets() {
+        let local = local();
+        for (market, id, raw) in [
+            (CtpExchange::Shfe, "rb2701-XSGE.CTP", "rb2701"),
+            (CtpExchange::Ine, "sc2701-XINE.CTP", "sc2701"),
+            (CtpExchange::Dce, "m2701-XDCE.CTP", "m2701"),
+            (CtpExchange::Czce, "MA2701-XZCE.CTP", "MA701"),
+            (CtpExchange::Cffex, "IF2701-CCFX.CTP", "IF2701"),
+            (CtpExchange::Gfex, "si2701-GFEX.CTP", "si2701"),
+        ] {
+            let instrument = id.parse().unwrap();
+            let dated = matches!(market, CtpExchange::Shfe | CtpExchange::Ine);
+            for side in [OrderSide::Buy, OrderSide::Sell] {
+                for (offset, code, valid) in [
+                    (Offset::Open, b'0', true), (Offset::Close, b'1', !dated),
+                    (Offset::CloseToday, b'3', dated), (Offset::CloseYesterday, b'4', dated),
+                ] {
+                    let request = insert_request(&login(), &binding(), &LimitOrder {
+                        instrument, raw_symbol: raw, local: &local, side, offset,
+                        quantity: 2, price: Decimal::from(3100),
+                    }, 71);
+                    assert_eq!(request.is_ok(), valid, "{market:?}/{offset:?}");
+                    if let Ok(request) = request {
+                        let echo = InsertEcho::from(&request);
+                        assert_eq!(echo.exchange, market.as_str());
+                        assert_eq!(echo.instrument, raw);
+                        assert_eq!(echo.offsets[0] as u8, code);
+                    }
+                }
+            }
+            let action = cancel_request(&login(), &binding(), &CancelTarget {
+                instrument, raw_symbol: raw, trading_day: "20261209",
+                local: &local, raw_system_id: Some("   42"),
+            }, 81, 5).unwrap();
+            let echo = CancelEcho::from(&action);
+            assert_eq!(echo.exchange, market.as_str());
+            assert_eq!(echo.instrument, raw);
+            assert_eq!(echo.system_id, "   42");
+            assert_eq!(ensure_isolated_send_scope(instrument).is_ok(), market == CtpExchange::Shfe);
+        }
+    }
+
+    #[test]
     fn invalid_wire_values_are_rejected_before_any_send() {
         let local = local();
         let mut order = LimitOrder { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701", local: &local,
@@ -613,7 +662,7 @@ mod tests {
         order.price = Decimal::from(9_007_199_254_740_993_i64);
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
         order.price = Decimal::ONE;
-        order.instrument = "rb2701-XDCE.CTP".parse().unwrap();
+        order.instrument = "rb2701.XSGE".parse().unwrap();
         assert!(insert_request(&login(), &binding(), &order, 1).is_err());
         order.instrument = "rb2701-XSGE.CTP".parse().unwrap();
         let mut changed_login = login();
@@ -815,6 +864,7 @@ impl super::TraderSession {
         instrument: InstrumentId, side: OrderSide, offset: Offset, quantity: i32,
         price: Decimal,
     ) -> Result<FixtureInsert> {
+        ensure_isolated_send_scope(instrument)?;
         coverage.ensure_current()?;
         let health = self.health();
         ensure!(health.same_generation(&coverage.health), "Foreign fixture coverage");
