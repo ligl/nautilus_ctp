@@ -191,76 +191,12 @@ impl TraderWorker {
         self.physical.as_ref().context("Missing CTP physical availability")?.available(instrument, closing_side(side), offset)
     }
 
-    /// Only read-only rate acquisition may suspend. A false result means
-    /// the command already received its local denial; no native send follows.
-    pub(super) async fn prepare_submission_rates(&mut self, session: &mut TraderSession, prepared: &PreparedOrder,
-        epoch: u64, timeout: std::time::Duration,
-    ) -> Result<bool> {
-        let day = session.login_trading_day()?.to_owned();
-        // First acquire missing facts for a previously unconfigured
-        // contract, before an opening order in the existing observed-rate
-        // fixture profile. Do not delay a risk-reducing close, turn an
-        // unavailable route into an available one, or refresh a known fee
-        // retroactively. Ordinary public native send remains disabled.
-        let id = prepared.instrument.id();
-        if prepared.native.offset == Offset::Open
-            && self.baseline_day.as_deref() == Some(day.as_str())
-            && !self.unknown_fee && self.pending_local == 0
-            && self.local_orders.can_admit()
-            && self.attempts.local_submit_capacity()
-            && !self.local_orders.orders.contains_key(&prepared.context.identity.client_order_id)
-            && !self.local_orders.terminal.contains_key(&prepared.context.identity.client_order_id)
-            && !self.rates.as_deref().is_some_and(|rates| rates.has_contract(id, &day))
-        {
-            let prior = self.rates.clone();
-            // The callback consumer sees only the prior observations
-            // throughout pacing and both native queries. Never use a rate
-            // newly received during this query to reprice a private fill.
-            let result = {
-                let mut consume = |event| self.observe_private(epoch, &day, event);
-                session.query_missing_commission(prior.as_deref(), id, timeout, &mut consume).await
-            };
-            match result {
-                Ok(Some(facts)) => {
-                    if let Err(error) = self.execution_routes.ensure_healthy(epoch) {
-                        deny_submit(&self.emitter, &prepared.context, "CTP route changed during commission query")?;
-                        return Err(error);
-                    }
-                    if !session.session_evidence().is_transport_valid() {
-                        deny_submit(&self.emitter, &prepared.context, "CTP session changed during commission query")?;
-                        anyhow::bail!("CTP session changed during commission query");
-                    }
-                    self.rates = Some(Arc::new(facts));
-                }
-                Ok(None) => {
-                    deny_submit(&self.emitter, &prepared.context, "CTP commission query completed without a rate")?;
-                    log::warn!("CTP commission query completed without a rate for {id}");
-                    self.execution_routes.ensure_healthy(epoch)?;
-                    ensure!(session.session_evidence().is_transport_valid() && self.ready(),
-                        "CTP session changed during empty commission query");
-                    return self.publish_availability().map(|()| false);
-                }
-                Err(error) => {
-                    // No insert has been attempted for the current order.
-                    deny_submit(&self.emitter, &prepared.context, "CTP independent commission query failed")?;
-                    log::warn!("CTP commission acquisition failed for {id}: {error:#}");
-                    if !session.session_evidence().is_transport_valid() || !self.ready()
-                        || self.execution_routes.ensure_healthy(epoch).is_err() {
-                        return Err(error);
-                    }
-                    return self.publish_availability().map(|()| false);
-                }
-            }
-        }
-        Ok(true)
-    }
-
     /// Synchronous handoff: no await between the native association,
     /// Submitted event and SDK call. Never cancel or retry this operation
     /// based on a shutdown signal after it has started.
     pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
-        // Re-evaluate the original admission conditions after queries and
-        // private callbacks. This is not an admission bypass.
+        // Admit using the current generation's already-observed facts.
+        // Missing rates never cause a native query on the command path.
         self.submit_inner(session, prepared)?;
         self.publish_availability()
     }
