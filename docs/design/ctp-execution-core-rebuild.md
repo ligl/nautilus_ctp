@@ -41,7 +41,7 @@ Position rows 直接按实际账户/合约/方向聚合可表示数量，校验 
 
 ## 4. Physical Constraints：第三纵向切片
 
-先使用 Nautilus RiskEngine 对逻辑 position、route account、reservation 的真实路径；按多策略共享物理仓、并发 close、partial fill/cancel、bypass 的 consumer 测试识别缺口。Adapter 只补 account+instrument+side+Today/Yesterday 的可平资源及实际原生未反映承诺；无逐策略今昨分桶或虚拟仓。保留 close.rs 的公开 CloseAvailability、pure allocate_close 及 DataEvent/CustomData Cache 消费路径。未知与已知零严格区分。
+先使用 Nautilus RiskEngine 对逻辑 position、route account、reservation 的真实路径；按多策略共享物理仓、并发 close、partial fill/cancel、bypass 的 consumer 测试识别缺口。Adapter 只补 account+instrument+side 的物理可平资源及实际原生未反映承诺；SHFE/INE 为显式日期分桶，其余四所为总占用，不虚构今昨冻结或逐策略物理仓。保留 close.rs 的公开 CloseAvailability、原 dated-only allocate_close 和 DataEvent/CustomData Cache 消费路径；六所统一使用 capacity 与 allocate_close_for_market（见 [ExchangeRules §§12–13](ctp-exchange-rules-design.md)）。未知与已知零严格区分；规则表达、原生冻结证据与命令准入分离。
 
 对每 bucket 可证数量 Q、已反映实际冻结 F、未反映有效承诺 U：仅当同 scope、同代、单位与归属均可证且 F/U 不重叠时，候选 available=Q-F-U；checked arithmetic，超额或不可证映射标记 unknown 而非 clamp 为零。U 只保留 SDK 已交接或未决且尚未反映的命令承诺；实际冻结已经包含时消除重叠，部分成交/撤单按真实证据更新。跨日/重连使旧物理证据失效，重新取当前真实事实，不重建逻辑仓。是否需要 PositionDetail 辅助分桶/成本/冻结，由各 exchange 的实际字段与测试决定；不得使标准 position report 依赖 detail。普通开仓/查询不依赖无关 close inventory；真正影响减仓安全的 scope unknown 时拒绝该指令。显式 reduce_only 必须等价 native offset 或发送前拒绝；不隐藏拆单、不放宽现有逻辑 position 安全边界。标准 close_position 的 market/TIF/position scope 支持是具体待验证能力，不暗改指令。
 

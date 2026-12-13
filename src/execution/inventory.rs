@@ -652,6 +652,9 @@ mod tests {
     fn six_market_native_projection_cross_checks_working_leaves() -> Result<()> {
         use crate::close::CloseCapacity;
         let day = "20261201";
+        let mut combined_positions = Vec::new();
+        let mut combined_orders = Vec::new();
+        let mut definitions = HashMap::new();
         for (market, symbol, canonical) in [
             (CtpExchange::Shfe, "rb2701", "rb2701-XSGE.CTP"),
             (CtpExchange::Ine, "sc2701", "sc2701-XINE.CTP"),
@@ -687,6 +690,9 @@ mod tests {
                     Ok(id)
                 })
             };
+            combined_positions.extend(positions.iter().cloned());
+            combined_orders.push(order.clone());
+            definitions.insert((market, symbol), id);
             let rows = project(&positions, &[order.clone()])?;
             let capacity = rows[0].capacity()?;
             assert_eq!(capacity, if dated {
@@ -710,6 +716,31 @@ mod tests {
                 positions[0].today = 8;
                 assert!(project(&positions, &[order]).is_err());
             }
+        }
+        // The same raw OrderSysID on several markets must not collapse
+        // commitments. All six contracts share the one account projection.
+        let rows = project_close_rows(day, &combined_positions, &combined_orders, |raw, exchange| {
+            let market = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+            definitions.get(&(market, raw)).copied().context("Unknown contract")
+        })?;
+        assert_eq!(rows.len(), 6);
+        let mut book = PhysicalInventory::from_baseline(&rows)?;
+        assert_eq!(book.instruments().count(), 6);
+        for row in &rows {
+            assert_eq!(book.observation(row.instrument_id)?[0], *row);
+            if split_future_id(&row.instrument_id)?.1 != CtpExchange::Shfe {
+                assert!(book.position(row.instrument_id, PositionSide::Short).is_err());
+                assert_eq!(book.observation(row.instrument_id)?.len(), 1);
+            }
+        }
+        book.take_changes();
+        let mut rebased = PhysicalInventory::from_baseline(&[])?;
+        for id in book.instruments() {
+            rebased.retain_publication_scope(id);
+        }
+        assert_eq!(rebased.take_changes().len(), 6);
+        for id in book.instruments() {
+            assert_eq!(rebased.has_contract(id), split_future_id(&id)?.1 == CtpExchange::Shfe);
         }
         Ok(())
     }

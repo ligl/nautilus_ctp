@@ -311,7 +311,7 @@ R1 统一验收：§13.10、§13.13 已列场景保留，增加费率两项非�
 
 **R2 Native-first 实施细化（2026-12-11，静态候选）**：锁定版 [Cache::orders_for_position / is_order_dispatched](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/common/src/cache/mod.rs#L6484-L6522) 与 [ExecutionEngine::handle_submit_order](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/execution/src/engine/mod.rs#L2556-L2656) 已提供标准订单 handoff 事实：同步 adapter 接管成功后、Submitted 消费前，Core 标记 dispatched；因此逻辑可平直接从 Position.quantity 减去同一 Position 其他已 dispatched/open/inflight 的 reduce-only 反向订单 leaves_qty，排除本次候选与终态，不需要额外逻辑仓或逻辑 reservation map。未接管的 Initialized/Emulated/Released 不是已发送事实。负值、作用域冲突或非 reduce-only 的反向活动单必须明确失败；物理桶和同一基准下的原生冻结仍需独立验证，不能以此逻辑约束替代。先实现此独立子契约，不开放一般平仓、OrderList 或真实发送；R1/R2 运行验收仍待本地统一执行。
 
-**自动平仓分配**：公开 SDK-independent `close::allocate_close` 直接接收 Nautilus Quantity、逻辑可平量、已知物理今昨可平量（未知为 None）及显式 ClosePriority，返回 1–2 个 (Offset, Quantity)。复用原有领域 Offset（移动至 common::enums），不创建 Order、ClientOrderId、Position 或发送请求；调用方使用标准 OrderFactory / Strategy，接管仍重新校验。仅适用于显式今昨分桶平仓规则，不泛化其他市场普通 Close。空仓、未知、不足、非整手和严格优先级反例纳入无 SDK 测试。
+**自动平仓分配**：公开 SDK-independent `close::allocate_close` 直接接收 Nautilus Quantity、逻辑可平量、已知物理今昨可平量（未知为 None）及显式 ClosePriority，返回 1–2 个 (Offset, Quantity)。复用原有领域 Offset（移动至 common::enums），不创建 Order、ClientOrderId、Position 或发送请求；调用方使用标准 OrderFactory / Strategy，接管仍重新校验。此原入口仅适用于显式今昨分桶；现行六所统一入口为 `close::allocate_close_for_market(instrument, request, logical_available, native_available, priority)`，从 `CloseAvailability::capacity` 取得 dated/total-only 容量，普通 Close 不指定今昨优先级。空仓、未知、不足、非整手、市场/容量不匹配及严格优先级纳入无 SDK 测试。详见 [ExchangeRules §13](../design/ctp-exchange-rules-design.md)。
 
 **策略消费实施候选**：锁定版 `ExecutionEventEmitter::send_custom_data` 仅发布消息，不能为晚订阅提供 Cache 最新值；`DataEngine::handle_custom_data` 先写标准 Cache 再发布。因此采用现有 DataEvent sender 和账户专属 DataType，策略 `subscribe_data(type, None, None)` 只订阅本地主题，`CacheApi::custom_data` 读取最新观察，不接入 MD 订阅，不写 Core Cache，不增加库存服务。CloseAvailability 仅表达物理账户库存/有效占用及日/时间，None 为覆盖失效；与 Core 订单跨通道并非原子快照，发送前仍重新核验。宿主必须配置私有数据的外部 egress/记录权限，账户主题只提供路由隔离而不是访问控制。运行期失效尽力经现有 sender 发布，停止后的缓存不能作为恢复授权。
 
@@ -659,7 +659,7 @@ Backtest 模拟专题已延期，本节仅 Live。柜台是资金、日结、实
 | 标准 Reports / ExecutionManager | 当前登录交易日独立订单、成交、持仓查询；Core continuation 完成投影与身份核验；MassStatus 统一组合原生事实；可表达的真实订单状态差异进入标准对账 |
 | Native Trader session / worker | 单原生所有者、请求/原始 wire identity、回调作用域和有界 handoff；显式代次隔离、真实 release；启动前公开只读重连发布新 reported account，活动路由丢失不自行恢复交易 |
 | NativeRouteSeed / Dispatch / ReportRoutes | 仅保留原生关联、命令结果及已交付事实的去重证据；无通用 Core apply ACK；NativeRouteSeed 的精确匹配为当前隔离发送限制，不是标准报告要求 |
-| PhysicalInventory / CloseAvailability | SHFE 四桶物理仓、冻结和未反映承诺；不维护策略虚拟仓；独立 position/order 刷新及代次检查；DataEngine/Cache 标准消费；未知不等于零 |
+| PhysicalInventory / CloseAvailability | 六所统一按方向表达 dated（SHFE/INE）或 total-only（DCE/CZCE/CFFEX/GFEX）物理仓和有效占用；独立 position/order 刷新及代次检查；DataEngine/Cache 标准消费；未知不等于零。六所原生字段投影为待验收候选，实际隔离发送门禁仍限既有 SHFE 样本；详见 [ExchangeRules §§12–13](../design/ctp-exchange-rules-design.md) |
 | 公开 factory / config | 统一 Venue=CTP、真实市场属性及 reported account；公开 execution 只读，隔离 fee oracle 和标准发送候选仅由测试 factory 构造 |
 
 当前仍不能宣称一般意义上的完整生产 Adapter：历史新成交缺权威费用、历史窗口/缺行覆盖未证、双向 gross 和 Core position-only synthetic correction、跨进程无原生身份的未决提交、外部经济事实、原生终态安全退休与长会话容量、多策略物理竞争、各市场实际冻结/今昨语义、经济账户实测、Backtest 经济模拟均需对应独立证据。当前 fail-closed 不是目标业务规则；未证能力不得通过虚构事实或删除断言开放。
