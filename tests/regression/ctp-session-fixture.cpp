@@ -371,7 +371,7 @@ public:
         }
         if (scenario && (std::strcmp(scenario, "r1-fill") == 0 || std::strcmp(scenario, "r3-seed") == 0 || covered_recovery() || rollover_recovery()) && close_count_ > 0) {
             const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-            const bool rates = mode && std::strcmp(mode, "rates") == 0;
+            const bool rates = mode && (std::strcmp(mode, "rates") == 0 || std::strcmp(mode, "rates-on-demand") == 0);
             // Independent, explicit broker report oracle, in CNY cents.
             const bool settlement_cents = mode && (std::strcmp(mode, "settlement-cents") == 0
                 || std::strcmp(mode, "settlement-rates") == 0);
@@ -398,6 +398,9 @@ public:
         return 0;
     }
     int ReqQryBrokerTradingParams(CThostFtdcQryBrokerTradingParamsField* request, int id) override {
+        // The on-demand case must not depend on unrelated rate requests.
+        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+        if (mode && std::strcmp(mode, "rates-on-demand") == 0) return -1;
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->AccountID, "funds") != 0 ||
@@ -415,6 +418,9 @@ public:
         return 0;
     }
     int ReqQryInstrumentMarginRate(CThostFtdcQryInstrumentMarginRateField* request, int id) override {
+        // The on-demand case must not depend on unrelated rate requests.
+        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+        if (mode && std::strcmp(mode, "rates-on-demand") == 0) return -1;
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->ExchangeID, fee_market()) != 0 ||

@@ -997,7 +997,26 @@ impl TraderSession {
     }
 
     async fn lookup(&mut self, instrument_id: InstrumentId) -> Result<InstrumentDefinition> {
+        self.lookup_with(instrument_id, None).await
+    }
+
+    async fn lookup_with(&mut self, instrument_id: InstrumentId,
+        mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
+    ) -> Result<InstrumentDefinition> {
         ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");
+        // The instrument provider can be unbound; only the execution
+        // consumer requires a verified investor and funds account.
+        let scope = if on_private.is_some() {
+            let (login, binding) = self.query_identity()?;
+            Some((login.broker_id.clone(), binding.investor_id.clone(), binding.account_id.clone()))
+        } else { None };
+        let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
+            if let Some(consumer) = on_private.as_deref_mut() {
+                let (broker, investor, account) = scope.as_ref().context("Missing CTP private query scope")?;
+                events.consume_private(|event| consumer(Self::scope_private_event(event, broker, investor, account)?))?;
+            }
+            Ok(())
+        };
         let mut request = CThostFtdcQryInstrumentField::default();
         let (_, exchange) = split_future_id(&instrument_id)?;
         let native = native_future_symbol(&instrument_id)?;
@@ -1007,11 +1026,11 @@ impl TraderSession {
         let api: &TraderApi = &self.api;
         let id = self
             .queries
-            .send(&mut self.events, "instrument query", |id| {
+            .send_with(&mut self.events, "instrument query", |id| {
                 api.req_qry_instrument(&mut request, id)
-            })
+            }, &mut deliver_private)
             .await?;
-        let definition = collect_definition(self, id, &native, exchange).await?;
+        let definition = collect_definition(self, id, &native, exchange, &mut deliver_private).await?;
         ensure!(future_id(definition.exchange, &definition.product_id, definition.delivery_year, definition.delivery_month)? == instrument_id,
             "CTP returned a different delivery contract");
         guard.complete()?;
@@ -1391,10 +1410,13 @@ async fn collect_definition(
     request_id: i32,
     symbol: &str,
     exchange: CtpExchange,
+    deliver_private: &mut (impl FnMut(&mut TraderEvents) -> Result<()> + Send),
 ) -> Result<InstrumentDefinition> {
     let mut definition = None;
     loop {
-        if let Event::Instrument(response, row) = session.next(request_id).await?
+        let event = session.next(request_id).await;
+        deliver_private(&mut session.events)?;
+        if let Event::Instrument(response, row) = event?
             && response.request_id == request_id
         {
             response.check("instrument query")?;

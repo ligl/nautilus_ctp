@@ -483,7 +483,8 @@ impl TraderWorker {
                                 && self.generation.load(Ordering::Acquire) == epoch
                                 && session.health().is_transport_valid()
                             {
-                                dispatch.submit(session, prepared)?;
+                                dispatch.submit(session, prepared, &self.report_routes, epoch,
+                                    &mut self.report_rates, self.config.connect_timeout).await?;
                             } else {
                                 dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
                             }
@@ -499,7 +500,8 @@ impl TraderWorker {
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid()
                                 {
-                                    dispatch.submit(session, leg)
+                                    dispatch.submit(session, leg, &self.report_routes, epoch,
+                                        &mut self.report_rates, self.config.connect_timeout).await
                                 } else {
                                     dispatch::deny_submit(&self.emitter, &leg.context, "CTP execution unavailable before send")
                                 };

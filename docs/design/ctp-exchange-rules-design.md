@@ -350,3 +350,14 @@ D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，�
 ### 本轮最小直接验证入口
 
 复用现有只读采集器，增加 CTP_CAPTURE_FEE_PRODUCT 显式开关（SimNow 6.7.13，query-only、指定真实合约及交易所、开启 fee rate）；同会话先精确合约（16）、品种（116）、再精确合约（216），保留现有 instrument metadata 和实际 response rows、请求 selector、InvestorRange/BizType/投资单元/身份关系及六费率。身份仅记录关系，不写入 BrokerID/InvestorID；需核对 ProductID 与显式品种 selector。保留空响应、错误和多行原始事实，重复查询一致仅说明观测一致，不证明生效期间。该最小对照不发送报撤单，不确认结算，不改变生产请求路径，不新增数学模型。已确认 SDK 请求字段存在；尚未取得 6.7.13 此对照的实际响应、未编译运行；当前不能承诺品种批量或 Group 支持。下一轮首先根据原生结果决定 acquisition 实现，不继续扩展 quota。
+
+
+## 27. 独立手续费率获取：先完成已证精确查询路径（2026-12-13）
+
+原生资料补充：[ReqQryInstrumentCommissionRate 文档镜像](https://ctp.madongdong.com/6.7.11_API/JYJK/CTHOSTFTDCTRADERAPI/REQQRYINSTRUMENTCOMMISSIONRATE.html)明确返回投资者费率，空 InstrumentID 据该页说明返回持仓相关费率而非全部合约；该页旧品种响应说明与 [6.7.11 更新说明](https://ctpdoc.jedore.top/6.7.11/6.7.11BBGXSM/)存在口径差异，6.7.13 原生实际回报仍为验证标准。ExchangeID/InvestUnitID 选择器不应仅凭字段存在当成已证服务器过滤。另 [OnRspQryTradingAccount FAQ](https://ctp.madongdong.com/6.7.11_API/JYJK/CTHOSTFTDCTRADERSPI/ONRSPQRYTRADINGACCOUNT.html) 的历史三手昨仓/一手当日开仓/平三手示例明确区分物理扣仓与收费档，是既有候选规则的独立文档线索，但不是现行六所、所有柜台统一规则证明，也未证明柜台存在独立可查询的 quota 对象。TimeFirstVolume 的 [DCE 组合保证金说明](https://ctp.madongdong.com/6.7.11_API/QTYWGZ/DCEZB.html) 明确属 FIFO 持仓/盈亏口径，并非手续费余额。后续仍应验证原生可取状态，不把数学候选提升为原生事实。
+
+直接修复已定位的获取缺口之一：新增同一已绑定 TraderSession 的 query_missing_commission，精确合约 lookup + commission 请求，不依赖 broker params 或 margin 请求。不新建连接、不构造本地费率；复用 QueryGuard、request ID、pacing、callback queue，扩展 lookup 和 commission response collection 使其在 pacing/collection 期间调用同一原有 private consumer。旧 bootstrap query_rate_facts 与现有 ctp_rates schema 1 完整诊断保持兼容。新增费率观察只允许同一日、同一 worker 所持旧 snapshot 未覆盖的合约；append_commission 生成新 snapshot（schema 2，未查询的 margin/broker_params 为 null），已观测行及原时点不修改。当前同一 worker 保证 account/generation ownership，非独立跨账户 rate cache。Scope binding、single-row、BizType、All/Single 验证保持；Group、产品批量、空 selector 不未经实证启用。
+
+接入实际已有的 isolated observed-rate Dispatch 开仓路径：不要求 rate_instruments 预配置该合约；在原有基础准入条件成立且该合约未覆盖时，先主动查询，再执行原 submit_inner 的完整准入验证。查询期间仍按原先 rate snapshot 处理回调，不使用正在获取的费率对已消费的成交重定价；成功后同一 Arc 同时更新 Dispatch 和 worker report_rates；若 route/transport 失效或查询失败，未发送的订单明确 denied，现有 QueryGuard 失效/标准恢复契约保留。无独立账本，不改变公开 report-only/native-send gate；关闭/平仓的既有保护处理不改，不强制因新费率查询延迟风险退出。已获取但无效的费率、同日费率刷新/生效版本、历史外部成交及真实生产 command admission 仍待设计验证。isolated stable rate 证据仍是 fixture 专用，不能推到生产时点；尚未独立证明跨查询边界的柜台费率有效期。后续动态快照尚未重新发布到 AccountState.info；既有首次费用见证与 report 使用的 snapshot 不变。
+
+回归：新增 RateFacts 纯测试检查新合约 append、已观测行和时间不变、缺失诊断明确、跨日及重复拒绝；native command fixture 新增 rates-on-demand case（配置空 rate_instruments，实际 opening 前精确查询一次，C++ mock 拒绝保证金/参数查询，正常开平与费用/资金断言复用），默认 full 包含，并提供 --on-demand-rates 单独运行。先验证此获取链路，再研究其适用范围和刷新；不是宣布完整生命周期已完成。未运行 Rust 或 native fixture，本轮无真实柜台连接或交易，不改 Core 或额度算法。

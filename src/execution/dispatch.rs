@@ -689,7 +689,62 @@ impl Dispatch {
         self.inventory.available(instrument, closing_side(side), offset)
     }
 
-    pub(super) fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder) -> Result<()> {
+    pub(super) async fn submit(&mut self, session: &mut TraderSession, prepared: PreparedOrder,
+        routes: &ReportRoutes, epoch: u64, report_rates: &mut Option<Arc<RateFacts>>,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let day = session.login_trading_day()?.to_owned();
+        // First acquire missing facts for a previously unconfigured
+        // contract, before an opening order in the existing observed-rate
+        // fixture profile. Do not delay a risk-reducing close, turn an
+        // unavailable route into an available one, or refresh a known fee
+        // retroactively. Ordinary public native send remains disabled.
+        let id = prepared.instrument.id();
+        if self.profile.use_observed_rates && prepared.native.offset == Offset::Open
+            && self.baseline_day.as_deref() == Some(day.as_str())
+            && !self.unknown_fee && self.held.is_empty()
+            && self.orders.len() < MAX_ORDERS && self.terminal.len() < MAX_TERMINAL_RECEIPTS
+            && self.by_request.len() < MAX_COMMAND_ATTEMPTS
+            && !self.orders.contains_key(&prepared.context.identity.client_order_id)
+            && !self.terminal.contains_key(&prepared.context.identity.client_order_id)
+            && !self.rate_facts.as_deref().is_some_and(|rates| rates.has_contract(id, &day))
+        {
+            let prior = self.rate_facts.clone();
+            // The callback consumer sees only the prior observations
+            // throughout pacing and both native queries. Never use a rate
+            // newly received during this query to reprice a private fill.
+            let result = {
+                let mut consume = |event| self.observe_routed(routes, epoch, &day, event);
+                session.query_missing_commission(prior.as_deref(), id, timeout, &mut consume).await
+            };
+            match result {
+                Ok(facts) => {
+                    if let Err(error) = routes.ensure_healthy(epoch) {
+                        deny_submit(&self.emitter, &prepared.context, "CTP route changed during commission query")?;
+                        return Err(error);
+                    }
+                    if !session.health().is_transport_valid() {
+                        deny_submit(&self.emitter, &prepared.context, "CTP session changed during commission query")?;
+                        anyhow::bail!("CTP session changed during commission query");
+                    }
+                    let facts = Arc::new(facts);
+                    self.rate_facts = Some(Arc::clone(&facts));
+                    *report_rates = Some(facts);
+                }
+                Err(error) => {
+                    // No insert has been attempted for the current order.
+                    deny_submit(&self.emitter, &prepared.context, "CTP independent commission query failed")?;
+                    log::warn!("CTP commission acquisition failed for {id}: {error:#}");
+                    if !session.health().is_transport_valid() || !self.ready()
+                        || routes.ensure_healthy(epoch).is_err() {
+                        return Err(error);
+                    }
+                    return self.publish_availability();
+                }
+            }
+        }
+        // Re-evaluate the original admission conditions after queries and
+        // private callbacks. This is not an admission bypass.
         self.submit_inner(session, prepared)?;
         self.publish_availability()
     }

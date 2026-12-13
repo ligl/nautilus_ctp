@@ -52,7 +52,7 @@ impl ExecutionClientFactory for FixtureFactory {
             ensure!(scenario == "r1-fill", "Settlement-rate fixture is scoped to the round trip");
             dispatch::DispatchProfile::offline_settlement_rates()
         } else {
-            dispatch::DispatchProfile::offline(fees, fee_mode == "rates")
+            dispatch::DispatchProfile::offline(fees, matches!(fee_mode.as_str(), "rates" | "rates-on-demand"))
         });
         Ok(Box::new(client))
     }
@@ -415,7 +415,7 @@ nautilus_strategy!(FixtureStrategy, {
                 "covered opening trade must never be delivered again");
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
-                "rates" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
+                "rates" | "rates-on-demand" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
                 "settlement-cents" | "settlement-rates" => Some(Money::from("3.11 CNY")),
                 "unknown" => None,
                 _ => Some(Money::from("2 CNY")),
@@ -424,7 +424,7 @@ nautilus_strategy!(FixtureStrategy, {
             let source = event.info.as_ref().unwrap().iter()
                 .find(|(key, _)| key.as_str() == "ctp.commission_source").unwrap().1.as_str();
             assert_eq!(source, match self.fee_mode.as_str() {
-                "rates" => "calculated_from_rate", "settlement-rates" => "settlement_estimate_from_rate",
+                "rates" | "rates-on-demand" => "calculated_from_rate", "settlement-rates" => "settlement_estimate_from_rate",
                 "unknown" => "unknown", _ => "fixture_oracle",
             });
             self.opening_position.replace(Some(id));
@@ -441,7 +441,7 @@ nautilus_strategy!(FixtureStrategy, {
                 self.terminal.replace(Some(OrderStatus::Filled));
             }
         } else {
-            let expected = if self.fee_mode == "rates" {
+            let expected = if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand") {
                 Money::from_decimal_exact("3.141".parse().unwrap(), Currency::CNY()).unwrap()
             } else if matches!(self.fee_mode.as_str(), "settlement-cents" | "settlement-rates") { Money::from("3.14 CNY") }
             else { Money::from("3 CNY") };
@@ -454,7 +454,7 @@ nautilus_strategy!(FixtureStrategy, {
                 assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261202:76");
             }
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
-            assert_eq!(snapshot.realized_pnls, vec![Money::from(if matches!(self.fee_mode.as_str(), "rates" | "settlement-cents" | "settlement-rates") { "-6.25 CNY" } else { "-5 CNY" })]);
+            assert_eq!(snapshot.realized_pnls, vec![Money::from(if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-cents" | "settlement-rates") { "-6.25 CNY" } else { "-5 CNY" })]);
             // The final real fill must reach Core before the authoritative
             // funds report; the account-state subscriber stops the node.
             self.terminal.replace(Some(OrderStatus::Filled));
@@ -621,7 +621,7 @@ async fn native_live_node_orders() -> Result<()> {
     // The standard Portfolio account-state topic is published only after
     // Core applies the report. No polling, artificial delay or shadow ledger.
     let seed = scenario == "r3-seed";
-    let final_balance = Money::from(if seed { "999998 CNY" } else if matches!(fee_mode.as_str(), "rates" | "settlement-cents" | "settlement-rates") { "999993.75 CNY" } else { "999995 CNY" });
+    let final_balance = Money::from(if seed { "999998 CNY" } else if matches!(fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-cents" | "settlement-rates") { "999993.75 CNY" } else { "999995 CNY" });
     let final_free = if seed { Money::from("996898 CNY") } else { final_balance };
     let final_locked = Money::from(if seed { "3100 CNY" } else { "0 CNY" });
     let report_seen = Rc::new(RefCell::new(false));
@@ -790,7 +790,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert!(position.is_closed());
             assert_eq!(position.quantity, Quantity::from(0));
             // Position retains exact commissions; Portfolio snapshot and broker cash use currency cents.
-            let realized = if fee_mode == "rates" {
+            let realized = if matches!(fee_mode.as_str(), "rates" | "rates-on-demand") {
                 Money::from_decimal_exact("-6.246".parse()?, Currency::CNY())?
             } else if matches!(fee_mode.as_str(), "settlement-cents" | "settlement-rates") { Money::from("-6.25 CNY") }
             else { Money::from("-5 CNY") };
