@@ -1110,6 +1110,35 @@ async fn run_md(
     }
 }
 
+// Keep only the earliest deadline and its owner, not a second timer queue.
+// If that owner retires or postpones its deadline, rescan the authoritative
+// series. Ordinary ticks on other instruments inspect just their own series.
+fn earliest_bar_deadline(
+    markets: &BTreeMap<String, InstrumentData<'_>>,
+) -> Option<(u64, InstrumentId)> {
+    markets.values()
+        .filter_map(|market| market.next_deadline().map(|at| (at, market.instrument.id)))
+        .min_by_key(|(at, _)| *at)
+}
+
+fn update_bar_deadline(
+    current: Option<(u64, InstrumentId)>,
+    instrument: InstrumentId,
+    next: Option<u64>,
+    recompute: impl FnOnce() -> Option<(u64, InstrumentId)>,
+) -> Option<(u64, InstrumentId)> {
+    match current {
+        Some((at, owner)) if owner == instrument => {
+            match next {
+                Some(next) if next <= at => Some((next, instrument)),
+                _ => recompute(),
+            }
+        }
+        Some((at, _)) if next.is_none_or(|next| next >= at) => current,
+        _ => next.map(|at| (at, instrument)),
+    }
+}
+
 async fn run_md_session(
     session: &mut MdSession,
     requests: &mut watch::Receiver<Option<SubscriptionSet>>,
@@ -1122,6 +1151,7 @@ async fn run_md_session(
     let mut closing = false;
     // Freeze the eligible deadline horizon together with the FIFO prefix.
     let mut bar_barrier: Option<(UnixNanos, usize)> = None;
+    let mut bar_deadline = None;
     loop {
         session.ensure_valid()?;
         if configure {
@@ -1142,6 +1172,7 @@ async fn run_md_session(
                     session.unsubscribe(symbol)?;
                 }
             }
+            bar_deadline = earliest_bar_deadline(markets);
             configure = false;
         }
         if closing && session.is_unsubscribed() {
@@ -1149,10 +1180,7 @@ async fn run_md_session(
             return Ok(());
         }
 
-        let bar_at = markets
-            .values()
-            .filter_map(InstrumentData::next_deadline)
-            .min();
+        let bar_at = bar_deadline.map(|(at, _)| at);
         tokio::select! {
             biased;
             changed = requests.changed() => {
@@ -1189,13 +1217,14 @@ async fn run_md_session(
                         return Ok(());
                     }
                 }
+                bar_deadline = earliest_bar_deadline(markets);
             }
             event = session.next_callback() => {
                 let event = event?;
                 if let Some((_, remaining)) = bar_barrier.as_mut() {
                     *remaining = remaining.saturating_sub(1);
                 }
-                match event {
+                let changed = match event {
                     Some(MdEvent::SubscriptionAck { subscribe, error_id, symbol }) => {
                         let market = markets.get_mut(&symbol).context("CTP MD acknowledgement for unknown instrument")?;
                         if !subscribe || error_id != 0 {
@@ -1206,6 +1235,7 @@ async fn run_md_session(
                         } else {
                             log::warn!("CTP MD subscription rejected for {}: {error_id}", market.instrument.id);
                         }
+                        Some((market.instrument.id, market.next_deadline()))
                     }
                     Some(MdEvent::Quote(raw)) => {
                         if let Some(market) = markets.get_mut(raw.sdk_instrument_id.as_str())
@@ -1214,9 +1244,16 @@ async fn run_md_session(
                             if !market.process(raw, publisher)? {
                                 return Ok(());
                             }
+                            Some((market.instrument.id, market.next_deadline()))
+                        } else {
+                            None
                         }
                     }
-                    None => {}
+                    None => None,
+                };
+                if let Some((instrument, next)) = changed {
+                    bar_deadline = update_bar_deadline(bar_deadline, instrument, next,
+                        || earliest_bar_deadline(markets));
                 }
             },
         }
