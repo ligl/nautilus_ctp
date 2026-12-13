@@ -69,29 +69,59 @@ struct AttemptRecord {
 pub(super) struct CommandAttempts {
     by_request: HashMap<i32, AttemptRecord>,
     local_count: usize,
+    reserved_local_cancels: usize,
     report_count: usize,
 }
 
 impl CommandAttempts {
     pub(super) fn is_empty(&self) -> bool { self.by_request.is_empty() }
-    pub(super) fn local_capacity(&self) -> bool { self.local_count < MAX_LOCAL_ATTEMPTS }
+    // One slot for the insert and one for the first local cancel. A retry
+    // must not consume a slot promised to a different admitted order.
+    pub(super) fn local_submit_capacity(&self) -> bool {
+        self.local_count + self.reserved_local_cancels + 2 <= MAX_LOCAL_ATTEMPTS
+    }
+
+    pub(super) fn local_cancel_capacity(&self, reserved: bool) -> bool {
+        if reserved {
+            self.reserved_local_cancels != 0
+        } else {
+            self.local_count + self.reserved_local_cancels < MAX_LOCAL_ATTEMPTS
+        }
+    }
+
+    pub(super) fn release_local_cancel_reservation(&mut self) {
+        assert!(self.reserved_local_cancels != 0);
+        self.reserved_local_cancels -= 1;
+    }
     pub(super) fn report_capacity(&self) -> bool { self.report_count < MAX_REPORT_ATTEMPTS }
     pub(super) fn contains(&self, request: i32) -> bool { self.by_request.contains_key(&request) }
 
     /// The native session allocates unique positive request IDs before
     /// invoking the synchronous before-send hook. This is never a retry.
-    pub(super) fn register(&mut self, native: CommandAttempt, kind: CommandKind) {
+    pub(super) fn register(&mut self, native: CommandAttempt, kind: CommandKind, reserved_cancel: bool) {
         let id = native.id();
-        let report = matches!(kind, CommandKind::ReportCancel(_));
         assert!(!self.contains(id), "CTP duplicate native request allocation");
-        if report {
-            assert!(self.report_capacity());
-            self.report_count += 1;
-        } else {
-            assert!(self.local_capacity());
-            self.local_count += 1;
-        }
+        self.charge(kind, reserved_cancel);
         self.by_request.insert(id, AttemptRecord { native, kind, rejected: None });
+    }
+
+    fn charge(&mut self, kind: CommandKind, reserved_cancel: bool) {
+        match kind {
+            CommandKind::Insert(_) => {
+                assert!(!reserved_cancel && self.local_submit_capacity());
+                self.local_count += 1;
+                self.reserved_local_cancels += 1;
+            }
+            CommandKind::LocalCancel(_) => {
+                assert!(self.local_cancel_capacity(reserved_cancel));
+                if reserved_cancel { self.release_local_cancel_reservation(); }
+                self.local_count += 1;
+            }
+            CommandKind::ReportCancel(_) => {
+                assert!(!reserved_cancel && self.report_capacity());
+                self.report_count += 1;
+            }
+        }
     }
 
     pub(super) fn verify(&self, event: &TraderPrivateEvent)
@@ -712,6 +742,40 @@ pub(super) mod tests {
     pub(in crate::execution) fn prepare(command: &SubmitOrder) -> Result<SubmitIntent> {
         SubmitIntent::from_command(command, TraderId::from("TESTER-001"), ClientId::from("CTP"),
             &[CtpExchange::Shfe], &contract())
+    }
+
+    #[test]
+    fn local_attempt_budget_protects_first_cancels_from_other_retries() {
+        let mut attempts = CommandAttempts::default();
+        let cmd = command();
+        let owner = cmd.client_order_id;
+        let cancel = CancelCorrelation {
+            client_order_id: owner, strategy_id: cmd.strategy_id, instrument_id: cmd.instrument_id,
+            venue: VenueOrderId::from("42"), command_id: UUID4::new(),
+        };
+        for _ in 0..MAX_LOCAL_ATTEMPTS / 2 {
+            assert!(attempts.local_submit_capacity());
+            attempts.charge(CommandKind::Insert(owner), false);
+        }
+        assert!(!attempts.local_submit_capacity());
+        assert!(!attempts.local_cancel_capacity(false));
+        attempts.charge(CommandKind::LocalCancel(cancel), true);
+        assert!(!attempts.local_cancel_capacity(false));
+        // A terminal order which never needed a cancel releases its slot.
+        attempts.release_local_cancel_reservation();
+        assert!(attempts.local_cancel_capacity(false));
+        attempts.charge(CommandKind::LocalCancel(cancel), false);
+        assert!(!attempts.local_cancel_capacity(false));
+        // Remaining first cancels are still covered at the exact limit.
+        for _ in 0..(MAX_LOCAL_ATTEMPTS / 2 - 2) {
+            assert!(attempts.local_cancel_capacity(true));
+            attempts.charge(CommandKind::LocalCancel(cancel), true);
+        }
+        assert_eq!(attempts.local_count, MAX_LOCAL_ATTEMPTS);
+        assert_eq!(attempts.reserved_local_cancels, 0);
+        assert!(!attempts.local_cancel_capacity(true));
+        assert!(!attempts.local_cancel_capacity(false));
+        assert!(attempts.report_capacity());
     }
 
     #[test]
