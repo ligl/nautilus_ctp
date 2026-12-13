@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::*;
 use jiff::civil::Date;
+use nautilus_model::data::OrderBookDepth;
 
 fn parse_quote(row: &QuoteSnapshot, instrument: &FuturesContract) -> Result<QuoteTick> {
     let snapshot = TimedSnapshot::new(row, instrument)?;

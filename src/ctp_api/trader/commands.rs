@@ -295,11 +295,6 @@ impl CommandObservation {
     /// Strict echo correlation for the initially supported wire profile.
     /// The original SDK request must be retained by the same session owner.
     /// Do not infer identity from request ID alone or normalize mismatches.
-    pub(super) fn verify_insert_reply(&self, request: &CThostFtdcInputOrderField,
-        api_request_id: i32) -> Result<ReplyEvidence> {
-        self.verify_insert_echo(&InsertEcho::from(request), api_request_id)
-    }
-
     fn verify_insert_echo(&self, expected: &InsertEcho, api_request_id: i32) -> Result<ReplyEvidence> {
         let evidence = self.verify_envelope(CommandSource::InsertResponse,
             CommandSource::InsertError, api_request_id)?;
@@ -308,11 +303,6 @@ impl CommandObservation {
         };
         ensure!(echo == expected, "CTP insert response payload conflicts with request");
         Ok(evidence)
-    }
-
-    pub(super) fn verify_cancel_reply(&self, request: &CThostFtdcInputOrderActionField,
-        api_request_id: i32) -> Result<ReplyEvidence> {
-        self.verify_cancel_echo(&CancelEcho::from(request), api_request_id)
     }
 
     fn verify_cancel_echo(&self, expected: &CancelEcho, api_request_id: i32) -> Result<ReplyEvidence> {
@@ -456,6 +446,21 @@ impl super::TraderSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CommandObservation {
+        fn verify_insert_reply(&self, request: &CThostFtdcInputOrderField,
+            api_request_id: i32) -> Result<ReplyEvidence> {
+            self.verify_insert_echo(&InsertEcho::from(request), api_request_id)
+        }
+    
+
+        fn verify_cancel_reply(&self, request: &CThostFtdcInputOrderActionField,
+            api_request_id: i32) -> Result<ReplyEvidence> {
+            self.verify_cancel_echo(&CancelEcho::from(request), api_request_id)
+        }
+    
+    }
+
 
     fn login() -> TraderLogin {
         TraderLogin { broker_id: "0000".into(), user_id: "login".into(),

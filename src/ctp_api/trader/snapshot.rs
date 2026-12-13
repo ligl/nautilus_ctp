@@ -370,15 +370,6 @@ impl From<&CThostFtdcInvestorPositionField> for PositionSnapshot {
 #[cfg(test)]
 mod tests {
     impl ExecutionCoverage {
-        pub(crate) fn with_account_for_test(mut self, broker: &str, investor: &str, funds: &str) -> Self {
-            self.account = Some(CoverageAccount {
-                broker_id: broker.into(),
-                investor_id: investor.into(),
-                funds_account_id: funds.into(),
-            });
-            self
-        }
-
         pub(crate) fn for_test(
             login_trading_day: String,
             positions: Vec<PositionSnapshot>,

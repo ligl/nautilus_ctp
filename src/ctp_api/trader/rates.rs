@@ -29,18 +29,6 @@ impl RateTerms {
         Self { by_money: sdk_decimal(by_money), by_volume: sdk_decimal(by_volume) }
     }
 
-    /// Candidate settlement estimate, independently of reported account funds.
-    /// Only the isolated fixture exercises this policy; applicability must
-    /// be established by the caller. Mixed/sub-cent fixed terms are unverified.
-    #[cfg(test)]
-    fn settlement_candidate(self, price: Decimal, multiplier: i32, qty: u32) -> Result<Decimal> {
-        let money = self.by_money.context("Unknown by-money rate")?;
-        let volume = self.by_volume.context("Unknown by-volume rate")?;
-        ensure!(money.is_zero() || volume.is_zero(), "Mixed fee settlement unverified");
-        ensure!(volume.round_dp(2) == volume, "Sub-cent fixed fee settlement unverified");
-        let raw = self.estimate(price, multiplier, qty)?;
-        Ok(raw.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -209,27 +197,6 @@ impl RateFacts {
         Ok((amount, row.commission.received_at_ns))
     }
 
-    /// Same bound facts and scope as the raw estimate, but with the candidate
-    /// settled-cent arithmetic. Not a settlement report or a production gate.
-    #[cfg(test)]
-    pub(crate) fn estimate_settlement_commission(
-        &self, instrument: InstrumentId, day: &str, offset: Offset,
-        price: Decimal, multiplier: Decimal, quantity: u32,
-    ) -> Result<(Decimal, u64)> {
-        let row = self.bound_contract(instrument, day, multiplier)?;
-        let rate = &row.commission.rate;
-        // Keep the isolated settlement experiment limited to identical
-        // terms. Its rounding assumptions do not cover arbitrary splits.
-        ensure!(offset != Offset::Close || rate.close == rate.close_today,
-            "CTP generic close settlement allocation unverified");
-        let terms = match offset {
-            Offset::Open => rate.open,
-            Offset::Close | Offset::CloseYesterday => rate.close,
-            Offset::CloseToday => rate.close_today,
-        };
-        Ok((terms.settlement_candidate(price, row.multiplier, quantity)?, row.commission.received_at_ns))
-    }
-
     fn bound_contract(&self, instrument: InstrumentId, day: &str, multiplier: Decimal) -> Result<&ContractRates> {
         ensure!(day == self.login_trading_day, "CTP commission rate trading day mismatch");
         let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
@@ -361,6 +328,44 @@ impl TraderSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Candidate rounding is an isolated experiment, never runtime policy.
+    impl RateTerms {
+        /// Candidate settlement estimate, independently of reported account funds.
+        /// Only the isolated fixture exercises this policy; applicability must
+        /// be established by the caller. Mixed/sub-cent fixed terms are unverified.
+        fn settlement_candidate(self, price: Decimal, multiplier: i32, qty: u32) -> Result<Decimal> {
+            let money = self.by_money.context("Unknown by-money rate")?;
+            let volume = self.by_volume.context("Unknown by-volume rate")?;
+            ensure!(money.is_zero() || volume.is_zero(), "Mixed fee settlement unverified");
+            ensure!(volume.round_dp(2) == volume, "Sub-cent fixed fee settlement unverified");
+            let raw = self.estimate(price, multiplier, qty)?;
+            Ok(raw.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero))
+        }
+    }
+
+    impl RateFacts {
+        /// Same bound facts and scope as the raw estimate, but with the candidate
+        /// settled-cent arithmetic. Not a settlement report or a production gate.
+        pub(crate) fn estimate_settlement_commission(
+            &self, instrument: InstrumentId, day: &str, offset: Offset,
+            price: Decimal, multiplier: Decimal, quantity: u32,
+        ) -> Result<(Decimal, u64)> {
+            let row = self.bound_contract(instrument, day, multiplier)?;
+            let rate = &row.commission.rate;
+            // Keep the isolated settlement experiment limited to identical
+            // terms. Its rounding assumptions do not cover arbitrary splits.
+            ensure!(offset != Offset::Close || rate.close == rate.close_today,
+                "CTP generic close settlement allocation unverified");
+            let terms = match offset {
+                Offset::Open => rate.open,
+                Offset::Close | Offset::CloseYesterday => rate.close,
+                Offset::CloseToday => rate.close_today,
+            };
+            Ok((terms.settlement_candidate(price, row.multiplier, quantity)?, row.commission.received_at_ns))
+        }
+    }
+
 
     fn login() -> TraderLogin {
         TraderLogin { broker_id: "9999".into(), user_id: "login".into(), trading_day: "20261208".into(),
