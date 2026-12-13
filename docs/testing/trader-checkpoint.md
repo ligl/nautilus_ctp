@@ -715,3 +715,8 @@ Owner 本机基线 99f058d，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 pass
 ## 2026-12-13 主线：停机与混合撤单专项集成候选
 
 依据 §13.34 增加 --command-races 三个 LiveNode 隔离场景（commission-shutdown、batch-cancel-rejected、batch-cancel-late），覆盖实际费率等待后停机的最终 Core cache、明确拒绝和未决后迟到回报与其他撤单成员的交错、重复回报与原始命令身份。尚未本机编译/执行；无生产源码、费率或权限改动。
+
+
+### §13.34 首轮失败与上游停机契约（2026-12-13）
+
+Owner 7ed8e92 CTP 6.7.13 已编译；commission-shutdown FAIL：已进入手续费查询等待、Trader 正常 Release、Strategy 收到 OrderDenied，Core 返回 Submission recovery incomplete at shutdown: unresolved client order IDs ["O-OPEN"]。原 run? 提前返回，最终 cache 未验证，后续两混合撤单场景和 OpenCTP 未执行。源码确认锁定 Core 在断开客户端前冻结 unresolved snapshot，晚到事件不能更改停机结论。§13.35 记录 clean shutdown BLOCKED，测试仅精确验证该错误与最终 Denied cache 的组合，不关闭保护、不绕过 Core。修改后待双 SDK --command-races；无生产代码或权限变化。

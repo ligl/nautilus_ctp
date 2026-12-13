@@ -786,7 +786,13 @@ async fn native_live_node_orders() -> Result<()> {
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
     if scenario == "commission-shutdown" {
-        run?;
+        // The pinned LiveNode freezes unresolved submissions at the end
+        // of the grace period, BEFORE disconnect signals this worker.
+        // Preserve its conservative shutdown failure, but independently
+        // require the final drain to apply our definitely-unsent denial.
+        let error = run.expect_err("Pinned Core must retain the grace-period recovery failure");
+        assert_eq!(format!("{error:#}"),
+            "Submission recovery incomplete at shutdown: unresolved client order IDs [\"O-OPEN\"]");
         {
             let cache = cache.borrow();
             assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 1);
@@ -796,12 +802,14 @@ async fn native_live_node_orders() -> Result<()> {
             assert!(order.trade_ids().is_empty());
             use nautilus_model::events::OrderEventAny;
             assert!(!order.events().iter().any(|event| matches!(event, OrderEventAny::Submitted(_))));
+            assert_eq!(order.events().iter().filter(|event| matches!(event, OrderEventAny::Denied(_))).count(), 1);
             assert_eq!(order.events().iter().filter(|event| matches!(event, OrderEventAny::Denied(denied)
                 if denied.reason.as_str() == "CTP shutdown before native send")).count(), 1);
             assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
         }
         node.dispose();
         drop(node);
+        println!("Fixture Core shutdown retained unresolved verdict; final unsent denial applied");
         println!("standard LiveNode execution: {scenario} PASS");
         return Ok(());
     }

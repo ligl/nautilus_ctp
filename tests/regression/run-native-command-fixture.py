@@ -353,6 +353,8 @@ def main():
             if scenario == "batch-cancel-late":
                 assert result.stdout.count("Fixture Trader late first batch cancellation during second action") == 1, scenario
             if scenario == "commission-shutdown":
+                assert result.stdout.count("Fixture Core shutdown retained unresolved verdict; final unsent denial applied") == 1, scenario
+                assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
                 assert result.stdout.count("Fixture Trader on-demand exact instrument lookup") == 1, scenario
                 assert result.stdout.count("Fixture Trader entered on-demand commission query") == 1, scenario
                 assert result.stdout.count("Fixture Trader commission response withheld for shutdown") == 1, scenario
