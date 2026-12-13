@@ -417,25 +417,22 @@ mod native {
                         let row = rows.iter().find(|row| row["instrument_id"] == id.to_string())
                             .context("Missing requested contract rate")?;
                         ensure!(
-                            rates["schema_version"] == 1
+                            rates["schema_version"] == 2
                                 && rates["login_trading_day"] == raw["trading_day"]
                                 && rates["effective_time_verified"] == false
                                 && row["multiplier"].as_i64().is_some_and(|value| value > 0)
-                                && row["margin"]["received_at_ns"].as_u64().is_some()
+                                && row.get("margin").is_some_and(serde_json::Value::is_null)
+                                && rates.get("broker_params").is_some_and(serde_json::Value::is_null)
                                 && row["commission"]["received_at_ns"].as_u64().is_some(),
                             "CTP rate observation changed across the Core boundary"
                         );
                         if env::var("CTP_FIXTURE_VERIFY_RATE_VALUES").as_deref() == Ok("1") {
                             ensure!(
-                                row["margin"]["investor_range"] == "single"
-                                    && row["margin"]["exchange_reported"] == false
-                                    && row["margin"]["rate"]["long"]["by_money"] == "0.16"
-                                    && row["margin"]["rate"]["short"]["by_volume"].is_null()
-                                    && row["commission"]["investor_range"] == "all"
+                                row["commission"]["investor_range"] == "all"
                                     && row["commission"]["exchange_reported"] == true
-                                    && row["commission"]["rate"]["close_today"]["by_money"] == "0.000101"
-                                    && rates["broker_params"]["currency_id"] == "RMB"
-                                    && rates["broker_params"]["margin_price_type"] == "4",
+                                    && row["commission"]["rate"]["open"]["by_money"] == "0.0001"
+                                    && row["commission"]["rate"]["close"]["by_money"] == "0.0001"
+                                    && row["commission"]["rate"]["close_today"]["by_money"] == "0.000101",
                                 "CTP fixture rate values differ from the native input"
                             );
                         }

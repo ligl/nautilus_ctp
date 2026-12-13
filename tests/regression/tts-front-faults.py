@@ -1277,14 +1277,16 @@ async def run_trader_fixture(args):
         )
         assert not any(line.startswith(("CTP restored", "CTP recovery ")) for line in lines)
         if args.fault == "trader-rates-wrong-scope":
-            margin = next(i for i, line in enumerate(lines)
-                          if "Fixture Trader rate query margin completed" in line)
+            commission = next(i for i, line in enumerate(lines)
+                              if "Fixture Trader rate query commission completed" in line)
             rejected = next(i for i, line in enumerate(lines)
                             if "CTP account bootstrap failed: CTP rate investor mismatch" in line)
             released = next(i for i, line in enumerate(lines)
                             if i > rejected and "Fixture Trader released" in line)
-            assert margin < rejected < released
-            assert not any("Fixture Trader rate query commission completed" in line for line in lines)
+            assert commission < rejected < released
+            assert sum("Fixture Trader rate query commission completed" in line for line in lines) == 1
+            assert not any("Fixture Trader rate query margin completed" in line
+                           or "Fixture Trader rate query broker params completed" in line for line in lines)
             assert not any("CTP account facts visible in Nautilus" in line
                            or "CTP rate facts visible in Nautilus" in line
                            or "Updated AccountState" in line
@@ -1333,9 +1335,9 @@ async def run_trader_fixture(args):
     assert not any("Fixture Trader position detail query completed" in line for line in lines)
     assert not any("Updated AccountState" in line for line in lines[after[0]:stopped])
     if with_rates:
-        for kind in ("broker params", "margin", "commission"):
-            marker = f"Fixture Trader rate query {kind} completed"
-            assert sum(marker in line for line in lines) == 1, kind
+        assert sum("Fixture Trader rate query commission completed" in line for line in lines) == 1
+        assert not any("Fixture Trader rate query margin completed" in line
+                       or "Fixture Trader rate query broker params completed" in line for line in lines)
     print(f"{args.fault}: startup verified, active route loss propagated, MD survived, native handle released")
 
 

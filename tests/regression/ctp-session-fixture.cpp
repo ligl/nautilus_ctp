@@ -458,7 +458,7 @@ public:
             request->HedgeFlag != THOST_FTDC_HF_Speculation) return -1;
         CThostFtdcInstrumentMarginRateField row{};
         std::strcpy(row.BrokerID, "0000");
-        std::strcpy(row.InvestorID, std::getenv("CTP_FIXTURE_WRONG_RATE_SCOPE") ? "other" : "investor");
+        std::strcpy(row.InvestorID, "investor");
         std::strcpy(row.InstrumentID, request->InstrumentID);
         row.InvestorRange = THOST_FTDC_IR_Single;
         row.HedgeFlag = THOST_FTDC_HF_Speculation;
@@ -506,7 +506,9 @@ public:
         std::strcpy(row.BrokerID, "0000");
         std::snprintf(row.ExchangeID, sizeof(row.ExchangeID), "%s", fee_market());
         std::strcpy(row.InstrumentID, request->InstrumentID);
-        row.InvestorRange = THOST_FTDC_IR_All;
+        const bool wrong_scope = std::getenv("CTP_FIXTURE_WRONG_RATE_SCOPE") != nullptr;
+        if (wrong_scope) std::strcpy(row.InvestorID, "other");
+        row.InvestorRange = wrong_scope ? THOST_FTDC_IR_Single : THOST_FTDC_IR_All;
         row.BizType = THOST_FTDC_BZTP_Future;
         row.OpenRatioByMoney = 0.0001;
         row.CloseRatioByMoney = 0.0001;
@@ -529,7 +531,7 @@ public:
         std::printf("Fixture Trader rate query commission completed\n");
         std::fflush(stdout);
         spi_->OnRspQryInstrumentCommissionRate(&row, nullptr, id, true);
-        commission_receipt_second_ = std::time(nullptr);
+        commission_receipt_second_.store(wall_second());
         return 0;
     }
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
@@ -1102,12 +1104,28 @@ private:
                             std::strcmp(scenario, "public-replay") == 0);
     }
 
-    static void stamp_current(CThostFtdcOrderField& order, CThostFtdcTradeField& trade) {
+    static std::time_t wall_second() {
+        // Use the same high-resolution wall-clock domain as Rust SystemTime.
+        // libc time() can lag clock_gettime near a second boundary.
+        return static_cast<std::time_t>(std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+
+    void stamp_current(CThostFtdcOrderField& order, CThostFtdcTradeField& trade) {
         std::snprintf(order.ExchangeID, sizeof(order.ExchangeID), "%s", fee_market());
         std::snprintf(order.InstrumentID, sizeof(order.InstrumentID), "%s", fee_symbol());
         std::strcpy(trade.ExchangeID, order.ExchangeID);
         std::strcpy(trade.InstrumentID, order.InstrumentID);
-        const auto now = std::time(nullptr) + 8 * 3600;
+        // Wire times have only second precision. A fresh simulated fill must
+        // have a whole-second timestamp strictly after the rate callback.
+        // Recheck the clock after waiting; do not fabricate future timestamps.
+        const auto observed = commission_receipt_second_.load();
+        auto second = wall_second();
+        while (second <= observed) {
+            std::this_thread::sleep_until(std::chrono::system_clock::from_time_t(observed + 1));
+            second = wall_second();
+        }
+        const auto now = second + 8 * 3600;
         std::tm local{};
         gmtime_r(&now, &local);
         std::strftime(trade.TradeDate, sizeof(trade.TradeDate), "%Y%m%d", &local);
@@ -1239,7 +1257,7 @@ private:
                             std::strcmp(scenario, "private-worker-close-dispatched-conflict") == 0);
     }
 
-    std::time_t commission_receipt_second_ = 0;
+    std::atomic<std::time_t> commission_receipt_second_{0};
 
     int r1_fill_insert(CThostFtdcInputOrderField* request, int id) {
         if (physical_refresh() && position_queries_ < 2) {
@@ -1280,9 +1298,7 @@ private:
                     || !std::strcmp(mode, "settlement-rates"))) {
             // Native wire times have second precision. The real SDK rate
             // callback must precede the simulated execution, not vice versa.
-            if (!commission_receipt_second_) return -98;
-            if (std::time(nullptr) <= commission_receipt_second_)
-                std::this_thread::sleep_until(std::chrono::system_clock::from_time_t(commission_receipt_second_ + 1));
+            if (!commission_receipt_second_.load()) return -98;
             stamp_current(order, trade);
         }
         if (rollover_recovery()) {
