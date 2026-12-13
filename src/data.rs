@@ -66,7 +66,7 @@ use crate::{
     ctp_api::{
         MdEvent, MdRecoveryAction, MdSession, NativeFrontSlot,
     },
-    market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData},
+    market_data::{CTP_BOOK_LEVELS, CtpMarketDataLevel, CtpTick, RawMarketData, WireText},
     provider::CtpInstrumentProvider,
 };
 
@@ -1208,7 +1208,7 @@ async fn run_md_session(
                         }
                     }
                     Some(MdEvent::Quote(raw)) => {
-                        if let Some(market) = markets.get_mut(&raw.sdk_instrument_id)
+                        if let Some(market) = markets.get_mut(raw.sdk_instrument_id.as_str())
                             && market.desired.requires_market_data()
                         {
                             if !market.process(raw, publisher)? {
@@ -1493,9 +1493,9 @@ impl BookLevel {
 struct MarketSnapshot {
     // Canonical identity established against the authoritative definition.
     pub instrument_id: InstrumentId,
-    pub action_day: String,
-    pub trading_day: String,
-    pub update_time: String,
+    pub action_day: WireText<9>,
+    pub trading_day: WireText<9>,
+    pub update_time: WireText<9>,
     pub update_millis: i32,
     pub bids: [BookLevel; CTP_BOOK_LEVELS],
     pub asks: [BookLevel; CTP_BOOK_LEVELS],
@@ -1522,16 +1522,16 @@ impl MarketSnapshot {
         let exchange = raw.exchange()?;
         let market = split_future_id(&instrument.id)?.1;
         ensure!(
-            raw.sdk_instrument_id == instrument.raw_symbol.as_str(),
+            raw.sdk_instrument_id.as_str() == instrument.raw_symbol.as_str(),
             "CTP quote instrument mismatch"
         );
         ensure!(
             exchange.is_none_or(|exchange| exchange == market),
             "CTP quote exchange mismatch"
         );
-        // Raw delivery needs the original strings. Otherwise move their
-        // allocations from the owned callback input instead of copying them.
-        let text = |field: &mut String| {
+        // Normal native labels are inline. Preserve raw ownership when
+        // requested; otherwise move even the exceptional replay allocation.
+        let text = |field: &mut WireText<9>| {
             if preserve_raw { field.clone() } else { std::mem::take(field) }
         };
         Ok(Self {
@@ -1597,13 +1597,23 @@ fn snapshot_datetime(row: &MarketSnapshot) -> Result<DateTime> {
         (0..1000).contains(&row.update_millis),
         "Invalid CTP UpdateMillisec"
     );
-    Ok(DateTime::strptime(
-        "%Y%m%d %H:%M:%S%.f",
-        format!(
-            "{} {}.{:03}",
-            row.action_day, row.update_time, row.update_millis
-        ),
-    )?)
+    let day = row.action_day.as_str();
+    let time = row.update_time.as_str();
+    const FORMAT: &str = "%Y%m%d %H:%M:%S%.f";
+    if day.len() == 8 && time.len() == 8 {
+        // Same parser and byte sequence as the former format! path,
+        // but no intermediate heap string for native YYYYMMDD HH:MM:SS.
+        let mut input = *b"00000000 00:00:00.000";
+        input[..8].copy_from_slice(day.as_bytes());
+        input[9..17].copy_from_slice(time.as_bytes());
+        let value = row.update_millis as u16;
+        input[18] = b'0' + (value / 100) as u8;
+        input[19] = b'0' + ((value / 10) % 10) as u8;
+        input[20] = b'0' + (value % 10) as u8;
+        return Ok(DateTime::strptime(FORMAT, std::str::from_utf8(&input)?)?);
+    }
+    // Retain legacy parser behavior for unusual/malformed replay input.
+    Ok(DateTime::strptime(FORMAT, format!("{day} {time}.{:03}", row.update_millis))?)
 }
 
 fn snapshot_timestamp(local: DateTime) -> Result<UnixNanos> {
