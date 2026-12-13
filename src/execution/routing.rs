@@ -179,39 +179,72 @@ impl ReportRoutes {
         Ok(times)
     }
 
-    /// Compare a repeat observation with native evidence already delivered
-    /// in this generation. No route mutation or inferred Core application.
+    /// Compare a repeat account-wide mass observation with all previously
+    /// retained native facts, including fills not yet associated to orders.
+    /// A query is not a private stream ACK or a new quota basis. Discovery
+    /// of an unobserved trade or a contradictory/incomplete snapshot breaks
+    /// a previously certified economic continuation.
     pub(super) fn validate_repeat_snapshot(&self, generation: u64,
         orders: &[InvestorRow<OrderSnapshot>], trades: &[InvestorRow<TradeSnapshot>],
     ) -> Result<reconciliation::CancelTimes> {
-        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
-        let routes = active.as_ref().filter(|r| r.generation == generation && r.fault.is_none())
+        let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_mut().filter(|r| r.generation == generation && r.fault.is_none())
             .context("CTP mass report route expired")?;
-        let mut times = reconciliation::CancelTimes::new();
-        for row in orders {
-            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
-                .context("Missing CTP mass order definition")?;
-            let venue = reconciliation::order_id(instrument.id(), &row.trading_day, &row.system_id)?;
-            if let Some(prior) = routes.native_orders.get(&venue) {
-                routes.check_order_witness(venue, row)?;
-                ensure!(row.traded >= prior.native.traded, "CTP mass order regresses known fills");
-                if matches!(prior.native.state, Some(OrderState::Canceled | OrderState::Filled)) {
-                    ensure!(row.state == prior.native.state && row.traded == prior.native.traded,
-                        "CTP mass order contradicts terminal observation");
+        let result = (|| -> Result<_> {
+            let mut times = reconciliation::CancelTimes::new();
+            let mut order_ids = std::collections::HashSet::new();
+            for row in orders {
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
+                    .context("Missing CTP mass order definition")?;
+                let venue = reconciliation::order_id(instrument.id(), &row.trading_day, &row.system_id)?;
+                ensure!(order_ids.insert(venue), "CTP duplicate mass order identity");
+                if let Some(prior) = routes.native_orders.get(&venue) {
+                    routes.check_order_witness(venue, row)?;
+                    ensure!(row.traded >= prior.native.traded, "CTP mass order regresses known fills");
+                    if matches!(prior.native.state, Some(OrderState::Canceled | OrderState::Filled)) {
+                        ensure!(row.state == prior.native.state && row.traded == prior.native.traded,
+                            "CTP mass order contradicts terminal observation");
+                    }
+                    if let Some(canceled) = prior.canceled { times.insert(venue, canceled); }
                 }
-                if let Some(canceled) = prior.canceled { times.insert(venue, canceled); }
+            }
+            ensure!(routes.native_orders.keys().all(|id| order_ids.contains(id)),
+                "CTP repeat mass omits a retained native order");
+
+            let mut trade_ids = std::collections::HashSet::new();
+            let mut discovered = false;
+            for row in trades {
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
+                    .context("Missing CTP mass trade definition")?;
+                let trade = reconciliation::trade_id(instrument.id(), &row.trading_day, &row.trade_id)?;
+                ensure!(trade_ids.insert(trade), "CTP duplicate mass trade identity");
+                if let Some(prior) = routes.trades.get(&trade) {
+                    ensure!(prior.native == *row.trade(), "CTP mass trade contradicts delivered evidence");
+                } else if let Some(prior) = routes.held.get(&trade) {
+                    ensure!(prior.native == *row.trade(), "CTP mass trade contradicts held evidence");
+                } else {
+                    // Do not replay this trade into the private quota state.
+                    // The missing callback may invalidate ordering of other
+                    // fills too; discard the account's certified bases.
+                    discovered = true;
+                }
+            }
+            ensure!(routes.trades.keys().chain(routes.held.keys()).all(|id| trade_ids.contains(id)),
+                "CTP repeat mass omits a retained native trade");
+            Ok((times, discovered))
+        })();
+        match result {
+            Ok((times, discovered)) => {
+                if discovered { routes.commission_quotas.clear(); }
+                Ok(times)
+            }
+            Err(error) => {
+                routes.commission_quotas.clear();
+                Err(error)
             }
         }
-        for row in trades {
-            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let instrument = routes.definitions.get(&(exchange, row.instrument.clone()))
-                .context("Missing CTP mass trade definition")?;
-            let trade = reconciliation::trade_id(instrument.id(), &row.trading_day, &row.trade_id)?;
-            ensure!(routes.trades.get(&trade).is_none_or(|prior| prior.native == *row.trade()),
-                "CTP mass trade contradicts delivered evidence");
-        }
-        Ok(times)
     }
 
     pub(super) fn is_active(&self, generation: u64) -> bool {
@@ -931,6 +964,11 @@ mod tests {
                 Money::from("13 CNY"));
         }
         assert!(events.try_recv().is_err());
+        let held_rows = [&opening, &closing].into_iter().map(|row|
+            InvestorRow::trade_for_test(row.clone(), "test", "investor")).collect::<Vec<_>>();
+        routes.validate_repeat_snapshot(1, &[], &held_rows)?;
+        assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().commission_quotas.get(&key), Some(&0));
+        assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.len(), 2);
         // Associate in reverse order: the fee must remain its observed
         // amount and the quota must not be advanced again.
         for row in [&closing, &opening] {
@@ -964,8 +1002,31 @@ mod tests {
             assert!(live.held.is_empty());
             assert_eq!(live.commission_quotas.get(&key), Some(&0));
         }
+        // An account-wide repeat query must cover each previously witnessed
+        // native order and trade. It must not re-apply existing fills.
+        let (orders, trades) = {
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            (live.native_orders.values().map(|row| row.native.clone()).collect::<Vec<_>>(),
+                [&opening, &closing].into_iter().map(|row|
+                    InvestorRow::trade_for_test(row.clone(), "test", "investor")).collect::<Vec<_>>())
+        };
+        routes.validate_repeat_snapshot(1, &orders, &trades)?;
+        assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().commission_quotas.get(&key), Some(&0));
+        assert!(routes.validate_repeat_snapshot(1, &orders, &trades[..1]).is_err());
+        assert!(routes.active.lock().unwrap().as_ref().unwrap().commission_quotas.is_empty());
+        // Restore the synthetic basis only in this isolated test. A new
+        // query trade is not automatically inserted/applied to quota state.
+        routes.active.lock().unwrap().as_mut().unwrap().commission_quotas.insert(key.clone(), 0);
+        let discovered = trade("44", "103", "77", CtpOrderSide::Buy, Offset::Open, 1, "09:03:00");
+        let mut extended = trades.clone();
+        extended.push(InvestorRow::trade_for_test(discovered, "test", "investor"));
+        routes.validate_repeat_snapshot(1, &orders, &extended)?;
+        assert!(routes.active.lock().unwrap().as_ref().unwrap().commission_quotas.is_empty());
+        assert!(routes.validate_repeat_snapshot(1, &orders[..1], &trades).is_err());
         // A failed fee calculation consumes no trusted continuation: the
         // generation must be retired by the normal private consumer.
+        routes.active.lock().unwrap().as_mut().unwrap().commission_quotas.insert(key.clone(), 0);
         let failed = trade("44", "103", "77", CtpOrderSide::Buy, Offset::Open, 1, "09:03:00");
         assert!(routes.deliver_live(1, day, &emitter, event(&failed), None).is_err());
         assert!(!routes.active.lock().unwrap().as_ref().unwrap().commission_quotas.contains_key(&key));

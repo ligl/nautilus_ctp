@@ -603,3 +603,7 @@ Recovered/terminal private trade path now shares the live report rate gate rathe
 ## ExchangeRules — native quantity bounds are not generic Offset bounds
 
 Preserve raw limit/market quantities without promoting identical type values to Core min/max. General intent validates independently supplied generic bounds and metadata shape; the existing isolated preparation retains its raw conservative comparison. Updated all-market intent cases, Provider unit/SDK fixture expectations and design docs. Rebuild old cached definitions through standard host loading if they contain legacy inferred bounds. No native send expansion, no per-offset evidence source or daily opening quota implementation. Rust and native tests not run. See design §16.
+
+## ExchangeRules — quota continuity and recovery evidence
+
+Account-wide repeat mass now requires retained native order, delivered trade and held trade coverage; mismatches or newly discovered query trades invalidate the certified quota map, not the existing identity witnesses or fees. Expanded controlled DCE test. Existing owner-local extraction now computes conditional day-start quota intervals and position cross-check counts on locally consistent three-query observations, without declaring completeness or activating a production seed. Rust and owner-local evidence checks not executed in this session. See design §17.

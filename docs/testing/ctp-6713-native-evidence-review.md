@@ -126,3 +126,12 @@ python3 tests/regression/check-ctp-settlement.py --events "$EVENTS" --body "$BOD
 工具仅接受现有采集器的单次请求 17。按回调顺序检查请求、连接及分片范围、序号连续性、错误和终止标记、每片长度及 SHA-256、完整事件文件摘要和正文末尾。允许末片直接结束或空行结束。序号检查只用作本工具的保守筛查，不假定首个序号或跨请求连续性。空正文或不支持的形态返回 UNVERIFIED。BYTES_MATCH 仅说明本地文件与记录一致，不证明柜台发送完整、账户身份、账单日期或手续费归属；固定别名 A 也无法关联跨次采集的实际账户。
 
 后续需要在本机核对账单格式、实际账户、日期、币种和费用列语义，再用交易所、合约、成交号及方向、开平、数量、价格检验唯一对应。仅有汇总、歧义、缺行或来源不明时不生成费用。当前历史查询限登录交易日，次日取得的结算正文不能补齐断线当日实时对账。即使证明历史费用，仍需验证跨日成交覆盖、Core 身份和来源可追溯性。不得自动重写已入账事件。
+
+### Quota recovery targeted evidence (2026-12-13)
+
+Existing extractor output adds `quota_recovery_candidates_by_run`: one login and successful position/order/trade query per connection, locally observed quiet response interval, identity/cumulative checks, second-group bounds and explicit physical today comparison, summarized by six markets. Output does not certify full remote query coverage, callback causal order or handoff; no seed is installed. Run against previously inventoried captures, no new SDK connections:
+```bash
+python3 tests/regression/extract-ctp-6713-evidence.py --self-test
+python3 tests/regression/extract-ctp-6713-evidence.py > test_data/local/evidence/validation/ctp-6713-domain-evidence.json
+```
+Only `quota_recovery_candidates_by_run` aggregate portion is needed for quota analysis. Existing full file includes historical excerpts; keep raw captures local and review before sharing. If DCE/CZCE/CFFEX scopes remain absent, this is a coverage limitation, not a failed formula. GFEX fee rule is still unproven; SHFE/INE do not need quota. No Rust or actual capture execution in connector session.

@@ -156,6 +156,191 @@ def trade_sequence_counts(events):
         "mixed_groups_with_distinct_positive_cross_offset_sequence"
     )} for kind in ("trade", "trade_update")}
 
+def quota_recovery_candidates(events):
+    """Aggregate only; never certify remote history or an economic cut.
+
+    Require one successful query batch of each kind per connection after
+    a single successful login, with no observed private update between
+    the first and last query response. Even this is only local evidence.
+    Native IDs are used transiently for comparisons, never returned.
+    """
+    from datetime import datetime
+
+    markets = ("SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX")
+    quota_markets = ("DCE", "CZCE", "CFFEX")
+    counts = Counter()
+    by_market = {market: Counter() for market in markets}
+
+    def positive_or_zero(value):
+        return type(value) is int and value >= 0
+
+    def key(row, field):
+        scope = tuple(row.get(k) for k in ("ExchangeID", "InstrumentID", "TradingDay"))
+        identity = row.get(field)
+        if (scope[0] not in markets or
+                not all(isinstance(v, str) and v.strip() for v in scope) or
+                not isinstance(identity, str) or not identity.strip()):
+            raise ValueError("invalid native identity")
+        return (*scope, identity.strip())
+
+    def scope_check(row, day):
+        if (row.get("TradingDay") != day or row.get("account_alias") != "A"
+                or row.get("InvestUnitID") not in (None, "")):
+            raise ValueError("unsupported account/day scope")
+        evidence = row.get("identity_evidence")
+        if not isinstance(evidence, dict) or evidence.get("broker") != "MATCH":
+            raise ValueError("missing broker identity evidence")
+        if evidence.get("subject_vs_login_user") != "MATCH":
+            raise ValueError("missing subject identity evidence")
+
+    def query_batch(items, kind):
+        rows = [(i, e) for i, e in items if e.get("kind") == kind]
+        if not rows:
+            raise ValueError("missing query")
+        ids = {e.get("request_id") for _, e in rows}
+        if (len(ids) != 1 or type(next(iter(ids))) is not int
+                or any(e.get("error_id") not in (None, 0) for _, e in rows)
+                or [e.get("is_last") for _, e in rows] != [False] * (len(rows) - 1) + [True]):
+            raise ValueError("ambiguous or incomplete query")
+        if any(not isinstance(e.get("data"), dict) and
+               not (i == rows[-1][0] and e.get("data") is None) for i, e in rows):
+            raise ValueError("invalid query payload")
+        return rows[0][0], rows[-1][0], [e["data"] for _, e in rows if isinstance(e.get("data"), dict)]
+
+    connections = {}
+    for index, event in enumerate(events):
+        connection = event.get("connection")
+        if event.get("domain") == "Trader" and isinstance(connection, str) and connection:
+            connections.setdefault(connection, []).append((index, event))
+
+    for items in connections.values():
+        counts["connections"] += 1
+        try:
+            logins = [(i, e) for i, e in items if e.get("kind") == "login"
+                      and e.get("error_id") in (None, 0) and isinstance(e.get("data"), dict)]
+            if len(logins) != 1:
+                raise ValueError("ambiguous login")
+            login_index, login = logins[0]
+            day = login["data"].get("TradingDay")
+            if not isinstance(day, str) or not re.fullmatch(r"[0-9]{8}", day):
+                raise ValueError("invalid login day")
+            datetime.strptime(day, "%Y%m%d")
+            items = [(i, e) for i, e in items if i > login_index]
+            batches = [query_batch(items, k) for k in ("position", "order", "trade")]
+            first, last = min(x[0] for x in batches), max(x[1] for x in batches)
+            if any(first <= i <= last and e.get("kind") in (
+                    "order_update", "trade_update", "front_disconnected", "front_connected", "login"
+                    ) for i, e in items):
+                raise ValueError("observed activity across queries")
+            positions, orders, trades = (x[2] for x in batches)
+            native_orders = {}
+            filled = Counter()
+            for row in orders:
+                scope_check(row, day)
+                # Unaccepted zero-fill rows without a venue identity
+                # cannot establish a history key. Reject the batch rather
+                # than infer their identity or cumulative economics.
+                identity = key(row, "OrderSysID")
+                qty = row.get("VolumeTraded")
+                if identity in native_orders or not positive_or_zero(qty):
+                    raise ValueError("invalid order coverage")
+                native_orders[identity] = row
+
+            groups = {}
+            seen_trades = set()
+            for row in trades:
+                scope_check(row, day)
+                identity = key(row, "TradeID")
+                order_id = key(row, "OrderSysID")
+                order = native_orders.get(order_id)
+                qty = row.get("Volume")
+                offset, direction = row.get("OffsetFlag"), row.get("Direction")
+                if (identity in seen_trades or order is None or not positive_or_zero(qty)
+                        or qty == 0 or direction not in ("0", "1")
+                        or offset not in ("0", "1", "3", "4")
+                        or order.get("Direction") != direction
+                        or order.get("CombOffsetFlag") != offset
+                        or row.get("HedgeFlag") != "1" or order.get("CombHedgeFlag") != "1"):
+                    raise ValueError("invalid trade coverage")
+                seen_trades.add(identity)
+                filled[order_id] += qty
+                market = identity[0]
+                if market not in quota_markets:
+                    continue
+                if offset not in ("0", "1"):
+                    raise ValueError("noncanonical quota market offset")
+                date, clock = row.get("TradeDate"), row.get("TradeTime")
+                if (not isinstance(date, str) or not re.fullmatch(r"[0-9]{8}", date)
+                        or not isinstance(clock, str) or not re.fullmatch(r"[0-9]{2}:[0-9]{2}:[0-9]{2}", clock)):
+                    raise ValueError("invalid trade civil time")
+                stamp = datetime.strptime(date + clock, "%Y%m%d%H:%M:%S")
+                held_side = direction if offset == "0" else ("1" if direction == "0" else "0")
+                scope = (*identity[:3], held_side)
+                group = groups.setdefault(scope, {}).setdefault(stamp, [0, 0])
+                group[int(offset)] += qty
+            if any(filled[identity] != row["VolumeTraded"] for identity, row in native_orders.items()):
+                raise ValueError("cumulative trade coverage mismatch")
+
+            today_by_scope = {}
+            for row in positions:
+                scope_check(row, day)
+                market = row.get("ExchangeID")
+                if market not in markets:
+                    raise ValueError("unknown position exchange")
+                if market not in quota_markets:
+                    continue
+                qty, today = row.get("Position"), row.get("TodayPosition")
+                side = row.get("PosiDirection")
+                raw = row.get("InstrumentID")
+                if (not isinstance(raw, str) or not raw.strip() or side not in ("2", "3")
+                        or row.get("HedgeFlag") != "1"
+                        or not positive_or_zero(qty) or not positive_or_zero(today) or today > qty):
+                    raise ValueError("invalid quota market position")
+                scope = (market, raw, day, "0" if side == "2" else "1")
+                if scope in today_by_scope:
+                    raise ValueError("duplicate combined position")
+                today_by_scope[scope] = today
+        except (ValueError, TypeError, KeyError):
+            counts["unusable_connections"] += 1
+            continue
+
+        counts["locally_cross_checked_connections"] += 1
+        for scope in groups.keys() | today_by_scope.keys():
+            market = scope[0]
+            counter = by_market[market]
+            counter["candidate_scopes"] += 1
+            # Conditional on full current-day coverage, A starts at zero.
+            # Same-second execution order remains unknown. Do not use
+            # callback ordering, TradeID or SequenceNo as a tie-breaker.
+            low = high = 0
+            for opened, closed in (groups.get(scope, {})[k] for k in sorted(groups.get(scope, {}))):
+                low = max(low + opened - closed, 0)
+                high = max(high - closed, 0) + opened
+            counter["same_second_order_ambiguous" if low != high else "conditional_replay_exact"] += 1
+            today = today_by_scope.get(scope)
+            if today is None:
+                counter["missing_explicit_today_position"] += 1
+            elif low > today:
+                counter["replay_conflicts_with_physical_today"] += 1
+            else:
+                # A <= T only under the studied FIFO/fee-quota model.
+                # A zero row is an explicit observation, not absent data.
+                counter["compatible_with_physical_today"] += 1
+                if today == 0:
+                    counter["explicit_zero_today"] += 1
+                if low == min(high, today):
+                    counter["conditional_current_quota_exact"] += 1
+
+    return {
+        "local_checks": dict(counts),
+        "markets": {market: {"model": ("DATED" if market in ("SHFE", "INE") else
+                    "CONDITIONAL_QUOTA" if market in quota_markets else "FEE_MODEL_UNPROVEN"),
+                    **dict(counter)} for market, counter in by_market.items()},
+        "remote_day_coverage": "UNPROVEN",
+        "private_query_handoff": "UNPROVEN",
+        "production_quota_seed": "NONE",
+    }
+
 def analyze(root, manifest):
     if manifest.get("schema") != 1 or not isinstance(manifest.get("runs"), list):
         raise ValueError("expected inventory schema 1")
@@ -166,6 +351,7 @@ def analyze(root, manifest):
     rejected = []
     detailed = {}
     sequence_counts = {}
+    quota_candidates = {}
     for run in manifest["runs"]:
         if run.get("status") != "INVENTORIED" or run.get("provenance") not in ("HISTORICAL_LABEL_ONLY", "RUNTIME_VERSION_AND_HASH_REPORTED"):
             continue
@@ -188,6 +374,7 @@ def analyze(root, manifest):
             continue
         verified.append(name)
         sequence_counts[name] = trade_sequence_counts(events)
+        quota_candidates[name] = quota_recovery_candidates(events)
         for event in events:
             data = event.get("data")
             if event.get("kind") not in ("order", "order_update") or event.get("domain") != "Trader" or not isinstance(data, dict):
@@ -207,6 +394,7 @@ def analyze(root, manifest):
             "order_state_counts": [{"exchange": k[0], "kind": k[1], "order_status": k[2], "submit_status": k[3], "rows": v} for k, v in sorted(state_pairs.items())],
             "selected_runs": detailed, "alias_scope": "one output only, not evidence of uniqueness",
             "trade_sequence_counts_by_run": sequence_counts,
+            "quota_recovery_candidates_by_run": quota_candidates,
             "trade_sequence_semantics": "UNPROVEN; counts are observations, not causal order or coverage",
             "private_stream_coverage": "UNPROVEN", "global_identity_uniqueness": "UNPROVEN"}
 
@@ -234,6 +422,35 @@ def self_test():
     assert excerpt["SequenceNo"] == 7 and "BrokerOrderSeq" not in excerpt
     assert excerpt["BrokerOrderSeq_alias"] == alias(key, "BrokerOrderSeq", 999)
     assert "secret-trade" not in json.dumps(excerpt)
+    common = {"ExchangeID": "DCE", "InstrumentID": "m2701", "TradingDay": "20261201",
+              "account_alias": "A", "InvestUnitID": "",
+              "identity_evidence": {"broker": "MATCH", "subject_vs_login_user": "MATCH"}}
+    def query(kind, request, rows):
+        return [{"domain": "Trader", "connection": "primary", "kind": kind,
+                 "request_id": request, "is_last": i == len(rows) - 1, "error_id": 0,
+                 "data": row} for i, row in enumerate(rows)]
+    login = {"domain": "Trader", "connection": "primary", "kind": "login",
+             "data": {"TradingDay": "20261201"}, "error_id": 0}
+    positions = [{**common, "PosiDirection": "2", "HedgeFlag": "1", "Position": 2, "TodayPosition": 2}]
+    orders = [{**common, "OrderSysID": "private-open", "Direction": "0",
+               "CombOffsetFlag": "0", "CombHedgeFlag": "1", "VolumeTraded": 2},
+              {**common, "OrderSysID": "private-close", "Direction": "1",
+               "CombOffsetFlag": "1", "CombHedgeFlag": "1", "VolumeTraded": 2}]
+    trades = [{**common, "OrderSysID": order["OrderSysID"], "TradeID": f"private-trade-{i}",
+               "Direction": order["Direction"], "OffsetFlag": order["CombOffsetFlag"],
+               "HedgeFlag": "1", "Volume": 2, "TradeDate": "20261201",
+               "TradeTime": "09:00:01"} for i, order in enumerate(orders)]
+    events = [login] + query("position", 1, positions) + query("order", 2, orders) + query("trade", 3, trades)
+    diagnostic = quota_recovery_candidates(events)
+    assert diagnostic["markets"]["DCE"]["same_second_order_ambiguous"] == 1
+    assert diagnostic["production_quota_seed"] == "NONE"
+    assert "private-" not in json.dumps(diagnostic)
+    assert quota_recovery_candidates(events[:-1])["local_checks"]["unusable_connections"] == 1
+    inconsistent = [login] + query("position", 1, positions) + query("order", 2, orders) + query("trade", 3, trades[:1])
+    assert quota_recovery_candidates(inconsistent)["local_checks"]["unusable_connections"] == 1
+    zero = [login] + query("position", 1, [{**positions[0], "TodayPosition": 0}]) + query("order", 2, orders) + query("trade", 3, trades)
+    assert quota_recovery_candidates(zero)["markets"]["DCE"]["conditional_current_quota_exact"] == 1
+    assert quota_recovery_candidates(zero)["production_quota_seed"] == "NONE"
     print("evidence excerpt self-test: PASS")
 
 if __name__ == "__main__":

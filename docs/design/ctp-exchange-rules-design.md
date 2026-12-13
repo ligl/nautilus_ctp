@@ -231,3 +231,11 @@ PhysicalInventory 接入两种运行时表示及 available(offset)，按已有�
 修复 common/parse.rs：保留四个 raw 字段与原有冲突校验，不再仅凭 limit/market 同值自动写 Core 通用 min/max。保留 host 独立设置的通用 bounds、价格/整手/正数/native i32 等不变量。SubmitIntent 对六所只检查已明确的 generic bounds 及 raw metadata 形状；旧 isolated native prepare 仍比较原 raw bounds，确保当前实际验证门禁不放宽。当前未实现可信的每合约、订单类型、Offset、有效时间数量规则来源，不能声称一手开仓/平仓已被柜台允许。后续真正六所命令准入应消费适用的 per-offset 证据（如已核实柜台返回或有效公告），不硬编码本节历史数值、维护平行全市场政策数据库或把缺证据当零。单日开仓限额是另一约束，未实现。
 
 旧版缓存定义可能已经含有从 raw 字段错误提升的通用 bounds；不猜测或自动清除 host 设置，使用标准合约加载流程从原始事实重新构建新定义，保留 Core 历史。Provider 单元、native fixture、六所意图及 host bound/recovery 测试已迁移，尚未编译执行。无新真实报撤单权限。
+
+## 17. 当前日额度基准与连续性证据（2026-12-13）
+
+复审两条真实启动路径：TraderSession execution_coverage 的零 activity_revision、public read-only mass 的三流 revision barrier、validate_order_trade_rows 的逐委托累计成交一致性、Core 已知历史全覆盖检查，以及 ReportRoutes 的 activate 锁交接，均提供有用但不同的局部证据。QUICK 不重播登录前私有历史；bIsLast 只证明本次请求响应终止；本地 revision 不证明远端三流原子截面或后续 economic stream 顺序。禁止据此直接将 day-start=0 回放的结果、物理今仓=0 或缺行当成当前运行时已证基准。已有 recover_quota、物理 A<=T 和同秒组界限只在对应计费模型与覆盖成立时使用；SHFE/INE 无需额度，DCE/CZCE/CFFEX 候选，GFEX 模型待证。
+
+修复实际的 repeat mass 连续性检查：之前只检查返回的行是否与已有 witness 冲突，遗漏已知原生订单/成交不报错。现在账户全量 repeat snapshot 核对已保留的订单、已交付成交、held 成交全部出现且身份唯一；保留原 terminal/cancel witness 检查。缺失、重复或冲突使 snapshot 拒绝并清除本代次已证额度；新出现的 query trade（即使后续可通过标准 Core reconciliation 交付）不补做私有增量更新，也清除额度。held exact replay 不重复应用。保守清除当前账户代次所有额度，避免给无充分时序证据的其他 scope 留下虚假连续性；不清除原始 witness，不改已交付费用，不改变标准报告归属。不保证发现所有静默丢包/未知历史。已有受控 DCE fixture 扩充完整重查、遗漏订单/成交、新发现成交、held 重查不重算测试；真实 quota 仍未初始化。
+
+利用既有 owner-local extract-ctp-6713-evidence.py 增加 aggregate quota_recovery_candidates_by_run。每连接仅接受一个成功 login、每类唯一成功 query 请求，终止及 payload 正常，观测到的三流 response 区间无私有更新/断线，账户/日/投保 scope 一致，trade/order identity 唯一、每委托 cumulative fills 与 trade 数量匹配。普通额度候选按交易所、合约、交易日、被影响方向及 civil second 分组，计算条件 day-start 0 的上下界并与明确的 TodayPosition 比较；缺行不置零，GFEX 不使用该费模型。只输出计数，不输出原始订单、成交、账户、价格或具体 quota。该筛选不能确认查询请求实际覆盖全日或无远端竞态，不允许作为生产种子。新增合成自检覆盖同秒歧义、零今仓条件收敛、缺行/不完整累计、脱敏。以现有本机 inventory/hash 和已保存 captures 执行即可，无需连接柜台。实际普通市场样本缺失时，需要有授权的判别性证据，而不是继续重复纯算法设计。Rust 和本机数据测试未执行；不扩大原生报撤权限。
