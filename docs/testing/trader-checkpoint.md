@@ -607,3 +607,8 @@ Preserve raw limit/market quantities without promoting identical type values to 
 ## ExchangeRules — quota continuity and recovery evidence
 
 Account-wide repeat mass now requires retained native order, delivered trade and held trade coverage; mismatches or newly discovered query trades invalidate the certified quota map, not the existing identity witnesses or fees. Expanded controlled DCE test. Existing owner-local extraction now computes conditional day-start quota intervals and position cross-check counts on locally consistent three-query observations, without declaring completeness or activating a production seed. Rust and owner-local evidence checks not executed in this session. See design §17.
+
+
+## Owner-local quota intake — evidence insufficient
+
+Owner extractor self-test PASS; submitted aggregate: 3 runs, 3 connections, 2 locally cross-checked, 1 unusable, zero reported candidate scopes. No actual dynamic quota verification or production seed; no reason for the rejected connection in the aggregate. Current code remains uncompiled in connector session. Next consolidated offline project validation, then targeted ordinary-market native evidence if authorized. See design §17.1.
