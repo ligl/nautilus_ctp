@@ -169,6 +169,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rejected_callback_reservation_never_constructs_payload() {
+        let (sink, stream) = callback_queue::<u32>(1);
+        let validity = sink.validity();
+        sink.emit(1);
+        sink.emit_with(|| panic!("A full queue must not construct a second payload"));
+        assert!(validity.is_overflowed());
+        sink.emit_with(|| panic!("An overflowed generation must not construct payloads"));
+        drop(stream);
+
+        let (sink, stream) = callback_queue::<u32>(1);
+        let validity = sink.validity();
+        validity.front_connected();
+        validity.confirm_login().unwrap();
+        drop(stream);
+        sink.emit_with(|| panic!("A closed queue must not construct payloads"));
+        assert!(!validity.is_valid());
+    }
+
     #[tokio::test]
     async fn overflow_wakes_a_receiver_after_the_queue_was_drained() {
         use std::{future::{Future, poll_fn}, task::Poll};

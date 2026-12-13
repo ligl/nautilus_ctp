@@ -293,6 +293,26 @@ async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_cont
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn command_request_ids_share_query_sequence_without_consuming_query_spacing() {
+    let (sink, stream) = callback_queue(2);
+    let validity = sink.validity();
+    validity.front_connected();
+    validity.confirm_login().unwrap();
+    let mut events = TraderEvents::new(stream);
+    let mut requests = TraderRequests::new();
+    let started = time::Instant::now();
+
+    assert_eq!(requests.send(&mut events, "first query", |_| 0).await.unwrap(), FIRST_REQUEST_ID);
+    let deadline = requests.next_query_at();
+    assert_eq!(requests.reserve_id().unwrap(), FIRST_REQUEST_ID + 1);
+    assert_eq!(requests.reserve_id().unwrap(), FIRST_REQUEST_ID + 2);
+    assert_eq!(requests.next_query_at(), deadline);
+    assert_eq!(time::Instant::now(), started);
+    assert_eq!(requests.send(&mut events, "next query", |_| 0).await.unwrap(), FIRST_REQUEST_ID + 3);
+    assert_eq!(time::Instant::now(), deadline);
+}
+
 #[rstest::rstest]
 #[case(-3, 2)]
 #[case(-1, 1)]

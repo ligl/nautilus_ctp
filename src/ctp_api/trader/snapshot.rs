@@ -153,7 +153,6 @@ impl OrderSnapshot {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-#[allow(dead_code)] // raw native trade fields retained for standard reporting
 pub(crate) struct TradeSnapshot {
     pub order_ref: String,
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
@@ -171,7 +170,6 @@ pub(crate) struct TradeSnapshot {
 }
 
 #[cfg_attr(test, derive(Clone))]
-#[allow(dead_code)] // raw native facts retained for standard reporting
 pub(crate) struct PositionSnapshot {
     pub exchange: Result<CtpExchange, UnknownCtpExchange>,
     pub instrument: String,

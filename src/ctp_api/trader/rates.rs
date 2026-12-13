@@ -11,7 +11,7 @@ use nautilus_common::live::dst::time;
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::common::enums::{native_future_symbol, split_future_id};
 use crate::common::exchange_rules::{RateTerms, CommissionAllocation};
@@ -127,24 +127,44 @@ impl CommissionRateRow {
     }
 }
 
-#[derive(Clone, Serialize)]
-struct ContractRates {
+#[derive(Clone)]
+struct ContractCommissionObservation {
     instrument_id: InstrumentId,
     multiplier: i32,
-    // Preserve the existing schema-2 diagnostic key as JSON null.
-    margin: (),
     commission: ObservedCommissionRate,
 }
 
+// Diagnostic schema 2 retains the historical null key, not margin state.
+impl Serialize for ContractCommissionObservation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("ContractRates", 4)?;
+        row.serialize_field("instrument_id", &self.instrument_id)?;
+        row.serialize_field("multiplier", &self.multiplier)?;
+        row.serialize_field("margin", &())?;
+        row.serialize_field("commission", &self.commission)?;
+        row.end()
+    }
+}
+
 /// An observed set, not an account-level margin model or a readiness receipt.
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub(crate) struct CommissionRateObservations {
-    schema_version: u8,
     login_trading_day: String,
-    effective_time_verified: bool,
-    // Compatibility key, serialized as null; no broker-parameter state.
-    broker_params: (),
-    contracts: Vec<ContractRates>,
+    contracts: Vec<ContractCommissionObservation>,
+}
+
+// Schema/version and deliberately unverified effective time are diagnostic
+// constants, not mutable economic facts in a Trader generation.
+impl Serialize for CommissionRateObservations {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut facts = serializer.serialize_struct("CommissionRateObservations", 5)?;
+        facts.serialize_field("schema_version", &2_u8)?;
+        facts.serialize_field("login_trading_day", &self.login_trading_day)?;
+        facts.serialize_field("effective_time_verified", &false)?;
+        facts.serialize_field("broker_params", &())?;
+        facts.serialize_field("contracts", &self.contracts)?;
+        facts.end()
+    }
 }
 
 impl CommissionRateObservations {
@@ -154,18 +174,14 @@ impl CommissionRateObservations {
         self.login_trading_day == day && self.contracts.iter().any(|row| row.instrument_id == instrument)
     }
 
-    fn append_commission(prior: Option<&Self>, day: String, row: ContractRates) -> Result<Self> {
+    fn append_commission(prior: Option<&Self>, day: String, row: ContractCommissionObservation) -> Result<Self> {
         let mut facts = if let Some(prior) = prior {
             ensure!(prior.login_trading_day == day, "CTP commission observation belongs to another trading day");
             ensure!(!prior.has_contract(row.instrument_id, &day), "CTP commission observation already exists");
             prior.clone()
         } else {
-            Self { schema_version: 2, login_trading_day: day, effective_time_verified: false,
-                broker_params: (), contracts: Vec::new() }
+            Self { login_trading_day: day, contracts: Vec::new() }
         };
-        // Version 1 is the legacy complete diagnostics observation. A
-        // commission-only row explicitly has no margin observation.
-        facts.schema_version = 2;
         facts.contracts.push(row);
         Ok(facts)
     }
@@ -197,7 +213,7 @@ impl CommissionRateObservations {
         Ok((amount, row.commission.received_at_ns))
     }
 
-    fn bound_contract(&self, instrument: InstrumentId, day: &str, multiplier: Decimal) -> Result<&ContractRates> {
+    fn bound_contract(&self, instrument: InstrumentId, day: &str, multiplier: Decimal) -> Result<&ContractCommissionObservation> {
         ensure!(day == self.login_trading_day, "CTP commission rate trading day mismatch");
         let row = self.contracts.iter().find(|row| row.instrument_id == instrument)
             .context("Missing bound CTP commission rate")?;
@@ -225,8 +241,7 @@ impl TraderSession {
             }
             ensure!(self.session_evidence().initial_evidence_unchanged(), "CTP account changed during commission queries");
             Ok::<_, anyhow::Error>(CommissionRateObservations {
-                schema_version: 2, login_trading_day: day, effective_time_verified: false,
-                broker_params: (), contracts,
+                login_trading_day: day, contracts,
             })
         }).await.context("CTP commission prefetch timed out")??;
         guard.complete()?;
@@ -258,7 +273,7 @@ impl TraderSession {
     /// Shared exact lookup and scope binding for prefetch and on-demand acquisition.
     async fn collect_commission_contract(&mut self, instrument: InstrumentId,
         mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<Option<ContractRates>> {
+    ) -> Result<Option<ContractCommissionObservation>> {
         let definition = if let Some(consumer) = on_private.as_mut() {
             self.lookup_with(instrument, Some(&mut **consumer)).await?
         } else {
@@ -267,9 +282,9 @@ impl TraderSession {
         ensure!(definition.product_class as u8 == THOST_FTDC_PC_Futures && definition.volume_multiple > 0,
             "CTP commission query requires a futures contract");
         let commission = self.query_commission_rate(instrument, on_private).await?;
-        Ok(commission.map(|commission| ContractRates {
+        Ok(commission.map(|commission| ContractCommissionObservation {
             instrument_id: instrument, multiplier: definition.volume_multiple,
-            margin: (), commission,
+            commission,
         }))
     }
 
@@ -414,9 +429,8 @@ mod tests {
             let mut commission = CommissionRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
             commission.received_at_ns = observed;
             Self {
-                schema_version: 2, login_trading_day: "20261201".into(), effective_time_verified: false,
-                broker_params: (),
-                contracts: vec![ContractRates { instrument_id: id, multiplier: 10, margin: (), commission }],
+                login_trading_day: "20261201".into(),
+                contracts: vec![ContractCommissionObservation { instrument_id: id, multiplier: 10, commission }],
             }
         }
     }
@@ -431,13 +445,13 @@ mod tests {
         for facts in [&only, &merged] {
             let json = serde_json::to_value(facts).unwrap();
             assert_eq!(json["schema_version"], 2);
+            assert_eq!(json["effective_time_verified"], false);
             assert_eq!(json.get("broker_params"), Some(&serde_json::Value::Null));
             for contract in json["contracts"].as_array().unwrap() {
                 assert_eq!(contract.get("margin"), Some(&serde_json::Value::Null));
             }
         }
         assert_eq!(first.contracts.len(), 1);
-        assert_eq!(merged.schema_version, 2);
         assert!(merged.has_contract(id, "20261201"));
         assert!(!merged.has_contract(id, "20261202"));
         assert_eq!(merged.estimate_commission(id, "20261201", Offset::Open,
