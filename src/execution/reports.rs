@@ -266,7 +266,7 @@ pub(super) fn independent_fill_reports(
                 let report = covered_fill_report(&trade, prior, account, owner, observed)?;
                 ensure!(witnessed.is_none_or(|fee| fee == report.commission),
                     "CTP historical commission conflicts with first native observation");
-                native_facts.push(row.trade());
+                native_facts.push(row);
                 reports.push(report);
                 continue;
             }
@@ -291,7 +291,7 @@ pub(super) fn independent_fill_reports(
                 crate::common::exchange_rules::CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
                 price, at, trade_id)?
         };
-        native_facts.push(row.trade());
+        native_facts.push(row);
         reports.push(FillReport::new(account, id, venue, trade_id, side,
             Quantity::from(row.quantity as u64), price, commission, LiquiditySide::NoLiquiditySide,
             client_order, None, at, observed, None));
