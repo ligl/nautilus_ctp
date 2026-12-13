@@ -71,7 +71,7 @@ pub(crate) struct CtpExecutionClient {
     // cannot enable native sends until production constraints are verified.
     native_send_enabled: bool,
     #[cfg(test)]
-    fixture_commission: commission::CommissionPolicy,
+    fixture_rates: Option<crate::ctp_api::RateFacts>,
 
 }
 
@@ -139,7 +139,7 @@ impl CtpExecutionClient {
             worker_result: None,
             native_send_enabled: false,
             #[cfg(test)]
-            fixture_commission: commission::CommissionPolicy::default(),
+            fixture_rates: None,
         })
     }
 
@@ -677,12 +677,13 @@ impl ExecutionClient for CtpExecutionClient {
             )?;
 
             // One immutable, account/day-bound rate observation shared by
-            // typed dispatch, live reports and independent report queries.
+            // typed delivery, live reports and independent report queries.
             let rates = account.rate_facts.map(Arc::new);
             #[cfg(test)]
-            let profile = self.fixture_commission.clone();
-            #[cfg(not(test))]
-            let profile = commission::CommissionPolicy::default();
+            let rates = {
+                ensure!(rates.is_none() || self.fixture_rates.is_none(), "Conflicting fixture and SDK rate observations");
+                self.fixture_rates.clone().map(Arc::new).or(rates)
+            };
             let physical = if self.native_send_enabled {
                 let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
                 nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
@@ -705,7 +706,6 @@ impl ExecutionClient for CtpExecutionClient {
                 baseline_day: None,
                 unknown_fee: false,
                 pending_local: 0,
-                profile,
             };
             // One actual native Trader endpoint. Account reports and
             // reconciliation readiness are not socket transports.

@@ -529,6 +529,7 @@ public:
         std::printf("Fixture Trader rate query commission completed\n");
         std::fflush(stdout);
         spi_->OnRspQryInstrumentCommissionRate(&row, nullptr, id, true);
+        commission_receipt_second_ = std::time(nullptr);
         return 0;
     }
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
@@ -1238,6 +1239,8 @@ private:
                             std::strcmp(scenario, "private-worker-close-dispatched-conflict") == 0);
     }
 
+    std::time_t commission_receipt_second_ = 0;
+
     int r1_fill_insert(CThostFtdcInputOrderField* request, int id) {
         if (physical_refresh() && position_queries_ < 2) {
             std::puts("ERROR: close reached SDK before physical revalidation");
@@ -1272,6 +1275,16 @@ private:
         std::strcpy(trade.TradeTime, first ? "09:00:01" : "09:01:01");
         trade.Direction = request->Direction;
         trade.OffsetFlag = request->CombOffsetFlag[0];
+        const auto mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+        if (mode && (!std::strcmp(mode, "rates") || !std::strcmp(mode, "rates-on-demand")
+                    || !std::strcmp(mode, "settlement-rates"))) {
+            // Native wire times have second precision. The real SDK rate
+            // callback must precede the simulated execution, not vice versa.
+            if (!commission_receipt_second_) return -98;
+            if (std::time(nullptr) <= commission_receipt_second_)
+                std::this_thread::sleep_until(std::chrono::system_clock::from_time_t(commission_receipt_second_ + 1));
+            stamp_current(order, trade);
+        }
         if (rollover_recovery()) {
             order.SessionID = -44;
             std::strcpy(order.TradingDay, "20261202");

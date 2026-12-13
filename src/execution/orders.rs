@@ -20,7 +20,7 @@ use crate::{common::enums::split_future_id, ctp_api::{
     CtpOrderSide, InvestorRow, LocalOrderIdentity, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
-use super::{commission::{CommissionObservation, CommissionPolicy}, commands::{CancelCorrelation, CommandKind, PreparedOrder, deny_submit, deny_cancel},
+use super::{commission::{self, CommissionObservation}, commands::{CancelCorrelation, CommandKind, PreparedOrder, deny_submit, deny_cancel},
     inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::{OrderOwner, ReportRoutes, TradeCoverage}, worker::TraderWorker};
 
 /// Keep the isolated native command subset independent of broader report
@@ -90,13 +90,12 @@ impl TraderWorker {
     pub(super) fn install_routes(&mut self, session: &mut TraderSession,
         coverage: &crate::ctp_api::ExecutionCoverage, unknown_fee: bool,
         instruments: Vec<InstrumentId>, inventory: Option<PhysicalInventory>) -> Result<()> {
-        let physical = self.physical.as_mut().context("CTP execution is read-only")?;
         ensure!(!self.ready() && self.local_orders.orders.is_empty() && self.local_orders.terminal.is_empty() && self.attempts.is_empty()
             && self.pending_local == 0, "CTP native routes already installed or contaminated");
         coverage.ensure_current()?;
         session.seed_order_refs(coverage)?;
         coverage.ensure_current()?;
-        physical.install(inventory, instruments);
+        self.physical.as_mut().context("CTP execution is read-only")?.install(inventory, instruments);
         self.unknown_fee = unknown_fee;
         self.baseline_day = Some(coverage.login_trading_day.clone());
         self.publish_availability()
@@ -199,7 +198,7 @@ impl TraderWorker {
         // unavailable route into an available one, or refresh a known fee
         // retroactively. Ordinary public native send remains disabled.
         let id = prepared.instrument.id();
-        if self.profile.requires_rate() && prepared.native.offset == Offset::Open
+        if prepared.native.offset == Offset::Open
             && self.baseline_day.as_deref() == Some(day.as_str())
             && !self.unknown_fee && self.pending_local == 0
             && self.local_orders.orders.len() < MAX_ORDERS && self.local_orders.terminal.len() < MAX_TERMINAL_RECEIPTS
@@ -283,9 +282,9 @@ impl TraderWorker {
         if offset == Offset::Open && self.unknown_fee {
             return deny_submit(&self.emitter, &context, "CTP prior commission unknown");
         }
-        if self.profile.requires_rate() && offset == Offset::Open {
+        if offset == Offset::Open {
             let applicable = self.rates.as_deref().context("Missing CTP rate observations")
-                .and_then(|rates| self.profile.estimate_commission(rates, native.instrument,
+                .and_then(|rates| rates.estimate_commission(native.instrument,
                     session.login_trading_day()?,
                     offset, native.price, instrument.multiplier().as_decimal(), native.quantity as u32));
             if applicable.is_err() {
@@ -601,7 +600,7 @@ impl TraderWorker {
                     let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
                     let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
                         row, receipt.context, native.order(),
-                        |venue, trade| self.profile.original_fee(venue, trade),
+                        |_, _| None,
                         self.rates.as_deref());
                     let invalidated = self.suspend_inventory();
                     result?;
@@ -640,7 +639,7 @@ impl TraderWorker {
             // stricter execution-time proof. The isolated settlement
             // arithmetic is never a fallback for external reports.
             let delivery = routes.deliver_with_fee(epoch, day, &self.emitter, event,
-                |venue, trade| self.profile.original_fee(venue, trade),
+                |_, _| None,
                 self.rates.as_deref());
             let invalidated = if affects_inventory { self.suspend_inventory() } else { Ok(()) };
             delivery?;
@@ -793,7 +792,7 @@ impl TraderWorker {
                         let (row, received, commission) = routes.0.held_local(routes.1,
                             self.emitter.account_id(), trade, venue)?;
                         order.fill(&self.emitter, physical,
-                            &mut self.unknown_fee, &self.profile, rate_facts,
+                            &mut self.unknown_fee, rate_facts,
                             received, &row, Some(commission), routes)?;
                         self.pending_local -= 1;
                     }
@@ -808,7 +807,7 @@ impl TraderWorker {
                 if let Some(id) = owner.and_then(OrderOwner::local) {
                     let order = self.local_orders.orders.get_mut(&id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, physical,
-                        &mut self.unknown_fee, &self.profile, rate_facts, at, row, None, routes)?;
+                        &mut self.unknown_fee, rate_facts, at, row, None, routes)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
                     // This selects a known instrument definition, not an
@@ -823,8 +822,8 @@ impl TraderWorker {
                     ensure!(self.pending_local < MAX_HELD_TRADES,
                         "CTP unassociated trade capacity exceeded");
                     let offset = row.offset.context("Missing CTP pending trade offset")?;
-                    let commission = self.profile.observe_commission(rate_facts,
-                        definition, row, offset, fact.venue, fact.id, fact.price, fact.at);
+                    let commission = commission::observe_commission(rate_facts,
+                        definition, row, offset, fact.id, fact.price, fact.at);
                     routes.0.retain_held_local(routes.1, self.emitter.account_id(),
                         fact.id, fact.venue, row, at, commission)?;
                     if commission.fee.is_none() { self.unknown_fee = true; }
@@ -1007,7 +1006,7 @@ impl Tracked {
     }
 
     fn fill(&mut self, emitter: &ExecutionEventEmitter, physical: &mut PhysicalAvailability,
-        unknown_fee: &mut bool, profile: &CommissionPolicy,
+        unknown_fee: &mut bool,
         rate_facts: Option<&RateFacts>, received: UnixNanos, row: &TradeSnapshot,
         observed_commission: Option<CommissionObservation>, routes: (&ReportRoutes, u64)) -> Result<()> {
         let i = self.context.identity;
@@ -1041,8 +1040,8 @@ impl Tracked {
         // A held trade already has its first-observation commission. Do not
         // reprice it when its native order arrives.
         let CommissionObservation { fee, source, rate_received } = observed_commission
-            .unwrap_or_else(|| profile.observe_commission(rate_facts, &self.instrument, row, self.offset,
-                venue, trade_id, price, at));
+            .unwrap_or_else(|| commission::observe_commission(rate_facts, &self.instrument, row, self.offset,
+                trade_id, price, at));
         if fee.is_none() {
             *unknown_fee = true;
             log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
@@ -1083,7 +1082,7 @@ mod tests {
         types::Price,
     };
 
-    fn test_worker(emitter: ExecutionEventEmitter, profile: CommissionPolicy,
+    fn test_worker(emitter: ExecutionEventEmitter, rates: Option<RateFacts>,
         routes: Arc<ReportRoutes>, physical: PhysicalAvailability) -> TraderWorker {
         TraderWorker {
             config: CtpExecutionClientConfig {
@@ -1100,9 +1099,9 @@ mod tests {
             },
             native_slot: Default::default(), emitter, generation: Arc::new(AtomicU64::new(1)),
             generation_sequence: Arc::new(AtomicU64::new(1)), health: Arc::new(Mutex::new(None)),
-            report_routes: routes, rates: None, local_orders: LocalOrders::default(),
+            report_routes: routes, rates: rates.map(Arc::new), local_orders: LocalOrders::default(),
             physical: Some(physical), attempts: CommandAttempts::default(),
-            baseline_day: None, unknown_fee: false, pending_local: 0, profile,
+            baseline_day: None, unknown_fee: false, pending_local: 0,
         }
     }
 
@@ -1132,7 +1131,7 @@ mod tests {
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
         let physical = PhysicalAvailability::new(account, data.into());
-        let mut worker = test_worker(emitter, CommissionPolicy::offline(HashMap::new(), false), Arc::clone(&routes), physical);
+        let mut worker = test_worker(emitter, None, Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
         let native = OrderSnapshot {
             local: LocalOrderIdentity { front_id: 2, session_id: 3, order_ref: "99".into() },
@@ -1206,9 +1205,9 @@ mod tests {
         let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
-        let profile = CommissionPolicy::offline(HashMap::from([((venue, trade), Money::from("2 CNY"))]), false);
+        let rates = RateFacts::fixture_by_volume(day, id, reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
         let physical = PhysicalAvailability::new(account, data.into());
-        let mut worker = test_worker(emitter, profile, Arc::clone(&routes), physical);
+        let mut worker = test_worker(emitter, Some(rates), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
             trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
@@ -1282,8 +1281,8 @@ mod tests {
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
         let physical = PhysicalAvailability::new(account, data.into());
-        let mut worker = test_worker(emitter, CommissionPolicy::offline(
-            HashMap::from([((venue, trade_id), fee)]), false), Arc::clone(&routes), physical);
+        let mut worker = test_worker(emitter, Some(RateFacts::fixture_by_volume(day, id,
+            reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3))), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
             trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
@@ -1319,7 +1318,8 @@ mod tests {
         assert!(events.try_recv().is_err());
         // Deliberately change fixture evidence: neither the duplicate
         // observation nor later association may use the replacement.
-        worker.profile.replace_fixture_fee(venue, trade_id, Money::from("9 CNY"));
+        worker.rates = Some(Arc::new(RateFacts::fixture_by_volume(day, id,
+            reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(9), Decimal::from(3))));
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(worker.pending_local, 1);
         assert_eq!(routes.local_pending(1, venue)?, vec![trade_id]);

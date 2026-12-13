@@ -267,11 +267,13 @@ def main():
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             env["CTP_FIXTURE_FEE_MARKET"] = market
             env["CTP_FIXTURE_FEE_SYMBOL"] = symbol
-            if scenario in ("public-rates", "public-mass"):
+            if scenario in ("public-rates", "public-mass") or (scenario == "r1-fill" and fee_mode in ("rates", "rates-on-demand", "settlement-rates")):
                 env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
-                env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "public-trade")
             else:
                 env.pop("CTP_FIXTURE_LOGIN_DAY", None)
+            if scenario in ("public-rates", "public-mass"):
+                env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(Path(directory) / "public-trade")
+            else:
                 env.pop("CTP_FIXTURE_PRIVATE_TRADE_FILE", None)
             if scenario == "r3-recovered-close-fill":
                 marker = Path(directory) / "recovered-close-fill"

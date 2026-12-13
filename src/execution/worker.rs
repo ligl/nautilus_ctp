@@ -12,7 +12,7 @@ use nautilus_model::{identifiers::{InstrumentId, VenueOrderId}, instruments::{In
 use nautilus_common::messages::ExecutionReport;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{account::{self, AccountProjection}, commands::{self, CommandAttempts, PreparedOrder}, commission::CommissionPolicy, orders::LocalOrders, inventory::PhysicalAvailability, reconciliation};
+use super::{account::{self, AccountProjection}, commands::{self, CommandAttempts, PreparedOrder}, orders::LocalOrders, inventory::PhysicalAvailability, reconciliation};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
@@ -144,7 +144,6 @@ pub(super) struct TraderWorker {
     pub baseline_day: Option<String>,
     pub unknown_fee: bool,
     pub pending_local: usize,
-    pub profile: CommissionPolicy,
 }
 
 pub(super) async fn open_account(

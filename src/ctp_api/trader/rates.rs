@@ -389,6 +389,20 @@ mod tests {
     }
 
     impl RateFacts {
+        /// Synthetic prior observation for deterministic historical fixtures.
+        /// Exercises the production allocation and strict time checks.
+        pub(crate) fn fixture_by_volume(day: &str, id: InstrumentId, observed: u64,
+            open: Decimal, close: Decimal) -> Self {
+            let mut facts = Self::for_fee_test_contract(observed, id);
+            facts.login_trading_day = day.into();
+            let rate = &mut facts.contracts[0].commission.rate;
+            let terms = |amount| RateTerms { by_money: Some(Decimal::ZERO), by_volume: Some(amount) };
+            rate.open = terms(open);
+            rate.close = terms(close);
+            rate.close_today = terms(close);
+            facts
+        }
+
         pub(crate) fn for_fee_test(observed: u64) -> Self {
             Self::for_fee_test_contract(observed, "rb2701-XSGE.CTP".parse().unwrap())
         }

@@ -1,13 +1,12 @@
 //! Commission decisions shared by standard report and isolated typed paths.
 //! This module owns no history, quota, order or position state. The caller
 //! proves the native fact and any allocation, and retains the first result.
-//! Production reports require prior rate observation; the isolated fixture
-//! may attest stable rates or exercise candidate settlement rounding.
+//! All rate-derived fees require an observation strictly before execution.
 
 use anyhow::{Context, Result, ensure};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    identifiers::{InstrumentId, TradeId, VenueOrderId}, instruments::{Instrument, InstrumentAny},
+    identifiers::TradeId, instruments::{Instrument, InstrumentAny},
     types::{Currency, Money, Price},
 };
 use rust_decimal::Decimal;
@@ -36,65 +35,30 @@ pub(super) fn resolve(
     if let Some(fee) = original {
         ensure!(fee.currency == Currency::CNY() && fee.as_decimal() >= Decimal::ZERO,
             "CTP invalid original commission");
-        return Ok(CommissionObservation { fee: Some(fee), source: "fixture_oracle", rate_received: None });
+        return Ok(CommissionObservation { fee: Some(fee), source: "original_fee", rate_received: None });
     }
     estimate()
 }
 
-/// A rate observation is not a settlement statement. Its time must be
-/// strictly earlier than the native execution time on the standard path.
-/// The other two modes are restricted to the isolated SDK test profile.
-#[derive(Clone, Copy)]
-pub(super) enum RateEvidence {
-    PriorTo(UnixNanos),
-    #[cfg(test)]
-    IsolatedStable,
-    #[cfg(test)]
-    IsolatedSettlementCandidate,
-}
-
+/// Rate observations are not settlement statements. Require temporal
+/// evidence and preserve exact decimal money.
 pub(super) fn from_rate(
     rates: &RateFacts, definition: &InstrumentAny, day: &str,
-    allocation: CommissionAllocation, price: Price, evidence: RateEvidence,
+    allocation: CommissionAllocation, price: Price, executed: UnixNanos,
 ) -> Result<CommissionObservation> {
-    #[cfg(test)]
-    ensure!(!matches!(evidence, RateEvidence::IsolatedSettlementCandidate),
-        "CTP settlement candidate requires its own arithmetic");
     let (amount, observed) = rates.estimate_allocation(definition.id(), day,
         price.as_decimal(), definition.multiplier().as_decimal(), allocation)?;
-    from_amount(amount, observed, evidence)
+    from_amount(amount, observed, executed)
 }
 
-/// The isolated settlement candidate uses different arithmetic but the
-/// same validation and Money conversion; never select it for a report.
-#[cfg(test)]
-pub(super) fn isolated_settlement(
-    rates: &RateFacts, definition: &InstrumentAny, day: &str,
-    offset: Offset, price: Price, quantity: u32,
-) -> Result<CommissionObservation> {
-    let (amount, observed) = rates.estimate_settlement_commission(definition.id(), day,
-        offset, price.as_decimal(), definition.multiplier().as_decimal(), quantity)?;
-    from_amount(amount, observed, RateEvidence::IsolatedSettlementCandidate)
-}
-
-fn from_amount(amount: Decimal, observed: u64, evidence: RateEvidence)
+fn from_amount(amount: Decimal, observed: u64, executed: UnixNanos)
     -> Result<CommissionObservation> {
     ensure!(amount >= Decimal::ZERO, "CTP negative commission estimate");
-    match evidence {
-        RateEvidence::PriorTo(executed) => ensure!(executed.as_u64() > observed,
-            "CTP trade not proven later than commission rate observation"),
-        #[cfg(test)]
-        RateEvidence::IsolatedStable | RateEvidence::IsolatedSettlementCandidate => {},
-    }
+    ensure!(executed.as_u64() > observed,
+        "CTP trade not proven later than commission rate observation");
     Ok(CommissionObservation {
         fee: Some(Money::from_decimal_exact(amount, Currency::CNY())?),
-        source: match evidence {
-            RateEvidence::PriorTo(_) => "calculated_from_rate",
-            #[cfg(test)]
-            RateEvidence::IsolatedStable => "calculated_from_rate",
-            #[cfg(test)]
-            RateEvidence::IsolatedSettlementCandidate => "settlement_estimate_from_rate",
-        },
+        source: "calculated_from_rate",
         rate_received: Some(observed),
     })
 }
@@ -108,7 +72,7 @@ pub(super) fn report_fee(
 ) -> Result<Money> {
     let observation = resolve(original, || from_rate(
         rates.context("CTP new historical/external fill has no proven original commission")?,
-        definition, day, allocation, price, RateEvidence::PriorTo(at)))?;
+        definition, day, allocation, price, at))?;
     if let Some(observed) = observation.rate_received {
         // FillReport has no info field. Correlate with reported ctp_rates.
         log::info!("CTP trade {trade} commission_source=calculated_from_rate rate_received_at_ns={observed}");
@@ -117,88 +81,21 @@ pub(super) fn report_fee(
 }
 
 
-/// Fee evidence selection is not native-send permission. The normal policy
-/// uses the same prior-observation rule as standard FillReport; fixture
-/// oracles and alternative arithmetic do not exist in non-test builds.
-#[derive(Clone, Default)]
-pub(super) struct CommissionPolicy {
-    #[cfg(test)]
-    fixture: Option<FixtureCommission>,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-struct FixtureCommission {
-    fees: std::collections::HashMap<(VenueOrderId, TradeId), Money>,
-    use_observed_rates: bool,
-    settlement_cents: bool,
-}
-
-impl CommissionPolicy {
-    #[cfg(test)]
-    pub(super) fn offline(fees: std::collections::HashMap<(VenueOrderId, TradeId), Money>,
-        use_observed_rates: bool) -> Self {
-        Self { fixture: Some(FixtureCommission { fees, use_observed_rates, settlement_cents: false }) }
-    }
-
-    #[cfg(all(test, unix))]
-    pub(super) fn offline_settlement_rates() -> Self {
-        Self { fixture: Some(FixtureCommission { fees: Default::default(),
-            use_observed_rates: true, settlement_cents: true }) }
-    }
-
-    #[cfg(test)]
-    pub(super) fn replace_fixture_fee(&mut self, venue: VenueOrderId, trade: TradeId, fee: Money) {
-        self.fixture.as_mut().expect("fixture fee policy").fees.insert((venue, trade), fee);
-    }
-
-    pub(super) fn requires_rate(&self) -> bool {
-        #[cfg(test)]
-        if let Some(fixture) = &self.fixture { return fixture.use_observed_rates; }
-        true
-    }
-
-    pub(super) fn original_fee(&self, _venue: VenueOrderId, _trade: TradeId) -> Option<Money> {
-        #[cfg(test)]
-        if let Some(fixture) = &self.fixture { return fixture.fees.get(&(_venue, _trade)).copied(); }
-        None
-    }
-
-    pub(super) fn observe_commission(&self, rates: Option<&RateFacts>, definition: &InstrumentAny,
-        row: &TradeSnapshot, offset: Offset, venue: VenueOrderId, trade: TradeId,
-        price: Price, at: UnixNanos) -> CommissionObservation {
-        let result = resolve(self.original_fee(venue, trade), || {
-            if !self.requires_rate() { return Ok(CommissionObservation::unknown()); }
-            let rates = rates.context("Missing CTP rate observations")?;
-            #[cfg(test)]
-            if let Some(fixture) = &self.fixture {
-                if fixture.settlement_cents {
-                    return isolated_settlement(rates, definition, &row.trading_day, offset, price, row.quantity as u32);
-                }
-                return from_rate(rates, definition, &row.trading_day,
-                    CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
-                    price, RateEvidence::IsolatedStable);
-            }
-            from_rate(rates, definition, &row.trading_day,
-                CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
-                price, RateEvidence::PriorTo(at))
-        });
-        match result {
-            Ok(observation) => observation,
-            Err(error) => {
-                log::warn!("CTP commission unavailable for {trade}: {error:#}");
-                CommissionObservation::unknown()
-            }
+/// Typed delivery can retain unknown commission, but it cannot bypass
+/// the same calculation and time validation used for standard reports.
+pub(super) fn observe_commission(rates: Option<&RateFacts>, definition: &InstrumentAny,
+    row: &TradeSnapshot, offset: Offset, trade: TradeId,
+    price: Price, at: UnixNanos) -> CommissionObservation {
+    let result = rates.context("Missing CTP rate observations").and_then(|rates|
+        from_rate(rates, definition, &row.trading_day,
+            CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
+            price, at));
+    match result {
+        Ok(observation) => observation,
+        Err(error) => {
+            log::warn!("CTP commission unavailable for {trade}: {error:#}");
+            CommissionObservation::unknown()
         }
-    }
-
-    pub(super) fn estimate_commission(&self, rates: &RateFacts, instrument: InstrumentId, day: &str,
-        offset: Offset, price: Decimal, multiplier: Decimal, quantity: u32) -> Result<(Decimal, u64)> {
-        #[cfg(test)]
-        if self.fixture.as_ref().is_some_and(|fixture| fixture.settlement_cents) {
-            return rates.estimate_settlement_commission(instrument, day, offset, price, multiplier, quantity);
-        }
-        rates.estimate_commission(instrument, day, offset, price, multiplier, quantity)
     }
 }
 
@@ -221,22 +118,18 @@ mod tests {
     }
 
     #[test]
-    fn standard_and_isolated_rates_share_exact_money_but_not_time_admission() -> Result<()> {
+    fn all_rate_observations_require_strict_time_and_exact_money() -> Result<()> {
         let executed = UnixNanos::from(100_u64);
         let amount = Decimal::new(31062, 4);
-        let standard = from_amount(amount, 99, RateEvidence::PriorTo(executed))?;
-        let stable = from_amount(amount, 100, RateEvidence::IsolatedStable)?;
-        assert_eq!(standard.fee, stable.fee);
-        assert_eq!(standard.source, stable.source);
+        let standard = from_amount(amount, 99, executed)?;
+        assert_eq!(standard.fee, Some(Money::from_decimal_exact(amount, Currency::CNY())?));
+        assert_eq!(standard.source, "calculated_from_rate");
         assert_eq!(standard.rate_received, Some(99));
-        assert!(from_amount(amount, 100, RateEvidence::PriorTo(executed)).is_err());
-        assert!(from_amount(amount, 101, RateEvidence::PriorTo(executed)).is_err());
-        for evidence in [RateEvidence::PriorTo(executed), RateEvidence::IsolatedStable,
-            RateEvidence::IsolatedSettlementCandidate] {
-            assert!(from_amount(-Decimal::ONE, 99, evidence).is_err());
-            assert!(from_amount(Decimal::new(1, 20), 99, evidence).is_err());
-            assert_eq!(from_amount(Decimal::ZERO, 99, evidence)?.fee, Some(Money::from("0 CNY")));
-        }
+        assert!(from_amount(amount, 100, executed).is_err());
+        assert!(from_amount(amount, 101, executed).is_err());
+        assert!(from_amount(-Decimal::ONE, 99, executed).is_err());
+        assert!(from_amount(Decimal::new(1, 20), 99, executed).is_err());
+        assert_eq!(from_amount(Decimal::ZERO, 99, executed)?.fee, Some(Money::from("0 CNY")));
         Ok(())
     }
 }

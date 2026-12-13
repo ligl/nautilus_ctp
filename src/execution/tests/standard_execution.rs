@@ -25,36 +25,21 @@ impl ExecutionClientFactory for FixtureFactory {
             && !config.trader.front.production_mode
             && config.trader.front.addresses == ["tcp://127.0.0.1:1"],
             "Isolated fixture required");
-        let mut fees = HashMap::new();
         let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
         let fee_mode = std::env::var("CTP_FIXTURE_FEE_MODE").unwrap_or_default();
-        if fee_mode.is_empty() && matches!(scenario.as_str(), "r1-fill" | "r1-partial" | "r1-query" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-seed" | "r3-recovered-close-fill") {
-            for (system, trade, fee) in [("42", "75", "2 CNY"), ("43", "76", "3 CNY")]
-                .into_iter().take(if matches!(scenario.as_str(), "r1-fill" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-recovered-close-fill") { 2 } else { 1 }) {
-                let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
-                fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
-            }
-        }
-        if fee_mode == "settlement-cents" {
-            ensure!(scenario == "r1-fill", "Settlement cents oracle is scoped to the round trip");
-            for (system, trade, fee) in [("42", "75", "3.11 CNY"), ("43", "76", "3.14 CNY")] {
-                let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", system)?;
-                fees.insert((venue, TradeId::new_checked(format!("rb2701-XSGE.CTP:20261201:{trade}"))?), Money::from(fee));
-            }
-        }
-        if scenario == "r4-rollover" {
-            let id = "rb2701-XSGE.CTP".parse()?;
-            let venue = reconciliation::order_id(id, "20261202", "43")?;
-            fees.insert((venue, TradeId::new_checked(format!("{id}:20261202:76"))?), Money::from("3 CNY"));
-        }
         let mut client = CtpExecutionClient::new(trader, ClientId::new_checked(name)?, cache, config.clone())?;
         client.native_send_enabled = true;
-        client.fixture_commission = if fee_mode == "settlement-rates" {
-            ensure!(scenario == "r1-fill", "Settlement-rate fixture is scoped to the round trip");
-            commission::CommissionPolicy::offline_settlement_rates()
-        } else {
-            commission::CommissionPolicy::offline(fees, matches!(fee_mode.as_str(), "rates" | "rates-on-demand"))
-        };
+        // Historical wire fixtures provide synthetic rate facts, never a fee
+        // oracle or a special production arithmetic/time-admission policy.
+        if !matches!(fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-rates") {
+            let day = if scenario == "r4-rollover" { "20261202" } else { "20261201" };
+            let time = if fee_mode == "unknown" { "09:00:02" } else { "08:59:59" };
+            let (open, close) = if fee_mode == "settlement-cents" {
+                (Decimal::new(311, 2), Decimal::new(314, 2))
+            } else { (Decimal::from(2), Decimal::from(3)) };
+            client.fixture_rates = Some(crate::ctp_api::RateFacts::fixture_by_volume(
+                day, "rb2701-XSGE.CTP".parse()?, reconciliation::event_time(day, time)?.as_u64(), open, close));
+        }
         Ok(Box::new(client))
     }
     fn name(&self) -> &str { "CTP" }
@@ -540,17 +525,19 @@ nautilus_strategy!(FixtureStrategy, {
             let id = event.position_id.expect("Core associates opening fill with a position");
             let expected = match self.fee_mode.as_str() {
                 "rates" | "rates-on-demand" => Some(Money::from_decimal_exact("3.105".parse().unwrap(), Currency::CNY()).unwrap()),
-                "settlement-cents" | "settlement-rates" => Some(Money::from("3.11 CNY")),
+                "settlement-rates" => Some(Money::from_decimal_exact("3.1062".parse().unwrap(), Currency::CNY()).unwrap()),
+                "settlement-cents" => Some(Money::from("3.11 CNY")),
                 "unknown" => None,
                 _ => Some(Money::from("2 CNY")),
             };
             assert_eq!(event.commission, expected);
             let source = event.info.as_ref().unwrap().iter()
                 .find(|(key, _)| key.as_str() == "ctp.commission_source").unwrap().1.as_str();
-            assert_eq!(source, match self.fee_mode.as_str() {
-                "rates" | "rates-on-demand" => "calculated_from_rate", "settlement-rates" => "settlement_estimate_from_rate",
-                "unknown" => "unknown", _ => "fixture_oracle",
-            });
+            assert_eq!(source, if self.fee_mode == "unknown" { "unknown" } else { "calculated_from_rate" });
+            let receipt = event.info.as_ref().unwrap().iter()
+                .find(|(key, _)| key.as_str() == "ctp.rate_received_at_ns");
+            if self.fee_mode == "unknown" { assert!(receipt.is_none()); }
+            else { assert!(receipt.unwrap().1.as_str().parse::<u64>().unwrap() < event.ts_event.as_u64()); }
             self.opening_position.replace(Some(id));
             self.advance_availability().unwrap();
             if matches!(self.scenario.as_str(), "r1-fill" | "r2-close-yesterday-empty") {
@@ -567,7 +554,8 @@ nautilus_strategy!(FixtureStrategy, {
         } else {
             let expected = if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand") {
                 Money::from_decimal_exact("3.141".parse().unwrap(), Currency::CNY()).unwrap()
-            } else if matches!(self.fee_mode.as_str(), "settlement-cents" | "settlement-rates") { Money::from("3.14 CNY") }
+            } else if self.fee_mode == "settlement-rates" { Money::from_decimal_exact("3.1372".parse().unwrap(), Currency::CNY()).unwrap() }
+            else if self.fee_mode == "settlement-cents" { Money::from("3.14 CNY") }
             else { Money::from("3 CNY") };
             assert_eq!(event.commission, Some(expected));
             assert_eq!(event.position_id, *self.opening_position.borrow());
@@ -583,7 +571,7 @@ nautilus_strategy!(FixtureStrategy, {
                 assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261202:76");
             }
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
-            assert_eq!(snapshot.realized_pnls, vec![Money::from(if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-cents" | "settlement-rates") { "-6.25 CNY" } else { "-5 CNY" })]);
+            assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "settlement-rates" { "-6.24 CNY" } else if matches!(self.fee_mode.as_str(), "rates" | "rates-on-demand" | "settlement-cents") { "-6.25 CNY" } else { "-5 CNY" })]);
             // The final real fill must reach Core before the authoritative
             // funds report; the account-state subscriber stops the node.
             self.terminal.replace(Some(OrderStatus::Filled));
@@ -1077,12 +1065,14 @@ async fn native_live_node_orders() -> Result<()> {
             // Position retains exact commissions; Portfolio snapshot and broker cash use currency cents.
             let realized = if matches!(fee_mode.as_str(), "rates" | "rates-on-demand") {
                 Money::from_decimal_exact("-6.246".parse()?, Currency::CNY())?
-            } else if matches!(fee_mode.as_str(), "settlement-cents" | "settlement-rates") { Money::from("-6.25 CNY") }
+            } else if fee_mode == "settlement-rates" { Money::from_decimal_exact("-6.2434".parse()?, Currency::CNY())? }
+            else if fee_mode == "settlement-cents" { Money::from("-6.25 CNY") }
             else { Money::from("-5 CNY") };
             assert_eq!(position.realized_pnl, Some(realized));
             if matches!(fee_mode.as_str(), "settlement-cents" | "settlement-rates") {
-                assert_eq!(open.commissions().get(&Currency::CNY()), Some(&Money::from("3.11 CNY")));
-                assert_eq!(close.commissions().get(&Currency::CNY()), Some(&Money::from("3.14 CNY")));
+                let (opening, closing) = if fee_mode == "settlement-rates" { ("3.1062", "3.1372") } else { ("3.11", "3.14") };
+                assert_eq!(open.commissions().get(&Currency::CNY()), Some(&Money::from_decimal_exact(opening.parse()?, Currency::CNY())?));
+                assert_eq!(close.commissions().get(&Currency::CNY()), Some(&Money::from_decimal_exact(closing.parse()?, Currency::CNY())?));
             }
             assert_eq!(close.status(), OrderStatus::Filled);
             assert_eq!(open.trade_ids().len(), 1);
