@@ -1415,6 +1415,27 @@ mod tests {
         conflict.quantity = 2;
         assert!(routes.trade_coverage(1, account, trade_id, venue, &conflict).is_err());
         assert!(routes.trade_coverage(1, account, trade_id, order_id(id, day, "43")?, row.trade()).is_err());
+
+        // A first native fee survives failure to enqueue. It is not a
+        // delivered fill and a second attempt cannot overwrite or resend it.
+        drop(events);
+        let mut failed = row.trade().clone();
+        failed.trade_id = "77".into();
+        let failed_id = reconciliation::trade_id(id, day, "77")?;
+        let fill = |commission| OrderFilled::new(
+            trader, StrategyId::from("CTP-001"), id, owner, venue, account,
+            failed_id, OrderSide::Buy, nautilus_model::enums::OrderType::Limit,
+            Quantity::from(1), Price::from("3100"), Currency::CNY(),
+            LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
+            None, commission, None,
+        );
+        assert!(routes.enqueue_local_fill(1, &dispatch.emitter, &failed, fill(Some(fee))).is_err());
+        assert_eq!(routes.trade_coverage(1, account, failed_id, venue, &failed)?,
+            Some(TradeCoverage::LocalObserved));
+        assert_eq!(routes.query_commission(1, account, failed_id, venue, &failed)?, Some(fee));
+        assert!(routes.enqueue_local_fill(1, &dispatch.emitter, &failed,
+            fill(Some(Money::from("9 CNY")))).is_err());
+        assert_eq!(routes.query_commission(1, account, failed_id, venue, &failed)?, Some(fee));
         Ok(())
     }
 
