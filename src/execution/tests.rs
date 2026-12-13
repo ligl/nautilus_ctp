@@ -99,7 +99,7 @@ async fn startup_report_requires_complete_consistent_queries(
     )
     .unwrap();
     assert!(client.requires_authoritative_fills());
-    assert!(client.calculate_commission(&intent::tests::contract(),
+    assert!(client.calculate_commission(&commands::tests::contract(),
         nautilus_model::types::Quantity::from(1), nautilus_model::types::Price::from("3100"),
         nautilus_model::enums::LiquiditySide::NoLiquiditySide).is_err());
     assert!(client.generate_mass_status(None).await.is_err());
@@ -439,7 +439,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
         use nautilus_common::clock::VirtualClock;
         use nautilus_execution::engine::ExecutionEngine;
 
-        let instrument = intent::tests::contract();
+        let instrument = commands::tests::contract();
         let id = instrument.id();
         let venue = reconciliation::order_id(id, "20261201", "42")?;
         cache.borrow_mut().add_instrument(instrument)?;

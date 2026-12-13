@@ -234,7 +234,7 @@ impl DataActor for FixtureStrategy {
             if self.scenario == "public-mass" && std::env::var_os("CTP_FIXTURE_REDIS_PORT").is_some() {
                 // The database attaches after build. Publish the contract
                 // through DataEngine so the position can load on restart.
-                AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
+                AsyncRunner::handle_data_event(DataEvent::Data(Data::from(commands::tests::contract())));
                 self.finish(OrderStatus::Filled);
                 return Ok(());
             }
@@ -320,7 +320,7 @@ impl DataActor for FixtureStrategy {
             self.subscribe_data(data_type, None, None);
             return self.advance_recovered_close_cancel();
         }
-        AsyncRunner::handle_data_event(DataEvent::Data(Data::from(intent::tests::contract())));
+        AsyncRunner::handle_data_event(DataEvent::Data(Data::from(commands::tests::contract())));
         if matches!(self.scenario.as_str(), "r2-availability" | "insert-conflicting-reply") {
             let data_type = CloseAvailability::data_type(AccountId::from("CTP-TEST"), "rb2701-XSGE.CTP".parse()?);
             self.subscribe_data(data_type, None, None);
@@ -676,7 +676,7 @@ async fn native_live_node_orders() -> Result<()> {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
-        let instrument = intent::tests::contract();
+        let instrument = commands::tests::contract();
         let id = instrument.id();
         let trader = TraderId::from("TESTER-001");
         let strategy = StrategyId::from("FIXTURE-001");

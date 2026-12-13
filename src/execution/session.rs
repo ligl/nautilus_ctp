@@ -12,7 +12,7 @@ use nautilus_model::{identifiers::{InstrumentId, VenueOrderId}, instruments::{In
 use nautilus_common::messages::ExecutionReport;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{account::{self, AccountProjection}, dispatch::{self, Dispatch, PreparedOrder}, reconciliation};
+use super::{account::{self, AccountProjection}, commands::{self, PreparedOrder}, dispatch::Dispatch, reconciliation};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
@@ -288,11 +288,11 @@ impl TraderWorker {
         let reason = "CTP worker ended before native send";
         drain_closed_requests(requests, |request| match request {
             WorkerRequest::Submit { prepared, .. } =>
-                dispatch::deny_submit(&self.emitter, &prepared.context, reason),
+                commands::deny_submit(&self.emitter, &prepared.context, reason),
             WorkerRequest::SubmitList { prepared, .. } =>
-                dispatch::attempt_all(prepared, |leg| dispatch::deny_submit(&self.emitter, &leg.context, reason)),
+                commands::attempt_all(prepared, |leg| commands::deny_submit(&self.emitter, &leg.context, reason)),
             WorkerRequest::Cancel { commands, .. } =>
-                dispatch::attempt_all(commands, |command| dispatch::deny_cancel(&self.emitter, &command, reason)),
+                commands::attempt_all(commands, |command| commands::deny_cancel(&self.emitter, &command, reason)),
             _ => Ok(()), // Dropping response channels fails unconsumed queries.
         }).await
     }
@@ -401,14 +401,14 @@ impl TraderWorker {
             && session.health().is_transport_valid()
             && self.report_routes.ensure_healthy(epoch).is_ok())
         else {
-            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+            commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
         };
         let result = before_shutdown(shutdown, dispatch.prepare_submission_rates(
             session, &prepared, &self.report_routes, epoch, &mut self.rates,
             self.config.connect_timeout)).await;
         let Some(result) = result else {
-            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP shutdown before native send")?;
+            commands::deny_submit(&self.emitter, &prepared.context, "CTP shutdown before native send")?;
             return Ok(true);
         };
         if !result? { return Ok(false); }
@@ -418,7 +418,7 @@ impl TraderWorker {
         if self.generation.load(Ordering::Acquire) != epoch
             || !session.health().is_transport_valid()
             || self.report_routes.ensure_healthy(epoch).is_err() {
-            dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
+            commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
         }
         dispatch.submit(session, prepared, self.rates.as_deref())?;
@@ -559,15 +559,15 @@ impl TraderWorker {
                                 match self.submit_one(session, epoch, generation, leg, shutdown).await {
                                     Ok(false) => {}
                                     Ok(true) => {
-                                        dispatch::attempt_all(legs, |unsent|
-                                            dispatch::deny_submit(&self.emitter, &unsent.context, "CTP shutdown before native send"))?;
+                                        commands::attempt_all(legs, |unsent|
+                                            commands::deny_submit(&self.emitter, &unsent.context, "CTP shutdown before native send"))?;
                                         return Ok(());
                                     }
                                     Err(error) => {
                                         // The current member may already be handed off.
                                         // Only the remaining suffix is definitely unsent.
-                                        if let Err(denied) = dispatch::attempt_all(legs, |unsent|
-                                            dispatch::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")) {
+                                        if let Err(denied) = commands::attempt_all(legs, |unsent|
+                                            commands::deny_submit(&self.emitter, &unsent.context, "CTP list interrupted before native send")) {
                                             log::warn!("CTP interrupted list denial failed: {denied:#}");
                                         }
                                         return Err(error);
@@ -587,14 +587,14 @@ impl TraderWorker {
                                 {
                                     dispatch.cancel(session, &self.report_routes, epoch, command)
                                 } else {
-                                    dispatch::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")
+                                    commands::deny_cancel(&self.emitter, &command, "CTP execution unavailable before send")
                                 };
                                 if let Err(error) = result {
                                     // A send/hand-off failure is not a terminal
                                     // result for that member. Never retry it.
                                     // Remaining members have not reached SDK.
-                                    if let Err(denied) = dispatch::attempt_all(commands, |pending|
-                                        dispatch::deny_cancel(&self.emitter, &pending, "CTP cancellation batch interrupted before send")) {
+                                    if let Err(denied) = commands::attempt_all(commands, |pending|
+                                        commands::deny_cancel(&self.emitter, &pending, "CTP cancellation batch interrupted before send")) {
                                         log::warn!("CTP interrupted cancellation denial failed: {denied:#}");
                                     }
                                     return Err(error);

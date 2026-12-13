@@ -1025,7 +1025,7 @@ mod tests {
 
     #[test]
     fn cancellation_replay_preserves_the_first_proven_civil_date() {
-        let instrument = super::super::intent::tests::contract();
+        let instrument = super::super::commands::tests::contract();
         let account = AccountId::from("CTP-TEST");
         let at = |date, clock| event_time(date, clock).unwrap();
         let mut row = OrderSnapshot {
@@ -1211,7 +1211,7 @@ mod tests {
     #[test]
     fn native_query_trade_coverage_requires_exact_real_fills() {
         let mut cache = Cache::default();
-        let definition = crate::execution::intent::tests::contract();
+        let definition = crate::execution::commands::tests::contract();
         cache.add_instrument(definition.clone()).unwrap();
         let account = AccountId::from("CTP-TEST");
         let observed = event_time("20261201", "10:00:00").unwrap();
@@ -1259,7 +1259,7 @@ mod tests {
 
     #[test]
     fn position_report_does_not_net_or_invent_venue_identity() {
-        let definition = crate::execution::intent::tests::contract();
+        let definition = crate::execution::commands::tests::contract();
         let account = AccountId::from("CTP-TEST");
         let mut cache = Cache::default();
         cache.add_instrument(definition).unwrap();
@@ -1287,7 +1287,7 @@ mod tests {
 
     #[test]
     fn independent_position_projection_does_not_require_history_or_freeze_consistency() {
-        let definition = crate::execution::intent::tests::contract();
+        let definition = crate::execution::commands::tests::contract();
         let id = definition.id();
         let account = AccountId::from("CTP-TEST");
         let mut cache = Cache::default();
@@ -1357,7 +1357,7 @@ mod tests {
     fn historical_fee_is_original_and_unknown_never_becomes_zero() {
         use nautilus_core::UUID4;
         use nautilus_model::{identifiers::{ClientOrderId, StrategyId, TraderId}, types::Money};
-        let definition = crate::execution::intent::tests::contract();
+        let definition = crate::execution::commands::tests::contract();
         let instrument = definition.id();
         let account = AccountId::from("CTP-TEST");
         let client = ClientOrderId::from("O-OPEN");
@@ -1403,7 +1403,7 @@ mod tests {
             types::Money,
         };
         use crate::ctp_api::{CtpPositionSide, PositionBucket, PositionSnapshot, TraderHealth};
-        let instrument = crate::execution::intent::tests::contract();
+        let instrument = crate::execution::commands::tests::contract();
         let id = instrument.id();
         let account = AccountId::from("CTP-TEST");
         let client = ClientId::from("CTP");
@@ -1501,7 +1501,7 @@ mod tests {
             assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), None).is_err());
             assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&late)).is_err());
             let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate)).unwrap();
-            assert!(!super::super::dispatch::validate_recovered_commands(&mixed, &cache, &mass,
+            assert!(!super::super::commands::validate_recovered_commands(&mixed, &cache, &mass,
                 trader, client, account, &[CtpExchange::Shfe]).unwrap());
             let routes = super::super::routing::ReportRoutes::default();
             routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &health, &cache, &mass,

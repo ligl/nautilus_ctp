@@ -476,7 +476,7 @@ impl ReportRoutes {
                 log::warn!("CTP report-owned cancel {} unresolved: native result {code}", cmd.command_id);
                 Ok(())
             }
-            Err(error) => super::dispatch::deny_cancel(emitter, &cmd, &error.to_string()),
+            Err(error) => super::commands::deny_cancel(emitter, &cmd, &error.to_string()),
         }
     }
 
@@ -893,7 +893,7 @@ mod tests {
     use crate::{
         config::{CtpCredentials, CtpExecutionClientConfig, CtpFrontConfig, CtpTraderConfig},
         ctp_api::{CtpOrderSide, LocalOrderIdentity},
-        execution::{CtpExecutionClient, intent::tests::contract},
+        execution::{CtpExecutionClient, commands::tests::contract},
     };
 
     #[test]

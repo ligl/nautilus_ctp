@@ -807,7 +807,7 @@ mod tests {
     #[test]
     fn native_freeze_projection_needs_no_trade_or_opening_lot_history() {
         let mut cache = Cache::default();
-        let instrument = crate::execution::intent::tests::contract();
+        let instrument = crate::execution::commands::tests::contract();
         cache.add_instrument(instrument).unwrap();
         let day = "20261201";
         let position = |bucket, quantity, today, frozen| PositionSnapshot {

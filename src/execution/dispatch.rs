@@ -4,26 +4,24 @@
 
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::{cache::Cache, messages::{DataEvent, ExecutionReport, execution::{BatchCancelOrders, CancelAllOrders, CancelOrder, SubmitOrder, SubmitOrderList}}, live::sender::EventSender};
+use nautilus_common::{messages::{DataEvent, ExecutionReport, execution::CancelOrder}, live::sender::EventSender};
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::execution::{context::OrderContext, emitter::ExecutionEventEmitter, failure::CommandFailure};
 use nautilus_model::{
     data::Data,
-    enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
-    events::{OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
-        OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, TradeId, TraderId, VenueOrderId},
-    instruments::{Instrument, InstrumentAny}, orders::Order,
-    position::Position,
+    enums::{LiquiditySide, OrderSide, OrderStatus},
+    events::{OrderAccepted, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderFilled, OrderRejected, OrderSubmitted},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    instruments::{Instrument, InstrumentAny},
     reports::OrderStatusReport,
     types::{Currency, Quantity},
 };
 use rust_decimal::Decimal;
 use crate::{close::CloseAvailability, common::enums::{CtpExchange, split_future_id}, ctp_api::{
-    CommandAttempt, CtpOrderSide, InvestorRow, LocalOrderIdentity, NativeLimitOrder, Offset, OrderSnapshot,
+    CommandAttempt, CtpOrderSide, InvestorRow, LocalOrderIdentity, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
-use super::{commission::{CommissionObservation, CommissionPolicy}, intent::SubmitIntent,
+use super::{commission::{CommissionObservation, CommissionPolicy}, commands::{PreparedOrder, deny_submit, deny_cancel},
     inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::ReportRoutes};
 
 /// Keep the isolated native command subset independent of broader report
@@ -50,331 +48,7 @@ struct HeldLocalTrade {
 }
 
 
-pub(super) struct PreparedOrder {
-    pub context: OrderContext,
-    native: NativeLimitOrder,
-    pub(super) instrument: InstrumentAny,
-}
-
-pub(super) fn prepare_submit(
-    cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
-    account: AccountId, exchanges: &[CtpExchange],
-) -> Result<PreparedOrder> {
-    prepare_member(cache, command, trader, client, account, exchanges, None)
-}
-
-fn prepare_member(
-    cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
-    account: AccountId, exchanges: &[CtpExchange], list_id: Option<OrderListId>,
-) -> Result<PreparedOrder> {
-    let instrument = reconciliation::contract(cache, command.instrument_id)?;
-    let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
-    // This is the isolated native-dispatch profile, not the domain of a
-    // valid CTP intent or a standard report. Do not widen it until the
-    // market-specific physical, fee and recovery consumers are verified.
-    ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
-        "CTP native submit outside validated isolated fixture scope");
-    // Preserve the original conservative precheck of the isolated profile;
-    // it is not proof of an offset-independent native rule. The general
-    // intent and Core instrument metadata no longer assert that scope.
-    if let InstrumentAny::FuturesContract(future) = instrument
-        && let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(future)?
-    {
-        limits.check_limit_quantity(intent.quantity)?;
-    }
-    let order = cache.order(&command.client_order_id).context("Missing Core order")?;
-    let context = OrderContext::from(&*order);
-    ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)
-        && cache.client_id(&command.client_order_id) == Some(&client)
-        && !order.strategy_id().is_external()
-        && order.venue_order_id().is_none()
-        && cache.venue_order_id(&command.client_order_id).is_none()
-        && !cache.is_order_dispatched(&command.client_order_id)
-        && order.order_list_id() == list_id
-        && order.filled_qty().as_decimal() == Decimal::ZERO
-        && order.position_id().is_none_or(|id| Some(id) == command.position_id)
-        && cache.position_id(&command.client_order_id).copied() == command.position_id
-        && matches!(order.status(), OrderStatus::Initialized | OrderStatus::Released)
-        && context.identity.client_order_id == intent.client_order_id
-        && context.identity.strategy_id == intent.strategy_id
-        && context.identity.instrument_id == intent.instrument_id
-        && context.identity.order_side == intent.side
-        && context.identity.order_type == command.order_init.order_type
-        && context.quantity == command.order_init.quantity
-        && context.price == command.order_init.price
-        && context.time_in_force == command.order_init.time_in_force
-        && context.is_reduce_only == command.order_init.reduce_only
-        && context.is_post_only == command.order_init.post_only
-        && context.is_quote_quantity == command.order_init.quote_quantity
-        && order.tags() == command.order_init.tags.as_deref(),
-        "CTP command differs from Core order");
-    // R2 logical-side admission uses Core's actual position and order
-    // handoff index. Physical inventory and automatic allocation remain
-    // independent gates; this is not general native close authorization.
-    if let Some(id) = intent.position_id {
-        let position = cache.position(&id).context("Missing logical close position")?;
-        validate_logical_close_scope(&position, &intent, account)?;
-        ensure!(logical_close_available(cache, &position, Some(intent.client_order_id))?
-            >= context.quantity.as_decimal(), "CTP insufficient logical close availability");
-    }
-    Ok(PreparedOrder {
-        context,
-        native: NativeLimitOrder {
-            instrument: intent.instrument_id,
-            side: match intent.side { OrderSide::Buy => CtpOrderSide::Buy, OrderSide::Sell => CtpOrderSide::Sell },
-            offset: intent.offset, quantity: intent.quantity, price: intent.limit_price.as_decimal(),
-        },
-        instrument: instrument.clone(),
-    })
-}
-
-/// Prepare only independent close legs of one standard Core OrderList.
-pub(super) fn prepare_close_list(
-    cache: &Cache, command: &SubmitOrderList, trader: TraderId, client: ClientId,
-    account: AccountId, exchanges: &[CtpExchange],
-) -> Result<Vec<PreparedOrder>> {
-    command.order_list.validate()?;
-    let position_id = command.position_id.context("CTP close list requires a logical position")?;
-    ensure!(command.trader_id == trader && command.client_id.is_none_or(|id| id == client)
-        && command.exec_algorithm_id.is_none() && command.params.is_none()
-        && command.order_list.strategy_id == command.strategy_id
-        && command.order_list.instrument_id == command.instrument_id
-        && command.order_inits.len() == command.order_list.client_order_ids.len()
-        && command.order_inits.len() <= 2,
-        "Unsupported CTP close order list");
-    let position = cache.position(&position_id).context("Missing logical close position")?;
-    let mut total = Decimal::ZERO;
-    let mut prepared = Vec::with_capacity(command.order_inits.len());
-    for (id, init) in command.order_list.client_order_ids.iter().zip(&command.order_inits) {
-        ensure!(*id == init.client_order_id && init.instrument_id == command.instrument_id
-            && init.strategy_id == command.strategy_id && init.reduce_only,
-            "CTP close list member scope mismatch");
-        // Reuse the actual Core initialization and identity, not a new order.
-        let member = SubmitOrder::new(
-            command.trader_id, command.client_id, command.strategy_id, command.instrument_id,
-            *id, init.clone(), None, Some(position_id), None,
-            command.command_id, command.ts_init, command.correlation_id,
-        );
-        let leg = prepare_member(cache, &member, trader, client, account, exchanges,
-            Some(command.order_list.id))?;
-        ensure!(matches!(leg.native.offset, Offset::CloseToday | Offset::CloseYesterday)
-            && prepared.iter().all(|other: &PreparedOrder| other.native.offset != leg.native.offset),
-            "CTP close list requires distinct explicit close buckets");
-        total = total.checked_add(leg.context.quantity.as_decimal())
-            .context("CTP close list quantity overflow")?;
-        prepared.push(leg);
-    }
-    // All legs share one logical position. Check their aggregate before
-    // handing any member to the worker; per-leg checks alone are insufficient.
-    let available = logical_close_available(cache, &position, Some(prepared[0].context.identity.client_order_id))?;
-    ensure!(total <= available, "CTP close list exceeds logical close availability");
-    Ok(prepared)
-}
-
-fn validate_logical_close_scope(position: &Position, intent: &SubmitIntent, account: AccountId) -> Result<()> {
-    ensure!(position.is_open() && matches!(intent.offset, Offset::CloseToday | Offset::CloseYesterday)
-        && position.account_id == account && position.trader_id == intent.trader_id
-        && position.strategy_id == intent.strategy_id && position.instrument_id == intent.instrument_id
-        && matches!((position.side, intent.side),
-            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)),
-        "CTP isolated close conflicts with logical position");
-    Ok(())
-}
-
-/// Logical position quantity is owned by Core. Deduct only other orders
-/// already handed to execution or with a live/inflight Core status. The
-/// engine marks its dispatch index after a successful synchronous handoff,
-/// closing the gap before the first Submitted event without another ledger.
-fn logical_close_available(cache: &Cache, position: &Position,
-    excluding: Option<ClientOrderId>) -> Result<Decimal> {
-    ensure!(position.is_open(), "CTP close requires an open logical position");
-    let mut available = position.quantity.as_decimal();
-    for order in cache.orders_for_position(&position.id) {
-        let id = order.client_order_id();
-        if Some(id) == excluding || order.is_closed()
-            || !(cache.is_order_dispatched(&id) || order.is_open() || order.is_inflight()) {
-            continue;
-        }
-        ensure!(order.instrument_id() == position.instrument_id
-            && order.trader_id() == position.trader_id
-            && order.strategy_id() == position.strategy_id
-            && order.account_id().is_none_or(|account| account == position.account_id)
-            && order.position_id().is_none_or(|id| id == position.id),
-            "CTP logical close order scope mismatch");
-        let reduces = matches!((position.side, order.order_side()),
-            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy));
-        if !reduces {
-            ensure!(!order.is_reduce_only(), "CTP linked reduce-only order has incompatible direction");
-            continue;
-        }
-        ensure!(order.is_reduce_only(), "CTP linked opposing order is not reduce-only");
-        available = available.checked_sub(order.leaves_qty().as_decimal())
-            .context("CTP logical close quantity overflow")?;
-    }
-    ensure!(available >= Decimal::ZERO, "CTP logical close commitments exceed position quantity");
-    Ok(available)
-}
-
-pub(super) fn validate_cancel(cache: &Cache, cmd: &CancelOrder, trader: TraderId,
-    client: ClientId, account: AccountId) -> Result<()> {
-    let order = cache.order(&cmd.client_order_id).context("Missing Core cancellation order")?;
-    ensure!(cmd.trader_id == trader && cmd.client_id.is_none_or(|id| id == client)
-        && order.trader_id() == trader && order.account_id() == Some(account)
-        && cache.client_id(&cmd.client_order_id) == Some(&client)
-        && order.strategy_id() == cmd.strategy_id && order.instrument_id() == cmd.instrument_id
-        && cmd.venue_order_id.is_none_or(|id| order.venue_order_id() == Some(id))
-        && order.venue_order_id().is_none_or(|venue| cache.venue_order_id(&cmd.client_order_id) == Some(&venue)
-            && cache.client_order_id(&venue) == Some(&cmd.client_order_id)),
-        "CTP cancellation identity mismatch");
-    Ok(())
-}
-
-// Only the Core's existing orders are candidates. A CancelAllOrders is
-// deliberately not a native account-wide broadcast and not a strategy filter.
-// Unbound submitted/local orders are not venue-cancel targets.
-pub(super) fn prepare_cancel_all(cache: &Cache, cmd: &CancelAllOrders, trader: TraderId,
-    client: ClientId, account: AccountId) -> Result<Vec<CancelOrder>> {
-    let mut commands = Vec::new();
-    for order in cache.orders_open_refs(None, Some(&cmd.instrument_id), None, Some(&account), cmd.order_side) {
-        let id = order.client_order_id();
-        if cache.client_id(&id) != Some(&client) || order.account_id() != Some(account) {
-            continue;
-        }
-        // Avoid a second action while a previous cancellation is in flight.
-        if order.status() == OrderStatus::PendingCancel { continue; }
-        let Some(venue) = order.venue_order_id() else { continue; };
-        let mut child = CancelOrder::new(trader, Some(client), order.strategy_id(),
-            order.instrument_id(), id, Some(venue), UUID4::new(), cmd.ts_init, None,
-            cmd.correlation_id.or(Some(cmd.command_id)));
-        child.causation_id = Some(cmd.command_id);
-        validate_cancel(cache, &child, trader, client, account)?;
-        commands.push(child);
-    }
-    commands.sort_unstable_by(|a, b| a.client_order_id.as_str().cmp(b.client_order_id.as_str()));
-    Ok(commands)
-}
-
-pub(super) fn prepare_cancel_batch(cache: &Cache, cmd: BatchCancelOrders, trader: TraderId,
-    client: ClientId, account: AccountId) -> (Vec<CancelOrder>, Option<anyhow::Error>) {
-    let mut seen = HashSet::new();
-    let mut commands = Vec::new();
-    // Parameter support is distinct from identity: an attributable child
-    // remains a denial target even when the parent or its own params fail.
-    let mut invalid = cmd.params.as_ref().filter(|params| !params.is_empty())
-        .map(|_| anyhow::anyhow!("Unsupported CTP batch cancellation parameters"));
-    for mut child in cmd.cancels {
-        // The child owns the original command causation. Do not substitute
-        // the parent's command_id or infer identity from another member.
-        let valid = (|| -> Result<()> {
-            ensure!(child.instrument_id == cmd.instrument_id, "CTP batch cancellation instrument mismatch");
-            validate_cancel(cache, &child, trader, client, account)?;
-            ensure!(seen.insert(child.client_order_id), "CTP duplicate batch cancellation target");
-            if child.venue_order_id.is_none() {
-                child.venue_order_id = cache.order(&child.client_order_id).and_then(|order| order.venue_order_id());
-            }
-            Ok(())
-        })();
-        match valid {
-            Ok(()) => {
-                if child.params.as_ref().is_some_and(|params| !params.is_empty()) && invalid.is_none() {
-                    invalid = Some(anyhow::anyhow!("Unsupported CTP cancellation parameters"));
-                }
-                commands.push(child);
-            }
-            Err(error) => { if invalid.is_none() { invalid = Some(error); } }
-        }
-    }
-    (commands, invalid)
-}
-
-/// Every independently attributable, definitely unsent command gets a
-/// delivery attempt. A failed event handoff must not hide later outcomes.
-pub(super) fn attempt_all<T>(items: impl IntoIterator<Item = T>,
-    mut attempt: impl FnMut(T) -> Result<()>) -> Result<()> {
-    let mut first = None;
-    for item in items {
-        if let Err(error) = attempt(item) {
-            log::warn!("CTP unsent command denial delivery failed: {error:#}");
-            if first.is_none() { first = Some(error); }
-        }
-    }
-    match first {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
 fn now() -> UnixNanos { get_atomic_clock_realtime().get_time_ns() }
-
-pub(super) fn deny_submit(emitter: &ExecutionEventEmitter, context: &OrderContext, reason: &str) -> Result<()> {
-    let i = context.identity;
-    let at = now();
-    emitter.try_send_order_event(OrderEventAny::Denied(OrderDenied::new(
-        emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
-        reason.into(), UUID4::new(), at, at,
-    )))
-}
-
-pub(super) fn deny_cancel(emitter: &ExecutionEventEmitter, cmd: &CancelOrder, reason: &str) -> Result<()> {
-    let at = now();
-    let mut event = OrderCancelDenied::new(emitter.trader_id(), cmd.strategy_id, cmd.instrument_id,
-        cmd.client_order_id, reason.into(), UUID4::new(), at, at, cmd.venue_order_id, Some(emitter.account_id()));
-    event.causation_id = Some(cmd.command_id);
-    emitter.try_send_order_event(OrderEventAny::CancelDenied(event))
-}
-
-fn retained_unknown_commission(cache: &Cache, account: AccountId) -> bool {
-    let unknown = |fill: &OrderFilled| fill.commission.is_none_or(|fee|
-        fee.currency != Currency::CNY() || fee.as_decimal() < Decimal::ZERO);
-    cache.orders_refs(None, None, None, Some(&account), None).iter().any(|order|
-        order.events().into_iter().any(|event|
-            matches!(event, OrderEventAny::Filled(fill) if unknown(fill))))
-        || cache.positions_refs(None, None, None, Some(&account), None).iter()
-            .any(|position| position.events.iter().any(unknown))
-}
-
-/// Keep the existing working-order intent/close safety checks at startup.
-/// Recovered orders and fills themselves belong to the common report route.
-/// Only orders actually submitted in this generation enter typed Dispatch.
-pub(super) fn validate_recovered_commands(
-    coverage: &crate::ctp_api::ExecutionCoverage, cache: &Cache,
-    mass: &nautilus_model::reports::ExecutionMassStatus,
-    trader: TraderId, client: ClientId, account: AccountId, exchanges: &[CtpExchange],
-) -> Result<bool> {
-    coverage.ensure_current()?;
-    ensure!(mass.account_id == account && mass.client_id == client,
-        "CTP recovery account or route conflict");
-    let reports = mass.order_reports();
-    let mut checked_positions = HashSet::new();
-    for observation in &coverage.orders {
-        let row = observation.order();
-        let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
-        let venue = order_id(id, &row.trading_day, &row.system_id)?;
-        let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
-        if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
-            || reconciliation::reconciliation_created_order(cache, report)? {
-            continue;
-        }
-        let owner = report.client_order_id.context("Missing local Core order identity")?;
-        let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
-        ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
-            "CTP isolated local command recovery outside validated fixture scope");
-        ensure!(intent.instrument_id == id && row.offset == Some(intent.offset)
-            && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
-            "CTP active recovery native terms conflict with Core intent");
-        if let Some(position_id) = intent.position_id {
-            let position = cache.position(&position_id).context("Missing recovered logical close position")?;
-            validate_logical_close_scope(&position, &intent, account)?;
-            if checked_positions.insert(position_id) {
-                logical_close_available(cache, &position, None)?;
-            }
-        }
-    }
-    coverage.ensure_current()?;
-    // Preserve the existing unknown-fee exposure guard without rebuilding
-    // a second copy of terminal orders or their trades.
-    Ok(retained_unknown_commission(cache, account))
-}
 
 pub(super) struct Dispatch {
     emitter: ExecutionEventEmitter,
@@ -1510,11 +1184,13 @@ impl Tracked {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::cache::Cache;
     use nautilus_model::types::Money;
     use super::*;
+    use super::super::commands::prepare_submit;
     use nautilus_model::{
-        enums::{OmsType, OrderType, TimeInForce},
-        identifiers::{PositionId, StrategyId},
+        enums::{PositionSide, TimeInForce},
+        identifiers::{ClientId, StrategyId, TraderId},
         orders::{LimitOrder, OrderAny},
         types::Price,
     };
@@ -1523,7 +1199,7 @@ mod tests {
     #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_submit_and_inventory_publication() -> Result<()> {
         use super::super::tests::{m5_measure, m5_samples};
-        use crate::execution::intent::tests::{command, contract};
+        use crate::execution::commands::tests::{command, contract};
         use nautilus_model::enums::AccountType;
         let cmd = command();
         let trader = cmd.trader_id;
@@ -1589,102 +1265,9 @@ mod tests {
     }
 
     #[test]
-    fn unsent_denial_attempts_all_members_after_delivery_error() {
-        let mut attempted = Vec::new();
-        let result = attempt_all([1, 2, 3], |id| {
-            attempted.push(id);
-            if id != 2 { anyhow::bail!("delivery {id} failed"); }
-            Ok(())
-        });
-        assert_eq!(attempted, [1, 2, 3]);
-        assert_eq!(result.unwrap_err().to_string(), "delivery 1 failed");
-    }
-
-    #[test]
-    fn cancel_collection_preserves_core_scope_and_member_identity() -> Result<()> {
-        let instrument = crate::execution::intent::tests::contract();
-        let id = instrument.id();
-        let trader = TraderId::from("TESTER-001");
-        let account = AccountId::from("CTP-TEST");
-        let client = ClientId::from("CTP");
-        let initiator = StrategyId::from("S-001");
-        let at = reconciliation::event_time("20261201", "09:00:00")?;
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument)?;
-        for (name, system, strategy, side, owner, route) in [
-            ("O-A", "42", initiator, OrderSide::Buy, account, client),
-            ("O-B", "43", StrategyId::from("S-002"), OrderSide::Buy, account, client),
-            ("O-C", "44", initiator, OrderSide::Sell, account, client),
-            ("O-D", "45", initiator, OrderSide::Buy, account, ClientId::from("OTHER")),
-            ("O-E", "46", initiator, OrderSide::Buy, AccountId::from("CTP-OTHER"), client),
-        ] {
-            let order_id = ClientOrderId::from(name);
-            let venue = reconciliation::order_id(id, "20261201", system)?;
-            let mut order = OrderAny::Limit(LimitOrder::new(
-                trader, strategy, id, order_id, side, Quantity::from(1),
-                Price::from("3100"), TimeInForce::Day, None, false, false, false,
-                None, None, None, None, None, None, None, None, None, None,
-                None, UUID4::new(), at,
-            ));
-            order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-                trader, strategy, id, order_id, owner, UUID4::new(), at, at,
-            )))?;
-            order.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                trader, strategy, id, order_id, venue, owner, UUID4::new(), at, at, false,
-            )))?;
-            cache.add_order(order, None, Some(route), false)?;
-        }
-        cache.build_index();
-        let parent = CancelAllOrders::new(trader, Some(client), initiator, id,
-            Some(OrderSide::Buy), UUID4::new(), at, None, None);
-        let targets = prepare_cancel_all(&cache, &parent, trader, client, account)?;
-        assert_eq!(targets.iter().map(|c| c.client_order_id.as_str()).collect::<Vec<_>>(),
-            vec!["O-A", "O-B"]);
-        assert_eq!(targets[1].strategy_id, StrategyId::from("S-002"));
-        assert_ne!(targets[0].command_id, targets[1].command_id);
-        for target in &targets {
-            assert_eq!(target.correlation_id, Some(parent.command_id));
-            assert_eq!(target.causation_id, Some(parent.command_id));
-            assert!(target.venue_order_id.is_some());
-        }
-        let make_batch = |cancels| BatchCancelOrders::new(trader, Some(client), initiator, id,
-            cancels, UUID4::new(), at, None, None);
-        let mut missing_venue = targets[0].clone();
-        missing_venue.venue_order_id = None;
-        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
-            missing_venue, targets[1].clone()]), trader, client, account);
-        assert!(invalid.is_none());
-        assert_eq!(planned[0], targets[0]);
-        assert_eq!(planned[1], targets[1]);
-        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
-            targets[0].clone(), targets[0].clone(), targets[1].clone()]), trader, client, account);
-        assert!(invalid.unwrap().to_string().contains("duplicate"));
-        assert_eq!(planned, targets); // only unique, identity-proven denial targets
-        let mut wrong = targets[1].clone();
-        wrong.venue_order_id = targets[0].venue_order_id;
-        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
-            targets[0].clone(), wrong]), trader, client, account);
-        assert!(invalid.is_some());
-        assert_eq!(planned, vec![targets[0].clone()]);
-        let params = nautilus_core::Params::new([("unsupported".to_owned(), serde_json::json!(true))].into());
-        let mut parameterized = targets[0].clone();
-        parameterized.params = Some(params.clone());
-        let (planned, invalid) = prepare_cancel_batch(&cache, make_batch(vec![
-            parameterized.clone(), targets[1].clone()]), trader, client, account);
-        assert!(invalid.unwrap().to_string().contains("parameters"));
-        assert_eq!(planned, vec![parameterized, targets[1].clone()]);
-        let mut parent = make_batch(targets.clone());
-        parent.params = Some(params);
-        let (planned, invalid) = prepare_cancel_batch(&cache, parent, trader, client, account);
-        assert!(invalid.unwrap().to_string().contains("parameters"));
-        assert_eq!(planned, targets);
-        Ok(())
-    }
-
-    #[test]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
         use crate::ctp_api::{OrderState, TraderHealth};
-        use crate::execution::{intent::tests::contract, routing::ReportRoutes};
+        use crate::execution::{commands::tests::contract, routing::ReportRoutes};
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
         use std::sync::atomic::AtomicU64;
@@ -1760,7 +1343,7 @@ mod tests {
         use crate::ctp_api::{OrderState, TraderHealth};
         use nautilus_model::reports::ExecutionMassStatus;
         use std::sync::atomic::AtomicU64;
-        use crate::execution::intent::tests::contract;
+        use crate::execution::commands::tests::contract;
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::enums::AccountType;
         use tokio::sync::mpsc::unbounded_channel;
@@ -1865,86 +1448,5 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn prior_unknown_commission_survives_when_only_core_position_history_is_retained() {
-        let instrument = crate::execution::intent::tests::contract();
-        let account = AccountId::from("CTP-TEST");
-        let other = AccountId::from("CTP-OTHER");
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument.clone()).unwrap();
-        let make_position = |account: AccountId, id: &str, commission| Position::new(&instrument, OrderFilled::new(
-            TraderId::from("TESTER-001"), StrategyId::from("CTP-001"), instrument.id(),
-            ClientOrderId::from(id), VenueOrderId::from(id), account, TradeId::from(id),
-            OrderSide::Buy, OrderType::Limit, Quantity::from(1), Price::from("3100"),
-            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), 0.into(), 0.into(),
-            false, Some(PositionId::from(id)), commission, None,
-        ));
-        cache.add_position_without_order(&make_position(other, "P-OTHER", None), OmsType::Hedging).unwrap();
-        cache.add_position_without_order(&make_position(account, "P-KNOWN", Some(Money::from("2 CNY"))), OmsType::Hedging).unwrap();
-        assert!(!retained_unknown_commission(&cache, account));
-        assert!(retained_unknown_commission(&cache, other));
-        cache.add_position_without_order(&make_position(account, "P-UNKNOWN", None), OmsType::Hedging).unwrap();
-        assert!(retained_unknown_commission(&cache, account));
-    }
 
-    #[test]
-    fn logical_close_uses_core_handoff_and_live_orders_without_shadow_reservations() {
-        let instrument = crate::execution::intent::tests::contract();
-        let trader = TraderId::from("TESTER-001");
-        let strategy = StrategyId::from("CTP-001");
-        let account = AccountId::from("CTP-TEST");
-        let client = ClientId::from("CTP");
-        let position_id = PositionId::from("P-1");
-        let position = Position::new(&instrument, OrderFilled::new(
-            trader, strategy, instrument.id(), ClientOrderId::from("O-OPEN"),
-            VenueOrderId::from("V-OPEN"), account, TradeId::from("T-OPEN"),
-            OrderSide::Buy, OrderType::Limit, Quantity::from(2), Price::from("3100"),
-            Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(),
-            0.into(), 0.into(), false, Some(position_id), None, None,
-        ));
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument.clone()).unwrap();
-        cache.add_position_without_order(&position, OmsType::Hedging).unwrap();
-
-        let make_order = |name: &str, quantity: u64| {
-            OrderAny::Limit(LimitOrder::new(
-                trader, strategy, instrument.id(), ClientOrderId::from(name),
-                OrderSide::Sell, Quantity::from(quantity), Price::from("3100"),
-                TimeInForce::Day, None, false, true, false,
-                None, None, None, None, None, None, None, None, None, None, None,
-                UUID4::new(), 0.into(),
-            ))
-        };
-        let first = ClientOrderId::from("O-CLOSE-1");
-        let second = ClientOrderId::from("O-CLOSE-2");
-        cache.add_order(make_order(first.as_str(), 1), Some(position_id), Some(client), false).unwrap();
-        cache.add_order(make_order(second.as_str(), 2), Some(position_id), Some(client), false).unwrap();
-        // Merely initialized orders have not been handed to the adapter.
-        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));
-        cache.mark_orders_dispatched([first]);
-        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::ONE);
-        // Exclude the request being examined, but include prior handoffs.
-        assert_eq!(logical_close_available(&cache, &position, Some(first)).unwrap(), Decimal::from(2));
-        cache.clear_order_dispatch(&first);
-        let mut accepted = make_order(first.as_str(), 1);
-        accepted.apply(OrderEventAny::Submitted(OrderSubmitted::new(
-            trader, strategy, instrument.id(), first, account, UUID4::new(), 0.into(), 0.into(),
-        ))).unwrap();
-        accepted.apply(OrderEventAny::Accepted(OrderAccepted::new(
-            trader, strategy, instrument.id(), first, VenueOrderId::from("V-CLOSE"),
-            account, UUID4::new(), 0.into(), 0.into(), false,
-        ))).unwrap();
-        cache.add_order(accepted.clone(), Some(position_id), Some(client), true).unwrap();
-        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::ONE);
-        accepted.apply(OrderEventAny::Canceled(OrderCanceled::new(
-            trader, strategy, instrument.id(), first, UUID4::new(), 0.into(), 0.into(), false,
-            Some(VenueOrderId::from("V-CLOSE")), Some(account), None,
-        ))).unwrap();
-        cache.add_order(accepted, Some(position_id), Some(client), true).unwrap();
-        assert_eq!(logical_close_available(&cache, &position, Some(second)).unwrap(), Decimal::from(2));
-        cache.mark_orders_dispatched([second]);
-        assert_eq!(logical_close_available(&cache, &position, None).unwrap(), Decimal::ZERO);
-        let third = ClientOrderId::from("O-CLOSE-3");
-        assert_eq!(logical_close_available(&cache, &position, Some(third)).unwrap(), Decimal::ZERO);
-    }
 }

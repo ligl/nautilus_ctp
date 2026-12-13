@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 use crate::ctp_api::{TraderPrivateEvent, TraderSession, ReplyEvidence};
-use crate::execution::intent::tests::{command, prepare};
+use crate::execution::commands::tests::{command, prepare};
 
 async fn receive(session: &mut TraderSession, count: usize,
     timeout: std::time::Duration) -> Result<Vec<TraderPrivateEvent>> {

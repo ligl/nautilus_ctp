@@ -5,7 +5,7 @@ mod commission;
 mod dispatch;
 // Transient native order preparation. Public factory remains read-only;
 // the isolated SDK fixture exercises the standard command path.
-mod intent;
+mod commands;
 mod inventory;
 mod reconciliation;
 mod routing;
@@ -147,7 +147,7 @@ impl CtpExecutionClient {
         if commands.is_empty() { return Ok(()); }
         let generation = self.generation.load(Ordering::Acquire);
         let deny = |reason: &str| -> Result<()> {
-            dispatch::attempt_all(&commands, |command| dispatch::deny_cancel(&self.emitter, command, reason))
+            commands::attempt_all(&commands, |command| commands::deny_cancel(&self.emitter, command, reason))
         };
         if !self.native_send_enabled || generation == 0 || !self.is_connected()
             || !self.report_routes.is_active(generation) {
@@ -790,7 +790,7 @@ impl ExecutionClient for CtpExecutionClient {
                 rates.as_deref(),
             )?;
             let command_seed = if isolated {
-                let unknown_fee = dispatch::validate_recovered_commands(&coverage, &cache, &report,
+                let unknown_fee = commands::validate_recovered_commands(&coverage, &cache, &report,
                     self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
                 let instruments = report.order_reports().values().map(|row| row.instrument_id)
                     .collect::<std::collections::HashSet<_>>().into_iter().collect::<Vec<_>>();
@@ -835,7 +835,7 @@ impl ExecutionClient for CtpExecutionClient {
         ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            dispatch::prepare_submit(&cache, &command, self.trader_id, self.client_id,
+            commands::prepare_submit(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
         self.report_routes.on_instrument(generation, prepared.instrument.clone())?;
@@ -850,7 +850,7 @@ impl ExecutionClient for CtpExecutionClient {
         ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            dispatch::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
+            commands::prepare_close_list(&cache, &command, self.trader_id, self.client_id,
                 self.account_id(), &self.config.exchanges)?
         };
         for order in &prepared {
@@ -916,13 +916,13 @@ impl ExecutionClient for CtpExecutionClient {
     fn cancel_order(&self, mut command: CancelOrder) -> Result<()> {
         {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            dispatch::validate_cancel(&cache, &command, self.trader_id, self.client_id, self.account_id())?;
+            commands::validate_cancel(&cache, &command, self.trader_id, self.client_id, self.account_id())?;
             if command.venue_order_id.is_none() {
                 command.venue_order_id = cache.order(&command.client_order_id).and_then(|order| order.venue_order_id());
             }
         }
         if command.params.as_ref().is_some_and(|params| !params.is_empty()) {
-            return dispatch::deny_cancel(&self.emitter, &command, "Unsupported CTP cancellation parameters");
+            return commands::deny_cancel(&self.emitter, &command, "Unsupported CTP cancellation parameters");
         }
         self.enqueue_cancels(vec![command])
     }
@@ -936,7 +936,7 @@ impl ExecutionClient for CtpExecutionClient {
             && command.params.is_none(), "CTP cancel-all identity or parameters mismatch");
         let commands = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            dispatch::prepare_cancel_all(&cache, &command, self.trader_id,
+            commands::prepare_cancel_all(&cache, &command, self.trader_id,
                 self.client_id, self.account_id())?
         };
         self.enqueue_cancels(commands)
@@ -951,12 +951,12 @@ impl ExecutionClient for CtpExecutionClient {
         let requested = command.cancels.len();
         let (commands, invalid) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            dispatch::prepare_cancel_batch(&cache, command, self.trader_id,
+            commands::prepare_cancel_batch(&cache, command, self.trader_id,
                 self.client_id, self.account_id())
         };
         if let Some(error) = invalid {
-            dispatch::attempt_all(&commands, |command|
-                dispatch::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed"))?;
+            commands::attempt_all(&commands, |command|
+                commands::deny_cancel(&self.emitter, command, "CTP batch cancellation validation failed"))?;
             // All members were attributed and their local outcomes were
             // delivered to the event queue. This is a handled rejection,
             // not a failed adapter invocation or a successful cancellation.
