@@ -31,9 +31,9 @@ fn native_order_report(row: &OrderSnapshot, account: AccountId, observed: UnixNa
     reports::order_report_with_cancel_witness(row, account, observed, instrument, canceled)
 }
 
-// R1 bounds, not production capacity or eviction policies.
-const MAX_ORDERS: usize = 4096;
-const MAX_TERMINAL_RECEIPTS: usize = 4096;
+// Generation witness budget, not a measured production capacity.
+// Each admitted order reserves its eventual terminal receipt in advance.
+const MAX_LOCAL_ORDER_WITNESSES: usize = 4096;
 const MAX_HELD_TRADES: usize = 256;
 const MAX_TRADES_PER_ORDER: usize = 4096;
 
@@ -48,6 +48,10 @@ pub(super) struct LocalOrders {
 }
 
 impl LocalOrders {
+    fn can_admit(&self) -> bool {
+        self.orders.len() + self.terminal.len() < MAX_LOCAL_ORDER_WITNESSES
+    }
+
     pub(super) fn query_cancellation(&self, id: ClientOrderId) -> Option<(i32, UnixNanos)> {
         if let Some(order) = self.orders.get(&id) { order.canceled }
         else { self.terminal.get(&id)?.canceled }
@@ -201,7 +205,7 @@ impl TraderWorker {
         if prepared.native.offset == Offset::Open
             && self.baseline_day.as_deref() == Some(day.as_str())
             && !self.unknown_fee && self.pending_local == 0
-            && self.local_orders.orders.len() < MAX_ORDERS && self.local_orders.terminal.len() < MAX_TERMINAL_RECEIPTS
+            && self.local_orders.can_admit()
             && self.attempts.local_capacity()
             && !self.local_orders.orders.contains_key(&prepared.context.identity.client_order_id)
             && !self.local_orders.terminal.contains_key(&prepared.context.identity.client_order_id)
@@ -267,8 +271,8 @@ impl TraderWorker {
         // never emit a Denied event against the already-dispatched order.
         ensure!(!self.local_orders.orders.contains_key(&i.client_order_id) && !self.local_orders.terminal.contains_key(&i.client_order_id), "CTP duplicate dispatch of an existing order");
         if !self.ready() || self.baseline_day.as_deref() != Some(session.login_trading_day()?)
-            || self.pending_local != 0 || self.local_orders.orders.len() >= MAX_ORDERS
-            || self.local_orders.terminal.len() >= MAX_TERMINAL_RECEIPTS || !self.attempts.local_capacity() {
+            || self.pending_local != 0 || !self.local_orders.can_admit()
+            || !self.attempts.local_capacity() {
             return deny_submit(&self.emitter, &context, "CTP native association unavailable");
         }
         let offset = native.offset;
@@ -511,7 +515,8 @@ impl TraderWorker {
 
     fn retire(&mut self, id: ClientOrderId) -> Result<()> {
         if self.local_orders.orders.get(&id).is_some_and(Tracked::is_terminal) {
-            ensure!(self.local_orders.terminal.len() < MAX_TERMINAL_RECEIPTS, "CTP terminal receipt capacity exhausted");
+            ensure!(self.local_orders.orders.len() + self.local_orders.terminal.len() <= MAX_LOCAL_ORDER_WITNESSES,
+                "CTP local order witness budget invariant violated");
             let order = self.local_orders.orders.remove(&id).expect("selected terminal order");
             self.local_orders.terminal.insert(id, TerminalReceipt::from(order));
         }
@@ -1102,6 +1107,50 @@ mod tests {
             physical: Some(physical), attempts: CommandAttempts::default(),
             baseline_day: None, unknown_fee: false, pending_local: 0,
         }
+    }
+
+    #[test]
+    fn admitted_order_reserves_its_terminal_receipt() -> Result<()> {
+        use crate::execution::commands::tests::contract;
+        use nautilus_model::enums::AccountType;
+        let instrument = contract();
+        let id = instrument.id();
+        let trader = TraderId::from("TESTER-001");
+        let account = AccountId::from("CTP-TEST");
+        let emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
+            account, AccountType::Margin, Some(Currency::CNY()));
+        let (data, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let physical = PhysicalAvailability::new(account, data.into());
+        let mut worker = test_worker(emitter, None, Arc::new(ExecutionRoutes::default()), physical);
+        for i in 0..MAX_LOCAL_ORDER_WITNESSES {
+            assert!(worker.local_orders.can_admit());
+            let owner = ClientOrderId::from(format!("O-{i}").as_str());
+            let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+                trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
+                Price::from("3100"), TimeInForce::Day, None, false, false, false,
+                None, None, None, None, None, None, None, None, None, None, None,
+                UUID4::new(), UnixNanos::default(),
+            )));
+            let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: i.to_string() };
+            worker.local_orders.orders.insert(owner, Tracked {
+                context, offset: Offset::Open, native_quantity: 1, instrument: instrument.clone(),
+                local, insert: None, cancel: None, venue: None,
+                query_binding: false, acceptance_report_pending: false, cancel_report: None,
+                fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: true,
+            });
+            // Leave half the admitted orders awaiting retirement.
+            if i % 2 == 0 { worker.retire(owner)?; }
+        }
+        assert!(!worker.local_orders.can_admit());
+        assert_eq!(worker.local_orders.orders.len(), MAX_LOCAL_ORDER_WITNESSES / 2);
+        let remaining: Vec<_> = worker.local_orders.orders.keys().copied().collect();
+        for owner in remaining {
+            worker.retire(owner)?;
+            assert!(!worker.local_orders.can_admit());
+        }
+        assert!(worker.local_orders.orders.is_empty());
+        assert_eq!(worker.local_orders.terminal.len(), MAX_LOCAL_ORDER_WITNESSES);
+        Ok(())
     }
 
     #[test]
