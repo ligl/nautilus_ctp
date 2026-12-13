@@ -629,7 +629,7 @@ mod tests {
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_inventory_publication() -> Result<()> {
-        use super::super::tests::{m5_measure, m5_samples};
+        use super::super::tests::{M5Samples, m5_measure, m5_samples};
         let account = AccountId::from("CTP-TEST");
         for scale in [1_usize, 32, 128] {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -640,7 +640,7 @@ mod tests {
             physical.publish(Some("20261201"), true)?;
             for _ in &ids { rx.try_recv()?; }
             assert!(rx.try_recv().is_err());
-            let mut samples = Vec::with_capacity(20_000);
+            let mut samples = M5Samples::with_capacity(20_000);
             for i in 0..21_024 {
                 let id = ids[(i/2)%scale];
                 if i%2==0 {
@@ -791,17 +791,17 @@ mod tests {
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_inventory_deltas() -> Result<()> {
-        use super::super::tests::{m5_measure, m5_samples};
+        use super::super::tests::{M5Samples, m5_measure, m5_samples};
         for scale in [1_usize, 32, 128] {
             let ids: Vec<InstrumentId> = (0..scale).map(|i|
                 format!("rb{:02}{:02}-XSGE.CTP", 27+i/12, 1+i%12).parse().unwrap()).collect();
             let mut book = PhysicalInventory::default();
             for &id in &ids { book.ensure_contract(id); }
             book.take_changes();
-            let mut open = Vec::with_capacity(20_000);
-            let mut reserve = Vec::with_capacity(20_000);
-            let mut release = Vec::with_capacity(20_000);
-            let mut close = Vec::with_capacity(20_000);
+            let mut open = M5Samples::with_capacity(20_000);
+            let mut reserve = M5Samples::with_capacity(20_000);
+            let mut release = M5Samples::with_capacity(20_000);
+            let mut close = M5Samples::with_capacity(20_000);
             for i in 0..20_000 {
                 let id = ids[i%scale];
                 m5_measure(&mut open, || book.fill(id, CtpOrderSide::Buy, Offset::Open, 1))?;
