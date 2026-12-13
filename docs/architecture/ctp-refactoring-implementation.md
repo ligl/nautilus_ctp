@@ -1120,3 +1120,28 @@ P1 源码候选收敛：普通 MD SPI 六字段、normalized labels、时间格�
 审查保留项：TradeWitness 继续保存完整的 TradeSnapshot（含原始字符串），当前 private callback Arc<InvestorRow<TradeSnapshot>> 到 witness 的首次 row clone 及 held trade 重放复制仍存在。不能为了零分配改成哈希摘要、缩短 replay 生命周期或额外维护事实索引。将 native witness 改为共享 scoped row 的所有权迁移会影响 query/typed/report/held 四条路径，需用相同 workload 的 alloc/profile 数据再决定；不增加第二种证据容器。Typed fill 仍有 resolve_native_order/trade_coverage/ensure_unclaimed_trade 等多次 lock，不能在未建立原子 admission/witness handoff 契约前把必要检查移到锁外。报告 Box、最终事件容器、Nautilus channel、ID intern 首次分配属于保留开销。
 
 验证状态：本轮已回读修改后的生产代码与相关测试；容器 command -v rustc/cargo 均无结果，不能执行 Rust 编译、双 SDK 测试、release benchmark 或 alloc count。新增库存和 DataType 等价测试、已有 native_trade_validation、报告/恢复/重复成交测试为本地验证入口，不宣称 PASS。P2 为静态优化候选完成，不是整条 Execution 零分配证明。P3 同一机器、同一 SDK 和锁定 Core 的基线/候选 A/B，分开测 MD ingress/standard projection/raw custom、Execution report order/fill/duplicate、typed submit/cancel/fill、inventory no-change/delta/full、native query count 和 command queue age；此前 M5 workload 不变，新增 allocation 指标单独采集，不能把测试 harness 及准备开销计入被测路径。
+
+### 13.68 Hot path P3：独立分配测量与同机 A/B 证据（2026-12-14）
+
+基线 3ba2ab0。保留原 M5 延迟 workload、样本数量及无 instrumentation 构建；新增 opt-in hotpath-alloc Cargo feature，仅在 SDK lib unit-test binary 的 cfg(test) 启用 System 转发 allocator，不改变任何生产 allocator、Nautilus Core、SDK 版本、命令权限或 query 行为。
+
+- [377fa50](https://github.com/ligl/nautilus_ctp/commit/377fa506bd5fe4f23ba16d59dc6853ad58578cd2)：src/hotpath_alloc.rs 当前线程 TLS scope，alloc/alloc_zeroed/realloc/dealloc 次数和请求字节分别统计，realloc 区分 old/new bytes；统计器不锁、不分配，RAII 在异常 unwind 也清除 scope。独立 calibration 校验 64/128-byte 分配、重分配、释放、零初始化及空 scope。Rust allocator 优化消除的调用不计；此非进程 RSS、峰值 live heap、其他线程、C++/SDK malloc 或 Core 实际应用测量。
+- [ad28c43](https://github.com/ligl/nautilus_ctp/commit/ad28c438cd59019eb959ae2b71e2bcb7af6c2555) 及 commands/inventory/routing M5Samples 迁移：同一 28 个 Execution workload 在普通 build 仍使用 Vec<u64> 与原 Instant 统计；allocation build 仅输出 M5_ALLOC，不输出 M5_BENCH，计数作用域仅包含既有被测同步函数，不包括调用前 fixture、样本容器、调用后断言与消费。首次创建/扩容仍计入（包括原生证据和 Core enqueue 所需的分配），不能将全部计数称为浪费。
+- [1d83eb6](https://github.com/ligl/nautilus_ctp/commit/1d83eb661921fd59b0417bf6748b58f29beafe72)、[0eeb3c4](https://github.com/ligl/nautilus_ctp/commit/0eeb3c461943a75de081da56dbb96d0f65cc69bf)：四个原 Data profile 各四 round、3600 frames/round，scope 包括 frame 前严格早于 receipt 的 close、projection、同 receipt close、sink 消费和输出析构；输入预构造、初始化 baseline、末尾 tail close 不计。仅 allocation build 预填 sink Bar 统计 map 和常量 Price，普通 latency build 保持原 sink 断言。allocation round 0 单独记录；A/B latency comparator 排除 round 0。该 workload 不含 SPI、MD mpsc、DataPublisher、真实 Core application，不能据此评估 P1 live deadline 优化。
+- [46dc356](https://github.com/ligl/nautilus_ctp/commit/46dc356222527c830f2b070ad741af0d3d628871)、[244bfd9](https://github.com/ligl/nautilus_ctp/commit/244bfd9cfd646e26d9e9f1f82c53ebe976923232)：追加两个 20,000-sample 严格 zero alloc/zeroed/realloc 检查，六个 SDK 文本字段均非空的 raw_snapshot（不含队列/FFI）和已初始化无变化的 PhysicalAvailability::publish（同时断言无消息）。
+- [a1af0e4](https://github.com/ligl/nautilus_ctp/commit/a1af0e4ba702f5420147203e96674854e70b057b)：run-hotpath-alloc.py 每 SDK、每重复必须收集完整 46 keys（28 Execution + 2 strict + 16 Data），至少 3 repeats。拒绝未知/重复/缺失、错误 sample count、负值/非整数/缺字段、allocator failure 和 strict zero contract 违反。记录环境、原始日志、samples、每次 workload 平均 counts/bytes per op 的跨重复 median/max、SHA256SUMS；max_per_op_average 不是逐操作最大值，禁止拿 allocation build latency 和普通 build 对比。
+- [cee94b0](https://github.com/ligl/nautilus_ctp/commit/cee94b0f6a69351335937d8d3a17ca5ce269e883)：compare-m5-baselines.py 校验两份已完成 evidence manifest、同 CPU/affinity、SDK、toolchain、lock、profile、repeats、scope 与 workload，直接从 raw logs 重建 Execution p50/p95/p99/max/ops rate 和 Data warm round p50/p95/p99/max/frames rate 对比；不设无证性能 PASS 阈值。旧 2ceb10d baseline 如果不满足同机契约需重跑，不能比较不同机器结果。旧版无 allocation instrument，无法从旧 latency 推导 old alloc count；若要历史 allocation A/B，需将同一 scoped harness 回植到原代码且确认相同 measurement boundary。
+
+本轮实际执行：当前 Python 3.13.5 环境中提取并运行 run-hotpath-alloc.py 的 workload/parse/self_test（3768 bytes，FNV1a 0x6fabc09a，与仓库回读对应段一致），46 keys、1 valid、9 invalid rejected PASS；同时提取既有 run-m5-baseline.py 的 expected_measurements/records/self_test（2401 bytes，FNV1a 0x3559322a，与仓库一致），1 valid、5 invalid rejected PASS。以上不是完整 runner、compare 工具、Rust calibration 或性能实测。当前容器无 rustc/cargo（command -v 无输出），未运行本地 CTP/OpenCTP SDK fixtures、编译或性能验证。
+
+本机验证顺序（用户可操作本机时统一执行）：
+```bash
+git pull --ff-only origin main
+python3 tests/regression/run-m5-baseline.py --self-test
+python3 tests/regression/run-hotpath-alloc.py --self-test
+./test.sh --full --release
+python3 tests/regression/run-m5-baseline.py --family both --repeats 5
+python3 tests/regression/run-hotpath-alloc.py --family both --repeats 3
+python3 tests/regression/compare-m5-baselines.py BASELINE_EVIDENCE CANDIDATE_EVIDENCE
+```
+同机 A/B 两组需使用相同可选 --cpu N（N 在实际 affinity 内）。P0 --rate-admission 仍独立验证隐式 instrument/commission query count；自动资金/恢复 query 的实际 RTT、命令排队 age、MD callback queue 到 Core apply、锁等待/持有时长、native SDK/其他线程分配和实际峰值内存均不在本轮 benchmark scope，须另有证据后才能声称完整 hot path 性能通过。P3 工具候选完成，实际性能验收未完成；不继续无 profile 依据的大规模结构重构。
