@@ -29,27 +29,78 @@ def run(cmd,env,log,cpu):
         raise RuntimeError(f"{log.name}: exit {rc}")
     return output
 
+def expected_measurements():
+    # Stable workload contract shared by 2ceb10d and the structure review.
+    # Deliberate benchmark changes must update this contract explicitly.
+    expected = {("submit_prepare_open", 1): 20_000}
+    for name in ("inventory_delta_publish", "inventory_open", "inventory_reserve",
+                 "inventory_release", "inventory_close"):
+        for scale in (1, 32, 128):
+            expected[name, scale] = 20_000
+    for name in ("report_order", "report_fill", "report_terminal", "report_duplicate_fill"):
+        for scale in (256, 2048, 4096):
+            expected[name, scale] = scale
+    return expected
+
+
 def records(output):
-    rows=[]
+    rows = []
+    expected = expected_measurements()
+    seen = set()
     for line in output.splitlines():
-        if "M5_BENCH " in line:
-            rows.append(json.loads(line.split("M5_BENCH ",1)[1]))
-    keys={(r["path"],r["scale"]) for r in rows}
-    if len(rows)!=28 or len(keys)!=28:
-        raise ValueError(f"Expected 28 distinct local measurements, got {len(rows)} / {len(keys)}")
-    for r in rows:
-        if not (r["samples"]>0 and 0<=r["min_ns"]<=r["p50_ns"]<=r["p95_ns"]<=r["p99_ns"]<=r["max_ns"]):
-            raise ValueError("Invalid samples")
+        if "M5_BENCH " not in line:
+            continue
+        r = json.loads(line.split("M5_BENCH ", 1)[1])
+        key = (r["path"], r["scale"])
+        if key not in expected or key in seen:
+            raise ValueError(f"Unexpected or duplicate measurement: {key}")
+        seen.add(key)
+        if r["samples"] != expected[key]:
+            raise ValueError(f"Unexpected sample count for {key}: {r['samples']}")
+        if not (0 <= r["min_ns"] <= r["p50_ns"] <= r["p95_ns"] <= r["p99_ns"] <= r["max_ns"]):
+            raise ValueError(f"Invalid latency quantiles for {key}")
+        rows.append(r)
+    if seen != expected.keys():
+        raise ValueError(f"Missing measurements: {sorted(expected.keys() - seen)}")
     return rows
+
+
+def self_test():
+    rows = [dict(path=path, scale=scale, samples=n, min_ns=1, p50_ns=2,
+                 p95_ns=3, p99_ns=4, max_ns=5)
+            for (path, scale), n in expected_measurements().items()]
+    def encode(items):
+        return "\n".join("M5_BENCH " + json.dumps(r) for r in items)
+    if len(rows) != 28 or records(encode(rows)) != rows:
+        raise AssertionError("Valid measurement contract failed")
+    invalid = [
+        rows[:-1],
+        rows[:-1] + [rows[0]],
+        rows[:-1] + [dict(rows[-1], path="unexpected")],
+        rows[:-1] + [dict(rows[-1], samples=1)],
+        rows[:-1] + [dict(rows[-1], p99_ns=0)],
+    ]
+    for case in invalid:
+        try:
+            records(encode(case))
+        except ValueError:
+            continue
+        raise AssertionError("Invalid measurement accepted")
+    print("M5 workload contract: PASS (1 valid, 5 rejected)")
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test",action="store_true",help="Validate workload parser without Cargo or SDK")
     p.add_argument("--family",choices=("ctp","openctp","both"),default="both")
     p.add_argument("--repeats",type=int,default=5)
     p.add_argument("--cpu",type=int)
     p.add_argument("--skip-data",action="store_true")
     p.add_argument("--output-parent",type=Path)
     a=p.parse_args()
+    if a.self_test:
+        self_test()
+        return
     if a.repeats<3: p.error("At least three repeated measurements")
     if a.cpu is not None and a.cpu not in os.sched_getaffinity(0): p.error("CPU outside affinity")
     if capture(["git","status","--porcelain","--untracked-files=no"]): p.error("Tracked source must be clean")
