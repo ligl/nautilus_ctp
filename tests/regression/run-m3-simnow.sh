@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 # Explicitly authorized SimNow-only one-lot trial. Stop on first incomplete leg.
 set -euo pipefail
-[[ "${1:-}" == "--execute" && ( $# == 1 || ( $# == 2 && "${2:-}" == "--confirm-settlement" ) ) ]] || {
-    echo 'Usage: bash tests/regression/run-m3-simnow.sh --execute [--confirm-settlement] (exclusive SimNow account only)' >&2
+usage() {
+    echo 'Usage: bash tests/regression/run-m3-simnow.sh --preflight-only | --execute [--confirm-settlement] [--remaining] (exclusive SimNow account only)' >&2
     exit 2
 }
-confirm="${2:-}"
+mode="${1:-}"
+case "$mode" in --execute|--preflight-only) ;; *) usage ;; esac
+shift
+confirm=0
+remaining=0
+for arg in "$@"; do
+    case "$arg" in
+        --confirm-settlement) [[ "$mode" == "--execute" && "$confirm" == 0 ]] || usage; confirm=1 ;;
+        --remaining) [[ "$mode" == "--execute" && "$remaining" == 0 ]] || usage; remaining=1 ;;
+        *) usage ;;
+    esac
+done
 umask 077
 unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
       CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_SETTLEMENT_BODY_PATH \
@@ -43,10 +54,15 @@ python3 tests/regression/verify-m3-simnow-trial.py --preflight "$run" > "$out/pr
     exit 2
 }
 cat "$out/preflight.json"
-if [[ "$confirm" == "--confirm-settlement" ]]; then
+[[ "$mode" == "--execute" ]] || exit 0
+if [[ "$confirm" == 1 ]]; then
     export CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1
 fi
-for item in sc2701 m2701 MA701 IF2701; do
+targets=(sc2701 m2701 MA701 IF2701)
+if [[ "$remaining" == 1 ]]; then
+    targets=(m2701 MA701 IF2701)
+fi
+for item in "${targets[@]}"; do
     echo "========== $item =========="
     set +e
     CTP_SIMNOW_INSTRUMENT="$item" timeout 240s "$probe" "$profile" "$local_profile" --m3-commission-test \
@@ -65,4 +81,4 @@ for item in sc2701 m2701 MA701 IF2701; do
         exit 2
     fi
 done
-echo "Completed all four observation cases. Share only JSON summaries: $out"
+echo "Completed selected observation cases. Share only JSON summaries: $out"

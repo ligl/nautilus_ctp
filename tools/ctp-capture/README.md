@@ -232,3 +232,7 @@ python3 tests/regression/extract-ctp-6713-evidence.py --m3-only \
 #### M3 结算确认前置（2026-12-13）
 
 首次 sc2701 实验收到原厂 ErrorID 42（SETTLEMENT_INFO_NOT_CONFIRMED）；SDK insert 已尝试一次，不能仅凭错误推断实际成交状态。新增批量只读 preflight，先检查四目标均无持仓、全账户无活动委托/冻结/特殊仓及完整同日查询，不满足即停止。若操作者同意确认**该 SimNow 模拟账户**的结算结果，重新构建后显式运行 `bash tests/regression/run-m3-simnow.sh --execute --confirm-settlement`；普通 --execute 保持不确认。脚本忽略外部遗留确认变量，只在上述参数存在且 preflight 通过后设置原有 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1。每次新会话须收到请求19的成功终结才进入原试验；不代表已核对结算单，也不用于真实交易环境。任何失败仍停止，禁止盲目重试。本次工具修订待本机测试。
+
+#### M3 post-command 查询截面竞态（2026-12-13）
+
+INE sc2701 首次实际日内差档通过（Open 20 CNY，CloseToday 0）；DCE 1次 insert 后 query epoch 变化停止。新增仅 post-command 的最多3次完整只读 cut（新 request IDs），旧 dirty cut 丢弃，非本次订单与历史成交必须保持不变；不重发任何报撤单。初始 baseline 仍 fail-closed。旧失败 run 可直接用现有 verifier 输出新增脱敏 cut diagnostics（失败出口仍非0）。本机 rebuild/self-test 后可执行 `bash tests/regression/run-m3-simnow.sh --preflight-only` 检查残仓；若确认账户无活动单/冻结且四目标平仓，使用 `--execute --confirm-settlement --remaining` 跳过已验 INE，集中执行 DCE/CZCE/CFFEX。preflight 不证明失败前实际成交，若不通过先人工核查及仅清理确认归属的模拟实验残仓，禁止直接重跑。未验证远端原子性或真实结算。

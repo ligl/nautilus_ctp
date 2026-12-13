@@ -58,11 +58,28 @@ fn inventory(rows: &[Value], symbol: &str, exchange: &str, day: &Value)
     Ok((other,today))
 }
 
-fn stable_snapshot(test: &mut Test<'_>, id: i32) -> Result<(Snapshot,u64)> {
-    let epoch = test.collector.execution_epoch();
-    let result = test.complete_snapshot(id, |_| Ok(()))?;
-    ensure!(test.collector.can_publish_execution(epoch), "Execution activity during query cut; inspect simulated account");
-    Ok((result,epoch))
+// A post-command cut can race with the command's own delayed private
+// callbacks. Discard the entire dirty cut and query again with fresh IDs;
+// never replay an insert/cancel or consume a dirty position/fee observation.
+// The pre-command baseline has no such owned activity and stays fail-closed.
+fn stable_snapshot(test: &mut Test<'_>, id: i32, after_command: bool) -> Result<(Snapshot,u64)> {
+    let attempts = if after_command { 3 } else { 1 };
+    for attempt in 0..attempts {
+        let base = if attempt == 0 { id } else { 10_000 + id * 10 + attempt * 5 };
+        let epoch = test.collector.execution_epoch();
+        let result = test.complete_snapshot(base, |_| Ok(()))?;
+        if test.collector.can_publish_execution(epoch) {
+            test.collector.record(&json!({"kind":"m3_stable_cut","request_id":base,
+                "data":{"logical_base":id,"attempt":attempt+1,"execution_epoch":epoch}}))?;
+            return Ok((result,epoch));
+        }
+        ensure!(!test.collector.failed.load(std::sync::atomic::Ordering::Acquire),
+            "Callback queue failure; do not retry");
+        test.collector.record(&json!({"kind":"m3_discarded_cut","request_id":base,
+            "data":{"logical_base":id,"attempt":attempt+1,"start_epoch":epoch,
+                "observed_epoch":test.collector.execution_epoch()}}))?;
+    }
+    bail!("Execution activity prevented a stable query cut; inspect simulated account")
 }
 
 fn account_fee(snapshot: &Snapshot, day: &Value) -> Result<Value> {
@@ -104,6 +121,17 @@ fn own_order(test: &Test<'_>, row: &Value, reference: &str) -> bool {
         && row["InvestUnitID"] == ""
 }
 
+fn unrelated_orders(rows: &[Value], mut exclude: impl FnMut(&Value) -> bool) -> Result<Vec<String>> {
+    let mut observations = Vec::new();
+    for row in rows {
+        if !exclude(row) {
+            observations.push(serde_json::to_string(row)?);
+        }
+    }
+    observations.sort_unstable();
+    Ok(observations)
+}
+
 // Confirm terminal order and all added trades are attributable to this one
 // native command. Preserve actual offset; do not assume requested offset is
 // the fee allocation returned by the exchange.
@@ -113,6 +141,13 @@ fn fills(test: &Test<'_>, previous: &Snapshot, current: &Snapshot,
     let new = commission_trade_map(&current.trades)?;
     ensure!(old.iter().all(|(k,v)| new.get(k) == Some(v)), "Previous trade facts changed");
     ensure!(current.orders.iter().all(terminal), "Active order remains");
+    // An otherwise quiet retry is not permission to ignore unrelated orders.
+    // Compare all queried non-command order rows, including terminal orders.
+    ensure!(!previous.orders.iter().any(|r| own_order(test,r,reference)),
+        "Current command identity already existed");
+    let old_orders = unrelated_orders(&previous.orders, |_| false)?;
+    let current_orders = unrelated_orders(&current.orders, |r| own_order(test,r,reference))?;
+    ensure!(old_orders == current_orders, "Unrelated order facts changed");
     let matching: Vec<_> = current.orders.iter().filter(|r| own_order(test,r,reference)).collect();
     ensure!(matching.len() == 1 && matching[0]["VolumeTotalOriginal"] == 1
         && matching[0]["VolumeTraded"] == 1 && matching[0]["OrderStatus"] == "0",
@@ -146,18 +181,19 @@ fn leg(test: &mut Test<'_>, id: i32, opening: bool, offset: i8, epoch: u64) -> R
     // price increment. No repeat or market order if this doesn't fill.
     let reference = test.submit_quantity(id, if opening {b'0' as i8} else {b'1' as i8}, offset, limit, 1)?;
     let _callback = test.wait_order(&reference,true);
-    let (mut snapshot,mut cut_epoch) = stable_snapshot(test,id+2)?;
+    let (mut snapshot,mut cut_epoch) = stable_snapshot(test,id+2,true)?;
     let active: Vec<_> = snapshot.orders.iter().filter(|r| !terminal(r)).collect();
     if !active.is_empty() {
         ensure!(matches!(active.as_slice(), [r] if own_order(test,r,&reference)),
             "Refusing to cancel unrelated order");
         let row = (*active[0]).clone();
-        // Record only the observed working cut; not proof of remote atomicity.
-        test.collector.record(&json!({"kind":"m3_working_cut","request_id":id+2,
-            "data":{"opening":opening,"snapshot_base":id+2}}))?;
+        // The accepted query base may differ after a discarded cut. Do not
+        // relabel the original dirty snapshot as a working observation.
+        test.collector.record(&json!({"kind":"m3_working_cut","request_id":id,
+            "data":{"opening":opening,"logical_snapshot_base":id+2,"execution_epoch":cut_epoch}}))?;
         ensure!(test.collector.can_publish_execution(cut_epoch), "Working cut changed before cancellation; inspect account");
         test.cancel(id+1,&reference,Some(&row))?;
-        (snapshot,cut_epoch) = stable_snapshot(test,id+7)?;
+        (snapshot,cut_epoch) = stable_snapshot(test,id+7,true)?;
     }
     Ok((reference,snapshot,cut_epoch))
 }
@@ -183,7 +219,7 @@ pub(super) fn run(test: &mut Test<'_>) -> Result<()> {
     ensure!(first_rate["CloseRatioByMoney"] != first_rate["CloseTodayRatioByMoney"]
         || first_rate["CloseRatioByVolume"] != first_rate["CloseTodayRatioByVolume"],
         "Current fee terms do not discriminate close tiers; no orders submitted");
-    let (before,epoch) = stable_snapshot(test,100)?;
+    let (before,epoch) = stable_snapshot(test,100,false)?;
     let (baseline,qty) = inventory(&before.positions,symbol,exchange,&day)?;
     ensure!(qty == 0 && before.orders.iter().all(terminal), "Target must be flat and account have no active orders");
     let fee_before = account_fee(&before,&day)?;
@@ -237,4 +273,16 @@ fn target_and_inventory_guards() {
     let mut frozen = row;
     frozen["ShortFrozen"] = json!(1);
     assert!(inventory(&[frozen],"m2701","DCE",&day).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn unrelated_order_comparison_preserves_multiplicity() {
+    let a = json!({"OrderRef":"1","OrderStatus":"0"});
+    let b = json!({"OrderRef":"2","OrderStatus":"5"});
+    let own = json!({"OrderRef":"3","OrderStatus":"0"});
+    let old = unrelated_orders(&[a.clone(),b.clone()], |_| false).unwrap();
+    assert_eq!(old, unrelated_orders(&[b.clone(),own.clone(),a.clone()], |r| r["OrderRef"]=="3").unwrap());
+    assert_ne!(old, unrelated_orders(&[a.clone(),b.clone(),b], |_| false).unwrap());
+    assert_ne!(old, unrelated_orders(&[a,own], |r| r["OrderRef"]=="3").unwrap());
 }

@@ -154,6 +154,36 @@ def preflight(run):
             "remote_snapshot_atomicity": "UNPROVEN", "production_admission": "NONE"}
 
 
+def cut_diagnostics(events):
+    """Describe observed cut activity, never use a rejected cut as inventory."""
+    cuts = []
+    opened = {}
+    accepted = {e.get("request_id") for e in events if e.get("kind") == "m3_stable_cut"}
+    discarded = {e.get("request_id") for e in events if e.get("kind") == "m3_discarded_cut"}
+    for i, event in enumerate(events):
+        kind, req = event.get("kind"), event.get("request_id")
+        if kind == "test_query_cut_begin":
+            opened[req] = (i, event.get("data", {}))
+        elif kind == "test_query_cut_end" and req in opened:
+            start, data = opened.pop(req)
+            end = event.get("data", {})
+            private = [e for e in events[start+1:i] if e.get("domain") == "Trader"
+                       and e.get("kind") in ("order_update", "trade_update", "front_disconnected")]
+            cuts.append({"base": req, "start_epoch": data.get("execution_epoch"),
+                         "end_epoch": end.get("execution_epoch"),
+                         "local_epoch_unchanged": end.get("epoch_unchanged"),
+                         "queue_and_epoch_valid": end.get("queue_and_epoch_valid"),
+                         "order_updates_drained": sum(e["kind"] == "order_update" for e in private),
+                         "trade_updates_drained": sum(e["kind"] == "trade_update" for e in private),
+                         "disconnects_drained": sum(e["kind"] == "front_disconnected" for e in private),
+                         "acceptance_marker": "ACCEPTED" if req in accepted else
+                             "DISCARDED" if req in discarded else "NOT_RECORDED"})
+    return {"query_cuts": cuts, "unfinished_query_cut_count": len(opened),
+            "discarded_query_cuts": len(discarded), "accepted_query_cuts": len(accepted),
+            "private_order_updates": sum(e.get("kind") == "order_update" for e in events),
+            "private_trade_updates": sum(e.get("kind") == "trade_update" for e in events)}
+
+
 def summarize(run):
     raw, events, s = read_capture(run)
     require(s["mode"] == "--m3-commission-test", "INVALID_TRIAL_MODE")
@@ -167,6 +197,7 @@ def summarize(run):
               "error_ids": errors, "events_sha256": hashlib.sha256(raw).hexdigest(),
               "status": "INCOMPLETE_OBSERVATION", "production_admission": "NONE"}
     result.update(confirmation)
+    result.update(cut_diagnostics(events))
     if s["status"] == "PASS":
         require(len(markers) == 1 and s["orders_submitted"] == 2 and result["insert_attempts"] == 2
                 and not errors, "PASS_WITHOUT_COMPLETE_TRIAL")
@@ -208,6 +239,15 @@ def self_test():
             pass
         else:
             raise AssertionError("confirmation guard failed")
+    cut = cut_diagnostics([
+        {"kind":"test_query_cut_begin","request_id":202,"data":{"execution_epoch":4}},
+        {"kind":"trade_update","domain":"Trader"},
+        {"kind":"test_query_cut_end","request_id":202,
+         "data":{"execution_epoch":5,"epoch_unchanged":False,"queue_and_epoch_valid":False}},
+        {"kind":"m3_discarded_cut","request_id":202}])
+    assert cut["query_cuts"][0]["trade_updates_drained"] == 1
+    assert cut["query_cuts"][0]["acceptance_marker"] == "DISCARDED"
+    assert cut["accepted_query_cuts"] == 0
     return {"self_test": "PASS"}
 
 

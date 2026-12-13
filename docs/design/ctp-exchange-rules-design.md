@@ -432,3 +432,9 @@ Owner 在 `797946b` 报告两个 evidence Python self-test PASS。随后在 SimN
 ## 34. M3 结算确认前置补证（2026-12-13）
 
 e7d199c 原生 sc2701 首轮 error 42、1 次 SDK insert、无 cancel；详见 trader-checkpoint。保留默认不确认和失败停止。已有 SHFE 专用显式结算确认路径扩展到同样受固定 SimNow 第二套前置、独立 orders profile、目标 allowlist、显式实验许可约束的 M3；不增加新生产接口，不将确认当作费率/结算实证。脚本 --execute --confirm-settlement 是明确操作授权，先只读检查四目标/全账户活动单及冻结，再允许确认与实验；不是失败后自动重试。每个 session 的确认必须有请求19的成功终结才进入交易实验。verifier 检查授权、响应及报单先后；实际日内费用与真实结算仍独立。此前编译和自测已通过，本修订待本机验证。
+
+## 35. M3 INE 原生差档实证与 post-command 截面重取（2026-12-13）
+
+Owner 本机 8c5fd13 编译/自测 PASS，read-only preflight run-1797154147563016433-353023：四目标空仓、全账户活动单/冻结/特殊仓为0，trade rows=0，登录交易日20261211。INE sc2701 run-1797154153697587796-353052（events SHA256 01c2a87ef0172b511c5d1ee171687e3ff79e1f8b7c0446eded5d47f1c2b75326）：显式结算确认成功，乘数1000，Open 569.7 一手、CloseToday 569.5 一手，账户 Commission 增量20/0 CNY，分别等于原生 raw 20/0；普通 Close 候选20 与观测不符。目标归零、原有仓位数量基线恢复，无错误/撤单。本样本不符合普遍 +0.005/手假设；不是逐笔最终结算、不证明有效期间、生产准入或 INE 其他合约。DCE m2701 run-1797154177796953757-353079（events SHA256 adb2a4e7a6dfb3b9f3c3a155e139096501dd32803b879e9cb479887cdc4583c1）：结算确认成功，1次 SDK insert、0 cancel、0 SDK error，post-command query cut 因 execution epoch 变化拒绝，未取得原始回报细节，实际成交/残仓未确认，CZCE/CFFEX 未执行。
+
+实际 Sink::emit 只对 Trader order_update/trade_update/front_disconnected 增加 epoch。wait_order terminal 并不保证后续 Trade 已入队。post-command 遇 dirty cut 不使用该五流结果，最多3次完整只读查询、使用不同 request IDs，保留原有回调错误/断连/队列故障停止；初始 baseline dirty 仍停止。不开新仓、不重发或自动清理旧订单；仍以当前 native session/order identity、精确一手新成交、前后库存、其余全部订单行/历史成交未变、费率一致及最终 epoch 校验为前提。日志记录每次 discarded/accepted cut；exporter 输出无私有身份的 epoch/回报统计（仅已消费的回报）。这不是证明远端原子切面，不能据 dirty cut 判断可平量。新增 --preflight-only 与 --remaining（明确跳过已验 INE），四目标仍须全空；如旧 DCE 实验留仓或活动单，先人工核实本次归属并清理，禁止自动补单。仅工具修订，待本机编译/测试/新原生采集。M3 仍未关闭。

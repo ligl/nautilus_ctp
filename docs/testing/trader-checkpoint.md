@@ -802,3 +802,7 @@ Owner 本机 `797946b`：extract-ctp-6713-evidence.py --self-test、inventory-ct
 ### M3 纯今仓实验首次本机结果与结算确认前置（2026-12-13）
 
 Owner 本机 e7d199c：SimNow capture target_and_inventory_guards 1 passed / 0 failed、probe build、Python self-test PASS。首次 sc2701 run-1797153997239736648-352491 两前置连接及 Release 正常，SDK error 42 during position，summary FAIL、orders_submitted=1、insert_attempts=1、cancel_attempts=0、working_cuts=0，events SHA256=de549ceec876846c250cbeb630f1cfd90f02c53923f569d921188468c2757d3c。42 为原厂 SETTLEMENT_INFO_NOT_CONFIRMED（既有 SHFE 研究同错误），等待 position 阶段并不证明该查询自身失败。没有提供本次错误 callback 原始身份/成交事实，不能断言实际零成交。后续三所未执行。复用既有显式结算确认门禁，默认不变；批量脚本新增 --confirm-settlement 仅由 Owner 明确选择，执行前先一次独立 read-only preflight 验证四目标全空、账户无活动委托/冻结/特殊仓、同日完整本地查询，再允许四所单手实验；每次实际报单仍受原 scope/epoch gate 约束。确认授权/成功响应/报单顺序由脱敏 verifier 区分，不等于结算内容核对。此修改未在本机编译或实际连接；不开放生产权限。
+
+### M3 INE 纯今仓原生验收与 DCE 查询竞态（2026-12-13）
+
+Owner 8c5fd13 build/self-test PASS；preflight CLEAR，INE sc2701 2 inserts/0 errors、Open 569.7 x1 Commission +20 CNY、CloseToday 569.5 x1 +0 CNY，与原生 raw 完全一致，baseline_restored=true、settlement_verified=false。DCE m2701 1 insert/0 errors、execution activity during cut，未获可接受成交/库存观测，不断言零成交；后续未执行。证据 run ID/hash 及设计见 ExchangeRules §35。新增 post-command bounded requery（最多3个全新完整切面）、dirty cut 丢弃与独立 marker、非本次订单和历史成交不变检查、脱敏 cut diagnostics、--remaining / --preflight-only；不重发命令，不放宽原有 epoch gate，不使用失败旧截面进行自动清理。待本机验证。INE 已验日内样本不重复；M3 其他证据仍缺。
