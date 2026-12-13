@@ -228,6 +228,25 @@ impl ReportRoutes {
         }
     }
 
+    /// Shared native trade identity/fee witness. Investor scope is validated
+    /// at the TraderSession boundary before either consumer sees the row.
+    /// Local means observed, not necessarily delivered to Core.
+    pub(super) fn verify_local_trade(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot) -> Result<bool> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation
+            && routes.account == account && routes.fault.is_none())
+            .context("CTP trade verification outside active route")?;
+        if let Some(prior) = routes.trades.get(&trade) {
+            ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting native trade identity");
+            return Ok(prior.coverage == TradeCoverage::Local);
+        }
+        if let Some(prior) = routes.held.get(&trade) {
+            ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting held report trade identity");
+        }
+        Ok(false)
+    }
+
     /// Isolated typed delivery owns its order lifecycle. Before a native
     /// observation or Core history exists, a query must not independently
     /// price a possible local fill. Public report routes use query-first

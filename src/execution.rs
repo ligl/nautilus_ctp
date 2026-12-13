@@ -68,9 +68,11 @@ pub(crate) struct CtpExecutionClient {
     native_slot: NativeFrontSlot,
     worker_requests: Option<mpsc::Sender<WorkerRequest>>,
     worker_result: Option<oneshot::Receiver<Result<()>>>,
-    // Only the private offline test factory supplies a profile. Public configs
-    // and factories cannot enable trading before the R1–R5 gates are met.
-    dispatch_profile: Option<dispatch::DispatchProfile>,
+    // Admission is independent of fee evidence. Public configs/factories
+    // cannot enable native sends until production constraints are verified.
+    native_send_enabled: bool,
+    #[cfg(test)]
+    fixture_commission: commission::CommissionPolicy,
 
 }
 
@@ -136,7 +138,9 @@ impl CtpExecutionClient {
             native_slot: NativeFrontSlot::default(),
             worker_requests: None,
             worker_result: None,
-            dispatch_profile: None,
+            native_send_enabled: false,
+            #[cfg(test)]
+            fixture_commission: commission::CommissionPolicy::default(),
         })
     }
 
@@ -146,7 +150,7 @@ impl CtpExecutionClient {
         let deny = |reason: &str| -> Result<()> {
             dispatch::attempt_all(&commands, |command| dispatch::deny_cancel(&self.emitter, command, reason))
         };
-        if self.dispatch_profile.is_none() || generation == 0 || !self.is_connected()
+        if !self.native_send_enabled || generation == 0 || !self.is_connected()
             || !self.report_routes.is_active(generation) {
             return deny("CTP execution is read-only or unavailable");
         }
@@ -179,7 +183,7 @@ impl CtpExecutionClient {
             && order.account_id().is_none_or(|id| id == self.account_id())
             && cmd.instrument_id.is_none_or(|id| id == order.instrument_id())
             && cache.venue_order_id(&id).is_none(), "CTP pending query identity or route mismatch");
-        ensure!(self.dispatch_profile.is_some(), "CTP pending identity unavailable without a native submit owner");
+        ensure!(self.native_send_enabled, "CTP pending identity unavailable without a native submit owner");
         Ok(Some((nautilus_live::execution::context::OrderContext::from(&*order),
             reconciliation::contract(&cache, order.instrument_id())?.clone())))
     }
@@ -676,7 +680,11 @@ impl ExecutionClient for CtpExecutionClient {
             // One immutable, account/day-bound rate observation shared by
             // typed dispatch, live reports and independent report queries.
             let rates = account.rate_facts.map(Arc::new);
-            let dispatch = if let Some(profile) = self.dispatch_profile.clone() {
+            let dispatch = if self.native_send_enabled {
+                #[cfg(test)]
+                let profile = self.fixture_commission.clone();
+                #[cfg(not(test))]
+                let profile = commission::CommissionPolicy::default();
                 let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
                 nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
                 Some(dispatch::Dispatch::new(self.emitter.clone(), profile, rates.clone(), sender))
@@ -751,7 +759,7 @@ impl ExecutionClient for CtpExecutionClient {
             generation != 0 && self.is_connected(),
             "CTP Trader is disconnected or recovering"
         );
-        let isolated = self.dispatch_profile.is_some();
+        let isolated = self.native_send_enabled;
         if self.report_routes.is_active(generation) {
             ensure!(!isolated, "CTP startup execution routes already installed for this generation");
             return self.generate_repeat_mass(generation).await.map(Some);
@@ -823,7 +831,7 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn submit_order(&self, command: SubmitOrder) -> Result<()> {
-        ensure!(self.dispatch_profile.is_some(), "CTP execution is read-only");
+        ensure!(self.native_send_enabled, "CTP execution is read-only");
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {
@@ -838,7 +846,7 @@ impl ExecutionClient for CtpExecutionClient {
     }
 
     fn submit_order_list(&self, command: SubmitOrderList) -> Result<()> {
-        ensure!(self.dispatch_profile.is_some(), "CTP execution is read-only");
+        ensure!(self.native_send_enabled, "CTP execution is read-only");
         let generation = self.generation.load(Ordering::Acquire);
         ensure!(generation != 0 && self.is_connected() && self.report_routes.is_active(generation), "CTP execution session unavailable");
         let prepared = {

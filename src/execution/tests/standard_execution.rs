@@ -48,12 +48,13 @@ impl ExecutionClientFactory for FixtureFactory {
             fees.insert((venue, TradeId::new_checked(format!("{id}:20261202:76"))?), Money::from("3 CNY"));
         }
         let mut client = CtpExecutionClient::new(trader, ClientId::new_checked(name)?, cache, config.clone())?;
-        client.dispatch_profile = Some(if fee_mode == "settlement-rates" {
+        client.native_send_enabled = true;
+        client.fixture_commission = if fee_mode == "settlement-rates" {
             ensure!(scenario == "r1-fill", "Settlement-rate fixture is scoped to the round trip");
-            dispatch::DispatchProfile::offline_settlement_rates()
+            commission::CommissionPolicy::offline_settlement_rates()
         } else {
-            dispatch::DispatchProfile::offline(fees, matches!(fee_mode.as_str(), "rates" | "rates-on-demand"))
-        });
+            commission::CommissionPolicy::offline(fees, matches!(fee_mode.as_str(), "rates" | "rates-on-demand"))
+        };
         Ok(Box::new(client))
     }
     fn name(&self) -> &str { "CTP" }

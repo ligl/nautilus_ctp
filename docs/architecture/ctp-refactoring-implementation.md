@@ -802,3 +802,10 @@ M1 获取机制双 SDK 46/46 已验；原生经济事实限制保留。基线 c0
 
 
 本批同时保留已覆盖回放无新物理影响的不变量：exact native order + raw selector 或 Report trade witness（native row、venue 一致）不再触发 Dispatch 物理失效，但仍走原 report consumer 的身份检查/交付契约；变化或冲突不当作重复。mixed startup 增加 exact replay 与变更数量的断言，r3-covered 仍验证历史重复后新平仓。恢复历史现在共享既有 MAX_REPORT_ORDER_WITNESSES=4096 / MAX_REPORT_TRADE_WITNESSES=16384 上限，而不是另占 typed receipts；这不是生产容量结论，长会话容量/退休在 M5 统一处理。
+
+
+### 13.41 M2 第四批：运行时成交证据统一及 fixture 费用隔离（2026-12-13）
+
+基线 1b5965b，§13.40 双 SDK 156/156 已验。复核 locked Core runner.rs:615–665 的 Order/Report 标准消费者及 adapters.md:1319 起的费用契约：两种交付入口并不要求两份原生经济事实。保留当前代实际 submit 的 typed lifecycle 与外部/恢复/晚到 terminal 的 report lifecycle；不新建 OMS 或修改 Core。ReportRoutes 中的 TradeWitness 作为已观察 native trade row、venue association、first fee 的共同原生证据；Dispatch 删除全局 trade_owner、每单复制的完整已交付 trade row，仅保留已入队 typed fill 的 TradeId set、累计数量、原生命令及 terminal 协议证据。未关联的 held trade 仍需要暂存原生行/first fee 及接收时点供延后交付，这不是第二个长期成交账本。统一校验 verify_local_trade 检查 generation/account/fault、完整 TradeSnapshot 与 venue，Local 表示已观察而非入队或 Core apply ACK；跨归属冲突仍拒绝，terminal 晚到新成交仍通过标准报告。原 InvestorRow 的账户身份由 TraderSession 验证后才进入这两个消费者；共同证据不重复存同代 investor 字段。原 per-order/cumulative/cancellation/held 容量约束不放宽，已交付 ID 仍用于区分真实重复与未交付 held；长期退休统一留 M5。
+
+删除 DispatchProfile 名称及其将 native send 与 fixture fee oracle 绑定的设计。CtpExecutionClient 私有 native_send_enabled 独立默认 false，仅现有隔离 test factory 设置；没有公共配置入口或生产授权。CommissionPolicy 归 commission.rs，默认同标准报告 PriorTo(native execution time) 的观察时点契约，非 test 编译没有 fixture map、stable-rate bypass、settlement-cent candidate。原 isolated SDK fixture 仍使用其明确策略，保留未知费用和已覆盖测试行为；真实有效期、六所计费 allocation、实际 native admission 尚未闭合，默认策略可表达性不代表生产发送可用。query-first fee 的隔离范围保护及 SHFE 发送验证门禁不变，后续必须以真实约束与 Core 标准消费验证为依据，不能机械放开。扩展已有 held/duplicate 单测校验共享 witness 冲突；待本机 execution::、无 test 的两 SDK cargo check、原 native fixture 全量回归。至此 M2 的历史所有权、共享已观察成交证据及 fixture 费率和命令准入结构性分离候选完成；并非所有 runtime 原生订单状态合并成单个 struct，当前 typed association 与 report-owned selectors 仍各自服务不同交付，query-first 仍有隔离限制。下一主线 M3 六所真实约束与费率适用证据；本批不得作为生产放行证据。

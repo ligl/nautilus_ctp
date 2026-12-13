@@ -32,6 +32,7 @@ impl RateTerms {
     /// Candidate settlement estimate, independently of reported account funds.
     /// Only the isolated fixture exercises this policy; applicability must
     /// be established by the caller. Mixed/sub-cent fixed terms are unverified.
+    #[cfg(test)]
     fn settlement_candidate(self, price: Decimal, multiplier: i32, qty: u32) -> Result<Decimal> {
         let money = self.by_money.context("Unknown by-money rate")?;
         let volume = self.by_volume.context("Unknown by-volume rate")?;
@@ -210,6 +211,7 @@ impl RateFacts {
 
     /// Same bound facts and scope as the raw estimate, but with the candidate
     /// settled-cent arithmetic. Not a settlement report or a production gate.
+    #[cfg(test)]
     pub(crate) fn estimate_settlement_commission(
         &self, instrument: InstrumentId, day: &str, offset: Offset,
         price: Decimal, multiplier: Decimal, quantity: u32,
