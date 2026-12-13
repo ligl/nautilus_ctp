@@ -579,3 +579,7 @@ Encoded candidate quota recovery with complete chronological groups, no arbitrar
 ## ExchangeRules ER3b — bounded runtime report integration
 
 Existing report route holds certified quotas only; real startup always unknown. Shared allocation arithmetic used on first valid report callback where a known fixture basis exists, not held/replayed callbacks. Fee/dispatch errors invalidate the taken basis; no invented historical amount or second economic index. New focused DCE fixture test (including reverse order association, duplicate suppression and failure). Existing SHFE-only native admission, independent query contract and production scope unchanged. Uncompiled/unexecuted here. See design §10.1.
+
+## ExchangeRules ER4 — internal physical position representation
+
+Shared per-direction PhysicalPosition storage replaces the four-bucket array; existing SHFE dated behavior and public observation schema retained. Test-only ordinary total-reservation variant consumes mixed lots via shared rule, with atomic checked changes and no fabricated dated availability. Non-SHFE route definitions do not seed dated zero. Added two offline tests, uncompiled/unexecuted. Ordinary native freeze projection, actual quota baseline/stream ordering, GFEX fee and offset-specific quantity limits remain evidence-blocked. See design §11.

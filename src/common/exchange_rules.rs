@@ -154,9 +154,9 @@ enum CloseCapacity {
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PositionConsumption {
-    today: u32,
-    yesterday: u32,
+pub(crate) struct PositionConsumption {
+    pub(crate) today: u32,
+    pub(crate) yesterday: u32,
 }
 
 #[cfg(any(test, feature = "ctp", feature = "openctp"))]
@@ -201,7 +201,7 @@ impl ExchangeRules {
     }
 
     #[cfg(test)]
-    fn consume_position(self, offset: Offset, qty: u32, today: u64, yesterday: u64)
+    pub(crate) fn consume_position(self, offset: Offset, qty: u32, today: u64, yesterday: u64)
         -> Result<PositionConsumption> {
         ensure!(qty > 0, "Invalid CTP close quantity");
         let y = match (self.dated(), offset) {

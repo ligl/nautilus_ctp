@@ -16,16 +16,15 @@ use crate::{
 };
 use super::reconciliation::{resolve_instrument, trading_date};
 
-/// Only the four native physical buckets per instrument. No strategy
-/// positions, order lifecycle, fees, or independent reservations by order.
-/// The serialized owner supplies exactly-once validated native deltas.
+/// One physical position per held direction. Quantity and commitment
+/// share the same covered baseline; no independent order or lot ledger.
 #[derive(Default)]
 pub(super) struct PhysicalInventory {
-    contracts: HashMap<InstrumentId, [PhysicalBucket; 4]>,
+    contracts: HashMap<InstrumentId, [PhysicalPosition; 2]>,
     changed: HashSet<InstrumentId>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PhysicalBucket {
     quantity: i64,
     reserved: i64,
@@ -38,6 +37,116 @@ impl PhysicalBucket {
             reserved: Quantity::from_decimal_dp(Decimal::from(self.reserved), 0)?,
         })
     }
+
+    fn adjust(self, quantity_delta: i64, reserved_delta: i64) -> Result<Self> {
+        let quantity = self.quantity.checked_add(quantity_delta).context("CTP physical quantity overflow")?;
+        let reserved = self.reserved.checked_add(reserved_delta).context("CTP commitment overflow")?;
+        ensure!(quantity >= reserved && reserved >= 0, "CTP physical inventory/commitment conflict");
+        Ok(Self { quantity, reserved })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhysicalPosition {
+    Dated([PhysicalBucket; 2]),
+    // Candidate total-freeze model. No live native projection can certify
+    // this baseline yet; never expose it as dated CloseInventory.
+    #[cfg(test)]
+    Undated { today: i64, yesterday: i64, reserved: i64 },
+}
+
+impl Default for PhysicalPosition {
+    fn default() -> Self {
+        Self::Dated([PhysicalBucket::default(); 2])
+    }
+}
+
+impl PhysicalPosition {
+    fn bucket(self, offset: Offset) -> Result<PhysicalBucket> {
+        match self {
+            Self::Dated(buckets) => Ok(buckets[bucket_index(offset)?]),
+            #[cfg(test)]
+            Self::Undated { .. } => anyhow::bail!("CTP total close reservation has no dated allocation"),
+        }
+    }
+
+    fn adjust_dated(&mut self, offset: Offset, quantity: i64, reserved: i64) -> Result<()> {
+        match self {
+            Self::Dated(buckets) => {
+                let index = bucket_index(offset)?;
+                buckets[index] = buckets[index].adjust(quantity, reserved)?;
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Undated { .. } => anyhow::bail!("CTP explicit close bucket unavailable"),
+        }
+    }
+
+    #[cfg(test)]
+    fn undated(today: i64, yesterday: i64, frozen: i64, covered_leaves: i64) -> Result<Self> {
+        ensure!(today >= 0 && yesterday >= 0 && frozen >= 0 && frozen == covered_leaves,
+            "CTP total freeze/working close coverage mismatch");
+        let total = today.checked_add(yesterday).context("CTP physical quantity overflow")?;
+        ensure!(frozen <= total, "CTP total freeze exceeds position");
+        Ok(Self::Undated { today, yesterday, reserved: frozen })
+    }
+
+    #[cfg(test)]
+    fn total_available(self) -> Result<i64> {
+        match self {
+            Self::Undated { today, yesterday, reserved } => today.checked_add(yesterday)
+                .and_then(|total| total.checked_sub(reserved))
+                .context("CTP total close availability overflow"),
+            Self::Dated(_) => anyhow::bail!("CTP total-only availability not applicable"),
+        }
+    }
+
+    fn reserve(&mut self, offset: Offset, quantity: i64) -> Result<()> {
+        self.change_reservation(offset, quantity)
+    }
+
+    fn release(&mut self, offset: Offset, quantity: i64) -> Result<()> {
+        self.change_reservation(offset, -quantity)
+    }
+
+    fn change_reservation(&mut self, offset: Offset, delta: i64) -> Result<()> {
+        match self {
+            Self::Dated(_) => self.adjust_dated(offset, 0, delta),
+            #[cfg(test)]
+            Self::Undated { today, yesterday, reserved } => {
+                ensure!(offset == Offset::Close, "CTP ordinary close required");
+                let next = reserved.checked_add(delta).context("CTP commitment overflow")?;
+                *self = Self::undated(*today, *yesterday, next, next)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn fill(&mut self, _id: InstrumentId, offset: Offset, quantity: i64) -> Result<()> {
+        match self {
+            Self::Dated(_) => {
+                if offset == Offset::Open {
+                    self.adjust_dated(Offset::CloseToday, quantity, 0)
+                } else {
+                    self.adjust_dated(offset, -quantity, -quantity)
+                }
+            }
+            #[cfg(test)]
+            Self::Undated { today, yesterday, reserved } => {
+                let (t, y, r) = if offset == Offset::Open {
+                    (today.checked_add(quantity).context("CTP physical quantity overflow")?, *yesterday, *reserved)
+                } else {
+                    let rule = crate::common::exchange_rules::ExchangeRules::new(split_future_id(&_id)?.1);
+                    let consumed = rule.consume_position(offset, u32::try_from(quantity)?,
+                        u64::try_from(*today)?, u64::try_from(*yesterday)?)?;
+                    (*today - i64::from(consumed.today), *yesterday - i64::from(consumed.yesterday),
+                        reserved.checked_sub(quantity).context("CTP commitment overflow")?)
+                };
+                *self = Self::undated(t, y, r, r)?;
+                Ok(())
+            }
+        }
+    }
 }
 
 impl PhysicalInventory {
@@ -49,39 +158,53 @@ impl PhysicalInventory {
         let mut inventory = Self::default();
         let mut seen = HashSet::new();
         for row in rows {
+            ensure!(split_future_id(&row.instrument_id)?.1 == CtpExchange::Shfe,
+                "CTP dated physical baseline outside supported scope");
             ensure!(seen.insert((row.instrument_id, row.side)), "CTP duplicate inventory baseline direction");
             inventory.ensure_contract(row.instrument_id);
             for (offset, bucket) in [(Offset::CloseToday, &row.today), (Offset::CloseYesterday, &row.yesterday)] {
                 bucket.available()?;
                 let quantity = bucket.quantity.as_decimal().to_i64().context("CTP baseline quantity overflow")?;
                 let reserved = bucket.reserved.as_decimal().to_i64().context("CTP baseline reservation overflow")?;
-                inventory.adjust(row.instrument_id, row.side, offset, quantity, reserved)?;
+                inventory.mutate(row.instrument_id, row.side, |position|
+                    position.adjust_dated(offset, quantity, reserved))?;
             }
         }
         Ok(inventory)
     }
 
-    fn index(side: PositionSide, offset: Offset) -> Result<usize> {
-        let direction = match side {
-            PositionSide::Long => 0,
-            PositionSide::Short => 2,
+    fn direction(side: PositionSide) -> Result<usize> {
+        match side {
+            PositionSide::Long => Ok(0),
+            PositionSide::Short => Ok(1),
             PositionSide::Flat => anyhow::bail!("CTP physical inventory direction is flat"),
-        };
-        Ok(direction + match offset {
-            Offset::CloseToday => 0,
-            Offset::CloseYesterday => 1,
-            _ => anyhow::bail!("CTP explicit close bucket required"),
-        })
+        }
+    }
+
+    fn position(&self, id: InstrumentId, side: PositionSide) -> Result<PhysicalPosition> {
+        let index = Self::direction(side)?;
+        if let Some(positions) = self.contracts.get(&id) {
+            return Ok(positions[index]);
+        }
+        // The covered SHFE projection can represent absent rows as zero.
+        // A route/order definition for another market is not zero evidence.
+        ensure!(split_future_id(&id)?.1 == CtpExchange::Shfe,
+            "CTP physical inventory outside covered market");
+        Ok(PhysicalPosition::default())
     }
 
     pub(super) fn bucket(&self, id: InstrumentId, side: PositionSide, offset: Offset) -> Result<CloseBucket> {
-        let index = Self::index(side, offset)?;
-        self.contracts.get(&id).map_or(PhysicalBucket::default(), |b| b[index]).observation()
+        self.position(id, side)?.bucket(offset)?.observation()
     }
 
     pub(super) fn ensure_contract(&mut self, id: InstrumentId) {
+        // Called for recovered order definitions as well as inventory rows.
+        // Preserve only the current SHFE zero-publication scope.
+        if !split_future_id(&id).is_ok_and(|(_, exchange)| exchange == CtpExchange::Shfe) {
+            return;
+        }
         if let std::collections::hash_map::Entry::Vacant(entry) = self.contracts.entry(id) {
-            entry.insert([PhysicalBucket::default(); 4]);
+            entry.insert([PhysicalPosition::default(); 2]);
             self.changed.insert(id);
         }
     }
@@ -94,17 +217,16 @@ impl PhysicalInventory {
         std::mem::take(&mut self.changed)
     }
 
-    /// Check both quantities before changing either. Rejection never clamps
-    /// or partially updates a bucket.
-    fn adjust(&mut self, id: InstrumentId, side: PositionSide, offset: Offset,
-        quantity_delta: i64, reserved_delta: i64) -> Result<()> {
-        let index = Self::index(side, offset)?;
-        let prior = self.contracts.get(&id).map_or(PhysicalBucket::default(), |b| b[index]);
-        let quantity = prior.quantity.checked_add(quantity_delta).context("CTP physical quantity overflow")?;
-        let reserved = prior.reserved.checked_add(reserved_delta).context("CTP commitment overflow")?;
-        ensure!(quantity >= reserved && reserved >= 0, "CTP physical inventory/commitment conflict");
-        if quantity != prior.quantity || reserved != prior.reserved {
-            self.contracts.entry(id).or_default()[index] = PhysicalBucket { quantity, reserved };
+    /// Apply one fully checked direction change. Reject without partially
+    /// changing quantity or reservation, even on a mixed-bucket close.
+    fn mutate(&mut self, id: InstrumentId, side: PositionSide,
+        change: impl FnOnce(&mut PhysicalPosition) -> Result<()>) -> Result<()> {
+        let index = Self::direction(side)?;
+        let prior = self.position(id, side)?;
+        let mut next = prior;
+        change(&mut next)?;
+        if next != prior {
+            self.contracts.entry(id).or_default()[index] = next;
             self.changed.insert(id);
         }
         Ok(())
@@ -114,27 +236,25 @@ impl PhysicalInventory {
         quantity: i64) -> Result<()> {
         ensure!(quantity > 0, "CTP invalid native reservation quantity");
         if offset == Offset::Open {
+            self.position(id, opening_side(side))?;
             self.ensure_contract(id);
             return Ok(());
         }
-        self.adjust(id, closing_side(side), offset, 0, quantity)
+        self.mutate(id, closing_side(side), |position| position.reserve(offset, quantity))
     }
 
     pub(super) fn release(&mut self, id: InstrumentId, side: CtpOrderSide, offset: Offset,
         quantity: i64) -> Result<()> {
         ensure!(quantity >= 0, "CTP negative native release quantity");
         if offset == Offset::Open { return Ok(()); }
-        self.adjust(id, closing_side(side), offset, 0, -quantity)
+        self.mutate(id, closing_side(side), |position| position.release(offset, quantity))
     }
 
     pub(super) fn fill(&mut self, id: InstrumentId, side: CtpOrderSide, offset: Offset,
         quantity: i64) -> Result<()> {
         ensure!(quantity > 0, "CTP invalid native fill quantity");
-        if offset == Offset::Open {
-            self.adjust(id, opening_side(side), Offset::CloseToday, quantity, 0)
-        } else {
-            self.adjust(id, closing_side(side), offset, -quantity, -quantity)
-        }
+        let held = if offset == Offset::Open { opening_side(side) } else { closing_side(side) };
+        self.mutate(id, held, |position| position.fill(id, offset, quantity))
     }
 
     pub(super) fn observation(&self, id: InstrumentId) -> Result<Vec<CloseInventory>> {
@@ -332,6 +452,57 @@ mod tests {
         assert!(book.reserve(id, CtpOrderSide::Sell, Offset::CloseYesterday, 1).is_err());
         book.fill(id, CtpOrderSide::Sell, Offset::Open, 2).unwrap();
         assert_eq!(book.bucket(id, PositionSide::Short, Offset::CloseToday).unwrap().quantity, Quantity::from(2));
+    }
+
+    #[test]
+    fn ordinary_close_reservations_are_total_and_mixed_fill_is_atomic() -> Result<()> {
+        let id: InstrumentId = "m2701-XDCE.CTP".parse()?;
+        let mut book = PhysicalInventory::default();
+        // Synthetic covered facts; not an assertion about native freeze
+        // fields or production admission in DCE.
+        let long = PhysicalPosition::undated(3, 4, 2, 2)?;
+        let short = PhysicalPosition::undated(0, 0, 0, 0)?;
+        book.contracts.insert(id, [long, short]);
+        let state = |book: &PhysicalInventory| book.position(id, PositionSide::Long).unwrap();
+        assert_eq!(state(&book).total_available()?, 5);
+        assert!(book.observation(id).is_err(), "Do not fabricate dated reservation");
+        assert!(book.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1).is_err());
+        book.reserve(id, CtpOrderSide::Sell, Offset::Close, 3)?;
+        assert_eq!(state(&book).total_available()?, 2);
+        assert!(book.reserve(id, CtpOrderSide::Sell, Offset::Close, 3).is_err());
+        // One fill consumes 4 yesterday + 1 today and its own 5 lots
+        // of already covered commitments across this physical direction.
+        book.fill(id, CtpOrderSide::Sell, Offset::Close, 5)?;
+        assert_eq!(state(&book), PhysicalPosition::undated(2, 0, 0, 0)?);
+        assert_eq!(state(&book).total_available()?, 2);
+        let prior = state(&book);
+        assert!(book.fill(id, CtpOrderSide::Sell, Offset::Close, 1).is_err());
+        assert_eq!(state(&book), prior);
+        book.reserve(id, CtpOrderSide::Sell, Offset::Close, 2)?;
+        book.fill(id, CtpOrderSide::Sell, Offset::Close, 1)?;
+        book.release(id, CtpOrderSide::Sell, Offset::Close, 1)?;
+        assert_eq!(state(&book), PhysicalPosition::undated(1, 0, 0, 0)?);
+        book.fill(id, CtpOrderSide::Sell, Offset::Open, 2)?;
+        assert_eq!(book.position(id, PositionSide::Short)?, PhysicalPosition::undated(2, 0, 0, 0)?);
+        assert_eq!(state(&book).total_available()?, 1);
+        assert_eq!(book.take_changes(), HashSet::from([id]));
+        assert!(PhysicalPosition::undated(3, 4, 2, 3).is_err());
+        assert!(PhysicalPosition::undated(3, 4, 8, 8).is_err());
+        assert!(PhysicalPosition::undated(i64::MAX, 1, 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn uncovered_market_definition_never_publishes_dated_zero() -> Result<()> {
+        let id: InstrumentId = "m2701-XDCE.CTP".parse()?;
+        let mut book = PhysicalInventory::default();
+        book.ensure_contract(id);
+        assert_eq!(book.instruments().count(), 0);
+        assert!(book.take_changes().is_empty());
+        assert!(book.observation(id).is_err());
+        assert!(book.reserve(id, CtpOrderSide::Buy, Offset::Open, 1).is_err());
+        assert!(book.fill(id, CtpOrderSide::Buy, Offset::Open, 1).is_err());
+        Ok(())
     }
 
     /// Reduced synthetic fixture reconstructed from hash-matched 048 rows
