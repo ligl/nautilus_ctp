@@ -1526,6 +1526,41 @@ mod tests {
         let query = |instrument, venue| FillScope::Query { instrument, venue, window: None };
         let rate = RateFacts::for_fee_test(accepted.as_u64());
         let late = RateFacts::for_fee_test(at.as_u64() + 1);
+        // Mixed startup: one previously booked typed order and one
+        // independently reportable external opening. Only the typed order
+        // requires a local association seed. Both fees retain their origin.
+        {
+            let mut external_order = coverage.orders[0].order().clone();
+            external_order.local.order_ref = "102".into();
+            external_order.system_id = "43".into();
+            let mut external_trade = coverage.trades[0].trade().clone();
+            external_trade.order_ref = "102".into();
+            external_trade.system_id = "43".into();
+            external_trade.trade_id = "76".into();
+            let external_venue = order_id(id, "20261201", "43").unwrap();
+            let external_id = super::trade_id(id, "20261201", "76").unwrap();
+            let mut positions = coverage.positions.clone();
+            positions[0].quantity = 2;
+            positions[0].today = 2;
+            let health = TraderHealth::for_test();
+            let mixed = ExecutionCoverage::for_test("20261201".into(), positions,
+                vec![coverage.orders[0].order().clone(), external_order],
+                vec![coverage.trades[0].trade().clone(), external_trade.clone()], health.clone());
+            assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), None).is_err());
+            assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&late)).is_err());
+            let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate)).unwrap();
+            let seed = super::super::dispatch::NativeRouteSeed::prepare(&mixed, &cache, &mass,
+                trader, client, account, &[CtpExchange::Shfe]).unwrap();
+            assert_eq!(seed.instruments().collect::<Vec<_>>(), vec![id]);
+            let routes = super::super::routing::ReportRoutes::default();
+            routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &health, &cache, &mass,
+                &mixed.orders, &mixed.trades, false).unwrap();
+            assert_eq!(routes.query_commission(1, account, external_id, external_venue, &external_trade).unwrap(),
+                Some(Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY()).unwrap()));
+            assert_eq!(routes.query_commission(1, account, trade_id, venue, mixed.trades[0].trade()).unwrap(), None);
+            assert_eq!(cache.order(&client_order).unwrap().commissions().get(&Currency::CNY()), Some(&Money::from("2 CNY")));
+            assert!(cache.client_order_id(&external_venue).is_none());
+        }
         let scoped_fees = |orders: &Cache, rates: &RateFacts| independent_fill_reports(
             &coverage.trades, "20261201", observed, orders, client, account, Some(rates), None,
             query(Some(id), Some(venue)));

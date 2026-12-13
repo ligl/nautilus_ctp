@@ -140,7 +140,7 @@ impl ReportRoutes {
             }
         }
         let fills: HashMap<_, _> = mass.fill_reports().into_values().flatten().map(|report| (report.trade_id, report)).collect();
-        // Only public report-owned history is seeded here. Isolated local
+        // Every covered trade follows its order's ownership. Local typed
         // history already has exact native replay witnesses in Dispatch.
         for native in native_trades {
             let row = native.trade();
@@ -151,6 +151,12 @@ impl ReportRoutes {
             let report = fills.get(&trade).context("Missing covered private fill report")?;
             ensure!(report.venue_order_id == reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?,
                 "CTP covered trade identity conflict");
+            let order_report = reports.get(&report.venue_order_id).context("Missing covered trade order report")?;
+            if !restore_known && !reconciliation::report_owned(cache, order_report)? {
+                continue;
+            }
+            ensure!(routes.native_orders.contains_key(&report.venue_order_id),
+                "CTP covered report trade has no native order witness");
             ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES
                 && routes.trades.insert(trade, TradeWitness { native: row.clone(), venue: report.venue_order_id,
                     commission: Some(report.commission), coverage: TradeCoverage::Report }).is_none(),

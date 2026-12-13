@@ -785,3 +785,10 @@ M1 获取机制双 SDK 46/46 已验；原生经济事实限制保留。基线 c0
 统一后公共路径不需要 NativeRouteSeed、PhysicalInventory 或命令 profile。隔离命令在共同报告投影后额外验证既有 NativeRouteSeed 和可选 physical projection；其已覆盖 Core 费用条件、SHFE 门禁及 typed/local vs report-owned witness 分工不变。公开首次报告继续使用 scoped observed rates；隔离首次仍只承认已有 Core 历史费用，避免用 fixture oracle 生成标准报告。运行中的独立 order/fill/position report 与 public repeat mass（复核同一 activity revision 和 retained witnesses）保持既有机制，不重装路由；隔离重复 mass 仍不支持。原先的 startup mock 调整为单个 Coverage 请求、精确 collected_from 断言，重复请求和过期代次断言保持。
 
 本批完成共同初始采集而非完成 M2：NativeRouteSeed 的全历史匹配、ReportRoutes/Dispatch 的原生所有权分裂、真实发送费用策略和各所门禁尚未收敛。下一批按命令实际依赖的 native identity / physical / fee 三项审视 seed 与 report-owned 关联，优先消除不必要的历史经济相等前提；不新增并行 OMS、不开放 production。原始原生字段与已验证恢复保护不削弱。待双 SDK 本机 execution::、lifecycle-only、settlement-cents 与已存在 persistence 场景验证，未运行编译或真实柜台。
+
+
+### 13.39 M2 第二批：首次报告的经济证据与本地命令关联分离（2026-12-13）
+
+基线 cea7f51，§13.38 双 SDK 本机回归已验。共同首次 MassStatus 不再因隔离命令 profile 而选择不同费率输入，始终采用已绑定 RateFacts/原 Core 费用契约，不使用 fixture oracle。NativeRouteSeed 不再要求 report-owned 的订单为零成交开仓或无经济历史；共同报告已验证的该类订单及其成交属于 ReportRoutes，而非本地命令关联。ReportRoutes::activate 在两路径接收全部 native trade rows，根据标准报告的 order ownership 仅种入自己拥有的成交及原始费用，保留本地 typed replay witnesses 于 Dispatch；不存在订单 witness 的报告成交仍拒绝。既有 Core 本地工作单的原生 identity/offset/quantity/price、原成交覆盖及终态收据保护保持，不降低未证本地经济恢复门禁。仍保留账户级 MassStatus 完整性、gross、原费/有效时点与无身份 close 限制；未知费用不能通过此次重构变成可表达报告，不宣称撤单已可脱离所有启动经济门禁。报告归属的实时经济变化仍按已有机制使物理投影失效并刷新。生产发送与 SHFE 隔离范围不变。
+
+扩展既有 complete_native_batch_projects_original_core_history_without_economic_reconstruction 单元场景：同一合约一笔本地已入账 2 CNY 和一笔外部真实 opening，位置数量 2，缺失或晚到费率仍拒绝；早于成交的测试费率允许共同报告，NativeRouteSeed 只保留本地关联，ReportRoutes 只保留外部成交 first fee 3.1062 CNY，原 Core 不被修改。待双 SDK execution:: 与已有 standard fixture 回归。下一批仍须解决本地已确认 venue 订单在启动对账后的命令关联建立与历史覆盖耦合、统一运行时 trade witness 所有权；不把本批视作 M2 完成。未连接真实柜台。

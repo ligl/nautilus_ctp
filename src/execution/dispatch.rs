@@ -423,18 +423,17 @@ impl NativeRouteSeed {
         let mut checked_positions = HashSet::new();
         for observation in &coverage.orders {
             let row = observation.order();
-            ensure!(row.state.is_some(), "CTP native command recovery status not verified");
             let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
-            let definition = reconciliation::contract(cache, id)?;
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
             if reconciliation::report_owned(cache, report)? {
-                ensure!((report.order_status == OrderStatus::Accepted
-                    || (report.client_order_id.is_some() && report.order_status == OrderStatus::Canceled))
-                    && report.filled_qty.is_zero() && row.offset == Some(Offset::Open),
-                    "CTP uncovered external economic history");
+                // Already validated by the common MassStatus projection.
+                // ReportRoutes owns this history and its native selectors.
+                // Do not require an external order to have a local intent.
                 continue;
             }
+            ensure!(row.state.is_some(), "CTP native command recovery status not verified");
+            let definition = reconciliation::contract(cache, id)?;
             let owner = report.client_order_id.context("Missing local Core order identity")?;
             let order = cache.order(&owner).context("CTP recovery missing Core order")?;
             let context = OrderContext::from(&*order);
@@ -482,10 +481,13 @@ impl NativeRouteSeed {
         let observed = now();
         for observation in &coverage.trades {
             let row = observation.trade();
-            let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-            let id = *by_wire.get(&(exchange, row.instrument.clone())).context("CTP recovery missing trade contract")?;
+            let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
             let venue = order_id(id, &row.trading_day, &row.system_id)?;
-            let owner = *by_venue.get(&venue).context("CTP recovery missing trade order")?;
+            let report = reports.get(&venue).context("CTP recovery missing trade order report")?;
+            if reconciliation::report_owned(cache, report)? {
+                continue;
+            }
+            let owner = *by_venue.get(&venue).context("CTP recovery missing local trade order")?;
             let tracked = orders.get_mut(&owner).context("CTP recovery inconsistent order index")?;
             let (trade_id, _, _) = reconciliation::trade_fact(row,
                 tracked.venue.as_ref().context("CTP recovery missing native order")?.1.order(),

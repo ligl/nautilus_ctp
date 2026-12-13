@@ -750,3 +750,8 @@ Owner 本机基线 441ab35，CTP 6.7.13 / OpenCTP 6.7.11 各 rates:: 11/11、--s
 ### §13.38 M2 第一批共同首次对账本机验收（2026-12-13）
 
 Owner 本机基线 e448ec3，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 passed / 0 failed / 3 ignored；--lifecycle-only 5/5（同日、跨日、活动路由失联后显式 Core 对账、partial/full gap），--settlement-cents 10/10（两种隔离 round trip、公开实时费用、六所 MassStatus、启动空费率），--persistence 三组双进程 public-replay / r3-covered / r4-rollover 全 PASS（各六次实际 Rust fixture 执行）。总计 176 次测试通过、零失败，6 个 ignored 入口不计入。接受共同首次采集与已覆盖报告/恢复回归，未见新增失败；原 immediate insert -1 为 fixture 注入，残余持仓为 seed 预期。非全仓库、真实柜台或生产验收；单次整体 timeout 边界未作极端延迟专项验证，§13.35 及 M1 原生经济事实限制保持。下一批继续 M2 NativeRouteSeed 与 ReportRoutes/Dispatch 职责收敛，不重复扩展等价 fixture，不扩大生产发送权限。
+
+
+## 2026-12-13 M2 第二批 — 标准首次报告费率与历史归属统一
+
+§13.39：共同初次 MassStatus 使用相同 scoped rate/original fee；移除 NativeRouteSeed 对已通过标准报告的外部经济历史的重复限制，全部 native trades 依订单归属种入 ReportRoutes 或保留于 Dispatch。已有本地 intent、身份、历史和物理保护保持；新增既有单元测试内混合历史断言，不添加新 fixture 体系。待双 SDK 本机，未解决完整未知费启动与本地恢复耦合，不扩大生产权限。

@@ -776,12 +776,11 @@ impl ExecutionClient for CtpExecutionClient {
             .clone().context("CTP Trader health unavailable")?;
         let (report, command_seed) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            // Existing isolated experiments intentionally require covered
-            // Core fees. Public reports can use scoped observed rates.
-            // Never use a fixture's fee oracle for a standard report.
+            // Standard reports use the same economic evidence irrespective
+            // of command admission. A fixture fee oracle is never an input.
             let report = reconciliation::project_mass_status(
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
-                if isolated { None } else { rates.as_deref() },
+                rates.as_deref(),
             )?;
             let command_seed = if isolated {
                 let native = dispatch::NativeRouteSeed::prepare(&coverage, &cache, &report,
@@ -797,12 +796,11 @@ impl ExecutionClient for CtpExecutionClient {
                 };
                 Some((native, physical))
             } else { None };
-            // In the isolated typed path Dispatch retains local trade
-            // witnesses. The public path retains them in ReportRoutes.
+            // Each native trade follows its order's owner. ReportRoutes
+            // retains report-owned history; Dispatch retains typed history.
             coverage.ensure_current()?;
-            let native_trades = if isolated { &[][..] } else { coverage.trades.as_slice() };
             self.report_routes.activate(generation, &self.generation, &health, &cache, &report,
-                &coverage.orders, native_trades, !isolated)?;
+                &coverage.orders, &coverage.trades, !isolated)?;
             (report, command_seed)
         };
         if let Some((native, physical)) = command_seed {
