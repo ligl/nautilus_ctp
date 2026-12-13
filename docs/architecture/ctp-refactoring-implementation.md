@@ -828,3 +828,7 @@ Owner 本机 `5831656f43a348d7d65074406033c01a1f096e24`：CTP 6.7.13 / OpenCTP 6
 M3 从现有六所完整规则输入、locked Core 消费和原生采集重新核对，详见 [ExchangeRules 设计 §31](../design/ctp-exchange-rules-design.md)。精确费率获取机制已实现；真实作用域/生效区间与混合档的计费事实仍缺。物理 dated/undated 投影、总/分桶冻结与 working leaves 交叉核对已存在，但普通市场真实混仓、同向开仓冻结及非 SHFE 准入尚未证实。四个 InstrumentField 量字段只有订单类型维度，不赋予 Offset 维度。GFEX 单独待证；不能用同费率 fixture、现仓数量或全账户累计费用猜测混合费档。
 
 本轮复用现有本机历史 capture 与脱敏 extractor，新增独立 native constraint observation（不要求 trade 查询作为物理证据前提），统计六所原生 position/order 截面的零/非零/混仓冻结比较、同向冻结、缺失和冲突、工作平仓多单/部分成交，以及四个数量字段原值分布；沿用 hash 校验和运行时 SDK provenance 标签。不引入额外 runtime state、算法或连接，不修改业务 Rust、Core、SDK pin、Data/Calendar/Provider 或生产权限。Python self-test 和 Owner 本地证据尚待执行；当前无新增原生柜台实证，M3 为 EVIDENCE BLOCKED，不得以研究/工具完成标成实际交易约束通过。优先离线已有 captures；确有缺项时再进行明确授权的最小只读采集，禁止无授权交易或结算确认。M4/M5 不提前宣告。
+
+### 13.44 M1/M3 六所实际只读证据（2026-12-13）
+
+Owner 在 `797946b` 运行 extractor 与 inventory self-test 均 PASS；SimNow 6.7.13 六所精确/品种/重复查询及 QUICK/RESTART 共8次 exit=0、11个 inventory hash 全部核验，详见 ExchangeRules §32。19/19 费率请求完整且非空，精确/重复6所一致，空 ExchangeID/BizType/InvestUnitID、InvestorRange='3' 与已实现的 exact instrument + account scope 契约吻合。M1 六所仿真精确费率取得证据已补齐，不证明费率有效期/生产柜台适用性；无需新 RateFacts 数据源、品种 fallback 或全市场批量费率假设。六所数量字段实测不同（CZCE market 0/0），不得推断 offset bounds。新8次采集10个可比较截面、30次重复 SHFE 方向观察均为零冻结/零 leaves；QUICK/RESTART 两轮各稳定但均无当日成交和序号通知，远端覆盖/交接未证。M3 查询子任务有实证，非零冻结、真实混仓、普通 Close 差档分配、GFEX 独立差档、有效时点、实际结算仍缺。下一步仅选择有判别力的隔离模拟成交/工作单或跨日样本，先准备窄范围专用采集和检验，不放宽生产发送、启用额度 seed、自动确认结算或修改 Core；真实模拟报撤单须明确授权。M4/M5 状态不变。

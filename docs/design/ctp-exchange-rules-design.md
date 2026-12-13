@@ -405,3 +405,22 @@ query_commission_facts 与 query_missing_commission 共享 collect_commission_co
 实现边界：生产 ReportRoutes::commission_quotas 仍无已证 seed；不扩展候选数学、修改 first fee、放开公开 native_send、query-first 或 SHFE 隔离 gate。M2 已消除重复成交 witness，本阶段不再重构 OMS。新增 offline extractor native_constraint_evidence，只复用既有 capture 的原生字段：单一完整 position/order query pair 或两轮各独立截面、账户/日/方向/投机 scope、working leaves、显式或总量冻结比较（不要求成交历史），观察相同作用域下 mixed/nonzero/zero、multiple/partial、同向冻结、缺字段、冲突；receipt timestamp、原 ingress marker（存在时）用于排除已观察活动，不证明远端原子切面。数量字段按真实值分布统计，不证明 Offset 作用域。既有 --quota-only 行为保留，新增 --m3-only 输出 aggregate-only，包括既有 quota 诊断、原生约束与每 run SDK provenance；历史标签与 runtime reported hash 区别不抹掉。缺失特殊仓字段/未知工作单/身份/查询覆盖不升级成证据。原始账户、订单、成交身份及结算正文不输出。
 
 优先执行既有本机证据 inventory 和 --m3-only，集中判断六所实际覆盖，而非重复无判别力 fixture。若不存在有目标特征的 native samples，则 M3 阻塞于外部事实：按 README 已有授权只读模式获取实际可用合约的精确/品种/空对照和已有 position/order/trade 两轮；若需要新的混合成交/冻结变化才能判别，必须明确授权仿真交易，不能仅凭空仓只读查询宣称实证完成。阶段目标不是使所有市场测试显示绿色；只有已证明的原生规则可以进入生产适用路径。此轮未执行 Python self-test、真实采集、Rust 或柜台实验；生产源码和发送权限不变。
+
+## 32. M1/M3 六所原厂只读实证及下一判别实验（2026-12-13）
+
+Owner 在 `797946b` 报告两个 evidence Python self-test PASS。随后在 SimNow 第二套 API 测试环境，8 次串行 --read-only/query-only 全部 exit=0，原生 API 正常 Release；11 个历史及新增 inventory hash 校验通过，无 rejected run。柜台登录交易日为 20261211（不是将本次自然日作为费率有效日）。下表为本次各精确合约的原生观察，非生产费率表或当前交易所公告。按金额列为比率，按量列为元/手；同一档未列出的另一分量为零。
+
+| 市场 / 合约 | Open | Close | CloseToday | Limit min/max | Market min/max | run ID |
+|---|---:|---:|---:|---|---|---|
+| SHFE rb2701 | 0.0001 | 0.0001 | 0.0001 | 1/500 | 1/30 | 1797153267449720094-351408 |
+| INE sc2701 | 20/手 | 20/手 | 0/手 | 1/500 | 1/30 | 1797153279767909445-351439 |
+| DCE m2701 | 0.2/手 | 0.2/手 | 0.1/手 | 1/1000 | 1/1000 | 1797153290662987390-351464 |
+| CZCE MA701 | 2/手 | 2/手 | 6/手 | 1/1000 | 0/0 | 1797153301966941726-351489 |
+| CFFEX IF2701 | 0.000023 | 0.000023 | 0.000345 | 1/20 | 1/10 | 1797153313195092600-351527 |
+| GFEX si2701 | 0.0001 | 0.0001 | 0.0001 | 1/1000 | 1/1000 | 1797153323879546502-351553 |
+
+19/19 请求有完整非空终结、即时返回0、无业务 error：6 次精确、6 次品种、6 次重复精确、1 次双空 selector。六所 exact repeat same rows=true；各品种回报 InstrumentID 是品种代码本身、六费率与本次对应合约相同，不证明品种下其他合约同费率。全部观察行 InvestorRange='3'、Broker/subject identity MATCH、ExchangeID/BizType/InvestUnitID 空；空 selector 返回 bu2701/hc2701/rb2701 三条，与先前观察持仓集合相同，但不证明 selector 覆盖规则。保留精确 contract lookup + account-bound single row；现有 rates.rs ContractRateRow::bind 和 CommissionRate::validate_futures_scope 已允许该空字段形态且不伪造响应交易所，不需要增加品种 fallback 或修改采集机制。费率生效时点、经纪商生产环境适用性、实际成交收费均未由此证明。
+
+数量字段确实随市场/合约/订单类型不同；CZCE 0/0 不解释成无限量或单凭该值禁止市价，不从四字段得出 offset 限制。新8次采集有10个本地可比较 position/order 截面、30次 SHFE 方向 scope 观察均为零 close freeze 与零 leaves 匹配（同一账户重复观察而非30个独立 scope）；无非 SHFE、混仓、非零冻结、部分成交样本。QUICK run-1797153334891353712-351578 / RESTART run-1797153345536701111-351600 各两轮 position/order/trade 相等，quiet local ingress；两者 query/private unique trades=0，sequence notifications=0。远端日覆盖、原子性及交接均 UNPROVEN，production quota seed NONE。
+
+下一判别实验（设计，未执行/未授权交易）：先保留以上有效查询，不重复空截面。DCE m2701、CZCE MA701、CFFEX IF2701 可用普通 Close 的纯今仓开平观测区分费档；INE sc2701 显式 CloseToday 可检验零费档（零费不是缺失）。GFEX si2701 档相同，不能识别混合分配，先取得实际存在且普通/平今金额不同的 GFEX 合约定义及精确客户费率，再选择样本；SHFE rb2701 已有日内证据不重复。纯今仓样本不能识别混仓分配，需同一合约有可验证昨仓与当日新增仓（必要时第一套仿真或真实跨交易日，7x24 不保证滚动或结算）。针对普通 Close 比较实际物理仓变化、原生 offset、同一方向开平累计、分笔成交及同日独占账户费用差；先有挂单再撤、部分成交则比较原生冻结与 working leaves 并追踪变化。仅以明确可控模拟账户授权、真实最小合法数量、独立账户活动基线和现有仓保护进行，停止条件/清理由操作者确认；不强制成交、不触碰既有 SHFE 仓、不自动确认结算。账户 Commission 或 position Commission 差分只是日内观测，最终结算仍独立，不能将隔离仿真证据直接推广为真实经纪商规则。现有 --commission-test 固定 SHFE rb2701，不得通过修改环境变量越过其门禁；下一步先设计/实现专用隔离采集路径及验证，非公开 ExecutionClient 发送放行。
