@@ -114,12 +114,15 @@ pub struct CtpExecutionClientConfig {
     /// Native CNY funds account identity, distinct from the login UserID.
     pub native_account_id: String,
     pub connect_timeout: Duration,
-    /// Query these contracts at bootstrap. For new speculative futures fills
+    /// Prefetch exact commission rates for these contracts at bootstrap.
+    /// Broker parameters and margin-rate diagnostics use the standalone capture tool.
+    /// For new speculative futures fills
     /// executed after observation in this session, report the raw estimated
     /// commission for Open, CloseToday or CloseYesterday. Generic Close
     /// requires the same unrounded fee per lot at the fill price under both
     /// close tiers. Never reprice booked fills.
-    /// Empty disables the queries; these are not a declaration of trading readiness.
+    /// Empty disables prefetch; a completed empty response leaves the rate unknown.
+    /// These observations are not a declaration of trading readiness.
     pub rate_instruments: Vec<InstrumentId>,
     /// Optional idle account observation interval. None preserves activity/on-demand refresh.
     /// Runs on the existing native query owner, subject to pacing and command priority.

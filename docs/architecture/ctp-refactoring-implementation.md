@@ -771,3 +771,8 @@ Owner 7ed8e92 CTP 6.7.13 commission-shutdown 首次运行：查询已进入并�
 4. **延后项**：原生改单支持（当前标准拒绝已验）、更多等价 fixture 排列、额外 wrapper/registry、任意缓存/账本、历史手续费修正能力（现有上游限制独立跟踪）。仅当具体消费需求或新证据改变主线条件才重新纳入。
 
 本轮仅做基线整体复审及更新现有权威契约/README/checkpoint；不新增平行计划文档，不修改 Rust/SDK/Core/依赖、生产权限，不运行编译或柜台。下一工作批次从 M1/M2 交界的真实获取契约和统一启动边界开始，不再从命令生命周期派生局部工作。
+
+
+### 13.37 M1 启动手续费获取与诊断分离（2026-12-13）
+
+按 §13.36 M1 及 ExchangeRules §30，将现有 rate_instruments 启动列表改为精确手续费预取，共用 on-demand 的原生 lookup/rate row 取得。保证金和柜台参数没有运行时经济消费者，保留既有独立 capture 诊断，不新增配置或 session。旧 schema 1 组合诊断实值不再由 AccountState.info 自动提供，使用既有 schema 2/null 键；真实 reported funds 不变。成功空响应不产生费率、不阻断已验证资金报告；协议/作用域失败仍失效并阻断启动，非完整生产生命周期。无扩大 selector/time/市场或交易权限。待双 SDK 本机测试；下一步仍须真实原生事实及 M2 统一执行，不再延伸 quota 数学。

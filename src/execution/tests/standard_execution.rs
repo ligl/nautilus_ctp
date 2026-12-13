@@ -188,6 +188,10 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if self.scenario == "commission-bootstrap-empty" {
+            self.handle.stop();
+            return Ok(());
+        }
         if matches!(self.scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
             if matches!(self.scenario.as_str(), "public-mass" | "public-replay") {
                 let cache = self.cache();
@@ -554,7 +558,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" | "commission-shutdown" => OrderStatus::Denied,
+        "commission-empty" | "commission-shutdown" | "commission-bootstrap-empty" => OrderStatus::Denied,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
@@ -589,7 +593,7 @@ async fn native_live_node_orders() -> Result<()> {
     ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
-    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay") {
+    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty") {
         ensure!(config.trader.front.library.is_absolute()
             && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
             "Isolated fixture required");
@@ -785,6 +789,28 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if scenario == "commission-bootstrap-empty" {
+        run?;
+        {
+            let cache = cache.borrow();
+            assert!(cache.orders_refs(None, None, None, None, None).is_empty());
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+            let account = cache.account(&AccountId::from("CTP-TEST")).context("Missing reported account")?;
+            assert!(!account.calculated_account_state());
+            assert_eq!(account.balance_total(Some(Currency::CNY())), Some(Money::from("1000000 CNY")));
+            let state = account.last_event().context("Missing reported account event")?;
+            assert!(state.is_reported);
+            let facts = state.info.as_ref().and_then(|info| info.get("ctp_rates")).context("Missing commission observations")?;
+            assert_eq!(facts["schema_version"], 2);
+            assert_eq!(facts.get("broker_params"), Some(&serde_json::Value::Null));
+            assert_eq!(facts["effective_time_verified"], false);
+            assert!(facts["contracts"].as_array().context("Missing contracts")?.is_empty());
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
     if scenario == "commission-shutdown" {
         // The pinned LiveNode freezes unresolved submissions at the end
         // of the grace period, BEFORE disconnect signals this worker.

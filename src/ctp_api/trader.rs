@@ -44,7 +44,7 @@ use crate::{
 
 pub(crate) use commands::{CommandAttempt, NativeLimitOrder, ReplyEvidence};
 pub(crate) use rates::RateFacts;
-use rates::{BrokerParamsRow, CommissionRate, ContractRateRow, MarginRate};
+use rates::{CommissionRate, ContractRateRow};
 
 pub(crate) use snapshot::{
     ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState,
@@ -341,8 +341,6 @@ enum Event {
         Option<Result<InstrumentDefinition, UnknownInstrumentExchange>>,
     ),
     Account(Response, Option<AccountReply>),
-    BrokerParams(Response, Option<BrokerParamsRow>),
-    MarginRate(Response, Option<ContractRateRow<MarginRate>>),
     CommissionRate(Response, Option<ContractRateRow<CommissionRate>>),
     Order(Response, Option<InvestorRow<OrderSnapshot>>),
     Position(Response, Option<InvestorRow<PositionSnapshot>>),

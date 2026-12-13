@@ -378,3 +378,12 @@ D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，�
 ## 29. 原生费率选择器证据闭合工具（2026-12-13）
 
 既有 16/116/216 对照采集缺口：即时返回码没有结构化记录，现有 settlement verifier 要求单次费率查询，不能分析多请求或 FAIL capture。本轮记录 commission_rate_submission，保留完整请求/响应关系；显式 CTP_CAPTURE_FEE_EMPTY=1 时追加 316 空 InstrumentID/ExchangeID 查询，仍受 SimNow query-only read-only product 比较约束。业务错误/流控/超时仍停止当前采集，未推断真实会话可恢复性。新增 --rate-scope-run 仅接受带原生 6.7.13 provenance 的只读 query-only capture；逐请求输出提交码、终结、业务错误、空/多行、费率原始数值及脱敏作用域关系；报告 FAIL capture 已观察部分，不认定完整覆盖；不输出投资单元原文、账户身份或错误文本。不改变生产代码。真实品种/空选择器/Group/生效时间仍待柜台证据。
+
+
+## 30. M1：启动预取与按需手续费取得统一（2026-12-13）
+
+基线 730384c。实际运行时对 MarginRate/BrokerParams 的唯一消费是将观测附加 AccountState.info.ctp_rates；没有发现标准 Nautilus reported account、风控或成交费用依赖这两个查询的消费者。原生 ctp-capture 已独立提供 ReqQryBrokerTradingParams / ReqQryInstrumentMarginRate。故不新增第二个配置列表或运行时诊断层：保留 rate_instruments 字段，明确为启动精确手续费率预取；不再启动组合诊断查询。移除失去运行时消费者的旧 collector、对应事件和 callback，采集工具及真实原生资金字段保持不变。兼容性：ctp_rates 使用已有 schema 2，保留 broker_params / contract.margin JSON null 键，不再提供旧 schema 1 组合诊断的实值；需要实值的诊断消费者使用独立采集工具。历史记录不重写。
+
+query_commission_facts 与 query_missing_commission 共享 collect_commission_contract，保留精确 lookup、原生 selector、scope binding、乘数、接收时点、同代 ownership、QueryGuard 和整体 timeout。启动完整空终结仅记录无费率，不建立零费率，不阻断资金事实；返回成功的 schema 2 snapshot 可以无 contracts。超时、业务错误、错域或失效会话仍按原契约失败（不是已实现所有费率/资金生命周期隔离）。启动预取保持原来私有活动/健康检查；按需路径继续处理私有回报。无新任务、连接、状态所有者、数学模型、生产权限或有效期声明。
+
+验证：既有 --settlement-cents 的公共六所 mass/private fees 与 isolated settled-cent 路径，C++ 明确拒绝任何 margin/broker query；新增公共 factory commission-bootstrap-empty 检查 Core reported funds、空 schema2 合约表及零原生报撤单。--on-demand-rates 维持原有两个路径。单位 scope 测试转用实际仍使用的 commission 原生 row，保留无效/缺失费率与 investor/exchange 校验。尚未执行本机 Rust/C++，真实 6.7.13 selector 对照仍 BLOCKED，未增加真实柜台调用。

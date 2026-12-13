@@ -406,7 +406,8 @@ public:
     int ReqQryBrokerTradingParams(CThostFtdcQryBrokerTradingParamsField* request, int id) override {
         // The on-demand case must not depend on unrelated rate requests.
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && std::strcmp(mode, "rates-on-demand") == 0) {
+        if (mode && (std::strcmp(mode, "rates-on-demand") == 0 || std::strcmp(mode, "rates") == 0
+            || std::strcmp(mode, "settlement-rates") == 0)) {
             std::puts("ERROR: on-demand commission entered broker params query");
             std::fflush(stdout);
             return -1;
@@ -430,7 +431,8 @@ public:
     int ReqQryInstrumentMarginRate(CThostFtdcQryInstrumentMarginRateField* request, int id) override {
         // The on-demand case must not depend on unrelated rate requests.
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && std::strcmp(mode, "rates-on-demand") == 0) {
+        if (mode && (std::strcmp(mode, "rates-on-demand") == 0 || std::strcmp(mode, "rates") == 0
+            || std::strcmp(mode, "settlement-rates") == 0)) {
             std::puts("ERROR: on-demand commission entered margin query");
             std::fflush(stdout);
             return -1;
@@ -465,7 +467,7 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->ExchangeID, fee_market()) != 0 ||
-            (on_demand && (std::strcmp(request->InstrumentID, fee_symbol()) != 0 ||
+            (mode && (std::strcmp(request->InstrumentID, fee_symbol()) != 0 ||
                 request->InvestUnitID[0] != '\0'))) return -1;
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
         if (scenario && std::strcmp(scenario, "commission-shutdown") == 0) {
@@ -478,7 +480,8 @@ public:
             std::fflush(stdout);
             return 0;
         }
-        if (scenario && std::strcmp(scenario, "commission-empty") == 0) {
+        if (scenario && (std::strcmp(scenario, "commission-empty") == 0
+            || std::strcmp(scenario, "commission-bootstrap-empty") == 0)) {
             std::puts("Fixture Trader commission query completed empty");
             std::fflush(stdout);
             spi_->OnRspQryInstrumentCommissionRate(nullptr, nullptr, id, true);

@@ -153,7 +153,7 @@ pub(super) async fn open_account(
         ).await?;
         let mut account = account::project(snapshot)?;
         if !config.rate_instruments.is_empty() {
-            let facts = session.query_rate_facts(&config.rate_instruments, config.connect_timeout).await?;
+            let facts = session.query_commission_facts(&config.rate_instruments, config.connect_timeout).await?;
             account.attach_rate_facts(facts)?;
         }
         Ok(account)

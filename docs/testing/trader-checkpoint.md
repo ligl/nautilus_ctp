@@ -730,3 +730,8 @@ Owner 本机基线 fd1e20c，CTP 6.7.13 / OpenCTP 6.7.11 各 --command-races 3/3
 ## 2026-12-13 主线复位 — §13.36
 
 基线 f6034a0。命令生命周期已测范围收束，停止继续扩展同类 fixture。整体源码复审确认公开只读与隔离 Dispatch 的生产断点；M1 原生费率/计费事实获取优先，M2/M3 统一生产命令/报告/物理与六所约束，M4/M5 标准恢复、长期容量及综合验收。保留 Data/Calendar/Provider、Core 所有权及既有已验契约。真实 selector 证据仍缺失，§13.35 clean shutdown BLOCKED，历史费用/身份/双向 gross 限制不抹去。详见总规范 §13.36；此轮文档及静态审查，无运行证据、无需重新测试、不开放生产。
+
+
+## 2026-12-13 M1 — 启动手续费预取与按需获取共用
+
+候选代码按 §13.37 / ExchangeRules §30；去除启动无关 broker/margin 请求、保留独立诊断工具和 schema2 null 兼容键，完整空 fee 响应保持 reported account 且无费率。新增公共 factory commission-bootstrap-empty，--settlement-cents 公共/隔离费率路径明确零无关请求，--on-demand-rates 回归。待本机双 SDK，真实原生选择器/有效期与生产发送仍未闭合。无真实连接、Core、SDK pin 或权限变动。
