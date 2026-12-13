@@ -20,11 +20,11 @@ Owner 2026-12-13 执行 ./test.sh --full --release，MD fixture 输出明确 hea
 
 依据 [ExchangeRules §39–45](../design/ctp-exchange-rules-design.md) 和 [原厂手续费实证](ctp-6713-commission-verification.md)。区分既有 owner 原生 SimNow 观察、离线 SDK fixture、源码静态推断。已记录六所日内纯今仓样本与单手多仓卖平冻结 0→1→0（6/6），不推导混仓、短仓、多工作单、部分成交均已实证。DCE/CZCE/CFFEX 当日 QUICK/RESTART 条件额度样本为已平仓，非混仓；GFEX pure today 候选仍不证明混仓规则。第一套 SimNow 跨真实交易日 path seed 尚未连接成功、零报撤单、无 carry 仓。原厂结算 20261211 COMPLETE_EMPTY，未取得正文。
 
-SHFE/INE 的显式今昨档、其他四所普通 Close 的物理分配与计费分配继续分离。CFFEX 无成交挂/撤单账户 Commission 各 +1 的模拟证据不能当逐笔 Fill commission 或当现行生产规则；GFEX 半分残差及最终费用未证。账户累计费用不分摊成虚构成交费用。生产费用保留原始费用优先、未知非零、严格前置费率观测、精确 Money；同日费率不证明全日有效，不能使用当前费率补历史缺口。不得提前启用尚未证实的混仓 quota/舍入模型或扩大生产权限。
+SHFE/INE 的显式今昨档、其他四所普通 Close 的物理分配与计费分配继续分离。CFFEX 无成交挂/撤单账户 Commission 各 +1 的模拟证据不能当逐笔 Fill commission 或当现行生产规则；GFEX 半分残差及最终费用未证。账户累计费用不分摊成虚构成交费用。生产费用保留原始费用优先、未知不等于零、严格前置费率观测、精确 Money；同日费率不证明全日有效，不能使用当前费率补历史缺口。不得提前启用尚未证实的混仓 quota/舍入模型或扩大生产权限。
 
 ## 4. 性能热点与测量边界
 
-- [MarketState::process_frame](https://github.com/ligl/nautilus_ctp/blob/4c3c7a46924b44ebf57b9dab942b9759f0bba1cb/src/data.rs#L1243-L1459) 已按订阅选择字段、共享 source observation、auction 与 Bar 计划。Raw 有 CustomData Arc 分配；depth/deltas 同时启用时分别构造深度视图；每 frame 遍历实际订阅的 bar series；这些是可测候选，不是已证性能缺陷。先比较 Raw-only、Quote-only、5 periods、All 与原基线，不为减少一次遍历破坏时间及订阅语义。
+- [ActiveMarket::process_frame](https://github.com/ligl/nautilus_ctp/blob/4c3c7a46924b44ebf57b9dab942b9759f0bba1cb/src/data.rs#L1243-L1459) 已按订阅选择字段、共享 source observation、auction 与 Bar 计划。Raw 有 CustomData Arc 分配；depth/deltas 同时启用时分别构造深度视图；每 frame 遍历实际订阅的 bar series；这些是可测候选，不是已证性能缺陷。先比较 Raw-only、Quote-only、5 periods、All 与原基线，不为减少一次遍历破坏时间及订阅语义。
 - [resolve_instrument](https://github.com/ligl/nautilus_ctp/blob/4c3c7a46924b44ebf57b9dab942b9759f0bba1cb/src/execution/reconciliation.rs#L676-L689) 对 Cache 中 CTP 合约线性扫描，每次解析需维持唯一匹配；大批报告可能重复扫描，优先测量 startup/mass report 的行数与合约数敏感性，再考虑一次报告内局部索引，不另建全局合约库。
 - PhysicalInventory 已按变更合约维护增量和发布水位；不以单会话性能之名引入 TTL 淘汰或新并行账本。原生 SDK RTT、Core 实际 apply、回报排队和本地函数 benchmark 分开测量。
 - M5 前基线 2ceb10d / m5-baseline.0coheqnq 已有局部测量；当前结构收敛基线无新 Release 结果。run-m5-baseline.py 为独立入口，test.sh --full --release 不调用它。新版本应与同机、同 CPU/SDK、同 Rust flags、同负载的旧结果比较；记录中位数、p95/p99、范围、分配/队列容量与会话内增长。没有预定阈值或端到端预算，不主张已通过性能验收。Debug fixture 样本不是 Release 基线。
