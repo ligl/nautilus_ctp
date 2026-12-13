@@ -55,8 +55,12 @@ async fn main() -> anyhow::Result<()> {
             let Some(InstrumentAny::FuturesContract(contract)) = provider.store().find(id) else {
                 anyhow::bail!("Missing discovery futures definition");
             };
-            ensure!(contract.max_quantity == Some(Quantity::from(200)),
-                "Incorrect common native quantity bound");
+            let limits = CtpOrderQuantityLimits::from_contract(contract)?
+                .context("Missing discovery native quantity evidence")?;
+            ensure!(limits.max_limit_order_volume == Some(200)
+                && limits.max_market_order_volume == Some(200)
+                && contract.max_quantity.is_none(),
+                "Native type bounds must not become unproven generic constraints");
         }
         println!("PROVIDER discovery loaded");
         for (marker, diagnostic) in [

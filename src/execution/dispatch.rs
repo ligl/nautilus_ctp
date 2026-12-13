@@ -141,6 +141,14 @@ fn prepare_member(
     // market-specific physical, fee and recovery consumers are verified.
     ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
         "CTP native submit outside validated isolated fixture scope");
+    // Preserve the original conservative precheck of the isolated profile;
+    // it is not proof of an offset-independent native rule. The general
+    // intent and Core instrument metadata no longer assert that scope.
+    if let InstrumentAny::FuturesContract(future) = instrument
+        && let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(future)?
+    {
+        limits.check_limit_quantity(intent.quantity)?;
+    }
     let order = cache.order(&command.client_order_id).context("Missing Core order")?;
     let context = OrderContext::from(&*order);
     ensure!(order.trader_id() == trader && order.account_id().is_none_or(|id| id == account)

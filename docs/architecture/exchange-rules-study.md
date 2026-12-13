@@ -269,3 +269,7 @@ common/parse.rs:48–111 保存 limit/market 各自最小最大量，并只在�
 本轮资料、源代码、既有样本复查与文档归档；没有修改实现、未通过新增自动回归、没有交易实验或扩大生产准入。
 
 正式设计草案入口：[CTP ExchangeRules 详细设计](../design/ctp-exchange-rules-design.md)；本研究文档继续保存证据与未证边界，设计细节不在此重复。
+
+### 数量限制补证（2026-12-13）
+
+广期所公告〔2026〕80号（2026-12-10，[中信期货转载及原文链接](https://www.citicsf.com/e-futures/content/000509/827430)、[东方财富转载](https://finance.eastmoney.com/a/202612103952330844.html)）PS2712 开5/平1，LC2712 开2/平1；[郑商所〔2026〕137号交易管理办法转载](https://www.guosenqh.com.cn/article/128559/index.html) 规定开/平分别存在最小和最大量。该证据否定“限价/市价一致即可推出 Core 通用上下限”，但没有建立 SDK 字段对应 Offset 的精确定义。现行映射与边界见 [设计 §16](../design/ctp-exchange-rules-design.md)。不将公告数值硬编码为全所或长期规则。

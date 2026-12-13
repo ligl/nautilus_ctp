@@ -223,3 +223,11 @@ PhysicalInventory 接入两种运行时表示及 available(offset)，按已有�
 ## 15. 终态订单迟到私有成交的费用证据
 
 复审 e0b8b14：Dispatch::observe_routed 对终态本地订单的新 Trade 走 deliver_recovered_trade；原实现将 live_rates 固定为 None，导致与普通外部私有成交的已批准费率门禁不一致。此路径是运行中收到的私有事实，不等同于独立历史查询。统一传递既有 RateFacts 引用，保留 original fee 优先、合约/交易日/乘数约束及成交秒严格晚于费率观测的要求。已存在 held/已交付 witness 不重新计算；缺少充分费用证据仍失败，保持现有 generation 退休与库存失效边界。历史 query 不变，不启用隔离 settlement 估算作为 fallback。无新的市场报单权限或真实额度基准。增加六所相同终态订单/迟到成交合成测试：过晚费率拒绝、已证早期费率生成标准 FillReport、重复抑制；原原始费用测试保留。未编译执行，不宣称已完成六所实际生命周期验证。
+
+## 16. 数量限制的 Offset 维度与 Core 边界（2026-12-13）
+
+新证据：[广期所公告〔2026〕80号原文链接](https://www.gfex.com.cn/gfex/tzts/202612/1eda07364d79425ab1a7ad0589bc75b0.shtml)（官网抓取未成功；[中信期货完整转载](https://www.citicsf.com/e-futures/content/000509/827430) 与 [东方财富交易所来源转载](https://finance.eastmoney.com/a/202612103952330844.html) 交叉核对）2026-12-10：PS2712 最小开/平分别5/1，LC2712 2/1。[郑商所2026年第137号公告管理办法转载](https://www.guosenqh.com.cn/article/128559/index.html) 亦区分开平最小和最大下单量。以上证明 Offset 维度不能省略，并非证明 SDK 的 MinLimitOrderVolume 等字段究竟对应哪个 Offset，且不作为当前合约全量规则数据库。
+
+修复 common/parse.rs：保留四个 raw 字段与原有冲突校验，不再仅凭 limit/market 同值自动写 Core 通用 min/max。保留 host 独立设置的通用 bounds、价格/整手/正数/native i32 等不变量。SubmitIntent 对六所只检查已明确的 generic bounds 及 raw metadata 形状；旧 isolated native prepare 仍比较原 raw bounds，确保当前实际验证门禁不放宽。当前未实现可信的每合约、订单类型、Offset、有效时间数量规则来源，不能声称一手开仓/平仓已被柜台允许。后续真正六所命令准入应消费适用的 per-offset 证据（如已核实柜台返回或有效公告），不硬编码本节历史数值、维护平行全市场政策数据库或把缺证据当零。单日开仓限额是另一约束，未实现。
+
+旧版缓存定义可能已经含有从 raw 字段错误提升的通用 bounds；不猜测或自动清除 host 设置，使用标准合约加载流程从原始事实重新构建新定义，保留 Core 历史。Provider 单元、native fixture、六所意图及 host bound/recovery 测试已迁移，尚未编译执行。无新真实报撤单权限。

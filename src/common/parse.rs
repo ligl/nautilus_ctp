@@ -73,29 +73,31 @@ impl CtpOrderQuantityLimits {
             .map(|v| Quantity::from(v as u64))
     }
 
-    /// Only a proven common limit belongs in the generic Core quantity
-    /// fields. Distinct per-type values remain native metadata. Do not
-    /// interpret nonpositive values as an unlimited or disabled order type.
+    /// InstrumentField has a limit/market dimension, but no open/close
+    /// dimension. Even identical positive values for both order types
+    /// do not establish an offset-independent Core bound. Preserve raw
+    /// observations only; independently supplied generic bounds remain
+    /// untouched. Nonpositive values imply neither unlimited nor disabled.
     pub fn apply_to(self, contract: &mut FuturesContract) -> Result<()> {
         if self == Self::default() {
             return Ok(());
         }
         let min = Self::common_positive(self.min_limit_order_volume, self.min_market_order_volume);
         let max = Self::common_positive(self.max_limit_order_volume, self.max_market_order_volume);
-        let min = min.or(contract.min_quantity);
-        let max = max.or(contract.max_quantity);
         ensure!(!matches!((min, max), (Some(lo), Some(hi)) if lo > hi),
-            "Inconsistent common CTP quantity limits");
+            "Inconsistent common CTP quantity limit observations");
+        ensure!(!matches!((contract.min_quantity, contract.max_quantity),
+            (Some(lo), Some(hi)) if lo > hi), "Inconsistent host quantity bounds");
         let mut info = contract.info.as_ref().map(|info| (**info).clone()).unwrap_or_default();
         info.insert(Self::INFO_KEY.to_owned(), serde_json::to_value(self)?);
-        contract.min_quantity = min;
-        contract.max_quantity = max;
         contract.info = Some(Params::new(info));
         Ok(())
     }
 
-    /// Check the currently supported limit-order command against observed
-    /// positive type-specific bounds, including full-position exits.
+    /// Compare a quantity with the raw observed limit-order bounds.
+    /// This is not an offset-aware rule or an exchange admission receipt.
+    /// The existing isolated native-command fixture uses it as its
+    /// conservative precheck; general intents must not infer scope from it.
     pub fn check_limit_quantity(self, quantity: i32) -> Result<()> {
         ensure!(quantity > 0
             && self.min_limit_order_volume.filter(|v| *v > 0).is_none_or(|v| quantity >= v)
@@ -217,8 +219,8 @@ mod tests {
             min_market_order_volume: Some(2), max_market_order_volume: Some(100),
         };
         common.apply_to(&mut instrument).unwrap();
-        assert_eq!(instrument.min_quantity, Some(Quantity::from(2)));
-        assert_eq!(instrument.max_quantity, Some(Quantity::from(100)));
+        assert_eq!(instrument.min_quantity, Some(Quantity::from(1)));
+        assert_eq!(instrument.max_quantity, None);
         assert_eq!(CtpOrderQuantityLimits::from_contract(&instrument).unwrap(), Some(common));
         assert!(common.check_limit_quantity(2).is_ok());
         assert!(common.check_limit_quantity(100).is_ok());
@@ -234,6 +236,14 @@ mod tests {
         assert_eq!(instrument.max_quantity, None);
         assert!(distinct.check_limit_quantity(101).is_err());
         assert_eq!(CtpOrderQuantityLimits::from_contract(&instrument).unwrap(), Some(distinct));
+
+        // Explicit host bounds are independent of raw SDK observations.
+        let mut instrument = contract();
+        instrument.min_quantity = Some(Quantity::from(3));
+        instrument.max_quantity = Some(Quantity::from(90));
+        common.apply_to(&mut instrument).unwrap();
+        assert_eq!(instrument.min_quantity, Some(Quantity::from(3)));
+        assert_eq!(instrument.max_quantity, Some(Quantity::from(90)));
     }
 
     #[test]

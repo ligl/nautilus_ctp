@@ -199,9 +199,11 @@ impl SubmitIntent {
             ensure!(contract.min_quantity.is_none_or(|min| init.quantity >= min)
                 && contract.max_quantity.is_none_or(|max| init.quantity <= max),
                 "CTP order quantity outside instrument bounds");
-            if let Some(limits) = crate::common::parse::CtpOrderQuantityLimits::from_contract(contract)? {
-                limits.check_limit_quantity(quantity)?;
-            }
+            // Validate metadata shape, not its unspecified Offset scope.
+            // The raw InstrumentField bounds remain observations. A
+            // command-specific verified limit or the isolated fixture's
+            // conservative gate belongs at native admission.
+            let _ = crate::common::parse::CtpOrderQuantityLimits::from_contract(contract)?;
         }
         let price = init.price.context("CTP limit price required")?;
         let decimal = price.as_decimal();
@@ -302,12 +304,22 @@ pub(super) mod tests {
             (CtpExchange::Dce, "m2701", "m"), (CtpExchange::Czce, "MA701", "MA"),
             (CtpExchange::Cffex, "IF2701", "IF"), (CtpExchange::Gfex, "si2701", "si"),
         ] {
-            let definition: InstrumentAny = parse_future(CtpInstrument {
+            let mut future = parse_future(CtpInstrument {
                 instrument_id: raw, exchange_id: market.as_str(), product_id: product,
                 product_class: "1", delivery_year: 2027, delivery_month: 1,
                 open_date: "20260102", expire_date: "20270115",
                 volume_multiple: 10, price_tick: Decimal::ONE,
-            }, UnixNanos::default(), UnixNanos::default()).unwrap().into();
+            }, UnixNanos::default(), UnixNanos::default()).unwrap();
+            // Synthetic identical type bounds do not prove either the
+            // opening or closing minimum. This is structural preparation,
+            // not evidence that a one-lot order is accepted by a market.
+            crate::common::parse::CtpOrderQuantityLimits {
+                min_limit_order_volume: Some(5), max_limit_order_volume: Some(100),
+                min_market_order_volume: Some(5), max_market_order_volume: Some(100),
+            }.apply_to(&mut future).unwrap();
+            assert_eq!(future.min_quantity, Some(Quantity::from(1)));
+            assert_eq!(future.max_quantity, None);
+            let definition: InstrumentAny = future.into();
             let id = match &definition {
                 InstrumentAny::FuturesContract(future) => future.id,
                 _ => unreachable!(),
@@ -333,13 +345,17 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn current_native_limit_bounds_apply_to_new_commands_not_retained_order_facts() {
+    fn proven_generic_bounds_constrain_new_commands_not_retained_order_facts() {
         let mut definition = contract();
         let InstrumentAny::FuturesContract(future) = &mut definition else { unreachable!() };
         crate::common::parse::CtpOrderQuantityLimits {
             min_limit_order_volume: Some(2), max_limit_order_volume: Some(5),
             min_market_order_volume: Some(1), max_market_order_volume: Some(100),
         }.apply_to(future).unwrap();
+        // Explicit generic host constraints, unlike the SDK metadata,
+        // are asserted to apply to both opening and closing.
+        future.min_quantity = Some(Quantity::from(2));
+        future.max_quantity = Some(Quantity::from(5));
         let mut cmd = command();
         let prepare = |cmd: &SubmitOrder| SubmitIntent::from_command(
             cmd, cmd.trader_id, ClientId::from("CTP"), &[CtpExchange::Shfe], &definition);
@@ -353,7 +369,7 @@ pub(super) mod tests {
         cmd.order_init.reduce_only = true;
         cmd.order_init.tags = Some(vec!["ctp.offset=CLOSE_TODAY".into()]);
         cmd.position_id = Some(PositionId::new_checked("P-1").unwrap());
-        assert!(prepare(&cmd).is_err(), "physical limit also applies to close orders");
+        assert!(prepare(&cmd).is_err(), "Proven generic bound also applies to close orders");
     }
 
     #[rstest]

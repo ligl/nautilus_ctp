@@ -100,4 +100,4 @@ I4：增加混合Cache/查询结果的发布前校验测试：只返回缺失HC�
 
 ### 原生报单数量约束（2026-12-12，联合研究 J2 后的候选实现）
 
-InstrumentField 的四个报单数量字段进入 Core FuturesContract.info.ctp_order_quantity_limits（原生字段名，缺失为 null；非正数保留原样，不判定为无限或禁用）。只将市价/限价两类型相同的正数上下限设置为 Core 通用 min_quantity/max_quantity；不同的正数约束保留原始 metadata，由受支持限价命令在新命令准入时检查，不以当前上限追溯否定旧订单。Provider 原有 Cache 优先及并发定义比较现在包含通用数量 bounds 与专有数量证据；不同事实不得被静默覆盖。旧 capture 缺少字段不补造，新采集保存实际字段，回放与预加载复用同一映射。无额外查询或生产能力扩展，未证实的零值/动态额度不作假设。相关单元与原生 fixture 测试已编写、尚未运行，见当前 checkpoint。
+InstrumentField 的四个报单数量字段进入 Core FuturesContract.info.ctp_order_quantity_limits（原生字段名，缺失为 null；非正数保留原样，不判定为无限或禁用）。即使市价/限价两类型的正数上下限相同，也不能证明开平 Offset 维度相同，因此当前全部原生字段只保存原始 metadata，不自动提升为 Core 通用 min_quantity/max_quantity。保留独立由 host 明确提供的通用约束和原有隔离命令 profile 的保守原生字段比较；一般命令意图不推断未提供的 Offset 约束，不以当前上限追溯否定旧订单。详见 [ExchangeRules §16](ctp-exchange-rules-design.md)。历史旧版合约定义可能含错误提升的上下限，更新时应从可信原始合约定义重新构建并通过 host 标准生命周期加载，不能静默清除 host 自设 bounds 或订单/持仓历史。Provider 原有 Cache 优先及并发定义比较现在包含通用数量 bounds 与专有数量证据；不同事实不得被静默覆盖。旧 capture 缺少字段不补造，新采集保存实际字段，回放与预加载复用同一映射。无额外查询或生产能力扩展，未证实的零值/动态额度不作假设。相关单元与原生 fixture 测试已编写、尚未运行，见当前 checkpoint。

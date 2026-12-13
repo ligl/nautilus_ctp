@@ -295,8 +295,12 @@ mod tests {
         };
         let batch = checked_batch(&[id], vec![native], 10.into()).unwrap();
         let bounded = cached_future(id, &batch[0]).unwrap();
-        assert_eq!(bounded.min_quantity, Some(Quantity::from(2)));
-        assert_eq!(bounded.max_quantity, Some(Quantity::from(100)));
+        assert_eq!(bounded.min_quantity, Some(Quantity::from(1)));
+        assert_eq!(bounded.max_quantity, None);
+        assert_eq!(CtpOrderQuantityLimits::from_contract(&bounded).unwrap(), Some(CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(2), max_limit_order_volume: Some(100),
+            min_market_order_volume: Some(2), max_market_order_volume: Some(100),
+        }));
         let mut changed = bounded.clone();
         changed.max_quantity = Some(Quantity::from(101));
         assert!(!same_market_definition(&bounded, &changed));

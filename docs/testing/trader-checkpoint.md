@@ -599,3 +599,7 @@ Fixed rate ownership split at bootstrap (shared immutable Arc instead of taking 
 ## ExchangeRules — late private fill after terminal order
 
 Recovered/terminal private trade path now shares the live report rate gate rather than requiring an independent fee oracle for every newly observed late fill. Historical query contracts and original-fee priority unchanged. Six-market synthetic regression added; uncompiled/unexecuted. No additional command permission or certified quota basis. See design §15.
+
+## ExchangeRules — native quantity bounds are not generic Offset bounds
+
+Preserve raw limit/market quantities without promoting identical type values to Core min/max. General intent validates independently supplied generic bounds and metadata shape; the existing isolated preparation retains its raw conservative comparison. Updated all-market intent cases, Provider unit/SDK fixture expectations and design docs. Rebuild old cached definitions through standard host loading if they contain legacy inferred bounds. No native send expansion, no per-offset evidence source or daily opening quota implementation. Rust and native tests not run. See design §16.
