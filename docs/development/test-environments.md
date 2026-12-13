@@ -23,6 +23,39 @@
 
 **当前实施：** [0cd8cbd](https://github.com/ligl/nautilus_ctp/commit/0cd8cbd7c318e05d54a469745c2287ae5f4d53cb) 将现有 native_send_enabled 可变字段限制于 cfg(test)，非测试构建由私有方法恒返回 false；[5a76b18](https://github.com/ligl/nautilus_ctp/commit/5a76b182004d14d3de2fab5a3a79434f53925de1) 澄清 production_mode 文档。保留既有 fixture 权限、现有查询/回报路径及公开配置结构。不新增可配置发送开关。此次静态候选未编译，待集中双 SDK/无 SDK 及隔离命令回归，不是生产验收。M3 实际计费/跨日/结算、M4 历史覆盖、上游 clean shutdown、M5 性能及当前全量回归仍未闭合；不连接任何柜台。
 
+### CTP 6.7.13 认证、终端采集与结算确认（2026-12-14 复审）
+
+本次固定 Adapter 3f2336a、ctp2rs f5d1e3244bb1e8831742e0efbe7a707780e39261，原厂 6.7.13_20260225_api_traderapi_se_linux64。下述原生接口证据来自锁定 binding 附带头文件，不等于已独立核验期货公司正式 SDK 包。当前主目标为宿主直连柜台；不预设中继服务器、操作员代理登录、多账户转发或国密/验证码登录需求。
+
+| 外部事实 | SDK 6.7.13 依据 | 当前裁定 |
+| --- | --- | --- |
+| 客户端认证 | ReqAuthenticate；BrokerID/UserID/UserProductInfo/AuthCode/AppID，回报含 AppType；错误 63/64/145 | 已实现可选认证与 Broker/User/AppID 匹配、request ID、终结及错误检查；正式环境需要期货公司确认实际认证方式及授权，不能用测试环境的可选配置绕过正式要求 |
+| 用户登录 | ReqUserLogin；含 TradingDay、UserProductInfo、MacAddress、ClientIPAddress 等 | 已实现普通密码登录与回报身份/交易日验证；登录身份不代替 investor/funds binding，不承诺验证码/OTP/国密或其他登录模式 |
+| 终端信息 | RegisterUserSystemInfo 注释限定中继多连接模式，认证后登录前；SubmitUserSystemInfo 限操作员登录后多次上报；UserSystemInfo 含二进制 ClientSystemInfo/长度及终端字段 | 不能仅凭 API 存在就为直连增加两次调用。直连实际采集库、加载方式、采集失败语义及经纪商准入测试待核验；不伪造终端信息，不自建采集库/中继层，不记录原始设备标识 |
+| 查询结算正文 | ReqQrySettlementInfo / OnRspQrySettlementInfo；请求含 BrokerID/InvestorID/TradingDay/AccountID/CurrencyID；响应有 SequenceNo、Content、SettlementID | 只读，现有独立 capture 支持；内容与费用证明另依 M3，不能以完成响应、空正文或分片号证明已确认 |
+| 查询确认记录 | ReqQrySettlementInfoConfirm / OnRspQrySettlementInfoConfirm；请求含 BrokerID/InvestorID/AccountID/CurrencyID；响应含 ConfirmDate/ConfirmTime/SettlementID 及身份字段，无 TradingDay | 只读，当前 Adapter 与现有 capture 主路径未实现。不能将 ConfirmDate 直接等同登录 TradingDay、前交易日或自然日；空行、缺身份、多个记录、未知 SettlementID 不得推导已确认 |
+| 确认结算 | ReqSettlementInfoConfirm / OnRspSettlementInfoConfirm；使用同一 SettlementInfoConfirmField；error.xml 42 SETTLEMENT_INFO_NOT_CONFIRMED | 修改柜台状态，独立于查询及登录。生产不自动确认；现有隔离 SimNow 实验的授权开关不构成生产授权。同步返回 0 只证明接收调用，不是业务确认完成 |
+
+SDK 证据：[TraderApi.h 648–710](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L648-L710)、[查询接口 786–800](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L786-L800)、[SettlementInfoConfirmField](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h#L2025-L2042)、[QrySettlementInfoConfirmField](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h#L5743-L5754)、[UserSystemInfoField](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h#L9717-L9743)、[error.xml](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/error.xml#L47-L69)。Adapter 源码见 [login](https://github.com/ligl/nautilus_ctp/blob/3f2336a2bb6f98ce7e498ab4759b9f637447006f/src/ctp_api/trader.rs#L514-L580)，隔离 capture 见 [README](../../tools/ctp-capture/README.md#仅-simnow-模拟账户的结算确认授权)、[M3 实证](../testing/ctp-6713-commission-verification.md)。
+
+监管依据（2026-12-14 核对）：[证监会 2018 年第27号公告发布说明](https://www.csrc.gov.cn/csrc/c100028/c1001191/content.shtml)、[2022 修订客户终端信息管理规定](https://www.cfachina.org/governmentrules/departmentregulations/201509/t20150901_1179.html)、[期货业协会外部信息系统接入管理规则](https://www.cfachina.org/governmentrules/selfdisciplinerules/businessspecificationclass/202603/t20260330_87368.html) 第7/9–14条。正式接入须由经纪商核验适用的系统、终端、客户授权和测试要求；不能把合成测试或仿真登录当作该审查。[现行期货公司监督管理办法](https://www.csrc.gov.cn/csrc/c106256/c1654011/content.shtml) 要求按经纪合同确认交易结算报告；[2026 修订第235号令](https://www.csrc.gov.cn/csrc/c101953/c7658242/content.shtml) **2027-01-01 生效**，[新办法第54/56条](https://www.cfachina.org/governmentrules/departmentregulations/202610/t20261016_91268.html) 仍要求依规定和合同确认结算，并规定外部系统评估与测试。本次为工程研究，不判定某一客户合同或具体部署已经合规。
+
+已知实证：SimNow 第二套 sc2701 曾收到 error 42；随后在明确隔离模拟授权下走请求19成功确认并完成部分 M3 交易实验。历史第一套有非空结算正文，第二套特定日曾完整空正文。由此可证明在所测环境未确认可能拒绝 insert，不能证明所有柜台、所有命令（尤其 cancel）、每日确认日期、空确认行的含义、或哪张账单须确认。既有 capture 的确认字段 account_alias=A 不能证明原生身份或跨 run 一致；不迁移现有实验确认逻辑到 Adapter。
+
+**最小设计：** 连接与 reported account、标准 reconciliation 仍走 Nautilus 原契约；读结算状态是原生业务事实，不另建 Settlement OMS，不使用 AccountState/OrderStatus 枚举冒充结算确认。确认动作由操作者按经纪合同通过经纪商认可渠道完成；若未来确需 Adapter 支持显式授权的确认动作，先验证作用域、账单版本与待确认语义，不在 connect/reconnect/strategy on_start 隐式执行。未知确认状态不应推断已确认，也不应直接禁止全部只读报告或将真实撤单拒绝推导为已撤单。Error 42 通过实际原生命令错误路径保留，禁止自动确认后重发原命令。生产发送仍关闭。
+
+**后续实证最小集合（当前不执行）：**
+
+| 验证 | 输入与判据 |
+| --- | --- |
+| A1 正式 SDK/认证 | 经纪商提供认可的版本、库哈希、AppID/认证方式、直连采集库及测试要求；确认真实 SDK 是否自动采集/加载，不接受猜测 |
+| A2 正式直连只读 | 明确授权及独立账号作用域；认证/login/账户原生回报匹配；如需终端采集验证，使用经纪商认可的结果或审查结论，仅保存脱敏结果 |
+| S1 确认状态查询 | 单独增加只读诊断 ReqQrySettlementInfoConfirm；明确 Broker/Investor/Account/CNY，独立 request ID、完整响应、空终止与错误分开；比对原生确认日期/时间/SettlementID、实际 login day 与应确认账单，不能用本机日期推断 |
+| S2 状态变化 | 使用已授权 SimNow（非生产），操作者通过认可渠道确认前后分别只读查询，保留同账户同环境证据与真实跨日记录；不为观察 error 42 而故意发新单 |
+| S3 接入门禁 | 在 S1/S2 语义和正式授权规则明确后，决定是否把只读状态诊断接入原生查询 owner；使用双 SDK fixture 验证错误、空终止、身份冲突、会话失效及未授权不发送。若必须确认的业务状态未知，则生产准入保持关闭，不绕过 Core |
+
+当前没有经纪商批准的正式 profile、实际采集库/部署规则、确认状态查询证据或跨日确认语义。故不添加新的公开配置、生产自动确认、终端采集实现及 SDK dependency；不连接柜台、不发送任何命令。此静态研究结束后，下一阶段收敛公开 API 与测试范围，等待本机集中回归与上述有针对性的外部补证。
+
 下文为历史环境选择及证据分工，保留既有测试记录的适用范围；旧 feature/命令只对应当时基线。“最终原厂验证环境”仅指模拟环境中的原厂复验，不是生产交付终点。
 
 ## 选择结论
