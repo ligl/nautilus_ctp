@@ -134,6 +134,38 @@ async fn md_disconnect_reason_is_available_before_callback_dequeue() {
     assert!(matches!(events.next().await.unwrap(), Event::Disconnected(0x2001)));
 }
 
+#[cfg(feature = "hotpath-alloc")]
+#[test]
+#[ignore = "opt-in Release allocation benchmark"]
+fn benchmark_hotpath_alloc_md_ingress() -> Result<()> {
+    let mut sdk = CThostFtdcDepthMarketDataField::default();
+    put(&mut sdk.InstrumentID, "rb2701", "InstrumentID")?;
+    put(&mut sdk.ExchangeID, "SHFE", "ExchangeID")?;
+    put(&mut sdk.ExchangeInstID, "rb2701", "ExchangeInstID")?;
+    put(&mut sdk.TradingDay, "20261214", "TradingDay")?;
+    put(&mut sdk.ActionDay, "20261214", "ActionDay")?;
+    put(&mut sdk.UpdateTime, "09:00:00", "UpdateTime")?;
+    sdk.LastPrice = 3100.0;
+    sdk.Volume = 42;
+    let mut total = crate::hotpath_alloc::Counts::default();
+    for _ in 0..1024 {
+        std::hint::black_box(raw_snapshot(&sdk, 100.into()));
+    }
+    for _ in 0..20_000 {
+        let (raw, counts) = crate::hotpath_alloc::measure(|| {
+            raw_snapshot(std::hint::black_box(&sdk), 100.into())
+        });
+        total.add(counts);
+        assert_eq!(raw.sdk_instrument_id.as_str(), "rb2701");
+        assert_eq!(raw.trading_day.as_str(), "20261214");
+        assert_eq!(raw.last_price, Some(3100.0));
+    }
+    crate::hotpath_alloc::report("md_raw_snapshot", 1, 20_000, total);
+    // Source-copy allocation contract only; queue/FFI/SDK excluded.
+    assert_eq!(total.alloc_calls + total.zeroed_calls + total.realloc_calls, 0);
+    Ok(())
+}
+
 #[test]
 fn distinguishes_a_missing_exchange_from_an_unknown_code() {
     let mut sdk = CThostFtdcDepthMarketDataField::default();
