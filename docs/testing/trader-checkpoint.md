@@ -745,3 +745,8 @@ Owner 本机基线 441ab35，CTP 6.7.13 / OpenCTP 6.7.11 各 rates:: 11/11、--s
 ## 2026-12-13 M2 — 共同首次对账采集候选
 
 依据 §13.38，初次 public / isolated 共用 Worker Coverage（orders/trades/positions + 当代 rate facts）及标准投影，public 不依赖 native seed 或 physical，isolated 附加原门禁；repeat mass/独立报告维持现状。初次对账改用一个整体 timeout、实际采集开始时间，mock 对齐新请求/时间契约，原覆盖断言保留。待本机双 SDK regression；非完成 M2 或开放生产，M1 原生证据及 §13.35 仍待解决。
+
+
+### §13.38 M2 第一批共同首次对账本机验收（2026-12-13）
+
+Owner 本机基线 e448ec3，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 passed / 0 failed / 3 ignored；--lifecycle-only 5/5（同日、跨日、活动路由失联后显式 Core 对账、partial/full gap），--settlement-cents 10/10（两种隔离 round trip、公开实时费用、六所 MassStatus、启动空费率），--persistence 三组双进程 public-replay / r3-covered / r4-rollover 全 PASS（各六次实际 Rust fixture 执行）。总计 176 次测试通过、零失败，6 个 ignored 入口不计入。接受共同首次采集与已覆盖报告/恢复回归，未见新增失败；原 immediate insert -1 为 fixture 注入，残余持仓为 seed 预期。非全仓库、真实柜台或生产验收；单次整体 timeout 边界未作极端延迟专项验证，§13.35 及 M1 原生经济事实限制保持。下一批继续 M2 NativeRouteSeed 与 ReportRoutes/Dispatch 职责收敛，不重复扩展等价 fixture，不扩大生产发送权限。
