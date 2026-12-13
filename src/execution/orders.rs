@@ -545,7 +545,7 @@ impl TraderWorker {
                         "CTP recovered trade conflicts with tracked trade identity");
                     let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
                     let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
-                        row, receipt.context, native.order(),
+                        observation, receipt.context, native.order(),
                         |_, _| None,
                         self.rates.as_deref());
                     let invalidated = self.suspend_inventory();
@@ -751,7 +751,7 @@ impl TraderWorker {
                 if let Some(id) = owner.and_then(OrderRoute::local) {
                     let order = self.local_orders.orders.get_mut(&id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, physical,
-                        &mut self.unknown_fee, rate_facts, at, row, None, routes)?;
+                        &mut self.unknown_fee, rate_facts, at, &observation, None, routes)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
                     // This selects a known instrument definition, not an
@@ -769,7 +769,7 @@ impl TraderWorker {
                     let commission = commission::observe_commission(rate_facts,
                         definition, row, offset, fact.id, fact.price, fact.at);
                     routes.0.retain_held_local(routes.1, self.emitter.account_id(),
-                        fact.id, fact.venue, row, at, commission)?;
+                        fact.id, fact.venue, &observation, at, commission)?;
                     if commission.fee.is_none() { self.unknown_fee = true; }
                     self.pending_local += 1;
                 }
@@ -951,12 +951,13 @@ impl Tracked {
 
     fn fill(&mut self, emitter: &ExecutionEventEmitter, physical: &mut PhysicalAvailability,
         unknown_fee: &mut bool,
-        rate_facts: Option<&CommissionRateObservations>, received: UnixNanos, row: &TradeSnapshot,
+        rate_facts: Option<&CommissionRateObservations>, received: UnixNanos, native: &Arc<InvestorRow<TradeSnapshot>>,
         observed_commission: Option<CommissionObservation>, routes: (&ExecutionRoutes, u64)) -> Result<()> {
         let i = self.context.identity;
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
         let venue = *venue;
         let instrument = self.instrument.id();
+        let row = native.trade();
         let trade = native_facts::validated_trade(row, &self.instrument, received)?;
         trade.check_order(observation.order(), &self.instrument)?;
         let (trade_id, price, at) = (trade.id, trade.price, trade.at);
@@ -1007,7 +1008,7 @@ impl Tracked {
         ].into_iter()
             .chain(rate_received.as_deref().map(|observed| ("ctp.rate_received_at_ns", observed)))
             .map(|(key, value)| (key.into(), value.into())).collect();
-        routes.0.enqueue_local_fill(routes.1, emitter, row, OrderFilled::new(
+        routes.0.enqueue_local_fill(routes.1, emitter, native, OrderFilled::new(
             emitter.trader_id(), i.strategy_id, instrument, i.client_order_id, venue, emitter.account_id(),
             trade_id, i.order_side, i.order_type, Quantity::from(row.quantity as u64), price,
             Currency::CNY(), LiquiditySide::NoLiquiditySide, UUID4::new(), at, now(), false,
@@ -1235,7 +1236,7 @@ mod tests {
         // The same TradeID is already awaiting an order with a different OrderSysID.
         let held_venue = order_id(id, day, "43")?;
         let pending = fill("43", "102");
-        routes.retain_held_local(1, account, trade, held_venue, pending.trade(), at,
+        routes.retain_held_local(1, account, trade, held_venue, &pending, at,
             CommissionObservation::unknown())?;
         worker.pending_local = 1;
         let event = TraderPrivateEvent::Trade(at, fill("42", "101"));
@@ -1310,7 +1311,9 @@ mod tests {
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, Some(fee));
         assert_eq!(query()?[0].commission, fee);
-        assert_eq!(routes.held_local(1, account, trade_id, venue)?.2.fee, Some(fee));
+        let (retained, _, commission) = routes.held_local(1, account, trade_id, venue)?;
+        assert!(Arc::ptr_eq(&retained, &row));
+        assert_eq!(commission.fee, Some(fee));
         assert!(events.try_recv().is_err());
         // Deliberately change fixture evidence: neither the duplicate
         // observation nor later association may use the replacement.
@@ -1319,7 +1322,9 @@ mod tests {
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(worker.pending_local, 1);
         assert_eq!(routes.local_pending(1, venue)?, vec![trade_id]);
-        assert_eq!(routes.held_local(1, account, trade_id, venue)?.2.fee, Some(fee));
+        let (retained, _, commission) = routes.held_local(1, account, trade_id, venue)?;
+        assert!(Arc::ptr_eq(&retained, &row));
+        assert_eq!(commission.fee, Some(fee));
         let native = OrderSnapshot {
             local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
@@ -1347,9 +1352,10 @@ mod tests {
         let mut unknown = row.trade().clone();
         unknown.trade_id = "76".into();
         let unknown_id = native_facts::trade_id(id, day, "76")?;
-        routes.retain_held_local(1, account, unknown_id, venue, &unknown, at, CommissionObservation::unknown())?;
+        let unknown_native = Arc::new(InvestorRow::trade_for_test(unknown.clone(), "test", "investor"));
+        routes.retain_held_local(1, account, unknown_id, venue, &unknown_native, at, CommissionObservation::unknown())?;
         assert!(routes.query_commission(1, account, unknown_id, venue, &unknown).is_err());
-        assert!(routes.retain_held_local(1, account, unknown_id, venue, &unknown, at,
+        assert!(routes.retain_held_local(1, account, unknown_id, venue, &unknown_native, at,
             CommissionObservation { fee: Some(fee), ..CommissionObservation::unknown() }).is_err());
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert!(events.try_recv().is_err());
@@ -1365,6 +1371,7 @@ mod tests {
         let mut failed = row.trade().clone();
         failed.trade_id = "77".into();
         let failed_id = native_facts::trade_id(id, day, "77")?;
+        let failed_native = Arc::new(InvestorRow::trade_for_test(failed.clone(), "test", "investor"));
         let fill = |commission| OrderFilled::new(
             trader, StrategyId::from("CTP-001"), id, owner, venue, account,
             failed_id, OrderSide::Buy, nautilus_model::enums::OrderType::Limit,
@@ -1372,11 +1379,11 @@ mod tests {
             LiquiditySide::NoLiquiditySide, UUID4::new(), at, at, false,
             None, commission, None,
         );
-        assert!(routes.enqueue_local_fill(1, &worker.emitter, &failed, fill(Some(fee))).is_err());
+        assert!(routes.enqueue_local_fill(1, &worker.emitter, &failed_native, fill(Some(fee))).is_err());
         assert_eq!(routes.trade_coverage(1, account, failed_id, venue, &failed)?,
             Some(TradeCoverage::LocalObserved));
         assert_eq!(routes.query_commission(1, account, failed_id, venue, &failed)?, Some(fee));
-        assert!(routes.enqueue_local_fill(1, &worker.emitter, &failed,
+        assert!(routes.enqueue_local_fill(1, &worker.emitter, &failed_native,
             fill(Some(Money::from("9 CNY")))).is_err());
         assert_eq!(routes.query_commission(1, account, failed_id, venue, &failed)?, Some(fee));
         Ok(())
