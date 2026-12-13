@@ -527,3 +527,7 @@ Owner e250627 在 CTP 6.7.13 / OpenCTP 6.7.11 分别运行 six_market_native_pro
 ## 45. 组合实验本机验证与外部连接阻塞（2026-12-13）
 
 Owner 69bb6e7：verify-m3-path.py --self-test PASS，SimNow capture lib 15/15 PASS，probe build PASS。第一套本地 profile 起初缺失，已由 owner 配置；只读 run-1797158167635432888-364873 与 path seed run-1797158208569341518-364900 均 Timeout during connect。后者 events SHA256 d9a1f6313089fca4b56cb3ed0681bc3a00f57f856b4be75cd0d5aec0faa33a06，capture FAIL/INCOMPLETE_OBSERVATION，settlement confirmation authorized=false/confirmed=false，insert/cancel attempts=0，private order/trade updates=0，query cuts=0，error_ids=[]。未取得登录或交易日证据，未建立实验隔夜仓。2026-12-13 为周日；休市关闭仅可能原因，不证明前置地址、账号或 SDK 有误。停止当前重试，不修改生产代码，不以第二套固定日重连替代真实日切。第一套可登录且目标正常交易时再明确启动 seed；原始失败证据不作为 resume source。M3 跨日及结算实证仍 BLOCKED_EXTERNAL_ENVIRONMENT；不依赖此证据的 M4/M5 可独立推进，不宣告 M3 完成。
+
+## 46. 研究额度与运行期职责分离（2026-12-14）
+
+b170606：既有 ActiveRoutes.commission_quotas 没有可信生产初始化入口；候选额度计算及恢复研究移至 ExchangeRules 测试模块，生产不再维护或尝试推进空额度表。真实混仓分配未知的普通 Close 仍仅允许既有原始费用或两档实际未舍入金额相同的已证费率估算；缺证失败，不虚构零，不改 M3 外部实证要求。既有纯额度算法/边界研究保留；标准 report 的待关联、重复、首次费保持及未知档位拒绝由实际可达路径测试覆盖。本轮尚未本机编译或验证，不解除准入。

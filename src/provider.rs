@@ -16,7 +16,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    common::{enums::{CtpExchange, future_id, split_future_id}, parse::{CtpInstrument, CtpOrderQuantityLimits, parse_future}},
+    common::{enums::{future_id, native_future_symbol, split_future_id}, parse::{CtpInstrument, CtpOrderQuantityLimits, parse_future}},
     config::CtpTraderConfig,
     ctp_api::{InstrumentDefinition, NativeFrontSlot, discover_instruments, query_instruments},
 };
@@ -165,13 +165,9 @@ pub(crate) fn validate_definition(id: InstrumentId, instrument: &FuturesContract
         instrument.id == id,
         "CTP instrument identity mismatch for {id}"
     );
-    let (contract, market) = split_future_id(&id)?;
-    let raw = instrument.raw_symbol.as_str();
-    let expected = if market == CtpExchange::Czce {
-        let (product, yymm) = contract.split_at(contract.len() - 4);
-        format!("{product}{}", &yymm[1..])
-    } else { contract.to_owned() };
-    ensure!(raw == expected, "CTP raw symbol mismatch for {id}");
+    let (_, market) = split_future_id(&id)?;
+    let expected = native_future_symbol(&id)?;
+    ensure!(instrument.raw_symbol.as_str() == expected.as_ref(), "CTP raw symbol mismatch for {id}");
     ensure!(
         instrument.exchange.as_ref().is_some_and(|exchange| exchange.as_str() == market.mic())
             && instrument.currency == Currency::CNY(),
@@ -235,6 +231,7 @@ pub(crate) fn same_market_definition(a: &FuturesContract, b: &FuturesContract) -
 
 #[cfg(test)]
 mod tests {
+    use crate::common::enums::CtpExchange;
     use super::*;
     use nautilus_common::clock::VirtualClock;
     use crate::config::{CtpFrontConfig, CtpCredentials};
