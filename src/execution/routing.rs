@@ -504,6 +504,37 @@ impl ReportRoutes {
                         matches!(order.native.state, Some(OrderState::Filled | OrderState::Canceled))))))
     }
 
+    /// Exact report-owned replay has no new physical effect. Preserve
+    /// the original native witness, not merely a matching venue or TradeID.
+    /// This does not acknowledge Core application or suppress held delivery.
+    pub(super) fn is_covered_replay(&self, generation: u64, event: &TraderPrivateEvent) -> Result<bool> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation && routes.fault.is_none())
+            .context("CTP report route unavailable for replay check")?;
+        match event {
+            TraderPrivateEvent::Order(_, observation) => {
+                let row = observation.order();
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+                    .context("Missing definition for report replay")?;
+                let venue = reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?;
+                Ok(routes.native_orders.get(&venue).is_some_and(|prior|
+                    prior.native.order() == row && prior.native.raw_system_id() == observation.raw_system_id()))
+            }
+            TraderPrivateEvent::Trade(_, observation) => {
+                let row = observation.trade();
+                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+                let definition = routes.definitions.get(&(exchange, row.instrument.clone()))
+                    .context("Missing definition for report replay")?;
+                let venue = reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?;
+                let trade = reconciliation::trade_id(definition.id(), &row.trading_day, &row.trade_id)?;
+                Ok(routes.trades.get(&trade).is_some_and(|prior|
+                    prior.coverage == TradeCoverage::Report && prior.native == *row && prior.venue == venue))
+            }
+            TraderPrivateEvent::Command(..) => Ok(false),
+        }
+    }
+
     /// Prefer a proven report-owned venue to a coincident OrderRef of an
     /// unresolved new submit. Trade rows have no FrontID/SessionID.
     pub(super) fn has_order_witness(&self, generation: u64, venue: VenueOrderId) -> Result<bool> {

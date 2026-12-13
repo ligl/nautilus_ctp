@@ -1560,6 +1560,15 @@ mod tests {
                 Some(Money::from("2 CNY")));
             assert!(routes.has_order_witness(1, venue).unwrap());
             assert!(routes.has_order_witness(1, external_venue).unwrap());
+            let replay = crate::ctp_api::TraderPrivateEvent::Trade(at, std::sync::Arc::new(mixed.trades[0].clone()));
+            assert!(routes.is_covered_replay(1, &replay).unwrap());
+            let replay = crate::ctp_api::TraderPrivateEvent::Order(at, std::sync::Arc::new(mixed.orders[0].clone()));
+            assert!(routes.is_covered_replay(1, &replay).unwrap());
+            let mut changed = mixed.trades[0].trade().clone();
+            changed.quantity = 2;
+            let conflict = crate::ctp_api::TraderPrivateEvent::Trade(at, std::sync::Arc::new(
+                InvestorRow::trade_for_test(changed, "test", "investor")));
+            assert!(!routes.is_covered_replay(1, &conflict).unwrap());
             assert_eq!(cache.order(&client_order).unwrap().commissions().get(&Currency::CNY()), Some(&Money::from("2 CNY")));
             assert!(cache.client_order_id(&external_venue).is_none());
         }

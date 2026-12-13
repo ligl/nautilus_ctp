@@ -1080,7 +1080,7 @@ impl Dispatch {
                 TraderPrivateEvent::Order(_, observation) => observation.traded != 0 || observation.offset != Some(Offset::Open),
                 TraderPrivateEvent::Trade(..) => true,
                 TraderPrivateEvent::Command(..) => false,
-            };
+            } && !routes.is_covered_replay(epoch, &event)?;
             // A new external private trade can use the same observed
             // contract rates as a local fill, subject to the report path's
             // stricter execution-time proof. The isolated settlement
