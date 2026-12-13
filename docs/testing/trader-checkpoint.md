@@ -866,3 +866,7 @@ Owner 明确目标 CTP 柜台定时开放，性能优先于单连接长期运行
 ### M5 暂停优化，领域结构复审（2026-12-13）
 
 Owner 2ceb10d run-m5-baseline.py 双 SDK 各5轮 Execution、CTP 5轮 Data 完成，上传 summary 为 MEASURED_REVIEW_REQUIRED。保留 2ceb10d 和 m5-baseline.0coheqnq 作重构前局部基线；未取得 Data 原始日志/环境完整分析或端到端预算。按 Owner 请求先审查领域模型、命名、职责及必要抽象。实施契约 §13.51 记录 Execution 核心实际调用链与候选收敛方向，保持标准 Core 消费契约、M3 阻塞及 M4 已验收基线。此次仅设计文档，无生产代码、SDK pin、测试结果或交易门禁变更；尚未实施候选。
+
+### M5 前跨模块复审（2026-12-13）
+
+Owner 同意彻底删除 Dispatch 抽象。实施契约 §13.52 记录 Data 中间行情重复身份验证及候选收敛、独立投影/订阅进度保留、Bar schedule 与 Calendar 边界、CTP API 原生资源/证据语义、test-only PrivateBatch、Close 公共模型和旧 Exchange→Venue 转换冲突。已验证生产算法不重写，公开 API/serde 迁移另审，M3/M4/生产发送门禁不变。仅文档，无生产改动或新测试。
