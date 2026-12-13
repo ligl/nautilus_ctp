@@ -1,12 +1,34 @@
 #!/usr/bin/env bash
 # Ordinary Cargo tests by default; --full runs the complete offline suite.
 set -euo pipefail
-# Keep warnings and errors in both ordinary and full test runs.
-# Native evidence probes may enable Info in their captured child logs.
 export NAUTILUS_LOG="stdout=Warn;is_colored=false"
+
+# Some native fixtures deliberately capture Info for evidence assertions.
+# Filter only the final console stream, leaving their raw captured output,
+# tee evidence files, non-logger diagnostics and pipeline exit status intact.
+console_logs() {
+    awk '
+    {
+        line = $0
+        gsub(/\033\[[0-9;]*m/, "", line)
+        if (match(line, /[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^[:space:]]+[[:space:]]+\[(TRACE|DEBUG|INFO)\][[:space:]]/)) {
+            prefix = substr(line, 1, RSTART - 1)
+            if (prefix == "") next
+            if (prefix ~ /^test .* \.\.\. $/) {
+                print prefix
+                fflush()
+                next
+            }
+        }
+        print
+        fflush()
+    }'
+}
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 if [[ "${1:-}" == "--full" ]]; then
     shift
-    exec bash "$(dirname -- "${BASH_SOURCE[0]}")/tests/regression/run-project-validation.sh" "$@"
+    bash tests/regression/run-project-validation.sh "$@" 2>&1 | console_logs
+else
+    cargo test --locked "$@" 2>&1 | console_logs
 fi
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-exec cargo test --locked "$@"

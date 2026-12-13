@@ -264,7 +264,7 @@ pub(super) fn run(count: usize) -> Result<()> {
     let output = Rc::new(RefCell::new(observed));
     let shared = Rc::new(RefCell::new(SharedObserved::default()));
     let mut engine = BacktestEngine::new(BacktestEngineConfig {
-        bypass_logging: true,
+        logging: replay_logging()?,
         data_engine: Some(DataEngineConfig {
             validate_data_sequence: true,
             emit_quotes_from_book: false, emit_quotes_from_book_depths: false,

@@ -148,6 +148,7 @@ fn run_with_storage(path: Option<&std::path::Path>, read: bool) -> Result<()> {
 
     let client_id = ClientId::from("CTP-REPLAY");
     let mut engine = BacktestEngine::new(BacktestEngineConfig {
+        logging: replay_logging()?,
         data_engine: Some(DataEngineConfig {
             validate_data_sequence: true,
             emit_quotes_from_book: false,

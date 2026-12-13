@@ -10,7 +10,8 @@ mod multi_load;
 
 use anyhow::{Result, ensure};
 use nautilus_backtest::{config::{BacktestEngineConfig, SimulatedVenueConfig}, engine::BacktestEngine};
-use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore}, nautilus_actor};
+use nautilus_common::{actor::{DataActor, DataActorConfig, DataActorCore},
+    logging::logger::LoggerConfig, nautilus_actor};
 use nautilus_core::UnixNanos;
 use nautilus_ctp::{
     calendar::TradingCalendar,
@@ -141,6 +142,15 @@ fn synthetic() -> Result<()> {
     Ok(())
 }
 
+// BacktestEngine uses its explicit logging config, not NAUTILUS_LOG.
+fn replay_logging() -> Result<LoggerConfig> {
+    if std::env::var_os("NAUTILUS_LOG").is_some() {
+        LoggerConfig::from_env()
+    } else {
+        LoggerConfig::from_spec("stdout=Warn;is_colored=false")
+    }
+}
+
 fn run(
     instrument: FuturesContract,
     calendar: Arc<TradingCalendar>,
@@ -153,7 +163,10 @@ fn run(
     let id = instrument.id;
     let expected = u64::try_from(data.len())?;
     let client_id = ClientId::from("CTP-REPLAY");
-    let mut engine = BacktestEngine::new(BacktestEngineConfig::default())?;
+    let mut engine = BacktestEngine::new(BacktestEngineConfig {
+        logging: replay_logging()?,
+        ..Default::default()
+    })?;
     engine.add_venue(SimulatedVenueConfig::builder()
         .venue(id.venue)
         .oms_type(OmsType::Netting)

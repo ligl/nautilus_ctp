@@ -93,11 +93,14 @@ def run_persistence(args, env, directory, recovery_scenario):
                 env["CTP_FIXTURE_FEE_MODE"] = "settlement-rates"
             else:
                 env.pop("CTP_FIXTURE_FEE_MODE", None)
+            # Fee-source evidence is an explicit Info assertion in these cases.
+            # Keep it in the captured child output; test.sh filters the console.
+            child_env = dict(env, NAUTILUS_LOG="stdout=Info;is_colored=false") if public else env
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                  "--lib", "execution::tests::standard_execution::native_live_node_orders",
                  "--", "--exact", "--ignored", "--nocapture"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,
             )
             print(result.stdout, flush=True)
@@ -264,11 +267,14 @@ def main():
             else:
                 env.pop("CTP_FIXTURE_SCOPED_ORDER_QUERY", None)
             print(f"standard fixture {scenario}, market={market}, fee mode={fee_mode or 'oracle'}", flush=True)
+            # Fee-source evidence is an explicit Info assertion in these cases.
+            # Keep it in the captured child output; test.sh filters the console.
+            child_env = dict(env, NAUTILUS_LOG="stdout=Info;is_colored=false") if scenario in ("public-rates", "public-mass") else env
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                  "--lib", "execution::tests::standard_execution::native_live_node_orders",
                  "--", "--exact", "--ignored", "--nocapture"],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, check=False,
             )
             print(result.stdout, flush=True)

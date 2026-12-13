@@ -512,7 +512,14 @@ async fn native_live_node_orders() -> Result<()> {
             "Isolated fixture required");
         Box::new(crate::factories::CtpExecutionClientFactory)
     } else { Box::new(FixtureFactory) };
+    use nautilus_common::logging::logger::LoggerConfig;
+    let logging = if std::env::var_os("NAUTILUS_LOG").is_some() {
+        LoggerConfig::from_env()?
+    } else {
+        LoggerConfig::from_spec("stdout=Warn;is_colored=false")?
+    };
     let mut builder = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
+        .with_logging(logging)
         .with_delay_post_stop_secs(0)
         .with_exec_engine_config(LiveExecutionEngineConfig {
             reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
