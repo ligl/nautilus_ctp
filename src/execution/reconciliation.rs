@@ -292,6 +292,9 @@ pub(super) fn independent_fill_reports(
         let commission = if let Some(fee) = witnessed {
             fee
         } else {
+            if let Some((routes, generation)) = routes {
+                routes.ensure_query_estimate_scope(generation, account)?;
+            }
             super::commission::report_fee(None, rates, contract(cache, id)?, day,
                 crate::common::exchange_rules::CommissionAllocation::from_observed_offset(offset, row.quantity as u32),
                 price, at, trade_id)?

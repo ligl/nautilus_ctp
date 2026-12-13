@@ -635,3 +635,8 @@ Public report route retains immutable query-first commission in existing TradeWi
 ## Trader mainline — stateless commission decision
 
 Unified original-fee precedence, exact nonnegative CNY conversion and explicit rate-evidence modes in execution/commission.rs; standard private and queried reports use report_fee, isolated Dispatch uses the same decision/amount validation and retains its fixture-specific rate/settlement evidence and unknown-fee behavior. Invalid supplied original fees no longer silently fall back in isolated Dispatch. Existing fee source labels and report log evidence preserved. No change to quota ownership, native send gate, production scope or Core. Two pure decision tests replace prior routing-only time/precision test. Rust compile/regression not run here; prior §18–19 changes still await owner tests.
+
+
+## Trader mainline — shared local fee visibility
+
+Existing TradeWitness carries native row, venue, optional commission and Query/Report/Local attribution instead of full FillReport. Isolated Dispatch retains first local fee before holding or typed delivery; queries reuse it and reject known unknown. Existing witness rechecked at query batch completion; isolated query-only discovery without Core original fee fails closed rather than competing with typed lifecycle. Public query-first unchanged. Local-held test extended with routed ingress and query projection. Shared existing 16384 capacity now includes new local witnesses. No new ledger or production scope. Rust not executed; cumulative sections 18–21 require owner regression.

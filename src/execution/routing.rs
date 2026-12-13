@@ -46,12 +46,19 @@ struct HeldTrade {
     sequence: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TradeCoverage {
+    Query,
+    Report,
+    Local,
+}
+
 struct TradeWitness {
     native: TradeSnapshot,
-    report: FillReport,
-    // A first query projection is fee evidence, not a private delivery or
-    // startup coverage acknowledgement. It must not suppress a callback.
-    delivery_covered: bool,
+    venue: VenueOrderId,
+    // None is a first observed unknown, only in the isolated typed path.
+    commission: Option<Money>,
+    coverage: TradeCoverage,
 }
 
 #[derive(Default)]
@@ -70,8 +77,8 @@ struct NativeOrderWitness {
 struct ActiveRoutes {
     generation: u64,
     account: AccountId,
-    // Isolated Dispatch also owns native local trades. Only the public
-    // report-owned route can retain new query-only trade witnesses.
+    // Isolated Dispatch owns local typed delivery. Both routes retain
+    // native fees here, but only public report routes retain query-first fees.
     public_report_scope: bool,
     definitions: HashMap<(CtpExchange, String), InstrumentAny>,
     owners: HashMap<VenueOrderId, OrderContext>,
@@ -145,7 +152,8 @@ impl ReportRoutes {
             ensure!(report.venue_order_id == reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?,
                 "CTP covered trade identity conflict");
             ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES
-                && routes.trades.insert(trade, TradeWitness { native: row.clone(), report: report.clone(), delivery_covered: true }).is_none(),
+                && routes.trades.insert(trade, TradeWitness { native: row.clone(), venue: report.venue_order_id,
+                    commission: Some(report.commission), coverage: TradeCoverage::Report }).is_none(),
                 "CTP covered private trade witness capacity or identity conflict");
         }
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
@@ -198,14 +206,14 @@ impl ReportRoutes {
         ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
             "CTP fill query route expired or wrong account");
         let retained = if let Some(prior) = routes.trades.get(&trade) {
-            Some((prior.native == *row && prior.report.venue_order_id == venue
-                && prior.report.account_id == account, prior.report.commission))
+            Some((prior.native == *row && prior.venue == venue, prior.commission))
         } else {
             routes.held.get(&trade).map(|prior|
-                (prior.native == *row && prior.venue == venue, prior.commission))
+                (prior.native == *row && prior.venue == venue, Some(prior.commission)))
         };
         match retained {
-            Some((true, fee)) => Ok(Some(fee)),
+            Some((true, Some(fee))) => Ok(Some(fee)),
+            Some((true, None)) => anyhow::bail!("CTP first local commission is unknown"),
             Some((false, _)) => {
                 routes.commission_quotas.clear();
                 anyhow::bail!("CTP queried trade conflicts with retained evidence")
@@ -222,6 +230,44 @@ impl ReportRoutes {
         }
     }
 
+    /// Isolated typed delivery owns its order lifecycle. Before a native
+    /// observation or Core history exists, a query must not independently
+    /// price a possible local fill. Public report routes use query-first
+    /// witnesses and the standard reconciliation path instead.
+    pub(super) fn ensure_query_estimate_scope(&self, generation: u64, account: AccountId) -> Result<()> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let Some(routes) = active.as_ref() else { return Ok(()); };
+        ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
+            "CTP fill query route expired or wrong account");
+        ensure!(routes.public_report_scope, "CTP isolated query fill has no first native or Core commission");
+        Ok(())
+    }
+
+    /// Keep local and report fee facts in one bounded native witness map.
+    /// Local is attribution, not a report delivery acknowledgement. The
+    /// typed path retains the protocol witness and controls actual delivery.
+    pub(super) fn retain_local_commission(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot, fee: Option<Money>) -> Result<()> {
+        let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_mut().filter(|routes| routes.generation == generation && routes.account == account
+            && routes.fault.is_none() && !routes.public_report_scope)
+            .context("CTP local commission outside active isolated route")?;
+        ensure!(fee.is_none_or(|fee| fee.currency == Currency::CNY() &&
+            fee.as_decimal() >= rust_decimal::Decimal::ZERO), "CTP invalid local commission");
+        ensure!(!routes.held.contains_key(&trade), "CTP local trade conflicts with held report evidence");
+        if let Some(prior) = routes.trades.get(&trade) {
+            ensure!(prior.coverage == TradeCoverage::Local && prior.native == *row && prior.venue == venue
+                && prior.commission == fee, "CTP conflicting local commission witness");
+            return Ok(());
+        }
+        ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,
+            "CTP report trade witness capacity exhausted");
+        routes.trades.insert(trade, TradeWitness {
+            native: row.clone(), venue, commission: fee, coverage: TradeCoverage::Local,
+        });
+        Ok(())
+    }
+
     /// Retain first fees after the entire selected fill projection validates.
     /// No Core apply ACK, native callback, or ownership change is implied.
     /// Recheck all existing witnesses under the same lock before committing
@@ -232,8 +278,6 @@ impl ReportRoutes {
         let Some(routes) = active.as_mut() else { return Ok(()); };
         ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
             "CTP fill query route expired or wrong account");
-        if !routes.public_report_scope { return Ok(()); }
-
         let mut additions = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (row, report) in facts {
@@ -244,13 +288,13 @@ impl ReportRoutes {
                 && report.commission.as_decimal() >= rust_decimal::Decimal::ZERO,
                 "CTP invalid query commission witness");
             if let Some(prior) = routes.trades.get(&trade) {
-                ensure!(prior.native == *row && prior.report.venue_order_id == venue
-                    && prior.report.commission == report.commission,
+                ensure!(prior.native == *row && prior.venue == venue
+                    && prior.commission == Some(report.commission),
                     "CTP queried commission conflicts with retained evidence");
             } else if let Some(prior) = routes.held.get(&trade) {
                 ensure!(prior.native == *row && prior.venue == venue && prior.commission == report.commission,
                     "CTP queried commission conflicts with held evidence");
-            } else {
+            } else if routes.public_report_scope {
                 additions.push((row, report));
             }
         }
@@ -263,7 +307,8 @@ impl ReportRoutes {
         }
         for (row, report) in additions {
             routes.trades.insert(report.trade_id, TradeWitness {
-                native: row.clone(), report: report.clone(), delivery_covered: false,
+                native: row.clone(), venue: report.venue_order_id, commission: Some(report.commission),
+                coverage: TradeCoverage::Query,
             });
         }
         Ok(())
@@ -480,7 +525,8 @@ impl ReportRoutes {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
             .context("CTP trade identity check outside active route")?;
-        ensure!(!routes.trades.contains_key(&trade) && !routes.held.contains_key(&trade),
+        ensure!(routes.trades.get(&trade).is_none_or(|witness| witness.coverage == TradeCoverage::Local)
+            && !routes.held.contains_key(&trade),
             "CTP trade identity already owned by standard report route; reconciliation required");
         Ok(())
     }
@@ -610,14 +656,14 @@ impl ReportRoutes {
         let venue = reconciliation::order_id(instrument, day, &row.system_id)?;
         let trade = reconciliation::trade_id(instrument, day, &row.trade_id)?;
         let queried_fee = if let Some(witness) = routes.trades.get(&trade) {
-            ensure!(witness.native == *row && witness.report.venue_order_id == venue,
-                "CTP conflicting replayed private trade");
-            if witness.delivery_covered {
+            ensure!(witness.native == *row && witness.venue == venue
+                && witness.coverage != TradeCoverage::Local, "CTP conflicting replayed private trade");
+            if witness.coverage == TradeCoverage::Report {
                 // Covered startup history or a successfully enqueued private
                 // report. Only this state suppresses a repeated callback.
                 return Ok(());
             }
-            Some(witness.report.commission)
+            Some(witness.commission.context("CTP query witness missing commission")?)
         } else { None };
         let fact = reconciliation::validated_trade(row, definition, at)?;
         let offset = row.offset.context("Missing CTP private trade offset")?;
@@ -703,8 +749,9 @@ impl ReportRoutes {
             owner.map(|context| context.identity.client_order_id), None, ts_event, at, None);
         // Record the dedup witness only after the report has reached the
         // standard execution channel. This is not an apply acknowledgement.
-        emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report.clone())))?;
-        routes.trades.insert(trade, TradeWitness { native: row.clone(), report, delivery_covered: true });
+        emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(report)))?;
+        routes.trades.insert(trade, TradeWitness { native: row.clone(), venue,
+            commission: Some(fee), coverage: TradeCoverage::Report });
         routes.held.remove(&trade);
         if let Some(after) = quota_after {
             routes.commission_quotas.insert(quota_key, after);
@@ -924,7 +971,7 @@ mod tests {
             }
             assert_eq!(query_first(Some(&rates))?[0].commission, expected);
             assert_eq!(query_first(None)?[0].commission, expected);
-            assert!(!routes.active.lock().unwrap().as_ref().unwrap().trades[&first_id].delivery_covered);
+            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().trades[&first_id].coverage, TradeCoverage::Query);
             assert!(routes.query_commission(1, AccountId::from("CTP-OTHER"), first_id, first_venue, &first_query).is_err());
             routes.deliver_with_fee(1, day, &emitter, event(&first_query),
                 |_, _| panic!("Query fee must not be recalculated"), None)?;
@@ -949,7 +996,7 @@ mod tests {
             };
             assert_eq!(fill.trade_id, first_id);
             assert_eq!(fill.commission, expected);
-            assert!(routes.active.lock().unwrap().as_ref().unwrap().trades[&first_id].delivery_covered);
+            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().trades[&first_id].coverage, TradeCoverage::Report);
             routes.deliver_live(1, day, &emitter, event(&first_query), None)?;
             assert!(events.try_recv().is_err());
         }

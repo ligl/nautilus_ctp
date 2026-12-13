@@ -24,7 +24,7 @@ use crate::{close::CloseAvailability, common::enums::{CtpExchange, split_future_
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{commission::{self, CommissionObservation, RateEvidence}, intent::SubmitIntent,
-    inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}};
+    inventory::{PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::ReportRoutes};
 use crate::common::exchange_rules::CommissionAllocation;
 
 /// Keep the isolated native command subset independent of broader report
@@ -1061,7 +1061,7 @@ impl Dispatch {
             }
             if routes.observe_cancel_reply(epoch, &self.emitter, &event)? { return Ok(()); }
             if tracked {
-                return self.observe(event);
+                return self.observe(event, (routes, epoch));
             }
             // A zero-fill opening status has no close inventory effect.
             // Uncovered economic changes invalidate the physical projection.
@@ -1087,7 +1087,7 @@ impl Dispatch {
         result
     }
 
-    pub(super) fn observe(&mut self, event: TraderPrivateEvent) -> Result<()> {
+    fn observe(&mut self, event: TraderPrivateEvent, routes: (&ReportRoutes, u64)) -> Result<()> {
         // A failed native fact must never leave an apparently valid inventory
         // even if a caller is in the middle of a query and catches the error.
         let owner = match &event {
@@ -1103,7 +1103,7 @@ impl Dispatch {
         let result = if let Some(receipt) = owner.and_then(|id| self.terminal.get(&id)) {
             receipt.verify_duplicate(&event, &self.trade_owner)
         } else {
-            self.observe_inner(event).and_then(|()| {
+            self.observe_inner(event, routes).and_then(|()| {
                 if let Some(id) = owner { self.retire(id)?; }
                 Ok(())
             })
@@ -1115,7 +1115,7 @@ impl Dispatch {
         self.publish_availability()
     }
 
-    fn observe_inner(&mut self, event: TraderPrivateEvent) -> Result<()> {
+    fn observe_inner(&mut self, event: TraderPrivateEvent, routes: (&ReportRoutes, u64)) -> Result<()> {
         ensure!(self.ready(), "CTP private event before isolated startup");
         match event {
             TraderPrivateEvent::Command(at, reply) => {
@@ -1224,7 +1224,7 @@ impl Dispatch {
                     let result = held.iter().try_for_each(|pending| {
                         order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
                             &mut self.unknown_fee, &self.profile, self.rate_facts.as_deref(),
-                            pending.received, Arc::clone(&pending.observation), Some(pending.commission))?;
+                            pending.received, Arc::clone(&pending.observation), Some(pending.commission), routes)?;
                         consumed += 1;
                         Ok::<(), anyhow::Error>(())
                     });
@@ -1245,7 +1245,7 @@ impl Dispatch {
                 if let Some(id) = self.by_venue.get(&venue) {
                     let order = self.orders.get_mut(id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, &mut self.inventory, &mut self.inventory_valid, &mut self.trade_owner,
-                        &mut self.unknown_fee, &self.profile, self.rate_facts.as_deref(), at, observation, None)?;
+                        &mut self.unknown_fee, &self.profile, self.rate_facts.as_deref(), at, observation, None, routes)?;
                     order.publish_cancel(&self.emitter)?;
                 } else {
                     // This selects a known instrument definition, not an
@@ -1274,6 +1274,8 @@ impl Dispatch {
                     let offset = row.offset.context("Missing CTP pending trade offset")?;
                     let commission = self.profile.observe_commission(self.rate_facts.as_deref(),
                         definition, row, offset, fact.venue, fact.id, fact.price);
+                    routes.0.retain_local_commission(routes.1, self.emitter.account_id(),
+                        fact.id, fact.venue, row, commission.fee)?;
                     if commission.fee.is_none() { self.unknown_fee = true; }
                     self.held.entry(venue).or_default().push(HeldLocalTrade {
                         received: at, observation, commission,
@@ -1492,7 +1494,7 @@ impl Tracked {
     fn fill(&mut self, emitter: &ExecutionEventEmitter, inventory: &mut PhysicalInventory,
         inventory_valid: &mut bool, trade_owner: &mut HashMap<TradeId, ClientOrderId>, unknown_fee: &mut bool, profile: &DispatchProfile,
         rate_facts: Option<&RateFacts>, received: UnixNanos, trade: Arc<InvestorRow<TradeSnapshot>>,
-        observed_commission: Option<CommissionObservation>) -> Result<()> {
+        observed_commission: Option<CommissionObservation>, routes: (&ReportRoutes, u64)) -> Result<()> {
         let row = trade.trade();
         let i = self.context.identity;
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
@@ -1525,6 +1527,7 @@ impl Tracked {
         let CommissionObservation { fee, source, rate_received } = observed_commission
             .unwrap_or_else(|| profile.observe_commission(rate_facts, &self.instrument, row, self.offset,
                 venue, trade_id, price));
+        routes.0.retain_local_commission(routes.1, emitter.account_id(), trade_id, venue, row, fee)?;
         if fee.is_none() {
             *unknown_fee = true;
             log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
@@ -1708,7 +1711,9 @@ mod tests {
 
     #[test]
     fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<()> {
-        use crate::ctp_api::OrderState;
+        use crate::ctp_api::{OrderState, TraderHealth};
+        use nautilus_model::reports::ExecutionMassStatus;
+        use std::sync::atomic::AtomicU64;
         use crate::execution::intent::tests::contract;
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::enums::AccountType;
@@ -1724,6 +1729,11 @@ mod tests {
         let venue = order_id(id, day, "42")?;
         let trade_id = reconciliation::trade_id(id, day, "75")?;
         let fee = Money::from("2 CNY");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone())?;
+        let routes = ReportRoutes::default();
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
+        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
             account, AccountType::Margin, Some(Currency::CNY()));
         let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
@@ -1755,13 +1765,22 @@ mod tests {
             offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
             date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
         }, "test", "investor"));
-        dispatch.observe(TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
+        assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, None);
+        assert!(routes.ensure_query_estimate_scope(1, account).is_err());
+        let query_rows = vec![row.as_ref().clone()];
+        let query = || reconciliation::independent_fill_reports(
+            &query_rows, day, at, &cache, ClientId::from("CTP"), account, None,
+            Some((&routes, 1)), reconciliation::FillScope::ValidatedMass);
+        assert!(query().is_err());
+        dispatch.observe_routed(&routes, 1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
+        assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, Some(fee));
+        assert_eq!(query()?[0].commission, fee);
         assert_eq!(dispatch.held.get(&venue).unwrap()[0].commission.fee, Some(fee));
         assert!(events.try_recv().is_err());
         // Deliberately change fixture evidence: neither the duplicate
         // observation nor later association may use the replacement.
         dispatch.profile.fees.insert((venue, trade_id), Money::from("9 CNY"));
-        dispatch.observe(TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
+        dispatch.observe_routed(&routes, 1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(dispatch.held.get(&venue).unwrap().len(), 1);
         assert_eq!(dispatch.held.get(&venue).unwrap()[0].commission.fee, Some(fee));
         let native = OrderSnapshot {
@@ -1772,7 +1791,7 @@ mod tests {
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: String::new(), trading_day: day.into(),
         };
-        dispatch.observe(TraderPrivateEvent::Order(at, Arc::new(
+        dispatch.observe_routed(&routes, 1, day, TraderPrivateEvent::Order(at, Arc::new(
             InvestorRow::order_for_test(native, "test", "investor", "funds", "     42"))))?;
         assert!(dispatch.held.is_empty());
         assert!(dispatch.terminal.contains_key(&owner));
@@ -1784,7 +1803,15 @@ mod tests {
             }
         }
         assert_eq!(fills, 1);
-        dispatch.observe(TraderPrivateEvent::Trade(at, row))?;
+        assert_eq!(query()?[0].commission, fee);
+        assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, Some(fee));
+        let mut unknown = row.trade().clone();
+        unknown.trade_id = "76".into();
+        let unknown_id = reconciliation::trade_id(id, day, "76")?;
+        routes.retain_local_commission(1, account, unknown_id, venue, &unknown, None)?;
+        assert!(routes.query_commission(1, account, unknown_id, venue, &unknown).is_err());
+        assert!(routes.retain_local_commission(1, account, unknown_id, venue, &unknown, Some(fee)).is_err());
+        dispatch.observe_routed(&routes, 1, day, TraderPrivateEvent::Trade(at, row))?;
         assert!(events.try_recv().is_err());
         Ok(())
     }
