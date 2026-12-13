@@ -123,9 +123,18 @@ impl CloseAvailability {
     /// Exact account/contract scope for native Cache and DataActor subscription.
     /// Hex-encode each identity, separated unambiguously; no wildcard.
     pub fn data_type(account: AccountId, instrument: InstrumentId) -> DataType {
-        let hex = |s: &str| s.as_bytes().iter()
-            .map(|byte| format!("{byte:02x}")).collect::<String>();
-        let identifier = format!("{}-{}", hex(account.as_str()), hex(&instrument.to_string()));
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let instrument = instrument.to_string();
+        let mut identifier = String::with_capacity(2 * (account.as_str().len() + instrument.len()) + 1);
+        let append_hex = |out: &mut String, value: &str| {
+            for byte in value.bytes() {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 15) as usize] as char);
+            }
+        };
+        append_hex(&mut identifier, account.as_str());
+        identifier.push('-');
+        append_hex(&mut identifier, &instrument);
         DataType::new(Self::TYPE_NAME, None, Some(identifier))
     }
 
@@ -226,6 +235,20 @@ pub fn allocate_close_for_market(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_data_type_preserves_original_hex_identity() {
+        let account = AccountId::from("CTP-TEST");
+        for instrument in ["rb2701-XSGE.CTP", "SR2701-XZCE.CTP", "IF2701-CCFX.CTP"] {
+            let id: InstrumentId = instrument.parse().unwrap();
+            let hex = |s: &str| s.as_bytes().iter()
+                .map(|byte| format!("{byte:02x}")).collect::<String>();
+            let expected = DataType::new(CloseAvailability::TYPE_NAME, None,
+                Some(format!("{}-{}", hex(account.as_str()), hex(&id.to_string()))));
+            assert_eq!(CloseAvailability::data_type(account, id), expected);
+        }
+    }
+
 
     #[test]
     fn account_scoped_observation_distinguishes_unknown_zero_and_reserved() {
