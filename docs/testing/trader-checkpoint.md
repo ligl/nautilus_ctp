@@ -595,3 +595,7 @@ Unified public dated/total inventory representation, market-aware allocator, pre
 ## ExchangeRules — one rate observation across typed and report routes
 
 Fixed rate ownership split at bootstrap (shared immutable Arc instead of taking the rate facts into Dispatch). New external private reports use same bound rates and strict pre-execution observation/exact Money; independent query retains the same snapshot, original oracle and held/replayed fees take precedence, historical recovered fee requirement unchanged. Added all-six-market report-route synthetic regression, not executed here. Production send scope unchanged. See design §14.
+
+## ExchangeRules — late private fill after terminal order
+
+Recovered/terminal private trade path now shares the live report rate gate rather than requiring an independent fee oracle for every newly observed late fill. Historical query contracts and original-fee priority unchanged. Six-market synthetic regression added; uncompiled/unexecuted. No additional command permission or certified quota basis. See design §15.

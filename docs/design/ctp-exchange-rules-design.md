@@ -219,3 +219,7 @@ PhysicalInventory 接入两种运行时表示及 available(offset)，按已有�
 实际发现：connect bootstrap 把 AccountProjection.rate_facts 通过 take 移入 Dispatch 后，TraderWorker.report_rates 变成 None；同时 Dispatch 的非本地成交路由只提供隔离 oracle，不提供 observed rates，独立查询和外部成交无法复用已取得费率。现改为一份 Arc<RateFacts> 只读事实，由 Dispatch、worker/report query 共用；非本地新私有成交进入原有 ReportRoutes 时带同一 rate 引用，已知原始费用（隔离 oracle）优先，缺原始费用时才按严格早于成交的费率观察及 exact Money 表达估算，通用 Close 仍需有证额度或实际金额等价。延迟订单关联与重复回报使用已保存金额，不重计。未知/无效费用不冒充零；原 terminal historical recovery 仍要求原费用而不从当前费率猜测。隔离 settlement cents 不推广到外部报告；生产工厂/原生 send gate 不改变。账户重连仅限未开通命令/报告 owner 的只读状态，原有逻辑为新 generation 取新 rate facts，无旧代 Arc 复用。
 
 新增六所同一标准 external FillReport 路径的合成测试（开仓费、过晚费率、held/replay 保持及原费用优先），验证不依赖 SHFE 本地订单。该测试直接调用隔离路由，不等同 worker 失效后重试授权或实际 Core application。Rust 未编译执行。仍待证：真实六所初始/增量 quota coverage、按实际市场规则的冻结及 offset 量限制、非 SHFE native dispatch 和恢复、真实 LiveNode 全生命周期。当前未解除隔离发送限制或改变历史费用。
+
+## 15. 终态订单迟到私有成交的费用证据
+
+复审 e0b8b14：Dispatch::observe_routed 对终态本地订单的新 Trade 走 deliver_recovered_trade；原实现将 live_rates 固定为 None，导致与普通外部私有成交的已批准费率门禁不一致。此路径是运行中收到的私有事实，不等同于独立历史查询。统一传递既有 RateFacts 引用，保留 original fee 优先、合约/交易日/乘数约束及成交秒严格晚于费率观测的要求。已存在 held/已交付 witness 不重新计算；缺少充分费用证据仍失败，保持现有 generation 退休与库存失效边界。历史 query 不变，不启用隔离 settlement 估算作为 fallback。无新的市场报单权限或真实额度基准。增加六所相同终态订单/迟到成交合成测试：过晚费率拒绝、已证早期费率生成标准 FillReport、重复抑制；原原始费用测试保留。未编译执行，不宣称已完成六所实际生命周期验证。

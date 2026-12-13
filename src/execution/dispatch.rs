@@ -1032,7 +1032,8 @@ impl Dispatch {
                         let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
                         let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
                             row, receipt.context, native.order(),
-                            |venue, trade| self.profile.fees.get(&(venue, trade)).copied());
+                            |venue, trade| self.profile.fees.get(&(venue, trade)).copied(),
+                            self.rate_facts.as_deref());
                         let invalidated = self.suspend_inventory();
                         result?;
                         return invalidated;

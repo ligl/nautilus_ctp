@@ -458,11 +458,16 @@ impl ReportRoutes {
         Ok(())
     }
 
+    /// A newly observed private trade for a terminal/recovered order is
+    /// not necessarily a historical trade. Reuse the report fee gate:
+    /// original evidence first, otherwise a rate observed strictly before
+    /// execution. Query history is still handled by reconciliation.
     pub(super) fn deliver_recovered_trade(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, at: UnixNanos, row: &TradeSnapshot,
         context: OrderContext, native_order: &OrderSnapshot,
-        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>) -> Result<()> {
-        self.deliver_trade(generation, day, emitter, at, row, Some((context, native_order)), original_fee, None)
+        original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
+        live_rates: Option<&RateFacts>) -> Result<()> {
+        self.deliver_trade(generation, day, emitter, at, row, Some((context, native_order)), original_fee, live_rates)
     }
 
     fn deliver_trade(&self, generation: u64, day: &str, emitter: &ExecutionEventEmitter,
@@ -774,14 +779,88 @@ mod tests {
                 |_, _| panic!("Delivered fee must not be recalculated"), Some(&late))?;
             assert!(events.try_recv().is_err());
             // An actual original witness is retained even if the rate is
-            // unfit for a new calculation; recovered historical path remains
-            // original-fee-only. The amount below is a fixture oracle.
+            // unfit for a new calculation. The amount below is a fixture
+            // oracle. Independent historical queries retain their fee gate.
             let other = TradeSnapshot { system_id: "43".into(), order_ref: "102".into(),
                 trade_id: "76".into(), ..row };
             routes.deliver_with_fee(1, day, &emitter, event(&other), |_, _| Some(Money::from("2 CNY")), Some(&late))?;
             let other_id = reconciliation::trade_id(id, day, "76")?;
             assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.get(&other_id).unwrap().commission,
                 Money::from("2 CNY"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_market_late_private_fill_uses_prior_rate_without_repricing() -> Result<()> {
+        use crate::common::parse::{CtpInstrument, parse_future};
+        use nautilus_model::{enums::{AccountType, TimeInForce},
+            identifiers::{ClientOrderId, StrategyId}, orders::{LimitOrder, OrderAny}, types::Price};
+        let day = "20261201";
+        let at = reconciliation::event_time(day, "09:05:00")?;
+        let executed = reconciliation::event_time(day, "09:01:00")?;
+        let account = AccountId::from("CTP-TEST");
+        let trader = TraderId::from("TESTER-001");
+        for (market, raw, product) in [
+            (CtpExchange::Shfe, "rb2701", "rb"), (CtpExchange::Ine, "sc2701", "sc"),
+            (CtpExchange::Dce, "m2701", "m"), (CtpExchange::Czce, "MA701", "MA"),
+            (CtpExchange::Cffex, "IF2701", "IF"), (CtpExchange::Gfex, "si2701", "si"),
+        ] {
+            let definition: InstrumentAny = parse_future(CtpInstrument {
+                instrument_id: raw, exchange_id: market.as_str(), product_id: product,
+                product_class: "1", delivery_year: 2027, delivery_month: 1,
+                open_date: "20260102", expire_date: "20270115",
+                volume_multiple: 10, price_tick: Decimal::ONE,
+            }, UnixNanos::default(), UnixNanos::default())?.into();
+            let id = definition.id();
+            let mut cache = Cache::default();
+            cache.add_instrument(definition)?;
+            let routes = ReportRoutes::default();
+            let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
+            routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+            let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+                trader, account, AccountType::Margin, Some(Currency::CNY()));
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+            emitter.set_sender(tx);
+            let owner = ClientOrderId::from("O-LATE");
+            let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+                trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
+                Price::from("3100"), TimeInForce::Day, None, false, false, false,
+                None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), at,
+            )));
+            let native = OrderSnapshot {
+                local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() },
+                order_status: b'5' as i8, order_submit_status: b'3' as i8,
+                exchange: Ok(market), instrument: raw.into(), system_id: "42".into(),
+                side: Some(CtpOrderSide::Buy), state: Some(OrderState::Canceled), offset: Some(Offset::Open),
+                is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+                price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+                cancel_time: "09:02:00".into(), trading_day: day.into(),
+            };
+            let row = TradeSnapshot {
+                order_ref: "101".into(), exchange: Ok(market), instrument: raw.into(),
+                system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
+                offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+                date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+            };
+            let rates = RateFacts::for_fee_test_contract(executed.as_u64() - 1, id);
+            let late = RateFacts::for_fee_test_contract(executed.as_u64(), id);
+            // Isolated direct calls deliberately vary rate evidence. The
+            // real worker retires its generation on a delivery error.
+            assert!(routes.deliver_recovered_trade(1, day, &emitter, at, &row, context,
+                &native, |_, _| None, Some(&late)).is_err());
+            assert!(events.try_recv().is_err());
+            routes.deliver_recovered_trade(1, day, &emitter, at, &row, context,
+                &native, |_, _| None, Some(&rates))?;
+            let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+                anyhow::bail!("Expected recovered standard FillReport");
+            };
+            assert_eq!(fill.client_order_id, Some(owner));
+            assert_eq!(fill.instrument_id, id);
+            assert_eq!(fill.commission, Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?);
+            routes.deliver_recovered_trade(1, day, &emitter, at, &row, context,
+                &native, |_, _| panic!("Replayed fee must not be evaluated"), Some(&late))?;
+            assert!(events.try_recv().is_err());
         }
         Ok(())
     }
@@ -1058,7 +1137,7 @@ mod tests {
         };
         let fee = Money::from("2 CNY");
         routes.deliver_recovered_trade(1, "20261201", &emitter, at, &trade, context,
-            &native, |actual_venue, _| (actual_venue == venue).then_some(fee))?;
+            &native, |actual_venue, _| (actual_venue == venue).then_some(fee), None)?;
         let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.try_recv()? else {
             anyhow::bail!("Expected recovered standard FillReport");
         };
