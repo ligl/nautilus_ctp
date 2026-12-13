@@ -991,15 +991,22 @@ impl Tracked {
             *unknown_fee = true;
             log::warn!("CTP trade {trade_id} has unknown commission; new exposure restricted");
         }
-        let mut info = vec![
-            ("ctp.commission_source", source.to_owned()),
-            ("ctp.trading_day", row.trading_day.clone()),
-            ("ctp.offset", format!("{:?}", self.offset)),
-        ];
-        if let Some(observed) = rate_received {
-            info.push(("ctp.rate_received_at_ns", observed.to_string()));
-        }
-        let info = info.into_iter().map(|(key, value)| (key.into(), value.as_str().into())).collect();
+        // Keep the existing Core info keys and values without an
+        // intermediate Vec or owned copies of constant/native text.
+        let offset = match self.offset {
+            Offset::Open => "Open",
+            Offset::Close => "Close",
+            Offset::CloseToday => "CloseToday",
+            Offset::CloseYesterday => "CloseYesterday",
+        };
+        let rate_received = rate_received.map(|observed| observed.to_string());
+        let info = [
+            ("ctp.commission_source", source),
+            ("ctp.trading_day", row.trading_day.as_str()),
+            ("ctp.offset", offset),
+        ].into_iter()
+            .chain(rate_received.as_deref().map(|observed| ("ctp.rate_received_at_ns", observed)))
+            .map(|(key, value)| (key.into(), value.into())).collect();
         routes.0.enqueue_local_fill(routes.1, emitter, row, OrderFilled::new(
             emitter.trader_id(), i.strategy_id, instrument, i.client_order_id, venue, emitter.account_id(),
             trade_id, i.order_side, i.order_type, Quantity::from(row.quantity as u64), price,
