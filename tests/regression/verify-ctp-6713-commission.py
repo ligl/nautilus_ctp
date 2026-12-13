@@ -47,7 +47,7 @@ def round_cent(value, mode=ROUND_HALF_UP):
     return value.quantize(CENT, rounding=mode)
 
 
-def load_run(run):
+def load_run(run, *, allow_failed_scope_capture=False):
     raw = (run / "events.jsonl").read_bytes()
     summary = json.loads((run / "summary.json").read_bytes())
     events = [json.loads(line, parse_float=Decimal) for line in raw.splitlines()]
@@ -61,8 +61,12 @@ def load_run(run):
             "RUNTIME_PROVENANCE_MISSING")
     require(summary.get("mode") == "--read-only" and summary.get("orders_submitted") == 0
             and summary.get("settlement_confirmed") is False, "NOT_READ_ONLY_CAPTURE")
-    require(summary.get("status") == "PASS" and len(events) == summary.get("event_count")
+    status_ok = summary.get("status") == "PASS" or (
+        allow_failed_scope_capture and summary.get("status") == "FAIL")
+    require(status_ok and len(events) == summary.get("event_count")
             and bool(events), "INCOMPLETE_RUN")
+    if allow_failed_scope_capture:
+        require(summary.get("query_only") is True, "NOT_QUERY_ONLY_CAPTURE")
     require(all(isinstance(e, dict) for e in events), "INVALID_EVENT")
     days = {e["data"].get("TradingDay") for e in events if e.get("kind") == "login"
             and e.get("domain") == "Trader" and isinstance(e.get("data"), dict)}
@@ -341,6 +345,98 @@ def verify(args):
             == result["matched_identities"] else "CANDIDATE_MISMATCH"}
 
 
+
+def rate_scope_capture(events):
+    """Summarize native query observations, not the effective fee schedule."""
+    filters = [(i, e) for i, e in enumerate(events)
+               if e.get("kind") == "commission_rate_filter"]
+    require(bool(filters), "MISSING_RATE_FILTER")
+    require(all(type(e.get("request_id")) is int for _, e in filters)
+            and len({e["request_id"] for _, e in filters}) == len(filters),
+            "DUPLICATE_OR_INVALID_RATE_REQUEST")
+    result = []
+    allowed = {"broker", "subject_vs_login_user"}
+    relations = {"MATCH", "DIFFERENT", "EMPTY", "UNVERIFIED"}
+    for i, req in filters:
+        rid = req["request_id"]
+        selector = req["data"]
+        symbol, exchange = selector["InstrumentID"], selector["ExchangeID"]
+        require(isinstance(symbol, str) and re.fullmatch(r"[A-Za-z0-9]*", symbol)
+                and exchange in ("", "SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX"),
+                "INVALID_RATE_SELECTOR")
+        submissions = [(j, e) for j, e in enumerate(events)
+                       if e.get("kind") == "commission_rate_submission" and e.get("request_id") == rid]
+        responses = [(j, e) for j, e in enumerate(events)
+                     if e.get("domain") == "Trader" and e.get("request_id") == rid
+                     and e.get("kind") in ("commission_rate", "error")]
+        require(len(submissions) <= 1 and all(j > i for j, _ in submissions + responses),
+                "INVALID_RATE_EVENT_ORDER")
+        code = submissions[0][1]["data"]["return_code"] if submissions else None
+        require(code is None or type(code) is int, "INVALID_SUBMISSION_CODE")
+        require(not submissions or all(j > submissions[0][0] for j, _ in responses),
+                "RESPONSE_BEFORE_SUBMISSION_RECORD")
+        require(len({e.get("connection") for _, e in responses}) <= 1, "MIXED_RATE_CONNECTION")
+        terminal = [j for j, e in responses if e.get("is_last") is True]
+        errors = [e["error_id"] for _, e in responses if e.get("error_id") not in (None, 0)]
+        require(all(type(x) is int for x in errors), "INVALID_RESPONSE_ERROR")
+        complete = bool(responses) and terminal == [responses[-1][0]]
+        records = []
+        for _, response in responses:
+            row = response.get("data")
+            if response["kind"] != "commission_rate" or row is None:
+                continue
+            require(isinstance(row, dict), "INVALID_RATE_ROW")
+            rid_symbol = row.get("InstrumentID")
+            require(isinstance(rid_symbol, str) and re.fullmatch(r"[A-Za-z0-9]*", rid_symbol),
+                    "INVALID_RESPONSE_SYMBOL")
+            # Do not export raw account, investment-unit IDs or error text.
+            relation = row.get("identity_evidence", {})
+            identity = {k: v for k, v in relation.items() if k in allowed and v in relations} if isinstance(relation, dict) else {}
+            rates = {}
+            for field in RATE_FIELDS:
+                try:
+                    rates[field] = str(decimal(row[field]))
+                except (EvidenceError, ValueError, KeyError, ArithmeticError):
+                    rates[field] = None
+            records.append({"instrument": rid_symbol,
+                            "exchange": row.get("ExchangeID") if row.get("ExchangeID") in
+                                ("", "SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX") else None,
+                            "investor_range": row.get("InvestorRange") if row.get("InvestorRange") in
+                                ("", "1", "2", "3") else None,
+                            "business_type": row.get("BizType") if row.get("BizType") in ("", "1", "2") else None,
+                            "investment_unit_present": bool(row.get("InvestUnitID")),
+                            "identity": identity, "rates": rates})
+        if code not in (None, 0):
+            status = "SUBMISSION_ERROR" if not responses else "CONFLICTING_SUBMISSION_RESPONSE"
+        elif errors or any(e["kind"] == "error" for _, e in responses):
+            status = "TERMINAL_RESPONSE_ERROR" if complete else "INCOMPLETE_RESPONSE_ERROR"
+        elif not complete:
+            status = "INCOMPLETE"
+        else:
+            status = "COMPLETE_ROWS" if records else "COMPLETE_EMPTY"
+        result.append({"request_id": rid, "instrument": symbol, "exchange": exchange,
+                       "submission_code": code, "status": status,
+                       "terminal_observed": complete, "error_ids": errors, "rows": records})
+    first = next((x for x in result if x["request_id"] == 16), None)
+    repeat = next((x for x in result if x["request_id"] == 216), None)
+    same = None
+    if (first and repeat and first["status"] == repeat["status"] == "COMPLETE_ROWS"
+            and all(v is not None for q in (first, repeat) for row in q["rows"]
+                    for v in row["rates"].values())):
+        same = (first["instrument"], first["exchange"], first["rows"]) == (
+            repeat["instrument"], repeat["exchange"], repeat["rows"])
+    definitions = [{"instrument": r.get("InstrumentID"), "product": r.get("ProductID"),
+                    "exchange": r.get("ExchangeID")} for r in rows(events, "instrument")
+                   if isinstance(r.get("InstrumentID"), str)
+                   and SYMBOL.fullmatch(r["InstrumentID"])
+                   and isinstance(r.get("ProductID"), str)
+                   and re.fullmatch(r"[A-Za-z0-9]*", r["ProductID"])
+                   and r.get("ExchangeID") in ("SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX")]
+    return {"status": "OBSERVATIONS_ONLY", "queries": result, "instrument_definitions": definitions,
+            "exact_repeat_same_rows": same, "rate_effective_time": "UNPROVEN",
+            "production_acceptance": False}
+
+
 def self_test():
     from tempfile import TemporaryDirectory
     with TemporaryDirectory() as temp:
@@ -363,6 +459,14 @@ def self_test():
                "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE"}}
     response = {"kind": "commission_rate", "domain": "Trader", "connection": "primary",
                 "request_id": 16, "error_id": None, "is_last": True, "data": observed}
+    submission = {"kind": "commission_rate_submission", "request_id": 16,
+                  "data": {"return_code": 0}}
+    observed_scope = rate_scope_capture([instrument, request, submission, response])
+    assert observed_scope["queries"][0]["status"] == "COMPLETE_ROWS"
+    assert rate_scope_capture([request, submission, dict(response, data=None)])["queries"][0]["status"] == "COMPLETE_EMPTY"
+    assert rate_scope_capture([request, submission, dict(response, error_id=7, data=None)])["queries"][0]["status"] == "TERMINAL_RESPONSE_ERROR"
+    assert rate_scope_capture([request, submission, dict(response, is_last=False)])["queries"][0]["status"] == "INCOMPLETE"
+    assert rate_scope_capture([request, dict(submission, data={"return_code": -3})])["queries"][0]["status"] == "SUBMISSION_ERROR"
     _, multiplier, scope = rate_observation([instrument, request, response], "rb2701")
     assert multiplier == 10 and scope["business_type"] == "BLANK_EXACT_FUTURE_CANDIDATE"
     assert scope["exchange"] == "BLANK_BOUND_REQUEST_CANDIDATE"
@@ -417,6 +521,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--rate-scope-run", type=Path, help="summarize one read-only query-only rate comparison, including failed captures")
     parser.add_argument("--trade-run", type=Path)
     parser.add_argument("--rate-run", type=Path)
     parser.add_argument("--settlement-run", type=Path)
@@ -430,6 +535,10 @@ def main():
     try:
         if args.self_test:
             result = self_test()
+        elif args.rate_scope_run:
+            events, day, digest = load_run(args.rate_scope_run, allow_failed_scope_capture=True)
+            result = {**rate_scope_capture(events), "login_day": day, "events_sha256": digest,
+                      "capture_status": json.loads((args.rate_scope_run / "summary.json").read_bytes())["status"]}
         elif any((args.trade_run, args.rate_run, args.settlement_run, args.body,
                   args.day, args.instrument, args.same_account)):
             if args.settlement_run and not args.body:

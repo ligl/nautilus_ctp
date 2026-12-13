@@ -198,3 +198,11 @@ python3 tests/regression/extract-ctp-6713-evidence.py --quota-only \
 ```
 
 在本机 events.jsonl 中核对 instrument 查询(14)的 ProductID/ExchangeID、commission_rate_filter 与 commission_rate 请求16/116/216的全部回报：原生 InstrumentID、ExchangeID、InvestorRange、BizType、InvestUnitID、identity_evidence、六费率、error_id、is_last。先检查实际品种归属及请求完成；空响应与多行均保留，不能自动以品种默认补零或推断有效时点。只共享必要脱敏的费率响应，不共享全量账户/成交原始文件。当前生产代码仍不接受品种批量返回；验证依据见 [设计 §26](../../docs/design/ctp-exchange-rules-design.md)。
+
+
+可选 `CTP_CAPTURE_FEE_EMPTY=1`（必须同时启用上述品种对照）在重复精确查询之后发送一次 InstrumentID/ExchangeID 均为空的只读请求（316）。不启用自动重试，不把空 selector 当作全市场费率查询。若原生查询错误，仍按原有保守策略停止，已写入的请求/即时返回码/回调保留。使用以下离线脚本仅导出脱敏费率观察；支持已完整写出 summary 的 FAIL capture，不能将部分观察解释为成功获取完整费率。
+
+```bash
+python3 tests/regression/verify-ctp-6713-commission.py --self-test
+python3 tests/regression/verify-ctp-6713-commission.py --rate-scope-run "$RUN_DIR"
+```

@@ -373,3 +373,8 @@ D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，�
 ### §28 本地回归证据（2026-12-13）
 
 用户在 qcore 基于 101eaa26e7a3aa8c3eb68a5c2d9cbfbd83f0c8c1 执行两 SDK 的 --on-demand-rates；CTP 6.7.13 / OpenCTP 6.7.11 各 r1-fill、commission-empty 均 PASS（4/4，Rust 每场景 1 passed / 0 failed）。成功路径先精确合约再独立费率查询、两次报单及最终资金报告；空响应路径各一次认证、两次独立查询与 OrderDenied、零报撤单，正常释放 Trader。r1_fill_insert 在发出实际 SPI 成交与订单回报及重复回报后刻意 return first ? -1 : 0，因此 O-OPEN immediate insert result -1 warning 为预设故障注入，不是实际柜台异常。此次验证仅是隔离 native fixture，未验证真实柜台费率可获得范围、适用时点、错误码及生产准入，不代表完整手续费生命周期已验收。
+
+
+## 29. 原生费率选择器证据闭合工具（2026-12-13）
+
+既有 16/116/216 对照采集缺口：即时返回码没有结构化记录，现有 settlement verifier 要求单次费率查询，不能分析多请求或 FAIL capture。本轮记录 commission_rate_submission，保留完整请求/响应关系；显式 CTP_CAPTURE_FEE_EMPTY=1 时追加 316 空 InstrumentID/ExchangeID 查询，仍受 SimNow query-only read-only product 比较约束。业务错误/流控/超时仍停止当前采集，未推断真实会话可恢复性。新增 --rate-scope-run 仅接受带原生 6.7.13 provenance 的只读 query-only capture；逐请求输出提交码、终结、业务错误、空/多行、费率原始数值及脱敏作用域关系；报告 FAIL capture 已观察部分，不认定完整覆盖；不输出投资单元原文、账户身份或错误文本。不改变生产代码。真实品种/空选择器/Group/生效时间仍待柜台证据。

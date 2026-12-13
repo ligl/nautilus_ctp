@@ -1369,6 +1369,9 @@ fn run_collector(
             && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s| !s.is_empty()),
             "Fee product comparison requires SimNow read-only query-only, a contract, distinct product, fee-rate and exchange selectors");
     }
+    let fee_empty = env::var("CTP_CAPTURE_FEE_EMPTY").as_deref() == Ok("1");
+    ensure!(!fee_empty || fee_product.is_some(),
+        "Empty fee selector requires the explicit read-only product comparison");
     let quota_evidence = env::var("CTP_CAPTURE_QUOTA_EVIDENCE").as_deref() == Ok("1");
     ensure!(!quota_evidence || (cfg!(feature = "simnow") && query_only && native_diagnostics()
         && credentials.is_some() && mode == "--read-only"),
@@ -1733,40 +1736,44 @@ fn run_collector(
                     put(&mut rate.BrokerID, &credentials.broker, "BrokerID")?;
                     put(&mut rate.InvestorID, &credentials.user, "InvestorID")?;
                     put(&mut rate.InstrumentID, &instrument, "InstrumentID")?;
-                    if let Ok(exchange) = env::var("CTP_CAPTURE_FEE_EXCHANGE") {
-                        put(&mut rate.ExchangeID, &exchange, "ExchangeID")?;
-                        collector.record(&json!({
-                            "kind":"commission_rate_filter","request_id":16,
-                            "received_ns":now_ns().to_string(),
-                            "data":{"InstrumentID":instrument,"ExchangeID":exchange},
-                        }))?;
-                    }
-                    collector.query(
-                        "commission_rate",
-                        16,
-                        td.api.req_qry_instrument_commission_rate(&mut rate, 16),
-                    )?;
+                    let exchange = env::var("CTP_CAPTURE_FEE_EXCHANGE").unwrap_or_default();
+                    put(&mut rate.ExchangeID, &exchange, "ExchangeID")?;
+                    collector.record(&json!({
+                        "kind":"commission_rate_filter","request_id":16,
+                        "received_ns":now_ns().to_string(),
+                        "data":{"InstrumentID":instrument,"ExchangeID":exchange},
+                    }))?;
+                    let code = td.api.req_qry_instrument_commission_rate(&mut rate, 16);
+                    collector.record(&json!({"kind":"commission_rate_submission",
+                        "request_id":16,"received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
+                    collector.query("commission_rate", 16, code)?;
                 }
                 if let Some(product) = fee_product.as_ref() {
                     let exchange = env::var("CTP_CAPTURE_FEE_EXCHANGE")?;
                     // IDs 16, 116, 216 distinguish the first contract
                     // observation, product response and repeat contract.
                     // No new command/settlement operation is introduced.
-                    for (selector, request_id, scope) in [
-                        (product.as_str(), 116, "PRODUCT"),
-                        (instrument.as_str(), 216, "CONTRACT_REPEAT"),
-                    ] {
+                    let mut selectors = vec![
+                        (product.as_str(), exchange.as_str(), 116, "PRODUCT"),
+                        (instrument.as_str(), exchange.as_str(), 216, "CONTRACT_REPEAT"),
+                    ];
+                    if fee_empty {
+                        selectors.push(("", "", 316, "EMPTY"));
+                    }
+                    for (selector, exchange, request_id, scope) in selectors {
                         std::thread::sleep(Duration::from_millis(1100));
                         let mut req = CThostFtdcQryInstrumentCommissionRateField::default();
                         put(&mut req.BrokerID, &credentials.broker, "BrokerID")?;
                         put(&mut req.InvestorID, &credentials.user, "InvestorID")?;
                         put(&mut req.InstrumentID, selector, "InstrumentID")?;
-                        put(&mut req.ExchangeID, &exchange, "ExchangeID")?;
+                        put(&mut req.ExchangeID, exchange, "ExchangeID")?;
                         collector.record(&json!({"kind":"commission_rate_filter",
                             "request_id":request_id,"received_ns":now_ns().to_string(),
                             "data":{"InstrumentID":selector,"ExchangeID":exchange,"scope":scope}}))?;
-                        collector.query("commission_rate", request_id,
-                            td.api.req_qry_instrument_commission_rate(&mut req, request_id))?;
+                        let code = td.api.req_qry_instrument_commission_rate(&mut req, request_id);
+                        collector.record(&json!({"kind":"commission_rate_submission",
+                            "request_id":request_id,"received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
+                        collector.query("commission_rate", request_id, code)?;
                     }
                 }
                 if query_only {
