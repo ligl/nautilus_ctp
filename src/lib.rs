@@ -25,3 +25,6 @@ pub mod factories;
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 pub mod provider;
 pub mod market_data;
+
+#[cfg(all(test, feature = "hotpath-alloc", any(feature = "ctp", feature = "openctp")))]
+mod hotpath_alloc;
