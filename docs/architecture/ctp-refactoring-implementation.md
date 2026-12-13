@@ -1044,3 +1044,15 @@ TradeCoverage 明确 Query、Startup、HeldReport、ReportObserved、ReportEnque
 - 增加 local_attempt_budget_protects_first_cancels_from_other_retries（预算状态转换测试），扩展 held_report_preserves_original_fee_and_never_infers_mixed_close_allocation（以测试专用 synthetic occupancy 填满共享 map，验证新 TradeID 拒绝、两条既有 held 成交仍交付、原费及去重不变，移除仅测试填充后继续原始 repeat snapshot 验证）。源文件及调用点已静态核对，未执行 Rust 编译/测试。
 
 限制：首次撤单预留只保障已接纳的本地订单拥有相应关联容量，不能保障 SDK 接受、连接有效、任意次数重试或已恢复/外部 report order 的撤单容量。报告撤单 8192 预算、未知外部成交量、累计 TradeWitness 和单笔最多 4096 个 typed fill 的限制仍未得到生产负载证明；不承诺已接纳订单的未来所有成交均可容纳。若需要按数量预留部分成交，需先确定真实合约数量限制、整数手最小成交、账户外部活动与可接受的拒单策略，不以任意固定配额或另建经济账本冒充安全闭合。后续同机 Release M5、完整双 SDK/no SDK、正式柜台证明仍独立待验；native_send_enabled 生产常量 false 不变。
+
+### 13.63 Trader 回调与请求调度复审（2026-12-14）
+
+基线 f233f1c。检查 callback.rs、trader/query.rs、trader.rs、execution/worker.rs 及现有 pacing/private delivery 测试。保留单原生 Trader handle、单请求 ID namespace、单 callback consumer；SDK 回调先 try_reserve 再复制 payload，满队列使原生代次失效。128 个 callback slots 含已预留尚未提交的 payload；4096 retained private observations 是等待下游消费的事实，不是额外可丢弃的缓冲。consume_private 仅删除已成功消费前缀，失败保留原事件与后缀并退休代次。Arc 共享私有 order/trade payload 与该失败语义一致，不移除或替换为跨线程 SDK 指针。
+
+Worker 外层 biased select 顺序为 shutdown、private activity、route change、显式 request、后台 refresh。查询 pacing 的 1100ms 是现有原生 query attempt 最小间隔，仅在明确 -2/-3 即时 flow-control 时最多重试一次且用新 ID；不是报撤单限速。查询 pacing 与收集阶段继续消费 private facts；QueryGuard 对未完成逻辑查询（含 future drop）使代次失效，不能假设取消 Rust future 就取消 SDK 请求。已有 pacing/timeout/retained-prefix tests 覆盖该契约。
+
+**限制与裁定：** 优先级仅在下一次 select 生效，进行中的 query/refresh 可使报撤单等待，单 slot 请求队列不能承诺每种命令的独立 QoS。持续可读的 private callback 在 biased select 下也可能推迟显式 request 或 pacing timer；保留当前事实优先策略，不能在缺少完整回调 cutoff 与原生请求并发契约时反转优先级、丢弃查询或强行抢占。collect_investor_query 的查询结果 Vec 没有统一行数上限；128 队列限制不是整个查询结果的内存限制，查询响应也不能被截断为成功。后续基于实际 account-wide row counts、burst、可接受命令等待和内存预算裁定是否需要有界收集/调度改进，不臆造统一行数或延迟阈值。
+
+本轮仅进行两个保持语义的热点路径简化：[0c0098a](https://github.com/ligl/nautilus_ctp/commit/0c0098afdae5520705f93fc6d4f3eb96d5fbdca8) consume_private_events 按独立字段借用 broker/investor/account，不再逐次复制三个 String，保留相同身份及 session validity 检查；[9f6058a](https://github.com/ligl/nautilus_ctp/commit/9f6058a1dab98b0b2945c7086f5bd1dad81843e1) 在单次 serve 内复用 session evidence（共享原子状态而非缓存值）及固定 login day，减少外层循环 Arc clone/drop 与日期 String 构造，仍在原位置读取 revision/validity。run 先退出 serve 再换 native session，新的 serve 重新获取证据和日期。未改变队列、查询时序、回报投影、费用或命令准入；未运行 Rust 编译与性能测试，不量化收益。
+
+待本机恢复：除既有 M5 局部路径外，区分 callback ingress/queue/consumer、query pacing/SDK RTT 与显式命令排队时间，覆盖空闲与高 burst、有查询在途时的撤单/停机、query result row count/peak RSS、满队列及代次失效的正确性。生产发送保持关闭。至此结束无实测条件下的主动调度性能改造，转向正式柜台认证/结算确认契约研究，不重复已闭合的静态审查。
