@@ -655,3 +655,26 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     println!("native Trader lifecycle generation {expected_day}: PASS");
     Ok(())
 }
+
+// Shared test-only measurement. Sample timings include Instant overhead;
+// never subtract an assumed timer cost or treat sampled rate as end-to-end throughput.
+pub(super) fn m5_samples(path: &str, scale: usize, samples: &mut [u64]) {
+    assert!(!samples.is_empty());
+    samples.sort_unstable();
+    let n = samples.len();
+    let q = |percent: usize| samples[(n * percent).div_ceil(100).saturating_sub(1)];
+    let total: u128 = samples.iter().map(|&ns| u128::from(ns)).sum();
+    println!("M5_BENCH {}", serde_json::json!({
+        "path": path, "scale": scale, "samples": n, "sum_ns": total,
+        "min_ns": samples[0], "p50_ns": q(50), "p95_ns": q(95),
+        "p99_ns": q(99), "max_ns": samples[n-1],
+        "sampled_ops_per_sec": n as f64 * 1e9 / (total.max(1) as f64),
+    }));
+}
+
+pub(super) fn m5_measure<T>(samples: &mut Vec<u64>, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = std::hint::black_box(f());
+    samples.push(start.elapsed().as_nanos() as u64);
+    result
+}

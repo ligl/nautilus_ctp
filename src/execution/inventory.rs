@@ -503,6 +503,39 @@ mod tests {
     use crate::ctp_api::{LocalOrderIdentity, TraderHealth};
 
     #[test]
+    #[ignore = "opt-in Release M5 local path benchmark"]
+    fn benchmark_m5_inventory_deltas() -> Result<()> {
+        use super::super::tests::{m5_measure, m5_samples};
+        for scale in [1_usize, 32, 128] {
+            let ids: Vec<InstrumentId> = (0..scale).map(|i|
+                format!("rb{:02}{:02}-XSGE.CTP", 27+i/12, 1+i%12).parse().unwrap()).collect();
+            let mut book = PhysicalInventory::default();
+            for &id in &ids { book.ensure_contract(id); }
+            book.take_changes();
+            let mut open = Vec::with_capacity(20_000);
+            let mut reserve = Vec::with_capacity(20_000);
+            let mut release = Vec::with_capacity(20_000);
+            let mut close = Vec::with_capacity(20_000);
+            for i in 0..20_000 {
+                let id = ids[i%scale];
+                m5_measure(&mut open, || book.fill(id, CtpOrderSide::Buy, Offset::Open, 1))?;
+                m5_measure(&mut reserve, || book.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1))?;
+                m5_measure(&mut release, || book.release(id, CtpOrderSide::Sell, Offset::CloseToday, 1))?;
+                book.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1)?;
+                m5_measure(&mut close, || book.fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1))?;
+            }
+            for id in ids {
+                assert_eq!(book.available(id, PositionSide::Long, Offset::CloseToday)?, Quantity::from(0));
+            }
+            for (name, values) in [("inventory_open", &mut open), ("inventory_reserve", &mut reserve),
+                ("inventory_release", &mut release), ("inventory_close", &mut close)] {
+                m5_samples(name, scale, values);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incremental_bucket_keeps_reservations_and_real_fills_conserved() {
         let id = "rb2701-XSGE.CTP".parse().unwrap();
         let mut book = PhysicalInventory::default();

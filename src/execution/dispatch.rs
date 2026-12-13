@@ -1523,6 +1523,75 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "opt-in Release M5 local path benchmark"]
+    fn benchmark_m5_submit_and_inventory_publication() -> Result<()> {
+        use super::super::tests::{m5_measure, m5_samples};
+        use crate::execution::intent::tests::{command, contract};
+        use nautilus_model::enums::AccountType;
+        let cmd = command();
+        let trader = cmd.trader_id;
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let instrument = contract();
+        let id = instrument.id();
+        let at = UnixNanos::default();
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument)?;
+        let order = OrderAny::Limit(LimitOrder::new(
+            trader, cmd.strategy_id, id, cmd.client_order_id, OrderSide::Buy,
+            Quantity::from(1), Price::from("3100"), TimeInForce::Day, None,
+            false, false, false, None, None, None, None, None, None, None,
+            None, None, None, cmd.order_init.tags.clone(), UUID4::new(), at,
+        ));
+        cache.add_order(order, None, Some(client), false)?;
+        cache.build_index();
+        let prepare = || prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe]);
+        for _ in 0..1024 { std::hint::black_box(prepare()?); }
+        let mut timings = Vec::with_capacity(20_000);
+        for _ in 0..20_000 {
+            let prepared = m5_measure(&mut timings, prepare)?;
+            assert_eq!(prepared.native.quantity, 1);
+        }
+        m5_samples("submit_prepare_open", 1, &mut timings);
+
+        for scale in [1_usize, 32, 128] {
+            let emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+                trader, account, AccountType::Margin, Some(Currency::CNY()));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+            let profile = CommissionPolicy::offline(HashMap::new(), false);
+            let mut dispatch = Dispatch::new(emitter, profile, None, tx.into());
+            dispatch.baseline_day = Some("20261201".into());
+            dispatch.inventory_valid = true;
+            let ids: Vec<InstrumentId> = (0..scale).map(|i|
+                format!("rb{:02}{:02}-XSGE.CTP", 27+i/12, 1+i%12).parse().unwrap()).collect();
+            for &id in &ids { dispatch.inventory.ensure_contract(id); }
+            dispatch.publish_availability()?;
+            for _ in &ids { rx.try_recv()?; }
+            assert!(rx.try_recv().is_err());
+            let mut samples = Vec::with_capacity(20_000);
+            for i in 0..21_024 {
+                let id = ids[(i/2)%scale];
+                if i%2==0 {
+                    dispatch.inventory.fill(id, CtpOrderSide::Buy, Offset::Open, 1)?;
+                } else {
+                    dispatch.inventory.reserve(id, CtpOrderSide::Sell, Offset::CloseToday, 1)?;
+                    dispatch.inventory.fill(id, CtpOrderSide::Sell, Offset::CloseToday, 1)?;
+                }
+                if i<1024 { dispatch.publish_availability()?; }
+                else { m5_measure(&mut samples, || dispatch.publish_availability())?; }
+                assert!(matches!(rx.try_recv()?, DataEvent::Data(Data::Custom(_))));
+                assert!(rx.try_recv().is_err(), "ordinary delta publishes just the changed instrument");
+            }
+            assert_eq!(dispatch.inventory.instruments().count(), scale);
+            for id in ids {
+                assert_eq!(dispatch.inventory.available(id, PositionSide::Long, Offset::CloseToday)?, Quantity::from(0));
+            }
+            m5_samples("inventory_delta_publish", scale, &mut samples);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unsent_denial_attempts_all_members_after_delivery_error() {
         let mut attempted = Vec::new();
         let result = attempt_all([1, 2, 3], |id| {

@@ -878,3 +878,11 @@ Owner 明确 CTP 目标部署约束：柜台按日定时开放，不以持续多
 4. 保留重复正常交易会话/断线的释放、代次隔离和资源回收测试，以发现跨代泄漏；不再将连续多日不间断 Trader 连接或无限历史驻留列为优先目标。既有 §13.35 上游 clean shutdown 限制、M3 外部证据阻塞、M4 表达边界、全量双 SDK/no SDK 回归与生产发送门禁不变。
 
 本节仅调整 M5 优先级和验收目标，未执行 benchmark、未修改生产实现、未确定交易负载数值或生产性能预算。
+
+### 13.50 M5-A 局部 Release 基准（候选，2026-12-13）
+
+复查当前源码确认普通 inventory delta 只发布 changed instrument（dispatch.rs publish_availability），非 §13.22 旧全历史扫描候选；PhysicalInventory 是按 instrument/side 的增量数量与承诺。需要测量而非推测：mutate 中重复 split/lookup、take_changes 的 HashSet 分配、每次 observation Vec/CustomData 构造、submit prepare 的 Core 查找和 clone、ReportRoutes 的 mutex、字符串 key/ID/fee/时间解析、held scan。尚未证实这些是主要瓶颈，不先改生产。
+
+新增 test-only benchmark_m5_ 三入口：标准 Core Cache 中有效单笔开仓 prepare_submit（不执行 SDK/native send）；1/32/128 个 synthetic SHFE 合约覆盖的 inventory 开/冻结/撤销释放/实际平仓局部增量及改变合约的标准 CustomData 入队；256/2048/4096 distinct order+trade 标准 ReportRoutes order/fill/terminal/duplicate fill（真实生产函数、已知较早 fixture fee rate、每笔原生 identity 独立，不重复造经济事实；同步 drain receiver 与准确手续费/去重/容量断言）。后一组是累计不同 witness 的负载区间，不是连续连接时长或吞吐上界，不修改任何 cap。每组保留 p50/p95/p99/max、样本数和 sampled_ops_per_sec（含计时开销、排除 fixture 构造与 drain，不等同连续吞吐）。使用已有 Data Release benchmark，不重造行情聚合器。
+
+统一 run-m5-baseline.py 默认双 SDK、各五次独立 Release 测量，自动按 pin 解析头、独立环境覆盖、可选 CPU pin，保存 commit、锁、硬件、rustc、raw logs、样本及报告、hash；Data 在第一 SDK 同样重复测量并保留原有输出。无固定性能阈值，不据 exit0 声称性能达标；运行实际输出之后再决定 A/B 与优化。此轮不含 native callback bridge→worker queue、SDK submit/cancel 入口、typed dispatch 整体、Core apply、真实柜台 RTT、内存峰值、跨代资源回收等后续独立测量；不将局部基准冒充端到端验收。候选尚未本机编译，M5-A 结果待本机证据。

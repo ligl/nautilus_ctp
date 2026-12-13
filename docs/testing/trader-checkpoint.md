@@ -858,3 +858,7 @@ Owner 7960d4a 集中回归：CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 PASS
 ### M5 性能优先与会话级资源边界（2026-12-13）
 
 Owner 明确目标 CTP 柜台定时开放，性能优先于单连接长期运行。依实施契约 §13.49，先建立 Release 行情及 Execution 热点路径基线、同机 A/B 和峰值负载指标；资源验收聚焦单会话容量、峰值/增长及跨 session/generation 的正确释放，不为连续多日连接引入 TTL/LRU/复杂退休系统。交易日不等同 session，未决命令、迟到回报和 first fee 不凭时间清空。当前只调整计划，无性能实测、代码修改或生产门禁变更。
+
+### M5-A Release 局部基准候选（2026-12-13）
+
+新增 benchmark_m5_submit_and_inventory_publication、benchmark_m5_inventory_deltas、benchmark_m5_report_delivery 及独立双 SDK run-m5-baseline.py，保留 Data Release benchmark，详见实施契约 §13.50。默认五次重复，按 SDK header 隔离、可选 CPU pin、输出 28 个局部测量组合/次及 raw logs；不连接柜台、不调用原生报撤单、不改生产逻辑。尚未本机编译和测量，MEASURED_REVIEW_REQUIRED 也不等于验收 PASS。M5-B/C 等待基线，M3 与停机限制不变。

@@ -896,6 +896,87 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "opt-in Release M5 local path benchmark"]
+    fn benchmark_m5_report_delivery() -> Result<()> {
+        use super::super::tests::{m5_measure, m5_samples};
+        use nautilus_model::enums::AccountType;
+        let day = "20261201";
+        let at = reconciliation::event_time(day, "09:05:00")?;
+        let executed = reconciliation::event_time(day, "09:01:00")?;
+        let account = AccountId::from("CTP-TEST");
+        for scale in [256_usize, 2048, MAX_REPORT_ORDER_WITNESSES] {
+            let definition = contract();
+            let id = definition.id();
+            let mut cache = Cache::default();
+            cache.add_instrument(definition)?;
+            let routes = ReportRoutes::default();
+            let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
+            routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+            let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
+                TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+            emitter.set_sender(tx);
+            let rates = RateFacts::for_fee_test_contract(executed.as_u64() - 1, id);
+            let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
+            let mut order_samples = Vec::with_capacity(scale);
+            let mut fill_samples = Vec::with_capacity(scale);
+            let mut replay_samples = Vec::with_capacity(scale);
+            let mut terminal_samples = Vec::with_capacity(scale);
+            for i in 1..=scale {
+                let system = i.to_string();
+                let row = TradeSnapshot {
+                    order_ref: system.clone(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
+                    system_id: system.clone(), trade_id: system.clone(), side: Some(CtpOrderSide::Buy),
+                    offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
+                    date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
+                };
+                let native = OrderSnapshot {
+                    local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: system.clone() },
+                    order_status: b'3' as i8, order_submit_status: b'3' as i8,
+                    exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: system.clone(),
+                    side: row.side, offset: row.offset, state: Some(OrderState::Resting),
+                    is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+                    price: row.price, insert_date: day.into(), insert_time: "09:00:00".into(),
+                    cancel_time: String::new(), trading_day: day.into(),
+                };
+                let terminal = OrderSnapshot { order_status: b'0' as i8, state: Some(OrderState::Filled),
+                    traded: 1, remaining: 0, ..native.clone() };
+                let order = TraderPrivateEvent::Order(at, Arc::new(
+                    InvestorRow::order_for_test(native, "test", "investor", "funds", &system)));
+                m5_measure(&mut order_samples, || routes.deliver_live(1, day, &emitter, order, Some(&rates)))?;
+                assert!(matches!(events.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
+                let observation = Arc::new(InvestorRow::trade_for_test(row, "test", "investor"));
+                let fill = TraderPrivateEvent::Trade(at, Arc::clone(&observation));
+                m5_measure(&mut fill_samples, || routes.deliver_live(1, day, &emitter, fill, Some(&rates)))?;
+                let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = events.try_recv()? else {
+                    anyhow::bail!("Expected measured standard fill");
+                };
+                assert_eq!(fill.commission, expected);
+                assert_eq!(fill.trade_id, reconciliation::trade_id(id, day, &system)?);
+                let end = TraderPrivateEvent::Order(at, Arc::new(
+                    InvestorRow::order_for_test(terminal, "test", "investor", "funds", &system)));
+                m5_measure(&mut terminal_samples, || routes.deliver_live(1, day, &emitter, end, Some(&rates)))?;
+                assert!(matches!(events.try_recv()?, ExecutionEvent::Report(ExecutionReport::Order(_))));
+                let replay = TraderPrivateEvent::Trade(at, observation);
+                m5_measure(&mut replay_samples, || routes.deliver_live(1, day, &emitter, replay, None))?;
+                assert!(events.try_recv().is_err(), "duplicate fill must not be published");
+            }
+            {
+                let active = routes.active.lock().unwrap();
+                let live = active.as_ref().unwrap();
+                assert_eq!(live.native_orders.len(), scale);
+                assert_eq!(live.trades.len(), scale);
+                assert!(live.held.is_empty());
+            }
+            for (name, values) in [("report_order", &mut order_samples), ("report_fill", &mut fill_samples),
+                ("report_terminal", &mut terminal_samples), ("report_duplicate_fill", &mut replay_samples)] {
+                m5_samples(name, scale, values);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn all_market_external_private_fee_shares_bound_rates_without_repricing() -> Result<()> {
         use crate::common::parse::{CtpInstrument, parse_future};
         use nautilus_model::enums::AccountType;
