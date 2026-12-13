@@ -145,10 +145,14 @@ impl CommandAttempts {
     }
 
     pub(super) fn pending_report_cancels(&self) -> impl Iterator<Item = VenueOrderId> + '_ {
-        self.by_request.values().filter_map(|record| match record.kind {
-            CommandKind::ReportCancel(cancel) if record.rejected.is_none() => Some(cancel.venue),
-            _ => None,
-        })
+        // Most local-only sessions have no report-owned cancel attempts.
+        // Do not traverse the retained local insert/cancel witnesses then.
+        (self.report_count != 0).then_some(&self.by_request)
+            .into_iter().flat_map(|records| records.values())
+            .filter_map(|record| match record.kind {
+                CommandKind::ReportCancel(cancel) if record.rejected.is_none() => Some(cancel.venue),
+                _ => None,
+            })
     }
 }
 
