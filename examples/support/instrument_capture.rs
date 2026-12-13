@@ -111,14 +111,42 @@ mod tests {
     fn capture_preserves_native_quantity_facts_without_fabricating_missing_values() {
         let old = read(&[sample()]).unwrap().pop().unwrap();
         assert!(CtpOrderQuantityLimits::from_contract(&old).unwrap().is_none());
+        assert_eq!(old.min_quantity, Some(nautilus_model::types::Quantity::from(1)));
+        assert_eq!(old.max_quantity, None);
         let mut recorded = sample();
         recorded["data"]["MinLimitOrderVolume"] = json!(2);
         recorded["data"]["MinMarketOrderVolume"] = json!(2);
         recorded["data"]["MaxLimitOrderVolume"] = json!(100);
         recorded["data"]["MaxMarketOrderVolume"] = json!(100);
         let definition = read(&[recorded]).unwrap().pop().unwrap();
-        assert_eq!(definition.min_quantity, Some(nautilus_model::types::Quantity::from(2)));
-        assert_eq!(definition.max_quantity, Some(nautilus_model::types::Quantity::from(100)));
+        // Native order-size constraints are market evidence, not the
+        // instrument's generic quantity/position bounds in Core.
+        assert_eq!(definition.min_quantity, old.min_quantity);
+        assert_eq!(definition.max_quantity, old.max_quantity);
+        let limits = CtpOrderQuantityLimits::from_contract(&definition).unwrap().unwrap();
+        assert_eq!(limits, CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(2),
+            max_limit_order_volume: Some(100),
+            min_market_order_volume: Some(2),
+            max_market_order_volume: Some(100),
+        });
+        assert!(limits.check_limit_quantity(1).is_err());
+        assert!(limits.check_limit_quantity(2).is_ok());
+        assert!(limits.check_limit_quantity(100).is_ok());
+        assert!(limits.check_limit_quantity(101).is_err());
+
+        let mut partial = sample();
+        partial["data"]["MinLimitOrderVolume"] = json!(0);
+        partial["data"]["MaxLimitOrderVolume"] = json!(100);
+        let definition = read(&[partial]).unwrap().pop().unwrap();
+        assert_eq!(definition.min_quantity, old.min_quantity);
+        assert_eq!(definition.max_quantity, old.max_quantity);
+        assert_eq!(CtpOrderQuantityLimits::from_contract(&definition).unwrap(), Some(CtpOrderQuantityLimits {
+            min_limit_order_volume: Some(0),
+            max_limit_order_volume: Some(100),
+            min_market_order_volume: None,
+            max_market_order_volume: None,
+        }));
     }
 
     #[test]
