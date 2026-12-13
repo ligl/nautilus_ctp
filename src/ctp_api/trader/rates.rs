@@ -168,24 +168,6 @@ impl Serialize for CommissionRateObservations {
 }
 
 impl CommissionRateObservations {
-    /// Coverage means a scoped rate row was observed, not that its six
-    /// values are all valid or that its effective time is certified.
-    pub(crate) fn has_contract(&self, instrument: InstrumentId, day: &str) -> bool {
-        self.login_trading_day == day && self.contracts.iter().any(|row| row.instrument_id == instrument)
-    }
-
-    fn append_commission(prior: Option<&Self>, day: String, row: ContractCommissionObservation) -> Result<Self> {
-        let mut facts = if let Some(prior) = prior {
-            ensure!(prior.login_trading_day == day, "CTP commission observation belongs to another trading day");
-            ensure!(!prior.has_contract(row.instrument_id, &day), "CTP commission observation already exists");
-            prior.clone()
-        } else {
-            Self { login_trading_day: day, contracts: Vec::new() }
-        };
-        facts.contracts.push(row);
-        Ok(facts)
-    }
-
     /// Calculate from the bound observation, not from an instrument-wide fee
     /// model. Caller must independently establish effective-time applicability.
     /// The returned timestamp identifies the rate observation, not the fill.
@@ -248,29 +230,7 @@ impl TraderSession {
         Ok(facts)
     }
 
-    /// Acquire a missing commission row independently of margin and funds
-    /// diagnostics. Only the same bound session can extend its own facts.
-    /// Keep old observations while routing private callbacks during both
-    /// requests. The caller installs the new snapshot only after success.
-    pub(crate) async fn query_missing_commission(&mut self, prior: Option<&CommissionRateObservations>,
-        instrument: InstrumentId, timeout: Duration,
-        on_private: &mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send),
-    ) -> Result<Option<CommissionRateObservations>> {
-        let day = self.query_identity()?.0.trading_day.clone();
-        if let Some(prior) = prior {
-            ensure!(prior.login_trading_day == day && !prior.has_contract(instrument, &day),
-                "CTP missing commission query requires a new same-day contract");
-        }
-        let guard = QueryGuard::new(&self.session_valid);
-        let row = time::timeout(timeout, self.collect_commission_contract(instrument, Some(on_private)))
-            .await.context("CTP independent commission query timed out")??;
-        // A successful terminal response without a row completes the
-        // query without establishing a rate or invalidating transport.
-        guard.complete()?;
-        row.map(|row| CommissionRateObservations::append_commission(prior, day, row)).transpose()
-    }
-
-    /// Shared exact lookup and scope binding for prefetch and on-demand acquisition.
+    /// Exact lookup and scope binding for startup prefetch.
     async fn collect_commission_contract(&mut self, instrument: InstrumentId,
         mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
     ) -> Result<Option<ContractCommissionObservation>> {
@@ -433,32 +393,6 @@ mod tests {
                 contracts: vec![ContractCommissionObservation { instrument_id: id, multiplier: 10, commission }],
             }
         }
-    }
-
-    #[test]
-    fn commission_only_acquisition_does_not_require_or_replace_other_observations() {
-        let first = CommissionRateObservations::for_fee_test(1);
-        let id: InstrumentId = "rb2702-XSGE.CTP".parse().unwrap();
-        let row = CommissionRateObservations::for_fee_test_contract(2, id).contracts.remove(0);
-        let only = CommissionRateObservations::append_commission(None, "20261201".into(), row.clone()).unwrap();
-        let merged = CommissionRateObservations::append_commission(Some(&first), "20261201".into(), row.clone()).unwrap();
-        for facts in [&only, &merged] {
-            let json = serde_json::to_value(facts).unwrap();
-            assert_eq!(json["schema_version"], 2);
-            assert_eq!(json["effective_time_verified"], false);
-            assert_eq!(json.get("broker_params"), Some(&serde_json::Value::Null));
-            for contract in json["contracts"].as_array().unwrap() {
-                assert_eq!(contract.get("margin"), Some(&serde_json::Value::Null));
-            }
-        }
-        assert_eq!(first.contracts.len(), 1);
-        assert!(merged.has_contract(id, "20261201"));
-        assert!(!merged.has_contract(id, "20261202"));
-        assert_eq!(merged.estimate_commission(id, "20261201", Offset::Open,
-            Decimal::from(3100), Decimal::TEN, 1).unwrap(), (Decimal::new(31062, 4), 2));
-        assert_eq!(merged.contracts[0].commission.received_at_ns, 1);
-        assert!(CommissionRateObservations::append_commission(Some(&merged), "20261201".into(), row.clone()).is_err());
-        assert!(CommissionRateObservations::append_commission(Some(&first), "20261202".into(), row).is_err());
     }
 
     #[test]
