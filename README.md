@@ -55,7 +55,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 **当前主线（2026-12-14）：** [总规范 §13.57–13.60](docs/architecture/ctp-refactoring-implementation.md) 已开展 Execution、Data、CTP API、Calendar、Provider、Common 与跨层结构终审。主要静态收敛已实施，下一门禁为当前提交的完整离线回归与独立 M5 同机 Release A/B。保留 M3 实际计费及冻结/跨日事实补证、M4 Core 标准恢复和上游停机/经济修正限制；不以结构审查替代实证，不扩大生产能力。
 
-在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离按需报单不受此列表限制。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
+在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离开仓报单必须具备当前会话已验证的适用费率，否则本地拒绝，不在报单路径临时查询合约或费率。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
 
 - 私有成交回报与对账查询共用同一连接的观测费率。只估算同一登录交易日、成交秒起点晚于费率观测的已配置投机期货成交。显式 Open、CloseToday、CloseYesterday 分别取开仓、平今、平仓档。普通 Close 分别用合约的平仓和平今费率按成交价计算每手费用。两档参数均有效且未舍入金额相等时即可估算。金额不同时，缺少今昨分配依据就无法确定费用。
 - Core 已入账的成交按原费用重放。独立成交查询要求已确认的委托身份，并支持当前会话内带起止时间的查询。MassStatus 可凭完整原生委托及成交信息报告新增外部开仓。外部平仓的逻辑持仓归属交给 Core，未证明归属的历史平仓仍受限。
@@ -222,4 +222,4 @@ bash test.sh --full --release  # 额外启用 Release 性能基准和 Soak
 
 ### 账户观测配置
 
-`CtpExecutionClientConfig.account_refresh_interval` 为可选空闲资金观测周期。使用 `None` 保留既有活动触发和标准 QueryAccount；使用 `Some(Duration)` 时由已激活的 TraderWorker 在原有原生查询节流下进行周期观测，不能保证严格实时。配置示例中的 struct literal 须包含该字段。此功能在 `4a2639e` 离线回归中通过单元和隔离原生 lifecycle 验证，非生产交易验收。
+`CtpExecutionClientConfig.account_refresh_interval` 为可选自动资金观测周期。`None` 保留活动触发和显式 QueryAccount；`Some(Duration)` 将活动合并至固定周期（从上次刷新结束计算，仍受 native pacing、命令优先及 SDK RTT 约束），不因订单/成交活动提前发自动查询。显式 QueryAccount 不受该周期限制。该配置影响资金时效与命令排队，不能保证严格实时，也不能消除正在执行的查询对后续命令的阻塞。配置示例中的 struct literal 须包含该字段。2026-12-14 调度修改尚待本机双 SDK 验证，旧版 `4a2639e` 的结果不作为当前实现验收。
