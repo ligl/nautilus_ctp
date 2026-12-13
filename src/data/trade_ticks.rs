@@ -66,10 +66,42 @@ impl TradeTicks {
         };
         let Some((price, quantity)) = trade else { return Ok(None) };
         let size = Quantity::from_decimal_dp(quantity.into(), instrument.size_precision)?;
-        let id = TradeId::new_checked(format!("CTP-{:x}-{:x}", current.ts_event.as_u64(), current.volume))?;
+        let id = synthetic_trade_id(current.ts_event.as_u64(), current.volume)?;
         Ok(Some(TradeTick::new_checked(
             instrument.id, price, size, AggressorSide::NoAggressor,
             id, current.ts_event, snapshot.raw.received,
         )?))
+    }
+}
+
+
+// The pinned Core TradeId uses a 36-byte inline StackStr. Native volume
+// originates from nonnegative i32, so 4 + 16 + 1 + 8 bytes always fit.
+// Preserve the existing textual ID; do not create an intermediate String.
+fn synthetic_trade_id(timestamp: u64, volume: u64) -> Result<TradeId> {
+    use std::io::Write;
+    let mut bytes = [0_u8; 36];
+    let used = {
+        let mut remaining = bytes.as_mut_slice();
+        write!(&mut remaining, "CTP-{timestamp:x}-{volume:x}")?;
+        36 - remaining.len()
+    };
+    Ok(TradeId::from_bytes(&bytes[..used])?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_trade_identity_preserves_existing_encoding() -> Result<()> {
+        for timestamp in [0, 1, 0x1234, u64::MAX] {
+            for volume in [0, 1, 42, i32::MAX as u64] {
+                assert_eq!(synthetic_trade_id(timestamp, volume)?,
+                    TradeId::new_checked(format!("CTP-{timestamp:x}-{volume:x}"))?);
+            }
+        }
+        assert!(synthetic_trade_id(u64::MAX, u64::MAX).is_err());
+        Ok(())
     }
 }
