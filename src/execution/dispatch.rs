@@ -390,133 +390,47 @@ fn retained_unknown_commission(cache: &Cache, account: AccountId) -> bool {
             .any(|position| position.events.iter().any(unknown))
 }
 
-/// Native identity and replay witnesses for the isolated send fixture.
-/// Physical quantities are separately prepared by the caller.
-pub(super) struct NativeRouteSeed {
-    orders: HashMap<ClientOrderId, Tracked>,
-    terminal: HashMap<ClientOrderId, TerminalReceipt>,
-    by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
-    by_venue: HashMap<VenueOrderId, ClientOrderId>,
-    by_wire: HashMap<(CtpExchange, String), InstrumentId>,
-    trade_owner: HashMap<TradeId, ClientOrderId>,
-    unknown_fee: bool,
-}
-
-impl NativeRouteSeed {
-    pub(super) fn prepare(
-        coverage: &crate::ctp_api::ExecutionCoverage, cache: &Cache,
-        mass: &nautilus_model::reports::ExecutionMassStatus,
-        trader: TraderId, client: ClientId,
-        account: AccountId, exchanges: &[CtpExchange],
-    ) -> Result<Self> {
-        coverage.ensure_current()?;
-        ensure!(mass.account_id == account && mass.client_id == client
-            && coverage.orders.len() <= MAX_ORDERS + MAX_TERMINAL_RECEIPTS,
-            "CTP recovery account, route or native order capacity conflict");
-        let mut orders = HashMap::new();
-        let mut terminal = HashMap::new();
-        let mut by_local = HashMap::new();
-        let mut by_venue = HashMap::new();
-        let mut by_wire = HashMap::new();
-        let mut trade_owner = HashMap::new();
-        let reports = mass.order_reports();
-        let mut checked_positions = HashSet::new();
-        for observation in &coverage.orders {
-            let row = observation.order();
-            let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
-            let venue = order_id(id, &row.trading_day, &row.system_id)?;
-            let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
-            if reconciliation::report_owned(cache, report)? {
-                // Already validated by the common MassStatus projection.
-                // ReportRoutes owns this history and its native selectors.
-                // Do not require an external order to have a local intent.
-                continue;
-            }
-            ensure!(row.state.is_some(), "CTP native command recovery status not verified");
-            let definition = reconciliation::contract(cache, id)?;
-            let owner = report.client_order_id.context("Missing local Core order identity")?;
-            let order = cache.order(&owner).context("CTP recovery missing Core order")?;
-            let context = OrderContext::from(&*order);
-            reconciliation::check_report_terms(&context, report)?;
-            ensure!(order.filled_qty() == report.filled_qty
-                && (!order.is_closed() || order.status() == report.order_status)
-                && order.venue_order_id() == Some(venue)
-                && row.local.is_complete()
-                && observation.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
-                "CTP execution recovery requires exact covered Core and native order identity/offset");
-            let offset = row.offset.context("Missing native recovery offset")?;
-            if matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled) {
-                // Only a working local order needs the original submit
-                // contract. Terminal facts already passed report validation.
-                let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
-                ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
-                    "CTP isolated local command recovery outside validated fixture scope");
-                ensure!(intent.instrument_id == id && offset == intent.offset
-                    && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
-                    "CTP active recovery native terms conflict with Core intent");
-                if let Some(position_id) = intent.position_id {
-                    let position = cache.position(&position_id).context("Missing recovered logical close position")?;
-                    validate_logical_close_scope(&position, &intent, account)?;
-                    if checked_positions.insert(position_id) {
-                        logical_close_available(cache, &position, None)?;
-                    }
-                }
-            }
-            let wire = (split_future_id(&id)?.1, row.instrument.clone());
-            ensure!(by_wire.insert(wire, id).is_none_or(|prior| prior == id)
-                && by_local.insert(row.local.clone(), owner).is_none()
-                && by_venue.insert(venue, owner).is_none(),
-                "CTP recovery duplicate native association");
-            let canceled = (report.order_status == OrderStatus::Canceled).then_some((row.traded, report.ts_last));
-            ensure!(orders.insert(owner, Tracked {
-                context, offset, native_quantity: row.quantity, instrument: definition.clone(),
-                local: row.local.clone(), insert: None, cancel: None,
-                venue: Some((venue, Arc::new(observation.clone()))),
-                query_binding: false, acceptance_report_pending: false, cancel_report: None,
-                trades: HashMap::new(), filled: i64::from(row.traded), canceled,
-                cancel_emitted: canceled.is_some(), rejected: false, rejected_cancels: HashMap::new(),
-            }).is_none(), "CTP recovery duplicate Core order association");
+/// Keep the existing working-order intent/close safety checks at startup.
+/// Recovered orders and fills themselves belong to the common report route.
+/// Only orders actually submitted in this generation enter typed Dispatch.
+pub(super) fn validate_recovered_commands(
+    coverage: &crate::ctp_api::ExecutionCoverage, cache: &Cache,
+    mass: &nautilus_model::reports::ExecutionMassStatus,
+    trader: TraderId, client: ClientId, account: AccountId, exchanges: &[CtpExchange],
+) -> Result<bool> {
+    coverage.ensure_current()?;
+    ensure!(mass.account_id == account && mass.client_id == client,
+        "CTP recovery account or route conflict");
+    let reports = mass.order_reports();
+    let mut checked_positions = HashSet::new();
+    for observation in &coverage.orders {
+        let row = observation.order();
+        let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        let venue = order_id(id, &row.trading_day, &row.system_id)?;
+        let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
+        if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+            || reconciliation::reconciliation_created_order(cache, report)? {
+            continue;
         }
-        let mut totals = HashMap::<ClientOrderId, i64>::new();
-        let observed = now();
-        for observation in &coverage.trades {
-            let row = observation.trade();
-            let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
-            let venue = order_id(id, &row.trading_day, &row.system_id)?;
-            let report = reports.get(&venue).context("CTP recovery missing trade order report")?;
-            if reconciliation::report_owned(cache, report)? {
-                continue;
+        let owner = report.client_order_id.context("Missing local Core order identity")?;
+        let intent = SubmitIntent::from_recovered_order(cache, owner, trader, client, account, exchanges)?;
+        ensure!(split_future_id(&intent.instrument_id)?.1 == CtpExchange::Shfe,
+            "CTP isolated local command recovery outside validated fixture scope");
+        ensure!(intent.instrument_id == id && row.offset == Some(intent.offset)
+            && row.quantity == intent.quantity && row.price == Some(intent.limit_price.as_decimal()),
+            "CTP active recovery native terms conflict with Core intent");
+        if let Some(position_id) = intent.position_id {
+            let position = cache.position(&position_id).context("Missing recovered logical close position")?;
+            validate_logical_close_scope(&position, &intent, account)?;
+            if checked_positions.insert(position_id) {
+                logical_close_available(cache, &position, None)?;
             }
-            let owner = *by_venue.get(&venue).context("CTP recovery missing local trade order")?;
-            let tracked = orders.get_mut(&owner).context("CTP recovery inconsistent order index")?;
-            let (trade_id, _, _) = reconciliation::trade_fact(row,
-                tracked.venue.as_ref().context("CTP recovery missing native order")?.1.order(),
-                &tracked.instrument, observed)?;
-            ensure!(tracked.trades.len() < MAX_TRADES_PER_ORDER
-                && trade_owner.insert(trade_id, owner).is_none(),
-                "CTP recovery duplicate trade or trade capacity exceeded");
-            tracked.trades.insert(trade_id, Arc::new(observation.clone()));
-            let total = totals.entry(owner).or_default();
-            *total = total.checked_add(i64::from(row.quantity)).context("CTP recovery fill quantity overflow")?;
         }
-        ensure!(orders.iter().all(|(id, tracked)| tracked.filled == totals.get(id).copied().unwrap_or_default()),
-            "CTP recovery cumulative fills differ from retained trades");
-        let completed: Vec<_> = orders.iter().filter_map(|(id, order)| order.is_terminal().then_some(*id)).collect();
-        for id in completed {
-            terminal.insert(id, TerminalReceipt::from(orders.remove(&id).expect("selected terminal order")));
-        }
-        ensure!(orders.len() <= MAX_ORDERS && terminal.len() <= MAX_TERMINAL_RECEIPTS,
-            "CTP active or terminal native capacity exceeded");
-        // A prior-day fill with unknown commission must not be silently
-        // converted into a known fee when the native generation changes.
-        let unknown_fee = retained_unknown_commission(cache, account);
-        coverage.ensure_current()?;
-        Ok(Self { orders, terminal, by_local, by_venue, by_wire, trade_owner, unknown_fee })
     }
-
-    pub(super) fn instruments(&self) -> impl Iterator<Item = InstrumentId> + '_ {
-        self.by_wire.values().copied()
-    }
+    coverage.ensure_current()?;
+    // Preserve the existing unknown-fee exposure guard without rebuilding
+    // a second copy of terminal orders or their trades.
+    Ok(retained_unknown_commission(cache, account))
 }
 
 pub(super) struct Dispatch {
@@ -582,10 +496,11 @@ impl Dispatch {
 
     pub(super) fn ready(&self) -> bool { self.baseline_day.is_some() }
 
-    /// Isolated fixture startup: separately supplied native attribution
-    /// and physical projection. Native coverage seeds only the OrderRef allocator.
+    /// Isolated send admission, independent of restored order ownership.
+    /// Native coverage seeds the OrderRef allocator; Core owns history.
     pub(super) fn install_routes(&mut self, session: &mut TraderSession,
-        coverage: &crate::ctp_api::ExecutionCoverage, seed: NativeRouteSeed, physical: Option<PhysicalInventory>) -> Result<()> {
+        coverage: &crate::ctp_api::ExecutionCoverage, unknown_fee: bool,
+        instruments: Vec<InstrumentId>, physical: Option<PhysicalInventory>) -> Result<()> {
         ensure!(!self.ready() && self.orders.is_empty() && self.terminal.is_empty() && self.by_request.is_empty()
             && self.held.is_empty(), "CTP native routes already installed or contaminated");
         coverage.ensure_current()?;
@@ -593,14 +508,8 @@ impl Dispatch {
         coverage.ensure_current()?;
         self.inventory_valid = physical.is_some();
         self.inventory = physical.unwrap_or_default();
-        for id in seed.instruments() { self.inventory.ensure_contract(id); }
-        self.orders = seed.orders;
-        self.terminal = seed.terminal;
-        self.by_local = seed.by_local;
-        self.by_venue = seed.by_venue;
-        self.by_wire = seed.by_wire;
-        self.trade_owner = seed.trade_owner;
-        self.unknown_fee = seed.unknown_fee;
+        for id in instruments { self.inventory.ensure_contract(id); }
+        self.unknown_fee = unknown_fee;
         self.baseline_day = Some(coverage.login_trading_day.clone());
         self.publish_availability()
     }
@@ -1055,7 +964,7 @@ impl Dispatch {
     /// One routing decision for every callback. In particular, the
     /// absence of a tracked association is not evidence of external
     /// ownership when a pending submit or conflicting selector exists.
-    fn owns_event(&self, event: &TraderPrivateEvent) -> Result<bool> {
+    fn owns_event(&self, routes: &ReportRoutes, epoch: u64, event: &TraderPrivateEvent) -> Result<bool> {
         match event {
             TraderPrivateEvent::Command(..) => Ok(true),
             TraderPrivateEvent::Order(_, observation) => {
@@ -1078,6 +987,10 @@ impl Dispatch {
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
                 let Some(id) = self.by_wire.get(&(exchange, row.instrument.clone())) else { return Ok(false); };
                 let venue = order_id(*id, &row.trading_day, &row.system_id)?;
+                if routes.has_order_witness(epoch, venue)? {
+                    ensure!(!self.by_venue.contains_key(&venue), "CTP venue has conflicting native owners");
+                    return Ok(false);
+                }
                 if self.by_venue.contains_key(&venue) { return Ok(true); }
                 Ok(self.orders.values().any(|order| order.instrument.id() == *id
                     && order.venue.is_none() && !order.rejected && order.local.order_ref == row.order_ref))
@@ -1096,7 +1009,7 @@ impl Dispatch {
                     "CTP private trade outside native day"),
                 TraderPrivateEvent::Command(..) => {},
             }
-            let tracked = self.owns_event(&event)?;
+            let tracked = self.owns_event(routes, epoch, &event)?;
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
                 let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;

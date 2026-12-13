@@ -161,6 +161,8 @@ def main():
                        help="run single and batch unsupported-cancellation-parameter outcomes")
     modes.add_argument("--command-races", action="store_true",
                        help="run withheld pre-send rate shutdown and mixed native cancel outcomes")
+    modes.add_argument("--working-recovery", action="store_true",
+                       help="run recovered working open/close and conflicting recovery cases")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -181,7 +183,7 @@ def main():
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
-        for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races else ("same", "next", "explicit", "partial", "full")):
+        for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races or args.working_recovery else ("same", "next", "explicit", "partial", "full")):
             next_day = case == "next"
             explicit = case in ("explicit", "partial", "full")
             lifecycle_env = env.copy()
@@ -223,7 +225,7 @@ def main():
             return
 
         # Native SDK callback, selector and revision diagnostics; no file ledger.
-        for scenario in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
+        for scenario in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races or args.working_recovery else ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "cancel-unknown", "cancel-error", "insert-conflicting-reply",
                          "insert-accepted-no-response")):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
@@ -249,6 +251,7 @@ def main():
             (("modify-denied", ""), ("batch-modify-denied", "")) if args.modify_denied else
             (("cancel-denied", ""), ("batch-cancel-denied", "")) if args.cancel_denied else
             (("commission-shutdown", "rates-on-demand"), ("batch-cancel-rejected", ""), ("batch-cancel-late", "")) if args.command_races else
+            (("r3-working", ""), ("r3-close-working", ""), ("r3-close-offset-conflict", ""), ("r4-prior-active-conflict", ""), ("r3-physical-refresh", "")) if args.working_recovery else
             (("r1-fill", "settlement-cents"), ("r1-fill", "settlement-rates"), ("public-rates", "settlement-rates"), ("public-mass", "settlement-rates"), ("commission-bootstrap-empty", "rates")) if args.settlement_cents else (
             *((scenario, "") for scenario in ("success", "insert-error", "insert-rejected", "insert-unknown-no-reply",
                          "insert-unknown-accepted", "insert-accepted-no-response", "insert-unknown-query", "insert-conflicting-reply", "cancel-error", "cancel-unknown", "cancel-retry", "external-cancel-retry", "r1-fill", "r1-partial", "r1-query", "r1-query-canceled", "r2-close-yesterday-empty", "r2-availability", "r3-covered", "r3-physical-refresh", "r3-working", "r3-close-working", "r3-close-offset-conflict", "r4-rollover", "r4-prior-active-conflict", "batch-cancel", "cancel-all", "modify-denied", "batch-modify-denied", "cancel-denied", "batch-cancel-denied", "batch-cancel-rejected", "batch-cancel-late")),

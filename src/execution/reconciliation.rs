@@ -47,8 +47,9 @@ pub(super) fn build_mass_status(
     project_mass_status(&coverage, cache, client_id, account, venue, None)
 }
 
-/// Core reconciliation-created orders remain report-owned, even if a strategy claims them.
-pub(super) fn report_owned(cache: &Cache, report: &OrderStatusReport) -> Result<bool> {
+/// Distinguish restored Core submit intent from reconciliation-created
+/// orders for the isolated working-order safety check, not report ownership.
+pub(super) fn reconciliation_created_order(cache: &Cache, report: &OrderStatusReport) -> Result<bool> {
     let Some(id) = report.client_order_id else { return Ok(true); };
     let order = cache.order(&id).context("Missing Core order for route classification")?;
     for event in order.events() {
@@ -1526,9 +1527,8 @@ mod tests {
         let query = |instrument, venue| FillScope::Query { instrument, venue, window: None };
         let rate = RateFacts::for_fee_test(accepted.as_u64());
         let late = RateFacts::for_fee_test(at.as_u64() + 1);
-        // Mixed startup: one previously booked typed order and one
-        // independently reportable external opening. Only the typed order
-        // requires a local association seed. Both fees retain their origin.
+        // Mixed startup: both previously booked and external history
+        // use one report owner. Both fees retain their original evidence.
         {
             let mut external_order = coverage.orders[0].order().clone();
             external_order.local.order_ref = "102".into();
@@ -1549,15 +1549,17 @@ mod tests {
             assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), None).is_err());
             assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&late)).is_err());
             let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate)).unwrap();
-            let seed = super::super::dispatch::NativeRouteSeed::prepare(&mixed, &cache, &mass,
-                trader, client, account, &[CtpExchange::Shfe]).unwrap();
-            assert_eq!(seed.instruments().collect::<Vec<_>>(), vec![id]);
+            assert!(!super::super::dispatch::validate_recovered_commands(&mixed, &cache, &mass,
+                trader, client, account, &[CtpExchange::Shfe]).unwrap());
             let routes = super::super::routing::ReportRoutes::default();
             routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &health, &cache, &mass,
                 &mixed.orders, &mixed.trades, false).unwrap();
             assert_eq!(routes.query_commission(1, account, external_id, external_venue, &external_trade).unwrap(),
                 Some(Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY()).unwrap()));
-            assert_eq!(routes.query_commission(1, account, trade_id, venue, mixed.trades[0].trade()).unwrap(), None);
+            assert_eq!(routes.query_commission(1, account, trade_id, venue, mixed.trades[0].trade()).unwrap(),
+                Some(Money::from("2 CNY")));
+            assert!(routes.has_order_witness(1, venue).unwrap());
+            assert!(routes.has_order_witness(1, external_venue).unwrap());
             assert_eq!(cache.order(&client_order).unwrap().commissions().get(&Currency::CNY()), Some(&Money::from("2 CNY")));
             assert!(cache.client_order_id(&external_venue).is_none());
         }

@@ -783,8 +783,10 @@ impl ExecutionClient for CtpExecutionClient {
                 rates.as_deref(),
             )?;
             let command_seed = if isolated {
-                let native = dispatch::NativeRouteSeed::prepare(&coverage, &cache, &report,
+                let unknown_fee = dispatch::validate_recovered_commands(&coverage, &cache, &report,
                     self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
+                let instruments = report.order_reports().values().map(|row| row.instrument_id)
+                    .collect::<std::collections::HashSet<_>>().into_iter().collect::<Vec<_>>();
                 let physical = match inventory::project_close_constraints(&coverage, &cache)
                     .and_then(|rows| inventory::PhysicalInventory::from_baseline(&rows))
                 {
@@ -794,20 +796,20 @@ impl ExecutionClient for CtpExecutionClient {
                         None
                     }
                 };
-                Some((native, physical))
+                Some((unknown_fee, instruments, physical))
             } else { None };
-            // Each native trade follows its order's owner. ReportRoutes
-            // retains report-owned history; Dispatch retains typed history.
+            // All startup facts use the same report owner. Dispatch starts
+            // with no restored typed orders or terminal receipts.
             coverage.ensure_current()?;
             self.report_routes.activate(generation, &self.generation, &health, &cache, &report,
                 &coverage.orders, &coverage.trades, !isolated)?;
             (report, command_seed)
         };
-        if let Some((native, physical)) = command_seed {
+        if let Some((unknown_fee, instruments, physical)) = command_seed {
             let (response, result) = oneshot::channel();
             self.worker_requests.as_ref().context("CTP Trader is not connected")?
                 .try_send(WorkerRequest::InstallRoutes { generation, coverage: Box::new(coverage),
-                    native: Box::new(native), physical, response })?;
+                    unknown_fee, instruments, physical, response })?;
             result.await.context("CTP Trader stopped during isolated route installation")??;
             ensure!(
                 self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),

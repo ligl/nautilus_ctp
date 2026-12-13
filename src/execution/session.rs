@@ -41,7 +41,7 @@ pub(super) enum WorkerRequest {
     Report { generation: u64, query: ReportQuery, include_cancellations: bool,
         response: oneshot::Sender<Result<Observation<ReportBatch>>> },
     InstallRoutes { generation: u64, coverage: Box<ExecutionCoverage>,
-        native: Box<dispatch::NativeRouteSeed>, physical: Option<super::inventory::PhysicalInventory>,
+        unknown_fee: bool, instruments: Vec<InstrumentId>, physical: Option<super::inventory::PhysicalInventory>,
         response: oneshot::Sender<Result<()>> },
     Submit { generation: u64, prepared: PreparedOrder },
     SubmitList { generation: u64, prepared: Vec<PreparedOrder> },
@@ -530,12 +530,12 @@ impl TraderWorker {
                                 "CTP report query lost transport or active native coverage");
                             continue;
                         },
-                        WorkerRequest::InstallRoutes { generation, coverage, native, physical, response } => {
+                        WorkerRequest::InstallRoutes { generation, coverage, unknown_fee, instruments, physical, response } => {
                             let result = (|| -> Result<()> {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_current(), "CTP startup baseline session or activity changed");
                                 self.dispatch.as_mut().context("CTP execution is read-only")?
-                                    .install_routes(session, &coverage, *native, physical)
+                                    .install_routes(session, &coverage, unknown_fee, instruments, physical)
                             })();
                             let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                             let _ = response.send(result);

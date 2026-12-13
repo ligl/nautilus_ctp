@@ -102,8 +102,8 @@ impl ReportRoutes {
     pub(super) fn activate(&self, generation: u64, current: &AtomicU64, health: &TraderHealth,
         cache: &Cache, mass: &ExecutionMassStatus,
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
-        restore_known: bool) -> Result<()> {
-        let mut routes = ActiveRoutes { generation, account: mass.account_id, public_report_scope: restore_known,
+        public_report_scope: bool) -> Result<()> {
+        let mut routes = ActiveRoutes { generation, account: mass.account_id, public_report_scope,
             definitions: HashMap::new(), owners: HashMap::new(),
             native_orders: HashMap::new(), actions: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), commission_quotas: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
@@ -112,9 +112,8 @@ impl ReportRoutes {
             }
         }
         for report in mass.order_reports().values() {
-            if !restore_known && !reconciliation::report_owned(cache, report)? { continue; }
-            // Report-owned terminal identities may still produce new fill
-            // evidence. Retaining identity here never authorizes a command.
+            // All restored identities are standard report-owned, including
+            // previously submitted local orders. This is not send admission.
             if let Some(id) = report.client_order_id {
                 let order = cache.order(&id).context("Missing confirmed Core order for private report route")?;
                 let context = OrderContext::from(&*order);
@@ -130,18 +129,15 @@ impl ReportRoutes {
                 .context("Missing definition for report-owned order")?;
             let venue = reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?;
             let report = reports.get(&venue).context("Missing report-owned native order")?;
-            if restore_known || reconciliation::report_owned(cache, report)?
-            {
-                routes.check_order_witness(venue, native)?;
-                routes.native_orders.insert(venue, NativeOrderWitness {
-                    native: native.clone(),
-                    canceled: (row.state == Some(OrderState::Canceled)).then_some((row.traded, report.ts_last)),
-                });
-            }
+            routes.check_order_witness(venue, native)?;
+            routes.native_orders.insert(venue, NativeOrderWitness {
+                native: native.clone(),
+                canceled: (row.state == Some(OrderState::Canceled)).then_some((row.traded, report.ts_last)),
+            });
         }
         let fills: HashMap<_, _> = mass.fill_reports().into_values().flatten().map(|report| (report.trade_id, report)).collect();
-        // Every covered trade follows its order's ownership. Local typed
-        // history already has exact native replay witnesses in Dispatch.
+        // A startup trade is covered by the common report, not by a
+        // synthetic typed submit lifecycle for a previous generation.
         for native in native_trades {
             let row = native.trade();
             let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -151,10 +147,6 @@ impl ReportRoutes {
             let report = fills.get(&trade).context("Missing covered private fill report")?;
             ensure!(report.venue_order_id == reconciliation::order_id(definition.id(), &row.trading_day, &row.system_id)?,
                 "CTP covered trade identity conflict");
-            let order_report = reports.get(&report.venue_order_id).context("Missing covered trade order report")?;
-            if !restore_known && !reconciliation::report_owned(cache, order_report)? {
-                continue;
-            }
             ensure!(routes.native_orders.contains_key(&report.venue_order_id),
                 "CTP covered report trade has no native order witness");
             ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES
@@ -510,6 +502,15 @@ impl ReportRoutes {
                 && routes.actions.values().all(|action| action.rejected.is_some()
                     || routes.native_orders.get(&action.venue).is_some_and(|order|
                         matches!(order.native.state, Some(OrderState::Filled | OrderState::Canceled))))))
+    }
+
+    /// Prefer a proven report-owned venue to a coincident OrderRef of an
+    /// unresolved new submit. Trade rows have no FrontID/SessionID.
+    pub(super) fn has_order_witness(&self, generation: u64, venue: VenueOrderId) -> Result<bool> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation && routes.fault.is_none())
+            .context("CTP report route unavailable for native ownership")?;
+        Ok(routes.native_orders.contains_key(&venue))
     }
 
     /// Reuse the native definition index; no Core cache access on worker.

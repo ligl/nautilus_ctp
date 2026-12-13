@@ -363,12 +363,12 @@ nautilus_strategy!(FixtureStrategy, {
         }
         if self.scenario == "r3-close-working" {
             assert_eq!(event.client_order_id, ClientOrderId::from("O-CLOSE"));
-            assert!(!event.reconciliation);
+            assert!(event.reconciliation, "Recovered order follows the standard report lifecycle");
             self.terminal.replace(Some(OrderStatus::Canceled));
             self.advance_recovered_close_cancel().unwrap();
             return;
         }
-        if matches!(self.scenario.as_str(), "r1-query-canceled" | "external-cancel-retry") {
+        if matches!(self.scenario.as_str(), "r1-query-canceled" | "external-cancel-retry" | "r3-working") {
             assert!(event.reconciliation, "terminal fact must enter through Core reconciliation");
         }
         if self.scenario == "external-cancel-retry" { assert!(self.rejected_cancel.is_some()); }
