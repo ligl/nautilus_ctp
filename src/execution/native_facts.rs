@@ -33,20 +33,43 @@ pub(super) fn trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<
     Ok(TradeId::new_checked(format!("{instrument}:{day}:{id}"))?)
 }
 
+/// Identity is validated once before duplicate suppression. It owns no
+/// additional native facts and binds the canonical IDs to this exact row.
+pub(super) struct TradeIdentity<'a> {
+    row: &'a TradeSnapshot,
+    instrument: InstrumentId,
+    pub(super) venue: VenueOrderId,
+    pub(super) id: TradeId,
+}
+
+impl<'a> TradeIdentity<'a> {
+    pub(super) fn new(row: &'a TradeSnapshot, instrument: InstrumentId) -> Result<Self> {
+        trading_date(&row.trading_day)?;
+        valid_native_id(&row.system_id, "OrderSysID")?;
+        valid_native_id(&row.trade_id, "TradeID")?;
+        let venue = VenueOrderId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.system_id))?;
+        let id = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+        Ok(Self { row, instrument, venue, id })
+    }
+
+    pub(super) fn validate(self, instrument: &InstrumentAny, observed: UnixNanos) -> Result<ValidatedTrade<'a>> {
+        let row = self.row;
+        ensure!(instrument.id() == self.instrument
+            && matches_native(instrument, &row.instrument, &row.exchange)?,
+            "CTP trade instrument mismatch");
+        ensure!(row.speculative && row.quantity > 0 && row.side.is_some() && row.offset.is_some(),
+            "CTP unsupported or invalid fill report");
+        let price = checked_price(row.price, instrument)?;
+        let at = event_time(&row.date, &row.time)?;
+        ensure!(at <= observed, "CTP trade timestamp later than observation");
+        Ok(ValidatedTrade { row, instrument: self.instrument, venue: self.venue, id: self.id, price, at })
+    }
+}
+
 pub(super) fn validated_trade<'a>(
     row: &'a TradeSnapshot, instrument: &InstrumentAny, observed: UnixNanos,
 ) -> Result<ValidatedTrade<'a>> {
-    let id = instrument.id();
-    ensure!(matches_native(instrument, &row.instrument, &row.exchange)?,
-        "CTP trade instrument mismatch");
-    ensure!(row.speculative && row.quantity > 0 && row.side.is_some() && row.offset.is_some(),
-        "CTP unsupported or invalid fill report");
-    let venue = order_id(id, &row.trading_day, &row.system_id)?;
-    let trade = trade_id(id, &row.trading_day, &row.trade_id)?;
-    let price = checked_price(row.price, instrument)?;
-    let at = event_time(&row.date, &row.time)?;
-    ensure!(at <= observed, "CTP trade timestamp later than observation");
-    Ok(ValidatedTrade { row, instrument: id, venue, id: trade, price, at })
+    TradeIdentity::new(row, instrument.id())?.validate(instrument, observed)
 }
 
 pub(super) fn matches_native(
@@ -195,7 +218,9 @@ impl ValidatedTrade<'_> {
             && row.quantity <= order.quantity
             && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
             && row.trading_day == order.trading_day
-            && self.venue == order_id(self.instrument, &order.trading_day, &order.system_id)?,
+            // The validated trade already binds the exact instrument/day/system ID.
+            // Equal native components imply equal canonical venue IDs.
+            && row.system_id == order.system_id,
             "CTP trade facts conflict with associated native order");
         let limit = checked_price(order.price, instrument)?;
         match row.side.context("Missing CTP trade direction")? {
