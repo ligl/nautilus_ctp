@@ -189,12 +189,22 @@ struct MdSubscriptions {
     active: BTreeSet<String>,
     rejected: BTreeMap<String, u64>,
     pending: Option<PendingSubscription>,
+    // Stable desired/active/rejected sets need no repeated diff scan.
+    dirty: bool,
 }
 
 impl MdSubscriptions {
     fn set_desired(&mut self, symbol: &str, instance: Option<u64>) {
+        if self.desired.get(symbol).copied() == instance {
+            return;
+        }
+        self.dirty = true;
         if let Some(instance) = instance {
-            self.desired.insert(symbol.to_owned(), instance);
+            if let Some(current) = self.desired.get_mut(symbol) {
+                *current = instance;
+            } else {
+                self.desired.insert(symbol.to_owned(), instance);
+            }
             if self.rejected.get(symbol).is_some_and(|rejected| *rejected != instance) {
                 self.rejected.remove(symbol);
             }
@@ -205,7 +215,7 @@ impl MdSubscriptions {
     }
 
     fn next_change(&self) -> Option<(&str, bool)> {
-        if self.pending.is_some() {
+        if !self.dirty || self.pending.is_some() {
             return None;
         }
         // Remove obsolete subscriptions before adding new ones.
@@ -239,6 +249,7 @@ impl MdSubscriptions {
             return Ok(None);
         }
         let request = self.pending.take().expect("matched pending subscription");
+        self.dirty = true;
         let PendingSubscription { symbol, subscribe, instance, error_id, .. } = request;
         if error_id == 0 {
             if subscribe {
@@ -480,7 +491,11 @@ impl MdSession {
     }
 
     fn submit_next_subscription(&mut self) -> Result<()> {
+        if !self.subscriptions.dirty || self.subscriptions.pending.is_some() {
+            return Ok(());
+        }
         let Some((symbol, subscribe)) = self.subscriptions.next_change() else {
+            self.subscriptions.dirty = false;
             return Ok(());
         };
         self.ensure_valid()?;
