@@ -16,6 +16,8 @@ use crate::common::enums::CtpExchange;
 pub struct CtpFrontConfig {
     pub library: PathBuf,
     pub addresses: Vec<String>,
+    /// Passed to the native SDK constructor; not a trading permission or an environment identity.
+    /// Public execution remains read-only regardless of this value.
     pub production_mode: bool,
 }
 
