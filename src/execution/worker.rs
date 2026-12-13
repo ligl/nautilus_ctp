@@ -119,7 +119,10 @@ fn account_refresh_deadline(
     active: bool, changed: bool, poll: Option<time::Instant>, next_query: time::Instant,
 ) -> Option<time::Instant> {
     if !active { return None; }
-    if changed { Some(next_query) } else { poll.map(|due| due.max(next_query)) }
+    // A configured interval coalesces activity into the periodic refresh.
+    // Without an interval retain activity-driven reported-account updates.
+    poll.map(|due| due.max(next_query))
+        .or_else(|| changed.then_some(next_query))
 }
 
 /// Nonzero native generations are monotonically allocated for this client;
@@ -424,8 +427,9 @@ impl TraderWorker {
                 }
             };
         }
-        // One worker-local attempt cursor, not a balance cache. New activity
-        // coalesces into one paced refresh. Never retry the same rejected
+        // One worker-local attempt cursor, not a balance cache. When an
+        // interval is configured, activity does not accelerate that cadence.
+        // Otherwise it coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
         // These handles and the login day belong to this native session;
         // serve exits before any replacement session is installed.
@@ -789,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_account_refresh_is_optional_paced_and_generation_local() {
+    fn automatic_account_refresh_is_paced_and_activity_is_coalesced_when_configured() {
         use std::time::Duration;
         let now = time::Instant::now();
         let interval = Duration::from_secs(5);
@@ -800,7 +804,10 @@ mod tests {
         assert_eq!(account_refresh_deadline(true, false, poll, now), poll);
         let paced = now + Duration::from_secs(7);
         assert_eq!(account_refresh_deadline(true, false, poll, paced), Some(paced));
-        assert_eq!(account_refresh_deadline(true, true, poll, now), Some(now));
+        assert_eq!(account_refresh_deadline(true, true, poll, now), poll);
+        assert_eq!(account_refresh_deadline(true, true, poll, paced), Some(paced));
+        assert_eq!(account_refresh_deadline(true, true, None, now), Some(now));
+        assert_eq!(account_refresh_deadline(false, true, None, now), None);
         assert_eq!(next_account_poll(paced, Some(interval)), Some(paced + interval));
     }
 
