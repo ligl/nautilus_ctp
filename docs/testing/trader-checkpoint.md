@@ -826,3 +826,7 @@ Owner 69ba673 自测、M3 2/2、build PASS，GFEX ps2701 Open 9.9275、Close 0.0
 ### M3 RESTART 错误归属修订（2026-12-13）
 
 Owner e941f9a 自测及编译通过。QUICK 两轮完成；RESTART error42 during MD login，真实 callback 类型待核实。新增严格只读 RESTART typed command rejection 观察、其余错误仍 fail-closed、脱敏分类和复用 QUICK/失败导出；详见 ExchangeRules §40。mixed seed Usage 后退出，未看到连接或订单证据；修正缺少本地 first profile 的诊断。待本机验证，不改变生产门禁。
+
+### M3 非空回放对照验收（2026-12-13）
+
+Owner f88c35e replay_rejection 1/1、build PASS。QUICK/RESTART 两个 capture PASS、各两轮本地稳定一致；QUICK 10 query/0 private，RESTART 10 query/10 private/10 match、零差异或重复、43 private sequence notifications；实际观察到 Trader insert_error request_id=200/error42 一次，不是本次命令，分类记录一次。DCE/CZCE/CFFEX 各1个日内已平仓 scope 条件额度一致，不等于混仓实证。六所零冻结共32次方向 scope 观察（重复样本）。见 ExchangeRules §41 完整 run/hash；不认定全日覆盖、后续交接或生产 seed。无需重跑此子阶段，第一套真实跨日混仓仍等待本地配置和交易时段。无生产修改。
