@@ -16,7 +16,7 @@ use nautilus_model::{
     types::{Currency, Quantity},
 };
 use rust_decimal::Decimal;
-use crate::{common::enums::{CtpExchange, split_future_id}, ctp_api::{
+use crate::{common::enums::split_future_id, ctp_api::{
     CommandAttempt, CtpOrderSide, InvestorRow, LocalOrderIdentity, Offset, OrderSnapshot,
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
@@ -52,7 +52,6 @@ pub(super) struct Dispatch {
     by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
     by_request: HashMap<i32, ClientOrderId>,
     by_venue: HashMap<VenueOrderId, ClientOrderId>,
-    by_wire: HashMap<(CtpExchange, String), InstrumentId>,
     // A historical unknown fee remains an exposure gate even after terminal.
     unknown_fee: bool,
     // A trade may arrive before its order. Wait for the exact venue identity,
@@ -91,7 +90,7 @@ impl Dispatch {
     pub(super) fn new(emitter: ExecutionEventEmitter, profile: CommissionPolicy) -> Self {
         Self { emitter, profile, baseline_day: None,
             orders: HashMap::new(), terminal: HashMap::new(), by_local: HashMap::new(), by_request: HashMap::new(),
-            by_venue: HashMap::new(), by_wire: HashMap::new(),
+            by_venue: HashMap::new(),
             unknown_fee: false, held: HashMap::new() }
     }
 
@@ -305,9 +304,8 @@ impl Dispatch {
         let native_quantity = native.quantity;
         let native_side = native.side;
         let raw_symbol = instrument.raw_symbol();
-        let wire = (split_future_id(&i.instrument_id)?.1, raw_symbol.to_string());
-        ensure!(self.by_wire.get(&wire).is_none_or(|id| *id == i.instrument_id),
-            "Ambiguous CTP native contract");
+        // The Core-side submit handoff already registers this exact
+        // instrument in the generation's shared native definition index.
         let result = session.dispatch_insert(native, raw_symbol.as_str(), |insert| {
             ensure!(!self.by_request.contains_key(&insert.id()) && !self.by_local.contains_key(insert.local()),
                 "Duplicate native submit identity");
@@ -325,7 +323,6 @@ impl Dispatch {
             }
             self.by_request.insert(insert.id(), i.client_order_id);
             self.by_local.insert(insert.local().clone(), i.client_order_id);
-            self.by_wire.insert(wire, i.instrument_id);
             self.orders.insert(i.client_order_id, Tracked {
                 context, offset, native_quantity, instrument, local: insert.local().clone(),
                 insert: Some(insert), cancel: None, venue: None,
@@ -536,35 +533,36 @@ impl Dispatch {
     /// One routing decision for every callback. In particular, the
     /// absence of a tracked association is not evidence of external
     /// ownership when a pending submit or conflicting selector exists.
-    fn owns_event(&self, routes: &ReportRoutes, epoch: u64, event: &TraderPrivateEvent) -> Result<bool> {
+    fn owns_event(&self, routes: &ReportRoutes, epoch: u64, event: &TraderPrivateEvent,
+        identity: Option<(InstrumentId, VenueOrderId)>) -> Result<bool> {
         match event {
             TraderPrivateEvent::Command(..) => Ok(true),
             TraderPrivateEvent::Order(_, observation) => {
                 let row = observation.order();
-                if self.by_local.contains_key(&row.local) { return Ok(true); }
-                ensure!(!row.system_id.is_empty(), "CTP unbound private order lacks venue identity");
-                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-                if let Some(id) = self.by_wire.get(&(exchange, row.instrument.clone())) {
-                    let venue = order_id(*id, &row.trading_day, &row.system_id)?;
-                    ensure!(!self.by_venue.contains_key(&venue),
-                        "CTP private order local selector conflicts with known venue");
-                    ensure!(row.local.is_complete() || !self.orders.values().any(|order|
-                        order.instrument.id() == *id && order.venue.is_none()),
-                        "CTP incomplete local selector overlaps an unresolved submit");
+                if self.by_local.contains_key(&row.local) {
+                    if let Some((_, venue)) = identity {
+                        ensure!(!routes.has_order_witness(epoch, venue)?,
+                            "CTP venue has conflicting native owners");
+                    }
+                    return Ok(true);
                 }
+                let (id, venue) = identity.context("CTP unbound private order lacks venue identity")?;
+                ensure!(!self.by_venue.contains_key(&venue),
+                    "CTP private order local selector conflicts with known venue");
+                ensure!(row.local.is_complete() || !self.orders.values().any(|order|
+                    order.instrument.id() == id && order.venue.is_none()),
+                    "CTP incomplete local selector overlaps an unresolved submit");
                 Ok(false)
             }
             TraderPrivateEvent::Trade(_, observation) => {
                 let row = observation.trade();
-                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-                let Some(id) = self.by_wire.get(&(exchange, row.instrument.clone())) else { return Ok(false); };
-                let venue = order_id(*id, &row.trading_day, &row.system_id)?;
+                let (id, venue) = identity.context("CTP private trade lacks venue identity")?;
                 if routes.has_order_witness(epoch, venue)? {
                     ensure!(!self.by_venue.contains_key(&venue), "CTP venue has conflicting native owners");
                     return Ok(false);
                 }
                 if self.by_venue.contains_key(&venue) { return Ok(true); }
-                Ok(self.orders.values().any(|order| order.instrument.id() == *id
+                Ok(self.orders.values().any(|order| order.instrument.id() == id
                     && order.venue.is_none() && !order.rejected && order.local.order_ref == row.order_ref))
             }
         }
@@ -582,60 +580,66 @@ impl Dispatch {
                     "CTP private trade outside native day"),
                 TraderPrivateEvent::Command(..) => {},
             }
-            let tracked = self.owns_event(routes, epoch, &event)?;
+            // Resolve a native venue once for this serialized callback.
+            // Local selectors without OrderSysID remain unbound; no invented
+            // venue identity or second instrument definition index.
+            let identity = match &event {
+                TraderPrivateEvent::Order(_, row) if !row.system_id.is_empty() => {
+                    let id = routes.resolve_native(epoch, &row.instrument, &row.exchange)?;
+                    Some((id, order_id(id, &row.trading_day, &row.system_id)?))
+                }
+                TraderPrivateEvent::Trade(_, row) => {
+                    let id = routes.resolve_native(epoch, &row.instrument, &row.exchange)?;
+                    Some((id, order_id(id, &row.trading_day, &row.system_id)?))
+                }
+                _ => None,
+            };
+            let tracked = self.owns_event(routes, epoch, &event, identity)?;
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
-                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-                if let Some(instrument) = self.by_wire.get(&(exchange, row.instrument.clone())) {
-                    let venue = order_id(*instrument, &row.trading_day, &row.system_id)?;
-                    let trade = reconciliation::trade_id(*instrument, &row.trading_day, &row.trade_id)?;
-                    // Local trade-before-order witnesses are also claims,
-                    // including before a late fill takes the terminal report path.
-                    let coverage = routes.trade_coverage(epoch, self.emitter.account_id(), trade, venue, row)?;
-                    if matches!(coverage, Some(TradeCoverage::HeldLocal { .. })) {
-                        ensure!(tracked && self.held.get(&venue).is_some_and(|ids| ids.contains(&trade)),
-                            "CTP conflicting held local trade identity");
-                        return Ok(());
-                    }
-                    if let Some(id) = self.by_venue.get(&venue)
-                        && let Some(receipt) = self.terminal.get(id)
-                        && coverage != Some(TradeCoverage::LocalEnqueued)
-                    {
-                        ensure!(!coverage.is_some_and(TradeCoverage::is_local),
-                            "CTP recovered trade conflicts with tracked trade identity");
-                        let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
-                        let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
-                            row, receipt.context, native.order(),
-                            |venue, trade| self.profile.original_fee(venue, trade),
-                            rate_facts);
-                        let invalidated = self.suspend_inventory(physical);
-                        result?;
-                        return invalidated;
-                    }
-                    if coverage.is_some_and(TradeCoverage::is_local) {
-                        ensure!(tracked, "CTP trade identity conflicts across routing paths");
-                    }
-                    if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
+                let (instrument, venue) = identity.context("CTP private trade lacks venue identity")?;
+                let trade = reconciliation::trade_id(instrument, &row.trading_day, &row.trade_id)?;
+                // Local trade-before-order witnesses are also claims,
+                // including before a late fill takes the terminal report path.
+                let coverage = routes.trade_coverage(epoch, self.emitter.account_id(), trade, venue, row)?;
+                if matches!(coverage, Some(TradeCoverage::HeldLocal { .. })) {
+                    ensure!(tracked && self.held.get(&venue).is_some_and(|ids| ids.contains(&trade)),
+                        "CTP conflicting held local trade identity");
+                    return Ok(());
                 }
+                if let Some(id) = self.by_venue.get(&venue)
+                    && let Some(receipt) = self.terminal.get(id)
+                    && coverage != Some(TradeCoverage::LocalEnqueued)
+                {
+                    ensure!(!coverage.is_some_and(TradeCoverage::is_local),
+                        "CTP recovered trade conflicts with tracked trade identity");
+                    let (_, native) = receipt.venue.as_ref().context("Missing recovered venue selector")?;
+                    let result = routes.deliver_recovered_trade(epoch, day, &self.emitter, *at,
+                        row, receipt.context, native.order(),
+                        |venue, trade| self.profile.original_fee(venue, trade),
+                        rate_facts);
+                    let invalidated = self.suspend_inventory(physical);
+                    result?;
+                    return invalidated;
+                }
+                if coverage.is_some_and(TradeCoverage::is_local) {
+                    ensure!(tracked, "CTP trade identity conflicts across routing paths");
+                }
+                if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
             }
-            if let TraderPrivateEvent::Order(_, observation) = &event
-                && !observation.system_id.is_empty()
-                && let Ok(exchange) = observation.exchange.as_ref()
-                && let Some(instrument) = self.by_wire.get(&(*exchange, observation.instrument.clone()))
+            if matches!(&event, TraderPrivateEvent::Order(..))
+                && let Some((_, venue)) = identity
+                && let Some(held) = self.held.get(&venue)
             {
-                let venue = order_id(*instrument, &observation.trading_day, &observation.system_id)?;
-                if let Some(held) = self.held.get(&venue) {
-                    // An unproven pending trade may not silently change
-                    // routes when another order with the same ref appears.
-                    ensure!(tracked, "CTP pending trade/order attribution requires reconciliation");
-                    for &trade in held {
-                        routes.ensure_unclaimed_trade(epoch, trade)?;
-                    }
+                // An unproven pending trade may not silently change routes.
+                ensure!(tracked, "CTP pending trade/order attribution requires reconciliation");
+                for &trade in held {
+                    routes.ensure_unclaimed_trade(epoch, trade)?;
                 }
             }
             if routes.observe_cancel_reply(epoch, &self.emitter, &event)? { return Ok(()); }
             if tracked {
-                return self.observe(event, (routes, epoch), rate_facts, physical);
+                return self.observe(event, identity, (routes, epoch), rate_facts, physical);
             }
             // A zero-fill opening status has no close inventory effect.
             // Uncovered economic changes invalidate the physical projection.
@@ -661,24 +665,20 @@ impl Dispatch {
         result
     }
 
-    fn observe(&mut self, event: TraderPrivateEvent, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
+    fn observe(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId)>, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
         physical: &mut PhysicalAvailability) -> Result<()> {
         // A failed native fact must never leave an apparently valid inventory
         // even if a caller is in the middle of a query and catches the error.
         let owner = match &event {
             TraderPrivateEvent::Command(_, reply) => reply.payload_id().and_then(|id| self.by_request.get(&id)).copied(),
             TraderPrivateEvent::Order(_, observation) => self.by_local.get(&observation.local).copied(),
-            TraderPrivateEvent::Trade(_, observation) => {
-                let row = observation.trade();
-                row.exchange.as_ref().ok().and_then(|exchange| self.by_wire.get(&(*exchange, row.instrument.clone())))
-                    .and_then(|id| order_id(*id, &row.trading_day, &row.system_id).ok())
-                    .and_then(|venue| self.by_venue.get(&venue).copied())
-            }
+            TraderPrivateEvent::Trade(..) => identity
+                .and_then(|(_, venue)| self.by_venue.get(&venue).copied()),
         };
         let result = if let Some(receipt) = owner.and_then(|id| self.terminal.get(&id)) {
             receipt.verify_duplicate(&event, routes, self.emitter.account_id())
         } else {
-            self.observe_inner(event, routes, rate_facts, physical).and_then(|()| {
+            self.observe_inner(event, identity, routes, rate_facts, physical).and_then(|()| {
                 if let Some(id) = owner { self.retire(id)?; }
                 Ok(())
             })
@@ -690,7 +690,7 @@ impl Dispatch {
         self.publish_availability(physical)
     }
 
-    fn observe_inner(&mut self, event: TraderPrivateEvent, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
+    fn observe_inner(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId)>, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
         physical: &mut PhysicalAvailability) -> Result<()> {
         ensure!(self.ready(), "CTP private event before isolated startup");
         match event {
@@ -751,7 +751,9 @@ impl Dispatch {
                 ensure!(reconciliation::matches_native(&tracked.instrument, &row.instrument, &row.exchange)?,
                     "CTP private order native instrument mismatch");
                 let instrument = tracked.instrument.id();
-                let venue = if row.system_id.is_empty() { None } else { Some(order_id(instrument, &row.trading_day, &row.system_id)?) };
+                ensure!(identity.is_none_or(|(id, _)| id == instrument),
+                    "CTP resolved native instrument conflicts with local order");
+                let venue = identity.map(|(_, venue)| venue);
                 if let Some(venue) = venue {
                     ensure!(self.by_venue.get(&venue).is_none_or(|other| *other == id),
                         "CTP venue identity is already bound to another order");
@@ -814,12 +816,9 @@ impl Dispatch {
             }
             TraderPrivateEvent::Trade(at, observation) => {
                 let row = observation.trade();
-                let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str()),
                     "CTP private trade outside current native day");
-                let instrument = *self.by_wire.get(&(exchange, row.instrument.clone()))
-                    .context("CTP private trade has no known instrument definition")?;
-                let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
+                let (instrument, venue) = identity.context("CTP private trade lacks venue identity")?;
                 if let Some(id) = self.by_venue.get(&venue) {
                     let order = self.orders.get_mut(id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, physical,
@@ -1108,6 +1107,7 @@ impl Tracked {
 
 #[cfg(test)]
 mod tests {
+    use crate::common::enums::CtpExchange;
     use nautilus_common::{cache::Cache, messages::DataEvent};
     use nautilus_model::types::Money;
     use super::*;
@@ -1150,7 +1150,6 @@ mod tests {
         let mut physical = PhysicalAvailability::new(account, data.into());
         let mut dispatch = Dispatch::new(emitter, profile);
         dispatch.baseline_day = Some(day.into());
-        dispatch.by_wire.insert((CtpExchange::Shfe, "rb2701".into()), id);
         dispatch.by_venue.insert(venue, owner);
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
             trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
@@ -1228,7 +1227,6 @@ mod tests {
         let mut dispatch = Dispatch::new(emitter, CommissionPolicy::offline(
             HashMap::from([((venue, trade_id), fee)]), false));
         dispatch.baseline_day = Some(day.into());
-        dispatch.by_wire.insert((CtpExchange::Shfe, "rb2701".into()), id);
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
             trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
             Price::from("3100"), TimeInForce::Day, None, false, false, false,

@@ -598,10 +598,10 @@ impl ReportRoutes {
         let exchange = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
-            .context("CTP physical projection outside active definition scope")?;
+            .context("CTP native identity outside active definition scope")?;
         ensure!(routes.fault.is_none(), "CTP report route invalidated");
         Ok(routes.definitions.get(&(exchange, raw.to_owned()))
-            .context("Missing native definition for physical projection")?.id())
+            .context("Missing native instrument definition")?.id())
     }
 
     /// The serialized private consumer checks report-side claims before
