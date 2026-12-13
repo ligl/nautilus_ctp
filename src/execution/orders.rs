@@ -18,7 +18,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use crate::{common::enums::split_future_id, ctp_api::{
     CtpOrderSide, InvestorRow, LocalOrderIdentity, Offset, OrderSnapshot,
-    RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
+    CommissionRateObservations, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{commission::{self, CommissionObservation}, commands::{CancelCorrelation, CommandKind, PreparedOrder, deny_submit, deny_cancel},
     inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::{OrderOwner, ReportRoutes, TradeCoverage}, worker::TraderWorker};
@@ -221,7 +221,7 @@ impl TraderWorker {
                         deny_submit(&self.emitter, &prepared.context, "CTP route changed during commission query")?;
                         return Err(error);
                     }
-                    if !session.health().is_transport_valid() {
+                    if !session.session_evidence().is_transport_valid() {
                         deny_submit(&self.emitter, &prepared.context, "CTP session changed during commission query")?;
                         anyhow::bail!("CTP session changed during commission query");
                     }
@@ -231,7 +231,7 @@ impl TraderWorker {
                     deny_submit(&self.emitter, &prepared.context, "CTP commission query completed without a rate")?;
                     log::warn!("CTP commission query completed without a rate for {id}");
                     self.report_routes.ensure_healthy(epoch)?;
-                    ensure!(session.health().is_transport_valid() && self.ready(),
+                    ensure!(session.session_evidence().is_transport_valid() && self.ready(),
                         "CTP session changed during empty commission query");
                     return self.publish_availability().map(|()| false);
                 }
@@ -239,7 +239,7 @@ impl TraderWorker {
                     // No insert has been attempted for the current order.
                     deny_submit(&self.emitter, &prepared.context, "CTP independent commission query failed")?;
                     log::warn!("CTP commission acquisition failed for {id}: {error:#}");
-                    if !session.health().is_transport_valid() || !self.ready()
+                    if !session.session_evidence().is_transport_valid() || !self.ready()
                         || self.report_routes.ensure_healthy(epoch).is_err() {
                         return Err(error);
                     }
@@ -1005,7 +1005,7 @@ impl Tracked {
 
     fn fill(&mut self, emitter: &ExecutionEventEmitter, physical: &mut PhysicalAvailability,
         unknown_fee: &mut bool,
-        rate_facts: Option<&RateFacts>, received: UnixNanos, row: &TradeSnapshot,
+        rate_facts: Option<&CommissionRateObservations>, received: UnixNanos, row: &TradeSnapshot,
         observed_commission: Option<CommissionObservation>, routes: (&ReportRoutes, u64)) -> Result<()> {
         let i = self.context.identity;
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
@@ -1080,7 +1080,7 @@ mod tests {
         types::Price,
     };
 
-    fn test_worker(emitter: ExecutionEventEmitter, rates: Option<RateFacts>,
+    fn test_worker(emitter: ExecutionEventEmitter, rates: Option<CommissionRateObservations>,
         routes: Arc<ReportRoutes>, physical: PhysicalAvailability) -> TraderWorker {
         TraderWorker {
             config: CtpExecutionClientConfig {
@@ -1096,7 +1096,7 @@ mod tests {
                 account_refresh_interval: None,
             },
             native_slot: Default::default(), emitter, generation: Arc::new(AtomicU64::new(1)),
-            generation_sequence: Arc::new(AtomicU64::new(1)), health: Arc::new(Mutex::new(None)),
+            generation_sequence: Arc::new(AtomicU64::new(1)), session_evidence: Arc::new(Mutex::new(None)),
             report_routes: routes, rates: rates.map(Arc::new), local_orders: LocalOrders::default(),
             physical: Some(physical), attempts: CommandAttempts::default(),
             baseline_day: None, unknown_fee: false, pending_local: 0,
@@ -1105,7 +1105,7 @@ mod tests {
 
     #[test]
     fn report_owned_venue_cannot_be_bound_by_local_selector() -> Result<()> {
-        use crate::ctp_api::{OrderState, TraderHealth};
+        use crate::ctp_api::{OrderState, TraderSessionEvidence};
         use crate::execution::commands::tests::contract;
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
@@ -1122,7 +1122,7 @@ mod tests {
         cache.add_instrument(instrument.clone())?;
         let routes = Arc::new(ReportRoutes::default());
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
-        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], false)?;
+        routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
             account, AccountType::Margin, Some(Currency::CNY()));
         let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
@@ -1178,7 +1178,7 @@ mod tests {
 
     #[test]
     fn recovered_trade_cannot_bypass_a_pending_trade_identity() -> Result<()> {
-        use crate::ctp_api::{OrderState, TraderHealth};
+        use crate::ctp_api::{OrderState, TraderSessionEvidence};
         use crate::execution::{commands::tests::contract, routing::ReportRoutes};
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
@@ -1197,13 +1197,13 @@ mod tests {
         cache.add_instrument(instrument)?;
         let routes = Arc::new(ReportRoutes::default());
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
-        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], false)?;
+        routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
             account, AccountType::Margin, Some(Currency::CNY()));
         let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
-        let rates = RateFacts::fixture_by_volume(day, id, reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
+        let rates = CommissionRateObservations::fixture_by_volume(day, id, reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
         let physical = PhysicalAvailability::new(account, data.into());
         let mut worker = test_worker(emitter, Some(rates), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
@@ -1251,7 +1251,7 @@ mod tests {
 
     #[test]
     fn local_held_trade_keeps_first_fee_and_duplicate_does_not_reprice() -> Result<()> {
-        use crate::ctp_api::{OrderState, TraderHealth};
+        use crate::ctp_api::{OrderState, TraderSessionEvidence};
         use nautilus_model::reports::ExecutionMassStatus;
             use crate::execution::commands::tests::contract;
         use nautilus_common::messages::ExecutionEvent;
@@ -1272,14 +1272,14 @@ mod tests {
         cache.add_instrument(instrument.clone())?;
         let routes = Arc::new(ReportRoutes::default());
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
-        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], false)?;
+        routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
             account, AccountType::Margin, Some(Currency::CNY()));
         let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
         let physical = PhysicalAvailability::new(account, data.into());
-        let mut worker = test_worker(emitter, Some(RateFacts::fixture_by_volume(day, id,
+        let mut worker = test_worker(emitter, Some(CommissionRateObservations::fixture_by_volume(day, id,
             reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3))), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
@@ -1316,7 +1316,7 @@ mod tests {
         assert!(events.try_recv().is_err());
         // Deliberately change fixture evidence: neither the duplicate
         // observation nor later association may use the replacement.
-        worker.rates = Some(Arc::new(RateFacts::fixture_by_volume(day, id,
+        worker.rates = Some(Arc::new(CommissionRateObservations::fixture_by_volume(day, id,
             reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(9), Decimal::from(3))));
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(worker.pending_local, 1);

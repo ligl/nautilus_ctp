@@ -57,7 +57,7 @@ async fn native_fixture_protocol() -> Result<()> {
         let attempt = attempt.context("Missing production insert handoff")?;
         assert_eq!(session.login_trading_day()?, "20261201");
         assert_eq!(attempt.local().order_ref, "101");
-        assert!(!session.health().is_current());
+        assert!(!session.session_evidence().initial_evidence_unchanged());
         assert!(coverage.ensure_current().is_err());
         assert!(session.seed_order_refs(&coverage).is_err());
         assert_eq!(code, if scenario.starts_with("insert-unknown") { -1 } else { 0 });
@@ -96,12 +96,12 @@ async fn native_fixture_protocol() -> Result<()> {
         }
         assert!(!order.order().system_id.trim().is_empty());
         assert_eq!(order.order().state, Some(OrderState::Resting));
-        let health = session.health();
-        assert!(!health.is_current() && health.is_transport_valid());
+        let session_evidence = session.session_evidence();
+        assert!(!session_evidence.initial_evidence_unchanged() && session_evidence.is_transport_valid());
         if matches!(scenario.as_str(), "insert-unknown-accepted" | "insert-accepted-no-response") {
             let observed = session.execution_coverage(timeout).await?;
             assert!(observed.ensure_current().is_err());
-            assert!(!health.is_current());
+            assert!(!session_evidence.initial_evidence_unchanged());
             return Ok(());
         }
         let mut cancel = None;

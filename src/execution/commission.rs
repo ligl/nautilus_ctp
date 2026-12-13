@@ -11,7 +11,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use crate::{common::exchange_rules::CommissionAllocation, ctp_api::{Offset, RateFacts, TradeSnapshot}};
+use crate::{common::exchange_rules::CommissionAllocation, ctp_api::{Offset, CommissionRateObservations, TradeSnapshot}};
 
 #[derive(Clone, Copy)]
 pub(super) struct CommissionObservation {
@@ -43,7 +43,7 @@ pub(super) fn resolve(
 /// Rate observations are not settlement statements. Require temporal
 /// evidence and preserve exact decimal money.
 pub(super) fn from_rate(
-    rates: &RateFacts, definition: &InstrumentAny, day: &str,
+    rates: &CommissionRateObservations, definition: &InstrumentAny, day: &str,
     allocation: CommissionAllocation, price: Price, executed: UnixNanos,
 ) -> Result<CommissionObservation> {
     let (amount, observed) = rates.estimate_allocation(definition.id(), day,
@@ -66,7 +66,7 @@ fn from_amount(amount: Decimal, observed: u64, executed: UnixNanos)
 /// A standard report requires a known fee; the isolated typed-event
 /// exception for unknown commission cannot enter this API.
 pub(super) fn report_fee(
-    original: Option<Money>, rates: Option<&RateFacts>, definition: &InstrumentAny,
+    original: Option<Money>, rates: Option<&CommissionRateObservations>, definition: &InstrumentAny,
     day: &str, allocation: CommissionAllocation, price: Price, at: UnixNanos,
     trade: TradeId,
 ) -> Result<Money> {
@@ -83,7 +83,7 @@ pub(super) fn report_fee(
 
 /// Typed delivery can retain unknown commission, but it cannot bypass
 /// the same calculation and time validation used for standard reports.
-pub(super) fn observe_commission(rates: Option<&RateFacts>, definition: &InstrumentAny,
+pub(super) fn observe_commission(rates: Option<&CommissionRateObservations>, definition: &InstrumentAny,
     row: &TradeSnapshot, offset: Offset, trade: TradeId,
     price: Price, at: UnixNanos) -> CommissionObservation {
     let result = rates.context("Missing CTP rate observations").and_then(|rates|

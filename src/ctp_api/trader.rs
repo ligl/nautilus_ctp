@@ -41,7 +41,7 @@ use crate::{
 };
 
 pub(crate) use commands::{CommandAttempt, NativeLimitOrder, ReplyEvidence};
-pub(crate) use rates::RateFacts;
+pub(crate) use rates::CommissionRateObservations;
 use rates::CommissionRateRow;
 
 pub(crate) use snapshot::{
@@ -65,7 +65,7 @@ pub(crate) enum ReportRows {
 
 pub(crate) struct ReportBatch {
     // Only trade queries may carry the same-generation bootstrap observation.
-    pub rates: Option<Arc<RateFacts>>,
+    pub rates: Option<Arc<CommissionRateObservations>>,
     pub bound_at: UnixNanos,
     pub trading_day: String,
     pub observed: UnixNanos,
@@ -329,7 +329,7 @@ impl Event {
 }
 
 #[derive(Clone)]
-pub(crate) struct TraderHealth {
+pub(crate) struct TraderSessionEvidence {
     // Separate from callback counts: an attempt can consume evidence before
     // the first native callback (including when no callback ever arrives).
     command_revision: Arc<AtomicU64>,
@@ -337,7 +337,7 @@ pub(crate) struct TraderHealth {
     session_valid: Arc<NativeSessionValidity>,
 }
 
-impl TraderHealth {
+impl TraderSessionEvidence {
     /// The native session can remain valid after normal execution callbacks.
     pub(crate) fn is_transport_valid(&self) -> bool {
         self.session_valid.is_valid()
@@ -352,7 +352,7 @@ impl TraderHealth {
 
     /// Restricted initial execution coverage latch, not account freshness
     /// or a transport state. Normal activity permanently consumes it.
-    pub(crate) fn is_current(&self) -> bool {
+    pub(crate) fn initial_evidence_unchanged(&self) -> bool {
         self.is_transport_valid() && self.activity_revision() == (0, 0)
     }
 
@@ -399,8 +399,8 @@ impl Drop for TraderSession {
 }
 
 impl TraderSession {
-    pub(crate) fn health(&self) -> TraderHealth {
-        TraderHealth {
+    pub(crate) fn session_evidence(&self) -> TraderSessionEvidence {
+        TraderSessionEvidence {
             command_revision: Arc::clone(&self.command_revision),
             private_revision: Arc::clone(&self.private_revision),
             session_valid: Arc::clone(&self.session_valid),
@@ -754,7 +754,7 @@ impl TraderSession {
                 positions,
                 orders,
                 trades,
-                health: self.health(),
+                session_evidence: self.session_evidence(),
                 revision,
                 collected_from,
             })
@@ -773,8 +773,8 @@ impl TraderSession {
         mut on_private: Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
     ) -> Result<ReportBatch> {
         let trading_day = self.query_identity()?.0.trading_day.clone();
-        let health = self.health();
-        let revision = health.activity_revision();
+        let session_evidence = self.session_evidence();
+        let revision = session_evidence.activity_revision();
         let guard = QueryGuard::new(&self.session_valid);
         let rows = time::timeout(timeout, async {
             match query {
@@ -797,7 +797,7 @@ impl TraderSession {
         guard.complete()?;
         // Conservative observation barrier until private-event routing is
         // replaced. It is not a statement of atomic remote snapshots.
-        ensure!(health.activity_revision() == revision, "CTP private evidence changed during report query");
+        ensure!(session_evidence.activity_revision() == revision, "CTP private evidence changed during report query");
         Ok(ReportBatch {
             rates: None, bound_at: self.bound_at, trading_day,
             observed: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
@@ -839,8 +839,8 @@ impl TraderSession {
     ) -> Result<Vec<OrderSnapshot>> {
         let (login, _) = self.query_identity()?;
         ensure!(login.trading_day == trading_day, "CTP order query only covers the login trading day");
-        let health = self.health();
-        let revision = health.activity_revision();
+        let session_evidence = self.session_evidence();
+        let revision = session_evidence.activity_revision();
         let guard = QueryGuard::new(&self.session_valid);
         let rows = time::timeout(timeout, self.query_orders(Some((instrument, raw_symbol)), &mut on_private))
             .await.context("CTP scoped order query timed out")??;
@@ -850,7 +850,7 @@ impl TraderSession {
             && row.trading_day == trading_day),
             "CTP scoped order query returned a row outside its instrument or trading day");
         guard.complete()?;
-        ensure!(health.activity_revision() == revision, "CTP private evidence changed during order query");
+        ensure!(session_evidence.activity_revision() == revision, "CTP private evidence changed during order query");
         Ok(rows.into_iter().map(InvestorRow::into_row).collect())
     }
 

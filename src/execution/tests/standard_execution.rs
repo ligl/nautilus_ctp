@@ -37,7 +37,7 @@ impl ExecutionClientFactory for FixtureFactory {
             let (open, close) = if fee_mode == "settlement-cents" {
                 (Decimal::new(311, 2), Decimal::new(314, 2))
             } else { (Decimal::from(2), Decimal::from(3)) };
-            client.fixture_rates = Some(crate::ctp_api::RateFacts::fixture_by_volume(
+            client.fixture_rates = Some(crate::ctp_api::CommissionRateObservations::fixture_by_volume(
                 day, "rb2701-XSGE.CTP".parse()?, reconciliation::event_time(day, time)?.as_u64(), open, close));
         }
         Ok(Box::new(client))

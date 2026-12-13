@@ -360,7 +360,7 @@ pub(crate) struct NativeLimitOrder {
 impl super::TraderSession {
     pub(crate) fn seed_order_refs(&mut self, coverage: &super::ExecutionCoverage) -> Result<()> {
         coverage.ensure_current()?;
-        ensure!(self.health().same_generation(&coverage.health), "CTP order reference coverage belongs to another generation");
+        ensure!(self.session_evidence().same_generation(&coverage.session_evidence), "CTP order reference coverage belongs to another generation");
         let (login, binding) = self.query_identity()?;
         coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
         ensure!(self.order_refs.is_none(), "CTP order references already initialized");
@@ -392,9 +392,9 @@ impl super::TraderSession {
             instrument: order.instrument, raw_symbol, local: &local, side: order.side, offset: order.offset,
             quantity: order.quantity, price: order.price,
         }, id)?;
-        self.health().record_followup_command()?;
+        self.session_evidence().record_followup_command()?;
         before_send(CommandAttempt { id, local, payload: CommandPayload::Insert(InsertEcho::from(&request)) })?;
-        if !self.health().is_transport_valid() {
+        if !self.session_evidence().is_transport_valid() {
             return Ok(-1);
         }
         Ok(self.api.req_order_insert(&mut request, id))
@@ -422,10 +422,10 @@ impl super::TraderSession {
         let mut request = cancel_request(login, binding, &CancelTarget {
             instrument, raw_symbol, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw_system_id),
         }, id, id)?;
-        self.health().record_followup_command()?;
+        self.session_evidence().record_followup_command()?;
         before_send(CommandAttempt { id, local: row.local.clone(),
             payload: CommandPayload::Cancel(CancelEcho::from(&request)) });
-        if !self.health().is_transport_valid() {
+        if !self.session_evidence().is_transport_valid() {
             return Ok(-1);
         }
         Ok(self.api.req_order_action(&mut request, id))

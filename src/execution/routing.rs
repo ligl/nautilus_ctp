@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 
 use crate::{common::{enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     exchange_rules::CommissionAllocation},
-    ctp_api::{InvestorRow, Offset, OrderSnapshot, OrderState, RateFacts, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession}};
+    ctp_api::{InvestorRow, Offset, OrderSnapshot, OrderState, CommissionRateObservations, TradeSnapshot, TraderSessionEvidence, TraderPrivateEvent, TraderSession}};
 use super::{commands::{CancelCorrelation, CommandAttempts, CommandKind}, commission, reconciliation};
 
 const MAX_REPORT_TRADE_WITNESSES: usize = 16_384;
@@ -107,7 +107,7 @@ impl ReportRoutes {
     /// Called when a valid startup report has been composed, not after Core
     /// reconciliation. The worker may enqueue reports; Core applies them
     /// using its normal startup/runner ordering. No command gate opens here.
-    pub(super) fn activate(&self, generation: u64, current: &AtomicU64, health: &TraderHealth,
+    pub(super) fn activate(&self, generation: u64, current: &AtomicU64, session_evidence: &TraderSessionEvidence,
         cache: &Cache, mass: &ExecutionMassStatus,
         native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
         public_report_scope: bool) -> Result<()> {
@@ -165,7 +165,7 @@ impl ReportRoutes {
         // the worker clears the generation before checking is_active.
         // Either it observes our installed route and ends the worker, or
         // we observe the expired generation here and never install it.
-        ensure!(generation != 0 && current.load(Ordering::Acquire) == generation && health.is_current(),
+        ensure!(generation != 0 && current.load(Ordering::Acquire) == generation && session_evidence.initial_evidence_unchanged(),
             "CTP report route activation belongs to expired or changed native evidence");
         ensure!(active.is_none(), "CTP private report route already activated");
         *active = Some(routes);
@@ -649,14 +649,14 @@ impl ReportRoutes {
     }
 
     pub(super) fn deliver_live(&self, generation: u64, day: &str,
-        emitter: &ExecutionEventEmitter, event: TraderPrivateEvent, rates: Option<&RateFacts>) -> Result<()> {
+        emitter: &ExecutionEventEmitter, event: TraderPrivateEvent, rates: Option<&CommissionRateObservations>) -> Result<()> {
         self.deliver_with_fee(generation, day, emitter, event, |_, _| None, rates)
     }
 
     pub(super) fn deliver_with_fee(&self, generation: u64, day: &str,
         emitter: &ExecutionEventEmitter, event: TraderPrivateEvent,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
-        live_rates: Option<&RateFacts>) -> Result<()> {
+        live_rates: Option<&CommissionRateObservations>) -> Result<()> {
         let (at, observation) = match event {
             TraderPrivateEvent::Order(at, observation) => (at, observation),
             TraderPrivateEvent::Trade(at, observation) => {
@@ -724,14 +724,14 @@ impl ReportRoutes {
         emitter: &ExecutionEventEmitter, at: UnixNanos, row: &TradeSnapshot,
         context: OrderContext, native_order: &OrderSnapshot,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
-        live_rates: Option<&RateFacts>) -> Result<()> {
+        live_rates: Option<&CommissionRateObservations>) -> Result<()> {
         self.deliver_trade(generation, day, emitter, at, row, Some((context, native_order)), original_fee, live_rates)
     }
 
     fn deliver_trade(&self, generation: u64, day: &str, emitter: &ExecutionEventEmitter,
         at: UnixNanos, row: &TradeSnapshot, recovered: Option<(OrderContext, &OrderSnapshot)>,
         original_fee: impl FnOnce(VenueOrderId, TradeId) -> Option<Money>,
-        live_rates: Option<&RateFacts>) -> Result<()> {
+        live_rates: Option<&CommissionRateObservations>) -> Result<()> {
         ensure!(row.trading_day == day, "CTP private trade outside current login day");
         let exchange = *row.exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
@@ -997,12 +997,12 @@ mod tests {
             cache.add_instrument(definition)?;
             let routes = ReportRoutes::default();
             let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
-            routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+            routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], true)?;
             let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
                 TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
             let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
             emitter.set_sender(tx);
-            let rates = RateFacts::for_fee_test_contract(executed.as_u64() - 1, id);
+            let rates = CommissionRateObservations::for_fee_test_contract(executed.as_u64() - 1, id);
             let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
             let mut order_samples = Vec::with_capacity(scale);
             let mut fill_samples = Vec::with_capacity(scale);
@@ -1087,13 +1087,13 @@ mod tests {
             cache.add_instrument(definition)?;
             let routes = ReportRoutes::default();
             let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
-            routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+            routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], true)?;
             let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
                 TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
             let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
             emitter.set_sender(tx);
-            let rates = RateFacts::for_fee_test_contract(executed.as_u64() - 1, id);
-            let late = RateFacts::for_fee_test_contract(executed.as_u64(), id);
+            let rates = CommissionRateObservations::for_fee_test_contract(executed.as_u64() - 1, id);
+            let late = CommissionRateObservations::for_fee_test_contract(executed.as_u64(), id);
             let row = TradeSnapshot {
                 order_ref: "101".into(), exchange: Ok(market), instrument: raw.into(),
                 system_id: "42".into(), trade_id: "75".into(), side: Some(CtpOrderSide::Buy),
@@ -1115,7 +1115,7 @@ mod tests {
             assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().trades.get(&trade).unwrap().commission, Some(expected));
             let venue = reconciliation::order_id(id, day, "42")?;
             let queried = vec![InvestorRow::trade_for_test(row.clone(), "test", "investor")];
-            let query = |rate: Option<&RateFacts>| reconciliation::independent_fill_reports(
+            let query = |rate: Option<&CommissionRateObservations>| reconciliation::independent_fill_reports(
                 &queried, day, at, &cache, ClientId::from("CTP"), account, rate,
                 Some((&routes, 1)), reconciliation::FillScope::ValidatedMass);
             // This fixture has independently validated native order terms
@@ -1172,7 +1172,7 @@ mod tests {
             let first_id = reconciliation::trade_id(id, day, "77")?;
             let first_venue = reconciliation::order_id(id, day, "44")?;
             let rows = vec![InvestorRow::trade_for_test(first_query.clone(), "test", "investor")];
-            let query_first = |rate: Option<&RateFacts>| reconciliation::independent_fill_reports(
+            let query_first = |rate: Option<&CommissionRateObservations>| reconciliation::independent_fill_reports(
                 &rows, day, at, &cache, ClientId::from("CTP"), account, rate,
                 Some((&routes, 1)), reconciliation::FillScope::ValidatedMass);
             // A failed multi-row projection never commits the first row.
@@ -1250,7 +1250,7 @@ mod tests {
             cache.add_instrument(definition)?;
             let routes = ReportRoutes::default();
             let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
-            routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+            routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], true)?;
             let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
                 trader, account, AccountType::Margin, Some(Currency::CNY()));
             let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
@@ -1276,8 +1276,8 @@ mod tests {
                 offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
                 date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
             };
-            let rates = RateFacts::for_fee_test_contract(executed.as_u64() - 1, id);
-            let late = RateFacts::for_fee_test_contract(executed.as_u64(), id);
+            let rates = CommissionRateObservations::for_fee_test_contract(executed.as_u64() - 1, id);
+            let late = CommissionRateObservations::for_fee_test_contract(executed.as_u64(), id);
             // Isolated direct calls deliberately vary rate evidence. The
             // real worker retires its generation on a delivery error.
             assert!(routes.deliver_recovered_trade(1, day, &emitter, at, &row, context,
@@ -1317,12 +1317,12 @@ mod tests {
         cache.add_instrument(definition)?;
         let routes = ReportRoutes::default();
         let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
-        routes.activate(1, &AtomicU64::new(1), &TraderHealth::for_test(), &cache, &mass, &[], &[], true)?;
+        routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], true)?;
         let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(),
             TraderId::from("TESTER-001"), account, AccountType::Margin, Some(Currency::CNY()));
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(tx);
-        let rates = RateFacts::for_fee_test_contract(1, id);
+        let rates = CommissionRateObservations::for_fee_test_contract(1, id);
         let trade = |system: &str, reference: &str, tid: &str, side, offset, qty, time: &str| {
             TradeSnapshot {
                 order_ref: reference.into(), exchange: Ok(CtpExchange::Dce),
@@ -1470,10 +1470,10 @@ mod tests {
         let routes = Arc::clone(&adapter.report_routes);
         let at = reconciliation::event_time("20261201", "09:02:00")?;
         let mass = ExecutionMassStatus::new(client, account, ctp_venue(), at, None);
-        let health = TraderHealth::for_test();
-        assert!(routes.activate(2, &adapter.generation, &health, &cache.borrow(), &mass, &[], &[], true).is_err());
+        let session_evidence = TraderSessionEvidence::for_test();
+        assert!(routes.activate(2, &adapter.generation, &session_evidence, &cache.borrow(), &mass, &[], &[], true).is_err());
         assert!(!routes.is_active(2));
-        routes.activate(1, &adapter.generation, &health, &cache.borrow(), &mass, &[], &[], true)?;
+        routes.activate(1, &adapter.generation, &session_evidence, &cache.borrow(), &mass, &[], &[], true)?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         let mut emitter = adapter.emitter.clone();
         emitter.set_sender(tx);

@@ -138,7 +138,7 @@ struct ContractRates {
 
 /// An observed set, not an account-level margin model or a readiness receipt.
 #[derive(Clone, Serialize)]
-pub(crate) struct RateFacts {
+pub(crate) struct CommissionRateObservations {
     schema_version: u8,
     login_trading_day: String,
     effective_time_verified: bool,
@@ -147,7 +147,7 @@ pub(crate) struct RateFacts {
     contracts: Vec<ContractRates>,
 }
 
-impl RateFacts {
+impl CommissionRateObservations {
     /// Coverage means a scoped rate row was observed, not that its six
     /// values are all valid or that its effective time is certified.
     pub(crate) fn has_contract(&self, instrument: InstrumentId, day: &str) -> bool {
@@ -210,7 +210,7 @@ impl TraderSession {
     /// Prefetch exact contract commission observations on the bound Trader.
     /// A successful empty response is lack of a rate, not a funding error.
     /// Protocol/scope failures still invalidate the session via QueryGuard.
-    pub(crate) async fn query_commission_facts(&mut self, instruments: &[InstrumentId], timeout: Duration) -> Result<RateFacts> {
+    pub(crate) async fn query_commission_facts(&mut self, instruments: &[InstrumentId], timeout: Duration) -> Result<CommissionRateObservations> {
         let day = self.query_identity()?.0.trading_day.clone();
         ensure!(!instruments.is_empty(), "CTP commission query has no instruments");
         let guard = QueryGuard::new(&self.session_valid);
@@ -223,8 +223,8 @@ impl TraderSession {
                     log::warn!("CTP commission prefetch completed without a rate for {instrument}");
                 }
             }
-            ensure!(self.health().is_current(), "CTP account changed during commission queries");
-            Ok::<_, anyhow::Error>(RateFacts {
+            ensure!(self.session_evidence().initial_evidence_unchanged(), "CTP account changed during commission queries");
+            Ok::<_, anyhow::Error>(CommissionRateObservations {
                 schema_version: 2, login_trading_day: day, effective_time_verified: false,
                 broker_params: (), contracts,
             })
@@ -237,10 +237,10 @@ impl TraderSession {
     /// diagnostics. Only the same bound session can extend its own facts.
     /// Keep old observations while routing private callbacks during both
     /// requests. The caller installs the new snapshot only after success.
-    pub(crate) async fn query_missing_commission(&mut self, prior: Option<&RateFacts>,
+    pub(crate) async fn query_missing_commission(&mut self, prior: Option<&CommissionRateObservations>,
         instrument: InstrumentId, timeout: Duration,
         on_private: &mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send),
-    ) -> Result<Option<RateFacts>> {
+    ) -> Result<Option<CommissionRateObservations>> {
         let day = self.query_identity()?.0.trading_day.clone();
         if let Some(prior) = prior {
             ensure!(prior.login_trading_day == day && !prior.has_contract(instrument, &day),
@@ -252,7 +252,7 @@ impl TraderSession {
         // A successful terminal response without a row completes the
         // query without establishing a rate or invalidating transport.
         guard.complete()?;
-        row.map(|row| RateFacts::append_commission(prior, day, row)).transpose()
+        row.map(|row| CommissionRateObservations::append_commission(prior, day, row)).transpose()
     }
 
     /// Shared exact lookup and scope binding for prefetch and on-demand acquisition.
@@ -341,7 +341,7 @@ mod tests {
         }
     }
 
-    impl RateFacts {
+    impl CommissionRateObservations {
         /// Same bound facts and scope as the raw estimate, but with the candidate
         /// settled-cent arithmetic. Not a settlement report or a production gate.
         pub(crate) fn estimate_settlement_commission(
@@ -385,7 +385,7 @@ mod tests {
         row
     }
 
-    impl RateFacts {
+    impl CommissionRateObservations {
         /// Synthetic prior observation for deterministic historical fixtures.
         /// Exercises the production allocation and strict time checks.
         pub(crate) fn fixture_by_volume(day: &str, id: InstrumentId, observed: u64,
@@ -424,11 +424,11 @@ mod tests {
 
     #[test]
     fn commission_only_acquisition_does_not_require_or_replace_other_observations() {
-        let first = RateFacts::for_fee_test(1);
+        let first = CommissionRateObservations::for_fee_test(1);
         let id: InstrumentId = "rb2702-XSGE.CTP".parse().unwrap();
-        let row = RateFacts::for_fee_test_contract(2, id).contracts.remove(0);
-        let only = RateFacts::append_commission(None, "20261201".into(), row.clone()).unwrap();
-        let merged = RateFacts::append_commission(Some(&first), "20261201".into(), row.clone()).unwrap();
+        let row = CommissionRateObservations::for_fee_test_contract(2, id).contracts.remove(0);
+        let only = CommissionRateObservations::append_commission(None, "20261201".into(), row.clone()).unwrap();
+        let merged = CommissionRateObservations::append_commission(Some(&first), "20261201".into(), row.clone()).unwrap();
         for facts in [&only, &merged] {
             let json = serde_json::to_value(facts).unwrap();
             assert_eq!(json["schema_version"], 2);
@@ -444,13 +444,13 @@ mod tests {
         assert_eq!(merged.estimate_commission(id, "20261201", Offset::Open,
             Decimal::from(3100), Decimal::TEN, 1).unwrap(), (Decimal::new(31062, 4), 2));
         assert_eq!(merged.contracts[0].commission.received_at_ns, 1);
-        assert!(RateFacts::append_commission(Some(&merged), "20261201".into(), row.clone()).is_err());
-        assert!(RateFacts::append_commission(Some(&first), "20261202".into(), row).is_err());
+        assert!(CommissionRateObservations::append_commission(Some(&merged), "20261201".into(), row.clone()).is_err());
+        assert!(CommissionRateObservations::append_commission(Some(&first), "20261202".into(), row).is_err());
     }
 
     #[test]
     fn explicit_fee_tiers_are_distinct_and_day_bound() {
-        let rates = RateFacts::for_fee_test(1);
+        let rates = CommissionRateObservations::for_fee_test(1);
         let estimate = |offset, day| rates.estimate_commission("rb2701-XSGE.CTP".parse().unwrap(),
             day, offset, Decimal::from(3100), Decimal::TEN, 2);
         assert_eq!(estimate(Offset::Open, "20261201").unwrap().0, Decimal::new(62124, 4));
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn allocated_fee_uses_one_bound_contract_and_returns_one_amount() {
-        let rates = RateFacts::for_fee_test(123);
+        let rates = CommissionRateObservations::for_fee_test(123);
         let id = "rb2701-XSGE.CTP".parse().unwrap();
         // Arithmetic test, not a SHFE mixed-offset permission.
         let allocation = CommissionAllocation::Close { ordinary: 1, today: 2 };
@@ -479,8 +479,8 @@ mod tests {
 
     #[test]
     fn commission_is_bound_to_the_exact_contract_in_one_account() {
-        let mut rates = RateFacts::for_fee_test(1);
-        let mut second = RateFacts::for_fee_test(2).contracts.remove(0);
+        let mut rates = CommissionRateObservations::for_fee_test(1);
+        let mut second = CommissionRateObservations::for_fee_test(2).contracts.remove(0);
         second.instrument_id = "rb2702-XSGE.CTP".parse().unwrap();
         second.commission.rate.open = RateTerms::from_sdk(0.0, 2.0);
         rates.contracts.push(second);
@@ -494,7 +494,7 @@ mod tests {
 
     #[test]
     fn generic_close_compares_unrounded_cost_per_lot_at_fill_price() {
-        let mut rates = RateFacts::for_fee_test(1);
+        let mut rates = CommissionRateObservations::for_fee_test(1);
         let row = &mut rates.contracts[0];
         row.commission.rate.close = RateTerms::from_sdk(0.0001, 0.0);
         row.commission.rate.close_today = RateTerms::from_sdk(0.0, 3.1);
@@ -510,8 +510,8 @@ mod tests {
 
     #[test]
     fn generic_close_requires_valid_unambiguous_fees() {
-        let mut rates = RateFacts::for_fee_test(1);
-        let estimate = |rates: &RateFacts| rates.estimate_commission(
+        let mut rates = CommissionRateObservations::for_fee_test(1);
+        let estimate = |rates: &CommissionRateObservations| rates.estimate_commission(
             "rb2701-XSGE.CTP".parse().unwrap(), "20261201", Offset::Close,
             Decimal::from(3100), Decimal::TEN, 2);
         assert!(estimate(&rates).is_err()); // different fixed fees

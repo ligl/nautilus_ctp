@@ -14,8 +14,8 @@ pub(crate) use native::{NativeFrontSlot, NativeReleaseError};
 pub(crate) use trader::{
     AccountSnapshot, CommandAttempt, ExecutionCoverage, InstrumentDefinition, InvestorRow,
     NativeLimitOrder, Offset, OrderSide as CtpOrderSide, OrderSnapshot, OrderState,
-    LocalOrderIdentity, PositionBucket, PositionSide as CtpPositionSide, RateFacts,
-    ReplyEvidence, TradeSnapshot, TraderHealth, TraderPrivateEvent, TraderSession,
+    LocalOrderIdentity, PositionBucket, PositionSide as CtpPositionSide, CommissionRateObservations,
+    ReplyEvidence, TradeSnapshot, TraderSessionEvidence, TraderPrivateEvent, TraderSession,
     ReportBatch, ReportQuery, ReportRows, PositionSnapshot,
     discover_instruments, query_instruments,
 };

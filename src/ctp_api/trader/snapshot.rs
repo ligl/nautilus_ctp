@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use crate::common::enums::{CtpExchange, UnknownCtpExchange};
 
-use super::{InvestorRow, TraderHealth};
+use super::{InvestorRow, TraderSessionEvidence};
 use super::super::protocol::{sdk_decimal, text};
 
 /// Identity of the native account actually bound by this Trader generation.
@@ -25,7 +25,7 @@ pub(crate) struct ExecutionCoverage {
     // Preserve the scoped native row, including original OrderSysID bytes.
     pub orders: Vec<InvestorRow<OrderSnapshot>>,
     pub trades: Vec<InvestorRow<TradeSnapshot>>,
-    pub(super) health: TraderHealth,
+    pub(super) session_evidence: TraderSessionEvidence,
     pub(super) revision: (u64, u64),
     pub collected_from: nautilus_core::UnixNanos,
 }
@@ -35,11 +35,11 @@ impl ExecutionCoverage {
     /// execution facts are still current.
     pub(crate) fn ensure_current(&self) -> Result<()> {
         ensure!(
-            self.health.session_valid.is_valid(),
+            self.session_evidence.session_valid.is_valid(),
             "CTP Trader disconnected before reconciliation"
         );
         ensure!(
-            self.health.activity_revision() == self.revision,
+            self.session_evidence.activity_revision() == self.revision,
             "CTP private execution state changed before reconciliation"
         );
         Ok(())
@@ -335,7 +335,7 @@ mod tests {
             positions: Vec<PositionSnapshot>,
             orders: Vec<OrderSnapshot>,
             trades: Vec<TradeSnapshot>,
-            health: TraderHealth,
+            session_evidence: TraderSessionEvidence,
         ) -> Self {
             Self {
                 account: None,
@@ -346,7 +346,7 @@ mod tests {
                     InvestorRow::order_for_test(row, "test", "investor", "funds", &raw)
                 }).collect(),
                 trades: trades.into_iter().map(|row| InvestorRow::new(&[], &[], &[], row)).collect(),
-                health,
+                session_evidence,
                 revision: (0, 0),
                 collected_from: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
             }

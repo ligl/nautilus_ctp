@@ -107,7 +107,7 @@ async fn startup_report_requires_complete_consistent_queries(
     let (queries, mut requests) = mpsc::channel(1);
     client.worker_requests = Some(queries);
     client.generation.store(1, Ordering::Release);
-    *client.health.lock().unwrap() = Some(TraderHealth::for_test());
+    *client.session_evidence.lock().unwrap() = Some(TraderSessionEvidence::for_test());
     // No automatic missing-order resolution until unbound identities and
     // coverage are supported. Direct confirmed-ID queries are tested below.
     let instrument = "m2701-XDCE.CTP".parse().unwrap();
@@ -174,12 +174,12 @@ async fn startup_report_requires_complete_consistent_queries(
         _ => panic!("unexpected worker request"),
     }
     // No installed route can account for callbacks before the first snapshot.
-    let dirty = TraderHealth::for_test();
+    let dirty = TraderSessionEvidence::for_test();
     dirty.mark_private_update_for_test();
-    *client.health.lock().unwrap() = Some(dirty);
+    *client.session_evidence.lock().unwrap() = Some(dirty);
     assert!(client.generate_mass_status(None).await.is_err());
     assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-    *client.health.lock().unwrap() = Some(TraderHealth::for_test());
+    *client.session_evidence.lock().unwrap() = Some(TraderSessionEvidence::for_test());
     let initial_orders: Vec<OrderSnapshot> = (0..rows)
         .map(|index| OrderSnapshot {
             local: crate::ctp_api::LocalOrderIdentity::default(),
@@ -207,7 +207,7 @@ async fn startup_report_requires_complete_consistent_queries(
             else { panic!("unexpected initial mass collection") };
         assert_eq!(request.generation, 1);
         let coverage = ExecutionCoverage::for_test("20261116".into(), vec![],
-            initial_orders.clone(), vec![], client.health.lock().unwrap().clone().unwrap());
+            initial_orders.clone(), vec![], client.session_evidence.lock().unwrap().clone().unwrap());
         let collected_from = coverage.collected_from;
         assert!(request.response.send(Ok((coverage, None))).is_ok());
         collected_from
@@ -250,7 +250,7 @@ async fn startup_report_requires_complete_consistent_queries(
         assert_eq!(generation, 1);
         assert!(matches!(query, ReportQuery::Orders(Some((id, raw))) if id == instrument && raw == "m2701"));
         let rows = ExecutionCoverage::for_test("20261116".into(), vec![],
-            vec![make_row()], vec![], TraderHealth::for_test()).orders;
+            vec![make_row()], vec![], TraderSessionEvidence::for_test()).orders;
         assert!(response.send(Ok(ReportBatch { rates: None, bound_at: UnixNanos::default(),
             trading_day: "20261116".into(), observed: get_atomic_clock_realtime().get_time_ns(),
             rows: ReportRows::Orders(rows),
@@ -289,7 +289,7 @@ async fn startup_report_requires_complete_consistent_queries(
         assert!(response.send(Err(anyhow::anyhow!("native position query rejected"))).is_ok());
     });
     assert!(positions.is_err());
-    let callback_health = client.health.lock().unwrap().clone().unwrap();
+    let callback_health = client.session_evidence.lock().unwrap().clone().unwrap();
     assert!(client.is_connected());
     // A complete valid row is collected, then local activity occurs before
     // the Core-thread finalizer. This must fail specifically for staleness.
@@ -330,7 +330,7 @@ async fn startup_report_requires_complete_consistent_queries(
             repeated.pop();
         }
         let repeat_orders = ExecutionCoverage::for_test("20261116".into(), vec![],
-            repeated, vec![], TraderHealth::for_test()).orders;
+            repeated, vec![], TraderSessionEvidence::for_test()).orders;
         let (mass, first_request) = tokio::join!(client.generate_mass_status(None), async {
             let mut first_request = None;
             for rows in [ReportRows::Orders(repeat_orders), ReportRows::Trades(vec![]), ReportRows::Positions(vec![])] {
@@ -588,7 +588,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     account(&mut events, "20261201", Money::from("1000000 CNY")).await?;
     assert!(client.is_connected());
     let first = client.generation.load(Ordering::Acquire);
-    let prior_health = client.health.lock().unwrap().clone().unwrap();
+    let prior_health = client.session_evidence.lock().unwrap().clone().unwrap();
     client.connect().await?;
     assert_eq!(client.generation.load(Ordering::Acquire), first);
 
@@ -622,8 +622,8 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     assert_eq!(client.generation.load(Ordering::Acquire), second);
 
     if let Some(marker) = idle_account {
-        let health = client.health.lock().unwrap().clone().unwrap();
-        let revision = health.activity_revision();
+        let session_evidence = client.session_evidence.lock().unwrap().clone().unwrap();
+        let revision = session_evidence.activity_revision();
         std::fs::write(&marker, b"new funds without order or trade activity")?;
         tokio::time::timeout(Duration::from_secs(25), async {
             loop {
@@ -641,7 +641,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         }).await??;
         assert_eq!(client.generation.load(Ordering::Acquire), second);
-        assert_eq!(health.activity_revision(), revision);
+        assert_eq!(session_evidence.activity_revision(), revision);
         println!("native Trader idle account observation: PASS");
     }
     std::fs::write(&disconnect, b"disconnect activated native handle")?;
@@ -649,7 +649,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     assert!(!client.is_connected());
     assert!(client.disconnect().await.is_err(), "active execution loss must reach the owner");
     assert!(client.native_slot.ensure_idle().is_ok());
-    assert!(client.health.lock().unwrap().is_none());
+    assert!(client.session_evidence.lock().unwrap().is_none());
     assert!(events.try_recv().is_err(), "old handle's release callbacks must not reach Core");
     assert!(systems.try_recv().is_err());
     println!("native Trader lifecycle generation {expected_day}: PASS");

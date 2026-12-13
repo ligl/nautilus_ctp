@@ -25,7 +25,7 @@ impl InvestorRow<OrderSnapshot> {
     }
 }
 
-impl TraderHealth {
+impl TraderSessionEvidence {
     pub(crate) fn for_test() -> Self {
         Self {
             command_revision: Arc::new(AtomicU64::new(0)),
@@ -377,14 +377,14 @@ fn unsuccessful_query_scope_retires_generation_but_success_preserves_it() {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_query_scope_invalidates_previously_issued_health() {
-    let health = TraderHealth::for_test();
-    let validity = Arc::clone(&health.session_valid);
+    let session_evidence = TraderSessionEvidence::for_test();
+    let validity = Arc::clone(&session_evidence.session_valid);
     let result = time::timeout(Duration::from_secs(1), async {
         let _guard = QueryGuard::new(&validity);
         std::future::pending::<()>().await;
     }).await;
     assert!(result.is_err());
-    assert!(!health.is_current());
+    assert!(!session_evidence.initial_evidence_unchanged());
 }
 
 #[tokio::test(start_paused = true)]
@@ -740,7 +740,7 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let private_revision = Arc::new(AtomicU64::new(0));
-    let health = TraderHealth {
+    let session_evidence = TraderSessionEvidence {
         session_valid: Arc::clone(&validity),
         private_revision: Arc::clone(&private_revision),
         command_revision: Arc::new(AtomicU64::new(0)),
@@ -759,8 +759,8 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     callbacks.on_rtn_trade(Some(&trade)); // retain repeat; no economic emission
     trade.Volume = 2;
     callbacks.on_rtn_trade(Some(&trade)); // conflicting same raw TradeID
-    assert!(health.is_transport_valid());
-    assert!(!health.is_current()); // callback invalidates before dequeue
+    assert!(session_evidence.is_transport_valid());
+    assert!(!session_evidence.initial_evidence_unchanged()); // callback invalidates before dequeue
     let id = pacing.send(&mut events, "next query", |_| 0).await.unwrap();
     assert_eq!(events.private_observations().len(), 4);
     order.VolumeTotal = 1;
@@ -778,8 +778,8 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     assert_eq!(trade2.row.quantity, 1);
     assert_eq!(conflict.row.trade_id, "71");
     assert_eq!(conflict.row.quantity, 2);
-    assert!(health.is_transport_valid());
-    assert!(!health.is_current());
+    assert!(session_evidence.is_transport_valid());
+    assert!(!session_evidence.initial_evidence_unchanged());
 }
 
 #[tokio::test]
@@ -813,17 +813,17 @@ async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let private_revision = Arc::new(AtomicU64::new(0));
-    let health = TraderHealth {
+    let session_evidence = TraderSessionEvidence {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
         command_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream, Arc::clone(&validity));
     callbacks.on_rtn_trade(None);
-    assert!(!health.is_current());
+    assert!(!session_evidence.initial_evidence_unchanged());
     let Err(error) = events.next(0).await else { panic!("expected explicit private gap") };
     assert!(error.to_string().contains("omitted its row"));
-    assert!(!health.is_transport_valid());
+    assert!(!session_evidence.is_transport_valid());
 }
 
 
@@ -835,7 +835,7 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     validity.front_connected();
     validity.confirm_login().unwrap();
     let private_revision = Arc::new(AtomicU64::new(0));
-    let health = TraderHealth {
+    let session_evidence = TraderSessionEvidence {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
         command_revision: Arc::new(AtomicU64::new(0)),
     };
@@ -861,8 +861,8 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     err_action.OrderActionRef = 3;
     callbacks.on_err_rtn_order_action(Some(&err_action), Some(&info));
     callbacks.on_rsp_order_insert(None, None, 57, true);
-    assert!(!health.is_current());
-    assert!(health.is_transport_valid());
+    assert!(!session_evidence.initial_evidence_unchanged());
+    assert!(session_evidence.is_transport_valid());
     pacing.send(&mut events, "next query", |_| 0).await.unwrap();
     let [Event::PrivateCommand(_, response), Event::PrivateCommand(_, insert_error),
         Event::PrivateCommand(_, cancel_response), Event::PrivateCommand(_, cancel_error),
@@ -894,8 +894,8 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     assert_eq!(cancel.action_ref, 3);
     assert_eq!(no_row.api_request_id, Some(57));
     assert!(no_row.payload.is_none());
-    assert!(health.is_transport_valid());
-    assert!(!health.is_current());
+    assert!(session_evidence.is_transport_valid());
+    assert!(!session_evidence.initial_evidence_unchanged());
 }
 
 
@@ -908,7 +908,7 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let private_revision = Arc::new(AtomicU64::new(0));
-    let health = TraderHealth {
+    let session_evidence = TraderSessionEvidence {
         session_valid: Arc::clone(&validity), private_revision: Arc::clone(&private_revision),
         command_revision: Arc::new(AtomicU64::new(0)),
     };
@@ -916,9 +916,9 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
     let mut events = TraderEvents::new(stream, validity);
     let info = CThostFtdcRspInfoField { ErrorID: 42, ..Default::default() };
     callbacks.on_rsp_error(Some(&info), 77, true);
-    assert!(!health.is_current());
+    assert!(!session_evidence.initial_evidence_unchanged());
     assert!(matches!(events.next(88).await.unwrap(), Event::PrivateActivity));
-    let revision = health.activity_revision();
+    let revision = session_evidence.activity_revision();
     let [Event::PrivateCommand(_, observation)] = events.private_observations()
         else { panic!("unmatched error was lost") };
     assert_eq!(observation.source, CommandSource::GeneralError);
@@ -926,7 +926,7 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
     assert_eq!(observation.error_id, Some(42));
     assert!(observation.payload.is_none());
     callbacks.on_rsp_error(None, 88, true);
-    assert_ne!(health.activity_revision(), revision);
+    assert_ne!(session_evidence.activity_revision(), revision);
     let Err(error) = events.next(88).await else { panic!("expected generic query error") };
     assert!(error.to_string().contains("CTP Trader error"));
     assert_eq!(events.private_observations().len(), 2);
@@ -935,35 +935,35 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
 
 #[test]
 fn command_activity_invalidates_initial_coverage_without_fabricating_callbacks() {
-    let health = TraderHealth::for_test();
-    let copy = health.clone();
-    let foreign = TraderHealth::for_test();
-    let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], health.clone());
+    let session_evidence = TraderSessionEvidence::for_test();
+    let copy = session_evidence.clone();
+    let foreign = TraderSessionEvidence::for_test();
+    let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], session_evidence.clone());
     assert!(coverage.ensure_current().is_ok());
-    health.record_followup_command().unwrap();
+    session_evidence.record_followup_command().unwrap();
     assert_eq!(copy.activity_revision(), (1, 0));
     assert!(copy.is_transport_valid());
-    assert!(!copy.is_current());
+    assert!(!copy.initial_evidence_unchanged());
     assert!(coverage.ensure_current().is_err());
-    assert!(foreign.is_current());
+    assert!(foreign.initial_evidence_unchanged());
     assert!(!copy.same_generation(&foreign));
-    health.mark_private_update_for_test();
+    session_evidence.mark_private_update_for_test();
     assert_eq!(copy.activity_revision(), (1, 1));
     assert!(coverage.ensure_current().is_err());
 }
 #[test]
 fn account_query_activity_witness_is_independent_of_initial_execution_coverage() {
-    let health = TraderHealth::for_test();
-    assert_eq!(health.activity_revision(), (0, 0));
-    health.record_followup_command().unwrap();
-    assert!(!health.is_current());
-    assert!(health.is_transport_valid());
-    let before = health.activity_revision();
+    let session_evidence = TraderSessionEvidence::for_test();
+    assert_eq!(session_evidence.activity_revision(), (0, 0));
+    session_evidence.record_followup_command().unwrap();
+    assert!(!session_evidence.initial_evidence_unchanged());
+    assert!(session_evidence.is_transport_valid());
+    let before = session_evidence.activity_revision();
     assert_eq!(before, (1, 0));
-    health.mark_private_update_for_test();
-    assert_ne!(health.activity_revision(), before);
-    assert!(!health.is_current());
-    assert!(health.is_transport_valid());
+    session_evidence.mark_private_update_for_test();
+    assert_ne!(session_evidence.activity_revision(), before);
+    assert!(!session_evidence.initial_evidence_unchanged());
+    assert!(session_evidence.is_transport_valid());
 }
 
 #[tokio::test(start_paused = true)]

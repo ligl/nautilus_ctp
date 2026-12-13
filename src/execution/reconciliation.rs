@@ -29,7 +29,7 @@ use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, ctp_venue, split_future_id},
     ctp_api::{
         CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot,
-        OrderState, PositionBucket, PositionSnapshot, RateFacts, ReportBatch, ReportRows, TradeSnapshot,
+        OrderState, PositionBucket, PositionSnapshot, CommissionRateObservations, ReportBatch, ReportRows, TradeSnapshot,
     },
 };
 
@@ -54,7 +54,7 @@ pub(super) fn project_mass_status(
     client_id: ClientId,
     account: AccountId,
     venue: Venue,
-    rates: Option<&RateFacts>,
+    rates: Option<&CommissionRateObservations>,
 ) -> Result<ExecutionMassStatus> {
     coverage.ensure_current()?;
     let report = compose_mass_rows(
@@ -88,7 +88,7 @@ fn compose_mass_rows(
     day: &str, native_orders: &[InvestorRow<OrderSnapshot>],
     native_trades: &[InvestorRow<TradeSnapshot>], native_positions: &[PositionSnapshot],
     observed: UnixNanos, cache: &Cache, client: ClientId, account: AccountId,
-    venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes, rates: Option<&RateFacts>,
+    venue: Venue, observed_from: UnixNanos, cancellations: &CancelTimes, rates: Option<&CommissionRateObservations>,
     routes: Option<(&super::routing::ReportRoutes, u64)>,
 ) -> Result<ExecutionMassStatus> {
     ensure!(venue == ctp_venue() && account.get_issuer() == venue,
@@ -206,7 +206,7 @@ pub(super) enum FillScope {
 /// observation can be newly estimated. Never infer an order from a trade.
 pub(super) fn independent_fill_reports(
     rows: &[InvestorRow<TradeSnapshot>], day: &str, observed: UnixNanos,
-    cache: &Cache, client: ClientId, account: AccountId, rates: Option<&RateFacts>,
+    cache: &Cache, client: ClientId, account: AccountId, rates: Option<&CommissionRateObservations>,
     routes: Option<(&super::routing::ReportRoutes, u64)>, selection: FillScope,
 ) -> Result<Vec<FillReport>> {
     trading_date(day)?;
@@ -1051,7 +1051,7 @@ mod tests {
         mass.add_order_reports(vec![first.clone()]);
         let rows = [InvestorRow::order_for_test(row.clone(), "test", "investor", "funds", "     42")];
         let routes = super::super::routing::ReportRoutes::default();
-        routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderHealth::for_test(),
+        routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &crate::ctp_api::TraderSessionEvidence::for_test(),
             &cache, &mass, &rows, &[], true).unwrap();
         let times = routes.query_cancellations(1, [&row], None).unwrap();
         let snapshot = routes.validate_repeat_snapshot(1, &rows, &[]).unwrap();
@@ -1236,7 +1236,7 @@ mod tests {
         other.trade_id = "76".into();
         let validate = |rows| {
             let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![order.clone()],
-                rows, crate::ctp_api::TraderHealth::for_test());
+                rows, crate::ctp_api::TraderSessionEvidence::for_test());
             validate_order_trade_coverage(&coverage, &cache, account, observed)
         };
         let reports = validate(vec![trade.clone(), other.clone()]).unwrap();
@@ -1402,7 +1402,7 @@ mod tests {
             position::Position,
             types::Money,
         };
-        use crate::ctp_api::{CtpPositionSide, PositionBucket, PositionSnapshot, TraderHealth};
+        use crate::ctp_api::{CtpPositionSide, PositionBucket, PositionSnapshot, TraderSessionEvidence};
         let instrument = crate::execution::commands::tests::contract();
         let id = instrument.id();
         let account = AccountId::from("CTP-TEST");
@@ -1467,7 +1467,7 @@ mod tests {
             exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), side: Some(CtpPositionSide::Long),
             bucket: Some(PositionBucket::Today), speculative: true, quantity: 1, today: 1,
             long_frozen: 0, short_frozen: 0, trading_day: "20261201".into(),
-        }], vec![native_order], vec![trade], TraderHealth::for_test());
+        }], vec![native_order], vec![trade], TraderSessionEvidence::for_test());
         // Missing freeze/order agreement cannot prevent a valid standard
         // position report, and lot history is not a required input.
         coverage.positions[0].short_frozen = 1;
@@ -1477,8 +1477,8 @@ mod tests {
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_ok());
         let observed = get_atomic_clock_realtime().get_time_ns();
         let query = |instrument, venue| FillScope::Query { instrument, venue, window: None };
-        let rate = RateFacts::for_fee_test(accepted.as_u64());
-        let late = RateFacts::for_fee_test(at.as_u64() + 1);
+        let rate = CommissionRateObservations::for_fee_test(accepted.as_u64());
+        let late = CommissionRateObservations::for_fee_test(at.as_u64() + 1);
         // Mixed startup: both previously booked and external history
         // use one report owner. Both fees retain their original evidence.
         {
@@ -1494,17 +1494,17 @@ mod tests {
             let mut positions = coverage.positions.clone();
             positions[0].quantity = 2;
             positions[0].today = 2;
-            let health = TraderHealth::for_test();
+            let session_evidence = TraderSessionEvidence::for_test();
             let mixed = ExecutionCoverage::for_test("20261201".into(), positions,
                 vec![coverage.orders[0].order().clone(), external_order],
-                vec![coverage.trades[0].trade().clone(), external_trade.clone()], health.clone());
+                vec![coverage.trades[0].trade().clone(), external_trade.clone()], session_evidence.clone());
             assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), None).is_err());
             assert!(project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&late)).is_err());
             let mass = project_mass_status(&mixed, &cache, client, account, ctp_venue(), Some(&rate)).unwrap();
             assert!(!super::super::commands::validate_recovered_commands(&mixed, &cache, &mass,
                 trader, client, account, &[CtpExchange::Shfe]).unwrap());
             let routes = super::super::routing::ReportRoutes::default();
-            routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &health, &cache, &mass,
+            routes.activate(1, &std::sync::atomic::AtomicU64::new(1), &session_evidence, &cache, &mass,
                 &mixed.orders, &mixed.trades, false).unwrap();
             assert_eq!(routes.query_commission(1, account, external_id, external_venue, &external_trade).unwrap(),
                 Some(Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY()).unwrap()));
@@ -1532,7 +1532,7 @@ mod tests {
             assert_eq!(cache.order(&client_order).unwrap().commissions().get(&Currency::CNY()), Some(&Money::from("2 CNY")));
             assert!(cache.client_order_id(&external_venue).is_none());
         }
-        let scoped_fees = |orders: &Cache, rates: &RateFacts| independent_fill_reports(
+        let scoped_fees = |orders: &Cache, rates: &CommissionRateObservations| independent_fill_reports(
             &coverage.trades, "20261201", observed, orders, client, account, Some(rates), None,
             query(Some(id), Some(venue)));
         assert_eq!(scoped_fees(&pending, &rate).unwrap()[0].commission.as_decimal(), Decimal::new(31062, 4));
@@ -1625,7 +1625,7 @@ mod tests {
         assert!(positions[&id][0].venue_position_id.is_none());
         assert_eq!(cache.order(&client_order).unwrap().filled_qty(), Quantity::from(1));
         assert_eq!(cache.position(&position_id).unwrap().quantity, Quantity::from(1));
-        let absent = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], TraderHealth::for_test());
+        let absent = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], TraderSessionEvidence::for_test());
         assert!(build_mass_status(absent, &cache, client, account, ctp_venue()).is_err());
 
         // Feed the adapter's actual reports into the locked Core consumer.
@@ -1727,7 +1727,7 @@ mod tests {
         let changed = {
             let cache = cache.borrow();
             let mut isolated = ExecutionCoverage::for_test("20261201".into(),
-                vec![], vec![], vec![], TraderHealth::for_test());
+                vec![], vec![], vec![], TraderSessionEvidence::for_test());
             isolated.orders = native_orders.clone();
             isolated.trades = native_trades.clone();
             isolated.positions = native_positions.clone();
@@ -1760,13 +1760,13 @@ mod tests {
 
     #[test]
     fn stale_native_coverage_is_rejected() {
-        use crate::ctp_api::TraderHealth;
+        use crate::ctp_api::TraderSessionEvidence;
         let cache = Cache::default();
         let account = AccountId::from("CTP-TEST");
         let client = ClientId::from("CTP");
-        let health = TraderHealth::for_test();
-        let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], health.clone());
-        health.invalidate_for_test();
+        let session_evidence = TraderSessionEvidence::for_test();
+        let coverage = ExecutionCoverage::for_test("20261201".into(), vec![], vec![], vec![], session_evidence.clone());
+        session_evidence.invalidate_for_test();
         assert!(build_mass_status(coverage, &cache, client, account, Venue::from("CTP")).is_err());
     }
 }

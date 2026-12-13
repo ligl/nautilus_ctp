@@ -47,7 +47,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     common::reconnect::FrontStatus,
     config::CtpExecutionClientConfig,
-    ctp_api::{NativeFrontSlot, ReportBatch, ReportQuery, ReportRows, TraderHealth},
+    ctp_api::{NativeFrontSlot, ReportBatch, ReportQuery, ReportRows, TraderSessionEvidence},
 };
 
 use worker::{CoverageRequest, TraderWorker, WorkerRequest};
@@ -61,7 +61,7 @@ pub(crate) struct CtpExecutionClient {
     generation: Arc<AtomicU64>,
     // Never reuse an epoch when a new native handle replaces an old one.
     generation_sequence: Arc<AtomicU64>,
-    health: Arc<Mutex<Option<TraderHealth>>>,
+    session_evidence: Arc<Mutex<Option<TraderSessionEvidence>>>,
     report_routes: Arc<routing::ReportRoutes>,
     tasks: TaskGroup,
     native_slot: NativeFrontSlot,
@@ -71,7 +71,7 @@ pub(crate) struct CtpExecutionClient {
     // cannot enable native sends until production constraints are verified.
     native_send_enabled: bool,
     #[cfg(test)]
-    fixture_rates: Option<crate::ctp_api::RateFacts>,
+    fixture_rates: Option<crate::ctp_api::CommissionRateObservations>,
 
 }
 
@@ -131,7 +131,7 @@ impl CtpExecutionClient {
             emitter,
             generation: Arc::new(AtomicU64::new(0)),
             generation_sequence: Arc::new(AtomicU64::new(0)),
-            health: Arc::new(Mutex::new(None)),
+            session_evidence: Arc::new(Mutex::new(None)),
             report_routes: Arc::new(routing::ReportRoutes::default()),
             tasks: TaskGroup::new(),
             native_slot: NativeFrontSlot::default(),
@@ -167,7 +167,7 @@ impl CtpExecutionClient {
 
     fn has_initial_execution_evidence(&self) -> bool {
         self.generation.load(Ordering::Acquire) != 0
-            && self.health.lock().is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_current))
+            && self.session_evidence.lock().is_ok_and(|session_evidence| session_evidence.as_ref().is_some_and(TraderSessionEvidence::initial_evidence_unchanged))
     }
 
     /// Core provides the logical identity; only the serialized native owner
@@ -191,11 +191,11 @@ impl CtpExecutionClient {
         definition: nautilus_model::instruments::InstrumentAny, command_id: nautilus_core::UUID4)
         -> Result<ExecutionReportTask<Option<OrderStatusReport>>> {
         let epoch = self.generation.load(Ordering::Acquire);
-        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+        let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid(),
             "CTP pending query requires current session");
-        let revision = health.activity_revision();
+        let revision = session_evidence.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
         let cache = self.cache.clone();
@@ -207,8 +207,8 @@ impl CtpExecutionClient {
                 response: Some(response), command_id })?;
             receiver.await.context("CTP Trader stopped during pending query")?
         }, move |report| {
-            ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid()
-                && health.activity_revision() == revision, "CTP pending query evidence changed");
+            ensure!(generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid()
+                && session_evidence.activity_revision() == revision, "CTP pending query evidence changed");
             let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let id = context.identity.client_order_id;
             let order = cache.order(&id).context("Missing CTP pending Core order")?;
@@ -217,8 +217,8 @@ impl CtpExecutionClient {
                 && cache.venue_order_id(&id).is_none_or(|venue| *venue == report.venue_order_id)
                 && cache.client_order_id(&report.venue_order_id).is_none_or(|owner| *owner == id)
                 && report.client_order_id == Some(id), "CTP pending report Core identity changed");
-            ensure!(generation.load(Ordering::Acquire) == epoch && health.is_transport_valid()
-                && health.activity_revision() == revision, "CTP pending query evidence changed");
+            ensure!(generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid()
+                && session_evidence.activity_revision() == revision, "CTP pending query evidence changed");
             Ok(Some(report))
         }))
     }
@@ -239,11 +239,11 @@ impl CtpExecutionClient {
             (instrument, venue, day, raw)
         };
         let epoch = self.generation.load(Ordering::Acquire);
-        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+        let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+        ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid(),
             "CTP order query requires a current session");
-        let revision = health.activity_revision();
+        let revision = session_evidence.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
         let cache = self.cache.clone();
@@ -260,14 +260,14 @@ impl CtpExecutionClient {
             },
             move |rows| {
                 ensure!(generation.load(Ordering::Acquire) == epoch
-                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP order query evidence changed");
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
                 let report = reconciliation::targeted_order_report(
                     &cache, client, account, &cmd, instrument, venue, &rows.value, &rows.cancellations,
                 )?;
                 ensure!(generation.load(Ordering::Acquire) == epoch
-                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP order query evidence changed");
                 Ok(Some(report))
             },
@@ -292,11 +292,11 @@ impl CtpExecutionClient {
     ) -> Result<ExecutionReportTask<T>> {
         ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch,
             "CTP report query belongs to an expired session");
-        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
+        let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
             .clone().context("CTP Trader is not connected")?;
-        ensure!(self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid(),
+        ensure!(self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid(),
             "CTP report query requires a current session");
-        let revision = health.activity_revision();
+        let revision = session_evidence.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
         let cache = self.cache.clone();
@@ -308,12 +308,12 @@ impl CtpExecutionClient {
             },
             move |batch| {
                 ensure!(generation.load(Ordering::Acquire) == epoch
-                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP independent report query evidence changed");
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
                 let result = project(batch.value, &cache, &batch.cancellations)?;
                 ensure!(generation.load(Ordering::Acquire) == epoch
-                    && health.is_transport_valid() && health.activity_revision() == revision,
+                    && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP independent report query evidence changed");
                 Ok(result)
             },
@@ -396,13 +396,13 @@ impl CtpExecutionClient {
     /// routes. A single activity revision must cover all three native queries.
     async fn generate_repeat_mass(&self, generation: u64) -> Result<ExecutionMassStatus> {
         let observed_from = get_atomic_clock_realtime().get_time_ns();
-        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
-            .clone().context("CTP Trader health unavailable")?;
+        let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
+            .clone().context("CTP Trader session evidence unavailable")?;
         ensure!(self.report_routes.is_active(generation), "CTP repeat mass requires active report routes");
-        let revision = health.activity_revision();
+        let revision = session_evidence.activity_revision();
         let check_snapshot = || -> Result<()> {
             ensure!(self.generation.load(Ordering::Acquire) == generation
-                && health.is_transport_valid() && health.activity_revision() == revision,
+                && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                 "CTP Trader session or evidence changed during mass collection");
             self.report_routes.ensure_healthy(generation)
         };
@@ -438,7 +438,7 @@ impl CtpExecutionClient {
             // to the release thread. Joining the task is not a release proof.
             // Use the same bounded completion notification as the MD client.
             self.native_slot.wait_idle(Duration::from_secs(2)).await?;
-            *self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = None;
+            *self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))? = None;
             // TaskGroup joins tasks returning (), not their application Result.
             // Preserve the Trader worker's actual terminal result, including
             // a private callback conflict, after native resource release.
@@ -462,9 +462,9 @@ impl ExecutionClient for CtpExecutionClient {
             && self.worker_requests.as_ref().is_some_and(|requests| !requests.is_closed())
             && self.generation.load(Ordering::Acquire) != 0
             && self
-                .health
+                .session_evidence
                 .lock()
-                .is_ok_and(|health| health.as_ref().is_some_and(TraderHealth::is_transport_valid))
+                .is_ok_and(|session_evidence| session_evidence.as_ref().is_some_and(TraderSessionEvidence::is_transport_valid))
     }
 
     fn client_id(&self) -> ClientId {
@@ -663,15 +663,15 @@ impl ExecutionClient for CtpExecutionClient {
         let config = &self.config;
         let (session, account) = worker::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
-            let health = session.health();
+            let session_evidence = session.session_evidence();
             ensure!(
-                health.is_current(),
+                session_evidence.initial_evidence_unchanged(),
                 "CTP Trader account changed during bootstrap"
             );
             *self
-                .health
+                .session_evidence
                 .lock()
-                .map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))? = Some(health);
+                .map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))? = Some(session_evidence);
             self.generate_account_state(
                 vec![account.balance], vec![account.margin], true, account.received_at, Some(account.info),
             )?;
@@ -697,7 +697,7 @@ impl ExecutionClient for CtpExecutionClient {
                 emitter: self.emitter.clone(),
                 generation: Arc::clone(&self.generation),
                 generation_sequence: Arc::clone(&self.generation_sequence),
-                health: Arc::clone(&self.health),
+                session_evidence: Arc::clone(&self.session_evidence),
                 report_routes: Arc::clone(&self.report_routes),
                 rates,
                 local_orders: orders::LocalOrders::default(),
@@ -785,8 +785,8 @@ impl ExecutionClient for CtpExecutionClient {
         let (coverage, rates) = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
-        let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
-            .clone().context("CTP Trader health unavailable")?;
+        let session_evidence = self.session_evidence.lock().map_err(|_| anyhow::anyhow!("CTP Trader session evidence unavailable"))?
+            .clone().context("CTP Trader session evidence unavailable")?;
         let (report, command_seed) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             // Standard reports use the same economic evidence irrespective
@@ -814,7 +814,7 @@ impl ExecutionClient for CtpExecutionClient {
             // All startup facts use the same report owner. Dispatch starts
             // with no restored typed orders or terminal receipts.
             coverage.ensure_current()?;
-            self.report_routes.activate(generation, &self.generation, &health, &cache, &report,
+            self.report_routes.activate(generation, &self.generation, &session_evidence, &cache, &report,
                 &coverage.orders, &coverage.trades, !isolated)?;
             (report, command_seed)
         };
@@ -829,7 +829,7 @@ impl ExecutionClient for CtpExecutionClient {
                 "CTP Trader session or evidence changed before reconciliation"
             );
         } else {
-            ensure!(self.generation.load(Ordering::Acquire) == generation && health.is_transport_valid(),
+            ensure!(self.generation.load(Ordering::Acquire) == generation && session_evidence.is_transport_valid(),
                 "CTP Trader disconnected during report route activation");
         }
         Ok(Some(report))

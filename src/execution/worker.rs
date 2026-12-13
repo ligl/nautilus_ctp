@@ -17,12 +17,12 @@ use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
     config::CtpExecutionClientConfig,
-    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, ReportBatch, ReportQuery, ReportRows, TraderHealth, TraderSession},
+    ctp_api::{ExecutionCoverage, NativeFrontSlot, NativeReleaseError, OrderSnapshot, ReportBatch, ReportQuery, ReportRows, TraderSessionEvidence, TraderSession},
 };
 
 pub(super) struct CoverageRequest {
     pub generation: u64,
-    pub response: oneshot::Sender<Result<(ExecutionCoverage, Option<Arc<crate::ctp_api::RateFacts>>)>>,
+    pub response: oneshot::Sender<Result<(ExecutionCoverage, Option<Arc<crate::ctp_api::CommissionRateObservations>>)>>,
 }
 
 pub(super) struct Observation<T> {
@@ -135,9 +135,9 @@ pub(super) struct TraderWorker {
     pub emitter: ExecutionEventEmitter,
     pub generation: Arc<AtomicU64>,
     pub generation_sequence: Arc<AtomicU64>,
-    pub health: Arc<Mutex<Option<TraderHealth>>>,
+    pub session_evidence: Arc<Mutex<Option<TraderSessionEvidence>>>,
     pub report_routes: Arc<super::routing::ReportRoutes>,
-    pub rates: Option<Arc<crate::ctp_api::RateFacts>>,
+    pub rates: Option<Arc<crate::ctp_api::CommissionRateObservations>>,
     pub local_orders: LocalOrders,
     pub physical: Option<PhysicalAvailability>,
     pub attempts: CommandAttempts,
@@ -249,13 +249,13 @@ impl TraderWorker {
                         let new_epoch = allocate_generation(&self.generation_sequence);
                         let bootstrap = (|| -> Result<u64> {
                             let epoch = new_epoch?;
-                            let health = new_session.health();
-                            ensure!(health.is_current(), "CTP reconnected account evidence changed during bootstrap");
+                            let session_evidence = new_session.session_evidence();
+                            ensure!(session_evidence.initial_evidence_unchanged(), "CTP reconnected account evidence changed during bootstrap");
                             self.emitter.try_emit_account_state(
                                 vec![account.balance], vec![account.margin], true,
                                 account.received_at, Some(account.info),
                             )?;
-                            *self.health.lock().map_err(|_| anyhow!("CTP Trader health unavailable"))? = Some(health);
+                            *self.session_evidence.lock().map_err(|_| anyhow!("CTP Trader session evidence unavailable"))? = Some(session_evidence);
                             Ok(epoch)
                         })();
                         match bootstrap {
@@ -305,10 +305,10 @@ impl TraderWorker {
     /// certificate. The existing native owner also delivers private facts
     /// during pacing and collection.
     async fn refresh_report(&mut self, session: &mut TraderSession, epoch: u64) -> Result<()> {
-        let health = session.health();
+        let session_evidence = session.session_evidence();
         ensure!(self.generation.load(Ordering::Acquire) == epoch
-            && health.is_transport_valid(), "CTP account refresh requires a current session");
-        let revision = health.activity_revision();
+            && session_evidence.is_transport_valid(), "CTP account refresh requires a current session");
+        let revision = session_evidence.activity_revision();
         let timeout = self.config.connect_timeout;
         let snapshot = if self.consumes_private(epoch) {
             let day = session.login_trading_day()?.to_owned();
@@ -319,7 +319,7 @@ impl TraderWorker {
         };
         let account = account::project(snapshot)?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch
-            && health.is_transport_valid() && health.activity_revision() == revision,
+            && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
             "CTP account evidence changed during refresh");
         self.emitter.try_emit_account_state(
             vec![account.balance], vec![account.margin], true,
@@ -358,8 +358,8 @@ impl TraderWorker {
     /// remain in one unchanged local observation window.
     async fn refresh_physical(&mut self, session: &mut TraderSession, epoch: u64) -> Result<()> {
         let day = session.login_trading_day()?.to_owned();
-        let health = session.health();
-        let revision = health.activity_revision();
+        let session_evidence = session.session_evidence();
+        let revision = session_evidence.activity_revision();
         let timeout = self.config.connect_timeout;
         ensure!(self.needs_physical_refresh() && self.report_refresh_safe(epoch),
             "CTP physical refresh has unresolved native activity");
@@ -370,8 +370,8 @@ impl TraderWorker {
             (positions, orders)
         };
         ensure!(positions.trading_day == day && orders.trading_day == day
-            && self.generation.load(Ordering::Acquire) == epoch && health.is_transport_valid()
-            && health.activity_revision() == revision,
+            && self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid()
+            && session_evidence.activity_revision() == revision,
             "CTP physical refresh crossed native activity or session scope");
         let ReportRows::Positions(positions) = positions.rows else { return Err(anyhow!("CTP unexpected physical position response")); };
         let observed = orders.observed;
@@ -379,7 +379,7 @@ impl TraderWorker {
         let physical_rows = super::inventory::project_close_rows(&day, &positions, &orders,
             |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch
-            && health.is_transport_valid() && health.activity_revision() == revision
+            && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision
             && self.report_refresh_safe(epoch),
             "CTP physical evidence changed before rebase");
         self.install_physical_refresh(&day, &orders, &physical_rows, observed)
@@ -394,7 +394,7 @@ impl TraderWorker {
     ) -> Result<bool> {
         if self.physical.is_none() || generation != epoch
             || self.generation.load(Ordering::Acquire) != epoch
-            || !session.health().is_transport_valid()
+            || !session.session_evidence().is_transport_valid()
             || self.report_routes.ensure_healthy(epoch).is_err()
         {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
@@ -412,7 +412,7 @@ impl TraderWorker {
         // it after the awaited query; a synchronous handoff that already
         // started is owned by the native attempt, not by cancellation.
         if self.generation.load(Ordering::Acquire) != epoch
-            || !session.health().is_transport_valid()
+            || !session.session_evidence().is_transport_valid()
             || self.report_routes.ensure_healthy(epoch).is_err() {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
@@ -442,7 +442,7 @@ impl TraderWorker {
         // One worker-local attempt cursor, not a balance cache. New activity
         // coalesces into one paced refresh. Never retry the same rejected
         // observation in a tight loop or refresh an inactive generation.
-        let mut last_attempt = session.health().activity_revision();
+        let mut last_attempt = session.session_evidence().activity_revision();
         let mut next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
         let mut last_physical_attempt = None;
         let timeout = self.config.connect_timeout;
@@ -462,10 +462,10 @@ impl TraderWorker {
                 && (report_active || self.ready());
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
                 && self.needs_physical_refresh() && self.report_refresh_safe(epoch)
-                && last_physical_attempt != Some(session.health().activity_revision());
+                && last_physical_attempt != Some(session.session_evidence().activity_revision());
             let next_query = session.next_query_at();
             let account_deadline = account_refresh_deadline(account_active,
-                session.health().activity_revision() != last_attempt, next_poll, next_query);
+                session.session_evidence().activity_revision() != last_attempt, next_poll, next_query);
             let refresh_deadline = if auto_physical { next_query }
                 else { account_deadline.unwrap_or(next_query) };
             tokio::select! {
@@ -486,7 +486,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
-                                && session.health().is_transport_valid()
+                                && session.session_evidence().is_transport_valid()
                             {
                                 if self.consumes_private(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
@@ -513,7 +513,7 @@ impl TraderWorker {
                             // Read-only reports do not need native command readiness.
                             // A newly invalidated active native coverage still ends the
                             // isolated trading worker, as on other query paths.
-                            ensure!(session.health().is_transport_valid()
+                            ensure!(session.session_evidence().is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP report query lost transport or active native coverage");
                             continue;
@@ -521,7 +521,7 @@ impl TraderWorker {
                         WorkerRequest::InstallRoutes { generation, coverage, unknown_fee, instruments, physical, response } => {
                             let result = (|| -> Result<()> {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.health().is_current(), "CTP startup baseline session or activity changed");
+                                    && session.session_evidence().initial_evidence_unchanged(), "CTP startup baseline session or activity changed");
                                 self.install_routes(session, &coverage, unknown_fee, instruments, physical)
                             })();
                             let failure = result.as_ref().err().map(|error| format!("{error:#}"));
@@ -569,7 +569,7 @@ impl TraderWorker {
                                 let result = if self.physical.is_some()
                                     && generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.health().is_transport_valid()
+                                    && session.session_evidence().is_transport_valid()
                                     && self.report_routes.ensure_healthy(epoch).is_ok()
                                 {
                                     self.cancel(session, epoch, command)
@@ -593,7 +593,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch
-                                && session.health().is_transport_valid()
+                                && session.session_evidence().is_transport_valid()
                             {
                                 read_until_stop!(self.collect_order_rows(session, instrument, &raw_symbol, &trading_day))
                                     .and_then(|rows| self.scoped_orders(epoch, venue, rows))
@@ -601,7 +601,7 @@ impl TraderWorker {
                                 Err(anyhow!("CTP order query belongs to an unavailable or expired session"))
                             };
                             let _ = response.send(result);
-                            ensure!(session.health().is_transport_valid()
+                            ensure!(session.session_evidence().is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP order query lost transport or active native coverage");
                             continue;
@@ -610,7 +610,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = read_until_stop!(async {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.health().is_transport_valid(), "CTP pending query belongs to expired session");
+                                    && session.session_evidence().is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
                                 ensure!(self.ready(), "CTP pending query has no local native submit owner");
                                 let mut consume = |event| self.observe_private(epoch, &day, event);
@@ -621,7 +621,7 @@ impl TraderWorker {
                                     return Err(anyhow!("CTP unexpected pending order response"));
                                 };
                                 ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.health().is_transport_valid(), "CTP pending order query scope changed");
+                                    && session.session_evidence().is_transport_valid(), "CTP pending order query scope changed");
                                 self.project_pending_query(&context, &rows, &day, batch.observed, epoch)
                             });
                             if let Some(response) = response {
@@ -635,7 +635,7 @@ impl TraderWorker {
                                     Err(error) => log::warn!("CTP pending order query {command_id} unresolved: {error:#}"),
                                 }
                             }
-                            ensure!(session.health().is_transport_valid()
+                            ensure!(session.session_evidence().is_transport_valid()
                                 && (!had_native_coverage || self.ready()), "CTP pending query lost native session");
                             continue;
                         },
@@ -644,14 +644,14 @@ impl TraderWorker {
                             let result: Result<()> = read_until_stop!(async {
                                 ensure!(generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
-                                    && session.health().is_transport_valid(),
+                                    && session.session_evidence().is_transport_valid(),
                                     "CTP order query belongs to an unavailable or expired session");
-                                let health = session.health();
-                                let revision = health.activity_revision();
+                                let session_evidence = session.session_evidence();
+                                let revision = session_evidence.activity_revision();
                                 let rows = self.collect_order_rows(session, definition.id(),
                                     definition.raw_symbol().as_str(), &trading_day).await?;
                                 ensure!(self.generation.load(Ordering::Acquire) == epoch
-                                    && health.is_transport_valid() && health.activity_revision() == revision,
+                                    && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                                     "CTP order query evidence changed");
                                 let observation = self.scoped_orders(epoch, venue, rows)?;
                                 let mut report = reconciliation::project_targeted_report(
@@ -669,7 +669,7 @@ impl TraderWorker {
                             if let Err(error) = result {
                                 log::warn!("CTP order query {command_id} failed: {error:#}");
                             }
-                            ensure!(session.health().is_transport_valid()
+                            ensure!(session.session_evidence().is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP order query lost transport or active native coverage");
                             continue;
@@ -678,7 +678,7 @@ impl TraderWorker {
                             let had_native_coverage = self.ready();
                             let result = if generation == epoch
                                 && self.generation.load(Ordering::Acquire) == epoch {
-                                last_attempt = session.health().activity_revision();
+                                last_attempt = session.session_evidence().activity_revision();
                                 let result = read_until_stop!(self.refresh_report(session, epoch));
                                 next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                                 result
@@ -688,7 +688,7 @@ impl TraderWorker {
                             if let Err(error) = result {
                                 log::warn!("CTP account query {command_id} failed: {error:#}");
                             }
-                            ensure!(session.health().is_transport_valid()
+                            ensure!(session.session_evidence().is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
                                 "CTP account refresh lost transport or active native coverage");
                             continue;
@@ -722,19 +722,19 @@ impl TraderWorker {
                 // while waiting for the native query interval. No extra task.
                 () = time::sleep_until(refresh_deadline), if account_deadline.is_some() || auto_physical => {
                     if account_deadline.is_some_and(|due| due <= time::Instant::now()) {
-                        last_attempt = session.health().activity_revision();
+                        last_attempt = session.session_evidence().activity_revision();
                         if let Err(error) = read_until_stop!(self.refresh_report(session, epoch)) {
                             log::warn!("CTP account refresh failed: {error:#}");
                         }
                         // A failed attempt also consumes the interval; no tight polling loop.
                         next_poll = next_account_poll(time::Instant::now(), self.config.account_refresh_interval);
                     } else {
-                        last_physical_attempt = Some(session.health().activity_revision());
+                        last_physical_attempt = Some(session.session_evidence().activity_revision());
                         if let Err(error) = read_until_stop!(self.refresh_physical(session, epoch)) {
                             log::warn!("CTP physical availability refresh failed: {error:#}");
                         }
                     }
-                    ensure!(session.health().is_transport_valid()
+                    ensure!(session.session_evidence().is_transport_valid()
                         && (self.physical.is_none() || self.ready()),
                         "CTP account/physical refresh lost transport or native coverage");
                 }
