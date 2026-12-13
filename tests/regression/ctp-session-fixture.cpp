@@ -329,8 +329,14 @@ public:
     int ReqQryInstrument(CThostFtdcQryInstrumentField* request, int id) override {
         CThostFtdcInstrumentField instrument{};
         std::strcpy(instrument.InstrumentID, request->InstrumentID);
-        if (public_mass() && (std::strcmp(request->ExchangeID, fee_market()) != 0 ||
+        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+        const bool on_demand = mode && std::strcmp(mode, "rates-on-demand") == 0;
+        if ((public_mass() || on_demand) && (std::strcmp(request->ExchangeID, fee_market()) != 0 ||
             std::strcmp(request->InstrumentID, fee_symbol()) != 0)) return -1;
+        if (on_demand) {
+            std::puts("Fixture Trader on-demand exact instrument lookup");
+            std::fflush(stdout);
+        }
         std::snprintf(instrument.ExchangeID, sizeof(instrument.ExchangeID), "%s", fee_market());
         std::memcpy(instrument.ProductID, request->InstrumentID, 2);
         instrument.DeliveryYear = 2027;
@@ -400,7 +406,11 @@ public:
     int ReqQryBrokerTradingParams(CThostFtdcQryBrokerTradingParamsField* request, int id) override {
         // The on-demand case must not depend on unrelated rate requests.
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && std::strcmp(mode, "rates-on-demand") == 0) return -1;
+        if (mode && std::strcmp(mode, "rates-on-demand") == 0) {
+            std::puts("ERROR: on-demand commission entered broker params query");
+            std::fflush(stdout);
+            return -1;
+        }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->AccountID, "funds") != 0 ||
@@ -420,7 +430,11 @@ public:
     int ReqQryInstrumentMarginRate(CThostFtdcQryInstrumentMarginRateField* request, int id) override {
         // The on-demand case must not depend on unrelated rate requests.
         const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
-        if (mode && std::strcmp(mode, "rates-on-demand") == 0) return -1;
+        if (mode && std::strcmp(mode, "rates-on-demand") == 0) {
+            std::puts("ERROR: on-demand commission entered margin query");
+            std::fflush(stdout);
+            return -1;
+        }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
             std::strcmp(request->ExchangeID, fee_market()) != 0 ||
@@ -442,9 +456,17 @@ public:
         return 0;
     }
     int ReqQryInstrumentCommissionRate(CThostFtdcQryInstrumentCommissionRateField* request, int id) override {
+        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
+        const bool on_demand = mode && std::strcmp(mode, "rates-on-demand") == 0;
+        if (on_demand) {
+            std::puts("Fixture Trader entered on-demand commission query");
+            std::fflush(stdout);
+        }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0 ||
-            std::strcmp(request->ExchangeID, fee_market()) != 0) return -1;
+            std::strcmp(request->ExchangeID, fee_market()) != 0 ||
+            (on_demand && (std::strcmp(request->InstrumentID, fee_symbol()) != 0 ||
+                request->InvestUnitID[0] != '\0'))) return -1;
         CThostFtdcInstrumentCommissionRateField row{};
         std::strcpy(row.BrokerID, "0000");
         std::snprintf(row.ExchangeID, sizeof(row.ExchangeID), "%s", fee_market());
@@ -454,7 +476,6 @@ public:
         row.OpenRatioByMoney = 0.0001;
         row.CloseRatioByMoney = 0.0001;
         row.CloseTodayRatioByMoney = 0.000101;
-        const char* mode = std::getenv("CTP_FIXTURE_FEE_MODE");
         if (mode && std::strcmp(mode, "settlement-rates") == 0) {
             // Original 6.7.13 returned an empty BizType for an exact futures query.
             row.BizType = '\0';

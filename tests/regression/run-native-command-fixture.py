@@ -335,9 +335,22 @@ def main():
             if fee_mode in ("rates", "rates-on-demand", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
             if fee_mode == "rates-on-demand":
+                # Count attempted SDK entries, not merely successful responses.
+                # An invalid selector must not be hidden by echoing it in a row.
+                assert "ERROR: on-demand commission entered broker params query" not in result.stdout, scenario
+                assert "ERROR: on-demand commission entered margin query" not in result.stdout, scenario
                 assert "Fixture Trader rate query broker params completed" not in result.stdout, scenario
                 assert "Fixture Trader rate query margin completed" not in result.stdout, scenario
-                assert result.stdout.index("Fixture Trader rate query commission completed") < result.stdout.index("Fixture Trader entered ReqOrderInsert"), scenario
+                assert result.stdout.count("Fixture Trader entered on-demand commission query") == 1, scenario
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 2, scenario
+                markers = (
+                    "Fixture Trader on-demand exact instrument lookup",
+                    "Fixture Trader entered on-demand commission query",
+                    "Fixture Trader rate query commission completed",
+                    "Fixture Trader entered ReqOrderInsert",
+                )
+                positions = [result.stdout.index(marker) for marker in markers]
+                assert positions == sorted(set(positions)), (scenario, positions)
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
 
 
