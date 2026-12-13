@@ -781,7 +781,7 @@ pub(super) mod tests {
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_submit_prepare() -> Result<()> {
-        use super::super::tests::{m5_measure, m5_samples};
+        use super::super::tests::{M5Samples, m5_measure, m5_samples};
         let cmd = command();
         let trader = cmd.trader_id;
         let client = ClientId::from("CTP");
@@ -801,7 +801,7 @@ pub(super) mod tests {
         cache.build_index();
         let prepare = || prepare_submit(&cache, &cmd, trader, client, account, &[CtpExchange::Shfe]);
         for _ in 0..1024 { std::hint::black_box(prepare()?); }
-        let mut timings = Vec::with_capacity(20_000);
+        let mut timings = M5Samples::with_capacity(20_000);
         for _ in 0..20_000 {
             let prepared = m5_measure(&mut timings, prepare)?;
             assert_eq!(prepared.native.quantity, 1);
