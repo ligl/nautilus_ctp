@@ -376,6 +376,7 @@ def main():
             elif scenario == "commission-empty":
                 assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
                 assert result.stdout.count("Fixture Trader entered ReqQryInstrumentCommissionRate") == (1 if fee_mode == "rates" else 0), scenario
+                assert result.stdout.splitlines().count("Fixture Trader entered ReqQryInstrument") == (1 if fee_mode == "rates" else 0), scenario
                 assert result.stdout.count("Fixture Trader commission query completed empty") == (1 if fee_mode == "rates" else 0), scenario
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 0, scenario
                 assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 0, scenario
@@ -385,7 +386,9 @@ def main():
             elif fee_mode in ("rates", "settlement-rates"):
                 assert result.stdout.count("Fixture Trader entered ReqQryInstrumentCommissionRate") == 1, scenario
                 assert result.stdout.count("Fixture Trader rate query commission completed") == 1, scenario
-                assert result.stdout.index("Fixture Trader rate query commission completed") < result.stdout.index("Fixture Trader entered ReqOrderInsert") if scenario == "r1-fill" else True
+                if scenario == "r1-fill":
+                    assert result.stdout.splitlines().count("Fixture Trader entered ReqQryInstrument") == 1, scenario
+                    assert result.stdout.index("Fixture Trader rate query commission completed") < result.stdout.index("Fixture Trader entered ReqOrderInsert"), scenario
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
 
 
