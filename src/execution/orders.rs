@@ -1011,12 +1011,13 @@ impl Tracked {
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
         let venue = *venue;
         let instrument = self.instrument.id();
-        let (trade_id, price, at) = native_facts::trade_fact(
-            row, observation.order(), &self.instrument, received)?;
+        let trade = native_facts::validated_trade(row, &self.instrument, received)?;
+        trade.check_order(observation.order(), &self.instrument)?;
+        let (trade_id, price, at) = (trade.id, trade.price, trade.at);
         ensure!(instrument == i.instrument_id && row.offset == Some(self.offset)
             && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
             && row.order_ref == self.local.order_ref
-            && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
+            && trade.venue == venue,
             "CTP trade facts conflict with associated Core order");
         routes.0.ensure_unclaimed_trade(routes.1, trade_id)?;
         let coverage = routes.0.trade_coverage(routes.1, emitter.account_id(), trade_id, venue, row)?;

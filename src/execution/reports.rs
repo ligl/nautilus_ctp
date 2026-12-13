@@ -33,7 +33,7 @@ use crate::{
 
 use super::native_facts::{
     ValidatedTrade, cancellation_time, checked_price, contract, event_time, matches_native,
-    nautilus_side, order_id, resolve_instrument, trade_fact, trading_date, valid_native_id,
+    nautilus_side, order_id, resolve_instrument, trading_date, valid_native_id,
     validated_trade,
 };
 
@@ -629,8 +629,7 @@ fn ensure_no_unverified_position_correction(cache: &Cache, report: &ExecutionMas
     Ok(())
 }
 
-/// Native rows contain no authoritative delivery year. Resolve against the
-/// known instrument definitions instead of guessing a decade from TradingDay.
+/// Validate the coverage of reported cumulative executions by actual trades.
 fn validate_order_trade_rows(
     native_orders: &[InvestorRow<OrderSnapshot>], native_trades: &[InvestorRow<TradeSnapshot>],
     cache: &Cache, account: AccountId, observed: UnixNanos, cancellations: &CancelTimes,
@@ -658,7 +657,9 @@ fn validate_order_trade_rows(
         let venue = order_id(instrument, &row.trading_day, &row.system_id)?;
         let (order, definition, index, total, notional, last_fill) = orders.get_mut(&venue)
             .context("CTP query trade has no native order")?;
-        let (trade_id, price, at) = trade_fact(row, order, definition, observed)?;
+        let trade = validated_trade(row, definition, observed)?;
+        trade.check_order(order, definition)?;
+        let (trade_id, price, at) = (trade.id, trade.price, trade.at);
         ensure!(trades.insert(trade_id), "CTP duplicate native trade identity");
         *total = total.checked_add(i64::from(row.quantity)).context("CTP trade coverage overflow")?;
         ensure!(*total <= i64::from(order.traded), "CTP trade quantity exceeds queried cumulative fill");
@@ -1301,7 +1302,7 @@ mod tests {
             external_trade.system_id = "43".into();
             external_trade.trade_id = "76".into();
             let external_venue = order_id(id, "20261201", "43").unwrap();
-            let external_id = super::trade_id(id, "20261201", "76").unwrap();
+            let external_id = trade_id(id, "20261201", "76").unwrap();
             let mut positions = coverage.positions.clone();
             positions[0].quantity = 2;
             positions[0].today = 2;

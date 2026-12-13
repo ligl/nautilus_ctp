@@ -64,6 +64,8 @@ pub(super) fn matches_native(
     Ok(future.raw_symbol.as_str() == symbol && split_future_id(&future.id)?.1 == market)
 }
 
+/// Native rows contain no authoritative delivery year. Resolve against the
+/// known instrument definitions instead of guessing a decade from TradingDay.
 pub(super) fn resolve_instrument(
     cache: &Cache,
     symbol: &str,
@@ -84,7 +86,7 @@ pub(super) fn contract(cache: &Cache, id: InstrumentId) -> Result<&InstrumentAny
         .instrument(&id)
         .with_context(|| format!("Missing CTP execution instrument {id}"))?;
     let InstrumentAny::FuturesContract(future) = instrument else {
-        anyhow::bail!("CTP reconciliation requires a futures contract");
+        anyhow::bail!("CTP execution requires a futures contract");
     };
     crate::provider::validate_definition(id, future)?;
     Ok(instrument)
@@ -181,35 +183,27 @@ pub(super) fn nautilus_side(side: CtpOrderSide) -> OrderSide {
     }
 }
 
-/// Shared interpretation of a real native trade, independent of fees,
-/// strategy ownership or whether the observation came from query or SPI.
-pub(super) fn trade_fact(
-    row: &TradeSnapshot,
-    order: &OrderSnapshot,
-    instrument: &InstrumentAny,
-    observed: UnixNanos,
-) -> Result<(TradeId, Price, UnixNanos)> {
-    let id = instrument.id();
-    ensure!(matches_native(instrument, &row.instrument, &row.exchange)?
-        && matches_native(instrument, &order.instrument, &order.exchange)?
-        && row.speculative && order.is_speculative_limit_day
-        && row.side.is_some() && row.side == order.side
-        && row.offset.is_some()
-        && row.offset == order.offset
-        && row.quantity > 0 && row.quantity <= order.quantity
-        && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
-        && row.trading_day == order.trading_day
-        && order_id(id, &row.trading_day, &row.system_id)?
-            == order_id(id, &order.trading_day, &order.system_id)?,
-        "CTP trade facts conflict with associated native order");
-    let trade = validated_trade(row, instrument, observed)?;
-    let price = trade.price;
-    let limit = checked_price(order.price, instrument)?;
-    match row.side.context("Missing CTP trade direction")? {
-        CtpOrderSide::Buy => ensure!(price <= limit, "CTP buy exceeds limit"),
-        CtpOrderSide::Sell => ensure!(price >= limit, "CTP sell below limit"),
+impl ValidatedTrade<'_> {
+    /// Check association with a real native order without reinterpreting
+    /// an already validated trade. Fees and Core ownership are independent.
+    pub(super) fn check_order(&self, order: &OrderSnapshot, instrument: &InstrumentAny) -> Result<()> {
+        let row = self.row;
+        ensure!(instrument.id() == self.instrument
+            && matches_native(instrument, &order.instrument, &order.exchange)?
+            && order.is_speculative_limit_day
+            && row.side == order.side && row.offset == order.offset
+            && row.quantity <= order.quantity
+            && !row.order_ref.is_empty() && row.order_ref == order.local.order_ref
+            && row.trading_day == order.trading_day
+            && self.venue == order_id(self.instrument, &order.trading_day, &order.system_id)?,
+            "CTP trade facts conflict with associated native order");
+        let limit = checked_price(order.price, instrument)?;
+        match row.side.context("Missing CTP trade direction")? {
+            CtpOrderSide::Buy => ensure!(self.price <= limit, "CTP buy exceeds limit"),
+            CtpOrderSide::Sell => ensure!(self.price >= limit, "CTP sell below limit"),
+        }
+        let accepted = event_time(&order.insert_date, &order.insert_time)?;
+        ensure!(accepted <= self.at, "CTP trade timestamp outside native order/observation");
+        Ok(())
     }
-    let accepted = event_time(&order.insert_date, &order.insert_time)?;
-    ensure!(accepted <= trade.at, "CTP trade timestamp outside native order/observation");
-    Ok((trade.id, price, trade.at))
 }

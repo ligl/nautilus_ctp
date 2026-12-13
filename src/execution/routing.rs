@@ -772,9 +772,7 @@ impl ReportRoutes {
             .is_none_or(|row| row.owner == OrderOwner::Report),
             "CTP local order trade requires typed or recovered delivery");
         if let Some(native_order) = native_order {
-            let (id, actual_px, actual_at) = native_facts::trade_fact(row, native_order, definition, at)?;
-            ensure!(id == trade && actual_px == price && actual_at == ts_event,
-                "CTP report trade selector mismatch");
+            fact.check_order(native_order, definition)?;
         }
         let owner = recovered.as_ref().map(|(context, _)| context).or_else(|| routes.owners.get(&venue));
         if let Some(context) = owner {
@@ -1428,6 +1426,27 @@ mod tests {
         assert_eq!(fact.venue, native_facts::order_id(definition.id(), "20261201", "42")?);
         assert_eq!(fact.price.as_decimal(), Decimal::from(3100));
         assert_eq!(fact.at, native_facts::event_time("20261201", "09:01:00")?);
+        let order = OrderSnapshot {
+            local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: row.order_ref.clone() },
+            order_status: b'3' as i8, order_submit_status: b'3' as i8,
+            exchange: row.exchange.clone(), instrument: row.instrument.clone(),
+            system_id: row.system_id.clone(), side: row.side, offset: row.offset,
+            state: Some(OrderState::Resting), is_speculative_limit_day: true,
+            quantity: 2, traded: 0, remaining: 2, price: row.price,
+            insert_date: row.date.clone(), insert_time: "09:00:00".into(),
+            cancel_time: String::new(), trading_day: row.trading_day.clone(),
+        };
+        fact.check_order(&order, &definition)?;
+        for invalid in [
+            OrderSnapshot { system_id: "43".into(), ..order.clone() },
+            OrderSnapshot { offset: Some(Offset::CloseToday), ..order.clone() },
+            OrderSnapshot { quantity: 0, ..order.clone() },
+            OrderSnapshot { price: Some(Decimal::from(3099)), ..order.clone() },
+            OrderSnapshot { insert_time: "09:01:01".into(), ..order.clone() },
+            OrderSnapshot { exchange: Ok(CtpExchange::Dce), ..order.clone() },
+        ] {
+            assert!(fact.check_order(&invalid, &definition).is_err());
+        }
         for invalid in [
             TradeSnapshot { quantity: 0, ..row.clone() },
             TradeSnapshot { trade_id: "a:b".into(), ..row.clone() },
