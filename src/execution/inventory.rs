@@ -470,9 +470,13 @@ mod tests {
         book.reserve(id, CtpOrderSide::Sell, Offset::Close, 3)?;
         assert_eq!(state(&book).total_available()?, 2);
         assert!(book.reserve(id, CtpOrderSide::Sell, Offset::Close, 3).is_err());
-        // One fill consumes 4 yesterday + 1 today and its own 5 lots
-        // of already covered commitments across this physical direction.
-        book.fill(id, CtpOrderSide::Sell, Offset::Close, 5)?;
+        // First complete the covered two-lot order. Then complete the
+        // separate three-lot order, crossing the remaining date boundary.
+        // Each fill consumes only its own previously covered commitment.
+        book.fill(id, CtpOrderSide::Sell, Offset::Close, 2)?;
+        assert_eq!(state(&book), PhysicalPosition::undated(3, 2, 3, 3)?);
+        assert_eq!(state(&book).total_available()?, 2);
+        book.fill(id, CtpOrderSide::Sell, Offset::Close, 3)?;
         assert_eq!(state(&book), PhysicalPosition::undated(2, 0, 0, 0)?);
         assert_eq!(state(&book).total_available()?, 2);
         let prior = state(&book);
