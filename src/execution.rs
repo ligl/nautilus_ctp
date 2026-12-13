@@ -7,7 +7,8 @@ mod orders;
 // the isolated SDK fixture exercises the standard command path.
 mod commands;
 mod inventory;
-mod reconciliation;
+mod native_facts;
+mod reports;
 mod routing;
 mod worker;
 
@@ -184,7 +185,7 @@ impl CtpExecutionClient {
             && cache.venue_order_id(&id).is_none(), "CTP pending query identity or route mismatch");
         ensure!(self.native_send_enabled, "CTP pending identity unavailable without a native submit owner");
         Ok(Some((nautilus_live::execution::context::OrderContext::from(&*order),
-            reconciliation::contract(&cache, order.instrument_id())?.clone())))
+            native_facts::contract(&cache, order.instrument_id())?.clone())))
     }
 
     fn prepare_pending_query_task(&self, context: nautilus_live::execution::context::OrderContext,
@@ -234,8 +235,8 @@ impl CtpExecutionClient {
         let (instrument, venue, day, raw_symbol) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let (instrument, venue, day) =
-                reconciliation::resolve_query_identity(&cache, self.client_id, self.account_id(), cmd)?;
-            let raw = reconciliation::contract(&cache, instrument)?.raw_symbol().to_string();
+                reports::resolve_query_identity(&cache, self.client_id, self.account_id(), cmd)?;
+            let raw = native_facts::contract(&cache, instrument)?.raw_symbol().to_string();
             (instrument, venue, day, raw)
         };
         let epoch = self.generation.load(Ordering::Acquire);
@@ -263,7 +264,7 @@ impl CtpExecutionClient {
                     && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP order query evidence changed");
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-                let report = reconciliation::targeted_order_report(
+                let report = reports::targeted_order_report(
                     &cache, client, account, &cmd, instrument, venue, &rows.value, &rows.cancellations,
                 )?;
                 ensure!(generation.load(Ordering::Acquire) == epoch
@@ -278,7 +279,7 @@ impl CtpExecutionClient {
     fn prepare_report_task<T: 'static>(
         &self,
         query: ReportQuery,
-        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache, &reconciliation::CancelTimes) -> Result<T> + 'static,
+        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache, &reports::CancelTimes) -> Result<T> + 'static,
     ) -> Result<ExecutionReportTask<T>> {
         self.prepare_report_task_for_generation(self.generation.load(Ordering::Acquire), query, false, project)
     }
@@ -288,7 +289,7 @@ impl CtpExecutionClient {
         epoch: u64,
         query: ReportQuery,
         include_cancellations: bool,
-        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache, &reconciliation::CancelTimes) -> Result<T> + 'static,
+        project: impl FnOnce(ReportBatch, &nautilus_common::cache::Cache, &reports::CancelTimes) -> Result<T> + 'static,
     ) -> Result<ExecutionReportTask<T>> {
         ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch,
             "CTP report query belongs to an expired session");
@@ -325,7 +326,7 @@ impl CtpExecutionClient {
             "CTP bulk historical order windows are not covered");
         let scope = if let Some(id) = cmd.instrument_id {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            Some((id, reconciliation::contract(&cache, id)?.raw_symbol().to_string()))
+            Some((id, native_facts::contract(&cache, id)?.raw_symbol().to_string()))
         } else { None };
         let instrument = cmd.instrument_id;
         let open_only = cmd.open_only;
@@ -334,7 +335,7 @@ impl CtpExecutionClient {
         let generation = self.generation.load(Ordering::Acquire);
         self.prepare_report_task_for_generation(generation, ReportQuery::Orders(scope), !open_only, move |batch, cache, cancellations| {
             let ReportRows::Orders(rows) = batch.rows else { bail!("CTP unexpected order report response"); };
-            reconciliation::independent_order_reports(&rows, &batch.trading_day, batch.observed,
+            reports::independent_order_reports(&rows, &batch.trading_day, batch.observed,
                 cache, client, account, instrument, open_only, cancellations)
         })
     }
@@ -350,7 +351,7 @@ impl CtpExecutionClient {
         let venue = cmd.venue_order_id;
         if let Some(id) = instrument {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            reconciliation::contract(&cache, id)?;
+            native_facts::contract(&cache, id)?;
         }
         let account = self.account_id();
         let client = self.client_id;
@@ -364,9 +365,9 @@ impl CtpExecutionClient {
                 ensure!(*range.start() >= batch.bound_at && *range.end() <= batch.observed,
                     "CTP fill window outside observed session coverage");
             }
-            reconciliation::independent_fill_reports(&rows, &batch.trading_day, batch.observed,
+            reports::independent_fill_reports(&rows, &batch.trading_day, batch.observed,
                 cache, client, account, batch.rates.as_deref(), Some((&routes, generation)),
-                reconciliation::FillScope::Query { instrument, venue, window })
+                reports::FillScope::Query { instrument, venue, window })
         })
     }
 
@@ -376,12 +377,12 @@ impl CtpExecutionClient {
         let instrument = cmd.instrument_id;
         if let Some(id) = instrument {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-            reconciliation::contract(&cache, id)?;
+            native_facts::contract(&cache, id)?;
         }
         let account = self.account_id();
         self.prepare_report_task(ReportQuery::Positions, move |batch, cache, _| {
             let ReportRows::Positions(rows) = batch.rows else { bail!("CTP unexpected position report response"); };
-            reconciliation::independent_position_reports(&rows, &batch.trading_day, batch.observed,
+            reports::independent_position_reports(&rows, &batch.trading_day, batch.observed,
                 cache, account, instrument)
         })
     }
@@ -415,7 +416,7 @@ impl CtpExecutionClient {
         let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
         let cancellations = self.report_routes.validate_repeat_snapshot(generation, native_orders, native_trades)?;
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
-        let report = reconciliation::compose_read_only_mass(
+        let report = reports::compose_read_only_mass(
             &orders, &trades, &positions, &cache, self.client_id, self.account_id(), self.venue(),
             observed_from, &cancellations, Some((&self.report_routes, generation)),
         )?;
@@ -503,7 +504,7 @@ impl ExecutionClient for CtpExecutionClient {
                 && order.venue_order_id().is_none_or(|id| id == venue_order_id),
                 "CTP external order registration conflicts with Core identity");
             if order.is_closed() { return Ok(()); }
-            let definition = reconciliation::contract(&cache, instrument_id)?.clone();
+            let definition = native_facts::contract(&cache, instrument_id)?.clone();
             self.report_routes.register(generation, venue_order_id,
                 nautilus_live::execution::context::OrderContext::from(&*order), definition)
         })();
@@ -791,7 +792,7 @@ impl ExecutionClient for CtpExecutionClient {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             // Standard reports use the same economic evidence irrespective
             // of command admission. A fixture fee oracle is never an input.
-            let report = reconciliation::project_mass_status(
+            let report = reports::project_mass_status(
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
                 rates.as_deref(),
             )?;
@@ -1010,11 +1011,11 @@ impl ExecutionClient for CtpExecutionClient {
         let (definition, venue, trading_day, context) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let (instrument, venue, day) =
-                reconciliation::resolve_query_identity(&cache, self.client_id, self.account_id(), &query)?;
+                reports::resolve_query_identity(&cache, self.client_id, self.account_id(), &query)?;
             let order = cache.order(&command.client_order_id).context("Missing CTP Core order")?;
             ensure!(order.trader_id() == command.trader_id && order.strategy_id() == command.strategy_id,
                 "CTP order query strategy or trader mismatch");
-            (reconciliation::contract(&cache, instrument)?.clone(), venue, day,
+            (native_facts::contract(&cache, instrument)?.clone(), venue, day,
                 nautilus_live::execution::context::OrderContext::from(&*order))
         };
         let generation = self.generation.load(Ordering::Acquire);

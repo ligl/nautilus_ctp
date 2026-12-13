@@ -441,7 +441,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
 
         let instrument = commands::tests::contract();
         let id = instrument.id();
-        let venue = reconciliation::order_id(id, "20261201", "42")?;
+        let venue = native_facts::order_id(id, "20261201", "42")?;
         cache.borrow_mut().add_instrument(instrument)?;
         let generation = Arc::clone(&client.generation);
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -514,7 +514,7 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
 
             // Separate control: an independently booked Core event with original
             // fee and CTP metadata. Native trade history alone cannot supply it.
-            let at = reconciliation::event_time("20261201", "09:00:01")?;
+            let at = native_facts::event_time("20261201", "09:00:01")?;
             let trade = TradeId::new_checked(format!("{id}:20261201:75"))?;
             let fee = Money::from("2 CNY");
             let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]

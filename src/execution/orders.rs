@@ -21,14 +21,14 @@ use crate::{common::enums::split_future_id, ctp_api::{
     CommissionRateObservations, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{commission::{self, CommissionObservation}, commands::{CancelCorrelation, CommandKind, PreparedOrder, deny_submit, deny_cancel},
-    inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::{OrderOwner, ReportRoutes, TradeCoverage}, worker::TraderWorker};
+    inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, native_facts::{self, order_id}, reports, routing::{OrderOwner, ReportRoutes, TradeCoverage}, worker::TraderWorker};
 
 /// Keep the isolated native command subset independent of broader report
 /// representability. A readable order status is not a new send permission.
 fn native_order_report(row: &OrderSnapshot, account: AccountId, observed: UnixNanos,
     instrument: &InstrumentAny, canceled: Option<(i32, UnixNanos)>) -> Result<OrderStatusReport> {
     ensure!(row.state.is_some(), "CTP native command status not verified");
-    reconciliation::order_report_with_cancel_witness(row, account, observed, instrument, canceled)
+    reports::order_report_with_cancel_witness(row, account, observed, instrument, canceled)
 }
 
 // R1 bounds, not production capacity or eviction policies.
@@ -154,7 +154,7 @@ impl TraderWorker {
             let row = observation.order();
             let (venue, prior) = order.venue.as_ref().context("CTP unbound local order during physical rebase")?;
             let report = native_order_report(row, self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
-            reconciliation::check_report_terms(&order.context, &report)?;
+            reports::check_report_terms(&order.context, &report)?;
             ensure!(row.trading_day == day && row.offset == Some(order.offset)
                 && report.venue_order_id == *venue && prior.raw_system_id() == observation.raw_system_id()
                 && i64::from(row.traded) == order.filled
@@ -398,7 +398,7 @@ impl TraderWorker {
         ensure!(row.raw_system_id().is_some_and(|raw| !row.system_id.is_empty() && raw.trim() == row.system_id),
             "CTP pending query has no reportable venue identity");
         let mut report = native_order_report(row.order(), self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
-        reconciliation::check_report_terms(context, &report)?;
+        reports::check_report_terms(context, &report)?;
         ensure!(i64::from(row.traded) >= order.filled && order.canceled.is_none_or(|(qty, at)|
             report.order_status == OrderStatus::Canceled && qty == row.traded && at == report.ts_last),
             "CTP pending query conflicts with delivered native facts");
@@ -461,7 +461,7 @@ impl TraderWorker {
                 }
                 let order = self.local_orders.orders.get_mut(&id).context("CTP native local index conflict")?;
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str())
-                    && reconciliation::matches_native(&order.instrument, &row.instrument, &row.exchange)?
+                    && native_facts::matches_native(&order.instrument, &row.instrument, &row.exchange)?
                     && row.offset == Some(order.offset) && row.side == Some(order.native_side())
                     && row.quantity == order.native_quantity
                     && row.price == order.context.price.map(|p| p.as_decimal()),
@@ -582,7 +582,7 @@ impl TraderWorker {
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
                 let (instrument, venue, owner) = identity.context("CTP private trade lacks venue identity")?;
-                let trade = reconciliation::trade_id(instrument, &row.trading_day, &row.trade_id)?;
+                let trade = native_facts::trade_id(instrument, &row.trading_day, &row.trade_id)?;
                 // Local trade-before-order witnesses are also claims,
                 // including before a late fill takes the terminal report path.
                 let coverage = routes.trade_coverage(epoch, self.emitter.account_id(), trade, venue, row)?;
@@ -740,7 +740,7 @@ impl TraderWorker {
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str()),
                     "CTP private order outside current native day");
                 let tracked = self.local_orders.orders.get(&id).context("Missing associated order")?;
-                ensure!(reconciliation::matches_native(&tracked.instrument, &row.instrument, &row.exchange)?,
+                ensure!(native_facts::matches_native(&tracked.instrument, &row.instrument, &row.exchange)?,
                     "CTP private order native instrument mismatch");
                 let instrument = tracked.instrument.id();
                 ensure!(identity.is_none_or(|(instrument_id, _, owner)| instrument_id == instrument
@@ -750,7 +750,7 @@ impl TraderWorker {
                 let order = self.local_orders.orders.get_mut(&id).expect("registered order");
                 let i = order.context.identity;
                 ensure!(instrument == i.instrument_id && row.is_speculative_limit_day
-                    && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
+                    && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
                     && row.offset == Some(order.offset) && row.quantity == order.native_quantity
                     && row.price == order.context.price.map(|p| p.as_decimal()),
                     "CTP order facts conflict with associated Core context");
@@ -814,7 +814,7 @@ impl TraderWorker {
                         order.instrument.id() == instrument && order.venue.is_none()
                             && !order.rejected && order.local.order_ref == row.order_ref)
                         .context("CTP unassociated trade has no pending instrument definition")?.instrument;
-                    let fact = reconciliation::validated_trade(row, definition, at)?;
+                    let fact = native_facts::validated_trade(row, definition, at)?;
                     ensure!(routes.0.trade_coverage(routes.1, self.emitter.account_id(),
                         fact.id, fact.venue, row)?.is_none(), "CTP pending trade conflicts with delivered identity");
                     ensure!(self.pending_local < MAX_HELD_TRADES,
@@ -863,7 +863,7 @@ impl TerminalReceipt {
         ensure!(row.local == self.local && row.offset == Some(self.offset)
             && row.instrument == self.raw_symbol && row.exchange.as_ref().ok() == Some(&split_future_id(&i.instrument_id)?.1)
             && row.quantity == self.native_quantity && row.is_speculative_limit_day
-            && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
+            && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
             && row.price == self.context.price.map(|p| p.as_decimal()),
             "CTP late order conflicts with terminal native terms");
         if self.rejected {
@@ -882,9 +882,9 @@ impl TerminalReceipt {
         match row.state {
             Some(crate::ctp_api::OrderState::Canceled) => {
                 let (quantity, at) = self.canceled.context("Missing terminal cancellation witness")?;
-                let inserted = reconciliation::event_time(&row.insert_date, &row.insert_time)?;
+                let inserted = native_facts::event_time(&row.insert_date, &row.insert_time)?;
                 ensure!(quantity == row.traded && at <= observed
-                    && reconciliation::cancellation_time(&row.insert_date, &row.trading_day,
+                    && native_facts::cancellation_time(&row.insert_date, &row.trading_day,
                         &row.cancel_time, inserted, at)? == at,
                     "CTP contradictory terminal cancellation");
             }
@@ -913,7 +913,7 @@ impl TerminalReceipt {
             }
             TraderPrivateEvent::Trade(_, observation) => {
                 let row = observation.trade();
-                let id = reconciliation::trade_id(self.context.identity.instrument_id, &row.trading_day, &row.trade_id)?;
+                let id = native_facts::trade_id(self.context.identity.instrument_id, &row.trading_day, &row.trade_id)?;
                 let venue = self.venue.as_ref().context("CTP terminal trade has no native venue")?.0;
                 ensure!(routes.0.trade_coverage(routes.1, account, id, venue, row)?
                     == Some(TradeCoverage::LocalEnqueued),
@@ -1011,10 +1011,10 @@ impl Tracked {
         let (venue, observation) = self.venue.as_ref().context("Missing CTP venue association")?;
         let venue = *venue;
         let instrument = self.instrument.id();
-        let (trade_id, price, at) = reconciliation::trade_fact(
+        let (trade_id, price, at) = native_facts::trade_fact(
             row, observation.order(), &self.instrument, received)?;
         ensure!(instrument == i.instrument_id && row.offset == Some(self.offset)
-            && row.side.map(reconciliation::nautilus_side) == Some(i.order_side)
+            && row.side.map(native_facts::nautilus_side) == Some(i.order_side)
             && row.order_ref == self.local.order_ref
             && order_id(instrument, &row.trading_day, &row.system_id)? == venue,
             "CTP trade facts conflict with associated Core order");
@@ -1117,7 +1117,7 @@ mod tests {
         let account = AccountId::from("CTP-TEST");
         let owner = ClientOrderId::from("O-LOCAL");
         let day = "20261201";
-        let at = reconciliation::event_time(day, "09:02:00")?;
+        let at = native_facts::event_time(day, "09:02:00")?;
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone())?;
         let routes = Arc::new(ReportRoutes::default());
@@ -1190,7 +1190,7 @@ mod tests {
         let account = AccountId::from("CTP-TEST");
         let owner = ClientOrderId::from("O-CANCELED");
         let day = "20261201";
-        let at = reconciliation::event_time(day, "09:02:00")?;
+        let at = native_facts::event_time(day, "09:02:00")?;
         let venue = order_id(id, day, "42")?;
         let trade = TradeId::from("rb2701-XSGE.CTP:20261201:75");
         let mut cache = Cache::default();
@@ -1203,7 +1203,7 @@ mod tests {
         let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
         emitter.set_sender(tx);
         let (data, _rx) = unbounded_channel::<DataEvent>();
-        let rates = CommissionRateObservations::fixture_by_volume(day, id, reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
+        let rates = CommissionRateObservations::fixture_by_volume(day, id, native_facts::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3));
         let physical = PhysicalAvailability::new(account, data.into());
         let mut worker = test_worker(emitter, Some(rates), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
@@ -1264,9 +1264,9 @@ mod tests {
         let account = AccountId::from("CTP-TEST");
         let owner = ClientOrderId::from("O-HELD");
         let day = "20261201";
-        let at = reconciliation::event_time(day, "09:02:00")?;
+        let at = native_facts::event_time(day, "09:02:00")?;
         let venue = order_id(id, day, "42")?;
-        let trade_id = reconciliation::trade_id(id, day, "75")?;
+        let trade_id = native_facts::trade_id(id, day, "75")?;
         let fee = Money::from("2 CNY");
         let mut cache = Cache::default();
         cache.add_instrument(instrument.clone())?;
@@ -1280,7 +1280,7 @@ mod tests {
         let (data, _rx) = unbounded_channel::<DataEvent>();
         let physical = PhysicalAvailability::new(account, data.into());
         let mut worker = test_worker(emitter, Some(CommissionRateObservations::fixture_by_volume(day, id,
-            reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3))), Arc::clone(&routes), physical);
+            native_facts::event_time(day, "08:59:59")?.as_u64(), Decimal::from(2), Decimal::from(3))), Arc::clone(&routes), physical);
         worker.baseline_day = Some(day.into());
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
             trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
@@ -1305,9 +1305,9 @@ mod tests {
         assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, None);
         assert!(routes.ensure_query_estimate_scope(1, account).is_err());
         let query_rows = vec![row.as_ref().clone()];
-        let query = || reconciliation::independent_fill_reports(
+        let query = || reports::independent_fill_reports(
             &query_rows, day, at, &cache, ClientId::from("CTP"), account, None,
-            Some((&routes, 1)), reconciliation::FillScope::ValidatedMass);
+            Some((&routes, 1)), reports::FillScope::ValidatedMass);
         assert!(query().is_err());
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, Some(fee));
@@ -1317,7 +1317,7 @@ mod tests {
         // Deliberately change fixture evidence: neither the duplicate
         // observation nor later association may use the replacement.
         worker.rates = Some(Arc::new(CommissionRateObservations::fixture_by_volume(day, id,
-            reconciliation::event_time(day, "08:59:59")?.as_u64(), Decimal::from(9), Decimal::from(3))));
+            native_facts::event_time(day, "08:59:59")?.as_u64(), Decimal::from(9), Decimal::from(3))));
         worker.observe_private(1, day, TraderPrivateEvent::Trade(at, Arc::clone(&row)))?;
         assert_eq!(worker.pending_local, 1);
         assert_eq!(routes.local_pending(1, venue)?, vec![trade_id]);
@@ -1348,7 +1348,7 @@ mod tests {
         assert_eq!(routes.query_commission(1, account, trade_id, venue, row.trade())?, Some(fee));
         let mut unknown = row.trade().clone();
         unknown.trade_id = "76".into();
-        let unknown_id = reconciliation::trade_id(id, day, "76")?;
+        let unknown_id = native_facts::trade_id(id, day, "76")?;
         routes.retain_held_local(1, account, unknown_id, venue, &unknown, at, CommissionObservation::unknown())?;
         assert!(routes.query_commission(1, account, unknown_id, venue, &unknown).is_err());
         assert!(routes.retain_held_local(1, account, unknown_id, venue, &unknown, at,
@@ -1366,7 +1366,7 @@ mod tests {
         drop(events);
         let mut failed = row.trade().clone();
         failed.trade_id = "77".into();
-        let failed_id = reconciliation::trade_id(id, day, "77")?;
+        let failed_id = native_facts::trade_id(id, day, "77")?;
         let fill = |commission| OrderFilled::new(
             trader, StrategyId::from("CTP-001"), id, owner, venue, account,
             failed_id, OrderSide::Buy, nautilus_model::enums::OrderType::Limit,

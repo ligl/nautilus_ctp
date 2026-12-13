@@ -12,7 +12,7 @@ use nautilus_model::{identifiers::{InstrumentId, VenueOrderId}, instruments::{In
 use nautilus_common::messages::ExecutionReport;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{account::{self, AccountProjection}, commands::{self, CommandAttempts, PreparedOrder}, orders::LocalOrders, inventory::PhysicalAvailability, reconciliation};
+use super::{account::{self, AccountProjection}, commands::{self, CommandAttempts, PreparedOrder}, orders::LocalOrders, inventory::PhysicalAvailability, reports};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
@@ -27,7 +27,7 @@ pub(super) struct CoverageRequest {
 
 pub(super) struct Observation<T> {
     pub value: T,
-    pub cancellations: reconciliation::CancelTimes,
+    pub cancellations: reports::CancelTimes,
 }
 
 impl<T> From<T> for Observation<T> {
@@ -654,10 +654,10 @@ impl TraderWorker {
                                     && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                                     "CTP order query evidence changed");
                                 let observation = self.scoped_orders(epoch, venue, rows)?;
-                                let mut report = reconciliation::project_targeted_report(
+                                let mut report = reports::project_targeted_report(
                                     self.emitter.account_id(), &definition, venue, &trading_day, &observation.value,
                                     &observation.cancellations, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
-                                reconciliation::check_report_terms(&context, &report)?;
+                                reports::check_report_terms(&context, &report)?;
                                 report.client_order_id = Some(context.identity.client_order_id);
                                 let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;
                                 self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;

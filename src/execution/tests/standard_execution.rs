@@ -38,7 +38,7 @@ impl ExecutionClientFactory for FixtureFactory {
                 (Decimal::new(311, 2), Decimal::new(314, 2))
             } else { (Decimal::from(2), Decimal::from(3)) };
             client.fixture_rates = Some(crate::ctp_api::CommissionRateObservations::fixture_by_volume(
-                day, "rb2701-XSGE.CTP".parse()?, reconciliation::event_time(day, time)?.as_u64(), open, close));
+                day, "rb2701-XSGE.CTP".parse()?, native_facts::event_time(day, time)?.as_u64(), open, close));
         }
         Ok(Box::new(client))
     }
@@ -184,7 +184,7 @@ impl FixtureStrategy {
             let cache = self.cache();
             let id = "rb2701-XSGE.CTP".parse().unwrap();
             let status = |sys| {
-                let venue = reconciliation::order_id(id, "20261201", sys).unwrap();
+                let venue = native_facts::order_id(id, "20261201", sys).unwrap();
                 let owner = cache.client_order_id(&venue).unwrap();
                 cache.order(&owner).unwrap().status()
             };
@@ -260,7 +260,7 @@ impl DataActor for FixtureStrategy {
             let targets = {
                 let cache = self.cache();
                 ["42", "43"].into_iter().map(|sys| -> Result<ClientOrderId> {
-                    let venue = reconciliation::order_id(id, "20261201", sys)?;
+                    let venue = native_facts::order_id(id, "20261201", sys)?;
                     cache.client_order_id(&venue).context("Missing external cancellation target")
                 }).collect::<Result<Vec<_>>>()?
             };
@@ -287,7 +287,7 @@ impl DataActor for FixtureStrategy {
         if self.scenario == "external-cancel-retry" {
             let owner = {
                 let cache = self.cache();
-                let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
+                let venue = native_facts::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
                 cache.client_order_id(&venue).context("Missing startup external order")?
             };
             return self.cancel_order(owner, None, None);
@@ -374,7 +374,7 @@ nautilus_strategy!(FixtureStrategy, {
                 let id = "rb2701-XSGE.CTP".parse().unwrap();
                 assert!(event.reconciliation);
                 let status = |sys| {
-                    let venue = reconciliation::order_id(id, "20261201", sys).unwrap();
+                    let venue = native_facts::order_id(id, "20261201", sys).unwrap();
                     let owner = cache.client_order_id(&venue).unwrap();
                     cache.order(&owner).unwrap().status()
                 };
@@ -456,7 +456,7 @@ nautilus_strategy!(FixtureStrategy, {
     fn on_order_rejected(&mut self, _: OrderRejected) { self.finish(OrderStatus::Rejected); }
     fn on_order_cancel_rejected(&mut self, event: OrderCancelRejected) {
         if self.scenario == "batch-cancel-rejected" {
-            assert_eq!(event.venue_order_id, Some(reconciliation::order_id("rb2701-XSGE.CTP".parse().unwrap(), "20261201", "42").unwrap()));
+            assert_eq!(event.venue_order_id, Some(native_facts::order_id("rb2701-XSGE.CTP".parse().unwrap(), "20261201", "42").unwrap()));
             assert!(self.rejected_cancel.replace(event.causation_id.expect("Original cancel causation")).is_none());
             self.finish_mixed_cancel();
             return;
@@ -670,11 +670,11 @@ async fn native_live_node_orders() -> Result<()> {
         let strategy = StrategyId::from("FIXTURE-001");
         let client_order = ClientOrderId::from("O-OPEN");
         let account = AccountId::from("CTP-TEST");
-        let venue = reconciliation::order_id(id, "20261201", "42")?;
+        let venue = native_facts::order_id(id, "20261201", "42")?;
         let trade = TradeId::new_checked(format!("{id}:20261201:75"))?;
         let position_id = PositionId::from("P-RECOVERED");
-        let accepted = reconciliation::event_time("20261201", "09:00:00")?;
-        let at = reconciliation::event_time("20261201", "09:00:01")?;
+        let accepted = native_facts::event_time("20261201", "09:00:00")?;
+        let at = native_facts::event_time("20261201", "09:00:01")?;
         let px = Price::from("3100");
         let mut order = OrderAny::Limit(LimitOrder::new(
             trader, strategy, id, client_order, OrderSide::Buy, Quantity::from(1), px,
@@ -704,8 +704,8 @@ async fn native_live_node_orders() -> Result<()> {
             opening_position.replace(Some(position_id));
             if matches!(scenario.as_str(), "r3-close-working" | "r3-close-offset-conflict" | "r3-recovered-close-fill") {
                 let close_id = ClientOrderId::from("O-CLOSE");
-                let close_venue = reconciliation::order_id(id, "20261201", "43")?;
-                let at = reconciliation::event_time("20261201", "09:01:00")?;
+                let close_venue = native_facts::order_id(id, "20261201", "43")?;
+                let at = native_facts::event_time("20261201", "09:01:00")?;
                 let tag = if scenario == "r3-close-offset-conflict" { "ctp.offset=CLOSE_YESTERDAY" } else { "ctp.offset=CLOSE_TODAY" };
                 let mut close = OrderAny::Limit(LimitOrder::new(
                     trader, strategy, id, close_id, OrderSide::Sell, Quantity::from(1), px,
@@ -942,7 +942,7 @@ async fn native_live_node_orders() -> Result<()> {
             let id = "rb2701-XSGE.CTP".parse()?;
             assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 3);
             for sys in ["42", "43", "44"] {
-                let venue = reconciliation::order_id(id, "20261201", sys)?;
+                let venue = native_facts::order_id(id, "20261201", sys)?;
                 let owner = cache.client_order_id(&venue).context("Missing Core order")?;
                 let order = cache.order(owner).context("Missing Core order")?;
                 assert_eq!(order.status(), OrderStatus::Accepted);
@@ -979,7 +979,7 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 3);
             let first_status = if scenario == "batch-cancel-rejected" { OrderStatus::Accepted } else { OrderStatus::Canceled };
             for (sys, status) in [("42", first_status), ("43", OrderStatus::Canceled), ("44", OrderStatus::Accepted)] {
-                let venue = reconciliation::order_id(id, "20261201", sys)?;
+                let venue = native_facts::order_id(id, "20261201", sys)?;
                 let owner = cache.client_order_id(&venue).context("Missing Core order")?;
                 let order = cache.order(owner).context("Missing Core order")?;
                 assert_eq!(order.status(), status);
@@ -1019,7 +1019,7 @@ async fn native_live_node_orders() -> Result<()> {
         let cache = cache.borrow();
         assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if matches!(scenario.as_str(), "commission-empty" | "r1-fill" | "r2-close-yesterday-empty" | "r2-availability" | "r3-covered" | "r3-physical-refresh" | "r3-close-working" | "r4-rollover" | "r3-recovered-close-fill") || fee_mode == "unknown" { 2 } else { 1 });
         let opening_id = if scenario == "external-cancel-retry" {
-            let venue = reconciliation::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
+            let venue = native_facts::order_id("rb2701-XSGE.CTP".parse()?, "20261201", "42")?;
             *cache.client_order_id(&venue).context("Missing reconciled external order identity")?
         } else { ClientOrderId::from("O-OPEN") };
         let open = cache.order(&opening_id).context("Missing Core opening order")?;

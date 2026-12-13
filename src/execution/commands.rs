@@ -20,7 +20,7 @@ use nautilus_model::{
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules}, ctp_api::{CommandAttempt, NativeLimitOrder, Offset, CtpOrderSide, ReplyEvidence, TraderPrivateEvent}};
-use super::reconciliation::{self, order_id};
+use super::{native_facts::{self, order_id}, reports};
 
 // A generation owns native requests, not another logical order lifecycle.
 // Preserve each original echo until that native generation ends.
@@ -348,7 +348,7 @@ fn prepare_member(
     cache: &Cache, command: &SubmitOrder, trader: TraderId, client: ClientId,
     account: AccountId, exchanges: &[CtpExchange], list_id: Option<OrderListId>,
 ) -> Result<PreparedOrder> {
-    let instrument = reconciliation::contract(cache, command.instrument_id)?;
+    let instrument = native_facts::contract(cache, command.instrument_id)?;
     let intent = SubmitIntent::from_list_member(command, trader, client, exchanges, instrument, list_id)?;
     // This is the isolated native-dispatch profile, not the domain of a
     // valid CTP intent or a standard report. Do not widen it until the
@@ -629,11 +629,11 @@ pub(super) fn validate_recovered_commands(
     let mut checked_positions = HashSet::new();
     for observation in &coverage.orders {
         let row = observation.order();
-        let id = reconciliation::resolve_instrument(cache, &row.instrument, &row.exchange)?;
+        let id = native_facts::resolve_instrument(cache, &row.instrument, &row.exchange)?;
         let venue = order_id(id, &row.trading_day, &row.system_id)?;
         let report = reports.get(&venue).context("CTP recovery missing validated order report")?;
         if !matches!(report.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled)
-            || reconciliation::reconciliation_created_order(cache, report)? {
+            || reports::reconciliation_created_order(cache, report)? {
             continue;
         }
         let owner = report.client_order_id.context("Missing local Core order identity")?;
@@ -899,7 +899,7 @@ pub(super) mod tests {
         let account = AccountId::from("CTP-TEST");
         let client = ClientId::from("CTP");
         let initiator = StrategyId::from("S-001");
-        let at = reconciliation::event_time("20261201", "09:00:00")?;
+        let at = native_facts::event_time("20261201", "09:00:00")?;
         let mut cache = Cache::default();
         cache.add_instrument(instrument)?;
         for (name, system, strategy, side, owner, route) in [
@@ -910,7 +910,7 @@ pub(super) mod tests {
             ("O-E", "46", initiator, OrderSide::Buy, AccountId::from("CTP-OTHER"), client),
         ] {
             let order_id = ClientOrderId::from(name);
-            let venue = reconciliation::order_id(id, "20261201", system)?;
+            let venue = native_facts::order_id(id, "20261201", system)?;
             let mut order = OrderAny::Limit(LimitOrder::new(
                 trader, strategy, id, order_id, side, Quantity::from(1),
                 Price::from("3100"), TimeInForce::Day, None, false, false, false,

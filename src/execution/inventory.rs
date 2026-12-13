@@ -16,7 +16,7 @@ use crate::{
     common::enums::{CtpExchange, UnknownCtpExchange, split_future_id},
     ctp_api::{CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot, OrderState, PositionBucket, PositionSnapshot},
 };
-use super::reconciliation::{resolve_instrument, trading_date};
+use super::native_facts::{resolve_instrument, trading_date};
 
 /// One physical position per held direction. Quantity and commitment
 /// share the same covered baseline; no independent order or lot ledger.
@@ -549,7 +549,7 @@ pub(super) fn project_close_rows(
                 "CTP unsupported opening freeze evidence");
             let side = opening_side(row.side.context("Missing CTP opening order direction")?);
             ensure!(side == target_side, "CTP ambiguous opening freeze direction");
-            ensure!(seen_orders.insert(super::reconciliation::order_id(id, day, &row.system_id)?),
+            ensure!(seen_orders.insert(super::native_facts::order_id(id, day, &row.system_id)?),
                 "CTP duplicate native freeze commitment");
             let active = &mut totals.get_mut(&(id, side)).context("Missing CTP opening freeze target")?.active_opening;
             *active = active.checked_add(i64::from(row.remaining)).context("CTP opening freeze overflow")?;
@@ -562,7 +562,7 @@ pub(super) fn project_close_rows(
             && row.trading_day == day && row.is_speculative_limit_day && row.quantity > 0 && row.traded >= 0
             && row.remaining > 0 && row.quantity.checked_sub(row.traded) == Some(row.remaining),
             "CTP unsupported close order inventory scope");
-        ensure!(seen_orders.insert(super::reconciliation::order_id(id, day, &row.system_id)?),
+        ensure!(seen_orders.insert(super::native_facts::order_id(id, day, &row.system_id)?),
             "CTP duplicate native close commitment");
         let side = closing_side(row.side.context("Missing CTP close order direction")?);
         let t = totals.entry((id, side)).or_default();
