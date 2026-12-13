@@ -1019,3 +1019,18 @@ TradeCoverage 明确 Query、Startup、HeldReport、ReportObserved、ReportEnque
 - Capitus develop 3777e0e 的 workspace 与 7 个 crate manifests 未发现 nautilus_ctp 依赖；Nautilus 仍是 crates.io 0.69.0，与本工程 0.70.0 git pin 不同。未修改 Capitus。不能以内部无直接调用证明全部外部用户不存在。公共 From<CtpExchange> for Venue / TryFrom<Venue> for CtpExchange 仍为退役候选；当前不批准 breaking API，保留兼容但不得用于 routing，明确 ctp_venue/future_id/split_future_id。parse_shfe_future、allocate_close、common 路径保持兼容，不能静默改变语义。
 - README 现行主线及 Provider 当前状态同步，旧历史数据与固定 commit 链接保留。后续不继续无依据地重命名/拆模块；先取得编译、双 SDK/无 SDK/Core consumer/全量离线证据，再根据真实缺陷或同机性能差异处理。M3 外部事实和 Core 限制仍独立，生产门禁不变。本机不可用、在线实查无 cargo/rustc，未执行 Rust、native fixtures、动态性能或 layout 脚本；历史 4c3c7a4 已执行的 17/17 与部分 MD 不覆盖当前版本。完成此静态审查切片，不宣称全工程重构验收通过。
 
+### 13.61 单原生代次容量审查（2026-12-14）
+
+基线 a089f75。检查 orders.rs、commands.rs、routing.rs、worker.rs、Trader callback/query 的实际增长和生命周期。容量是未验证的 fail-closed 上限，不是吞吐或生产容量承诺。单交易时段仍可能积累大量报撤单，不能以柜台每日关闭证明这些值足够。
+
+| 对象 | 当前上限与增长 | 裁定 |
+| --- | --- | --- |
+| LocalOrders / TerminalReceipt | 原先 active 4096 与 terminal 4096 独立检查；终态迁移可能失败 | [baca718](https://github.com/ligl/nautilus_ctp/commit/baca7183206e32e52fbf4dfa4f714561c944ad66) 统一 4096 本地订单 witness 预算，admit 前计算 active + terminal，retire 只转换不增长总量；同步 rate prefetch 检查。保守收紧当前隔离路径，未声称生产容量足够 |
+| CommandAttempts | local insert/cancel 共 8192，report cancel 独立 8192；原始 native echo 保留至代次结束 | 不按终态/TTL 删除。local insert/cancel 共用预算可能使撤单耗尽；拒绝次数及在途工作单共同决定实际需求，后续明确撤单安全余量和容量预算，不凭空扩大上限 |
+| Report order / attribution | report native witness 4096、Core attribution 4096；local witness 单独由 local admission 控制 | 保留独立语义，不误认为两类 map 共用一个 cap；register 中按 client id 扫描 attribution，候选热点待测 |
+| TradeWitness | 16384，包含已覆盖/已入队/查询及 held-local；额外 report-held 最多 256，local-held 最多 256（计入 16384），单 typed order fill_count 最多 4096 | first fee、身份与交付状态保留，不以 Core enqueue 或已终态直接清除。报告/成交超限仍 fail-closed；高频 partial fill 负载必须实测 |
+| Callback / request | execution callback channel 128，query private retained 4096，worker request channel 1；独立 discovery channel 4096、合约 discovery 16384 | 分别代表 ingress burst、等待消费者的未处理事实、命令交接、查询行发现；不是等价的队列，不合并。overflow 失效，不能静默丢成交或重试原命令 |
+
+新单接纳后必须保留完成既有事实交付所需资源；容量耗尽不应首先在正常终态迁移才被发现。本轮增加 admitted_order_reserves_its_terminal_receipt 测试：半数直接迁移、半数延迟迁移，预算满时拒绝新增，已有订单均可迁移且总量不增长。该测试仅为静态候选，未执行 Rust。无新增生产交易权限。该修改不保证 TradeWitness 或 CommandAttempts 等其他有限容量可覆盖任意工作负载；尤其不能把拒绝撤单当作生产安全方案。应在实际负载及风险约束明确后，验证按单会话最坏可接受订单量、撤单次数、partial fills 和 callback burst 的容量；保留失败证据并依标准对账恢复。
+
+后续性能测量关注 pending_report_cancels 对整个 attempts map 的扫描、core_attributions 的唯一性扫描、native definitions 的字符串 lookup、全批 snapshot 校验及 mutex 持有时间。现阶段不增加反向索引、LRU、TTL、后台清理任务或重复经济账本。既有 M5 同机 Release 与全量测试待本机恢复；M3/M4、Core clean shutdown、生产门禁不变。
