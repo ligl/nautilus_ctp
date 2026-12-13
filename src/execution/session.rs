@@ -137,7 +137,7 @@ pub(super) struct TraderWorker {
     pub generation_sequence: Arc<AtomicU64>,
     pub health: Arc<Mutex<Option<TraderHealth>>>,
     pub report_routes: Arc<super::routing::ReportRoutes>,
-    pub report_rates: Option<Arc<crate::ctp_api::RateFacts>>,
+    pub rates: Option<Arc<crate::ctp_api::RateFacts>>,
     pub dispatch: Option<Dispatch>,
 }
 
@@ -256,7 +256,7 @@ impl TraderWorker {
                         })();
                         match bootstrap {
                             Ok(new_epoch) => {
-                                self.report_rates = account.rate_facts.map(Arc::new);
+                                self.rates = account.rate_facts.map(Arc::new);
                                 session = new_session;
                                 epoch = new_epoch;
                                 self.generation.store(epoch, Ordering::Release);
@@ -307,11 +307,11 @@ impl TraderWorker {
         let revision = health.activity_revision();
         let snapshot = if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
             let day = session.login_trading_day()?.to_owned();
-            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
             let day = session.login_trading_day()?.to_owned();
-            let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_deref());
+            let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.rates.as_deref());
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else {
             session.refresh_account(self.config.connect_timeout, None).await?
@@ -339,7 +339,7 @@ impl TraderWorker {
         instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
         if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
             let epoch = self.generation.load(Ordering::Acquire);
-            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, day, event);
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, day, event, self.rates.as_deref());
             let rows = session.query_instrument_orders(instrument, raw_symbol, day,
                 self.config.connect_timeout, Some(&mut consume)).await?;
             dispatch.observe_query_rows(&rows, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
@@ -347,7 +347,7 @@ impl TraderWorker {
         } else {
             let epoch = self.generation.load(Ordering::Acquire);
             if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
-                let mut consume = |event| self.report_routes.deliver_live(epoch, day, &self.emitter, event, self.report_rates.as_deref());
+                let mut consume = |event| self.report_routes.deliver_live(epoch, day, &self.emitter, event, self.rates.as_deref());
                 session.query_instrument_orders(instrument, raw_symbol, day,
                     self.config.connect_timeout, Some(&mut consume)).await
             } else {
@@ -368,7 +368,7 @@ impl TraderWorker {
         ensure!(dispatch.needs_physical_refresh() && self.report_routes.physical_refresh_safe(epoch),
             "CTP physical refresh has unresolved native activity");
         let (positions, orders) = {
-            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
             let positions = session.collect_report(ReportQuery::Positions, self.config.connect_timeout, Some(&mut consume)).await?;
             let orders = session.collect_report(ReportQuery::Orders(None), self.config.connect_timeout, Some(&mut consume)).await?;
             (positions, orders)
@@ -405,7 +405,7 @@ impl TraderWorker {
             return Ok(false);
         };
         let result = before_shutdown(shutdown, dispatch.prepare_submission_rates(
-            session, &prepared, &self.report_routes, epoch, &mut self.report_rates,
+            session, &prepared, &self.report_routes, epoch, &mut self.rates,
             self.config.connect_timeout)).await;
         let Some(result) = result else {
             dispatch::deny_submit(&self.emitter, &prepared.context, "CTP shutdown before native send")?;
@@ -421,7 +421,7 @@ impl TraderWorker {
             dispatch::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
         }
-        dispatch.submit(session, prepared)?;
+        dispatch.submit(session, prepared, self.rates.as_deref())?;
         Ok(false)
     }
 
@@ -459,10 +459,10 @@ impl TraderWorker {
                 let day = session.login_trading_day()?.to_owned();
                 if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
                     session.consume_private_events(|event|
-                        dispatch.observe_routed(&self.report_routes, epoch, &day, event))?;
+                        dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref()))?;
                 } else if self.dispatch.is_none() {
                     session.consume_private_events(|event|
-                        self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_deref()))?;
+                        self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.rates.as_deref()))?;
                 }
             }
             let account_active = self.generation.load(Ordering::Acquire) == epoch
@@ -498,11 +498,11 @@ impl TraderWorker {
                             {
                                 if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
                                     let day = session.login_trading_day()?.to_owned();
-                                    let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
+                                    let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
                                     read_until_stop!(session.collect_report(query, self.config.connect_timeout, Some(&mut consume)))
                                 } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
-                                    let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.report_rates.as_deref());
+                                    let mut consume = |event| self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.rates.as_deref());
                                     read_until_stop!(session.collect_report(query, self.config.connect_timeout, Some(&mut consume)))
                                 } else {
                                     read_until_stop!(session.collect_report(query, self.config.connect_timeout, None))
@@ -513,7 +513,7 @@ impl TraderWorker {
                             let result = result.and_then(|batch| {
                                 let mut observation = Observation::from(batch);
                                 if matches!(observation.value.rows, ReportRows::Trades(_)) {
-                                    observation.value.rates.clone_from(&self.report_rates);
+                                    observation.value.rates.clone_from(&self.rates);
                                 }
                                 if include_cancellations && let ReportRows::Orders(rows) = &observation.value.rows {
                                     observation.cancellations = self.report_routes.query_cancellations(epoch,
@@ -626,7 +626,7 @@ impl TraderWorker {
                                     && session.health().is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
                                 let dispatch = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()).context("CTP pending query has no local native submit owner")?;
-                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event);
+                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
                                 let batch = session.collect_report(
                                     ReportQuery::Orders(Some((definition.id(), definition.raw_symbol().to_string()))),
                                     self.config.connect_timeout, Some(&mut consume)).await?;
@@ -720,7 +720,7 @@ impl TraderWorker {
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
                         coverage.ensure_account(&self.config.trader.credentials.broker_id,
                             &self.config.investor_id, &self.config.native_account_id)?;
-                        Ok::<_, anyhow::Error>((coverage, self.report_rates.clone()))
+                        Ok::<_, anyhow::Error>((coverage, self.rates.clone()))
                     });
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                     if failure.is_some() {

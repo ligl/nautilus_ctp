@@ -48,7 +48,7 @@ use rates::{CommissionRate, ContractRateRow};
 
 pub(crate) use snapshot::{
     ExecutionCoverage, LocalOrderIdentity, Offset, OrderSide, OrderSnapshot, OrderState,
-    PositionBucket, PositionDetailSnapshot, PositionSide, PositionSnapshot, TradeSnapshot,
+    PositionBucket, PositionSide, PositionSnapshot, TradeSnapshot,
 };
 
 /// An independent standard-report query. No position-detail or other unrelated
@@ -323,7 +323,6 @@ enum Event {
     CommissionRate(Response, Option<ContractRateRow<CommissionRate>>),
     Order(Response, Option<InvestorRow<OrderSnapshot>>),
     Position(Response, Option<InvestorRow<PositionSnapshot>>),
-    PositionDetail(Response, Option<InvestorRow<PositionDetailSnapshot>>),
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),
 }
 
@@ -825,19 +824,6 @@ impl TraderSession {
         put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
         self.collect_investor_query("position query", |api, id| api.req_qry_investor_position(&mut request, id),
             |event| match event { Event::Position(response, row) => Some((response, row)), _ => None },
-            on_private).await.map(|rows| rows.into_iter().map(InvestorRow::into_row).collect())
-    }
-
-    #[allow(dead_code)] // native diagnostic; not an execution bootstrap dependency
-    async fn query_position_details(
-        &mut self, on_private: &mut Option<&mut (dyn FnMut(TraderPrivateEvent) -> Result<()> + Send)>,
-    ) -> Result<Vec<PositionDetailSnapshot>> {
-        let mut request = CThostFtdcQryInvestorPositionDetailField::default();
-        let (login, binding) = self.query_identity()?;
-        put(&mut request.BrokerID, &login.broker_id, "BrokerID")?;
-        put(&mut request.InvestorID, &binding.investor_id, "InvestorID")?;
-        self.collect_investor_query("position detail query", |api, id| api.req_qry_investor_position_detail(&mut request, id),
-            |event| match event { Event::PositionDetail(response, row) => Some((response, row)), _ => None },
             on_private).await.map(|rows| rows.into_iter().map(InvestorRow::into_row).collect())
     }
 

@@ -687,7 +687,7 @@ impl ExecutionClient for CtpExecutionClient {
                 let profile = commission::CommissionPolicy::default();
                 let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
                 nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
-                Some(dispatch::Dispatch::new(self.emitter.clone(), profile, rates.clone(), sender))
+                Some(dispatch::Dispatch::new(self.emitter.clone(), profile, sender))
             } else {
                 None
             };
@@ -699,7 +699,7 @@ impl ExecutionClient for CtpExecutionClient {
                 generation_sequence: Arc::clone(&self.generation_sequence),
                 health: Arc::clone(&self.health),
                 report_routes: Arc::clone(&self.report_routes),
-                report_rates: rates,
+                rates,
                 dispatch,
             };
             // One actual native Trader endpoint. Account reports and

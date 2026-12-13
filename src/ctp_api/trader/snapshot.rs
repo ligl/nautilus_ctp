@@ -185,46 +185,6 @@ pub(crate) struct PositionSnapshot {
     pub trading_day: String,
 }
 
-/// Native opening-lot observation. Volume is current remaining quantity,
-/// not original fill size; a closed historical lot can still be returned.
-#[cfg_attr(test, derive(Clone))]
-#[allow(dead_code)] // raw native facts retained for standard reporting
-pub(crate) struct PositionDetailSnapshot {
-    pub exchange: Result<CtpExchange, UnknownCtpExchange>,
-    pub instrument: String,
-    pub side: Option<OrderSide>,
-    pub speculative: bool,
-    pub trade_type: i8,
-    pub spec_posi_type: i8,
-    pub combination: String,
-    pub trade_id: String,
-    pub open_date: String,
-    pub trading_day: String,
-    pub remaining: i32,
-    pub closed: i32,
-    pub open_price: Option<Decimal>,
-}
-
-impl From<&CThostFtdcInvestorPositionDetailField> for PositionDetailSnapshot {
-    fn from(row: &CThostFtdcInvestorPositionDetailField) -> Self {
-        Self {
-            exchange: text(&row.ExchangeID).parse(),
-            instrument: text(&row.InstrumentID),
-            side: order_side(row.Direction),
-            speculative: row.HedgeFlag as u8 == THOST_FTDC_HF_Speculation,
-            trade_type: row.TradeType,
-            spec_posi_type: row.SpecPosiType,
-            combination: text(&row.CombInstrumentID),
-            trade_id: text(&row.TradeID).trim().to_owned(),
-            open_date: text(&row.OpenDate),
-            trading_day: text(&row.TradingDay),
-            remaining: row.Volume,
-            closed: row.CloseVolume,
-            open_price: sdk_decimal(row.OpenPrice),
-        }
-    }
-}
-
 impl PositionSnapshot {
     pub fn has_exposure(&self) -> bool {
         self.quantity != 0 || self.today != 0 || self.long_frozen != 0 || self.short_frozen != 0

@@ -6,7 +6,7 @@ use ctp2rs::v1alpha1::*;
 
 use super::{
     AccountReply, AccountSnapshot, AuthenticationReply, Event, InstrumentDefinition,
-    InvestorRow, OrderSnapshot, PositionDetailSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
+    InvestorRow, OrderSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
     commands::{CommandObservation, CommandPayload, CommandSource, InsertEcho, CancelEcho},
 };
 use super::super::{
@@ -293,22 +293,6 @@ impl TraderSpi for Callbacks {
                 &row.InvestorID,
                 &row.InvestUnitID,
                 PositionSnapshot::from(row),
-            )),
-        ));
-    }
-
-    fn on_rsp_qry_investor_position_detail(
-        &mut self,
-        row: Option<&CThostFtdcInvestorPositionDetailField>,
-        info: Option<&CThostFtdcRspInfoField>,
-        id: i32,
-        last: bool,
-    ) {
-        self.events.emit_with(|| Event::PositionDetail(
-            Response::new(info, id, last),
-            row.map(|row| InvestorRow::new(
-                &row.BrokerID, &row.InvestorID, &row.InvestUnitID,
-                PositionDetailSnapshot::from(row),
             )),
         ));
     }
