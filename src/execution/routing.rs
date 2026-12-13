@@ -744,8 +744,9 @@ impl ExecutionRoutes {
         let definition = routes.definition(exchange, &row.instrument)
             .context("Missing definition for CTP private trade")?;
         let instrument = definition.id();
-        let venue = native_facts::order_id(instrument, day, &row.system_id)?;
-        let trade = native_facts::trade_id(instrument, day, &row.trade_id)?;
+        let identity = native_facts::TradeIdentity::new(row, instrument)?;
+        let venue = identity.venue;
+        let trade = identity.id;
         let queried_fee = if let Some(witness) = routes.trades.get(&trade) {
             ensure!(witness.native == *row && witness.venue == venue
                 && !witness.coverage.is_local(), "CTP conflicting replayed private trade");
@@ -760,7 +761,7 @@ impl ExecutionRoutes {
                 Some(witness.commission.context("CTP query witness missing commission")?)
             } else { None }
         } else { None };
-        let fact = native_facts::validated_trade(row, definition, at)?;
+        let fact = identity.validate(definition, at)?;
         let offset = row.offset.context("Missing CTP private trade offset")?;
         ensure!(routes.trades.contains_key(&trade) || routes.trades.len() < MAX_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
