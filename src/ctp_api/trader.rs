@@ -1,9 +1,7 @@
 //! Native Trader session, account binding, queries and isolated command dispatch.
 
 mod callback;
-#[allow(dead_code)]
 mod commands;
-#[allow(dead_code)]
 mod order_ref;
 mod query;
 mod rates;
@@ -164,12 +162,8 @@ struct TraderLogin {
     broker_id: String,
     user_id: String,
     trading_day: String,
-    // Retain the native session facts for the future execution/recovery path.
-    #[allow(dead_code)]
     front_id: i32,
-    #[allow(dead_code)]
     session_id: i32,
-    #[allow(dead_code)]
     max_order_ref: String,
 }
 
@@ -278,13 +272,11 @@ impl<T> InvestorRow<T> {
     }
 }
 
-#[allow(dead_code)]
 impl InvestorRow<TradeSnapshot> {
     pub(crate) fn trade(&self) -> &TradeSnapshot { &self.row }
 
 }
 
-#[allow(dead_code)]
 impl InvestorRow<OrderSnapshot> {
     pub(crate) fn order(&self) -> &OrderSnapshot {
         &self.row
@@ -306,9 +298,7 @@ pub(crate) enum TraderPrivateEvent {
 enum Event {
     Connected,
     Disconnected(i32),
-    #[allow(dead_code)] // retained native facts awaiting standard execution
     PrivateOrder(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
-    #[allow(dead_code)] // retained native facts awaiting standard execution
     PrivateTrade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
     PrivateCommand(UnixNanos, Arc<commands::CommandObservation>),
     PrivateGap,

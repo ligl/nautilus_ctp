@@ -5,7 +5,6 @@ mod commission;
 mod dispatch;
 // Transient native order preparation. Public factory remains read-only;
 // the isolated SDK fixture exercises the standard command path.
-#[allow(dead_code)]
 mod intent;
 mod inventory;
 mod reconciliation;

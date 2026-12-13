@@ -49,16 +49,6 @@ fn offset_from_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Result<Offse
 }
 
 impl SubmitIntent {
-    pub(super) fn from_command(
-        command: &SubmitOrder,
-        trader: TraderId,
-        client: ClientId,
-        exchanges: &[CtpExchange],
-        instrument: &InstrumentAny,
-    ) -> Result<Self> {
-        Self::from_list_member(command, trader, client, exchanges, instrument, None)
-    }
-
     pub(super) fn from_list_member(
         command: &SubmitOrder,
         trader: TraderId,
@@ -94,22 +84,6 @@ impl SubmitIntent {
         account: AccountId,
         exchanges: &[CtpExchange],
     ) -> Result<Self> {
-        Self::from_owned_order(cache, client_order_id, trader, client, account, exchanges, false)
-    }
-
-    /// Live projection may observe a Core cancellation in flight. Recovery
-    /// remains restricted to the previously verified status subset.
-    pub(super) fn from_live_order(
-        cache: &Cache, client_order_id: ClientOrderId, trader: TraderId, client: ClientId,
-        account: AccountId, exchanges: &[CtpExchange],
-    ) -> Result<Self> {
-        Self::from_owned_order(cache, client_order_id, trader, client, account, exchanges, true)
-    }
-
-    fn from_owned_order(
-        cache: &Cache, client_order_id: ClientOrderId, trader: TraderId, client: ClientId,
-        account: AccountId, exchanges: &[CtpExchange], live: bool,
-    ) -> Result<Self> {
         let order = cache.order(&client_order_id).context("Missing CTP Core order")?;
         ensure!(
             order.client_order_id() == client_order_id && order.trader_id() == trader
@@ -118,13 +92,11 @@ impl SubmitIntent {
             "CTP recovered Core identity or route mismatch"
         );
         match order.status() {
-            status if status == OrderStatus::Submitted || (live && status == OrderStatus::Rejected) =>
+            OrderStatus::Submitted =>
                 ensure!(order.venue_order_id().is_none() && cache.venue_order_id(&client_order_id).is_none()
                     && order.filled_qty().as_decimal() == Decimal::ZERO,
                     "CTP unaccepted order has conflicting venue identity or fills"),
-            status if matches!(status, OrderStatus::Accepted | OrderStatus::PartiallyFilled
-                | OrderStatus::Filled | OrderStatus::Canceled)
-                || (live && status == OrderStatus::PendingCancel) => {
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled | OrderStatus::Canceled => {
                 let venue = order.venue_order_id().context("Missing confirmed Core venue identity")?;
                 ensure!(cache.venue_order_id(&client_order_id) == Some(&venue)
                     && cache.client_order_id(&venue) == Some(&client_order_id),
@@ -256,6 +228,19 @@ impl SubmitIntent {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    impl SubmitIntent {
+        fn from_command(
+            command: &SubmitOrder,
+            trader: TraderId,
+            client: ClientId,
+            exchanges: &[CtpExchange],
+            instrument: &InstrumentAny,
+        ) -> Result<Self> {
+            Self::from_list_member(command, trader, client, exchanges, instrument, None)
+        }
+    }
+
     use crate::common::parse::{CtpInstrument, parse_future};
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{events::OrderInitialized, types::Quantity};

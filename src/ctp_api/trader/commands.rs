@@ -327,7 +327,6 @@ impl CommandObservation {
 /// the thread boundary; no native SDK handle or mutable order state.
 pub(crate) struct CommandAttempt {
     pub(super) id: i32,
-    pub(super) trading_day: String,
     pub(super) local: LocalOrderIdentity,
     pub(super) payload: CommandPayload,
 }
@@ -345,8 +344,6 @@ impl CommandAttempt {
     pub(crate) fn id(&self) -> i32 { self.id }
 
     pub(crate) fn local(&self) -> &LocalOrderIdentity { &self.local }
-
-    pub(crate) fn trading_day(&self) -> &str { &self.trading_day }
 
     /// Confirm protocol attribution independently of the economic result.
     pub(crate) fn verify(&self, reply: &CommandObservation) -> Result<ReplyEvidence> {
@@ -398,13 +395,12 @@ impl super::TraderSession {
         let id = self.queries.reserve_id()?;
         let (login, binding) = self.query_identity()?;
         let local = login.local_order_identity(order_ref);
-        let trading_day = login.trading_day.clone();
         let mut request = insert_request(login, binding, &LimitOrder {
             instrument: order.instrument, raw_symbol, local: &local, side: order.side, offset: order.offset,
             quantity: order.quantity, price: order.price,
         }, id)?;
         self.health().record_followup_command()?;
-        before_send(CommandAttempt { id, trading_day, local, payload: CommandPayload::Insert(InsertEcho::from(&request)) })?;
+        before_send(CommandAttempt { id, local, payload: CommandPayload::Insert(InsertEcho::from(&request)) })?;
         if !self.health().is_transport_valid() {
             return Ok(-1);
         }
@@ -434,7 +430,7 @@ impl super::TraderSession {
             instrument, raw_symbol, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw_system_id),
         }, id, id)?;
         self.health().record_followup_command()?;
-        before_send(CommandAttempt { id, trading_day: row.trading_day.clone(), local: row.local.clone(),
+        before_send(CommandAttempt { id, local: row.local.clone(),
             payload: CommandPayload::Cancel(CancelEcho::from(&request)) });
         if !self.health().is_transport_valid() {
             return Ok(-1);

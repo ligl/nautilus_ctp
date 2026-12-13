@@ -55,7 +55,7 @@ async fn native_fixture_protocol() -> Result<()> {
             quantity: facts.quantity, price: facts.limit_price.as_decimal(),
         }, "rb2701", |sent| { attempt = Some(sent); Ok(()) })?;
         let attempt = attempt.context("Missing production insert handoff")?;
-        assert_eq!(attempt.trading_day(), "20261201");
+        assert_eq!(session.login_trading_day()?, "20261201");
         assert_eq!(attempt.local().order_ref, "101");
         assert!(!session.health().is_current());
         assert!(coverage.ensure_current().is_err());
