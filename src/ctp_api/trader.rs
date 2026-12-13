@@ -25,7 +25,7 @@ use rust_decimal::Decimal;
 
 use self::{
     callback::Callbacks,
-    query::{QueryGuard, QueryPacing, TraderEvents},
+    query::{QueryGuard, TraderRequests, TraderEvents},
 };
 use super::{
     callback::callback_queue,
@@ -380,7 +380,7 @@ enum TraderSessionPurpose {
 pub(crate) struct TraderSession {
     api: NativeFront<TraderApi, dyn TraderSpi>,
     events: TraderEvents,
-    queries: QueryPacing,
+    requests: TraderRequests,
     login: Option<TraderLogin>,
     account_binding: Option<AccountBinding>,
     bound_at: UnixNanos,
@@ -466,7 +466,7 @@ impl TraderSession {
         Ok(Self {
             api,
             events: TraderEvents::new(events),
-            queries: QueryPacing::new(),
+            requests: TraderRequests::new(),
             login: None,
             account_binding: None,
             bound_at: UnixNanos::default(),
@@ -604,7 +604,7 @@ impl TraderSession {
         let guard = QueryGuard::new(&self.session_valid);
         let api: &TraderApi = &self.api;
         let id = self
-            .queries
+            .requests
             .send_with(&mut self.events, "instrument query", |id| {
                 api.req_qry_instrument(&mut request, id)
             }, &mut deliver_private)
@@ -658,7 +658,7 @@ impl TraderSession {
     }
 
     pub(crate) fn next_query_at(&self) -> time::Instant {
-        self.queries.next_at()
+        self.requests.next_query_at()
     }
 
     async fn query_account(
@@ -681,7 +681,7 @@ impl TraderSession {
         };
         let api: &TraderApi = &self.api;
         let request_id = self
-            .queries
+            .requests
             .send_with(&mut self.events, "account query", |id| {
                 api.req_qry_trading_account(&mut request, id)
             }, &mut deliver_private)
@@ -884,7 +884,7 @@ impl TraderSession {
             Ok(())
         };
         let api: &TraderApi = &self.api;
-        let id = self.queries.send_with(&mut self.events, operation, |id| submit(api, id),
+        let id = self.requests.send_with(&mut self.events, operation, |id| submit(api, id),
             &mut deliver_private).await?;
         let mut rows = Vec::new();
         loop {
@@ -1005,7 +1005,7 @@ pub(crate) async fn discover_instruments(
         let mut request = CThostFtdcQryInstrumentField::default();
         let guard = QueryGuard::new(&session.session_valid);
         let api: &TraderApi = &session.api;
-        let id = session.queries.send(&mut session.events, "instrument discovery",
+        let id = session.requests.send(&mut session.events, "instrument discovery",
             |id| api.req_qry_instrument(&mut request, id)).await?;
         let mut rows = Vec::new();
         loop {

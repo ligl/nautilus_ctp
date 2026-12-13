@@ -33,7 +33,7 @@ impl MdSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Login(
+        self.events.emit_with(|| Event::Login(
             Response::new(info, id, last),
             login.map(|row| MdLogin {
                 broker_id: text(&row.BrokerID),
@@ -50,7 +50,7 @@ impl MdSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Subscription(
+        self.events.emit_with(|| Event::Subscription(
             true,
             Response::new(info, id, last),
             row.map(|row| text(&row.InstrumentID))
@@ -65,7 +65,7 @@ impl MdSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Subscription(
+        self.events.emit_with(|| Event::Subscription(
             false,
             Response::new(info, id, last),
             row.map(|row| text(&row.InstrumentID))

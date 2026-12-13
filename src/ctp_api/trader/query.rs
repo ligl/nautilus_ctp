@@ -123,7 +123,7 @@ impl Drop for TraderEvents {
     }
 }
 
-pub(super) const FIRST_QUERY_ID: i32 = 3;
+pub(super) const FIRST_REQUEST_ID: i32 = 3;
 pub(super) const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
 const QUERY_FLOW_CONTROL_RETRIES: usize = 1;
 
@@ -154,17 +154,18 @@ impl Drop for QueryGuard {
     }
 }
 
-/// Minimum spacing between SDK query attempts on one serialized Trader session.
-pub(super) struct QueryPacing {
+/// One native request ID sequence for the Trader session, plus minimum
+/// spacing between SDK query attempts. Commands share IDs, not query pacing.
+pub(super) struct TraderRequests {
     next_id: i32,
-    next_at: time::Instant,
+    next_query_at: time::Instant,
 }
 
-impl QueryPacing {
+impl TraderRequests {
     pub(super) fn new() -> Self {
         Self {
-            next_id: FIRST_QUERY_ID,
-            next_at: time::Instant::now(),
+            next_id: FIRST_REQUEST_ID,
+            next_query_at: time::Instant::now(),
         }
     }
 
@@ -184,8 +185,8 @@ impl QueryPacing {
         self.send_with(events, operation, submit, &mut |_| Ok(())).await
     }
 
-    pub(super) fn next_at(&self) -> time::Instant {
-        self.next_at
+    pub(super) fn next_query_at(&self) -> time::Instant {
+        self.next_query_at
     }
 
     /// The same pacing and request namespace, with an optional downstream
@@ -208,12 +209,12 @@ impl QueryPacing {
                         on_event(events)?;
                         event?;
                     }
-                    () = time::sleep_until(self.next_at) => break,
+                    () = time::sleep_until(self.next_query_at) => break,
                 }
             }
             events.ensure_session_valid()?;
             let id = self.reserve_id()?;
-            self.next_at = time::Instant::now() + QUERY_INTERVAL;
+            self.next_query_at = time::Instant::now() + QUERY_INTERVAL;
             let code = submit(id);
             log::debug!("CTP Trader {operation} request {id} returned {code}");
             // Only immediate flow-control responses indicate an attempt was not queued.

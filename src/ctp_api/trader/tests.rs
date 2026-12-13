@@ -1,5 +1,5 @@
 use super::*;
-use super::query::{FIRST_QUERY_ID, MAX_PRIVATE_OBSERVATIONS, QUERY_INTERVAL};
+use super::query::{FIRST_REQUEST_ID, MAX_PRIVATE_OBSERVATIONS, QUERY_INTERVAL};
 
 impl<T> std::ops::DerefMut for InvestorRow<T> {
     fn deref_mut(&mut self) -> &mut T {
@@ -262,18 +262,18 @@ async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_cont
     validity.front_connected();
     validity.confirm_login().unwrap();
     let mut events = TraderEvents::new(events);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     let started = time::Instant::now();
 
     let initial = pacing
         .send(&mut events, "account query", |id| {
-            assert_eq!(id, FIRST_QUERY_ID);
+            assert_eq!(id, FIRST_REQUEST_ID);
             assert_eq!(time::Instant::now(), started);
             0
         })
         .await
         .unwrap();
-    assert_eq!(initial, FIRST_QUERY_ID);
+    assert_eq!(initial, FIRST_REQUEST_ID);
 
     let mut attempts = Vec::new();
     let accepted = pacing
@@ -283,12 +283,12 @@ async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_cont
         })
         .await
         .unwrap();
-    assert_eq!(accepted, FIRST_QUERY_ID + 2);
+    assert_eq!(accepted, FIRST_REQUEST_ID + 2);
     assert_eq!(
         attempts,
         [
-            (FIRST_QUERY_ID + 1, QUERY_INTERVAL),
-            (FIRST_QUERY_ID + 2, QUERY_INTERVAL * 2),
+            (FIRST_REQUEST_ID + 1, QUERY_INTERVAL),
+            (FIRST_REQUEST_ID + 2, QUERY_INTERVAL * 2),
         ]
     );
 }
@@ -306,7 +306,7 @@ async fn query_retry_is_bounded_and_excludes_other_errors(
     validity.front_connected();
     validity.confirm_login().unwrap();
     let mut events = TraderEvents::new(events);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     let mut sent = 0;
     let result = pacing
         .send(&mut events, "trade query", |_| {
@@ -328,7 +328,7 @@ async fn a_disconnect_during_flow_control_wait_prevents_resend() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let mut events = TraderEvents::new(events);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     let mut sent = 0;
     let result = pacing
         .send(&mut events, "order query", |_| {
@@ -351,7 +351,7 @@ async fn query_timeout_cancels_the_scheduled_resend() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let mut events = TraderEvents::new(events);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     let mut sent = 0;
     let result = time::timeout(
         QUERY_INTERVAL / 2,
@@ -394,7 +394,7 @@ async fn pacing_does_not_submit_after_generation_is_invalidated() {
     validity.front_connected();
     validity.confirm_login().unwrap();
     let mut events = TraderEvents::new(events);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     pacing.send(&mut events, "initial query", |_| 0).await.unwrap();
     let (result, ()) = tokio::join!(
         pacing.send(&mut events, "next query", |_| panic!("invalid generation submitted")),
@@ -517,7 +517,7 @@ async fn instrument_discovery_native_probe() -> Result<()> {
         let guard = QueryGuard::new(&session.session_valid);
         let start = Instant::now();
         let api: &TraderApi = &session.api;
-        let request_id = session.queries.send(&mut session.events, "instrument discovery probe",
+        let request_id = session.requests.send(&mut session.events, "instrument discovery probe",
             |id| api.req_qry_instrument(&mut request, id)).await?;
         let mut rows = 0usize;
         let mut responses = 0usize;
@@ -747,7 +747,7 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     pacing.send(&mut events, "first query", |_| 0).await.unwrap();
     let mut order = CThostFtdcOrderField::default();
     put(&mut order.OrderRef, "27", "OrderRef").unwrap();
@@ -841,7 +841,7 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
     let mut events = TraderEvents::new(stream);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     pacing.send(&mut events, "first query", |_| 0).await.unwrap();
     let mut order = CThostFtdcInputOrderField::default();
     put(&mut order.OrderRef, "27", "OrderRef").unwrap();
@@ -976,7 +976,7 @@ async fn pacing_delivers_private_facts_before_the_next_query_send() {
         events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
     let mut events = TraderEvents::new(stream);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     pacing.send(&mut events, "first", |_| 0).await.unwrap();
     let mut order = CThostFtdcOrderField::default();
     put(&mut order.OrderRef, "27", "OrderRef").unwrap();
@@ -1070,7 +1070,7 @@ async fn pacing_failure_never_sends_next_query_or_retires_failed_fact() {
         events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
     let mut events = TraderEvents::new(stream);
-    let mut pacing = QueryPacing::new();
+    let mut pacing = TraderRequests::new();
     pacing.send(&mut events, "first", |_| 0).await.unwrap();
     callbacks.on_rtn_trade(Some(&CThostFtdcTradeField { Volume: 1, ..Default::default() }));
     let result = pacing.send_with(&mut events, "next", |_| panic!("Query must not be sent"),

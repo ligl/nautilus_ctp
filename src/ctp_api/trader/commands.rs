@@ -385,7 +385,7 @@ impl super::TraderSession {
         ensure_isolated_send_scope(order.instrument)?;
         let allocator = self.order_refs.as_mut().context("CTP order references unavailable")?;
         let order_ref = allocator.allocate()?;
-        let id = self.queries.reserve_id()?;
+        let id = self.requests.reserve_id()?;
         let (login, binding) = self.query_identity()?;
         let local = login.local_order_identity(order_ref);
         let mut request = insert_request(login, binding, &LimitOrder {
@@ -417,7 +417,7 @@ impl super::TraderSession {
             && row.exchange.as_ref().ok() == Some(&exchange)
             && raw_system_id.trim() == row.system_id && !row.system_id.is_empty(),
             "CTP cancellation target identity mismatch");
-        let id = self.queries.reserve_id()?;
+        let id = self.requests.reserve_id()?;
         let (login, binding) = self.query_identity()?;
         let mut request = cancel_request(login, binding, &CancelTarget {
             instrument, raw_symbol, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw_system_id),

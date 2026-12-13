@@ -147,7 +147,7 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Authentication(
+        self.events.emit_with(|| Event::Authentication(
             Response::new(info, id, last),
             row.map(|row| AuthenticationReply {
                 broker_id: text(&row.BrokerID),
@@ -164,7 +164,7 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Login(
+        self.events.emit_with(|| Event::Login(
             Response::new(info, id, last),
             login.map(|row| TraderLogin {
                 broker_id: text(&row.BrokerID),
@@ -200,35 +200,36 @@ impl TraderSpi for Callbacks {
                 return;
             }
         }
-        let definition = row.map(|row| {
-            let exchange_id = text(&row.ExchangeID);
-            let exchange = exchange_id.parse().map_err(|_| UnknownInstrumentExchange {
-                exchange_id,
-                instrument_id: text(&row.InstrumentID),
-                product_id: text(&row.ProductID),
-                product_class: row.ProductClass,
-            })?;
-            Ok(InstrumentDefinition {
-                instrument_id: text(&row.InstrumentID),
-                exchange,
-                product_id: text(&row.ProductID),
-                product_class: row.ProductClass,
-                delivery_year: row.DeliveryYear,
-                delivery_month: row.DeliveryMonth,
-                open_date: text(&row.OpenDate),
-                expire_date: text(&row.ExpireDate),
-                volume_multiple: row.VolumeMultiple,
-                price_tick: sdk_decimal(row.PriceTick),
-                quantity_limits: crate::common::parse::CtpOrderQuantityLimits {
-                    min_limit_order_volume: Some(row.MinLimitOrderVolume),
-                    max_limit_order_volume: Some(row.MaxLimitOrderVolume),
-                    min_market_order_volume: Some(row.MinMarketOrderVolume),
-                    max_market_order_volume: Some(row.MaxMarketOrderVolume),
-                },
-            })
+        self.events.emit_with(|| {
+            let definition = row.map(|row| {
+                let exchange_id = text(&row.ExchangeID);
+                let exchange = exchange_id.parse().map_err(|_| UnknownInstrumentExchange {
+                    exchange_id,
+                    instrument_id: text(&row.InstrumentID),
+                    product_id: text(&row.ProductID),
+                    product_class: row.ProductClass,
+                })?;
+                Ok(InstrumentDefinition {
+                    instrument_id: text(&row.InstrumentID),
+                    exchange,
+                    product_id: text(&row.ProductID),
+                    product_class: row.ProductClass,
+                    delivery_year: row.DeliveryYear,
+                    delivery_month: row.DeliveryMonth,
+                    open_date: text(&row.OpenDate),
+                    expire_date: text(&row.ExpireDate),
+                    volume_multiple: row.VolumeMultiple,
+                    price_tick: sdk_decimal(row.PriceTick),
+                    quantity_limits: crate::common::parse::CtpOrderQuantityLimits {
+                        min_limit_order_volume: Some(row.MinLimitOrderVolume),
+                        max_limit_order_volume: Some(row.MaxLimitOrderVolume),
+                        min_market_order_volume: Some(row.MinMarketOrderVolume),
+                        max_market_order_volume: Some(row.MaxMarketOrderVolume),
+                    },
+                })
+            });
+            Event::Instrument(response, definition)
         });
-        self.events
-            .emit(Event::Instrument(response, definition));
     }
 
     fn on_rsp_error(&mut self, info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool) {
@@ -244,38 +245,39 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        let account = row.map(|row| AccountReply {
-            broker_id: text(&row.BrokerID),
-            account_id: text(&row.AccountID),
-            snapshot: AccountSnapshot {
-                currency_id: text(&row.CurrencyID),
-                trading_day: text(&row.TradingDay),
-                received_at: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
-                balance: sdk_decimal(row.Balance),
-                available: sdk_decimal(row.Available),
-                position_profit: sdk_decimal(row.PositionProfit),
-                pre_balance: sdk_decimal(row.PreBalance),
-                pre_margin: sdk_decimal(row.PreMargin),
-                deposit: sdk_decimal(row.Deposit),
-                withdraw: sdk_decimal(row.Withdraw),
-                close_profit: sdk_decimal(row.CloseProfit),
-                cash_in: sdk_decimal(row.CashIn),
-                commission: sdk_decimal(row.Commission),
-                current_margin: sdk_decimal(row.CurrMargin),
-                frozen_margin: sdk_decimal(row.FrozenMargin),
-                frozen_cash: sdk_decimal(row.FrozenCash),
-                frozen_commission: sdk_decimal(row.FrozenCommission),
-            },
+        self.events.emit_with(|| {
+            let account = row.map(|row| AccountReply {
+                broker_id: text(&row.BrokerID),
+                account_id: text(&row.AccountID),
+                snapshot: AccountSnapshot {
+                    currency_id: text(&row.CurrencyID),
+                    trading_day: text(&row.TradingDay),
+                    received_at: nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+                    balance: sdk_decimal(row.Balance),
+                    available: sdk_decimal(row.Available),
+                    position_profit: sdk_decimal(row.PositionProfit),
+                    pre_balance: sdk_decimal(row.PreBalance),
+                    pre_margin: sdk_decimal(row.PreMargin),
+                    deposit: sdk_decimal(row.Deposit),
+                    withdraw: sdk_decimal(row.Withdraw),
+                    close_profit: sdk_decimal(row.CloseProfit),
+                    cash_in: sdk_decimal(row.CashIn),
+                    commission: sdk_decimal(row.Commission),
+                    current_margin: sdk_decimal(row.CurrMargin),
+                    frozen_margin: sdk_decimal(row.FrozenMargin),
+                    frozen_cash: sdk_decimal(row.FrozenCash),
+                    frozen_commission: sdk_decimal(row.FrozenCommission),
+                },
+            });
+            Event::Account(Response::new(info, id, last), account)
         });
-        self.events
-            .emit(Event::Account(Response::new(info, id, last), account));
     }
 
     fn on_rsp_qry_instrument_commission_rate(
         &mut self, row: Option<&CThostFtdcInstrumentCommissionRateField>,
         info: Option<&CThostFtdcRspInfoField>, id: i32, last: bool,
     ) {
-        self.events.emit(Event::CommissionRate(Response::new(info, id, last), row.map(Into::into)));
+        self.events.emit_with(|| Event::CommissionRate(Response::new(info, id, last), row.map(Into::into)));
     }
 
     fn on_rsp_qry_investor_position(
@@ -285,7 +287,7 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Position(
+        self.events.emit_with(|| Event::Position(
             Response::new(info, id, last),
             row.map(|row| InvestorRow::new(
                 &row.BrokerID,
@@ -303,7 +305,7 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Order(
+        self.events.emit_with(|| Event::Order(
             Response::new(info, id, last),
             row.map(scoped_order),
         ));
@@ -316,7 +318,7 @@ impl TraderSpi for Callbacks {
         id: i32,
         last: bool,
     ) {
-        self.events.emit(Event::Trade(
+        self.events.emit_with(|| Event::Trade(
             Response::new(info, id, last),
             row.map(scoped_trade),
         ));

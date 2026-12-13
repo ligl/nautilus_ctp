@@ -290,7 +290,7 @@ impl TraderSession {
             Ok(())
         };
         let api: &TraderApi = &self.api;
-        let id = self.queries.send_with(&mut self.events, "commission rate query", |id| {
+        let id = self.requests.send_with(&mut self.events, "commission rate query", |id| {
             api.req_qry_instrument_commission_rate(&mut request, id)
         }, &mut deliver_private).await?;
         let row = self.collect_commission_row(id, &mut deliver_private).await?;
