@@ -12,7 +12,7 @@ use nautilus_model::{identifiers::{InstrumentId, VenueOrderId}, instruments::{In
 use nautilus_common::messages::ExecutionReport;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{account::{self, AccountProjection}, commands::{self, PreparedOrder}, dispatch::Dispatch, reconciliation};
+use super::{account::{self, AccountProjection}, commands::{self, PreparedOrder}, dispatch::Dispatch, inventory::PhysicalAvailability, reconciliation};
 use nautilus_common::messages::execution::CancelOrder;
 use crate::{
     common::reconnect::{FrontStatus, front_backoff},
@@ -139,6 +139,7 @@ pub(super) struct TraderWorker {
     pub report_routes: Arc<super::routing::ReportRoutes>,
     pub rates: Option<Arc<crate::ctp_api::RateFacts>>,
     pub dispatch: Option<Dispatch>,
+    pub physical: Option<PhysicalAvailability>,
 }
 
 pub(super) async fn open_account(
@@ -183,6 +184,8 @@ impl TraderWorker {
         mut epoch: u64,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()> {
+        ensure!(self.dispatch.is_some() == self.physical.is_some(),
+            "CTP isolated command and physical availability installation mismatch");
         let mut reconnect_attempts = 0;
         let mut backoff = front_backoff()?;
         status.update(true);
@@ -192,8 +195,8 @@ impl TraderWorker {
             // when an already-dequeued submit is waiting on rate evidence.
             let result = self.serve(&mut session, &mut requests, epoch, &mut shutdown).await;
             self.generation.store(0, Ordering::Release);
-            if let Some(dispatch) = &mut self.dispatch
-                && let Err(error) = dispatch.invalidate_availability() {
+            if let (Some(dispatch), Some(physical)) = (&mut self.dispatch, &mut self.physical)
+                && let Err(error) = dispatch.invalidate_availability(physical) {
                 log::warn!("CTP close availability invalidation could not be delivered: {error:#}");
             }
             status.update(false);
@@ -306,8 +309,9 @@ impl TraderWorker {
             && health.is_transport_valid(), "CTP account refresh requires a current session");
         let revision = health.activity_revision();
         let snapshot = if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
+            let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
             let day = session.login_trading_day()?.to_owned();
-            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref(), physical);
             session.refresh_account(self.config.connect_timeout, Some(&mut consume)).await?
         } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
             let day = session.login_trading_day()?.to_owned();
@@ -338,11 +342,12 @@ impl TraderWorker {
     async fn collect_order_rows(&mut self, session: &mut TraderSession,
         instrument: InstrumentId, raw_symbol: &str, day: &str) -> Result<Vec<OrderSnapshot>> {
         if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
+            let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
             let epoch = self.generation.load(Ordering::Acquire);
-            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, day, event, self.rates.as_deref());
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, day, event, self.rates.as_deref(), physical);
             let rows = session.query_instrument_orders(instrument, raw_symbol, day,
                 self.config.connect_timeout, Some(&mut consume)).await?;
-            dispatch.observe_query_rows(&rows, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
+            dispatch.observe_query_rows(&rows, nautilus_core::time::get_atomic_clock_realtime().get_time_ns(), physical)?;
             Ok(rows)
         } else {
             let epoch = self.generation.load(Ordering::Acquire);
@@ -365,10 +370,11 @@ impl TraderWorker {
         let health = session.health();
         let revision = health.activity_revision();
         let dispatch = self.dispatch.as_mut().context("CTP physical refresh requires native command owner")?;
-        ensure!(dispatch.needs_physical_refresh() && self.report_routes.physical_refresh_safe(epoch),
+        let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
+        ensure!(dispatch.needs_physical_refresh(physical) && self.report_routes.physical_refresh_safe(epoch),
             "CTP physical refresh has unresolved native activity");
         let (positions, orders) = {
-            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
+            let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref(), physical);
             let positions = session.collect_report(ReportQuery::Positions, self.config.connect_timeout, Some(&mut consume)).await?;
             let orders = session.collect_report(ReportQuery::Orders(None), self.config.connect_timeout, Some(&mut consume)).await?;
             (positions, orders)
@@ -380,13 +386,13 @@ impl TraderWorker {
         let ReportRows::Positions(positions) = positions.rows else { return Err(anyhow!("CTP unexpected physical position response")); };
         let observed = orders.observed;
         let ReportRows::Orders(orders) = orders.rows else { return Err(anyhow!("CTP unexpected physical order response")); };
-        let physical = super::inventory::project_close_rows(&day, &positions, &orders,
+        let physical_rows = super::inventory::project_close_rows(&day, &positions, &orders,
             |raw, exchange| self.report_routes.resolve_native(epoch, raw, exchange))?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch
             && health.is_transport_valid() && health.activity_revision() == revision
             && self.report_routes.physical_refresh_safe(epoch),
             "CTP physical evidence changed before rebase");
-        dispatch.refresh_physical(&day, &orders, &physical, observed)
+        dispatch.refresh_physical(&day, &orders, &physical_rows, observed, physical)
     }
 
     /// Returns true only when shutdown was observed and this unsent
@@ -404,9 +410,10 @@ impl TraderWorker {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
         };
+        let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
         let result = before_shutdown(shutdown, dispatch.prepare_submission_rates(
             session, &prepared, &self.report_routes, epoch, &mut self.rates,
-            self.config.connect_timeout)).await;
+            self.config.connect_timeout, physical)).await;
         let Some(result) = result else {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP shutdown before native send")?;
             return Ok(true);
@@ -421,7 +428,7 @@ impl TraderWorker {
             commands::deny_submit(&self.emitter, &prepared.context, "CTP execution unavailable before send")?;
             return Ok(false);
         }
-        dispatch.submit(session, prepared, self.rates.as_deref())?;
+        dispatch.submit(session, prepared, self.rates.as_deref(), physical)?;
         Ok(false)
     }
 
@@ -458,8 +465,9 @@ impl TraderWorker {
                 // Once ready, drain retained facts before sleeping.
                 let day = session.login_trading_day()?.to_owned();
                 if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
+                    let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
                     session.consume_private_events(|event|
-                        dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref()))?;
+                        dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref(), physical))?;
                 } else if self.dispatch.is_none() {
                     session.consume_private_events(|event|
                         self.report_routes.deliver_live(epoch, &day, &self.emitter, event, self.rates.as_deref()))?;
@@ -468,7 +476,8 @@ impl TraderWorker {
             let account_active = self.generation.load(Ordering::Acquire) == epoch
                 && (report_active || self.dispatch.as_ref().is_some_and(Dispatch::ready));
             let auto_physical = self.generation.load(Ordering::Acquire) == epoch
-                && self.dispatch.as_ref().is_some_and(Dispatch::needs_physical_refresh)
+                && self.dispatch.as_ref().zip(self.physical.as_ref())
+                    .is_some_and(|(dispatch, physical)| dispatch.needs_physical_refresh(physical))
                 && self.report_routes.physical_refresh_safe(epoch)
                 && last_physical_attempt != Some(session.health().activity_revision());
             let next_query = session.next_query_at();
@@ -497,8 +506,9 @@ impl TraderWorker {
                                 && session.health().is_transport_valid()
                             {
                                 if let Some(dispatch) = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()) {
+                                    let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
                                     let day = session.login_trading_day()?.to_owned();
-                                    let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
+                                    let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref(), physical);
                                     read_until_stop!(session.collect_report(query, self.config.connect_timeout, Some(&mut consume)))
                                 } else if self.dispatch.is_none() && self.report_routes.is_active(epoch) {
                                     let day = session.login_trading_day()?.to_owned();
@@ -535,7 +545,8 @@ impl TraderWorker {
                                 ensure!(generation == epoch && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_current(), "CTP startup baseline session or activity changed");
                                 self.dispatch.as_mut().context("CTP execution is read-only")?
-                                    .install_routes(session, &coverage, unknown_fee, instruments, physical)
+                                    .install_routes(session, &coverage, unknown_fee, instruments, physical,
+                                        self.physical.as_mut().context("Missing CTP physical availability")?)
                             })();
                             let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                             let _ = response.send(result);
@@ -626,7 +637,8 @@ impl TraderWorker {
                                     && session.health().is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
                                 let dispatch = self.dispatch.as_mut().filter(|dispatch| dispatch.ready()).context("CTP pending query has no local native submit owner")?;
-                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref());
+                                let physical = self.physical.as_mut().context("Missing CTP physical availability")?;
+                                let mut consume = |event| dispatch.observe_routed(&self.report_routes, epoch, &day, event, self.rates.as_deref(), physical);
                                 let batch = session.collect_report(
                                     ReportQuery::Orders(Some((definition.id(), definition.raw_symbol().to_string()))),
                                     self.config.connect_timeout, Some(&mut consume)).await?;
@@ -635,7 +647,7 @@ impl TraderWorker {
                                 };
                                 ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(), "CTP pending order query scope changed");
-                                dispatch.project_pending_query(&context, &rows, &day, batch.observed)
+                                dispatch.project_pending_query(&context, &rows, &day, batch.observed, physical)
                             });
                             if let Some(response) = response {
                                 let _ = response.send(result);

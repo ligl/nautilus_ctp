@@ -3,14 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
-use nautilus_common::cache::Cache;
+use nautilus_common::{cache::Cache, live::sender::EventSender, messages::DataEvent};
+use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
-    enums::PositionSide, identifiers::InstrumentId, types::Quantity,
+    data::Data, enums::PositionSide, identifiers::{AccountId, InstrumentId}, types::Quantity,
 };
 use rust_decimal::Decimal;
 
 use crate::{
-    close::{CloseBucket, CloseInventory, ClosePosition},
+    close::{CloseAvailability, CloseBucket, CloseInventory, ClosePosition},
     common::exchange_rules::ExchangeRules,
     common::enums::{CtpExchange, UnknownCtpExchange, split_future_id},
     ctp_api::{CtpOrderSide, CtpPositionSide, ExecutionCoverage, InvestorRow, Offset, OrderSnapshot, OrderState, PositionBucket, PositionSnapshot},
@@ -23,6 +24,111 @@ use super::reconciliation::{resolve_instrument, trading_date};
 pub(super) struct PhysicalInventory {
     contracts: HashMap<InstrumentId, [Option<PhysicalPosition>; 2]>,
     changed: HashSet<InstrumentId>,
+}
+
+/// Worker-owned current physical availability and its publication progress.
+/// This is neither native order ownership nor permission to submit orders.
+pub(super) struct PhysicalAvailability {
+    account_id: AccountId,
+    inventory: PhysicalInventory,
+    valid: bool,
+    sender: EventSender<DataEvent>,
+    published_day: Option<String>,
+    published_valid: bool,
+}
+
+impl PhysicalAvailability {
+    pub(super) fn new(account_id: AccountId, sender: EventSender<DataEvent>) -> Self {
+        Self { account_id, inventory: PhysicalInventory::default(), valid: false, sender,
+            published_day: None, published_valid: false }
+    }
+
+    pub(super) fn install(&mut self, inventory: Option<PhysicalInventory>,
+        instruments: impl IntoIterator<Item = InstrumentId>) {
+        self.valid = inventory.is_some();
+        self.inventory = inventory.unwrap_or_default();
+        for id in instruments { self.inventory.ensure_contract(id); }
+    }
+
+    pub(super) fn is_valid(&self) -> bool { self.valid }
+
+    pub(super) fn invalidate(&mut self) { self.valid = false; }
+
+    /// The caller has already verified the native cut and order attribution.
+    pub(super) fn rebase(&mut self, rows: &[CloseInventory]) -> Result<()> {
+        let mut projection = PhysicalInventory::from_baseline(rows)?;
+        for id in self.inventory.instruments() { projection.retain_publication_scope(id); }
+        self.inventory = projection;
+        self.valid = true;
+        Ok(())
+    }
+
+    pub(super) fn available(&self, id: InstrumentId, side: PositionSide,
+        offset: Offset) -> Result<Quantity> {
+        ensure!(self.valid, "CTP physical inventory is not covered");
+        self.inventory.available(id, side, offset)
+    }
+
+    /// Definite pre-send reservation and rollback are fallible admission work.
+    /// Preserve the original isolated open path even when coverage is invalid.
+    pub(super) fn reserve(&mut self, id: InstrumentId, side: CtpOrderSide,
+        offset: Offset, quantity: i64) -> Result<()> {
+        self.inventory.reserve(id, side, offset, quantity)
+    }
+
+    pub(super) fn rollback_reservation(&mut self, id: InstrumentId, side: CtpOrderSide,
+        offset: Offset, quantity: i64) -> Result<()> {
+        self.inventory.release(id, side, offset, quantity)
+    }
+
+    /// Native fact validity and projection validity are distinct. A failed
+    /// increment restricts future admission, but cannot erase a real fill.
+    fn observe_delta(&mut self, delta: impl FnOnce(&mut PhysicalInventory) -> Result<()>) {
+        if self.valid && let Err(error) = delta(&mut self.inventory) {
+            self.invalidate();
+            log::warn!("CTP physical availability invalidated by native delta: {error:#}");
+        }
+    }
+
+    pub(super) fn observe_release(&mut self, id: InstrumentId, side: CtpOrderSide,
+        offset: Offset, quantity: i64) {
+        self.observe_delta(|inventory| inventory.release(id, side, offset, quantity));
+    }
+
+    pub(super) fn observe_fill(&mut self, id: InstrumentId, side: CtpOrderSide,
+        offset: Offset, quantity: i64) {
+        self.observe_delta(|inventory| inventory.fill(id, side, offset, quantity));
+    }
+
+    /// A missing command generation or unresolved local trade invalidates
+    /// published availability without inventing a different inventory.
+    /// Publish only changed contracts unless the day/validity changes.
+    pub(super) fn publish(&mut self, day: Option<&str>, no_pending_trades: bool) -> Result<()> {
+        let valid = day.is_some() && self.valid && no_pending_trades;
+        let Some(day) = day.or(self.published_day.as_deref()).map(str::to_owned) else {
+            return Ok(());
+        };
+        let mut changed = self.inventory.take_changes();
+        if valid != self.published_valid || self.published_day.as_deref() != Some(day.as_str()) {
+            changed.extend(self.inventory.instruments());
+        }
+        let mut instruments: Vec<_> = changed.into_iter().collect();
+        instruments.sort_unstable();
+        for instrument_id in instruments {
+            let inventory = if valid && self.inventory.has_contract(instrument_id) {
+                Some(self.inventory.observation(instrument_id)?)
+            } else { None };
+            let at = get_atomic_clock_realtime().get_time_ns();
+            let observation = CloseAvailability {
+                account_id: self.account_id, instrument_id,
+                trading_day: day.clone(), inventory, ts_event: at, ts_init: at,
+            };
+            self.sender.send(DataEvent::Data(Data::Custom(observation.into_custom_data())))?;
+        }
+        self.published_day = Some(day);
+        self.published_valid = valid;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

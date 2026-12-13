@@ -679,16 +679,17 @@ impl ExecutionClient for CtpExecutionClient {
             // One immutable, account/day-bound rate observation shared by
             // typed dispatch, live reports and independent report queries.
             let rates = account.rate_facts.map(Arc::new);
-            let dispatch = if self.native_send_enabled {
+            let (dispatch, physical) = if self.native_send_enabled {
                 #[cfg(test)]
                 let profile = self.fixture_commission.clone();
                 #[cfg(not(test))]
                 let profile = commission::CommissionPolicy::default();
                 let sender = try_get_data_event_sender().context("CTP close data requires the Nautilus data runner")?;
                 nautilus_model::data::custom::ensure_custom_data_json_registered::<crate::close::CloseAvailability>()?;
-                Some(dispatch::Dispatch::new(self.emitter.clone(), profile, sender))
+                (Some(dispatch::Dispatch::new(self.emitter.clone(), profile)),
+                    Some(inventory::PhysicalAvailability::new(self.emitter.account_id(), sender)))
             } else {
-                None
+                (None, None)
             };
             let worker = TraderWorker {
                 config: config.clone(),
@@ -700,6 +701,7 @@ impl ExecutionClient for CtpExecutionClient {
                 report_routes: Arc::clone(&self.report_routes),
                 rates,
                 dispatch,
+                physical,
             };
             // One actual native Trader endpoint. Account reports and
             // reconciliation readiness are not socket transports.
