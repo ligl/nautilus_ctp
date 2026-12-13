@@ -904,3 +904,7 @@ Owner ./test.sh --full --release：Execution/Account 17/17 实际命令 EXIT_0�
 ### 2026-12-14：结构终审续（静态候选）
 
 见总规范 §13.58。3908d43 拆分 native_facts/reports，7434423 收敛 ValidatedTrade 的关联验证，ae24f65 明确 Bar 聚合日计划和 dispatcher publication，5fd2a05 明确 Local/Report 是 ExecutionRoutes 交付路径而非 Core order ownership。公共 API 暂保留兼容、明确市场与 venue 边界；RawMarketData/CtpTick 29 个共享字段静态逐一核对及新增全字段测试。无 Rust 编译器或 SDK 验证，未将历史 PASS 计入这些 commit。Owner 当前无需操作本机，最终集中验证仍为 ./test.sh --full --release 与独立 run-m5-baseline.py；全工程终审尚未结束。
+
+### 2026-12-14：CTP API 静态结构终审候选
+
+见总规范 §13.59。4e4b85f 单一 typed private event 与作用域交付；be8e03c 先预留再复制 SDK response、明确统一 RequestID 与查询 pacing；521b94e 清除诊断常量运行字段、宽泛 dead_code suppression，补充 callback 容量与 request sequence 测试。保留原生资源 lease/Release、安全失效、OpenCTP 特定 quiet heuristic、MD native ACK、QueryGuard、OrderRef、CommandAttempt 等真实职责。无 Rust 工具链，本轮未执行测试或性能；后续统一 `./test.sh --full --release` 与独立 M5 runner。生产准入不变，尚未完成全工程终审。
