@@ -488,9 +488,9 @@ impl ExecutionRoutes {
                 .context("CTP report-owned cancel outside active route")?;
             ensure!(routes.fault.is_none(), "CTP report route invalidated");
             let venue = cmd.venue_order_id.context("Missing confirmed Core venue order identity")?;
-            let native = routes.cancel_target(day, &cmd, attempts)?.clone();
+            let native = routes.cancel_target(day, &cmd, attempts)?;
             ensure!(attempts.report_capacity(), "CTP report cancel correlation capacity exhausted");
-            session.dispatch_cancel(&native, cmd.instrument_id, &native.instrument, |attempt| {
+            session.dispatch_cancel(native, cmd.instrument_id, &native.instrument, |attempt| {
                 attempts.register(attempt, CommandKind::ReportCancel(CancelCorrelation::new(&cmd, venue)), false);
             })
         })();
