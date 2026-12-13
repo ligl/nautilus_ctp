@@ -16,6 +16,26 @@ Owner 2026-12-13 执行 ./test.sh --full --release，MD fixture 输出明确 hea
 - Core position-only synthetic fills 不受 requires_authoritative_fills 的全面保护，现有 ensure_no_unverified_position_correction 为临时经济表达守卫；不可删除或扩展成独立对账系统。Core shutdown 在 disconnect_clients 之前取得 unresolved_submissions，最终未发送拒绝到达 Cache 不等于正常停机已闭合（既有 §13.35 限制）。
 - native_send_enabled 在公开构造始终 false，隔离测试才启用发送；现阶段可集成行情和受限只读 Trader，不承诺生产下单。
 
+### 2.1 宿主 LiveNode 的权威成交配置（静态复审补充）
+
+固定 Core 663695d：[`LiveExecutionEngineConfig`](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/config.rs#L437-L492) 的 `generate_missing_orders` 默认 true。Adapter 的 `requires_authoritative_fills=true` 及拒绝 inferred commission 不等于禁止所有合成持仓成交：[`check_position_discrepancy`](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L4050-L4263) 与 startup position reconciliation 均受 `generate_missing_orders` 控制，而运行期 [LiveNode authoritative-fill-first fallback](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/reconciliation.rs#L480-L516) 在没有已应用权威 fill 且未被阻塞的分支仍可调用 synthetic reconciliation。 `provides_bulk_position_coverage=false` 仅防止以缺行推定 flat，不阻止对明确返回的非空或 flat 报告进行差异修正。
+
+因此当前锁定版本 CTP-only LiveNode 的受限只读/隔离执行集成应显式使用以下宿主配置（不是新增 Adapter 配置）：
+
+```rust
+.with_exec_engine_config(LiveExecutionEngineConfig {
+    reconciliation: true,
+    reconciliation_lookback_mins: None,
+    generate_missing_orders: false,
+    open_check_lookback_mins: None,
+    ..Default::default()
+})
+```
+
+保留真实 OrderStatusReport/FillReport/PositionStatusReport 和标准 Core reconciliation。关闭 generate_missing_orders 并不是关闭 reconciliation，也不是拒绝所有外部订单；但它是整个 LiveNode 的全局策略，同时禁用部分缺失订单生成（例如带 venue position identity 的孤立成交），不能对多 Adapter 宿主静默设置。现有 [standard execution fixture](https://github.com/ligl/nautilus_ctp/blob/7f6ae5210789c466ed311c735e6246cb316f2a0c/src/execution/tests/standard_execution.rs#L643-L650) 已明确使用 generate_missing_orders=false，故既有成功证据不能外推到默认 true 配置。保留启动 gross guard；不通过删除位置报告、虚假 flat、修改 tolerance 或伪造零手续费解决。
+
+运行期 open check 若显式开启须维持无时间范围；position check 若开启，Core 默认 fill lookback 60 分钟可能跨越 Adapter 当前已观察覆盖起点，查询可能拒绝，不能把此类拒绝视作平仓或成功对账。默认集成不额外启用定期检查；后续须以实际覆盖与明确差异场景验证，不能用缩短窗口掩盖历史缺口。配置只限制风险，并不能证明未知历史费用、gross 双向恢复或 clean shutdown 成立。未来多 Adapter 部署若需要差异化策略，应研究上游按 client 权威性控制 position-only synthetic fallback 的标准契约；本轮不改 Core、不创建上游 issue、不改生产权限。无新运行测试。
+
 ## 3. 六市场事实与费用
 
 依据 [ExchangeRules §39–45](../design/ctp-exchange-rules-design.md) 和 [原厂手续费实证](ctp-6713-commission-verification.md)。区分既有 owner 原生 SimNow 观察、离线 SDK fixture、源码静态推断。已记录六所日内纯今仓样本与单手多仓卖平冻结 0→1→0（6/6），不推导混仓、短仓、多工作单、部分成交均已实证。DCE/CZCE/CFFEX 当日 QUICK/RESTART 条件额度样本为已平仓，非混仓；GFEX pure today 候选仍不证明混仓规则。第一套 SimNow 跨真实交易日 path seed 尚未连接成功、零报撤单、无 carry 仓。原厂结算 20261211 COMPLETE_EMPTY，未取得正文。
