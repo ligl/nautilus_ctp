@@ -995,7 +995,7 @@ mod tests {
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
     fn benchmark_m5_report_delivery() -> Result<()> {
-        use super::super::tests::{m5_measure, m5_samples};
+        use super::super::tests::{M5Samples, m5_measure, m5_samples};
         use nautilus_model::enums::AccountType;
         let day = "20261201";
         let at = native_facts::event_time(day, "09:05:00")?;
@@ -1015,10 +1015,10 @@ mod tests {
             emitter.set_sender(tx);
             let rates = CommissionRateObservations::for_fee_test_contract(executed.as_u64() - 1, id);
             let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
-            let mut order_samples = Vec::with_capacity(scale);
-            let mut fill_samples = Vec::with_capacity(scale);
-            let mut replay_samples = Vec::with_capacity(scale);
-            let mut terminal_samples = Vec::with_capacity(scale);
+            let mut order_samples = M5Samples::with_capacity(scale);
+            let mut fill_samples = M5Samples::with_capacity(scale);
+            let mut replay_samples = M5Samples::with_capacity(scale);
+            let mut terminal_samples = M5Samples::with_capacity(scale);
             for i in 1..=scale {
                 let system = i.to_string();
                 let row = TradeSnapshot {
