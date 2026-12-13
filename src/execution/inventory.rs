@@ -664,6 +664,29 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "hotpath-alloc")]
+    #[test]
+    #[ignore = "opt-in Release allocation benchmark"]
+    fn benchmark_hotpath_alloc_inventory_no_change() -> Result<()> {
+        let account = AccountId::from("CTP-TEST");
+        let id: InstrumentId = "rb2701-XSGE.CTP".parse()?;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let mut physical = PhysicalAvailability::new(account, tx.into());
+        physical.install(Some(PhysicalInventory::default()), [id]);
+        physical.publish(Some("20261201"), true)?;
+        assert!(matches!(rx.try_recv()?, DataEvent::Data(Data::Custom(_))));
+        let mut total = crate::hotpath_alloc::Counts::default();
+        for _ in 0..20_000 {
+            let (result, counts) = crate::hotpath_alloc::measure(|| physical.publish(Some("20261201"), true));
+            result?;
+            total.add(counts);
+        }
+        assert!(rx.try_recv().is_err());
+        crate::hotpath_alloc::report("inventory_no_change", 1, 20_000, total);
+        assert_eq!(total.alloc_calls + total.zeroed_calls + total.realloc_calls, 0);
+        Ok(())
+    }
+
     #[test]
     fn availability_publication_distinguishes_coverage_pending_and_changed_contracts() -> Result<()> {
         let account = AccountId::from("CTP-TEST");
