@@ -368,3 +368,8 @@ D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，�
 精确手续费查询在同一 request ID 收到 ErrorID=0、bIsLast=true 且全程无 row 时，返回 Ok(None)，完成 QueryGuard；不产生 RateFacts、不缓存缺失为零、不发送当前订单，原有费率快照不变，且仍须验证 route/generation 有效。独立开仓路径明确 Denied；下一独立订单可以重新查询。现有 bootstrap 全量诊断保持严格要求有 row；instrument lookup、重复或错域响应、业务错误、未完成响应、超时及通用 OnRspError 的保守失效契约不变。
 
 新增 native fixture commission-empty：两个不同 Core client order IDs，均收到完整空费率响应，均 Denied；断言一次认证、两次查询、零报撤单、无成交/持仓/费用。纳入两 SDK 的 --on-demand-rates 和默认 full；尚未编译运行，不证明真实柜台在何种条件下返回空记录。不改变生产 gate、Core、费率公式或额度算法。
+
+
+### §28 本地回归证据（2026-12-13）
+
+用户在 qcore 基于 101eaa26e7a3aa8c3eb68a5c2d9cbfbd83f0c8c1 执行两 SDK 的 --on-demand-rates；CTP 6.7.13 / OpenCTP 6.7.11 各 r1-fill、commission-empty 均 PASS（4/4，Rust 每场景 1 passed / 0 failed）。成功路径先精确合约再独立费率查询、两次报单及最终资金报告；空响应路径各一次认证、两次独立查询与 OrderDenied、零报撤单，正常释放 Trader。r1_fill_insert 在发出实际 SPI 成交与订单回报及重复回报后刻意 return first ? -1 : 0，因此 O-OPEN immediate insert result -1 warning 为预设故障注入，不是实际柜台异常。此次验证仅是隔离 native fixture，未验证真实柜台费率可获得范围、适用时点、错误码及生产准入，不代表完整手续费生命周期已验收。
