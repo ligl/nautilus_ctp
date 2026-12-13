@@ -3,6 +3,12 @@
 状态：2026-12-08 I1 用户报告两 SDK feature 回归 test ok；I2 受控 fixture 候选待本地执行；不作为生产验收通过声明。
 基线：nautilus_ctp 8003b934f2d6b6e8959939236efefcb37fca08e2；NautilusTrader 4fe0e3c3b60f05b31f8682f24609d5914ddd4267。
 
+## 现行结构（2026-12-14）
+
+`CtpInstrumentProvider` 实现 Nautilus InstrumentProvider / InstrumentStore，持有独立的临时原生查询 Slot，不绑定交易账户、不订阅 private/public topic；精确查询与受支持普通期货全量发现已经实施。全量查询具有独立有界队列、终止/唯一性及原生释放验证；不把 `load_ids` 当作全量初始化。Data 冷路径仅在 Core Cache 缺定义时查询，异步后重检并保留宿主定义。
+
+549d3ce 把 `validate_definition`、`cached_future`、`same_market_definition` 迁入 `src/common/parse.rs`（公开 instruments 模块的内部实现），供 Provider、Live、Replay 和 Execution 共享，Provider 不再是合约规则的所有者。旧 §1–6 为早期设计快照与验收历史，使用实际锁定 Nautilus 663695d 和当前源码，不把当时未实现的全量查询或旧 QueryPacing 名称当作当前状态。此轮变更尚待本机编译与回归。
+
 ## 已确认身份契约（2026-12-11）
 
 遵循[总领域契约](../architecture/ctp-domain-refactoring.md)：Provider 对 Live/Replay/Backtest 生成统一 Venue=CTP 的 InstrumentId；真实交易所保留为 exchange(MIC) 及必要原生 ExchangeID，raw_symbol 保留 SDK 原文。全量加载覆盖逻辑 CTP 服务受支持的六所合约，不按 Nautilus Venue 拆分；精确查询和反向映射依赖可信定义，不由 `.CTP` 猜实际交易所。InstrumentId 固定格式 `<NormalizedContract>-<ExchangeMIC>.CTP`，Symbol 固定为 `<NormalizedContract>-<ExchangeMIC>`；所有合约均携带实际市场 MIC，使用连字符而非内部点，不依赖是否发生重名。Venue=CTP，Exchange 为同一真实 MIC，RawSymbol 保留 SDK 原文。 合约年月标准化、MIC 映射及历史唯一性仍待核验；冲突拒绝，不合并不同合约。旧实现和下文历史验收保持原样，不表示迁移已通过。

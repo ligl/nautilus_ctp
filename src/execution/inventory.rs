@@ -606,7 +606,7 @@ pub(super) fn project_close_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctp_api::{LocalOrderIdentity, TraderHealth};
+    use crate::ctp_api::{LocalOrderIdentity, TraderSessionEvidence};
 
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]
@@ -1086,7 +1086,7 @@ mod tests {
         let mut coverage = ExecutionCoverage::for_test(day.into(),
             vec![position(PositionBucket::Today, 3, 3, 2),
                 position(PositionBucket::Yesterday, 2, 0, 0)],
-            vec![order], vec![], TraderHealth::for_test());
+            vec![order], vec![], TraderSessionEvidence::for_test());
         let rows = project_close_constraints(&coverage, &cache).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].dated_buckets().unwrap().0.available().unwrap(), Quantity::from(1));

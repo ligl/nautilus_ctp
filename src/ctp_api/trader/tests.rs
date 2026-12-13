@@ -740,7 +740,7 @@ async fn instrument_provider_discovery_native_probe() -> Result<()> {
         let InstrumentAny::FuturesContract(future) = instrument else {
             anyhow::bail!("Unexpected non-futures instrument {id}");
         };
-        crate::provider::validate_definition(*id, future)?;
+        crate::common::parse::validate_definition(*id, future)?;
         let (_, exchange) = split_future_id(id)?;
         *futures_by_exchange.entry(exchange.as_str().to_owned()).or_default() += 1;
     }

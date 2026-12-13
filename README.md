@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，以 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider、命令、事件及报告契约为目标，将 CTP 提供的外部事实与能力转换为符合 Nautilus 语义、且遵守市场约束的行情与交易接口。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-12）：** Data、Calendar、Provider 保留既有开发契约；`58bada0` 的顶层 12 项 EXIT_0 和 `46376d7` 的双 ABI 清理回归仅是历史证据。Trader E1–E5 候选已取得双 SDK 标准命令、生命周期、账户及独立进程 Redis 恢复的集中离线证据（`97dd8d3` + `dd78ca6` 四项补测）；旧文件身份测试账本已退役，最终清理修订 `4cc020c` 全量离线回归 12/12、执行账户 17/17 项实际命令 EXIT_0；联合研究后的两批局部修正 `4a2639e` 再次通过完整离线回归 12/12、执行账户 17/17；Raw 路径中心延迟重复小幅退化，性能未作无条件验收。公开 Trader 接入提供受限只读能力，生产交易关闭；隔离 SDK fixture 的标准命令路径不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
+> **开发状态（2026-12-14）：** Data、Calendar、Provider 保留已验证的能力边界；`4c3c7a4` 的本地执行账户 17/17 实际命令 EXIT_0，CTP MD 恢复通过，完整回归在 OpenCTP MD 构建阶段由用户中断。此后继续 M5 结构终审，已实施静态候选，当前尚无新版本编译、双 SDK 全量回归及同机 Release 性能证据。生产交易仍关闭；隔离 SDK fixture 的标准命令路径不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -38,12 +38,12 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 | Trader 登录、身份认证、CNY 资金账户绑定 | 已实现 |
 | 资金账户初始化、原生经济事实映射 | 已实现 |
 | 保证金率、手续费率及柜台交易参数查询 | 启动预取与隔离按需使用同一精确手续费查询；保证金率/柜台参数保留独立采集工具，不作为手续费前提；获取机制双 SDK 46/46 已验；真实作用域和有效期未闭合 |
-| 原生委托、成交、持仓及持仓明细查询 | 保留原生事实采集 |
+| 原生委托、成交、持仓查询 | 标准报告使用这三类原生事实；持仓明细仅为独立研究采集，不再属于运行期查询链路 |
 | 启动与按需对账 | 公开只读客户端可按需重复生成无时间窗口的 MassStatus，同一连接只安装一次私有回报路由。支持已确认身份的订单状态差异，历史费用和双向持仓仍受限 |
 | Trader 断线重连 | 公开只读启动前重连刷新账户、隔离旧代。活动路由失联后由宿主显式重连并重新对账。已用双 SDK 验证同日离线撤单，不自动恢复交易 |
 | 今昨仓、实时可平量与自动平仓 | 六所 dated/undated 表达、分配及原生字段合成投影；SHFE 隔离 LiveNode 取得有限执行证据，真实六所冻结与生产准入未验收 |
 | 成交手续费 | 六所普通投机期货的可表达费用事实可经标准 FillReport 交给 Core；真实费率作用域/时点、混合计费依据、历史缺费及 GFEX 规则未闭合，不等于六所生产执行支持 |
-| 报单、撤单 | 仅隔离 SDK fixture，公开配置不开放发送；恢复历史归属标准报告，原生成交证据共用 ReportRoutes；fixture 费用策略与发送准入分离，M2 双 SDK 回归 270/270 已验（`5e729d6`） |
+| 报单、撤单 | 仅隔离 SDK fixture，公开配置不开放发送；恢复历史归属标准报告，原生成交证据共用 ExecutionRoutes；标准费用规则与发送准入分离，M2 双 SDK 回归 270/270 已验（`5e729d6`） |
 | 委托、成交、持仓报告 | 独立标准 ExecutionReportTask；当前登录交易日、真实作用域及可表达事实，已取得有限场景离线证据 |
 | 单笔委托查询 | 标准 ExecutionReportTask 与 QueryOrder；已知柜台身份，隔离 fixture 还覆盖同代未决原生选择器，双 SDK 隔离验证通过 |
 | 改单、全部撤单及批量撤单 | 单笔及批量改单明确拒绝（不发送）；全部撤单及批量撤单已获双 SDK 隔离验证，生产不开放；标准 OrderList 仅有隔离显式平仓候选 |
@@ -53,7 +53,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
-**当前主线（2026-12-13）：** [总规范 §13.36](docs/architecture/ctp-refactoring-implementation.md) 以 `f6034a0` 为基线复审。停止扩展隔离命令边界，优先闭合真实费率/计费状态取得与生产标准执行路径、六所实际约束和恢复；已验证的局部命令契约保留。LiveNode 停机冻结未决清单早于断开客户端的限制仍 BLOCKED（§13.35），后续最终 Cache 正确不等于正常停机。M1 获取机制与 M2 统一报告/命令所有权的架构收敛已取得离线验收；M2 清理提交 `5831656` 双 SDK 134/134 单元复验、无 warning；当前 M3 六所计费及实际物理约束处于原生事实补证（见总规范 §13.43 / ExchangeRules 设计 §31）。M1 真实经济事实证据仍缺，真实柜台与生产验收未完成。
+**当前主线（2026-12-14）：** [总规范 §13.57–13.60](docs/architecture/ctp-refactoring-implementation.md) 已开展 Execution、Data、CTP API、Calendar、Provider、Common 与跨层结构终审。主要静态收敛已实施，下一门禁为当前提交的完整离线回归与独立 M5 同机 Release A/B。保留 M3 实际计费及冻结/跨日事实补证、M4 Core 标准恢复和上游停机/经济修正限制；不以结构审查替代实证，不扩大生产能力。
 
 在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离按需报单不受此列表限制。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
 
@@ -165,7 +165,7 @@ src/
 ├── data.rs
 ├── data/               # Market data projections, Bars and Replay
 ├── execution.rs
-├── execution/          # Account and execution reconciliation
+├── execution/          # Account, native facts, standard reports and execution delivery
 ├── config.rs          # Client configuration
 ├── factories.rs       # Nautilus client factories
 ├── market_data.rs     # CtpTick and native market data types

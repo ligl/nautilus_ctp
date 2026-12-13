@@ -908,3 +908,8 @@ Owner ./test.sh --full --release：Execution/Account 17/17 实际命令 EXIT_0�
 ### 2026-12-14：CTP API 静态结构终审候选
 
 见总规范 §13.59。4e4b85f 单一 typed private event 与作用域交付；be8e03c 先预留再复制 SDK response、明确统一 RequestID 与查询 pacing；521b94e 清除诊断常量运行字段、宽泛 dead_code suppression，补充 callback 容量与 request sequence 测试。保留原生资源 lease/Release、安全失效、OpenCTP 特定 quiet heuristic、MD native ACK、QueryGuard、OrderRef、CommandAttempt 等真实职责。无 Rust 工具链，本轮未执行测试或性能；后续统一 `./test.sh --full --release` 与独立 M5 runner。生产准入不变，尚未完成全工程终审。
+
+### 2026-12-14：跨层结构静态收敛检查点
+
+总规范 §13.60：549d3ce 合约规则移出 Provider；08d9af1 账户 projection 与手续费率所有权分离；全仓有限源码引用检查发现两处测试迁移遗漏并修正，README 与 Provider 当前状态同步。静态主线进入集中验证门禁。Capitus manifests 无当前 adapter 依赖，公开 legacy API 退役须另定兼容策略，不改 Capitus。用户暂不可操作本机；当前无 Rust/SDK 动态结果，既有 4c3c7a4 17/17 与部分 MD 不能覆盖当前候选。恢复后使用 docs/testing/README.md 统一离线入口和独立 M5 runner；不要把 DEFERRED 计入 PASS。M3 真实事实与上游 Core 限制继续独立。
+

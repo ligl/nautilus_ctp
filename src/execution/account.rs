@@ -135,6 +135,20 @@ mod tests {
     }
 
     #[test]
+    fn attaching_rate_diagnostics_does_not_change_account_projection() {
+        let mut result = project(snapshot()).unwrap();
+        let raw = result.info.get("ctp_account").unwrap().clone();
+        let rates = CommissionRateObservations::for_fee_test(42);
+        result.attach_rate_diagnostics(&rates).unwrap();
+        assert_eq!(result.info.get("ctp_account").unwrap(), &raw);
+        assert_eq!(result.info.get("ctp_rates").unwrap(), &serde_json::to_value(&rates).unwrap());
+        assert_eq!(result.balance.total.as_decimal(), Decimal::from(120000));
+        assert_eq!(result.balance.free.as_decimal(), Decimal::from(110000));
+        assert_eq!(result.margin.maintenance.as_decimal(), Decimal::from(9900));
+        assert_eq!(result.received_at, UnixNanos::from(123_u64));
+    }
+
+    #[test]
     fn preserves_negative_available() {
         let mut row = snapshot();
         row.available = Some(Decimal::from(-500));

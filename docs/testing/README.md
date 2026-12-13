@@ -32,6 +32,8 @@ bash test.sh --full --release
 
 ## 当前阶段
 
+2026-12-14：总规范 §13.57–13.60 的结构收敛候选已提交，尚未取得当前版本 Rust/双 SDK 验证。先以同一固定提交完成全量离线回归，再运行独立 M5 同机 Release；之前用户中断的 4c3c7a4 测试只有实际已执行项目有效，不自动计入新候选。公开 API 退役与 M3 真实经济事实/上游限制另行处理，不以测试绿色打开生产发送。
+
 - [Data 验收契约与剩余覆盖](data-acceptance.md)
 - [Trader 阶段记录](trader-checkpoint.md)
 - [系统集成与剩余验收复审（2026-12-14）](system-integration-review-20261214.md)
