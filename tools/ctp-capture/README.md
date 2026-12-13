@@ -143,6 +143,10 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
 
 2026-12-12 补充：4fbbde0 本机尝试被原全账户 flat gate 拒绝（orders_submitted=0）；已改为 commission-test 专用数量基线，试验关闭仅使用 CloseToday，不处理既有昨仓。任何不明变化均停止，不自动处理其他仓位。脱敏摘要独立核验各阶段持仓数量基线。
 
+### SimNow 6.7.13 结算确认状态只读证据
+
+在既有已授权的 SimNow 6.7.13 只读 profile 上，设置 `CTP_CAPTURE_SETTLEMENT_STATUS=1`、`CTP_CAPTURE_QUERY_ONLY=1`，使用原有 `--read-only` 入口。只新增 ReqQrySettlementInfoConfirm 请求27，不发送 ReqSettlementInfoConfirm，不报撤单。此 probe 限其原有 login user 同时等于 investor 和 funds account 的账户范围，明确请求 CNY；不同身份的账户不适用。输出 settlement_confirmation_status_query、settlement_confirmation_status 及 summary.settlement_status_query。回包记录 request/last/error、ConfirmDate、ConfirmTime、SettlementID、CurrencyID 和脱敏身份匹配关系；null 数据与完整终结单独保留。identity mismatch、空响应、缺字段或无证据不等于已确认/未确认；当前不自动解释状态。比较确认前、经操作者授权确认后的只读观察、同日重登、真实跨日；不为此报单。原始 logs 留本机，仅共享经审阅的脱敏摘要。候选尚未编译验证。默认自动确认的目标契约见 [正式环境设计](../../docs/development/test-environments.md)。
+
 ### 仅 SimNow 模拟账户的结算确认授权
 
 原厂 ErrorID 42 = SETTLEMENT_INFO_NOT_CONFIRMED。默认手续费实验不确认结算。如果操作者确实同意确认该模拟账户的结算结果，可在 --commission-test 额外设置 `CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1`；该开关不适用于只读模式或其他环境，沿用固定第二套前置及显式报单许可门禁。请求19须成功才进行实验，记录授权和确认回报；这不等于已验证结算正文。失败后先检查既有 run 的提交记录及持仓，不自动重跑。
