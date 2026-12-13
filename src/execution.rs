@@ -662,7 +662,7 @@ impl ExecutionClient for CtpExecutionClient {
         self.execution_routes = Arc::new(routing::ExecutionRoutes::default());
         let epoch = worker::allocate_generation(&self.generation_sequence)?;
         let config = &self.config;
-        let (session, account) = worker::open_account(config, &self.native_slot).await?;
+        let (session, account, rates) = worker::open_account(config, &self.native_slot).await?;
         let bootstrap = (|| -> Result<(TraderWorker, FrontStatus)> {
             let session_evidence = session.session_evidence();
             ensure!(
@@ -679,7 +679,6 @@ impl ExecutionClient for CtpExecutionClient {
 
             // One immutable, account/day-bound rate observation shared by
             // typed delivery, live reports and independent report queries.
-            let rates = account.rate_facts.map(Arc::new);
             #[cfg(test)]
             let rates = {
                 ensure!(rates.is_none() || self.fixture_rates.is_none(), "Conflicting fixture and SDK rate observations");

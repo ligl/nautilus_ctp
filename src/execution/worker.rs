@@ -146,25 +146,30 @@ pub(super) struct TraderWorker {
     pub pending_local: usize,
 }
 
+/// Successful bootstrap returns the reported account and separate immutable
+/// rate observations for the worker which owns this generation.
 pub(super) async fn open_account(
     config: &CtpExecutionClientConfig,
     native_slot: &NativeFrontSlot,
-) -> Result<(TraderSession, AccountProjection)> {
+) -> Result<(TraderSession, AccountProjection, Option<Arc<crate::ctp_api::CommissionRateObservations>>)> {
     let mut session =
         TraderSession::connect(&config.trader, config.connect_timeout, native_slot).await?;
-    let result: Result<AccountProjection> = async {
+    let result: Result<_> = async {
         let snapshot = session.bind_account(
             &config.investor_id, &config.native_account_id, config.connect_timeout,
         ).await?;
         let mut account = account::project(snapshot)?;
-        if !config.rate_instruments.is_empty() {
+        let rates = if config.rate_instruments.is_empty() {
+            None
+        } else {
             let facts = session.query_commission_facts(&config.rate_instruments, config.connect_timeout).await?;
-            account.attach_rate_facts(facts)?;
-        }
-        Ok(account)
+            account.attach_rate_diagnostics(&facts)?;
+            Some(Arc::new(facts))
+        };
+        Ok((account, rates))
     }.await;
     match result {
-        Ok(account) => Ok((session, account)),
+        Ok((account, rates)) => Ok((session, account, rates)),
         Err(error) => {
             // The host ExecutionEngine aggregates connection failures without
             // their causes. Preserve the adapter's rejection before releasing
@@ -242,7 +247,7 @@ impl TraderWorker {
                     result = self.reopen() => result,
                 };
                 match attempt {
-                    Ok((new_session, account)) => {
+                    Ok((new_session, account, rates)) => {
                         // No report route was active. Reopen only transport
                         // and reported account; Core startup mass remains
                         // the sole owner of execution reconciliation.
@@ -260,7 +265,7 @@ impl TraderWorker {
                         })();
                         match bootstrap {
                             Ok(new_epoch) => {
-                                self.rates = account.rate_facts.map(Arc::new);
+                                self.rates = rates;
                                 session = new_session;
                                 epoch = new_epoch;
                                 self.generation.store(epoch, Ordering::Release);
@@ -742,7 +747,7 @@ impl TraderWorker {
         }
     }
 
-    async fn reopen(&self) -> Result<(TraderSession, AccountProjection)> {
+    async fn reopen(&self) -> Result<(TraderSession, AccountProjection, Option<Arc<crate::ctp_api::CommissionRateObservations>>)> {
         open_account(&self.config, &self.native_slot).await
     }
 }
