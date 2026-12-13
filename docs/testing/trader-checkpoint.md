@@ -794,3 +794,7 @@ Owner 本机基线 `5831656` 双 SDK cargo check 均成功、无 warning；execu
 ### §13.44 M3 原厂只读补证验收（2026-12-13）
 
 Owner 本机 `797946b`：extract-ctp-6713-evidence.py --self-test、inventory-ctp-6713-evidence.py --self-test、verify-ctp-6713-commission.py --self-test PASS；六所 query-only 与 QUICK/RESTART 8/8 exit=0，MD/Trader 正常释放；11 hashes checked / 0 rejected。19/19 fee queries COMPLETE_ROWS，六所重复 exact 一致；精确合约/品种返回形态、六费率、四个量字段与 run ID 详见 ExchangeRules §32。收到的脱敏文件为 ctp-6713-m3-evidence.json、20261213-091630 终端输出及 20261213-091901 六所 rate-scope 输出；原始 events/SDK flow/账户配置不提交。原厂查询返回空 exchange/biztype，不构成错域；已核对现有 exact lookup、scope binding，不改 Rust。两轮 QUICK/RESTART 本地稳定但零成交；10 个新可比较 position/order 截面仅有重复 SHFE 零冻结匹配。接受此次只读采集及查询事实，不接受 M3 整体实证、生产准入或真实结算。下一步按判别样本选择模拟成交专项，不重复空查询，不自动确认结算。未执行新的柜台连接、报撤单或 Rust test。
+
+### M3 纯今仓差档实验候选（2026-12-13）
+
+见 ExchangeRules §33 与 ctp-capture README。仅四个明确差档合约、独立 SimNow-only 原生工具、单手开平、无结算确认、每腿稳定查询及非目标仓保护；失败即停止。新增 Rust scope/inventory 单测和 Python aggregate-only exporter self-test，批量脚本首失败即停止。尚未执行本机编译/SDK 测试/报撤单，未证真实收费、混仓、非零冻结、GFEX 或生产准入。Owner 使用 --execute 显式发起模拟实验前须独占账户；保留实际证据及未通过结果。

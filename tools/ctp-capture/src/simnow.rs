@@ -120,6 +120,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     | "--market-data-only"
                     | "--order-memo-test"
                     | "--commission-test"
+                    | "--m3-commission-test"
                     | "--order-identity-test"
                     | "--strategy-bridge-test"
                     | "--partial-close-test"
@@ -133,7 +134,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             (sdk, Some(local), mode)
         }
         _ => bail!(
-            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
+            "Usage: nautilus-ctp-simnow-probe <sdk-profile.toml> --sdk-smoke | <sdk-profile.toml> <local.toml> <--connect-only|--read-only|--market-data-only|--order-memo-test|--commission-test|--m3-commission-test|--order-identity-test|--strategy-bridge-test|--partial-close-test|--ownership-ordering-test|--yesterday-offset-control|--multi-rollover-open|--multi-rollover-resume|--multi-reserve-open>"
         ),
     };
     if env::var_os("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").is_some() {
@@ -172,6 +173,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 ensure!(env::var("CTP_CAPTURE_COMMISSION_TEST").as_deref() == Ok("1"),
                     "Commission test requires explicit CTP_CAPTURE_COMMISSION_TEST=1");
             }
+            if mode == "--m3-commission-test" {
+                ensure!(env::var("CTP_CAPTURE_M3_TEST").as_deref() == Ok("1")
+                    && native_diagnostics(), "M3 requires explicit opt-in and native diagnostics");
+            }
             let thin_night = mode == "--partial-close-test"
                 && env::var("CTP_SIMNOW_INSTRUMENT").as_deref() == Ok("rb2709");
             let ownership = mode == "--ownership-ordering-test";
@@ -184,7 +189,15 @@ pub fn run(args: Vec<String>) -> Result<()> {
             } else {
                 ("tcp://182.254.243.31:40001", "tcp://182.254.243.31:40011")
             };
-            let symbol = if ownership {
+            let symbol = if mode == "--m3-commission-test" {
+                match env::var("CTP_SIMNOW_INSTRUMENT").as_deref() {
+                    Ok("sc2701") => "sc2701",
+                    Ok("m2701") => "m2701",
+                    Ok("MA701") => "MA701",
+                    Ok("IF2701") => "IF2701",
+                    _ => bail!("M3 requires an explicitly supported discriminator contract"),
+                }
+            } else if ownership {
                 "rb2705"
             } else if thin_night {
                 "rb2709"

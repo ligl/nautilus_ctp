@@ -7,6 +7,9 @@ mod multi_rollover;
 mod ownership_ordering;
 #[path = "rollover.rs"]
 mod rollover;
+#[cfg(feature = "simnow")]
+#[path = "m3_commission.rs"]
+mod m3_commission;
 
 const SYMBOL: &str = "rb2701";
 const EXCHANGE: &str = "SHFE";
@@ -14,6 +17,7 @@ const MAX_PARTIAL_LOTS: i32 = 12;
 
 struct Test<'a> {
     symbol: &'static str,
+    exchange: &'static str,
     md: &'a MdApi,
     trader: TraderConnection,
     collector: &'a mut Collector,
@@ -494,7 +498,7 @@ impl Test<'_> {
         put(&mut order.InvestorID, &self.login.user, "InvestorID")?;
         put(&mut order.UserID, &self.login.user, "UserID")?;
         put(&mut order.InstrumentID, self.symbol, "InstrumentID")?;
-        put(&mut order.ExchangeID, EXCHANGE, "ExchangeID")?;
+        put(&mut order.ExchangeID, self.exchange, "ExchangeID")?;
         put(&mut order.OrderRef, &reference, "OrderRef")?;
         // Use distinct synthetic values, one at the C string capacity boundary.
         let memo = if self.memo_test {
@@ -522,7 +526,7 @@ impl Test<'_> {
             _ => id,
         };
         let mut sending = json!({"kind":"test_insert","request_id":id,"received_ns":now_ns().to_string(),
-            "data":{"InstrumentID":self.symbol,"ExchangeID":EXCHANGE,"OrderRef":reference,
+            "data":{"InstrumentID":self.symbol,"ExchangeID":self.exchange,"OrderRef":reference,
                 "Direction":char::from(direction as u8),"CombOffsetFlag":char::from(offset as u8),
                 "VolumeTotalOriginal":quantity,"LimitPrice":price,"nautilus_client_order_id":client_order,
                 "TradingDay":self.session["TradingDay"],"FrontID":self.session["FrontID"],
@@ -578,7 +582,7 @@ impl Test<'_> {
         put(&mut request.InvestorID, &self.login.user, "InvestorID")?;
         put(&mut request.UserID, &self.login.user, "UserID")?;
         put(&mut request.InstrumentID, self.symbol, "InstrumentID")?;
-        put(&mut request.ExchangeID, EXCHANGE, "ExchangeID")?;
+        put(&mut request.ExchangeID, self.exchange, "ExchangeID")?;
         put(&mut request.OrderRef, reference, "OrderRef")?;
         if let Some(order_sys_id) = row
             .and_then(|r| r["OrderSysID"].as_str())
@@ -1393,6 +1397,7 @@ pub(super) fn run(
     };
     let mut test = Test {
         symbol: SYMBOL,
+        exchange: EXCHANGE,
         md,
         trader,
         collector,
@@ -1409,6 +1414,10 @@ pub(super) fn run(
         identity_test: mode == "--order-identity-test",
         identity_request_ids,
     };
+    #[cfg(feature = "simnow")]
+    if mode == "--m3-commission-test" {
+        return m3_commission::run(&mut test);
+    }
     if mode == "--strategy-bridge-restart" {
         let dir = env::var_os("CTP_BRIDGE_RESTART_DIR")
             .map(PathBuf::from)

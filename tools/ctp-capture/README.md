@@ -222,3 +222,9 @@ python3 tests/regression/extract-ctp-6713-evidence.py --m3-only \
 ```
 
 只共享最后的 aggregate JSON（先检查），不共享原始日志或结算正文。native_constraints_by_run 分离原生 position/order 与历史费用证据，按市场统计匹配/冲突/覆盖缺失、混仓、多活动平仓、部分成交、同向冻结、原始四个数量字段及 SDK provenance。完整响应、时间和本地 quiet 切面只构成观察，不能证明远端快照原子性、实际计费额度或 Offset 限制。缺少目标样本即缺证；仅当实际需要并获授权时，再按上文已有只读模式补证。不新增报撤单或结算确认。
+
+### M3 四所纯今仓费用判别（仅 SimNow 7×24）
+
+新增 `--m3-commission-test`，固定第二套 40001/40011、独立 orders_enabled=true profile、CTP_CAPTURE_M3_TEST=1、CTP_CAPTURE_NATIVE_DIAGNOSTICS=1，目标仅 sc2701 / m2701 / MA701 / IF2701。显式授权且独占模拟账户才运行。先精确合约/费率查询（当前 Close 与 CloseToday 必须有差档），确认目标全空、无全账户活动单/冻结/特殊仓，保留其他仓位数量；单手限价 Open 后只有实际确认一手纯今投机多头和同一新成交才发一手 CloseToday（INE）或 Close（DCE/CZCE/CFFEX）。采用实际最优对手报价，不人为制造成交或指定偏移价格。不自动确认结算。工作单仅取消本次命令的已证原生归属；任何失败停止，不自动重试或发送未证清理单。完整查询、同一交易日、本地 ingress 稳定切面、身份与成交归属检查、基线恢复和前后费率一致后才输出观察 marker。已有非目标仓不要求平仓，但必须可核对；失败可能留下模拟仓/委托，先人工只读检查，不能直接重跑。
+
+按前文 build，运行 `cargo test --locked --offline --manifest-path tools/ctp-capture/Cargo.toml --no-default-features --features simnow --lib m3_commission` 和 `python3 tests/regression/verify-m3-simnow-trial.py --self-test`。明确接受上述模拟报撤单后，在仓库根目录 `bash tests/regression/run-m3-simnow.sh --execute`，串行四所且首个失败即停止，输出目录 m3-trades.*。仅分享各 JSON 摘要（不要上传原始 logs/flow/配置）。该出口是日内差分与候选估算观察，不是逐笔结算证明。0.005/手仅保留为历史诊断候选、不加入生产算法。只读重复/非零冻结/部分成交、今昨混仓、GFEX 差档、RESTART 有成交覆盖和最终结算仍须独立验证；不保证每个限价命令成交或出现工作单。工具候选尚待 Owner 本机编译运行。

@@ -1326,7 +1326,7 @@ fn prepare_run(profile: &TransportProfile) -> Result<PathBuf> {
 
 #[cfg(not(feature = "localctp"))]
 fn order_experiment(mode: &str) -> bool {
-    (cfg!(feature = "simnow") && mode == "--commission-test") || matches!(
+    (cfg!(feature = "simnow") && matches!(mode, "--commission-test" | "--m3-commission-test")) || matches!(
         mode,
         "--strategy-bridge-test"
             | "--strategy-bridge-restart"
@@ -1576,6 +1576,7 @@ fn run_collector(
             let commission_confirm = mode == "--commission-test"
                 && env::var("CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT").as_deref() == Ok("1");
             if cfg!(feature = "simnow") && order_experiment(mode)
+                && mode != "--m3-commission-test"
                 && (mode != "--commission-test" || commission_confirm)
             {
                 // This mode has already verified the fixed SimNow test endpoints.
