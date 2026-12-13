@@ -3,7 +3,7 @@
 //! The shared handoff contains definitions and proven Core attribution, never
 //! a copy of Order/Position state, a recovery baseline, or a Core apply ACK.
 
-use std::{collections::HashMap, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
+use std::{collections::{HashMap, HashSet}, sync::{Mutex, atomic::{AtomicU64, Ordering}}};
 
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{cache::Cache, messages::{ExecutionReport, execution::CancelOrder}};
@@ -37,20 +37,19 @@ struct ReportCancel {
     rejected: Option<i32>,
 }
 
-#[derive(Clone)]
-struct HeldTrade {
-    native: TradeSnapshot,
-    venue: VenueOrderId,
-    received: UnixNanos,
-    commission: Money,
-    sequence: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TradeCoverage {
     Query,
     Report,
+    HeldReport { received: UnixNanos, sequence: u64 },
     Local,
+    HeldLocal { received: UnixNanos, source: &'static str, rate_received: Option<u64> },
+}
+
+impl TradeCoverage {
+    fn is_local(self) -> bool {
+        matches!(self, Self::Local | Self::HeldLocal { .. })
+    }
 }
 
 struct TradeWitness {
@@ -84,7 +83,8 @@ struct ActiveRoutes {
     owners: HashMap<VenueOrderId, OrderContext>,
     native_orders: HashMap<VenueOrderId, NativeOrderWitness>,
     actions: HashMap<i32, ReportCancel>,
-    held: HashMap<TradeId, HeldTrade>,
+    // Pending standard-report delivery index; the witness owns the facts.
+    held: HashSet<TradeId>,
     next_held_sequence: u64,
     trades: HashMap<TradeId, TradeWitness>,
     // Only certified current quotas are present. Scope: this account and
@@ -105,7 +105,7 @@ impl ReportRoutes {
         public_report_scope: bool) -> Result<()> {
         let mut routes = ActiveRoutes { generation, account: mass.account_id, public_report_scope,
             definitions: HashMap::new(), owners: HashMap::new(),
-            native_orders: HashMap::new(), actions: HashMap::new(), held: HashMap::new(), next_held_sequence: 0, trades: HashMap::new(), commission_quotas: HashMap::new(), fault: None };
+            native_orders: HashMap::new(), actions: HashMap::new(), held: HashSet::new(), next_held_sequence: 0, trades: HashMap::new(), commission_quotas: HashMap::new(), fault: None };
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(reconciliation::contract(cache, definition.id())?.clone())?;
@@ -149,7 +149,7 @@ impl ReportRoutes {
                 "CTP covered trade identity conflict");
             ensure!(routes.native_orders.contains_key(&report.venue_order_id),
                 "CTP covered report trade has no native order witness");
-            ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES
+            ensure!(routes.trades.len() - routes.held.len() < MAX_REPORT_TRADE_WITNESSES
                 && routes.trades.insert(trade, TradeWitness { native: row.clone(), venue: report.venue_order_id,
                     commission: Some(report.commission), coverage: TradeCoverage::Report }).is_none(),
                 "CTP covered private trade witness capacity or identity conflict");
@@ -203,12 +203,8 @@ impl ReportRoutes {
         let Some(routes) = active.as_mut() else { return Ok(None); };
         ensure!(routes.generation == generation && routes.account == account && routes.fault.is_none(),
             "CTP fill query route expired or wrong account");
-        let retained = if let Some(prior) = routes.trades.get(&trade) {
-            Some((prior.native == *row && prior.venue == venue, prior.commission))
-        } else {
-            routes.held.get(&trade).map(|prior|
-                (prior.native == *row && prior.venue == venue, Some(prior.commission)))
-        };
+        let retained = routes.trades.get(&trade).map(|prior|
+            (prior.native == *row && prior.venue == venue, prior.commission));
         match retained {
             Some((true, Some(fee))) => Ok(Some(fee)),
             Some((true, None)) => anyhow::bail!("CTP first local commission is unknown"),
@@ -239,10 +235,7 @@ impl ReportRoutes {
             .context("CTP trade verification outside active route")?;
         if let Some(prior) = routes.trades.get(&trade) {
             ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting native trade identity");
-            return Ok(prior.coverage == TradeCoverage::Local);
-        }
-        if let Some(prior) = routes.held.get(&trade) {
-            ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting held report trade identity");
+            return Ok(prior.coverage.is_local());
         }
         Ok(false)
     }
@@ -265,23 +258,79 @@ impl ReportRoutes {
     /// typed path retains the protocol witness and controls actual delivery.
     pub(super) fn retain_local_commission(&self, generation: u64, account: AccountId,
         trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot, fee: Option<Money>) -> Result<()> {
+        self.retain_local_witness(generation, account, trade, venue, row, fee, TradeCoverage::Local)
+    }
+
+    pub(super) fn retain_held_local(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot, received: UnixNanos,
+        observation: commission::CommissionObservation) -> Result<()> {
+        self.retain_local_witness(generation, account, trade, venue, row, observation.fee,
+            TradeCoverage::HeldLocal { received, source: observation.source, rate_received: observation.rate_received })
+    }
+
+    fn retain_local_witness(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot, fee: Option<Money>,
+        coverage: TradeCoverage) -> Result<()> {
         let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_mut().filter(|routes| routes.generation == generation && routes.account == account
             && routes.fault.is_none() && !routes.public_report_scope)
             .context("CTP local commission outside active isolated route")?;
         ensure!(fee.is_none_or(|fee| fee.currency == Currency::CNY() &&
             fee.as_decimal() >= rust_decimal::Decimal::ZERO), "CTP invalid local commission");
-        ensure!(!routes.held.contains_key(&trade), "CTP local trade conflicts with held report evidence");
         if let Some(prior) = routes.trades.get(&trade) {
-            ensure!(prior.coverage == TradeCoverage::Local && prior.native == *row && prior.venue == venue
+            ensure!(prior.coverage.is_local() && prior.native == *row && prior.venue == venue
                 && prior.commission == fee, "CTP conflicting local commission witness");
             return Ok(());
         }
-        ensure!(routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,
+        ensure!(routes.trades.len() - routes.held.len() < MAX_REPORT_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         routes.trades.insert(trade, TradeWitness {
-            native: row.clone(), venue, commission: fee, coverage: TradeCoverage::Local,
+            native: row.clone(), venue, commission: fee, coverage,
         });
+        Ok(())
+    }
+
+    /// Check a held local claim before any alternate delivery path.
+    pub(super) fn matches_held_local(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot) -> Result<bool> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation
+            && routes.account == account && routes.fault.is_none())
+            .context("CTP held local trade outside active route")?;
+        let Some(witness) = routes.trades.get(&trade) else { return Ok(false); };
+        if !matches!(witness.coverage, TradeCoverage::HeldLocal { .. }) { return Ok(false); }
+        ensure!(witness.native == *row && witness.venue == venue, "CTP conflicting held local trade identity");
+        Ok(true)
+    }
+
+    /// The worker owns the wait order, not another copy of the economic fact.
+    pub(super) fn held_local(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId)
+        -> Result<(TradeSnapshot, UnixNanos, commission::CommissionObservation)> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_ref().filter(|routes| routes.generation == generation
+            && routes.account == account && routes.fault.is_none())
+            .context("CTP held local trade outside active route")?;
+        let witness = routes.trades.get(&trade).context("Missing held local trade witness")?;
+        ensure!(witness.venue == venue, "CTP held local venue mismatch");
+        let TradeCoverage::HeldLocal { received, source, rate_received } = witness.coverage else {
+            anyhow::bail!("CTP local trade is not pending association");
+        };
+        Ok((witness.native.clone(), received, commission::CommissionObservation {
+            fee: witness.commission, source, rate_received,
+        }))
+    }
+
+    pub(super) fn finish_held_local(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId) -> Result<()> {
+        let mut active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let routes = active.as_mut().filter(|routes| routes.generation == generation
+            && routes.account == account && routes.fault.is_none())
+            .context("CTP held local completion outside active route")?;
+        let witness = routes.trades.get_mut(&trade).context("Missing held local trade witness")?;
+        ensure!(witness.venue == venue && matches!(witness.coverage, TradeCoverage::HeldLocal { .. }),
+            "CTP held local completion conflicts with trade witness");
+        witness.coverage = TradeCoverage::Local;
         Ok(())
     }
 
@@ -308,14 +357,11 @@ impl ReportRoutes {
                 ensure!(prior.native == *row && prior.venue == venue
                     && prior.commission == Some(report.commission),
                     "CTP queried commission conflicts with retained evidence");
-            } else if let Some(prior) = routes.held.get(&trade) {
-                ensure!(prior.native == *row && prior.venue == venue && prior.commission == report.commission,
-                    "CTP queried commission conflicts with held evidence");
             } else if routes.public_report_scope {
                 additions.push((row, report));
             }
         }
-        ensure!(routes.trades.len().saturating_add(additions.len()) <= MAX_REPORT_TRADE_WITNESSES,
+        ensure!((routes.trades.len() - routes.held.len()).saturating_add(additions.len()) <= MAX_REPORT_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         if !additions.is_empty() {
             // A trade first seen in a query is not a proven private stream
@@ -374,8 +420,6 @@ impl ReportRoutes {
                 ensure!(trade_ids.insert(trade), "CTP duplicate mass trade identity");
                 if let Some(prior) = routes.trades.get(&trade) {
                     ensure!(prior.native == *row.trade(), "CTP mass trade contradicts delivered evidence");
-                } else if let Some(prior) = routes.held.get(&trade) {
-                    ensure!(prior.native == *row.trade(), "CTP mass trade contradicts held evidence");
                 } else {
                     // Do not replay this trade into the private quota state.
                     // The missing callback may invalidate ordering of other
@@ -383,7 +427,7 @@ impl ReportRoutes {
                     discovered = true;
                 }
             }
-            ensure!(routes.trades.keys().chain(routes.held.keys()).all(|id| trade_ids.contains(id)),
+            ensure!(routes.trades.keys().all(|id| trade_ids.contains(id)),
                 "CTP repeat mass omits a retained native trade");
             Ok((times, discovered))
         })();
@@ -582,8 +626,7 @@ impl ReportRoutes {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation)
             .context("CTP trade identity check outside active route")?;
-        ensure!(routes.trades.get(&trade).is_none_or(|witness| witness.coverage == TradeCoverage::Local)
-            && !routes.held.contains_key(&trade),
+        ensure!(routes.trades.get(&trade).is_none_or(|witness| witness.coverage.is_local()),
             "CTP trade identity already owned by standard report route; reconciliation required");
         Ok(())
     }
@@ -667,13 +710,22 @@ impl ReportRoutes {
                 .then_some((observation.traded, report.ts_last));
             emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
             routes.native_orders.insert(venue, NativeOrderWitness { native: observation.as_ref().clone(), canceled });
-            let mut held = routes.held.values().filter(|trade| trade.venue == venue).cloned().collect::<Vec<_>>();
-            held.sort_unstable_by_key(|trade| trade.sequence);
+            let mut held = Vec::new();
+            for id in &routes.held {
+                let trade = routes.trades.get(id).context("Missing held report trade witness")?;
+                let TradeCoverage::HeldReport { received, sequence } = trade.coverage else {
+                    anyhow::bail!("CTP held report index conflicts with trade witness");
+                };
+                if trade.venue == venue {
+                    held.push((sequence, received, trade.native.clone()));
+                }
+            }
+            held.sort_unstable_by_key(|trade| trade.0);
             held
         };
-        for trade in held {
-            self.deliver_trade(generation, day, emitter, trade.received, &trade.native, None,
-                |_, _| Some(trade.commission), None)?;
+        for (_, received, native) in held {
+            self.deliver_trade(generation, day, emitter, received, &native, None,
+                |_, _| None, None)?;
         }
         Ok(())
     }
@@ -708,17 +760,19 @@ impl ReportRoutes {
         let trade = reconciliation::trade_id(instrument, day, &row.trade_id)?;
         let queried_fee = if let Some(witness) = routes.trades.get(&trade) {
             ensure!(witness.native == *row && witness.venue == venue
-                && witness.coverage != TradeCoverage::Local, "CTP conflicting replayed private trade");
+                && !witness.coverage.is_local(), "CTP conflicting replayed private trade");
             if witness.coverage == TradeCoverage::Report {
                 // Covered startup history or a successfully enqueued private
                 // report. Only this state suppresses a repeated callback.
                 return Ok(());
             }
-            Some(witness.commission.context("CTP query witness missing commission")?)
+            if witness.coverage == TradeCoverage::Query {
+                Some(witness.commission.context("CTP query witness missing commission")?)
+            } else { None }
         } else { None };
         let fact = reconciliation::validated_trade(row, definition, at)?;
         let offset = row.offset.context("Missing CTP private trade offset")?;
-        ensure!(queried_fee.is_some() || routes.trades.len() < MAX_REPORT_TRADE_WITNESSES,
+        ensure!(queried_fee.is_some() || routes.trades.len() - routes.held.len() < MAX_REPORT_TRADE_WITNESSES,
             "CTP report trade witness capacity exhausted");
         let side = reconciliation::nautilus_side(row.side.context("Missing CTP trade side")?);
         let price = fact.price;
@@ -748,9 +802,11 @@ impl ReportRoutes {
         };
         let quota_key = (instrument, day.to_owned(), held_side);
         let mut quota_after = None;
-        let fee = if let Some(prior) = routes.held.get(&trade) {
-            ensure!(prior.native == *row && prior.venue == venue, "CTP conflicting held trade identity");
-            prior.commission
+        let fee = if routes.held.contains(&trade) {
+            let prior = routes.trades.get(&trade).context("Missing held report trade witness")?;
+            ensure!(matches!(prior.coverage, TradeCoverage::HeldReport { .. }),
+                "CTP conflicting held trade identity");
+            prior.commission.context("CTP held report commission unknown")?
         } else if let Some(fee) = queried_fee {
             // Query-first observation already invalidated continuation.
             // Never apply it as a new incremental quota delta.
@@ -777,18 +833,16 @@ impl ReportRoutes {
                 day, allocation, price, ts_event, trade)?
         };
         if native_order.is_none() {
-            ensure!(routes.held.contains_key(&trade) || routes.held.len() < MAX_HELD_REPORT_TRADES,
+            ensure!(routes.held.contains(&trade) || routes.held.len() < MAX_HELD_REPORT_TRADES,
                 "CTP external trade-before-order holding capacity exhausted");
-            if !routes.held.contains_key(&trade) {
+            if !routes.held.contains(&trade) {
                 let sequence = routes.next_held_sequence;
                 routes.next_held_sequence = sequence.checked_add(1).context("CTP held trade sequence exhausted")?;
-                routes.held.insert(trade, HeldTrade {
-                    native: row.clone(), venue, received: at, commission: fee, sequence,
+                routes.trades.insert(trade, TradeWitness {
+                    native: row.clone(), venue, commission: Some(fee),
+                    coverage: TradeCoverage::HeldReport { received: at, sequence },
                 });
-            }
-            if queried_fee.is_some() {
-                // The held private observation now owns this witness.
-                routes.trades.remove(&trade);
+                routes.held.insert(trade);
             }
             if let Some(after) = quota_after {
                 routes.commission_quotas.insert(quota_key, after);
@@ -1027,7 +1081,7 @@ mod tests {
             assert!(events.try_recv().is_err());
             let trade = reconciliation::trade_id(id, day, "75")?;
             let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
-            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.get(&trade).unwrap().commission, expected);
+            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().trades.get(&trade).unwrap().commission, Some(expected));
             let venue = reconciliation::order_id(id, day, "42")?;
             let queried = vec![InvestorRow::trade_for_test(row.clone(), "test", "investor")];
             let query = |rate: Option<&RateFacts>| reconciliation::independent_fill_reports(
@@ -1076,8 +1130,8 @@ mod tests {
                 trade_id: "76".into(), ..row };
             routes.deliver_with_fee(1, day, &emitter, event(&other), |_, _| Some(Money::from("2 CNY")), Some(&late))?;
             let other_id = reconciliation::trade_id(id, day, "76")?;
-            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.get(&other_id).unwrap().commission,
-                Money::from("2 CNY"));
+            assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().trades.get(&other_id).unwrap().commission,
+                Some(Money::from("2 CNY")));
 
             // Query-first, including before native order association. The
             // query's rate-derived fee must survive a later private callback
@@ -1118,8 +1172,9 @@ mod tests {
             {
                 let active = routes.active.lock().unwrap();
                 let live = active.as_ref().unwrap();
-                assert!(!live.trades.contains_key(&first_id));
-                assert_eq!(live.held[&first_id].commission, expected);
+                assert!(live.held.contains(&first_id));
+                assert!(matches!(live.trades[&first_id].coverage, TradeCoverage::HeldReport { .. }));
+                assert_eq!(live.trades[&first_id].commission, Some(expected));
             }
             let next_order = OrderSnapshot {
                 local: LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: first_query.order_ref.clone() },
@@ -1278,8 +1333,8 @@ mod tests {
             assert_eq!(live.commission_quotas.get(&key), Some(&0));
             assert_eq!(live.commission_quotas.get(&short_key), Some(&0));
             assert_eq!(live.held.len(), 2);
-            assert_eq!(live.held.get(&reconciliation::trade_id(id, day, "76")?).unwrap().commission,
-                Money::from("13 CNY"));
+            assert_eq!(live.trades.get(&reconciliation::trade_id(id, day, "76")?).unwrap().commission,
+                Some(Money::from("13 CNY")));
         }
         assert!(events.try_recv().is_err());
         let held_rows = [&opening, &closing].into_iter().map(|row|
