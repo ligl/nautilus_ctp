@@ -44,7 +44,7 @@ pub(super) fn build_mass_status(
     account: AccountId,
     venue: Venue,
 ) -> Result<ExecutionMassStatus> {
-    project_mass_status(&coverage, cache, client_id, account, venue)
+    project_mass_status(&coverage, cache, client_id, account, venue, None)
 }
 
 /// Core reconciliation-created orders remain report-owned, even if a strategy claims them.
@@ -59,20 +59,21 @@ pub(super) fn report_owned(cache: &Cache, report: &OrderStatusReport) -> Result<
     anyhow::bail!("Missing Core initialization for route classification")
 }
 
-/// Project isolated startup evidence with the same report semantics as the
-/// public client. Native command ownership is validated separately.
+/// Common initial standard report projection. Native command ownership
+/// is validated separately; fee evidence is supplied by the caller.
 pub(super) fn project_mass_status(
     coverage: &ExecutionCoverage,
     cache: &Cache,
     client_id: ClientId,
     account: AccountId,
     venue: Venue,
+    rates: Option<&RateFacts>,
 ) -> Result<ExecutionMassStatus> {
     coverage.ensure_current()?;
     let report = compose_mass_rows(
         &coverage.login_trading_day, &coverage.orders, &coverage.trades, &coverage.positions,
         get_atomic_clock_realtime().get_time_ns(), cache, client_id, account, venue,
-        coverage.collected_from, &CancelTimes::new(), None, None,
+        coverage.collected_from, &CancelTimes::new(), rates, None,
     )?;
     coverage.ensure_current()?;
     Ok(report)
@@ -1518,7 +1519,7 @@ mod tests {
         coverage.position_details.clear();
         coverage.positions[0].short_frozen = 1;
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_err());
-        assert!(project_mass_status(&coverage, &cache, client, account, ctp_venue()).is_ok());
+        assert!(project_mass_status(&coverage, &cache, client, account, ctp_venue(), None).is_ok());
         coverage.positions[0].short_frozen = 0;
         assert!(super::super::inventory::project_close_constraints(&coverage, &cache).is_ok());
         let observed = get_atomic_clock_realtime().get_time_ns();
@@ -1724,7 +1725,7 @@ mod tests {
             isolated.orders = native_orders.clone();
             isolated.trades = native_trades.clone();
             isolated.positions = native_positions.clone();
-            let isolated_mass = project_mass_status(&isolated, &cache, client, account, ctp_venue()).unwrap();
+            let isolated_mass = project_mass_status(&isolated, &cache, client, account, ctp_venue(), None).unwrap();
             let public_mass = compose_read_only_mass(
                 &batch(ReportRows::Orders(native_orders)),
                 &batch(ReportRows::Trades(native_trades)),

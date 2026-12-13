@@ -740,3 +740,8 @@ Owner 本机基线 fd1e20c，CTP 6.7.13 / OpenCTP 6.7.11 各 --command-races 3/3
 ### §13.37 M1 本机手续费获取回归验收（2026-12-13）
 
 Owner 本机基线 441ab35，CTP 6.7.13 / OpenCTP 6.7.11 各 rates:: 11/11、--settlement-cents 10/10（两种隔离 round trip、公开 private fee、六所 mass/private fee、commission-bootstrap-empty）、--on-demand-rates 2/2，合计 46/46 PASS，零失败。两 SDK 启动预取空响应均正常初始化 reported account、schema 2 无合约记录、零报撤单；按需空响应在同一代次两次确定性 OrderDenied，正常释放。成功按需 query 先于 insert，既有 immediate -1 注入保持原断言。六所 public-mass 的费用与 Core position/commission 断言通过，所有相关费率模式均通过无 broker/margin 请求断言。接受 M1 获取机制收敛；不等于真实柜台选择器、有效期、混合计费依据或完整生产生命周期已证明。M1 剩余原生证据保持待取得，下一主线 M2 统一标准报告与命令路径，不追加等价 fee fixture。生产权限、Core、§13.35 上游正常停机限制不变。
+
+
+## 2026-12-13 M2 — 共同首次对账采集候选
+
+依据 §13.38，初次 public / isolated 共用 Worker Coverage（orders/trades/positions + 当代 rate facts）及标准投影，public 不依赖 native seed 或 physical，isolated 附加原门禁；repeat mass/独立报告维持现状。初次对账改用一个整体 timeout、实际采集开始时间，mock 对齐新请求/时间契约，原覆盖断言保留。待本机双 SDK regression；非完成 M2 或开放生产，M1 原生证据及 §13.35 仍待解决。

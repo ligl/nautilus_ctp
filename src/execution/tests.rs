@@ -202,32 +202,23 @@ async fn startup_report_requires_complete_consistent_queries(
             trading_day: "20261116".into(),
         })
         .collect();
-    let (report, first_request) = tokio::join!(client.generate_mass_status(None), async {
-        let WorkerRequest::Report { generation, query: ReportQuery::Orders(None), response, .. } =
-            requests.recv().await.unwrap() else { panic!("unexpected mass order source") };
-        assert_eq!(generation, 1);
-        let first_request = get_atomic_clock_realtime().get_time_ns();
-        let orders = ExecutionCoverage::for_test("20261116".into(), vec![],
-            initial_orders.clone(), vec![], TraderHealth::for_test()).orders;
-        let batch = |rows| ReportBatch { rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
-            observed: get_atomic_clock_realtime().get_time_ns(), rows };
-        assert!(response.send(Ok(batch(ReportRows::Orders(orders)).into())).is_ok());
-        let WorkerRequest::Report { generation, query: ReportQuery::Trades, response, .. } =
-            requests.recv().await.unwrap() else { panic!("unexpected mass trade source") };
-        assert_eq!(generation, 1);
-        assert!(response.send(Ok(batch(ReportRows::Trades(vec![])).into())).is_ok());
-        let WorkerRequest::Report { generation, query: ReportQuery::Positions, response, .. } =
-            requests.recv().await.unwrap() else { panic!("unexpected mass position source") };
-        assert_eq!(generation, 1);
-        assert!(response.send(Ok(batch(ReportRows::Positions(vec![])).into())).is_ok());
-        first_request
+    let (report, collected_from) = tokio::join!(client.generate_mass_status(None), async {
+        let WorkerRequest::Coverage(request) = requests.recv().await.unwrap()
+            else { panic!("unexpected initial mass collection") };
+        assert_eq!(request.generation, 1);
+        let coverage = ExecutionCoverage::for_test("20261116".into(), vec![],
+            initial_orders.clone(), vec![], client.health.lock().unwrap().clone().unwrap());
+        let collected_from = coverage.collected_from;
+        assert!(request.response.send(Ok((coverage, None))).is_ok());
+        collected_from
     });
     if !succeeds {
         assert!(report.is_err());
         return;
     }
     let report = report.unwrap().unwrap();
-    assert!(report.ts_init <= first_request && report.ts_init.as_u64() > 0);
+    assert_eq!(report.ts_init, collected_from);
+    assert!(report.ts_init.as_u64() > 0);
     assert_eq!(report.account_id, account_id);
     assert_eq!(report.client_id, ClientId::from("CTP"));
     assert_eq!(report.venue, Venue::from("CTP"));

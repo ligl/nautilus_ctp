@@ -391,13 +391,12 @@ impl CtpExecutionClient {
 
     /// The host may request another snapshot without reinstalling private
     /// routes. A single activity revision must cover all three native queries.
-    async fn generate_read_only_mass(&self, generation: u64) -> Result<ExecutionMassStatus> {
+    async fn generate_repeat_mass(&self, generation: u64) -> Result<ExecutionMassStatus> {
         let observed_from = get_atomic_clock_realtime().get_time_ns();
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader health unavailable")?;
-        let active = self.report_routes.is_active(generation);
+        ensure!(self.report_routes.is_active(generation), "CTP repeat mass requires active report routes");
         let revision = health.activity_revision();
-        ensure!(active || health.is_current(), "CTP private execution state changed before reconciliation");
         let check_snapshot = || -> Result<()> {
             ensure!(self.generation.load(Ordering::Acquire) == generation
                 && health.is_transport_valid() && health.activity_revision() == revision,
@@ -411,21 +410,13 @@ impl CtpExecutionClient {
         check_snapshot()?;
         let ReportRows::Orders(native_orders) = &orders.rows else { bail!("CTP unexpected order batch"); };
         let ReportRows::Trades(native_trades) = &trades.rows else { bail!("CTP unexpected trade batch"); };
-        let cancellations = if active {
-            self.report_routes.validate_repeat_snapshot(generation, native_orders, native_trades)?
-        } else { Default::default() };
+        let cancellations = self.report_routes.validate_repeat_snapshot(generation, native_orders, native_trades)?;
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
         let report = reconciliation::compose_read_only_mass(
             &orders, &trades, &positions, &cache, self.client_id, self.account_id(), self.venue(),
             observed_from, &cancellations, Some((&self.report_routes, generation)),
         )?;
         check_snapshot()?;
-        if !active {
-            self.report_routes.activate(generation, &self.generation, &health, &cache,
-                &report, native_orders, native_trades, true)?;
-            ensure!(self.generation.load(Ordering::Acquire) == generation && health.is_transport_valid(),
-                "CTP Trader disconnected during report route activation");
-        }
         Ok(report)
     }
 
@@ -760,15 +751,16 @@ impl ExecutionClient for CtpExecutionClient {
             generation != 0 && self.is_connected(),
             "CTP Trader is disconnected or recovering"
         );
-        if self.dispatch_profile.is_none() {
-            return self.generate_read_only_mass(generation).await.map(Some);
+        let isolated = self.dispatch_profile.is_some();
+        if self.report_routes.is_active(generation) {
+            ensure!(!isolated, "CTP startup execution routes already installed for this generation");
+            return self.generate_repeat_mass(generation).await.map(Some);
         }
-        ensure!(!self.report_routes.is_active(generation),
-            "CTP startup execution routes already installed for this generation");
         ensure!(self.has_initial_execution_evidence(),
             "CTP private execution state changed before reconciliation");
-        // Isolated native association seed uses the same three native facts.
-        // Close admission is a separate optional projection, never a report gate.
+        // Collect one initial account-scoped snapshot for standard
+        // reconciliation. The isolated native seed is a separate consumer,
+        // not a prerequisite for collecting or projecting a public report.
         let (sender, receiver) = oneshot::channel();
         self.worker_requests
             .as_ref()
@@ -777,39 +769,56 @@ impl ExecutionClient for CtpExecutionClient {
                 generation,
                 response: sender,
             }))?;
-        let coverage = receiver
+        let (coverage, rates) = receiver
             .await
             .context("CTP Trader stopped during execution queries")??;
         let health = self.health.lock().map_err(|_| anyhow::anyhow!("CTP Trader health unavailable"))?
             .clone().context("CTP Trader health unavailable")?;
-        let (report, native, physical) = {
+        let (report, command_seed) = {
             let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
+            // Existing isolated experiments intentionally require covered
+            // Core fees. Public reports can use scoped observed rates.
+            // Never use a fixture's fee oracle for a standard report.
             let report = reconciliation::project_mass_status(
                 &coverage, &cache, self.client_id, self.account_id(), self.venue(),
+                if isolated { None } else { rates.as_deref() },
             )?;
-            let native = dispatch::NativeRouteSeed::prepare(&coverage, &cache, &report,
-                self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
-            let physical = match inventory::project_close_constraints(&coverage, &cache)
-                .and_then(|rows| inventory::PhysicalInventory::from_baseline(&rows))
-            {
-                Ok(projection) => Some(projection),
-                Err(error) => {
-                    log::warn!("CTP close availability unavailable; reports remain valid: {error:#}");
-                    None
-                }
-            };
-            self.report_routes.activate(generation, &self.generation, &health, &cache, &report, &coverage.orders, &[], false)?;
-            (report, native, physical)
+            let command_seed = if isolated {
+                let native = dispatch::NativeRouteSeed::prepare(&coverage, &cache, &report,
+                    self.trader_id, self.client_id, self.account_id(), &self.config.exchanges)?;
+                let physical = match inventory::project_close_constraints(&coverage, &cache)
+                    .and_then(|rows| inventory::PhysicalInventory::from_baseline(&rows))
+                {
+                    Ok(projection) => Some(projection),
+                    Err(error) => {
+                        log::warn!("CTP close availability unavailable; reports remain valid: {error:#}");
+                        None
+                    }
+                };
+                Some((native, physical))
+            } else { None };
+            // In the isolated typed path Dispatch retains local trade
+            // witnesses. The public path retains them in ReportRoutes.
+            coverage.ensure_current()?;
+            let native_trades = if isolated { &[][..] } else { coverage.trades.as_slice() };
+            self.report_routes.activate(generation, &self.generation, &health, &cache, &report,
+                &coverage.orders, native_trades, !isolated)?;
+            (report, command_seed)
         };
-        let (response, result) = oneshot::channel();
-        self.worker_requests.as_ref().context("CTP Trader is not connected")?
-            .try_send(WorkerRequest::InstallRoutes { generation, coverage: Box::new(coverage),
-                native: Box::new(native), physical, response })?;
-        result.await.context("CTP Trader stopped during isolated route installation")??;
-        ensure!(
-            self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),
-            "CTP Trader session or evidence changed before reconciliation"
-        );
+        if let Some((native, physical)) = command_seed {
+            let (response, result) = oneshot::channel();
+            self.worker_requests.as_ref().context("CTP Trader is not connected")?
+                .try_send(WorkerRequest::InstallRoutes { generation, coverage: Box::new(coverage),
+                    native: Box::new(native), physical, response })?;
+            result.await.context("CTP Trader stopped during isolated route installation")??;
+            ensure!(
+                self.generation.load(Ordering::Acquire) == generation && self.has_initial_execution_evidence(),
+                "CTP Trader session or evidence changed before reconciliation"
+            );
+        } else {
+            ensure!(self.generation.load(Ordering::Acquire) == generation && health.is_transport_valid(),
+                "CTP Trader disconnected during report route activation");
+        }
         Ok(Some(report))
     }
 

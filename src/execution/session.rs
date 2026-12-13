@@ -22,7 +22,7 @@ use crate::{
 
 pub(super) struct CoverageRequest {
     pub generation: u64,
-    pub response: oneshot::Sender<Result<ExecutionCoverage>>,
+    pub response: oneshot::Sender<Result<(ExecutionCoverage, Option<Arc<crate::ctp_api::RateFacts>>)>>,
 }
 
 pub(super) struct Observation<T> {
@@ -711,15 +711,16 @@ impl TraderWorker {
                         let _ = request.response.send(Err(anyhow!("CTP Trader query belongs to an unavailable or expired session")));
                         continue;
                     }
-                    // The remaining coverage request is exclusively the
-                    // isolated startup native seed. Runtime reports and
-                    // physical refresh have independent query paths.
+                    // Initial standard reconciliation is common to public
+                    // reports and isolated commands. Runtime reports and
+                    // physical refresh remain independent queries.
                     let result = read_until_stop!(async {
-                        ensure!(self.dispatch.is_some() && !self.report_routes.is_active(epoch),
-                            "CTP bundled coverage is restricted to isolated startup");
+                        ensure!(!self.report_routes.is_active(epoch),
+                            "CTP initial execution coverage requires inactive report routes");
                         let coverage = session.execution_coverage(self.config.connect_timeout).await?;
-                        coverage.ensure_current()?;
-                        Ok::<_, anyhow::Error>(coverage)
+                        coverage.ensure_account(&self.config.trader.credentials.broker_id,
+                            &self.config.investor_id, &self.config.native_account_id)?;
+                        Ok::<_, anyhow::Error>((coverage, self.report_rates.clone()))
                     });
                     let failure = result.as_ref().err().map(|error| format!("{error:#}"));
                     if failure.is_some() {

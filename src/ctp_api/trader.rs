@@ -1158,9 +1158,11 @@ impl TraderSession {
         };
         let guard = QueryGuard::new(&self.session_valid);
         let coverage = time::timeout(timeout, async {
-            let positions = self.query_positions(&mut on_private).await?;
+            // Match the standard mass report collection order. No
+            // additional position-detail or account query is required.
             let orders = self.query_orders(None, &mut on_private).await?;
             let trades = self.query_trades(&mut on_private).await?;
+            let positions = self.query_positions(&mut on_private).await?;
             // The execution report and close constraints need no opening-lot
             // detail. The legacy diagnostic field is intentionally empty.
             ensure!(self.session_valid.is_valid(), "CTP Trader session is not valid");

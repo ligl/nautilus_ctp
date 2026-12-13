@@ -776,3 +776,12 @@ Owner 7ed8e92 CTP 6.7.13 commission-shutdown 首次运行：查询已进入并�
 ### 13.37 M1 启动手续费获取与诊断分离（2026-12-13）
 
 按 §13.36 M1 及 ExchangeRules §30，将现有 rate_instruments 启动列表改为精确手续费预取，共用 on-demand 的原生 lookup/rate row 取得。保证金和柜台参数没有运行时经济消费者，保留既有独立 capture 诊断，不新增配置或 session。旧 schema 1 组合诊断实值不再由 AccountState.info 自动提供，使用既有 schema 2/null 键；真实 reported funds 不变。成功空响应不产生费率、不阻断已验证资金报告；协议/作用域失败仍失效并阻断启动，非完整生产生命周期。无扩大 selector/time/市场或交易权限。待双 SDK 本机测试；下一步仍须真实原生事实及 M2 统一执行，不再延伸 quota 数学。
+
+
+### 13.38 M2 第一批：共同首次对账采集（2026-12-13）
+
+M1 获取机制双 SDK 46/46 已验；原生经济事实限制保留。基线 c0b21f7。此前 public generate_read_only_mass 通过三次独立 Report 请求收集首次对账，隔离命令通过 Coverage 请求；二者已共用 compose_mass_rows，仍有不同的初始采集时点、账户绑定和失效边界。本批统一首次 generate_mass_status 的 Coverage 请求，由同一 TraderWorker 串行采集 Orders → Trades → Positions 并检查 native account / generation / activity，携带当代原生费率观察；只在 Core 线程投影标准 MassStatus，保留 report activation 与 Core apply 的区别。首次采集采用原隔离 Coverage 的单次 config.connect_timeout 整体预算（公开首次对账原为每查询一份预算），ts_init 取 Worker 实际开始采集时点，不再取 client 发请求前时点；这是明确的启动契约变化，不声称远端原子快照。采集失败仍按 worker 既有 pre-route transport recovery / isolated failure 处理。
+
+统一后公共路径不需要 NativeRouteSeed、PhysicalInventory 或命令 profile。隔离命令在共同报告投影后额外验证既有 NativeRouteSeed 和可选 physical projection；其已覆盖 Core 费用条件、SHFE 门禁及 typed/local vs report-owned witness 分工不变。公开首次报告继续使用 scoped observed rates；隔离首次仍只承认已有 Core 历史费用，避免用 fixture oracle 生成标准报告。运行中的独立 order/fill/position report 与 public repeat mass（复核同一 activity revision 和 retained witnesses）保持既有机制，不重装路由；隔离重复 mass 仍不支持。原先的 startup mock 调整为单个 Coverage 请求、精确 collected_from 断言，重复请求和过期代次断言保持。
+
+本批完成共同初始采集而非完成 M2：NativeRouteSeed 的全历史匹配、ReportRoutes/Dispatch 的原生所有权分裂、真实发送费用策略和各所门禁尚未收敛。下一批按命令实际依赖的 native identity / physical / fee 三项审视 seed 与 report-owned 关联，优先消除不必要的历史经济相等前提；不新增并行 OMS、不开放 production。原始原生字段与已验证恢复保护不削弱。待双 SDK 本机 execution::、lifecycle-only、settlement-cents 与已存在 persistence 场景验证，未运行编译或真实柜台。
