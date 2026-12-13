@@ -758,6 +758,25 @@ impl TraderWorker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inline_cancel_and_batch_preserve_command_order() {
+        use nautilus_core::{UUID4, UnixNanos};
+        let make = |id: &str| CancelOrder::new(
+            "TESTER-001".into(), Some("CTP".into()), "S-001".into(),
+            "rb2701-XSGE.CTP".parse().unwrap(), id.into(),
+            None, UUID4::new(), UnixNanos::default(), None, None,
+        );
+        let first = make("O-1");
+        let second = make("O-2");
+        let one = CancelCommands::One(first.clone());
+        assert_eq!(one.as_slice(), std::slice::from_ref(&first));
+        assert!(one.into_iter().eq(std::iter::once(first.clone())));
+        let batch = CancelCommands::Batch(vec![first.clone(), second.clone()]);
+        assert_eq!(batch.as_slice(), &[first.clone(), second.clone()]);
+        assert!(batch.into_iter().eq([first, second]));
+        assert!(CancelCommands::Batch(Vec::new()).into_iter().next().is_none());
+    }
+
     #[tokio::test]
     async fn shutdown_drops_preparation_before_handoff() {
         use std::sync::atomic::AtomicBool;
