@@ -60,17 +60,87 @@ pub struct CtpTick {
     pub ts_init: UnixNanos,
 }
 
+// The pinned CTP and OpenCTP SDKs use char[81] for instrument identifiers
+// and char[9] for exchange/date/time fields. Preserve arbitrary replay text
+// and lossy native decoding without allocating for ordinary wire fields.
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+#[derive(Clone, Debug)]
+pub(crate) enum WireText<const N: usize> {
+    Inline { bytes: [u8; N], len: usize },
+    Owned(String),
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+impl<const N: usize> WireText<N> {
+    pub(crate) fn from_sdk(field: &[i8; N]) -> Self {
+        let mut bytes = [0; N];
+        let len = field.iter().position(|&byte| byte == 0).unwrap_or(N);
+        for (dst, &src) in bytes[..len].iter_mut().zip(&field[..len]) {
+            *dst = src as u8;
+        }
+        match std::str::from_utf8(&bytes[..len]) {
+            Ok(text) => Self::Inline { len: text.trim_end().len(), bytes },
+            Err(_) => Self::from(String::from_utf8_lossy(&bytes[..len]).trim_end().to_owned()),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { bytes, len } => std::str::from_utf8(&bytes[..*len])
+                .expect("WireText inline constructor preserves UTF-8"),
+            Self::Owned(text) => text,
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Inline { bytes, len } => std::str::from_utf8(&bytes[..len])
+                .expect("WireText inline constructor preserves UTF-8").to_owned(),
+            Self::Owned(text) => text,
+        }
+    }
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+impl<const N: usize> Default for WireText<N> {
+    fn default() -> Self {
+        Self::Inline { bytes: [0; N], len: 0 }
+    }
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+impl<const N: usize> From<String> for WireText<N> {
+    fn from(text: String) -> Self {
+        if text.len() > N {
+            return Self::Owned(text);
+        }
+        Self::from(text.as_str())
+    }
+}
+
+#[cfg(any(feature = "openctp", feature = "ctp"))]
+impl<const N: usize> From<&str> for WireText<N> {
+    fn from(text: &str) -> Self {
+        if text.len() > N {
+            return Self::Owned(text.to_owned());
+        }
+        let mut bytes = [0; N];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Self::Inline { bytes, len: text.len() }
+    }
+}
+
 /// Owned MD callback fields before the Data worker resolves instrument identity.
 /// No SDK handle, subscription policy or normalized market state is retained.
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 #[derive(Debug)]
 pub(crate) struct RawMarketData<Receipt = std::time::Instant> {
-    pub sdk_instrument_id: String,
-    pub exchange_id: String,
-    pub exchange_instrument_id: String,
-    pub trading_day: String,
-    pub action_day: String,
-    pub update_time: String,
+    pub sdk_instrument_id: WireText<81>,
+    pub exchange_id: WireText<9>,
+    pub exchange_instrument_id: WireText<81>,
+    pub trading_day: WireText<9>,
+    pub action_day: WireText<9>,
+    pub update_time: WireText<9>,
     pub update_millis: i32,
     pub last_price: Option<f64>,
     pub prev_settlement_price: Option<f64>,
@@ -104,12 +174,12 @@ impl<Receipt> RawMarketData<Receipt> {
     // the previously parsed exchange timestamp is not authoritative.
     pub(crate) fn from_tick(tick: CtpTick, received_at: Receipt) -> Self {
         Self {
-            sdk_instrument_id: tick.sdk_instrument_id,
-            exchange_id: tick.exchange_id,
-            exchange_instrument_id: tick.exchange_instrument_id,
-            trading_day: tick.trading_day,
-            action_day: tick.action_day,
-            update_time: tick.update_time,
+            sdk_instrument_id: tick.sdk_instrument_id.into(),
+            exchange_id: tick.exchange_id.into(),
+            exchange_instrument_id: tick.exchange_instrument_id.into(),
+            trading_day: tick.trading_day.into(),
+            action_day: tick.action_day.into(),
+            update_time: tick.update_time.into(),
             update_millis: tick.update_millis,
             last_price: tick.last_price,
             prev_settlement_price: tick.prev_settlement_price,
@@ -140,10 +210,10 @@ impl<Receipt> RawMarketData<Receipt> {
     pub(crate) fn exchange(
         &self,
     ) -> Result<Option<crate::common::enums::CtpExchange>, crate::common::enums::UnknownCtpExchange> {
-        if self.exchange_id.is_empty() {
+        if self.exchange_id.as_str().is_empty() {
             Ok(None)
         } else {
-            self.exchange_id.parse().map(Some)
+            self.exchange_id.as_str().parse().map(Some)
         }
     }
 
@@ -155,12 +225,12 @@ impl<Receipt> RawMarketData<Receipt> {
         CtpTick {
             instrument_id,
             exchange_timestamp,
-            sdk_instrument_id: self.sdk_instrument_id,
-            exchange_id: self.exchange_id,
-            exchange_instrument_id: self.exchange_instrument_id,
-            trading_day: self.trading_day,
-            action_day: self.action_day,
-            update_time: self.update_time,
+            sdk_instrument_id: self.sdk_instrument_id.into_string(),
+            exchange_id: self.exchange_id.into_string(),
+            exchange_instrument_id: self.exchange_instrument_id.into_string(),
+            trading_day: self.trading_day.into_string(),
+            action_day: self.action_day.into_string(),
+            update_time: self.update_time.into_string(),
             update_millis: self.update_millis,
             last_price: self.last_price,
             prev_settlement_price: self.prev_settlement_price,
@@ -186,6 +256,29 @@ impl<Receipt> RawMarketData<Receipt> {
             ts_init: self.ts_init,
         }
     }
+}
+
+#[cfg(all(test, any(feature = "openctp", feature = "ctp")))]
+#[test]
+fn wire_text_preserves_sdk_lossy_trimming_and_replay_text() {
+    for field in [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [32, 97, 32, 0, 98, 0, 0, 0, 0],
+        [97, 98, 99, 100, 101, 102, 103, 104, 105],
+        [-1, -1, -1, -1, -1, -1, -1, -1, -1],
+        [-30, -128, -125, 0, 0, 0, 0, 0, 0],
+    ] {
+        let bytes: Vec<u8> = field.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
+        let expected = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+        let text = WireText::<9>::from_sdk(&field);
+        assert_eq!(text.as_str(), expected);
+        assert_eq!(text.into_string(), expected);
+    }
+    assert!(matches!(WireText::<9>::from("20261214"), WireText::Inline { .. }));
+    let replay = "an overlong replay field \0 with trailing space ".to_owned();
+    let text = WireText::<9>::from(replay.clone());
+    assert!(matches!(&text, WireText::Owned(_)));
+    assert_eq!(text.into_string(), replay);
 }
 
 impl CtpTick {
