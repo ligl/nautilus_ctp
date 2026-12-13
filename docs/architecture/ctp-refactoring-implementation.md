@@ -836,3 +836,9 @@ Owner 在 `797946b` 运行 extractor 与 inventory self-test 均 PASS；SimNow 6
 ### 13.45 M3 差档观察入口（2026-12-13）
 
 §13.44 只读六所实证后，仅新增 SimNow 原生采集工具纯今仓差档实验，见 ExchangeRules §33。复用已有隔离命令/查询，单手目标全空基线，独立账户/现仓保护，固定模拟前置、显式许可、无自动结算确认，失败停机，原始事实私有。候选 exporter 比较账户 Commission 差分与两档原始费率、明确历史半分诊断不改变生产费用。当前只准备工具，未实际下单或本机编译；M3 仍未关闭，M4/M5 和生产门禁不变。
+
+### 13.46 M3 外部证据阻塞与 M4 独立切入点（2026-12-13）
+
+M3 已覆盖六所精确费率、纯今费用、非空回放、单手非零冻结/释放；双 SDK 六所库存投影回归通过。真实日切 path 工具本机编译/自测通过，第一套 connect timeout，零交易，见 ExchangeRules §43–45。计费分配/有效期、实际结算仍未闭合，不初始化 quota，不放宽 native send。
+
+M4 初步源代码复查：execution.rs generate_mass_status 先统一 project_mass_status，再安装独立 command_seed 和 report owner；cancel_order 本身按 Core Cache identity/venue ID 校验，不直接计算 fee，但 startup report 若因无权威历史费而失败，仍无法据此声称可恢复撤单。保留标准启动 Err 与完整报告要求，不以虚构费用或部分 MassStatus 绕过。standard_execution.rs r3-working/r3-close-working 验证的是已恢复工作单撤单；r3-covered/r3-physical-refresh 验证历史已覆盖后的新交易，不等同已恢复原工作单的后续成交。下一独立验收优先验证已恢复工作单在真实 LiveNode 标准消费者上的后续原生 fill、重复回调、原始费用不变、订单/Position/Account 和物理投影收敛，使用明确隔离且已知的 fee evidence，不依赖 M3 未证额度。此处只记录检查与下一验收范围，尚未新增该 fixture 或改变生产算法。M5 和上游 gross/停机限制不变。

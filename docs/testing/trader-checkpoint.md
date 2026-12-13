@@ -842,3 +842,7 @@ Owner fc49ef1：Python 2/2、Rust 15/15、build PASS；六所 6/6 working/cancel
 ### M3 双 SDK 回归通过与跨日组合协议（2026-12-13）
 
 Owner e250627 六市场库存投影 CTP/OpenCTP 各1/1 PASS；首次 OpenCTP 头文件混用修正环境后通过，不改 SDK 签名。新增独立两手 carry path 三阶段及同日 read-only QUICK/RESTART 对照，详见 ExchangeRules §44。每合约 D1两手隔夜，D2四腿建立路径判别，重新登录后两腿平仓。单手 mixed 入口保留。候选未本机测试；M3/M4/M5 生产准入不变。
+
+### M3 跨日组合工具本机通过，第一套连接阻塞（2026-12-13）
+
+Owner 69bb6e7 Python self-test PASS、SimNow lib 15/15 PASS、build PASS。第一套只读及 seed 均 connect timeout，seed 零报撤单、零私有回报、零查询截面、未结算确认，未建立隔夜仓。详见 ExchangeRules §45。失败不能作为跨日证据，不重复连接或以第二套替代；保留 M3 外部事实门禁。独立 M4 标准恢复审查可并行。
