@@ -6,7 +6,7 @@ use ctp2rs::v1alpha1::*;
 
 use super::{
     AccountReply, AccountSnapshot, AuthenticationReply, Event, InstrumentDefinition,
-    InvestorRow, OrderSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, UnknownInstrumentExchange,
+    InvestorRow, OrderSnapshot, PositionSnapshot, TradeSnapshot, TraderLogin, TraderPrivateEvent, UnknownInstrumentExchange,
     commands::{CommandObservation, CommandPayload, CommandSource, InsertEcho, CancelEcho},
 };
 use super::super::{
@@ -86,14 +86,14 @@ impl Callbacks {
         // A reply is an observation, not exchange acceptance or terminality.
         // Even missing/contradictory replies must survive the query consumer.
         self.begin_private_observation();
-        self.events.emit_with(|| Event::PrivateCommand(
+        self.events.emit_with(|| Event::Private(TraderPrivateEvent::Command(
             nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
             Arc::new(CommandObservation {
                 source, api_request_id, last,
                 error_id: info.map(|row| row.ErrorID),
                 payload: payload(),
             }),
-        ));
+        )));
     }
 }
 
@@ -326,10 +326,10 @@ impl TraderSpi for Callbacks {
         // Invalidate evidence before copying/enqueueing any private fact.
         self.begin_private_observation();
         if let Some(row) = row {
-            self.events.emit_with(|| Event::PrivateOrder(
+            self.events.emit_with(|| Event::Private(TraderPrivateEvent::Order(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
                 Arc::new(scoped_order(row)),
-            ));
+            )));
         } else {
             self.events.emit(Event::PrivateGap);
         }
@@ -339,10 +339,10 @@ impl TraderSpi for Callbacks {
         // Invalidate evidence before copying/enqueueing any private fact.
         self.begin_private_observation();
         if let Some(row) = row {
-            self.events.emit_with(|| Event::PrivateTrade(
+            self.events.emit_with(|| Event::Private(TraderPrivateEvent::Trade(
                 nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
                 Arc::new(scoped_trade(row)),
-            ));
+            )));
         } else {
             self.events.emit(Event::PrivateGap);
         }

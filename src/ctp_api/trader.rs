@@ -289,6 +289,7 @@ impl InvestorRow<OrderSnapshot> {
 }
 
 /// Native private facts for the execution owner; no Core order state.
+#[derive(Clone)]
 pub(crate) enum TraderPrivateEvent {
     Order(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
     Trade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
@@ -298,9 +299,7 @@ pub(crate) enum TraderPrivateEvent {
 enum Event {
     Connected,
     Disconnected(i32),
-    PrivateOrder(UnixNanos, Arc<InvestorRow<OrderSnapshot>>),
-    PrivateTrade(UnixNanos, Arc<InvestorRow<TradeSnapshot>>),
-    PrivateCommand(UnixNanos, Arc<commands::CommandObservation>),
+    Private(TraderPrivateEvent),
     PrivateGap,
     PrivateActivity,
     Authentication(Response, Option<AuthenticationReply>),
@@ -316,16 +315,15 @@ enum Event {
     Trade(Response, Option<InvestorRow<TradeSnapshot>>),
 }
 
-impl Event {
-    fn clone_private(&self) -> Self {
+impl TraderPrivateEvent {
+    fn ensure_scope(&self, broker: &str, investor: &str, account: &str) -> Result<()> {
         match self {
-            Self::PrivateOrder(at, row) => Self::PrivateOrder(*at, Arc::clone(row)),
-            Self::PrivateTrade(at, row) => Self::PrivateTrade(*at, Arc::clone(row)),
-            Self::PrivateCommand(at, row) => Self::PrivateCommand(*at, Arc::clone(row)),
-            _ => unreachable!("Only private facts are retained"),
+            Self::Order(_, row) => row.ensure_scope(broker, investor, account),
+            Self::Trade(_, row) => row.ensure_scope(broker, investor, account),
+            // Command echoes have their own exact request/scope validation.
+            Self::Command(..) => Ok(()),
         }
     }
-
 }
 
 #[derive(Clone)]
@@ -467,7 +465,7 @@ impl TraderSession {
         })?;
         Ok(Self {
             api,
-            events: TraderEvents::new(events, Arc::clone(&session_valid)),
+            events: TraderEvents::new(events),
             queries: QueryPacing::new(),
             login: None,
             account_binding: None,
@@ -594,7 +592,7 @@ impl TraderSession {
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
             if let Some(consumer) = on_private.as_deref_mut() {
                 let (broker, investor, account) = scope.as_ref().context("Missing CTP private query scope")?;
-                events.consume_private(|event| consumer(Self::scope_private_event(event, broker, investor, account)?))?;
+                events.consume_scoped_private(broker, investor, account, consumer)?;
             }
             Ok(())
         };
@@ -677,8 +675,7 @@ impl TraderSession {
         put(&mut request.CurrencyID, "CNY", "CurrencyID")?;
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
             if let Some(consumer) = on_private.as_deref_mut() {
-                events.consume_private(|event| consumer(Self::scope_private_event(
-                    event, &login.broker_id, investor_id, native_account_id)?))?;
+                events.consume_scoped_private(&login.broker_id, investor_id, native_account_id, consumer)?;
             }
             Ok(())
         };
@@ -882,8 +879,7 @@ impl TraderSession {
         let binding = self.account_binding.as_ref().context("CTP Trader account is not bound")?;
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
             if let Some(consumer) = on_private.as_deref_mut() {
-                events.consume_private(|event| consumer(Self::scope_private_event(
-                    event, &login.broker_id, &binding.investor_id, &binding.account_id)?))?;
+                events.consume_scoped_private(&login.broker_id, &binding.investor_id, &binding.account_id, consumer)?;
             }
             Ok(())
         };
@@ -910,30 +906,13 @@ impl TraderSession {
     /// time. Keep the failed event and suffix until generation retirement;
     /// this is not a durable receipt or a Core application acknowledgement.
     pub(crate) fn consume_private_events(
-        &mut self, mut consumer: impl FnMut(TraderPrivateEvent) -> Result<()>,
+        &mut self, consumer: impl FnMut(TraderPrivateEvent) -> Result<()>,
     ) -> Result<()> {
         let (login, binding) = self.query_identity()?;
         let broker = login.broker_id.clone();
         let investor = binding.investor_id.clone();
         let account = binding.account_id.clone();
-        self.events.consume_private(|event| consumer(Self::scope_private_event(
-            event, &broker, &investor, &account)?))
-    }
-
-    fn scope_private_event(event: Event, broker: &str, investor: &str, account: &str)
-        -> Result<TraderPrivateEvent> {
-        match event {
-            Event::PrivateOrder(at, row) => {
-                row.ensure_scope(broker, investor, account)?;
-                Ok(TraderPrivateEvent::Order(at, row))
-            }
-            Event::PrivateTrade(at, row) => {
-                row.ensure_scope(broker, investor, account)?;
-                Ok(TraderPrivateEvent::Trade(at, row))
-            }
-            Event::PrivateCommand(at, row) => Ok(TraderPrivateEvent::Command(at, row)),
-            _ => unreachable!("only private facts are retained"),
-        }
+        self.events.consume_scoped_private(&broker, &investor, &account, consumer)
     }
 
     /// Return on newly retained private activity; transport failures are

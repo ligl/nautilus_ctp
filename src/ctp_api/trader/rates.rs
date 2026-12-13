@@ -285,8 +285,7 @@ impl TraderSession {
         let scope = (login.broker_id.clone(), binding.investor_id.clone(), binding.account_id.clone());
         let mut deliver_private = |events: &mut TraderEvents| -> Result<()> {
             if let Some(consumer) = on_private.as_deref_mut() {
-                events.consume_private(|event| consumer(Self::scope_private_event(
-                    event, &scope.0, &scope.1, &scope.2)?))?;
+                events.consume_scoped_private(&scope.0, &scope.1, &scope.2, consumer)?;
             }
             Ok(())
         };

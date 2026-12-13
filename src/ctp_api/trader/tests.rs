@@ -261,7 +261,7 @@ async fn query_attempts_share_pacing_and_retry_with_a_fresh_id(#[case] flow_cont
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let mut events = TraderEvents::new(events, Arc::clone(&validity));
+    let mut events = TraderEvents::new(events);
     let mut pacing = QueryPacing::new();
     let started = time::Instant::now();
 
@@ -305,7 +305,7 @@ async fn query_retry_is_bounded_and_excludes_other_errors(
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let mut events = TraderEvents::new(events, Arc::clone(&validity));
+    let mut events = TraderEvents::new(events);
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = pacing
@@ -327,7 +327,7 @@ async fn a_disconnect_during_flow_control_wait_prevents_resend() {
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let mut events = TraderEvents::new(events, Arc::clone(&validity));
+    let mut events = TraderEvents::new(events);
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = pacing
@@ -350,7 +350,7 @@ async fn query_timeout_cancels_the_scheduled_resend() {
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let mut events = TraderEvents::new(events, Arc::clone(&validity));
+    let mut events = TraderEvents::new(events);
     let mut pacing = QueryPacing::new();
     let mut sent = 0;
     let result = time::timeout(
@@ -393,7 +393,7 @@ async fn pacing_does_not_submit_after_generation_is_invalidated() {
     let validity = sink.validity();
     validity.front_connected();
     validity.confirm_login().unwrap();
-    let mut events = TraderEvents::new(events, Arc::clone(&validity));
+    let mut events = TraderEvents::new(events);
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "initial query", |_| 0).await.unwrap();
     let (result, ()) = tokio::join!(
@@ -471,17 +471,17 @@ async fn order_callbacks_keep_the_exchange_identity_and_signal_private_revisions
     assert!(
         matches!(events.next().await.unwrap(), Event::Order(response, None) if response.last)
     );
-    let Event::PrivateOrder(receipt, first) = events.next().await.unwrap() else {
+    let Event::Private(TraderPrivateEvent::Order(receipt, first)) = events.next().await.unwrap() else {
         panic!("Missing first private order");
     };
     assert!(receipt.as_u64() > 0);
     assert_eq!(first.row.remaining, 2);
     assert_eq!(first.row.local.order_ref, "27");
-    let Event::PrivateOrder(_, second) = events.next().await.unwrap() else {
+    let Event::Private(TraderPrivateEvent::Order(_, second)) = events.next().await.unwrap() else {
         panic!("Missing second private order");
     };
     assert_eq!(second.row.remaining, 1);
-    let Event::PrivateTrade(_, trade) = events.next().await.unwrap() else {
+    let Event::Private(TraderPrivateEvent::Trade(_, trade)) = events.next().await.unwrap() else {
         panic!("Missing private trade");
     };
     assert_eq!(trade.row.trade_id, "71");
@@ -746,7 +746,7 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
         command_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
-    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut events = TraderEvents::new(stream);
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "first query", |_| 0).await.unwrap();
     let mut order = CThostFtdcOrderField::default();
@@ -768,7 +768,7 @@ async fn private_observations_survive_pacing_and_query_collection_in_order() {
     callbacks.on_rsp_qry_order(None, None, id, true);
     assert!(matches!(events.next(id).await.unwrap(), Event::PrivateActivity));
     assert!(matches!(events.next(id).await.unwrap(), Event::Order(response, None) if response.request_id == id && response.last));
-    let [Event::PrivateOrder(_, first), Event::PrivateTrade(_, trade1), Event::PrivateTrade(_, trade2), Event::PrivateTrade(_, conflict), Event::PrivateOrder(_, last)] =
+    let [TraderPrivateEvent::Order(_, first), TraderPrivateEvent::Trade(_, trade1), TraderPrivateEvent::Trade(_, trade2), TraderPrivateEvent::Trade(_, conflict), TraderPrivateEvent::Order(_, last)] =
         events.private_observations() else { panic!("private observations lost or reordered") };
     assert_eq!(first.row.remaining, 2);
     assert_eq!(last.row.remaining, 1);
@@ -791,7 +791,7 @@ async fn unresolved_private_observations_are_bounded_without_silent_eviction() {
     let mut callbacks = Callbacks {
         events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
-    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut events = TraderEvents::new(stream);
     let mut trade = CThostFtdcTradeField::default();
     for i in 0..MAX_PRIVATE_OBSERVATIONS {
         trade.Volume = i as i32 + 1;
@@ -803,7 +803,7 @@ async fn unresolved_private_observations_are_bounded_without_silent_eviction() {
     assert!(error.to_string().contains("capacity exceeded"));
     assert!(!validity.is_valid());
     assert_eq!(events.private_observations().len(), MAX_PRIVATE_OBSERVATIONS);
-    assert!(matches!(events.private_observations().first(), Some(Event::PrivateTrade(_, row)) if row.row.quantity == 1));
+    assert!(matches!(events.private_observations().first(), Some(TraderPrivateEvent::Trade(_, row)) if row.row.quantity == 1));
 }
 
 #[tokio::test]
@@ -818,7 +818,7 @@ async fn null_private_callback_is_an_explicit_gap_not_a_quiet_heartbeat() {
         command_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
-    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut events = TraderEvents::new(stream);
     callbacks.on_rtn_trade(None);
     assert!(!session_evidence.initial_evidence_unchanged());
     let Err(error) = events.next(0).await else { panic!("expected explicit private gap") };
@@ -840,7 +840,7 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
         command_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
-    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut events = TraderEvents::new(stream);
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "first query", |_| 0).await.unwrap();
     let mut order = CThostFtdcInputOrderField::default();
@@ -864,9 +864,9 @@ async fn native_command_replies_survive_query_pacing_without_claiming_execution(
     assert!(!session_evidence.initial_evidence_unchanged());
     assert!(session_evidence.is_transport_valid());
     pacing.send(&mut events, "next query", |_| 0).await.unwrap();
-    let [Event::PrivateCommand(_, response), Event::PrivateCommand(_, insert_error),
-        Event::PrivateCommand(_, cancel_response), Event::PrivateCommand(_, cancel_error),
-        Event::PrivateCommand(_, no_row)] = events.private_observations()
+    let [TraderPrivateEvent::Command(_, response), TraderPrivateEvent::Command(_, insert_error),
+        TraderPrivateEvent::Command(_, cancel_response), TraderPrivateEvent::Command(_, cancel_error),
+        TraderPrivateEvent::Command(_, no_row)] = events.private_observations()
         else { panic!("command observations were lost or reordered") };
     assert_eq!(response.source, CommandSource::InsertResponse);
     assert_eq!(response.api_request_id, Some(55));
@@ -913,13 +913,13 @@ async fn generic_trader_errors_preserve_unmatched_request_evidence() {
         command_revision: Arc::new(AtomicU64::new(0)),
     };
     let mut callbacks = Callbacks { events: sink, private_revision, discovery: false };
-    let mut events = TraderEvents::new(stream, validity);
+    let mut events = TraderEvents::new(stream);
     let info = CThostFtdcRspInfoField { ErrorID: 42, ..Default::default() };
     callbacks.on_rsp_error(Some(&info), 77, true);
     assert!(!session_evidence.initial_evidence_unchanged());
     assert!(matches!(events.next(88).await.unwrap(), Event::PrivateActivity));
     let revision = session_evidence.activity_revision();
-    let [Event::PrivateCommand(_, observation)] = events.private_observations()
+    let [TraderPrivateEvent::Command(_, observation)] = events.private_observations()
         else { panic!("unmatched error was lost") };
     assert_eq!(observation.source, CommandSource::GeneralError);
     assert_eq!(observation.api_request_id, Some(77));
@@ -975,7 +975,7 @@ async fn pacing_delivers_private_facts_before_the_next_query_send() {
     let mut callbacks = Callbacks {
         events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
-    let mut events = TraderEvents::new(stream, validity);
+    let mut events = TraderEvents::new(stream);
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "first", |_| 0).await.unwrap();
     let mut order = CThostFtdcOrderField::default();
@@ -987,7 +987,7 @@ async fn pacing_delivers_private_facts_before_the_next_query_send() {
         0
     }, &mut |events| {
         events.consume_private(|event| {
-            assert!(matches!(event, Event::PrivateOrder(..)));
+            assert!(matches!(event, TraderPrivateEvent::Order(..)));
             delivered.fetch_add(1, Ordering::Release);
             Ok(())
         })
@@ -1005,7 +1005,7 @@ async fn private_delivery_retires_only_successful_prefix_and_never_retries_faile
         let mut callbacks = Callbacks {
             events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
         };
-        let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+        let mut events = TraderEvents::new(stream);
         for quantity in 1..=3 {
             let trade = CThostFtdcTradeField { Volume: quantity, ..Default::default() };
             callbacks.on_rtn_trade(Some(&trade));
@@ -1013,7 +1013,7 @@ async fn private_delivery_retires_only_successful_prefix_and_never_retries_faile
         }
         let mut attempted = Vec::new();
         let error = events.consume_private(|event| {
-            let Event::PrivateTrade(_, row) = event else { panic!("Expected trade") };
+            let TraderPrivateEvent::Trade(_, row) = event else { panic!("Expected trade") };
             attempted.push(row.row.quantity);
             ensure!(attempted.len() - 1 != fail_at, "injected delivery error");
             Ok(())
@@ -1021,7 +1021,7 @@ async fn private_delivery_retires_only_successful_prefix_and_never_retries_faile
         assert!(error.to_string().contains("injected delivery error"));
         assert_eq!(attempted, (1..=fail_at as i32 + 1).collect::<Vec<_>>());
         assert_eq!(events.private_observations().iter().map(|event| {
-            let Event::PrivateTrade(_, row) = event else { panic!("Expected retained trade") };
+            let TraderPrivateEvent::Trade(_, row) = event else { panic!("Expected retained trade") };
             row.row.quantity
         }).collect::<Vec<_>>(), (fail_at as i32 + 1..=3).collect::<Vec<_>>());
         assert!(!validity.is_valid());
@@ -1038,7 +1038,7 @@ async fn private_scope_failure_retains_bad_row_and_later_valid_trade() {
     let mut callbacks = Callbacks {
         events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
-    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut events = TraderEvents::new(stream);
     for (quantity, investor) in [(1, "investor"), (2, "foreign"), (3, "investor")] {
         let mut raw = CThostFtdcTradeField { Volume: quantity, ..Default::default() };
         put(&mut raw.BrokerID, "9999", "BrokerID").unwrap();
@@ -1047,8 +1047,7 @@ async fn private_scope_failure_retains_bad_row_and_later_valid_trade() {
         assert!(matches!(events.next(0).await.unwrap(), Event::PrivateActivity));
     }
     let mut delivered = Vec::new();
-    let error = events.consume_private(|event| {
-        let event = TraderSession::scope_private_event(event, "9999", "investor", "funds")?;
+    let error = events.consume_scoped_private("9999", "investor", "funds", |event| {
         let TraderPrivateEvent::Trade(_, row) = event else { panic!("Expected trade") };
         delivered.push(row.row.quantity);
         Ok(())
@@ -1056,8 +1055,8 @@ async fn private_scope_failure_retains_bad_row_and_later_valid_trade() {
     assert!(error.to_string().contains("different investor"));
     assert_eq!(delivered, vec![1]);
     assert_eq!(events.private_observations().len(), 2);
-    assert!(matches!(&events.private_observations()[0], Event::PrivateTrade(_, row) if row.row.quantity == 2));
-    assert!(matches!(&events.private_observations()[1], Event::PrivateTrade(_, row) if row.row.quantity == 3));
+    assert!(matches!(&events.private_observations()[0], TraderPrivateEvent::Trade(_, row) if row.row.quantity == 2));
+    assert!(matches!(&events.private_observations()[1], TraderPrivateEvent::Trade(_, row) if row.row.quantity == 3));
     assert!(!validity.is_valid());
 }
 
@@ -1070,7 +1069,7 @@ async fn pacing_failure_never_sends_next_query_or_retires_failed_fact() {
     let mut callbacks = Callbacks {
         events: sink, private_revision: Arc::new(AtomicU64::new(0)), discovery: false,
     };
-    let mut events = TraderEvents::new(stream, Arc::clone(&validity));
+    let mut events = TraderEvents::new(stream);
     let mut pacing = QueryPacing::new();
     pacing.send(&mut events, "first", |_| 0).await.unwrap();
     callbacks.on_rtn_trade(Some(&CThostFtdcTradeField { Volume: 1, ..Default::default() }));

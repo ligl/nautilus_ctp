@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use nautilus_common::live::dst::time;
 
-use super::Event;
+use super::{Event, TraderPrivateEvent};
 use super::super::{callback::CallbackStream, native::NativeSessionValidity, protocol::check_send};
 
 // Bound unresolved observations until a downstream economic consumer exists.
@@ -16,15 +16,12 @@ pub(super) const MAX_PRIVATE_OBSERVATIONS: usize = 4096;
 /// Private payloads are retained, not passed to response extractors.
 pub(super) struct TraderEvents {
     stream: CallbackStream<Event>,
-    validity: Arc<NativeSessionValidity>,
-    private: Vec<Event>,
+    private: Vec<TraderPrivateEvent>,
 }
 
 impl TraderEvents {
-    pub(super) fn new(stream: CallbackStream<Event>, validity: Arc<NativeSessionValidity>) -> Self {
-        Self {
-            stream, validity, private: Vec::new(),
-        }
+    pub(super) fn new(stream: CallbackStream<Event>) -> Self {
+        Self { stream, private: Vec::new() }
     }
 
     fn ensure_session_valid(&self) -> Result<()> {
@@ -36,18 +33,18 @@ impl TraderEvents {
     /// and its untouched suffix, retire the generation, and require standard
     /// reconciliation rather than retrying in this session.
     pub(super) fn consume_private(
-        &mut self, mut consumer: impl FnMut(Event) -> Result<()>,
+        &mut self, mut consumer: impl FnMut(TraderPrivateEvent) -> Result<()>,
     ) -> Result<()> {
         self.ensure_session_valid()?;
         let mut consumed = 0;
         let result = self.private.iter().try_for_each(|event| {
-            consumer(event.clone_private())?;
+            consumer(event.clone())?;
             consumed += 1;
             Ok(())
         });
         self.private.drain(..consumed);
         if result.is_err() {
-            self.validity.invalidate();
+            self.stream.invalidate();
             log::warn!("CTP private delivery failed after {consumed} observations; {} retained for generation retirement",
                 self.private.len());
         }
@@ -55,11 +52,27 @@ impl TraderEvents {
     }
 
 
+    /// Scope validation is part of delivery, not receipt. Keep the exact
+    /// failed observation and suffix if any downstream validation fails.
+    pub(super) fn consume_scoped_private(
+        &mut self, broker: &str, investor: &str, account: &str,
+        mut consumer: impl FnMut(TraderPrivateEvent) -> Result<()>,
+    ) -> Result<()> {
+        self.consume_private(|event| {
+            event.ensure_scope(broker, investor, account)?;
+            consumer(event)
+        })
+    }
+
     pub(super) async fn next(&mut self, request_id: i32) -> Result<Event> {
-        match next_event(&mut self.stream, request_id).await? {
-            event @ (Event::PrivateOrder(..) | Event::PrivateTrade(..) | Event::PrivateCommand(..)) => {
+        match self.stream.next().await? {
+            Event::Disconnected(reason) => bail!("CTP Trader disconnected ({reason})"),
+            Event::Connected if request_id != 0 => {
+                bail!("CTP Trader connection changed during a request");
+            }
+            Event::Private(event) => {
                 let query_error = match &event {
-                    Event::PrivateCommand(_, observation)
+                    TraderPrivateEvent::Command(_, observation)
                         if observation.source == super::commands::CommandSource::GeneralError
                             && (observation.api_request_id == Some(request_id) || observation.api_request_id == Some(0)) =>
                     {
@@ -67,12 +80,22 @@ impl TraderEvents {
                     }
                     _ => None,
                 };
+                match &event {
+                    TraderPrivateEvent::Order(received_at, row) => {
+                        log::debug!("CTP private order observed at {received_at}: native status={}, submit_status={}",
+                            row.row.order_status, row.row.order_submit_status);
+                    }
+                    TraderPrivateEvent::Trade(received_at, row) => {
+                        log::debug!("CTP private trade observed at {received_at}: quantity={}", row.row.quantity);
+                    }
+                    TraderPrivateEvent::Command(..) => {}
+                }
                 if self.private.len() >= MAX_PRIVATE_OBSERVATIONS {
-                    self.validity.invalidate();
+                    self.stream.invalidate();
                     bail!("CTP unresolved private observation capacity exceeded");
                 }
                 self.private.push(event);
-                if let Some(Event::PrivateCommand(received_at, observation)) = self.private.last() {
+                if let Some(TraderPrivateEvent::Command(received_at, observation)) = self.private.last() {
                     log::debug!("CTP private command retained at {received_at}: {:?}, error_id={:?}",
                         observation.source, observation.error_id);
                 }
@@ -82,7 +105,7 @@ impl TraderEvents {
                 Ok(Event::PrivateActivity)
             }
             Event::PrivateGap => {
-                self.validity.invalidate();
+                self.stream.invalidate();
                 bail!("CTP private callback omitted its row");
             }
             event => Ok(event),
@@ -103,36 +126,6 @@ impl Drop for TraderEvents {
 pub(super) const FIRST_QUERY_ID: i32 = 3;
 pub(super) const QUERY_INTERVAL: Duration = Duration::from_millis(1100);
 const QUERY_FLOW_CONTROL_RETRIES: usize = 1;
-
-pub(super) async fn next_event(
-    events: &mut CallbackStream<Event>,
-    request_id: i32,
-) -> Result<Event> {
-    loop {
-        match events.next().await? {
-            Event::Disconnected(reason) => bail!("CTP Trader disconnected ({reason})"),
-            Event::Connected if request_id != 0 => {
-                bail!("CTP Trader connection changed during a request");
-            }
-            // Observe sanitized diagnostics here; TraderEvents retains
-            // the owned payload before a request consumer sees activity.
-            event @ Event::PrivateOrder(..) => {
-                if let Event::PrivateOrder(received_at, row) = &event {
-                    log::debug!("CTP private order observed at {received_at}: native status={}, submit_status={}",
-                        row.row.order_status, row.row.order_submit_status);
-                }
-                return Ok(event);
-            }
-            event @ Event::PrivateTrade(..) => {
-                if let Event::PrivateTrade(received_at, row) = &event {
-                    log::debug!("CTP private trade observed at {received_at}: quantity={}", row.row.quantity);
-                }
-                return Ok(event);
-            }
-            event => return Ok(event),
-        }
-    }
-}
 
 /// A logical query must either finish successfully or retire its generation.
 /// Dropping the future does not cancel an SDK request already accepted.
@@ -243,7 +236,7 @@ mod tests {
             self.stream.outstanding()
         }
     
-        pub(in crate::ctp_api::trader) fn private_observations(&self) -> &[Event] {
+        pub(in crate::ctp_api::trader) fn private_observations(&self) -> &[TraderPrivateEvent] {
             &self.private
         }
     }
