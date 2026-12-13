@@ -179,6 +179,28 @@ impl ReportRoutes {
         Ok(times)
     }
 
+    /// Reuse the first fee observation for a queried native trade, even
+    /// before Core has applied its private FillReport. This is not a Core
+    /// apply acknowledgement or permission to associate an unknown order.
+    /// The caller independently validates query scope and order ownership.
+    pub(super) fn query_commission(&self, generation: u64, account: AccountId,
+        trade: TradeId, venue: VenueOrderId, row: &TradeSnapshot) -> Result<Option<Money>> {
+        let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
+        let Some(routes) = active.as_ref() else { return Ok(None); };
+        ensure!(routes.generation == generation && routes.fault.is_none(), "CTP fill query route expired");
+        if let Some(prior) = routes.trades.get(&trade) {
+            ensure!(prior.native == *row && prior.report.venue_order_id == venue
+                && prior.report.account_id == account, "CTP queried trade conflicts with delivered evidence");
+            return Ok(Some(prior.report.commission));
+        }
+        if let Some(prior) = routes.held.get(&trade) {
+            ensure!(prior.native == *row && prior.venue == venue,
+                "CTP queried trade conflicts with held evidence");
+            return Ok(Some(prior.commission));
+        }
+        Ok(None)
+    }
+
     /// Compare a repeat account-wide mass observation with all previously
     /// retained native facts, including fills not yet associated to orders.
     /// A query is not a private stream ACK or a new quota basis. Discovery
@@ -786,6 +808,20 @@ mod tests {
             let trade = reconciliation::trade_id(id, day, "75")?;
             let expected = Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY())?;
             assert_eq!(routes.active.lock().unwrap().as_ref().unwrap().held.get(&trade).unwrap().commission, expected);
+            let venue = reconciliation::order_id(id, day, "42")?;
+            let queried = vec![InvestorRow::trade_for_test(row.clone(), "test", "investor")];
+            let query = |rate: Option<&RateFacts>| reconciliation::independent_fill_reports(
+                &queried, day, at, &cache, ClientId::from("CTP"), account, rate,
+                Some((&routes, 1)), reconciliation::FillScope::ValidatedMass);
+            // This fixture has independently validated native order terms
+            // for the simulated mass report. The fee must survive missing
+            // or later rate observations, before association and Core apply.
+            assert_eq!(query(None)?[0].commission, expected);
+            assert_eq!(query(Some(&late))?[0].commission, expected);
+            let mut conflict = row.clone();
+            conflict.quantity = 2;
+            assert!(routes.query_commission(1, account, trade, venue, &conflict).is_err());
+            assert!(routes.query_commission(2, account, trade, venue, &row).is_err());
             routes.deliver_with_fee(1, day, &emitter, event(&row),
                 |_, _| panic!("Held fee must not be recalculated"), Some(&late))?;
             let native = OrderSnapshot {
@@ -808,6 +844,8 @@ mod tests {
             assert_eq!(fill.commission, expected);
             assert_eq!(fill.instrument_id, id);
             assert_eq!(fill.trade_id, trade);
+            assert_eq!(query(None)?[0].commission, expected);
+            assert_eq!(query(Some(&late))?[0].commission, expected);
             routes.deliver_with_fee(1, day, &emitter, event(&row),
                 |_, _| panic!("Delivered fee must not be recalculated"), Some(&late))?;
             assert!(events.try_recv().is_err());

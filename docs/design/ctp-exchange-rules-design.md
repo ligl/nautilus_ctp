@@ -244,3 +244,12 @@ PhysicalInventory 接入两种运行时表示及 available(offset)，按已有�
 ### 17.1 Owner-local quota evidence intake (2026-12-13)
 
 Owner supplied the aggregate ctp-6713-quota-evidence.json after reporting extractor self-test PASS. Exactly three run entries / three connections, two locally cross-checked and one unusable; all market dictionaries contain model labels only, no candidate scope counts for DCE/CZCE/CFFEX. GFEX remains model-unproven; SHFE/INE require no dynamic quota. All entries report remote coverage and handoff UNPROVEN and seed NONE (the diagnostic never certifies these). No formula contradiction is observed, but no quota computation on real eligible scopes has been validated. The aggregate does not explain the rejected connection or establish absence of trades in the underlying captures. Earlier owner-local inventory covered a different/larger set; do not infer why only three runs entered this extract. Disposition: EVIDENCE_INSUFFICIENT, not PASS or FAIL for real quota recovery. No native gate expansion or new runtime seed. Move to consolidated offline compile/regression before further experiments; do not repeat the same extraction unless new eligible captures or a changed capture root are identified. Any actual simulated order experiment requires separate explicit authorization. No raw account, trade IDs, rates or private capture data added to repository.
+
+
+## 18. 查询报告复用首次私有成交费用（2026-12-13）
+
+当前查询费用路径此前只读取 Core 已入账 OrderFilled 或重新使用 rate facts。私有流已记录 held/已入队 FillReport 而 Core 尚未应用时，查询可能拒绝已知费用（新 rate 观察晚于成交），或者为混合额度成交重新按原生 Offset 计算。费用不可重定价，Core 应用 ACK 与原生观察是不同事实。
+
+本轮在 ReportRoutes 现有 witness 上提供只读 query_commission：限定 generation、无 route fault、完整 native TradeSnapshot 和 venue identity 相等，已交付 report 还检查 account。held 范围继承单账户代次绑定。independent_fill_reports 在 scope/time/identity/native validation 后取得首次费用，并继续执行原有 Core 归属、订单条件及数量检查；Core 已有成交保持其原始 commission，若与 witness 矛盾拒绝报告，不修改任何历史；新报告优先复用 witness，再走原有严格 rate 估算。granular fill query 与 public mass 均接入，startup isolated 路径不变。读取不建立 quota、不改变 held 状态、不宣称 Core 已应用、不抑制后续私有回报、不扩大外部 close 或实际 SDK 报单范围。六所外部私有成交合成测试增加 held/已交付但未入账的查询重用、缺失或晚到 rate、冲突及 generation 检查。尚未执行本机 Rust 测试。
+
+边界：仅覆盖已有 report-route 原生 witness 的查询复用，不是所有经济路径的最终单一所有者。首次来自查询而未由 Core 应用或私有流见证的成交、isolated Dispatch 的本地费用见证、quota 的真实初始化与 handoff 仍需收敛；不得将查询直接插入“已交付” witness 以抑制合法 callback。GFEX 混合费用模型仍待证。现有外部经济订单的 mass admission 条件和 SHFE isolated command gate 不变。

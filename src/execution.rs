@@ -353,7 +353,9 @@ impl CtpExecutionClient {
         }
         let account = self.account_id();
         let client = self.client_id;
-        self.prepare_report_task(ReportQuery::Trades, move |batch, cache, _| {
+        let routes = Arc::clone(&self.report_routes);
+        let generation = self.generation.load(Ordering::Acquire);
+        self.prepare_report_task_for_generation(generation, ReportQuery::Trades, false, move |batch, cache, _| {
             let ReportRows::Trades(rows) = batch.rows else { bail!("CTP unexpected fill report response"); };
             if let Some(range) = &window {
                 // A login day can span several civil dates. Use positive
@@ -362,7 +364,7 @@ impl CtpExecutionClient {
                     "CTP fill window outside observed session coverage");
             }
             reconciliation::independent_fill_reports(&rows, &batch.trading_day, batch.observed,
-                cache, client, account, batch.rates.as_deref(),
+                cache, client, account, batch.rates.as_deref(), Some((&routes, generation)),
                 reconciliation::FillScope::Query { instrument, venue, window })
         })
     }
@@ -417,7 +419,7 @@ impl CtpExecutionClient {
         let cache = self.cache.try_borrow().context("Nautilus execution cache is unavailable")?;
         let report = reconciliation::compose_read_only_mass(
             &orders, &trades, &positions, &cache, self.client_id, self.account_id(), self.venue(),
-            observed_from, &cancellations,
+            observed_from, &cancellations, Some((&self.report_routes, generation)),
         )?;
         check_snapshot()?;
         if !active {
