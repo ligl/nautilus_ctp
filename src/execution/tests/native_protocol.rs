@@ -1,55 +1,21 @@
-//! Native SDK protocol diagnostics, independent of Core economic state.
+//! Native SDK protocol diagnostics using the production wire and ingress path.
 //! Core persistence and order lifecycle are covered by standard_execution.
-//! No adapter-owned identity store is involved.
 
 use anyhow::{Context, Result, ensure};
-use nautilus_core::UnixNanos;
-
-use crate::ctp_api::{ExecutionCoverage, InvestorRow, LocalOrderIdentity, TraderHealth};
+use crate::ctp_api::{TraderPrivateEvent, TraderSession, ReplyEvidence};
 use crate::execution::intent::tests::{command, prepare};
 
-fn coverage(system_id: &str) -> ExecutionCoverage {
-    use crate::{common::enums::CtpExchange, ctp_api::{CtpOrderSide, Offset, OrderSnapshot, OrderState, TraderHealth}};
-    use rust_decimal::Decimal;
-    ExecutionCoverage::for_test("20261201".into(), vec![], vec![OrderSnapshot {
-        local: LocalOrderIdentity { front_id: 7, session_id: -42, order_ref: "27".into() },
-        order_status: b'3' as i8, order_submit_status: b'3' as i8,
-        exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
-        system_id: system_id.into(), side: Some(CtpOrderSide::Buy),
-        state: Some(OrderState::Resting), offset: Some(Offset::Open),
-        is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
-        price: Some(Decimal::from(3100)), insert_date: "20261201".into(),
-        insert_time: "09:00:00".into(), cancel_time: String::new(),
-        trading_day: "20261201".into(),
-    }], vec![], TraderHealth::for_test())
-        .with_account_for_test("0000", "investor", "funds")
-}
-
-#[test]
-fn order_progression_checks_all_native_rows() -> Result<()> {
-    use crate::ctp_api::{OrderState, PrivateBatch};
-    let health = TraderHealth::for_test();
-    let now: UnixNanos = 1_800_000_000_000_000_000_u64.into();
-    let make = |canceled: bool, system: &str| {
-        let mut row = coverage(system).orders.remove(0).order().clone();
-        if canceled {
-            row.state = Some(OrderState::Canceled);
-            row.order_status = b'5' as i8;
-            row.cancel_time = "09:01:00".into();
+async fn receive(session: &mut TraderSession, count: usize,
+    timeout: std::time::Duration) -> Result<Vec<TraderPrivateEvent>> {
+    nautilus_common::live::dst::time::timeout(timeout, async {
+        let mut events = Vec::new();
+        loop {
+            session.consume_private_events(|event| { events.push(event); Ok(()) })?;
+            ensure!(events.len() <= count, "Unexpected extra fixture callbacks");
+            if events.len() == count { return Ok(events); }
+            session.wait_for_private_activity().await?;
         }
-        InvestorRow::order_for_test(row, "0000", "investor", "funds", system)
-    };
-    let batch = PrivateBatch::for_orders_test(health.clone(), vec![
-        (now, make(false, "123")), (now, make(true, "123"))]);
-    let (_, row) = batch.order_progression()?;
-    assert_eq!(row.order().state, Some(OrderState::Canceled));
-    let bad = PrivateBatch::for_orders_test(health.clone(), vec![
-        (now, make(false, "123")), (now, make(true, "124"))]);
-    assert!(bad.order_progression().is_err());
-    let reverse = PrivateBatch::for_orders_test(health, vec![
-        (now, make(true, "123")), (now, make(false, "123"))]);
-    assert!(reverse.order_progression().is_err());
-    Ok(())
+    }).await.context("Fixture private callback delivery timed out")?
 }
 
 #[tokio::test]
@@ -57,7 +23,7 @@ fn order_progression_checks_all_native_rows() -> Result<()> {
 async fn native_fixture_protocol() -> Result<()> {
     use std::time::Duration;
     use crate::{config::{CtpAuthentication, CtpCredentials, CtpFrontConfig, CtpTraderConfig},
-        ctp_api::{CtpOrderSide, NativeFrontSlot, Offset, ReplyEvidence, TraderSession}};
+        ctp_api::{CtpOrderSide, NativeFrontSlot, Offset, NativeLimitOrder, OrderState}};
 
     let library = std::path::PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
     ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
@@ -81,110 +47,86 @@ async fn native_fixture_protocol() -> Result<()> {
         let coverage = session.execution_coverage(timeout).await?;
         coverage.ensure_current()?;
         assert!(coverage.orders.is_empty() && coverage.trades.is_empty() && coverage.positions.is_empty());
+        session.seed_order_refs(&coverage)?;
         let facts = prepare(&command())?;
-        let prepared = session.prepare_fixture_insert(&coverage, facts.instrument_id, CtpOrderSide::Buy,
-            Offset::Open, facts.quantity, facts.limit_price.as_decimal())?;
-        assert_eq!(prepared.trading_day(), "20261201");
-        assert_eq!(prepared.local().order_ref, "101");
-        // Allocation is monotonic even if the preparation is abandoned.
-        // Do not consume a second native send from the same query cut.
-        let unused = session.prepare_fixture_insert(&coverage, facts.instrument_id, CtpOrderSide::Buy,
-            Offset::Open, facts.quantity, facts.limit_price.as_decimal())?;
-        assert_eq!(unused.local().order_ref, "102");
-        let receipt = session.send_fixture_insert(prepared)?;
-        assert_eq!(session.fixture_command_attempt_count(), 1);
+        let mut attempt = None;
+        let code = session.dispatch_insert(NativeLimitOrder {
+            instrument: facts.instrument_id, side: CtpOrderSide::Buy, offset: Offset::Open,
+            quantity: facts.quantity, price: facts.limit_price.as_decimal(),
+        }, "rb2701", |sent| { attempt = Some(sent); Ok(()) })?;
+        let attempt = attempt.context("Missing production insert handoff")?;
+        assert_eq!(attempt.trading_day(), "20261201");
+        assert_eq!(attempt.local().order_ref, "101");
         assert!(!session.health().is_current());
         assert!(coverage.ensure_current().is_err());
-        assert!(session.send_fixture_insert(unused).is_err());
-        assert_eq!(session.fixture_command_attempt_count(), 1);
-        if scenario.starts_with("insert-unknown") {
-            assert_eq!(receipt.code, -1);
-        } else {
-            assert_eq!(receipt.code, 0);
-        }
-        // Immediate return, including success, is never a Core terminal event.
+        assert!(session.seed_order_refs(&coverage).is_err());
+        assert_eq!(code, if scenario.starts_with("insert-unknown") { -1 } else { 0 });
+
         if scenario == "insert-unknown-no-reply" {
-            assert_eq!(session.private_batch()?.len(), 0);
-            assert_eq!(session.fixture_command_attempt_count(), 1);
-            assert!(!session.health().is_current());
-            assert_eq!(session.fixture_command_attempt_count(), 1);
-        } else if scenario == "insert-error" {
-            let batch = session.fixture_private_batch(1, timeout).await?;
-            assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ReportedError(31));
-            assert!(batch.order_trade_progression().is_err());
-            assert!(session.retire_private_order(&batch).is_err());
-        } else if scenario == "insert-conflicting-reply" {
-            let batch = session.fixture_private_batch(2, timeout).await?;
-            assert!(receipt.reply(&batch, 0).is_err());
-            let (_, row) = batch.order_trade_progression()?;
-            assert!(batch.commands_resolved(row).is_err());
-            assert!(session.retire_private_order(&batch).is_err());
-            assert_eq!(session.private_batch()?.len(), 2);
-        } else if scenario == "insert-rejected" {
-            let batch = session.fixture_private_batch(2, timeout).await?;
-            assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
-            let health = session.health();
-            let (_, row) = batch.order_at(1).context("Missing native rejected order")?;
-            batch.ensure_current(&health)?;
-            assert!(row.order().system_id.is_empty());
-            assert_eq!(row.order().order_submit_status, b'4' as i8);
-            assert_eq!(row.order().order_status, b'5' as i8);
-            assert_eq!(row.order().traded, 0);
-            assert!(batch.commands_resolved(batch.order_trade_progression()?.1)?);
-            session.retire_private_order(&batch)?;
-            assert_eq!(session.private_batch()?.len(), 0);
+            session.consume_private_events(|_| anyhow::bail!("Unexpected retained reply"))?;
+            return Ok(());
+        }
+        let has_reply = scenario != "insert-accepted-no-response";
+        let count = if scenario == "insert-error" || !has_reply { 1 } else { 2 };
+        let events = receive(&mut session, count, timeout).await?;
+        if has_reply {
+            let TraderPrivateEvent::Command(_, row) = &events[0] else {
+                anyhow::bail!("Missing insert command reply");
+            };
+            if scenario == "insert-conflicting-reply" {
+                assert!(attempt.verify(row).is_err());
+            } else {
+                assert_eq!(attempt.verify(row)?, if scenario == "insert-error" {
+                    ReplyEvidence::ReportedError(31)
+                } else { ReplyEvidence::ResponseOk });
+            }
+        }
+        if scenario == "insert-error" { return Ok(()); }
+        let TraderPrivateEvent::Order(_, order) = &events[usize::from(has_reply)] else {
+            anyhow::bail!("Missing native order");
+        };
+        assert_eq!(&order.order().local, attempt.local());
+        assert_eq!(order.order().traded, 0);
+        if scenario == "insert-conflicting-reply" { return Ok(()); }
+        if scenario == "insert-rejected" {
+            assert!(order.order().system_id.is_empty());
+            assert_eq!(order.order().order_submit_status, b'4' as i8);
+            assert_eq!(order.order().order_status, b'5' as i8);
+            return Ok(());
+        }
+        assert!(!order.order().system_id.trim().is_empty());
+        assert_eq!(order.order().state, Some(OrderState::Resting));
+        let health = session.health();
+        assert!(!health.is_current() && health.is_transport_valid());
+        if matches!(scenario.as_str(), "insert-unknown-accepted" | "insert-accepted-no-response") {
+            let observed = session.execution_coverage(timeout).await?;
+            assert!(observed.ensure_current().is_err());
+            assert!(!health.is_current());
+            return Ok(());
+        }
+        let mut cancel = None;
+        let code = session.dispatch_cancel(order, facts.instrument_id, "rb2701",
+            |sent| cancel = Some(sent))?;
+        let cancel = cancel.context("Missing production cancel handoff")?;
+        if scenario == "cancel-unknown" {
+            assert_eq!(code, -1);
+            session.consume_private_events(|_| anyhow::bail!("Unexpected retained cancellation"))?;
+            return Ok(());
+        }
+        assert_eq!(code, 0);
+        let after = receive(&mut session, if scenario == "cancel-error" { 1 } else { 2 }, timeout).await?;
+        let TraderPrivateEvent::Command(_, reply) = &after[0] else {
+            anyhow::bail!("Missing cancel command reply");
+        };
+        if scenario == "cancel-error" {
+            assert_eq!(cancel.verify(reply)?, ReplyEvidence::ReportedError(32));
         } else {
-            let has_reply = scenario != "insert-accepted-no-response";
-            let batch = session.fixture_private_batch(if has_reply { 2 } else { 1 }, timeout).await?;
-            if has_reply {
-                assert_eq!(receipt.reply(&batch, 0)?, ReplyEvidence::ResponseOk);
-            }
-            let health = session.health();
-            assert!(!health.is_current() && health.is_transport_valid());
-            let (_, order) = batch.order_at(usize::from(has_reply)).context("Missing native order acceptance")?;
-            batch.ensure_current(&health)?;
-            assert!(!order.order().system_id.trim().is_empty());
-            assert_eq!(order.order().state, Some(crate::ctp_api::OrderState::Resting));
-            assert_eq!(order.order().traded, 0);
-            assert!(batch.commands_resolved(batch.order_trade_progression()?.1)?);
-            session.retire_private_order(&batch)?;
-            assert_eq!(session.private_batch()?.len(), 0);
-            assert!(batch.ensure_current(&health).is_err());
-            assert_eq!(session.fixture_command_attempt_count(), 0);
-            if matches!(scenario.as_str(), "insert-accepted-no-response" | "insert-unknown-accepted") {
-                // No refreshed cut can re-enable submission. Native query rows
-                // remain observable but cannot certify economic recovery.
-                let observed = session.execution_coverage(timeout).await?;
-                assert!(observed.ensure_current().is_err());
-                assert!(!health.is_current());
-            }
-            if !matches!(scenario.as_str(), "insert-unknown-accepted" | "insert-accepted-no-response") {
-                let cancel = session.send_fixture_cancel(order, facts.instrument_id)?;
-                if scenario == "cancel-unknown" {
-                    assert_eq!(cancel.code, -1);
-                    assert_eq!(session.private_batch()?.len(), 0);
-                    assert_eq!(session.fixture_command_attempt_count(), 1);
-                } else if scenario == "cancel-error" {
-                    assert_eq!(cancel.code, 0);
-                    let after = session.fixture_private_batch(1, timeout).await?;
-                    after.ensure_current(&health)?;
-                    assert_eq!(cancel.reply(&after, 0)?, ReplyEvidence::ReportedError(32));
-                    assert!(session.retire_private_order(&after).is_err());
-                } else {
-                    assert_eq!(cancel.code, 0);
-                    let after = session.fixture_private_batch(2, timeout).await?;
-                    assert!(batch.ensure_current(&health).is_err());
-                    assert_eq!(cancel.reply(&after, 0)?, ReplyEvidence::ResponseOk);
-                    let (_, row) = after.order_at(1).context("Missing native cancellation")?;
-                    after.ensure_current(&health)?;
-                    assert_eq!(row.order().state, Some(crate::ctp_api::OrderState::Canceled));
-                    assert_eq!(row.order().traded, 0);
-                    assert!(after.commands_resolved(after.order_trade_progression()?.1)?);
-                    session.retire_private_order(&after)?;
-                    assert_eq!(session.private_batch()?.len(), 0);
-                    assert_eq!(session.fixture_command_attempt_count(), 0);
-                }
-            }
+            assert_eq!(cancel.verify(reply)?, ReplyEvidence::ResponseOk);
+            let TraderPrivateEvent::Order(_, row) = &after[1] else {
+                anyhow::bail!("Missing canceled order");
+            };
+            assert_eq!(row.order().state, Some(OrderState::Canceled));
+            assert_eq!(row.order().traded, 0);
         }
         Ok(())
     }.await;

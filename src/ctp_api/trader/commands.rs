@@ -9,9 +9,6 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 use super::{AccountBinding, LocalOrderIdentity, Offset, OrderSide, TraderLogin};
 use super::super::protocol::{put, sdk_decimal, text};
 use crate::common::{enums::{CtpExchange, split_future_id}, exchange_rules::ExchangeRules};
-#[cfg(test)]
-use crate::common::enums::native_future_symbol;
-
 /// A transient encoding input, not an additional OMS or persistent intent.
 pub(super) struct LimitOrder<'a> {
     pub instrument: InstrumentId,
@@ -354,51 +351,12 @@ impl CommandObservation {
     }
 }
 
-/// Immutable result at the time a native attempt was fully consumed.
-/// This is a protocol witness, not an updatable order state.
-#[derive(Clone, Copy)]
-pub(super) enum CommandOutcome {
-    Accepted, Rejected, Canceled, Filled,
-}
-
-impl CommandOutcome {
-    pub(super) fn from_order(row: &super::OrderSnapshot) -> Option<Self> {
-        if row.order_status == b'5' as i8 && row.order_submit_status == b'4' as i8
-            && row.system_id.is_empty() && row.traded == 0
-        {
-            Some(Self::Rejected)
-        } else if !row.system_id.is_empty() {
-            match row.state? {
-                super::OrderState::Resting | super::OrderState::Partial => Some(Self::Accepted),
-                super::OrderState::Canceled => Some(Self::Canceled),
-                super::OrderState::Filled => Some(Self::Filled),
-            }
-        } else { None }
-    }
-}
-
 impl CommandAttempt {
     pub(crate) fn id(&self) -> i32 { self.id }
 
     pub(crate) fn local(&self) -> &LocalOrderIdentity { &self.local }
 
     pub(crate) fn trading_day(&self) -> &str { &self.trading_day }
-
-    pub(super) fn accepts_outcome(&self, outcome: CommandOutcome, evidence: Option<ReplyEvidence>) -> bool {
-        use CommandOutcome::*;
-        match &self.payload {
-            CommandPayload::Insert(_) => match evidence {
-                None | Some(ReplyEvidence::ResponseOk) => true,
-                Some(ReplyEvidence::ReportedError(_)) => matches!(outcome, Rejected),
-                Some(ReplyEvidence::Incomplete) => false,
-            },
-            CommandPayload::Cancel(_) => match evidence {
-                None | Some(ReplyEvidence::ResponseOk) => matches!(outcome, Canceled | Filled),
-                Some(ReplyEvidence::ReportedError(_)) => matches!(outcome, Filled),
-                Some(ReplyEvidence::Incomplete) => false,
-            },
-        }
-    }
 
     /// Confirm protocol attribution independently of the economic result.
     pub(crate) fn verify(&self, reply: &CommandObservation) -> Result<ReplyEvidence> {
@@ -408,52 +366,6 @@ impl CommandAttempt {
         }
     }
 
-    /// A matched response may be retired only with an independently
-    /// confirmed native order outcome. It never creates that outcome.
-    pub(super) fn resolved_by(&self, observation: &super::InvestorRow<super::OrderSnapshot>,
-        evidence: Option<ReplyEvidence>,
-    ) -> Result<bool> {
-        let row = observation.order();
-        ensure!(self.local == row.local && self.trading_day == row.trading_day,
-            "CTP command attempt belongs to a different order");
-        let outcome = CommandOutcome::from_order(row);
-        match &self.payload {
-            CommandPayload::Insert(echo) => {
-                observation.ensure_scope(&echo.broker, &echo.investor, &echo.account)?;
-                ensure!(echo.exchange == row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP order exchange"))?.as_str()
-                    && echo.instrument == row.instrument && echo.order_ref == row.local.order_ref
-                    && echo.quantity == row.quantity && echo.price == row.price
-                    && row.side.is_some_and(|side| match side {
-                        OrderSide::Buy => echo.direction as u8 == THOST_FTDC_D_Buy,
-                        OrderSide::Sell => echo.direction as u8 == THOST_FTDC_D_Sell,
-                    })
-                    && row.offset.is_some_and(|offset| match offset {
-                        Offset::Open => echo.offsets.first().copied() == Some(THOST_FTDC_OF_Open as i8),
-                        Offset::CloseToday => echo.offsets.first().copied() == Some(THOST_FTDC_OF_CloseToday as i8),
-                        Offset::CloseYesterday => echo.offsets.first().copied() == Some(THOST_FTDC_OF_CloseYesterday as i8),
-                        Offset::Close => echo.offsets.first().copied() == Some(THOST_FTDC_OF_Close as i8),
-                    }) && row.is_speculative_limit_day,
-                    "CTP command attempt economics conflict with native order");
-                Ok(outcome.is_some_and(|outcome| self.accepts_outcome(outcome, evidence)))
-            }
-            CommandPayload::Cancel(echo) => {
-                // The original order carries the funds account; cancel
-                // payloads do not. Match exact raw venue identity.
-                ensure!(echo.broker == observation.broker_id && echo.investor == observation.investor_id
-                    && echo.invest_unit == observation.invest_unit_id
-                    && echo.exchange == row.exchange.as_ref().map_err(|_| anyhow::anyhow!("Unknown CTP order exchange"))?.as_str()
-                    && echo.instrument == row.instrument && echo.local == row.local
-                    && !row.system_id.is_empty() && observation.raw_system_id() == Some(echo.system_id.as_str()),
-                    "CTP cancellation attempt conflicts with native order");
-                // A fully filled order cannot be canceled. Its terminal
-                // economics (checked by the host before acknowledgement)
-                // resolve a matched cancellation attempt even if the action
-                // returned an error. No synthetic CancelRejected follows a
-                // Filled terminal. A cancel error plus Canceled is ambiguous.
-                Ok(outcome.is_some_and(|outcome| self.accepts_outcome(outcome, evidence)))
-            }
-        }
-    }
 }
 
 /// Wire terms for one CTP limit order. The session assigns protocol identity.
@@ -737,45 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn matched_cancel_reply_resolution_depends_on_actual_terminal_order() {
-        let local = local();
-        let target = CancelTarget { instrument: "rb2701-XSGE.CTP".parse().unwrap(), raw_symbol: "rb2701",
-            trading_day: "20261209", local: &local, raw_system_id: Some("  42") };
-        let request = cancel_request(&login(), &binding(), &target, 71, 4).unwrap();
-        let attempt = CommandAttempt { id: 71, trading_day: target.trading_day.into(),
-            local: local.clone(), payload: CommandPayload::Cancel(CancelEcho::from(&request)) };
-        let observation = |state, traded| {
-            super::super::InvestorRow::order_for_test(super::super::OrderSnapshot {
-                local: local.clone(), exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(),
-                system_id: "42".into(), side: Some(OrderSide::Buy), state,
-                offset: Some(Offset::Open), is_speculative_limit_day: true,
-                order_status: match state {
-                    Some(super::super::OrderState::Filled) => b'0' as i8,
-                    Some(super::super::OrderState::Canceled) => b'5' as i8,
-                    _ => b'3' as i8,
-                },
-                order_submit_status: b'3' as i8, quantity: 1, traded, remaining: 1 - traded,
-                price: Some(Decimal::from(3100)), insert_date: "20261209".into(),
-                insert_time: "09:00:00".into(), cancel_time: "09:01:00".into(),
-                trading_day: "20261209".into(),
-            }, "0000", "investor", "funds", "  42")
-        };
-        let resting = observation(Some(super::super::OrderState::Resting), 0);
-        let canceled = observation(Some(super::super::OrderState::Canceled), 0);
-        let filled = observation(Some(super::super::OrderState::Filled), 1);
-        assert!(!attempt.resolved_by(&resting, None).unwrap());
-        assert!(attempt.resolved_by(&canceled, None).unwrap());
-        assert!(attempt.resolved_by(&filled, None).unwrap());
-        assert!(!attempt.resolved_by(&resting, Some(ReplyEvidence::ResponseOk)).unwrap());
-        assert!(!attempt.resolved_by(&resting, Some(ReplyEvidence::ReportedError(32))).unwrap());
-        assert!(attempt.resolved_by(&canceled, Some(ReplyEvidence::ResponseOk)).unwrap());
-        assert!(!attempt.resolved_by(&canceled, Some(ReplyEvidence::ReportedError(32))).unwrap());
-        assert!(attempt.resolved_by(&filled, Some(ReplyEvidence::ResponseOk)).unwrap());
-        assert!(attempt.resolved_by(&filled, Some(ReplyEvidence::ReportedError(32))).unwrap());
-        assert!(!attempt.resolved_by(&filled, Some(ReplyEvidence::Incomplete)).unwrap());
-    }
-
-    #[test]
     fn cancel_uses_original_session_and_unmodified_system_id() {
         let mut original = local();
         original.session_id = -31;
@@ -805,161 +678,3 @@ mod tests {
 }
 
 
-// These SDK calls are compiled ONLY into the test binary. The production
-// client still denies commands; a fixture is not a trading admission policy.
-#[cfg(test)]
-pub(crate) struct FixtureInsert {
-    local: LocalOrderIdentity,
-    trading_day: String,
-    health: super::TraderHealth,
-    request: CThostFtdcInputOrderField,
-    id: i32,
-}
-
-#[cfg(test)]
-impl FixtureInsert {
-    pub(crate) fn local(&self) -> &LocalOrderIdentity { &self.local }
-    pub(crate) fn trading_day(&self) -> &str { &self.trading_day }
-}
-
-#[cfg(test)]
-pub(crate) struct FixtureInsertReceipt {
-    pub code: i32,
-    request: CThostFtdcInputOrderField,
-    id: i32,
-}
-
-#[cfg(test)]
-pub(crate) struct FixtureCancelReceipt {
-    pub code: i32,
-    request: CThostFtdcInputOrderActionField,
-    id: i32,
-}
-
-#[cfg(test)]
-impl FixtureInsertReceipt {
-    pub(crate) fn reply(&self, batch: &super::PrivateBatch, index: usize) -> Result<ReplyEvidence> {
-        match batch.events.get(index) {
-            Some(super::Event::PrivateCommand(_, row)) => row.verify_insert_reply(&self.request, self.id),
-            _ => anyhow::bail!("Expected native insert reply"),
-        }
-    }
-}
-
-#[cfg(test)]
-impl FixtureCancelReceipt {
-    pub(crate) fn reply(&self, batch: &super::PrivateBatch, index: usize) -> Result<ReplyEvidence> {
-        match batch.events.get(index) {
-            Some(super::Event::PrivateCommand(_, row)) => row.verify_cancel_reply(&self.request, self.id),
-            _ => anyhow::bail!("Expected native cancel reply"),
-        }
-    }
-}
-
-#[cfg(test)]
-impl super::TraderSession {
-    /// Controlled native protocol preparation, independent of Core persistence.
-    /// The reference allocator remains owned by this fixture session across preparations.
-    pub(crate) fn prepare_fixture_insert(&mut self, coverage: &super::ExecutionCoverage,
-        instrument: InstrumentId, side: OrderSide, offset: Offset, quantity: i32,
-        price: Decimal,
-    ) -> Result<FixtureInsert> {
-        ensure_isolated_send_scope(instrument)?;
-        coverage.ensure_current()?;
-        let health = self.health();
-        ensure!(health.same_generation(&coverage.health), "Foreign fixture coverage");
-        coverage.ensure_current()?;
-        let (login, binding) = self.query_identity()?;
-        coverage.ensure_account(&login.broker_id, &binding.investor_id, &binding.account_id)?;
-        if self.fixture_order_refs.is_none() {
-            self.fixture_order_refs = Some(login.order_ref_allocator()?);
-        }
-        let login = self.login.as_ref().context("CTP Trader is not logged in")?;
-        let allocator = self.fixture_order_refs.as_mut().context("Missing fixture reference allocator")?;
-        ensure!(login.trading_day == coverage.login_trading_day,
-            "Fixture reference allocator day changed");
-        for row in &coverage.orders {
-            login.observe_order_ref(allocator, &row.trading_day, &row.local)?;
-        }
-        let local = login.local_order_identity(allocator.allocate()?);
-        let trading_day = login.trading_day.clone();
-        // Query IDs and native command IDs cannot alias in a single session.
-        let id = self.queries.reserve_id()?;
-        let (login, binding) = self.query_identity()?;
-        let raw_symbol = native_future_symbol(&instrument)?;
-        let request = insert_request(login, binding, &LimitOrder {
-            instrument, raw_symbol: raw_symbol.as_ref(), local: &local, side, offset, quantity, price,
-        }, id)?;
-        coverage.ensure_current()?;
-        Ok(FixtureInsert { local, trading_day, health, request, id })
-    }
-
-    /// One SDK attempt. Return the raw code even when negative: do not emit a
-    /// terminal event or retry merely because the immediate return failed.
-    pub(crate) fn send_fixture_insert(&mut self, prepared: FixtureInsert) -> Result<FixtureInsertReceipt> {
-        ensure!(self.health().same_generation(&prepared.health),
-            "Fixture submit generation changed before send");
-        // Test-only initial command latch, not a reusable admission cut.
-        prepared.health.claim_initial_command()?;
-        let mut request = prepared.request;
-        let before = InsertEcho::from(&request);
-        self.events.register_attempt(CommandAttempt {
-            id: prepared.id, trading_day: prepared.trading_day, local: prepared.local,
-            payload: CommandPayload::Insert(InsertEcho::from(&request)),
-        })?;
-        ensure!(prepared.health.is_transport_valid() && prepared.health.private_revision() == 0,
-            "Native evidence changed before fixture send");
-        let code = self.api.req_order_insert(&mut request, prepared.id);
-        ensure!(InsertEcho::from(&request) == before, "Fixture mutated the original insert request");
-        Ok(FixtureInsertReceipt { code, request, id: prepared.id })
-    }
-
-    /// Fixture-only cancellation using the exact raw order observation.
-    /// Real inventory/funds/recovery admission remains intentionally closed.
-    pub(crate) fn send_fixture_cancel(&mut self, observation: &super::InvestorRow<super::OrderSnapshot>,
-        instrument: InstrumentId,
-    ) -> Result<FixtureCancelReceipt> {
-        let (login, binding) = self.query_identity()?;
-        observation.validate(login, binding)?;
-        let row = observation.order();
-        ensure!(row.instrument == native_future_symbol(&instrument)?.as_ref()
-            && row.exchange.as_ref().ok() == Some(&CtpExchange::Shfe)
-            && row.state == Some(super::OrderState::Resting)
-            && row.traded == 0 && row.remaining == row.quantity,
-            "Fixture cancellation target mismatch");
-        let raw = observation.raw_system_id().context("Missing raw fixture OrderSysID")?;
-        ensure!(!row.system_id.is_empty() && raw.trim() == row.system_id, "Fixture venue identity mismatch");
-        let id = self.queries.reserve_id()?;
-        let (login, binding) = self.query_identity()?;
-        let mut request = cancel_request(login, binding, &CancelTarget {
-            instrument, raw_symbol: &row.instrument, trading_day: &row.trading_day, local: &row.local, raw_system_id: Some(raw),
-        }, id, id)?;
-        self.events.register_attempt(CommandAttempt {
-            id, trading_day: row.trading_day.clone(), local: row.local.clone(),
-            payload: CommandPayload::Cancel(CancelEcho::from(&request)),
-        })?;
-        // A cancellation can also invalidate a refreshed inventory cut
-        // before its first callback (including an unknown immediate return).
-        self.health().record_followup_command()?;
-        let code = self.api.req_order_action(&mut request, id);
-        Ok(FixtureCancelReceipt { code, request, id })
-    }
-
-    /// Wait on actual callback delivery, not a fixed delay. Fixture asserts
-    /// the exact number of responses it generates, including reentrant ones.
-    pub(crate) async fn fixture_private_batch(&mut self, expected: usize,
-        timeout: std::time::Duration,
-    ) -> Result<super::PrivateBatch> {
-        nautilus_common::live::dst::time::timeout(timeout, async {
-            loop {
-                if let Ok(batch) = self.private_batch() {
-                    ensure!(batch.len() <= expected, "Unexpected extra fixture private callbacks");
-                    if batch.len() == expected {
-                        return Ok(batch);
-                    }
-                }
-                self.wait_for_private_activity().await?;
-            }
-        }).await.context("Fixture private callback delivery timed out")?
-    }
-}

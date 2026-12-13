@@ -21,5 +21,3 @@ pub(crate) use trader::{
 };
 #[cfg(test)]
 pub(crate) use trader::PositionDetailSnapshot;
-#[cfg(all(test, unix))]
-pub(crate) use trader::PrivateBatch;
