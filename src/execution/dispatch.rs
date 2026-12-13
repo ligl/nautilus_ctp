@@ -391,7 +391,7 @@ impl Dispatch {
     /// no invented OrderSysID, no claim that absence is terminal.
     pub(super) fn project_pending_query(&mut self, context: &OrderContext,
         rows: &[InvestorRow<OrderSnapshot>], day: &str, observed: UnixNanos,
-        physical: &mut PhysicalAvailability) -> Result<OrderStatusReport> {
+        physical: &mut PhysicalAvailability, routes: &ReportRoutes, epoch: u64) -> Result<OrderStatusReport> {
         let id = context.identity.client_order_id;
         ensure!(self.baseline_day.as_deref() == Some(day), "CTP pending query outside native generation");
         let order = self.orders.get_mut(&id).context("CTP pending order has no active native selector")?;
@@ -409,6 +409,10 @@ impl Dispatch {
             report.order_status == OrderStatus::Canceled && qty == row.traded && at == report.ts_last),
             "CTP pending query conflicts with delivered native facts");
         let venue = report.venue_order_id;
+        let (instrument, resolved, report_owned) = routes.resolve_native_order(epoch,
+            &row.instrument, &row.exchange, &row.trading_day, &row.system_id)?;
+        ensure!(instrument == order.instrument.id() && resolved == venue && !report_owned,
+            "CTP pending query conflicts with report-owned venue or definition");
         ensure!(self.by_venue.get(&venue).is_none_or(|owner| *owner == id)
             && !self.held.contains_key(&venue), "CTP pending query overlaps unresolved native trade or other owner");
         if let Some((bound, prior)) = &order.venue {
@@ -533,17 +537,14 @@ impl Dispatch {
     /// One routing decision for every callback. In particular, the
     /// absence of a tracked association is not evidence of external
     /// ownership when a pending submit or conflicting selector exists.
-    fn owns_event(&self, routes: &ReportRoutes, epoch: u64, event: &TraderPrivateEvent,
-        identity: Option<(InstrumentId, VenueOrderId)>) -> Result<bool> {
+    fn owns_event(&self, event: &TraderPrivateEvent,
+        identity: Option<(InstrumentId, VenueOrderId)>, report_owned: bool) -> Result<bool> {
         match event {
             TraderPrivateEvent::Command(..) => Ok(true),
             TraderPrivateEvent::Order(_, observation) => {
                 let row = observation.order();
                 if self.by_local.contains_key(&row.local) {
-                    if let Some((_, venue)) = identity {
-                        ensure!(!routes.has_order_witness(epoch, venue)?,
-                            "CTP venue has conflicting native owners");
-                    }
+                    ensure!(!report_owned, "CTP venue has conflicting native owners");
                     return Ok(true);
                 }
                 let (id, venue) = identity.context("CTP unbound private order lacks venue identity")?;
@@ -557,7 +558,7 @@ impl Dispatch {
             TraderPrivateEvent::Trade(_, observation) => {
                 let row = observation.trade();
                 let (id, venue) = identity.context("CTP private trade lacks venue identity")?;
-                if routes.has_order_witness(epoch, venue)? {
+                if report_owned {
                     ensure!(!self.by_venue.contains_key(&venue), "CTP venue has conflicting native owners");
                     return Ok(false);
                 }
@@ -583,18 +584,18 @@ impl Dispatch {
             // Resolve a native venue once for this serialized callback.
             // Local selectors without OrderSysID remain unbound; no invented
             // venue identity or second instrument definition index.
-            let identity = match &event {
-                TraderPrivateEvent::Order(_, row) if !row.system_id.is_empty() => {
-                    let id = routes.resolve_native(epoch, &row.instrument, &row.exchange)?;
-                    Some((id, order_id(id, &row.trading_day, &row.system_id)?))
-                }
-                TraderPrivateEvent::Trade(_, row) => {
-                    let id = routes.resolve_native(epoch, &row.instrument, &row.exchange)?;
-                    Some((id, order_id(id, &row.trading_day, &row.system_id)?))
-                }
+            let resolved = match &event {
+                TraderPrivateEvent::Order(_, row) if !row.system_id.is_empty() =>
+                    Some(routes.resolve_native_order(epoch, &row.instrument, &row.exchange,
+                        &row.trading_day, &row.system_id)?),
+                TraderPrivateEvent::Trade(_, row) =>
+                    Some(routes.resolve_native_order(epoch, &row.instrument, &row.exchange,
+                        &row.trading_day, &row.system_id)?),
                 _ => None,
             };
-            let tracked = self.owns_event(routes, epoch, &event, identity)?;
+            let identity = resolved.map(|(id, venue, _)| (id, venue));
+            let report_owned = resolved.is_some_and(|(_, _, owned)| owned);
+            let tracked = self.owns_event(&event, identity, report_owned)?;
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
                 let (instrument, venue) = identity.context("CTP private trade lacks venue identity")?;

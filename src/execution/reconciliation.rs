@@ -1510,8 +1510,16 @@ mod tests {
                 Some(Money::from_decimal_exact(Decimal::new(31062, 4), Currency::CNY()).unwrap()));
             assert_eq!(routes.query_commission(1, account, trade_id, venue, mixed.trades[0].trade()).unwrap(),
                 Some(Money::from("2 CNY")));
-            assert!(routes.has_order_witness(1, venue).unwrap());
-            assert!(routes.has_order_witness(1, external_venue).unwrap());
+            assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
+                "20261201", "42").unwrap(), (id, venue, true));
+            assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
+                "20261201", "43").unwrap(), (id, external_venue, true));
+            assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
+                "20261201", "44").unwrap(), (id, order_id(id, "20261201", "44").unwrap(), false));
+            assert!(routes.resolve_native_order(2, "rb2701", &Ok(CtpExchange::Shfe),
+                "20261201", "42").is_err());
+            assert!(routes.resolve_native_order(1, "unregistered", &Ok(CtpExchange::Shfe),
+                "20261201", "42").is_err());
             let replay = crate::ctp_api::TraderPrivateEvent::Trade(at, std::sync::Arc::new(mixed.trades[0].clone()));
             assert!(routes.is_covered_replay(1, &replay).unwrap());
             let replay = crate::ctp_api::TraderPrivateEvent::Order(at, std::sync::Arc::new(mixed.orders[0].clone()));

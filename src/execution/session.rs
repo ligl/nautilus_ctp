@@ -647,7 +647,7 @@ impl TraderWorker {
                                 };
                                 ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
                                     && session.health().is_transport_valid(), "CTP pending order query scope changed");
-                                dispatch.project_pending_query(&context, &rows, &day, batch.observed, physical)
+                                dispatch.project_pending_query(&context, &rows, &day, batch.observed, physical, &self.report_routes, epoch)
                             });
                             if let Some(response) = response {
                                 let _ = response.send(result);

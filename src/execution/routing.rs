@@ -583,25 +583,27 @@ impl ReportRoutes {
         }
     }
 
-    /// Prefer a proven report-owned venue to a coincident OrderRef of an
-    /// unresolved new submit. Trade rows have no FrontID/SessionID.
-    pub(super) fn has_order_witness(&self, generation: u64, venue: VenueOrderId) -> Result<bool> {
+    /// Resolve the native definition and report-side venue claim in the same
+    /// short critical section. A report-owned venue outranks a coincident
+    /// OrderRef on an unresolved submit; a trade has no FrontID/SessionID.
+    pub(super) fn resolve_native_order(&self, generation: u64, raw: &str,
+        exchange: &Result<CtpExchange, UnknownCtpExchange>, day: &str, system_id: &str)
+        -> Result<(InstrumentId, VenueOrderId, bool)> {
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
         let routes = active.as_ref().filter(|routes| routes.generation == generation && routes.fault.is_none())
             .context("CTP report route unavailable for native ownership")?;
-        Ok(routes.native_orders.contains_key(&venue))
+        let id = routes.resolve_native(raw, exchange)?;
+        let venue = reconciliation::order_id(id, day, system_id)?;
+        Ok((id, venue, routes.native_orders.contains_key(&venue)))
     }
 
     /// Reuse the native definition index; no Core cache access on worker.
     pub(super) fn resolve_native(&self, generation: u64, raw: &str,
         exchange: &Result<CtpExchange, UnknownCtpExchange>) -> Result<InstrumentId> {
-        let exchange = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         let active = self.active.lock().map_err(|_| anyhow::anyhow!("CTP report route handoff unavailable"))?;
-        let routes = active.as_ref().filter(|routes| routes.generation == generation)
+        let routes = active.as_ref().filter(|routes| routes.generation == generation && routes.fault.is_none())
             .context("CTP native identity outside active definition scope")?;
-        ensure!(routes.fault.is_none(), "CTP report route invalidated");
-        Ok(routes.definitions.get(&(exchange, raw.to_owned()))
-            .context("Missing native instrument definition")?.id())
+        routes.resolve_native(raw, exchange)
     }
 
     /// The serialized private consumer checks report-side claims before
@@ -891,6 +893,13 @@ impl ActiveRoutes {
                 Ok(entry.insert(TradeWitness { native: row.clone(), venue, commission: fee, coverage }))
             }
         }
+    }
+
+    fn resolve_native(&self, raw: &str, exchange: &Result<CtpExchange, UnknownCtpExchange>)
+        -> Result<InstrumentId> {
+        let exchange = *exchange.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok(self.definitions.get(&(exchange, raw.to_owned()))
+            .context("Missing native instrument definition")?.id())
     }
 
     fn insert_definition(&mut self, definition: InstrumentAny) -> Result<()> {
