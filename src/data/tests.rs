@@ -317,7 +317,7 @@ fn raw_input_at<Receipt>(received_at: Receipt) -> RawMarketData<Receipt> {
     RawMarketData {
         sdk_instrument_id: "rb2701".into(),
         exchange_id: "SHFE".into(),
-        exchange_instrument_id: String::new(),
+        exchange_instrument_id: Default::default(),
         trading_day: "20261130".into(),
         action_day: "20261130".into(),
         update_time: "09:00:00".into(),
@@ -352,7 +352,7 @@ fn raw_input_at<Receipt>(received_at: Receipt) -> RawMarketData<Receipt> {
 fn raw_input_resolves_identity_before_projection() {
     let mut raw = raw_input();
     assert!(MarketSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_ok());
-    raw.exchange_id.clear();
+    raw.exchange_id = Default::default();
     assert!(MarketSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_ok());
     raw.exchange_id = "DCE".into();
     assert!(MarketSnapshot::from_raw(&mut raw, &instrument(), true, true, true, true).is_err());
@@ -364,12 +364,13 @@ fn raw_input_resolves_identity_before_projection() {
 }
 
 #[test]
-fn normalization_moves_owned_labels_and_skips_unused_price_fields() {
+fn normalization_preserves_inline_labels_and_skips_unused_price_fields() {
     let mut raw = raw_input();
-    let label = raw.trading_day.as_ptr();
+    assert!(matches!(&raw.trading_day, WireText::Inline { .. }));
     let normalized = MarketSnapshot::from_raw(&mut raw, &instrument(), false, false, false, false).unwrap();
-    assert_eq!(normalized.trading_day.as_ptr(), label);
-    assert!(raw.trading_day.is_empty());
+    assert_eq!(normalized.trading_day.as_str(), "20261130");
+    assert!(matches!(&normalized.trading_day, WireText::Inline { .. }));
+    assert!(raw.trading_day.as_str().is_empty());
     assert_eq!(normalized.volume, 42);
     assert_eq!(normalized.turnover, Some(Decimal::from(1_302_000)));
     assert!(normalized.last_price.is_none());
@@ -378,9 +379,34 @@ fn normalization_moves_owned_labels_and_skips_unused_price_fields() {
     let mut raw = raw_input();
     let normalized = MarketSnapshot::from_raw(&mut raw, &instrument(), true, false, true, false).unwrap();
     assert_eq!(normalized.last_price, Some(Decimal::from(3100)));
-    assert_eq!(raw.trading_day, "20261130");
+    assert_eq!(raw.trading_day.as_str(), "20261130");
     assert_eq!(raw.bids[0].price, Some(f64::MAX));
     assert_eq!(raw.bids[0].volume, 5);
+}
+
+#[test]
+fn inline_timestamp_matches_legacy_formatter() {
+    let mut row = captured_quote();
+    for day in ["20261214", "20260229", "20240229", "2026", "2026-12-14", "99991231"] {
+        for clock in ["09:00:00", "21:00:59", "23:59:59", "24:00:00", "9:00:00", "00:00:60", ""] {
+            for millis in [0, 1, 10, 99, 100, 500, 999] {
+                row.action_day = day.into();
+                row.update_time = clock.into();
+                row.update_millis = millis;
+                let expected = DateTime::strptime("%Y%m%d %H:%M:%S%.f",
+                    format!("{day} {clock}.{millis:03}"));
+                match (snapshot_datetime(&row), expected) {
+                    (Ok(actual), Ok(expected)) => assert_eq!(actual, expected),
+                    (Err(_), Err(_)) => {},
+                    pair => panic!("CTP datetime mismatch for {day} {clock}.{millis:03}: {pair:?}"),
+                }
+            }
+        }
+    }
+    for millis in [-1, 1000] {
+        row.update_millis = millis;
+        assert!(snapshot_datetime(&row).is_err());
+    }
 }
 
 #[rstest]
@@ -499,9 +525,9 @@ fn captured_quote() -> MarketSnapshot {
             .unwrap()
             .unwrap_or(CtpExchange::Shfe)
             .mic()).parse().unwrap(),
-        action_day: text("ActionDay"),
-        trading_day: String::new(),
-        update_time: text("UpdateTime"),
+        action_day: text("ActionDay").into(),
+        trading_day: Default::default(),
+        update_time: text("UpdateTime").into(),
         update_millis: int("UpdateMillisec"),
         bids,
         asks,
@@ -1010,7 +1036,7 @@ fn conflicting_auction_observations_cannot_publish_a_partial_opening_bar() {
         ] {
             let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
             if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
-                if frame.update_time == "21:00:00" {
+                if frame.update_time.as_str() == "21:00:00" {
                     assert!(matches!(observation.activity, BarActivity::Rebase));
                     assert!(observation.opening_auction.is_none());
                 }
@@ -1461,7 +1487,7 @@ fn late_bar_frame_advances_counter_without_attributing_its_trades_to_next_window
         row("21:02:00", 19, 104),
         row("21:02:59", 19, 104),
     ] {
-        if frame.update_time == "21:00:59" {
+        if frame.update_time.as_str() == "21:00:59" {
             let first = bars.close(frame.received, &instrument).unwrap().unwrap();
             assert_eq!(first.ts_event, row("21:01:00", 0, 0).received);
             assert_eq!(first.volume, Quantity::from(12));
@@ -1475,10 +1501,10 @@ fn late_bar_frame_advances_counter_without_attributing_its_trades_to_next_window
             )
             .unwrap()
         {
-            if frame.update_time == "21:00:59" {
+            if frame.update_time.as_str() == "21:00:59" {
                 assert!(matches!(observation.activity, bar_observation::BarActivity::Trade { quantity: 5, .. }));
             }
-            if frame.update_time == "21:01:03" {
+            if frame.update_time.as_str() == "21:01:03" {
                 assert!(matches!(observation.activity, bar_observation::BarActivity::Trade { quantity: 1, .. }));
             }
             bars.ingest_on_day(observation, snapshots.plan().unwrap());
@@ -1913,10 +1939,10 @@ fn recess_increment_without_close_endpoint_is_not_allocated_to_the_reopen() {
         if frame.volume == 1020 {
             assert!(matches!(observation.activity, BarActivity::Unallocated { quantity: 20, .. }));
         }
-        if frame.update_time == "10:30:30" {
+        if frame.update_time.as_str() == "10:30:30" {
             assert!(matches!(observation.activity, BarActivity::Trade { quantity: 3, .. }));
         }
-        if frame.update_time == "10:30:59" {
+        if frame.update_time.as_str() == "10:30:59" {
             assert!(matches!(observation.activity, BarActivity::NoTrade));
         }
         for bar in &mut series {
@@ -2244,7 +2270,7 @@ fn same_phase_positive_cross_window_increment_is_sampled_consistently(
     ] {
         let snapshot = TimedSnapshot::new(&frame, &instrument).unwrap();
         if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
-            if frame.update_time == "09:01:00" {
+            if frame.update_time.as_str() == "09:01:00" {
                 // The same observed increment is sampled for every period.
                 assert!(matches!(observation.activity, BarActivity::Trade { quantity: 3, .. }));
                 assert_eq!(observation.continuous_delta.unwrap().previous_timestamp,
@@ -2538,7 +2564,7 @@ fn zero_volume_windows_do_not_publish_before_or_after_a_trade() {
         if let Some(observation) = source.ingest_with_calendar(&snapshot, &instrument, exchange, "RB").unwrap() {
             bars.ingest_on_day(observation, source.plan().unwrap());
         }
-        if frame.update_time == "09:00:59" {
+        if frame.update_time.as_str() == "09:00:59" {
             assert!(bars.deadline().is_none());
         }
     }
@@ -3571,7 +3597,7 @@ valid_until = 2027-01-01
                 let price = 3100 + 10 * i as i32;
                 let volume = (index * (1 + i % 3)) as i32;
                 let mut raw = worker_test_frame(&day, &clock, volume, sequence);
-                raw.sdk_instrument_id = market.instrument.raw_symbol.to_string();
+                raw.sdk_instrument_id = market.instrument.raw_symbol.as_str().into();
                 raw.last_price = Some(f64::from(price));
                 raw.turnover = Some(f64::from(volume) * f64::from(price) * 10.0);
                 for level in 0..CTP_BOOK_LEVELS {
@@ -6098,7 +6124,7 @@ fn off_session_zero_chain_preserves_reopen_prefix(
         ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
         // Retire the previous window at its actual cutoff, before
         // advancing through the recess.
-        if frame.update_time == "10:15:00" {
+        if frame.update_time.as_str() == "10:15:00" {
             let cutoff = row("10:15:02", 0, 0, None).received;
             let _ = series[0].1.close(cutoff, &instrument).unwrap();
         }
