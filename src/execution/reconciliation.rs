@@ -1511,11 +1511,11 @@ mod tests {
             assert_eq!(routes.query_commission(1, account, trade_id, venue, mixed.trades[0].trade()).unwrap(),
                 Some(Money::from("2 CNY")));
             assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
-                "20261201", "42").unwrap(), (id, venue, true));
+                "20261201", "42").unwrap(), (id, venue, Some(super::super::routing::OrderOwner::Report)));
             assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
-                "20261201", "43").unwrap(), (id, external_venue, true));
+                "20261201", "43").unwrap(), (id, external_venue, Some(super::super::routing::OrderOwner::Report)));
             assert_eq!(routes.resolve_native_order(1, "rb2701", &Ok(CtpExchange::Shfe),
-                "20261201", "44").unwrap(), (id, order_id(id, "20261201", "44").unwrap(), false));
+                "20261201", "44").unwrap(), (id, order_id(id, "20261201", "44").unwrap(), None));
             assert!(routes.resolve_native_order(2, "rb2701", &Ok(CtpExchange::Shfe),
                 "20261201", "42").is_err());
             assert!(routes.resolve_native_order(1, "unregistered", &Ok(CtpExchange::Shfe),

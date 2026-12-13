@@ -21,7 +21,7 @@ use crate::{common::enums::split_future_id, ctp_api::{
     RateFacts, ReplyEvidence, TradeSnapshot, TraderPrivateEvent, TraderSession,
 }};
 use super::{commission::{CommissionObservation, CommissionPolicy}, commands::{CancelCorrelation, CommandAttempts, CommandKind, PreparedOrder, deny_submit, deny_cancel},
-    inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::{ReportRoutes, TradeCoverage}};
+    inventory::{PhysicalAvailability, PhysicalInventory, closing_side}, reconciliation::{self, order_id}, routing::{OrderOwner, ReportRoutes, TradeCoverage}};
 
 /// Keep the isolated native command subset independent of broader report
 /// representability. A readable order status is not a new send permission.
@@ -48,7 +48,6 @@ pub(super) struct Dispatch {
     // Native protocol identity indexes only; no copied Core order state.
     by_local: HashMap<LocalOrderIdentity, ClientOrderId>,
     attempts: CommandAttempts,
-    by_venue: HashMap<VenueOrderId, ClientOrderId>,
     // A historical unknown fee remains an exposure gate even after terminal.
     unknown_fee: bool,
     // A trade may arrive before its order. Wait for the exact venue identity,
@@ -84,7 +83,6 @@ impl Dispatch {
     pub(super) fn new(emitter: ExecutionEventEmitter, profile: CommissionPolicy) -> Self {
         Self { emitter, profile, baseline_day: None,
             orders: HashMap::new(), terminal: HashMap::new(), by_local: HashMap::new(), attempts: CommandAttempts::default(),
-            by_venue: HashMap::new(),
             unknown_fee: false, held: HashMap::new() }
     }
 
@@ -404,20 +402,21 @@ impl Dispatch {
             report.order_status == OrderStatus::Canceled && qty == row.traded && at == report.ts_last),
             "CTP pending query conflicts with delivered native facts");
         let venue = report.venue_order_id;
-        let (instrument, resolved, report_owned) = routes.resolve_native_order(epoch,
+        let (instrument, resolved, owner) = routes.resolve_native_order(epoch,
             &row.instrument, &row.exchange, &row.trading_day, &row.system_id)?;
-        ensure!(instrument == order.instrument.id() && resolved == venue && !report_owned,
+        ensure!(instrument == order.instrument.id() && resolved == venue
+            && owner.is_none_or(|owner| owner == OrderOwner::Local(id)),
             "CTP pending query conflicts with report-owned venue or definition");
-        ensure!(self.by_venue.get(&venue).is_none_or(|owner| *owner == id)
-            && !self.held.contains_key(&venue), "CTP pending query overlaps unresolved native trade or other owner");
+        ensure!(!self.held.contains_key(&venue), "CTP pending query overlaps unresolved native trade or other owner");
         if let Some((bound, prior)) = &order.venue {
             ensure!(*bound == venue && prior.raw_system_id() == row.raw_system_id(),
                 "CTP pending query changes a proven venue selector");
         } else {
-            order.venue = Some((venue, Arc::new(row.clone())));
+            let native = Arc::new(row.clone());
+            routes.bind_local_order(epoch, venue, id, Arc::clone(&native))?;
+            order.venue = Some((venue, native));
             order.query_binding = true;
             order.acceptance_report_pending = true;
-            self.by_venue.insert(venue, id);
         }
         report.client_order_id = Some(id);
         if report.order_status == OrderStatus::Canceled {
@@ -428,26 +427,20 @@ impl Dispatch {
         Ok(report)
     }
 
-    pub(super) fn query_cancellation(&self, venue: VenueOrderId)
-        -> Option<(&OrderSnapshot, (i32, UnixNanos))> {
-        let id = self.by_venue.get(&venue)?;
-        let (native, canceled) = if let Some(order) = self.orders.get(id) {
-            (order.venue.as_ref()?, order.canceled?)
-        } else {
-            let receipt = self.terminal.get(id)?;
-            (receipt.venue.as_ref()?, receipt.canceled?)
-        };
-        Some((native.1.order(), canceled))
+    pub(super) fn query_cancellation(&self, id: ClientOrderId) -> Option<(i32, UnixNanos)> {
+        if let Some(order) = self.orders.get(&id) { order.canceled }
+        else { self.terminal.get(&id)?.canceled }
     }
 
-    pub(super) fn mark_pending_report_enqueued(&mut self, report: &OrderStatusReport) -> Result<()> {
+    pub(super) fn mark_pending_report_enqueued(&mut self, report: &OrderStatusReport,
+        routes: &ReportRoutes, epoch: u64) -> Result<()> {
         if let Some(id) = report.client_order_id
             && let Some(order) = self.orders.get_mut(&id)
         {
             order.acceptance_report_pending = false;
         }
         if report.order_status == OrderStatus::Canceled {
-            self.mark_query_cancel_enqueued(report.venue_order_id)?;
+            self.mark_query_cancel_enqueued(report.venue_order_id, routes, epoch)?;
         }
         Ok(())
     }
@@ -510,13 +503,15 @@ impl Dispatch {
     /// Suppress duplicate private cancel delivery only after the direct
     /// standard QueryOrder report has actually been enqueued and every
     /// cumulative fill is already covered by real native trades.
-    pub(super) fn mark_query_cancel_enqueued(&mut self, venue: VenueOrderId) -> Result<()> {
-        if let Some(order) = self.by_venue.get(&venue).and_then(|id| self.orders.get_mut(id))
+    pub(super) fn mark_query_cancel_enqueued(&mut self, venue: VenueOrderId,
+        routes: &ReportRoutes, epoch: u64) -> Result<()> {
+        let owner = routes.order_owner(epoch, venue)?.and_then(OrderOwner::local);
+        if let Some(order) = owner.and_then(|id| self.orders.get_mut(&id))
             && order.canceled.is_some_and(|(c, _)| i64::from(c) == order.filled)
         {
             order.cancel_emitted = true;
         }
-        if let Some(id) = self.by_venue.get(&venue).copied() { self.retire(id)?; }
+        if let Some(id) = owner { self.retire(id)?; }
         Ok(())
     }
 
@@ -533,17 +528,19 @@ impl Dispatch {
     /// absence of a tracked association is not evidence of external
     /// ownership when a pending submit or conflicting selector exists.
     fn owns_event(&self, event: &TraderPrivateEvent,
-        identity: Option<(InstrumentId, VenueOrderId)>, report_owned: bool) -> Result<bool> {
+        identity: Option<(InstrumentId, VenueOrderId, Option<OrderOwner>)>) -> Result<bool> {
         match event {
             TraderPrivateEvent::Command(..) => Ok(true),
             TraderPrivateEvent::Order(_, observation) => {
                 let row = observation.order();
-                if self.by_local.contains_key(&row.local) {
-                    ensure!(!report_owned, "CTP venue has conflicting native owners");
+                if let Some(&id) = self.by_local.get(&row.local) {
+                    ensure!(identity.is_none_or(|(_, _, owner)|
+                        owner.is_none_or(|owner| owner == OrderOwner::Local(id))),
+                        "CTP venue has conflicting native owners");
                     return Ok(true);
                 }
-                let (id, venue) = identity.context("CTP unbound private order lacks venue identity")?;
-                ensure!(!self.by_venue.contains_key(&venue),
+                let (id, _, owner) = identity.context("CTP unbound private order lacks venue identity")?;
+                ensure!(!owner.is_some_and(|owner| owner.local().is_some()),
                     "CTP private order local selector conflicts with known venue");
                 ensure!(row.local.is_complete() || !self.orders.values().any(|order|
                     order.instrument.id() == id && order.venue.is_none()),
@@ -552,12 +549,8 @@ impl Dispatch {
             }
             TraderPrivateEvent::Trade(_, observation) => {
                 let row = observation.trade();
-                let (id, venue) = identity.context("CTP private trade lacks venue identity")?;
-                if report_owned {
-                    ensure!(!self.by_venue.contains_key(&venue), "CTP venue has conflicting native owners");
-                    return Ok(false);
-                }
-                if self.by_venue.contains_key(&venue) { return Ok(true); }
+                let (id, _, owner) = identity.context("CTP private trade lacks venue identity")?;
+                if let Some(owner) = owner { return Ok(owner.local().is_some()); }
                 Ok(self.orders.values().any(|order| order.instrument.id() == id
                     && order.venue.is_none() && !order.rejected && order.local.order_ref == row.order_ref))
             }
@@ -579,7 +572,7 @@ impl Dispatch {
             // Resolve a native venue once for this serialized callback.
             // Local selectors without OrderSysID remain unbound; no invented
             // venue identity or second instrument definition index.
-            let resolved = match &event {
+            let identity = match &event {
                 TraderPrivateEvent::Order(_, row) if !row.system_id.is_empty() =>
                     Some(routes.resolve_native_order(epoch, &row.instrument, &row.exchange,
                         &row.trading_day, &row.system_id)?),
@@ -588,12 +581,10 @@ impl Dispatch {
                         &row.trading_day, &row.system_id)?),
                 _ => None,
             };
-            let identity = resolved.map(|(id, venue, _)| (id, venue));
-            let report_owned = resolved.is_some_and(|(_, _, owned)| owned);
-            let tracked = self.owns_event(&event, identity, report_owned)?;
+            let tracked = self.owns_event(&event, identity)?;
             if let TraderPrivateEvent::Trade(at, observation) = &event {
                 let row = observation.trade();
-                let (instrument, venue) = identity.context("CTP private trade lacks venue identity")?;
+                let (instrument, venue, owner) = identity.context("CTP private trade lacks venue identity")?;
                 let trade = reconciliation::trade_id(instrument, &row.trading_day, &row.trade_id)?;
                 // Local trade-before-order witnesses are also claims,
                 // including before a late fill takes the terminal report path.
@@ -603,8 +594,8 @@ impl Dispatch {
                         "CTP conflicting held local trade identity");
                     return Ok(());
                 }
-                if let Some(id) = self.by_venue.get(&venue)
-                    && let Some(receipt) = self.terminal.get(id)
+                if let Some(id) = owner.and_then(OrderOwner::local)
+                    && let Some(receipt) = self.terminal.get(&id)
                     && coverage != Some(TradeCoverage::LocalEnqueued)
                 {
                     ensure!(!coverage.is_some_and(TradeCoverage::is_local),
@@ -624,7 +615,7 @@ impl Dispatch {
                 if tracked { routes.ensure_unclaimed_trade(epoch, trade)?; }
             }
             if matches!(&event, TraderPrivateEvent::Order(..))
-                && let Some((_, venue)) = identity
+                && let Some((_, venue, _)) = identity
                 && let Some(held) = self.held.get(&venue)
             {
                 // An unproven pending trade may not silently change routes.
@@ -717,7 +708,7 @@ impl Dispatch {
         routes.physical_refresh_safe(epoch, &self.attempts)
     }
 
-    fn observe(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId)>, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
+    fn observe(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId, Option<OrderOwner>)>, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
         physical: &mut PhysicalAvailability) -> Result<()> {
         // A failed native fact must never leave an apparently valid inventory
         // even if a caller is in the middle of a query and catches the error.
@@ -725,7 +716,7 @@ impl Dispatch {
             TraderPrivateEvent::Command(..) => unreachable!("command replies use the request table"),
             TraderPrivateEvent::Order(_, observation) => self.by_local.get(&observation.local).copied(),
             TraderPrivateEvent::Trade(..) => identity
-                .and_then(|(_, venue)| self.by_venue.get(&venue).copied()),
+                .and_then(|(_, _, owner)| owner.and_then(OrderOwner::local)),
         };
         let result = if let Some(receipt) = owner.and_then(|id| self.terminal.get(&id)) {
             receipt.verify_duplicate(&event, routes, self.emitter.account_id())
@@ -742,7 +733,7 @@ impl Dispatch {
         self.publish_availability(physical)
     }
 
-    fn observe_inner(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId)>, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
+    fn observe_inner(&mut self, event: TraderPrivateEvent, identity: Option<(InstrumentId, VenueOrderId, Option<OrderOwner>)>, routes: (&ReportRoutes, u64), rate_facts: Option<&RateFacts>,
         physical: &mut PhysicalAvailability) -> Result<()> {
         ensure!(self.ready(), "CTP private event before isolated startup");
         match event {
@@ -756,13 +747,10 @@ impl Dispatch {
                 ensure!(reconciliation::matches_native(&tracked.instrument, &row.instrument, &row.exchange)?,
                     "CTP private order native instrument mismatch");
                 let instrument = tracked.instrument.id();
-                ensure!(identity.is_none_or(|(id, _)| id == instrument),
-                    "CTP resolved native instrument conflicts with local order");
-                let venue = identity.map(|(_, venue)| venue);
-                if let Some(venue) = venue {
-                    ensure!(self.by_venue.get(&venue).is_none_or(|other| *other == id),
-                        "CTP venue identity is already bound to another order");
-                }
+                ensure!(identity.is_none_or(|(instrument_id, _, owner)| instrument_id == instrument
+                    && owner.is_none_or(|owner| owner == OrderOwner::Local(id))),
+                    "CTP resolved native instrument or venue conflicts with local order");
+                let venue = identity.map(|(_, venue, _)| venue);
                 let order = self.orders.get_mut(&id).expect("registered order");
                 let i = order.context.identity;
                 ensure!(instrument == i.instrument_id && row.is_speculative_limit_day
@@ -787,8 +775,8 @@ impl Dispatch {
                         self.emitter.trader_id(), i.strategy_id, i.instrument_id, i.client_order_id,
                         venue, self.emitter.account_id(), UUID4::new(), report.ts_accepted, now(), false,
                     )))?;
+                    routes.0.bind_local_order(routes.1, venue, id, Arc::clone(&observation))?;
                     order.venue = Some((venue, Arc::clone(&observation)));
-                    self.by_venue.insert(venue, id);
                 }
                 order.ensure_query_acceptance(&self.emitter, at)?;
                 if report.order_status == OrderStatus::Canceled {
@@ -823,9 +811,9 @@ impl Dispatch {
                 let row = observation.trade();
                 ensure!(self.baseline_day.as_deref() == Some(row.trading_day.as_str()),
                     "CTP private trade outside current native day");
-                let (instrument, venue) = identity.context("CTP private trade lacks venue identity")?;
-                if let Some(id) = self.by_venue.get(&venue) {
-                    let order = self.orders.get_mut(id).context("CTP native venue index conflict")?;
+                let (instrument, venue, owner) = identity.context("CTP private trade lacks venue identity")?;
+                if let Some(id) = owner.and_then(OrderOwner::local) {
+                    let order = self.orders.get_mut(&id).context("CTP native venue index conflict")?;
                     order.fill(&self.emitter, physical,
                         &mut self.unknown_fee, &self.profile, rate_facts, at, row, None, routes)?;
                     order.publish_cancel(&self.emitter)?;
@@ -1147,7 +1135,7 @@ mod tests {
             anyhow::bail!("Expected external order report");
         };
         assert_eq!(report.venue_order_id, venue);
-        assert!(dispatch.by_venue.is_empty());
+        assert_eq!(routes.order_owner(1, venue)?, Some(OrderOwner::Report));
 
         // A different local selector cannot subsequently claim that venue.
         let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
@@ -1168,7 +1156,7 @@ mod tests {
         let error = dispatch.observe_routed(&routes, 1, day, event(conflicting), None, &mut physical).unwrap_err();
         assert!(error.to_string().contains("conflicting native owners"));
         assert!(!dispatch.ready());
-        assert!(dispatch.by_venue.is_empty());
+        assert_eq!(routes.order_owner(1, venue)?, Some(OrderOwner::Report));
         assert!(dispatch.orders[&owner].venue.is_none());
         assert!(events.try_recv().is_err());
         Ok(())
@@ -1206,7 +1194,6 @@ mod tests {
         let mut physical = PhysicalAvailability::new(account, data.into());
         let mut dispatch = Dispatch::new(emitter, profile);
         dispatch.baseline_day = Some(day.into());
-        dispatch.by_venue.insert(venue, owner);
         let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
             trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
             Price::from("3100"), TimeInForce::Day, None, false, false, false,
@@ -1221,10 +1208,11 @@ mod tests {
             price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
             cancel_time: "09:02:00".into(), trading_day: day.into(),
         };
-        let native = InvestorRow::order_for_test(native, "test", "investor", "funds", "     42");
+        let native = Arc::new(InvestorRow::order_for_test(native, "test", "investor", "funds", "     42"));
+        routes.bind_local_order(1, venue, owner, Arc::clone(&native))?;
         dispatch.terminal.insert(owner, TerminalReceipt {
             context, raw_symbol: "rb2701".into(), local, offset: Offset::Open, native_quantity: 1,
-            venue: Some((venue, Arc::new(native))), filled: 0,
+            venue: Some((venue, native)), filled: 0,
             canceled: Some((0, at)), rejected: false,
         });
         let fill = |system: &str, reference: &str| Arc::new(InvestorRow::trade_for_test(TradeSnapshot {
