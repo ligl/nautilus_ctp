@@ -564,7 +564,7 @@ impl MdSession {
             Event::Disconnected(reason) => return Err(NativeSessionFailure::Disconnected(reason).into()),
             Event::Md(MdEvent::Quote(quote)) => {
                 self.ensure_valid()?;
-                self.subscriptions.accepts(&quote.sdk_instrument_id)
+                self.subscriptions.accepts(quote.sdk_instrument_id.as_str())
                     .then_some(MdEvent::Quote(quote))
             }
             Event::Md(event) => {
