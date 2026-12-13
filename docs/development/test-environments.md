@@ -19,7 +19,7 @@
 
 源码：[SDK constructor](https://github.com/ligl/nautilus_ctp/blob/ea997f39e823e84482dd0391d0833fadbe75ea84/src/ctp_api/trader.rs#L413-L470)、[connect / MassStatus](https://github.com/ligl/nautilus_ctp/blob/ea997f39e823e84482dd0391d0833fadbe75ea84/src/execution.rs#L647-L835)、[Core startup](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L535-L565)、[Core report apply](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L935-L1068)。
 
-**最小实现原则：** 不建立四状态的额外枚举/状态账本，不向 SocketState 添加虚拟连接，不把账户 Cache 存在或策略 on_start 当作每次重连均已对账的证明。连接失效沿既有 generation/NativeSessionValidity 关闭准入；活动 route 失联后由宿主显式重连与标准对账。当前公开 Execution 不执行结算确认，不擅自替用户确认结算；生产相关的 settlement status/confirmation 需要先研究正式柜台授权流程、真实状态来源与实际 SDK 契约，不能将 SimNow 实验的显式确认工具迁入自动 bootstrap。交易时段和可连接时段分别由市场日历与实际柜台约束决定；不新增定时登录器、自动报撤单或无限重试。正式部署须独立隔离账户/Cache 持久化命名空间、SDK 包与证据，凭据仅存本机，不提交密码/AuthCode/真实资金账户/原始回报。
+**最小实现原则：** 不建立四状态的额外枚举/状态账本，不向 SocketState 添加虚拟连接，不把账户 Cache 存在或策略 on_start 当作每次重连均已对账的证明。连接失效沿既有 generation/NativeSessionValidity 关闭准入；活动 route 失联后由宿主显式重连与标准对账。Owner 裁定：交易用途 ExecutionClient 默认自动结算确认（按经纪合同及正式接入授权），只读诊断和 InstrumentProvider 不确认；当前运行时代码仍未启用此动作，须完成下节证据及验收后纳入 bootstrap。不得将 SimNow 实验的授权开关或仅有回包即成功的逻辑迁入正式路径。交易时段和可连接时段分别由市场日历与实际柜台约束决定；不新增定时登录器、自动报撤单或无限重试。正式部署须独立隔离账户/Cache 持久化命名空间、SDK 包与证据，凭据仅存本机，不提交密码/AuthCode/真实资金账户/原始回报。
 
 **当前实施：** [0cd8cbd](https://github.com/ligl/nautilus_ctp/commit/0cd8cbd7c318e05d54a469745c2287ae5f4d53cb) 将现有 native_send_enabled 可变字段限制于 cfg(test)，非测试构建由私有方法恒返回 false；[5a76b18](https://github.com/ligl/nautilus_ctp/commit/5a76b182004d14d3de2fab5a3a79434f53925de1) 澄清 production_mode 文档。保留既有 fixture 权限、现有查询/回报路径及公开配置结构。不新增可配置发送开关。此次静态候选未编译，待集中双 SDK/无 SDK 及隔离命令回归，不是生产验收。M3 实际计费/跨日/结算、M4 历史覆盖、上游 clean shutdown、M5 性能及当前全量回归仍未闭合；不连接任何柜台。
 
@@ -33,8 +33,8 @@
 | 用户登录 | ReqUserLogin；含 TradingDay、UserProductInfo、MacAddress、ClientIPAddress 等 | 已实现普通密码登录与回报身份/交易日验证；登录身份不代替 investor/funds binding，不承诺验证码/OTP/国密或其他登录模式 |
 | 终端信息 | RegisterUserSystemInfo 注释限定中继多连接模式，认证后登录前；SubmitUserSystemInfo 限操作员登录后多次上报；UserSystemInfo 含二进制 ClientSystemInfo/长度及终端字段 | 不能仅凭 API 存在就为直连增加两次调用。直连实际采集库、加载方式、采集失败语义及经纪商准入测试待核验；不伪造终端信息，不自建采集库/中继层，不记录原始设备标识 |
 | 查询结算正文 | ReqQrySettlementInfo / OnRspQrySettlementInfo；请求含 BrokerID/InvestorID/TradingDay/AccountID/CurrencyID；响应有 SequenceNo、Content、SettlementID | 只读，现有独立 capture 支持；内容与费用证明另依 M3，不能以完成响应、空正文或分片号证明已确认 |
-| 查询确认记录 | ReqQrySettlementInfoConfirm / OnRspQrySettlementInfoConfirm；请求含 BrokerID/InvestorID/AccountID/CurrencyID；响应含 ConfirmDate/ConfirmTime/SettlementID 及身份字段，无 TradingDay | 只读，当前 Adapter 与现有 capture 主路径未实现。不能将 ConfirmDate 直接等同登录 TradingDay、前交易日或自然日；空行、缺身份、多个记录、未知 SettlementID 不得推导已确认 |
-| 确认结算 | ReqSettlementInfoConfirm / OnRspSettlementInfoConfirm；使用同一 SettlementInfoConfirmField；error.xml 42 SETTLEMENT_INFO_NOT_CONFIRMED | 修改柜台状态，独立于查询及登录。生产不自动确认；现有隔离 SimNow 实验的授权开关不构成生产授权。同步返回 0 只证明接收调用，不是业务确认完成 |
+| 查询确认记录 | ReqQrySettlementInfoConfirm / OnRspQrySettlementInfoConfirm；请求含 BrokerID/InvestorID/AccountID/CurrencyID；响应含 ConfirmDate/ConfirmTime/SettlementID 及身份字段，无 TradingDay | 只读，当前 Adapter 未实现；独立 capture 新增显式状态查询候选（d5e1729），尚未编译及实测。不能将 ConfirmDate 直接等同登录 TradingDay、前交易日或自然日；空行、缺身份、多个记录、未知 SettlementID 不得推导已确认 |
+| 确认结算 | ReqSettlementInfoConfirm / OnRspSettlementInfoConfirm；使用同一 SettlementInfoConfirmField；error.xml 42 SETTLEMENT_INFO_NOT_CONFIRMED | 修改柜台状态，独立于查询及登录。Owner 裁定默认自动确认，具体实现仍待状态语义实证；现有隔离 SimNow 实验的授权开关不构成生产授权。同步返回 0 只证明接收调用，不是业务确认完成 |
 
 SDK 证据：[TraderApi.h 648–710](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L648-L710)、[查询接口 786–800](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L786-L800)、[SettlementInfoConfirmField](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h#L2025-L2042)、[QrySettlementInfoConfirmField](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h#L5743-L5754)、[UserSystemInfoField](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h#L9717-L9743)、[error.xml](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/error.xml#L47-L69)。Adapter 源码见 [login](https://github.com/ligl/nautilus_ctp/blob/3f2336a2bb6f98ce7e498ab4759b9f637447006f/src/ctp_api/trader.rs#L514-L580)，隔离 capture 见 [README](../../tools/ctp-capture/README.md#仅-simnow-模拟账户的结算确认授权)、[M3 实证](../testing/ctp-6713-commission-verification.md)。
 
@@ -42,7 +42,7 @@ SDK 证据：[TraderApi.h 648–710](https://github.com/pseudocodes/ctp2rs/blob/
 
 已知实证：SimNow 第二套 sc2701 曾收到 error 42；随后在明确隔离模拟授权下走请求19成功确认并完成部分 M3 交易实验。历史第一套有非空结算正文，第二套特定日曾完整空正文。由此可证明在所测环境未确认可能拒绝 insert，不能证明所有柜台、所有命令（尤其 cancel）、每日确认日期、空确认行的含义、或哪张账单须确认。既有 capture 的确认字段 account_alias=A 不能证明原生身份或跨 run 一致；不迁移现有实验确认逻辑到 Adapter。
 
-**最小设计：** 连接与 reported account、标准 reconciliation 仍走 Nautilus 原契约；读结算状态是原生业务事实，不另建 Settlement OMS，不使用 AccountState/OrderStatus 枚举冒充结算确认。确认动作由操作者按经纪合同通过经纪商认可渠道完成；若未来确需 Adapter 支持显式授权的确认动作，先验证作用域、账单版本与待确认语义，不在 connect/reconnect/strategy on_start 隐式执行。未知确认状态不应推断已确认，也不应直接禁止全部只读报告或将真实撤单拒绝推导为已撤单。Error 42 通过实际原生命令错误路径保留，禁止自动确认后重发原命令。生产发送仍关闭。
+**最小设计：** 连接与 reported account、标准 reconciliation 仍走 Nautilus 原契约；读结算状态是原生业务事实，不另建 Settlement OMS，不使用 AccountState/OrderStatus 枚举冒充结算确认。确认动作作为交易用途 Execution bootstrap 的默认步骤（使用已获经纪合同及接入授权的账户）；每个新 native generation 先查真实状态，按柜台语义决定是否发送确认，不放在 strategy on_start 或报撤单重试路径。明确只读模式不执行确认。未知确认状态不应推断已确认，也不应直接禁止全部只读报告或将真实撤单拒绝推导为已撤单。Error 42 通过实际原生命令错误路径保留，禁止自动确认后重发原命令。生产发送仍关闭。
 
 **后续实证最小集合（当前不执行）：**
 
@@ -54,7 +54,30 @@ SDK 证据：[TraderApi.h 648–710](https://github.com/pseudocodes/ctp2rs/blob/
 | S2 状态变化 | 使用已授权 SimNow（非生产），操作者通过认可渠道确认前后分别只读查询，保留同账户同环境证据与真实跨日记录；不为观察 error 42 而故意发新单 |
 | S3 接入门禁 | 在 S1/S2 语义和正式授权规则明确后，决定是否把只读状态诊断接入原生查询 owner；使用双 SDK fixture 验证错误、空终止、身份冲突、会话失效及未授权不发送。若必须确认的业务状态未知，则生产准入保持关闭，不绕过 Core |
 
-当前没有经纪商批准的正式 profile、实际采集库/部署规则、确认状态查询证据或跨日确认语义。故不添加新的公开配置、生产自动确认、终端采集实现及 SDK dependency；不连接柜台、不发送任何命令。此静态研究结束后，下一阶段收敛公开 API 与测试范围，等待本机集中回归与上述有针对性的外部补证。
+当前没有经纪商批准的正式 profile、实际采集库/部署规则、确认状态查询证据或跨日确认语义。故本轮不添加新的公开配置、不激活运行时自动确认、不添加终端采集实现及 SDK dependency；不连接柜台、不发送任何命令。自动确认设计依下节修订，优先获取有针对性的外部补证。
+
+### Owner 决策：默认自动结算确认的实现契约（2026-12-14）
+
+此处取代此前“默认不自动确认”的设计裁定。自动的是确认柜台结算结果（settlement confirmation），不是 adapter 执行结算、修改 Core 资金、计算手续费或建立新结算账本。明确只读采集、InstrumentProvider 的独立 discovery session 不产生确认副作用；执行用途账户在其经纪合同与接入授权范围内默认自动确认。当前 public execution 的 native order gate 仍关闭，不能把默认确认的目标契约写成已运行功能。
+
+依据：[CTP 客户端开发指南 §4.2.3](https://github.com/ctp-api/CTP-Quantitative-Trading/blob/main/CTP%20Client%20Development%20Guide.md#423-结算单确认) 说明交易前确认上一交易日的结算；[接口存档 ReqSettlementInfoConfirm](https://documentation.help/CTP-API-cn/REQSETTLEMENTINFOCONFIRM.html) 描述一次确认、示例仅填 BrokerID/InvestorID；[旧技术开发指南](https://www.scribd.com/document/807458437/%E7%BB%BC%E5%90%88%E4%BA%A4%E6%98%93%E5%B9%B3%E5%8F%B0API%E6%8A%80%E6%9C%AF%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97) 有先查询、空记录表示未确认的描述，仅作为待验证候选，不把旧版本文档当成 6.7.13 实证。实际 ABI 字段以本节上文固定 header 为准。
+
+最小流程：新原生会话认证/login → 绑定 investor/funds/CNY → ReqQrySettlementInfoConfirm（独立请求号、paced query）→ 仅当柜台作用域及当前待确认结算语义有据可证时，已确认则跳过，明确未确认则发送一次 ReqSettlementInfoConfirm → 校验对应回包并按需要重新查询确认状态 → 重新采集当前资金快照及标准 mass reconciliation → Core 初始化与独立交易准入。不得用本机日期、UTC 日期、calendar 减一天、ConfirmDate == TradingDay、缓存的上一代确认结果或假造 SettlementID 判定当前结算是否已确认。请求中的 ConfirmDate/ConfirmTime/SettlementID 等非必要字段不得自行填造；账户和币种是否允许空 selector、空 echo 的含义、当前结算选择规则均以实际 6.7.13 柜台验证为准。若经纪商要求展示/读取具体账单，则依其认可流程取得并校验作用域与版本后确认，不用任意正文格式解析器做权限判定。
+
+| 场景 | 处理 |
+| --- | --- |
+| 已确认（含同一交易日重连） | 当前会话只读状态可证已确认，零确认请求 |
+| 明确未确认 | 对正确作用域提交一次，完整且匹配成功响应，必要时只读复查 |
+| 成功空终止 | 仅在已验证该柜台、作用域及当前结算查询语义的条件下判为未确认；否则未知 |
+| 外账户、错误币种、歧义行、缺失响应 | 拒绝认定成功，不确认未知作用域 |
+| 同步返回 0 但缺终结/超时/断开 | 结果未知，退役 generation；重连后重新查询，不盲目重发确认 |
+| 原生业务拒绝 | 保留错误，不开放交易准入，不自动重试原订单 |
+| 实际跨交易日 | 新会话重新查状态，不使用前次本地 latch |
+| 只读诊断/Provider | 零确认请求，不以未确认阻断只读业务 |
+
+实现保留现有 TraderRequests/QueryGuard/原生 owner 与私有事实消费机制；不新增 SettlementActor、定时任务或结算状态持久化。确认是柜台业务动作，不等于交易授权、已对账、费率正确或保证金余额正确；确认后的资金须由原生 reported account 重新读取。生产 gate 不变。
+
+实证准备：[d5e1729](https://github.com/ligl/nautilus_ctp/commit/d5e17299fcee9f80c7522ca70555699e21960e7c) 新增 SimNow 6.7.13 独立只读 probe 开关 CTP_CAPTURE_SETTLEMENT_STATUS=1，限 --read-only + CTP_CAPTURE_QUERY_ONLY=1；仅在 probe 的 login user = investor = funds account 假设下明确 Broker/Investor/Account/CNY，记录原生确认日期/时间/SettlementID、脱敏 identity relation、完整/null/error 响应；不把 login alias 当作跨 run 身份证明，不自动确认或下单。新增回调测试覆盖 scope match、foreign account 与空终止；未编译/执行。下一次本机仅比较确认前、经明确授权的模拟确认后、同交易日重登与真实切日查询，核实空响应、日期、编号、币种、重复确认行为；不为触发 Error 42 额外发送订单。现阶段不能声称自动确认路径已实现或生产就绪。
 
 下文为历史环境选择及证据分工，保留既有测试记录的适用范围；旧 feature/命令只对应当时基线。“最终原厂验证环境”仅指模拟环境中的原厂复验，不是生产交付终点。
 
