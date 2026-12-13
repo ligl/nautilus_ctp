@@ -276,3 +276,14 @@ Dispatch 的 isolated typed 路径和 ReportRoutes / Reconciliation 的标准报
 现有 bounded TradeWitness 不再保存完整 FillReport，而是保存 native row、venue、Option<Money> 与明确的 Query/Report/Local 归属。Report 表示 startup coverage 或标准报告已入队，Query 仅表示首次费用已观察，Local 表示 isolated Dispatch 已验证原生事实并首次确定费用（可为 unknown）；Local 不等于 Core apply ACK，也不抑制 typed callback。Dispatch 在 held 首次观察及关联后 typed fill 交付前，向同一 ReportRoutes generation/account witness map 保留首次费用；重复保留必须完全一致，不改变 native protocol ownership。标准 report delivery 拒绝 Local 身份，local route 的 unclaimed 检查允许 Local 但拒绝 Query/Report 及 report-held，原 Dispatch 身份、数量及重复检查保持。Core 已有历史或本地首次费用可以被查询复用，unknown 不允许以新费率修复或变零。独立查询在 isolated route 无 Core 历史且无首次 native witness 时拒绝新定价（不能证明是否与 local typed lifecycle 竞争）；public route 的 query-first 行为不变。隔离 startup 仍由既有 Core 原始历史覆盖，未将全部旧 native row 再复制到共享 witness。查询整批结束时复核已有 witness（包括 isolated），不为 isolated 创建新 query-only claims。
 
 这是首次费用的共享可见性，不是将订单状态交给 ReportRoutes；没有另设账本。Local 与 Report 使用同一 16384 witness 容量约束，超限 fail closed，不是生产容量设计。保留原有 held native 协议见证及 source metadata。扩展 local-held 测试通过真实 routed 入口，检查 query-before-observation 拒绝、held/typed delivery 前后查询复用、duplicate 与 unknown immutable；尚未运行。未扩大生产报单或修改 Core。下一阶段应转向真实 quota 证据、初始化与恢复，而非再加费用包装；isolated gate 不可用假设打开。
+
+
+## 22. 动态额度初始化的原生证据边界（2026-12-13）
+
+复审实际 Trader startup/query/activation：生产 commission_quotas 仍为空，QUICK、查询终止、activity_revision、Core 已知成交覆盖都不能证明完整当日历史或远端原子截面。RESTART/OnRtnPrivateSeqNo 也没有已验证的 replay-complete / economic-order ACK。无需再引入额度接口或第二个状态所有者，下一步需要实证而非默认 seed=0。SHFE/INE 显式平仓不依赖额度；DCE/CZCE/CFFEX 的候选模型需要验证按持有方向的当前额度与手续费；GFEX 混合模型尚未确认。
+
+复用 6.7.13 capture，新增 CTP_CAPTURE_QUOTA_EVIDENCE=1（必须 SimNow --read-only、CTP_CAPTURE_QUERY_ONLY=1、CTP_CAPTURE_NATIVE_DIAGNOSTICS=1、有登录配置）。同一新会话两轮完整 position/order/trade 查询，request IDs 11–13、111–113；每轮开始（请求 pacing 之前）和结束记录本地 ingress 计数及时间。仍使用既有可选 CTP_PRIVATE_REPLAY=1 对照 RESTART 与默认 QUICK，保留 API drop 后队列尾部。采集器 ingress 仅观察本地回调进入 emit 的时点，不是远端序号或正在构造 payload 的 reservation；边界不是原子截面。无需新增报撤单、结算确认、持久化游标。
+
+离线 extractor 对每轮使用已有 coverage/同秒边界诊断，额外比较位置数量/订单/成交经济事实（不比较浮动估值），核查四个 ingress 水位与边界时间内的实际活动；比较本次查询和私有成交的相同、缺失、冲突与重复计数，区分 LOCALLY_STABLE / LOCALLY_CHANGED_OR_CONFLICT / UNUSABLE。即使两轮稳定、RESTART 完全匹配，也不直接设定 production seed。--quota-only 输出仅 aggregate，不含原始标识和所选详细 excerpts。合成测试覆盖稳定、计数变化、缺结束边界、回放匹配/冲突、两轮位置变化及迟写入回调；未在本机执行。
+
+验收顺序：先本地编译及离线自测；对已有当日真实成交的 SimNow 账户采集 QUICK/RESTART 只读对照，不制造交易。若只有 SHFE 或空账户，则不足以支持普通市场额度，需另行授权最小仿真交易实验（DCE/CZCE/CFFEX 各自真实隔夜持仓+当日开仓+多笔普通平仓，记录每次前后仓/费率/成交/账户费用；GFEX 先验证费档归属）。同秒混合的个别成交费用不能仅用最终额度确定。恢复基准需覆盖真实交易日、作用域、全部必要成交、顺序或唯一约束，并有可证的后续连续性，否则保持 unknown；不修改生产准入。不得将对照实验结果外推为所有交易所、柜台或生产覆盖。

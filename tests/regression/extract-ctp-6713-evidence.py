@@ -341,6 +341,128 @@ def quota_recovery_candidates(events):
         "production_quota_seed": "NONE",
     }
 
+def quota_handoff_evidence(events):
+    """Two read-only rounds and replay comparison; local evidence only."""
+    markers = [(i, e) for i, e in enumerate(events)
+               if e.get("kind") in ("quota_query_round_begin", "quota_query_round_end")]
+    if not markers:
+        return None
+    result = {"status": "UNUSABLE", "remote_day_coverage": "UNPROVEN",
+              "private_query_handoff": "UNPROVEN", "production_quota_seed": "NONE"}
+    try:
+        expected = [("quota_query_round_begin", 0), ("quota_query_round_end", 0),
+                    ("quota_query_round_begin", 1), ("quota_query_round_end", 1)]
+        if [(e["kind"], e["data"]["round"]) for _, e in markers] != expected:
+            raise ValueError("invalid round markers")
+        if any(e.get("domain") != "Trader" or e.get("connection") != "primary" for _, e in markers):
+            raise ValueError("invalid marker scope")
+        epochs = [e["data"]["execution_ingress"] for _, e in markers]
+        stamps = [int(e["received_ns"]) for _, e in markers]
+        if any(type(x) is not int or x < 0 for x in epochs) or stamps != sorted(stamps):
+            raise ValueError("invalid local boundary")
+        login = [e for e in events[:markers[0][0]] if e.get("kind") == "login"
+                 and e.get("domain") == "Trader" and e.get("connection") == "primary"]
+        if len(login) != 1:
+            raise ValueError("ambiguous login")
+        day = login[0]["data"]["TradingDay"]
+        configuration = [e["data"]["private_mode"] for e in events
+                         if e.get("kind") == "test_private_flow_configuration"]
+        if len(configuration) != 1 or configuration[0] not in ("QUICK", "RESTART"):
+            raise ValueError("missing private mode")
+        result["private_mode"] = configuration[0]
+        result["private_sequence_notifications"] = sum(e.get("kind") == "private_sequence"
+            and e.get("domain") == "Trader" and e.get("connection") == "primary" for e in events)
+
+        def facts(row, kind):
+            if (row.get("TradingDay") != day or row.get("account_alias") != "A"
+                    or row.get("InvestUnitID") not in (None, "")
+                    or row.get("identity_evidence", {}).get("broker") != "MATCH"
+                    or row.get("identity_evidence", {}).get("subject_vs_login_user") != "MATCH"):
+                raise ValueError("unproven row identity")
+            scope = tuple(row[k] for k in SCOPE)
+            if not all(isinstance(v, str) and v.strip() for v in scope):
+                raise ValueError("invalid scope")
+            if kind == "trade":
+                fields = ("OrderSysID", "Direction", "OffsetFlag", "HedgeFlag",
+                          "Volume", "Price", "TradeDate", "TradeTime")
+                identity = (*scope, row["TradeID"])
+            elif kind == "order":
+                fields = ORDER + ("LimitPrice",)
+                identity = (*scope, row["OrderSysID"])
+            else:
+                fields = POSITION
+                identity = (*scope, row["PosiDirection"], row["HedgeFlag"], row["PositionDate"])
+            if not all(isinstance(v, str) and v.strip() for v in identity):
+                raise ValueError("invalid fact identity")
+            return identity, tuple(row.get(k) for k in fields)
+
+        snapshots = []
+        for r in range(2):
+            begin, end = markers[2*r][0], markers[2*r+1][0]
+            rows = [e for e in events[begin+1:end]
+                    if e.get("domain") == "Trader" and e.get("connection") == "primary"
+                    and e.get("kind") in ("position", "order", "trade")]
+            base = 11 + 100*r
+            ids = {"position": base, "order": base+1, "trade": base+2}
+            if any(e.get("request_id") != ids[e["kind"]] for e in rows):
+                raise ValueError("unexpected query id")
+            candidate = quota_recovery_candidates(login + rows)
+            if candidate["local_checks"].get("locally_cross_checked_connections") != 1:
+                raise ValueError("inconsistent round")
+            snapshot = {}
+            for kind in ids:
+                observed = {}
+                for event in rows:
+                    if event["kind"] != kind or event["data"] is None:
+                        continue
+                    identity, values = facts(event["data"], kind)
+                    if identity in observed:
+                        raise ValueError("duplicate fact")
+                    observed[identity] = values
+                snapshot[kind] = observed
+            snapshots.append(snapshot)
+            result[f"round_{r}_markets"] = candidate["markets"]
+
+        # The epoch is incremented at callback ingress, not at queue drain.
+        # Also inspect timestamps: callbacks may be written after a marker.
+        activity = [e for e in events if e.get("domain") == "Trader"
+                    and e.get("connection") == "primary"
+                    and e.get("kind") in ("order_update", "trade_update",
+                                          "front_disconnected", "front_connected", "login")
+                    and stamps[0] <= int(e["received_ns"]) <= stamps[-1]]
+        result["quiet_local_ingress"] = len(set(epochs)) == 1 and not activity
+        result["equal_rounds"] = {k: snapshots[0][k] == snapshots[1][k] for k in snapshots[0]}
+        queried = snapshots[1]["trade"]
+        private = {}
+        duplicate = conflicts = 0
+        for event in events:
+            if event.get("kind") != "trade_update" or event.get("domain") != "Trader" or event.get("connection") != "primary":
+                continue
+            identity, values = facts(event["data"], "trade")
+            if identity in private:
+                duplicate += 1
+                conflicts += private[identity] != values
+            else:
+                private[identity] = values
+        overlap = queried.keys() & private.keys()
+        result["private_trade_comparison"] = {
+            "query_unique": len(queried), "private_unique": len(private),
+            "query_only": len(queried.keys() - private.keys()),
+            "private_only": len(private.keys() - queried.keys()),
+            "matching": sum(queried[k] == private[k] for k in overlap),
+            "conflicts": conflicts + sum(queried[k] != private[k] for k in overlap),
+            "duplicate_callbacks": duplicate,
+        }
+        result["status"] = ("LOCALLY_STABLE" if result["quiet_local_ingress"]
+                            and all(result["equal_rounds"].values())
+                            and not result["private_trade_comparison"]["conflicts"]
+                            and not result["private_trade_comparison"]["private_only"]
+                            else "LOCALLY_CHANGED_OR_CONFLICT")
+    except (ValueError, TypeError, KeyError, AttributeError):
+        result["status"] = "UNUSABLE"
+    return result
+
+
 def analyze(root, manifest):
     if manifest.get("schema") != 1 or not isinstance(manifest.get("runs"), list):
         raise ValueError("expected inventory schema 1")
@@ -352,6 +474,7 @@ def analyze(root, manifest):
     detailed = {}
     sequence_counts = {}
     quota_candidates = {}
+    quota_handoffs = {}
     for run in manifest["runs"]:
         if run.get("status") != "INVENTORIED" or run.get("provenance") not in ("HISTORICAL_LABEL_ONLY", "RUNTIME_VERSION_AND_HASH_REPORTED"):
             continue
@@ -374,7 +497,11 @@ def analyze(root, manifest):
             continue
         verified.append(name)
         sequence_counts[name] = trade_sequence_counts(events)
-        quota_candidates[name] = quota_recovery_candidates(events)
+        handoff = quota_handoff_evidence(events)
+        if handoff is None:
+            quota_candidates[name] = quota_recovery_candidates(events)
+        else:
+            quota_handoffs[name] = handoff
         for event in events:
             data = event.get("data")
             if event.get("kind") not in ("order", "order_update") or event.get("domain") != "Trader" or not isinstance(data, dict):
@@ -395,6 +522,7 @@ def analyze(root, manifest):
             "selected_runs": detailed, "alias_scope": "one output only, not evidence of uniqueness",
             "trade_sequence_counts_by_run": sequence_counts,
             "quota_recovery_candidates_by_run": quota_candidates,
+            "quota_handoff_evidence_by_run": quota_handoffs,
             "trade_sequence_semantics": "UNPROVEN; counts are observations, not causal order or coverage",
             "private_stream_coverage": "UNPROVEN", "global_identity_uniqueness": "UNPROVEN"}
 
@@ -451,6 +579,37 @@ def self_test():
     zero = [login] + query("position", 1, [{**positions[0], "TodayPosition": 0}]) + query("order", 2, orders) + query("trade", 3, trades)
     assert quota_recovery_candidates(zero)["markets"]["DCE"]["conditional_current_quota_exact"] == 1
     assert quota_recovery_candidates(zero)["production_quota_seed"] == "NONE"
+    # Explicit round boundaries; stable data alone never proves server coverage.
+    def marker(kind, round, ns, epoch=0):
+        return {"kind": "quota_query_round_" + kind, "domain": "Trader",
+                "connection": "primary", "received_ns": str(ns),
+                "data": {"round": round, "execution_ingress": epoch}}
+    config = {"kind": "test_private_flow_configuration", "data": {"private_mode": "RESTART"}}
+    rounds = [config, login]
+    for r in range(2):
+        base = 11 + r*100
+        rounds += [marker("begin", r, r*10+1)] + query("position", base, positions)
+        rounds += query("order", base+1, orders) + query("trade", base+2, trades)
+        rounds += [marker("end", r, r*10+9)]
+    stable = quota_handoff_evidence(rounds)
+    assert stable["status"] == "LOCALLY_STABLE"
+    assert stable["private_trade_comparison"]["query_only"] == 2
+    assert stable["production_quota_seed"] == "NONE"
+    assert "private-" not in json.dumps(stable)
+    dirty = rounds[:-1] + [marker("end", 1, 19, 1)]
+    assert quota_handoff_evidence(dirty)["status"] == "LOCALLY_CHANGED_OR_CONFLICT"
+    assert quota_handoff_evidence(rounds[:-1])["status"] == "UNUSABLE"
+    private = [{**e, "kind": "trade_update", "received_ns": "0"} for e in query("trade", 13, trades)]
+    matched = quota_handoff_evidence(rounds[:2] + private + rounds[2:])
+    assert matched["private_trade_comparison"]["matching"] == 2
+    assert matched["private_query_handoff"] == "UNPROVEN"
+    conflict = {**private[0], "data": {**private[0]["data"], "Volume": 3}}
+    assert quota_handoff_evidence(rounds[:2] + private + [conflict] + rounds[2:])["status"] == "LOCALLY_CHANGED_OR_CONFLICT"
+    changed = [{**e, "data": {**e["data"], "TodayPosition": 1}} if e.get("request_id") == 111 else e for e in rounds]
+    assert quota_handoff_evidence(changed)["equal_rounds"]["position"] is False
+    late_ingress = {**private[0], "received_ns": "15"}
+    assert not quota_handoff_evidence(rounds + [late_ingress])["quiet_local_ingress"]
+    assert quota_handoff_evidence(events) is None
     print("evidence excerpt self-test: PASS")
 
 if __name__ == "__main__":
@@ -458,8 +617,14 @@ if __name__ == "__main__":
     parser.add_argument("inventory", nargs="?", type=Path, default=Path("test_data/local/evidence/validation/ctp-6713-inventory.json"))
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--quota-only", action="store_true", help="Output only aggregate quota diagnostics")
     args = parser.parse_args()
     if args.self_test:
         self_test()
     else:
-        print(json.dumps(analyze(args.root.resolve(), json.loads(args.inventory.read_bytes())), ensure_ascii=False, indent=2))
+        output = analyze(args.root.resolve(), json.loads(args.inventory.read_bytes()))
+        if args.quota_only:
+            output = {k: output[k] for k in ("verified_inventory_hashes", "rejected_runs",
+                "quota_recovery_candidates_by_run", "quota_handoff_evidence_by_run",
+                "private_stream_coverage")}
+        print(json.dumps(output, ensure_ascii=False, indent=2))

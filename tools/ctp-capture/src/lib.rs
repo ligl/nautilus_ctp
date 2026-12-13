@@ -1354,6 +1354,10 @@ fn run_collector(
 ) -> Result<()> {
     let query_only = env::var("CTP_CAPTURE_QUERY_ONLY").as_deref() == Ok("1");
     ensure!(!query_only || mode == "--read-only", "Query-only capture requires --read-only");
+    let quota_evidence = env::var("CTP_CAPTURE_QUOTA_EVIDENCE").as_deref() == Ok("1");
+    ensure!(!quota_evidence || (cfg!(feature = "simnow") && query_only && native_diagnostics()
+        && credentials.is_some() && mode == "--read-only"),
+        "Quota evidence requires SimNow 6.7.13 read-only query-only capture with native diagnostics");
     if mode == "--order-identity-test" {
         ensure!(env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1"),
             "Order identity test requires explicit CTP_CAPTURE_ORDER_IDENTITY=1");
@@ -1619,14 +1623,26 @@ fn run_collector(
                 "account",
                 10
             );
-            query!(
-                CThostFtdcQryInvestorPositionField,
-                req_qry_investor_position,
-                "position",
-                11
-            );
-            query!(CThostFtdcQryOrderField, req_qry_order, "order", 12);
-            query!(CThostFtdcQryTradeField, req_qry_trade, "trade", 13);
+            // Record local ingress at the two ends of each complete
+            // account-wide query round, before any request pacing or send.
+            // Neither marker is a remote snapshot or replay-complete ACK.
+            let rounds = if quota_evidence { 2 } else { 1 };
+            for round in 0..rounds {
+                let base = 11 + round * 100;
+                if quota_evidence {
+                    collector.record(&json!({"kind":"quota_query_round_begin","domain":"Trader",
+                        "connection":"primary","received_ns":now_ns().to_string(),
+                        "data":{"round":round,"execution_ingress":collector.execution_epoch()}}))?;
+                }
+                query!(CThostFtdcQryInvestorPositionField, req_qry_investor_position, "position", base);
+                query!(CThostFtdcQryOrderField, req_qry_order, "order", base + 1);
+                query!(CThostFtdcQryTradeField, req_qry_trade, "trade", base + 2);
+                if quota_evidence {
+                    collector.record(&json!({"kind":"quota_query_round_end","domain":"Trader",
+                        "connection":"primary","received_ns":now_ns().to_string(),
+                        "data":{"round":round,"execution_ingress":collector.execution_epoch()}}))?;
+                }
+            }
             if env::var("CTP_CAPTURE_POSITION_DETAIL").as_deref() == Ok("1") {
                 query!(
                     CThostFtdcQryInvestorPositionDetailField,
@@ -1793,7 +1809,7 @@ fn run_collector(
             "md_api_version":md_api_version,"trader_api_version":trader_api_version,
             "md_library_sha256":profile.sdk.md_sha256,"trader_library_sha256":profile.sdk.trader_sha256,
             "mode":mode,"status":if result.is_ok(){"PASS"}else{"FAIL"},"event_count":collector.events,
-            "quote_snapshots_collected":quotes_collected,"query_only":query_only,
+            "quote_snapshots_collected":quotes_collected,"query_only":query_only,"quota_evidence":quota_evidence,
             "nautilus_engine_involved":false,"ctp_business_compatibility":"UNVERIFIED",
             "settlement_confirmed":settlement_confirmed,"orders_submitted":orders_submitted,"credentials_recorded":false
         }))?,

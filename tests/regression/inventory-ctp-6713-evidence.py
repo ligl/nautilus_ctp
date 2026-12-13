@@ -32,7 +32,7 @@ KNOWN = {
     "simnow-first/run-1796268486418368210-6": None,
     "simnow-first/run-1796268509783755326-6": None,
 }
-KINDS = {"login", "order", "order_update", "trade", "trade_update", "position", "position_detail", "account", "commission_rate", "margin_rate", "broker_trading_params", "settlement_statement", "private_sequence", "front_info", "front_connected", "front_disconnected", "instrument", "quote_snapshot", "subscribe", "test_private_flow_configuration", "test_private_flow_capture_end"}
+KINDS = {"login", "order", "order_update", "trade", "trade_update", "position", "position_detail", "account", "commission_rate", "margin_rate", "broker_trading_params", "settlement_statement", "private_sequence", "front_info", "front_connected", "front_disconnected", "instrument", "quote_snapshot", "subscribe", "test_private_flow_configuration", "test_private_flow_capture_end", "quota_query_round_begin", "quota_query_round_end"}
 FIELDS = {"OrderMemoBytes", "SessionReqSeq", "OrderSysIDBytes", "TradeIDBytes", "SequenceNo", "NotifySequence", "BrokerOrderSeq", "UpdateTime", "ActiveTime", "TradeSource", "InvestUnitID", "PositionDate", "LongFrozen", "ShortFrozen", "QryFreq", "FTDPkgFreq", "content_sha256"}
 
 

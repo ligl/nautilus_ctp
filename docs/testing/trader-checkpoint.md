@@ -640,3 +640,8 @@ Unified original-fee precedence, exact nonnegative CNY conversion and explicit r
 ## Trader mainline — shared local fee visibility
 
 Existing TradeWitness carries native row, venue, optional commission and Query/Report/Local attribution instead of full FillReport. Isolated Dispatch retains first local fee before holding or typed delivery; queries reuse it and reject known unknown. Existing witness rechecked at query batch completion; isolated query-only discovery without Core original fee fails closed rather than competing with typed lifecycle. Public query-first unchanged. Local-held test extended with routed ingress and query projection. Shared existing 16384 capacity now includes new local witnesses. No new ledger or production scope. Rust not executed; cumulative sections 18–21 require owner regression.
+
+
+## Trader mainline — quota initialization evidence
+
+After §21, actual generation activation still has no certified quota. Added opt-in read-only SimNow double query round with local ingress markers, existing QUICK/RESTART comparison and aggregate-only extractor output. Local stable observations do not certify remote history, order or handoff. No production quota seed or change to trading. Offline Python self-tests and Rust probe build pending; cumulative §18–21 Rust regression pending. Existing historical captures lack ordinary-market scopes; any new order experiments need separate authorization. See design §22.

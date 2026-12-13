@@ -146,3 +146,31 @@ bbd7834：Owner 报告两库版本一致、两个 loopback TCP accept、MD/Trade
 ### 仅 SimNow 模拟账户的结算确认授权
 
 原厂 ErrorID 42 = SETTLEMENT_INFO_NOT_CONFIRMED。默认手续费实验不确认结算。如果操作者确实同意确认该模拟账户的结算结果，可在 --commission-test 额外设置 `CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1`；该开关不适用于只读模式或其他环境，沿用固定第二套前置及显式报单许可门禁。请求19须成功才进行实验，记录授权和确认回报；这不等于已验证结算正文。失败后先检查既有 run 的提交记录及持仓，不自动重跑。
+
+
+### 动态计费额度：两轮只读查询对照
+
+`CTP_CAPTURE_QUOTA_EVIDENCE=1` 仅支持 SimNow 6.7.13 已配置登录的 `--read-only`，同时要求 `CTP_CAPTURE_QUERY_ONLY=1` 和 `CTP_CAPTURE_NATIVE_DIAGNOSTICS=1`。沿用上文构建命令。以下是已有当日成交账户的只读实验，不报单、不撤单、不确认结算。默认 QUICK；第二次设置既有 `CTP_PRIVATE_REPLAY=1` 获取独立 RESTART 会话。仅在可登录且明确允许该仿真账户读查询时执行，避免并发登录；空账户或没有目标交易所成交只构成负面覆盖证据。
+
+```bash
+(
+  umask 077
+  export CTP_CAPTURE_QUOTA_EVIDENCE=1 CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1
+  unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT
+  timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
+    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+  CTP_PRIVATE_REPLAY=1 timeout 210s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
+    config/test-environments/simnow.example.toml config/test-environments/simnow.local.toml --read-only
+)
+```
+
+```bash
+python3 tests/regression/extract-ctp-6713-evidence.py --self-test
+mkdir -p test_data/local/evidence/validation
+python3 tests/regression/inventory-ctp-6713-evidence.py \
+  > test_data/local/evidence/validation/ctp-6713-inventory.json
+python3 tests/regression/extract-ctp-6713-evidence.py --quota-only \
+  > test_data/local/evidence/validation/ctp-6713-quota-evidence.json
+```
+
+仅共享最后的 aggregate JSON（先检查）；不共享原始回调、账户身份或结算正文。两轮一致与回放集合匹配不是远端完整性证明，不启用生产额度。若无 DCE/CZCE/CFFEX 有效 scope，不能验证普通平仓计费额度。GFEX 单独验证规则。详见 [设计 §22](../../docs/design/ctp-exchange-rules-design.md)。
