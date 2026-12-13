@@ -820,3 +820,11 @@ Owner 本机基线 `5e729d61d997dd11728039feb4996beb451a163f`：CTP 6.7.13 / Ope
 阶段划分保持 §13.36 M1–M5。M1 获取机制已验、实际柜台事实未闭合；M2 架构范围已验（本提交仅导入和文档清理，待集中 check 复验）；下一实施阶段 M3 六所计费档、原生数量/冻结/可平量和命令约束，以 locked Nautilus 消费者及真实 CTP 证据为起点。先厘清可直接查询的事实及缺失原因，再评估必要的派生状态；未证实费档/有效期/额度不推造，GFEX 独立待证，不放宽 SHFE 隔离限制、query-first 或公开 native send。M4/M5 未完成。不得据本阶段离线结果声明生产就绪或改动 Core、SDK/依赖 pin、Data/Calendar/Provider。无真实柜台连接、无实际报撤单、无生产权限变更。
 
 执行节奏：以既定阶段作为交付单位，阶段内自主完成可推导的研究、实现、复审、文档及回归准备；仅对真实领域冲突、必需外部证据、授权或本机验证集中提出阻塞。阶段末报告区分已实现、已验证与未证实，不以局部 fixture PASS 替代阶段目标。
+
+### 13.43 M2 最终确认及 M3 事实审查（2026-12-13）
+
+Owner 本机 `5831656f43a348d7d65074406033c01a1f096e24`：CTP 6.7.13 / OpenCTP 6.7.11 非 test cargo check 均成功、无 warning；execution:: 各 67 passed / 0 failed / 3 ignored，共 134 项测试通过。§13.42 清理提交验收完成；M2 架构及已覆盖离线范围正式关闭，不重复扩展命令 fixture。下一主线 M3。
+
+M3 从现有六所完整规则输入、locked Core 消费和原生采集重新核对，详见 [ExchangeRules 设计 §31](../design/ctp-exchange-rules-design.md)。精确费率获取机制已实现；真实作用域/生效区间与混合档的计费事实仍缺。物理 dated/undated 投影、总/分桶冻结与 working leaves 交叉核对已存在，但普通市场真实混仓、同向开仓冻结及非 SHFE 准入尚未证实。四个 InstrumentField 量字段只有订单类型维度，不赋予 Offset 维度。GFEX 单独待证；不能用同费率 fixture、现仓数量或全账户累计费用猜测混合费档。
+
+本轮复用现有本机历史 capture 与脱敏 extractor，新增独立 native constraint observation（不要求 trade 查询作为物理证据前提），统计六所原生 position/order 截面的零/非零/混仓冻结比较、同向冻结、缺失和冲突、工作平仓多单/部分成交，以及四个数量字段原值分布；沿用 hash 校验和运行时 SDK provenance 标签。不引入额外 runtime state、算法或连接，不修改业务 Rust、Core、SDK pin、Data/Calendar/Provider 或生产权限。Python self-test 和 Owner 本地证据尚待执行；当前无新增原生柜台实证，M3 为 EVIDENCE BLOCKED，不得以研究/工具完成标成实际交易约束通过。优先离线已有 captures；确有缺项时再进行明确授权的最小只读采集，禁止无授权交易或结算确认。M4/M5 不提前宣告。

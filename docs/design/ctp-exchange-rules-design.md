@@ -387,3 +387,21 @@ D：6.7.11 已改进精确合约查询的响应 InstrumentID 为合约代码，�
 query_commission_facts 与 query_missing_commission 共享 collect_commission_contract，保留精确 lookup、原生 selector、scope binding、乘数、接收时点、同代 ownership、QueryGuard 和整体 timeout。启动完整空终结仅记录无费率，不建立零费率，不阻断资金事实；返回成功的 schema 2 snapshot 可以无 contracts。超时、业务错误、错域或失效会话仍按原契约失败（不是已实现所有费率/资金生命周期隔离）。启动预取保持原来私有活动/健康检查；按需路径继续处理私有回报。无新任务、连接、状态所有者、数学模型、生产权限或有效期声明。
 
 验证：既有 --settlement-cents 的公共六所 mass/private fees 与 isolated settled-cent 路径，C++ 明确拒绝任何 margin/broker query；新增公共 factory commission-bootstrap-empty 检查 Core reported funds、空 schema2 合约表及零原生报撤单。--on-demand-rates 维持原有两个路径。单位 scope 测试转用实际仍使用的 commission 原生 row，保留无效/缺失费率与 investor/exchange 校验。尚未执行本机 Rust/C++，真实 6.7.13 selector 对照仍 BLOCKED，未增加真实柜台调用。
+
+## 31. M3 原生事实缺口及验证收敛（2026-12-13）
+
+基线 `5831656`，§13.36 M3、§13.42 M2 均为当前范围。再次读取 common/exchange_rules.rs、common/parse.rs、execution/commission.rs、execution/routing.rs、execution/dispatch.rs、execution/intent.rs、execution/inventory.rs、ctp_api/trader/rates.rs 与 tools/ctp-capture/src/lib.rs。以已记录的 pinned 6.7.13 头文件研究为原生接口依据，不回退旧 SDK；本轮没有重新取得厂商原始运行记录。规则研究结论按事实、估算、物理约束、标准报告、实际准入分别判定。
+
+| 项目 | 已可直接取得/现有消费者 | 为什么当前不足、最小下一证据 |
+|---|---|---|
+| 六费率 | 精确 ReqQryInstrumentCommissionRate；独立预取/按需、AccountState.info、RateFacts、CommissionPolicy | 缺失可能是未配置/未请求、空响应、错域/Group、值无效或时间不适用；不是 SDK 没有费率。复用 §26/29 精确/品种/重复/可选空选择器对照；观察时点不证明有效期间 |
+| 逐笔费及计费分配 | 既有 Trade/Order、InvestorPosition.Commission、结算明细对照；Core first-fee witness | 6.7.13 已审查 Trade 无逐笔 Commission/明确计费手数；未找到专用剩余额度字段不等于证明柜台没有独立状态。DCE/CZCE 外部混仓证据与 CFFEX 候选不能复制为 GFEX；普通 Close 不同档仍须实证适用依据，费档实际金额等价才能在无分配时估算 |
+| 当前物理仓及冻结 | ReqQryInvestorPosition 的 PositionDate/Position/TodayPosition/LongFrozen/ShortFrozen、working Order leaves；PhysicalInventory 现有投影 | 直接数量事实可读，不应要求历史成交作为独立物理事实的前提。六所合成匹配不是原生混仓、双向/同向开仓冻结和多笔平仓占用实证；不从总冻结推定今昨分摊 |
+| 开平累计与顺序 | OpenVolume/CloseVolume、CombPosition/TasPosition、Trade.SequenceNo、PositionDetail.TimeFirstVolume；现有本地两轮 QUICK/RESTART 诊断 | 是否同日完整、同秒因果顺序、私有交接、计费模型是否成立未证明。不从 TimeFirstVolume 猜费额度；不新增区间模型或 seed |
+| 下单数量 | InstrumentField Min/MaxLimitOrderVolume、Min/MaxMarketOrderVolume；保留原始 Instrument metadata，Core generic bounds 与实际 offset 准入分离 | 四字段没有 offset 维度；广期所公告〔2026〕80号（[中信期货2026-12-10转载](https://www.citicsf.com/e-futures/content/000509/827430)，[交易所原文](https://www.gfex.com.cn/gfex/tzts/202612/1eda07364d79425ab1a7ad0589bc75b0.shtml)本次抓取失败）显示 PS2712、LC2712 开仓最小量分别5、2，平仓均1；PS2712 平今与普通费率不同。需目标合约原生查询及对应有效公告，不能据四字段直接构造通用上下限或全市场政策库。单日开仓限额另属柜台/交易所约束 |
+
+市场分组保持：SHFE/INE 显式今昨档；DCE/CZCE/CFFEX 普通 Close（条件额度，前两所外部差档样本已有，CFFEX 仍待目标证据）；GFEX 普通 Close，混合费档匹配独立未证。[申银万国2026-07-03费率说明](https://funds.sywgqh.com.cn/Pc/Customer_Service/Help_center/jsjg/124301.html) 与广期所80号转载只能补证区分收费档和限制，不证明 GFEX 的普通 Close 混合分配，也不能验证客户费率的有效期。CFFEX FAQ 和广期所官方原文本次直接抓取失败。没有新增市场级结论，不使用交易所名称代替客户费率或原生资格。
+
+实现边界：生产 ReportRoutes::commission_quotas 仍无已证 seed；不扩展候选数学、修改 first fee、放开公开 native_send、query-first 或 SHFE 隔离 gate。M2 已消除重复成交 witness，本阶段不再重构 OMS。新增 offline extractor native_constraint_evidence，只复用既有 capture 的原生字段：单一完整 position/order query pair 或两轮各独立截面、账户/日/方向/投机 scope、working leaves、显式或总量冻结比较（不要求成交历史），观察相同作用域下 mixed/nonzero/zero、multiple/partial、同向冻结、缺字段、冲突；receipt timestamp、原 ingress marker（存在时）用于排除已观察活动，不证明远端原子切面。数量字段按真实值分布统计，不证明 Offset 作用域。既有 --quota-only 行为保留，新增 --m3-only 输出 aggregate-only，包括既有 quota 诊断、原生约束与每 run SDK provenance；历史标签与 runtime reported hash 区别不抹掉。缺失特殊仓字段/未知工作单/身份/查询覆盖不升级成证据。原始账户、订单、成交身份及结算正文不输出。
+
+优先执行既有本机证据 inventory 和 --m3-only，集中判断六所实际覆盖，而非重复无判别力 fixture。若不存在有目标特征的 native samples，则 M3 阻塞于外部事实：按 README 已有授权只读模式获取实际可用合约的精确/品种/空对照和已有 position/order/trade 两轮；若需要新的混合成交/冻结变化才能判别，必须明确授权仿真交易，不能仅凭空仓只读查询宣称实证完成。阶段目标不是使所有市场测试显示绿色；只有已证明的原生规则可以进入生产适用路径。此轮未执行 Python self-test、真实采集、Rust 或柜台实验；生产源码和发送权限不变。

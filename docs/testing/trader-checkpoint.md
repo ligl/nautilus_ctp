@@ -782,3 +782,11 @@ Owner 本机基线 756caff，CTP 6.7.13 / OpenCTP 6.7.11 各 execution:: 67 pass
 Owner 本机 `5e729d6`，CTP 6.7.13 / OpenCTP 6.7.11 各 cargo check 成功、execution:: 67 passed / 0 failed / 3 ignored、默认 native command fixture 62 次实际 Rust 测试 PASS、--persistence 6 次实际 Rust 测试 PASS（public-replay、r3-covered、r4-rollover 各双进程）。总计 270 次实际测试通过、零失败；两个 check 不计为测试，6 个 ignored 入口不计入，外层 PASS 不重复计数。双 SDK check 有同一 Money 未使用导入 warning，本提交移入测试模块，未重新运行本机编译。六所 public-mass、公开 private fee、空费率及按需查询、生命周期与各命令竞态、原费/重复及已覆盖 Core 恢复通过已测断言。SHFE public-rates 开/平为 3.1062/3.1372 CNY，原价往返 Core realized_pnl=-6.2434 CNY；仅为隔离输入与 Core 消费证据，不等同真实结算。注入协议冲突的 shutdown error、预期未决停机、residual position/order、无行情估值 warning 不误记为测试失败；§13.35 clean shutdown 仍 BLOCKED。
 
 接受 M2 架构收敛及已覆盖离线回归：统一启动、历史 report owner、共同 native trade/first-fee witness、test-only fixture fee 与 native admission 分离。保留实际新命令 typed correlation，非 Core 第二账本。当前仅补警告和状态文档，不改变业务行为；集中双 SDK check/execution:: 复验后确认清理提交。下一主线 M3 六所实际约束，M1 原生事实证据、M4 恢复后新增工作单成交及历史表达边界、M5 长期容量/退休与全量生产验收仍未完成。公开生产发送关闭，不变更上游、SDK pin 或柜台权限。
+
+### §13.42 M2 清理提交最终本机验收（2026-12-13）
+
+Owner 本机基线 `5831656` 双 SDK cargo check 均成功、无 warning；execution:: 各 67 passed / 0 failed / 3 ignored，共 134/134 实际测试通过。此前 `5e729d6` 的双 SDK 270/270 行为回归证据仍有效，本次不重复执行 Native Fixture。接受 Money 导入隔离及 M2 工程阶段收口。生产交易及真实经济事实未验收的边界不变。
+
+## 2026-12-13 M3 — 原生经济事实与物理约束补证
+
+参见总规范 §13.43、ExchangeRules 设计 §31。当前代码已具备六所 canonical intent、dated/undated capacity、独立普通 Close 等值计费、显式档和条件 quota 候选；生产 quota 未初始化。历史原厂证据主要为 SHFE，缺六所实际计费/物理/Offset 数量作用域的判别样本。新增既有 extract-ctp-6713-evidence.py 的 --m3-only 聚合输出，先使用已有本机 captures；原生采集、发单权限、业务 Rust 不变。Python self-test（含合成 mixed freeze、dated、缺字段/冲突/延迟回调和四字段诊断）未在本轮执行，真实本机聚合结果待取得。M3 尚未通过，不可启动真实发送。没有新柜台连接或报撤单。

@@ -53,7 +53,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
-**当前主线（2026-12-13）：** [总规范 §13.36](docs/architecture/ctp-refactoring-implementation.md) 以 `f6034a0` 为基线复审。停止扩展隔离命令边界，优先闭合真实费率/计费状态取得与生产标准执行路径、六所实际约束和恢复；已验证的局部命令契约保留。LiveNode 停机冻结未决清单早于断开客户端的限制仍 BLOCKED（§13.35），后续最终 Cache 正确不等于正常停机。M1 获取机制与 M2 统一报告/命令所有权的架构收敛已取得离线验收；下一主线为 M3 六所计费及实际物理约束。M1 真实经济事实证据仍缺，真实柜台与生产验收未完成。
+**当前主线（2026-12-13）：** [总规范 §13.36](docs/architecture/ctp-refactoring-implementation.md) 以 `f6034a0` 为基线复审。停止扩展隔离命令边界，优先闭合真实费率/计费状态取得与生产标准执行路径、六所实际约束和恢复；已验证的局部命令契约保留。LiveNode 停机冻结未决清单早于断开客户端的限制仍 BLOCKED（§13.35），后续最终 Cache 正确不等于正常停机。M1 获取机制与 M2 统一报告/命令所有权的架构收敛已取得离线验收；M2 清理提交 `5831656` 双 SDK 134/134 单元复验、无 warning；当前 M3 六所计费及实际物理约束处于原生事实补证（见总规范 §13.43 / ExchangeRules 设计 §31）。M1 真实经济事实证据仍缺，真实柜台与生产验收未完成。
 
 在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离按需报单不受此列表限制。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
 

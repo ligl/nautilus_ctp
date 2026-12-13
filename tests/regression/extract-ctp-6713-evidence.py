@@ -531,6 +531,247 @@ def quota_handoff_evidence(events):
     return result
 
 
+
+def native_constraint_evidence(events):
+    """Observe native quantity fields and position/order freeze relations.
+
+    No trade-history or commission prerequisite: this diagnostic tests the
+    physical evidence separately. A quiet local query interval is not a
+    remote atomic snapshot or permission to send.
+    """
+    markets = ("SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX")
+    dated = ("SHFE", "INE")
+    quantity_fields = ("MinLimitOrderVolume", "MaxLimitOrderVolume",
+                       "MinMarketOrderVolume", "MaxMarketOrderVolume")
+    by_market = {market: Counter() for market in markets}
+    checks = Counter()
+    limit_shapes = {market: Counter() for market in markets}
+
+    def nonnegative(value):
+        return type(value) is int and value >= 0
+
+    def batch(rows):
+        if (not rows or any(e.get("error_id") not in (None, 0) for _, e in rows)
+                or [e.get("is_last") for _, e in rows] != [False] * (len(rows)-1) + [True]
+                or any(not isinstance(e.get("data"), dict) and
+                       not (i == rows[-1][0] and e.get("data") is None) for i, e in rows)):
+            raise ValueError("incomplete query")
+        return [e["data"] for _, e in rows if isinstance(e.get("data"), dict)]
+
+    connections = {}
+    for i, e in enumerate(events):
+        connection = e.get("connection")
+        if e.get("domain") == "Trader" and isinstance(connection, str) and connection:
+            connections.setdefault(connection, []).append((i, e))
+
+    for items in connections.values():
+        # Instrument definitions are independent of positions and trades.
+        requests = {}
+        for i, e in items:
+            if e.get("kind") == "instrument" and type(e.get("request_id")) is int:
+                requests.setdefault(e["request_id"], []).append((i, e))
+        for query in requests.values():
+            try:
+                definitions = batch(query)
+            except ValueError:
+                checks["instrument_query_incomplete"] += 1
+                continue
+            seen = set()
+            for row in definitions:
+                market, instrument = row.get("ExchangeID"), row.get("InstrumentID")
+                if market not in markets or not isinstance(instrument, str) or not instrument.strip() or row.get("ProductClass") != "1":
+                    checks["instrument_outside_scope"] += 1
+                    continue
+                identity = market, instrument
+                if identity in seen:
+                    checks["instrument_duplicate_rows"] += 1
+                    continue
+                seen.add(identity)
+                c = by_market[market]
+                c["instrument_rows"] += 1
+                values = tuple(row.get(field) for field in quantity_fields)
+                if not all(type(v) is int for v in values):
+                    c["quantity_fields_missing_or_invalid"] += 1
+                    continue
+                limit_shapes[market][values] += 1
+                c["quantity_fields_observed"] += 1
+                if any(v <= 0 for v in values):
+                    c["nonpositive_quantity_field"] += 1
+                if values[0] != values[2] or values[1] != values[3]:
+                    c["limit_market_fields_differ"] += 1
+
+        logins = [(i, e) for i, e in items if e.get("kind") == "login"
+                  and e.get("error_id") in (None, 0) and isinstance(e.get("data"), dict)]
+        if len(logins) != 1:
+            checks["position_order_login_unusable"] += 1
+            continue
+        login_index, login = logins[0]
+        day = login["data"].get("TradingDay")
+        if not isinstance(day, str) or not re.fullmatch(r"[0-9]{8}", day):
+            checks["position_order_login_unusable"] += 1
+            continue
+        # Inspect the same two explicit capture rounds independently, or
+        # one ordinary single-query pair. Never merge several responses.
+        markers = [(i, e) for i, e in items if e.get("kind") in (
+            "quota_query_round_begin", "quota_query_round_end")]
+        if markers:
+            expected = [("quota_query_round_begin", 0), ("quota_query_round_end", 0),
+                        ("quota_query_round_begin", 1), ("quota_query_round_end", 1)]
+            actual = [(e["kind"], e.get("data", {}).get("round")) for _, e in markers
+                      if isinstance(e.get("data"), dict)]
+            if actual != expected or markers[0][0] <= login_index:
+                checks["position_order_rounds_unusable"] += 1
+                continue
+            windows = [([(i, e) for i, e in items if markers[j][0] < i < markers[j+1][0]],
+                        (markers[j][1], markers[j+1][1])) for j in (0, 2)]
+        else:
+            windows = [([(i, e) for i, e in items if i > login_index], None)]
+        activity_kinds = ("order_update", "trade_update", "front_disconnected", "front_connected", "login")
+        def stamp(e):
+            value = e.get("received_ns")
+            if type(value) is int and value >= 0:
+                return value
+            if isinstance(value, str) and value.isdecimal():
+                return int(value)
+            return None
+        for window, boundaries in windows:
+            try:
+                queries = [[(i, e) for i, e in window if e.get("kind") == kind]
+                           for kind in ("position", "order")]
+                if any(len({e.get("request_id") for _, e in q}) != 1 or
+                       type(q[0][1].get("request_id")) is not int for q in queries):
+                    raise ValueError("ambiguous query")
+                positions, orders = map(batch, queries)
+                first, last = min(q[0][0] for q in queries), max(q[-1][0] for q in queries)
+                if any(first <= i <= last and e.get("kind") in activity_kinds for i, e in window):
+                    raise ValueError("observed activity")
+                if boundaries is not None:
+                    begin, end = boundaries
+                    epochs = [e["data"].get("execution_ingress") for e in boundaries]
+                    stamps = [stamp(begin), stamp(end)]
+                    if (any(type(x) is not int or x < 0 for x in epochs)
+                            or epochs[0] != epochs[1] or None in stamps or stamps[0] > stamps[1]):
+                        raise ValueError("unstable round ingress")
+                else:
+                    query_stamps = [stamp(e) for q in queries for _, e in q]
+                    stamps = [min(query_stamps), max(query_stamps)] if None not in query_stamps else None
+                if stamps is None:
+                    checks["receipt_time_unobserved"] += 1
+                else:
+                    for i, e in items:
+                        if i <= login_index or e.get("kind") not in activity_kinds:
+                            continue
+                        received = stamp(e)
+                        if received is None:
+                            checks["activity_receipt_time_unobserved"] += 1
+                            raise ValueError("cannot exclude delayed activity")
+                        if stamps[0] <= received <= stamps[1]:
+                            raise ValueError("activity received within observation cut")
+                def scope(row):
+                    market, instrument = row.get("ExchangeID"), row.get("InstrumentID")
+                    evidence = row.get("identity_evidence")
+                    if (market not in markets or not isinstance(instrument, str) or not instrument.strip()
+                            or row.get("TradingDay") != day or row.get("account_alias") != "A"
+                            or row.get("InvestUnitID") != "" or not isinstance(evidence, dict)
+                            or evidence.get("broker") != "MATCH" or evidence.get("subject_vs_login_user") != "MATCH"):
+                        raise ValueError("unsupported account scope")
+                    return market, instrument
+                # Physical observations are keyed only within this local
+                # account/day cut. No identities are exported.
+                buckets, gross, leaves, active_count = {}, {}, Counter(), Counter()
+                partial, unsupported = set(), set()
+                for row in positions:
+                    market, instrument = scope(row)
+                    side, date = row.get("PosiDirection"), row.get("PositionDate")
+                    values = tuple(row.get(k) for k in ("Position", "TodayPosition", "LongFrozen", "ShortFrozen"))
+                    if row.get("HedgeFlag") != "1" or side not in ("2", "3") or date not in ("1", "2") or not all(map(nonnegative, values)):
+                        raise ValueError("unsupported position row")
+                    qty, today, long_frozen, short_frozen = values
+                    key = market, instrument, side
+                    bucket = (*key, date if market in dated else "total")
+                    if bucket in buckets or today > qty or (market in dated and today != (qty if date == "1" else 0)):
+                        raise ValueError("inconsistent position scope")
+                    close_frozen, same_side = (short_frozen, long_frozen) if side == "2" else (long_frozen, short_frozen)
+                    buckets[bucket] = (qty, close_frozen, same_side)
+                    old_today, old_yesterday = gross.get(key, (0, 0))
+                    gross[key] = old_today + today, old_yesterday + qty - today
+                    if any(row.get(k) != 0 or type(row.get(k)) is not int for k in ("CombPosition", "TasPosition")):
+                        unsupported.add(key)
+                seen_orders = set()
+                for row in orders:
+                    market, instrument = scope(row)
+                    status = row.get("OrderStatus")
+                    if status in ("0", "5"):
+                        continue
+                    direction, offset = row.get("Direction"), row.get("CombOffsetFlag")
+                    if status not in ("1", "3") or direction not in ("0", "1") or row.get("CombHedgeFlag") != "1":
+                        raise ValueError("unsupported working order")
+                    identity = row.get("OrderSysID")
+                    values = tuple(row.get(k) for k in ("VolumeTotalOriginal", "VolumeTraded", "VolumeTotal"))
+                    if (not isinstance(identity, str) or not identity.strip()
+                            or (market, instrument, identity.strip()) in seen_orders
+                            or not all(map(nonnegative, values)) or values[2] == 0 or values[0] - values[1] != values[2]):
+                        raise ValueError("inconsistent working leaves")
+                    seen_orders.add((market, instrument, identity.strip()))
+                    if offset == "0":
+                        continue
+                    side = "3" if direction == "0" else "2"
+                    key = market, instrument, side
+                    if market in dated and offset in ("3", "4"):
+                        bucket = (*key, "1" if offset == "3" else "2")
+                    elif market not in dated and offset == "1":
+                        bucket = (*key, "total")
+                    else:
+                        raise ValueError("unsupported working close offset")
+                    leaves[bucket] += values[2]
+                    active_count[key] += 1
+                    if values[1] > 0:
+                        partial.add(key)
+                checks["locally_comparable_position_order_pairs"] += 1
+                by_scope = {}
+                for bucket in buckets.keys() | leaves.keys():
+                    by_scope.setdefault(bucket[:3], []).append(bucket)
+                for key in gross.keys() | active_count.keys():
+                    c = by_market[key[0]]
+                    c["observed_direction_scopes"] += 1
+                    today, yesterday = gross.get(key, (0, 0))
+                    mixed = today > 0 and yesterday > 0
+                    if mixed:
+                        c["mixed_position_scopes"] += 1
+                    if active_count[key] >= 2:
+                        c["multiple_working_close_scopes"] += 1
+                    if key in partial:
+                        c["partial_working_close_scopes"] += 1
+                    relevant = by_scope[key]
+                    if any(b not in buckets for b in relevant):
+                        c["missing_position_bucket"] += 1
+                        continue
+                    if key in unsupported:
+                        c["special_position_fields_unobserved_or_nonzero"] += 1
+                        continue
+                    if any(buckets[b][2] != 0 for b in relevant):
+                        c["same_side_freeze_nonzero"] += 1
+                        continue
+                    if any(buckets[b][1] > buckets[b][0] or buckets[b][1] != leaves[b] for b in relevant):
+                        c["freeze_leaves_mismatch"] += 1
+                    elif active_count[key]:
+                        c["nonzero_close_freeze_leaves_match"] += 1
+                        if mixed:
+                            c["mixed_close_freeze_leaves_match"] += 1
+                    else:
+                        c["zero_close_freeze_leaves_match"] += 1
+            except (ValueError, TypeError, KeyError, AttributeError):
+                checks["position_order_pairs_unusable"] += 1
+    return {"local_checks": dict(checks),
+            "markets": {market: {**dict(by_market[market]),
+                "quantity_field_shapes": [{"values": dict(zip(quantity_fields, shape)), "rows": n}
+                                          for shape, n in sorted(limit_shapes[market].items())]}
+                        for market in markets},
+            "remote_snapshot_atomicity": "UNPROVEN",
+            "offset_quantity_scope": "UNPROVEN",
+            "production_admission": "NONE"}
+
+
 def analyze(root, manifest):
     if manifest.get("schema") != 1 or not isinstance(manifest.get("runs"), list):
         raise ValueError("expected inventory schema 1")
@@ -543,6 +784,7 @@ def analyze(root, manifest):
     sequence_counts = {}
     quota_candidates = {}
     quota_handoffs = {}
+    native_constraints = {}
     for run in manifest["runs"]:
         if run.get("status") != "INVENTORIED" or run.get("provenance") not in ("HISTORICAL_LABEL_ONLY", "RUNTIME_VERSION_AND_HASH_REPORTED"):
             continue
@@ -565,6 +807,7 @@ def analyze(root, manifest):
             continue
         verified.append(name)
         sequence_counts[name] = trade_sequence_counts(events)
+        native_constraints[name] = {"provenance": run["provenance"], **native_constraint_evidence(events)}
         handoff = quota_handoff_evidence(events)
         if handoff is None:
             quota_candidates[name] = quota_recovery_candidates(events)
@@ -591,6 +834,7 @@ def analyze(root, manifest):
             "trade_sequence_counts_by_run": sequence_counts,
             "quota_recovery_candidates_by_run": quota_candidates,
             "quota_handoff_evidence_by_run": quota_handoffs,
+            "native_constraints_by_run": native_constraints,
             "trade_sequence_semantics": "UNPROVEN; counts are observations, not causal order or coverage",
             "private_stream_coverage": "UNPROVEN", "global_identity_uniqueness": "UNPROVEN"}
 
@@ -711,6 +955,49 @@ def self_test():
     late_ingress = {**private[0], "received_ns": "15"}
     assert not quota_handoff_evidence(rounds + [late_ingress])["quiet_local_ingress"]
     assert quota_handoff_evidence(events) is None
+    # M3 physical evidence does not depend on trade coverage or quota.
+    native_position = {**common, "PosiDirection": "2", "HedgeFlag": "1", "PositionDate": "1",
+                       "Position": 3, "TodayPosition": 2, "LongFrozen": 0, "ShortFrozen": 2,
+                       "CombPosition": 0, "TasPosition": 0}
+    working = [{**common, "OrderSysID": "private-working-a", "Direction": "1",
+                "CombOffsetFlag": "1", "CombHedgeFlag": "1", "OrderStatus": "1",
+                "VolumeTotalOriginal": 2, "VolumeTraded": 1, "VolumeTotal": 1},
+               {**common, "OrderSysID": "private-working-b", "Direction": "1",
+                "CombOffsetFlag": "1", "CombHedgeFlag": "1", "OrderStatus": "3",
+                "VolumeTotalOriginal": 1, "VolumeTraded": 0, "VolumeTotal": 1}]
+    physical = [login] + query("position", 1, [native_position]) + query("order", 2, working)
+    observed = native_constraint_evidence(physical)
+    dce = observed["markets"]["DCE"]
+    assert dce["mixed_close_freeze_leaves_match"] == 1
+    assert dce["multiple_working_close_scopes"] == 1 and dce["partial_working_close_scopes"] == 1
+    assert observed["production_admission"] == "NONE" and "private-working" not in json.dumps(observed)
+    bad = [login] + query("position", 1, [{**native_position, "ShortFrozen": 1}]) + query("order", 2, working)
+    assert native_constraint_evidence(bad)["markets"]["DCE"]["freeze_leaves_mismatch"] == 1
+    same_side = [login] + query("position", 1, [{**native_position, "LongFrozen": 1}]) + query("order", 2, working)
+    assert native_constraint_evidence(same_side)["markets"]["DCE"]["same_side_freeze_nonzero"] == 1
+    assert "mixed_close_freeze_leaves_match" not in native_constraint_evidence(same_side)["markets"]["DCE"]
+    assert native_constraint_evidence(physical[:-1])["local_checks"]["position_order_pairs_unusable"] == 1
+    assert native_constraint_evidence(physical[:2] + [{**opened, "kind": "trade_update"}] + physical[2:])["local_checks"]["position_order_pairs_unusable"] == 1
+    definition = {"ExchangeID": "GFEX", "InstrumentID": "private-contract", "ProductClass": "1",
+                  "MinLimitOrderVolume": 5, "MaxLimitOrderVolume": 100,
+                  "MinMarketOrderVolume": 5, "MaxMarketOrderVolume": 100}
+    quantities = native_constraint_evidence(physical + query("instrument", 14, [definition]))
+    assert quantities["markets"]["GFEX"]["quantity_fields_observed"] == 1
+    assert quantities["markets"]["GFEX"]["quantity_field_shapes"][0]["values"]["MinLimitOrderVolume"] == 5
+    assert quantities["offset_quantity_scope"] == "UNPROVEN"
+    assert "private-contract" not in json.dumps(quantities)
+    dated_positions = [{**native_position, "ExchangeID": "INE", "PositionDate": "1",
+                        "Position": 2, "TodayPosition": 2, "ShortFrozen": 1},
+                       {**native_position, "ExchangeID": "INE", "PositionDate": "2",
+                        "Position": 1, "TodayPosition": 0, "ShortFrozen": 1}]
+    dated_working = [{**working[0], "ExchangeID": "INE", "CombOffsetFlag": "3"},
+                     {**working[1], "ExchangeID": "INE", "CombOffsetFlag": "4"}]
+    dated_cut = [login] + query("position", 1, dated_positions) + query("order", 2, dated_working)
+    assert native_constraint_evidence(dated_cut)["markets"]["INE"]["mixed_close_freeze_leaves_match"] == 1
+    # A private callback recorded after the query can still arrive inside it.
+    timed = [login] + [{**e, "received_ns": str(i)} for i, e in enumerate(physical[1:], 10)]
+    late = {**opened, "kind": "trade_update", "received_ns": "11"}
+    assert native_constraint_evidence(timed + [late])["local_checks"]["position_order_pairs_unusable"] == 1
     print("evidence excerpt self-test: PASS")
 
 if __name__ == "__main__":
@@ -718,7 +1005,9 @@ if __name__ == "__main__":
     parser.add_argument("inventory", nargs="?", type=Path, default=Path("test_data/local/evidence/validation/ctp-6713-inventory.json"))
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--quota-only", action="store_true", help="Output only aggregate quota diagnostics")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--quota-only", action="store_true", help="Output only aggregate quota diagnostics")
+    modes.add_argument("--m3-only", action="store_true", help="Output aggregate quota and native physical/quantity observations")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -728,4 +1017,8 @@ if __name__ == "__main__":
             output = {k: output[k] for k in ("verified_inventory_hashes", "rejected_runs",
                 "quota_recovery_candidates_by_run", "quota_handoff_evidence_by_run",
                 "private_stream_coverage")}
+        elif args.m3_only:
+            output = {k: output[k] for k in ("verified_inventory_hashes", "rejected_runs",
+                "quota_recovery_candidates_by_run", "quota_handoff_evidence_by_run",
+                "native_constraints_by_run", "private_stream_coverage")}
         print(json.dumps(output, ensure_ascii=False, indent=2))

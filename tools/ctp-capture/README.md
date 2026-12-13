@@ -206,3 +206,19 @@ python3 tests/regression/extract-ctp-6713-evidence.py --quota-only \
 python3 tests/regression/verify-ctp-6713-commission.py --self-test
 python3 tests/regression/verify-ctp-6713-commission.py --rate-scope-run "$RUN_DIR"
 ```
+
+### M3 原生经济约束：先检查已有本机证据
+
+无需新连接即可按六所复核现有原生 capture 的物理冻结、原生数量字段与既有计费状态诊断：
+
+```bash
+python3 tests/regression/extract-ctp-6713-evidence.py --self-test &&
+python3 tests/regression/inventory-ctp-6713-evidence.py --self-test &&
+mkdir -p test_data/local/evidence/validation &&
+python3 tests/regression/inventory-ctp-6713-evidence.py \
+  > test_data/local/evidence/validation/ctp-6713-inventory.json &&
+python3 tests/regression/extract-ctp-6713-evidence.py --m3-only \
+  > test_data/local/evidence/validation/ctp-6713-m3-evidence.json
+```
+
+只共享最后的 aggregate JSON（先检查），不共享原始日志或结算正文。native_constraints_by_run 分离原生 position/order 与历史费用证据，按市场统计匹配/冲突/覆盖缺失、混仓、多活动平仓、部分成交、同向冻结、原始四个数量字段及 SDK provenance。完整响应、时间和本地 quiet 切面只构成观察，不能证明远端快照原子性、实际计费额度或 Offset 限制。缺少目标样本即缺证；仅当实际需要并获授权时，再按上文已有只读模式补证。不新增报撤单或结算确认。
