@@ -1245,7 +1245,7 @@ async fn native_live_node_orders() -> Result<()> {
                 assert_eq!(close.commissions().get(&Currency::CNY()), Some(&Money::from("3 CNY")));
                 assert_eq!(position.commissions(), vec![Money::from("5 CNY")]);
                 assert_eq!(position.events.len(), 2);
-                for order in [open, close] {
+                for order in [&open, &close] {
                     assert_eq!(order.events().iter().filter(|e| matches!(e, nautilus_model::events::OrderEventAny::Filled(_))).count(), 1);
                 }
                 assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
