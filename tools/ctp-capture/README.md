@@ -292,3 +292,33 @@ bash tests/regression/run-tts-rollover.sh --preflight
 `--observe DIRECTORY` 为已验证 seed 的独立 QUICK/RESTART 只读入口，可以显示 WAITING_FOR_NEW_TRADER_DAY；真正进入后续命令阶段要求两次均 CARRY_READY、真实 day 增加、原明细成交身份匹配、旧订单/成交查询为空、冻结清零。已有 native resume 验证器记录请求/回报 offset 及实际扣减 bucket；CLOSE_BUCKET_MISMATCH 不记为 PASS。最终必须零仓、零冻结、无活动单，并有六笔本交易日成交及相应订单。原始 replay 覆盖、同一账户身份的跨会话证明、远端快照原子性仍未证明。只读 replay 匹配也不保证完整私有流。
 
 当前新增入口与交易日门禁未实际编译/运行；第一步仅 preflight，成功后再安排 seed。未开放任何生产发送。公开 ExecutionClient + 实际 Core 的在线非空跨日恢复仍是独立后续验收，不把本原生工具的 PASS 写成 Core PASS；特别是未知历史手续费和 gross position 表达限制仍保持。
+
+
+### B4：日终行情证据（仅 MD）
+
+Data 的日线最终性研究，不使用 Trader 登录、查询、报撤单或结算确认。
+quote_snapshot 原有 ClosePrice、OHLC、Volume、Turnover，本轮额外保留
+SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧记录缺失这些
+字段不能解释成零值。原厂浮点 sentinel 按原样保留，不能当作有效价格。
+
+先按上文 SimNow 6.7.13 构建命令重新编译（现有本机 SDK 与 profile），
+只在操作者明确授权 MD-only 登录且真实日盘收盘前运行。举例在北京时间
+14:55 左右开始观察 3600 秒，覆盖 15:00 收盘和随后的可能更新。实际接收时段
+以记录为准；固定时长不构成最终性证据。禁止使用 TTS 7x24 代替真实收盘语义。
+
+```bash
+(
+  umask 077
+  CTP_SIMNOW_INSTRUMENT=rb2701 CTP_CAPTURE_QUOTE_SECONDS=3600 \
+    timeout 3800s target/simnow-probe/debug/nautilus-ctp-simnow-probe \
+    config/test-environments/simnow.example.toml \
+    config/test-environments/simnow.local.toml --market-data-only
+)
+```
+
+如柜台断开或无盘后帧，保留真实证据及失败状态，不补造终值。将同一业务日
+原始日内收盘、盘后最后快照、WH6 日线、交易所结算后日统计分别对照；
+不能因为一次数值相同就把 ClosePrice/SettlementPrice 非 sentinel 解释为
+普适的最终性标志，也不自动推断额外量来自特定业务类型。
+现有录制可能只有 ClosePrice，仍可先离线读取；新增字段尚待采集器编译和
+真实验证。不得将包含私有账户信息的完整原始记录提交 Git。

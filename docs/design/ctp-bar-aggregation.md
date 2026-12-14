@@ -330,3 +330,23 @@ B3 实施候选：实际整秒左端仍为充分条件。缺整秒左端时，�
 组合复审：同日跨竞价父窗不得因左右恰为整秒收/开盘而绕过独立左覆盖证明，尤其 ordering 前量变化的情况；补充对应反例。不同业务日的现有多日/周窗口语义不在此修正范围。普通同阶段 tick 不执行跨阶段 close proof 查询，off_session_zero 不存在时不查相邻计划。B2/B3 无新增堆分配、网络请求、定时器或异步任务；新增常量大小状态和少量条件判断，实际布局和吞吐待 Release benchmark，不宣称零性能影响。
 
 B4 新增外部依据：[上期所日周数据](https://www.shfe.com.cn/reports/tradedata/dailyandweeklydata/?query_product_code=cu_f) 2026-12-14 RB2701 结算后日统计 O3045 H3045 L3009 C3021 V185291 OI329258，与 WH6 该日精确一致（旧 GM 收盘量185071，差220）。交易所日周数据页面注明交易期数出现表示结算后数据，且结算前后的 TAS 成交量统计不同、成交量及金额包含期货自对冲量；这些是一般统计说明，不证明该 RB 合约的220手具体来自 TAS 或自对冲。此前日线固定 2s deadline 是发布延迟预算，不是官方日统计最终性证据。没有 native CTP 6.7.13 真实日终快照/最终性证据，不能把 GM 盘外量归入生产 OHLCV、不能直接等待固定时间或重发同键 Bar 充当修正。先验证原生同日 ClosePrice、SettlementPrice、Volume、Turnover、UpdateTime、接收时间及对应交易所结算后日统计，区分价格事实和日终成交量最终性。日线生产行为本轮保持不变，B4 DEFERRED，不能宣称 WH6 日线语义已支持。B6 双 SDK 回归及原生记录验证尚待 Owner 本机。
+
+
+### 2026-12-15 B2/B3 常规回归实测
+
+Owner 在 508ad6e 执行 `cargo test --locked --no-default-features --features <family> --lib data::`：
+CTP 和 OpenCTP 均 298 selected，294 PASS / 0 FAIL / 4 ignored / 212 filtered；
+执行耗时 0.53s / 0.52s，编译 16.71s / 16.88s。新增二次竞价父窗、
+静默收盘正量复市及量额/断链反例均通过，既有 TradeTick、半秒归属、
+订阅中断及生产回放合成回归无失败。四项 ignored 是 native export、
+projection benchmark、streaming soak、subscription lifecycle soak。
+此证据仅为 Data 常规回归，不是原生市场或性能验收。
+
+B4 采证准备：原生 Raw CtpTick 已保留 ClosePrice/SettlementPrice/OpenInterest，
+MarketSnapshot 及 BarSeries 目前并不消费结算价。独立 ctp-capture 的
+quote_snapshot 旧版只有 ClosePrice 而缺 SettlementPrice/OpenInterest，
+现补齐这两项及 Pre 字段，保留 SDK 原始值。复用现有 SimNow MD-only
+固定时长采集入口，不改生产投影、回放时钟或日线发布规则。
+日线最终性没有充分原生证据时仍 DEFERRED。性能使用已有同 allocator 的
+data-projection-ab.py 以 B2/B3 前 558a952 为基线、508ad6e 为候选，
+不与其他历史 allocator 数据混比；原生旧样本回放和 Release A/B 尚待执行。

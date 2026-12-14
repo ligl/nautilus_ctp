@@ -283,3 +283,12 @@ A/B 两轮 **INVALID_ARTIFACT_REUSE**：baseline-build.jsonl 为 fresh=false，c
 状态为 DEVELOPMENT_ACCEPTED，非 PRODUCTION_CERTIFIED。冻结本轮行情领域语义及生产实现，进入维护；仅有实际缺陷、市场规则变化或明确业务需要时重新开启相关工作。真实独立上游前置、实际多产品/多周期独立对账、真实部署延迟及容量仍为生产环境验收开放项；特定存储后端（含 Parquet/Redis）不在本次 Adapter 职责验收内。保持上游 Core 不变。不得由 MD 健康或旧 Cache 价格推导交易许可；Snapshot-derived TradeTick 的逐笔局限和 Core 价格消费者风险进入后续 Execution/Strategy 使用契约。
 
 本节归档提交只改文档，不变更已验收代码。后续 Trader/Execution 属独立领域审查与验收阶段，不因 Data 阶段关闭而取得交易放行。
+
+
+## 2026-12-15 B2/B3 Data 常规回归（508ad6e）
+
+Owner 本机双 SDK 各 294 PASS / 0 FAIL / 4 ignored / 212 filtered，耗时
+0.53s / 0.52s；各新增竞价/静默复市及原有投影回归均通过。
+D06 的竞价、复市合成覆盖取得新证据，不改变日线最终性、市场覆盖、
+原生真实接收验证或 D10 性能未完成状态。四项忽略测试未执行。
+[本轮设计及验收边界](../design/ctp-bar-aggregation.md)。

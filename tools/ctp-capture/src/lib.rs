@@ -321,7 +321,10 @@ impl MdSpi for MdCallbacks {
             "UpperLimitPrice":t.UpperLimitPrice.to_string(),"LowerLimitPrice":t.LowerLimitPrice.to_string(),
             "LastPrice":t.LastPrice.to_string(),"Volume":t.Volume,"Turnover":t.Turnover.to_string(),
             "OpenPrice":t.OpenPrice.to_string(),"HighestPrice":t.HighestPrice.to_string(),
-            "LowestPrice":t.LowestPrice.to_string(),"ClosePrice":t.ClosePrice.to_string()
+            "LowestPrice":t.LowestPrice.to_string(),"ClosePrice":t.ClosePrice.to_string(),
+            "SettlementPrice":t.SettlementPrice.to_string(),"OpenInterest":t.OpenInterest.to_string(),
+            "PreSettlementPrice":t.PreSettlementPrice.to_string(),"PreClosePrice":t.PreClosePrice.to_string(),
+            "PreOpenInterest":t.PreOpenInterest.to_string()
         })));
     }
 }
