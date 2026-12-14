@@ -163,6 +163,8 @@ def main():
                         help="run only the two-process standard Core persistence case (isolated Redis)")
     modes.add_argument("--rollover-identity", action="store_true",
                        help="two-process Redis rollover with adversarial prior-day native ID reuse")
+    modes.add_argument("--prior-active-orders", action="store_true",
+                       help="public reports preserve missing prior-day orders; isolated command recovery remains blocked")
     modes.add_argument("--settlement-cents", action="store_true",
                        help="run settled-cent round trips, public fee estimation and empty commission prefetch")
     modes.add_argument("--rate-admission", "--on-demand-rates", dest="on_demand_rates", action="store_true",
@@ -202,6 +204,27 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.prior_active_orders:
+            for scenario in ("r4-prior-active-observe", "r4-prior-active-conflict"):
+                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario)
+                result = subprocess.run(
+                    ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                     "--", "--exact", "--ignored", "--nocapture"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, check=False,
+                )
+                print(result.stdout, flush=True)
+                assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, scenario
+                assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
+                assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
+                assert result.stdout.count("Fixture Trader released") == 1, scenario
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scenario
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scenario
+                if scenario == "r4-prior-active-observe":
+                    assert "Fixture Trader observed independent current-day order" in result.stdout
+                    assert "remains unresolved outside current-day report coverage" in result.stdout
+            return
         if args.rollover_identity:
             env["CTP_FIXTURE_ROLLOVER_REUSE_IDS"] = "1"
             run_persistence(args, env.copy(), Path(directory), "r4-rollover")
