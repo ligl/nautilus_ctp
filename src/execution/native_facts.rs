@@ -30,7 +30,18 @@ pub(super) struct ValidatedTrade<'a> {
 pub(super) fn trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<TradeId> {
     trading_date(day)?;
     valid_native_id(id, "TradeID")?;
-    Ok(TradeId::new_checked(format!("{instrument}:{day}:{id}"))?)
+    encode_trade_id(instrument, day, id)
+}
+
+/// Preserve the persisted canonical identity exactly. Both runtime and
+/// recovery use the same encoding and the pinned Core capacity contract.
+/// The native identifier may be valid but not representable in Core.
+fn encode_trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<TradeId> {
+    let encoded = format!("{instrument}:{day}:{id}");
+    TradeId::new_checked(&encoded).with_context(|| format!(
+        "CTP TradeID cannot be represented by Nautilus TradeId: instrument={instrument}, trading_day={day}, encoded_bytes={}",
+        encoded.len()
+    ))
 }
 
 /// Identity is validated once before duplicate suppression. It owns no
@@ -48,7 +59,7 @@ impl<'a> TradeIdentity<'a> {
         valid_native_id(&row.system_id, "OrderSysID")?;
         valid_native_id(&row.trade_id, "TradeID")?;
         let venue = VenueOrderId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.system_id))?;
-        let id = TradeId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.trade_id))?;
+        let id = encode_trade_id(instrument, &row.trading_day, &row.trade_id)?;
         Ok(Self { row, instrument, venue, id })
     }
 
@@ -242,4 +253,41 @@ pub(super) fn check_native_order_terms(row: &OrderSnapshot, prior: &OrderSnapsho
         && row.quantity == prior.quantity && row.price == prior.price && row.insert_date == prior.insert_date
         && row.insert_time == prior.insert_time, "CTP conflicting native order terms");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::enums::future_id;
+
+    #[test]
+    fn canonical_trade_id_preserves_identity_and_core_capacity_across_markets() -> Result<()> {
+        for market in [
+            CtpExchange::Shfe, CtpExchange::Ine, CtpExchange::Dce,
+            CtpExchange::Czce, CtpExchange::Cffex, CtpExchange::Gfex,
+        ] {
+            for product in ["A", "rb", "ABC"] {
+                let instrument = future_id(market, product, 2027, 1)?;
+                let day = "20261214";
+                let prefix = format!("{instrument}:{day}:");
+                let limit = 36 - prefix.len();
+                for len in [1, limit] {
+                    let native = "1".repeat(len);
+                    let expected = format!("{prefix}{native}");
+                    assert_eq!(trade_id(instrument, day, &native)?.as_str(), expected);
+                    assert_eq!(encode_trade_id(instrument, day, &native)?.as_str(), expected);
+                }
+                let overflow = "1".repeat(limit + 1);
+                let error = trade_id(instrument, day, &overflow).unwrap_err();
+                assert!(error.to_string().contains("encoded_bytes=37"));
+                // No truncation, hashing, or substitution of a native fact.
+                assert!(encode_trade_id(instrument, day, &overflow).is_err());
+                for invalid in ["", "a:b", "a b", "非"] {
+                    assert!(trade_id(instrument, day, invalid).is_err());
+                }
+                assert!(trade_id(instrument, "20260230", "1").is_err());
+            }
+        }
+        Ok(())
+    }
 }
