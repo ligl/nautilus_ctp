@@ -203,7 +203,7 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
-        if matches!(self.scenario.as_str(), "startup-stop" | "startup-timeout") {
+        if matches!(self.scenario.as_str(), "startup-stop" | "startup-hosted-stop" | "startup-timeout") {
             // Mark accidental strategy start even if a Core callback error
             // is caught by the host. No command may run before reconciliation.
             self.terminal.replace(Some(OrderStatus::Denied));
@@ -603,7 +603,7 @@ nautilus_strategy!(FixtureStrategy, {
 #[ignore = "requires the compiled local SDK fixture, no broker access"]
 async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
-    let startup_abort = matches!(scenario.as_str(), "startup-stop" | "startup-timeout");
+    let startup_abort = matches!(scenario.as_str(), "startup-stop" | "startup-hosted-stop" | "startup-timeout");
     let runtime_abort = matches!(scenario.as_str(), "runtime-stop" | "runtime-private-stop");
     let pending_order = if startup_abort || runtime_abort {
         let variable = if runtime_abort { "CTP_FIXTURE_RUNTIME_ORDER_FILE" } else { "CTP_FIXTURE_PENDING_ORDER_FILE" };
@@ -616,7 +616,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout" | "runtime-stop" => OrderStatus::Denied,
+        "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" => OrderStatus::Denied,
         "runtime-private-stop" => OrderStatus::Accepted,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
@@ -652,7 +652,7 @@ async fn native_live_node_orders() -> Result<()> {
     ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
-    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop") {
+    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop") {
         ensure!(config.trader.front.library.is_absolute()
             && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
             "Isolated fixture required");
@@ -664,16 +664,22 @@ async fn native_live_node_orders() -> Result<()> {
     } else {
         LoggerConfig::from_spec("stdout=Warn;is_colored=false")?
     };
+    let mut exec_config = LiveExecutionEngineConfig {
+        reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
+        generate_missing_orders: false,
+        ..Default::default()
+    };
+    if runtime_abort {
+        exec_config.open_check_interval_secs = Some(1.0);
+        exec_config.open_check_lookback_mins = None;
+        // Exercise the actual runtime check immediately after startup,
+        // without changing timing or lookback for other fixtures.
+        exec_config.reconciliation_startup_delay_secs = 0.0;
+    }
     let mut builder = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)?
         .with_logging(logging)
         .with_delay_post_stop_secs(0)
-        .with_exec_engine_config(LiveExecutionEngineConfig {
-            reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
-            generate_missing_orders: false,
-            open_check_interval_secs: runtime_abort.then_some(1.0),
-            open_check_lookback_mins: None,
-            ..Default::default()
-        })
+        .with_exec_engine_config(exec_config)
         .add_exec_client_with_routing(Some("CTP".into()), factory, Box::new(config), routing)?;
     if runtime_abort {
         // Keep startup and runtime report collection within the host
@@ -683,7 +689,7 @@ async fn native_live_node_orders() -> Result<()> {
     if startup_abort {
         // Core owns the startup deadline; the native query deadline is 25s.
         // Give the explicit-stop case time to observe the native marker.
-        builder = builder.with_timeout_reconciliation_secs(if scenario == "startup-timeout" { 8 } else { 20 });
+        builder = builder.with_timeout_reconciliation_secs(if scenario == "startup-stop" { 20 } else { 8 });
     }
     if let Some(port) = redis_port {
         use nautilus_common::cache::config::CacheConfig;
@@ -841,25 +847,47 @@ async fn native_live_node_orders() -> Result<()> {
         msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
         handler
     });
-    let run = if matches!(scenario.as_str(), "startup-stop" | "runtime-stop") {
-        // The marker is emitted only after the native query receives a
-        // non-terminal row. Polling belongs to this fixture, not the adapter.
+    // Locked Core: Hosted mode has no signal future to wake a pending
+    // startup mass-status collection. Its handle only sets STOP_REQUESTED.
+    // Owned mode owns SIGTERM and can interrupt that same collection.
+    let mode = if scenario == "startup-stop" { NodeRunMode::Owned } else { NodeRunMode::Hosted };
+    let run = if matches!(scenario.as_str(), "startup-stop" | "startup-hosted-stop" | "runtime-stop") {
+        // Marker proves the native query is pending and the Owned signal
+        // future has already been polled. This isolated, exact test process
+        // is the only target of the signal, never cargo or the parent shell.
         let marker = pending_order.as_ref().context("Missing pending-query marker")?;
         let stop = async {
             tokio::time::timeout(Duration::from_secs(20), async {
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 while !marker.exists() { tick.tick().await; }
-                handle.stop();
-            }).await.context("Native pending query was never observed")
+                if scenario == "startup-stop" {
+                    assert_eq!(handle.state(), nautilus_live::node::NodeState::Starting);
+                    let status = std::process::Command::new("kill")
+                        .arg("-TERM").arg(std::process::id().to_string()).status()?;
+                    ensure!(status.success(), "Failed to signal isolated Owned node");
+                    println!("Fixture requested Owned startup SIGTERM");
+                } else {
+                    let expected = if scenario == "startup-hosted-stop" {
+                        nautilus_live::node::NodeState::Starting
+                    } else {
+                        nautilus_live::node::NodeState::Running
+                    };
+                    assert_eq!(handle.state(), expected);
+                    handle.stop();
+                    assert!(handle.should_stop());
+                    println!("Fixture requested Hosted handle stop");
+                }
+                Ok::<(), anyhow::Error>(())
+            }).await.context("Native pending query was never observed")?
         };
         let (run, stopped) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)),
+            tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(mode)),
             stop,
         );
         stopped?;
         run
     } else {
-        tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await
+        tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(mode)).await
     };
     if let Some(handler) = &ambiguous_cancel_handler {
         msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
@@ -902,8 +930,8 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if startup_abort {
         assert!(pending_order.as_ref().unwrap().is_file(), "Missing native query witness");
-        if scenario == "startup-timeout" {
-            let error = run.expect_err("Incomplete mass status must time out at the host");
+        if matches!(scenario.as_str(), "startup-timeout" | "startup-hosted-stop") {
+            let error = run.expect_err("Incomplete Hosted mass status must time out at the host");
             let message = format!("{error:#}");
             assert!(message.contains("Startup reconciliation timeout reached while requesting mass status"), "{message}");
             assert!(!message.contains("failed to finalize startup abort"), "{message}");
@@ -911,6 +939,8 @@ async fn native_live_node_orders() -> Result<()> {
             run?;
         }
         assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        assert_eq!(handle.should_stop(), scenario != "startup-timeout",
+            "Stop request must be observed independently of the timeout result");
         assert!(terminal.borrow().is_none(), "Strategy ran before startup completed");
         {
             let cache = cache.borrow();

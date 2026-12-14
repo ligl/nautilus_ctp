@@ -164,7 +164,7 @@ def main():
     modes.add_argument("--working-recovery", action="store_true",
                        help="run recovered working open/close, subsequent fill, and conflicting recovery cases")
     modes.add_argument("--startup-abort", action="store_true",
-                       help="stop or time out during the actual initial order query")
+                       help="Owned signal stop, Hosted handle-stop boundary, and startup reconciliation timeout")
     modes.add_argument("--runtime-abort", action="store_true",
                        help="stop during periodic open-order reconciliation, with and without private activity")
     args = parser.parse_args()
@@ -191,7 +191,7 @@ def main():
         if args.startup_abort or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
                 or args.cancel_denied or args.command_races or args.working_recovery or args.runtime_abort):
-            for scenario in ("startup-stop", "startup-timeout"):
+            for scenario in ("startup-stop", "startup-hosted-stop", "startup-timeout"):
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                  CTP_FIXTURE_PENDING_ORDER_FILE=str(marker))
@@ -206,6 +206,8 @@ def main():
                 assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, scenario
                 assert marker.is_file(), scenario
                 assert result.stdout.count("Fixture Trader startup order query pending") == 1, scenario
+                assert result.stdout.count("Fixture requested Owned startup SIGTERM") == int(scenario == "startup-stop"), scenario
+                assert result.stdout.count("Fixture requested Hosted handle stop") == int(scenario == "startup-hosted-stop"), scenario
                 assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
                 assert result.stdout.count("Fixture Trader released") == 1, scenario
                 assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scenario
