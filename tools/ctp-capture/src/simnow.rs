@@ -241,6 +241,10 @@ pub fn run(args: Vec<String>) -> Result<()> {
                     Ok("MA701") => "MA701",
                     Ok("IF2701") => "IF2701",
                     Ok("ps2701") => "ps2701",
+                    Ok("m2705") if path_trial => "m2705",
+                    Ok("MA705") if path_trial => "MA705",
+                    Ok("IF2703") if path_trial => "IF2703",
+                    Ok("ps2705") if path_trial => "ps2705",
                     _ => bail!("Mixed trial requires an ordinary-close discriminator"),
                 }
             } else if mode == "--m3-commission-test" {
