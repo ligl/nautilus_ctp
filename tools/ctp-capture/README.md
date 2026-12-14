@@ -267,3 +267,28 @@ Only with explicit authorization for the isolated second SimNow account: `bash t
 #### M3 combined path experiment
 
 Prefer the independent path trial when explicitly authorized to carry TWO simulated long lots on one selected contract in the first SimNow environment. Run `bash tests/regression/run-m3-path.sh --seed --confirm-settlement m2701 FIRST_LOCAL.toml`; preserve Capture path and events_sha256. On a genuinely later Trader day run `--resume --confirm-settlement m2701 FIRST_LOCAL.toml SEED_RUN SHA256` with the same script. It opens one, closes twice, opens one, then leaves two simulated lots. Within THAT SAME Trader day use `--finish --confirm-settlement m2701 FIRST_LOCAL.toml RESUME_RUN SHA256`. Two read-only QUICK/RESTART sessions precede the final independent QUICK session; the latter verifies source snapshot and current native facts before closing the two remaining lots. No automatic retry, no automatic cleanup on ambiguous failure. Share only observation.json and QUICK/RESTART.json. Four eligible targets m2701/MA701/IF2701/ps2701. This is an evidence candidate; not an effective fee schedule, server coverage, or production admission. Existing one-lot mixed modes remain unchanged.
+
+## TTS 7x24 跨日工程验证（2026-12-14）
+
+独立入口 `tests/regression/run-tts-rollover.sh` 复用既有双品种 native carry state machine（`multi_rollover.rs`），不把 SimNow 专用 M3 普通 Close 费用实验或 6.7.13 诊断字段强行移植到 OpenCTP。候选验证范围为 TTS 自身真实 Trader day、SHFE dated inventory、多空方向、活动单及冻结、原成交身份、QUICK/RESTART 查询和实际平今/平昨扣减；不是普通 Close 动态计费额度、原厂结算或 Nautilus 实际恢复通过。历史 054 观察为先验对照，不继承为当前 pin 的验收。
+
+先在独立 TTS 6.7.11 头文件与 target 下重新编译，不复用 SimNow build：
+
+```bash
+CTP_API_INCLUDE_DIR="$PWD/test_data/local/sdk/tts/6.7.11/build-include" \
+CARGO_TARGET_DIR="$PWD/target/tts-probe" \
+cargo build --locked --manifest-path tools/ctp-capture/Cargo.toml \
+  --no-default-features --features tts --bin nautilus-ctp-tts-probe
+
+python3 tests/regression/verify-tts-rollover.py self-test
+bash -n tests/regression/run-tts-rollover.sh
+bash tests/regression/run-tts-rollover.sh --preflight
+```
+
+使用本机既有 `config/test-environments/tts-7x24.local.env`；只读 preflight 不订阅循环行情，不确认结算，不报撤单。验证器要求当前 pin、TTS SDK 版本及两库已登记 SHA256、完整 query terminal、实际 Trader day、独立账户无有效持仓/冻结/活动单/当日订单成交及非零持仓明细。输出仅聚合事实；原始事件/账户/订单身份、私有 flow files 留本机。没有预设 TTS 的日切时间，不以循环 MD 时间戳替代 Trader day。
+
+后续须操作者独立明确授权，且使用同一独占 TTS 模拟账户；不得与其他客户端并发操作。seed 命令保留 rb2701 多仓一手及 hc2701 空仓一手，另两笔被动挂单（不是只有两笔报单）。phase driver 使用全局本机互斥、独立目录、只读前置、明确 opt-in、seed/result 证据和 phase-attempt marker；native session 登录后还需匹配预检 Trader day。不是远端账户锁、原子快照或自动恢复机制。失败不得自动重试或擅自平仓。实际 TTS SDK 版本串、原生 scope 或字段不同即保留不完整证据并审查，不为了测试通过放松生产契约。
+
+`--observe DIRECTORY` 为已验证 seed 的独立 QUICK/RESTART 只读入口，可以显示 WAITING_FOR_NEW_TRADER_DAY；真正进入后续命令阶段要求两次均 CARRY_READY、真实 day 增加、原明细成交身份匹配、旧订单/成交查询为空、冻结清零。已有 native resume 验证器记录请求/回报 offset 及实际扣减 bucket；CLOSE_BUCKET_MISMATCH 不记为 PASS。最终必须零仓、零冻结、无活动单，并有六笔本交易日成交及相应订单。原始 replay 覆盖、同一账户身份的跨会话证明、远端快照原子性仍未证明。只读 replay 匹配也不保证完整私有流。
+
+当前新增入口与交易日门禁未实际编译/运行；第一步仅 preflight，成功后再安排 seed。未开放任何生产发送。公开 ExecutionClient + 实际 Core 的在线非空跨日恢复仍是独立后续验收，不把本原生工具的 PASS 写成 Core PASS；特别是未知历史手续费和 gross position 表达限制仍保持。
