@@ -433,11 +433,12 @@ if __name__ == "__main__":
              else verify_resume(a.directory, a.run) if a.mode == "resume"
              else observe(a.run, a.directory, a.replay))
     except EvidenceError as error:
-        r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE"}
-        if a.mode == "audit":
-            r["reason"] = str(error)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE"}
+        # EvidenceError contains only fixed internal labels, never raw rows.
+        r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE", "reason": str(error)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        # Do not print exception messages: they can contain private paths or data.
+        r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE",
+             "reason": "EVIDENCE_READ_OR_SCHEMA_ERROR", "error_type": type(error).__name__}
     r.update(environment="tts-7x24", production_admission="NONE", settlement_verified=False,
              nautilus_engine_involved=False, remote_snapshot_atomicity="UNPROVEN")
     print(json.dumps(r, indent=2))
