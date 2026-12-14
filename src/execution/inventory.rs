@@ -816,6 +816,46 @@ mod tests {
     }
 
     #[test]
+    fn publication_metadata_drops_lost_scope_without_losing_unknown_event() -> Result<()> {
+        let account = AccountId::from("CTP-TEST");
+        let id: InstrumentId = "m2701-XDCE.CTP".parse()?;
+        let row = CloseInventory {
+            instrument_id: id, side: PositionSide::Long,
+            position: ClosePosition::Undated {
+                today: Quantity::from(1), yesterday: Quantity::from(0), reserved: Quantity::from(0),
+            },
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let mut physical = PhysicalAvailability::new(account, tx.into());
+        physical.install(Some(PhysicalInventory::from_baseline(&[row])?), [id]);
+        let day = Some("20261201");
+        let expected = CloseAvailability::data_type(account, id);
+        let check = |event: DataEvent, known: bool| -> Result<()> {
+            let DataEvent::Data(Data::Custom(data)) = event else {
+                anyhow::bail!("Expected close availability");
+            };
+            let view = data.data.as_any().downcast_ref::<CloseAvailability>()
+                .context("Unexpected close availability type")?;
+            assert_eq!(view.account_id, account);
+            assert_eq!(view.instrument_id, id);
+            assert_eq!(view.inventory.is_some(), known);
+            assert_eq!(data.data_type, expected);
+            Ok(())
+        };
+        physical.publish(day, true)?;
+        check(rx.try_recv()?, true)?;
+        assert!(physical.publication_types.contains_key(&id));
+        physical.rebase(&[])?;
+        assert!(!physical.publication_types.contains_key(&id));
+        physical.publish(day, true)?;
+        check(rx.try_recv()?, false)?;
+        assert!(physical.publication_types.is_empty());
+        physical.publish(day, true)?;
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn failed_publication_is_not_a_published_watermark() -> Result<()> {
         let account = AccountId::from("CTP-TEST");
         let id: InstrumentId = "rb2701-XSGE.CTP".parse()?;

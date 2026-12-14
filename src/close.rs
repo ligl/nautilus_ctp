@@ -11,8 +11,6 @@ use nautilus_model::{
     identifiers::{AccountId, InstrumentId},
     types::Quantity,
 };
-#[cfg(test)]
-use nautilus_model::data::CustomData;
 use serde::{Deserialize, Serialize};
 use rust_decimal::Decimal;
 
@@ -161,11 +159,6 @@ impl CloseAvailability {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn into_custom_data(self) -> CustomData {
-        let data_type = Self::data_type(self.account_id, self.instrument_id);
-        CustomData::new(Arc::new(self), data_type)
-    }
 }
 
 impl HasTsInit for CloseAvailability {
@@ -235,6 +228,12 @@ pub fn allocate_close_for_market(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nautilus_model::data::CustomData;
+
+    fn wrap(observation: CloseAvailability) -> CustomData {
+        let data_type = CloseAvailability::data_type(observation.account_id, observation.instrument_id);
+        CustomData::new(Arc::new(observation), data_type)
+    }
 
     #[test]
     fn close_data_type_preserves_original_hex_identity() {
@@ -275,7 +274,7 @@ mod tests {
             CloseAvailability::data_type(account, other));
         assert_eq!(observation.available(other, PositionSide::Long).unwrap(), None);
         nautilus_model::data::ensure_custom_data_json_registered::<CloseAvailability>().unwrap();
-        let wrapped = observation.clone().into_custom_data();
+        let wrapped = wrap(observation.clone());
         let data = nautilus_model::data::Data::Custom(wrapped.clone());
         let encoded = serde_json::to_vec(&data).unwrap();
         assert_eq!(CustomData::from_json_bytes(&encoded).unwrap(), wrapped);
@@ -332,7 +331,7 @@ mod tests {
             }
             assert_eq!(serde_json::from_value::<CloseAvailability>(json)?, observation);
             nautilus_model::data::ensure_custom_data_json_registered::<CloseAvailability>()?;
-            let wrapped = observation.into_custom_data();
+            let wrapped = wrap(observation);
             let data = nautilus_model::data::Data::Custom(wrapped.clone());
             assert_eq!(CustomData::from_json_bytes(&serde_json::to_vec(&data)?)?, wrapped);
         }

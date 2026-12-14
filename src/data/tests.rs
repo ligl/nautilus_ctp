@@ -6656,7 +6656,6 @@ fn book_deltas_reconcile_new_prices_and_reset_on_reconnect() {
         [BookAction::Delete, BookAction::Update, BookAction::Add]
     );
     assert!(!RecordFlag::F_SNAPSHOT.matches(update.flags));
-    assert_eq!(update.deltas.capacity(), update.deltas.len());
     book.apply_deltas(&update).unwrap();
     assert_eq!(book.best_bid_size(), Some(Quantity::from(115)));
     assert!(book.best_ask_price().is_none());
@@ -6677,6 +6676,48 @@ fn book_deltas_reconcile_new_prices_and_reset_on_reconnect() {
     assert!(RecordFlag::F_LAST.matches(empty.flags));
     book.apply_deltas(&empty).unwrap();
     assert!(book.best_bid_price().is_none());
+}
+
+#[test]
+fn book_full_replacement_preserves_all_deletes_before_adds() {
+    use nautilus_model::enums::{BookAction, RecordFlag};
+    let instrument = instrument();
+    let mut raw = captured_quote();
+    let set_levels = |raw: &mut MarketSnapshot, base: i32| {
+        for i in 0..CTP_BOOK_LEVELS {
+            raw.bids[i] = BookLevel { price: Some(Decimal::from(base - i as i32)), volume: 10 };
+            raw.asks[i] = BookLevel { price: Some(Decimal::from(base + 1 + i as i32)), volume: 10 };
+        }
+    };
+    let depth = |raw: &MarketSnapshot| {
+        TimedSnapshot::new(raw, &instrument).unwrap()
+            .book_depth(&instrument, CTP_BOOK_LEVELS).unwrap()
+    };
+    let mut snapshots = BookSnapshots::default();
+    set_levels(&mut raw, 3100);
+    let first = snapshots.deltas(&depth(&raw)).unwrap();
+    assert_eq!(first.deltas.len(), 1 + 2 * CTP_BOOK_LEVELS);
+    assert_eq!(first.deltas[0].action, BookAction::Clear);
+    set_levels(&mut raw, 3120);
+    let next = depth(&raw);
+    #[cfg(feature = "hotpath-alloc")]
+    let update = {
+        let (update, counts) = crate::hotpath_alloc::measure(|| snapshots.deltas(&next));
+        assert_eq!(counts.alloc_calls, 1);
+        assert_eq!(counts.zeroed_calls + counts.realloc_calls, 0);
+        update.unwrap()
+    };
+    #[cfg(not(feature = "hotpath-alloc"))]
+    let update = snapshots.deltas(&next).unwrap();
+    assert_eq!(update.deltas.len(), 4 * CTP_BOOK_LEVELS);
+    let (deletes, adds) = update.deltas.split_at(2 * CTP_BOOK_LEVELS);
+    assert!(deletes.iter().all(|delta| delta.action == BookAction::Delete));
+    assert!(adds.iter().all(|delta| delta.action == BookAction::Add));
+    assert!(!RecordFlag::F_SNAPSHOT.matches(update.flags));
+    assert!(RecordFlag::F_LAST.matches(update.flags));
+    assert!(update.deltas[..update.deltas.len() - 1].iter()
+        .all(|delta| !RecordFlag::F_LAST.matches(delta.flags)));
+    assert!(snapshots.deltas(&next).is_none());
 }
 
 #[rstest]
