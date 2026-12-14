@@ -1177,3 +1177,14 @@ P3 measurement boundary 复审：现有 M5 28 execution keys 不是完整命令 
 - 回读 live MD 最早 deadline owner cache：配置变更全扫、owner 推迟或退休重算、其他合约只在更早 deadline 时替换、close_due 后全扫；冻结 FIFO cutoff 独立。此次未发现可证明的遗漏，不凭推测重写 timer 或增加新队列。
 
 验证：本轮容器 command -v rustc/cargo 均无输出。对前一轮 M5 parser 与 self-test 从源码回读后提取执行 Python 3.13.5，实际得到 Execution 1 valid/9 rejected、Data 1 valid/6 rejected，owner 日志16条 Data 记录全部通过。该执行发生在本轮，补证上一 checkpoint 中的 parser 结果；没有执行整仓脚本、Rust 编译、SDK 或性能测试。新 TradeId Rust 测试待本机集中验收。生产发送限制与 M3/M5 外部证据门禁保持。
+
+### 13.71 Execution 生命周期静态复审：独立报告终结边界（2026-12-14）
+
+基线 42a81d9。回读 execution.rs 的 connect/begin_shutdown/drain、pending/targeted/independent report task、initial/repeat mass，以及 worker.rs 的 generation 分配、inactive read-only reconnect、队列 drain、private activity、同步 submit/cancel 和 routing.rs 的 active route/fault 生命周期。保持 Nautilus Core 为逻辑订单、持仓、账户和 reconciliation 的唯一消费者。
+
+- 确定性缺陷：register_external_order/on_instrument 的归属或定义错误通过 record_fault 使 active report route 失效并通知 Worker；Worker 发现 fault 到退出并清零 Generation 之间存在窗口。原 pending/targeted/independent Core-thread finalizer 仅检查 generation/transport/activity revision，无法观察不伴随原生回调的 route fault；已经采集的 order/position report 仍可能返回成功。修复 [9228e38](https://github.com/ligl/nautilus_ctp/commit/9228e3807d8c5d845b4f832d5755204a06188e12)：三种任务准备阶段以及投影前、返回结果前检查同一 generation 的 route health，复用现有 ensure_healthy，不增加新的状态机或异步请求。尚未安装 route 的合法独立查询仍允许；不将 route fault 当作 transport 断线。此检查不能证明返回后的 Core apply 与 native callback 原子化。
+- [1d09155](https://github.com/ligl/nautilus_ctp/commit/1d091558eb449ae86c82f2d9e3f85b32cbe68382) 在既有 startup_report_requires_complete_consistent_queries 的模拟 Worker 测试中，保持 generation=1、transport 有效及 activity revision 不变，注入投影过程中的 route fault，验证 finalizer 拒绝；此前采集的 targeted/independent report 同样拒绝，后者不得进入 projection；新 report task 不得建立。保留原跨 generation 和 activity revision 的拒绝测试。未改变 native fixture 断线测试或已有经济事实断言。
+- 生命周期静态核对：inactive read-only reconnect 可以更换原生 session/账户观测，但不能自动恢复 private routes；已 active 的 route 或 isolated command owner 发生故障走 terminal 路径，关闭 admission 并 drain 确定未发送队列；现有 attempt/witness 不因连接变化被假定为成功或失败。同步 SDK handoff 不放入可取消的 read-only future，停机时未开始的 batch suffix 单独拒绝。以上为静态契约核对，不是所有 native shutdown/reconnect race 已验证。
+- 保留待审查：direct QueryOrder/QueryPending 在 Worker 内 enqueue，与 Core-thread report task 是不同交付边界；query-first fee witness 与最终报告可交付性并非同一事实；initial route activation 不等于 Core apply ACK。继续按各自实际消费者及现有测试审查，不引入第二套持久化账本、通用事务协议或重复对账机制。未知历史费用、gross venue position identity、真实跨日及生产门禁仍受原约束。
+
+验证：回读上述两个 GitHub commit diff；当前容器 command -v rustc/cargo 无输出。未执行 Rust 编译、单元测试、SDK fixture、柜台或性能测量。新增模拟 Worker 回归随双 SDK 本机集中验收；不宣称新 HEAD 通过。
