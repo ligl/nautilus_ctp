@@ -581,6 +581,14 @@ impl BarSeries {
             if zero_bridge || prior.session == session {
                 return false;
             }
+            // The current matching prefix alone proves nothing about
+            // the earlier same-day continuous phase. Exact right open
+            // cannot substitute for the parent's missing left proof.
+            if auction_prefix && prior.session.trading_day == session.trading_day
+                && !auction_bridge
+            {
+                return true;
+            }
             // Without direct no-trade evidence, an observation before
             // the left close does not establish the remaining interval.
             // Require the actual observed close and open coordinates,

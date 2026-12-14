@@ -350,10 +350,11 @@ impl BarObservationState {
         };
         let plan = self.plan();
         let previous_close_covered = direct.is_some_and(|(last, delta)| {
-            !last.auction && (last.timestamp.as_u64() == last.session.end
-                || (plan_zero_recess_bridge(plan, last, session)
-                    && off_session_zero.is_some_and(|proof| proof.close_covered
-                        && proof.endpoint == delta.previous.ts_event)))
+            !last.auction && last.session != session
+                && (last.timestamp.as_u64() == last.session.end
+                    || (off_session_zero.is_some_and(|proof| proof.close_covered
+                        && proof.endpoint == delta.previous.ts_event)
+                        && plan_zero_recess_bridge(plan, last, session)))
         });
         // Volume is the primary trade-count invariant. For a direct
         // adjacent no-auction recess, an unavailable amount does not

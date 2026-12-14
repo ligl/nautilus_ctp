@@ -6817,15 +6817,17 @@ fn silent_close_positive_reopen_requires_proven_zero_tail(
 // Full recorded per-subscription admission. A minute can own a verified
 // auction without earlier continuous coverage; a spanning parent cannot.
 #[rstest]
-#[case::exact_close(0, false, false, true, true)]
-#[case::silent_close(500, true, false, true, true)]
-#[case::ordering_only(500, false, true, true, false)]
-#[case::missing_left_close(500, false, false, false, false)]
-#[case::amount_conflict(0, false, false, false, false)]
+#[case::exact_close(0, false, false, 500, true, true)]
+#[case::silent_close(500, true, false, 500, true, true)]
+#[case::ordering_only(500, false, true, 500, true, false)]
+#[case::ordering_only_exact_edges(0, false, true, 0, true, false)]
+#[case::missing_left_close(500, false, false, 500, false, false)]
+#[case::amount_conflict(0, false, false, 500, false, false)]
 fn later_auction_prefix_preserves_only_proven_parent_coverage(
     #[case] left_millis: i32,
     #[case] zero_tail: bool,
     #[case] ordering: bool,
+    #[case] open_millis: i32,
     #[case] minute_publish: bool,
     #[case] parent_publish: bool,
 ) {
@@ -6857,21 +6859,21 @@ fn later_auction_prefix_preserves_only_proven_parent_coverage(
         let frame = row("20261008", "23:00:00", 500, 2, 100, 2000);
         ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
     }
+    let night_cutoff = row("20261008", "23:00:02", 0, 0, 100, 0).received;
+    while series[0].1.deadline().is_some_and(|deadline| deadline <= night_cutoff.as_u64()) {
+        series[0].1.close(night_cutoff, &instrument).unwrap();
+    }
     if ordering {
         // A positive unassigned interval before ordering breaks earlier
         // coverage, while the ordering baseline can prove a fresh auction.
         let frame = row("20261009", "08:58:59", 0, 3, 100, 3000);
         ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
     }
-    let night_cutoff = row("20261008", "23:00:02", 0, 0, 100, 0).received;
-    while series[0].1.deadline().is_some_and(|deadline| deadline <= night_cutoff.as_u64()) {
-        series[0].1.close(night_cutoff, &instrument).unwrap();
-    }
     let base = if ordering { 3 } else { 2 };
     let amount = base * 1000 + 2200 - i32::from(left_millis == 0 && !minute_publish);
     for frame in [
         row("20261009", "08:59:00", 0, base + 2, 110, amount),
-        row("20261009", "09:00:00", 500, base + 3, 105, amount + 1050),
+        row("20261009", "09:00:00", open_millis, base + 3, 105, amount + 1050),
         row("20261009", "09:00:59", 0, base + 4, 106, amount + 2110),
     ] {
         ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
