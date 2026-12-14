@@ -350,3 +350,15 @@ quote_snapshot 旧版只有 ClosePrice 而缺 SettlementPrice/OpenInterest，
 日线最终性没有充分原生证据时仍 DEFERRED。性能使用已有同 allocator 的
 data-projection-ab.py 以 B2/B3 前 558a952 为基线、508ad6e 为候选，
 不与其他历史 allocator 数据混比；原生旧样本回放和 Release A/B 尚待执行。
+
+
+### 2026-12-15 B2/B3 同输入真实历史回放回归
+
+Owner 在 410915a（生产源码同 508ad6e）完成同输入 Release 回放：
+1339 根旧 Bar OHLCV 及事件键全部不变，恢复20根日内 Bar 和2根日线，
+分钟量增加6194，包含三场二次竞价265手。剩余首场缺失因录制正量首帧
+无可信前缀，维持拒绝；不因第三方历史可重建而改变实时订阅契约。
+两日线汇总量与收盘端点相等，不代表结算后最终量。详见
+[实收研究及回归](../testing/goldminer-rb2701-20261215.md)。
+A/B 已进入 worktree 准备，尚无正式测量。此轮仅记录结果，不改变生产代码，
+不重新采集 GM 数据，不扩大市场支持。
