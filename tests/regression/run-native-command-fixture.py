@@ -87,6 +87,7 @@ def run_persistence(args, env, directory, recovery_scenario):
         if public:
             env["CTP_FIXTURE_LOGIN_DAY"] = time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600))
             env["CTP_FIXTURE_PRIVATE_TRADE_FILE"] = str(directory / "replay-trade")
+        persisted_position = None
         for scenario in ("public-mass" if public else "r3-seed", recovery_scenario):
             env["CTP_FIXTURE_SEND_SCENARIO"] = scenario
             if public:
@@ -112,9 +113,20 @@ def run_persistence(args, env, directory, recovery_scenario):
             assert f"standard LiveNode execution: {scenario} PASS" in result.stdout, scenario
             if scenario == "r3-covered":
                 assert result.stdout.count("Fixture Trader replayed covered historical trade") == 1
+            if recovery_scenario == "r4-rollover":
+                identities = re.findall(r"^Fixture Core persisted position identity (\S+)$",
+                                        result.stdout, re.MULTILINE)
+                assert len(identities) == 1, scenario
+                if scenario == "r3-seed":
+                    persisted_position = identities[0]
+                else:
+                    assert identities[0] == persisted_position, "Core position identity changed on restart"
             if scenario == "r4-rollover":
                 assert result.stdout.count("Fixture Trader received next-day CloseYesterday") == 1
                 assert "Fixture Trader replayed covered historical trade" not in result.stdout
+                assert result.stdout.count("Fixture Trader reused prior-day native system and trade IDs") == int("CTP_FIXTURE_ROLLOVER_REUSE_IDS" in env)
+                assert result.stdout.count("Fixture Trader entered ReqOrderInsert") == 1
+                assert result.stdout.count("Fixture Trader entered ReqOrderAction") == 0
             if scenario == "r3-seed":
                 assert "Fixture Trader seed funds report" in result.stdout
             if public:
@@ -149,6 +161,8 @@ def main():
                        help="run only reconnect and explicit Core reconciliation scenarios")
     modes.add_argument("--persistence", action="store_true",
                         help="run only the two-process standard Core persistence case (isolated Redis)")
+    modes.add_argument("--rollover-identity", action="store_true",
+                       help="two-process Redis rollover with adversarial prior-day native ID reuse")
     modes.add_argument("--settlement-cents", action="store_true",
                        help="run settled-cent round trips, public fee estimation and empty commission prefetch")
     modes.add_argument("--rate-admission", "--on-demand-rates", dest="on_demand_rates", action="store_true",
@@ -188,6 +202,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ctp-command-sdk-fixture-") as directory:
         library = helpers.compile_trader_fixture(headers, Path(directory))
         env["CTP_FIXTURE_COMMAND_LIBRARY"] = str(library.resolve())
+        if args.rollover_identity:
+            env["CTP_FIXTURE_ROLLOVER_REUSE_IDS"] = "1"
+            run_persistence(args, env.copy(), Path(directory), "r4-rollover")
+            return
         if args.persistence:
             for scenario in ("public-replay", "r3-covered", "r4-rollover"):
                 run_persistence(args, env.copy(), Path(directory), scenario)
