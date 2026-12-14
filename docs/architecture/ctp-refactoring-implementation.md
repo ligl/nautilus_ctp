@@ -1200,3 +1200,46 @@ P3 measurement boundary 复审：现有 M5 28 execution keys 不是完整命令 
 - Initial MassStatus consumer：锁定 Core 663695d 的 [LiveNode::perform_startup_reconciliation/reconcile_startup_mass_status](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/node/mod.rs#L927-L1073) 等待 client.generate_mass_status，接收 Some 后由 ExecutionManager 应用，检查 unresolved_positions；[manager](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/live/src/execution/manager.rs#L761-L876) 有自己的 raw publication/fill keys/调整报告处理。Adapter activate 发生在报告组成后而非 Core apply 完成后；Startup witness 仅代表本次快照内的原生覆盖，不是逐笔 ACK，不应开启生产发送。保留当前账户与交易报告职责、真实 fills/未知费用 fail-closed、gross mismatch 保护，不构造第二套 reconciliation 或本地持久化。仍需 actual LiveNode consumer tests 验证 startup 交接、取消/超时与 late callback，不能以 Core engine 单元调用代替 manager/runner 实际时序。
 
 验证：本轮实际回读四个实现/测试 commit diff；容器 command -v rustc/cargo 无输出。新增 direct_order_query_cut_rejects_stale_or_faulted_evidence 是确定性 guard 单元测试（inactive/active、revision、generation、fault、transport），非完整 native race 或关闭通道端到端测试；新增 bound-local SPI/query 测试未编译。未运行 Rust、SDK 或性能测试。后续集中处理 terminal receipt/迟到成交的 remaining consistency 及 deferred 验收项映射，不扩大实现范围。
+
+### 13.73 静态终审收口：TerminalReceipt、剩余证据及集中验收（2026-12-14）
+
+基线 8a1b367。完成本轮 §13.65–13.72 所列的剩余静态检查范围，进入候选验证而不是生产验收。未执行新 HEAD 的 Rust 编译、SDK fixture 或性能测量；不将旧 commit 的 PASS 继承为新 HEAD 的 PASS。
+
+**迟到回报与资源边界。** 核对 orders.rs 的 retire/TerminalReceipt/observe_private/observe_command、routing.rs 的 native witness/coverage 以及已执行 fixture 入口。订单退休只将活动对象换为较小的 terminal protocol witness，保留 LocalOrderIdentity、原始 selector、command attempt 和 trade witness；不是删除事实或 Core 状态。相同已入队 TradeID 不重复发布；经济冲突不能作为普通重放；terminal 新成交保留标准 report delivery 路径并使物理库存失效，不能直接修改已结束 typed order 或推断 Core 修复完成。Held/Observed 不可当成 Enqueued；非零累计成交及 first fee 不能被 TTL 清除。现有固定容量预算仍可能拒绝单会话后续工作，真实峰值和安全回收边界未证明，不新增 LRU/TTL/跨日账本。正常 CTP session 生命周期与 Core 事实保留分别验证。
+
+[517cd27](https://github.com/ligl/nautilus_ctp/commit/517cd276a24ba82288d28641e3d07b2856828362) 修复 TerminalReceipt::verify_order 使用 report_state 而非直接 state，与正常 report 投影的 canceled 约束对齐：剩余可撤数量为正、remaining 只能是零或 quantity-traded，保留原始撤单数量和时钟证明。现有 recovered_trade_cannot_bypass_a_pending_trade_identity 新增合法 0/1 及非法 -1/2 反例。不是实际交易所字段分布的新证据，不宣称 terminal recovery 全部解决。[70112e2](https://github.com/ligl/nautilus_ctp/commit/70112e232d5273a3c9a5d01b85b9b913fd53d302) 修正 Provider discovery fixture 旧日志中的 snprintf 截断警告：固定三字母生成 ProductID 的精度，保持 512/4097 合约生成语义。容器 GCC 独立等价性程序以 -O2 -Wall -Wextra -Wformat-truncation=2 -Werror 编译执行，4097 个生成 symbol 完全一致；不是完整 SDK header/fixture 编译。
+
+**Deferred / Blocked 映射。** 依据当前 tests/regression/run-project-validation.sh、run-execution-account-validation.sh、run-data-closeout.sh 与 run-native-command-fixture.py；以下状态保持原门禁。现有 isolated fixture 已覆盖部分标准消费者，不等于实际外部业务覆盖。所有候选新增测试等待本机结果。
+
+| 顶层 case | 已有实现或证据入口 | 关闭所缺证据 |
+| --- | --- | --- |
+| native-evidence-intake / DEFERRED_EXISTING_CAPTURE | Data replay、已有合约查询 capture 入口 | 当前可用原始 capture、scope 和独立 oracle |
+| real-native-market / DEFERRED_EXTERNAL_ENVIRONMENT | MD controlled recovery/delivery timing | 真实独立 fronts、多品种跨时段及真实延迟 |
+| historical-research / DEFERRED_NOT_CURRENT_ACCEPTANCE | JoinQuant/WH6 研究与现有历史工具 | 独立研究任务，不是本轮回归的假失败或通过 |
+| standard-execution-reconciliation / DEFERRED_R1_R5 | public-mass 六市场、public-rates、explicit/partial/full lifecycle、R1/R2/R3/R4 isolated consumer | 实际 LiveNode/Manager/runner 的全部目标范围和真实原生事实；不能用旧九个 legacy fixture 名称直接替换成 PASS |
+| execution-history-recovery / DEFERRED_ORIGINAL_IDENTITY_AND_FEE | Core Redis two-process public-replay/r3-covered/r4-rollover，original identity 与 fee gate | 原始历史身份/费用完整覆盖，未知费用、TradeId 容量及跨日历史；不以费率重新定价旧成交 |
+| execution-gross-recovery / BLOCKED_CORE_NO_VENUE_POSITION_ID | directional report、gross mismatch fail-closed | Core 可表达的双边 gross position identity 与实际 consumer 证据 |
+| execution-nonempty-send / DEFERRED_NATIVE_BASELINE_AND_OWNERSHIP | working-recovery 六个场景、physical refresh、rate-admission、R2 close availability | M3 实际 native baseline、混仓/今昨、冻结、费用及归属的完整证据；生产发送仍禁用 |
+| execution-safe-retirement / DEFERRED_LATE_CALLBACK_COVERAGE | bounded terminal/attempt/held witnesses、late callback/duplicate tests | 迟到窗口与安全回收边界、单会话峰值及跨 generation 证据 |
+| execution-rollover / DEFERRED_NATIVE_EVIDENCE | next-day lifecycle、r4-rollover persistence、prior-active-conflict | 真实交易日切换、隔夜持仓、今昨转移及重新登录证据 |
+| execution-long-session-performance / DEFERRED_BENCHMARK | M5 28 keys、Data 16 keys、Allocation Profiling、bounded soak | 最新候选同机 Release/alloc A/B、会话峰值与可解释预算，不要求无意义的多日持续连接 |
+| production-execution / BLOCKED_R1_R5_ACCEPTANCE | production native_send_enabled 恒 false，fixture 允许受控调用 | 上述实际范围验收、未决经济语义及生产准入单独评审 |
+
+Nested execution 旧九项 trader-fills/trader-fills-overnight/trader-fills-multi/trader-fills-detail-mismatch/trader-fills-private-live/trader-fills-command-replies/trader-fills-stop-during-recovery/trader-fills-new-order/trader-fills-private-trade 继续显式 deferred（每 ABI），不是当前 runner 未执行的九个普通单元测试；其标准替代覆盖部分分散在 public-mass、r1-fill/r1-partial、r3/r4、native_protocol、生命周期及命令 race fixture。不能按名称机械解除 gate。Data closeout 仍含 real-independent-fronts、real-multi-product-oracle、real-native-latency、parquet-catalog-roundtrip；JSON storage write/read 不是 parquet 证据。
+
+**统一验证入口（Owner 恢复本机后执行；现在不要求执行）。** 固定 clean main，记录 HEAD、SDK header pin、CPU 与 Rust 工具链；不执行真实柜台操作。full release 已包含双 SDK unit、native commands（含 rate-admission、working-recovery 与命令竞态场景）、Redis persistence（若 Redis 可用）、provider/MD/data 回归、Data A/B 及 soak，无需先单独重复 full 或 rate-admission。M5 与 alloc runner 独立，不能从 full release 的 EXIT_0 推断其通过。
+
+```bash
+cd ~/workspace/nautilus_ctp
+git pull --ff-only origin main
+unset CTP_API_INCLUDE_DIR
+set -o pipefail
+./test.sh --full --release 2>&1 | tee /tmp/ctp-full-release.log
+# 仅在前项实际执行的回归无失败后运行：
+python3 tests/regression/run-m5-baseline.py --family both
+python3 tests/regression/run-hotpath-alloc.py --family both
+```
+
+M5 默认 repeats=5，alloc=3；与旧 2ceb10d 基线按相同机器/SDK/环境参数和 workload 对比，只有完整可比 evidence 使用 compare-m5-baselines.py BASELINE_DIR CANDIDATE_DIR。旧 41ee4e2→4c3c7a4 Raw 回归 +5.21% 仍需新 A/B 判断；不证明某项优化已经消除它。保存完整 evidence 目录、status.tsv/nested status、SHA256SUMS 与 M5/alloc 输出，不只保存 EXIT_0。所有本地或原生测试需记录实际 HEAD；未取得新测量不承诺性能改进。真实 SimNow M3、历史与 Core gross blocker 不包含在上述离线命令，另行按既定真实环境方案验收。
+
+静态终审阶段状态：STATIC_REVIEW_COMPLETE_FOR_CURRENT_SCOPE / CANDIDATE_BUILD_AND_REGRESSION_PENDING / M5_MEASUREMENT_PENDING / PRODUCTION_EXECUTION_BLOCKED。此处收口的是已规划的静态审查范围，不是穷尽所有缺陷；在有新的确定性证据或验证失败前，不继续推测性重构。保持上游 Core、交易费率、生产准入不变。容器确认仅有 GCC 无 rustc/cargo；新增 Rust 反例未编译。不得将静态收口记作测试通过。
