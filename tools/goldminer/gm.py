@@ -10,6 +10,9 @@ import json
 import os
 import re
 import runpy
+import socket
+import stat
+import time
 import subprocess
 import sys
 import tarfile
@@ -116,7 +119,97 @@ def classify(t, index, previous_day):
     raise ValueError(f"unresolved calendar day: {t}")
 
 
-def download(symbol, start, end, out):
+def token_path():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "nautilus_ctp/goldminer.token"
+
+
+def save_token(path):
+    """Local credential initialization; never accept a secret on the command line."""
+    token = getpass.getpass("New GM_TOKEN (stored locally): ").strip()
+    if not token or any(c.isspace() for c in token):
+        raise ValueError("invalid empty or whitespace-containing GM token")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Exclusive creation and no symlink following; replacing requires explicit init.
+    import tempfile
+    fd, name = tempfile.mkstemp(prefix=".goldminer-token-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    print(f"GM token saved locally: {path} (0600)")
+
+
+def load_token(path=None):
+    token = os.environ.get("GM_TOKEN")
+    if token:
+        return token
+    path = token_path() if path is None else path
+    if path.exists() or path.is_symlink():
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="utf-8") as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or stat.S_IMODE(st.st_mode) & 0o077):
+                raise ValueError(f"GM token must be an owner-only regular file: {path}")
+            token = f.read().strip()
+    else:
+        token = getpass.getpass("GM_TOKEN: ").strip()
+    if not token or any(c.isspace() for c in token):
+        raise ValueError("missing or malformed GM token")
+    return token
+
+
+def service_ready():
+    try:
+        with socket.create_connection(("127.0.0.1", 7001), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def terminal_path(prefix, explicit=None):
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"Goldminer executable not found: {path}")
+        return path
+    matches = sorted((prefix / "drive_c/users").glob(
+        "*/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe"))
+    matches = [p for p in matches if p.is_file()]
+    if len(matches) != 1:
+        raise ValueError(f"expected one Goldminer executable under {prefix}; "
+                         "set GM_TERMINAL_EXE to the actual local path")
+    return matches[0]
+
+
+def ensure_terminal(timeout=120, autostart=True):
+    """Wait for the local RPC listener, not proof of login or authorization."""
+    if service_ready():
+        print("GM local RPC already listening", flush=True)
+        return
+    if not autostart:
+        raise RuntimeError("GM RPC not listening on localhost:7001; start terminal or allow autostart")
+    prefix = Path(os.environ.get("GM_WINEPREFIX") or
+                  Path.home() / ".local/share/wineprefixes/myquant").expanduser().resolve()
+    exe = terminal_path(prefix, os.environ.get("GM_TERMINAL_EXE"))
+    env = os.environ.copy()
+    env.pop("GM_TOKEN", None)
+    env.update(WINEPREFIX=str(prefix), LIBGL_ALWAYS_SOFTWARE="1")
+    print("Starting local Goldminer Wine terminal (saved auto-login)", flush=True)
+    subprocess.Popen(["wine", str(exe), "--disable-gpu"], env=env,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    deadline = time.monotonic() + timeout
+    while not service_ready():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("GM RPC readiness timeout; check Wine terminal and saved login locally")
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    print("GM local RPC listening; history request will verify authorization", flush=True)
+
+
+def download(symbol, start, end, out, autostart=True):
     """Explicit online operation; no order or account API calls."""
     import pandas as pd
     # This entry point is named gm.py; avoid shadowing the installed SDK package.
@@ -133,9 +226,7 @@ def download(symbol, start, end, out):
     manifest = {"symbol": symbol, "start": start, "end": end, "sdk": version("gm"),
                 "status": "running", "pages": []}
     write_json(out / "manifest.json", manifest)
-    token = os.environ.get("GM_TOKEN") or getpass.getpass("GM_TOKEN: ")
-    if not token:
-        raise ValueError("missing GM token")
+    token = load_token()
     frames = []
 
     def fetch(a, b):
@@ -179,6 +270,7 @@ def download(symbol, start, end, out):
                 frames.append(frame)
 
     try:
+        ensure_terminal(autostart=autostart)
         set_token(token)
         a = start
         while a < end:
@@ -475,10 +567,13 @@ def export_wh6(root, symbol, start, end, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init-token", help="save GM token to owner-only local configuration")
     for command in ("download", "convert", "replay", "compare", "run"):
         p = sub.add_parser(command)
         p.add_argument("--symbol", default="SHFE.rb2701")
         p.add_argument("--out", required=True, type=Path)
+        if command in ("download", "run"):
+            p.add_argument("--no-autostart", action="store_true", help="require an already-running local GM terminal")
         if command in ("download", "compare", "run"):
             p.add_argument("--start", required=True, type=stamp)
             p.add_argument("--end", required=True, type=stamp)
@@ -505,8 +600,10 @@ def main():
             raise ValueError("ascending whole-second request bounds required")
         if hasattr(a, "from_day") and a.from_day > a.through_day:
             raise ValueError("invalid trading day range")
-        if a.command == "download":
-            download(a.symbol, a.start, a.end, a.out)
+        if a.command == "init-token":
+            save_token(token_path())
+        elif a.command == "download":
+            download(a.symbol, a.start, a.end, a.out, autostart=not a.no_autostart)
         elif a.command == "convert":
             convert(a.ticks, a.symbol, a.out)
         elif a.command == "replay":
@@ -529,7 +626,8 @@ def main():
             elif a.wh6 is None:
                 print("WH6 comparison DEFERRED: replay will still run", flush=True)
             a.out.mkdir(parents=True, exist_ok=False)
-            ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download")
+            ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download",
+                                        autostart=not a.no_autostart)
             snapshots = convert(ticks, a.symbol, a.out / "convert")
             bars = replay(snapshots, a.symbol, instrument, a.out / "replay")
             wh6 = a.wh6

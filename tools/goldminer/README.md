@@ -73,3 +73,9 @@ python3 -B -m unittest discover -s tools/goldminer
 ## WH6 可延后对账
 
 `run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，再检查 `/mnt/wh6` 及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
+
+## Wine 终端自动启动及本机 Token
+
+先在 Wine 掘金终端完成一次正常登录并启用其自带自动登录。再执行一次 `python3 tools/goldminer/gm.py init-token`，无回显输入 Token，保存至 `${XDG_CONFIG_HOME:-$HOME/.config}/nautilus_ctp/goldminer.token`（0600，仓库之外）。在线 `download` / `run` 自动读取，环境变量 GM_TOKEN 可覆盖；不把 Token 写入命令参数、仓库、研究清单或 Wine 子进程环境。重新执行 init-token 可更新。请妥善保管并轮换已泄露的 Token。
+
+在线采集默认探测本机 127.0.0.1:7001；已有监听则复用，否则使用 Wine prefix `~/.local/share/wineprefixes/myquant`，寻找 `drive_c/users/*/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe` 并启动，最多等待 120 秒监听出现。可设置 GM_WINEPREFIX / GM_TERMINAL_EXE 覆盖，或 `--no-autostart` 禁止启动。需本机图形会话和终端已保存自动登录；不自动操作账号密码，不关闭既有终端。端口监听仅为就绪候选，实际 history 调用验证认证及授权。启动失败或权限错误明确失败，不自动反复登录。离线 `--ticks` 不启动终端。此自动启动候选尚待本机 Wine/SDK 联调。

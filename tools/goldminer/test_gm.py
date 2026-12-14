@@ -2,6 +2,7 @@ import csv
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -63,6 +64,41 @@ class GoldminerTests(unittest.TestCase):
             (b / "WHData/CodeTable").mkdir(parents=True)
             with self.assertRaisesRegex(ValueError, "multiple WH6"):
                 gm.resolve_wh6_root(search_roots=[root])
+
+    def test_token_file_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "token"
+            with patch.dict(gm.os.environ, {}, clear=True), patch.object(gm.getpass, "getpass", return_value="test-token"):
+                gm.save_token(path)
+                self.assertEqual(gm.load_token(path), "test-token")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                path.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "owner-only"):
+                    gm.load_token(path)
+
+    def test_already_running_terminal_is_reused(self):
+        with patch.object(gm, "service_ready", return_value=True), patch.object(gm.subprocess, "Popen") as start:
+            gm.ensure_terminal()
+            start.assert_not_called()
+
+    def test_terminal_autostart_can_be_disabled(self):
+        with patch.object(gm, "service_ready", return_value=False), patch.object(gm.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(RuntimeError, "not listening"):
+                gm.ensure_terminal(autostart=False)
+            start.assert_not_called()
+
+    def test_terminal_start_uses_local_prefix_and_waits_for_rpc(self):
+        with tempfile.TemporaryDirectory() as folder:
+            prefix = Path(folder)
+            exe = prefix / "drive_c/users/test/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            with patch.dict(gm.os.environ, {"GM_WINEPREFIX": str(prefix), "GM_TOKEN": "test-secret"}, clear=True), \
+                    patch.object(gm, "service_ready", side_effect=[False, True]), \
+                    patch.object(gm.subprocess, "Popen") as start:
+                gm.ensure_terminal()
+                self.assertEqual(start.call_args.args[0], ["wine", str(exe), "--disable-gpu"])
+                self.assertNotIn("GM_TOKEN", start.call_args.kwargs["env"])
 
     def test_fixed_windows(self):
         day = date(2026, 12, 14)
