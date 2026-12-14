@@ -256,7 +256,11 @@ impl BarObservationState {
                 if (last.timestamp == delta.previous.ts_event
                     || (plan_zero_recess_bridge(self.plan(), last, session)
                         && off_session_zero == Some(delta.previous.ts_event)
-                        && delta.quantity == 0
+                        // An unchanged off-session chain must not erase a
+                        // directly observed left close. Positive reopening
+                        // still requires that exact located close; without
+                        // it the chain proves only a zero-quantity interval.
+                        && (delta.quantity == 0 || last.timestamp.as_u64() == last.session.end)
                         && !delta.previous.turnover_conflicted
                         && observed.current.is_some_and(|current| !current.turnover_conflicted)))
                     && last.session.trading_day == delta.previous.trading_day =>

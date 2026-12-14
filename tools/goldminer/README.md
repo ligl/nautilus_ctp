@@ -96,3 +96,7 @@ python3 -B -m unittest discover -s tools/goldminer
 ## 生产回放诊断审计
 
 新 run 自动在回放成功后、WH6 对账前生成 `audit/summary.json` 与 `audit/missing_windows.csv`。既有 run 可离线执行 `python3 tools/goldminer/gm.py audit <run-directory>`，不下载、不启动 Wine、不编译 Rust、不重复回放。审计记录各交易日首末累计量、首场/二次竞价与盘后正差、六周期诊断、CSV 发布量与诊断一致性、固定请求窗口缺失及源数据与回放诊断量的差额。保留原始证据哈希。不将缺少的窗口自动认作零成交或不完整，不自动解释诊断差额，不宣称 WH6 或生产一致性通过。输出不覆盖旧审计；可用 `--out` 指定新目录。
+
+## 2026-12-15 回放研究
+
+[RB2701 证据与复市衔接研究](../../docs/testing/goldminer-rb2701-20261215.md)：三个完整业务日的六周期成交量独立复算与失效原因、窄范围修正候选及待验收边界。不得把 DEFERRED 的 WH6 对账计为通过。

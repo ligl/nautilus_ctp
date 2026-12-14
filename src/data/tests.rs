@@ -5733,13 +5733,17 @@ fn skipped_phase_positive_delta_invalidates_pending_windows_even_if_right_is_lat
 }
 
 #[rstest]
-#[case::first_minute("10:30:03", 0, true)]
-#[case::half_second_boundary("10:30:59", 500, false)]
-#[case::second_minute("10:31:03", 0, false)]
+#[case::first_minute("10:30:03", 0, true, false)]
+#[case::half_second_boundary("10:30:59", 500, false, false)]
+#[case::second_minute("10:31:03", 0, false, false)]
+#[case::first_minute_after_unchanged_off_session("10:30:00", 500, true, true)]
+#[case::half_second_after_unchanged_off_session("10:30:59", 500, false, true)]
+#[case::second_minute_after_unchanged_off_session("10:31:03", 0, false, true)]
 fn exact_close_positive_reopen_is_allocated_by_target_window(
     #[case] clock: &str,
     #[case] millis: i32,
     #[case] minute_publish: bool,
+    #[case] off_session_zero: bool,
 ) {
     let calendar = test_calendar();
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -5761,10 +5765,20 @@ fn exact_close_positive_reopen_is_allocated_by_target_window(
     ] {
         ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
     }
+    if off_session_zero {
+        let mut unchanged = row("10:15:00", 1, 100, 1000);
+        unchanged.update_millis = 500;
+        unchanged.received = snapshot_timestamp(snapshot_datetime(&unchanged).unwrap()).unwrap();
+        ingest_recorded_bar_frame(&mut source, &mut series, &unchanged, &instrument, exchange, "RB").unwrap();
+    }
     let before_reopen = row("10:15:02", 1, 100, 1000).received;
     assert_eq!(series[0].1.close(before_reopen, &instrument).unwrap().unwrap().volume, Quantity::from(1));
     assert!(series[0].1.deadline().is_none());
     assert!(series[1].1.deadline().is_some());
+    if off_session_zero {
+        let unchanged = row("10:16:00", 1, 100, 1000);
+        ingest_recorded_bar_frame(&mut source, &mut series, &unchanged, &instrument, exchange, "RB").unwrap();
+    }
     let mut reopen = row(clock, 3, 105, 3100);
     reopen.update_millis = millis;
     reopen.received = snapshot_timestamp(snapshot_datetime(&reopen).unwrap()).unwrap();

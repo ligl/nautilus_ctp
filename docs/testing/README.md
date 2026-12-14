@@ -60,3 +60,5 @@ bash test.sh --full --release
 ### 掘金历史行情研究
 
 [Goldminer 工具](../../tools/goldminer/README.md)：免费权限下的历史 Snapshot 采集、离线转换、现有 Rust 生产回放及 WH6 固定窗口对账。独立研究入口，不纳入默认联网测试；实际一致性和权限仍待验收。
+
+[Goldminer RB2701 2026-12-15 实证](goldminer-rb2701-20261215.md)：三日完整历史生产回放及独立成交量对账，复市证据链修正候选，WH6 尚未验收。

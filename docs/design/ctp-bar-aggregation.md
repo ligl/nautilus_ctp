@@ -300,3 +300,7 @@ c6d0588 将原 trade_snapshots.rs 的 Bar 输入归属迁入 src/data/bar_observ
 ### 2026-12-14 聚合时间与发布模块命名
 
 ae24f65：bar_schedule.rs 表达 BarSession、BarDayPlan、BarWindow；不替代 calendar::TradingSession，不改变聚合策略。publication.rs 的 DataPublisher/DispatcherAck 仅表达标准数据的有界发布与 dispatcher 标记进度，确认不是 Core 策略应用 ACK；原回放/实盘算法及发布时间边界不变。静态实施候选，待完整双 SDK 测试及同机 Release 复核。
+
+### 2026-12-15 掘金实收复市证据链
+
+[独立研究及诊断](../testing/goldminer-rb2701-20261215.md) 确认三处真实整秒左收盘之后存在不变量额的盘外快照，现有复市正差路径因共同计数器端点变化而失效。候选修正仅允许完整可信零差链保留已有的真实整秒收盘证据用于正量复市；仍要求相邻无竞价阶段、同日、无量额矛盾、目标窗口完整包含前缀及自身订阅端点。缺少整秒左端的正量复市、正量盘外变化、竞价不确定性和真实接收截止均不放宽。新增回归与同文件生产回放待本机验证，WH6 对账 DEFERRED。
