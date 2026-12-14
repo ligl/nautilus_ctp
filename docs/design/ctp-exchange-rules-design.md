@@ -531,3 +531,15 @@ Owner 69bb6e7：verify-m3-path.py --self-test PASS，SimNow capture lib 15/15 PA
 ## 46. 研究额度与运行期职责分离（2026-12-14）
 
 b170606：既有 ActiveRoutes.commission_quotas 没有可信生产初始化入口；候选额度计算及恢复研究移至 ExchangeRules 测试模块，生产不再维护或尝试推进空额度表。真实混仓分配未知的普通 Close 仍仅允许既有原始费用或两档实际未舍入金额相同的已证费率估算；缺证失败，不虚构零，不改 M3 外部实证要求。既有纯额度算法/边界研究保留；标准 report 的待关联、重复、首次费保持及未知档位拒绝由实际可达路径测试覆盖。本轮尚未本机编译或验证，不解除准入。
+
+## 47. M3 只读可用性与当前规则复核（2026-12-14）
+
+e9d9b8d owner readiness self-test PASS，17 候选采集与此前一致，20261211 rb2701 的两次第二套结算均 COMPLETE_EMPTY；实际结算仍缺证，详见 trader-checkpoint。第一套原连接失败发生在周日，当前不从 TCP 可达推断 CTP 登录、真实交易日或结算能力。
+
+c6df718 为现有 run-m3-path.sh 增加独立 `--preflight SYMBOL FIRST_LOCAL`，仅复用原厂 probe 的 read-only/query-only/native diagnostics 及现有 verify-m3-simnow-trial.py --preflight；校验第一套固定端点，清除遗留实验和结算确认开关，不生成 orders-enabled profile，不发报撤单，不确认结算，不自动进入 seed。成功只证明当次连接与既有 preflight 条件（五目标合约空仓、无工作委托/冻结/特殊持仓、查询范围和交易日明确），不是费用有效性、目标可成交、跨日成功或准入。失败保留本机日志，不自动重试。仅用于新 seed 前，不能拿已持有 seed 的账户要求空仓；resume/finish 原契约保持。新 shell 入口尚未本机运行。
+
+复核 §38/§43：原有设计已经记录中金所 2026-06-01 梯度申报费变更；[华西期货等转载原通知](https://www.hxqh.com/htmls/notice/20260506/ab66ade7913a47f38700103fd9a82d27.html) 与 [渤海期货完整表](https://www.bhfcc.com/customer-center-ques-details.html?id=15667) 再次支持按日、信息量、OTR、跨会员/实控关系合并、结算时扣划的语义。原官网本轮访问失败，依据为期货公司转发，非新原厂采集。2026-06-01 前旧固定1元不能当成现行规则。更重要的是已有 §43 第二套 SimNow 无成交挂单与撤单各使 Account.Commission 增1元，加上 §38 独立原生 0/0/1/1 费率和仓位费用差，足以支持该仿真环境盘中独立申报费用观察，不应降格成仅由成交残差猜测；仍不能证明生产期货公司最终收费、计费时间或半分残差。继续将独立费用与 FillReport commission 分开，不构造交易所级申报费账本。
+
+GFEX 真实普通 Close 计费分配未裁定；即使公开费率通知区分平今/普通档，也不能推断柜台物理扣减顺序或动态计费额度。多晶硅曾有按合约/日期调整最小开仓量的规则（[2026-04-02 转载](https://www.gjqh.com.cn/ws-2003417-c0002_54-cn/news_92740.shtml)）；历史公告不当成当前 PS2701 有效参数，不能将 SimNow 单手测试或 generic MinLimitOrderVolume 推广为实盘 offset-specific 许可。保持 §46 运行期不维护未证 quota，不为获得样本修改生产代码。
+
+下一次仅运行第一套只读 preflight；owner 独立授权后方可建立新 seed（现有方案 m2701 优先作为最早独立判别样本，不把单一市场结果推广至其他交易所）。无可匹配结算正文前不解除 M3 外部证据门禁。未执行 SDK、未访问账户、未修改 Core 或 Rust 生产实现。
