@@ -4,14 +4,29 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+
+PROFILES = {
+    "raw": [3600, 0, 0, 0, 0],
+    "quote-book-trade": [0, 3600, 3600, 3600, 3600],
+    "bars-5-periods": [0, 0, 0, 0, 0],
+    "all-projections": [3600, 3600, 3600, 3600, 3600],
+}
+DATA_LINE = re.compile(
+    r"DATA_BENCH profile=(\S+) round=(\d+) frames=(\d+) elapsed_ns=(\d+) "
+    r"frames_per_sec=(\d+) p50_ns=(\d+) p95_ns=(\d+) p99_ns=(\d+) max_ns=(\d+) "
+    r"output_counts=(\[[^\]]*\])$"
+)
+
 
 def capture(args):
     return subprocess.check_output(args,cwd=ROOT,text=True).strip()
@@ -52,11 +67,17 @@ def records(output):
             continue
         r = json.loads(line.split("M5_BENCH ", 1)[1])
         key = (r["path"], r["scale"])
-        if key not in expected or key in seen:
+        if type(r["scale"]) is not int or key not in expected or key in seen:
             raise ValueError(f"Unexpected or duplicate measurement: {key}")
         seen.add(key)
-        if r["samples"] != expected[key]:
+        if type(r["samples"]) is not int or r["samples"] != expected[key]:
             raise ValueError(f"Unexpected sample count for {key}: {r['samples']}")
+        latency = ("min_ns", "p50_ns", "p95_ns", "p99_ns", "max_ns")
+        if any(type(r.get(k)) is not int for k in latency):
+            raise ValueError(f"Missing or invalid latency values for {key}")
+        throughput = r.get("sampled_ops_per_sec")
+        if type(throughput) not in (int, float) or not math.isfinite(throughput) or throughput <= 0:
+            raise ValueError(f"Invalid throughput for {key}")
         if not (0 <= r["min_ns"] <= r["p50_ns"] <= r["p95_ns"] <= r["p99_ns"] <= r["max_ns"]):
             raise ValueError(f"Invalid latency quantiles for {key}")
         rows.append(r)
@@ -65,9 +86,34 @@ def records(output):
     return rows
 
 
+def data_rows(output):
+    result = {}
+    for line in output.splitlines():
+        if "DATA_BENCH " not in line:
+            continue
+        match = DATA_LINE.search(line)
+        if not match:
+            raise ValueError("Malformed DATA_BENCH row")
+        profile, round_, frames, elapsed, throughput, p50, p95, p99, maximum, counts = match.groups()
+        round_, frames, elapsed, throughput, p50, p95, p99, maximum = map(
+            int, (round_, frames, elapsed, throughput, p50, p95, p99, maximum))
+        key = (profile, round_)
+        if profile not in PROFILES or round_ not in range(4) or key in result:
+            raise ValueError("Unexpected/duplicate data profile")
+        if frames != 3600 or json.loads(counts) != PROFILES[profile]:
+            raise ValueError("Data workload/output mismatch")
+        if not (0 <= p50 <= p95 <= p99 <= maximum and elapsed > 0 and throughput > 0):
+            raise ValueError("Invalid data latency/throughput")
+        result[key] = dict(p50_ns=p50, p95_ns=p95, p99_ns=p99,
+                           max_ns=maximum, frames_per_sec=throughput)
+    if result.keys() != {(p, r) for p in PROFILES for r in range(4)}:
+        raise ValueError("Incomplete data measurement")
+    return result
+
+
 def self_test():
     rows = [dict(path=path, scale=scale, samples=n, min_ns=1, p50_ns=2,
-                 p95_ns=3, p99_ns=4, max_ns=5)
+                 p95_ns=3, p99_ns=4, max_ns=5, sampled_ops_per_sec=123.0)
             for (path, scale), n in expected_measurements().items()]
     def encode(items):
         return "\n".join("M5_BENCH " + json.dumps(r) for r in items)
@@ -79,6 +125,10 @@ def self_test():
         rows[:-1] + [dict(rows[-1], path="unexpected")],
         rows[:-1] + [dict(rows[-1], samples=1)],
         rows[:-1] + [dict(rows[-1], p99_ns=0)],
+        rows[:-1] + [dict(rows[-1], sampled_ops_per_sec=float("nan"))],
+        rows[:-1] + [dict(rows[-1], sampled_ops_per_sec=0)],
+        rows[:-1] + [dict(rows[-1], p99_ns=True)],
+        rows[:-1] + [{k: v for k, v in rows[-1].items() if k != "sampled_ops_per_sec"}],
     ]
     for case in invalid:
         try:
@@ -86,7 +136,20 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError("Invalid measurement accepted")
-    print("M5 workload contract: PASS (1 valid, 5 rejected)")
+    data = [f"DATA_BENCH profile={profile} round={round_} frames=3600 elapsed_ns=3600000 "
+            f"frames_per_sec=1000000 p50_ns=1 p95_ns=2 p99_ns=3 max_ns=4 output_counts={counts}"
+            for profile, counts in PROFILES.items() for round_ in range(4)]
+    assert len(data_rows("\n".join(data))) == 16
+    for invalid_data in ([], data[:-1], data + [data[0]],
+                         [data[0].replace("frames=3600", "frames=0"), *data[1:]],
+                         [data[0].replace("p99_ns=3", "p99_ns=0"), *data[1:]],
+                         [data[0].replace("output_counts=[3600", "output_counts=[0"), *data[1:]]):
+        try:
+            data_rows("\n".join(invalid_data))
+        except ValueError:
+            continue
+        raise AssertionError("Invalid data measurement accepted")
+    print("M5 workload contract: PASS (Execution 1 valid, 9 rejected; Data 1 valid, 6 rejected)")
 
 
 def main():
@@ -136,8 +199,8 @@ def main():
             (out/"samples.json").write_text(json.dumps(results,indent=2)+"\n")
         if not a.skip_data and f==families[0]:
             for i in range(a.repeats):
-                run([*cargo,"data::tests::benchmark_data_projection_profiles","--","--ignored","--nocapture","--test-threads=1"],
-                    env,out/f"{f}-data-{i+1}.log",a.cpu)
+                data_rows(run([*cargo,"data::tests::benchmark_data_projection_profiles","--","--ignored","--nocapture","--test-threads=1"],
+                    env,out/f"{f}-data-{i+1}.log",a.cpu))
     if capture(["git","rev-parse","HEAD"])!=head or capture(["git","status","--porcelain","--untracked-files=no"]):
         raise RuntimeError("Source changed during measurement")
     summary=[]
