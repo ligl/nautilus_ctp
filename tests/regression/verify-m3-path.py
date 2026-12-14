@@ -111,6 +111,87 @@ def summarize(run,source=None):
                    "remote_snapshot_atomicity":"UNPROVEN","private_stream_coverage":"UNPROVEN"})
     return result
 
+def screen_candidate(run, symbol):
+    """Pre-screen one independent candidate; no quote or admission claim."""
+    raw, events, summary = m3.read_capture(run)
+    require(summary["mode"] == "--read-only" and summary["status"] == "PASS"
+            and summary["query_only"] is True and summary["orders_submitted"] == 0
+            and summary["settlement_confirmed"] is False
+            and not any(e.get("kind") in ("test_insert","test_cancel","settlement_confirmation",
+                        "commission_settlement_confirmation_authorized","front_disconnected",
+                        "order_update","trade_update")
+                        or e.get("error_id") not in (None,0) for e in events), "SCREEN_READ_ONLY")
+    days = [e["data"]["TradingDay"] for e in events if e.get("kind") == "login"
+            and e.get("domain") == "Trader" and isinstance(e.get("data"),dict)]
+    require(len(days) == 1, "SCREEN_DAY")
+    from datetime import datetime
+    day = days[0]
+    require(isinstance(day,str) and len(day) == 8 and day.isdigit(), "SCREEN_DAY")
+    datetime.strptime(day,"%Y%m%d")
+    exchange = PATH_TARGETS[symbol][0]
+    def rows(kind, rid):
+        group = [e for e in events if e.get("kind") == kind and e.get("request_id") == rid]
+        require(group and all(e.get("domain") == "Trader" and e.get("connection") == "primary"
+                and e.get("error_id") in (None,0) for e in group)
+                and group[-1].get("is_last") is True
+                and sum(e.get("is_last") is True for e in group) == 1
+                and all(isinstance(e.get("data"),dict) or
+                        (e.get("data") is None and e.get("is_last") is True) for e in group),
+                "SCREEN_QUERY_INCOMPLETE")
+        return [e["data"] for e in group if isinstance(e.get("data"),dict)]
+    def identity(row, subject="InvestorID"):
+        return (row.get("account_alias") == "A" and row.get("identity_subject") == subject
+                and row.get("identity_evidence") == {"broker":"MATCH","subject_vs_login_user":"MATCH"})
+    def target(row):
+        return row.get("InstrumentID") == symbol and row.get("ExchangeID") == exchange
+    positions, orders, trades = rows("position",11), rows("order",12), rows("trade",13)
+    accounts = [a for a in rows("account",10) if a.get("CurrencyID") == "CNY"]
+    require(len(accounts) == 1 and identity(accounts[0],"AccountID")
+            and accounts[0].get("TradingDay") == day, "SCREEN_ACCOUNT")
+    require(all(identity(r) and r.get("TradingDay") == day for r in positions+orders+trades),
+            "SCREEN_SCOPE")
+    for row in positions:
+        require(all(type(row.get(k)) is int and row[k] >= 0 for k in
+                    ("Position","TodayPosition","LongFrozen","ShortFrozen","CombPosition","TasPosition"))
+                and row["TodayPosition"] <= row["Position"] and row.get("InvestUnitID") == "",
+                "SCREEN_POSITION_SCOPE")
+    definitions = [r for r in rows("instrument",14) if target(r)]
+    rates = rows("commission_rate",16)
+    require(len(definitions) == 1 and len(rates) == 1, "SCREEN_DEFINITION_OR_RATE")
+    d, rate = definitions[0], rates[0]
+    require(identity(rate) and rate.get("InstrumentID") == symbol
+            and rate.get("ExchangeID") in ("",exchange) and rate.get("InvestorRange") == "3"
+            and rate.get("BizType") in ("","1") and rate.get("InvestUnitID") == "", "SCREEN_RATE_SCOPE")
+    fields = [tier+"RatioBy"+unit for tier in ("Open","Close","CloseToday") for unit in ("Money","Volume")]
+    terms = {k:dec(rate[k]) for k in fields}
+    require(all(v >= 0 for v in terms.values()), "SCREEN_RATE")
+    different = (terms["CloseRatioByMoney"],terms["CloseRatioByVolume"]) != (
+                 terms["CloseTodayRatioByMoney"],terms["CloseTodayRatioByVolume"])
+    one_lot = (d.get("ProductClass") == "1" and d.get("MinLimitOrderVolume") == 1
+               and type(d.get("MaxLimitOrderVolume")) is int and d["MaxLimitOrderVolume"] >= 1
+               and type(d.get("VolumeMultiple")) is int and d["VolumeMultiple"] > 0
+               and dec(d["PriceTick"]) > 0)
+    active = sum(r.get("OrderStatus") not in ("0","2","4","5")
+                 and r.get("OrderSubmitStatus") != "4" for r in orders)
+    frozen = sum(r["LongFrozen"]+r["ShortFrozen"] for r in positions)
+    special = sum(r["CombPosition"]+r["TasPosition"] for r in positions)
+    target_qty = sum(r["Position"] for r in positions if target(r))
+    target_orders, target_trades = sum(target(r) for r in orders),sum(target(r) for r in trades)
+    available = dec(accounts[0]["Available"])
+    eligible = (one_lot and different and available > 0 and active == frozen == special == 0
+                and target_qty == target_orders == target_trades == 0)
+    return {"status":"SCREEN_ELIGIBLE" if eligible else "SCREEN_BLOCKED",
+            "instrument":symbol,"exchange":exchange,"trading_day":day,
+            "events_sha256":hashlib.sha256(raw).hexdigest(),
+            "one_lot_metadata_supported":one_lot,"distinct_close_terms":different,
+            "multiplier":d.get("VolumeMultiple"),"price_tick":str(dec(d["PriceTick"])),
+            "rates":{k:str(v) for k,v in terms.items()},
+            "target_quantity":target_qty,"target_order_rows":target_orders,"target_trade_rows":target_trades,
+            "active_orders":active,"frozen_quantity":frozen,"special_quantity":special,
+            "available_cny_positive":available>0,"quote_and_margin_sufficiency":"UNPROVEN",
+            "remote_snapshot_atomicity":"UNPROVEN","production_admission":"NONE"}
+
+
 def carry_observation(run, source, source_sha256, symbol):
     """Read-only observation of the exact two-lot seed; never command admission."""
     seed = summarize(source)
@@ -354,17 +435,19 @@ if __name__=="__main__":
     p.add_argument("run",type=Path,nargs="?")
     p.add_argument("--source",type=Path)
     p.add_argument("--replay",choices=("QUICK","RESTART"))
+    p.add_argument("--screen", choices=tuple(PATH_TARGETS))
     p.add_argument("--carry-observation", choices=tuple(PATH_TARGETS))
     p.add_argument("--source-sha256")
     a=p.parse_args()
     try:
-        r = (self_test() if a.self_test else carry_observation(a.run,a.source,a.source_sha256,a.carry_observation)
+        r = (self_test() if a.self_test else screen_candidate(a.run,a.screen) if a.screen
+             else carry_observation(a.run,a.source,a.source_sha256,a.carry_observation)
              if a.carry_observation else replay_observation(a.run,a.source,a.replay) if a.replay else summarize(a.run,a.source))
     except (OSError,ValueError,TypeError,KeyError,IndexError,ArithmeticError) as error:
         r={"status":"BLOCKED_INVALID_OR_MISSING_CAPTURE","production_admission":"NONE"}
-        if a.carry_observation:
-            # Only fixed internal carry labels, not raw exception messages.
+        if a.carry_observation or a.screen:
+            # Only fixed internal diagnostic labels, not raw exception messages.
             label = str(error)
-            r["reason"] = label if label.startswith("CARRY_") and label.isascii() and label.replace("_","").isalpha() and label.isupper() else "EVIDENCE_READ_OR_SCHEMA_ERROR"
+            r["reason"] = label if label.startswith(("CARRY_","SCREEN_")) and label.isascii() and label.replace("_","").isalpha() and label.isupper() else "EVIDENCE_READ_OR_SCHEMA_ERROR"
     print(json.dumps(r,indent=2))
-    raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY","CARRY_OBSERVED","WAITING_FOR_NEW_TRADER_DAY") else 2)
+    raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY","CARRY_OBSERVED","WAITING_FOR_NEW_TRADER_DAY","SCREEN_ELIGIBLE") else 2)
