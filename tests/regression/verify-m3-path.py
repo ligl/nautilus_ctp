@@ -159,12 +159,21 @@ def screen_candidate(run, symbol):
     rates = rows("commission_rate",16)
     require(len(definitions) == 1 and len(rates) == 1, "SCREEN_DEFINITION_OR_RATE")
     d, rate = definitions[0], rates[0]
+    selectors = [(i,e.get("data")) for i,e in enumerate(events)
+                 if e.get("kind")=="commission_rate_filter" and e.get("request_id")==16]
+    submissions = [(i,e.get("data")) for i,e in enumerate(events)
+                   if e.get("kind")=="commission_rate_submission" and e.get("request_id")==16]
+    require(len(selectors)==len(submissions)==1 and selectors[0][0]<submissions[0][0]
+            and selectors[0][1]=={"InstrumentID":symbol,"ExchangeID":exchange}
+            and submissions[0][1]=={"return_code":0}
+            and all(i>submissions[0][0] for i,e in enumerate(events)
+                    if e.get("kind")=="commission_rate" and e.get("request_id")==16),"SCREEN_RATE_SELECTOR")
     require(identity(rate) and rate.get("InstrumentID") == symbol
             and rate.get("ExchangeID") in ("",exchange) and rate.get("InvestorRange") == "3"
             and rate.get("BizType") in ("","1") and rate.get("InvestUnitID") == "", "SCREEN_RATE_SCOPE")
     fields = [tier+"RatioBy"+unit for tier in ("Open","Close","CloseToday") for unit in ("Money","Volume")]
     terms = {k:dec(rate[k]) for k in fields}
-    require(all(v >= 0 for v in terms.values()), "SCREEN_RATE")
+    require(all(0 <= v < Decimal("1.7976931348623157e308") for v in terms.values()), "SCREEN_RATE")
     different = (terms["CloseRatioByMoney"],terms["CloseRatioByVolume"]) != (
                  terms["CloseTodayRatioByMoney"],terms["CloseTodayRatioByVolume"])
     one_lot = (d.get("ProductClass") == "1" and d.get("MinLimitOrderVolume") == 1
@@ -178,12 +187,25 @@ def screen_candidate(run, symbol):
     target_qty = sum(r["Position"] for r in positions if target(r))
     target_orders, target_trades = sum(target(r) for r in orders),sum(target(r) for r in trades)
     available = dec(accounts[0]["Available"])
-    eligible = (one_lot and different and available > 0 and active == frozen == special == 0
+    margin = "NO_SAMPLE"
+    if any(e.get("kind")=="margin_rate" for e in events):
+        margins = rows("margin_rate",18)
+        if margins:
+            margin = "UNPROVEN"
+        if len(margins)==1:
+            r=margins[0]
+            if (identity(r) and r.get("InstrumentID")==symbol and r.get("ExchangeID") in ("",exchange)
+                    and r.get("InvestorRange")=="3" and r.get("HedgeFlag")=="1"
+                    and r.get("InvestUnitID")=="" and r.get("IsRelative")==0):
+                fields=[side+"MarginRatioBy"+unit for side in ("Long","Short") for unit in ("Money","Volume")]
+                if all(0 <= dec(r[k]) < Decimal("1.7976931348623157e308") for k in fields):
+                    margin = {k:r[k] for k in fields}
+    eligible = (d.get("IsTrading")==1 and one_lot and different and available > 0 and active == frozen == special == 0
                 and target_qty == target_orders == target_trades == 0)
     return {"status":"SCREEN_ELIGIBLE" if eligible else "SCREEN_BLOCKED",
             "instrument":symbol,"exchange":exchange,"trading_day":day,
             "events_sha256":hashlib.sha256(raw).hexdigest(),
-            "one_lot_metadata_supported":one_lot,"distinct_close_terms":different,
+            "margin_observation":margin,"one_lot_metadata_supported":one_lot,"distinct_close_terms":different,
             "multiplier":d.get("VolumeMultiple"),"price_tick":str(dec(d["PriceTick"])),
             "rates":{k:str(v) for k,v in terms.items()},
             "target_quantity":target_qty,"target_order_rows":target_orders,"target_trade_rows":target_trades,
@@ -418,7 +440,7 @@ def screen_self_test():
            "CloseTodayRatioByMoney":"0","CloseTodayRatioByVolume":"0.1"}
     rate=dict(ident,InstrumentID="m2705",ExchangeID="",InvestorRange="3",
               BizType="",InvestUnitID="",**terms)
-    definition=dict(InstrumentID="m2705",ExchangeID="DCE",ProductClass="1",
+    definition=dict(InstrumentID="m2705",ExchangeID="DCE",ProductClass="1",IsTrading=1,
                     MinLimitOrderVolume=1,MaxLimitOrderVolume=100,VolumeMultiple=10,PriceTick="1")
     account=dict(ident,identity_subject="AccountID",CurrencyID="CNY",TradingDay=day,Available="100000")
     def row(kind,rid,data):
@@ -426,7 +448,9 @@ def screen_self_test():
                     is_last=True,error_id=0,data=data)
     events=[dict(kind="login",domain="Trader",data={"TradingDay":day}),
             row("account",10,account),row("position",11,None),row("order",12,None),
-            row("trade",13,None),row("instrument",14,definition),row("commission_rate",16,rate)]
+            row("trade",13,None),row("instrument",14,definition),
+            row("commission_rate_filter",16,{"InstrumentID":"m2705","ExchangeID":"DCE"}),
+            row("commission_rate_submission",16,{"return_code":0}),row("commission_rate",16,rate)]
     summary=dict(mode="--read-only",status="PASS",query_only=True,orders_submitted=0,
                  settlement_confirmed=False)
     def check(es,expected):
@@ -436,7 +460,7 @@ def screen_self_test():
     check(events,"SCREEN_ELIGIBLE")
     check(events[:-1]+[row("commission_rate",16,dict(rate,CloseTodayRatioByVolume="0.2"))],
           "SCREEN_BLOCKED")
-    check(events[:5]+[row("instrument",14,dict(definition,MinLimitOrderVolume=2)),events[-1]],
+    check(events[:5]+[row("instrument",14,dict(definition,MinLimitOrderVolume=2))]+events[6:],
           "SCREEN_BLOCKED")
     bad=events[:-1]+[row("commission_rate",16,dict(rate,InstrumentID="m2701"))]
     with patch.object(m3,"read_capture",return_value=(b"test",bad,summary)):

@@ -374,6 +374,34 @@ mod tests {
             facts
         }
 
+        // Decode all six SDK fields. Keep the unused tier distinct so a
+        // swapped selector cannot pass by returning the same amount.
+        pub(crate) fn matrix_fixture(id: InstrumentId, observed: u64, offset: Offset,
+            money: f64, volume: f64) -> Self {
+            let mut facts = Self::for_fee_test_contract(observed, id);
+            let mut raw = row();
+            put(&mut raw.InstrumentID, native_future_symbol(&id).unwrap().as_ref(), "InstrumentID").unwrap();
+            put(&mut raw.ExchangeID, split_future_id(&id).unwrap().1.as_str(), "ExchangeID").unwrap();
+            raw.CloseTodayRatioByVolume = 9.0;
+            raw.CloseRatioByVolume = 8.0;
+            if offset == Offset::Open {
+                raw.OpenRatioByMoney = money;
+                raw.OpenRatioByVolume = volume;
+            }
+            if matches!(offset, Offset::Close | Offset::CloseYesterday) {
+                raw.CloseRatioByMoney = money;
+                raw.CloseRatioByVolume = volume;
+            }
+            if matches!(offset, Offset::Close | Offset::CloseToday) {
+                raw.CloseTodayRatioByMoney = money;
+                raw.CloseTodayRatioByVolume = volume;
+            }
+            let mut rate = CommissionRateRow::from(&raw).bind(&login(), &binding(), id).unwrap();
+            rate.received_at_ns = observed;
+            facts.contracts[0].commission = rate;
+            facts
+        }
+
         pub(crate) fn for_fee_test(observed: u64) -> Self {
             Self::for_fee_test_contract(observed, "rb2701-XSGE.CTP".parse().unwrap())
         }

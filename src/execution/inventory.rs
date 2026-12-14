@@ -1094,6 +1094,52 @@ mod tests {
                     Ok(id)
                 })
             };
+            // Mirror the mixed long case with two distinct buy-to-close
+            // orders on short inventory. The first is partially filled.
+            let mut shorts = positions.clone();
+            for p in &mut shorts {
+                p.side = Some(CtpPositionSide::Short);
+                p.short_frozen = 0;
+            }
+            shorts[0].long_frozen = 2;
+            let second_bucket = usize::from(dated);
+            shorts[second_bucket].long_frozen += 1;
+            let mut first = order.order().clone();
+            first.side = Some(CtpOrderSide::Buy);
+            let mut second = first.clone();
+            second.local.order_ref = "103".into();
+            second.system_id = "44".into();
+            second.quantity = 1;
+            second.traded = 0;
+            second.remaining = 1;
+            second.order_status = b'3' as i8;
+            second.state = Some(OrderState::Resting);
+            if dated { second.offset = Some(Offset::CloseYesterday); }
+            let first_offset = first.offset.unwrap();
+            let second_offset = second.offset.unwrap();
+            let rows_for = |a: OrderSnapshot, b: OrderSnapshot| [
+                InvestorRow::order_for_test(a, "test", "investor", "funds", "43"),
+                InvestorRow::order_for_test(b, "test", "investor", "funds", "44"),
+            ];
+            let working = rows_for(first.clone(), second.clone());
+            let mut short_book = PhysicalInventory::from_baseline(&project(&shorts, &working)?)?;
+            let free = if dated { 1 } else { 4 };
+            assert_eq!(short_book.available(id, PositionSide::Short, first_offset)?, Quantity::from(free));
+            assert!(short_book.reserve(id, CtpOrderSide::Buy, first_offset, free + 1).is_err());
+            assert_eq!(short_book.available(id, PositionSide::Short, first_offset)?, Quantity::from(free));
+            if dated {
+                assert_eq!(short_book.available(id, PositionSide::Short, second_offset)?, Quantity::from(3));
+            }
+            first.order_status = b'5' as i8;
+            first.state = Some(OrderState::Canceled);
+            let after_cancel = rows_for(first, second);
+            assert!(project(&shorts, &after_cancel).is_err());
+            shorts[0].long_frozen -= 2;
+            let released_short = PhysicalInventory::from_baseline(&project(&shorts, &after_cancel)?)?;
+            assert_eq!(released_short.available(id, PositionSide::Short, first_offset)?, Quantity::from(free + 2));
+            if dated {
+                assert_eq!(released_short.available(id, PositionSide::Short, second_offset)?, Quantity::from(3));
+            }
             combined_positions.extend(positions.iter().cloned());
             combined_orders.push(order.clone());
             definitions.insert((market, symbol), id);

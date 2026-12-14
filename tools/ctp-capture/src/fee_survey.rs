@@ -1,0 +1,117 @@
+//! Read-only, serialized requests. An empty symbol list requests the exchange
+//! directory. Never issue a commission query with an empty selector.
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Survey {
+    exchange: String,
+    symbols: Vec<String>,
+    rates: bool,
+    orders: bool,
+}
+
+impl Survey {
+    pub(super) fn parse(input: &str) -> Result<Self> {
+        let plan: Self = serde_json::from_str(input)?;
+        ensure!(
+            matches!(
+                plan.exchange.as_str(),
+                "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX"
+            ) && plan.symbols.len() <= 8
+                && plan.symbols.is_empty() == !(plan.rates || plan.orders)
+                && plan.symbols.iter().collect::<HashSet<_>>().len() == plan.symbols.len()
+                && plan.symbols.iter().all(|s| !s.is_empty()
+                    && s.len() <= 30
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric())),
+            "Invalid SimNow survey selectors"
+        );
+        Ok(plan)
+    }
+
+    pub(super) fn collect(
+        &self,
+        td: &TraderConnection,
+        login: &Login,
+        out: &mut Collector,
+    ) -> Result<()> {
+        // Same flow control as the existing exact queries. Wait for a terminal
+        // callback before pacing the next request. No retry after a failure.
+        macro_rules! query {
+            ($kind:literal, $id:expr, $selector:expr, $send:expr) => {{
+                let id = $id;
+                std::thread::sleep(Duration::from_millis(1100));
+                out.record(&json!({"kind":concat!($kind,"_filter"),"request_id":id,
+                    "received_ns":now_ns().to_string(),"data":$selector}))?;
+                let code = $send;
+                out.record(&json!({"kind":concat!($kind,"_submission"),"request_id":id,
+                    "received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
+                out.query($kind, id, code)?;
+            }};
+        }
+        for (i, symbol) in self
+            .symbols
+            .iter()
+            .map(String::as_str)
+            .chain(self.symbols.is_empty().then_some(""))
+            .enumerate()
+        {
+            let base = 1000 + 3 * i as i32;
+            let selector = json!({"InstrumentID":symbol,"ExchangeID":self.exchange});
+            let mut req = CThostFtdcQryInstrumentField::default();
+            put(&mut req.ExchangeID, &self.exchange, "ExchangeID")?;
+            put(&mut req.InstrumentID, symbol, "InstrumentID")?;
+            query!(
+                "instrument",
+                base,
+                selector,
+                td.api.req_qry_instrument(&mut req, base)
+            );
+            if self.rates {
+                let mut req = CThostFtdcQryInstrumentCommissionRateField::default();
+                put(&mut req.BrokerID, &login.broker, "BrokerID")?;
+                put(&mut req.InvestorID, &login.user, "InvestorID")?;
+                put(&mut req.ExchangeID, &self.exchange, "ExchangeID")?;
+                put(&mut req.InstrumentID, symbol, "InstrumentID")?;
+                query!(
+                    "commission_rate",
+                    base + 1,
+                    selector,
+                    td.api
+                        .req_qry_instrument_commission_rate(&mut req, base + 1)
+                );
+            }
+            if self.orders {
+                let mut req = CThostFtdcQryInstrumentOrderCommRateField::default();
+                put(&mut req.BrokerID, &login.broker, "BrokerID")?;
+                put(&mut req.InvestorID, &login.user, "InvestorID")?;
+                put(&mut req.InstrumentID, symbol, "InstrumentID")?;
+                query!(
+                    "order_commission_rate",
+                    base + 2,
+                    json!({"InstrumentID":symbol}),
+                    td.api
+                        .req_qry_instrument_order_comm_rate(&mut req, base + 2)
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn survey_rejects_empty_rate_selector_and_ambiguous_batches() {
+    for (symbols, rates, orders, valid) in [
+        (vec![], false, false, true),
+        (vec![], true, false, false),
+        (vec![""], false, true, false),
+        (vec!["m2701"], false, true, true),
+        (vec!["m2701", "m2701"], true, true, false),
+        (vec!["m2701", "m2705"], true, true, true),
+        (vec!["m2701"], false, false, false),
+        (vec!["m*"], true, false, false),
+    ] {
+        let plan = json!({"exchange":"DCE","symbols":symbols,"rates":rates,"orders":orders});
+        assert_eq!(Survey::parse(&plan.to_string()).is_ok(), valid);
+    }
+}

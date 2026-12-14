@@ -226,6 +226,42 @@ def settlement_readiness(root):
             "settlement_verified": False, "production_acceptance": False}
 
 
+def settlement_identity(records):
+    expected = {"broker":"MATCH","subject_vs_login_user":"MATCH"}
+    if not records:
+        return "NO_SAMPLE"
+    if any(r.get("account_vs_login_user")=="DIFFERENT"
+           or "DIFFERENT" in (r.get("identity_evidence") or {}).values() for r in records):
+        return "CONFLICT"
+    if all(r.get("identity_evidence")==expected and r.get("account_vs_login_user")=="MATCH"
+           for r in records):
+        return "MATCH"
+    return "UNPROVEN"
+
+
+def confirmation_status(events):
+    queries = [i for i,e in enumerate(events) if e.get("kind")=="settlement_confirmation_status_query"]
+    replies = [i for i,e in enumerate(events) if e.get("kind")=="settlement_confirmation_status"]
+    require(len(queries)==1 and replies and queries[0]<replies[0]
+            and all(events[i].get("domain")=="Trader" and events[i].get("connection")=="primary"
+                    and events[i].get("request_id")==27 for i in queries+replies)
+            and events[queries[0]].get("data")=={"CurrencyID":"CNY","scope":"SIMNOW_LOGIN_USER_AS_INVESTOR_AND_ACCOUNT"}
+            and all("data" in events[i] and (isinstance(events[i]["data"],dict)
+                or (events[i]["data"] is None and i==replies[-1])) for i in replies),
+            "INVALID_CONFIRMATION_STATUS_SCOPE")
+    records = complete_query(events,"settlement_confirmation_status")
+    require(len(records)<=1,"AMBIGUOUS_CONFIRMATION_STATUS")
+    result = dict(status="COMPLETE_EMPTY" if not records else "UNPROVEN",
+                  identity=settlement_identity(records),settlement_verified=False)
+    if records:
+        r=records[0]
+        if result["identity"]=="MATCH" and r.get("CurrencyID")=="CNY" and DAY.fullmatch(r.get("ConfirmDate","")):
+            from datetime import datetime
+            datetime.strptime(r["ConfirmDate"]+r["ConfirmTime"],"%Y%m%d%H:%M:%S")
+            result.update(status="CONFIRMATION_STATUS_OBSERVED",date=r["ConfirmDate"],time=r["ConfirmTime"])
+    return result
+
+
 def settlement_text(events, body, day, raw=None, digest=None):
     requests = rows(events, "settlement_query")
     require(len(requests) == 1 and requests[0].get("TradingDay") == day
@@ -244,6 +280,7 @@ def settlement_text(events, body, day, raw=None, digest=None):
             raise EvidenceError("SETTLEMENT_INTEGRITY_FAILED") from None
     fragments = complete_query(events, "settlement_statement")
     require(bool(fragments), "EMPTY_SETTLEMENT")
+    require(settlement_identity(fragments)!="CONFLICT","SETTLEMENT_IDENTITY_CONFLICT")
     pos = 0
     for r in fragments:
         n = r.get("content_bytes")
@@ -543,8 +580,10 @@ def order_fee_observation(events):
     filters = [(i,e) for i,e in enumerate(events) if e.get("kind") == "order_commission_rate_filter"]
     if not filters:
         return None
+    symbol_filter = filters[0][1].get("data",{}).get("InstrumentID")
     require(len(filters) == 1 and filters[0][1].get("request_id") == 26
-            and filters[0][1].get("data") == {"InstrumentID":"IF2701"}, "INVALID_ORDER_RATE_FILTER")
+            and isinstance(symbol_filter,str) and re.fullmatch(r"[A-Za-z0-9]{1,30}",symbol_filter)
+            and filters[0][1].get("data") == {"InstrumentID":symbol_filter}, "INVALID_ORDER_RATE_FILTER")
     start = filters[0][0]
     submissions = [(i,e) for i,e in enumerate(events)
                    if e.get("kind") == "order_commission_rate_submission" and e.get("request_id") == 26]
@@ -575,7 +614,7 @@ def order_fee_observation(events):
                     and v in ("MATCH","DIFFERENT","EMPTY","UNVERIFIED")} if isinstance(relation,dict) else {}
         symbol = row.get("InstrumentID")
         records.append({"instrument":symbol if isinstance(symbol,str) and re.fullmatch(r"[A-Za-z0-9]*",symbol) else None,
-                        "exchange":row.get("ExchangeID") if row.get("ExchangeID") in ("","CFFEX") else None,
+                        "exchange":row.get("ExchangeID") if row.get("ExchangeID") in ("","CFFEX","GFEX","DCE","CZCE","SHFE","INE") else None,
                         "hedge_flag":row.get("HedgeFlag") if row.get("HedgeFlag") in ("","1","2","3","5","6","7") else None,
                         "investor_range":row.get("InvestorRange") if row.get("InvestorRange") in ("","1","2","3") else None,
                         "investment_unit_present":bool(row.get("InvestUnitID")),
@@ -584,7 +623,7 @@ def order_fee_observation(events):
               "RESPONSE_ERROR" if errors or any(e["kind"]=="error" for _,e in responses) else
               "INCOMPLETE" if not complete or code != 0 else
               "COMPLETE_ROWS" if records else "COMPLETE_EMPTY")
-    return {"instrument":"IF2701","request_id":26,"submission_code":code,
+    return {"instrument":symbol_filter,"request_id":26,"submission_code":code,
             "terminal_observed":complete,"error_ids":errors,"status":status,"rows":records,
             "fee_application":"UNPROVEN","production_acceptance":False}
 
@@ -611,6 +650,16 @@ def self_test():
     assert order_fee_observation([request,sent,{**response,"data":None}])["status"] == "COMPLETE_EMPTY"
     assert order_fee_observation([request,sent,{**response,"error_id":42}])["status"] == "RESPONSE_ERROR"
     assert order_fee_observation([request,sent])["status"] == "INCOMPLETE"
+    q=dict(kind="settlement_confirmation_status_query",domain="Trader",connection="primary",
+           request_id=27,data={"CurrencyID":"CNY","scope":"SIMNOW_LOGIN_USER_AS_INVESTOR_AND_ACCOUNT"})
+    r=dict(q,kind="settlement_confirmation_status",is_last=True,data=None)
+    assert confirmation_status([q,r])["status"]=="COMPLETE_EMPTY"
+    r["data"]=dict(CurrencyID="CNY",ConfirmDate="20261215",ConfirmTime="20:00:00",
+                   identity_evidence={"broker":"MATCH","subject_vs_login_user":"MATCH"},
+                   account_vs_login_user="MATCH")
+    assert confirmation_status([q,r])["status"]=="CONFIRMATION_STATUS_OBSERVED"
+    r["data"]["account_vs_login_user"]="DIFFERENT"
+    assert confirmation_status([q,r])["identity"]=="CONFLICT"
     from tempfile import TemporaryDirectory
     with TemporaryDirectory() as temp:
         try:
@@ -794,6 +843,7 @@ def settlement_availability(run, requested_day):
     require(all(r.get("TradingDay") in ("",requested_day) and r.get("CurrencyID") in ("","CNY")
                 and type(r.get("content_bytes")) is int and r["content_bytes"]>=0
                 for r in fragments),"INVALID_SETTLEMENT_FRAGMENT")
+    result["fragment_identity"]=settlement_identity(fragments)
     body=(run/"settlement.body").read_bytes()
     result.update({"fragments":len(fragments),"body_bytes":len(body),
                    "body_sha256":hashlib.sha256(body).hexdigest()})
@@ -819,6 +869,7 @@ def settlement_availability(run, requested_day):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--confirmation-status-run",type=Path)
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--settlement-readiness", action="store_true",
@@ -849,6 +900,14 @@ def main():
             events, day, digest = load_run(args.rate_scope_run, allow_failed_scope_capture=True)
             result = {**rate_scope_capture(events), "login_day": day, "events_sha256": digest,
                       "capture_status": json.loads((args.rate_scope_run / "summary.json").read_bytes())["status"]}
+        elif args.confirmation_status_run:
+            run=args.confirmation_status_run
+            events,day,digest=load_run(run)
+            summary=json.loads((run/"summary.json").read_bytes())
+            require(summary.get("query_only") is True and summary.get("settlement_status_query") is True
+                    and not any(e.get("kind") in ("settlement_confirmation","test_insert","test_cancel","front_disconnected")
+                                or e.get("error_id") not in (None,0) for e in events),"INVALID_STATUS_CAPTURE")
+            result=dict(confirmation_status(events),login_day=day,events_sha256=digest)
         elif args.settlement_availability_run:
             result=settlement_availability(args.settlement_availability_run,args.day)
         elif any((args.trade_run, args.rate_run, args.settlement_run, args.body,

@@ -47,7 +47,7 @@ def require(ok, label):
 def number(value):
     require(isinstance(value, str), "INVALID_NUMERIC_FIELD")
     result = Decimal(value)
-    require(result.is_finite() and result >= 0, "INVALID_NUMERIC_FIELD")
+    require(result.is_finite() and 0 <= result < Decimal("1.7976931348623157e308"), "INVALID_NUMERIC_FIELD")
     return result
 
 
@@ -67,6 +67,7 @@ def completed(events, kind, req):
     group = [e for e in events if e.get("kind") == kind and e.get("request_id") == req]
     require(group and all(e.get("domain") == "Trader" and e.get("connection") == "primary"
             and e.get("error_id") in (None, 0) for e in group)
+            and all("data" in e and type(e.get("is_last")) is bool for e in group)
             and group[-1].get("is_last") is True
             and sum(e.get("is_last") is True for e in group) == 1
             and all(isinstance(e.get("data"), dict) or
@@ -79,10 +80,14 @@ def submission(events, kind, req, selector):
     filters = [e for e in events if e.get("kind") == kind+"_filter" and e.get("request_id") == req]
     sends = [e for e in events if e.get("kind") == kind+"_submission" and e.get("request_id") == req]
     require(len(filters) == len(sends) == 1 and filters[0].get("data") == selector
-            and sends[0].get("data") == {"return_code": 0}, "QUERY_SELECTOR_OR_SUBMISSION")
+            and sends[0].get("data") == {"return_code": 0}
+            and events.index(filters[0]) < events.index(sends[0])
+            and all(i > events.index(sends[0]) for i,e in enumerate(events)
+                    if e.get("kind") == kind and e.get("request_id") == req), "QUERY_SELECTOR_OR_SUBMISSION")
 
 
-def interpret(events, summary, exchange, symbol, kind):
+def interpret(events, summary, exchange, symbol, kind, base=None):
+    require(all(isinstance(e,dict) for e in events),"INVALID_EVENT")
     require(summary.get("environment") == "simnow" and summary.get("sdk_version") == "6.7.13"
             and summary.get("binding_revision") == PIN and summary.get("mode") == "--read-only"
             and summary.get("query_only") is True and summary.get("orders_submitted") == 0
@@ -95,7 +100,30 @@ def interpret(events, summary, exchange, symbol, kind):
             and e.get("domain") == "Trader" and isinstance(e.get("data"), dict)]
     require(len(days) == 1 and re.fullmatch(r"[0-9]{8}", days[0]), "TRADER_DAY")
     datetime.strptime(days[0], "%Y%m%d")
-    definitions = completed(events, "instrument", 14)
+    require(summary.get("status") == "PASS", "CAPTURE_FAILED")
+    require(not any(e.get("error_id") not in (None, 0) or e.get("kind") == "error"
+                    for e in events), "CAPTURE_ERROR")
+    if base is not None:
+        require(type(base) is int and base in range(1000,1024,3), "INVALID_BATCH_ID")
+        submission(events, "instrument", base, {"InstrumentID":symbol,"ExchangeID":exchange})
+    rows = completed(events, "instrument", base or 14)
+    if kind == "directory":
+        require(base == 1000 and symbol == "" and all(d.get("ExchangeID")==exchange for d in rows),
+                "DIRECTORY_SCOPE")
+        futures = [d for d in rows if d.get("ProductClass")=="1"]
+        require(all("ProductClass" in d for d in rows),"INCOMPLETE_DIRECTORY")
+        require(len({d["InstrumentID"] for d in futures})==len(futures), "DUPLICATE_FUTURE")
+        listing = []
+        for d in futures:
+            require(all(re.fullmatch(r"[A-Za-z0-9]{1,30}",d[k]) for k in ("InstrumentID","ProductID")),
+                    "INVALID_FUTURE")
+            listing.append({k:d.get(k) for k in ("InstrumentID","ProductID","OpenDate","ExpireDate",
+                "MinLimitOrderVolume","MaxLimitOrderVolume","VolumeMultiple","PriceTick",
+                "IsTrading","InstLifePhase","PositionDateType")})
+        return dict(trading_day=days[0],status="DIRECTORY_OBSERVED" if listing else "NO_SAMPLE",
+                    futures=listing,query_rows=len(rows))
+    # InstrumentID queries also return options with the same prefix.
+    definitions = [d for d in rows if d.get("InstrumentID")==symbol and d.get("ExchangeID")==exchange]
     require(len(definitions) == 1, "NO_EXACT_DEFINITION")
     d = definitions[0]
     require(d.get("InstrumentID") == symbol and d.get("ExchangeID") == exchange
@@ -105,11 +133,11 @@ def interpret(events, summary, exchange, symbol, kind):
             and number(d["PriceTick"]) > 0, "INVALID_FUTURES_DEFINITION")
     result = {"trading_day": days[0], "product": d["ProductID"], "multiplier": d["VolumeMultiple"],
               "min_limit_volume": d.get("MinLimitOrderVolume"), "max_limit_volume": d.get("MaxLimitOrderVolume")}
-    require(summary.get("status") == "PASS", "CAPTURE_FAILED")
-    require(not any(e.get("error_id") not in (None, 0) for e in events), "CAPTURE_ERROR")
-    submission(events, "commission_rate", 16, {"InstrumentID": symbol, "ExchangeID": exchange})
-    rates = completed(events, "commission_rate", 16)
+    result.update(is_trading=d.get("IsTrading"), expiry=d.get("ExpireDate"))
     if kind == "rates":
+        rid = base+1 if base else 16
+        submission(events, "commission_rate", rid, {"InstrumentID": symbol, "ExchangeID": exchange})
+        rates = completed(events, "commission_rate", rid)
         if not rates:
             return dict(result, status="EMPTY_RATE_RESPONSE")
         require(len(rates) == 1 and scope(rates[0], symbol, exchange)
@@ -122,11 +150,16 @@ def interpret(events, summary, exchange, symbol, kind):
         return dict(result, status="RATE_OBSERVED", tiers=tiers,
                     distinct_close_terms=(number(tiers["Close"]["money"]), number(tiers["Close"]["volume"]))
                     != (number(tiers["CloseToday"]["money"]), number(tiers["CloseToday"]["volume"])))
-    submission(events, "order_commission_rate", 26, {"InstrumentID": symbol})
-    orders = completed(events, "order_commission_rate", 26)
+    rid = base+2 if base else 26
+    submission(events, "order_commission_rate", rid, {"InstrumentID": symbol})
+    orders = completed(events, "order_commission_rate", rid)
     if not orders:
         return dict(result, status="EMPTY_ORDER_RATE_RESPONSE")
-    require(all(scope(r, symbol, exchange) for r in orders), "AMBIGUOUS_ORDER_RATE_SCOPE")
+    product_scope = all(r.get("InvestorRange") == "1" and r.get("InstrumentID") == d["ProductID"]
+        and r.get("ExchangeID") in ("", exchange) and r.get("InvestUnitID") == ""
+        and r.get("identity_evidence",{}).get("broker") == "MATCH"
+        and r.get("identity_subject") == "InvestorID" and r.get("account_alias") == "A" for r in orders)
+    require(product_scope or all(scope(r, symbol, exchange) for r in orders), "AMBIGUOUS_ORDER_RATE_SCOPE")
     speculative = [r for r in orders if r.get("HedgeFlag") == "1"]
     if len(speculative) != 1:
         return dict(result, status="UNRESOLVED_SPECULATIVE_ORDER_RATE", row_count=len(orders))
@@ -134,13 +167,14 @@ def interpret(events, summary, exchange, symbol, kind):
     positive = any(number(v) > 0 for v in values.values())
     # Validate every term even if a preceding term was positive.
     require(all(number(v) >= 0 for v in values.values()), "INVALID_ORDER_RATE")
-    return dict(result, status="ORDER_RATE_OBSERVED", order_rates=values,
+    return dict(result, status="PRODUCT_ORDER_RATE_OBSERVED" if product_scope else "ORDER_RATE_OBSERVED",
+                investor_range=speculative[0]["InvestorRange"],application="UNPROVEN",order_rates=values,
                 any_positive=positive, row_count=len(orders))
 
 
-def read_case(run, exchange, symbol, kind):
+def read_case(run, exchange, symbol, kind, base=None):
     raw, events, summary = m3.read_capture(run)
-    return dict(interpret(events, summary, exchange, symbol, kind),
+    return dict(interpret(events, summary, exchange, symbol, kind, base),
                 events_sha256=hashlib.sha256(raw).hexdigest())
 
 
@@ -149,21 +183,37 @@ def aggregate(cases):
     for exchange in CANDIDATES:
         # Group by actual Trader day. Never combine conflicting days silently.
         days = sorted({c["trading_day"] for c in cases if c["exchange"] == exchange
-                       and c.get("status") in ("RATE_OBSERVED", "ORDER_RATE_OBSERVED")})
+                       and c.get("status") in ("RATE_OBSERVED", "ORDER_RATE_OBSERVED", "PRODUCT_ORDER_RATE_OBSERVED", "DIRECTORY_OBSERVED")})
         per_day = {}
         for day in days:
             rows = [c for c in cases if c["exchange"] == exchange and c.get("trading_day") == day]
+            facts = {}
+            for c in rows:
+                if c.get("status")=="RATE_OBSERVED":
+                    facts.setdefault(c["symbol"],set()).add((c["product"],c["multiplier"],
+                        tuple(number(t[k]) for t in c["tiers"].values() for k in ("money","volume"))))
+            conflicts = sorted(symbol for symbol,v in facts.items() if len(v)>1)
             tiers = {}
             for tier in TIERS:
                 modes = {}
                 for mode in MODES:
                     hits = [c for c in rows if c.get("status") == "RATE_OBSERVED"
                             and c["tiers"][tier]["mode"] == mode]
+                    eligible = {c["symbol"]:c for c in hits if c["symbol"] not in conflicts
+                        and not (exchange=="DCE" and c["symbol"]=="m2701")
+                        and c.get("is_trading")==1 and c.get("min_limit_volume")==1
+                        and (c.get("max_limit_volume") or 0)>=1 and (c.get("expiry") or "")>day}
+                    ranked = sorted(eligible.values(),key=lambda c:(not c["distinct_close_terms"],c["expiry"],c["symbol"]))
+                    if ranked:
+                        ranked[1:] = sorted(ranked[1:],key=lambda c:c["product"]==ranked[0]["product"])
                     modes[mode] = {"contracts": sorted({c["symbol"] for c in hits}),
                                    "products": sorted({c["product"] for c in hits}),
+                                   "screen_candidates":[c["symbol"] for c in ranked[:2]],
                                    "status": "RATE_OBSERVED" if hits else "NO_SAMPLE"}
                 tiers[tier] = modes
-            per_day[day] = {"tiers": tiers,
+            per_day[day] = {"tiers": tiers,"conflicting_rate_contracts":conflicts,
+                "product_order_rate_only":sorted({c["product"] for c in rows
+                    if c.get("status")=="PRODUCT_ORDER_RATE_OBSERVED"}),
                 "positive_order_rate_contracts": sorted({c["symbol"] for c in rows
                     if c.get("status") == "ORDER_RATE_OBSERVED" and c["any_positive"]}),
                 "zero_order_rate_contracts": sorted({c["symbol"] for c in rows
@@ -184,8 +234,9 @@ def review_reports(directories):
         data = json.loads((directory/"survey.json").read_text())
         for item in data["cases"]:
             exchange, symbol, kind = (item[k] for k in ("exchange","symbol","kind"))
-            require(kind in ("rates","orders") and exchange in CANDIDATES
-                    and symbol in (CANDIDATES if kind == "rates" else ORDER_CANDIDATES)[exchange],
+            base = item.get("base")
+            require(exchange in CANDIDATES and ((kind=="directory" and symbol=="" and base==1000)
+                    or (kind in ("rates","orders") and re.fullmatch(r"[A-Za-z0-9]{1,30}",symbol))),
                     "INVALID_REVIEW_CANDIDATE")
             capture = item.get("capture")
             if not capture:
@@ -195,21 +246,22 @@ def review_reports(directories):
                 continue
             run = (ROOT/capture).resolve()
             require(run.parent == root and run.name.startswith("run-"), "INVALID_CAPTURE_PATH")
-            key = (str(run), exchange, symbol, kind)
+            key = (str(run), exchange, symbol, kind, base, item.get("events_sha256"),item.get("exit_code"))
             if key in seen:
                 continue
             seen.add(key)
             row = {"exchange":exchange,"symbol":symbol,"kind":kind,
                    "capture":str(run.relative_to(ROOT))}
             try:
-                observed = read_case(run,exchange,symbol,kind)
-                if item.get("events_sha256"):
+                observed = read_case(run,exchange,symbol,kind,base)
+                if item.get("exit_code")==0:
+                    require(item.get("events_sha256"), "MISSING_HASH")
                     require(observed["events_sha256"] == item["events_sha256"],
                             "CAPTURE_HASH_CHANGED")
                 row.update(observed)
                 if item.get("exit_code") != 0:
                     row["status"] = "CAPTURE_PROCESS_FAILED"
-            except (ValueError,KeyError,TypeError,OSError,InvalidOperation):
+            except (ValueError,KeyError,TypeError,OSError,InvalidOperation,AttributeError):
                 row["status"] = "UNPROVEN"
             cases.append(row)
     return aggregate(cases)
@@ -221,7 +273,24 @@ def save(path, data):
     tmp.replace(path)
 
 
-def survey(profile, exchanges, kind, only):
+def directory_candidates(case, only):
+    products = {}
+    day = case["trading_day"]
+    for row in case["futures"]:
+        symbol = row["InstrumentID"]
+        if only and symbol not in only:
+            continue
+        if (row["IsTrading"]==1 and (row["OpenDate"] or "99999999")<=day<(row["ExpireDate"] or "")
+                and (row["MinLimitOrderVolume"] or 0)>0
+                and (row["MaxLimitOrderVolume"] or 0)>=row["MinLimitOrderVolume"]):
+            products.setdefault(row["ProductID"],[]).append((row["ExpireDate"],symbol))
+    # Take two months per product. Explicit --only
+    # permits deeper coverage, including other listed months.
+    return [symbol for group in sorted(products.values(),key=min)
+            for _,symbol in sorted(group)[:None if only else 2]]
+
+
+def survey(profile, exchanges, kind, only, directories):
     config = tomllib.loads(profile.read_text())
     c = config["connection"]
     require((c["trader_front"], c["md_front"]) ==
@@ -230,11 +299,29 @@ def survey(profile, exchanges, kind, only):
     probe = ROOT/"target/simnow-probe/debug/nautilus-ctp-simnow-probe"
     require(probe.is_file() and os.access(probe, os.X_OK)
             and tomllib.loads(sdk.read_text())["execution"]["orders_enabled"] is False, "MISSING_READ_ONLY_PROBE")
-    selected = [(exchange, symbol, phase) for phase in ("rates","orders")
-                if kind in ("both", phase) for exchange in exchanges
-                for symbol in (CANDIDATES if phase == "rates" else ORDER_CANDIDATES)[exchange]
-                if not only or symbol in only]
-    require(selected and (not only or set(only) <= {s for _,s,_ in selected}), "UNKNOWN_CANDIDATE")
+    batches = []
+    if directories:
+        require(kind!="directory","INVALID_DIRECTORY_OPTIONS")
+        listings = review_reports(directories)["cases"]
+    for exchange in exchanges:
+        if kind == "directory":
+            require(not only and not directories,"INVALID_DIRECTORY_OPTIONS")
+            batches.append((exchange, [], ["directory"]))
+            continue
+        if directories:
+            matches = [r for r in listings if r["exchange"]==exchange and r["status"]=="DIRECTORY_OBSERVED"]
+            require(len(matches)==1,"NEED_ONE_DIRECTORY_PER_EXCHANGE")
+            symbols = directory_candidates(matches[0], only)
+            groups = [(symbols, ["rates","orders"] if kind=="both" else [kind])]
+        else:
+            groups = [(pool[exchange],[phase]) for phase,pool in (("rates",CANDIDATES),("orders",ORDER_CANDIDATES))
+                      if kind in ("both",phase)]
+        for symbols, phases in groups:
+            selected = [s for s in symbols if not only or s in only]
+            for i in range(0,len(selected),8):
+                batches.append((exchange,selected[i:i+8],phases))
+    require(batches and (not only or set(only)<={s for _,symbols,_ in batches for s in symbols}),"UNKNOWN_CANDIDATE")
+    planned = sum(max(len(symbols),1)*len(phases) for _,symbols,phases in batches)
     parent = ROOT/"test_data/local/evidence/validation"
     parent.mkdir(parents=True, exist_ok=True)
     with (parent/"m3-fee-survey.lock").open("a") as lock:
@@ -243,67 +330,67 @@ def survey(profile, exchanges, kind, only):
         print("Results:", out.relative_to(ROOT), flush=True)
         cases = []
         no_login = 0
-        for exchange, symbol, phase in selected:
-            row = {"exchange": exchange, "symbol": symbol, "kind": phase}
+        for index,(exchange,symbols,phases) in enumerate(batches):
             env = {k:v for k,v in os.environ.items() if not k.startswith("CTP_")}
             env.update(CTP_CAPTURE_QUERY_ONLY="1", CTP_CAPTURE_NATIVE_DIAGNOSTICS="1",
-                       CTP_CAPTURE_FEE_RATE="1", CTP_CAPTURE_FEE_EXCHANGE=exchange,
-                       CTP_SIMNOW_INSTRUMENT=symbol)
-            if phase == "orders":
-                env["CTP_CAPTURE_ORDER_FEE_RATE"] = "1"
-            log = out/f"{exchange}-{symbol}-{phase}.log"
+                       CTP_CAPTURE_FEE_SURVEY=json.dumps(dict(exchange=exchange,symbols=symbols,
+                           rates="rates" in phases,orders="orders" in phases)))
+            log = out/f"{exchange}-{index}.log"
             with log.open("wb") as stream:
                 try:
                     proc = subprocess.run([str(probe), str(sdk), str(profile), "--read-only"],
                                           cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                           timeout=210, check=False)
-                    row["exit_code"] = proc.returncode
+                    code = proc.returncode
                 except subprocess.TimeoutExpired:
-                    row["exit_code"] = 124
+                    code = 124
             matches = re.findall(r"^Evidence directory: (.+)$", log.read_text(errors="replace"), re.M)
             run = (ROOT/matches[-1]).resolve() if len(matches) == 1 else None
             capture_root = (ROOT/"test_data/local/evidence/captures/simnow").resolve()
             valid_run = run is not None and run.parent == capture_root and run.name.startswith("run-")
+            logged_in = False
+            raw = None
             if valid_run and (run/"summary.json").is_file():
-                row["capture"] = str(run.relative_to(ROOT))
                 try:
-                    row.update(read_case(run, exchange, symbol, phase))
-                    if row["exit_code"] != 0:
-                        row["status"] = "CAPTURE_PROCESS_FAILED"
-                except (ValueError, KeyError, TypeError, OSError, InvalidOperation) as error:
-                    row["status"] = "UNPROVEN"
-                    label = str(error)
-                    row["reason"] = label if re.fullmatch(r"[A-Z_]+", label) else "EVIDENCE_READ_OR_SCHEMA_ERROR"
-                # A completed summary may still be a failed connection.
-                try:
-                    _, events, _ = m3.read_capture(run)
-                    logged_in = any(e.get("kind") == "login" and e.get("domain") == "Trader"
-                                    and isinstance(e.get("data"),dict)
-                                    and e.get("error_id") in (None,0) for e in events)
-                except (ValueError, KeyError, TypeError, OSError):
-                    logged_in = False
-            else:
-                row["status"] = "NO_COMPLETE_CAPTURE"
-                logged_in = False
-            cases.append(row)
+                    raw,events,summary = m3.read_capture(run)
+                    logged_in = any(e.get("kind")=="login" and e.get("domain")=="Trader"
+                        and isinstance(e.get("data"),dict) and e.get("error_id") in (None,0) for e in events)
+                except (ValueError,KeyError,TypeError,OSError):
+                    pass
+            for i,symbol in enumerate(symbols or [""]):
+                for phase in phases:
+                    row = dict(exchange=exchange,symbol=symbol,kind=phase,base=1000+i*3,
+                               exit_code=code,status="NO_COMPLETE_CAPTURE")
+                    if raw is not None:
+                        row.update(capture=str(run.relative_to(ROOT)),events_sha256=hashlib.sha256(raw).hexdigest())
+                        try:
+                            row.update(interpret(events,summary,exchange,symbol,phase,row["base"]))
+                        except (ValueError,KeyError,TypeError,InvalidOperation) as error:
+                            label=str(error)
+                            row.update(status="UNPROVEN",reason=label if re.fullmatch(r"[A-Z_]+",label)
+                                       else "EVIDENCE_READ_OR_SCHEMA_ERROR")
+                        if code:
+                            row["status"]="CAPTURE_PROCESS_FAILED"
+                    cases.append(row)
+                    print(exchange,symbol,phase,row["status"],flush=True)
             save(out/"survey.json", aggregate(cases))
-            print(exchange, symbol, phase, row["status"], flush=True)
             no_login = 0 if logged_in else no_login + 1
             if no_login >= 2:
                 print("STOP: two consecutive sessions without proven Trader login; preserve partial survey.", flush=True)
                 break
         report = aggregate(cases)
-        report["planned_cases"] = len(selected)
-        report["not_attempted"] = len(selected)-len(cases)
+        report["planned_cases"] = planned
+        report["not_attempted"] = planned-len(cases)
+        report["batch_count"] = index+1
         save(out/"survey.json", report)
         print("Share survey.json only:", out.relative_to(ROOT)/"survey.json", flush=True)
         return 0 if all(c["status"] in ("RATE_OBSERVED","ORDER_RATE_OBSERVED",
-                        "EMPTY_RATE_RESPONSE","EMPTY_ORDER_RATE_RESPONSE") for c in cases) and len(cases)==len(selected) else 2
+                        "PRODUCT_ORDER_RATE_OBSERVED","DIRECTORY_OBSERVED","EMPTY_RATE_RESPONSE","EMPTY_ORDER_RATE_RESPONSE") for c in cases) and len(cases)==planned else 2
 
 
 def self_test():
     assert [classify(a,b) for a,b in (("0.1","0"),("0","1"),("0.1","1"),("0","0"))] == list(MODES)
-    for bad in ("NaN","Infinity","-1"):
+    for bad in ("NaN","Infinity","-1","1.7976931348623157e308"):
         try:
             classify(bad,"0")
         except ValueError:
@@ -353,6 +440,37 @@ def self_test():
         assert interpret(extended,dict(summary,event_count=len(extended)),exchange,symbol,"orders")["any_positive"]
         assert interpret(extended[:-1]+[response("order_commission_rate",26,None)],
                          dict(summary,event_count=len(extended)),exchange,symbol,"orders")["status"]=="EMPTY_ORDER_RATE_RESPONSE"
+        product = dict(order, InstrumentID="test",InvestorRange="1",
+                       identity_evidence={"broker":"MATCH","subject_vs_login_user":"DIFFERENT"})
+        broad = extended[:-1]+[response("order_commission_rate",26,product)]
+        observed = interpret(broad,dict(summary,event_count=len(broad)),exchange,symbol,"orders")
+        assert observed["status"]=="PRODUCT_ORDER_RATE_OBSERVED" and observed["application"]=="UNPROVEN"
+        def query(name,rid,selector,payload):
+            return [dict(kind=name+"_filter",request_id=rid,data=selector),
+                    dict(kind=name+"_submission",request_id=rid,data={"return_code":0}),
+                    response(name,rid,payload)]
+        target=dict(InstrumentID=symbol,ExchangeID=exchange)
+        future=dict(d,IsTrading=1,OpenDate="20260101",ExpireDate="20270115")
+        directory=events[:1]+query("instrument",1000,dict(target,InstrumentID=""),future)
+        result=interpret(directory,dict(summary,event_count=len(directory)),exchange,"","directory",1000)
+        assert directory_candidates(result,None)==[symbol]
+        batch=events[:1]+query("instrument",1003,target,future)
+        batch.insert(-1,dict(response("instrument",1003,dict(d,InstrumentID=symbol+"C1",ProductClass="2")),is_last=False))
+        batch+=query("commission_rate",1004,target,rate)+query("order_commission_rate",1005,{"InstrumentID":symbol},order)
+        def decode(group,kind="rates"):
+            return interpret(group,dict(summary,event_count=len(group)),exchange,symbol,kind,1003)
+        hit=dict(decode(batch),exchange=exchange,symbol=symbol)
+        assert decode(batch,"orders")["any_positive"]
+        assert aggregate([hit])["coverage"][exchange][day]["tiers"]["Open"]["MIXED"]["screen_candidates"]==([] if symbol=="m2701" else [symbol])
+        duplicate=batch.copy()
+        duplicate[3]=dict(duplicate[3],data=future)
+        for bad_group in (duplicate,batch[:5]+batch[6:],batch[:7]+[dict(batch[7],is_last=False)]+batch[8:]):
+            try:
+                decode(bad_group)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Invalid batch accepted")
     assert all(not v for v in aggregate([])["coverage"].values())
     print(json.dumps({"self_test":"PASS","exchanges":6,"production_admission":"NONE"}))
 
@@ -364,7 +482,8 @@ def main():
     group.add_argument("--run",type=Path,metavar="FIRST_LOCAL_TOML")
     group.add_argument("--review",type=Path,nargs="+",metavar="SURVEY_DIRECTORY")
     parser.add_argument("--exchange",choices=tuple(CANDIDATES),action="append")
-    parser.add_argument("--kind",choices=("rates","orders","both"),default="both")
+    parser.add_argument("--kind",choices=("rates","orders","both","directory"),default="both")
+    parser.add_argument("--from-directory",type=Path,nargs="+")
     parser.add_argument("--only",nargs="+")
     args=parser.parse_args()
     os.umask(0o077)
@@ -375,8 +494,8 @@ def main():
         if args.review:
             print(json.dumps(review_reports(args.review),indent=2))
             return 0
-        return survey(args.run.resolve(),list(dict.fromkeys(args.exchange or CANDIDATES)),args.kind,args.only)
-    except (ValueError,KeyError,TypeError,OSError,InvalidOperation) as error:
+        return survey(args.run.resolve(),list(dict.fromkeys(args.exchange or CANDIDATES)),args.kind,args.only,args.from_directory)
+    except (ValueError,KeyError,TypeError,OSError,InvalidOperation,AttributeError) as error:
         label=str(error)
         print("STOP:",label if re.fullmatch(r"[A-Z_]+",label) else "PROFILE_OR_LOCAL_IO_ERROR")
         return 2

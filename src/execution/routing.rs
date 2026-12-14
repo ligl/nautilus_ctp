@@ -1134,6 +1134,82 @@ mod tests {
     }
 
     #[test]
+    fn six_market_fee_matrix_projects_standard_fill_reports() -> Result<()> {
+        use crate::common::parse::{CtpInstrument, parse_future};
+        let day = "20261201";
+        let at = native_facts::event_time(day, "09:05:00")?;
+        let executed = native_facts::event_time(day, "09:01:00")?;
+        let account = AccountId::from("CTP-TEST");
+        for (market, raw, product) in [
+            (CtpExchange::Shfe, "rb2701", "rb"), (CtpExchange::Ine, "sc2701", "sc"),
+            (CtpExchange::Dce, "m2701", "m"), (CtpExchange::Czce, "MA701", "MA"),
+            (CtpExchange::Cffex, "IF2701", "IF"), (CtpExchange::Gfex, "si2701", "si"),
+        ] {
+            let definition: InstrumentAny = parse_future(CtpInstrument {
+                instrument_id: raw, exchange_id: market.as_str(), product_id: product,
+                product_class: "1", delivery_year: 2027, delivery_month: 1,
+                open_date: "20260102", expire_date: "20270115",
+                volume_multiple: 10, price_tick: Decimal::ONE,
+            }, UnixNanos::default(), UnixNanos::default())?.into();
+            let id = definition.id();
+            // Generic Close is only unambiguous here because the two
+            // tiers agree. Explicit offsets test report projection only.
+            for offset in [Offset::Open, Offset::Close, Offset::CloseToday, Offset::CloseYesterday] {
+                for (money, volume, expected) in [
+                    (0.0001, 0.0, "6.20"), (0.0, 1.25, "2.50"),
+                    (0.0001, 1.25, "8.70"), (0.0, 0.0, "0"),
+                ] {
+                    let rates = CommissionRateObservations::matrix_fixture(
+                        id, executed.as_u64() - 1, offset, money, volume);
+                    for side in [CtpOrderSide::Buy, CtpOrderSide::Sell] {
+                        use nautilus_model::{enums::TimeInForce, events::{OrderAccepted, OrderSubmitted},
+                            identifiers::StrategyId, orders::{LimitOrder, OrderAny}, types::Price};
+                        let trader = TraderId::from("TESTER-001");
+                        let strategy = StrategyId::from("CTP-001");
+                        let owner = ClientOrderId::from("MATRIX");
+                        let venue = native_facts::order_id(id, day, "42")?;
+                        let direction = if matches!(side, CtpOrderSide::Buy) { OrderSide::Buy } else { OrderSide::Sell };
+                        let mut order = OrderAny::Limit(LimitOrder::new(
+                            trader, strategy, id, owner, direction, Quantity::from(2),
+                            Price::from("3100"), TimeInForce::Day, None, false, offset != Offset::Open, false,
+                            None, None, None, None, None, None, None, None, None, None, None,
+                            UUID4::new(), 0.into(),
+                        ));
+                        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                            trader, strategy, id, owner, account, UUID4::new(), 0.into(), 0.into(),
+                        )))?;
+                        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                            trader, strategy, id, owner, venue, account, UUID4::new(), 0.into(), 0.into(), false,
+                        )))?;
+                        let mut cache = Cache::default();
+                        cache.add_instrument(definition.clone())?;
+                        cache.add_order(order, None, Some(ClientId::from("CTP")), false)?;
+                        cache.build_index();
+                        let row = TradeSnapshot {
+                            order_ref: "101".into(), exchange: Ok(market), instrument: raw.into(),
+                            system_id: "42".into(), trade_id: "75".into(), side: Some(side),
+                            offset: Some(offset), speculative: true, quantity: 2,
+                            price: Some(Decimal::from(3100)), date: day.into(),
+                            time: "09:01:00".into(), trading_day: day.into(),
+                        };
+                        let rows = [InvestorRow::trade_for_test(row, "test", "investor")];
+                        let query = |rates| reports::independent_fill_reports(
+                            &rows, day, at, &cache, ClientId::from("CTP"), account, rates,
+                            None, reports::FillScope::ValidatedMass);
+                        assert!(query(None).is_err());
+                        let fills = query(Some(&rates))?;
+                        assert_eq!(fills.len(), 1);
+                        assert_eq!(fills[0].instrument_id, id);
+                        assert_eq!(fills[0].commission,
+                            Money::from_decimal_exact(expected.parse()?, Currency::CNY())?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn all_market_external_private_fee_shares_bound_rates_without_repricing() -> Result<()> {
         use crate::common::parse::{CtpInstrument, parse_future};
         use nautilus_model::enums::AccountType;

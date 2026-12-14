@@ -35,7 +35,7 @@ case "$phase" in
     *) usage ;;
 esac
 umask 077
-unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
+unset CTP_CAPTURE_FEE_SURVEY CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
       CTP_CAPTURE_M3_PATH_TEST CTP_CAPTURE_SETTLEMENT_STATUS CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST \
       CTP_CAPTURE_M3_MIXED_TEST CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 \
       CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 CTP_CAPTURE_M3_PATH_SOURCE CTP_CAPTURE_M3_PATH_SHA256 \
@@ -49,7 +49,7 @@ python3 - "$local_profile" <<'PY'
 import sys,tomllib
 try:
     c=tomllib.load(open(sys.argv[1],"rb"))["connection"]
-    assert c["trader_front"]=="tcp://182.254.243.31:30001" and c["md_front"]=="tcp://182.254.243.31:30011"
+    if (c["trader_front"],c["md_front"])!=("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"): raise ValueError
 except (OSError,ValueError,KeyError,AssertionError):
     raise SystemExit("Invalid first SimNow endpoint profile") from None
 PY
@@ -72,7 +72,7 @@ if [[ "$phase" == --preflight || "$phase" == --observe || "$phase" == --screen ]
             IF2701|IF2703) exchange=CFFEX ;;
             ps2701|ps2705) exchange=GFEX ;;
         esac
-        export CTP_CAPTURE_FEE_RATE=1 CTP_CAPTURE_FEE_EXCHANGE="$exchange"
+        export CTP_CAPTURE_MARGIN_RATE=1 CTP_CAPTURE_FEE_RATE=1 CTP_CAPTURE_FEE_EXCHANGE="$exchange"
     fi
     echo "Results: $out"
     timeout 210s "$probe" config/test-environments/simnow.example.toml "$local_profile" --read-only 2>&1 | tee "$out/preflight.log"
@@ -124,7 +124,7 @@ if [[ "$phase" == --finish ]]; then
         unset CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT CTP_CAPTURE_M3_PATH_TEST
         export CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_QUOTA_EVIDENCE=1 CTP_CAPTURE_POSITION_DETAIL=1
         for private in QUICK RESTART; do
-            unset CTP_PRIVATE_REPLAY
+            unset CTP_CAPTURE_FEE_SURVEY CTP_PRIVATE_REPLAY
             [[ "$private" != RESTART ]] || export CTP_PRIVATE_REPLAY=1
             echo "========== $private (same day checkpoint) =========="
             timeout 210s "$probe" config/test-environments/simnow.example.toml "$local_profile" --read-only 2>&1 | tee "$out/$private.log" || exit 2

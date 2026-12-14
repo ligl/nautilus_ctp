@@ -14,6 +14,8 @@ pub mod localctp;
 mod one_lot;
 #[cfg(feature = "simnow")]
 pub mod simnow;
+#[cfg(feature = "simnow")]
+mod fee_survey;
 
 use std::sync::atomic::AtomicU64;
 
@@ -574,6 +576,7 @@ impl TraderSpi for TraderCallbacks {
     ) {
         self.0.emit("instrument", Some(id), Some(last), info, row.map(|r| json!({"InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
             "ProductID":text(&r.ProductID),"ProductClass":flag(r.ProductClass),"OpenDate":text(&r.OpenDate),"ExpireDate":text(&r.ExpireDate),
+            "IsTrading":r.IsTrading,"InstLifePhase":flag(r.InstLifePhase),
             "DeliveryYear":r.DeliveryYear,"DeliveryMonth":r.DeliveryMonth,
             "MinLimitOrderVolume":r.MinLimitOrderVolume,"MaxLimitOrderVolume":r.MaxLimitOrderVolume,
             "MinMarketOrderVolume":r.MinMarketOrderVolume,"MaxMarketOrderVolume":r.MaxMarketOrderVolume,
@@ -649,6 +652,9 @@ impl TraderSpi for TraderCallbacks {
                     "account_alias":"A", "TradingDay":text(&r.TradingDay),
                     "CurrencyID":text(&r.CurrencyID),
                     "SettlementID":r.SettlementID,"SequenceNo":r.SequenceNo,
+                    "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),
+                    "account_vs_login_user":identity_relation(&r.AccountID,
+                        self.0.expected_identity.as_deref().map(|e| e.1.as_str())),
                     "content_bytes":content.len(),
                     "content_sha256":format!("{:x}", Sha256::digest(&content)),
                 })
@@ -665,6 +671,7 @@ impl TraderSpi for TraderCallbacks {
         self.0.emit("margin_rate", Some(id), Some(last), info, row.map(|r| json!({
             "account_alias":"A","InstrumentID":text(&r.InstrumentID),"ExchangeID":text(&r.ExchangeID),
             "InvestorRange":flag(r.InvestorRange),"HedgeFlag":flag(r.HedgeFlag),
+            "identity_evidence":self.0.identity(&r.BrokerID,&r.InvestorID),"identity_subject":"InvestorID",
             "InvestUnitID":text(&r.InvestUnitID),"IsRelative":r.IsRelative,
             "LongMarginRatioByMoney":r.LongMarginRatioByMoney.to_string(),
             "LongMarginRatioByVolume":r.LongMarginRatioByVolume.to_string(),
@@ -1420,6 +1427,14 @@ fn run_collector(
 ) -> Result<()> {
     let query_only = env::var("CTP_CAPTURE_QUERY_ONLY").as_deref() == Ok("1");
     ensure!(!query_only || mode == "--read-only", "Query-only capture requires --read-only");
+    #[cfg(feature = "simnow")]
+    let survey = env::var("CTP_CAPTURE_FEE_SURVEY").ok()
+        .map(|input| fee_survey::Survey::parse(&input)).transpose()?;
+    #[cfg(feature = "simnow")]
+    ensure!(survey.is_none() || (query_only && credentials.is_some() && instrument.is_none()
+        && native_diagnostics() && env::var_os("CTP_CAPTURE_SETTLEMENT_DAY").is_none()
+        && env::var_os("CTP_CAPTURE_SETTLEMENT_STATUS").is_none()),
+        "Survey requires dedicated SimNow read-only query-only mode");
     // Diagnostic only: the SimNow probe's identity profile uses the same
     // user for login, investor and funds selectors. Do not generalize it
     // to production accounts with independent investor/account IDs.
@@ -1720,6 +1735,10 @@ fn run_collector(
                     crash_dir.as_deref(),
                 );
             }
+            #[cfg(feature = "simnow")]
+            if let Some(plan) = survey {
+                return plan.collect(td, &credentials, &mut collector);
+            }
             macro_rules! query {
                 ($ty:ty, $method:ident, $kind:literal, $id:expr) => {{
                     std::thread::sleep(Duration::from_millis(1100));
@@ -2007,17 +2026,17 @@ mod tests {
         let mut callbacks = TraderCallbacks(Sink {
             domain: "Trader", connection: "primary", tx, failed: failed.clone(),
             execution_ingress: None,
-            expected_identity: Some(Arc::new(("9999".into(), "private-user".into()))),
+            expected_identity: Some(Arc::new(("9999".into(), "test-user".into()))),
         });
         let mut row = CThostFtdcSettlementInfoConfirmField::default();
         put(&mut row.BrokerID, "9999", "BrokerID")?;
-        put(&mut row.InvestorID, "private-user", "InvestorID")?;
-        put(&mut row.AccountID, "private-user", "AccountID")?;
+        put(&mut row.InvestorID, "test-user", "InvestorID")?;
+        put(&mut row.AccountID, "test-user", "AccountID")?;
         put(&mut row.CurrencyID, "CNY", "CurrencyID")?;
         put(&mut row.ConfirmDate, "20261211", "ConfirmDate")?;
         put(&mut row.ConfirmTime, "20:30:00", "ConfirmTime")?;
         callbacks.on_rsp_qry_settlement_info_confirm(Some(&row), None, 27, false);
-        put(&mut row.AccountID, "other-account", "AccountID")?;
+        put(&mut row.AccountID, "other-acct", "AccountID")?;
         callbacks.on_rsp_qry_settlement_info_confirm(Some(&row), None, 27, false);
         callbacks.on_rsp_qry_settlement_info_confirm(None, None, 27, true);
         let matched = rx.try_recv()?;
@@ -2025,10 +2044,10 @@ mod tests {
         assert_eq!(matched["data"]["identity_evidence"]["subject_vs_login_user"], "MATCH");
         assert_eq!(matched["data"]["account_vs_login_user"], "MATCH");
         assert_eq!(matched["data"]["ConfirmDate"], "20261211");
-        assert!(!matched.to_string().contains("private-user"));
+        assert!(!matched.to_string().contains("test-user"));
         let foreign = rx.try_recv()?;
         assert_eq!(foreign["data"]["account_vs_login_user"], "DIFFERENT");
-        assert!(!foreign.to_string().contains("other-account"));
+        assert!(!foreign.to_string().contains("other-acct"));
         let terminal = rx.try_recv()?;
         assert_eq!(terminal["request_id"], 27);
         assert_eq!(terminal["is_last"], true);

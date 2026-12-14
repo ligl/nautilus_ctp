@@ -108,7 +108,7 @@ fn account_fee(snapshot: &Snapshot, day: &Value) -> Result<Value> {
     ensure!(matches!(rows.as_slice(), [r] if identity(r) && r["TradingDay"] == *day),
         "Expected one CNY account observation");
     let fee = rows[0]["Commission"].as_str().context("Missing account Commission")?;
-    ensure!(fee.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0), "Invalid Commission");
+    ensure!(fee.parse::<f64>().is_ok_and(|v| (0.0..f64::MAX).contains(&v)), "Invalid Commission");
     Ok(json!(fee))
 }
 
@@ -130,7 +130,7 @@ fn rates(test: &mut Test<'_>, id: i32) -> Result<Value> {
     let row = &rows[0];
     for field in RATE_FIELDS {
         ensure!(row[field].as_str().and_then(|s| s.parse::<f64>().ok())
-            .is_some_and(|v| v.is_finite() && v >= 0.0), "Invalid fee term");
+            .is_some_and(|v| (0.0..f64::MAX).contains(&v)), "Invalid fee term");
     }
     Ok(row.clone())
 }
