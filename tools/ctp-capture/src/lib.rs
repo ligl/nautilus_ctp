@@ -1449,8 +1449,12 @@ fn run_collector(
     ensure!(!fee_empty || fee_product.is_some(),
         "Empty fee selector requires the explicit read-only product comparison");
     let quota_evidence = env::var("CTP_CAPTURE_QUOTA_EVIDENCE").as_deref() == Ok("1");
-    ensure!(!quota_evidence || (cfg!(feature = "simnow") && query_only && native_diagnostics()
-        && credentials.is_some() && mode == "--read-only"),
+    #[cfg(feature = "simnow")]
+    let quota_supported = query_only && native_diagnostics()
+        && credentials.is_some() && mode == "--read-only";
+    #[cfg(feature = "tts")]
+    let quota_supported = false;
+    ensure!(!quota_evidence || quota_supported,
         "Quota evidence requires SimNow 6.7.13 read-only query-only capture with native diagnostics");
     if mode == "--order-identity-test" {
         ensure!(env::var("CTP_CAPTURE_ORDER_IDENTITY").as_deref() == Ok("1"),
