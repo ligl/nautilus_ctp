@@ -972,6 +972,44 @@ mod tests {
         assert!(ensure_cache_covered(&cache, &empty, "20261202").is_err());
     }
 
+    #[test]
+    fn confirmed_prior_day_omission_is_not_command_coverage() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            events::{OrderAccepted, OrderEventAny, OrderSubmitted},
+            identifiers::{ClientOrderId, StrategyId, TraderId},
+            orders::{LimitOrder, OrderAny},
+        };
+        let client = ClientId::from("CTP");
+        let account = AccountId::from("CTP-TEST");
+        let trader = TraderId::from("TESTER-001");
+        let strategy = StrategyId::from("CTP-001");
+        let instrument: InstrumentId = "rb2701-XSGE.CTP".parse().unwrap();
+        let id = ClientOrderId::from("PRIOR");
+        let venue = order_id(instrument, "20261201", "42").unwrap();
+        let mut order = OrderAny::Limit(LimitOrder::new(
+            trader, strategy, instrument, id, OrderSide::Buy, Quantity::from(1),
+            Price::from("3100"), TimeInForce::Day, None, false, false, false,
+            None, None, None, None, None, None, None, None, None, None, None,
+            UUID4::new(), 0.into(),
+        ));
+        order.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, instrument, id, account, UUID4::new(), 0.into(), 0.into(),
+        ))).unwrap();
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader, strategy, instrument, id, venue, account, UUID4::new(),
+            0.into(), 0.into(), false,
+        ))).unwrap();
+        let mut cache = Cache::default();
+        cache.add_order(order, None, Some(client), false).unwrap();
+        cache.build_index();
+        let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
+        assert!(ensure_cache_covered(&cache, &empty, "20261202").is_ok());
+        assert!(ensure_cache_covered(&cache, &empty, "20261201").is_err());
+        assert!(ensure_cache_covered(&cache, &empty, "20261130").is_err());
+        assert!(ensure_active_order_coverage(&cache, &empty, None).is_err());
+        assert_eq!(cache.order(&id).unwrap().status(), OrderStatus::Accepted);
+    }
 
     #[test]
     fn known_venue_identity_is_restored_from_core_and_never_from_order_terms() {
