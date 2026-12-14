@@ -1455,6 +1455,15 @@ private:
             stamp_current(order, trade);
         }
         if (rollover_recovery()) {
+            if (std::getenv("CTP_FIXTURE_ROLLOVER_REUSE_IDS")) {
+                // A distinct execution on the next Trader day may reuse the
+                // previous day's raw reference, system ID and trade ID.
+                // This is an adversarial fixture, not a claim about a venue.
+                std::strcpy(order.OrderSysID, "     42");
+                std::strcpy(trade.OrderSysID, order.OrderSysID);
+                std::strcpy(trade.TradeID, "75");
+                std::puts("Fixture Trader reused prior-day native system and trade IDs");
+            }
             order.SessionID = -44;
             std::strcpy(order.TradingDay, "20261202");
             std::strcpy(order.InsertDate, "20261202");
