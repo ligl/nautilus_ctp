@@ -13,6 +13,10 @@ spec.loader.exec_module(m3)
 require=m3.require
 dec=m3.dec
 
+PATH_TARGETS = {symbol: m3.TARGETS[symbol] for symbol in ("m2701","MA701","IF2701","ps2701")}
+PATH_TARGETS.update({"m2705":("DCE","1"), "MA705":("CZCE","1"),
+                     "IF2703":("CFFEX","1"), "ps2705":("GFEX","1")})
+
 PHASES={
     "seed":(["before","seed1","seed2"],[0,1,2],["0","0"]),
     "resume":(["before","open1","close1","close2","open2"],[2,3,2,1,2],["0","1","1","0"]),
@@ -82,7 +86,7 @@ def summarize(run,source=None):
             and s["orders_submitted"]==result["insert_attempts"]==len(PHASES[phase][2])
             and result["settlement_confirmed"],"PATH_INCOMPLETE")
     marker=markers[0]
-    require(marker["phase"]==phase and m3.TARGETS.get(marker["instrument"])==(marker["exchange"],"1")
+    require(marker["phase"]==phase and PATH_TARGETS.get(marker["instrument"])==(marker["exchange"],"1")
             and marker["remaining"]==PHASES[phase][1][-1] and marker["non_target_preserved"] is True
             and marker["settlement_verified"] is False,"PATH_MARKER")
     if phase=="seed":
@@ -339,6 +343,9 @@ def self_test():
     assert r[0]["cumulative_quota_before"]==0 and r[0]["recursive_quota_before"]==1
     assert r[1]["recursive_quota_before"]==0
     carry_self_test()
+    assert len(PATH_TARGETS) == 8
+    assert all(sum(v == (exchange,"1") for v in PATH_TARGETS.values()) == 2
+               for exchange in ("DCE","CZCE","CFFEX","GFEX"))
     return {"self_test":"PASS", "carry_observation_self_test":"PASS"}
 
 if __name__=="__main__":
@@ -347,7 +354,7 @@ if __name__=="__main__":
     p.add_argument("run",type=Path,nargs="?")
     p.add_argument("--source",type=Path)
     p.add_argument("--replay",choices=("QUICK","RESTART"))
-    p.add_argument("--carry-observation", choices=("m2701","MA701","IF2701","ps2701"))
+    p.add_argument("--carry-observation", choices=tuple(PATH_TARGETS))
     p.add_argument("--source-sha256")
     a=p.parse_args()
     try:
