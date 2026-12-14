@@ -362,3 +362,43 @@ Owner 在 410915a（生产源码同 508ad6e）完成同输入 Release 回放：
 [实收研究及回归](../testing/goldminer-rb2701-20261215.md)。
 A/B 已进入 worktree 准备，尚无正式测量。此轮仅记录结果，不改变生产代码，
 不重新采集 GM 数据，不扩大市场支持。
+
+
+### 2026-12-15 B5 Release A/B 初次实测及复测门禁
+
+Owner 以 558a952 为 baseline、508ad6e 为 candidate 执行6组既有 Release A/B，
+evidence=data-projection-ab.hznimue7，回传 report.json SHA256
+d2d71b362b572f0afbdba3059d2a1f9d9b1280bb7abd235665d0f7413344f60d。
+实际读取全部6组及20日 checkpoint，配对退化率中位数（正为退化）：
+
+| Profile | frames/s | P50 | P95 | P99 |
+|---|---:|---:|---:|---:|
+| bars-5-periods | -3.43% | -0.14% | -1.67% | -28.58% |
+| quote-book-trade | -0.41% | +0.49% | +0.45% | -5.35% |
+| all-projections | +1.78% | +2.70% | +1.52% | +3.72% |
+| raw | +5.98% | +4.28% | +5.27% | +13.92% |
+
+Bar 吞吐5/6组改善；Raw 吞吐及 P50 各4/6组退化。第5组 baseline raw
+P50=2455ns，其他 baseline 1057.5–1153.5ns；该组其余 baseline profile
+亦偏慢。All 第3组 candidate P95=12621ns，baseline=5886ns。
+保留全部样本，不以事后删点求通过；环境/二进制 layout/调度影响未定位。
+原始 raw 路径不进入 BarObservationState.consume，但 InstrumentData 内嵌
+该状态，即使无 Bar 订阅也占布局；B2/B3 扩大 LocatedSample/OffSessionZero，
+可能影响布局/缓存，非已证实因果。共享 counter 在 raw-only 仍运行，
+不可因 raw benchmark 结果跳过其职责或擅自将状态装箱。
+
+Soak baseline/candidate 各一次，12合约、20合成日、864240帧，各日
+max_pending=2、pending_capacity=240。总日内计时7.636450295s /
+8.347334233s (+9.31%)，单日中位374.625332ms /417.8493375ms (+11.54%)。
+RSS初始28768/30208 KiB，最终28820/30996 KiB，预热后稳定；
+未出现无界 pending 或逐日增长，不以进程RSS直接推断字段大小。
+本次未指定 --cpu；单次顺序 soak 不构成归因。B5 不判性能完全通过，
+也不为有噪声的样本修改生产代码。
+
+在既有 data-projection-ab.py 增加显式 --soak-pairs，保持默认1与旧
+soak 字段/首轮日志名，交替测量 AB/BA 并独立输出 soak_summary；
+校验20个 checkpoint、帧数、pending 上界、容量及耗时。新解析器待
+本机单测。建议安静本机、固定同一允许 CPU、6组微基准及4组 soak
+复测一次；CPU pin 不能保证频率或独占。保留全部结果，若 Raw/Soak
+稳定退化再做 size/layout、profile 归因和最小改动。原生行情/竞价
+边界专门负载及 B4 日终最终性仍未验收。本轮仅验证工具与文档。

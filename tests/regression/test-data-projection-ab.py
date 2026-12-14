@@ -109,6 +109,26 @@ class TestAB(unittest.TestCase):
             ab.require_distinct_binaries({"baseline": {"binary": "a"}, "candidate": {"binary": "a"}})
         ab.require_distinct_binaries({"baseline": {"binary": "a"}, "candidate": {"binary": "b"}})
 
+    def test_soak_workload_and_pair_direction(self):
+        def log(elapsed):
+            return "\n".join(
+                [f"DATA_SOAK day={day} frames_total={day * 43212} "
+                 f"max_pending_per_series=2 pending_capacity=240 elapsed_ns={elapsed}"
+                 for day in range(1, 21)]
+                + ["PASS data-soak contracts=12 days=20 frames=864240"])
+        baseline = ab.parse_soak(log(100))
+        candidate = ab.parse_soak(log(110))
+        self.assertEqual(baseline, {"elapsed_ns": 2000, "daily_median_ns": 100})
+        summary = ab.paired_soak_summary([{"baseline": baseline, "candidate": candidate}])
+        self.assertEqual(summary["elapsed_ns"]["paired_regression_pct_median"], 10)
+        for bad in (log(100).replace("day=20 ", "day=19 "),
+                    log(100).replace("pending_capacity=240", "pending_capacity=241"),
+                    log(100).replace("frames_total=864240", "frames_total=864239"),
+                    log(100).replace("elapsed_ns=100", "elapsed_ns=0"),
+                    log(100).replace("PASS data-soak", "FAIL data-soak")):
+            with self.assertRaises(ValueError):
+                ab.parse_soak(bad)
+
     def test_regression_direction(self):
         baseline = ab.parse_bench(sample())
         candidate = ab.parse_bench(sample().replace("frames_per_sec=100", "frames_per_sec=90")

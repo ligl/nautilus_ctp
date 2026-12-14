@@ -109,6 +109,44 @@ def paired_summary(pairs):
     return result
 
 
+def parse_soak(log):
+    """Validate the fixed 12-contract, 20-day workload before timing it."""
+    if "PASS data-soak contracts=12 days=20 frames=864240" not in log:
+        raise ValueError("Incomplete soak evidence")
+    times = []
+    for line in log.splitlines():
+        if "DATA_SOAK day=" not in line:
+            continue
+        row = dict(re.findall(r"(\w+)=([^\s]+)", line.split("DATA_SOAK ", 1)[1]))
+        day = len(times) + 1
+        if (day > 20 or int(row["day"]) != day
+                or int(row["frames_total"]) != day * 43212
+                or not 0 <= int(row["max_pending_per_series"]) <= 2
+                or int(row["pending_capacity"]) != 240
+                or int(row["elapsed_ns"]) <= 0):
+            raise ValueError(f"Unexpected soak workload: {line}")
+        times.append(int(row["elapsed_ns"]))
+    if len(times) != 20:
+        raise ValueError("Expected exactly 20 soak checkpoints")
+    return {"elapsed_ns": sum(times), "daily_median_ns": statistics.median(times)}
+
+
+def paired_soak_summary(pairs):
+    result = {}
+    for name in ("elapsed_ns", "daily_median_ns"):
+        a = [pair["baseline"][name] for pair in pairs]
+        b = [pair["candidate"][name] for pair in pairs]
+        delta = [100 * (y - x) / x for x, y in zip(a, b)]
+        result[name] = {
+            "baseline_median": statistics.median(a),
+            "candidate_median": statistics.median(b),
+            "paired_regression_pct_median": statistics.median(delta),
+            "paired_regression_pct_range": [min(delta), max(delta)],
+            "paired_regression_pct": delta,
+        }
+    return result
+
+
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -202,11 +240,15 @@ def main():
     parser.add_argument("--baseline", default=BASE)
     parser.add_argument("--candidate", default="HEAD")
     parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--soak-pairs", type=int, default=1,
+                        help="Alternate soak A/B order across pairs (default: one legacy pair)")
     parser.add_argument("--output-parent", type=Path, help="Place A/B evidence under a batch evidence directory")
     parser.add_argument("--cpu", type=int, help="Pin both test binaries to one allowed Linux CPU")
     args = parser.parse_args()
     if args.pairs < 4:
         parser.error("At least four pairs are required")
+    if args.soak_pairs < 1:
+        parser.error("At least one soak pair is required")
     if args.cpu is not None and args.cpu not in os.sched_getaffinity(0):
         parser.error("CPU is outside the process affinity mask")
     if capture(["git", "status", "--porcelain", "--untracked-files=no"]):
@@ -224,7 +266,7 @@ def main():
     paths, binaries = {}, {}
     scratch = tempfile.TemporaryDirectory(prefix="ctp-ab-build-", dir=ROOT / "target")
     scratch_root = Path(scratch.name)
-    meta = {"commits": commits, "pairs": args.pairs, "cpu": args.cpu,
+    meta = {"commits": commits, "pairs": args.pairs, "soak_pairs": args.soak_pairs, "cpu": args.cpu,
             "affinity": sorted(os.sched_getaffinity(0)),
             "uname": capture(["uname", "-sm"]),
             "build_environment": {key: env.get(key) for key in
@@ -293,13 +335,20 @@ def main():
                 pair[label] = parse_bench(measure(label, BENCH, f"pair-{i:02d}"))
             pairs.append(pair)
             print(f"Pair {i + 1}/{args.pairs} complete", flush=True)
-        soak = {}
-        for label in ("baseline", "candidate"):
-            log = measure(label, SOAK, "soak")
-            if "PASS data-soak contracts=12 days=20 frames=864240" not in log:
-                raise ValueError("Incomplete soak evidence")
-            soak[label] = [line for line in log.splitlines() if "DATA_SOAK " in line]
+        soak, soak_pairs = {}, []
+        for i in range(args.soak_pairs):
+            order = ("baseline", "candidate") if i % 2 == 0 else ("candidate", "baseline")
+            pair = {}
+            for label in order:
+                log = measure(label, SOAK, "soak" if i == 0 else f"soak-{i:02d}")
+                pair[label] = parse_soak(log)
+                if i == 0:
+                    # Keep the original report field and first-pair log names.
+                    soak[label] = [line for line in log.splitlines() if "DATA_SOAK " in line]
+            soak_pairs.append(pair)
+            print(f"Soak pair {i + 1}/{args.soak_pairs} complete", flush=True)
         report = {"pairs": pairs, "summary": paired_summary(pairs), "soak": soak,
+                  "soak_pairs": soak_pairs, "soak_summary": paired_soak_summary(soak_pairs),
                   "verdict": "MEASURED_REVIEW_REQUIRED"}
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         for profile, metrics in report["summary"].items():
@@ -309,6 +358,10 @@ def main():
                 print(f"  {name}: {row['baseline_median']:.1f} -> {row['candidate_median']:.1f}"
                       f"  paired regression={row['paired_regression_pct_median']:+.2f}%"
                       f"  range={row['paired_regression_pct_range']}")
+        for name, row in report["soak_summary"].items():
+            print(f"soak {name}: {row['baseline_median']:.1f} -> {row['candidate_median']:.1f}"
+                  f"  paired regression={row['paired_regression_pct_median']:+.2f}%"
+                  f"  range={row['paired_regression_pct_range']}")
         print("MEASURED_REVIEW_REQUIRED: positive regression means worse; no automatic pass")
         for binary in binaries.values():
             binary.unlink()
