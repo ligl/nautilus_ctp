@@ -17,6 +17,42 @@ BENCH = "data::tests::benchmark_data_projection_profiles"
 SOAK = "data::tests::soak_data_projection_state"
 PROFILES = {"raw", "quote-book-trade", "bars-5-periods", "all-projections"}
 METRICS = ("elapsed_ns", "frames_per_sec", "p50_ns", "p95_ns", "p99_ns", "max_ns")
+# Audited 41ee4e2 -> 96ca199 benchmark bodies (indent-normalized).
+# Ordinary builds retain the same input, timed operations, sink, assertions
+# and samples. Changes are the InstrumentData rename, bars member relocation
+# and opt-in allocation branches; do not ignore arbitrary Rust cfg or edits.
+AUDITED_BENCHMARKS = frozenset({
+    "4495e7aff90f981e66712920f0687e35ed79265eb107745ae824cdbaa2e4e8fb",
+    "24f91617501f21cdd7f62130721d294e55cd2ed529ce22eb768493ab27e3bb4a",
+})
+ALLOC_FEATURE_DECLARATION = (
+    "[features]\n"
+    "# Opt-in unit-test allocator instrumentation; no production allocator changes.\n"
+    "hotpath-alloc = []\n"
+)
+
+
+def manifest_contract(baseline, candidate):
+    if baseline == candidate:
+        return "identical"
+    # Permit exactly the known inactive empty feature declaration, not a
+    # general manifest normalization or a dependency/profile difference.
+    def without_alloc(manifest):
+        return manifest.replace(ALLOC_FEATURE_DECLARATION, "[features]\n", 1)
+    if (baseline.count(ALLOC_FEATURE_DECLARATION) + candidate.count(ALLOC_FEATURE_DECLARATION) == 1
+            and without_alloc(baseline) == without_alloc(candidate)):
+        return "audited_inactive_hotpath_alloc"
+    raise ValueError("Manifest mismatch; not an isolated A/B")
+
+
+def benchmark_contract(baseline, candidate):
+    hashes = [hashlib.sha256(body.encode("utf-8")).hexdigest()
+              for body in (baseline, candidate)]
+    if baseline == candidate:
+        return {"mode": "identical", "sha256": hashes}
+    if frozenset(hashes) == AUDITED_BENCHMARKS:
+        return {"mode": "audited_ordinary_workload", "sha256": hashes}
+    raise ValueError("Benchmark implementation mismatch")
 
 
 def parse_bench(log):
@@ -100,6 +136,8 @@ def select_fresh_binary(log, worktree, target):
     row = candidates[0]
     if row.get("fresh") is not False:
         raise ValueError("Adapter test artifact was reused rather than compiled")
+    if sorted(row.get("features", [])) != ["ctp", "default"]:
+        raise ValueError("Artifact does not use the ordinary default CTP features")
     if Path(row["manifest_path"]).resolve() != (worktree / "Cargo.toml").resolve():
         raise ValueError("Artifact manifest does not match requested worktree")
     if Path(row["target"]["src_path"]).resolve() != (worktree / "src/lib.rs").resolve():
@@ -206,13 +244,20 @@ def main():
                                       for name in ("Cargo.toml", "Cargo.lock")}
         if meta["versions"]["baseline"] != meta["versions"]["candidate"]:
             raise ValueError("Toolchain mismatch")
-        if meta["hashes"]["baseline"] != meta["hashes"]["candidate"]:
-            raise ValueError("Manifest or lockfile mismatch; not an isolated A/B")
-        # Check the entire benchmark function and its trailing test block
-        # against the two revisions; helper/production changes are evaluated
-        # by the actual correctness assertions and source review.
-        if benchmark_body(paths["baseline"]) != benchmark_body(paths["candidate"]):
-            raise ValueError("Benchmark implementation mismatch")
+        # Preserve raw hashes and reject all lockfile changes. The only
+        # manifest/benchmark exceptions are explicitly reviewed above.
+        (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
+        if meta["hashes"]["baseline"]["Cargo.lock"] != meta["hashes"]["candidate"]["Cargo.lock"]:
+            raise ValueError("Lockfile mismatch; not an isolated A/B")
+        meta["comparison_contract"] = {
+            "manifest": manifest_contract(
+                (paths["baseline"] / "Cargo.toml").read_text(),
+                (paths["candidate"] / "Cargo.toml").read_text()),
+            "benchmark": benchmark_contract(
+                benchmark_body(paths["baseline"]), benchmark_body(paths["candidate"])),
+            "features": ["ctp", "default"],
+        }
+        (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
         for label, path in paths.items():
             target = scratch_root / label
             binaries[label] = build_test(path, env, out, label, target)
