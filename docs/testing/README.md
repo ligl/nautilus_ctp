@@ -56,3 +56,7 @@ bash test.sh --full --release
 与锁定 Nautilus revision 663695d 一致，lib-test executable 和两个 examples 统一使用 mimalloc 0.1.52（libmimalloc-sys 0.1.49）；CountingAllocator 只在 hotpath-alloc 测量时包裹同一个 allocator。依赖是 dev-dependency；生产 adapter rlib 不声明 global allocator，宿主选择。独立 Capitus Node 的 allocator 由其 executable 负责。启动日志 register_allocator_mimalloc 只注册元数据。M5 和 allocation 报告/环境记录 allocator、锁定版本及 allocator 环境参数。旧 System evidence 不变，不能与新 mimalloc 结果视为同一 allocator 下的代码 A/B。
 
 首次在本机执行 `cargo fetch --locked` 取得新增开发依赖，再执行双 SDK 回归及独立 M5/Allocation。Data closeout 的配对 A/B 在新 allocator 基线未设置时明确记录 DEFERRED_ALLOCATOR_BASELINE；已测得兼容基线后指定 `CTP_DATA_AB_BASELINE=<commit> ./test.sh --full --release`。旧 System 的历史 Data A/B 仍可独立执行 `python3 tests/regression/data-projection-ab.py --baseline 41ee4e2 --candidate db6d2c1`，不代表新 allocator 验收。Cargo.lock、manifest、benchmark、allocator 和实际 artifact provenance 一致性门禁保留。不要用旧测量自动宣布新 allocator 性能通过。
+
+### 掘金历史行情研究
+
+[Goldminer 工具](../../tools/goldminer/README.md)：免费权限下的历史 Snapshot 采集、离线转换、现有 Rust 生产回放及 WH6 固定窗口对账。独立研究入口，不纳入默认联网测试；实际一致性和权限仍待验收。

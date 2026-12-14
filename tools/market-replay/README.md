@@ -11,3 +11,5 @@ cargo run --locked --release --manifest-path tools/market-replay/Cargo.toml -- m
 ```
 
 生产数据端到端回归见 [测试规范](../../docs/testing/README.md)；原始样本见 [test_data](../../test_data/README.md)。该工具不是真实逐笔成交还原或生产验收。
+
+`recorded` 可选 `--daily`，在原日内周期之外输出 1D（CSV `period_minutes=1440`）；默认行为不变。掘金研究入口见 [Goldminer](../goldminer/README.md)。

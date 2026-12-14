@@ -141,15 +141,21 @@ fn selected_quote(event: &Value, symbol: &str) -> bool {
 
 pub fn run(args: &[String]) -> Result<()> {
     let [mode, capture, metadata, symbol, output, options @ ..] = args else {
-        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS] [--ordinary-ms N] [--phase-end-ms N]");
+        anyhow::bail!("usage: market-replay recorded <capture.jsonl> <instrument-query.jsonl> <symbol> <bars.csv> [--connection NAME] [--through-ns NS] [--ordinary-ms N] [--phase-end-ms N] [--daily]");
     };
     ensure!(mode == "recorded", "Unknown replay mode");
     let mut requested = None;
     let mut through: Option<u64> = None;
     let mut ordinary_ms: Option<u64> = None;
     let mut phase_end_ms: Option<u64> = None;
+    let mut daily = false;
     let mut options = options.iter();
     while let Some(option) = options.next() {
+        if option == "--daily" {
+            ensure!(!daily, "Repeated --daily");
+            daily = true;
+            continue;
+        }
         let value = options.next().context("Missing replay option value")?;
         match option.as_str() {
             "--connection" if requested.is_none() => requested = Some(value.as_str()),
@@ -232,8 +238,11 @@ pub fn run(args: &[String]) -> Result<()> {
     if !all_quotes_acknowledged {
         eprintln!("WARNING: snapshot-only or incomplete subscription evidence; replay does not certify native coverage");
     }
-    let periods = [(1, "1-MINUTE"), (5, "5-MINUTE"), (15, "15-MINUTE"),
+    let mut periods = vec![(1, "1-MINUTE"), (5, "5-MINUTE"), (15, "15-MINUTE"),
                    (30, "30-MINUTE"), (60, "1-HOUR")];
+    if daily {
+        periods.push((1440, "1-DAY"));
+    }
     let kinds: Vec<BarType> = periods.iter()
         .map(|(_, period)| format!("{}-{period}-LAST-EXTERNAL", instrument.id).parse())
         .collect::<std::result::Result<_, _>>()?;

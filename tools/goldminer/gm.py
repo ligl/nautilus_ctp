@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Goldminer historical Snapshot research: download, convert, replay, compare, run."""
+import argparse
+import ast
+import csv
+import getpass
+import hashlib
+import io
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+import tarfile
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from importlib.metadata import version
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[2]
+TZ = ZoneInfo("Asia/Shanghai")
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MIN = timedelta(minutes=1)
+FIELDS = ("open", "high", "low", "close", "volume")
+PERIODS = {1: "min1", 5: "min5", 15: "min15", 30: "min30", 60: "hour", 1440: "day"}
+
+
+def stamp(value):
+    t = datetime.fromisoformat(value)
+    return t.replace(tzinfo=TZ) if t.tzinfo is None else t.astimezone(TZ)
+
+
+def ns(t):
+    d = t - EPOCH
+    return (d.days * 86400 + d.seconds) * 10**9 + d.microseconds * 1000
+
+
+def dec(value):
+    n = Decimal(str(value))
+    if not n.is_finite():
+        raise ValueError("nonfinite numeric value")
+    return n
+
+
+def integer(value):
+    n = dec(value)
+    if n != int(n) or not 0 <= n <= 2147483647:
+        raise ValueError("invalid native quantity")
+    return int(n)
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n",
+                    encoding="utf-8")
+
+
+def csv_rows(path):
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        yield from csv.DictReader(f)
+
+
+def tick_rows(path):
+    if tarfile.is_tarfile(path):
+        with tarfile.open(path) as archive:
+            members = [m for m in archive.getmembers()
+                       if m.isfile() and Path(m.name).name == "gm_ticks.csv"]
+            if len(members) != 1:
+                raise ValueError("archive must contain exactly one gm_ticks.csv")
+            with io.TextIOWrapper(archive.extractfile(members[0]), encoding="utf-8-sig", newline="") as f:
+                yield from csv.DictReader(f)
+    else:
+        yield from csv_rows(path)
+
+
+def rb_symbol(symbol):
+    if not re.fullmatch(r"SHFE\.rb[0-9]{4}", symbol):
+        raise ValueError("conversion/replay currently supports only SHFE.rbNNNN")
+    return symbol.split(".")[1]
+
+
+def plans():
+    # Reuse the existing independent RB research calendar reader. The Rust
+    # calendar remains authoritative for production replay.
+    return runpy.run_path(str(ROOT / "tests/regression/compare-joinquant-wh6.py"))["calendar"]()
+
+
+def civil_index(calendar):
+    result = {}
+    for day, phases in calendar.items():
+        for a, b, phase in phases:
+            result.setdefault(a.date(), []).append((a, b, phase, day))
+    return result
+
+
+def classify(t, index, previous_day):
+    phases = index.get(t.date(), [])
+    for a, b, phase, day in phases:
+        if a <= t < b:
+            return day, phase
+    for a, b, phase, day in phases:
+        if phase == "continuous" and b <= t <= b + timedelta(milliseconds=500):
+            return day, "close_endpoint"
+    ended = [p for p in phases if p[1] < t]
+    if ended and previous_day is not None:
+        latest = max(ended, key=lambda p: p[1])
+        if latest[3] == previous_day:
+            return previous_day, "off_session"
+    raise ValueError(f"unresolved calendar day: {t}")
+
+
+def download(symbol, start, end, out):
+    """Explicit online operation; no order or account API calls."""
+    import pandas as pd
+    from gm.api import history, set_token
+    if not re.fullmatch(r"(SHFE|DCE|CZCE|CFFEX|INE|GFEX)\.[A-Za-z0-9]+", symbol):
+        raise ValueError("expected an actual GM futures symbol")
+    out.mkdir(parents=True, exist_ok=False)
+    manifest = {"symbol": symbol, "start": start, "end": end, "sdk": version("gm"),
+                "status": "running", "pages": []}
+    write_json(out / "manifest.json", manifest)
+    token = os.environ.get("GM_TOKEN") or getpass.getpass("GM_TOKEN: ")
+    if not token:
+        raise ValueError("missing GM token")
+    frames = []
+
+    def fetch(a, b):
+        print("GM request", a, b, flush=True)
+        frame = history(symbol=symbol, frequency="tick",
+                        start_time=a.strftime("%Y-%m-%d %H:%M:%S"),
+                        end_time=b.strftime("%Y-%m-%d %H:%M:%S"), df=True)
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError("GM response is not DataFrame")
+        name = f"gm_page_{len(manifest['pages']):04d}.csv"
+        frame.to_csv(out / name, index=False)
+        page = {"start": a, "end": b, "rows": len(frame), "file": name,
+                "sha256": sha(out / name), "split": len(frame) >= 33000}
+        manifest["pages"].append(page)
+        write_json(out / "manifest.json", manifest)
+        if page["split"]:
+            seconds = int((b - a).total_seconds())
+            if seconds <= 2:
+                raise ValueError("response cap in <=2 second interval")
+            m = a + timedelta(seconds=seconds // 2)
+            fetch(a, m)
+            fetch(m, b)
+        elif not frame.empty:
+            if "created_at" not in frame or "symbol" not in frame:
+                raise ValueError("missing GM identity/time")
+            if not frame["symbol"].eq(symbol).all():
+                raise ValueError("unexpected GM symbol")
+            if frames:
+                old = frames[-1]
+                boundary = old["created_at"].iloc[-1]
+                duplicates = Counter(tuple(map(str, row)) for row in
+                                     old[old["created_at"] == boundary].itertuples(index=False, name=None))
+                keep = []
+                for row in frame.itertuples(index=False, name=None):
+                    key = tuple(map(str, row))
+                    keep.append(not duplicates[key])
+                    if duplicates[key]:
+                        duplicates[key] -= 1
+                frame = frame.loc[keep]
+            if not frame.empty:
+                frames.append(frame)
+
+    try:
+        set_token(token)
+        a = start
+        while a < end:
+            b = min(a + timedelta(hours=2), end)
+            fetch(a, b)
+            a = b
+        if not frames:
+            raise ValueError("no historical snapshots returned")
+        result = pd.concat(frames, ignore_index=True)
+        times = pd.to_datetime(result["created_at"], utc=True)
+        if times.isna().any() or times.duplicated().any() or not times.is_monotonic_increasing:
+            raise ValueError("duplicate, invalid or unordered GM timestamps")
+        result.to_csv(out / "gm_ticks.csv", index=False)
+        manifest.update(status="downloaded_not_validated", rows=len(result),
+                        first=times.iloc[0], last=times.iloc[-1], sha256=sha(out / "gm_ticks.csv"))
+    except Exception as exc:
+        manifest.update(status="error", error_type=type(exc).__name__)
+        # Raw SDK errors may contain credentials; display only locally, with token redacted.
+        print("GM error (review before sharing):", str(exc).replace(token, "[REDACTED]"),
+              file=sys.stderr)
+        raise RuntimeError("GM download failed; see local output") from None
+    finally:
+        write_json(out / "manifest.json", manifest)
+    return out / "gm_ticks.csv"
+
+
+def convert(path, symbol, out):
+    raw_symbol = rb_symbol(symbol)
+    index = civil_index(plans())
+    out.mkdir(parents=True, exist_ok=False)
+    stats = Counter()
+    daily = {}
+    previous = None
+    with (out / "snapshots.jsonl").open("x") as stream, (out / "off_session.csv").open("x", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(("timestamp", "trading_day", "volume", "delta_volume", "delta_amount", "price"))
+        for row in tick_rows(path):
+            t = stamp(row["created_at"])
+            if row["symbol"] != symbol or t.microsecond not in (0, 500000):
+                raise ValueError(f"unexpected symbol or timestamp grid: {t}")
+            if previous and t <= previous[0]:
+                raise ValueError(f"non-increasing time: {t}")
+            day, phase = classify(t, index, previous[1] if previous else None)
+            v, amount, oi = integer(row["cum_volume"]), dec(row["cum_amount"]), integer(row["cum_position"])
+            p = {k: dec(row[k]) for k in ("open", "high", "low", "price")}
+            if not p["low"] <= p["price"] <= p["high"] or not p["low"] <= p["open"] <= p["high"]:
+                raise ValueError(f"invalid daily extrema: {t}")
+            book = ast.literal_eval(row["quotes"])
+            if not isinstance(book, list) or not book:
+                raise ValueError(f"missing L1 book: {t}")
+            level = book[0]
+            dv = da = None
+            if previous and previous[1] == day:
+                dv, da = v - previous[2], amount - previous[3]
+                if dv < 0 or da < 0 or dv != integer(row["last_volume"]) or da != dec(row["last_amount"]):
+                    raise ValueError(f"counter mismatch: {t}")
+            elif previous:
+                stats["day_transitions"] += 1
+            if phase == "off_session":
+                writer.writerow((t.isoformat(), day, v, dv, da, p["price"]))
+                stats["off_session_positive"] += int(dv is not None and dv > 0)
+            previous = (t, day, v, amount)
+            stats["rows"] += 1
+            stats[phase] += 1
+            fact = dict(timestamp=t, open=p["open"], high=p["high"], low=p["low"],
+                        close=p["price"], volume=v, turnover=amount, open_interest=oi)
+            record = daily.setdefault(str(day), {"first": t.isoformat()})
+            record["last"] = fact
+            if phase == "close_endpoint" and t.date() == day and t.hour == 15:
+                record["close_endpoint"] = fact
+            data = dict(InstrumentID=raw_symbol, ExchangeID="SHFE",
+                        ActionDay=t.strftime("%Y%m%d"), TradingDay=day.strftime("%Y%m%d"),
+                        UpdateTime=t.strftime("%H:%M:%S"), UpdateMillisec=t.microsecond // 1000,
+                        Volume=v, LastPrice=str(p["price"]), OpenPrice=str(p["open"]),
+                        HighestPrice=str(p["high"]), LowestPrice=str(p["low"]),
+                        Turnover=str(amount), OpenInterest=str(oi),
+                        BidPrice1=str(dec(level["bid_p"])), AskPrice1=str(dec(level["ask_p"])),
+                        BidVolume1=integer(level["bid_v"]), AskVolume1=integer(level["ask_v"]))
+            stream.write(json.dumps(dict(kind="quote_snapshot", data=data, received_ns=str(ns(t)))) + "\n")
+    if not stats["rows"]:
+        raise ValueError("empty input")
+    result = {"symbol": symbol, "input_sha256": sha(path), "counts": dict(stats), "daily": daily,
+              "receipt_time": "synthetic source timestamp; no native subscription evidence"}
+    write_json(out / "summary.json", result)
+    print(json.dumps(result["counts"]), flush=True)
+    return out / "snapshots.jsonl"
+
+
+def replay(snapshots, symbol, instrument, out):
+    if not instrument.is_file():
+        raise ValueError("a real completed Trader instrument query JSONL is required")
+    out.mkdir(parents=True, exist_ok=False)
+    write_json(out / "provenance.json", {"head": subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "snapshots_sha256": sha(snapshots), "instrument_sha256": sha(instrument)})
+    bars = out / "bars.csv"
+    cmd = ["cargo", "run", "--locked", "--release", "--manifest-path",
+           str(ROOT / "tools/market-replay/Cargo.toml"), "--", "recorded",
+           str(snapshots.resolve()), str(instrument.resolve()), rb_symbol(symbol),
+           str(bars.resolve()), "--daily"]
+    with (out / "replay.log").open("x") as log:
+        p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:
+            log.write(line)
+            print(line, end="", flush=True)
+        if p.wait():
+            raise RuntimeError("Rust production replay failed")
+    return bars
+
+
+def windows(calendar, first, last):
+    for day, phases in sorted(calendar.items()):
+        if not first <= day <= last:
+            continue
+        labels = [a + i * MIN for a, b, phase in phases if phase == "continuous"
+                  for i in range((b - a) // MIN)]
+        if not labels:
+            raise ValueError(f"no continuous phases on {day}")
+        for width in PERIODS:
+            for i in range(0, len(labels), width):
+                group = labels[i:i + width]
+                yield day, width, group[0], group[-1] + MIN
+
+
+def compare(bars, wh6, symbol, start, end, first, last, out):
+    """Independent fixed calendar scope; absence is never silently a pass."""
+    raw = rb_symbol(symbol)
+    out.mkdir(parents=True, exist_ok=False)
+    ours, refs, evidence = {}, {}, {}
+    for row in csv_rows(bars):
+        width, event_ns = int(row["period_minutes"]), int(row["end_ns"])
+        if event_ns % 1000:
+            raise ValueError("unexpected sub-microsecond replay bar")
+        key = width, (EPOCH + timedelta(microseconds=event_ns // 1000)).astimezone(TZ)
+        if key in ours:
+            raise ValueError(f"duplicate replay key: {key}")
+        ours[key] = tuple(dec(row[k]) for k in FIELDS)
+    for width, suffix in PERIODS.items():
+        index = {}
+        files = sorted(wh6.rglob(f"{raw}_{suffix}.csv"))
+        evidence[str(width)] = [{"file": p.name, "sha256": sha(p)} for p in files]
+        for path in files:
+            for row in csv_rows(path):
+                t = stamp(row["datetime"])
+                key = t.date() if width == 1440 else t
+                v = tuple(dec(row[k]) for k in FIELDS)
+                if key in index and index[key] != v:
+                    raise ValueError(f"conflicting WH6 key: {key}")
+                index[key] = v
+        refs[width] = index
+    counts, expected = Counter(), set()
+    with (out / "comparison.csv").open("x", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(("trading_day", "period_minutes", "start", "end", "status",
+                         "different_fields", *("replay_" + k for k in FIELDS),
+                         *("wh6_" + k for k in FIELDS)))
+        for day, width, a, b in windows(plans(), first, last):
+            key = width, b
+            expected.add(key)
+            left, right = ours.get(key), refs[width].get(day if width == 1440 else a)
+            diff = [k for k, x, y in zip(FIELDS, left or (), right or ()) if x != y]
+            status = ("outside_request" if a < start or b > end else
+                      "both_absent" if left is None and right is None else
+                      "missing_replay" if left is None else "missing_wh6" if right is None else
+                      "different" if diff else "match")
+            counts[width, status] += 1
+            writer.writerow((day, width, a, b, status, "|".join(diff),
+                             *(left or [""] * 5), *(right or [""] * 5)))
+    extras = sorted((w, t.isoformat()) for w, t in ours if (w, t) not in expected)
+    summary = {str(w): {s: n for (width, s), n in counts.items() if width == w} for w in PERIODS}
+    incomplete = (not any(s == "match" or s == "different" for _, s in counts)
+                  or any(not refs[w] for w in PERIODS)
+                  or any(s in ("both_absent", "missing_wh6") for _, s in counts))
+    difference = bool(extras or any(s in ("different", "missing_replay") for _, s in counts))
+    write_json(out / "summary.json", {"counts": summary, "unexpected_replay": extras,
+               "wh6": evidence, "replay_sha256": sha(bars), "incomplete": incomplete,
+               "differences": difference, "scope": [start, end, first, last]})
+    print(json.dumps(summary, indent=2), flush=True)
+    return 2 if incomplete else int(difference)
+
+
+def export_wh6(root, symbol, start, end, out):
+    subprocess.run([sys.executable, str(ROOT / "tools/wh6/wh6.py"), "--root", str(root),
+                    "export", rb_symbol(symbol), *PERIODS.values(), "--market", "SHME",
+                    "--since", str(start.date()), "--until", str(end.date()), "-o", str(out)],
+                   cwd=ROOT, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for command in ("download", "convert", "replay", "compare", "run"):
+        p = sub.add_parser(command)
+        p.add_argument("--symbol", default="SHFE.rb2701")
+        p.add_argument("--out", required=True, type=Path)
+        if command in ("download", "compare", "run"):
+            p.add_argument("--start", required=True, type=stamp)
+            p.add_argument("--end", required=True, type=stamp)
+        if command in ("convert", "run"):
+            p.add_argument("--ticks", type=Path, required=command == "convert")
+        if command in ("replay", "run"):
+            p.add_argument("--instrument-capture", required=True, type=Path)
+        if command == "replay":
+            p.add_argument("--snapshots", required=True, type=Path)
+        if command == "compare":
+            p.add_argument("--bars", required=True, type=Path)
+        if command in ("compare", "run"):
+            p.add_argument("--from-day", required=True, type=date.fromisoformat)
+            p.add_argument("--through-day", required=True, type=date.fromisoformat)
+            group = p.add_mutually_exclusive_group(required=True)
+            group.add_argument("--wh6", type=Path)
+            if command == "run":
+                group.add_argument("--wh6-root", type=Path)
+    a = parser.parse_args()
+    try:
+        if hasattr(a, "start") and (a.start >= a.end or a.start.microsecond or a.end.microsecond):
+            raise ValueError("ascending whole-second request bounds required")
+        if hasattr(a, "from_day") and a.from_day > a.through_day:
+            raise ValueError("invalid trading day range")
+        if a.command == "download":
+            download(a.symbol, a.start, a.end, a.out)
+        elif a.command == "convert":
+            convert(a.ticks, a.symbol, a.out)
+        elif a.command == "replay":
+            replay(a.snapshots, a.symbol, a.instrument_capture, a.out)
+        elif a.command == "compare":
+            return compare(a.bars, a.wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out)
+        else:
+            rb_symbol(a.symbol)
+            if not a.instrument_capture.is_file():
+                raise ValueError("missing actual instrument capture")
+            a.out.mkdir(parents=True, exist_ok=False)
+            ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download")
+            snapshots = convert(ticks, a.symbol, a.out / "convert")
+            bars = replay(snapshots, a.symbol, a.instrument_capture, a.out / "replay")
+            wh6 = a.wh6
+            if wh6 is None:
+                wh6 = a.out / "wh6"
+                export_wh6(a.wh6_root, a.symbol, a.start, a.end, wh6)
+            return compare(bars, wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out / "compare")
+    except (ValueError, OSError, KeyError, ArithmeticError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

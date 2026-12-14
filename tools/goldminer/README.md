@@ -1,0 +1,68 @@
+# 掘金历史 Snapshot 研究工具
+
+独立研究工具，不是生产 Historical Provider。Python 3.11+；仅在线采集需要
+GM SDK、pandas、six 和正常认证的掘金终端，离线转换、对账只使用标准库。
+不改变 Adapter、Nautilus Core 或交易日历，不发送交易请求。
+
+## 一次完成采集/转换/生产回放/WH6 对账
+
+从仓库根目录运行。先在掘金通用版终端登录并在 WH6 加载目标合约的历史周期。
+已验证组合：Ubuntu Wine 10.0、Goldminer 3.23.0.9、Linux Python 3.13、
+gm 3.0.193。独立 Wine prefix 下使用 corefonts 后登录界面恢复，尚未隔离
+最小依赖。账号当前实测授权最近五个交易日（不含当日），不是永久免费承诺；
+最早自然日限制可能截断前一夜盘。不得绕过授权。
+
+```bash
+# 只需设置一次本机输入路径；Token 从环境或无回显输入读取。
+export INSTRUMENT_CAPTURE=/path/to/completed-instrument-query.jsonl
+export WH6_ROOT=/path/to/wh6
+uv run --python 3.13 --with pandas --with six --with gm==3.0.193 \
+  python tools/goldminer/gm.py run \
+  --symbol SHFE.rb2701 \
+  --start '2026-12-08 00:00:00' --end '2026-12-14 15:01:00' \
+  --from-day 2026-12-08 --through-day 2026-12-14 \
+  --instrument-capture "$INSTRUMENT_CAPTURE" --wh6-root "$WH6_ROOT" \
+  --out target/gm-research-new
+```
+
+日期是既有实验示例，新的在线采集需改为账号实际授权范围。已下载原始数据
+则在同一 run 命令增加 `--ticks /path/to/gm-tick-evidence.tar.gz`，用
+`python3` 代替 uv；不会调用掘金。也可用 `--wh6 /path/to/exported/csv-directory`
+替代 WH6 安装目录。WH6 导出需 min1/min5/min15/min30/hour/day 六种原始周期；
+同一目录内重叠记录必须一致。日内按 WH6 起点标签，日线按业务日期。
+输出新目录，禁止覆盖旧证据。
+
+```bash
+python3 tools/goldminer/gm.py --help
+python3 tools/goldminer/gm.py download --help
+python3 tools/goldminer/gm.py convert --help
+python3 tools/goldminer/gm.py replay --help
+python3 tools/goldminer/gm.py compare --help
+python3 -B -m unittest discover -s tools/goldminer
+```
+
+- download：实际合约，显式北京时间起止；2h 分页、达到 33000 行递归拆分，
+  保存所有原始分页及 SHA256，合并仅删除相邻页完全相同的边界重复。
+- convert：当前仅 SHFE RB，复用现有研究日历读取器；保留盘后记录，
+  校验相邻累计量/额与 last_volume/last_amount；原接收时间未知，用源时间
+  作为模拟时钟，不伪造 ACK 或柜台字段。只接受单 CSV 或含唯一 gm_ticks.csv 的 tar。
+- replay：真实完整 CTP Trader Instrument 查询 JSONL，使用
+  [market-replay](../market-replay/README.md) 的 recorded --daily，
+  输出 1/5/15/30/60 分钟和 1D（period_minutes=1440）Bar。
+- compare：按独立日历及显式请求范围生成固定窗口，不按实际发布 Bar 数量
+  缩小样本；请求之外标 outside_request，双方缺失不当作通过。
+  退出 0 表示对照范围全部匹配；1 表示差异；2 表示不完整或执行错误。
+  输出逐根差异、各周期计数和输入哈希。
+- run：依次执行上述链路，保存 download/convert/replay/compare 和（如需）wh6。
+  不连接 CTP 柜台，不修改生产配置。
+
+## 已有研究证据及限制
+
+2026-12-08 至 12-14 rb2701：165902 条 Snapshot，时间戳为整秒/半秒，
+无重复或倒序；四个完整交易日加 12-08 日盘，首日缺少夜盘。
+12-10、12-11 存在盘后累计量增加 1405、10 手，保持原始时间，不分摊给最后
+一分钟。日盘二次集合竞价存在正量，现有聚合器是否拒绝首窗由生产回放验证。
+这些是已有样本的观测，不代表已通过 WH6、六所或生产验收。
+历史数据不具备原始接收时间和订阅连续性，回放不证明真实发布时延；
+当日回补、无人值守登录、长期免费权限仍未解决。原始行情及 Token
+只保存在本机 target 或其他非跟踪目录，不提交到 Git；日志分享前检查脱敏。
