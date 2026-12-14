@@ -365,6 +365,53 @@ async fn startup_report_requires_complete_consistent_queries(
         assert_eq!(generation, 1);
         assert!(response.send(Ok(vec![make_row()].into())).is_ok());
     });
+    // A route fault is visible before the native worker has cleared the
+    // generation. Keep the transport and revision unchanged in this mock.
+    let targeted = client.generate_order_status_report_task(&cmd).unwrap();
+    let ((), ()) = tokio::join!(targeted.collection, async {
+        let WorkerRequest::QueryOrders { response, .. } = requests.recv().await.unwrap()
+            else { panic!("unexpected order query request") };
+        assert!(response.send(Ok(vec![make_row()].into())).is_ok());
+    });
+    let projection_ran = Rc::new(std::cell::Cell::new(false));
+    let flag = Rc::clone(&projection_ran);
+    let independent = client.prepare_report_task(ReportQuery::Positions, move |_, _, _| {
+        flag.set(true);
+        Ok(())
+    }).unwrap();
+    let ((), ()) = tokio::join!(independent.collection, async {
+        let WorkerRequest::Report { query: ReportQuery::Positions, response, .. } =
+            requests.recv().await.unwrap() else { panic!("unexpected independent position query") };
+        assert!(response.send(Ok(ReportBatch {
+            rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
+            observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Positions(vec![]),
+        }.into())).is_ok());
+    });
+    // Faulting during projection must also prevent publication of its result.
+    let routes = Arc::clone(&client.execution_routes);
+    let during_projection = client.prepare_report_task(ReportQuery::Positions, move |_, _, _| {
+        routes.record_fault(1, "conflicting Core attribution".into());
+        Ok(())
+    }).unwrap();
+    let ((), ()) = tokio::join!(during_projection.collection, async {
+        let WorkerRequest::Report { query: ReportQuery::Positions, response, .. } =
+            requests.recv().await.unwrap() else { panic!("unexpected independent position query") };
+        assert!(response.send(Ok(ReportBatch {
+            rates: None, bound_at: UnixNanos::default(), trading_day: "20261116".into(),
+            observed: get_atomic_clock_realtime().get_time_ns(), rows: ReportRows::Positions(vec![]),
+        }.into())).is_ok());
+    });
+    let revision = callback_health.activity_revision();
+    assert!((during_projection.finish)().unwrap_err().to_string().contains("route invalidated"));
+    assert!(callback_health.is_transport_valid());
+    assert_eq!(callback_health.activity_revision(), revision);
+    assert_eq!(client.generation.load(Ordering::Acquire), 1);
+    assert!((targeted.finish)().unwrap_err().to_string().contains("route invalidated"));
+    assert!((independent.finish)().unwrap_err().to_string().contains("route invalidated"));
+    assert!(!projection_ran.get());
+    assert!(client.generate_order_status_report_task(&cmd).is_none());
+    assert!(client.generate_position_status_reports_task(&position_cmd).is_none());
+
     client.generation.store(2, Ordering::Release);
     assert!((task.finish)().is_err());
     callback_health.invalidate_for_test();
