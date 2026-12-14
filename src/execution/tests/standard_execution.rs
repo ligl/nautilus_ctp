@@ -213,6 +213,21 @@ impl DataActor for FixtureStrategy {
             println!("Strategy started after complete initial coverage");
             return Ok(());
         }
+        if self.scenario == "r4-prior-active-observe" {
+            {
+                let cache = self.cache();
+                let instrument = "rb2701-XSGE.CTP".parse()?;
+                let old = ClientOrderId::from("O-OPEN");
+                let prior = cache.order(&old).context("Missing retained prior-day order")?;
+                let current_venue = native_facts::order_id(instrument, "20261202", "42")?;
+                let current = cache.client_order_id(&current_venue).context("Missing independent current-day order")?;
+                ensure!(*current != old && prior.status() == OrderStatus::Accepted
+                    && cache.order(current).context("Missing current-day Core order")?.status() == OrderStatus::Accepted,
+                    "Missing-order omission must not close or alias either order");
+            }
+            self.finish(OrderStatus::Accepted);
+            return Ok(());
+        }
         if self.scenario == "commission-bootstrap-empty" {
             self.handle.stop();
             return Ok(());
@@ -640,7 +655,7 @@ async fn native_live_node_orders() -> Result<()> {
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
         "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" => OrderStatus::Denied,
-        "runtime-private-stop" => OrderStatus::Accepted,
+        "runtime-private-stop" | "r4-prior-active-observe" => OrderStatus::Accepted,
         "runtime-timeout-recovery" => OrderStatus::Canceled,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
@@ -676,7 +691,7 @@ async fn native_live_node_orders() -> Result<()> {
     ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
-    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop" | "runtime-timeout-recovery") {
+    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "r4-prior-active-observe" | "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-hosted-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop" | "runtime-timeout-recovery") {
         ensure!(config.trader.front.library.is_absolute()
             && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
             "Isolated fixture required");
@@ -734,7 +749,7 @@ async fn native_live_node_orders() -> Result<()> {
     let mut node = builder.build()?;
     let terminal = Rc::new(RefCell::new(None));
     let opening_position = Rc::new(RefCell::new(None));
-    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-physical-refresh" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict" | "r3-recovered-close-fill") {
+    if redis_port.is_none() && matches!(scenario.as_str(), "r3-covered" | "r3-physical-refresh" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-rollover" | "r4-prior-active-conflict" | "r4-prior-active-observe" | "r3-recovered-close-fill") {
         use nautilus_core::UUID4;
         use nautilus_model::{enums::{LiquiditySide, OrderType}, identifiers::StrategyId,
             orders::{LimitOrder, OrderAny}, events::OrderEventAny, position::Position};
@@ -763,7 +778,7 @@ async fn native_live_node_orders() -> Result<()> {
         )))?;
         let cache = node.kernel().cache();
         let mut cache = cache.borrow_mut();
-        if !matches!(scenario.as_str(), "r3-working" | "r4-prior-active-conflict") {
+        if !matches!(scenario.as_str(), "r3-working" | "r4-prior-active-conflict" | "r4-prior-active-observe") {
             let info = [("ctp.offset".into(), "Open".into()), ("ctp.trading_day".into(), "20261201".into())]
                 .into_iter().collect();
             let fill = OrderFilled::new(trader, strategy, id, client_order, venue, account, trade,
@@ -800,7 +815,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" | "runtime-stop" | "runtime-private-stop" | "runtime-timeout-recovery") {
+    if matches!(scenario.as_str(), "r4-prior-active-observe" | "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" | "runtime-stop" | "runtime-private-stop" | "runtime-timeout-recovery") {
         node.kernel().cache().borrow_mut().add_instrument(definition.into())?;
         node.register_external_order_claims("FIXTURE-001".into(), &[fee_id])?;
     }
@@ -1027,6 +1042,35 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(facts.get("broker_params"), Some(&serde_json::Value::Null));
             assert_eq!(facts["effective_time_verified"], false);
             assert!(facts["contracts"].as_array().context("Missing contracts")?.is_empty());
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode execution: {scenario} PASS");
+        return Ok(());
+    }
+    if scenario == "r4-prior-active-observe" {
+        run?;
+        assert_eq!(*terminal.borrow(), Some(OrderStatus::Accepted));
+        {
+            let cache = cache.borrow();
+            let id = "rb2701-XSGE.CTP".parse()?;
+            let old_venue = native_facts::order_id(id, "20261201", "42")?;
+            let new_venue = native_facts::order_id(id, "20261202", "42")?;
+            let old_id = ClientOrderId::from("O-OPEN");
+            assert_eq!(cache.client_order_id(&old_venue), Some(&old_id));
+            let new_id = cache.client_order_id(&new_venue).context("Missing current-day order index")?;
+            assert_ne!(*new_id, old_id);
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), 2);
+            for (client_id, venue_id) in [(&old_id, old_venue), (new_id, new_venue)] {
+                let order = cache.order(client_id).context("Missing Core order")?;
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert_eq!(order.venue_order_id(), Some(venue_id));
+                assert!(order.trade_ids().is_empty());
+                assert!(order.commissions().is_empty());
+            }
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+            let account = cache.account(&AccountId::from("CTP-TEST")).context("Missing reported account")?;
+            assert!(!account.calculated_account_state());
         }
         node.dispose();
         drop(node);
