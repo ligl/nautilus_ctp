@@ -1060,3 +1060,15 @@ native_report_receipt_private_fill 使用公开只读 client + 实际 ExecutionE
 ### 2026-12-14：Owner receipt-fill 初次运行及测试见证修正
 
 1eade29 首次编译 E0308（Box<FillReport> 需显式借用），9401a26 修复。Owner CTP 6.7.13 在 9401a26 编译后实际进入运行期，观察 initial coverage、accepted receipt collection、private fill/duplicate/terminal、旧 receipt evidence changed、fresh filled receipt；到 tests.rs:955 routes.is_active(epoch) 断言失败（7.72s），OpenCTP 未执行。此前经济状态及 replay 等价断言、generation equality 已到达通过，但整项未 PASS，亦未观察正常 release。源码核对 execution.rs connect 在创建 native worker 前替换 execution_routes Arc；测试原来在 connect 前克隆 Arc，故所检查的是旧空路由，不能据此判定当前 Worker 路由失效。修正测试先 client.connect，再捕获当前 Arc，注册真实 ExecutionEngine，保持一次认证、标准 mass/receipt/私有回报消费和正常 disconnect。新增初始连接 route 未激活、mass 后 route 激活健康及最后 route 健康/engine connected 断言，不删除原有门禁或调整生产逻辑。此修正尚未本机运行，需原 --receipt-fill 双 SDK 复验；M4 已确认 16/16 不变，末项尚未闭合。
+
+### 2026-12-14：Owner 57427f0 Receipt/Private Fill 与 M4 补充离线收尾
+
+Owner 双 SDK CTP 6.7.13 / OpenCTP 6.7.11 无 warning 编译，native_report_receipt_private_fill 各 1/1 PASS（7.73/7.98s，整项耗时）。两次均有初始完整三流、accepted receipt collection、暂缓 continuation、private fill/duplicate/terminal、旧 receipt evidence changed、fresh Filled receipt、正常 Release。测试断言确认原订单一手成交、唯一 TradeID、合成费 3.1062 CNY、唯一 Long position 一手及一次 position event，Core 重放后 event count/fee/position identity/realized PnL 不变；连接后取得的真实 route 健康且 generation 不变，零 native insert/action。采用真实 ExecutionEngine 确定性消费顺序，不声称穷举 LiveNode 调度或真实柜台费率正确。此前编译与旧 Arc 见证错误均已修正并经本次复验。
+
+M4 计划内补充离线验证结束：873a1ce 10/10（Owned/Hosted 启动中止、启动 timeout、runtime stop/private delivery）；050b3a7 4/4（consumer timeout/native timeout）；ae89308 2/2（实际 LiveNode runtime timeout 后继续对账）；57427f0 2/2（receipt/private fill）。合计 18/18 独立专项运行，不是一次新全量回归；此前 7960d4a 已覆盖 working recovery、lifecycle、Redis persistence。此轮未更改生产实现或上游 pin，保留 eb42ca2 本地性能/功能基线。当前不再扩展无明确缺陷的离线场景或重跑 benchmark。未验历史未知费/身份/跨日缺口、gross position、真实柜台回报完整性、真实原生迟到回报与完整生产 admission；Core Hosted startup handle stop 不唤醒待决对账，有限宿主 deadline 必需；Core 经济修正限制不变。最近全量 9 deferred/2 blocked 仍按原执行记录，不自动改为通过。
+
+### M3 恢复主线（2026-12-14）
+
+沿用 2026-12-13 已记录事实：797946b 六所 query-only 及 replay 8/8、19/19 fee queries COMPLETE_ROWS；69ba673 六所日内样本（CFFEX 约 1.005 残差、GFEX 0.005 残差未裁定，不写入公式）；f88c35e 非空 QUICK/RESTART 10/10 match；fc49ef1 六所单手冻结/撤单释放 6/6（非全仓位/全部数量覆盖）；e250627 六所库存投影双 ABI 通过。无需重复相同样本。69bb6e7 跨日组合工具本机通过，但第一套 SimNow read-only 与 seed connect timeout，零订单、无结算确认、无种子仓。结算 20261211 COMPLETE_EMPTY/0 bytes，未取得实际结算费用；不得把账户累计 Commission 或报撤单费用解释为单笔 FillReport 的真实手续费。
+
+剩余 M3 优先顺序：1）明确隔离第一套 SimNow 可用性及真实 Trader day，若获 owner 独立授权，沿已验 run-m3-path.sh 协议建立/续接真实跨日混仓判别样本；没有 seed 不进入 resume，失败不重发，不用第二套或假时钟替代。2）优先从同账户同柜台已有私有原始证据取得可匹配的结算正文，必要时另行授权只读查询，验证交易日、TradeID、费率作用域/有效时间与取整粒度；空正文不是验证通过。3）区分 CFFEX 独立报撤单费与成交费，GFEX 通用 Close 的今昨分配规则及 0.005 残差保留未知；只对新增判别证据实现最小 Nautilus 适配。保持 production admission NONE。此次仅文档阶段收尾，未连接柜台、确认结算、报撤单或运行新测试。原始账户证据留本机，使用已有脱敏导出工具。

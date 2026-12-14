@@ -32,7 +32,7 @@ bash test.sh --full --release
 
 ## 当前阶段
 
-2026-12-14：`eb42ca2` 已完成双 SDK 各 479 PASS / 0 FAIL / 13 ignored，全量离线实际执行 12/12 EXIT_0，Data 六组配对 A/B 与 M5/Allocation 审查完成。集中 Hot Path 优化结束，以该 commit 为已测基线（后续仅文档更新不继承为新测试运行）。不重复采集已有 benchmark；正式 M5 compare JSON、两个独立 feature allocation 断言、尾延迟归因仍未补齐。恢复 M3/M4 主线：以锁定 Core 标准消费者为准审查恢复、停机、报告交付剩余覆盖；真实计费、混仓/冻结及交易日切换需独立原生证据，缺失不等于通过。9 项 deferred / 2 项 blocked 保持，生产发送仍关闭。
+2026-12-14：`eb42ca2` 已完成双 SDK 各 479 PASS / 0 FAIL / 13 ignored，全量离线实际执行 12/12 EXIT_0，Data 六组配对 A/B 与 M5/Allocation 审查完成。集中 Hot Path 优化结束，以该 commit 为已测基线（后续仅文档更新不继承为新测试运行）。不重复采集已有 benchmark；正式 M5 compare JSON、两个独立 feature allocation 断言、尾延迟归因仍未补齐。M4 计划内补充离线专项已收尾：873a1ce 启动/运行期中止 10/10、050b3a7 report continuity 4/4、ae89308 实际 LiveNode runtime timeout recovery 2/2、57427f0 receipt/private fill 2/2，累计 18/18（各 commit 的独立测试，不是新全量回归）。下一主线 M3：已有六所日内费率、单手非零冻结/撤单释放与非空 QUICK/RESTART 证据不重复；实际跨日混仓、结算实收、费率有效性仍待补证，第一套 SimNow seed 此前连接超时未建立。M4 未知历史费用、身份/覆盖、gross position 及 Core Hosted 启动取消/经济修正限制仍保留。最近全量 9 项 deferred / 2 项 blocked 不自动改判，生产发送仍关闭。
 
 - [Data 验收契约与剩余覆盖](data-acceptance.md)
 - [Trader 阶段记录](trader-checkpoint.md)

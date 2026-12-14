@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，以 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider、命令、事件及报告契约为目标，将 CTP 提供的外部事实与能力转换为符合 Nautilus 语义、且遵守市场约束的行情与交易接口。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-14）：** `eb42ca2` 双 SDK 各 479 个单元测试通过（0 failed / 13 ignored），全量离线回归实际执行项 12/12 EXIT_0，Data 六组配对 A/B、独立 M5 和 Allocation 已采集并审查。集中 Hot Path 优化结束；保留 Data、Calendar、Provider 的已验证边界。生产交易仍关闭；9 项 deferred、2 项 blocked 不计通过，隔离 SDK fixture 不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
+> **开发状态（2026-12-14）：** `eb42ca2` 双 SDK 各 479 个单元测试通过（0 failed / 13 ignored），全量离线回归实际执行项 12/12 EXIT_0，Data 六组配对 A/B、独立 M5 和 Allocation 已采集并审查。集中 Hot Path 优化结束；M4 补充离线专项在 873a1ce、050b3a7、ae89308、57427f0 累计双 SDK 18/18 PASS，计划内离线范围收尾。保留 Data、Calendar、Provider 的已验证边界。生产交易仍关闭；最近全量回归的 9 项 deferred、2 项 blocked 不自动改判，隔离 SDK fixture 不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -53,7 +53,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
-**当前主线（2026-12-14）：** 已完成[总规范 §13.57–13.73](docs/architecture/ctp-refactoring-implementation.md) 的规划静态审查范围与后续集中 Hot Path 候选验收（见 [checkpoint](docs/testing/trader-checkpoint.md)）。冻结 `eb42ca2` 为已测本地实现基线；恢复 M3 实际计费及冻结/跨日事实补证、M4 Core 标准恢复和上游停机/经济修正限制。离线优先验证实际 LiveNode 消费者尚未覆盖的恢复、停机和交付场景；真实原生事实不足时保持门禁，在线验证须另行授权。M5 正式比较器输出、两个独立 allocation 断言和尾延迟根因隔离仍未补齐，不因已完成局部优化解除生产门禁。
+**当前主线（2026-12-14）：** 已完成[总规范 §13.57–13.73](docs/architecture/ctp-refactoring-implementation.md) 的规划静态审查范围与后续集中 Hot Path 候选验收（见 [checkpoint](docs/testing/trader-checkpoint.md)）。冻结 `eb42ca2` 为已测本地实现基线；M4 计划内离线恢复、停机、查询连续性和 receipt/fill 交接专项已收尾，保留未知历史费用、缺失身份、历史窗口、gross position 和上游停机/经济修正限制。恢复 M3 原生经济事实主线：已有六所日内费率/单手冻结与非空 QUICK/RESTART 实证不重复；优先实际跨交易日混仓、结算实收和费率有效性，第一套 SimNow 跨日种子此前因连接超时未建立。在线验证须独立授权，真实事实不足时保持门禁。M5 正式比较器输出、两个独立 allocation 断言和尾延迟根因隔离仍未补齐，不因已完成局部优化解除生产门禁。
 
 在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离开仓报单必须具备当前会话已验证的适用费率，否则本地拒绝，不在报单路径临时查询合约或费率。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
 
@@ -143,7 +143,7 @@ let builder = builder.add_data_client_with_routing(
 
 完整接入示例见 [node_data_tester.rs](examples/node_data_tester.rs)，包含客户端配置、统一 CTP 路由及策略订阅。
 
-**Trader 宿主配置（当前锁定 Nautilus 版本）：** CTP-only LiveNode 应保留 `reconciliation: true`，显式设置 `generate_missing_orders: false`、`reconciliation_lookback_mins: None`；若开启定期 open check，使用 `open_check_lookback_mins: None`。Core 默认允许生成缺失订单，`requires_authoritative_fills` 并不能全面阻止 position-only 合成成交。此为宿主全局策略，不由 Adapter 静默设置，多 Adapter 部署须评估其他 venue 的需求。详见[系统集成复审 §2.1](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。生产发送仍关闭。
+**Trader 宿主配置（当前锁定 Nautilus 版本）：** CTP-only LiveNode 应保留 `reconciliation: true`，显式设置 `generate_missing_orders: false`、`reconciliation_lookback_mins: None`；若开启定期 open check，使用 `open_check_lookback_mins: None`。Core 默认允许生成缺失订单，`requires_authoritative_fills` 并不能全面阻止 position-only 合成成交。此为宿主全局策略，不由 Adapter 静默设置，多 Adapter 部署须评估其他 venue 的需求。详见[系统集成复审 §2.1](docs/testing/system-integration-review-20261214.md#21-宿主-livenode-的权威成交配置静态复审补充)。锁定 Core 的 Hosted 模式 `handle.stop()` 不唤醒启动对账中的等待，宿主须设置有限 `timeout_reconciliation`；Owned 模式的 SIGTERM 可以中断该等待。Running 阶段的报告等待取消与原生查询自身超时不同，已取得双 SDK 隔离验证。生产发送仍关闭。
 
 ### Configuration
 
