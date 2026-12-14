@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Explicit isolated first SimNow account only. Never retry a failed phase.
 set -euo pipefail
-usage() { echo 'Usage: run-m3-path.sh --preflight SYMBOL FIRST_LOCAL | --observe SYMBOL FIRST_LOCAL SOURCE_RUN SHA256 | --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
+usage() { echo 'Usage: run-m3-path.sh --preflight SYMBOL FIRST_LOCAL | --observe SYMBOL FIRST_LOCAL SOURCE_RUN SHA256 | --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish|--finish-economic-only --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 phase="$1"
 if [[ "$phase" == --preflight ]]; then
@@ -18,8 +18,15 @@ case "$symbol" in m2701|MA701|IF2701|ps2701) ;; *) usage ;; esac
 case "$phase" in
     --preflight|--observe) ;;
     --seed) [[ $# == 4 ]] || usage; mode=--m3-path-seed ;;
-    --resume|--finish) [[ $# == 6 && "$6" =~ ^[0-9a-f]{64}$ && -f "$5/events.jsonl" && -f "$5/summary.json" ]] || usage
-        mode="--m3-path-${phase#--}" ;;
+    --resume|--finish|--finish-economic-only) [[ $# == 6 && "$6" =~ ^[0-9a-f]{64}$ && -f "$5/events.jsonl" && -f "$5/summary.json" ]] || usage
+        if [[ "$phase" == --finish-economic-only ]]; then
+            # Explicitly selected by the operator only after a read-only
+            # replay failure. Native finish still requires the same exact
+            # same-day source, inventory, orders, trades and fee checkpoint.
+            mode=--m3-path-finish
+        else
+            mode="--m3-path-${phase#--}"
+        fi ;;
     *) usage ;;
 esac
 umask 077
@@ -89,6 +96,10 @@ else
     args+=(--source "$5")
 fi
 echo "Results: $out"
+if [[ "$phase" == --finish-economic-only ]]; then
+    printf '%s\n' 'REPLAY_EVIDENCE_DEFERRED_EXPLICIT_OPERATOR_SELECTION' > "$out/replay-status.txt"
+    echo 'Economic path only: no replay acceptance; native checkpoint gate unchanged.'
+fi
 # Two independent read-only sessions precede the final order session.
 # Record differences, but do not treat replay completeness as established.
 if [[ "$phase" == --finish ]]; then
