@@ -221,8 +221,8 @@ impl DataActor for FixtureStrategy {
                 let prior = cache.order(&old).context("Missing retained prior-day order")?;
                 let current_venue = native_facts::order_id(instrument, "20261202", "42")?;
                 let current = cache.client_order_id(&current_venue).context("Missing independent current-day order")?;
-                ensure!(*current != old && prior.status() == OrderStatus::Accepted
-                    && cache.order(current).context("Missing current-day Core order")?.status() == OrderStatus::Accepted,
+                ensure!(current != old && prior.status() == OrderStatus::Accepted
+                    && cache.order(&current).context("Missing current-day Core order")?.status() == OrderStatus::Accepted,
                     "Missing-order omission must not close or alias either order");
             }
             self.finish(OrderStatus::Accepted);
