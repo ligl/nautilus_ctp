@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
 # Explicit isolated first SimNow account only. Never retry a failed phase.
 set -euo pipefail
-usage() { echo 'Usage: run-m3-path.sh --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
-[[ $# -ge 4 && "$2" == --confirm-settlement ]] || usage
-phase="$1"; symbol="$3"; local_profile="$4"
+usage() { echo 'Usage: run-m3-path.sh --preflight SYMBOL FIRST_LOCAL | --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
+[[ $# -ge 1 ]] || usage
+phase="$1"
+if [[ "$phase" == --preflight ]]; then
+    [[ $# == 3 ]] || usage
+    symbol="$2"; local_profile="$3"
+else
+    [[ $# -ge 4 && "$2" == --confirm-settlement ]] || usage
+    symbol="$3"; local_profile="$4"
+fi
 case "$symbol" in m2701|MA701|IF2701|ps2701) ;; *) usage ;; esac
 case "$phase" in
+    --preflight) ;;
     --seed) [[ $# == 4 ]] || usage; mode=--m3-path-seed ;;
     --resume|--finish) [[ $# == 6 && "$6" =~ ^[0-9a-f]{64}$ && -f "$5/events.jsonl" && -f "$5/summary.json" ]] || usage
         mode="--m3-path-${phase#--}" ;;
     *) usage ;;
 esac
 umask 077
-unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST \
+unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
+      CTP_CAPTURE_M3_PATH_TEST CTP_CAPTURE_SETTLEMENT_STATUS CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST \
       CTP_CAPTURE_M3_MIXED_TEST CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 \
       CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 CTP_CAPTURE_M3_PATH_SOURCE CTP_CAPTURE_M3_PATH_SHA256 \
       CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_SETTLEMENT_BODY_PATH \
@@ -29,10 +38,22 @@ try:
 except (OSError,ValueError,KeyError,AssertionError):
     raise SystemExit("Invalid first SimNow endpoint profile") from None
 PY
-export CTP_CAPTURE_M3_PATH_TEST=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_SIMNOW_INSTRUMENT="$symbol"
-export CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1
+export CTP_CAPTURE_NATIVE_DIAGNOSTICS=1 CTP_SIMNOW_INSTRUMENT="$symbol"
 mkdir -p test_data/local/evidence/validation
 out=$(mktemp -d test_data/local/evidence/validation/m3-path.XXXXXX)
+if [[ "$phase" == --preflight ]]; then
+    # Separate read-only availability/flat-target check; never enable orders
+    # or confirm settlement. No automatic transition into seed.
+    export CTP_CAPTURE_QUERY_ONLY=1
+    echo "Results: $out"
+    timeout 210s "$probe" config/test-environments/simnow.example.toml "$local_profile" --read-only 2>&1 | tee "$out/preflight.log"
+    run=$(sed -n 's/^Evidence directory: //p' "$out/preflight.log" | tail -n1)
+    [[ -n "$run" && -f "$run/summary.json" ]] || { echo 'Missing read-only capture; STOP'; exit 2; }
+    python3 tests/regression/verify-m3-simnow-trial.py --preflight "$run" | tee "$out/preflight.json"
+    echo "Capture: $run"
+    exit 0
+fi
+export CTP_CAPTURE_M3_PATH_TEST=1 CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT=1
 profile="$out/orders-profile.toml"
 python3 - "$profile" <<'PY'
 from pathlib import Path
