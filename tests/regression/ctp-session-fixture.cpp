@@ -290,6 +290,18 @@ public:
                         spi_->OnRtnTrade(&row);
                     }
                 }
+                if (const auto pending = std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
+                    if (const int id = runtime_pending_request_.load()) {
+                        const auto finish = std::string(pending) + ".finish";
+                        if (std::filesystem::remove(finish, error)) {
+                            runtime_pending_request_.store(0);
+                            runtime_completed_request_.store(id);
+                            std::printf("Fixture Trader completed abandoned native request %d\n", id);
+                            std::fflush(stdout);
+                            spi_->OnRspQryOrder(nullptr, nullptr, id, true);
+                        }
+                    }
+                }
                 if (trigger && std::filesystem::remove(trigger, error)) {
                     disconnected_ = true;
                     spi_->OnFrontDisconnected(4097);
@@ -645,8 +657,34 @@ public:
                 spi_->OnRspQryOrder(nullptr, nullptr, id, true);
                 return 0;
             }
+            if (std::getenv("CTP_FIXTURE_REPORT_CONTINUITY")) {
+                if (const int old = runtime_completed_request_.load()) {
+                    // A stale row and terminal from the earlier request
+                    // precede the current query's legitimate response.
+                    if (old == id || runtime_followup_seen_) {
+                        std::puts("ERROR: reused or duplicate report continuity request");
+                        std::fflush(stdout);
+                        return -98;
+                    }
+                    runtime_followup_seen_ = true;
+                    auto stale = private_order_row(false, false, "101", "     42");
+                    auto fresh = private_order_row(false, false, "102", "     43");
+                    std::printf("Fixture Trader injected old request %d before fresh request %d\n", old, id);
+                    std::fflush(stdout);
+                    spi_->OnRspQryOrder(&stale, nullptr, old, false);
+                    spi_->OnRspQryOrder(nullptr, nullptr, old, true);
+                    spi_->OnRspQryOrder(&fresh, nullptr, id, true);
+                    return 0;
+                }
+                if (runtime_pending_request_.load() != 0) {
+                    std::puts("ERROR: concurrent native report requests");
+                    std::fflush(stdout);
+                    return -98;
+                }
+                runtime_pending_request_.store(id);
+            }
             // The first mass status was empty and complete. The next
-            // query belongs to Core's periodic open-order reconciliation.
+            // query belongs to a standard report collection.
             // Its partial row must never be applied as a complete report.
             auto partial = private_order_row(false, false, "101", "     42");
             spi_->OnRspQryOrder(&partial, nullptr, id, false);
@@ -1549,6 +1587,9 @@ private:
     bool runtime_initial_order_seen_ = false;
     bool runtime_initial_trade_seen_ = false;
     bool runtime_initial_position_seen_ = false;
+    std::atomic<int> runtime_pending_request_{0};
+    std::atomic<int> runtime_completed_request_{0};
+    bool runtime_followup_seen_ = false;
     std::jthread worker_;
 };
 }

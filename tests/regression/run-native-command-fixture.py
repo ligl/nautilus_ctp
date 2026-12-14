@@ -167,6 +167,8 @@ def main():
                        help="Owned signal stop, Hosted handle-stop boundary, and startup reconciliation timeout")
     modes.add_argument("--runtime-abort", action="store_true",
                        help="stop during periodic open-order reconciliation, with and without private activity")
+    modes.add_argument("--report-continuity", action="store_true",
+                       help="consumer timeout with late SDK completion and native query timeout")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -190,7 +192,7 @@ def main():
         # the obsolete position-detail recovery protocol.
         if args.startup_abort or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
-                or args.cancel_denied or args.command_races or args.working_recovery or args.runtime_abort):
+                or args.cancel_denied or args.command_races or args.working_recovery or args.runtime_abort or args.report_continuity):
             for scenario in ("startup-stop", "startup-hosted-stop", "startup-timeout"):
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
@@ -218,7 +220,7 @@ def main():
                 return
         if args.runtime_abort or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
-                or args.cancel_denied or args.command_races or args.working_recovery):
+                or args.cancel_denied or args.command_races or args.working_recovery or args.report_continuity):
             for scenario in ("runtime-stop", "runtime-private-stop"):
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
@@ -247,6 +249,38 @@ def main():
                 assert "ERROR: unexpected runtime" not in result.stdout, scenario
                 assert f"standard LiveNode runtime abort: {scenario} PASS" in result.stdout, scenario
             if args.runtime_abort:
+                return
+        if args.report_continuity or not (args.lifecycle_only or args.settlement_cents
+                or args.multi_cancel or args.on_demand_rates or args.modify_denied
+                or args.cancel_denied or args.command_races or args.working_recovery):
+            for scenario in ("late-completion", "native-timeout"):
+                marker = Path(directory) / scenario
+                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="report-continuity",
+                                 CTP_FIXTURE_RUNTIME_ORDER_FILE=str(marker),
+                                 CTP_FIXTURE_REPORT_CONTINUITY=scenario)
+                result = subprocess.run(
+                    ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                     "--lib", "execution::tests::native_report_timeout_continuity",
+                     "--", "--exact", "--ignored", "--nocapture"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+                )
+                print(result.stdout, flush=True)
+                assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, scenario
+                assert marker.is_file(), scenario
+                for fact in ("order", "trade", "position"):
+                    assert result.stdout.count(f"Fixture Trader initial {fact} coverage completed") == 1, scenario
+                assert result.stdout.count("Fixture Trader runtime order query pending") == 1, scenario
+                late = int(scenario == "late-completion")
+                assert result.stdout.count("Consumer report collection canceled with native query pending") == late, scenario
+                assert result.stdout.count("Fixture Trader completed abandoned native request") == late, scenario
+                assert result.stdout.count("Fixture Trader injected old request") == late, scenario
+                assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
+                assert result.stdout.count("Fixture Trader released") == 1, scenario
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scenario
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scenario
+                assert "ERROR:" not in result.stdout, scenario
+                assert f"native report timeout continuity: {scenario} PASS" in result.stdout, scenario
+            if args.report_continuity:
                 return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
         for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races or args.working_recovery else ("same", "next", "explicit", "partial", "full")):

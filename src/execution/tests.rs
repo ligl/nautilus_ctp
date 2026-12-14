@@ -703,6 +703,116 @@ async fn native_trader_lifecycle_generation() -> Result<()> {
     Ok(())
 }
 
+// Native report task cancellation is not native request cancellation.
+// Keep this separate from the LiveNode stop tests: the public task
+// contract is exercised directly, with a deterministic SDK completion
+// marker rather than timing an undocumented Core log or adding a hook.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires compiled isolated local Trader SDK fixture"]
+async fn native_report_timeout_continuity() -> Result<()> {
+    use std::path::PathBuf;
+    use nautilus_common::{live::runner::set_system_event_sender,
+        messages::{ExecutionEvent, SystemEvent, system::SocketState}};
+    use crate::config::CtpAuthentication;
+
+    let library = PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+    ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+        "Isolated fixture required");
+    let scenario = std::env::var("CTP_FIXTURE_REPORT_CONTINUITY")?;
+    ensure!(matches!(scenario.as_str(), "late-completion" | "native-timeout"), "Unknown report continuity scenario");
+    let marker = PathBuf::from(std::env::var("CTP_FIXTURE_RUNTIME_ORDER_FILE")?);
+    let finish_marker = marker.with_extension("finish");
+    ensure!(!marker.exists() && !finish_marker.exists(), "Report fixture markers must start absent");
+    let (system_tx, mut systems) = mpsc::unbounded_channel::<SystemEvent>();
+    set_system_event_sender(system_tx);
+    let (exec_tx, mut events) = mpsc::unbounded_channel::<ExecutionEvent>();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = commands::tests::contract();
+    let id = instrument.id();
+    cache.borrow_mut().add_instrument(instrument)?;
+    let trader = nautilus_common::msgbus::get_message_bus().borrow().trader_id;
+    let mut client = CtpExecutionClient::new(trader, ClientId::from("CTP"), CacheView::new(cache.clone()),
+        CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
+                authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+            },
+            exchanges: vec![CtpExchange::Shfe], account_id: AccountId::from("CTP-TEST"),
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(12), rate_instruments: vec![], account_refresh_interval: None,
+        })?;
+    client.emitter.set_sender(exec_tx);
+    client.connect().await?;
+    let SystemEvent::SocketState(connected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+        .await?.context("Missing connected event")? else { bail!("Expected socket event"); };
+    assert_eq!(connected.state, SocketState::Connected);
+    let ExecutionEvent::Account(account) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await?.context("Missing reported account")? else { bail!("Expected account event"); };
+    assert!(account.is_reported);
+    let generation = client.generation.load(Ordering::Acquire);
+    assert_ne!(generation, 0);
+    let mass = client.generate_mass_status(None).await?.context("Missing initial mass")?;
+    assert!(mass.order_reports().is_empty() && mass.fill_reports().is_empty() && mass.position_reports().is_empty());
+    assert!(client.execution_routes.is_active(generation));
+    let command = || GenerateOrderStatusReports::new(nautilus_core::UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(), true, Some(id), None, None, None, None);
+    let task = client.generate_order_status_reports_task(&command()).context("Missing report task")?;
+    let mut collection = task.collection;
+    // Prove the native request was accepted before canceling its caller.
+    tokio::select! {
+        _ = &mut collection => bail!("Report unexpectedly completed before native marker"),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            while !marker.is_file() { tick.tick().await; }
+        }) => result?,
+    }
+    if scenario == "late-completion" {
+        // A consumer deadline abandons collection and its continuation.
+        // Do not invalidate or cancel the native worker's accepted query.
+        assert!(tokio::time::timeout(Duration::from_millis(100), collection).await.is_err());
+        let error = (task.finish)().unwrap_err();
+        assert!(format!("{error:#}").contains("report collection stopped without a result"), "{error:#}");
+        assert!(client.is_connected());
+        assert_eq!(client.generation.load(Ordering::Acquire), generation);
+        println!("Consumer report collection canceled with native query pending");
+        std::fs::write(&finish_marker, b"complete original query")?;
+        // The next report is collected through the same worker and
+        // generation. Its SDK call emits the old request ID again first.
+        let rows = tokio::time::timeout(Duration::from_secs(10),
+            client.generate_order_status_reports(&command())).await??;
+        assert_eq!(rows.len(), 1, "Old response must not enter fresh result");
+        assert_eq!(rows[0].venue_order_id, native_facts::order_id(id, "20261201", "43")?);
+        assert_eq!(rows[0].order_status, OrderStatus::Accepted);
+        assert!(client.is_connected() && client.execution_routes.is_active(generation));
+        assert_eq!(client.generation.load(Ordering::Acquire), generation);
+        assert!(events.try_recv().is_err(), "Report query must not publish an execution event");
+        assert!(systems.try_recv().is_err(), "No second transport lifecycle");
+        client.disconnect().await?;
+    } else {
+        // In contrast, an accepted SDK query with no terminal response
+        // exceeds its own deadline. QueryGuard invalidates the generation.
+        tokio::time::timeout(Duration::from_secs(20), collection).await?;
+        let error = (task.finish)().unwrap_err();
+        assert!(format!("{error:#}").contains("CTP independent report query timed out"), "{error:#}");
+        let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+            .await?.context("Missing invalidated transport event")? else { bail!("Expected socket event"); };
+        assert_eq!(disconnected.state, SocketState::Disconnected);
+        assert!(!client.is_connected());
+        assert_eq!(client.generation.load(Ordering::Acquire), 0);
+        assert!(client.generate_order_status_reports(&command()).await.is_err());
+        assert!(client.disconnect().await.is_err(), "Native timeout must reach the owner");
+    }
+    assert!(client.native_slot.ensure_idle().is_ok());
+    assert!(client.session_evidence.lock().unwrap().is_none());
+    assert!(cache.borrow().orders_refs(None, None, None, None, None).is_empty(),
+        "Collection must not apply Core events");
+    assert!(events.try_recv().is_err() && systems.try_recv().is_err());
+    println!("native report timeout continuity: {scenario} PASS");
+    Ok(())
+}
+
 // Shared test-only measurement. Sample timings include Instant overhead;
 // never subtract an assumed timer cost or treat sampled rate as end-to-end throughput.
 // Keep the original Vec/timing implementation in ordinary builds. The
