@@ -835,11 +835,13 @@ impl TerminalReceipt {
             "CTP late order conflicts with terminal native selector");
         ensure!(row.traded >= 0 && i64::from(row.traded) <= self.filled,
             "CTP late order has new execution quantity; reconciliation required");
-        match row.state {
+        match row.report_state() {
             Some(crate::ctp_api::OrderState::Canceled) => {
                 let (quantity, at) = self.canceled.context("Missing terminal cancellation witness")?;
                 let inserted = native_facts::event_time(&row.insert_date, &row.insert_time)?;
-                ensure!(quantity == row.traded && at <= observed
+                let leaves = self.native_quantity - quantity;
+                ensure!(quantity == row.traded && leaves > 0
+                    && (row.remaining == 0 || row.remaining == leaves) && at <= observed
                     && native_facts::cancellation_time(&row.insert_date, &row.trading_day,
                         &row.cancel_time, inserted, at)? == at,
                     "CTP contradictory terminal cancellation");
@@ -1320,6 +1322,19 @@ mod tests {
             offset: Some(Offset::Open), speculative: true, quantity: 1, price: Some(Decimal::from(3100)),
             date: day.into(), time: "09:01:00".into(), trading_day: day.into(),
         }, "test", "investor"));
+        // A terminal replay must obey the same cancellation quantity
+        // contract as an ordinary native report. Both documented remaining
+        // representations are accepted; impossible values are not duplicates.
+        let receipt = &worker.local_orders.terminal[&owner];
+        let mut replay = receipt.venue.as_ref().unwrap().1.order().clone();
+        for remaining in [0, 1] {
+            replay.remaining = remaining;
+            receipt.verify_order(&replay, at)?;
+        }
+        for remaining in [-1, 2] {
+            replay.remaining = remaining;
+            assert!(receipt.verify_order(&replay, at).is_err());
+        }
         // The same TradeID is already awaiting an order with a different OrderSysID.
         let held_venue = order_id(id, day, "43")?;
         let pending = fill("43", "102");
