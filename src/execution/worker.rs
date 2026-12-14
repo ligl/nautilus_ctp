@@ -149,6 +149,23 @@ fn account_refresh_deadline(
         .or_else(|| changed.then_some(next_query))
 }
 
+/// Direct order queries have no Core-thread task finalizer. Validate the
+/// local observation cut before projection and again before returning or
+/// enqueueing its result. This is not an atomic remote snapshot or Core ACK.
+fn ensure_order_query_cut(
+    current: &AtomicU64,
+    epoch: u64,
+    evidence: &TraderSessionEvidence,
+    revision: (u64, u64),
+    routes: &super::routing::ExecutionRoutes,
+) -> Result<()> {
+    routes.ensure_healthy(epoch)?;
+    ensure!(epoch != 0 && current.load(Ordering::Acquire) == epoch
+        && evidence.is_transport_valid() && evidence.activity_revision() == revision,
+        "CTP order query evidence changed");
+    Ok(())
+}
+
 /// Nonzero native generations are monotonically allocated for this client;
 /// zero is reserved for disconnected admission. Exhaustion cannot wrap.
 pub(super) fn allocate_generation(sequence: &AtomicU64) -> Result<u64> {
@@ -621,6 +638,8 @@ impl TraderWorker {
                                     && session_evidence.is_transport_valid(), "CTP pending query belongs to expired session");
                                 let day = session.login_trading_day()?.to_owned();
                                 ensure!(self.ready(), "CTP pending query has no local native submit owner");
+                                let revision = session_evidence.activity_revision();
+                                ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
                                 let mut consume = |event| self.observe_private(epoch, &day, event);
                                 let batch = session.collect_report(
                                     ReportQuery::Orders(Some((definition.id(), definition.raw_symbol().to_string()))),
@@ -628,9 +647,11 @@ impl TraderWorker {
                                 let ReportRows::Orders(rows) = batch.rows else {
                                     return Err(anyhow!("CTP unexpected pending order response"));
                                 };
-                                ensure!(batch.trading_day == day && self.generation.load(Ordering::Acquire) == epoch
-                                    && session_evidence.is_transport_valid(), "CTP pending order query scope changed");
-                                self.project_pending_query(&context, &rows, &day, batch.observed, epoch)
+                                ensure!(batch.trading_day == day, "CTP pending order query scope changed");
+                                ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
+                                let report = self.project_pending_query(&context, &rows, &day, batch.observed, epoch)?;
+                                ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
+                                Ok(report)
                             });
                             if let Some(response) = response {
                                 let _ = response.send(result);
@@ -655,11 +676,10 @@ impl TraderWorker {
                                     && session_evidence.is_transport_valid(),
                                     "CTP order query belongs to an unavailable or expired session");
                                 let revision = session_evidence.activity_revision();
+                                ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
                                 let rows = self.collect_order_rows(session, definition.id(),
                                     definition.raw_symbol().as_str(), &trading_day).await?;
-                                ensure!(self.generation.load(Ordering::Acquire) == epoch
-                                    && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
-                                    "CTP order query evidence changed");
+                                ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
                                 let observation = self.scoped_orders(epoch, venue, rows)?;
                                 let mut report = reports::project_targeted_report(
                                     self.emitter.account_id(), &definition, venue, &trading_day, &observation.value,
@@ -667,6 +687,7 @@ impl TraderWorker {
                                 reports::check_report_terms(&context, &report)?;
                                 report.client_order_id = Some(context.identity.client_order_id);
                                 let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;
+                                ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
                                 self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
                                 if canceled && self.physical.is_some() {
                                     self.mark_query_cancel_enqueued(venue, epoch)?;
@@ -851,6 +872,38 @@ mod tests {
         assert_eq!(account_refresh_deadline(true, true, None, now), Some(now));
         assert_eq!(account_refresh_deadline(false, true, None, now), None);
         assert_eq!(next_account_poll(paced, Some(interval)), Some(paced + interval));
+    }
+
+    #[test]
+    fn direct_order_query_cut_rejects_stale_or_faulted_evidence() -> Result<()> {
+        use nautilus_common::cache::Cache;
+        use nautilus_model::{identifiers::{AccountId, ClientId, Venue}, reports::ExecutionMassStatus};
+        let generation = AtomicU64::new(1);
+        let routes = super::super::routing::ExecutionRoutes::default();
+        let evidence = TraderSessionEvidence::for_test();
+        let revision = evidence.activity_revision();
+        let check = || ensure_order_query_cut(&generation, 1, &evidence, revision, &routes);
+        check()?; // An inactive read-only report route is legal.
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), AccountId::from("CTP-TEST"),
+            Venue::from("CTP"), nautilus_core::UnixNanos::default(), None);
+        routes.activate(1, &generation, &evidence, &Cache::default(), &mass, &[], &[], true)?;
+        check()?;
+        generation.store(2, Ordering::Release);
+        assert!(check().is_err());
+        generation.store(1, Ordering::Release);
+        evidence.mark_private_update_for_test();
+        assert!(check().is_err());
+        let updated = evidence.activity_revision();
+        ensure_order_query_cut(&generation, 1, &evidence, updated, &routes)?;
+        routes.record_fault(1, "conflicting attribution".into());
+        assert!(evidence.is_transport_valid());
+        assert_eq!(evidence.activity_revision(), updated);
+        assert!(ensure_order_query_cut(&generation, 1, &evidence, updated, &routes)
+            .unwrap_err().to_string().contains("route invalidated"));
+        let inactive = super::super::routing::ExecutionRoutes::default();
+        evidence.invalidate_for_test();
+        assert!(ensure_order_query_cut(&generation, 1, &evidence, updated, &inactive).is_err());
+        Ok(())
     }
 
     #[test]
