@@ -1094,3 +1094,7 @@ Owner 本机 fast-forward 至 4549768。首次使用文档占位 FIRST_LOCAL.tom
 ### 2026-12-14：Owner TTS 74cbbd7 初次构建与 feature 修正
 
 Owner 本机 TTS 6.7.11 独立构建（当前 binding f5d1e32）在 capture lib.rs:1452 E0425：共享 run_collector 的 cfg!(feature="simnow") 布尔表达式仍解析被 #[cfg(feature="simnow")] 排除的 native_diagnostics。f25a050 改为编译期分离 quota_supported，TTS 固定 false，SimNow 保持原有诊断、query_only、credentials 及 read-only 条件；不改变生产 Adapter、SDK pin 或权限。Python verify-tts-rollover.py self-test PASS；bash -n 无输出，实际 preflight 因探针未构建而在本地文件检查停止，未连接柜台、未报撤单。修正后须重新编译 TTS，采用 && 顺序执行 self-test/shell syntax/preflight；本次修正尚未编译运行。原厂 M3 与 TTS native/Core 验收门禁保持独立。
+
+### 2026-12-14：Owner TTS 80602bc 构建通过，运行库缺失
+
+Owner TTS 6.7.11 独立 build 2.90s PASS，无编译警告；Python self-test PASS，shell syntax PASS，运行时 preflight 退出1（validation/tts-rollover.Htip8i/preflight.log）。本机日志明确 Error: Read library test_data/local/sdk/tts/6.7.11/lib/thostmduserapi_se.so / os error 2；源码 prepare_run 在 native Create/Init 之前读取并校验两库。未连接柜台，Trader 库实际是否存在尚未知，不归因于账户、认证或交易日。7325d43 增加独立 restore-tts-sdk.py，仅恢复 ENV-PREP-001 两个已知 SHA256 的 runtime libraries，优先已存在/历史 target 路径或明确提供的原始 archive/source-dir，不联网、不加载 SDK、不改头文件、不覆盖不同内容。历史原包 SHA256 亦固定；原始下载为 HTTP，哈希校验是与已记录字节的一致性，不声称厂商签名认证。工具尚未本机执行，恢复成功后先复用已编译 probe 运行 --preflight。TTS/M3 原生及 Core 验收均未通过，production admission NONE。
