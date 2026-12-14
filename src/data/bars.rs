@@ -211,8 +211,8 @@ impl BarSeries {
         // observed before this subscription was primed.
         if !was_primed || (self.skip_opening_auction && observation.opening_auction.is_some()) {
             observation.activity = BarActivity::Rebase;
-            observation.continuous_delta = None;
-            observation.opening_prefix = false;
+            observation.continuity_evidence = None;
+            observation.opening_prefix_verified = false;
             observation.opening_auction = None;
             observation.day_extrema = None;
         }
@@ -472,8 +472,8 @@ impl BarSeries {
             session,
             timestamp,
             activity,
-            continuous_delta,
-            opening_prefix,
+            continuity_evidence,
+            opening_prefix_verified,
             mut opening_auction,
             day_extrema,
             received,
@@ -495,7 +495,7 @@ impl BarSeries {
         // contract. Only a window containing the open can own the auction
         // and the entire positive delta. Zero can establish a later prefix
         // without moving the auction volume forward.
-        let auction_prefix = opening_prefix
+        let auction_prefix = opening_prefix_verified
             && matches!(activity, BarActivity::Trade { .. } | BarActivity::NoTrade);
         let unresolved_auction = auction_prefix && start > session.start
             && matches!(activity, BarActivity::Trade { .. });
@@ -526,7 +526,7 @@ impl BarSeries {
         // (known zero amount, or direct adjacent no-auction zero quantity
         // without an explicit amount conflict). Require this subscription's
         // own matching admitted endpoint as well.
-        let admitted_bridge = previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
+        let admitted_bridge = previous.as_ref().zip(continuity_evidence).is_some_and(|(prior, evidence)| {
                 prior.session == evidence.previous_session
                     && prior.session.trading_day == session.trading_day
                     && prior.timestamp == evidence.previous_timestamp
@@ -534,7 +534,7 @@ impl BarSeries {
                     && elapsed >= prior.elapsed
             });
         let auction_bridge = auction_prefix && admitted_bridge && start <= session.start
-            && continuous_delta.is_some_and(|evidence| evidence.previous_session != session
+            && continuity_evidence.is_some_and(|evidence| evidence.previous_session != session
                 && evidence.previous_close_covered);
         let direct_bridge = !auction_prefix && opening_auction.is_none() && admitted_bridge;
         let zero_bridge = direct_bridge && matches!(activity, BarActivity::NoTrade);
@@ -543,10 +543,10 @@ impl BarSeries {
         // only if the entire right-phase prefix fits this period's window.
         // Require this subscription's own admitted left endpoint.
         let cross_phase_positive = !auction_prefix && matches!(activity, BarActivity::Trade { .. })
-            && continuous_delta.is_some_and(|evidence| evidence.previous_session != session);
+            && continuity_evidence.is_some_and(|evidence| evidence.previous_session != session);
         let reopen_bridge = cross_phase_positive && direct_bridge
             && start <= session.start
-            && continuous_delta.is_some_and(|evidence| evidence.previous_close_covered);
+            && continuity_evidence.is_some_and(|evidence| evidence.previous_close_covered);
         let unresolved_reopen = cross_phase_positive
             && (!reopen_bridge || (same_window.is_none() && start != session.start));
         // A later window in an already observed continuous phase does

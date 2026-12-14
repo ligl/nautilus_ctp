@@ -1296,7 +1296,7 @@ fn matching_subscription_baseline_excludes_only_historical_auction_quantity(
         }
         if let Some(admitted) = bars.admit_source(observed, observation) {
             if index == 3 {
-                assert_eq!(admitted.opening_prefix, publish);
+                assert_eq!(admitted.opening_prefix_verified, publish);
                 assert_eq!(matches!(admitted.activity, bar_observation::BarActivity::Rebase), !publish);
                 assert_eq!(admitted.opening_auction.map(|trade| trade.quantity),
                     (publish && additional_matching > 0).then_some(additional_matching as u64));
@@ -1839,8 +1839,8 @@ fn invalid_window_inputs_and_quantity_overflow_cannot_produce_a_bar() {
         session, timestamp: session.start + offset,
         received: (session.start + offset).into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity },
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None, day_extrema: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None, day_extrema: None,
     };
     // Synthetic internal range test, not a claim about native i32 Volume.
     bar.ingest_on_day(observe(0, u64::MAX), &plan);
@@ -1872,8 +1872,8 @@ fn incomplete_progress_is_sticky_until_a_new_window(
         timestamp: session.start + second * bar_schedule::SECOND,
         received: (session.start + second * bar_schedule::SECOND).into(),
         activity,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     let trade = BarActivity::Trade { price: Price::from("100"), quantity: 2 };
@@ -2002,8 +2002,8 @@ fn ordinary_planned_bar_does_not_require_tail_evidence(
         timestamp: session.start,
         received: (session.start).into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity: 2 },
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     bars.ingest_on_day(first, &plan);
@@ -2050,7 +2050,7 @@ fn bar_spanning_a_recess_requires_independent_phase_edges(
     let kind = test_bar_type(instrument.id, "30-MINUTE");
     let mut bars = BarSeries::new(kind, bars::period(kind, instrument.id).unwrap());
     let observe = |session, timestamp, activity| BarObservation {
-        session, timestamp, received: timestamp.into(), activity, continuous_delta: None, opening_prefix: false, opening_auction: None, day_extrema: None,
+        session, timestamp, received: timestamp.into(), activity, continuity_evidence: None, opening_prefix_verified: false, opening_auction: None, day_extrema: None,
     };
     let trade = BarActivity::Trade { price: Price::from("100"), quantity: 1 };
     let minute = bar_schedule::MINUTE;
@@ -2110,7 +2110,7 @@ fn ordinary_prior_window_is_unchanged_by_following_sampled_increment(
         let input = TimedSnapshot::new(&frame, &instrument).unwrap();
         if let Some(observation) = source.ingest_with_calendar(&input, &instrument, exchange, "RB").unwrap() {
             if index == 3 {
-                assert_eq!(observation.continuous_delta.is_some(), increment > 0 || known_turnover);
+                assert_eq!(observation.continuity_evidence.is_some(), increment > 0 || known_turnover);
                 assert_eq!(matches!(observation.activity, BarActivity::NoTrade), increment == 0);
             }
             bars.ingest_on_day(observation, source.plan().unwrap());
@@ -2294,7 +2294,7 @@ fn same_phase_positive_cross_window_increment_is_sampled_consistently(
             if frame.update_time.as_str() == "09:01:00" {
                 // The same observed increment is sampled for every period.
                 assert!(matches!(observation.activity, BarActivity::Trade { quantity: 3, .. }));
-                assert_eq!(observation.continuous_delta.unwrap().previous_timestamp,
+                assert_eq!(observation.continuity_evidence.unwrap().previous_timestamp,
                     row(previous, 0, 0).received.as_u64());
             }
             for bars in &mut series {
@@ -2360,8 +2360,8 @@ fn direct_bar_ohlc_excludes_carried_prices_when_the_window_has_trades(
         timestamp: session.start + offset * second,
         received: (session.start + offset * second).into(),
         activity,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     let trade = |price| BarActivity::Trade { price, quantity: 2 };
@@ -2440,8 +2440,8 @@ fn ordered_pending_windows_preserve_unaffected_prefix_and_recovery() {
         timestamp: session.start + offset * second,
         received: (session.start + offset * second).into(),
         activity,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     let trade = |price| BarActivity::Trade { price, quantity: 2 };
@@ -2494,8 +2494,8 @@ fn draining_a_cutoff_cannot_close_a_window_that_became_due_later() {
             timestamp: session.start + second * bar_schedule::SECOND,
             received: (session.start + second * bar_schedule::SECOND).into(),
             activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
-            continuous_delta: None,
-            opening_prefix: false, opening_auction: None,
+            continuity_evidence: None,
+            opening_prefix_verified: false, opening_auction: None,
             day_extrema: None,
         }, &plan);
     }
@@ -2530,8 +2530,8 @@ fn ordinary_later_window_does_not_require_near_start_snapshot() {
         timestamp: session.start + second * bar_schedule::SECOND,
         received: (session.start + second * bar_schedule::SECOND).into(),
         activity,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     let trade = BarActivity::Trade { price: Price::from("100"), quantity: 1 };
@@ -2814,8 +2814,8 @@ fn ingest_calendar_days(
                         timestamp,
                         received: (timestamp).into(),
                         activity: BarActivity::Trade { price, quantity: 1 },
-                        continuous_delta: None,
-                        opening_prefix: auction,
+                        continuity_evidence: None,
+                        opening_prefix_verified: auction,
                         opening_auction: auction.then(|| AuctionTrade {
                             price: Price::from("101"),
                             quantity: 1,
@@ -2836,8 +2836,8 @@ fn ingest_calendar_days(
                     timestamp: session.end,
                     received: (session.end).into(),
                     activity: BarActivity::NoTrade,
-                    continuous_delta: None,
-                    opening_prefix: false, opening_auction: None,
+                    continuity_evidence: None,
+                    opening_prefix_verified: false, opening_auction: None,
                     day_extrema: Some((low, high)),
                 },
                 &plan, exchange, "RB", instrument,
@@ -2973,8 +2973,8 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
                             price: trade_price,
                             quantity: 1,
                         },
-                        continuous_delta: None,
-                        opening_prefix: false, opening_auction: None,
+                        continuity_evidence: None,
+                        opening_prefix_verified: false, opening_auction: None,
                         day_extrema: (timestamp == captured_minute)
                             .then(|| (price(low - 3), price(high + 3))),
                     },
@@ -3008,8 +3008,8 @@ fn calendar_bar_uses_captured_day_extrema_without_repricing_the_minute(
                 timestamp: session.end,
                 received: (session.end).into(),
                 activity: BarActivity::NoTrade,
-                continuous_delta: None,
-                opening_prefix: false, opening_auction: None,
+                continuity_evidence: None,
+                opening_prefix_verified: false, opening_auction: None,
                 day_extrema: None,
             },
             &plan, exchange, &product, &instrument,
@@ -3113,8 +3113,8 @@ fn a_gap_retires_pending_intraday_windows_without_reopening_closed_bars() {
         received: (timestamp).into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
         day_extrema: None,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
     };
     let first_end = start + bar_schedule::MINUTE;
     let second_end = first_end + bar_schedule::MINUTE;
@@ -3936,7 +3936,7 @@ fn planned_window_deadlines_use_actual_calendar_end_class(
         bars.ingest_on_day(BarObservation {
             session, timestamp: at, received: at.into(),
             activity: BarActivity::Trade { price: Price::from("100"), quantity: 1 },
-            continuous_delta: None, opening_prefix: false, opening_auction: None, day_extrema: None,
+            continuity_evidence: None, opening_prefix_verified: false, opening_auction: None, day_extrema: None,
         }, &plan);
         assert_eq!(bars.deadline(), Some(session.start + end * bar_schedule::MINUTE + budget * 1_000_000));
     }
@@ -3970,8 +3970,8 @@ fn ordinary_bar_hybrid_deadline_uses_valid_progress_or_clock(
         timestamp: session.start,
         received: session.start.into(),
         activity: BarActivity::Trade { price: Price::from("100"), quantity: 2 },
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     bars.ingest_on_day(first, &plan);
@@ -4137,8 +4137,8 @@ fn empty_window_uses_receipt_deadline_even_without_timer(
         timestamp: session.start,
         received: session.start.into(),
         activity: BarActivity::NoTrade,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     };
     series.ingest_on_day(first, &plan);
@@ -5094,8 +5094,8 @@ fn failed_calendar_plan_remains_a_failure_on_the_same_day() {
     let mut series = BarSeries::new(bar_type, bars::period(bar_type, instrument.id).unwrap());
     let observation = BarObservation {
         session, timestamp: session.start, received: session.start.into(), activity: BarActivity::NoTrade,
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None, day_extrema: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None, day_extrema: None,
     };
     for _ in 0..2 {
         assert!(series.ingest_planned(observation, &plan, exchange, "UNKNOWN", &instrument).is_err());
@@ -5983,8 +5983,8 @@ fn clock_close_distinguishes_final_phase_silence_from_unobserved_phase(
         timestamp: at(start).as_u64(),
         received: at(start),
         activity: BarActivity::Trade { price: Price::from("100"), quantity: 2 },
-        continuous_delta: None,
-        opening_prefix: false, opening_auction: None,
+        continuity_evidence: None,
+        opening_prefix_verified: false, opening_auction: None,
         day_extrema: None,
     }, &plan);
     let cutoff = UnixNanos::new(at(end).as_u64() + bars::CLOSE_DELAY);

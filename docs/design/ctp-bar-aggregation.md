@@ -479,3 +479,36 @@ B5 为限定负载下工程收敛（仍保留Raw/P99残余项，不认定零退�
 结构拆分、装箱或放宽覆盖逻辑追逐小幅指标。B4恢复为首要研究任务，
 仍需原生6.7.13日终快照与交易所结算后统计；B6原生行情外部验收开放，
 Historical Provider仍冻结。仅记录结果，不改变生产源码。
+
+
+### 2026-12-15 Bar 领域命名收敛（B5 验收后）
+
+不改变 0163115 已验证的状态组织、字段类型/顺序、归属、覆盖条件、
+生命周期、分配或发布逻辑。仅收敛 bar_observation 及其 BarSeries 消费者
+和现有测试的内部标识：
+
+- `LocatedSample → SourceEndpoint`：真实源观察的时间与计划连续阶段，
+  不携带价格/数量/成交额；`last_endpoint` 并非最新任意行情，
+  而是最近的已定位连续或撮合端点。布尔字段 `is_auction_matching`
+  特指集合竞价撮合阶段，不包括申报/撤单阶段。
+- `MatchingPrefix → OpeningAuctionState`：独立冷状态，维护
+  `matched_trade`（同一匹配价格的已验证累计匹配量）、
+  `incomplete`、`prior_close_evidence`。这里 opening 为连续阶段开盘，
+  包括日盘二次集合竞价；不等于已经获得某订阅开盘窗口的完整覆盖。
+- `OffSessionZero → ZeroVolumeChain`：非交易观察间的零成交量链，
+  可经过 auction ordering/cancel-only；不声称所有链接成交额已知。
+  `close_covered` 独立表示原有正量复市所需的更强左端覆盖条件。
+- `ContinuousDeltaEvidence → ContinuityEvidence`：源端点连续性证明，
+  不携带增量本身；还可承载二次竞价前已覆盖的真实左端。
+  `BarObservation.continuity_evidence` 只提供源侧证据，
+  BarSeries 仍独立核对订阅端点与窗口。
+- `opening_prefix_verified` 表达源侧开盘前缀已验证（允许零匹配量），
+  不替代 BarSeries 的 per-window coverage；`is_adjacent_recess_without_auction`
+  仅描述交易日历相邻且无中间开盘竞价的条件，不声称计数器零差；
+  `observe_trading_phase` 接收实际连续/撮合阶段的观察。
+
+保留 `BarObservationState`、`BarActivity`、`BarSession`、
+`BarSeries`、`CoverageProgress`、`BarDayPlan` 等已具独立职责的命名，
+不引入新抽象。历史章节保留旧标识及原实测尺寸，不将新名称倒写进历史证据。
+layout 诊断输出随新类型名更新。命名候选尚待本机双 SDK 编译、回归；
+不要求重做此前完整 A/B，仅保持同输入 Bar 不变性即可。
