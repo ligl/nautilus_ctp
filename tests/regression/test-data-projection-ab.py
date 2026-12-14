@@ -49,6 +49,32 @@ class TestAB(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ab.benchmark_body(root)
 
+    def test_manifest_contract_only_accepts_known_inactive_feature(self):
+        baseline = '[features]\ndefault = ["ctp"]\nctp = []\n[dependencies]\nanyhow = "1"\n'
+        candidate = baseline.replace("[features]\n", ab.ALLOC_FEATURE_DECLARATION)
+        self.assertEqual(ab.manifest_contract(baseline, baseline), "identical")
+        self.assertEqual(ab.manifest_contract(baseline, candidate), "audited_inactive_hotpath_alloc")
+        for changed in (
+            candidate.replace('anyhow = "1"', 'anyhow = "2"'),
+            candidate.replace('default = ["ctp"]', 'default = ["ctp", "hotpath-alloc"]'),
+            candidate.replace("hotpath-alloc = []", 'hotpath-alloc = ["ctp"]'),
+            candidate + "\n[profile.release]\nopt-level = 2\n",
+        ):
+            with self.assertRaises(ValueError):
+                ab.manifest_contract(baseline, changed)
+
+    def test_benchmark_contract_rejects_unreviewed_changes(self):
+        from unittest.mock import patch
+        before, after = "original", "reviewed candidate"
+        approved = frozenset(ab.hashlib.sha256(x.encode()).hexdigest() for x in (before, after))
+        self.assertEqual(ab.benchmark_contract(before, before)["mode"], "identical")
+        with self.assertRaises(ValueError):
+            ab.benchmark_contract(before, after)
+        with patch.object(ab, "AUDITED_BENCHMARKS", approved):
+            self.assertEqual(ab.benchmark_contract(before, after)["mode"], "audited_ordinary_workload")
+            with self.assertRaises(ValueError):
+                ab.benchmark_contract(before, after + " altered")
+
     def test_artifact_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -57,6 +83,7 @@ class TestAB(unittest.TestCase):
             binary = target / "release/test"
             artifact = {
                 "reason": "compiler-artifact", "fresh": False,
+                "features": ["ctp", "default"],
                 "manifest_path": str(worktree / "Cargo.toml"),
                 "target": {"name": "nautilus_ctp", "src_path": str(worktree / "src/lib.rs")},
                 "profile": {"test": True, "opt_level": "3", "debug_assertions": False},
@@ -65,6 +92,8 @@ class TestAB(unittest.TestCase):
             self.assertEqual(ab.select_fresh_binary(json.dumps(artifact), worktree, target), binary)
             for bad in [
                 dict(artifact, fresh=True),
+                dict(artifact, features=["ctp", "default", "hotpath-alloc"]),
+                dict(artifact, features=["openctp"]),
                 dict(artifact, manifest_path=str(root / "other/Cargo.toml")),
                 dict(artifact, executable=str(root / "other/test")),
                 dict(artifact, target=dict(artifact["target"], src_path=str(root / "other/src/lib.rs"))),
