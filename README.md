@@ -4,7 +4,7 @@
 
 项目通过 [ctp2rs](https://github.com/pseudocodes/ctp2rs) 接入 CTP / OpenCTP，以 NautilusTrader 的标准 DataClient、ExecutionClient、InstrumentProvider、命令、事件及报告契约为目标，将 CTP 提供的外部事实与能力转换为符合 Nautilus 语义、且遵守市场约束的行情与交易接口。项目独立于 NautilusTrader 上游，不修改 Core，不依赖 Python 运行时。
 
-> **开发状态（2026-12-14）：** Data、Calendar、Provider 保留已验证的能力边界；`4c3c7a4` 的本地执行账户 17/17 实际命令 EXIT_0，CTP MD 恢复通过，完整回归在 OpenCTP MD 构建阶段由用户中断。此后继续 M5 结构终审，已实施静态候选，当前尚无新版本编译、双 SDK 全量回归及同机 Release 性能证据。生产交易仍关闭；隔离 SDK fixture 的标准命令路径不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
+> **开发状态（2026-12-14）：** `eb42ca2` 双 SDK 各 479 个单元测试通过（0 failed / 13 ignored），全量离线回归实际执行项 12/12 EXIT_0，Data 六组配对 A/B、独立 M5 和 Allocation 已采集并审查。集中 Hot Path 优化结束；保留 Data、Calendar、Provider 的已验证边界。生产交易仍关闭；9 项 deferred、2 项 blocked 不计通过，隔离 SDK fixture 不等同于生产权限。详见[当前验收记录](docs/testing/trader-checkpoint.md)。
 
 完整文档导航：[docs/README.md](docs/README.md)。
 
@@ -53,7 +53,7 @@ CTP 行情不是交易所逐笔成交流。因此衍生 TradeTick 不代表真�
 
 `AccountState.info` 保留 CTP 专用账户事实（`ctp_account`）和可选费率观测（`ctp_rates`）。费率是账户作用域内的经济事实，不覆盖公共 Instrument 定义；费率估算不等同于权威逐笔费用。
 
-**当前主线（2026-12-14）：** [总规范 §13.57–13.60](docs/architecture/ctp-refactoring-implementation.md) 已开展 Execution、Data、CTP API、Calendar、Provider、Common 与跨层结构终审。主要静态收敛已实施，下一门禁为当前提交的完整离线回归与独立 M5 同机 Release A/B。保留 M3 实际计费及冻结/跨日事实补证、M4 Core 标准恢复和上游停机/经济修正限制；不以结构审查替代实证，不扩大生产能力。
+**当前主线（2026-12-14）：** 已完成[总规范 §13.57–13.73](docs/architecture/ctp-refactoring-implementation.md) 的规划静态审查范围与后续集中 Hot Path 候选验收（见 [checkpoint](docs/testing/trader-checkpoint.md)）。冻结 `eb42ca2` 为已测本地实现基线；恢复 M3 实际计费及冻结/跨日事实补证、M4 Core 标准恢复和上游停机/经济修正限制。离线优先验证实际 LiveNode 消费者尚未覆盖的恢复、停机和交付场景；真实原生事实不足时保持门禁，在线验证须另行授权。M5 正式比较器输出、两个独立 allocation 断言和尾延迟根因隔离仍未补齐，不因已完成局部优化解除生产门禁。
 
 在 `CtpExecutionClientConfig.rate_instruments` 中列出启动时预取手续费率的合约（例如 `rb2701-XSGE.CTP`）。空列表关闭预取；隔离开仓报单必须具备当前会话已验证的适用费率，否则本地拒绝，不在报单路径临时查询合约或费率。`ctp_rates` 使用既有 schema 2，`broker_params` 和每合约 `margin` 为 null，表示没有执行这些诊断查询；如需实际保证金率和柜台参数，使用独立 ctp-capture 工具。完整空手续费响应不添加费率、不妨碍已验证的资金报告；协议或作用域失败仍按会话失效契约处理。新成交的费用按原始费率计算，保留 Nautilus Money 可精确表达的金额。策略通过 Core 的 OrderFilled、Order、Position 和 Portfolio 消费，账户余额仍以柜台报告为准。
 

@@ -32,7 +32,7 @@ bash test.sh --full --release
 
 ## 当前阶段
 
-2026-12-14：总规范 §13.57–13.60 的结构收敛候选已提交，尚未取得当前版本 Rust/双 SDK 验证。先以同一固定提交完成全量离线回归，再运行独立 M5 同机 Release；之前用户中断的 4c3c7a4 测试只有实际已执行项目有效，不自动计入新候选。公开 API 退役与 M3 真实经济事实/上游限制另行处理，不以测试绿色打开生产发送。
+2026-12-14：`eb42ca2` 已完成双 SDK 各 479 PASS / 0 FAIL / 13 ignored，全量离线实际执行 12/12 EXIT_0，Data 六组配对 A/B 与 M5/Allocation 审查完成。集中 Hot Path 优化结束，以该 commit 为已测基线（后续仅文档更新不继承为新测试运行）。不重复采集已有 benchmark；正式 M5 compare JSON、两个独立 feature allocation 断言、尾延迟归因仍未补齐。恢复 M3/M4 主线：以锁定 Core 标准消费者为准审查恢复、停机、报告交付剩余覆盖；真实计费、混仓/冻结及交易日切换需独立原生证据，缺失不等于通过。9 项 deferred / 2 项 blocked 保持，生产发送仍关闭。
 
 - [Data 验收契约与剩余覆盖](data-acceptance.md)
 - [Trader 阶段记录](trader-checkpoint.md)
