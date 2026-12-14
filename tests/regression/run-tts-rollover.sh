@@ -105,10 +105,20 @@ fi
 # Fresh labels for independently authorized read-only checks, no trading retry.
 observation=$(mktemp -d "$directory/observe.XXXXXX")
 label=$(basename "$observation")
+observation_failed=0
 for replay in QUICK RESTART; do
     read_only "$label-$replay" "$replay"
-    python3 "$verifier" observe "$run" --directory "$directory" --replay "$replay" | tee "$observation/$replay.json"
+    if python3 "$verifier" observe "$run" --directory "$directory" --replay "$replay" | tee "$observation/$replay.json"; then
+        :
+    else
+        # Independent read-only evidence is useful even after a semantic
+        # rejection in the first session. Never make this a command bypass.
+        observation_failed=1
+        [[ "$phase" == --observe ]] || exit 2
+        echo "READ_ONLY: $replay evidence blocked; retaining diagnostic" >&2
+    fi
 done
+[[ "$observation_failed" == 0 ]] || exit 2
 [[ "$phase" == --resume ]] || exit 0
 python3 - "$observation" <<'PY'
 import json
