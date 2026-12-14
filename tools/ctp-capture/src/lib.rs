@@ -1441,10 +1441,13 @@ fn run_collector(
     }
     let order_fee = env::var("CTP_CAPTURE_ORDER_FEE_RATE").as_deref() == Ok("1");
     ensure!(!order_fee || (cfg!(feature = "simnow") && query_only && mode == "--read-only"
-        && credentials.is_some() && instrument.as_deref() == Some("IF2701")
+        && credentials.is_some()
+        && instrument.as_ref().is_some_and(|s| !s.is_empty() && s.len() <= 30
+            && s.bytes().all(|b| b.is_ascii_alphanumeric()))
         && env::var("CTP_CAPTURE_FEE_RATE").as_deref() == Ok("1")
-        && env::var("CTP_CAPTURE_FEE_EXCHANGE").as_deref() == Ok("CFFEX")),
-        "Order fee evidence requires exact IF2701 read-only SimNow query");
+        && env::var("CTP_CAPTURE_FEE_EXCHANGE").is_ok_and(|s|
+            matches!(s.as_str(), "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX"))),
+        "Order fee evidence requires an exact contract and explicit exchange in read-only SimNow query");
     let fee_empty = env::var("CTP_CAPTURE_FEE_EMPTY").as_deref() == Ok("1");
     ensure!(!fee_empty || fee_product.is_some(),
         "Empty fee selector requires the explicit read-only product comparison");
