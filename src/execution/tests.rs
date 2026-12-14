@@ -910,7 +910,11 @@ async fn native_report_receipt_private_fill() -> Result<()> {
                     engine.reconcile_execution_report(&ExecutionReport::Order(order));
                     break;
                 }
-                other => bail!("Unexpected event before terminal private order: {other:?}"),
+                ExecutionEvent::Account(state) => {
+                    assert!(state.is_reported);
+                    assert_eq!(state.account_id, account_id);
+                }
+                _ => bail!("Unexpected event before terminal private order"),
             }
         }
         Ok::<(), anyhow::Error>(())
@@ -923,7 +927,7 @@ async fn native_report_receipt_private_fill() -> Result<()> {
         let order = cache.order(&owner).unwrap();
         assert_eq!(order.status(), OrderStatus::Filled);
         assert_eq!(order.filled_qty(), Quantity::from(1));
-        assert_eq!(order.trade_ids(), &[trade]);
+        assert_eq!(order.trade_ids(), vec![&trade]);
         assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
         let positions = cache.positions_open_refs(None, None, None, None, None);
         assert_eq!(positions.len(), 1);
