@@ -913,3 +913,12 @@ Owner ./test.sh --full --release：Execution/Account 17/17 实际命令 EXIT_0�
 
 总规范 §13.60：549d3ce 合约规则移出 Provider；08d9af1 账户 projection 与手续费率所有权分离；全仓有限源码引用检查发现两处测试迁移遗漏并修正，README 与 Provider 当前状态同步。静态主线进入集中验证门禁。Capitus manifests 无当前 adapter 依赖，公开 legacy API 退役须另定兼容策略，不改 Capitus。用户暂不可操作本机；当前无 Rust/SDK 动态结果，既有 4c3c7a4 17/17 与部分 MD 不能覆盖当前候选。恢复后使用 docs/testing/README.md 统一离线入口和独立 M5 runner；不要把 DEFERRED 计入 PASS。M3 真实事实与上游 Core 限制继续独立。
 
+### 2026-12-14：4c3c7a4 完整离线 Release 回归补证及 M5 证据入口修正
+
+Owner 新上传的 `./test.sh --full --release` 完整终端日志（project.XVIsLU）补足此前 project.sF79oe 的中断证据。MD fixture 明确 head=4c3c7a46924b44ebf57b9dab942b9759f0bba1cb；顶层实际执行 12/12 EXIT_0，双 SDK 各 459 unit passed / 0 failed / 13 ignored；Execution/Account 17/17、MD Recovery、双 SDK Provider lifecycle/discovery、Data regression、soak、storage write/read、native delivery timing 均已执行成功。顶层仍有 9 DEFERRED / 2 BLOCKED，Data closeout 另有四项 deferred；不以 EXIT_0 推导生产验收。未取得完整原始 evidence 目录及环境哈希；本记录仅依据 owner 提供的终端输出。
+
+Data A/B 六组配对，41ee4e2→4c3c7a4：raw 吞吐回归 +5.21%、p50 +6.32%、p95 +5.90%、p99 +4.58%，所有配对的各指标均退化；bars-5-periods 吞吐 +2.30%、quote-book-trade -0.09%、all-projections -1.90%（正值表示退化）。保留 MEASURED_REVIEW_REQUIRED，不宣称性能 PASS 或已定位根因。此证据属于 P0–P3 之前的 4c3c7a4，不能覆盖当前候选；无需重测旧版本以填充缺项。§13.65–13.69 已有 P0–P3 优化及第二轮静态审查，不继续无 profile 依据的大规模重构。
+
+本轮发现 M5 runner 仅凭 Data cargo exit 0 即标 RAW_RELEASE_LOGS，未检查四种 profile 各四轮的完整输出。修复 [a44dd0c](https://github.com/ligl/nautilus_ctp/commit/a44dd0ca7e14fb7e1d875f69d06f391c5098c521)、[0c88ba0](https://github.com/ligl/nautilus_ctp/commit/0c88ba02e124d826aa4964162376a768c3c88926)：采集与比较共用 Data parser，拒绝空/缺失/重复、错误帧数/投影计数、错误延迟分位和无效吞吐；Execution 同时严格校验样本/规模/延迟整数及有限正吞吐。保持 28 个 Execution keys 与 16 个 Data keys 的 workload，未改变计时范围、阈值、生产行为或门禁。当前隔离环境对提取的 parser/self-test 执行 Python 验证：Execution 1 valid/9 rejected、Data 1 valid/6 rejected；实际 owner 日志 Data 16 条通过。未能克隆仓库或运行完整脚本、Rust、SDK、alloc 或性能测试，不能视为新 HEAD 回归通过。
+
+Owner 暂无法操作本机；待恢复后统一使用最新 clean main 执行已有 full release、run-m5-baseline.py、run-hotpath-alloc.py 及 rate-admission 入口。当前不要求立刻重测，不开新柜台连接，不修改 Nautilus Core，不放宽生产发送限制。剩余无本机依赖的工作限于确定性源码/证据缺陷和标准消费者契约审查；真实混仓、历史费用、跨日与 M5 性能验收仍需独立证据。
