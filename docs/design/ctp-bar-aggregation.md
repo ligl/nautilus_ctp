@@ -439,3 +439,43 @@ proof 再查日历相邻性。无 heap、无新计数器、无异步请求，不
 1361根 Bar 全部不变及固定 CPU 同负载 A/B 验证。若仍有稳定退化，
 检查实际 size/layout、机器码与按窗口边界分类的服务时间，再决定
 是否继续优化。B4 原生日终最终性仍独立阻塞。
+
+
+### 2026-12-15 B5 最小优化实测及范围收敛（0163115）
+
+Owner 回传完整本机日志和 data-projection-ab.9v7g14de/report.json
+（SHA256 446bd95877cdf07ee3c55a6c8e7aeb6db5f196a8f54f108eb9af380e764b0b0e）。
+CTP/OpenCTP data:: 各295 PASS / 0 FAIL / 4 ignored / 212 filtered；
+release layout 诊断通过，LocatedSample=40、MatchingPrefix=80、
+BarObservationState=176、ContinuousDeltaEvidence=40、BarObservation=208、
+InstrumentData=3560、align=8（bytes，仅本次构建，未测旧版布局）。
+GM 107288帧同输入生产回放以508ad6e为行为基线：1361根全部不变，
+无增删，六周期诊断完全相同；新旧 bars.csv SHA256 均为
+7a4df675bdb1d10aa5dc4892cab987afd0d3cd7fe316132d7385e19b56c6a4d3。
+仍无原生 ACK，不能据此认证原生订阅覆盖、独立新 Bar 值或最终日统计。
+
+同CPU、6组微基准、4组交替Soak，558a952→0163115 配对退化率中位数：
+
+| Profile | frames/s | P50 | P95 | P99 |
+|---|---:|---:|---:|---:|
+| raw | +3.48% | +3.45% | +3.50% | -0.10% |
+| quote-book-trade | -1.31% | +0.71% | -1.48% | -26.22% |
+| bars-5-periods | -0.81% | -1.88% | -0.12% | +8.14% |
+| all-projections | -2.44% | -2.01% | -2.76% | -5.58% |
+
+All四指标均5/6改善，Bar P99由前轮+32.81%收敛至+8.14%
+（本轮1949.25→2074.25ns，4/6退化，配对范围-1.01%至+24.59%）。
+Raw吞吐4/6退化，P50/P95各5/6退化；仍有可观测残余，不能声称零损失。
+两候选分别与同一baseline配对，不是508ad6e与0163115直接配对。
+Soak总耗时配对[+0.22,-0.94,+4.41,+0.29]%，中位+0.25%；
+单日中位配对+0.14%。4组均通过工作量/容量检查；
+首组最终RSS30996/31064 KiB，max_pending=2，pending_capacity=240。
+RSS非结构尺寸，旧版布局未测量，未执行独立 allocation profile 或
+原生边界专项性能测量。
+
+处理决定：保留0163115，关闭本轮针对明显回归的实现优化工作；
+B5 为限定负载下工程收敛（仍保留Raw/P99残余项，不认定零退化门禁
+或生产SLA完全通过）。当前没有足够的进一步改造收益证据，不以更多
+结构拆分、装箱或放宽覆盖逻辑追逐小幅指标。B4恢复为首要研究任务，
+仍需原生6.7.13日终快照与交易所结算后统计；B6原生行情外部验收开放，
+Historical Provider仍冻结。仅记录结果，不改变生产源码。
