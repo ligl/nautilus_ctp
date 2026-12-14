@@ -948,7 +948,8 @@ async fn native_report_receipt_private_fill() -> Result<()> {
     assert_eq!(rows[0].venue_order_id, venue);
     assert_eq!(rows[0].order_status, OrderStatus::Filled);
     engine.reconcile_order_status_report(&rows[0]);
-    engine.reconcile_fill_report(&seen.context("Missing private fill")?);
+    let fill = seen.context("Missing private fill")?;
+    engine.reconcile_fill_report(fill.as_ref());
     assert_eq!(check(), before);
     assert_eq!(generation.load(Ordering::Acquire), epoch);
     assert!(routes.is_active(epoch));
