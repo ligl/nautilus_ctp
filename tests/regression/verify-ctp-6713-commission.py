@@ -104,7 +104,8 @@ def inventory(root):
             trades = rows(events, "trade")
             updates = rows(events, "trade_update")
             statements = rows(events, "settlement_statement")
-            if not any((rates, trades, updates, statements)):
+            settlement_queries = rows(events, "settlement_query")
+            if not any((rates, trades, updates, statements, settlement_queries)):
                 continue
             instruments = rows(events, "instrument")
             def symbols(records):
@@ -120,7 +121,7 @@ def inventory(root):
                            "multiplier_symbols": symbols([r for r in instruments
                                                           if r.get("VolumeMultiple")]),
                            "settlement_query_days": sorted({r["TradingDay"]
-                               for r in rows(events, "settlement_query")
+                               for r in settlement_queries
                                if isinstance(r.get("TradingDay"), str)
                                and DAY.fullmatch(r["TradingDay"])}),
                            "settlement_fragments": len(statements),
@@ -737,7 +738,7 @@ def self_test():
         rate_row = {"kind":"commission_rate","domain":"Trader","connection":"primary",
                     "request_id":16,"is_last":True,"error_id":None,"data":observed}
         records = [empty[0], trade, instrument, rate_filter, rate_row, empty[1], response]
-        (run/"events.jsonl").write_text("".join(json.dumps(e)+"\\n" for e in records))
+        (run/"events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in records))
         (run/"summary.json").write_text(json.dumps({**summary,"event_count":len(records)}))
         (run/"settlement.body").write_bytes(body)
         ready = settlement_readiness(captures)
@@ -750,6 +751,19 @@ def self_test():
         assert bad["settlement_observations"][0]["status"] == "BLOCKED"
         (run/"settlement.body").unlink()
         assert settlement_readiness(captures)["settlement_observations"][0]["status"] == "BODY_MISSING"
+
+        # A standalone read-only settlement query with a null terminal row
+        # is an observation even when there are no trades or rates.
+        empty_run = captures / "simnow" / "run-empty"
+        empty_run.mkdir()
+        (empty_run / "events.jsonl").write_text("".join(json.dumps(e)+"\n" for e in empty))
+        (empty_run / "summary.json").write_text(json.dumps({**summary,"event_count":len(empty)}))
+        (empty_run / "settlement.body").write_bytes(b"")
+        empty_ready = settlement_readiness(captures)
+        assert empty_ready["candidate_runs"] == 2
+        assert empty_ready["scope_candidate_cases"] == 0
+        assert {b["status"] for b in empty_ready["settlement_observations"]} == {"BODY_MISSING", "COMPLETE_EMPTY"}
+        assert not empty_ready["settlement_verified"] and not empty_ready["production_acceptance"]
     return {"self_test": "PASS"}
 
 
