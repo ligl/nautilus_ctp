@@ -746,7 +746,7 @@ async fn native_report_timeout_continuity() -> Result<()> {
     client.emitter.set_sender(exec_tx);
     client.connect().await?;
     let SystemEvent::SocketState(connected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
-        .await?.context("Missing connected event")? else { bail!("Expected socket event"); };
+        .await?.context("Missing connected event")?;
     assert_eq!(connected.state, SocketState::Connected);
     let ExecutionEvent::Account(account) = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await?.context("Missing reported account")? else { bail!("Expected account event"); };
@@ -791,7 +791,7 @@ async fn native_report_timeout_continuity() -> Result<()> {
         assert!(systems.try_recv().is_err(), "No second transport lifecycle");
         client.disconnect().await?;
         let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
-            .await?.context("Missing clean disconnect event")? else { bail!("Expected socket event"); };
+            .await?.context("Missing clean disconnect event")?;
         assert_eq!(disconnected.state, SocketState::Disconnected);
     } else {
         // In contrast, an accepted SDK query with no terminal response
@@ -800,7 +800,7 @@ async fn native_report_timeout_continuity() -> Result<()> {
         let error = (task.finish)().unwrap_err();
         assert!(format!("{error:#}").contains("CTP independent report query timed out"), "{error:#}");
         let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
-            .await?.context("Missing invalidated transport event")? else { bail!("Expected socket event"); };
+            .await?.context("Missing invalidated transport event")?;
         assert_eq!(disconnected.state, SocketState::Disconnected);
         assert!(!client.is_connected());
         assert_eq!(client.generation.load(Ordering::Acquire), 0);
