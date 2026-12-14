@@ -13,15 +13,14 @@ gm 3.0.193。独立 Wine prefix 下使用 corefonts 后登录界面恢复，尚�
 最早自然日限制可能截断前一夜盘。不得绕过授权。
 
 ```bash
-# 只需设置一次本机输入路径；Token 从环境或无回显输入读取。
-export INSTRUMENT_CAPTURE=/path/to/completed-instrument-query.jsonl
+# Token 从环境或无回显输入读取。默认自动发现本机已完成的合约查询。
 export WH6_ROOT=/path/to/wh6
 uv run --python 3.13 --with pandas --with six --with gm==3.0.193 \
   python tools/goldminer/gm.py run \
   --symbol SHFE.rb2701 \
   --start '2026-12-08 00:00:00' --end '2026-12-14 15:01:00' \
   --from-day 2026-12-08 --through-day 2026-12-14 \
-  --instrument-capture "$INSTRUMENT_CAPTURE" --wh6-root "$WH6_ROOT" \
+  --wh6-root "$WH6_ROOT" \
   --out target/gm-research-new
 ```
 
@@ -66,3 +65,7 @@ python3 -B -m unittest discover -s tools/goldminer
 历史数据不具备原始接收时间和订阅连续性，回放不证明真实发布时延；
 当日回补、无人值守登录、长期免费权限仍未解决。原始行情及 Token
 只保存在本机 target 或其他非跟踪目录，不提交到 Git；日志分享前检查脱敏。
+
+## 本地合约元数据发现
+
+`run` / `replay` 可省略 `--instrument-capture`（或传 `auto`）。依次在 `test_data/local/evidence`、`target/validation`、`evidence` 中搜索 JSONL，验证实际合约身份、请求终结及无错误响应；同一核心定义的候选选择本地最新文件并输出路径，发现冲突则要求明确指定。也可用 `INSTRUMENT_CAPTURE` 环境变量或显式路径。没有有效证据时明确失败，不连接柜台、不伪造合约定义。Rust 回放仍负责最终解析及领域校验。WH6 路径和 Tick 文件在昂贵的回放前检查。

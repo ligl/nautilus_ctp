@@ -1,4 +1,5 @@
 import csv
+import json
 import tempfile
 import unittest
 from collections import Counter
@@ -24,6 +25,28 @@ class GoldminerTests(unittest.TestCase):
                          (day, "off_session"))
         with self.assertRaises(ValueError):
             gm.classify(gm.stamp("2026-12-12 12:00:00"), self.index, day)
+
+    def test_discover_completed_instrument_query(self):
+        row = {"kind": "instrument", "domain": "Trader", "request_id": 7,
+               "connection": "primary", "is_last": True, "error_id": 0,
+               "data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE",
+                        "ProductID": "rb", "ProductClass": "1", "DeliveryYear": 2027,
+                        "DeliveryMonth": 1, "OpenDate": "20260116", "ExpireDate": "20270115",
+                        "PriceTick": "1", "VolumeMultiple": 10}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bad = root / "incomplete.jsonl"
+            bad.write_text(json.dumps(dict(row, is_last=False)) + "\n")
+            with self.assertRaisesRegex(ValueError, "no successful"):
+                gm.resolve_instrument("SHFE.rb2701", roots=[root])
+            good = root / "events.jsonl"
+            good.write_text(json.dumps(row) + "\n")
+            self.assertEqual(gm.resolve_instrument("SHFE.rb2701", roots=[root]), good)
+            self.assertEqual(gm.resolve_instrument("SHFE.rb2701", str(good)), good)
+            other = root / "conflict.jsonl"
+            other.write_text(json.dumps(dict(row, data=dict(row["data"], VolumeMultiple=20))) + "\n")
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                gm.resolve_instrument("SHFE.rb2701", roots=[root])
 
     def test_fixed_windows(self):
         day = date(2026, 12, 14)

@@ -119,7 +119,14 @@ def classify(t, index, previous_day):
 def download(symbol, start, end, out):
     """Explicit online operation; no order or account API calls."""
     import pandas as pd
-    from gm.api import history, set_token
+    # This entry point is named gm.py; avoid shadowing the installed SDK package.
+    script_dir = str(Path(__file__).resolve().parent)
+    original_path = sys.path[:]
+    try:
+        sys.path[:] = [p for p in sys.path if str(Path(p).resolve()) != script_dir]
+        from gm.api import history, set_token
+    finally:
+        sys.path[:] = original_path
     if not re.fullmatch(r"(SHFE|DCE|CZCE|CFFEX|INE|GFEX)\.[A-Za-z0-9]+", symbol):
         raise ValueError("expected an actual GM futures symbol")
     out.mkdir(parents=True, exist_ok=False)
@@ -260,6 +267,88 @@ def convert(path, symbol, out):
     return out / "snapshots.jsonl"
 
 
+def instrument_facts(path, symbol):
+    """Match the recorded.rs admission contract before choosing a capture."""
+    rows = []
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event.get("kind") == "instrument" and event.get("domain") == "Trader":
+                rows.append(event)
+    matches = [e for e in rows if (e.get("data") or {}).get("InstrumentID") == symbol]
+    if len(matches) != 1:
+        raise ValueError("expected exactly one native instrument definition")
+    event = matches[0]
+    request = event.get("request_id")
+    if type(request) is not int:
+        raise ValueError("missing native request ID")
+    responses = [r for r in rows if r.get("request_id") == request
+                 and r.get("connection") == event.get("connection")]
+    if (responses[-1].get("is_last") is not True
+            or sum(r.get("is_last") is True for r in responses) != 1
+            or any(r.get("error_id") not in (None, 0) for r in responses)):
+        raise ValueError("instrument query not successfully completed")
+    raw = event["data"]
+    if raw.get("ExchangeID") != "SHFE" or raw.get("ProductID", "").lower() != "rb":
+        raise ValueError("wrong native instrument identity")
+    strings = ("InstrumentID", "ExchangeID", "ProductID", "ProductClass",
+               "OpenDate", "ExpireDate", "PriceTick")
+    integers = ("DeliveryYear", "DeliveryMonth", "VolumeMultiple")
+    if any(not isinstance(raw.get(k), str) or not raw[k] for k in strings):
+        raise ValueError("missing string instrument field")
+    if any(type(raw.get(k)) is not int for k in integers):
+        raise ValueError("missing integer instrument field")
+    if (raw["ProductClass"] != "1" or raw["DeliveryYear"] % 100 != int(symbol[2:4])
+            or raw["DeliveryMonth"] != int(symbol[4:6])
+            or raw["VolumeMultiple"] <= 0 or dec(raw["PriceTick"]) <= 0):
+        raise ValueError("invalid native instrument definition")
+    datetime.strptime(raw["OpenDate"], "%Y%m%d")
+    datetime.strptime(raw["ExpireDate"], "%Y%m%d")
+    return tuple(raw[k] for k in (*strings[:-1], *integers)) + (dec(raw["PriceTick"]),)
+
+
+def resolve_instrument(symbol, explicit=None, roots=None):
+    """Search owner-local evidence only; never connect to a trading front."""
+    raw_symbol = rb_symbol(symbol)
+    if explicit and explicit != "auto":
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"instrument capture not found: {path}")
+        instrument_facts(path, raw_symbol)
+        print(f"Instrument capture: {path}", flush=True)
+        return path
+    roots = roots if roots is not None else (
+        ROOT / "test_data/local/evidence", ROOT / "target/validation",
+        ROOT / "evidence")
+    paths = sorted({p.resolve() for root in roots if root.is_dir()
+                    for p in root.rglob("*.jsonl") if p.is_file()})
+    valid = []
+    for path in paths:
+        try:
+            facts = instrument_facts(path, raw_symbol)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            continue
+        valid.append((path, facts))
+    if not valid:
+        searched = ", ".join(str(p) for p in roots)
+        raise ValueError(f"no successful completed native instrument query for {raw_symbol}; "
+                         f"searched {len(paths)} JSONL files under {searched}. "
+                         "Use --instrument-capture /path/to/actual/events.jsonl; "
+                         "no online query was attempted.")
+    if len({facts for _, facts in valid}) != 1:
+        raise ValueError("conflicting instrument definitions in local evidence; "
+                         "select an actual capture explicitly with --instrument-capture")
+    path = max((path for path, _ in valid), key=lambda p: (p.stat().st_mtime_ns, str(p)))
+    print(f"Instrument capture: {path} ({len(valid)} matching local captures)", flush=True)
+    return path
+
+
+def nonempty_path(value):
+    if not value.strip():
+        raise argparse.ArgumentTypeError("path is empty; provide an actual local path")
+    return Path(value).expanduser()
+
+
 def replay(snapshots, symbol, instrument, out):
     if not instrument.is_file():
         raise ValueError("a real completed Trader instrument query JSONL is required")
@@ -371,9 +460,10 @@ def main():
             p.add_argument("--start", required=True, type=stamp)
             p.add_argument("--end", required=True, type=stamp)
         if command in ("convert", "run"):
-            p.add_argument("--ticks", type=Path, required=command == "convert")
+            p.add_argument("--ticks", type=nonempty_path, required=command == "convert")
         if command in ("replay", "run"):
-            p.add_argument("--instrument-capture", required=True, type=Path)
+            p.add_argument("--instrument-capture", default=None,
+                           help="completed Trader query JSONL; omit or use auto to discover local evidence")
         if command == "replay":
             p.add_argument("--snapshots", required=True, type=Path)
         if command == "compare":
@@ -382,9 +472,9 @@ def main():
             p.add_argument("--from-day", required=True, type=date.fromisoformat)
             p.add_argument("--through-day", required=True, type=date.fromisoformat)
             group = p.add_mutually_exclusive_group(required=True)
-            group.add_argument("--wh6", type=Path)
+            group.add_argument("--wh6", type=nonempty_path)
             if command == "run":
-                group.add_argument("--wh6-root", type=Path)
+                group.add_argument("--wh6-root", type=nonempty_path)
     a = parser.parse_args()
     try:
         if hasattr(a, "start") and (a.start >= a.end or a.start.microsecond or a.end.microsecond):
@@ -396,17 +486,23 @@ def main():
         elif a.command == "convert":
             convert(a.ticks, a.symbol, a.out)
         elif a.command == "replay":
-            replay(a.snapshots, a.symbol, a.instrument_capture, a.out)
+            instrument = resolve_instrument(a.symbol, a.instrument_capture or os.environ.get("INSTRUMENT_CAPTURE"))
+            replay(a.snapshots, a.symbol, instrument, a.out)
         elif a.command == "compare":
             return compare(a.bars, a.wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out)
         else:
             rb_symbol(a.symbol)
-            if not a.instrument_capture.is_file():
-                raise ValueError("missing actual instrument capture")
+            instrument = resolve_instrument(a.symbol, a.instrument_capture or os.environ.get("INSTRUMENT_CAPTURE"))
+            if a.ticks is not None and not a.ticks.is_file():
+                raise ValueError(f"tick input not found: {a.ticks}")
+            if a.wh6 is not None and not a.wh6.is_dir():
+                raise ValueError(f"WH6 CSV directory not found: {a.wh6}")
+            if a.wh6_root is not None and not (a.wh6_root / "Data").is_dir():
+                raise ValueError(f"WH6 root does not contain Data: {a.wh6_root}")
             a.out.mkdir(parents=True, exist_ok=False)
             ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download")
             snapshots = convert(ticks, a.symbol, a.out / "convert")
-            bars = replay(snapshots, a.symbol, a.instrument_capture, a.out / "replay")
+            bars = replay(snapshots, a.symbol, instrument, a.out / "replay")
             wh6 = a.wh6
             if wh6 is None:
                 wh6 = a.out / "wh6"
