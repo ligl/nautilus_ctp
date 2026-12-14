@@ -1,6 +1,32 @@
 //! Two carried lots, two intraday opens and four closes. Observation only.
 use super::*;
 
+// Independent alternate contracts are candidates, not guaranteed listings or
+// executable markets. prepare_contract, rates and the live quote fence are
+// still mandatory for each selected target. No automatic substitution.
+fn path_target(symbol: &str) -> Result<(&'static str, &'static str, &'static str)> {
+    match symbol {
+        "m2705" => Ok(("m2705", "DCE", "1")),
+        "MA705" => Ok(("MA705", "CZCE", "1")),
+        "IF2703" => Ok(("IF2703", "CFFEX", "1")),
+        "ps2705" => Ok(("ps2705", "GFEX", "1")),
+        _ => target(symbol),
+    }
+}
+
+#[test]
+fn path_alternate_targets_are_explicit_and_independent() {
+    for (primary, alternate, exchange) in [
+        ("m2701", "m2705", "DCE"), ("MA701", "MA705", "CZCE"),
+        ("IF2701", "IF2703", "CFFEX"), ("ps2701", "ps2705", "GFEX"),
+    ] {
+        assert_eq!(path_target(primary).unwrap(), (primary, exchange, "1"));
+        assert_eq!(path_target(alternate).unwrap(), (alternate, exchange, "1"));
+        assert_ne!(primary, alternate);
+    }
+    assert!(path_target("m9999").is_err());
+}
+
 fn read_source(mode: &str, count: usize) -> Result<(String,Vec<Value>,Value)> {
     let p=PathBuf::from(env::var_os("CTP_CAPTURE_M3_PATH_SOURCE").context("Missing path source")?);
     let raw=fs::read(p.join("events.jsonl"))?;
@@ -121,7 +147,7 @@ fn record_leg(test:&mut Test<'_>, snap:&Snapshot, label:&str, buckets:[u64;2], f
 
 pub(super) fn run(test:&mut Test<'_>,mode:&str)->Result<()> {
     let name=env::var("CTP_SIMNOW_INSTRUMENT")?;
-    let (symbol,exchange,close)=target(&name)?;
+    let (symbol,exchange,close)=path_target(&name)?;
     ensure!(close=="1","Only ordinary Close");
     test.symbol=symbol; test.exchange=exchange;
     let day=test.session["TradingDay"].clone();
