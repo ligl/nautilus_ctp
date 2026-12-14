@@ -1,8 +1,9 @@
-//! Opt-in test-only allocation accounting. No allocator replacement in
-//! production or ordinary latency benchmarks. Only the current synchronous
-//! measuring thread is counted; no allocation or lock in the counter itself.
+//! Opt-in test-only allocation accounting over the ordinary test allocator,
+//! mimalloc. Only the current synchronous measuring thread is counted;
+//! no allocation or lock in the counter itself.
 
-use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
+use std::{alloc::{GlobalAlloc, Layout}, cell::Cell};
+use mimalloc::MiMalloc;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
@@ -58,11 +59,11 @@ struct CountingAllocator;
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-// SAFETY: Forward exact pointers/layouts to System. Accounting never
+// SAFETY: Forward exact pointers/layouts to MiMalloc. Accounting never
 // accesses allocation contents and has no ownership of the memory.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let result = unsafe { System.alloc(layout) };
+        let result = unsafe { MiMalloc.alloc(layout) };
         record(|c| {
             c.alloc_calls += 1;
             c.alloc_bytes += layout.size() as u64;
@@ -72,7 +73,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let result = unsafe { System.alloc_zeroed(layout) };
+        let result = unsafe { MiMalloc.alloc_zeroed(layout) };
         record(|c| {
             c.zeroed_calls += 1;
             c.zeroed_bytes += layout.size() as u64;
@@ -82,7 +83,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let result = unsafe { System.realloc(ptr, layout, new_size) };
+        let result = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
         record(|c| {
             c.realloc_calls += 1;
             c.realloc_old_bytes += layout.size() as u64;
@@ -93,7 +94,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { MiMalloc.dealloc(ptr, layout) };
         record(|c| {
             c.dealloc_calls += 1;
             c.dealloc_bytes += layout.size() as u64;

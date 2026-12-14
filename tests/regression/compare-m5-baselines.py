@@ -46,6 +46,13 @@ def cpu_contract(baseline, candidate):
             "instantaneous_readings_equal": old_dynamic == new_dynamic}
 
 
+def allocator_contract(baseline, candidate):
+    if baseline.get("allocator") != candidate.get("allocator"):
+        raise ValueError("Non-comparable measurement allocator")
+    # Preserve pre-migration evidence without pretending it recorded an allocator.
+    return baseline.get("allocator", {"name": "legacy-unrecorded"})
+
+
 def read_json(path):
     return json.loads(path.read_text())
 
@@ -72,6 +79,8 @@ def load(directory, m5):
     if (env["profile"] != "release" or report["status"] != "MEASURED_REVIEW_REQUIRED"
             or report["head"] != env["head"] or report["production_admission"] != "NONE"):
         raise ValueError("Incomplete/non-M5 evidence")
+    if report.get("allocator") != env.get("allocator"):
+        raise ValueError("Allocator evidence differs between report and environment")
     if not re.fullmatch("[0-9a-f]{40}", env["head"]) or env["repeats"] < 3:
         raise ValueError("Invalid HEAD/repetitions")
     samples = {}
@@ -102,6 +111,7 @@ def compare(baseline, candidate):
                 or (k != "cpu" and old_env[k] != new_env[k])]
     if mismatch or old_data != new_data or old.keys() != new.keys():
         raise ValueError(f"Non-comparable measurement environment/workload: {mismatch}")
+    allocator = allocator_contract(old_env, new_env)
     cpu_observations = cpu_contract(old_env["cpu"], new_env["cpu"])
     if old_env["head"] == new_env["head"]:
         raise ValueError("Expected different baseline and candidate commits")
@@ -121,7 +131,7 @@ def compare(baseline, candidate):
                 change_pct=None if x == 0 else (y / x - 1) * 100)
         result.append(dict(family=family, path=path, scale=scale, metrics=values))
     return dict(status="COMPARABLE_REVIEW_REQUIRED", baseline=old_env["head"],
-                candidate=new_env["head"], cpu_observations=cpu_observations, comparisons=result,
+                candidate=new_env["head"], allocator=allocator, cpu_observations=cpu_observations, comparisons=result,
                 limitation="No automatic regression threshold; local measurements only, not live RTT/Core application")
 
 

@@ -11,6 +11,8 @@ import statistics
 import subprocess
 import tempfile
 
+from allocator_evidence import test_allocator_evidence
+
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "41ee4e2dbf7dc5bf07fd334c7b809ceda7f5cc13"
 BENCH = "data::tests::benchmark_data_projection_profiles"
@@ -249,6 +251,9 @@ def main():
         (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
         if meta["hashes"]["baseline"]["Cargo.lock"] != meta["hashes"]["candidate"]["Cargo.lock"]:
             raise ValueError("Lockfile mismatch; not an isolated A/B")
+        meta["allocator"] = {label: test_allocator_evidence(path, env) for label, path in paths.items()}
+        if meta["allocator"]["baseline"] != meta["allocator"]["candidate"]:
+            raise ValueError("Allocator mismatch; not an isolated A/B")
         meta["comparison_contract"] = {
             "manifest": manifest_contract(
                 (paths["baseline"] / "Cargo.toml").read_text(),

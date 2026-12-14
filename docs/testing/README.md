@@ -50,3 +50,9 @@ bash test.sh --full --release
 ### M5 性能基线（独立、显式 Release）
 
 此入口不包含在 `test.sh --full --release` 中，须独立执行。运行 `python3 tests/regression/run-m5-baseline.py`（默认 CTP/OpenCTP 各5次局部 Execution 测量，第一 SDK 5次现有 Data projection benchmark）；可选 `--cpu N`（必须属于 affinity）、`--family ctp|openctp|both`、`--repeats N`（>=3）、`--skip-data`。输出独立 m5-baseline.* evidence directory，report.json 为局部样本摘要，Data 原始日志另存。不连接柜台；不测 Core 实际应用和 SDK RTT。详见实施契约 §13.50；性能结论待实际数据和相同负载 A/B。每轮必须与 2ceb10d 的 28 个 `(path, scale)` 组合及样本数完全一致，拒绝重复、缺失、替代组合和无效延迟分位数。可先运行 `python3 tests/regression/run-m5-baseline.py --self-test` 检查解析器，不需要 Rust 或 SDK；这不是实际性能结果。
+
+### Allocator 与性能证据
+
+与锁定 Nautilus revision 663695d 一致，lib-test executable 和两个 examples 统一使用 mimalloc 0.1.52（libmimalloc-sys 0.1.49）；CountingAllocator 只在 hotpath-alloc 测量时包裹同一个 allocator。依赖是 dev-dependency；生产 adapter rlib 不声明 global allocator，宿主选择。独立 Capitus Node 的 allocator 由其 executable 负责。启动日志 register_allocator_mimalloc 只注册元数据。M5 和 allocation 报告/环境记录 allocator、锁定版本及 allocator 环境参数。旧 System evidence 不变，不能与新 mimalloc 结果视为同一 allocator 下的代码 A/B。
+
+首次在本机执行 `cargo fetch --locked` 取得新增开发依赖，再执行双 SDK 回归及独立 M5/Allocation。Data closeout 的配对 A/B 在新 allocator 基线未设置时明确记录 DEFERRED_ALLOCATOR_BASELINE；已测得兼容基线后指定 `CTP_DATA_AB_BASELINE=<commit> ./test.sh --full --release`。旧 System 的历史 Data A/B 仍可独立执行 `python3 tests/regression/data-projection-ab.py --baseline 41ee4e2 --candidate db6d2c1`，不代表新 allocator 验收。Cargo.lock、manifest、benchmark、allocator 和实际 artifact provenance 一致性门禁保留。不要用旧测量自动宣布新 allocator 性能通过。

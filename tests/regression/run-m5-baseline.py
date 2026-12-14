@@ -152,6 +152,9 @@ def self_test():
     print("M5 workload contract: PASS (Execution 1 valid, 9 rejected; Data 1 valid, 6 rejected)")
 
 
+from allocator_evidence import test_allocator_evidence
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test",action="store_true",help="Validate workload parser without Cargo or SDK")
@@ -187,6 +190,9 @@ def main():
           "lock_sha256":hashlib.sha256((ROOT/"Cargo.lock").read_bytes()).hexdigest(),
           "scope":"local adapter functions including standard enqueue; not SDK RTT or Core application",
           "rustflags":env.get("RUSTFLAGS"),"encoded_rustflags":env.get("CARGO_ENCODED_RUSTFLAGS")}
+    meta["allocator"] = test_allocator_evidence(ROOT, env)
+    if meta["allocator"]["name"] != "mimalloc":
+        raise ValueError("M5 requires the Nautilus-aligned lib-test allocator")
     (out/"environment.json").write_text(json.dumps(meta,indent=2)+"\n")
     results=[]
     for f in families:
@@ -210,6 +216,7 @@ def main():
                         **{k:statistics.median(r[k] for r in group) for k in ("p50_ns","p95_ns","p99_ns","max_ns","sampled_ops_per_sec")},
                         "p99_range_ns":[min(r["p99_ns"] for r in group),max(r["p99_ns"] for r in group)]})
     report={"status":"MEASURED_REVIEW_REQUIRED","head":head,"summary":summary,
+            "allocator":meta["allocator"],
             "data":"DEFERRED_BY_OPTION" if a.skip_data else "RAW_RELEASE_LOGS",
             "end_to_end":"UNMEASURED","production_admission":"NONE"}
     (out/"report.json").write_text(json.dumps(report,indent=2)+"\n")

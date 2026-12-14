@@ -26,5 +26,11 @@ pub mod factories;
 pub mod provider;
 pub mod market_data;
 
+// The test executable chooses the same allocator as Nautilus CLI. A normal
+// rlib has no allocator declaration and inherits the final host binary.
+#[cfg(all(test, not(all(feature = "hotpath-alloc", any(feature = "ctp", feature = "openctp")))))]
+#[global_allocator]
+static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(all(test, feature = "hotpath-alloc", any(feature = "ctp", feature = "openctp")))]
 mod hotpath_alloc;

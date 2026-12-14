@@ -1,4 +1,7 @@
 //! Exercises the public provider against the controlled Trader SDK fixture only.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(any(feature = "openctp", feature = "ctp")))]
 fn main() {
     panic!("Select a CTP SDK family");
@@ -7,6 +10,7 @@ fn main() {
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    nautilus_common::logging::headers::register_allocator_mimalloc();
     use std::{cell::RefCell, future::{Future, poll_fn}, rc::Rc, task::Poll, time::Duration};
     use anyhow::{Context, ensure};
     use nautilus_common::{clock::VirtualClock, providers::InstrumentProvider};

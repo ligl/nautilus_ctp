@@ -130,6 +130,9 @@ def main():
         cargo=m5.capture(["cargo", "-V"]), lock_sha256=hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
         rustflags=env.get("RUSTFLAGS"), encoded_rustflags=env.get("CARGO_ENCODED_RUSTFLAGS"),
         scope="current thread requested Rust allocator bytes/calls; not SDK, other threads, RSS, live latency or Core application")
+    meta["allocator"] = m5.test_allocator_evidence(ROOT, env)
+    if meta["allocator"]["name"] != "mimalloc":
+        raise ValueError("Allocation profiling requires the Nautilus-aligned allocator")
     (out / "environment.json").write_text(json.dumps(meta, indent=2) + "\n")
     expected = expected_records()
     groups = [
@@ -168,6 +171,7 @@ def main():
                 median_per_op={k: statistics.median(r["counts"][k] / r["samples"] for r in group) for k in FIELDS},
                 max_per_op_average={k: max(r["counts"][k] / r["samples"] for r in group) for k in FIELDS}))
     report = dict(status="MEASURED_REVIEW_REQUIRED", head=head, summary=summary,
+                  allocator=meta["allocator"],
                   latency="NOT_MEASURED", native_query_rtt="NOT_MEASURED", production_admission="NONE")
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     (out / "SHA256SUMS").write_text("".join(

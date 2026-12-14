@@ -58,7 +58,14 @@ run data-regression env CTP_DATA_VALIDATION_PARENT="$out" bash tests/regression/
 ab=(--output-parent "$out")
 [[ -z "$cpu" ]] || ab+=(--cpu "$cpu")
 if [[ "$CTP_TEST_RELEASE" == 1 ]]; then
-    run performance-ab python3 tests/regression/data-projection-ab.py "${ab[@]}"
+    if [[ -n "${CTP_DATA_AB_BASELINE:-}" ]]; then
+        run performance-ab python3 tests/regression/data-projection-ab.py --baseline "$CTP_DATA_AB_BASELINE" "${ab[@]}"
+    else
+        # The previous System baseline cannot compare with the new allocator.
+        # Do not silently substitute a historical candidate or claim a pass.
+        printf 'performance-ab\tDEFERRED_ALLOCATOR_BASELINE\t-\n' >> "$out/status.tsv"
+        echo "Data A/B deferred: set CTP_DATA_AB_BASELINE to a verified compatible mimalloc commit"
+    fi
 else
     printf 'performance-ab\tDEFERRED_RELEASE_OPT_IN\t-\n' >> "$out/status.tsv"
 fi

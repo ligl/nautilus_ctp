@@ -37,5 +37,19 @@ class TestCPUContract(unittest.TestCase):
             m5.cpu_contract("", "")
 
 
+class TestAllocatorContract(unittest.TestCase):
+    def test_legacy_and_equal_allocator(self):
+        self.assertEqual(m5.allocator_contract({}, {})["name"], "legacy-unrecorded")
+        meta = {"allocator": {"name": "mimalloc", "versions": {"mimalloc": "0.1.52"}}}
+        self.assertEqual(m5.allocator_contract(meta, meta), meta["allocator"])
+
+    def test_mixed_or_changed_allocator_rejected(self):
+        current = {"allocator": {"name": "mimalloc", "versions": {"mimalloc": "0.1.52"}}}
+        for old in ({}, {"allocator": {"name": "system"}},
+                    {"allocator": {"name": "mimalloc", "versions": {"mimalloc": "0.1.51"}}}):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                m5.allocator_contract(old, current)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,8 @@
 //! Verifies CTP market data through the standard Rust LiveNode, without order access.
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(any(feature = "openctp", feature = "ctp")))]
 fn main() {
     eprintln!("Use default features (CTP 6.7.13), or --no-default-features --features openctp");
@@ -8,6 +11,7 @@ fn main() {
 #[cfg(any(feature = "openctp", feature = "ctp"))]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    nautilus_common::logging::headers::register_allocator_mimalloc();
     native::run().await
 }
 
