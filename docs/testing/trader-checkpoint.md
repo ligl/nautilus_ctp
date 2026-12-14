@@ -1076,3 +1076,11 @@ M4 计划内补充离线验证结束：873a1ce 10/10（Owned/Hosted 启动中止
 ### 2026-12-14：M3 既有私有结算证据就绪度候选
 
 先复用原始本机 captures，不重复六所日内开平、非零冻结或 QUICK/RESTART。现有 verify-ctp-6713-commission.py inventory 只列正文文件是否存在，无法区分空正文、损坏正文与严格可用输入。新增 --settlement-readiness 只读模式：保留锁定 SDK/只读/成功 capture provenance 门禁，复用 settlement_availability/settlement_text、complete_query、rate_observation；按日/合约列出 SHFE 完整 trade query、同日严格费率候选、显式结算日正文完整性。输出 run/hash/公开 scope/计数，不自动匹配实际账户、原生身份或计算费用；SCOPE_CANDIDATES_ONLY 非实际匹配。合成 self-test 增加有效候选、损坏/缺失正文与空目录断言。第一套 SimNow 连接及跨日 seed 仍未验证；本次未读 owner-local captures、未连接柜台、未确认结算、未报撤单，不修改生产逻辑或生产门禁。候选 Python 自测待实际执行。Owner 可只读运行 --self-test / --settlement-readiness，分享脱敏 JSON，依据实际输入决定是否需要独立授权的新查询；没有真实证据不推断 CFFEX/GFEX 残差。
+
+### 2026-12-14：Owner e9d9b8d M3 结算就绪度验收
+
+Owner 本机从 a93a46e fast-forward 至 e9d9b8d，设置 pipefail 并以 self-test 成功为 readiness 执行前置。self-test PASS；修复合成 JSONL 的字面转义换行错误，并加入独立空结算查询 inventory 覆盖。真实本机 readiness 与修复前一致：candidate_runs=17；skipped NOT_READ_ONLY_CAPTURE=18、INCOMPLETE_RUN=3；rejected INSTRUMENT_FUTURE_SCOPE=10、INCOMPLETE_OR_AMBIGUOUS_COMMISSION_RATE=1、INCOMPLETE_OR_AMBIGUOUS_TRADE=2。上述为扫描诊断计数，不代表生产故障数。
+
+20261211 rb2701：一组完整成交候选（4 rows），两组同日费率候选；同一第二套 SimNow 的两次指定日结算观测均 COMPLETE_EMPTY/0 bytes，SHA256 均为空正文摘要 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855。对应 runs 为 run-1797083353428799943-212635 与 run-1797156784536126791-357951。报告保存在 owner-local test_data/local/evidence/validation/m3-settlement-readiness.json；本轮只依据 owner 提供的脱敏输出，不声称独立检查原始私有文件。case=MISSING_ELIGIBLE_INPUT，scope_candidate_cases=0，account_linkage/rate_effective_time=UNPROVEN，settlement_verified=false，production_acceptance=false。
+
+离线就绪度工具验收通过，M3 实际结算一致性仍 BLOCKED（缺少非空、可匹配的原厂结算正文）；不能据此认定手续费公式错误或正确，也不推断空正文的柜台原因。第一套 SimNow 跨日 seed/resume 及 CFFEX/GFEX 未裁定经济事实仍未验。停止重复扫描同一批记录，不增加第二套报单，不据此调整生产代码、费率算法或准入门禁。M4 18/18 补充离线专项结论不变；production admission NONE。后续仅使用同环境/同账户的新证据推进 M3，真实柜台操作仍需独立授权。
