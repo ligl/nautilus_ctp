@@ -604,7 +604,9 @@ nautilus_strategy!(FixtureStrategy, {
                 let info = event.info.as_ref().unwrap();
                 assert!(info.iter().any(|(k,v)| k.as_str() == "ctp.offset" && v.as_str() == "CloseYesterday"));
                 assert!(info.iter().any(|(k,v)| k.as_str() == "ctp.trading_day" && v.as_str() == "20261202"));
-                assert_eq!(event.trade_id.as_str(), "rb2701-XSGE.CTP:20261202:76");
+                let reuse = std::env::var_os("CTP_FIXTURE_ROLLOVER_REUSE_IDS").is_some();
+                assert_eq!(event.trade_id.as_str(), if reuse { "rb2701-XSGE.CTP:20261202:75" } else { "rb2701-XSGE.CTP:20261202:76" });
+                assert_eq!(event.venue_order_id, native_facts::order_id(event.instrument_id, "20261202", if reuse { "42" } else { "43" }).unwrap());
             }
             let snapshot = self.portfolio().build_snapshot(&event.account_id).expect("Core account snapshot");
             assert_eq!(snapshot.realized_pnls, vec![Money::from(if self.fee_mode == "settlement-rates" { "-6.24 CNY" } else if matches!(self.fee_mode.as_str(), "rates" | "settlement-cents") { "-6.25 CNY" } else { "-5 CNY" })]);
@@ -1227,6 +1229,33 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             assert_eq!(close.trade_ids().len(), 1);
             assert_eq!(cache.position_id(&open.client_order_id()), cache.position_id(&close.client_order_id()));
+            if scenario == "r4-rollover" {
+                let reused = std::env::var_os("CTP_FIXTURE_ROLLOVER_REUSE_IDS").is_some();
+                let id = open.instrument_id();
+                let old_venue = native_facts::order_id(id, "20261201", "42")?;
+                let new_venue = native_facts::order_id(id, "20261202", if reused { "42" } else { "43" })?;
+                assert_ne!(old_venue, new_venue);
+                assert_eq!(open.venue_order_id(), Some(old_venue));
+                assert_eq!(close.venue_order_id(), Some(new_venue));
+                assert_eq!(cache.client_order_id(&old_venue), Some(&open.client_order_id()));
+                assert_eq!(cache.client_order_id(&new_venue), Some(&close.client_order_id()));
+                assert_eq!(open.trade_ids()[0].as_str(), "rb2701-XSGE.CTP:20261201:75");
+                assert_eq!(close.trade_ids()[0].as_str(), if reused { "rb2701-XSGE.CTP:20261202:75" } else { "rb2701-XSGE.CTP:20261202:76" });
+                assert_eq!(open.commissions().get(&Currency::CNY()), Some(&Money::from("2 CNY")));
+                assert_eq!(close.commissions().get(&Currency::CNY()), Some(&Money::from("3 CNY")));
+                assert_eq!(position.commissions(), vec![Money::from("5 CNY")]);
+                assert_eq!(position.events.len(), 2);
+                for order in [open, close] {
+                    assert_eq!(order.events().iter().filter(|e| matches!(e, nautilus_model::events::OrderEventAny::Filled(_))).count(), 1);
+                }
+                assert!(cache.positions_open_refs(None, None, None, Some(&AccountId::from("CTP-TEST")), None).is_empty());
+                let account = cache.account(&AccountId::from("CTP-TEST")).context("Missing rollover account")?;
+                assert!(!account.calculated_account_state());
+                assert_eq!(account.balance_total(Some(Currency::CNY())), Some(Money::from("999995 CNY")));
+                assert_eq!(account.balance_free(Some(Currency::CNY())), Some(Money::from("999995 CNY")));
+                assert_eq!(account.balance_locked(Some(Currency::CNY())), Some(Money::from("0 CNY")));
+                println!("Fixture Core persisted position identity {}", position.id);
+            }
             if scenario == "r3-recovered-close-fill" {
                 let account = cache.account(&AccountId::from("CTP-TEST")).context("Missing recovered fill account")?;
                 assert!(!account.calculated_account_state());
@@ -1258,6 +1287,11 @@ async fn native_live_node_orders() -> Result<()> {
             assert_eq!(open.trade_ids().len(), 1);
             let position = cache.position(&opening_position.borrow().unwrap()).context("Missing Core position")?;
             assert_eq!(position.quantity, Quantity::from(1));
+            if scenario == "r3-seed" {
+                assert_eq!(position.events.len(), 1);
+                assert_eq!(position.commissions(), vec![Money::from("2 CNY")]);
+                println!("Fixture Core persisted position identity {}", position.id);
+            }
         } else if scenario == "r1-partial" {
             assert_eq!(open.filled_qty(), Quantity::from(1));
             assert_eq!(open.trade_ids().len(), 1);
