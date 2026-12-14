@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use crate::calendar::{ExchangeCalendar, TradingPhase};
 use super::{
     TimedSnapshot, validated_price,
-    observation::{AuctionTrade, CounterChange, CounterObservation},
+    observation::{AuctionTrade, CounterChange, CounterObservation, verified_auction_increment},
     bar_schedule::{MINUTE, BarSession, BarDayPlan},
 };
 
@@ -20,8 +20,9 @@ pub(super) struct BarObservation {
     pub received: UnixNanos,
     pub activity: BarActivity,
     pub continuous_delta: Option<ContinuousDeltaEvidence>,
-    // The first business-day opening prefix can be established even
-    // when the verified matching quantity is zero.
+    // The opening prefix can be established even when the verified
+    // matching quantity is zero. For a later auction, continuous_delta
+    // may also carry the preceding phase's actual covered endpoint.
     pub opening_prefix: bool,
     pub opening_auction: Option<AuctionTrade>,
     pub day_extrema: Option<(Price, Price)>,
@@ -99,6 +100,9 @@ struct LocatedSample {
     auction: bool,
     opening_auction: Option<AuctionTrade>,
     auction_incomplete: bool,
+    // Independent of the matching quantity: a parent spanning the recess
+    // must also own the preceding continuous endpoint.
+    auction_left: Option<ContinuousDeltaEvidence>,
 }
 
 impl BarObservationState {
@@ -125,7 +129,11 @@ impl BarObservationState {
             return Ok(None);
         };
         if !phase.is_continuous() && phase.phase != TradingPhase::AuctionMatching {
-            self.off_session_zero = None;
+            if matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly) {
+                self.extend_off_session_zero(observed);
+            } else {
+                self.off_session_zero = None;
+            }
             return Ok(None);
         }
         let day = phase.trading_day;
@@ -160,7 +168,9 @@ impl BarObservationState {
             (self.last, observed.current, observed.change)
         else { return; };
         if last.auction
-            || current.phase.is_some()
+            || current.phase.is_some_and(|phase| {
+                !matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
+            })
             || current.trading_day != last.session.trading_day
             || delta.previous.trading_day != last.session.trading_day
             || delta.previous.ts_event != previous_endpoint.map_or(last.timestamp, |proof| proof.endpoint)
@@ -219,19 +229,71 @@ impl BarObservationState {
                 || matches!(observed.change, CounterChange::Delta(delta)
                     if delta.quantity == 0 && (delta.previous.turnover_conflicted
                         || observed.current.is_some_and(|current| current.turnover_conflicted)));
-            let first = self.plan().is_some_and(|plan| plan.is_first(session));
-            // A matching increment is not proof of the preceding cumulative
-            // amount at the first auction of a business day. For later
-            // auctions the WH6 positive-volume allocation remains unverified.
+            let plan = self.plan();
+            let first = plan.is_some_and(|plan| plan.is_first(session));
+            // A later matching prefix needs either a trusted ordering
+            // baseline or a proven adjacent left close. Only the latter
+            // can supply the earlier coverage of a spanning parent.
+            let auction_left = if let Some(prior) = prior {
+                prior.auction_left
+            } else if !first {
+                match (last, observed.change) {
+                    (Some(left), CounterChange::Delta(delta))
+                        if !left.auction && left.session.trading_day == session.trading_day
+                            && delta.previous.trading_day == session.trading_day
+                            && plan.is_some_and(|plan| plan.adjacent(left.session, session)
+                                && plan.has_opening_auction(session))
+                            && !delta.previous.turnover_conflicted
+                            && observed.current.is_some_and(|current| !current.turnover_conflicted)
+                            && ((left.timestamp.as_u64() == left.session.end
+                                && left.timestamp == delta.previous.ts_event)
+                                || off_session_zero.is_some_and(|proof| proof.close_covered
+                                    && proof.endpoint == delta.previous.ts_event)) =>
+                    {
+                        Some(ContinuousDeltaEvidence {
+                            previous_session: left.session,
+                            previous_timestamp: left.timestamp.as_u64(),
+                            previous_close_covered: true,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let from_ordering = matches!(observed.change, CounterChange::Delta(delta)
+                if delta.previous.phase.is_some_and(|phase| {
+                    matches!(phase.phase, TradingPhase::AuctionOrdering | TradingPhase::CancelOnly)
+                        && phase.trading_day == session.trading_day
+                        && observed.phase.is_some_and(|matching| phase.end == matching.start)
+                }));
             let missing_first_prefix = first && prior.is_none()
                 && matches!(observed.change, CounterChange::Delta(delta) if delta.previous.volume != 0);
-            let unsupported_later_quantity = self.plan().is_some() && !first && matched.is_some();
+            let missing_later_prefix = !first && prior.is_none()
+                && auction_left.is_none() && !from_ordering;
+            let disconnected_matching = prior.is_some_and(|prior| {
+                !matches!(observed.change, CounterChange::Delta(delta)
+                    if delta.previous.ts_event == prior.timestamp)
+            });
+            // The shared candidate recognizes direct ordering/close
+            // intervals. A proven zero chain may end at a non-trading
+            // frame; verify the remaining real direct delta separately.
+            let matched = matched.or_else(|| {
+                if prior.is_none() && auction_left.is_some()
+                    && let CounterChange::Delta(delta) = observed.change
+                {
+                    verified_auction_increment(snapshot, instrument, delta.quantity, delta.turnover)
+                } else {
+                    None
+                }
+            });
             let incomplete = prior.is_some_and(|sample| sample.auction_incomplete)
                 || missing_first_prefix
-                || unsupported_later_quantity
+                || missing_later_prefix
+                || disconnected_matching
                 || (positive_or_unknown && matched.is_none())
-                || (self.plan().is_some() && inconsistent_zero);
-            let opening_auction = if !incomplete && first {
+                || inconsistent_zero;
+            let opening_auction = if !incomplete {
                 match (prior.and_then(|sample| sample.opening_auction), matched) {
                     (Some(left), Some(right)) if left.price == right.price => {
                         left.quantity.checked_add(right.quantity)
@@ -255,6 +317,7 @@ impl BarObservationState {
                 auction: true,
                 opening_auction,
                 auction_incomplete: incomplete,
+                auction_left,
             });
             return None;
         }
@@ -265,6 +328,7 @@ impl BarObservationState {
             auction: false,
             opening_auction: None,
             auction_incomplete: false,
+            auction_left: None,
         });
         // All three projections below require the same direct counter
         // endpoint. Match it once; a located frame alone is not a baseline.
@@ -301,7 +365,7 @@ impl BarObservationState {
                 && !delta.previous.turnover_conflicted
                 && observed.current.is_some_and(|current| !current.turnover_conflicted)
         });
-        // The verified first auction and direct following cumulative
+        // The verified auction and direct following cumulative
         // delta cover the opening prefix. Known zero proves no additional
         // fills; positive quantity does NOT identify the matching/continuous
         // split. A Bar containing the entire prefix can sample that quantity
@@ -309,10 +373,11 @@ impl BarObservationState {
         // A first-day matching observation with zero cumulative volume
         // establishes an empty opening prefix independently of carry-in.
         // For zero deltas, missing amount is not a counter conflict.
-        let auction_prefix = plan.is_some_and(|plan| plan.is_first(session))
+        let auction_prefix = plan.is_some()
             && direct.is_some_and(|(last, delta)| {
                 last.session == session && last.auction && !last.auction_incomplete
-                    && (last.opening_auction.is_some() || delta.previous.volume == 0)
+                    && (last.opening_auction.is_some() || delta.previous.volume == 0
+                        || plan.is_some_and(|plan| !plan.is_first(session)))
                     && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
                         && observed.current.is_some_and(|current| !current.turnover_conflicted)))
             });
@@ -409,7 +474,9 @@ impl BarObservationState {
             .filter(|last| last.session == session && last.auction
                 && auction_prefix)
             .and_then(|last| last.opening_auction);
-        let continuous_delta = match direct {
+        let continuous_delta = if auction_prefix {
+            last.and_then(|last| last.auction_left)
+        } else { match direct {
             Some((last, delta))
                 if ((matches!(activity, BarActivity::Trade { .. })
                         && (last.session == session || plan.is_some()))
@@ -428,7 +495,7 @@ impl BarObservationState {
                 })
             }
             _ => None,
-        };
+        }};
         Some(BarObservation {
             session, timestamp, received: row.received, activity, continuous_delta, day_extrema,
             opening_prefix: auction_prefix, opening_auction,

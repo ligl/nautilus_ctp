@@ -332,6 +332,17 @@ pub(super) fn auction_trade(
             return None;
         }
     };
+    verified_auction_increment(snapshot, instrument, quantity, turnover_delta)
+}
+
+// Exact arithmetic verifies a candidate only after its phase attribution
+// has been established by the consumer. No change to TradeTick admission.
+pub(super) fn verified_auction_increment(
+    snapshot: &TimedSnapshot<'_>,
+    instrument: &FuturesContract,
+    quantity: u64,
+    turnover_delta: Option<Decimal>,
+) -> Option<AuctionTrade> {
     let price = snapshot.trade_price().filter(|_| quantity > 0)?;
     let amount = price.as_decimal().checked_mul(Decimal::from(quantity))?
         .checked_mul(instrument.multiplier.as_decimal())?;

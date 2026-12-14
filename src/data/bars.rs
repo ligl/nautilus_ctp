@@ -526,20 +526,23 @@ impl BarSeries {
         // (known zero amount, or direct adjacent no-auction zero quantity
         // without an explicit amount conflict). Require this subscription's
         // own matching admitted endpoint as well.
-        let direct_bridge = opening_auction.is_none()
-            && previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
+        let admitted_bridge = previous.as_ref().zip(continuous_delta).is_some_and(|(prior, evidence)| {
                 prior.session == evidence.previous_session
                     && prior.session.trading_day == session.trading_day
                     && prior.timestamp == evidence.previous_timestamp
                     && timestamp >= prior.timestamp
                     && elapsed >= prior.elapsed
             });
+        let auction_bridge = auction_prefix && admitted_bridge && start <= session.start
+            && continuous_delta.is_some_and(|evidence| evidence.previous_session != session
+                && evidence.previous_close_covered);
+        let direct_bridge = !auction_prefix && opening_auction.is_none() && admitted_bridge;
         let zero_bridge = direct_bridge && matches!(activity, BarActivity::NoTrade);
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
         // Positive increments from a covered prior close can be sampled
         // only if the entire right-phase prefix fits this period's window.
         // Require this subscription's own admitted left endpoint.
-        let cross_phase_positive = matches!(activity, BarActivity::Trade { .. })
+        let cross_phase_positive = !auction_prefix && matches!(activity, BarActivity::Trade { .. })
             && continuous_delta.is_some_and(|evidence| evidence.previous_session != session);
         let reopen_bridge = cross_phase_positive && direct_bridge
             && start <= session.start
@@ -585,7 +588,7 @@ impl BarSeries {
             // the remaining left phase has known zero quantity and amount;
             // compare the planned edge, not a fabricated source timestamp.
             let next_start = elapsed.checked_sub(timestamp - session.start);
-            let left_end = if reopen_bridge {
+            let left_end = if reopen_bridge || auction_bridge {
                 prior.session.end.checked_sub(prior.timestamp)
                     .and_then(|tail| prior.elapsed.checked_add(tail))
             } else if prior.timestamp == prior.session.end {
@@ -594,7 +597,7 @@ impl BarSeries {
                 None
             };
             left_end.is_none()
-                || (!reopen_bridge && timestamp != session.start)
+                || (!reopen_bridge && !auction_bridge && timestamp != session.start)
                 || next_start != left_end
         });
         let projected_quantity = match activity {

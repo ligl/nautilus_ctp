@@ -1366,11 +1366,10 @@ fn empty_first_auction_provides_prefix_without_synthetic_trades(
 }
 
 #[rstest]
-#[case(0, true)]
-#[case(5, false)]
-fn later_auction_zero_or_positive_quantity_respects_unverified_bar_profile(
+#[case(0)]
+#[case(5)]
+fn later_auction_zero_or_positive_quantity_with_verified_prior_close(
     #[case] quantity: i32,
-    #[case] publish: bool,
 ) {
     let calendar = test_calendar();
     let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
@@ -1398,7 +1397,7 @@ fn later_auction_zero_or_positive_quantity_respects_unverified_bar_profile(
         }
     }
     let bar = bars.close(row("09:01:02", 103 + quantity, 102, 103_040 + quantity * 1000).received, &instrument).unwrap();
-    assert_eq!(bar.map(|bar| bar.volume), publish.then_some(Quantity::from(3)));
+    assert_eq!(bar.map(|bar| bar.volume), Some(Quantity::from((3 + quantity) as u64)));
 }
 
 #[rstest]
@@ -2731,7 +2730,7 @@ fn shfe_bar_attribution_moves_the_last_half_second_at_an_interior_minute() {
     "09:00:30",
     "09:01:02",
     Some(22_000),
-    0
+    20
 )]
 fn opening_bar_requires_verified_auction_and_supported_attribution(
     #[case] civil_day: &str,
@@ -6812,4 +6811,78 @@ fn silent_close_positive_reopen_requires_proven_zero_tail(
     let parent = series[1].1.close(row("10:45:02", 0, 4, 106, None).received, &instrument).unwrap();
     assert_eq!(parent.map(|bar| (bar.volume, bar.open, bar.close)),
         publish.then_some((Quantity::from(4), Price::from("100"), Price::from("106"))));
+}
+
+
+// Full recorded per-subscription admission. A minute can own a verified
+// auction without earlier continuous coverage; a spanning parent cannot.
+#[rstest]
+#[case::exact_close(0, false, false, true, true)]
+#[case::silent_close(500, true, false, true, true)]
+#[case::ordering_only(500, false, true, true, false)]
+#[case::missing_left_close(500, false, false, false, false)]
+#[case::amount_conflict(0, false, false, false, false)]
+fn later_auction_prefix_preserves_only_proven_parent_coverage(
+    #[case] left_millis: i32,
+    #[case] zero_tail: bool,
+    #[case] ordering: bool,
+    #[case] minute_publish: bool,
+    #[case] parent_publish: bool,
+) {
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let instrument = instrument();
+    let mut source = TestBarObservations::default();
+    let mut series = [("1", "1-MINUTE"), ("3h", "3-HOUR")].map(|(label, period)| {
+        let kind = test_bar_type(instrument.id, period);
+        (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+    });
+    let row = |day: &str, clock: &str, millis: i32, volume: i32, price: i32, amount: i32| {
+        let mut frame = trade_snapshot(day, "20261009", clock, volume, price);
+        frame.update_millis = millis;
+        frame.turnover = Some(Decimal::from(amount));
+        frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+        frame
+    };
+    for frame in [
+        row("20261008", "20:58:59", 0, 0, 100, 0),
+        row("20261008", "20:59:00", 0, 1, 100, 1000),
+        row("20261008", "21:00:00", 0, 2, 100, 2000),
+        row("20261008", if left_millis == 0 { "23:00:00" } else { "22:59:59" },
+            left_millis, 2, 100, 2000),
+    ] {
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    if zero_tail {
+        let frame = row("20261008", "23:00:00", 500, 2, 100, 2000);
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    if ordering {
+        // A positive unassigned interval before ordering breaks earlier
+        // coverage, while the ordering baseline can prove a fresh auction.
+        let frame = row("20261009", "08:58:59", 0, 3, 100, 3000);
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    let night_cutoff = row("20261008", "23:00:02", 0, 0, 100, 0).received;
+    while series[0].1.deadline().is_some_and(|deadline| deadline <= night_cutoff.as_u64()) {
+        series[0].1.close(night_cutoff, &instrument).unwrap();
+    }
+    let base = if ordering { 3 } else { 2 };
+    let amount = base * 1000 + 2200 - i32::from(left_millis == 0 && !minute_publish);
+    for frame in [
+        row("20261009", "08:59:00", 0, base + 2, 110, amount),
+        row("20261009", "09:00:00", 500, base + 3, 105, amount + 1050),
+        row("20261009", "09:00:59", 0, base + 4, 106, amount + 2110),
+    ] {
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    let minute = series[0].1.close(row("20261009", "09:01:02", 0, 0, 100, 0).received, &instrument).unwrap();
+    assert_eq!(minute.map(|bar| (bar.volume, bar.open, bar.high, bar.low, bar.close)),
+        minute_publish.then_some((Quantity::from(4), Price::from("110"), Price::from("110"),
+            Price::from("105"), Price::from("106"))));
+    let frame = row("20261009", "09:59:59", 0, base + 4, 106, amount + 2110);
+    ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    let parent = series[1].1.close(row("20261009", "10:00:02", 0, 0, 100, 0).received, &instrument).unwrap();
+    assert_eq!(parent.map(|bar| (bar.volume, bar.open, bar.close)),
+        parent_publish.then_some((Quantity::from(6), Price::from("100"), Price::from("106"))));
 }
