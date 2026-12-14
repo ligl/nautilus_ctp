@@ -518,6 +518,20 @@ public:
         return 0;
     }
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
+        if (std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
+            if (runtime_initial_position_seen_ || !runtime_initial_order_seen_) {
+                std::puts("ERROR: unexpected runtime position query");
+                std::fflush(stdout);
+                return -98;
+            }
+            if (std::strcmp(request->BrokerID, "0000") != 0 ||
+                std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            runtime_initial_position_seen_ = true;
+            std::puts("Fixture Trader initial position coverage completed");
+            std::fflush(stdout);
+            spi_->OnRspQryInvestorPosition(nullptr, nullptr, id, true);
+            return 0;
+        }
         if (std::getenv("CTP_FIXTURE_PENDING_ORDER_FILE")) {
             std::puts("ERROR: startup abort advanced beyond incomplete order query");
             std::fflush(stdout);
@@ -623,6 +637,35 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (const auto pending = std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
+            if (!runtime_initial_order_seen_) {
+                runtime_initial_order_seen_ = true;
+                std::puts("Fixture Trader initial order coverage completed");
+                std::fflush(stdout);
+                spi_->OnRspQryOrder(nullptr, nullptr, id, true);
+                return 0;
+            }
+            // The first mass status was empty and complete. The next
+            // query belongs to Core's periodic open-order reconciliation.
+            // Its partial row must never be applied as a complete report.
+            auto partial = private_order_row(false, false, "101", "     42");
+            spi_->OnRspQryOrder(&partial, nullptr, id, false);
+            auto marker = std::fopen(pending, "w");
+            if (!marker) return -98;
+            if (std::fclose(marker) != 0) return -98;
+            std::puts("Fixture Trader runtime order query pending");
+            std::fflush(stdout);
+            const auto scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+            if (scenario && std::strcmp(scenario, "runtime-private-stop") == 0) {
+                // A different native order is an authoritative private
+                // observation, not a response row of the canceled query.
+                auto actual = private_order_row(false, false, "102", "     43");
+                std::puts("Fixture Trader runtime private order during query");
+                std::fflush(stdout);
+                spi_->OnRtnOrder(&actual);
+            }
+            return 0;
+        }
         if (const auto pending = std::getenv("CTP_FIXTURE_PENDING_ORDER_FILE")) {
             // A valid partial row is not a complete mass status. Withhold
             // the terminal response while the host stops or times out.
@@ -809,6 +852,20 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
+        if (std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
+            if (runtime_initial_trade_seen_ || !runtime_initial_order_seen_) {
+                std::puts("ERROR: unexpected runtime trade query");
+                std::fflush(stdout);
+                return -98;
+            }
+            if (std::strcmp(request->BrokerID, "0000") != 0 ||
+                std::strcmp(request->InvestorID, "investor") != 0) return -1;
+            runtime_initial_trade_seen_ = true;
+            std::puts("Fixture Trader initial trade coverage completed");
+            std::fflush(stdout);
+            spi_->OnRspQryTrade(nullptr, nullptr, id, true);
+            return 0;
+        }
         if (std::getenv("CTP_FIXTURE_PENDING_ORDER_FILE")) {
             std::puts("ERROR: startup abort advanced beyond incomplete order query");
             std::fflush(stdout);
@@ -1489,6 +1546,9 @@ private:
     bool authenticated_ = false;
     bool disconnected_ = false;
     RecoveryFault recovery_fault_ = RecoveryFault::None;
+    bool runtime_initial_order_seen_ = false;
+    bool runtime_initial_trade_seen_ = false;
+    bool runtime_initial_position_seen_ = false;
     std::jthread worker_;
 };
 }

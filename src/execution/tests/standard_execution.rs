@@ -209,6 +209,10 @@ impl DataActor for FixtureStrategy {
             self.terminal.replace(Some(OrderStatus::Denied));
             anyhow::bail!("Strategy started despite incomplete startup reconciliation");
         }
+        if matches!(self.scenario.as_str(), "runtime-stop" | "runtime-private-stop") {
+            println!("Strategy started after complete initial coverage");
+            return Ok(());
+        }
         if self.scenario == "commission-bootstrap-empty" {
             self.handle.stop();
             return Ok(());
@@ -350,6 +354,17 @@ impl DataActor for FixtureStrategy {
 
 nautilus_strategy!(FixtureStrategy, {
     fn on_order_accepted(&mut self, event: OrderAccepted) {
+        if self.scenario == "runtime-private-stop" {
+            assert!(event.reconciliation);
+            let id = "rb2701-XSGE.CTP".parse().unwrap();
+            let expected = native_facts::order_id(id, "20261201", "43").unwrap();
+            assert_eq!(event.venue_order_id, expected);
+            assert_eq!(event.account_id, AccountId::from("CTP-TEST"));
+            assert_eq!(event.instrument_id, id);
+            println!("Strategy observed authoritative private order while collection was pending");
+            self.finish(OrderStatus::Accepted);
+            return;
+        }
         assert_ne!(self.scenario, "insert-conflicting-reply",
             "Conflicting reply must not install a venue identity");
         if matches!(self.scenario.as_str(), "r1-query" | "r1-query-canceled") {
@@ -589,8 +604,10 @@ nautilus_strategy!(FixtureStrategy, {
 async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
     let startup_abort = matches!(scenario.as_str(), "startup-stop" | "startup-timeout");
-    let pending_order = if startup_abort {
-        let path = PathBuf::from(std::env::var("CTP_FIXTURE_PENDING_ORDER_FILE")?);
+    let runtime_abort = matches!(scenario.as_str(), "runtime-stop" | "runtime-private-stop");
+    let pending_order = if startup_abort || runtime_abort {
+        let variable = if runtime_abort { "CTP_FIXTURE_RUNTIME_ORDER_FILE" } else { "CTP_FIXTURE_PENDING_ORDER_FILE" };
+        let path = PathBuf::from(std::env::var(variable)?);
         ensure!(!path.exists(), "Startup query marker must start absent");
         Some(path)
     } else { None };
@@ -599,7 +616,8 @@ async fn native_live_node_orders() -> Result<()> {
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout" => OrderStatus::Denied,
+        "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout" | "runtime-stop" => OrderStatus::Denied,
+        "runtime-private-stop" => OrderStatus::Accepted,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
@@ -634,7 +652,7 @@ async fn native_live_node_orders() -> Result<()> {
     ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
-    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout") {
+    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout" | "runtime-stop" | "runtime-private-stop") {
         ensure!(config.trader.front.library.is_absolute()
             && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
             "Isolated fixture required");
@@ -651,9 +669,17 @@ async fn native_live_node_orders() -> Result<()> {
         .with_delay_post_stop_secs(0)
         .with_exec_engine_config(LiveExecutionEngineConfig {
             reconciliation: true, load_cache: redis_port.is_some() && matches!(scenario.as_str(), "public-replay" | "r3-covered" | "r4-rollover"),
-            generate_missing_orders: false, ..Default::default()
+            generate_missing_orders: false,
+            open_check_interval_secs: runtime_abort.then_some(1.0),
+            open_check_lookback_mins: None,
+            ..Default::default()
         })
         .add_exec_client_with_routing(Some("CTP".into()), factory, Box::new(config), routing)?;
+    if runtime_abort {
+        // Keep startup and runtime report collection within the host
+        // deadline, leaving time to stop before the native query times out.
+        builder = builder.with_timeout_reconciliation_secs(20);
+    }
     if startup_abort {
         // Core owns the startup deadline; the native query deadline is 25s.
         // Give the explicit-stop case time to observe the native marker.
@@ -738,7 +764,7 @@ async fn native_live_node_orders() -> Result<()> {
         }
         cache.build_index();
     }
-    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied") {
+    if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" | "runtime-stop" | "runtime-private-stop") {
         node.kernel().cache().borrow_mut().add_instrument(definition.into())?;
         node.register_external_order_claims("FIXTURE-001".into(), &[fee_id])?;
     }
@@ -815,16 +841,16 @@ async fn native_live_node_orders() -> Result<()> {
         msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
         handler
     });
-    let run = if scenario == "startup-stop" {
+    let run = if matches!(scenario.as_str(), "startup-stop" | "runtime-stop") {
         // The marker is emitted only after the native query receives a
         // non-terminal row. Polling belongs to this fixture, not the adapter.
-        let marker = pending_order.as_ref().context("Missing startup marker")?;
+        let marker = pending_order.as_ref().context("Missing pending-query marker")?;
         let stop = async {
             tokio::time::timeout(Duration::from_secs(20), async {
                 let mut tick = tokio::time::interval(Duration::from_millis(10));
                 while !marker.exists() { tick.tick().await; }
                 handle.stop();
-            }).await.context("Native startup query was never observed")
+            }).await.context("Native pending query was never observed")
         };
         let (run, stopped) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)),
@@ -843,6 +869,37 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if runtime_abort {
+        run?;
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        assert!(pending_order.as_ref().unwrap().is_file(), "Missing runtime query witness");
+        let actual = scenario == "runtime-private-stop";
+        assert_eq!(*terminal.borrow(), actual.then_some(OrderStatus::Accepted));
+        {
+            let cache = cache.borrow();
+            let id = "rb2701-XSGE.CTP".parse()?;
+            let partial = native_facts::order_id(id, "20261201", "42")?;
+            let private = native_facts::order_id(id, "20261201", "43")?;
+            assert!(cache.client_order_id(&partial).is_none(), "Incomplete response became a Core order");
+            assert_eq!(cache.orders_refs(None, None, None, None, None).len(), if actual { 1 } else { 0 });
+            if actual {
+                let owner = cache.client_order_id(&private).context("Missing private order in Core")?;
+                let order = cache.order(&owner).context("Missing private order")?;
+                assert_eq!(order.venue_order_id(), Some(private));
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert!(order.trade_ids().is_empty());
+            } else {
+                assert!(cache.client_order_id(&private).is_none());
+            }
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+            let account = cache.account(&AccountId::from("CTP-TEST")).context("Missing reported account")?;
+            assert!(!account.calculated_account_state());
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode runtime abort: {scenario} PASS");
+        return Ok(());
+    }
     if startup_abort {
         assert!(pending_order.as_ref().unwrap().is_file(), "Missing native query witness");
         if scenario == "startup-timeout" {
