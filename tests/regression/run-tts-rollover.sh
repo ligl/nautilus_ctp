@@ -28,12 +28,14 @@ export CTP_TTS_USER_ID CTP_TTS_PASSWORD
 # Clear inherited trial controls before selecting the narrow test contract.
 while IFS= read -r name; do
     case "$name" in
-        CTP_CAPTURE_*|CTP_PRIVATE_REPLAY|CTP_SETTLEMENT_BODY_PATH|CTP_TTS_INSTRUMENT|CTP_TTS_QUOTE_COUNT|CTP_CARRY_DIR|CTP_BRIDGE_*|CTP_OWNERSHIP_*|CTP_IDENTITY_REQUEST_CASE)
+        CTP_CAPTURE_*|CTP_PRIVATE_REPLAY|CTP_SETTLEMENT_BODY_PATH|CTP_TTS_INSTRUMENT|CTP_TTS_QUOTE_COUNT|CTP_TTS_ROLLOVER_EXPECT_DAY|CTP_CARRY_DIR|CTP_BRIDGE_*|CTP_OWNERSHIP_*|CTP_IDENTITY_REQUEST_CASE)
             unset "$name" ;;
     esac
 done < <(compgen -v)
 python3 "$verifier" self-test
 mkdir -p "$root"
+exec 8>"$root/tts-rollover.driver.lock"
+flock -n 8 || { echo "Another TTS rollover driver is running"; exit 2; }
 case "$phase" in
     --preflight|--seed) directory=$(mktemp -d "$root/tts-rollover.XXXXXX") ;;
     --observe) directory="$2" ;;
@@ -88,6 +90,8 @@ if [[ "$phase" == --preflight || "$phase" == --seed ]]; then
     [[ "$phase" == --seed ]] || exit 0
     echo 'SEED: intentionally retain one simulated rb2701 long and one hc2701 short, with two passive orders.'
     # Mark before entering the SDK; a failed or ambiguous phase is never retried.
+    CTP_TTS_ROLLOVER_EXPECT_DAY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trading_day"])' "$directory/preflight.json")
+    export CTP_TTS_ROLLOVER_EXPECT_DAY
     touch "$directory/seed-attempted"
     order_profile
     capture seed --multi-rollover-open "$profile"
@@ -116,6 +120,8 @@ if not (a["status"] == b["status"] == "CARRY_READY" and a["trading_day"] == b["t
         and a["positions"] == b["positions"]):
     raise SystemExit("STOP: genuine later Trader day and matching carry observations required")
 PY
+CTP_TTS_ROLLOVER_EXPECT_DAY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["trading_day"])' "$observation/QUICK.json")
+export CTP_TTS_ROLLOVER_EXPECT_DAY
 touch "$directory/resume-attempted"
 order_profile
 capture resume --multi-rollover-resume "$profile"
