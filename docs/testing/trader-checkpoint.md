@@ -922,3 +922,9 @@ Data A/B 六组配对，41ee4e2→4c3c7a4：raw 吞吐回归 +5.21%、p50 +6.32%
 本轮发现 M5 runner 仅凭 Data cargo exit 0 即标 RAW_RELEASE_LOGS，未检查四种 profile 各四轮的完整输出。修复 [a44dd0c](https://github.com/ligl/nautilus_ctp/commit/a44dd0ca7e14fb7e1d875f69d06f391c5098c521)、[0c88ba0](https://github.com/ligl/nautilus_ctp/commit/0c88ba02e124d826aa4964162376a768c3c88926)：采集与比较共用 Data parser，拒绝空/缺失/重复、错误帧数/投影计数、错误延迟分位和无效吞吐；Execution 同时严格校验样本/规模/延迟整数及有限正吞吐。保持 28 个 Execution keys 与 16 个 Data keys 的 workload，未改变计时范围、阈值、生产行为或门禁。当前隔离环境对提取的 parser/self-test 执行 Python 验证：Execution 1 valid/9 rejected、Data 1 valid/6 rejected；实际 owner 日志 Data 16 条通过。未能克隆仓库或运行完整脚本、Rust、SDK、alloc 或性能测试，不能视为新 HEAD 回归通过。
 
 Owner 暂无法操作本机；待恢复后统一使用最新 clean main 执行已有 full release、run-m5-baseline.py、run-hotpath-alloc.py 及 rate-admission 入口。当前不要求立刻重测，不开新柜台连接，不修改 Nautilus Core，不放宽生产发送限制。剩余无本机依赖的工作限于确定性源码/证据缺陷和标准消费者契约审查；真实混仓、历史费用、跨日与 M5 性能验收仍需独立证据。
+
+### 2026-12-14：静态审查阶段收口，等待统一候选验证
+
+实施契约 §13.70–13.73 已收口本轮计划范围：TradeId 表达边界（ee5583b）、Core-thread report finalizer 的 route fault（9228e38/1d09155）、Worker 直接查询证据及交付错误（8b8f853/21b1d8f）、绑定订单稳定原生事实（5bc1582/2cb6964）、TerminalReceipt 迟到撤单数量/status 一致性（517cd27）、Provider fixture 格式警告（70112e2）。§13.73（8e78680）逐项映射当前 top-level 9 Deferred/2 Blocked、双 ABI legacy reconciliation 与 Data deferred；未修改 gate。独立 GCC 4097 symbol 等价性检查通过，不代表完整 fixture；无 rustc/cargo，全部新 Rust 测试、SDK 和性能结果仍 pending。旧 4c3c7a4 回归只属于其自身。停止无新证据的推测性重构。
+
+Owner 恢复本机后，按 §13.73 在 clean main 上依次执行 `./test.sh --full --release`、`python3 tests/regression/run-m5-baseline.py --family both`、`python3 tests/regression/run-hotpath-alloc.py --family both`；full 已包括 rate-admission/working-recovery 等 native fixture 场景，不必重复执行。先修复实际失败再采集性能，保存完整 evidence 而非仅退出码；M5/alloc 独立。保留实际 M3 native facts、TradeId 容量、历史费用、gross position Core blocker 和生产发送限制。当前不要求 Owner 操作电脑，状态 STATIC_REVIEW_COMPLETE_FOR_CURRENT_SCOPE / CANDIDATE_BUILD_AND_REGRESSION_PENDING / M5_MEASUREMENT_PENDING / PRODUCTION_EXECUTION_BLOCKED。
