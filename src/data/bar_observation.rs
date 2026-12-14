@@ -33,9 +33,9 @@ pub(super) struct BarObservation {
 /// and neither amount endpoint is explicitly contradicted. An off-session
 /// chain may carry this qualified zero evidence link by link.
 /// Positive intervals always require direct endpoints.
-/// A positive interval may cross adjacent continuous phases only from the
-/// observed left close without an intervening matching auction. Its origin
-/// lets each Bar period decide whether the right interval fits its window.
+/// A positive interval may cross adjacent continuous phases only when
+/// the left close is covered, without an intervening matching auction.
+/// Its origin lets each period decide whether the right interval fits.
 /// A same-phase positive Trade interval retains its origin as counter
 /// evidence, not as a separate allocation rule.
 /// A planned same-phase positive interval has no elapsed-time limit:
@@ -44,6 +44,9 @@ pub(super) struct BarObservation {
 pub(super) struct ContinuousDeltaEvidence {
     pub previous_session: BarSession,
     pub previous_timestamp: u64,
+    // A real exact close, or a zero quantity AND turnover proof crossing it.
+    // The actual previous timestamp remains unchanged.
+    pub previous_close_covered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -74,11 +77,19 @@ pub(super) struct BarObservationState {
     last: Option<LocatedSample>,
     // Right endpoint of a directly evidenced zero-counter chain from
     // last through off-session snapshots. This is NOT a located sample.
-    off_session_zero: Option<UnixNanos>,
+    off_session_zero: Option<OffSessionZero>,
     // The compiled calendar is immutable for this market. Cache both
     // outcomes by business day; an unsupported plan is not retryable
     // on every snapshot, and a prior day's plan is not a fallback.
     plan: Option<(Date, std::result::Result<BarDayPlan, String>)>,
+}
+
+#[derive(Clone, Copy)]
+struct OffSessionZero {
+    endpoint: UnixNanos,
+    // For a silent close, every carried link must have known zero amount.
+    // An actual located close retains the existing zero-volume contract.
+    close_covered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -152,7 +163,7 @@ impl BarObservationState {
             || current.phase.is_some()
             || current.trading_day != last.session.trading_day
             || delta.previous.trading_day != last.session.trading_day
-            || delta.previous.ts_event != previous_endpoint.unwrap_or(last.timestamp)
+            || delta.previous.ts_event != previous_endpoint.map_or(last.timestamp, |proof| proof.endpoint)
             || delta.quantity != 0
             || delta.previous.turnover_conflicted
             || current.turnover_conflicted
@@ -171,7 +182,13 @@ impl BarObservationState {
         {
             return;
         }
-        self.off_session_zero = Some(current.ts_event);
+        let close_covered = last.timestamp.as_u64() == last.session.end
+            || (delta.turnover == Some(Decimal::ZERO)
+                && previous_endpoint.is_none_or(|proof| proof.close_covered));
+        self.off_session_zero = Some(OffSessionZero {
+            endpoint: current.ts_event,
+            close_covered,
+        });
     }
 
     fn ingest_located(
@@ -255,12 +272,10 @@ impl BarObservationState {
             (Some(last), CounterChange::Delta(delta))
                 if (last.timestamp == delta.previous.ts_event
                     || (plan_zero_recess_bridge(self.plan(), last, session)
-                        && off_session_zero == Some(delta.previous.ts_event)
-                        // An unchanged off-session chain must not erase a
-                        // directly observed left close. Positive reopening
-                        // still requires that exact located close; without
-                        // it the chain proves only a zero-quantity interval.
-                        && (delta.quantity == 0 || last.timestamp.as_u64() == last.session.end)
+                        && off_session_zero.is_some_and(|proof| {
+                            proof.endpoint == delta.previous.ts_event
+                                && (delta.quantity == 0 || proof.close_covered)
+                        })
                         && !delta.previous.turnover_conflicted
                         && observed.current.is_some_and(|current| !current.turnover_conflicted)))
                     && last.session.trading_day == delta.previous.trading_day =>
@@ -270,6 +285,12 @@ impl BarObservationState {
             _ => None,
         };
         let plan = self.plan();
+        let previous_close_covered = direct.is_some_and(|(last, delta)| {
+            !last.auction && (last.timestamp.as_u64() == last.session.end
+                || (plan_zero_recess_bridge(plan, last, session)
+                    && off_session_zero.is_some_and(|proof| proof.close_covered
+                        && proof.endpoint == delta.previous.ts_event)))
+        });
         // Volume is the primary trade-count invariant. For a direct
         // adjacent no-auction recess, an unavailable amount does not
         // negate zero volume. A supplied contradicted amount is different.
@@ -302,7 +323,7 @@ impl BarObservationState {
                     && last.session.trading_day == session.trading_day
                     && last.session != session
                     && delta.quantity > 0
-                    && (last.timestamp.as_u64() != last.session.end
+                    && (!previous_close_covered
                         || plan.is_some_and(|plan| !plan.adjacent(last.session, session)
                             || plan.has_opening_auction(session))) =>
             {
@@ -316,7 +337,6 @@ impl BarObservationState {
         };
         let delta = match direct {
             Some((last, delta)) => {
-                let prior = last.timestamp.as_u64();
                 let continuous = if last.session == session {
                     if last.auction {
                         // Exact opening fallback, not a first-second threshold.
@@ -340,7 +360,7 @@ impl BarObservationState {
                     || plan.is_some_and(|plan| {
                         !last.auction
                             && plan.adjacent(last.session, session)
-                            // A positive increment requires the exact left
+                            // A positive increment requires covered left
                             // close and no intervening matching auction
                             // (otherwise handled as Unallocated above).
                             // Its right interval is checked by each Bar period,
@@ -348,7 +368,7 @@ impl BarObservationState {
                             // Without a qualified zero bridge, an exact
                             // open can seed the independent fresh window.
                             && (if delta.quantity > 0 {
-                                prior == last.session.end
+                                previous_close_covered
                             } else {
                                 timestamp == session.start
                             })
@@ -404,6 +424,7 @@ impl BarObservationState {
                 Some(ContinuousDeltaEvidence {
                     previous_session: last.session,
                     previous_timestamp: last.timestamp.as_u64(),
+                    previous_close_covered,
                 })
             }
             _ => None,

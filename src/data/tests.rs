@@ -6166,7 +6166,8 @@ fn off_session_progress_and_phase_close_validity_are_independent(
 #[case::conflict_after_missing(None, 1, Some(1100), 1, false, false)]
 #[case::conflict_then_restored(Some(1100), 1, Some(1000), 1, false, false)]
 #[case::changed_off_session(Some(2000), 2, Some(2000), 2, false, false)]
-#[case::changed_reopen(Some(1000), 1, Some(2000), 2, false, false)]
+#[case::changed_reopen(Some(1000), 1, Some(2000), 2, false, true)]
+#[case::changed_reopen_without_amount(None, 1, Some(2000), 2, false, false)]
 #[case::interrupted(Some(1000), 1, Some(1000), 1, true, false)]
 fn off_session_zero_chain_preserves_reopen_prefix(
     #[case] off_amount: Option<i32>,
@@ -6220,7 +6221,7 @@ fn off_session_zero_chain_preserves_reopen_prefix(
     let cutoff = row("10:31:02", 0, 0, None).received;
     let bar = series[0].1.close(cutoff, &instrument).unwrap();
     assert_eq!(bar.map(|bar| (bar.ts_event, bar.volume)),
-        publish.then_some((end, Quantity::from(1))));
+        publish.then_some((end, Quantity::from((reopen_volume - off_volume + 1) as u64))));
     assert!(series[0].1.deadline().is_none());
 }
 
@@ -6755,4 +6756,60 @@ fn reconnect_retains_the_quote_watermark_without_losing_same_time_book_changes()
         changed_book.bid_size = Quantity::from(3);
     }
     assert!(accept_quote(&mut last_quote, &changed_book));
+}
+
+
+// No synthetic exact close: use the observed half-second pair on both
+// sides of the phase boundary. Exercise the parent as well as the minute.
+#[rstest]
+#[case::known_zero(Some(1000), Some(1000), true)]
+#[case::missing_left_amount(None, Some(1000), false)]
+#[case::missing_right_amount(Some(1000), None, false)]
+#[case::conflicting_right_amount(Some(1000), Some(1100), false)]
+fn silent_close_positive_reopen_requires_proven_zero_tail(
+    #[case] close_amount: Option<i32>,
+    #[case] off_amount: Option<i32>,
+    #[case] publish: bool,
+) {
+    let calendar = test_calendar();
+    let exchange = calendar.exchange(CtpExchange::Shfe).unwrap();
+    let instrument = instrument();
+    let mut source = TestBarObservations::default();
+    let mut series = [("1", "1-MINUTE"), ("30", "30-MINUTE")].map(|(label, period)| {
+        let kind = test_bar_type(instrument.id, period);
+        (label, BarSeries::new(kind, bars::period(kind, instrument.id).unwrap()))
+    });
+    let row = |clock: &str, millis: i32, volume: i32, price: i32, amount: Option<i32>| {
+        let mut frame = trade_snapshot("20261008", "20261008", clock, volume, price);
+        frame.update_millis = millis;
+        frame.turnover = amount.map(Decimal::from);
+        frame.received = snapshot_timestamp(snapshot_datetime(&frame).unwrap()).unwrap();
+        frame
+    };
+    for frame in [
+        row("09:59:59", 0, 0, 100, Some(0)),
+        row("10:00:00", 0, 1, 100, Some(1000)),
+        row("10:14:59", 500, 1, 100, close_amount),
+        row("10:15:00", 500, 1, 100, off_amount),
+    ] {
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    assert_eq!(series[0].1.close(row("10:15:02", 0, 1, 100, None).received, &instrument)
+        .unwrap().unwrap().volume, Quantity::from(1));
+    assert!(series[1].1.deadline().is_some());
+    for frame in [
+        row("10:16:00", 0, 1, 100, off_amount),
+        row("10:30:00", 500, 3, 105, Some(3100)),
+        row("10:30:59", 0, 4, 106, Some(4160)),
+    ] {
+        ingest_recorded_bar_frame(&mut source, &mut series, &frame, &instrument, exchange, "RB").unwrap();
+    }
+    let minute = series[0].1.close(row("10:31:02", 0, 4, 106, None).received, &instrument).unwrap();
+    assert_eq!(minute.map(|bar| (bar.volume, bar.open, bar.close)),
+        publish.then_some((Quantity::from(3), Price::from("105"), Price::from("106"))));
+    let tail = row("10:44:59", 0, 4, 106, Some(4160));
+    ingest_recorded_bar_frame(&mut source, &mut series, &tail, &instrument, exchange, "RB").unwrap();
+    let parent = series[1].1.close(row("10:45:02", 0, 4, 106, None).received, &instrument).unwrap();
+    assert_eq!(parent.map(|bar| (bar.volume, bar.open, bar.close)),
+        publish.then_some((Quantity::from(4), Price::from("100"), Price::from("106"))));
 }

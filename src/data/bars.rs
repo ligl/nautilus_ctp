@@ -536,14 +536,14 @@ impl BarSeries {
             });
         let zero_bridge = direct_bridge && matches!(activity, BarActivity::NoTrade);
         let same_window = previous.as_ref().filter(|previous| previous.end == end);
-        // Positive increments from the exact prior close can be sampled
+        // Positive increments from a covered prior close can be sampled
         // only if the entire right-phase prefix fits this period's window.
         // Require this subscription's own admitted left endpoint.
         let cross_phase_positive = matches!(activity, BarActivity::Trade { .. })
             && continuous_delta.is_some_and(|evidence| evidence.previous_session != session);
         let reopen_bridge = cross_phase_positive && direct_bridge
             && start <= session.start
-            && previous.as_ref().is_some_and(|prior| prior.timestamp == prior.session.end);
+            && continuous_delta.is_some_and(|evidence| evidence.previous_close_covered);
         let unresolved_reopen = cross_phase_positive
             && (!reopen_bridge || (same_window.is_none() && start != session.start));
         // A later window in an already observed continuous phase does
@@ -580,14 +580,22 @@ impl BarSeries {
             }
             // Without direct no-trade evidence, an observation before
             // the left close does not establish the remaining interval.
-            // Require the actual observed close and open coordinates
-            // (or the qualified positive reopen bridge), and adjacent
-            // compressed coordinates.
-            // This is a sampled-endpoint contract, not proof of all fills.
+            // Require the actual observed close and open coordinates,
+            // or a qualified positive reopen bridge. For a silent close
+            // the remaining left phase has known zero quantity and amount;
+            // compare the planned edge, not a fabricated source timestamp.
             let next_start = elapsed.checked_sub(timestamp - session.start);
-            prior.timestamp != prior.session.end
+            let left_end = if reopen_bridge {
+                prior.session.end.checked_sub(prior.timestamp)
+                    .and_then(|tail| prior.elapsed.checked_add(tail))
+            } else if prior.timestamp == prior.session.end {
+                Some(prior.elapsed)
+            } else {
+                None
+            };
+            left_end.is_none()
                 || (!reopen_bridge && timestamp != session.start)
-                || next_start != Some(prior.elapsed)
+                || next_start != left_end
         });
         let projected_quantity = match activity {
             BarActivity::Trade { quantity, .. } => u128::from(quantity),
