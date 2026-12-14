@@ -109,10 +109,12 @@ def verify_seed(directory, run):
             and sum(x["kind"] == "test_insert" for x in e) == 4
             and not any(x["kind"] == "test_cancel" for x in e), "SEED_COMMANDS")
     pos, frozen = inventory(rows(e, "position", 60), day)
+    orders = rows(e, "order", 62)
     require(pos == {k: [1, 0] for k in TARGETS} and frozen == 2
-            and working(rows(e, "order", 62)) == 2, "SEED_STATE")
+            and len(orders) == 4 and working(orders) == 2
+            and all(o in orders for o in c["pending_orders"] + c["opening_orders"]), "SEED_STATE")
     trades = rows(e, "trade", 63)
-    require(all(f in trades for f in c["opening_fills"]), "SEED_TRADES")
+    require(len(trades) == 2 and all(f in trades for f in c["opening_fills"]), "SEED_TRADES")
     return {"status": "SEEDED", "trading_day": day, "positions": pos, "frozen": frozen,
             "events_sha256": digest, "carry_sha256": hashlib.sha256((directory / "carry.json").read_bytes()).hexdigest()}
 
@@ -130,7 +132,8 @@ def observe(run, directory=None, replay="QUICK"):
     active = working(orders)
     status = "PREFLIGHT_BLOCKED"
     if directory is None:
-        if all(v == [0, 0] for v in pos.values()) and frozen == active == 0 and not trades and not orders:
+        if (all(v == [0, 0] for v in pos.values()) and frozen == active == 0 and not trades and not orders
+                and all(r["Volume"] == 0 for r in details)):
             status = "PREFLIGHT_CLEAR"
     else:
         c = carry_state(directory)
@@ -164,8 +167,11 @@ def verify_resume(directory, run):
                     and t["bucket_matches_intent"] is ((t["requested"] == "3") == (t["removed_bucket"] == "TODAY"))
                     for t in trials), "CLOSE_TRIALS")
     pos, frozen = inventory(rows(e, "position", 190), day)
+    orders, trades, details = rows(e, "order", 192), rows(e, "trade", 193), rows(e, "position_detail", 191)
     require(all(v == [0, 0] for v in pos.values()) and frozen == 0
-            and working(rows(e, "order", 192)) == 0, "FINAL_INVENTORY")
+            and working(orders) == 0 and len(orders) == len(trades) == 6
+            and all(r["Volume"] == 0 for r in details), "FINAL_INVENTORY")
+    require(all(t["fill"] in trades for t in trials), "FINAL_TRADE_EVIDENCE")
     ok = r["status"] == "COMPLETED" and all(t["bucket_matches_intent"] for t in trials)
     return {"status": "TTS_ROLLOVER_OBSERVED" if ok else "CLOSE_BUCKET_MISMATCH",
             "old_day": c["day"], "trading_day": day, "positions": pos, "frozen": frozen,
@@ -197,6 +203,18 @@ def self_test():
             pass
         else:
             raise AssertionError("invalid terminal accepted")
+    carry = {"day": "20261213", "opening_fills": [
+        {"InstrumentID": k, "TradeID": str(i), "Direction": v[1]} for i, (k, v) in enumerate(TARGETS.items())]}
+    details = [dict(f, OpenDate="20261213", TradingDay="20261214", Volume=1,
+                    ExchangeID="SHFE", HedgeFlag="1", InvestUnitID="") for f in carry["opening_fills"]]
+    old_details(details, carry, "20261214")
+    for bad in (details[:1], [details[0], dict(details[1], TradeID="different")]):
+        try:
+            old_details(bad, carry, "20261214")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unproven carry accepted")
     return {"status": "SELF_TEST_PASS"}
 
 
