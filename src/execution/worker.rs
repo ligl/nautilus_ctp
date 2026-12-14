@@ -670,7 +670,7 @@ impl TraderWorker {
                         },
                         WorkerRequest::QueryOrder { generation, definition, venue, trading_day, context, command_id } => {
                             let had_native_coverage = self.ready();
-                            let result: Result<()> = read_until_stop!(async {
+                            let result: Result<nautilus_model::reports::OrderStatusReport> = read_until_stop!(async {
                                 ensure!(generation == epoch
                                     && self.generation.load(Ordering::Acquire) == epoch
                                     && session_evidence.is_transport_valid(),
@@ -686,16 +686,20 @@ impl TraderWorker {
                                     &observation.cancellations, nautilus_core::time::get_atomic_clock_realtime().get_time_ns())?;
                                 reports::check_report_terms(&context, &report)?;
                                 report.client_order_id = Some(context.identity.client_order_id);
-                                let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;
                                 ensure_order_query_cut(&self.generation, epoch, &session_evidence, revision, &self.execution_routes)?;
-                                self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
-                                if canceled && self.physical.is_some() {
-                                    self.mark_query_cancel_enqueued(venue, epoch)?;
-                                }
-                                Ok(())
+                                Ok(report)
                             });
-                            if let Err(error) = result {
-                                log::warn!("CTP order query {command_id} failed: {error:#}");
+                            match result {
+                                Ok(report) => {
+                                    // Native query failure is recoverable, but losing the
+                                    // Core delivery channel ends this report owner.
+                                    let canceled = report.order_status == nautilus_model::enums::OrderStatus::Canceled;
+                                    self.emitter.try_send_execution_report(ExecutionReport::Order(Box::new(report)))?;
+                                    if canceled && self.physical.is_some() {
+                                        self.mark_query_cancel_enqueued(venue, epoch)?;
+                                    }
+                                }
+                                Err(error) => log::warn!("CTP order query {command_id} failed: {error:#}"),
                             }
                             ensure!(session_evidence.is_transport_valid()
                                 && (!had_native_coverage || self.ready()),
