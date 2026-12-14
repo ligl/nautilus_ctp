@@ -15,9 +15,13 @@ LIBS = {
 TARGETS = {"rb2701": ("2", "0"), "hc2701": ("3", "1")}
 
 
+class EvidenceError(ValueError):
+    """Fixed diagnostic label, safe to export without private row data."""
+
+
 def require(condition, label):
     if not condition:
-        raise ValueError(label)
+        raise EvidenceError(label)
 
 
 def read_json(path):
@@ -226,17 +230,18 @@ def indexed(raw, field, facts, *, repeat=False):
 def query_facts(orders, trades, day):
     order_index = indexed(orders, "OrderSysID", ORDER_TERMS + ORDER_STATE)
     trade_index = indexed(trades, "TradeID", TRADE_FACTS)
+    order_by_key = {native_key(row, "OrderSysID"): row for row in orders}
     totals = Counter()
     for row in trades:
         require(row["TradingDay"] == day and type(row["Volume"]) is int
                 and row["Volume"] > 0, "TRADE_SCOPE")
         key = native_key(row, "OrderSysID")
         require(key in order_index, "TRADE_WITHOUT_ORDER")
-        original = order_index[key]
-        require(row["OrderRef"].strip() == original[0]
-                and row["Direction"] == original[3]
-                and row["OffsetFlag"] == original[4]
-                and row["HedgeFlag"] == original[5], "ORDER_TRADE_TERMS")
+        original = order_by_key[key]
+        require(row["OrderRef"].strip() == original["OrderRef"].strip()
+                and row["Direction"] == original["Direction"]
+                and row["OffsetFlag"] == original["CombOffsetFlag"]
+                and row["HedgeFlag"] == original["CombHedgeFlag"], "ORDER_TRADE_TERMS")
         totals[key] += row["Volume"]
     for row in orders:
         require(row["TradingDay"] == day and type(row["VolumeTraded"]) is int
@@ -291,23 +296,30 @@ def audit_observation(directory, observation, seed_day, seed_orders, seed_trades
         modes[mode] = {
             "status": proof["status"], "trading_day": day, "events_sha256": digest,
             "query_orders": len(orders), "query_trades": len(trades),
+            "positions": proof["positions"], "frozen": proof["frozen"],
+            "active_orders": proof["active_orders"],
             "private_trade_callbacks": len(private_rows), "private_unique_trades": len(private),
             "private_matching_query": len(common), "private_matching_seed": len(historical),
             "private_unmatched_trades": len(unknown),
             "seed_pending_terminal_callback_count": len(prior_orders),
             "same_day_seed_orders_equal": orders == seed_orders if day == seed_day else None,
             "same_day_seed_trades_equal": trades == seed_trades if day == seed_day else None,
+            "same_day_seed_inventory_equal": (
+                proof["positions"] == {k: [1, 0] for k in TARGETS}
+                and proof["frozen"] == proof["active_orders"] == 2) if day == seed_day else None,
         }
     return {"modes": modes,
             "query_identity_and_state_equal": queries["QUICK"] == queries["RESTART"],
+            "inventory_equal": all(modes["QUICK"][k] == modes["RESTART"][k]
+                                   for k in ("positions", "frozen", "active_orders")),
             "private_stream_coverage": "UNPROVEN"}
 
 
 def audit(directory):
     run = Path((directory / "seed-run").read_text().strip())
     seed = verify_seed(directory, run)
-    require(all(read_json(directory / "seed-proof.json").get(k) == v
-                for k, v in seed.items()), "SEED_PROOF_CHANGED")
+    proof = read_json(directory / "seed-proof.json")
+    require(all(proof.get(k) == v for k, v in seed.items()), "SEED_PROOF_CHANGED")
     e, _, day, digest = read_capture(run, "--multi-rollover-open")
     require(day == seed["trading_day"] and digest == seed["events_sha256"], "SEED_CHANGED")
     seed_orders, seed_trades = query_facts(rows(e, "order", 62), rows(e, "trade", 63), day)
@@ -373,6 +385,38 @@ def self_test():
             pass
         else:
             raise AssertionError("unproven carry accepted")
+    # Identity, immutable trade facts, raw ID reuse and no inferred fills.
+    scope = dict(account_alias="A", identity_subject="InvestorID",
+                 identity_evidence={"broker": "MATCH", "subject_vs_login_user": "MATCH"},
+                 ExchangeID="SHFE", InstrumentID="rb2701", TradingDay="20261214",
+                 OrderSysID=" 42", OrderRef="101", Direction="0")
+    order = dict.fromkeys(ORDER_TERMS + ORDER_STATE, "")
+    order.update(scope, CombOffsetFlag="0", CombHedgeFlag="1", VolumeTotalOriginal=1,
+                 VolumeTraded=1, VolumeTotal=0, OrderStatus="0", OrderSubmitStatus="3",
+                 LimitPrice="3100")
+    trade = dict(scope, TradeID="75", OffsetFlag="0", HedgeFlag="1", Volume=1,
+                 Price="3100", TradeDate="20261214", TradeTime="09:00:01",
+                 commission_source="ABSENT_FROM_CTP_TRADE")
+    oi, ti = query_facts([order], [trade], "20261214")
+    assert len(oi) == len(ti) == 1
+    assert indexed([trade, trade], "TradeID", TRADE_FACTS, repeat=True) == ti
+    next_trade = dict(trade, TradingDay="20261215")
+    assert len(indexed([trade, next_trade], "TradeID", TRADE_FACTS)) == 2
+    cases = (
+        lambda: query_facts([], [trade], "20261214"),
+        lambda: query_facts([order], [], "20261214"),
+        lambda: query_facts([order], [trade, trade], "20261214"),
+        lambda: query_facts([order], [dict(trade, Direction="1")], "20261214"),
+        lambda: indexed([trade, dict(trade, Price="3101")], "TradeID", TRADE_FACTS, repeat=True),
+        lambda: native_key(dict(trade, identity_evidence={}), "TradeID"),
+    )
+    for case in cases:
+        try:
+            case()
+        except EvidenceError:
+            pass
+        else:
+            raise AssertionError("invalid native identity or trade evidence accepted")
     return {"status": "SELF_TEST_PASS"}
 
 
@@ -388,6 +432,10 @@ if __name__ == "__main__":
              else verify_seed(a.directory, a.run) if a.mode == "seed"
              else verify_resume(a.directory, a.run) if a.mode == "resume"
              else observe(a.run, a.directory, a.replay))
+    except EvidenceError as error:
+        r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE"}
+        if a.mode == "audit":
+            r["reason"] = str(error)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE"}
     r.update(environment="tts-7x24", production_admission="NONE", settlement_verified=False,
