@@ -107,6 +107,104 @@ def summarize(run,source=None):
                    "remote_snapshot_atomicity":"UNPROVEN","private_stream_coverage":"UNPROVEN"})
     return result
 
+def carry_observation(run, source, source_sha256, symbol):
+    """Read-only observation of the exact two-lot seed; never command admission."""
+    seed = summarize(source)
+    require(seed["status"] == "PATH_OBSERVATION_ONLY" and seed["phase"] == "seed"
+            and seed["instrument"] == symbol and seed["remaining"] == 2
+            and seed["events_sha256"] == source_sha256, "CARRY_SOURCE")
+    _, prior, seed_summary = m3.read_capture(source)
+    raw, events, summary = m3.read_capture(run)
+    require(summary["mode"] == "--read-only" and summary["status"] == "PASS"
+            and summary["query_only"] is True and summary["orders_submitted"] == 0
+            and summary["settlement_confirmed"] is False
+            and all(summary[k] == seed_summary[k] for k in ("md_library_sha256", "trader_library_sha256"))
+            and not any(e.get("kind") in ("test_insert", "test_cancel", "settlement_confirmation",
+                        "commission_settlement_confirmation_authorized", "front_disconnected", "error")
+                        or e.get("error_id") not in (None, 0) for e in events), "CARRY_READ_ONLY")
+    require([e["data"]["private_mode"] for e in events if e["kind"] == "test_private_flow_configuration"]
+            == ["QUICK"], "CARRY_PRIVATE_MODE")
+    days = [e["data"]["TradingDay"] for e in events if e.get("kind") == "login"
+            and e.get("domain") == "Trader" and isinstance(e.get("data"), dict)]
+    require(len(days) == 1 and len(days[0]) == 8 and days[0].isdigit(), "CARRY_LOGIN_DAY")
+    day, old = days[0], seed["trading_day"]
+    from datetime import datetime
+    datetime.strptime(day, "%Y%m%d")
+    datetime.strptime(old, "%Y%m%d")
+    require(day >= old, "CARRY_DAY_REGRESSION")
+
+    def rows(es, kind, req):
+        group = [e for e in es if e.get("kind") == kind and e.get("request_id") == req]
+        require(group and all(e.get("domain") == "Trader" and e.get("connection") == "primary"
+                and e.get("error_id") in (None, 0) for e in group)
+                and group[-1].get("is_last") is True
+                and sum(e.get("is_last") is True for e in group) == 1
+                and all(isinstance(e.get("data"), dict)
+                        or (e.get("data") is None and e.get("is_last") is True) for e in group),
+                "CARRY_QUERY_INCOMPLETE")
+        return [e["data"] for e in group if isinstance(e["data"], dict)]
+
+    exchange = seed["exchange"]
+    def target(row):
+        return row.get("InstrumentID") == symbol and row.get("ExchangeID") == exchange
+
+    def scope(row, trading_day, subject="InvestorID"):
+        return (row.get("account_alias") == "A" and row.get("TradingDay") == trading_day
+                and row.get("identity_subject") == subject
+                and row.get("identity_evidence") == {"broker": "MATCH", "subject_vs_login_user": "MATCH"})
+
+    stable = [e["request_id"] for e in prior if e["kind"] == "m3_stable_cut"
+              and e["data"]["logical_base"] == 242]
+    require(len(stable) == 1, "CARRY_SOURCE_CUT")
+    base = stable[0]
+    ends = [e["data"] for e in prior if e["kind"] == "test_query_cut_end" and e["request_id"] == base]
+    require(len(ends) == 1 and all(ends[0].get(k) is True for k in
+            ("same_session", "epoch_unchanged", "queue_and_epoch_valid")), "CARRY_SOURCE_STABILITY")
+    fills = [r for r in rows(prior, "trade", base + 3) if target(r)]
+    require(len(fills) == 2 and all(scope(r, old) and r["Direction"] == "0"
+            and r["OffsetFlag"] == "0" and r["HedgeFlag"] == "1" and r["Volume"] == 1
+            and r.get("InvestUnitID") == "" and isinstance(r["TradeID"], str)
+            and r["TradeID"].strip() for r in fills), "CARRY_SOURCE_TRADES")
+    ids = {r["TradeID"] for r in fills}
+    require(len(ids) == 2, "CARRY_SOURCE_TRADE_IDS")
+    positions, details = rows(events, "position", 11), rows(events, "position_detail", 15)
+    orders, trades, accounts = rows(events, "order", 12), rows(events, "trade", 13), rows(events, "account", 10)
+    require(accounts and all(scope(r, day, "AccountID") for r in accounts)
+            and all(scope(r, day) for r in positions + details + orders + trades), "CARRY_ACCOUNT_SCOPE")
+    for row in positions:
+        require(all(type(row.get(k)) is int and row[k] >= 0 for k in
+                    ("Position", "TodayPosition", "LongFrozen", "ShortFrozen", "CombPosition", "TasPosition"))
+                and row["TodayPosition"] <= row["Position"] and row.get("InvestUnitID") == "",
+                "CARRY_POSITION_SCOPE")
+    active = sum(r.get("OrderStatus") not in ("0", "2", "4", "5")
+                 and r.get("OrderSubmitStatus") != "4" for r in orders)
+    frozen = sum(r["LongFrozen"] + r["ShortFrozen"] for r in positions)
+    special = sum(r["CombPosition"] + r["TasPosition"] for r in positions)
+    target_positions = [r for r in positions if target(r) and r["Position"] != 0]
+    require(all(r["PosiDirection"] == "2" and r["HedgeFlag"] == "1" for r in target_positions),
+            "CARRY_TARGET_SIDE")
+    today = sum(r["TodayPosition"] for r in target_positions)
+    yesterday = sum(r["Position"] - r["TodayPosition"] for r in target_positions)
+    target_details = [r for r in details if target(r) and r["Volume"] != 0]
+    matched = (len(target_details) == 2 and all(r["Volume"] == 1 and r["OpenDate"] == old
+               and r["Direction"] == "0" and r["HedgeFlag"] == "1" and r["InvestUnitID"] == ""
+               for r in target_details) and {r["TradeID"] for r in target_details} == ids)
+    target_order_count = sum(target(r) for r in orders)
+    target_trade_count = sum(target(r) for r in trades)
+    quiet = not any(e["kind"] in ("order_update", "trade_update") for e in events)
+    ready = (day > old and (today, yesterday) == (0, 2) and matched and active == frozen == special == 0
+             and target_order_count == target_trade_count == 0 and quiet)
+    return {"status": "CARRY_OBSERVED" if ready else "WAITING_FOR_NEW_TRADER_DAY" if day == old
+            else "CARRY_BLOCKED", "seed_day": old, "trading_day": day, "instrument": symbol,
+            "exchange": exchange, "today": today, "yesterday": yesterday,
+            "seed_detail_identity_matches": matched, "active_orders": active, "frozen_quantity": frozen,
+            "special_quantity": special, "target_order_rows": target_order_count,
+            "target_trade_rows": target_trade_count, "no_private_activity_observed": quiet,
+            "source_sha256": source_sha256, "events_sha256": hashlib.sha256(raw).hexdigest(),
+            "cross_session_account_linkage": "UNPROVEN", "remote_snapshot_atomicity": "UNPROVEN",
+            "settlement_verified": False, "production_admission": "NONE"}
+
+
 def replay_observation(run,source,mode):
     raw,events,s=m3.read_capture(run)
     src_raw,src_events,src_summary=m3.read_capture(source)
@@ -186,9 +284,13 @@ if __name__=="__main__":
     p.add_argument("run",type=Path,nargs="?")
     p.add_argument("--source",type=Path)
     p.add_argument("--replay",choices=("QUICK","RESTART"))
+    p.add_argument("--carry-observation", choices=("m2701","MA701","IF2701","ps2701"))
+    p.add_argument("--source-sha256")
     a=p.parse_args()
-    try: r=self_test() if a.self_test else replay_observation(a.run,a.source,a.replay) if a.replay else summarize(a.run,a.source)
+    try:
+        r = (self_test() if a.self_test else carry_observation(a.run,a.source,a.source_sha256,a.carry_observation)
+             if a.carry_observation else replay_observation(a.run,a.source,a.replay) if a.replay else summarize(a.run,a.source))
     except (OSError,ValueError,TypeError,KeyError,IndexError,ArithmeticError):
         r={"status":"BLOCKED_INVALID_OR_MISSING_CAPTURE","production_admission":"NONE"}
     print(json.dumps(r,indent=2))
-    raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY") else 2)
+    raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY","CARRY_OBSERVED","WAITING_FOR_NEW_TRADER_DAY") else 2)
