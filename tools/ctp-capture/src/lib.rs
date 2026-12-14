@@ -1633,6 +1633,16 @@ fn run_collector(
                 }
                 completed
             })?;
+            #[cfg(feature = "tts")]
+            if let Some(expected_day) = env::var_os("CTP_TTS_ROLLOVER_EXPECT_DAY") {
+                let expected_day = expected_day.to_str().context("Invalid expected TTS Trader day")?;
+                ensure!(
+                    matches!(mode, "--multi-rollover-open" | "--multi-rollover-resume")
+                        && expected_day.len() == 8 && expected_day.bytes().all(|b| b.is_ascii_digit())
+                        && trader_login["TradingDay"].as_str() == Some(expected_day),
+                    "TTS rollover Trader day differs from authorized read-only preflight"
+                );
+            }
             #[cfg(feature = "simnow")]
             if mode == "--read-only" && native_diagnostics() {
                 let mut front = CThostFtdcFrontInfoField::default();
