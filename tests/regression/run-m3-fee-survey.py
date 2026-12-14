@@ -175,6 +175,46 @@ def aggregate(cases):
             "production_admission": "NONE"}
 
 
+def review_reports(directories):
+    """Revalidate completed local captures and merge reports without connecting."""
+    cases = []
+    seen = set()
+    root = (ROOT/"test_data/local/evidence/captures/simnow").resolve()
+    for directory in directories:
+        data = json.loads((directory/"survey.json").read_text())
+        for item in data["cases"]:
+            exchange, symbol, kind = (item[k] for k in ("exchange","symbol","kind"))
+            require(kind in ("rates","orders") and exchange in CANDIDATES
+                    and symbol in (CANDIDATES if kind == "rates" else ORDER_CANDIDATES)[exchange],
+                    "INVALID_REVIEW_CANDIDATE")
+            capture = item.get("capture")
+            if not capture:
+                # No raw capture to revalidate; retain the negative observation.
+                cases.append({"exchange":exchange,"symbol":symbol,"kind":kind,
+                              "status":"NO_COMPLETE_CAPTURE"})
+                continue
+            run = (ROOT/capture).resolve()
+            require(run.parent == root and run.name.startswith("run-"), "INVALID_CAPTURE_PATH")
+            key = (str(run), exchange, symbol, kind)
+            if key in seen:
+                continue
+            seen.add(key)
+            row = {"exchange":exchange,"symbol":symbol,"kind":kind,
+                   "capture":str(run.relative_to(ROOT))}
+            try:
+                observed = read_case(run,exchange,symbol,kind)
+                if item.get("events_sha256"):
+                    require(observed["events_sha256"] == item["events_sha256"],
+                            "CAPTURE_HASH_CHANGED")
+                row.update(observed)
+                if item.get("exit_code") != 0:
+                    row["status"] = "CAPTURE_PROCESS_FAILED"
+            except (ValueError,KeyError,TypeError,OSError,InvalidOperation):
+                row["status"] = "UNPROVEN"
+            cases.append(row)
+    return aggregate(cases)
+
+
 def save(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2)+"\n")
@@ -322,6 +362,7 @@ def main():
     group=parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--self-test",action="store_true")
     group.add_argument("--run",type=Path,metavar="FIRST_LOCAL_TOML")
+    group.add_argument("--review",type=Path,nargs="+",metavar="SURVEY_DIRECTORY")
     parser.add_argument("--exchange",choices=tuple(CANDIDATES),action="append")
     parser.add_argument("--kind",choices=("rates","orders","both"),default="both")
     parser.add_argument("--only",nargs="+")
@@ -331,6 +372,9 @@ def main():
         self_test()
         return 0
     try:
+        if args.review:
+            print(json.dumps(review_reports(args.review),indent=2))
+            return 0
         return survey(args.run.resolve(),list(dict.fromkeys(args.exchange or CANDIDATES)),args.kind,args.only)
     except (ValueError,KeyError,TypeError,OSError,InvalidOperation) as error:
         label=str(error)
