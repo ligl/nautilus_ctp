@@ -54,7 +54,8 @@ public:
                     std::snprintf(row.ProductID, sizeof(row.ProductID), "zz%c", char('a' + n / 1200));
                     row.DeliveryYear = 2000 + (n % 1200) / 12;
                     row.DeliveryMonth = 1 + n % 12;
-                    std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "%s%02d%02d",
+                    // ProductID above is exactly three ASCII characters.
+                    std::snprintf(row.InstrumentID, sizeof(row.InstrumentID), "%.3s%02d%02d",
                                   row.ProductID, row.DeliveryYear % 100, row.DeliveryMonth);
                     spi_->OnRspQryInstrument(&row, nullptr, id, false);
                 }
