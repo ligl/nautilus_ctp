@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import wh6
@@ -85,3 +86,71 @@ class ExportTests(unittest.TestCase):
         self.assertIn("header expects 2 records", result.stderr)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(output.exists())
+
+
+class SmbTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = self.root / "wh6.local.toml"
+        self.credentials = self.root / "wh6.local.credentials"
+        self.mount = self.root / "mount"
+        self.mount.mkdir()
+        self.config.write_text('host = "192.168.122.100"\nshare = "wh6"\n')
+        wh6.private_write(self.credentials, "username=test\npassword=dummy\n")
+        self.info = {"source": "//192.168.122.100/wh6", "fstype": "cifs",
+                     "options": "ro,nosuid,nodev,noexec", "target": str(self.mount)}
+
+    def test_reuse_only_matching_read_only_mount(self):
+        with patch.object(wh6, "mount_info", return_value=self.info), \
+                patch.object(wh6, "privileged") as command:
+            self.assertEqual(wh6.ensure_smb(self.config, self.credentials, self.mount), self.mount)
+            command.assert_not_called()
+        for info in (dict(self.info, options="rw"), dict(self.info, source="//other/wh6"),
+                     dict(self.info, fstype="tmpfs")):
+            with patch.object(wh6, "mount_info", return_value=info), \
+                    patch.object(wh6, "privileged") as command:
+                with self.assertRaisesRegex(ValueError, "already mounted"):
+                    wh6.ensure_smb(self.config, self.credentials, self.mount)
+                command.assert_not_called()
+
+    def test_mount_uses_credentials_file_not_password(self):
+        with patch.object(wh6, "mount_info", side_effect=[None, self.info]), \
+                patch.object(wh6, "privileged") as command:
+            self.assertEqual(wh6.ensure_smb(self.config, self.credentials, self.mount), self.mount)
+            args = command.call_args.args[0]
+            self.assertEqual(args[:5], ["mount", "-t", "cifs", self.info["source"], str(self.mount)])
+            self.assertIn("credentials=" + str(self.credentials), args[-1])
+            self.assertIn("ro", args[-1].split(","))
+            self.assertNotIn("dummy", str(args))
+
+    def test_refuse_insecure_credentials_and_nonempty_mount(self):
+        with patch.object(wh6, "mount_info", return_value=None), \
+                patch.object(wh6, "privileged") as command:
+            self.credentials.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "owner-only"):
+                wh6.ensure_smb(self.config, self.credentials, self.mount)
+            self.credentials.chmod(0o600)
+            (self.mount / "existing").touch()
+            with self.assertRaisesRegex(ValueError, "hide existing"):
+                wh6.ensure_smb(self.config, self.credentials, self.mount)
+            command.assert_not_called()
+
+    def test_init_stores_private_files_and_no_secret_in_toml(self):
+        self.config.unlink()
+        self.credentials.unlink()
+        with patch("builtins.input", side_effect=["192.168.122.100", "", "user", ""]), \
+                patch.object(wh6.getpass, "getpass", return_value="test-password"):
+            wh6.init_smb(self.config, self.credentials)
+        self.assertEqual(self.credentials.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("test-password", self.config.read_text())
+        self.assertIn("password=test-password", self.credentials.read_text())
+
+    def test_explicit_root_bypasses_smb(self):
+        (self.root / "Data").mkdir()
+        (self.root / "WHData/CodeTable").mkdir(parents=True)
+        with patch.object(wh6, "ensure_smb") as mount:
+            self.assertEqual(wh6.resolve_root(self.root), self.root)
+            mount.assert_not_called()

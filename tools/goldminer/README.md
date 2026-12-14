@@ -85,7 +85,7 @@ python3 -B -m unittest discover -s tools/goldminer
 
 ## WH6 可延后对账
 
-`run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，再检查 `/mnt/wh6` 及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
+`run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，否则复用 WH6 工具的项目 SMB 配置按需挂载，再检查 `/mnt/wh6` 及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
 
 ## Wine 终端自动启动及本机 Token
 
@@ -104,3 +104,5 @@ python3 -B -m unittest discover -s tools/goldminer
 ### 同输入修正前后回放
 
 `replay --baseline <old-run>/replay` 先核对旧 provenance 中 Snapshot 和 Instrument 两个 SHA256，与本次输入不一致即拒绝；运行后逐键比较 OHLCV（不比较模拟发布时钟 ts_init），输出 `baseline-comparison.json`（逐键新增/缺失/变化和各周期量、根数）。退出 1 表示原有效 Bar 缺失或 OHLCV 变化，0 仅表示原有效 Bar 无退化，不表示新增 Bar 已被 WH6 验证。必须使用独立 `--out`，不覆盖旧证据。
+
+WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb`。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。

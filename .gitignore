@@ -29,6 +29,9 @@ rustc-ice-*.txt
 /config/test-environments/simnow.local.toml
 /config/goldminer.local.token
 /config/.goldminer-token-*
+/config/wh6.local.toml
+/config/wh6.local.credentials
+/config/.wh6-local-*
 
 __pycache__
 

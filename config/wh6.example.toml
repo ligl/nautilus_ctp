@@ -1,0 +1,4 @@
+# Copy via tools/wh6/wh6.py init-smb; do not commit actual credentials.
+# Use the actual guest IPv4 or resolvable DNS name, not the example address.
+host = "192.168.122.100"
+share = "wh6"

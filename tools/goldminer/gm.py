@@ -765,27 +765,10 @@ def audit_run(run, out=None):
     return out / "summary.json"
 
 
-def is_wh6_root(path):
-    return (path / "Data").is_dir() and (path / "WHData/CodeTable").is_dir()
-
-
 def resolve_wh6_root(explicit=None, search_roots=None):
-    """Discover only known WH6 mount locations, never stale repository CSVs."""
-    if explicit:
-        path = Path(explicit).expanduser().resolve()
-        if not is_wh6_root(path):
-            raise ValueError(f"WH6 root lacks Data or WHData/CodeTable: {path}")
-        return path
-    roots = search_roots if search_roots is not None else (Path("/mnt/wh6"),)
-    candidates = set()
-    for root in roots:
-        if root.is_dir():
-            for path in [root, *root.iterdir()]:
-                if is_wh6_root(path):
-                    candidates.add(path.resolve())
-    if len(candidates) > 1:
-        raise ValueError("multiple WH6 installations found; specify --wh6-root")
-    return next(iter(candidates), None)
+    # One source of truth for direct paths and configured SMB access.
+    resolver = runpy.run_path(str(ROOT / "tools/wh6/wh6.py"))["resolve_root"]
+    return resolver(explicit, search_roots)
 
 
 def export_wh6(root, symbol, start, end, out):
@@ -880,13 +863,6 @@ def main():
                 raise ValueError(f"tick input not found: {a.ticks}")
             if a.wh6 is not None and not a.wh6.is_dir():
                 raise ValueError(f"WH6 CSV directory not found: {a.wh6}")
-            wh6_root = None
-            if a.wh6 is None and not a.replay_only:
-                wh6_root = resolve_wh6_root(a.wh6_root or os.environ.get("WH6_ROOT"))
-            if wh6_root is not None:
-                print(f"WH6 root: {wh6_root}", flush=True)
-            elif a.wh6 is None:
-                print("WH6 comparison DEFERRED: replay will still run", flush=True)
             a.out.mkdir(parents=True, exist_ok=False)
             ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download",
                                         autostart=not a.no_autostart)
@@ -907,22 +883,24 @@ def main():
                 write_json(a.out / "run.json", report)
                 return 2
             write_json(a.out / "run.json", report)
-            if wh6 is None and wh6_root is None:
-                print("DEFERRED: no WH6 comparison; replay saved to", bars, flush=True)
-                return 2
             try:
                 if wh6 is None:
+                    wh6_root = None if a.replay_only else resolve_wh6_root(a.wh6_root)
+                    if wh6_root is None:
+                        print("DEFERRED: no WH6 comparison; replay saved to", bars, flush=True)
+                        return 2
+                    print(f"WH6 root: {wh6_root}", flush=True)
                     wh6 = a.out / "wh6"
                     export_wh6(wh6_root, a.symbol, a.start, a.end, wh6)
                 code = compare(bars, wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out / "compare")
                 report["comparison"] = {0: "match", 1: "different", 2: "incomplete"}[code]
                 return code
-            except (OSError, ValueError, KeyError, ArithmeticError, RuntimeError, subprocess.CalledProcessError):
+            except (OSError, ValueError, KeyError, ArithmeticError, RuntimeError, subprocess.SubprocessError):
                 report["comparison"] = "error"
                 raise
             finally:
                 write_json(a.out / "run.json", report)
-    except (ValueError, OSError, KeyError, ArithmeticError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, KeyError, ArithmeticError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     return 0

@@ -5,13 +5,24 @@ from __future__ import annotations
 
 import argparse
 import csv
+import getpass
+import json
 import os
 import re
+import stat
 import struct
+import subprocess
 import sys
+import tempfile
+import tomllib
 from collections import defaultdict
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SMB_CONFIG = ROOT / "config/wh6.local.toml"
+SMB_CREDENTIALS = ROOT / "config/wh6.local.credentials"
+SMB_MOUNT = Path("/mnt/wh6")
 
 BEIJING = timezone(timedelta(hours=8))
 PERIODS = ("sec10", "min1", "min3", "min5", "min15", "min30", "hour", "hour3", "day", "week", "month")
@@ -22,6 +33,142 @@ CALENDAR_BAR = struct.Struct("<I8fB")
 COUNT = struct.Struct("<I")
 COLUMNS = ("datetime", "open", "high", "low", "close", "volume", "open_interest", "settle_or_vwap")
 CONTRACT = re.compile(r"[A-Za-z]{1,12}[0-9]{2,8}")
+
+
+def smb_source(host, share):
+    if not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host):
+        raise ValueError("SMB host must be an IPv4 address or DNS name")
+    if not isinstance(share, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", share):
+        raise ValueError("SMB share must be a simple share name")
+    return f"//{host}/{share}"
+
+
+def private_write(path, content):
+    fd, temporary = tempfile.mkstemp(prefix=".wh6-local-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def init_smb(config=None, credentials=None):
+    config = SMB_CONFIG if config is None else config
+    credentials = SMB_CREDENTIALS if credentials is None else credentials
+    if config.exists() or credentials.exists():
+        if input("Replace existing WH6 local SMB configuration? [y/N] ").strip().lower() != "y":
+            raise ValueError("configuration unchanged")
+    host = input("Windows IPv4 address or DNS name: ").strip()
+    share = input("Windows share name [wh6]: ").strip() or "wh6"
+    smb_source(host, share)
+    user = input("Windows account username: ").strip()
+    domain = input("Windows computer/domain name [optional]: ").strip()
+    password = getpass.getpass("Windows account password (not PIN): ")
+    if not user or not password or any(c in value for value in (user, domain, password) for c in "\r\n\0"):
+        raise ValueError("username and password required; line breaks and NUL are not allowed")
+    # The credentials file uses the native mount.cifs format, not shell syntax.
+    private_write(credentials, f"username={user}\npassword={password}\n" +
+                  (f"domain={domain}\n" if domain else ""))
+    private_write(config, f"host = {json.dumps(host)}\nshare = {json.dumps(share)}\n")
+    print(f"WH6 SMB configuration saved: {config}; credentials: {credentials} (0600)")
+
+
+def validate_credentials(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ValueError(f"SMB credentials must be an owner-only regular file: {path}")
+    if any(c in str(path) for c in ",\n\r"):
+        raise ValueError("SMB credentials path cannot contain commas or line breaks")
+
+
+def mount_info(mountpoint):
+    result = subprocess.run(["findmnt", "--json", "--mountpoint", str(mountpoint),
+                             "--output", "SOURCE,FSTYPE,OPTIONS,TARGET"],
+                            capture_output=True, text=True, timeout=10)
+    if result.returncode == 1 and not result.stderr.strip():
+        return None
+    if result.returncode:
+        raise ValueError(f"findmnt failed for {mountpoint}")
+    entries = json.loads(result.stdout)["filesystems"]
+    if len(entries) != 1 or entries[0]["target"] != str(mountpoint):
+        raise ValueError(f"ambiguous mount at {mountpoint}")
+    return entries[0]
+
+
+def verify_mount(info, source, mountpoint):
+    if (info["source"].casefold() != source.casefold()
+            or info["fstype"] not in ("cifs", "smb3")
+            or "ro" not in info["options"].split(",")):
+        raise ValueError(f"{mountpoint} is already mounted with a different source or without read-only protection; resolve manually")
+
+
+def privileged(args):
+    # Never run this entire Python program as root or collect sudo passwords.
+    prefix = [] if os.geteuid() == 0 else ["sudo"] + ([] if sys.stdin.isatty() else ["-n"])
+    subprocess.run([*prefix, *args], check=True, timeout=120)
+
+
+def ensure_smb(config=None, credentials=None, mountpoint=None):
+    if not sys.platform.startswith("linux"):
+        raise ValueError("automatic SMB mounting requires Linux; use --root on Windows")
+    config = SMB_CONFIG if config is None else config
+    credentials = SMB_CREDENTIALS if credentials is None else credentials
+    mountpoint = SMB_MOUNT if mountpoint is None else mountpoint
+    settings = tomllib.loads(config.read_text(encoding="utf-8"))
+    if set(settings) != {"host", "share"}:
+        raise ValueError(f"expected only host and share in {config}")
+    source = smb_source(settings["host"], settings["share"])
+    if mountpoint.is_symlink() or mountpoint.resolve() != mountpoint:
+        raise ValueError(f"mountpoint must not be a symlink: {mountpoint}")
+    info = mount_info(mountpoint)
+    if info is not None:
+        verify_mount(info, source, mountpoint)
+        return mountpoint
+    validate_credentials(credentials)
+    if not mountpoint.exists():
+        privileged(["mkdir", "-p", "--", str(mountpoint)])
+    if mountpoint.is_symlink() or not mountpoint.is_dir() or any(mountpoint.iterdir()):
+        raise ValueError(f"refusing to hide existing files or mount on an invalid directory: {mountpoint}")
+    options = ",".join(("credentials=" + str(credentials), "vers=3.0",
+                        "ro", "nosuid", "nodev", "noexec",
+                        f"uid={os.getuid()}", f"gid={os.getgid()}",
+                        "file_mode=0400", "dir_mode=0500"))
+    print(f"wh6: mounting {source} read-only at {mountpoint}", file=sys.stderr, flush=True)
+    privileged(["mount", "-t", "cifs", source, str(mountpoint), "-o", options])
+    info = mount_info(mountpoint)
+    if info is None:
+        raise ValueError(f"SMB mount not found after mount command: {mountpoint}")
+    verify_mount(info, source, mountpoint)
+    return mountpoint
+
+
+def is_wh6_root(path):
+    return (path / "Data").is_dir() and (path / "WHData/CodeTable").is_dir()
+
+
+def resolve_root(explicit=None, search_roots=None):
+    """Explicit path/env wins; configured SMB is checked before local discovery."""
+    explicit = explicit or os.environ.get("WH6_ROOT")
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not is_wh6_root(path):
+            raise ValueError(f"WH6 root lacks Data or WHData/CodeTable: {path}")
+        return path
+    if search_roots is None:
+        search_roots = (ensure_smb(),) if SMB_CONFIG.exists() else (SMB_MOUNT,)
+    candidates = set()
+    for root in search_roots:
+        if root.is_dir():
+            for path in (root, *root.iterdir()):
+                if is_wh6_root(path):
+                    candidates.add(path.resolve())
+    if len(candidates) > 1:
+        raise ValueError("multiple WH6 installations found; specify --root")
+    if not candidates and SMB_CONFIG.exists() and tuple(search_roots) == (SMB_MOUNT,):
+        raise ValueError("SMB mounted but no WH6 installation found; share the installation directory containing Data and WHData/CodeTable")
+    return next(iter(candidates), None)
 
 
 def varint(data, offset):
@@ -192,9 +339,15 @@ def run(args):
         write_bars(args.output, rows, args.raw)
         return
 
-    root = args.root
+    if args.command == "init-smb":
+        init_smb()
+        return
+    root = resolve_root(args.root)
     if root is None:
-        raise ValueError("set --root or WH6_ROOT to the WH6 installation directory")
+        raise ValueError("initialize SMB with init-smb or specify --root / WH6_ROOT")
+    if args.command == "mount":
+        print(root)
+        return
     symbol = args.contract.lower() if args.contract else None
     entries = find_contracts(root, args.market, symbol)
     if args.command == "export":
@@ -251,8 +404,10 @@ def positive_int(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=os.environ.get("WH6_ROOT"))
+    parser.add_argument("--root", type=Path, help="explicit installation directory; bypass automatic SMB mount")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init-smb", help="initialize project-local Windows SMB credentials")
+    commands.add_parser("mount", help="ensure WH6 root is accessible and print it")
     listing = commands.add_parser("list", help="list cached futures and time ranges")
     listing.add_argument("contract", nargs="?")
     catalog = commands.add_parser("catalog", help="write the cache catalog to CSV")
@@ -283,7 +438,7 @@ def main():
             parser.error(f"unknown periods: {', '.join(sorted(unknown))}")
     try:
         run(args)
-    except (OSError, ValueError, OverflowError) as error:
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as error:
         parser.exit(1, f"wh6: {error}\n")
 
 
