@@ -206,9 +206,11 @@ impl CtpExecutionClient {
             .clone().context("CTP Trader is not connected")?;
         ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid(),
             "CTP pending query requires current session");
+        self.execution_routes.ensure_healthy(epoch)?;
         let revision = session_evidence.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
+        let routes = Arc::clone(&self.execution_routes);
         let cache = self.cache.clone();
         let client = self.client_id;
         let account = self.account_id();
@@ -220,6 +222,7 @@ impl CtpExecutionClient {
         }, move |report| {
             ensure!(generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid()
                 && session_evidence.activity_revision() == revision, "CTP pending query evidence changed");
+            routes.ensure_healthy(epoch)?;
             let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
             let id = context.identity.client_order_id;
             let order = cache.order(&id).context("Missing CTP pending Core order")?;
@@ -230,6 +233,7 @@ impl CtpExecutionClient {
                 && report.client_order_id == Some(id), "CTP pending report Core identity changed");
             ensure!(generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid()
                 && session_evidence.activity_revision() == revision, "CTP pending query evidence changed");
+            routes.ensure_healthy(epoch)?;
             Ok(Some(report))
         }))
     }
@@ -254,9 +258,11 @@ impl CtpExecutionClient {
             .clone().context("CTP Trader is not connected")?;
         ensure!(epoch != 0 && self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid(),
             "CTP order query requires a current session");
+        self.execution_routes.ensure_healthy(epoch)?;
         let revision = session_evidence.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
+        let routes = Arc::clone(&self.execution_routes);
         let cache = self.cache.clone();
         let client = self.client_id;
         let account = self.account_id();
@@ -273,6 +279,7 @@ impl CtpExecutionClient {
                 ensure!(generation.load(Ordering::Acquire) == epoch
                     && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP order query evidence changed");
+                routes.ensure_healthy(epoch)?;
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
                 let report = reports::targeted_order_report(
                     &cache, client, account, &cmd, instrument, venue, &rows.value, &rows.cancellations,
@@ -280,6 +287,7 @@ impl CtpExecutionClient {
                 ensure!(generation.load(Ordering::Acquire) == epoch
                     && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP order query evidence changed");
+                routes.ensure_healthy(epoch)?;
                 Ok(Some(report))
             },
         ))
@@ -307,9 +315,11 @@ impl CtpExecutionClient {
             .clone().context("CTP Trader is not connected")?;
         ensure!(self.generation.load(Ordering::Acquire) == epoch && session_evidence.is_transport_valid(),
             "CTP report query requires a current session");
+        self.execution_routes.ensure_healthy(epoch)?;
         let revision = session_evidence.activity_revision();
         let requests = self.worker_requests.as_ref().context("CTP Trader is not connected")?.clone();
         let generation = Arc::clone(&self.generation);
+        let routes = Arc::clone(&self.execution_routes);
         let cache = self.cache.clone();
         Ok(ExecutionReportTask::new(
             async move {
@@ -321,11 +331,13 @@ impl CtpExecutionClient {
                 ensure!(generation.load(Ordering::Acquire) == epoch
                     && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP independent report query evidence changed");
+                routes.ensure_healthy(epoch)?;
                 let cache = cache.try_borrow().context("Nautilus execution cache is unavailable")?;
                 let result = project(batch.value, &cache, &batch.cancellations)?;
                 ensure!(generation.load(Ordering::Acquire) == epoch
                     && session_evidence.is_transport_valid() && session_evidence.activity_revision() == revision,
                     "CTP independent report query evidence changed");
+                routes.ensure_healthy(epoch)?;
                 Ok(result)
             },
         ))
