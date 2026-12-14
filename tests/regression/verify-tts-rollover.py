@@ -119,6 +119,15 @@ def carry_detail_diagnostics(details, seed_details, carry, day):
     def key(row):
         return (row["InstrumentID"], row["TradeID"], row["Direction"])
 
+    def unit_shape(value):
+        if not isinstance(value, str):
+            return {"kind": "NON_STRING"}
+        kind = ("EMPTY" if not value else "SPACE_ONLY" if not value.strip(" ")
+                else "ESCAPED_OR_BACKSLASH" if "\\" in value
+                else "ASCII_PRINTABLE" if value.isascii() and value.isprintable()
+                else "OTHER")
+        return {"kind": kind, "captured_length": len(value)}
+
     result = []
     for row in details:
         if row["Volume"] == 0:
@@ -133,6 +142,16 @@ def carry_detail_diagnostics(details, seed_details, carry, day):
             "exchange_matches": row["ExchangeID"] == "SHFE",
             "hedge_matches": row["HedgeFlag"] == "1",
             "invest_unit_empty": row["InvestUnitID"] == "",
+            "detail_unit_shape": unit_shape(row["InvestUnitID"]),
+            "seed_detail_unit_shapes": [unit_shape(r["InvestUnitID"]) for r in prior],
+            "unit_matches_seed_detail": len(prior) == 1 and row["InvestUnitID"] == prior[0]["InvestUnitID"],
+            "unit_matches_other_nonzero_detail": any(
+                other is not row and other["Volume"] != 0
+                and other["InvestUnitID"] == row["InvestUnitID"] for other in details),
+            "detail_identity_matches_login": row.get("identity_evidence") == {
+                "broker": "MATCH", "subject_vs_login_user": "MATCH"},
+            "seed_detail_identity_matches_login": len(prior) == 1 and prior[0].get("identity_evidence") == {
+                "broker": "MATCH", "subject_vs_login_user": "MATCH"},
             "matches_seed_fill_count": len(fills),
             "matches_seed_detail_count": len(prior),
             "seed_detail_open_dates": [date(r["OpenDate"]) for r in prior],
@@ -436,6 +455,13 @@ def self_test():
     assert diagnostic["nonzero_details"][0]["matches_seed_fill_count"] == 1
     assert diagnostic["nonzero_details"][0]["matches_seed_detail_count"] == 1
     assert "TradeID" not in json.dumps(diagnostic)
+    for value, kind in (("", "EMPTY"), ("   ", "SPACE_ONLY"),
+                        ("\\x81", "ESCAPED_OR_BACKSLASH"), ("PRIVATE-UNIT", "ASCII_PRINTABLE")):
+        changed = dict(details[0], InvestUnitID=value)
+        row = carry_detail_diagnostics([changed], details, carry, "20261214")["nonzero_details"][0]
+        assert row["detail_unit_shape"]["kind"] == kind
+        assert row["unit_matches_seed_detail"] == (value == "")
+        assert "PRIVATE-UNIT" not in json.dumps(row)
     for bad in (details[:1], [details[0], dict(details[1], TradeID="different")]):
         try:
             old_details(bad, carry, "20261214")
