@@ -135,6 +135,96 @@ def inventory(root):
             "root_present": root.is_dir(), "candidate_runs": len(report), "skipped_counts": dict(skipped), "runs": report}
 
 
+def settlement_readiness(root):
+    """Discover eligible local inputs, never infer same-account linkage.
+
+    Match only public scope labels (day, instrument), not native IDs. Actual
+    fee comparison still requires the explicit operator-attested verify path.
+    """
+    discovered = inventory(root)
+    groups = defaultdict(lambda: {"trade_candidates": [], "same_day_rate_candidates": []})
+    statements = defaultdict(list)
+    rejected = Counter()
+    for candidate in discovered["runs"]:
+        run = root / candidate["run"]
+        try:
+            events, day, digest = load_run(run)
+            require(digest == candidate["events_sha256"], "CAPTURE_CHANGED_DURING_SCAN")
+            summary = json.loads((run / "summary.json").read_bytes())
+            witness = {"run": candidate["run"], "events_sha256": digest,
+                       "environment": summary["environment"]}
+            if candidate["trade_symbols"]:
+                try:
+                    trades = complete_query(events, "trade")
+                    for symbol in candidate["trade_symbols"]:
+                        selected = [r for r in trades if r.get("InstrumentID") == symbol
+                                    and r.get("ExchangeID") == "SHFE"]
+                        if not selected:
+                            continue
+                        require(all(r.get("TradingDay") == day for r in selected),
+                                "TRADE_DAY_SCOPE")
+                        groups[(day, symbol)]["trade_candidates"].append(
+                            {**witness, "rows": len(selected)})
+                except EvidenceError as e:
+                    rejected[str(e)] += 1
+            for symbol in candidate["rate_symbols"]:
+                try:
+                    rate_observation(events, symbol)
+                    groups[(day, symbol)]["same_day_rate_candidates"].append(witness)
+                except EvidenceError as e:
+                    rejected[str(e)] += 1
+            for requested in candidate["settlement_query_days"]:
+                result = dict(witness, requested_day=requested, status="BODY_MISSING")
+                body_path = run / "settlement.body"
+                if body_path.is_file():
+                    try:
+                        if summary.get("query_only") is True:
+                            verified = settlement_availability(run, requested)
+                            require(verified["events_sha256"] == digest, "CAPTURE_CHANGED_DURING_SCAN")
+                            result.update({k: verified[k] for k in
+                                           ("status", "body_bytes", "body_sha256")
+                                           if k in verified})
+                        else:
+                            # Older read-only captures may lack query_only.
+                            # Never promote an empty body on this path.
+                            body = body_path.read_bytes()
+                            if body:
+                                settlement_text(events, body, requested,
+                                                (run / "events.jsonl").read_bytes(), digest)
+                                result.update(status="BODY_BYTES_MATCH",
+                                              body_bytes=len(body),
+                                              body_sha256=hashlib.sha256(body).hexdigest())
+                            else:
+                                result.update(status="EMPTY_BODY_UNVERIFIED", body_bytes=0)
+                    except EvidenceError as e:
+                        result.update(status="BLOCKED", reason=str(e))
+                    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+                        result.update(status="BLOCKED", reason="INVALID_OR_UNAVAILABLE_LOCAL_EVIDENCE")
+                statements[requested].append(result)
+        except EvidenceError as e:
+            rejected[str(e)] += 1
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
+            rejected["INVALID_OR_UNAVAILABLE_LOCAL_EVIDENCE"] += 1
+    cases = []
+    for (day, symbol), inputs in sorted(groups.items()):
+        if not inputs["trade_candidates"]:
+            continue
+        bodies = statements.get(day, [])
+        ready = bool(inputs["same_day_rate_candidates"] and
+                     any(b["status"] == "BODY_BYTES_MATCH" for b in bodies))
+        cases.append({"day": day, "instrument": symbol, **inputs,
+                      "settlement_candidates": bodies,
+                      "status": "SCOPE_CANDIDATES_ONLY" if ready else "MISSING_ELIGIBLE_INPUT"})
+    return {"status": "LOCAL_READINESS_REVIEW_REQUIRED",
+            "candidate_runs": discovered["candidate_runs"],
+            "skipped_counts": discovered["skipped_counts"],
+            "rejected_input_counts": dict(rejected),
+            "settlement_observations": [b for day in sorted(statements) for b in statements[day]],
+            "cases": cases, "scope_candidate_cases": sum(c["status"] == "SCOPE_CANDIDATES_ONLY" for c in cases),
+            "account_linkage": "UNPROVEN", "rate_effective_time": "UNPROVEN",
+            "settlement_verified": False, "production_acceptance": False}
+
+
 def settlement_text(events, body, day, raw=None, digest=None):
     requests = rows(events, "settlement_query")
     require(len(requests) == 1 and requests[0].get("TradingDay") == day
@@ -529,6 +619,7 @@ def self_test():
         else:
             raise AssertionError("missing capture root accepted")
         assert inventory(Path(temp))["candidate_runs"] == 0
+        assert settlement_readiness(Path(temp))["scope_candidate_cases"] == 0
     # Mirror the observed 20261211 SHFE rate shape without raw account data.
     observed = {"InstrumentID": "rb2701", "ExchangeID": "", "InvestorRange": "3",
                 "BizType": "", "InvestUnitID": "",
@@ -629,6 +720,36 @@ def self_test():
             raise AssertionError("invalid settlement body accepted")
         store([*empty[:-1],{**empty[-1],"is_last":False}],b"")
         assert settlement_availability(root,"20261211")["status"]=="INCOMPLETE_OBSERVATION"
+        # Build a separate synthetic candidate tree. A valid body hash and
+        # compatible day/symbol still cannot attest account linkage.
+        captures = root / "captures"
+        run = captures / "simnow" / "run-synthetic"
+        run.mkdir(parents=True)
+        trade = {"kind":"trade","domain":"Trader","connection":"primary","request_id":12,
+                 "is_last":True,"error_id":None,
+                 "data":{"InstrumentID":"rb2701","ExchangeID":"SHFE","TradingDay":"20261211"}}
+        instrument = {"kind":"instrument","domain":"Trader","connection":"primary",
+                      "request_id":14,"is_last":True,"error_id":None,
+                      "data":{"InstrumentID":"rb2701","ExchangeID":"SHFE",
+                              "ProductClass":"1","VolumeMultiple":10}}
+        rate_filter = {"kind":"commission_rate_filter","request_id":16,
+                       "data":{"InstrumentID":"rb2701","ExchangeID":"SHFE"}}
+        rate_row = {"kind":"commission_rate","domain":"Trader","connection":"primary",
+                    "request_id":16,"is_last":True,"error_id":None,"data":observed}
+        records = [empty[0], trade, instrument, rate_filter, rate_row, empty[1], response]
+        (run/"events.jsonl").write_text("".join(json.dumps(e)+"\\n" for e in records))
+        (run/"summary.json").write_text(json.dumps({**summary,"event_count":len(records)}))
+        (run/"settlement.body").write_bytes(body)
+        ready = settlement_readiness(captures)
+        assert ready["scope_candidate_cases"] == 1
+        assert ready["account_linkage"] == "UNPROVEN" and not ready["settlement_verified"]
+        assert ready["cases"][0]["status"] == "SCOPE_CANDIDATES_ONLY"
+        (run/"settlement.body").write_bytes(body+b"x")
+        bad = settlement_readiness(captures)
+        assert bad["scope_candidate_cases"] == 0
+        assert bad["settlement_observations"][0]["status"] == "BLOCKED"
+        (run/"settlement.body").unlink()
+        assert settlement_readiness(captures)["settlement_observations"][0]["status"] == "BODY_MISSING"
     return {"self_test": "PASS"}
 
 
@@ -686,6 +807,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("test_data/local/evidence/captures"))
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--settlement-readiness", action="store_true",
+                        help="offline candidate input and statement integrity review; never joins accounts")
     parser.add_argument("--rate-scope-run", type=Path, help="summarize one read-only query-only rate comparison, including failed captures")
     parser.add_argument("--settlement-availability-run",type=Path,
                         help="check an explicit-day private settlement capture without exporting body or rows")
@@ -702,6 +825,12 @@ def main():
     try:
         if args.self_test:
             result = self_test()
+        elif args.settlement_readiness:
+            require(not any((args.rate_scope_run, args.settlement_availability_run,
+                             args.trade_run, args.rate_run, args.settlement_run, args.body,
+                             args.day, args.instrument, args.same_account)),
+                    "READINESS_MODE_CONFLICT")
+            result = settlement_readiness(args.root)
         elif args.rate_scope_run:
             events, day, digest = load_run(args.rate_scope_run, allow_failed_scope_capture=True)
             result = {**rate_scope_capture(events), "login_day": day, "events_sha256": digest,

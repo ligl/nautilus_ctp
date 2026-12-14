@@ -1072,3 +1072,7 @@ M4 计划内补充离线验证结束：873a1ce 10/10（Owned/Hosted 启动中止
 沿用 2026-12-13 已记录事实：797946b 六所 query-only 及 replay 8/8、19/19 fee queries COMPLETE_ROWS；69ba673 六所日内样本（CFFEX 约 1.005 残差、GFEX 0.005 残差未裁定，不写入公式）；f88c35e 非空 QUICK/RESTART 10/10 match；fc49ef1 六所单手冻结/撤单释放 6/6（非全仓位/全部数量覆盖）；e250627 六所库存投影双 ABI 通过。无需重复相同样本。69bb6e7 跨日组合工具本机通过，但第一套 SimNow read-only 与 seed connect timeout，零订单、无结算确认、无种子仓。结算 20261211 COMPLETE_EMPTY/0 bytes，未取得实际结算费用；不得把账户累计 Commission 或报撤单费用解释为单笔 FillReport 的真实手续费。
 
 剩余 M3 优先顺序：1）明确隔离第一套 SimNow 可用性及真实 Trader day，若获 owner 独立授权，沿已验 run-m3-path.sh 协议建立/续接真实跨日混仓判别样本；没有 seed 不进入 resume，失败不重发，不用第二套或假时钟替代。2）优先从同账户同柜台已有私有原始证据取得可匹配的结算正文，必要时另行授权只读查询，验证交易日、TradeID、费率作用域/有效时间与取整粒度；空正文不是验证通过。3）区分 CFFEX 独立报撤单费与成交费，GFEX 通用 Close 的今昨分配规则及 0.005 残差保留未知；只对新增判别证据实现最小 Nautilus 适配。保持 production admission NONE。此次仅文档阶段收尾，未连接柜台、确认结算、报撤单或运行新测试。原始账户证据留本机，使用已有脱敏导出工具。
+
+### 2026-12-14：M3 既有私有结算证据就绪度候选
+
+先复用原始本机 captures，不重复六所日内开平、非零冻结或 QUICK/RESTART。现有 verify-ctp-6713-commission.py inventory 只列正文文件是否存在，无法区分空正文、损坏正文与严格可用输入。新增 --settlement-readiness 只读模式：保留锁定 SDK/只读/成功 capture provenance 门禁，复用 settlement_availability/settlement_text、complete_query、rate_observation；按日/合约列出 SHFE 完整 trade query、同日严格费率候选、显式结算日正文完整性。输出 run/hash/公开 scope/计数，不自动匹配实际账户、原生身份或计算费用；SCOPE_CANDIDATES_ONLY 非实际匹配。合成 self-test 增加有效候选、损坏/缺失正文与空目录断言。第一套 SimNow 连接及跨日 seed 仍未验证；本次未读 owner-local captures、未连接柜台、未确认结算、未报撤单，不修改生产逻辑或生产门禁。候选 Python 自测待实际执行。Owner 可只读运行 --self-test / --settlement-readiness，分享脱敏 JSON，依据实际输入决定是否需要独立授权的新查询；没有真实证据不推断 CFFEX/GFEX 残差。

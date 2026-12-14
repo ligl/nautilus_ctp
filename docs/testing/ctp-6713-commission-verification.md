@@ -12,6 +12,18 @@ python3 tests/regression/verify-ctp-6713-commission.py \
 
 只输出候选 run、Trader 登录日、合约、数量及 events 哈希；不输出原生交易号、结算正文或账户标识。原始数据保留 owner-local。历史 run 的 SDK 版本是 summary 声明，不等同 runtime ABI 认证；盘点不是验收。缺失或不合格 run 不列入候选；读取到但不合格的记录按原因计数。
 
+### 2026-12-14：现有私有结算证据就绪度
+
+无需连接柜台或重跑已验日内实验。执行：
+
+```bash
+python3 tests/regression/verify-ctp-6713-commission.py --self-test
+python3 tests/regression/verify-ctp-6713-commission.py --settlement-readiness \
+  > test_data/local/evidence/validation/m3-settlement-readiness.json
+```
+
+在原 inventory 的版本、只读及完整性门禁下，复用既有 statement integrity/availability、complete_query 和 rate_observation。输出完整 SHFE 成交查询、同日严格可选费率、显式日期结算正文候选；区分 BODY_BYTES_MATCH、COMPLETE_EMPTY、EMPTY_BODY_UNVERIFIED、BODY_MISSING、BLOCKED 等。只按日与合约列出候选，不自动匹配账户，不输出成交号、结算正文或私有身份。旧 read-only 非 query-only 的非空正文仍按原 byte checker 严格检查。仅 SCOPE_CANDIDATES_ONLY 不表示实际同一账户、正文包含相应合约/成交或已验证费率时间；下一步仍须按 §2 由操作者选择同账户原始文件。其他市场、普通 Close 及超出已有 statement parser 支持范围的样本不借用 SHFE 结论。缺失候选优先保持未验证，不发起新订单。此模式不改变既有 inventory/verify 的默认行为。
+
 ## 2. 显式选择同账户证据进行逐笔复算
 
 从盘点结果选择真实同账户同柜台的 Trade query、Instrument + CommissionRate query，以及明确请求目标交易日的 SettlementInfo query。rate run 必须包含对应 Instrument 与唯一费率行；优先同日费率，不将跨日匹配作为有效时间证明。结算正文必须是该 settlement run 当时通过 CTP_SETTLEMENT_BODY_PATH 保存的原始字节文件；不要上传或提交它。工具按原始回调顺序逐片验证长度及 SHA256。仅支持已观察的 bilingual Transaction Record pipe-table 家族，严格匹配表头；成交号表头使用实际名称（默认 TradeID），不猜测未知格式。
