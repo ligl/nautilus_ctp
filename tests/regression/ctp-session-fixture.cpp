@@ -291,6 +291,24 @@ public:
                     }
                 }
                 if (const auto pending = std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
+                    if (std::getenv("CTP_FIXTURE_RECEIPT_FILL")
+                            && receipt_ready_.load() && !receipt_filled_.load()) {
+                        if (std::filesystem::remove(pending, error)) {
+                            receipt_filled_.store(true);
+                            // The caller has already collected the accepted
+                            // order receipt. Deliver a newer real fill, its
+                            // duplicate, then the terminal private order.
+                            spi_->OnRtnTrade(&receipt_trade_);
+                            spi_->OnRtnTrade(&receipt_trade_);
+                            auto filled = receipt_order_;
+                            filled.OrderStatus = THOST_FTDC_OST_AllTraded;
+                            filled.VolumeTraded = 1;
+                            filled.VolumeTotal = 0;
+                            spi_->OnRtnOrder(&filled);
+                            std::puts("Fixture Trader private fill, duplicate and terminal after collection");
+                            std::fflush(stdout);
+                        }
+                    }
                     if (const int id = runtime_pending_request_.load()) {
                         const auto finish = std::string(pending) + ".finish";
                         if (std::filesystem::remove(finish, error)) {
@@ -650,6 +668,38 @@ public:
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         if (const auto pending = std::getenv("CTP_FIXTURE_RUNTIME_ORDER_FILE")) {
+            if (std::getenv("CTP_FIXTURE_RECEIPT_FILL")) {
+                if (!runtime_initial_order_seen_) {
+                    runtime_initial_order_seen_ = true;
+                    receipt_order_ = private_order_row(false, false, "102", "     43");
+                    receipt_trade_ = private_trade_row();
+                    std::strcpy(receipt_trade_.OrderRef, "102");
+                    std::strcpy(receipt_trade_.OrderSysID, "     43");
+                    stamp_current(receipt_order_, receipt_trade_);
+                    receipt_ready_.store(true);
+                    std::puts("Fixture Trader initial order coverage completed");
+                } else {
+                    ++receipt_queries_;
+                    if (receipt_queries_ == 1 && !receipt_filled_.load()) {
+                        std::puts("Fixture Trader collected accepted order receipt");
+                    } else if (receipt_queries_ == 2 && receipt_filled_.load()) {
+                        std::puts("Fixture Trader collected fresh filled order receipt");
+                    } else {
+                        std::puts("ERROR: unexpected receipt query sequence");
+                        std::fflush(stdout);
+                        return -98;
+                    }
+                }
+                auto row = receipt_order_;
+                if (receipt_filled_.load()) {
+                    row.OrderStatus = THOST_FTDC_OST_AllTraded;
+                    row.VolumeTraded = 1;
+                    row.VolumeTotal = 0;
+                }
+                std::fflush(stdout);
+                spi_->OnRspQryOrder(&row, nullptr, id, true);
+                return 0;
+            }
             if (!runtime_initial_order_seen_) {
                 runtime_initial_order_seen_ = true;
                 std::puts("Fixture Trader initial order coverage completed");
@@ -1593,6 +1643,11 @@ private:
     std::atomic<int> runtime_pending_request_{0};
     std::atomic<int> runtime_completed_request_{0};
     bool runtime_followup_seen_ = false;
+    CThostFtdcOrderField receipt_order_{};
+    CThostFtdcTradeField receipt_trade_{};
+    std::atomic<bool> receipt_ready_{false};
+    std::atomic<bool> receipt_filled_{false};
+    int receipt_queries_ = 0;
     std::jthread worker_;
 };
 }

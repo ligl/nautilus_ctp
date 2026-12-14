@@ -1050,3 +1050,9 @@ CTP 6.7.13/OpenCTP 6.7.11 各两项 exact native fixture PASS（合计4/4）。l
 ### 2026-12-14：Owner ae89308 实际 LiveNode runtime timeout recovery 验收
 
 CTP 6.7.13 / OpenCTP 6.7.11 均编译成功且日志无 warning，runtime-timeout-recovery 各 PASS（13.54/13.69s，整项耗时）。两次均观察到实际 Core Open-order report collection expired after 8s -> native request 7 terminal -> stale 7 before fresh 8 -> Strategy OrderCanceled -> release 的顺序；私有 Accepted 43 在第一次查询未完成时已经应用，42 未进入 Cache，零交易命令，各一次认证/释放。c61309d 的 irrefutable pattern 修正已随本次编译验证。累计本轮 M4 16/16 专项运行通过（10+4+2），不是全量回归或生产准入。剩余离线专题为已收集 report receipt 与私有成交的 Core 应用次序；历史未知费用、gross position 与真实柜台证据门禁不变。
+
+### 2026-12-14：M4 已采集 receipt 与私有 fill 交接候选
+
+锁定 Core 663695d node/mod.rs OrderReportTask::Pending 保存收集完成时 exec_evt.len()，先处理该 prefix 再 apply；shutdown cancel_report_tasks 对未处理 prefix 的 targeted receipt 不应用，bulk pending 不保留。该 prefix 不是远程原子快照或 Core ACK；Adapter prepare_report_task_for_generation 在 continuation 前后校验 generation/transport/activity_revision/routes，独立 order/fill/position receipt 共有此契约。已有 mock targeted stale/fault 和运行期真实私有回报测试，本次补真实 native fill 在 collection 完成与 continuation 之间的确定性场景。
+
+native_report_receipt_private_fill 使用公开只读 client + 实际 ExecutionEngine（非完整 Hosted LiveNode runner），真实 fixture SDK rate observation settlement-rates，当前 fixture trading day、合成 3.1062 CNY fee。初始 mass 已有 Accepted 43 且无持仓；独立 order receipt 采集完成后才以 marker 触发 private trade 73、duplicate、terminal Filled。要求标准 Core consumer 应用一笔成交，旧 continuation 明确 evidence changed，fresh Filled report 同 generation 可用；再次向 Core replay 同 fill，成交数量、TradeId、order/position commissions、position event count/identity/realized_pnl 及 order event count 不变，零报撤单、一次认证/release。允许已有 activity-driven reported account refresh，不增加生产查询。仅测试/fixture/文档修改。--receipt-fill 独立入口及默认 runner；未实际编译/运行。该确定性测试不声称验证了所有 LiveNode select 调度交错；Core prefix 的具体实现仍属上游约束。生产门禁和 M3 未知经济事实不变。

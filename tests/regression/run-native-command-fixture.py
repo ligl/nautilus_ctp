@@ -171,6 +171,8 @@ def main():
                        help="consumer timeout with late SDK completion and native query timeout")
     modes.add_argument("--runtime-timeout-recovery", action="store_true",
                        help="actual LiveNode report deadline followed by fresh reconciliation")
+    modes.add_argument("--receipt-fill", action="store_true",
+                       help="hold a collected report receipt across a real private fill")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -195,7 +197,7 @@ def main():
         if args.startup_abort or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
                 or args.cancel_denied or args.command_races or args.working_recovery or args.runtime_abort
-                or args.report_continuity or args.runtime_timeout_recovery):
+                or args.report_continuity or args.runtime_timeout_recovery or args.receipt_fill):
             for scenario in ("startup-stop", "startup-hosted-stop", "startup-timeout"):
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
@@ -223,7 +225,8 @@ def main():
                 return
         if args.runtime_abort or args.runtime_timeout_recovery or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
-                or args.cancel_denied or args.command_races or args.working_recovery or args.report_continuity):
+                or args.cancel_denied or args.command_races or args.working_recovery or args.report_continuity
+                or args.receipt_fill):
             scenarios = (("runtime-stop", "runtime-private-stop") if args.runtime_abort
                          else ("runtime-timeout-recovery",) if args.runtime_timeout_recovery
                          else ("runtime-stop", "runtime-private-stop", "runtime-timeout-recovery"))
@@ -274,7 +277,7 @@ def main():
                 return
         if args.report_continuity or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
-                or args.cancel_denied or args.command_races or args.working_recovery):
+                or args.cancel_denied or args.command_races or args.working_recovery or args.receipt_fill):
             for scenario in ("late-completion", "native-timeout"):
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="report-continuity",
@@ -303,6 +306,39 @@ def main():
                 assert "ERROR:" not in result.stdout, scenario
                 assert f"native report timeout continuity: {scenario} PASS" in result.stdout, scenario
             if args.report_continuity:
+                return
+        if args.receipt_fill or not (args.lifecycle_only or args.settlement_cents
+                or args.multi_cancel or args.on_demand_rates or args.modify_denied
+                or args.cancel_denied or args.command_races or args.working_recovery):
+            marker = Path(directory) / "receipt-fill"
+            child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO="receipt-fill",
+                             CTP_FIXTURE_RUNTIME_ORDER_FILE=str(marker),
+                             CTP_FIXTURE_RECEIPT_FILL="1",
+                             CTP_FIXTURE_FEE_MODE="settlement-rates",
+                             CTP_FIXTURE_LOGIN_DAY=time.strftime("%Y%m%d", time.gmtime(time.time() + 8 * 3600)))
+            result = subprocess.run(
+                ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                 "--lib", "execution::tests::native_report_receipt_private_fill",
+                 "--", "--exact", "--ignored", "--nocapture"],
+                env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, check=False,
+            )
+            print(result.stdout, flush=True)
+            assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout
+            for fact in ("order", "trade", "position"):
+                assert result.stdout.count(f"Fixture Trader initial {fact} coverage completed") == 1
+            for witness in ("Fixture Trader authenticated", "Fixture Trader released",
+                            "Fixture Trader collected accepted order receipt",
+                            "Core continuation held after native collection",
+                            "Fixture Trader private fill, duplicate and terminal after collection",
+                            "Collected receipt rejected after private fill application",
+                            "Fixture Trader collected fresh filled order receipt",
+                            "native report receipt private fill: PASS"):
+                assert result.stdout.count(witness) == 1, witness
+            assert "Fixture Trader entered ReqOrderInsert" not in result.stdout
+            assert "Fixture Trader entered ReqOrderAction" not in result.stdout
+            assert "ERROR: unexpected receipt query sequence" not in result.stdout
+            if args.receipt_fill:
                 return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
         for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races or args.working_recovery else ("same", "next", "explicit", "partial", "full")):

@@ -816,6 +816,152 @@ async fn native_report_timeout_continuity() -> Result<()> {
     Ok(())
 }
 
+// Collect a genuine native receipt, hold its Core-thread continuation,
+// then apply a newer private fill through Nautilus's standard consumer.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires compiled isolated local Trader SDK fixture"]
+async fn native_report_receipt_private_fill() -> Result<()> {
+    use std::path::PathBuf;
+    use nautilus_common::{clock::VirtualClock, live::runner::set_system_event_sender,
+        messages::{ExecutionEvent, ExecutionReport, SystemEvent, system::SocketState}};
+    use nautilus_execution::engine::ExecutionEngine;
+    use nautilus_model::types::Money;
+    use crate::config::CtpAuthentication;
+
+    let library = PathBuf::from(std::env::var("CTP_FIXTURE_COMMAND_LIBRARY")?);
+    ensure!(library.is_absolute() && library.file_name().is_some_and(|name| name == "fixture-trader.so"),
+        "Isolated fixture required");
+    ensure!(std::env::var_os("CTP_FIXTURE_RECEIPT_FILL").is_some(), "Receipt fixture required");
+    let marker = PathBuf::from(std::env::var("CTP_FIXTURE_RUNTIME_ORDER_FILE")?);
+    ensure!(!marker.exists(), "Receipt marker must start absent");
+    let day = std::env::var("CTP_FIXTURE_LOGIN_DAY")?;
+    let (system_tx, mut systems) = mpsc::unbounded_channel::<SystemEvent>();
+    set_system_event_sender(system_tx);
+    let (exec_tx, mut events) = mpsc::unbounded_channel::<ExecutionEvent>();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let instrument = commands::tests::contract();
+    let id = instrument.id();
+    cache.borrow_mut().add_instrument(instrument)?;
+    let trader = nautilus_common::msgbus::get_message_bus().borrow().trader_id;
+    let client_id = ClientId::from("CTP");
+    let account_id = AccountId::from("CTP-TEST");
+    let mut client = CtpExecutionClient::new(trader, client_id, CacheView::new(cache.clone()),
+        CtpExecutionClientConfig {
+            trader: CtpTraderConfig {
+                front: CtpFrontConfig { library, addresses: vec!["tcp://127.0.0.1:1".into()], production_mode: false },
+                credentials: CtpCredentials { broker_id: "0000".into(), user_id: "fixture".into(), password: "fixture".into() },
+                authentication: Some(CtpAuthentication { app_id: "fixture".into(), auth_code: "fixture".into() }),
+            },
+            exchanges: vec![CtpExchange::Shfe], account_id,
+            investor_id: "investor".into(), native_account_id: "funds".into(),
+            connect_timeout: Duration::from_secs(20), rate_instruments: vec![id], account_refresh_interval: None,
+        })?;
+    client.emitter.set_sender(exec_tx);
+    let generation = Arc::clone(&client.generation);
+    let routes = Arc::clone(&client.execution_routes);
+    let mut engine = ExecutionEngine::new(Rc::new(RefCell::new(VirtualClock::new())), cache.clone(), None);
+    engine.register_client(Box::new(client))?;
+    engine.connect().await?;
+    let SystemEvent::SocketState(connected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+        .await?.context("Missing connected event")?;
+    assert_eq!(connected.state, SocketState::Connected);
+    let ExecutionEvent::Account(account) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await?.context("Missing reported account")? else { bail!("Expected account event"); };
+    assert!(account.is_reported);
+    cache.borrow_mut().add_account(account.into())?;
+    let epoch = generation.load(Ordering::Acquire);
+    let venue = native_facts::order_id(id, &day, "43")?;
+    let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing initial mass")?;
+    assert_eq!(mass.order_reports().len(), 1);
+    assert_eq!(mass.order_reports()[&venue].order_status, OrderStatus::Accepted);
+    assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
+    engine.reconcile_execution_mass_status(&mass);
+    let owner = *cache.borrow().client_order_id(&venue).context("Missing Core order")?;
+    assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Accepted);
+    let command = || GenerateOrderStatusReports::new(nautilus_core::UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(), false, Some(id), None, None, None, None);
+    let task = engine.get_client(&client_id).context("Missing client")?
+        .generate_order_status_reports_task(&command()).context("Missing report task")?;
+    tokio::time::timeout(Duration::from_secs(10), task.collection).await?;
+    // The SDK is not allowed to emit the private fill until collection
+    // has completed. Neither the receipt nor the fill has been applied.
+    assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Accepted);
+    println!("Core continuation held after native collection");
+    std::fs::write(&marker, b"deliver newer private fill")?;
+    let fee = Money::from_decimal_exact("3.1062".parse()?, Currency::CNY())?;
+    let trade = nautilus_model::identifiers::TradeId::new_checked(format!("{id}:{day}:73"))?;
+    let mut seen = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.context("Missing private execution event")?;
+            match event {
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                    ensure!(seen.is_none(), "Duplicate private fill enqueued");
+                    assert_eq!((fill.venue_order_id, fill.trade_id, fill.commission, fill.last_qty),
+                        (venue, trade, fee, Quantity::from(1)));
+                    engine.reconcile_execution_report(&ExecutionReport::Fill(fill.clone()));
+                    seen = Some(fill);
+                }
+                ExecutionEvent::Report(ExecutionReport::Order(order)) => {
+                    assert_eq!(order.venue_order_id, venue);
+                    assert_eq!(order.order_status, OrderStatus::Filled);
+                    ensure!(seen.is_some(), "Terminal order preceded the private fill");
+                    engine.reconcile_execution_report(&ExecutionReport::Order(order));
+                    break;
+                }
+                other => bail!("Unexpected event before terminal private order: {other:?}"),
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    }).await??;
+    let error = (task.finish)().unwrap_err();
+    assert!(format!("{error:#}").contains("CTP independent report query evidence changed"), "{error:#}");
+    println!("Collected receipt rejected after private fill application");
+    let check = || {
+        let cache = cache.borrow();
+        let order = cache.order(&owner).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.filled_qty(), Quantity::from(1));
+        assert_eq!(order.trade_ids(), &[trade]);
+        assert_eq!(order.commissions().get(&Currency::CNY()), Some(&fee));
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        let position = &positions[0];
+        assert_eq!(position.quantity, Quantity::from(1));
+        assert_eq!(position.side, nautilus_model::enums::PositionSide::Long);
+        assert_eq!(position.events.len(), 1);
+        assert_eq!(position.events[0].trade_id, trade);
+        assert_eq!(position.commissions(), vec![fee]);
+        (order.events().len(), position.id, position.realized_pnl)
+    };
+    let before = check();
+    // A fresh report is permitted on the same route. Replay the accepted
+    // fill through Core as an additional independent idempotence check.
+    let rows = engine.get_client(&client_id).context("Missing client")?
+        .generate_order_status_reports(&command()).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].venue_order_id, venue);
+    assert_eq!(rows[0].order_status, OrderStatus::Filled);
+    engine.reconcile_order_status_report(&rows[0]);
+    engine.reconcile_fill_report(&seen.context("Missing private fill")?);
+    assert_eq!(check(), before);
+    assert_eq!(generation.load(Ordering::Acquire), epoch);
+    assert!(routes.is_active(epoch));
+    assert!(systems.try_recv().is_err());
+    engine.disconnect().await?;
+    let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+        .await?.context("Missing clean disconnect")?;
+    assert_eq!(disconnected.state, SocketState::Disconnected);
+    // Activity-driven account refresh is allowed, not another fill.
+    while let Ok(event) = events.try_recv() {
+        assert!(matches!(event, ExecutionEvent::Account(_)));
+    }
+    assert!(systems.try_recv().is_err());
+    println!("native report receipt private fill: PASS");
+    Ok(())
+}
+
 // Shared test-only measurement. Sample timings include Instant overhead;
 // never subtract an assumed timer cost or treat sampled rate as end-to-end throughput.
 // Keep the original Vec/timing implementation in ordinary builds. The
