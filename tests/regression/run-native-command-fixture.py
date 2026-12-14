@@ -169,6 +169,8 @@ def main():
                        help="stop during periodic open-order reconciliation, with and without private activity")
     modes.add_argument("--report-continuity", action="store_true",
                        help="consumer timeout with late SDK completion and native query timeout")
+    modes.add_argument("--runtime-timeout-recovery", action="store_true",
+                       help="actual LiveNode report deadline followed by fresh reconciliation")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -192,7 +194,8 @@ def main():
         # the obsolete position-detail recovery protocol.
         if args.startup_abort or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
-                or args.cancel_denied or args.command_races or args.working_recovery or args.runtime_abort or args.report_continuity):
+                or args.cancel_denied or args.command_races or args.working_recovery or args.runtime_abort
+                or args.report_continuity or args.runtime_timeout_recovery):
             for scenario in ("startup-stop", "startup-hosted-stop", "startup-timeout"):
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
@@ -218,13 +221,19 @@ def main():
                 assert f"standard LiveNode startup abort: {scenario} PASS" in result.stdout, scenario
             if args.startup_abort:
                 return
-        if args.runtime_abort or not (args.lifecycle_only or args.settlement_cents
+        if args.runtime_abort or args.runtime_timeout_recovery or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied
                 or args.cancel_denied or args.command_races or args.working_recovery or args.report_continuity):
-            for scenario in ("runtime-stop", "runtime-private-stop"):
+            scenarios = (("runtime-stop", "runtime-private-stop") if args.runtime_abort
+                         else ("runtime-timeout-recovery",) if args.runtime_timeout_recovery
+                         else ("runtime-stop", "runtime-private-stop", "runtime-timeout-recovery"))
+            for scenario in scenarios:
                 marker = Path(directory) / scenario
                 child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
                                  CTP_FIXTURE_RUNTIME_ORDER_FILE=str(marker))
+                recovery = scenario == "runtime-timeout-recovery"
+                if recovery:
+                    child_env["CTP_FIXTURE_REPORT_CONTINUITY"] = "live-node"
                 result = subprocess.run(
                     ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
                      "--lib", "execution::tests::standard_execution::native_live_node_orders",
@@ -239,16 +248,29 @@ def main():
                     assert result.stdout.count(f"Fixture Trader initial {fact} coverage completed") == 1, scenario
                 assert result.stdout.count("Strategy started after complete initial coverage") == 1, scenario
                 assert result.stdout.count("Fixture Trader runtime order query pending") == 1, scenario
-                private = int(scenario == "runtime-private-stop")
+                private = int(scenario == "runtime-private-stop" or recovery)
                 assert result.stdout.count("Fixture Trader runtime private order during query") == private, scenario
                 assert result.stdout.count("Strategy observed authoritative private order while collection was pending") == private, scenario
+                assert result.stdout.count("Fixture Trader completed abandoned native request") == int(recovery), scenario
+                assert result.stdout.count("Fixture Trader injected old request") == int(recovery), scenario
+                assert result.stdout.count("Strategy observed fresh reconciliation cancellation after timeout") == int(recovery), scenario
+                if recovery:
+                    # The actual Core deadline must precede the SDK's late
+                    # terminal response and the new query. Not just a sleep.
+                    expired = result.stdout.index("Open-order report collection expired after 8s")
+                    completed = result.stdout.index("Fixture Trader completed abandoned native request")
+                    fresh = result.stdout.index("Fixture Trader injected old request")
+                    applied = result.stdout.index("Strategy observed fresh reconciliation cancellation after timeout")
+                    assert expired < completed < fresh < applied, scenario
+                    assert "ERROR: reused or duplicate report continuity request" not in result.stdout, scenario
+                    assert "ERROR: concurrent native report requests" not in result.stdout, scenario
                 assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
                 assert result.stdout.count("Fixture Trader released") == 1, scenario
                 assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scenario
                 assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scenario
                 assert "ERROR: unexpected runtime" not in result.stdout, scenario
                 assert f"standard LiveNode runtime abort: {scenario} PASS" in result.stdout, scenario
-            if args.runtime_abort:
+            if args.runtime_abort or args.runtime_timeout_recovery:
                 return
         if args.report_continuity or not (args.lifecycle_only or args.settlement_cents
                 or args.multi_cancel or args.on_demand_rates or args.modify_denied

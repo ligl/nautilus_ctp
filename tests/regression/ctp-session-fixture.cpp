@@ -668,7 +668,9 @@ public:
                     }
                     runtime_followup_seen_ = true;
                     auto stale = private_order_row(false, false, "101", "     42");
-                    auto fresh = private_order_row(false, false, "102", "     43");
+                    const auto continuity = std::getenv("CTP_FIXTURE_REPORT_CONTINUITY");
+                    const bool live_node = std::strcmp(continuity, "live-node") == 0;
+                    auto fresh = private_order_row(live_node, false, "102", "     43");
                     std::printf("Fixture Trader injected old request %d before fresh request %d\n", old, id);
                     std::fflush(stdout);
                     spi_->OnRspQryOrder(&stale, nullptr, old, false);
@@ -694,7 +696,8 @@ public:
             std::puts("Fixture Trader runtime order query pending");
             std::fflush(stdout);
             const auto scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-            if (scenario && std::strcmp(scenario, "runtime-private-stop") == 0) {
+            if (scenario && (std::strcmp(scenario, "runtime-private-stop") == 0
+                    || std::strcmp(scenario, "runtime-timeout-recovery") == 0)) {
                 // A different native order is an authoritative private
                 // observation, not a response row of the canceled query.
                 auto actual = private_order_row(false, false, "102", "     43");
