@@ -65,6 +65,9 @@ class GoldminerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "multiple WH6"):
                 gm.resolve_wh6_root(search_roots=[root])
 
+    def test_default_token_path_is_project_local(self):
+        self.assertEqual(gm.token_path(), gm.ROOT / "config/goldminer.local.token")
+
     def test_token_file_permissions(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "token"

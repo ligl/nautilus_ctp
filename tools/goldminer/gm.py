@@ -120,7 +120,7 @@ def classify(t, index, previous_day):
 
 
 def token_path():
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "nautilus_ctp/goldminer.token"
+    return ROOT / "config/goldminer.local.token"
 
 
 def save_token(path):
@@ -129,7 +129,7 @@ def save_token(path):
     if not token or any(c.isspace() for c in token):
         raise ValueError("invalid empty or whitespace-containing GM token")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Exclusive creation and no symlink following; replacing requires explicit init.
+    # Temporary owner-only file and atomic replacement; never write a tracked config.
     import tempfile
     fd, name = tempfile.mkstemp(prefix=".goldminer-token-", dir=path.parent)
     try:
