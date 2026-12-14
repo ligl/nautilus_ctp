@@ -894,6 +894,16 @@ public:
                 spi_->OnRspQryOrder(&row, nullptr, id, false);
             }
         }
+        if (prior_active_observation()) {
+            // Complete current-day query, no historical order evidence.
+            // Same raw system ID as the prior-day cached order.
+            auto row = private_order_row(false, false, "101", "     42");
+            row.SessionID = -44;
+            std::strcpy(row.TradingDay, "20261202");
+            std::strcpy(row.InsertDate, "20261202");
+            spi_->OnRspQryOrder(&row, nullptr, id, false);
+            std::puts("Fixture Trader observed independent current-day order");
+        }
         if (working_recovery()) {
             if (!canceled_) {
                 active_order_ = private_order_row(false, false, "101", "     42");
@@ -1380,9 +1390,15 @@ private:
         return lifecycle_reopened() && std::getenv("CTP_FIXTURE_LIFECYCLE_NEXT_DAY") != nullptr;
     }
 
+    static bool prior_active_observation() {
+        const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
+        return scenario && std::strcmp(scenario, "r4-prior-active-observe") == 0;
+    }
+
     static bool new_day_recovery() {
         const char* scenario = std::getenv("CTP_FIXTURE_SEND_SCENARIO");
-        return rollover_recovery() || (scenario && std::strcmp(scenario, "r4-prior-active-conflict") == 0);
+        return rollover_recovery() || prior_active_observation()
+            || (scenario && std::strcmp(scenario, "r4-prior-active-conflict") == 0);
     }
 
     static bool physical_refresh() {
