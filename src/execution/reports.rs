@@ -147,7 +147,7 @@ fn compose_mass_rows(
     mass.add_order_reports(orders);
     mass.add_fill_reports(fills);
     mass.add_position_reports(positions);
-    ensure_cache_covered(cache, &mass)?;
+    ensure_cache_covered(cache, &mass, day)?;
     Ok(mass)
 }
 
@@ -571,10 +571,19 @@ fn ensure_order_ownership(cache: &Cache, account: AccountId, client: ClientId) -
     Ok(())
 }
 
-pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) -> Result<()> {
+fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus, day: &str) -> Result<()> {
     ensure_order_ownership(cache, report.account_id, report.client_id)?;
-    let account = Some(&report.account_id);
     ensure_no_unverified_position_correction(cache, report)?;
+    ensure_active_order_coverage(cache, report, Some(day))
+}
+
+/// Current-day native queries do not establish terminal outcomes for older
+/// orders. The report consumer may retain a confirmed prior-day order; the
+/// isolated command recovery path still requires positive native coverage.
+pub(super) fn ensure_active_order_coverage(
+    cache: &Cache, report: &ExecutionMassStatus, report_day: Option<&str>,
+) -> Result<()> {
+    let account = Some(&report.account_id);
     let reports = report.order_reports();
     for order in cache.orders_refs(None, None, None, account, None) {
         if order.is_closed() || !(order.is_open() || order.is_inflight()
@@ -582,7 +591,20 @@ pub(super) fn ensure_cache_covered(cache: &Cache, report: &ExecutionMassStatus) 
             continue;
         }
         let venue = order.venue_order_id().context("Cached CTP order has no verified venue identity")?;
-        let row = reports.get(&venue).context("Cached active CTP order is absent from the query batch")?;
+        let Some(row) = reports.get(&venue) else {
+            if let Some(day) = report_day
+                && matches!(order.status(), OrderStatus::Accepted | OrderStatus::PartiallyFilled)
+                && cache.client_id(&order.client_order_id()).is_none_or(|owner| *owner == report.client_id)
+                && cache.venue_order_id(&order.client_order_id()) == Some(&venue)
+                && cache.client_order_id(&venue) == Some(&order.client_order_id())
+                && let Ok((_, prior_day)) = venue_scope_identity(venue, Some(order.instrument_id()))
+                && prior_day.as_str() < day
+            {
+                log::warn!("CTP prior-day order {} remains unresolved outside current-day report coverage", order.client_order_id());
+                continue;
+            }
+            anyhow::bail!("Cached active CTP order is absent from the query batch");
+        };
         ensure!(row.instrument_id == order.instrument_id()
             && row.client_order_id == Some(order.client_order_id()),
             "Cached CTP order requires covered identity");
@@ -943,11 +965,11 @@ mod tests {
         cache.add_order(make_order("OTHER", other), None, Some(ClientId::from("OTHER")), false).unwrap();
         cache.build_index();
         let empty = ExecutionMassStatus::new(client, account, Venue::from("CTP"), 0.into(), None);
-        assert!(ensure_cache_covered(&cache, &empty).is_ok());
+        assert!(ensure_cache_covered(&cache, &empty, "20261202").is_ok());
         cache.add_order(make_order("OWN", account), None, Some(client), false).unwrap();
         cache.build_index();
         assert_eq!(cache.orders_open_refs(None, None, None, Some(&account), None).len(), 1);
-        assert!(ensure_cache_covered(&cache, &empty).is_err());
+        assert!(ensure_cache_covered(&cache, &empty, "20261202").is_err());
     }
 
 
@@ -1019,7 +1041,7 @@ mod tests {
         // The same account, contract and economic terms do not prove identity.
         assert!(correlate_cached_order(&unresolved_cache, client, &mut report()).is_err());
         let empty = ExecutionMassStatus::new(client, account, ctp_venue(), 0.into(), None);
-        assert!(ensure_cache_covered(&unresolved_cache, &empty).is_err());
+        assert!(ensure_cache_covered(&unresolved_cache, &empty, "20261211").is_err());
         let cmd = GenerateOrderStatusReport::new(UUID4::new(), 0.into(), Some(instrument),
             Some(id), None, None, None);
         assert!(resolve_query_identity(&unresolved_cache, client, account, &cmd).is_err());
@@ -1107,7 +1129,7 @@ mod tests {
         assert!(project(&[long.clone(), long]).is_err());
         let mut mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), 1.into(), None);
         mass.add_position_reports(reports);
-        assert!(ensure_cache_covered(&Cache::default(), &mass).is_err());
+        assert!(ensure_cache_covered(&Cache::default(), &mass, "20261202").is_err());
     }
 
     #[test]
