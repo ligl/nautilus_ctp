@@ -483,6 +483,51 @@ def nonempty_path(value):
     return Path(value).expanduser()
 
 
+def check_baseline_inputs(baseline, snapshots, instrument):
+    prior = json.loads((baseline / "provenance.json").read_text())
+    if prior["snapshots_sha256"] != sha(snapshots) or prior["instrument_sha256"] != sha(instrument):
+        raise ValueError("baseline replay input hashes differ")
+
+
+def compare_replays(baseline, current, output):
+    def load(path):
+        result = {}
+        for row in csv_rows(path):
+            key = (int(row["period_minutes"]), int(row["end_ns"]))
+            if key in result or key[0] not in PERIODS:
+                raise ValueError(f"duplicate or invalid replay key: {key}")
+            result[key] = tuple(dec(row[k]) for k in FIELDS)
+        return result
+
+    old, new = load(baseline), load(current)
+    removed, added = sorted(old.keys() - new.keys()), sorted(new.keys() - old.keys())
+    changed = sorted(key for key in old.keys() & new.keys() if old[key] != new[key])
+    def describe(key):
+        w, value = key
+        return [w, (EPOCH + timedelta(microseconds=value // 1000)).astimezone(TZ).isoformat()]
+    result = {
+        "baseline_sha256": sha(baseline), "current_sha256": sha(current),
+        "old": len(old), "new": len(new),
+        "unchanged": len(old.keys() & new.keys()) - len(changed),
+        "removed": [describe(k) for k in removed],
+        "added": [describe(k) for k in added],
+        "changed": [{"key": describe(k), "before": old[k], "after": new[k]} for k in changed],
+        "periods": {str(w): {
+            "old": sum(k[0] == w for k in old), "new": sum(k[0] == w for k in new),
+            "old_volume": sum((v[-1] for k, v in old.items() if k[0] == w), Decimal(0)),
+            "new_volume": sum((v[-1] for k, v in new.items() if k[0] == w), Decimal(0)),
+            "added": sum(k[0] == w for k in added),
+            "removed": sum(k[0] == w for k in removed),
+            "changed": sum(k[0] == w for k in changed),
+        } for w in PERIODS},
+        "status": "regression" if removed or changed else "no_existing_bar_regression",
+        "limitations": "exact OHLCV and event-key comparison; new bars are not independently validated; ts_init not compared",
+    }
+    write_json(output, result)
+    print(json.dumps(result, default=str, indent=2), flush=True)
+    return int(bool(removed or changed))
+
+
 def replay(snapshots, symbol, instrument, out):
     if not instrument.is_file():
         raise ValueError("a real completed Trader instrument query JSONL is required")
@@ -775,7 +820,8 @@ def main():
             p.add_argument("--instrument-capture", default=None,
                            help="completed Trader query JSONL; omit or use auto to discover local evidence")
         if command == "replay":
-            p.add_argument("--snapshots", required=True, type=Path)
+            p.add_argument("--snapshots", required=True, type=nonempty_path)
+            p.add_argument("--baseline", type=nonempty_path, help="prior replay directory; enforce identical input hashes and compare OHLCV")
         if command == "compare":
             p.add_argument("--bars", required=True, type=Path)
         if command in ("compare", "run"):
@@ -820,7 +866,11 @@ def main():
             convert(a.ticks, a.symbol, a.out)
         elif a.command == "replay":
             instrument = resolve_instrument(a.symbol, a.instrument_capture or os.environ.get("INSTRUMENT_CAPTURE"))
-            replay(a.snapshots, a.symbol, instrument, a.out)
+            if a.baseline:
+                check_baseline_inputs(a.baseline, a.snapshots, instrument)
+            bars = replay(a.snapshots, a.symbol, instrument, a.out)
+            if a.baseline:
+                return compare_replays(a.baseline / "bars.csv", bars, a.out / "baseline-comparison.json")
         elif a.command == "compare":
             return compare(a.bars, a.wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out)
         else:

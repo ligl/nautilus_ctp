@@ -100,3 +100,7 @@ python3 -B -m unittest discover -s tools/goldminer
 ## 2026-12-15 回放研究
 
 [RB2701 证据与复市衔接研究](../../docs/testing/goldminer-rb2701-20261215.md)：三个完整业务日的六周期成交量独立复算与失效原因、窄范围修正候选及待验收边界。不得把 DEFERRED 的 WH6 对账计为通过。
+
+### 同输入修正前后回放
+
+`replay --baseline <old-run>/replay` 先核对旧 provenance 中 Snapshot 和 Instrument 两个 SHA256，与本次输入不一致即拒绝；运行后逐键比较 OHLCV（不比较模拟发布时钟 ts_init），输出 `baseline-comparison.json`（逐键新增/缺失/变化和各周期量、根数）。退出 1 表示原有效 Bar 缺失或 OHLCV 变化，0 仅表示原有效 Bar 无退化，不表示新增 Bar 已被 WH6 验证。必须使用独立 `--out`，不覆盖旧证据。

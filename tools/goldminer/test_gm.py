@@ -157,6 +157,32 @@ class GoldminerTests(unittest.TestCase):
             self.assertEqual(result["periods"]["1"]["source_cumulative_minus_diagnostic_total"], 10)
             self.assertEqual(result["status"], "research_only")
 
+    def test_replay_baseline_exact_ohlcv_and_input_hashes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            snapshots, instrument = root / "snapshots", root / "instrument"
+            snapshots.write_text("source")
+            instrument.write_text("definition")
+            gm.write_json(root / "provenance.json", {"snapshots_sha256": gm.sha(snapshots),
+                                                       "instrument_sha256": gm.sha(instrument)})
+            gm.check_baseline_inputs(root, snapshots, instrument)
+            snapshots.write_text("different")
+            with self.assertRaisesRegex(ValueError, "hashes differ"):
+                gm.check_baseline_inputs(root, snapshots, instrument)
+            old, new = root / "old.csv", root / "new.csv"
+            header = "period_minutes,end_ns,open,high,low,close,volume,ts_init_ns\n"
+            old.write_text(header + "1,1000000000,100,100,100,100,2,2000000000\n")
+            new.write_text(header + "1,1000000000,100.0,100,100,100,2.0,3000000000\n"
+                           + "1,2000000000,100,101,100,101,3,3000000000\n")
+            self.assertEqual(gm.compare_replays(old, new, root / "result.json"), 0)
+            result = json.loads((root / "result.json").read_text())
+            self.assertEqual(result["unchanged"], 1)
+            self.assertEqual(result["periods"]["1"]["added"], 1)
+            new.write_text(header + "1,1000000000,100,100,100,100,3,3000000000\n")
+            self.assertEqual(gm.compare_replays(old, new, root / "changed.json"), 1)
+            new.write_text(header)
+            self.assertEqual(gm.compare_replays(old, new, root / "removed.json"), 1)
+
     def test_fixed_windows(self):
         day = date(2026, 12, 14)
         rows = list(gm.windows(self.calendar, day, day))
