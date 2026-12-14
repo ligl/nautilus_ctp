@@ -14,7 +14,12 @@ else
     [[ $# -ge 4 && "$2" == --confirm-settlement ]] || usage
     symbol="$3"; local_profile="$4"
 fi
-case "$symbol" in m2701|MA701|IF2701|ps2701) ;; *) usage ;; esac
+case "$symbol" in m2701|MA701|IF2701|ps2701|m2705|MA705|IF2703|ps2705) ;; *) usage ;; esac
+# The original flat-account preflight only knows the original five targets.
+# Do not present that check as screening an alternate contract.
+if [[ "$phase" == --preflight ]]; then
+    case "$symbol" in m2701|MA701|IF2701|ps2701) ;; *) usage ;; esac
+fi
 case "$phase" in
     --preflight|--observe) ;;
     --seed) [[ $# == 4 ]] || usage; mode=--m3-path-seed ;;
