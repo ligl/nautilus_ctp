@@ -859,10 +859,13 @@ async fn native_report_receipt_private_fill() -> Result<()> {
         })?;
     client.emitter.set_sender(exec_tx);
     let generation = Arc::clone(&client.generation);
+    // connect installs a fresh ExecutionRoutes Arc for its native worker.
+    // Capture that generation's route, not the pre-connect empty route.
+    client.connect().await?;
     let routes = Arc::clone(&client.execution_routes);
     let mut engine = ExecutionEngine::new(Rc::new(RefCell::new(VirtualClock::new())), cache.clone(), None);
     engine.register_client(Box::new(client))?;
-    engine.connect().await?;
+    assert!(engine.check_connected());
     let SystemEvent::SocketState(connected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
         .await?.context("Missing connected event")?;
     assert_eq!(connected.state, SocketState::Connected);
@@ -871,11 +874,14 @@ async fn native_report_receipt_private_fill() -> Result<()> {
     assert!(account.is_reported);
     cache.borrow_mut().add_account(account.into())?;
     let epoch = generation.load(Ordering::Acquire);
+    assert_ne!(epoch, 0);
+    assert!(!routes.healthy_active(epoch)?, "Account connection is not initial reconciliation");
     let venue = native_facts::order_id(id, &day, "43")?;
     let mass = engine.generate_mass_status(&client_id, None).await?.context("Missing initial mass")?;
     assert_eq!(mass.order_reports().len(), 1);
     assert_eq!(mass.order_reports()[&venue].order_status, OrderStatus::Accepted);
     assert!(mass.fill_reports().is_empty() && mass.position_reports().is_empty());
+    assert!(routes.healthy_active(epoch)?, "Initial mass must install the connected generation's route");
     engine.reconcile_execution_mass_status(&mass);
     let owner = *cache.borrow().client_order_id(&venue).context("Missing Core order")?;
     assert_eq!(cache.borrow().order(&owner).unwrap().status(), OrderStatus::Accepted);
@@ -952,7 +958,8 @@ async fn native_report_receipt_private_fill() -> Result<()> {
     engine.reconcile_fill_report(fill.as_ref());
     assert_eq!(check(), before);
     assert_eq!(generation.load(Ordering::Acquire), epoch);
-    assert!(routes.is_active(epoch));
+    assert!(routes.healthy_active(epoch)?, "Current route must remain active and healthy");
+    assert!(engine.check_connected());
     assert!(systems.try_recv().is_err());
     engine.disconnect().await?;
     let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
