@@ -183,6 +183,161 @@ def verify_resume(directory, run):
             "events_sha256": digest}
 
 
+
+# Only fields actually present in the TTS capture are compared. Mutable
+# order states are separate from immutable identity/terms; a private replay
+# can contain intermediate states before the final queried state.
+ORDER_TERMS = ("OrderRef", "FrontID", "SessionID", "Direction", "CombOffsetFlag",
+               "CombHedgeFlag", "InvestUnitID", "InsertDate", "InsertTime",
+               "OrderPriceType", "TimeCondition", "VolumeCondition",
+               "ContingentCondition", "ForceCloseReason", "VolumeTotalOriginal", "LimitPrice")
+ORDER_STATE = ("OrderStatus", "OrderSubmitStatus", "VolumeTraded", "VolumeTotal", "CancelTime")
+TRADE_FACTS = ("OrderSysID", "OrderRef", "Direction", "OffsetFlag", "HedgeFlag",
+               "Volume", "Price", "TradeDate", "TradeTime", "commission_source")
+
+
+def native_key(row, field):
+    day = row["TradingDay"]
+    datetime.strptime(day, "%Y%m%d")
+    value = row[field].strip()
+    require(len(day) == 8 and row["ExchangeID"] == "SHFE"
+            and row["InstrumentID"] in TARGETS and value
+            and value.isascii() and value.isprintable() and ":" not in value
+            and "\\" not in value, "NATIVE_IDENTITY")
+    require(row.get("account_alias") == "A"
+            and row.get("identity_subject") == "InvestorID"
+            and row.get("identity_evidence") == {
+                "broker": "MATCH", "subject_vs_login_user": "MATCH"}, "ROW_IDENTITY")
+    return (row["ExchangeID"], row["InstrumentID"], day, value)
+
+
+def indexed(raw, field, facts, *, repeat=False):
+    result = {}
+    for row in raw:
+        key = native_key(row, field)
+        values = tuple(row[name].strip() if name in ("OrderRef", "OrderSysID")
+                       else row[name] for name in facts)
+        if key in result:
+            require(repeat and result[key] == values, "DUPLICATE_OR_CONFLICTING_IDENTITY")
+        result[key] = values
+    return result
+
+
+def query_facts(orders, trades, day):
+    order_index = indexed(orders, "OrderSysID", ORDER_TERMS + ORDER_STATE)
+    trade_index = indexed(trades, "TradeID", TRADE_FACTS)
+    totals = Counter()
+    for row in trades:
+        require(row["TradingDay"] == day and type(row["Volume"]) is int
+                and row["Volume"] > 0, "TRADE_SCOPE")
+        key = native_key(row, "OrderSysID")
+        require(key in order_index, "TRADE_WITHOUT_ORDER")
+        original = order_index[key]
+        require(row["OrderRef"].strip() == original[0]
+                and row["Direction"] == original[3]
+                and row["OffsetFlag"] == original[4]
+                and row["HedgeFlag"] == original[5], "ORDER_TRADE_TERMS")
+        totals[key] += row["Volume"]
+    for row in orders:
+        require(row["TradingDay"] == day and type(row["VolumeTraded"]) is int
+                and type(row["VolumeTotalOriginal"]) is int
+                and 0 <= row["VolumeTraded"] <= row["VolumeTotalOriginal"]
+                and totals[native_key(row, "OrderSysID")] == row["VolumeTraded"],
+                "ORDER_TRADE_QUANTITY")
+    return order_index, trade_index
+
+
+def callback_rows(events, kind):
+    selected = [e for e in events if e["kind"] == kind]
+    require(all(e.get("domain") == "Trader" and e.get("connection") == "primary"
+                and isinstance(e.get("data"), dict) for e in selected), "PRIVATE_CALLBACK")
+    return [e["data"] for e in selected]
+
+
+def audit_observation(directory, observation, seed_day, seed_orders, seed_trades, pending):
+    modes = {}
+    queries = {}
+    for mode in ("QUICK", "RESTART"):
+        run = Path((directory / (observation.name + "-" + mode + "-run")).read_text().strip())
+        proof = observe(run, directory, mode)
+        stored = read_json(observation / (mode + ".json"))
+        require(all(stored.get(k) == v for k, v in proof.items()), "OBSERVATION_PROOF_CHANGED")
+        e, _, day, digest = read_capture(run, "--read-only")
+        require(day == proof["trading_day"] and digest == proof["events_sha256"], "OBSERVATION_CHANGED")
+        orders, trades = query_facts(rows(e, "order", 12), rows(e, "trade", 13), day)
+        private_rows = callback_rows(e, "trade_update")
+        private = indexed(private_rows, "TradeID", TRADE_FACTS, repeat=True)
+        # Compare the actual immutable fields, not just callback counts.
+        common = private.keys() & trades.keys()
+        require(all(private[k] == trades[k] for k in common), "PRIVATE_QUERY_TRADE_CONFLICT")
+        historical = private.keys() & seed_trades.keys()
+        require(all(private[k] == seed_trades[k] for k in historical), "PRIVATE_SEED_TRADE_CONFLICT")
+        unknown = private.keys() - trades.keys() - seed_trades.keys()
+        prior_orders = {}
+        for row in callback_rows(e, "order_update"):
+            # Some intermediate callbacks have no confirmed system ID.
+            if not row.get("OrderSysID", "").strip():
+                continue
+            key = native_key(row, "OrderSysID")
+            if key in pending:
+                terms = indexed([row], "OrderSysID", ORDER_TERMS)[key]
+                require(terms == seed_orders[key][:len(ORDER_TERMS)], "PRIOR_ORDER_TERMS_CONFLICT")
+                if row["OrderStatus"] in ("0", "2", "4", "5") or row["OrderSubmitStatus"] == "4":
+                    # Report observed terminal-like native status only, not
+                    # a synthesized Nautilus cancellation or expiry event.
+                    prior_orders.setdefault(key, set()).add((row["OrderStatus"], row["OrderSubmitStatus"]))
+        require(all(len(states) == 1 for states in prior_orders.values()), "PRIOR_ORDER_STATUS_CONFLICT")
+        queries[mode] = (orders, trades, day)
+        modes[mode] = {
+            "status": proof["status"], "trading_day": day, "events_sha256": digest,
+            "query_orders": len(orders), "query_trades": len(trades),
+            "private_trade_callbacks": len(private_rows), "private_unique_trades": len(private),
+            "private_matching_query": len(common), "private_matching_seed": len(historical),
+            "private_unmatched_trades": len(unknown),
+            "seed_pending_terminal_callback_count": len(prior_orders),
+            "same_day_seed_orders_equal": orders == seed_orders if day == seed_day else None,
+            "same_day_seed_trades_equal": trades == seed_trades if day == seed_day else None,
+        }
+    return {"modes": modes,
+            "query_identity_and_state_equal": queries["QUICK"] == queries["RESTART"],
+            "private_stream_coverage": "UNPROVEN"}
+
+
+def audit(directory):
+    run = Path((directory / "seed-run").read_text().strip())
+    seed = verify_seed(directory, run)
+    require(all(read_json(directory / "seed-proof.json").get(k) == v
+                for k, v in seed.items()), "SEED_PROOF_CHANGED")
+    e, _, day, digest = read_capture(run, "--multi-rollover-open")
+    require(day == seed["trading_day"] and digest == seed["events_sha256"], "SEED_CHANGED")
+    seed_orders, seed_trades = query_facts(rows(e, "order", 62), rows(e, "trade", 63), day)
+    pending = {native_key(o, "OrderSysID") for o in carry_state(directory)["pending_orders"]}
+    require(len(pending) == 2 and pending <= seed_orders.keys(), "PENDING_ORDER_IDENTITY")
+    # Each pair is independent. An interrupted pair is not silently accepted
+    # and no new capture or online request is issued by this offline audit.
+    results = []
+    incomplete = 0
+    for observation in sorted(directory.glob("observe.*")):
+        if not observation.is_dir():
+            continue
+        if not all((observation / (mode + ".json")).is_file()
+                   and (directory / (observation.name + "-" + mode + "-run")).is_file()
+                   for mode in ("QUICK", "RESTART")):
+            incomplete += 1
+            continue
+        results.append(audit_observation(directory, observation, day, seed_orders, seed_trades, pending))
+    require(bool(results), "NO_COMPLETE_OBSERVATION_PAIR")
+    return {
+        "status": "OFFLINE_EVIDENCE_AUDITED", "seed_day": day, "seed_events_sha256": digest,
+        "seed_orders": len(seed_orders), "seed_trades": len(seed_trades),
+        "complete_observation_pairs": len(results), "incomplete_observation_pairs": incomplete,
+        "observations": results, "cross_session_account_linkage": "UNPROVEN",
+        "historical_fee_evidence": "ABSENT_FROM_TTS_TRADE",
+        "historical_core_cache": "NOT_CAPTURED_BY_NATIVE_PROBE",
+        "full_core_economic_replay": "BLOCKED_MISSING_ECONOMIC_AND_CACHE_EVIDENCE",
+    }
+
+
 def self_test():
     assert inventory([], "20261214") == ({"rb2701": [0, 0], "hc2701": [0, 0]}, 0)
     p = dict(InstrumentID="rb2701", ExchangeID="SHFE", TradingDay="20261214", PosiDirection="2",
@@ -223,13 +378,14 @@ def self_test():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=("self-test", "preflight", "observe", "seed", "resume"))
+    p.add_argument("mode", choices=("self-test", "preflight", "observe", "seed", "resume", "audit"))
     p.add_argument("run", type=Path, nargs="?")
     p.add_argument("--directory", type=Path)
     p.add_argument("--replay", choices=("QUICK", "RESTART"), default="QUICK")
     a = p.parse_args()
     try:
-        r = (self_test() if a.mode == "self-test" else verify_seed(a.directory, a.run) if a.mode == "seed"
+        r = (self_test() if a.mode == "self-test" else audit(a.directory) if a.mode == "audit"
+             else verify_seed(a.directory, a.run) if a.mode == "seed"
              else verify_resume(a.directory, a.run) if a.mode == "resume"
              else observe(a.run, a.directory, a.replay))
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -238,4 +394,5 @@ if __name__ == "__main__":
              nautilus_engine_involved=False, remote_snapshot_atomicity="UNPROVEN")
     print(json.dumps(r, indent=2))
     raise SystemExit(0 if r["status"] in ("SELF_TEST_PASS", "PREFLIGHT_CLEAR", "SEEDED",
-                                         "CARRY_READY", "WAITING_FOR_NEW_TRADER_DAY", "TTS_ROLLOVER_OBSERVED") else 2)
+                                         "CARRY_READY", "WAITING_FOR_NEW_TRADER_DAY", "TTS_ROLLOVER_OBSERVED",
+                                         "OFFLINE_EVIDENCE_AUDITED") else 2)
