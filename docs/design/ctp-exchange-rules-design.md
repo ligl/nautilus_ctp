@@ -601,3 +601,28 @@ A 是 RatioByMoney，B 是 RatioByVolume，按同一个真实 offset fee tier �
 首先做六所费率样本覆盖清单：按实际挂牌品种挑选不同品种及必要的不同合约月份，使用现有精确只读查询保存六费率字段、定义、日、范围、SDK hash；按三个档逐一分类，选每种有证的主样本+至少一个独立可用备样本（若客观可得）。不得用同一品种的远月默认覆盖新费率类型；候选名称非实际有效费率。交易所申报费查询不能沿用当前 IF2701-only gate 作为全市场通过；需按 6.7.13 接口及六所作用域补齐独立只读采集/离线诊断并先验收。批量筛选不报单，原 m2701 20261215 两手 seed 保留。
 
 把可在同日完成的数值收费/零费/挂撤单、部分成交与量价对照优先安排在非留样目标、隔离账户上，可沿用已确认的日内原始数据，不为每一种费率重复隔夜。必须依赖昨仓及费用分配/日切重置的才预先建立跨日主备样本；在同一日切前同时安排普通 Close 和 SHFE/INE 显式今昨适用类、长短方向、需要结算的样本。区分已支持的 long/单手 path 与仍需实现的短仓、多手、显式 dated inventory；现有八候选不构成全部覆盖。准备与读取可批量，实际命令严格串行且账户级隔离、资金/最小量/报价检查、授权与未知命令停止门禁保持。下一日优先实际经济序列与结算可获取性，失败只读回放单独保留，不阻断有明确原生状态的经济路径。暂不基于猜测挑定全市场合约表或自动发单。本节仅修正测试设计和验收标准，尚未补齐全部采集器/fixture、未重新查询/交易、未改生产源码。完成各所覆盖清单并验证采集能力后，再明确集中留样计划；不能继续沿用八个普通 Close 多仓合约宣称全面完成。
+
+## 50. 六所费用普查第一批候选、规则证据及补充入口（2026-12-14）
+
+### A. 公开规则证据与样本选择
+
+本轮复查所得为规则/费率模式存在性的依据，不作当前全部合约费率表。交易所原文与期货公司转载/客户标准分开；实际日、具体合约、账户的有效收费仍以适用公告、原生费率及结算核对为准。
+
+| 市场 | 规则证据 | 新增候选方向 |
+| --- | --- | --- |
+| SHFE | 2026-11-27 瓦楞原纸上市通知（https://www.shfe.com.cn/publicnotice/notice/202611/t20261127_834270.html）明确金额档、平今免收及申报费；2025-04-23 黄金合约调整通知（https://www.shfe.com.cn/publicnotice/notice/202504/t20250423_827618.html）明确指定合约按手，不能推广到当前其他月份 | rb/hc 与 au/ag/al/sp，不同品种及月份 |
+| INE | 交易规则（https://www.ine.cn/regulation/ineregulation/rules/202610/t20261012_833676.html）、结算细则（https://www.shfe.com.cn/regulation/ineregulation/businessmethods/settlement/202606/t20260622_832188.html）、2024申报费调整（https://www.shfe.com.cn/publicnotice/notice/202405/t20240522_801754.html）；历史 sc 单手开/显式平今零样本见 §35 | sc/nr/lu/bc/ec；金额档待实际查询 |
+| DCE | 大商所发〔2024〕241号转载（https://www.bhfcc.com/customer-center-ques-details.html?id=9675）、2024-10-25 扩大申报费范围转载（https://www.bhfcc.com/customer-center-ques-details.html?id=10750）；期货公司历史费率公示（https://www.sywgqh.com.cn/Pc/Aboutus/Public_Info/history_fee/130029.html）含 a 按手及指定 jm 金额档，非当前交易所费率 | m/c/a/y/i/jm/j/p/jd |
+| CZCE | 2026-06-05 夜盘规则转引（https://www.hongtaqh.com/wsyyt/sxftz/202606/20260603_11973.html）FG 按手、SA 按金额、PR 平今免收；郑商函〔2024〕302号及该期货公司 CTP 盘中预收、盘后重计说明（https://futures.hnchasing.com/newspage/20240522141722002704） | MA/SA/FG/RM/SR/PR/AP |
+| CFFEX | 既有 §38 2026-04-30 梯度申报费通知（原链接本次重开失败，不声称重新核对官方全文）；期货公司 2026-11-26 客户标准（https://cfc108.com/zxjtqh/kfzx/rszn/gssxfgs/index.shtml）股指金额、国债按手；2026-11-11 申报费汇总（https://jrapp.jrqh.com.cn/detail/6317）包含股指和国债分档 | IF/IC/IM/T/TF/TS/TL |
+| GFEX | 广期所公告〔2026〕71号转引（https://www.hsqh.net/col237/23603）氢氧化锂金额档、平今免收和申报费用规则；申报费业务指南的期货公司汇总佐证（https://www.hicend.com.cn/h5/CommonArticleDetail/9722），另见 §38 | ps/si/lc/pt/pd/li；尚无有效按手期货样本，不把期权按手费率作为期货覆盖 |
+
+六所均有申报费研究需求；部分来源为历史或转载，具体适用合约和交易日仍待逐条核实。未取得同一档 A/B 同时非零的六所实际客户期货样本，不以“按手或按金额皆存在”代替混合，不以查无样本推导规则不适用。GFEX 按手尤其待证。交易所及期货公司规则需与实际 SimNow 行为分开，不将盘中固定金额或累计残差解释为真实规则。
+
+### B. 批量只读普查
+
+e7aa212 修补 §48 备选合约在 simnow.rs 外层 order_experiment gate 未同步的问题（仅 path_trial 扩展，不改变旧 mixed）；b8bac49 扩展既有 SDK 原生独立 order commission 查询至六所明确合法交易所+精确候选，仍限制 SimNow 6.7.13 --read-only/query-only、已登录、普通费率查询同时开启，无生产修改。
+
+691497e/5fe1e07 新增 tests/regression/run-m3-fee-survey.py。候选数 SHFE8、INE7、DCE10、CZCE9、CFFEX8、GFEX8，共50；每所2个独立申报费 probe，共12。逐次独立只读进程、明确第一套端点和 orders_enabled=false、清除继承 CTP_ 开关；不确认结算、无交易。检查 SDK pin、summary 和完整 native query、实际 Trader 日、精确 futures 定义、InvestorID 关系、scope、提交 marker、六费率字段和四个独立 order rate 字段；每次保留本机日志与 capture/hash、更新私有 survey.json。按每所/实际日/offset 分类 MONEY/VOLUME/MIXED/ZERO 并列出不同 product/contract；空响应不是零也不是不适用。申报费 probe 与普通费率 probe 独立，前者失败不能否定另一已验 capture。两次连续缺登录即停止，保留部分结果；可 --exchange/--kind/--only 明确补缺，不自动重试；--review DIRECTORY ... 离线重读原始证据、核对已记录 hash 并按真实日合并，不连接。缺失/异常数据按 UNPROVEN 或 NO_COMPLETE_CAPTURE 保留，不宣称全挂牌清单或费率有效期；两会话账户关联仍非密码学证明。六所 synthetic self-test 包含四数值类型、无效数值、跨合约拒绝、完整空回包及正 order fee，非 Core fixture 亦非实证。上述候选尚待本机编译、自测、实际采集。当前仅第一批50候选，不能宣称全品种普查完成。
+
+原 m2701 两手 seed 继续保留，实际日 20261215 后续 observe/resume/finish 不因新普查而取消。其他新样本必须先根据实际普查结果选择不同 fee mode/offset/主备，并考虑资金、流动性、隔离账户与实际日切窗口。明确 SHFE/INE dated/长短、多手、真实结算和 Core 费用模式验收仍缺实现/实证；不自动 seed，不开放生产发送。
