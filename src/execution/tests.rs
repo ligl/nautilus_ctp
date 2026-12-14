@@ -790,6 +790,9 @@ async fn native_report_timeout_continuity() -> Result<()> {
         assert!(events.try_recv().is_err(), "Report query must not publish an execution event");
         assert!(systems.try_recv().is_err(), "No second transport lifecycle");
         client.disconnect().await?;
+        let SystemEvent::SocketState(disconnected) = tokio::time::timeout(Duration::from_secs(5), systems.recv())
+            .await?.context("Missing clean disconnect event")? else { bail!("Expected socket event"); };
+        assert_eq!(disconnected.state, SocketState::Disconnected);
     } else {
         // In contrast, an accepted SDK query with no terminal response
         // exceeds its own deadline. QueryGuard invalidates the generation.
