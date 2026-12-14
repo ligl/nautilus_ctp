@@ -67,7 +67,8 @@ pub(super) enum BarActivity {
 // A carried zero-counter proof may join only adjacent continuous phases
 // of the same business day, without an intervening opening auction.
 fn plan_zero_recess_bridge(plan: Option<&BarDayPlan>, last: LocatedSample, session: BarSession) -> bool {
-    !last.auction && last.session.trading_day == session.trading_day
+    !last.auction && last.session != session
+        && last.session.trading_day == session.trading_day
         && plan.is_some_and(|plan| plan.adjacent(last.session, session)
             && !plan.has_opening_auction(session))
 }
@@ -76,6 +77,9 @@ fn plan_zero_recess_bridge(plan: Option<&BarDayPlan>, last: LocatedSample, sessi
 #[derive(Default)]
 pub(super) struct BarObservationState {
     last: Option<LocatedSample>,
+    // Matching-only payload. Present exactly when last is a matching
+    // observation; continuous updates copy only the located endpoint.
+    matching: Option<MatchingPrefix>,
     // Right endpoint of a directly evidenced zero-counter chain from
     // last through off-session snapshots. This is NOT a located sample.
     off_session_zero: Option<OffSessionZero>,
@@ -98,16 +102,21 @@ struct LocatedSample {
     session: BarSession,
     timestamp: UnixNanos,
     auction: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MatchingPrefix {
     opening_auction: Option<AuctionTrade>,
-    auction_incomplete: bool,
+    incomplete: bool,
     // Independent of the matching quantity: a parent spanning the recess
     // must also own the preceding continuous endpoint.
-    auction_left: Option<ContinuousDeltaEvidence>,
+    left: Option<ContinuousDeltaEvidence>,
 }
 
 impl BarObservationState {
     pub(super) fn interrupt(&mut self) {
         self.last = None;
+        self.matching = None;
         self.off_session_zero = None;
     }
 
@@ -219,6 +228,7 @@ impl BarObservationState {
         let off_session_zero = self.off_session_zero.take();
         if auction {
             let prior = last.filter(|last| last.session == session && last.auction);
+            let prior_matching = prior.and(self.matching);
             let positive_or_unknown = match observed.change {
                 CounterChange::Delta(delta) => delta.quantity > 0,
                 CounterChange::Baseline { .. } => observed.current.is_none_or(|sample| sample.volume > 0),
@@ -234,8 +244,8 @@ impl BarObservationState {
             // A later matching prefix needs either a trusted ordering
             // baseline or a proven adjacent left close. Only the latter
             // can supply the earlier coverage of a spanning parent.
-            let auction_left = if let Some(prior) = prior {
-                prior.auction_left
+            let auction_left = if let Some(prefix) = prior_matching {
+                prefix.left
             } else if !first {
                 match (last, observed.change) {
                     (Some(left), CounterChange::Delta(delta))
@@ -287,14 +297,14 @@ impl BarObservationState {
                     None
                 }
             });
-            let incomplete = prior.is_some_and(|sample| sample.auction_incomplete)
+            let incomplete = prior_matching.is_some_and(|prefix| prefix.incomplete)
                 || missing_first_prefix
                 || missing_later_prefix
                 || disconnected_matching
                 || (positive_or_unknown && matched.is_none())
                 || inconsistent_zero;
             let opening_auction = if !incomplete {
-                match (prior.and_then(|sample| sample.opening_auction), matched) {
+                match (prior_matching.and_then(|prefix| prefix.opening_auction), matched) {
                     (Some(left), Some(right)) if left.price == right.price => {
                         left.quantity.checked_add(right.quantity)
                             .map(|quantity| AuctionTrade { price: left.price, quantity })
@@ -307,7 +317,7 @@ impl BarObservationState {
             } else {
                 None
             };
-            let incomplete = incomplete || (prior.and_then(|sample| sample.opening_auction).is_some()
+            let incomplete = incomplete || (prior_matching.and_then(|prefix| prefix.opening_auction).is_some()
                 && opening_auction.is_none());
             // Unknown or contradicted auction quantity must not become
             // a complete opening bar merely because continuous trades follow.
@@ -315,31 +325,37 @@ impl BarObservationState {
                 session,
                 timestamp: snapshot.timestamp,
                 auction: true,
+            });
+            self.matching = Some(MatchingPrefix {
                 opening_auction,
-                auction_incomplete: incomplete,
-                auction_left,
+                incomplete,
+                left: auction_left,
             });
             return None;
         }
 
+        // Take the cold matching payload only on the transition out of
+        // matching. A regular continuous frame neither copies nor resets it.
+        let matching = if last.is_some_and(|last| last.auction) {
+            self.matching.take()
+        } else {
+            None
+        };
         self.last = observed.current.map(|sample| LocatedSample {
             session,
             timestamp: sample.ts_event,
             auction: false,
-            opening_auction: None,
-            auction_incomplete: false,
-            auction_left: None,
         });
         // All three projections below require the same direct counter
         // endpoint. Match it once; a located frame alone is not a baseline.
         let direct = match (last, observed.change) {
             (Some(last), CounterChange::Delta(delta))
                 if (last.timestamp == delta.previous.ts_event
-                    || (plan_zero_recess_bridge(self.plan(), last, session)
-                        && off_session_zero.is_some_and(|proof| {
+                    || (off_session_zero.is_some_and(|proof| {
                             proof.endpoint == delta.previous.ts_event
                                 && (delta.quantity == 0 || proof.close_covered)
                         })
+                        && plan_zero_recess_bridge(self.plan(), last, session)
                         && !delta.previous.turnover_conflicted
                         && observed.current.is_some_and(|current| !current.turnover_conflicted)))
                     && last.session.trading_day == delta.previous.trading_day =>
@@ -374,14 +390,16 @@ impl BarObservationState {
         // A first-day matching observation with zero cumulative volume
         // establishes an empty opening prefix independently of carry-in.
         // For zero deltas, missing amount is not a counter conflict.
-        let auction_prefix = plan.is_some()
-            && direct.is_some_and(|(last, delta)| {
-                last.session == session && last.auction && !last.auction_incomplete
-                    && (last.opening_auction.is_some() || delta.previous.volume == 0
-                        || plan.is_some_and(|plan| !plan.is_first(session)))
-                    && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
-                        && observed.current.is_some_and(|current| !current.turnover_conflicted)))
-            });
+        let auction_prefix = matching.is_some_and(|prefix| {
+            !prefix.incomplete && plan.is_some()
+                && direct.is_some_and(|(last, delta)| {
+                    last.auction && last.session == session
+                        && (prefix.opening_auction.is_some() || delta.previous.volume == 0
+                            || plan.is_some_and(|plan| !plan.is_first(session)))
+                        && (delta.quantity > 0 || (!delta.previous.turnover_conflicted
+                            && observed.current.is_some_and(|current| !current.turnover_conflicted)))
+                })
+        });
         let unallocated = match direct {
             Some((last, delta))
                 if plan.is_some()
@@ -444,9 +462,8 @@ impl BarObservationState {
             }
             _ => None,
         };
-        let incomplete_auction = plan.is_some() && last.is_some_and(|last| {
-            last.session == session && last.auction && last.auction_incomplete
-        });
+        let incomplete_auction = matching.is_some_and(|prefix| prefix.incomplete)
+            && plan.is_some() && last.is_some_and(|last| last.session == session && last.auction);
         let activity = if incomplete_auction {
             BarActivity::Rebase
         } else {
@@ -471,12 +488,13 @@ impl BarObservationState {
             };
             (low <= last_price && last_price <= high).then_some((low, high))
         })();
-        let opening_auction = last
-            .filter(|last| last.session == session && last.auction
-                && auction_prefix)
-            .and_then(|last| last.opening_auction);
+        let opening_auction = if auction_prefix {
+            matching.and_then(|prefix| prefix.opening_auction)
+        } else {
+            None
+        };
         let continuous_delta = if auction_prefix {
-            last.and_then(|last| last.auction_left)
+            matching.and_then(|prefix| prefix.left)
         } else { match direct {
             Some((last, delta))
                 if ((matches!(activity, BarActivity::Trade { .. })
@@ -501,5 +519,23 @@ impl BarObservationState {
             session, timestamp, received: row.received, activity, continuous_delta, day_extrema,
             opening_prefix: auction_prefix, opening_auction,
         })
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of};
+
+    #[test]
+    fn bar_hotpath_layout() {
+        // Diagnostic only: Rust default repr and executable RSS are not
+        // fixed ABI contracts. Do not impose machine-specific size limits.
+        type Market = super::super::InstrumentData<'static, u64>;
+        println!("BAR_LAYOUT LocatedSample={} MatchingPrefix={} BarObservationState={} ContinuousDeltaEvidence={} BarObservation={} InstrumentData={} InstrumentData_align={}",
+            size_of::<LocatedSample>(), size_of::<MatchingPrefix>(),
+            size_of::<BarObservationState>(), size_of::<ContinuousDeltaEvidence>(),
+            size_of::<BarObservation>(), size_of::<Market>(), align_of::<Market>());
     }
 }

@@ -402,3 +402,40 @@ soak 字段/首轮日志名，交替测量 AB/BA 并独立输出 soak_summary；
 复测一次；CPU pin 不能保证频率或独占。保留全部结果，若 Raw/Soak
 稳定退化再做 size/layout、profile 归因和最小改动。原生行情/竞价
 边界专门负载及 B4 日终最终性仍未验收。本轮仅验证工具与文档。
+
+
+### 2026-12-15 B5 固定 CPU 复测及最小优化候选
+
+Owner 回传 data-projection-ab.43b2jsqw/report.json（SHA256
+c3878da708464410c07bad5dc3f5471fcae3f862633acecc910b8afa09c0de40）。
+Python A/B parser 8/8 PASS。558a952→508ad6e，6组固定同 CPU 微基准、
+4组交替 Soak（每次12合约/20合成日/864240帧），配对退化率中位数：
+
+| Profile | frames/s | P50 | P95 | P99 |
+|---|---:|---:|---:|---:|
+| raw | +5.39% | +7.13% | +6.05% | +3.69% |
+| quote-book-trade | +1.23% | +0.05% | +1.24% | +8.76% |
+| bars-5-periods | +2.76% | +1.03% | +2.43% | +32.81% |
+| all-projections | +3.18% | +2.71% | +3.43% | +7.42% |
+
+Bar throughput/P95/P99 各6/6退化；all P50 6/6；raw throughput/P50 各5/6。
+Bar P99 配对范围+7.92%至+82.21%，版本中位2193→3532.5ns。
+Soak 总耗时配对[-3.18,+5.88,+7.91,+5.68]%，中位+5.78%，
+单日中位配对+8.24%；4组均通过固定工作量/容量检查。
+两轮一致的 Raw、All P50 及 Soak 退化信号值得归因，但固定 CPU
+不能证明具体代码因果、频率一致或独占。无性能 SLA 或事后删点判据。
+
+代码复审发现两个可独立验证的冗余：普通连续帧复制并重置含竞价专用
+左端证明的 LocatedSample；同阶段零休市判断仍可扫描相邻阶段。
+候选将 MatchingPrefix（匹配量、完整性、左端证明）拆为同一
+BarObservationState 内的独立冷状态，仅实际撮合及其退出/interrupt
+读写；保留 compact LocatedSample 的实际 source endpoint/session/phase。
+正常连续帧不重置撮合状态；同阶段直接排除 recess，先查 off-session
+proof 再查日历相邻性。无 heap、无新计数器、无异步请求，不缩减证据
+或改变发布契约，不修改 Raw/Quote/Trade 逻辑。新增 layout 诊断
+（default repr，不设武断字节数门限）。该候选旨在减少复制、写入及
+重复查找，不宣称整体 InstrumentData 已缩小或 Raw 退化已定位。
+本轮候选未在本地 Rust 环境编译；以双 ABI data::、相同 GM 输入
+1361根 Bar 全部不变及固定 CPU 同负载 A/B 验证。若仍有稳定退化，
+检查实际 size/layout、机器码与按窗口边界分类的服务时间，再决定
+是否继续优化。B4 原生日终最终性仍独立阻塞。
