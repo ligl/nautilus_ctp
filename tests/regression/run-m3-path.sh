@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Explicit isolated first SimNow account only. Never retry a failed phase.
 set -euo pipefail
-usage() { echo 'Usage: run-m3-path.sh --preflight SYMBOL FIRST_LOCAL | --observe SYMBOL FIRST_LOCAL SOURCE_RUN SHA256 | --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish|--finish-economic-only --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
+usage() { echo 'Usage: run-m3-path.sh --preflight|--screen SYMBOL FIRST_LOCAL | --observe SYMBOL FIRST_LOCAL SOURCE_RUN SHA256 | --seed --confirm-settlement SYMBOL FIRST_LOCAL | --resume|--finish|--finish-economic-only --confirm-settlement SYMBOL FIRST_LOCAL SOURCE_RUN SHA256' >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 phase="$1"
-if [[ "$phase" == --preflight ]]; then
+if [[ "$phase" == --preflight || "$phase" == --screen ]]; then
     [[ $# == 3 ]] || usage
     symbol="$2"; local_profile="$3"
 elif [[ "$phase" == --observe ]]; then
@@ -21,7 +21,7 @@ if [[ "$phase" == --preflight ]]; then
     case "$symbol" in m2701|MA701|IF2701|ps2701) ;; *) usage ;; esac
 fi
 case "$phase" in
-    --preflight|--observe) ;;
+    --preflight|--observe|--screen) ;;
     --seed) [[ $# == 4 ]] || usage; mode=--m3-path-seed ;;
     --resume|--finish|--finish-economic-only) [[ $# == 6 && "$6" =~ ^[0-9a-f]{64}$ && -f "$5/events.jsonl" && -f "$5/summary.json" ]] || usage
         if [[ "$phase" == --finish-economic-only ]]; then
@@ -60,11 +60,20 @@ if [[ "$phase" == --observe ]]; then
 fi
 mkdir -p test_data/local/evidence/validation
 out=$(mktemp -d test_data/local/evidence/validation/m3-path.XXXXXX)
-if [[ "$phase" == --preflight || "$phase" == --observe ]]; then
+if [[ "$phase" == --preflight || "$phase" == --observe || "$phase" == --screen ]]; then
     # Separate read-only availability/flat-target or carry check; never enable orders
     # or confirm settlement. No automatic transition into seed.
     export CTP_CAPTURE_QUERY_ONLY=1
     [[ "$phase" != --observe ]] || export CTP_CAPTURE_POSITION_DETAIL=1
+    if [[ "$phase" == --screen ]]; then
+        case "$symbol" in
+            m2701|m2705) exchange=DCE ;;
+            MA701|MA705) exchange=CZCE ;;
+            IF2701|IF2703) exchange=CFFEX ;;
+            ps2701|ps2705) exchange=GFEX ;;
+        esac
+        export CTP_CAPTURE_FEE_RATE=1 CTP_CAPTURE_FEE_EXCHANGE="$exchange"
+    fi
     echo "Results: $out"
     timeout 210s "$probe" config/test-environments/simnow.example.toml "$local_profile" --read-only 2>&1 | tee "$out/preflight.log"
     run=$(sed -n 's/^Evidence directory: //p' "$out/preflight.log" | tail -n1)
@@ -73,6 +82,9 @@ if [[ "$phase" == --preflight || "$phase" == --observe ]]; then
         echo "Capture: $run"
         python3 tests/regression/verify-m3-path.py "$run" --carry-observation "$symbol" \
             --source "$4" --source-sha256 "$5" | tee "$out/observation.json"
+    elif [[ "$phase" == --screen ]]; then
+        echo "Capture: $run"
+        python3 tests/regression/verify-m3-path.py "$run" --screen "$symbol" | tee "$out/screen.json"
     else
         python3 tests/regression/verify-m3-simnow-trial.py --preflight "$run" | tee "$out/preflight.json"
         echo "Capture: $run"
