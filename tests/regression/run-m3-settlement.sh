@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Read-only explicit-day capture; body remains in private local evidence.
 set -euo pipefail
-[[ $# == 1 && "$1" =~ ^[0-9]{8}$ ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD'; exit 2; }
+[[ ( $# == 1 || $# == 2 ) && "$1" =~ ^[0-9]{8}$ ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD [SIMNOW_LOCAL.toml]'; exit 2; }
 day="$1"
 umask 077
 unset CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
-      CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST CTP_CAPTURE_M3_MIXED_TEST \
+      CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST CTP_CAPTURE_M3_MIXED_TEST CTP_CAPTURE_M3_PATH_TEST \
+      CTP_CAPTURE_M3_PATH_SOURCE CTP_CAPTURE_M3_PATH_SHA256 CTP_CAPTURE_SETTLEMENT_STATUS \
       CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 \
       CTP_CAPTURE_QUOTA_EVIDENCE CTP_CAPTURE_POSITION_DETAIL CTP_CAPTURE_FEE_RATE CTP_CAPTURE_FEE_EXCHANGE \
       CTP_CAPTURE_FEE_PRODUCT CTP_CAPTURE_FEE_EMPTY CTP_CAPTURE_ORDER_FEE_RATE CTP_CAPTURE_MARGIN_RATE \
@@ -14,8 +15,22 @@ export CTP_CAPTURE_QUERY_ONLY=1 CTP_CAPTURE_NATIVE_DIAGNOSTICS=1
 export CTP_CAPTURE_SETTLEMENT_DAY="$day" CTP_CAPTURE_SETTLEMENT_BODY=1
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
 profile=config/test-environments/simnow.example.toml
-local_profile=config/test-environments/simnow.local.toml
+local_profile="${2:-config/test-environments/simnow.local.toml}"
 [[ -x "$probe" && -f "$local_profile" ]] || exit 2
+# A settlement observation must use the intended source account, not silently
+# fall back to the second fixed-day environment.
+python3 - "$local_profile" <<'PY'
+import sys,tomllib
+try:
+    c=tomllib.load(open(sys.argv[1],"rb"))["connection"]
+    pair=(c["trader_front"],c["md_front"])
+    assert pair in {
+        ("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"),
+        ("tcp://182.254.243.31:40001","tcp://182.254.243.31:40011"),
+    }
+except (OSError,ValueError,KeyError,AssertionError):
+    raise SystemExit("Invalid SimNow endpoint profile") from None
+PY
 mkdir -p test_data/local/evidence/validation
 out=$(mktemp -d test_data/local/evidence/validation/m3-settlement.XXXXXX)
 echo "Results: $out"
