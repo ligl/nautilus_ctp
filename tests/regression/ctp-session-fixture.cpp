@@ -518,6 +518,11 @@ public:
         return 0;
     }
     int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* request, int id) override {
+        if (std::getenv("CTP_FIXTURE_PENDING_ORDER_FILE")) {
+            std::puts("ERROR: startup abort advanced beyond incomplete order query");
+            std::fflush(stdout);
+            return -98;
+        }
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
         ++position_queries_;
@@ -618,6 +623,18 @@ public:
     int ReqQryOrder(CThostFtdcQryOrderField* request, int id) override {
         if (std::strcmp(request->BrokerID, "0000") != 0 ||
             std::strcmp(request->InvestorID, "investor") != 0) return -1;
+        if (const auto pending = std::getenv("CTP_FIXTURE_PENDING_ORDER_FILE")) {
+            // A valid partial row is not a complete mass status. Withhold
+            // the terminal response while the host stops or times out.
+            auto row = private_order_row(false, false, "101", "     42");
+            spi_->OnRspQryOrder(&row, nullptr, id, false);
+            auto marker = std::fopen(pending, "w");
+            if (!marker) return -98;
+            if (std::fclose(marker) != 0) return -98;
+            std::puts("Fixture Trader startup order query pending");
+            std::fflush(stdout);
+            return 0;
+        }
         if (public_mass()) {
             auto order = private_order_row(false, true, "27", "   123");
             queried_open_ = private_trade_row();
@@ -792,6 +809,11 @@ public:
         return 0;
     }
     int ReqQryTrade(CThostFtdcQryTradeField* request, int id) override {
+        if (std::getenv("CTP_FIXTURE_PENDING_ORDER_FILE")) {
+            std::puts("ERROR: startup abort advanced beyond incomplete order query");
+            std::fflush(stdout);
+            return -98;
+        }
         if (physical_refresh()) {
             std::puts("Fixture Trader physical scenario trade history query");
             std::fflush(stdout);

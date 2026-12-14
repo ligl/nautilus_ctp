@@ -203,6 +203,12 @@ impl FixtureStrategy {
 
 impl DataActor for FixtureStrategy {
     fn on_start(&mut self) -> Result<()> {
+        if matches!(self.scenario.as_str(), "startup-stop" | "startup-timeout") {
+            // Mark accidental strategy start even if a Core callback error
+            // is caught by the host. No command may run before reconciliation.
+            self.terminal.replace(Some(OrderStatus::Denied));
+            anyhow::bail!("Strategy started despite incomplete startup reconciliation");
+        }
         if self.scenario == "commission-bootstrap-empty" {
             self.handle.stop();
             return Ok(());
@@ -582,12 +588,18 @@ nautilus_strategy!(FixtureStrategy, {
 #[ignore = "requires the compiled local SDK fixture, no broker access"]
 async fn native_live_node_orders() -> Result<()> {
     let scenario = std::env::var("CTP_FIXTURE_SEND_SCENARIO")?;
+    let startup_abort = matches!(scenario.as_str(), "startup-stop" | "startup-timeout");
+    let pending_order = if startup_abort {
+        let path = PathBuf::from(std::env::var("CTP_FIXTURE_PENDING_ORDER_FILE")?);
+        ensure!(!path.exists(), "Startup query marker must start absent");
+        Some(path)
+    } else { None };
     let expected = match scenario.as_str() {
         "success" | "cancel-retry" | "r1-partial" | "insert-unknown-accepted" | "insert-accepted-no-response" | "insert-unknown-query"
             | "r1-query-canceled" | "r3-working" | "r3-close-working" | "r3-close-offset-conflict" | "r4-prior-active-conflict"
             | "external-cancel-retry" | "batch-cancel" | "cancel-all" | "batch-cancel-rejected" | "batch-cancel-late" => OrderStatus::Canceled,
         "insert-error" | "insert-rejected" => OrderStatus::Rejected,
-        "commission-empty" | "commission-bootstrap-empty" => OrderStatus::Denied,
+        "commission-empty" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout" => OrderStatus::Denied,
         "cancel-error" | "modify-denied" | "batch-modify-denied" | "cancel-denied" | "batch-cancel-denied" => OrderStatus::Accepted,
         "cancel-unknown" => OrderStatus::PendingCancel,
         "insert-unknown-no-reply" | "insert-conflicting-reply" => OrderStatus::Submitted,
@@ -622,7 +634,7 @@ async fn native_live_node_orders() -> Result<()> {
     ensure!(redis_port.is_none() || matches!(scenario.as_str(), "public-mass" | "public-replay" | "r3-seed" | "r3-covered" | "r4-rollover"),
         "Redis persistence is scoped to the two-process recovery fixture");
     ensure!(scenario != "r3-seed" || redis_port.is_some(), "Persistence seed requires the isolated Redis fixture");
-    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty") {
+    let factory: Box<dyn ExecutionClientFactory> = if matches!(scenario.as_str(), "public-rates" | "public-mass" | "public-replay" | "commission-bootstrap-empty" | "startup-stop" | "startup-timeout") {
         ensure!(config.trader.front.library.is_absolute()
             && config.trader.front.library.file_name().is_some_and(|name| name == "fixture-trader.so"),
             "Isolated fixture required");
@@ -642,6 +654,11 @@ async fn native_live_node_orders() -> Result<()> {
             generate_missing_orders: false, ..Default::default()
         })
         .add_exec_client_with_routing(Some("CTP".into()), factory, Box::new(config), routing)?;
+    if startup_abort {
+        // Core owns the startup deadline; the native query deadline is 25s.
+        // Give the explicit-stop case time to observe the native marker.
+        builder = builder.with_timeout_reconciliation_secs(if scenario == "startup-timeout" { 8 } else { 20 });
+    }
     if let Some(port) = redis_port {
         use nautilus_common::cache::config::CacheConfig;
         use nautilus_infrastructure::redis::cache::RedisCacheConfig;
@@ -798,7 +815,26 @@ async fn native_live_node_orders() -> Result<()> {
         msgbus::subscribe_account_state("events.account.CTP-TEST".into(), handler.clone(), None);
         handler
     });
-    let run = tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await;
+    let run = if scenario == "startup-stop" {
+        // The marker is emitted only after the native query receives a
+        // non-terminal row. Polling belongs to this fixture, not the adapter.
+        let marker = pending_order.as_ref().context("Missing startup marker")?;
+        let stop = async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                while !marker.exists() { tick.tick().await; }
+                handle.stop();
+            }).await.context("Native startup query was never observed")
+        };
+        let (run, stopped) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)),
+            stop,
+        );
+        stopped?;
+        run
+    } else {
+        tokio::time::timeout(Duration::from_secs(45), node.run_with_mode(NodeRunMode::Hosted)).await
+    };
     if let Some(handler) = &ambiguous_cancel_handler {
         msgbus::unsubscribe_account_state("events.account.CTP-TEST".into(), handler);
     }
@@ -807,6 +843,30 @@ async fn native_live_node_orders() -> Result<()> {
     }
     if run.is_err() { handle.stop(); }
     let run = run.context("Fixture timed out before terminal event or authoritative funds report")?;
+    if startup_abort {
+        assert!(pending_order.as_ref().unwrap().is_file(), "Missing native query witness");
+        if scenario == "startup-timeout" {
+            let error = run.expect_err("Incomplete mass status must time out at the host");
+            let message = format!("{error:#}");
+            assert!(message.contains("Startup reconciliation timeout reached while requesting mass status"), "{message}");
+            assert!(!message.contains("failed to finalize startup abort"), "{message}");
+        } else {
+            run?;
+        }
+        assert_eq!(node.state(), nautilus_live::node::NodeState::Stopped);
+        assert!(terminal.borrow().is_none(), "Strategy ran before startup completed");
+        {
+            let cache = cache.borrow();
+            assert!(cache.orders_refs(None, None, None, None, None).is_empty());
+            assert!(cache.positions_open_refs(None, None, None, None, None).is_empty());
+            assert!(cache.account(&AccountId::from("CTP-TEST")).is_some(),
+                "Startup must reach the reported-account phase");
+        }
+        node.dispose();
+        drop(node);
+        println!("standard LiveNode startup abort: {scenario} PASS");
+        return Ok(());
+    }
     if scenario == "commission-bootstrap-empty" {
         run?;
         {

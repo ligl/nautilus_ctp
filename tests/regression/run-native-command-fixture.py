@@ -163,6 +163,8 @@ def main():
                        help="run mixed native cancel outcomes")
     modes.add_argument("--working-recovery", action="store_true",
                        help="run recovered working open/close, subsequent fill, and conflicting recovery cases")
+    modes.add_argument("--startup-abort", action="store_true",
+                       help="stop or time out during the actual initial order query")
     args = parser.parse_args()
     try:
         headers = resolve_headers(args.family, args.headers)
@@ -182,6 +184,34 @@ def main():
             for scenario in ("public-replay", "r3-covered", "r4-rollover"):
                 run_persistence(args, env.copy(), Path(directory), scenario)
             return
+        # Incomplete initial coverage is a real LiveNode startup abort, not
+        # the obsolete position-detail recovery protocol.
+        if args.startup_abort or not (args.lifecycle_only or args.settlement_cents
+                or args.multi_cancel or args.on_demand_rates or args.modify_denied
+                or args.cancel_denied or args.command_races or args.working_recovery):
+            for scenario in ("startup-stop", "startup-timeout"):
+                marker = Path(directory) / scenario
+                child_env = dict(env, CTP_FIXTURE_SEND_SCENARIO=scenario,
+                                 CTP_FIXTURE_PENDING_ORDER_FILE=str(marker))
+                result = subprocess.run(
+                    ["cargo", "test", "--locked", "--no-default-features", "--features", args.family,
+                     "--lib", "execution::tests::standard_execution::native_live_node_orders",
+                     "--", "--exact", "--ignored", "--nocapture"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, check=False,
+                )
+                print(result.stdout, flush=True)
+                assert result.returncode == 0 and "1 passed; 0 failed" in result.stdout, scenario
+                assert marker.is_file(), scenario
+                assert result.stdout.count("Fixture Trader startup order query pending") == 1, scenario
+                assert result.stdout.count("Fixture Trader authenticated") == 1, scenario
+                assert result.stdout.count("Fixture Trader released") == 1, scenario
+                assert "Fixture Trader entered ReqOrderInsert" not in result.stdout, scenario
+                assert "Fixture Trader entered ReqOrderAction" not in result.stdout, scenario
+                assert "ERROR: startup abort advanced beyond incomplete order query" not in result.stdout, scenario
+                assert f"standard LiveNode startup abort: {scenario} PASS" in result.stdout, scenario
+            if args.startup_abort:
+                return
         # Separate processes/markers keep same-day and cross-day native evidence independent.
         for case in (() if args.settlement_cents or args.multi_cancel or args.on_demand_rates or args.modify_denied or args.cancel_denied or args.command_races or args.working_recovery else ("same", "next", "explicit", "partial", "full")):
             next_day = case == "next"
