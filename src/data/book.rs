@@ -44,17 +44,19 @@ impl BookSnapshots {
 
     pub(super) fn deltas(&mut self, snapshot: &OrderBookDepth) -> Option<OrderBookDeltas> {
         let previous = self.replace(snapshot)?;
-        let mut deltas = Vec::new();
+        let fresh = previous.is_none();
         let mut flags = RecordFlag::F_MBP as u8;
-        if previous.is_none() {
+        if fresh {
             flags |= RecordFlag::F_SNAPSHOT as u8;
-            deltas.push(OrderBookDelta::clear(
-                snapshot.instrument_id,
-                snapshot.sequence,
-                snapshot.ts_event,
-                snapshot.ts_init,
-            ));
         }
+        // A validated CTP depth has at most five levels per side.
+        // Stage actions inline and allocate the owned Core Vec at exact size.
+        let mut changes = [None; 4 * CTP_BOOK_LEVELS];
+        let mut count = 0;
+        let mut record = |action, order| {
+            changes[count] = Some((action, order));
+            count += 1;
+        };
         // Delete vanished prices on both sides before setting any new prices.
         let sides = [
             (
@@ -84,21 +86,34 @@ impl BookSnapshots {
         for (old, new) in sides {
             for &level in old {
                 if !new.iter().any(|candidate| candidate.price == level.price) {
-                    deltas.push(make(BookAction::Delete, level));
+                    record(BookAction::Delete, level);
                 }
             }
         }
         for (old, new) in sides {
             for &level in new {
                 match old.iter().find(|candidate| candidate.price == level.price) {
-                    None => deltas.push(make(BookAction::Add, level)),
+                    None => record(BookAction::Add, level),
                     Some(prior) if prior.size != level.size => {
-                        deltas.push(make(BookAction::Update, level))
+                        record(BookAction::Update, level)
                     }
                     Some(_) => {}
                 }
             }
         }
+        if count == 0 && !fresh {
+            return None;
+        }
+        let mut deltas = Vec::with_capacity(count + if fresh { 1 } else { 0 });
+        if fresh {
+            deltas.push(OrderBookDelta::clear(
+                snapshot.instrument_id, snapshot.sequence, snapshot.ts_event, snapshot.ts_init,
+            ));
+        }
+        deltas.extend(changes.into_iter().take(count).map(|change| {
+            let (action, order) = change.expect("recorded CTP book action");
+            make(action, order)
+        }));
         deltas.last_mut()?.flags |= RecordFlag::F_LAST as u8;
         Some(OrderBookDeltas::new(snapshot.instrument_id, deltas))
     }

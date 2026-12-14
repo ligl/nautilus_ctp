@@ -11,7 +11,7 @@ use nautilus_model::{
     identifiers::{AccountId, InstrumentId},
     types::Quantity,
 };
-#[cfg(any(test, feature = "ctp", feature = "openctp"))]
+#[cfg(test)]
 use nautilus_model::data::CustomData;
 use serde::{Deserialize, Serialize};
 use rust_decimal::Decimal;
@@ -161,7 +161,7 @@ impl CloseAvailability {
         })
     }
 
-    #[cfg(any(test, feature = "ctp", feature = "openctp"))]
+    #[cfg(test)]
     pub(crate) fn into_custom_data(self) -> CustomData {
         let data_type = Self::data_type(self.account_id, self.instrument_id);
         CustomData::new(Arc::new(self), data_type)

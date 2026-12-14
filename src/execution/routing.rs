@@ -116,6 +116,11 @@ impl ExecutionRoutes {
         let mut routes = ActiveExecutionRoutes { generation, account: mass.account_id, public_report_scope,
             definitions: HashMap::new(), core_attributions: HashMap::new(),
             native_orders: HashMap::new(), report_order_count: 0, held: HashMap::new(), held_count: 0, trades: HashMap::new(), fault: None };
+        // Preallocate existing bounded witness budgets during activation,
+        // outside private delivery. The isolated route also binds local orders.
+        let local_capacity = if public_report_scope { 0 } else { super::orders::MAX_LOCAL_ORDER_WITNESSES };
+        routes.native_orders.try_reserve(MAX_REPORT_ORDER_WITNESSES + local_capacity)?;
+        routes.trades.try_reserve(MAX_TRADE_WITNESSES)?;
         for definition in cache.instruments(&ctp_venue(), None) {
             if matches!(definition, InstrumentAny::FuturesContract(_)) {
                 routes.insert_definition(native_facts::contract(cache, definition.id())?.clone())?;
@@ -867,7 +872,7 @@ impl ActiveExecutionRoutes {
         let venue = native_facts::order_id(definition.id(), &row.trading_day, &row.system_id)?;
         self.check_order_witness(venue, observation)?;
         let canceled = self.native_orders.get(&venue).and_then(|prior| prior.canceled);
-        let mut report = reports::order_report_with_cancel_witness(row, account, at, definition, canceled)?;
+        let mut report = reports::order_report_for_venue(row, account, at, definition, venue, canceled)?;
         if let Some(context) = self.core_attributions.get(&report.venue_order_id) {
             reports::check_report_terms(context, &report)?;
             report.client_order_id = Some(context.identity.client_order_id);
@@ -1026,6 +1031,26 @@ mod tests {
         ctp_api::{CtpOrderSide, LocalOrderIdentity},
         execution::{CtpExecutionClient, commands::tests::contract},
     };
+
+    #[test]
+    fn report_witness_capacity_reserved_before_private_delivery() -> Result<()> {
+        let at = native_facts::event_time("20261201", "09:05:00")?;
+        let account = AccountId::from("CTP-TEST");
+        let cache = Cache::default();
+        let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, ctp_venue(), at, None);
+        for public in [true, false] {
+            let routes = ExecutionRoutes::default();
+            routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(),
+                &cache, &mass, &[], &[], public)?;
+            let active = routes.active.lock().unwrap();
+            let live = active.as_ref().unwrap();
+            let local = if public { 0 } else { super::super::orders::MAX_LOCAL_ORDER_WITNESSES };
+            assert!(live.native_orders.is_empty() && live.trades.is_empty());
+            assert!(live.native_orders.capacity() >= MAX_REPORT_ORDER_WITNESSES + local);
+            assert!(live.trades.capacity() >= MAX_TRADE_WITNESSES);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "opt-in Release M5 local path benchmark"]

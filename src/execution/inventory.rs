@@ -1,12 +1,12 @@
 //! Physical CTP close constraints from current native position/freeze
 //! facts and scoped working close orders. No lot or trade-history rebuild.
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use nautilus_common::{cache::Cache, live::sender::EventSender, messages::DataEvent};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::{
-    data::Data, enums::PositionSide, identifiers::{AccountId, InstrumentId}, types::Quantity,
+    data::{CustomData, Data, DataType}, enums::PositionSide, identifiers::{AccountId, InstrumentId}, types::Quantity,
 };
 use rust_decimal::Decimal;
 
@@ -36,12 +36,15 @@ pub(super) struct PhysicalAvailability {
     published_day: Option<String>,
     published_valid: bool,
     publication_scope: Vec<InstrumentId>,
+    // Stable account/contract routing metadata, not another position cache.
+    publication_types: HashMap<InstrumentId, DataType>,
 }
 
 impl PhysicalAvailability {
     pub(super) fn new(account_id: AccountId, sender: EventSender<DataEvent>) -> Self {
         Self { account_id, inventory: PhysicalInventory::default(), valid: false, sender,
-            published_day: None, published_valid: false, publication_scope: Vec::new() }
+            published_day: None, published_valid: false, publication_scope: Vec::new(),
+            publication_types: HashMap::new() }
     }
 
     pub(super) fn install(&mut self, inventory: Option<PhysicalInventory>,
@@ -49,6 +52,7 @@ impl PhysicalAvailability {
         self.valid = inventory.is_some();
         self.inventory = inventory.unwrap_or_default();
         for id in instruments { self.inventory.ensure_contract(id); }
+        self.publication_types.clear();
     }
 
     pub(super) fn is_valid(&self) -> bool { self.valid }
@@ -59,6 +63,7 @@ impl PhysicalAvailability {
     pub(super) fn rebase(&mut self, rows: &[CloseInventory]) -> Result<()> {
         let mut projection = PhysicalInventory::from_baseline(rows)?;
         for id in self.inventory.instruments() { projection.retain_publication_scope(id); }
+        self.publication_types.retain(|id, _| projection.has_contract(*id));
         self.inventory = projection;
         self.valid = true;
         Ok(())
@@ -128,7 +133,8 @@ impl PhysicalAvailability {
             self.publication_scope.dedup();
         }
         for &instrument_id in &self.publication_scope {
-            let inventory = if valid && self.inventory.has_contract(instrument_id) {
+            let covered = self.inventory.has_contract(instrument_id);
+            let inventory = if valid && covered {
                 Some(self.inventory.observation(instrument_id)?)
             } else { None };
             let at = get_atomic_clock_realtime().get_time_ns();
@@ -136,7 +142,16 @@ impl PhysicalAvailability {
                 account_id: self.account_id, instrument_id,
                 trading_day: day.to_owned(), inventory, ts_event: at, ts_init: at,
             };
-            self.sender.send(DataEvent::Data(Data::Custom(observation.into_custom_data())))?;
+            // DataType owns strings; the event still needs its own clone.
+            // Lost scopes receive a one-shot unknown event, not a cache entry.
+            let account = self.account_id;
+            let data_type = if covered {
+                self.publication_types.entry(instrument_id)
+                    .or_insert_with(|| CloseAvailability::data_type(account, instrument_id)).clone()
+            } else {
+                CloseAvailability::data_type(account, instrument_id)
+            };
+            self.sender.send(DataEvent::Data(Data::Custom(CustomData::new(Arc::new(observation), data_type))))?;
         }
         self.inventory.changed.clear();
         self.publication_scope.clear();
@@ -425,10 +440,13 @@ impl PhysicalInventory {
 
     pub(super) fn observation(&self, id: InstrumentId) -> Result<Vec<CloseInventory>> {
         let directions = self.contracts.get(&id).copied().context("CTP physical contract is not covered")?;
-        [PositionSide::Long, PositionSide::Short].into_iter().zip(directions)
-            .filter_map(|(side, position)| position.map(|position| {
-                Ok(CloseInventory { instrument_id: id, side, position: position.observation()? })
-            })).collect()
+        let mut rows = Vec::with_capacity(directions.iter().flatten().count());
+        for (side, position) in [PositionSide::Long, PositionSide::Short].into_iter().zip(directions) {
+            if let Some(position) = position {
+                rows.push(CloseInventory { instrument_id: id, side, position: position.observation()? });
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -704,6 +722,9 @@ mod tests {
                 let view = data.data.as_any().downcast_ref::<CloseAvailability>()
                     .context("Unexpected custom data")?;
                 assert_eq!(view.account_id, account);
+                let expected_type = CloseAvailability::data_type(account, view.instrument_id);
+                assert_eq!(data.data_type, expected_type);
+                assert_eq!(serde_json::to_value(&data.data_type)?, serde_json::to_value(&expected_type)?);
                 assert_eq!(view.trading_day, "20261201");
                 assert_eq!(view.ts_event, view.ts_init);
                 views.push(view.clone());
@@ -730,6 +751,7 @@ mod tests {
         physical.install(None, [a,b]);
         physical.publish(day, true)?;
         both(&drain(&mut rx)?, false);
+        assert_eq!(physical.publication_types.len(), 2);
         assert!(physical.available(a, PositionSide::Long, Offset::CloseToday).is_err());
 
         // The caller supplies an independently verified empty SHFE baseline.

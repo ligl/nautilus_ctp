@@ -6656,6 +6656,7 @@ fn book_deltas_reconcile_new_prices_and_reset_on_reconnect() {
         [BookAction::Delete, BookAction::Update, BookAction::Add]
     );
     assert!(!RecordFlag::F_SNAPSHOT.matches(update.flags));
+    assert_eq!(update.deltas.capacity(), update.deltas.len());
     book.apply_deltas(&update).unwrap();
     assert_eq!(book.best_bid_size(), Some(Quantity::from(115)));
     assert!(book.best_ask_price().is_none());

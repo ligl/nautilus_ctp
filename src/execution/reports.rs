@@ -186,8 +186,8 @@ pub(super) fn independent_order_reports(
         if open_only && matches!(row.state, Some(OrderState::Filled | OrderState::Canceled)) {
             continue;
         }
-        let mut report = order_report_with_cancel_witness(row, account, observed,
-            contract(cache, id)?, cancellations.get(&venue).copied())?;
+        let mut report = order_report_for_venue(row, account, observed,
+            contract(cache, id)?, venue, cancellations.get(&venue).copied())?;
         correlate_cached_order(cache, client, &mut report)?;
         reports.push(report);
     }
@@ -535,8 +535,8 @@ pub(super) fn project_targeted_report(
             continue;
         }
         ensure!(found.is_none(), "CTP order query returned duplicate identity");
-        let report = order_report_with_cancel_witness(row, account, observed,
-            definition, cancellations.get(&venue).copied())?;
+        let report = order_report_for_venue(row, account, observed,
+            definition, venue, cancellations.get(&venue).copied())?;
         found = Some(report);
     }
     // No historical completeness proof for CTP. Absence is not evidence of
@@ -640,8 +640,8 @@ fn validate_order_trade_rows(
     for row in native_orders {
         let instrument = contract(cache, resolve_instrument(cache, &row.instrument, &row.exchange)?)?;
         let venue = order_id(instrument.id(), &row.trading_day, &row.system_id)?;
-        let report = order_report_with_cancel_witness(row, account, observed, instrument,
-            cancellations.get(&venue).copied())?;
+        let report = order_report_for_venue(row, account, observed, instrument,
+            venue, cancellations.get(&venue).copied())?;
         ensure!(orders.insert(report.venue_order_id,
             (row, instrument, reports.len(), 0_i64, Decimal::ZERO, report.ts_accepted)).is_none(),
             "CTP duplicate native order identity");
@@ -694,6 +694,20 @@ pub(super) fn order_report_with_cancel_witness(
     instrument: &InstrumentAny,
     canceled: Option<(i32, UnixNanos)>,
 ) -> Result<OrderStatusReport> {
+    let venue = order_id(instrument.id(), &row.trading_day, &row.system_id)?;
+    order_report_for_venue(row, account, observed, instrument, venue, canceled)
+}
+
+/// Caller has already encoded the exact row selector with order_id.
+/// On targeted queries it has also matched the requested venue ID.
+pub(super) fn order_report_for_venue(
+    row: &OrderSnapshot,
+    account: AccountId,
+    observed: UnixNanos,
+    instrument: &InstrumentAny,
+    venue: VenueOrderId,
+    canceled: Option<(i32, UnixNanos)>,
+) -> Result<OrderStatusReport> {
     let instrument_id = instrument.id();
     ensure!(matches_native(instrument, &row.instrument, &row.exchange)?, "CTP report instrument mismatch");
     let offset = row.offset.context("Unsupported CTP order offset")?;
@@ -744,7 +758,7 @@ pub(super) fn order_report_with_cancel_witness(
         account,
         instrument_id,
         None,
-        order_id(instrument_id, &row.trading_day, &row.system_id)?,
+        venue,
         Some(nautilus_side(side)),
         OrderType::Limit,
         TimeInForce::Day,

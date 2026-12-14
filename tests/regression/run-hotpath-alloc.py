@@ -18,6 +18,8 @@ FIELDS = (
 )
 PROFILES = ("raw", "quote-book-trade", "bars-5-periods", "all-projections")
 ZERO_PATHS = {"md_raw_snapshot", "inventory_no_change"}
+# Measured zero contracts in the existing M5 groups, not new test filters.
+ZERO_CONTRACTS = ZERO_PATHS | {"report_duplicate_fill", "submit_prepare_open", "inventory_close", "inventory_release"}
 
 
 def load(name, path):
@@ -58,7 +60,7 @@ def parse(output, expected):
             raise ValueError(f"Invalid allocation counts {key}")
         if counts["failed_calls"]:
             raise ValueError(f"Allocation failed in {key}")
-        if key[0] in ZERO_PATHS and any(counts[f] for f in
+        if key[0] in ZERO_CONTRACTS and any(counts[f] for f in
                 ("alloc_calls", "zeroed_calls", "realloc_calls", "alloc_bytes",
                  "zeroed_bytes", "realloc_new_bytes", "realloc_old_bytes")):
             raise ValueError(f"Zero-allocation contract violated in {key}")
@@ -76,6 +78,7 @@ def self_test():
         return "\n".join("M5_ALLOC " + json.dumps(r) for r in items)
     assert len(rows) == 46 and parse(encode(rows), expected) == rows
     zero = next(i for i, r in enumerate(rows) if r["path"] in ZERO_PATHS)
+    duplicate = next(i for i, r in enumerate(rows) if r["path"] == "report_duplicate_fill")
     def changed(index, **kwargs):
         return [dict(r, **kwargs) if i == index else r for i, r in enumerate(rows)]
     invalid = [
@@ -83,6 +86,7 @@ def self_test():
         changed(0, samples=1), changed(0, counts=dict.fromkeys(FIELDS, -1)),
         changed(0, counts=dict(rows[0]["counts"], failed_calls=1)),
         changed(zero, counts=dict(rows[zero]["counts"], alloc_calls=1, alloc_bytes=8)),
+        changed(duplicate, counts=dict(rows[duplicate]["counts"], realloc_calls=1, realloc_new_bytes=8)),
         changed(0, counts=dict(rows[0]["counts"], alloc_calls=True)),
         changed(0, counts={}),
     ]
@@ -92,7 +96,7 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError("Invalid allocation evidence accepted")
-    print("Allocation workload contract: PASS (46 keys; 1 valid, 9 rejected)")
+    print("Allocation workload contract: PASS (46 keys; 1 valid, 10 rejected)")
 
 
 def main():

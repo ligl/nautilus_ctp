@@ -33,7 +33,7 @@ fn native_order_report(row: &OrderSnapshot, account: AccountId, observed: UnixNa
 
 // Generation witness budget, not a measured production capacity.
 // Each admitted order reserves its eventual terminal receipt in advance.
-const MAX_LOCAL_ORDER_WITNESSES: usize = 4096;
+pub(super) const MAX_LOCAL_ORDER_WITNESSES: usize = 4096;
 const MAX_HELD_TRADES: usize = 256;
 const MAX_TRADES_PER_ORDER: usize = 4096;
 
