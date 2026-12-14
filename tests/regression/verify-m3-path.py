@@ -408,6 +408,46 @@ def carry_self_test():
     check(details, extra=[dict(kind="test_insert")], expected="REJECT")
 
 
+def screen_self_test():
+    from unittest.mock import patch
+    day="20261215"
+    ident={"account_alias":"A","identity_subject":"InvestorID",
+           "identity_evidence":{"broker":"MATCH","subject_vs_login_user":"MATCH"}}
+    terms={"OpenRatioByMoney":"0","OpenRatioByVolume":"0.2",
+           "CloseRatioByMoney":"0","CloseRatioByVolume":"0.2",
+           "CloseTodayRatioByMoney":"0","CloseTodayRatioByVolume":"0.1"}
+    rate=dict(ident,InstrumentID="m2705",ExchangeID="",InvestorRange="3",
+              BizType="",InvestUnitID="",**terms)
+    definition=dict(InstrumentID="m2705",ExchangeID="DCE",ProductClass="1",
+                    MinLimitOrderVolume=1,MaxLimitOrderVolume=100,VolumeMultiple=10,PriceTick="1")
+    account=dict(ident,identity_subject="AccountID",CurrencyID="CNY",TradingDay=day,Available="100000")
+    def row(kind,rid,data):
+        return dict(kind=kind,request_id=rid,domain="Trader",connection="primary",
+                    is_last=True,error_id=0,data=data)
+    events=[dict(kind="login",domain="Trader",data={"TradingDay":day}),
+            row("account",10,account),row("position",11,None),row("order",12,None),
+            row("trade",13,None),row("instrument",14,definition),row("commission_rate",16,rate)]
+    summary=dict(mode="--read-only",status="PASS",query_only=True,orders_submitted=0,
+                 settlement_confirmed=False)
+    def check(es,expected):
+        with patch.object(m3,"read_capture",return_value=(b"test",es,summary)):
+            result=screen_candidate(None,"m2705")
+            assert result["status"] == expected
+    check(events,"SCREEN_ELIGIBLE")
+    check(events[:-1]+[row("commission_rate",16,dict(rate,CloseTodayRatioByVolume="0.2"))],
+          "SCREEN_BLOCKED")
+    check(events[:5]+[row("instrument",14,dict(definition,MinLimitOrderVolume=2)),events[-1]],
+          "SCREEN_BLOCKED")
+    bad=events[:-1]+[row("commission_rate",16,dict(rate,InstrumentID="m2701"))]
+    with patch.object(m3,"read_capture",return_value=(b"test",bad,summary)):
+        try:
+            screen_candidate(None,"m2705")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Cross-contract rate was accepted")
+
+
 def self_test():
     data=[("before",0,2,"0"),("open1",1,2,"0.2"),("close1",1,1,"0.3"),
           ("close2",1,0,"0.5"),("open2",2,0,"0.7")]
@@ -424,10 +464,11 @@ def self_test():
     assert r[0]["cumulative_quota_before"]==0 and r[0]["recursive_quota_before"]==1
     assert r[1]["recursive_quota_before"]==0
     carry_self_test()
+    screen_self_test()
     assert len(PATH_TARGETS) == 8
     assert all(sum(v == (exchange,"1") for v in PATH_TARGETS.values()) == 2
                for exchange in ("DCE","CZCE","CFFEX","GFEX"))
-    return {"self_test":"PASS", "carry_observation_self_test":"PASS"}
+    return {"self_test":"PASS", "carry_observation_self_test":"PASS","screen_self_test":"PASS"}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
