@@ -6,27 +6,40 @@ GM SDK、pandas、six 和正常认证的掘金终端，离线转换、对账只�
 
 ## 一次完成采集/转换/生产回放/WH6 对账
 
-从仓库根目录运行。先在掘金通用版终端登录并在 WH6 加载目标合约的历史周期。
+从仓库根目录运行。掘金终端须已保存正常自动登录；如需要 WH6 对账，请在 WH6 加载目标合约历史周期。
 已验证组合：Ubuntu Wine 10.0、Goldminer 3.23.0.9、Linux Python 3.13、
 gm 3.0.193。独立 Wine prefix 下使用 corefonts 后登录界面恢复，尚未隔离
 最小依赖。账号当前实测授权最近五个交易日（不含当日），不是永久免费承诺；
 最早自然日限制可能截断前一夜盘。不得绕过授权。
 
+首次设置本地 Token 后，日常只需一条命令：
+
 ```bash
-# Token 从环境或无回显输入读取。默认自动发现本机已完成的合约查询。
-export WH6_ROOT=/path/to/wh6
-uv run --python 3.13 --with pandas --with six --with gm==3.0.193 \
-  python tools/goldminer/gm.py run \
+python3 tools/goldminer/gm.py init-token  # 仅首次或轮换 Token
+uv run --script tools/goldminer/gm.py run
+```
+
+脚本内置 uv inline metadata（Python 3.13、gm 3.0.193、pandas、six），
+无需在每次命令重复声明依赖。默认 SHFE.rb2701，取上海自然日之前最近
+三个交易日，从首场竞价开始到最后日盘收盘后 30 分钟。夜盘日期来自
+本地交易日历；不使用星期推算。可用 `--days 1` 或 `--days 2`。
+年度日历缺失或覆盖不足明确失败；不是自动延长权限或验证完整性的声明。
+默认输出至 `test_data/local/evidence/validation/goldminer/run-<timestamp>`，
+Git 忽略且不随默认 cargo clean 清除，CLI 以 umask 077 保存证据。
+
+显式历史区间仍可复现：
+
+```bash
+uv run --script tools/goldminer/gm.py run \
   --symbol SHFE.rb2701 \
   --start '2026-12-08 00:00:00' --end '2026-12-14 15:01:00' \
   --from-day 2026-12-08 --through-day 2026-12-14 \
-  --wh6-root "$WH6_ROOT" \
-  --out target/gm-research-new
+  --out test_data/local/evidence/validation/goldminer/research-dec08-14
 ```
 
 日期是既有实验示例，新的在线采集需改为账号实际授权范围。已下载原始数据
-则在同一 run 命令增加 `--ticks /path/to/gm-tick-evidence.tar.gz`，用
-`python3` 代替 uv；不会调用掘金。也可用 `--wh6 /path/to/exported/csv-directory`
+则在显式日期 run 命令增加 `--ticks /path/to/gm-tick-evidence.tar.gz`，用
+`python3 tools/goldminer/gm.py run` 代替 uv；不会调用掘金。离线输入必须明确指定四个日期/时间边界。也可用 `--wh6 /path/to/exported/csv-directory`
 替代 WH6 安装目录。WH6 导出需 min1/min5/min15/min30/hour/day 六种原始周期；
 同一目录内重叠记录必须一致。日内按 WH6 起点标签，日线按业务日期。
 输出新目录，禁止覆盖旧证据。
@@ -64,7 +77,7 @@ python3 -B -m unittest discover -s tools/goldminer
 这些是已有样本的观测，不代表已通过 WH6、六所或生产验收。
 历史数据不具备原始接收时间和订阅连续性，回放不证明真实发布时延；
 当日回补、无人值守登录、长期免费权限仍未解决。原始行情及 Token
-只保存在本机 target 或其他非跟踪目录，不提交到 Git；日志分享前检查脱敏。
+只保存在本机 Git 忽略目录，不提交到 Git；日志分享前检查脱敏。
 
 ## 本地合约元数据发现
 

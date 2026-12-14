@@ -103,6 +103,30 @@ class GoldminerTests(unittest.TestCase):
                 self.assertEqual(start.call_args.args[0], ["wine", str(exe), "--disable-gpu"])
                 self.assertNotIn("GM_TOKEN", start.call_args.kwargs["env"])
 
+    def test_automatic_range_preserves_friday_night(self):
+        start, end, first, last = gm.recent_scope(self.calendar, date(2026, 12, 15))
+        self.assertEqual((first, last), (date(2026, 12, 10), date(2026, 12, 14)))
+        self.assertEqual(start, gm.stamp("2026-12-09 20:55:00"))
+        self.assertEqual(end, gm.stamp("2026-12-14 15:30:00"))
+        start, end, first, last = gm.recent_scope(self.calendar, date(2026, 12, 15), 1)
+        self.assertEqual((first, last), (date(2026, 12, 14), date(2026, 12, 14)))
+        self.assertEqual(start, gm.stamp("2026-12-11 20:55:00"))
+
+    def test_automatic_range_excludes_today_and_handles_holidays(self):
+        _, _, first, last = gm.recent_scope(self.calendar, date(2026, 12, 14))
+        self.assertEqual((first, last), (date(2026, 12, 9), date(2026, 12, 11)))
+        start, _, first, last = gm.recent_scope(self.calendar, date(2026, 10, 9), 1)
+        self.assertEqual((first, last), (date(2026, 10, 8), date(2026, 10, 8)))
+        self.assertEqual(start, gm.stamp("2026-10-08 08:55:00"))
+        with self.assertRaisesRegex(ValueError, "insufficient calendar"):
+            gm.recent_scope({}, date(2026, 12, 15))
+        with self.assertRaisesRegex(ValueError, "1 to 3"):
+            gm.recent_scope(self.calendar, date(2026, 12, 15), 5)
+
+    def test_default_evidence_outside_cargo_target(self):
+        self.assertEqual(gm.default_out().parent,
+                         gm.ROOT / "test_data/local/evidence/validation/goldminer")
+
     def test_fixed_windows(self):
         day = date(2026, 12, 14)
         rows = list(gm.windows(self.calendar, day, day))

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.13,<3.14"
+# dependencies = ["gm==3.0.193", "pandas", "six"]
+# ///
 """Goldminer historical Snapshot research: download, convert, replay, compare, run."""
 import argparse
 import ast
@@ -13,6 +17,7 @@ import runpy
 import socket
 import stat
 import time
+import tomllib
 import subprocess
 import sys
 import tarfile
@@ -93,6 +98,43 @@ def plans():
     # Reuse the existing independent RB research calendar reader. The Rust
     # calendar remains authoritative for production replay.
     return runpy.run_path(str(ROOT / "tests/regression/compare-joinquant-wh6.py"))["calendar"]()
+
+
+def recent_scope(calendar, today, days=3):
+    """Conservative free-history scope: exclude today's Shanghai civil date.
+
+    Trading dates, including the civil date of the first night auction,
+    come from the product calendar, never from weekday arithmetic.
+    """
+    if not 1 <= days <= 3:
+        raise ValueError("automatic history range supports 1 to 3 trading days")
+    selected = sorted(day for day in calendar if day < today)[-days:]
+    if len(selected) != days:
+        raise ValueError("insufficient calendar history for automatic range")
+    first, last = selected[0], selected[-1]
+    start = calendar[first][0][0]
+    close = calendar[last][-1][1]
+    # Include a bounded post-close observation interval without reaching
+    # the next evening session; this is not settlement completeness.
+    end = close + timedelta(minutes=30)
+    return start, end, first, last
+
+
+def automatic_scope(symbol, days, today=None):
+    rb_symbol(symbol)
+    today = today or datetime.now(TZ).date()
+    path = ROOT / "config/calendar/SHFE" / f"{today.year}.toml"
+    if not path.is_file():
+        raise ValueError(f"missing current SHFE calendar: {path}")
+    coverage = tomllib.loads(path.read_text(encoding="utf-8"))
+    if not coverage["coverage_start"] <= today <= coverage["coverage_end"]:
+        raise ValueError(f"today outside SHFE calendar coverage: {today}")
+    return recent_scope(plans(), today, days)
+
+
+def default_out():
+    stamp = datetime.now(TZ).strftime("%Y%m%d-%H%M%S-%f")
+    return ROOT / "test_data/local/evidence/validation/goldminer" / f"run-{stamp}"
 
 
 def civil_index(calendar):
@@ -413,7 +455,7 @@ def resolve_instrument(symbol, explicit=None, roots=None):
         ROOT / "test_data/local/evidence", ROOT / "target/validation",
         ROOT / "evidence")
     paths = sorted({p.resolve() for root in roots if root.is_dir()
-                    for p in root.rglob("*.jsonl") if p.is_file()})
+                    for p in root.rglob("*.jsonl") if p.is_file() and p.name != "snapshots.jsonl"})
     valid = []
     for path in paths:
         try:
@@ -571,12 +613,15 @@ def main():
     for command in ("download", "convert", "replay", "compare", "run"):
         p = sub.add_parser(command)
         p.add_argument("--symbol", default="SHFE.rb2701")
-        p.add_argument("--out", required=True, type=Path)
+        p.add_argument("--out", required=command not in ("download", "run"), type=nonempty_path,
+                       help="new evidence directory; online commands default to local validation storage")
         if command in ("download", "run"):
             p.add_argument("--no-autostart", action="store_true", help="require an already-running local GM terminal")
+            p.add_argument("--days", type=int, choices=(1, 2, 3),
+                           help="automatic history scope (default: 3 previous trading days; RB only)")
         if command in ("download", "compare", "run"):
-            p.add_argument("--start", required=True, type=stamp)
-            p.add_argument("--end", required=True, type=stamp)
+            p.add_argument("--start", required=command == "compare", type=stamp)
+            p.add_argument("--end", required=command == "compare", type=stamp)
         if command in ("convert", "run"):
             p.add_argument("--ticks", type=nonempty_path, required=command == "convert")
         if command in ("replay", "run"):
@@ -587,15 +632,33 @@ def main():
         if command == "compare":
             p.add_argument("--bars", required=True, type=Path)
         if command in ("compare", "run"):
-            p.add_argument("--from-day", required=True, type=date.fromisoformat)
-            p.add_argument("--through-day", required=True, type=date.fromisoformat)
+            p.add_argument("--from-day", required=command == "compare", type=date.fromisoformat)
+            p.add_argument("--through-day", required=command == "compare", type=date.fromisoformat)
             group = p.add_mutually_exclusive_group(required=command == "compare")
             group.add_argument("--wh6", type=nonempty_path)
             if command == "run":
                 group.add_argument("--wh6-root", help="WH6 installation; defaults to WH6_ROOT or local mount discovery")
                 group.add_argument("--replay-only", action="store_true", help="skip WH6 discovery/export and defer comparison")
     a = parser.parse_args()
+    os.umask(0o077)
     try:
+        if a.command in ("download", "run"):
+            names = ("start", "end", "from_day", "through_day") if a.command == "run" else ("start", "end")
+            given = [getattr(a, name) is not None for name in names]
+            if any(given):
+                if not all(given) or a.days is not None:
+                    raise ValueError("provide all explicit time/day bounds or use automatic --days, not both")
+            else:
+                if a.command == "run" and a.ticks is not None:
+                    raise ValueError("offline --ticks requires explicit --start/--end/--from-day/--through-day")
+                a.start, a.end, first, last = automatic_scope(a.symbol, a.days or 3)
+                if a.command == "run":
+                    a.from_day, a.through_day = first, last
+                print(f"Automatic SHFE RB trading days: {first} through {last}", flush=True)
+            if a.out is None:
+                a.out = default_out()
+            print(f"Request: {a.start.isoformat()} through {a.end.isoformat()}", flush=True)
+            print(f"Evidence: {a.out.resolve()}", flush=True)
         if hasattr(a, "start") and (a.start >= a.end or a.start.microsecond or a.end.microsecond):
             raise ValueError("ascending whole-second request bounds required")
         if hasattr(a, "from_day") and a.from_day > a.through_day:
