@@ -18,6 +18,10 @@ TARGETS = {"rb2701": ("2", "0"), "hc2701": ("3", "1")}
 class EvidenceError(ValueError):
     """Fixed diagnostic label, safe to export without private row data."""
 
+    def __init__(self, label, diagnostics=None):
+        super().__init__(label)
+        self.diagnostics = diagnostics
+
 
 def require(condition, label):
     if not condition:
@@ -98,6 +102,46 @@ def old_details(details, carry, day):
     require(len(wanted) == 2 and sum(wanted.values()) == 2 and got == wanted, "CARRY_IDENTITY")
 
 
+def carry_detail_diagnostics(details, seed_details, carry, day):
+    # Only export validated dates, known symbols, quantities and match flags.
+    # TradeID and all account/identity strings stay local.
+    def date(value):
+        if value == "":
+            return "EMPTY"
+        if isinstance(value, str) and len(value) == 8 and value.isascii() and value.isdigit():
+            try:
+                datetime.strptime(value, "%Y%m%d")
+                return value
+            except ValueError:
+                pass
+        return "INVALID"
+
+    def key(row):
+        return (row["InstrumentID"], row["TradeID"], row["Direction"])
+
+    result = []
+    for row in details:
+        if row["Volume"] == 0:
+            continue
+        prior = [r for r in seed_details if r["Volume"] != 0 and key(r) == key(row)]
+        fills = [f for f in carry["opening_fills"] if key(f) == key(row)]
+        result.append({
+            "instrument": row["InstrumentID"] if row["InstrumentID"] in TARGETS else "OTHER",
+            "volume": row["Volume"] if type(row["Volume"]) is int else None,
+            "open_date": date(row["OpenDate"]),
+            "detail_trading_day": date(row["TradingDay"]),
+            "exchange_matches": row["ExchangeID"] == "SHFE",
+            "hedge_matches": row["HedgeFlag"] == "1",
+            "invest_unit_empty": row["InvestUnitID"] == "",
+            "matches_seed_fill_count": len(fills),
+            "matches_seed_detail_count": len(prior),
+            "seed_detail_open_dates": [date(r["OpenDate"]) for r in prior],
+            "seed_detail_trading_days": [date(r["TradingDay"]) for r in prior],
+            "seed_trade_dates": [date(f.get("TradeDate")) for f in fills],
+        })
+    return {"seed_day": carry["day"], "trading_day": day, "nonzero_details": result}
+
+
 def carry_state(directory):
     c = read_json(directory / "carry.json")
     require(c["environment"] == "tts-7x24" and len(c["day"]) == 8
@@ -152,7 +196,15 @@ def observe(run, directory=None, replay="QUICK"):
         if day == c["day"]:
             status = "WAITING_FOR_NEW_TRADER_DAY"
         elif pos == {k: [0, 1] for k in TARGETS} and frozen == active == 0 and not trades and not orders:
-            old_details(details, c, day)
+            try:
+                old_details(details, c, day)
+            except EvidenceError as error:
+                seed_events, _, _, _ = read_capture(seed_run, "--multi-rollover-open")
+                diagnostic = carry_detail_diagnostics(details, rows(seed_events, "position_detail", 61), c, day)
+                diagnostic.update(positions=pos, frozen=frozen, active_orders=active,
+                                  query_order_rows=len(orders), query_trade_rows=len(trades),
+                                  events_sha256=digest)
+                raise EvidenceError(str(error), diagnostic) from None
             status = "CARRY_READY"
     return {"status": status, "trading_day": day, "positions": pos, "frozen": frozen,
             "active_orders": active, "query_trade_rows": len(trades), "query_order_rows": len(orders),
@@ -378,6 +430,12 @@ def self_test():
     details = [dict(f, OpenDate="20261213", TradingDay="20261214", Volume=1,
                     ExchangeID="SHFE", HedgeFlag="1", InvestUnitID="") for f in carry["opening_fills"]]
     old_details(details, carry, "20261214")
+    diagnostic = carry_detail_diagnostics(
+        [dict(details[0], TradingDay="20261213"), details[1]], details, carry, "20261214")
+    assert diagnostic["nonzero_details"][0]["detail_trading_day"] == "20261213"
+    assert diagnostic["nonzero_details"][0]["matches_seed_fill_count"] == 1
+    assert diagnostic["nonzero_details"][0]["matches_seed_detail_count"] == 1
+    assert "TradeID" not in json.dumps(diagnostic)
     for bad in (details[:1], [details[0], dict(details[1], TradeID="different")]):
         try:
             old_details(bad, carry, "20261214")
@@ -435,6 +493,8 @@ if __name__ == "__main__":
     except EvidenceError as error:
         # EvidenceError contains only fixed internal labels, never raw rows.
         r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE", "reason": str(error)}
+        if error.diagnostics is not None:
+            r["diagnostics"] = error.diagnostics
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         # Do not print exception messages: they can contain private paths or data.
         r = {"status": "BLOCKED_INVALID_OR_INCOMPLETE_EVIDENCE",
