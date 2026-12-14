@@ -158,6 +158,7 @@ impl TraderWorker {
             let observation = by_local.get(&order.local).context("CTP working local order absent from physical rebase")?;
             let row = observation.order();
             let (venue, prior) = order.venue.as_ref().context("CTP unbound local order during physical rebase")?;
+            native_facts::check_native_order_terms(row, prior.order())?;
             let report = native_order_report(row, self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
             reports::check_report_terms(&order.context, &report)?;
             ensure!(row.trading_day == day && row.offset == Some(order.offset)
@@ -354,6 +355,7 @@ impl TraderWorker {
         if let Some((bound, prior)) = &order.venue {
             ensure!(*bound == venue && prior.raw_system_id() == row.raw_system_id(),
                 "CTP pending query changes a proven venue selector");
+            native_facts::check_native_order_terms(row.order(), prior.order())?;
         } else {
             let native = Arc::new(row.clone());
             routes.bind_local_order(epoch, venue, id, Arc::clone(&native))?;
@@ -414,9 +416,11 @@ impl TraderWorker {
                     continue;
                 }
                 let report = native_order_report(row, self.emitter.account_id(), observed, &order.instrument, order.canceled)?;
-                ensure!(order.venue.as_ref().is_some_and(|(venue, _)| *venue == report.venue_order_id)
+                let (venue, prior) = order.venue.as_ref().context("CTP scoped query has no bound native order")?;
+                ensure!(*venue == report.venue_order_id
                     && !order.rejected && row.traded as i64 >= order.filled,
                     "CTP scoped query conflicts with retained execution facts");
+                native_facts::check_native_order_terms(row, prior.order())?;
                 if report.order_status == OrderStatus::Canceled {
                     order.observe_cancel(physical, row.traded, report.ts_last)?;
                     if order.query_binding {
@@ -716,6 +720,7 @@ impl TraderWorker {
                 if let Some((bound, prior)) = &order.venue {
                     ensure!(*bound == venue && prior.raw_system_id() == observation.raw_system_id(),
                         "CTP order venue identity changed");
+                    native_facts::check_native_order_terms(row, prior.order())?;
                 } else {
                     routes.0.bind_local_order(routes.1, venue, id, Arc::clone(observation))?;
                     order.venue = Some((venue, Arc::clone(observation)));
