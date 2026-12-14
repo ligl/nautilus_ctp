@@ -192,9 +192,13 @@ def carry_observation(run, source, source_sha256, symbol):
     target_order_count = sum(target(r) for r in orders)
     target_trade_count = sum(target(r) for r in trades)
     quiet = not any(e["kind"] in ("order_update", "trade_update") for e in events)
-    ready = (day > old and (today, yesterday) == (0, 2) and matched and active == frozen == special == 0
-             and target_order_count == target_trade_count == 0 and quiet)
-    return {"status": "CARRY_OBSERVED" if ready else "WAITING_FOR_NEW_TRADER_DAY" if day == old
+    clean = matched and active == frozen == special == 0 and quiet
+    ready = (day > old and (today, yesterday) == (0, 2) and clean
+             and target_order_count == target_trade_count == 0)
+    same_day = (day == old and (today, yesterday) == (2, 0) and clean
+                and target_order_count == target_trade_count == 2
+                and {r["TradeID"] for r in trades if target(r)} == ids)
+    return {"status": "CARRY_OBSERVED" if ready else "WAITING_FOR_NEW_TRADER_DAY" if same_day
             else "CARRY_BLOCKED", "seed_day": old, "trading_day": day, "instrument": symbol,
             "exchange": exchange, "today": today, "yesterday": yesterday,
             "seed_detail_identity_matches": matched, "active_orders": active, "frozen_quantity": frozen,
@@ -261,6 +265,64 @@ def replay_observation(run,source,mode):
             "private_stream_coverage":"UNPROVEN","production_admission":"NONE"}
 
 
+def carry_self_test():
+    # Exercise the actual observer with bounded in-memory wire captures.
+    # This is a parser/decision test, not an SDK or venue observation.
+    from unittest.mock import patch
+    old, day = "20261215", "20261216"
+    digest = "a" * 64
+    seed = dict(status="PATH_OBSERVATION_ONLY", phase="seed", instrument="m2701",
+                exchange="DCE", remaining=2, trading_day=old, events_sha256=digest)
+    sdk = dict(md_library_sha256="b"*64, trader_library_sha256="c"*64)
+    identity = dict(account_alias="A", identity_subject="InvestorID",
+                    identity_evidence={"broker":"MATCH", "subject_vs_login_user":"MATCH"})
+    def scoped(d, **fields):
+        return dict(identity, TradingDay=d, **fields)
+    def query(kind, rid, records):
+        return [dict(kind=kind, request_id=rid, domain="Trader", connection="primary",
+                     error_id=0, is_last=i==len(records)-1, data=row)
+                for i,row in enumerate(records or [None])] if records else [
+                    dict(kind=kind, request_id=rid, domain="Trader", connection="primary",
+                         error_id=0, is_last=True, data=None)]
+    common = dict(InstrumentID="m2701", ExchangeID="DCE", HedgeFlag="1", InvestUnitID="")
+    fills = [scoped(old, **common, Direction="0", OffsetFlag="0", Volume=1, TradeID=str(i)) for i in (1,2)]
+    prior = [dict(kind="m3_stable_cut", request_id=242, data={"logical_base":242}),
+             dict(kind="test_query_cut_end", request_id=242,
+                  data=dict(same_session=True, epoch_unchanged=True, queue_and_epoch_valid=True)),
+             *query("trade",245,fills)]
+    position = scoped(day, **common, Position=2, TodayPosition=0, LongFrozen=0, ShortFrozen=0,
+                      CombPosition=0, TasPosition=0, PosiDirection="2")
+    details = [scoped(day, **common, Direction="0", Volume=1, TradeID=str(i), OpenDate=old) for i in (1,2)]
+    account = dict(scoped(day), identity_subject="AccountID")
+    summary = dict(sdk, mode="--read-only", status="PASS", query_only=True, orders_submitted=0,
+                   settlement_confirmed=False)
+    def check(ds, pos=position, orders=(), extra=(), expected="CARRY_OBSERVED", src_hash=digest):
+        events = [dict(kind="login",domain="Trader",data={"TradingDay":day}),
+                  dict(kind="test_private_flow_configuration",data={"private_mode":"QUICK"}),
+                  *query("position",11,[pos]), *query("position_detail",15,ds),
+                  *query("order",12,list(orders)), *query("trade",13,[]),
+                  *query("account",10,[account]), *extra]
+        with patch(__name__+".summarize", return_value=seed), patch.object(m3,"read_capture",
+                side_effect=[(b"seed",prior,sdk),(b"observation",events,summary)]):
+            if expected == "REJECT":
+                try:
+                    carry_observation("observation","seed",src_hash,"m2701")
+                except ValueError:
+                    return
+                raise AssertionError("Invalid carry evidence accepted")
+            r=carry_observation("observation","seed",src_hash,"m2701")
+            assert r["status"] == expected, r["status"]
+            assert "TradeID" not in json.dumps(r)
+    check(details)
+    check([details[0],dict(details[1],TradeID="unrelated")], expected="CARRY_BLOCKED")
+    check([details[0],dict(details[1],InvestUnitID="X")], expected="CARRY_BLOCKED")
+    check(details, pos=dict(position,TodayPosition=1), expected="CARRY_BLOCKED")
+    check(details, pos=dict(position,LongFrozen=1), expected="CARRY_BLOCKED")
+    check(details, extra=[dict(kind="trade_update")], expected="CARRY_BLOCKED")
+    check(details, src_hash="d"*64, expected="REJECT")
+    check(details, extra=[dict(kind="test_insert")], expected="REJECT")
+
+
 def self_test():
     data=[("before",0,2,"0"),("open1",1,2,"0.2"),("close1",1,1,"0.3"),
           ("close2",1,0,"0.5"),("open2",2,0,"0.7")]
@@ -276,7 +338,8 @@ def self_test():
               {"phase":"finish","rates":rates,"multiplier":10})
     assert r[0]["cumulative_quota_before"]==0 and r[0]["recursive_quota_before"]==1
     assert r[1]["recursive_quota_before"]==0
-    return {"self_test":"PASS"}
+    carry_self_test()
+    return {"self_test":"PASS", "carry_observation_self_test":"PASS"}
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
@@ -290,7 +353,11 @@ if __name__=="__main__":
     try:
         r = (self_test() if a.self_test else carry_observation(a.run,a.source,a.source_sha256,a.carry_observation)
              if a.carry_observation else replay_observation(a.run,a.source,a.replay) if a.replay else summarize(a.run,a.source))
-    except (OSError,ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+    except (OSError,ValueError,TypeError,KeyError,IndexError,ArithmeticError) as error:
         r={"status":"BLOCKED_INVALID_OR_MISSING_CAPTURE","production_admission":"NONE"}
+        if a.carry_observation:
+            # Only fixed internal carry labels, not raw exception messages.
+            label = str(error)
+            r["reason"] = label if label.startswith("CARRY_") and label.isascii() and label.replace("_","").isalpha() and label.isupper() else "EVIDENCE_READ_OR_SCHEMA_ERROR"
     print(json.dumps(r,indent=2))
     raise SystemExit(0 if r.get("self_test")=="PASS" or r.get("status") in ("PATH_OBSERVATION_ONLY","REPLAY_OBSERVATION_ONLY","CARRY_OBSERVED","WAITING_FOR_NEW_TRADER_DAY") else 2)
