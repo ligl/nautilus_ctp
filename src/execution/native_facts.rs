@@ -1,6 +1,8 @@
 //! Native execution identity, timestamp, price and trade evidence.
 //! Shared by command handling and standard reports; no Core reconciliation policy.
 
+use std::io::Write;
+
 use anyhow::{Context, Result, ensure};
 use jiff::civil::{Date, DateTime, Time};
 use nautilus_common::cache::Cache;
@@ -37,11 +39,29 @@ pub(super) fn trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<
 /// recovery use the same encoding and the pinned Core capacity contract.
 /// The native identifier may be valid but not representable in Core.
 fn encode_trade_id(instrument: InstrumentId, day: &str, id: &str) -> Result<TradeId> {
-    let encoded = format!("{instrument}:{day}:{id}");
-    TradeId::new_checked(&encoded).with_context(|| format!(
-        "CTP TradeID cannot be represented by Nautilus TradeId: instrument={instrument}, trading_day={day}, encoded_bytes={}",
-        encoded.len()
-    ))
+    let len = native_identity_len(instrument, day, id);
+    let mut encoded = [0_u8; 36];
+    ensure!(len <= encoded.len(),
+        "CTP TradeID cannot be represented by Nautilus TradeId: instrument={instrument}, trading_day={day}, encoded_bytes={len}");
+    write!(&mut encoded[..len], "{instrument}:{day}:{id}")?;
+    Ok(TradeId::new_checked(std::str::from_utf8(&encoded[..len])?)?)
+}
+
+// InstrumentId's pinned Display is symbol.venue; retain that exact encoding.
+fn native_identity_len(instrument: InstrumentId, day: &str, id: &str) -> usize {
+    instrument.symbol.as_str().len() + instrument.venue.as_str().len() + day.len() + id.len() + 3
+}
+
+fn encode_order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<VenueOrderId> {
+    let len = native_identity_len(instrument, day, id);
+    let mut encoded = [0_u8; 128];
+    if len <= encoded.len() {
+        write!(&mut encoded[..len], "{instrument}:{day}:{id}")?;
+        return Ok(VenueOrderId::new_checked(std::str::from_utf8(&encoded[..len])?)?);
+    }
+    // VenueOrderId is interned, not a fixed-capacity TradeId. Preserve
+    // compatibility for long inputs rather than inventing a new limit.
+    Ok(VenueOrderId::new_checked(format!("{instrument}:{day}:{id}"))?)
 }
 
 /// Identity is validated once before duplicate suppression. It owns no
@@ -58,7 +78,7 @@ impl<'a> TradeIdentity<'a> {
         trading_date(&row.trading_day)?;
         valid_native_id(&row.system_id, "OrderSysID")?;
         valid_native_id(&row.trade_id, "TradeID")?;
-        let venue = VenueOrderId::new_checked(format!("{instrument}:{}:{}", row.trading_day, row.system_id))?;
+        let venue = encode_order_id(instrument, &row.trading_day, &row.system_id)?;
         let id = encode_trade_id(instrument, &row.trading_day, &row.trade_id)?;
         Ok(Self { row, instrument, venue, id })
     }
@@ -148,9 +168,7 @@ pub(super) fn trading_date(value: &str) -> Result<Date> {
 pub(super) fn order_id(instrument: InstrumentId, day: &str, id: &str) -> Result<VenueOrderId> {
     trading_date(day)?;
     valid_native_id(id, "OrderSysID")?;
-    Ok(VenueOrderId::new_checked(format!(
-        "{instrument}:{day}:{id}"
-    ))?)
+    encode_order_id(instrument, day, id)
 }
 
 pub(super) fn event_time(date: &str, time: &str) -> Result<UnixNanos> {
@@ -270,6 +288,12 @@ mod tests {
                 let instrument = future_id(market, product, 2027, 1)?;
                 let day = "20261214";
                 let prefix = format!("{instrument}:{day}:");
+                for len in [1, 20, 128 - prefix.len(), 129 - prefix.len()] {
+                    let native = "1".repeat(len);
+                    let expected = format!("{prefix}{native}");
+                    assert_eq!(order_id(instrument, day, &native)?.as_str(), expected);
+                    assert_eq!(encode_order_id(instrument, day, &native)?.as_str(), expected);
+                }
                 let limit = 36 - prefix.len();
                 for len in [1, limit] {
                     let native = "1".repeat(len);
