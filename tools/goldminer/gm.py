@@ -442,6 +442,29 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
     return 2 if incomplete else int(difference)
 
 
+def is_wh6_root(path):
+    return (path / "Data").is_dir() and (path / "WHData/CodeTable").is_dir()
+
+
+def resolve_wh6_root(explicit=None, search_roots=None):
+    """Discover only known WH6 mount locations, never stale repository CSVs."""
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not is_wh6_root(path):
+            raise ValueError(f"WH6 root lacks Data or WHData/CodeTable: {path}")
+        return path
+    roots = search_roots if search_roots is not None else (Path("/mnt/wh6"),)
+    candidates = set()
+    for root in roots:
+        if root.is_dir():
+            for path in [root, *root.iterdir()]:
+                if is_wh6_root(path):
+                    candidates.add(path.resolve())
+    if len(candidates) > 1:
+        raise ValueError("multiple WH6 installations found; specify --wh6-root")
+    return next(iter(candidates), None)
+
+
 def export_wh6(root, symbol, start, end, out):
     subprocess.run([sys.executable, str(ROOT / "tools/wh6/wh6.py"), "--root", str(root),
                     "export", rb_symbol(symbol), *PERIODS.values(), "--market", "SHME",
@@ -471,10 +494,11 @@ def main():
         if command in ("compare", "run"):
             p.add_argument("--from-day", required=True, type=date.fromisoformat)
             p.add_argument("--through-day", required=True, type=date.fromisoformat)
-            group = p.add_mutually_exclusive_group(required=True)
+            group = p.add_mutually_exclusive_group(required=command == "compare")
             group.add_argument("--wh6", type=nonempty_path)
             if command == "run":
-                group.add_argument("--wh6-root", type=nonempty_path)
+                group.add_argument("--wh6-root", help="WH6 installation; defaults to WH6_ROOT or local mount discovery")
+                group.add_argument("--replay-only", action="store_true", help="skip WH6 discovery/export and defer comparison")
     a = parser.parse_args()
     try:
         if hasattr(a, "start") and (a.start >= a.end or a.start.microsecond or a.end.microsecond):
@@ -497,17 +521,38 @@ def main():
                 raise ValueError(f"tick input not found: {a.ticks}")
             if a.wh6 is not None and not a.wh6.is_dir():
                 raise ValueError(f"WH6 CSV directory not found: {a.wh6}")
-            if a.wh6_root is not None and not (a.wh6_root / "Data").is_dir():
-                raise ValueError(f"WH6 root does not contain Data: {a.wh6_root}")
+            wh6_root = None
+            if a.wh6 is None and not a.replay_only:
+                wh6_root = resolve_wh6_root(a.wh6_root or os.environ.get("WH6_ROOT"))
+            if wh6_root is not None:
+                print(f"WH6 root: {wh6_root}", flush=True)
+            elif a.wh6 is None:
+                print("WH6 comparison DEFERRED: replay will still run", flush=True)
             a.out.mkdir(parents=True, exist_ok=False)
             ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download")
             snapshots = convert(ticks, a.symbol, a.out / "convert")
             bars = replay(snapshots, a.symbol, instrument, a.out / "replay")
             wh6 = a.wh6
-            if wh6 is None:
-                wh6 = a.out / "wh6"
-                export_wh6(a.wh6_root, a.symbol, a.start, a.end, wh6)
-            return compare(bars, wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out / "compare")
+            report = {"symbol": a.symbol, "start": a.start, "end": a.end,
+                      "from_day": a.from_day, "through_day": a.through_day,
+                      "replay": "completed_not_validated", "comparison": "DEFERRED",
+                      "bars": str(bars.resolve())}
+            write_json(a.out / "run.json", report)
+            if wh6 is None and wh6_root is None:
+                print("DEFERRED: no WH6 comparison; replay saved to", bars, flush=True)
+                return 2
+            try:
+                if wh6 is None:
+                    wh6 = a.out / "wh6"
+                    export_wh6(wh6_root, a.symbol, a.start, a.end, wh6)
+                code = compare(bars, wh6, a.symbol, a.start, a.end, a.from_day, a.through_day, a.out / "compare")
+                report["comparison"] = {0: "match", 1: "different", 2: "incomplete"}[code]
+                return code
+            except (OSError, ValueError, KeyError, ArithmeticError, RuntimeError, subprocess.CalledProcessError):
+                report["comparison"] = "error"
+                raise
+            finally:
+                write_json(a.out / "run.json", report)
     except (ValueError, OSError, KeyError, ArithmeticError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

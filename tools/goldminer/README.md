@@ -69,3 +69,7 @@ python3 -B -m unittest discover -s tools/goldminer
 ## 本地合约元数据发现
 
 `run` / `replay` 可省略 `--instrument-capture`（或传 `auto`）。依次在 `test_data/local/evidence`、`target/validation`、`evidence` 中搜索 JSONL，验证实际合约身份、请求终结及无错误响应；同一核心定义的候选选择本地最新文件并输出路径，发现冲突则要求明确指定。也可用 `INSTRUMENT_CAPTURE` 环境变量或显式路径。没有有效证据时明确失败，不连接柜台、不伪造合约定义。Rust 回放仍负责最终解析及领域校验。WH6 路径和 Tick 文件在昂贵的回放前检查。
+
+## WH6 可延后对账
+
+`run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，再检查 `/mnt/wh6` 及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。

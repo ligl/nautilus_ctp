@@ -48,6 +48,22 @@ class GoldminerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "conflicting"):
                 gm.resolve_instrument("SHFE.rb2701", roots=[root])
 
+    def test_wh6_root_discovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertIsNone(gm.resolve_wh6_root(search_roots=[root]))
+            a = root / "first"
+            (a / "Data").mkdir(parents=True)
+            self.assertIsNone(gm.resolve_wh6_root(search_roots=[root]))
+            (a / "WHData/CodeTable").mkdir(parents=True)
+            self.assertEqual(gm.resolve_wh6_root(search_roots=[root]), a)
+            self.assertEqual(gm.resolve_wh6_root(str(a)), a)
+            b = root / "second"
+            (b / "Data").mkdir(parents=True)
+            (b / "WHData/CodeTable").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "multiple WH6"):
+                gm.resolve_wh6_root(search_roots=[root])
+
     def test_fixed_windows(self):
         day = date(2026, 12, 14)
         rows = list(gm.windows(self.calendar, day, day))
