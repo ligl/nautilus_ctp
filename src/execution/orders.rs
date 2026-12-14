@@ -1116,6 +1116,80 @@ mod tests {
     }
 
     #[test]
+    fn bound_local_order_rejects_changed_insert_time_from_spi_and_query() -> Result<()> {
+        use crate::{ctp_api::{OrderState, TraderSessionEvidence}, execution::commands::tests::contract};
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{enums::AccountType, reports::ExecutionMassStatus};
+        use tokio::sync::mpsc::unbounded_channel;
+        for from_query in [false, true] {
+            let instrument = contract();
+            let id = instrument.id();
+            let trader = TraderId::from("TESTER-001");
+            let account = AccountId::from("CTP-TEST");
+            let owner = ClientOrderId::from("O-BOUND");
+            let day = "20261201";
+            let at = native_facts::event_time(day, "09:02:00")?;
+            let mut cache = Cache::default();
+            cache.add_instrument(instrument.clone())?;
+            let routes = Arc::new(ExecutionRoutes::default());
+            let mass = ExecutionMassStatus::new(ClientId::from("CTP"), account, id.venue, at, None);
+            routes.activate(1, &AtomicU64::new(1), &TraderSessionEvidence::for_test(), &cache, &mass, &[], &[], false)?;
+            let mut emitter = ExecutionEventEmitter::new(get_atomic_clock_realtime(), trader,
+                account, AccountType::Margin, Some(Currency::CNY()));
+            let (tx, mut events) = unbounded_channel::<ExecutionEvent>();
+            emitter.set_sender(tx);
+            let (data, _rx) = unbounded_channel::<DataEvent>();
+            let physical = PhysicalAvailability::new(account, data.into());
+            let mut worker = test_worker(emitter, None, routes, physical);
+            worker.baseline_day = Some(day.into());
+            let context = OrderContext::from(&OrderAny::Limit(LimitOrder::new(
+                trader, StrategyId::from("CTP-001"), id, owner, OrderSide::Buy, Quantity::from(1),
+                Price::from("3100"), TimeInForce::Day, None, false, false, false,
+                None, None, None, None, None, None, None, None, None, None, None, UUID4::new(), at,
+            )));
+            let local = LocalOrderIdentity { front_id: 7, session_id: 9, order_ref: "101".into() };
+            worker.local_orders.by_local.insert(local.clone(), owner);
+            worker.local_orders.orders.insert(owner, Tracked {
+                context, offset: Offset::Open, native_quantity: 1, instrument,
+                local: local.clone(), insert: None, cancel: None, first_cancel_reserved: false, venue: None,
+                query_binding: false, acceptance_report_pending: false, cancel_report: None,
+                fill_count: 0, filled: 0, canceled: None, cancel_emitted: false, rejected: false,
+            });
+            let native = OrderSnapshot {
+                local, order_status: b'3' as i8, order_submit_status: b'3' as i8,
+                exchange: Ok(CtpExchange::Shfe), instrument: "rb2701".into(), system_id: "42".into(),
+                side: Some(CtpOrderSide::Buy), state: Some(OrderState::Resting), offset: Some(Offset::Open),
+                is_speculative_limit_day: true, quantity: 1, traded: 0, remaining: 1,
+                price: Some(Decimal::from(3100)), insert_date: day.into(), insert_time: "09:00:00".into(),
+                cancel_time: String::new(), trading_day: day.into(),
+            };
+            let event = |row| TraderPrivateEvent::Order(at, Arc::new(
+                InvestorRow::order_for_test(row, "test", "investor", "funds", "     42")));
+            worker.observe_private(1, day, event(native.clone()))?;
+            assert!(matches!(events.try_recv()?, ExecutionEvent::Order(OrderEventAny::Accepted(_))));
+            let mut observe = |row: &OrderSnapshot| {
+                if from_query {
+                    worker.observe_query_rows(std::iter::once(row), at)
+                } else {
+                    worker.observe_private(1, day, event(row.clone()))
+                }
+            };
+            observe(&native)?;
+            assert!(events.try_recv().is_err());
+            let mut changed = native.clone();
+            changed.insert_time = "09:00:01".into();
+            let error = observe(&changed).unwrap_err();
+            assert!(error.to_string().contains("conflicting native order terms"));
+            assert!(events.try_recv().is_err());
+            assert!(!worker.ready());
+            assert!(worker.local_orders.terminal.is_empty());
+            let order = &worker.local_orders.orders[&owner];
+            assert_eq!(order.venue.as_ref().unwrap().1.insert_time, "09:00:00");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn report_owned_venue_cannot_be_bound_by_local_selector() -> Result<()> {
         use crate::ctp_api::{OrderState, TraderSessionEvidence};
         use crate::execution::commands::tests::contract;
