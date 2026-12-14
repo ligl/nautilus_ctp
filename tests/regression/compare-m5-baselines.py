@@ -13,6 +13,39 @@ ENV_KEYS = ("profile", "families", "repeats", "cpu_pin", "affinity", "platform",
             "cpu", "rustc", "cargo", "lock_sha256", "rustflags", "encoded_rustflags", "scope")
 
 
+# lscpu reports instantaneous frequency/scaling observations in addition
+# to CPU identity. Preserve the observations in the comparison report;
+# do not treat different instantaneous readings as different hardware.
+DYNAMIC_CPU_FIELDS = frozenset({"CPU MHz", "CPU(s) scaling MHz"})
+
+
+def cpu_contract(baseline, candidate):
+    def partition(value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Missing CPU evidence")
+        stable, dynamic = [], {}
+        for line in value.splitlines():
+            key, sep, reading = line.partition(":")
+            if sep and key.strip() in DYNAMIC_CPU_FIELDS:
+                key = key.strip()
+                if key in dynamic:
+                    raise ValueError(f"Duplicate CPU observation: {key}")
+                dynamic[key] = reading.strip()
+            else:
+                stable.append(line)
+        return stable, dynamic
+    old, old_dynamic = partition(baseline)
+    new, new_dynamic = partition(candidate)
+    if old != new or old_dynamic.keys() != new_dynamic.keys():
+        import difflib
+        detail = "\n".join(difflib.unified_diff(
+            baseline.splitlines(), candidate.splitlines(),
+            fromfile="baseline cpu", tofile="candidate cpu", lineterm=""))
+        raise ValueError("CPU identity/evidence differs:\n" + detail)
+    return {"baseline": old_dynamic, "candidate": new_dynamic,
+            "instantaneous_readings_equal": old_dynamic == new_dynamic}
+
+
 def read_json(path):
     return json.loads(path.read_text())
 
@@ -65,9 +98,11 @@ def load(directory, m5):
 def compare(baseline, candidate):
     old_env, old_data, old = baseline
     new_env, new_data, new = candidate
-    mismatch = [k for k in ENV_KEYS if k not in old_env or k not in new_env or old_env[k] != new_env[k]]
+    mismatch = [k for k in ENV_KEYS if k not in old_env or k not in new_env
+                or (k != "cpu" and old_env[k] != new_env[k])]
     if mismatch or old_data != new_data or old.keys() != new.keys():
         raise ValueError(f"Non-comparable measurement environment/workload: {mismatch}")
+    cpu_observations = cpu_contract(old_env["cpu"], new_env["cpu"])
     if old_env["head"] == new_env["head"]:
         raise ValueError("Expected different baseline and candidate commits")
     result = []
@@ -86,7 +121,7 @@ def compare(baseline, candidate):
                 change_pct=None if x == 0 else (y / x - 1) * 100)
         result.append(dict(family=family, path=path, scale=scale, metrics=values))
     return dict(status="COMPARABLE_REVIEW_REQUIRED", baseline=old_env["head"],
-                candidate=new_env["head"], comparisons=result,
+                candidate=new_env["head"], cpu_observations=cpu_observations, comparisons=result,
                 limitation="No automatic regression threshold; local measurements only, not live RTT/Core application")
 
 
