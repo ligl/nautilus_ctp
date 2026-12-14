@@ -112,7 +112,10 @@ def verify_seed(directory, run):
     orders = rows(e, "order", 62)
     require(pos == {k: [1, 0] for k in TARGETS} and frozen == 2
             and len(orders) == 4 and working(orders) == 2
-            and all(o in orders for o in c["pending_orders"] + c["opening_orders"]), "SEED_STATE")
+            and all(sum(all(o[k] == r[k] for k in ("ExchangeID", "InstrumentID", "TradingDay",
+                        "OrderSysID", "OrderRef", "OrderStatus", "VolumeTotalOriginal",
+                        "VolumeTraded", "Direction", "CombOffsetFlag")) for r in orders) == 1
+                    for o in c["pending_orders"] + c["opening_orders"]), "SEED_STATE")
     trades = rows(e, "trade", 63)
     require(len(trades) == 2 and all(f in trades for f in c["opening_fills"]), "SEED_TRADES")
     return {"status": "SEEDED", "trading_day": day, "positions": pos, "frozen": frozen,
