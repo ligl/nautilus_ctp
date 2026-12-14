@@ -92,3 +92,7 @@ python3 -B -m unittest discover -s tools/goldminer
 先在 Wine 掘金终端完成一次正常登录并启用其自带自动登录。再执行一次 `python3 tools/goldminer/gm.py init-token`，无回显输入 Token，保存至项目 `config/goldminer.local.token`（0600，由 `.gitignore` 排除）。在线 `download` / `run` 自动读取，环境变量 GM_TOKEN 可覆盖；不把 Token 写入命令参数、Git 跟踪文件、研究清单或 Wine 子进程环境。重新执行 init-token 可更新。旧版用户需重新执行一次 init-token；不再读取旧的 `~/.config/nautilus_ctp/goldminer.token`，避免两处配置产生歧义。确认新配置可用后可自行删除旧文件。请妥善保管并轮换已泄露的 Token。
 
 在线采集默认探测本机 127.0.0.1:7001；已有监听则复用，否则使用 Wine prefix `~/.local/share/wineprefixes/myquant`，寻找 `drive_c/users/*/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe` 并启动，最多等待 120 秒监听出现。可设置 GM_WINEPREFIX / GM_TERMINAL_EXE 覆盖，或 `--no-autostart` 禁止启动。需本机图形会话和终端已保存自动登录；不自动操作账号密码，不关闭既有终端。端口监听仅为就绪候选，实际 history 调用验证认证及授权。启动失败或权限错误明确失败，不自动反复登录。离线 `--ticks` 不启动终端。此自动启动候选尚待本机 Wine/SDK 联调。
+
+## 生产回放诊断审计
+
+新 run 自动在回放成功后、WH6 对账前生成 `audit/summary.json` 与 `audit/missing_windows.csv`。既有 run 可离线执行 `python3 tools/goldminer/gm.py audit <run-directory>`，不下载、不启动 Wine、不编译 Rust、不重复回放。审计记录各交易日首末累计量、首场/二次竞价与盘后正差、六周期诊断、CSV 发布量与诊断一致性、固定请求窗口缺失及源数据与回放诊断量的差额。保留原始证据哈希。不将缺少的窗口自动认作零成交或不完整，不自动解释诊断差额，不宣称 WH6 或生产一致性通过。输出不覆盖旧审计；可用 `--out` 指定新目录。

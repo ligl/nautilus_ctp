@@ -127,6 +127,36 @@ class GoldminerTests(unittest.TestCase):
         self.assertEqual(gm.default_out().parent,
                          gm.ROOT / "test_data/local/evidence/validation/goldminer")
 
+    def test_audit_existing_run_reconciles_source_and_diagnostics(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "convert").mkdir()
+            (root / "replay").mkdir()
+            gm.write_json(root / "run.json", {"symbol": "SHFE.rb2701",
+                "start": "2026-12-14T14:59:00+08:00", "end": "2026-12-14T15:30:00+08:00",
+                "from_day": "2026-12-14", "through_day": "2026-12-14"})
+            events = []
+            for clock, millis, volume in [("14:59:59", 500, 10), ("15:00:00", 0, 11),
+                                          ("15:15:00", 0, 13)]:
+                events.append({"data": {"InstrumentID": "rb2701", "ExchangeID": "SHFE",
+                    "TradingDay": "20261214", "ActionDay": "20261214", "UpdateTime": clock,
+                    "UpdateMillisec": millis, "Volume": volume, "Turnover": str(volume * 30000),
+                    "LastPrice": "3000"}})
+            (root / "convert/snapshots.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+            (root / "replay/bars.csv").write_text("period_minutes,end_ns,volume\n")
+            labels = ("1-MINUTE", "5-MINUTE", "15-MINUTE", "30-MINUTE", "1-HOUR", "1-DAY")
+            (root / "replay/replay.log").write_text("".join(
+                "BAR_DIAGNOSTICS rb2701-XSGE.CTP-" + label +
+                "-LAST-EXTERNAL CtpBarDiagnostics { published_quantity: 0, pending_quantity: 0, late_quantity: 0, unallocated_quantity: 2, invalidated_quantity: 1 }\n"
+                for label in labels))
+            result = json.loads(gm.audit_run(root).read_text())
+            self.assertEqual(result["source_rows"], 3)
+            self.assertEqual(result["source_outside_phase_positive_delta"], 2)
+            self.assertEqual(result["periods"]["1"]["missing"], 1)
+            self.assertEqual(result["periods"]["1"]["diagnostic_total"], 3)
+            self.assertEqual(result["periods"]["1"]["source_cumulative_minus_diagnostic_total"], 10)
+            self.assertEqual(result["status"], "research_only")
+
     def test_fixed_windows(self):
         day = date(2026, 12, 14)
         rows = list(gm.windows(self.calendar, day, day))

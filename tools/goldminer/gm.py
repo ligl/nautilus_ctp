@@ -576,6 +576,150 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
     return 2 if incomplete else int(difference)
 
 
+def audit_run(run, out=None):
+    """Offline source/replay accounting. No OHLCV equivalence claim."""
+    run = run.resolve()
+    report = json.loads((run / "run.json").read_text())
+    symbol = report["symbol"]
+    start, end = stamp(report["start"]), stamp(report["end"])
+    first, last = date.fromisoformat(report["from_day"]), date.fromisoformat(report["through_day"])
+    index = civil_index(plans())
+    out = out or run / "audit"
+    out.mkdir(parents=True, exist_ok=False)
+    daily, special = {}, []
+    previous = None
+    source = run / "convert/snapshots.jsonl"
+    with source.open(encoding="utf-8") as f:
+        for line in f:
+            event = json.loads(line)
+            raw = event["data"]
+            if raw["InstrumentID"] != rb_symbol(symbol) or raw["ExchangeID"] != "SHFE":
+                raise ValueError("unexpected replay source identity")
+            t = stamp(datetime.strptime(raw["ActionDay"] + raw["UpdateTime"], "%Y%m%d%H:%M:%S").isoformat())
+            t += timedelta(milliseconds=integer(raw["UpdateMillisec"]))
+            day, phase = classify(t, index, previous[0] if previous else None)
+            if raw["TradingDay"] != day.strftime("%Y%m%d"):
+                raise ValueError("source calendar mismatch")
+            volume = integer(raw["Volume"])
+            amount = dec(raw["Turnover"])
+            fact = daily.setdefault(day, {"rows": 0, "first": t.isoformat(),
+                                         "first_volume": volume, "continuous_delta": 0,
+                                         "auction_delta": 0, "close_delta": 0,
+                                         "outside_phase_delta": 0})
+            fact["rows"] += 1
+            fact["last"] = t.isoformat()
+            fact["last_volume"] = volume
+            same_day = previous is not None and previous[0] == day
+            delta = volume - previous[1] if same_day else None
+            delta_amount = amount - previous[2] if same_day else None
+            if delta is not None and delta < 0:
+                raise ValueError("source cumulative volume regression")
+            bucket = ("continuous_delta" if phase == "continuous" else
+                      "auction_delta" if phase.startswith("auction") else
+                      "close_delta" if phase == "close_endpoint" and t.microsecond == 0 else
+                      "outside_phase_delta")
+            if delta is not None:
+                fact[bucket] += delta
+            if t.hour == 15 and t.minute == 0 and t.second == 0:
+                fact["close_volume"] = volume
+            if not same_day or (phase != "continuous" and (delta or phase.startswith("auction"))):
+                special.append({"trading_day": str(day), "time": t.isoformat(),
+                                "phase": phase, "cumulative_volume": volume,
+                                "delta_volume": delta, "delta_amount": str(delta_amount) if delta_amount is not None else None,
+                                "last_price": raw["LastPrice"]})
+            previous = (day, volume, amount)
+    if not daily:
+        raise ValueError("empty replay source")
+    for day, fact in daily.items():
+        if fact["last_volume"] - fact["first_volume"] != sum(
+                fact[k] for k in ("continuous_delta", "auction_delta", "close_delta", "outside_phase_delta")):
+            raise ValueError(f"source accounting mismatch on {day}")
+
+    diagnostics = {}
+    log = run / "replay/replay.log"
+    fields = ("published_quantity", "pending_quantity", "late_quantity",
+              "unallocated_quantity", "invalidated_quantity")
+    labels = {"1-MINUTE": 1, "5-MINUTE": 5, "15-MINUTE": 15,
+              "30-MINUTE": 30, "1-HOUR": 60, "1-DAY": 1440}
+    for line in log.read_text(encoding="utf-8").splitlines():
+        m = re.search(r"BAR_DIAGNOSTICS \S+-(1-MINUTE|5-MINUTE|15-MINUTE|30-MINUTE|1-HOUR|1-DAY)-LAST-EXTERNAL CtpBarDiagnostics \{([^}]+)\}", line)
+        if m is None:
+            continue
+        width = labels[m[1]]
+        values = {k: int(v) for k, v in re.findall(r"(\w+):\s*(\d+)", m[2])}
+        if width in diagnostics or set(values) != set(fields):
+            raise ValueError("duplicate or malformed Bar diagnostics")
+        diagnostics[width] = values
+    if set(diagnostics) != set(PERIODS):
+        raise ValueError("missing replay diagnostics for one or more periods")
+    bars = run / "replay/bars.csv"
+    observed = {}
+    for row in csv_rows(bars):
+        width = int(row["period_minutes"])
+        value = int(row["end_ns"])
+        if width not in PERIODS or value % 1000:
+            raise ValueError("invalid replay Bar identity/time")
+        key = width, (EPOCH + timedelta(microseconds=value // 1000)).astimezone(TZ)
+        if key in observed:
+            raise ValueError("duplicate replay Bar")
+        observed[key] = dec(row["volume"])
+    periods = {width: {"expected": 0, "published": 0, "missing": 0, "volume": Decimal(0)}
+               for width in PERIODS}
+    by_day = {}
+    expected = set()
+    with (out / "missing_windows.csv").open("x", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(("trading_day", "period_minutes", "start", "end"))
+        for day, width, a, b in windows(plans(), first, last):
+            if a < start or b > end:
+                continue
+            key = width, b
+            expected.add(key)
+            day_row = by_day.setdefault(str(day), {}).setdefault(width,
+                        {"expected": 0, "published": 0, "missing": 0, "volume": Decimal(0)})
+            for row in (periods[width], day_row):
+                row["expected"] += 1
+                if key in observed:
+                    row["published"] += 1
+                    row["volume"] += observed[key]
+                else:
+                    row["missing"] += 1
+            if key not in observed:
+                writer.writerow((day, width, a.isoformat(), b.isoformat()))
+    outside = sum(f["outside_phase_delta"] for f in daily.values())
+    total_source = sum(f["last_volume"] for f in daily.values())
+    for width, row in periods.items():
+        diag = diagnostics[width]
+        actual = sum((q for (w, _), q in observed.items() if w == width), Decimal(0))
+        if actual != diag["published_quantity"]:
+            raise ValueError(f"CSV volume and replay diagnostics disagree for {width}")
+        row["diagnostics"] = diag
+        row["diagnostic_total"] = sum(diag.values())
+        row["source_cumulative_minus_diagnostic_total"] = total_source - row["diagnostic_total"]
+        row["off_phase_delta_minus_unallocated"] = outside - diag["unallocated_quantity"]
+    result = {
+        "symbol": symbol, "scope": [start.isoformat(), end.isoformat(), str(first), str(last)],
+        "source_rows": sum(f["rows"] for f in daily.values()),
+        "source_final_cumulative_sum": total_source,
+        "source_outside_phase_positive_delta": outside,
+        "daily": {str(k): v for k, v in daily.items()},
+        "special_observations": special, "periods": periods, "by_day": by_day,
+        "published_outside_requested_windows": [
+            [w, t.isoformat()] for w, t in sorted(set(observed) - expected)],
+        "hashes": {"snapshots": sha(source), "bars": sha(bars), "replay_log": sha(log)},
+        "status": "research_only",
+        "limitations": ["missing windows are not classified as zero-volume or invalid without independent evidence",
+                        "source cumulative totals can include pre-baseline and off-session quantities",
+                        "diagnostic residuals are not automatically attributed to a specific event",
+                        "no native subscription or WH6 equivalence established by this audit"]
+    }
+    write_json(out / "summary.json", result)
+    print(f"Audit: {out / 'summary.json'}", flush=True)
+    print(json.dumps({"source_rows": result["source_rows"], "source_outside_phase_positive_delta": outside,
+                      "periods": periods}, default=str, indent=2), flush=True)
+    return out / "summary.json"
+
+
 def is_wh6_root(path):
     return (path / "Data").is_dir() and (path / "WHData/CodeTable").is_dir()
 
@@ -610,6 +754,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init-token", help="save GM token to owner-only local configuration")
+    audit = sub.add_parser("audit", help="offline source/Bar diagnostics for an existing run")
+    audit.add_argument("run_dir", type=nonempty_path)
+    audit.add_argument("--out", type=nonempty_path)
     for command in ("download", "convert", "replay", "compare", "run"):
         p = sub.add_parser(command)
         p.add_argument("--symbol", default="SHFE.rb2701")
@@ -665,6 +812,8 @@ def main():
             raise ValueError("invalid trading day range")
         if a.command == "init-token":
             save_token(token_path())
+        elif a.command == "audit":
+            audit_run(a.run_dir, a.out)
         elif a.command == "download":
             download(a.symbol, a.start, a.end, a.out, autostart=not a.no_autostart)
         elif a.command == "convert":
@@ -698,6 +847,15 @@ def main():
                       "from_day": a.from_day, "through_day": a.through_day,
                       "replay": "completed_not_validated", "comparison": "DEFERRED",
                       "bars": str(bars.resolve())}
+            write_json(a.out / "run.json", report)
+            try:
+                audit_run(a.out)
+                report["audit"] = "completed_research_only"
+            except (OSError, ValueError, KeyError, ArithmeticError) as exc:
+                report["audit"] = "error"
+                print(f"Audit error (replay retained): {exc}", file=sys.stderr)
+                write_json(a.out / "run.json", report)
+                return 2
             write_json(a.out / "run.json", report)
             if wh6 is None and wh6_root is None:
                 print("DEFERRED: no WH6 comparison; replay saved to", bars, flush=True)
