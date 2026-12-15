@@ -47,5 +47,42 @@ class DailyEvidence(unittest.TestCase):
         self.assertIsNone(result["instruments"]["rb2709"]["last_after"])
 
 
+    def test_reference_comparison_is_not_finality(self):
+        from copy import deepcopy
+        row = {"line": 7, "received_ns": "123", "ExchangeID": "DCE",
+               "OpenPrice": "3000.0", "HighestPrice": "3100",
+               "LowestPrice": "2990", "ClosePrice": "3050", "Volume": 10}
+        reference = {"ExchangeID": "DCE", "OpenPrice": "3000",
+                     "HighestPrice": "3100.00", "LowestPrice": "2990",
+                     "ClosePrice": "3050", "Volume": "10"}
+        self.assertEqual(daily.compare_row(row, reference)["status"], "MATCH")
+        zero = dict(row, Volume=0, OpenPrice=None, HighestPrice=None, LowestPrice=None)
+        zero_reference = dict(reference, Volume="0", OpenPrice="", HighestPrice="", LowestPrice="")
+        self.assertEqual(daily.compare_row(zero, zero_reference)["status"], "INCOMPLETE")
+        self.assertEqual(daily.compare_row(dict(row, ExchangeID=""), reference)["status"], "IDENTITY_UNVERIFIED")
+        self.assertEqual(daily.compare_row(dict(row, Volume=11), reference)["status"], "DIFFERENT")
+        self.assertEqual(daily.compare_row(dict(row, OpenPrice="1.7976931348623157e308"), reference)["status"], "INCOMPLETE")
+        self.assertEqual(daily.compare_row(None, reference)["status"], "NO_OBSERVATION")
+        report = {"trading_day": "20261215", "finality": "NOT_ESTABLISHED",
+                  "instruments": {"m2701": {"last_before": None, "first_after": row,
+                      "last_after": dict(row, line=8, Volume=11),
+                      "after_stat_changes": [row, dict(row, line=8, Volume=11)]}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.csv"
+            header = "ExchangeID,InstrumentID,TradingDay,source,OpenPrice,HighestPrice,LowestPrice,ClosePrice,Volume\n"
+            record = "DCE,m2701,20261215,independent-fixture,3000,3100,2990,3050,10\n"
+            path.write_text(header + record)
+            daily.compare_reference(report, path)
+            result = report["reference_comparison"]["instruments"]["m2701"]
+            self.assertEqual(result["first_matching_change"], 7)
+            self.assertEqual(result["last_after"]["status"], "DIFFERENT")
+            self.assertEqual(report["finality"], "NOT_ESTABLISHED")
+            for bad in (record + record, record.replace("20261215", "20261216"),
+                        record.replace("DCE", "UNKNOWN"), record.replace(",10\n", ",-1\n")):
+                path.write_text(header + bad)
+                with self.assertRaises(ValueError):
+                    daily.compare_reference(deepcopy(report), path)
+
+
 if __name__ == "__main__":
     unittest.main()

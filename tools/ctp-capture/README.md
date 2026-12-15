@@ -366,3 +366,19 @@ RUN 为采集器打印的 Evidence directory，务必选实际日盘收盘 run�
 缺失字段为 null，SDK sentinel 保留原值，盘后是 receipt cutoff
 分类而非交易所事件时间分类。报告最后观察值不是最终统计确认。
 若记录不全或断开，仍可提取可见事实；需同时核对源日志及交易所最终日统计。
+
+
+日终独立对账可选 `--reference daily-reference.csv`。输入为人工或独立工具
+归一化的 UTF-8 CSV，列名：
+
+```text
+ExchangeID,InstrumentID,TradingDay,source,OpenPrice,HighestPrice,LowestPrice,ClosePrice,Volume
+```
+
+每个指定合约恰好一行，同一业务日，交易所代码为六所 CTP 原生代码；
+source 填实际来源链接或证据标识，Volume 使用已确认的单边手数，
+缺失 OHLC 留空而非补结算价。工具按 Decimal 精确比较最后收盘前、
+首次/最后收盘后观察及盘后统计变化点，不由相同数值推断最终性。
+缺失或不一致的原生 ExchangeID 不从合约名称猜测；若柜台字段为空，
+需独立合约身份事实后再设计证据绑定。输入仅是调用者提供的比较基准，
+不会自动证明来源、结算完成或官方发布。工具不抓取网站，不改生产逻辑。

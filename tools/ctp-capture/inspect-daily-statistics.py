@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Extract native daily-statistics observations; never certify finality."""
 import argparse
+import csv
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -106,16 +108,112 @@ def analyze(path, trading_day, close, symbols):
                             "Compare with independently confirmed exchange daily statistics."]}
 
 
+# Explicitly normalized independent reference. No source-specific parser
+# and no assumption that the reference is official or finalized.
+REFERENCE_FIELDS = ("OpenPrice", "HighestPrice", "LowestPrice", "ClosePrice", "Volume")
+EXCHANGES = {"SHFE", "INE", "DCE", "CZCE", "CFFEX", "GFEX"}
+
+
+def number(value, field):
+    if value is None or value == "":
+        return None
+    try:
+        n = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    # CTP DBL_MAX and values outside a representable market price/quantity
+    # domain are not evidence. This is an offline sanity check, not the
+    # production instrument precision/tick-size validator.
+    if not n.is_finite() or abs(n) >= Decimal("1e100"):
+        return None
+    if field == "Volume" and (n < 0 or n != n.to_integral_value()):
+        return None
+    return n
+
+
+def load_reference(path, trading_day, symbols):
+    raw = path.read_bytes()
+    import io
+    reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+    required = {"ExchangeID", "InstrumentID", "TradingDay", "source", *REFERENCE_FIELDS}
+    if not required.issubset(reader.fieldnames or ()):
+        raise ValueError("Reference CSV lacks required columns")
+    records = {}
+    for row in reader:
+        symbol = row["InstrumentID"]
+        if row["TradingDay"] != trading_day or symbol not in symbols:
+            raise ValueError("Reference row outside requested day/instruments")
+        if (symbol in records or row["ExchangeID"] not in EXCHANGES
+                or not row["source"].strip()):
+            raise ValueError("Duplicate reference or missing exchange/source identity")
+        for field in REFERENCE_FIELDS:
+            if row[field] != "" and number(row[field], field) is None:
+                raise ValueError(f"Invalid reference {symbol} {field}")
+        if number(row["Volume"], "Volume") is None:
+            raise ValueError(f"Missing reference volume for {symbol}")
+        records[symbol] = row
+    if set(records) != set(symbols):
+        raise ValueError("Reference must cover every requested instrument")
+    return records, hashlib.sha256(raw).hexdigest()
+
+
+def compare_row(row, reference):
+    if row is None:
+        return {"status": "NO_OBSERVATION", "fields": {}}
+    if row["ExchangeID"] != reference["ExchangeID"]:
+        return {"status": "IDENTITY_UNVERIFIED", "fields": {}}
+    fields = {}
+    for field in REFERENCE_FIELDS:
+        a, b = number(row.get(field), field), number(reference[field], field)
+        status = ("REFERENCE_MISSING" if b is None else
+                  "OBSERVATION_MISSING_OR_INVALID" if a is None else
+                  "MATCH" if a == b else "DIFFERENT")
+        fields[field] = {"observed": row.get(field), "reference": reference[field],
+                         "status": status}
+    statuses = {f["status"] for f in fields.values()}
+    status = ("DIFFERENT" if "DIFFERENT" in statuses else
+              "MATCH" if statuses == {"MATCH"} else "INCOMPLETE")
+    return {"status": status, "line": row["line"], "received_ns": row["received_ns"],
+            "fields": fields}
+
+
+def compare_reference(report, path):
+    refs, digest = load_reference(path, report["trading_day"], report["instruments"])
+    result = {}
+    for symbol, state in report["instruments"].items():
+        reference = refs[symbol]
+        # Compare all retained statistic-change coordinates, and both
+        # ends of the receipt cutoff. A match can precede a later change.
+        after = [compare_row(row, reference) for row in state["after_stat_changes"]]
+        result[symbol] = {
+            "exchange": reference["ExchangeID"], "source": reference["source"],
+            "last_before": compare_row(state["last_before"], reference),
+            "first_after": compare_row(state["first_after"], reference),
+            "last_after": compare_row(state["last_after"], reference),
+            "after_stat_changes": after,
+            "first_matching_change": next((r["line"] for r in after if r["status"] == "MATCH"), None),
+        }
+    report["reference_comparison"] = {
+        "sha256": digest, "instruments": result,
+        "limitations": "Caller-supplied normalized reference; no verification of provenance or finality. "
+                       "Missing OHLC, including zero-volume days, is not a match. "
+                       "Blank exchange identity is not inferred from symbol spelling."
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("events", type=Path)
     parser.add_argument("--trading-day", required=True, help="CTP YYYYMMDD")
     parser.add_argument("--close", required=True, help="Explicit ISO timestamp with UTC offset")
     parser.add_argument("--instrument", nargs="+", required=True)
+    parser.add_argument("--reference", type=Path, help="Normalized independent daily statistics CSV")
     args = parser.parse_args()
     path = args.events / "events.jsonl" if args.events.is_dir() else args.events
-    print(json.dumps(analyze(path, args.trading_day, args.close, args.instrument),
-                     ensure_ascii=False, indent=2))
+    report = analyze(path, args.trading_day, args.close, args.instrument)
+    if args.reference:
+        compare_reference(report, args.reference)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

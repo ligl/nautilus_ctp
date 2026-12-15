@@ -566,3 +566,39 @@ Snapshot。缺日与真实无成交日须区别，不把缺数据当零量。
 交易所收盘坐标。工具报告固定 NOT_ESTABLISHED，需与实际交易所最终
 日统计逐字段独立比对。新增工具和测试尚待本机验证；
 生产 Bar 逻辑、已验收 B5 状态和 Historical Provider 冻结不变。
+
+
+### 2026-12-15 B4：六市场统计口径研究与独立对账准备
+
+锁定 ctp2rs f5d1e3244bb1e8831742e0efbe7a707780e39261 的原厂
+6.7.13 Linux 头文件
+[ThostFtdcUserApiStruct.h](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcUserApiStruct.h)
+中 CThostFtdcDepthMarketDataField 具今开、高、低、量、金额、持仓、
+今收、本次结算价、TradingDay/ActionDay/UpdateTime/UpdateMillisec；
+完整结构无显式日统计最终性字段。UpdateTime 注释为最后修改时间，
+不能从注释推出结算完成标志或更新时间承诺。CtpTick 已保留这些
+价格字段，不需要另造私有市场模型。没有显式字段不等于证明柜台
+永远不能提供可靠终值，仍需真实行情及独立终值对照。
+
+| 市场 | 已核对的规则或证据 | 未闭合 |
+|---|---|---|
+| SHFE | [2026-09-14交易管理办法](https://www.shfe.com.cn/regulation/exchangerules/otherrules/202609/t20260914_833388.html)，[日周数据](https://www.shfe.com.cn/reports/tradedata/dailyandweeklydata/) 区分结算前后 TAS 量额 | 6.7.13发布终值的机制、无成交日完整OHLC |
+| INE | [2026-09-14交易细则](https://www.shfe.com.cn/regulation/ineregulation/businessmethods/trade/202609/t20260914_833389.html)，[日周数据](https://www.ine.cn/reports/tradedata/dailyandweeklydata/) 区分结算前后TAS量额 | 同上 |
+| DCE | [大商所发2026-80号现行办法](https://neris.csrc.gov.cn/falvfagui/rdqsHeader/mainbody?navbarId=2&secFutrsLawId=2805291336fd4780a93b6268d93caad0)，无成交日收盘价取当日结算价，成交量单边 | 无成交日其余OHLC、终值时点 |
+| CZCE | [2026-09-11修订转载](https://app.guosenqh.com.cn/article/128559/index.html) 区分实时及闭市后每日行情 | 尚未核对现行交易所原文及6.7.13终值 |
+| CFFEX | [2026-04-10修订通知转载](https://finance.eastmoney.com/a/202604103701409466.html) | 现行具体统计细则及6.7.13终值待核对；不使用旧细则当现行证据 |
+| GFEX | [2026-09-11修改通知转载](https://www.citicsf.com/e-futures/content/000509/825483)，[2026-12-11征求意见转载](https://www.citicsf.com/e-futures/content/000509/827467) | 现行完整统计条款尚未核对，草案不视为已生效；旧办法无成交收盘规则不直接继承 |
+
+DCE 的零成交收盘规定意味着 valid ClosePrice 并不证明有交易；
+交易所定义的统计价格与 LAST 成交聚合不能混淆。对零成交日必须
+区别有可信零量但缺OHLC、有完整官方日统计、缺失观察三类情况。
+无完整OHLC不得擅自补齐；日历父窗对明确无成交日的处理需要
+单独定义，不把缺日当零量日。六市场当前均未认证原生最终性。
+
+既有 inspect-daily-statistics.py 加可选 --reference，精确十进制
+对账同业务日、合约、原生交易所身份及OHLCV；保留每个盘后统计
+变化点，首次相同与最后相同独立报告，不能把相同值当最终性。
+无成交日缺OHLC不算完整匹配，blank exchange 不推断身份。
+外部CSV仅显式归一化输入，不假定实际官方来源或口径。
+本次尚未收到2026-12-15原始录制，今日上期所指定RB查询页
+无法读取，未补造终值。未修改生产代码，B4维持待原生证据。
