@@ -565,12 +565,30 @@ def windows(calendar, first, last):
                 yield day, width, group[0], group[-1] + MIN
 
 
+def daily_reference_label(t, calendar, by_civil):
+    """RB cache label classification, not an exchange settlement certificate."""
+    # A close label is admissible only at the last continuous phase end.
+    # Earlier labels within a planned business day describe a forming bar.
+    candidates = {}
+    for a, b, phase, day in by_civil.get(t.date(), ()):
+        if a <= t < b or (phase == "continuous" and t == b):
+            candidates[day] = max(end for _, end, kind in calendar[day]
+                                  if kind == "continuous")
+    if len(candidates) != 1:
+        return None, "unresolved_label"
+    day, close = next(iter(candidates.items()))
+    return day, "close_label" if t == close else "forming_label"
+
+
 def compare(bars, wh6, symbol, start, end, first, last, out):
     """Independent fixed calendar scope; absence is never silently a pass."""
     raw = rb_symbol(symbol)
     out.mkdir(parents=True, exist_ok=False)
     ours, refs, evidence = {}, {}, {}
     conflicts = {}
+    calendar = plans()
+    by_civil = civil_index(calendar)
+    daily_labels, forming_days = [], set()
     for row in csv_rows(bars):
         width, event_ns = int(row["period_minutes"]), int(row["end_ns"])
         if event_ns % 1000:
@@ -586,12 +604,20 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
         for path in files:
             for record, row in enumerate(csv_rows(path), 1):
                 t = stamp(row["datetime"])
-                key = t.date() if width == 1440 else t
                 v = tuple(dec(row[k]) for k in FIELDS)
-                observations.setdefault(key, []).append({
-                    "file": str(path.relative_to(wh6)), "record": record, "raw": row,
-                    "ohlcv": v,
-                })
+                observation = {"file": str(path.relative_to(wh6)), "record": record,
+                               "raw": row, "ohlcv": v}
+                key = t
+                if width == 1440:
+                    key, label = daily_reference_label(t, calendar, by_civil)
+                    daily_labels.append({**observation, "trading_day": key,
+                                         "label": label,
+                                         "in_day_scope": key is not None and first <= key <= last})
+                    if label == "forming_label":
+                        forming_days.add(key)
+                    if label != "close_label":
+                        continue
+                observations.setdefault(key, []).append(observation)
                 index.setdefault(key, v)
         for key, rows in observations.items():
             if any(row["ohlcv"] != index[key] for row in rows):
@@ -604,13 +630,15 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
         write_json(out / "wh6-conflicts.json", [
             {"period_minutes": width, "key": key.isoformat(), "observations": rows}
             for (width, key), rows in sorted(conflicts.items())])
+    write_json(out / "wh6-daily-labels.json", daily_labels)
+    unresolved_daily = sum(row["label"] == "unresolved_label" for row in daily_labels)
     counts, expected = Counter(), set()
     with (out / "comparison.csv").open("x", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(("trading_day", "period_minutes", "start", "end", "status",
                          "different_fields", *("replay_" + k for k in FIELDS),
                          *("wh6_" + k for k in FIELDS)))
-        for day, width, a, b in windows(plans(), first, last):
+        for day, width, a, b in windows(calendar, first, last):
             key = width, b
             expected.add(key)
             reference_key = day if width == 1440 else a
@@ -618,6 +646,7 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
             diff = [k for k, x, y in zip(FIELDS, left or (), right or ()) if x != y]
             status = ("outside_request" if a < start or b > end else
                       "reference_conflict" if (width, reference_key) in conflicts else
+                      "reference_forming" if width == 1440 and right is None and day in forming_days else
                       "both_absent" if left is None and right is None else
                       "missing_replay" if left is None else "missing_wh6" if right is None else
                       "different" if diff else "match")
@@ -626,13 +655,14 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
                              *(left or [""] * 5), *(right or [""] * 5)))
     extras = sorted((w, t.isoformat()) for w, t in ours if (w, t) not in expected)
     summary = {str(w): {s: n for (width, s), n in counts.items() if width == w} for w in PERIODS}
-    incomplete = (bool(conflicts)
+    incomplete = (bool(conflicts) or bool(unresolved_daily)
                   or not any(s == "match" or s == "different" for _, s in counts)
                   or any(not refs[w] for w in PERIODS)
-                  or any(s in ("both_absent", "missing_wh6") for _, s in counts))
+                  or any(s in ("both_absent", "missing_wh6", "reference_forming") for _, s in counts))
     difference = bool(extras or any(s in ("different", "missing_replay") for _, s in counts))
     write_json(out / "summary.json", {"counts": summary, "unexpected_replay": extras,
                "wh6": evidence, "wh6_conflict_keys": len(conflicts),
+               "wh6_daily_labels": dict(Counter(row["label"] for row in daily_labels)),
                "replay_sha256": sha(bars), "incomplete": incomplete,
                "differences": difference, "scope": [start, end, first, last]})
     print(json.dumps(summary, indent=2), flush=True)

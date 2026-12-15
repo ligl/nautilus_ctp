@@ -41,11 +41,14 @@ uv run --script tools/goldminer/gm.py run \
 则在显式日期 run 命令增加 `--ticks /path/to/gm-tick-evidence.tar.gz`，用
 `python3 tools/goldminer/gm.py run` 代替 uv；不会调用掘金。离线输入必须明确指定四个日期/时间边界。也可用 `--wh6 /path/to/exported/csv-directory`
 替代 WH6 安装目录。WH6 导出需 min1/min5/min15/min30/hour/day 六种原始周期；
-同一目录内重叠记录必须一致。日内按 WH6 起点标签，日线暂按标签自然日建立候选键。
-同键 OHLCV 冲突时保留所有原始记录于 wh6-conflicts.json；受影响窗标
-reference_conflict，不取任一候选作为参考值，不妨碍其余独立窗对账。
-存在冲突时退出 2，不宣称完整一致性。夜盘形成中的日线标签是否代表下一业务日
-必须根据原始标签与独立日线证据确认，不用最新行或回放值自动消歧。
+同一目录内重叠记录必须一致。日内按 WH6 起点标签；RB 日线按交易日历定位，
+只有最后连续阶段收盘坐标的日线可作收盘参考（不意味着结算最终性）。
+阶段内或非最终阶段结束坐标标 forming_label，不作为已结束日线；无日历归属
+标 unresolved_label。全部日线原始记录及归属留存 wh6-daily-labels.json。
+请求范围内只有形成中日线时标 reference_forming；范围外形成中行仅留证。
+同键可比较 OHLCV 冲突留存 wh6-conflicts.json，受影响窗标 reference_conflict。
+存在冲突、未定位标签或请求内仅形成中参考时退出 2，不宣称完整一致性；
+不取最新行、不使用回放值自动消歧，不改原始时间标签。此规则只针对已研究的 RB。
 输出新目录，禁止覆盖旧证据。
 
 ```bash

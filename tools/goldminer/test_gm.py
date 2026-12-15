@@ -244,7 +244,7 @@ class GoldminerTests(unittest.TestCase):
                 "2026-12-14 09:00:00,100,101,99,100,2\n")
             (wh6 / "rb2701_day.csv").write_text(header +
                 "2026-12-14 15:00:00,100,101,99,100,20\n"
-                "2026-12-14 22:59:55,101,102,99,101,4\n")
+                "2026-12-14 15:00:00,101,102,99,101,4\n")
             with patch.object(gm, "windows", return_value=iter(windows)):
                 self.assertEqual(gm.compare(bars, wh6, "SHFE.rb2701", start, end,
                                             day, day, root / "compare"), 2)
@@ -257,10 +257,61 @@ class GoldminerTests(unittest.TestCase):
             conflict, = json.loads((root / "compare/wh6-conflicts.json").read_text())
             self.assertEqual(conflict["key"], "2026-12-14")
             self.assertEqual([r["raw"]["datetime"] for r in conflict["observations"]],
-                             ["2026-12-14 15:00:00", "2026-12-14 22:59:55"])
+                             ["2026-12-14 15:00:00", "2026-12-14 15:00:00"])
             rows = list(gm.csv_rows(root / "compare/comparison.csv"))
             self.assertEqual(rows[1]["replay_volume"], "20")
             self.assertEqual(rows[1]["wh6_volume"], "")
+
+    def test_daily_labels_use_business_day_not_civil_date(self):
+        cases = [
+            ("2026-12-14 15:00:00", date(2026, 12, 14), "close_label"),
+            ("2026-12-14 22:59:55", date(2026, 12, 15), "forming_label"),
+            ("2026-12-11 22:59:55", date(2026, 12, 14), "forming_label"),
+            ("2026-12-14 15:00:01", None, "unresolved_label"),
+            ("2026-12-12 15:00:00", None, "unresolved_label"),
+            ("2026-12-14 11:30:00", date(2026, 12, 14), "forming_label"),
+        ]
+        for label, day, kind in cases:
+            with self.subTest(label=label):
+                self.assertEqual(gm.daily_reference_label(gm.stamp(label),
+                                                          self.calendar, self.index), (day, kind))
+
+    def test_night_daily_row_does_not_conflict_with_closed_day(self):
+        first, last = date(2026, 12, 14), date(2026, 12, 15)
+        start, end = gm.stamp("2026-12-11 21:00:00"), gm.stamp("2026-12-15 15:00:00")
+        close = gm.stamp("2026-12-14 15:00:00")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wh6 = root / "wh6"
+            wh6.mkdir()
+            bars = root / "bars.csv"
+            bars.write_text("period_minutes,end_ns,open,high,low,close,volume\n"
+                            f"1440,{gm.ns(close)},3045,3045,3009,3021,185071\n")
+            (wh6 / "rb2701_day.csv").write_text("datetime,open,high,low,close,volume\n"
+                "2026-12-14 15:00:00,3045,3045,3009,3021,185291\n"
+                "2026-12-14 22:59:55,3021,3030,3021,3027,26536\n")
+            code = gm.compare(bars, wh6, "SHFE.rb2701", start, end, first, last,
+                              root / "compare")
+            self.assertEqual(code, 2)
+            result = json.loads((root / "compare/summary.json").read_text())
+            self.assertEqual(result["counts"]["1440"], {"different": 1, "reference_forming": 1})
+            self.assertEqual(result["wh6_conflict_keys"], 0)
+            labels = json.loads((root / "compare/wh6-daily-labels.json").read_text())
+            self.assertEqual([row["trading_day"] for row in labels], ["2026-12-14", "2026-12-15"])
+            self.assertEqual([row["label"] for row in labels], ["close_label", "forming_label"])
+            daily = [row for row in gm.csv_rows(root / "compare/comparison.csv")
+                     if row["period_minutes"] == "1440"]
+            self.assertEqual(daily[0]["different_fields"], "volume")
+            self.assertEqual(daily[1]["wh6_volume"], "")
+            # Restricting the request to the closed day leaves the forming row
+            # as out-of-scope evidence, not a reference conflict.
+            gm.compare(bars, wh6, "SHFE.rb2701", start, close, first, first,
+                       root / "closed")
+            result = json.loads((root / "closed/summary.json").read_text())
+            self.assertEqual(result["counts"]["1440"], {"different": 1})
+            self.assertEqual(result["wh6_conflict_keys"], 0)
+            labels = json.loads((root / "closed/wh6-daily-labels.json").read_text())
+            self.assertFalse(labels[1]["in_day_scope"])
 
     def test_identical_reference_overlap_is_not_a_conflict(self):
         day = date(2026, 12, 14)
