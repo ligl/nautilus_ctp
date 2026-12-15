@@ -226,6 +226,64 @@ class GoldminerTests(unittest.TestCase):
         self.assertEqual(daily[2], gm.stamp("2026-12-11 21:00:00"))
         self.assertEqual(daily[3], gm.stamp("2026-12-14 15:00:00"))
 
+    def test_conflicting_daily_reference_keeps_intraday_comparison(self):
+        day = date(2026, 12, 14)
+        start, end = gm.stamp("2026-12-14 09:00:00"), gm.stamp("2026-12-14 15:00:00")
+        # Small independent fixture with a minute and a daily window.
+        windows = [(day, 1, start, start + gm.MIN), (day, 1440, start, end)]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wh6 = root / "wh6"
+            wh6.mkdir()
+            bars = root / "bars.csv"
+            bars.write_text("period_minutes,end_ns,open,high,low,close,volume\n"
+                            f"1,{gm.ns(start + gm.MIN)},100,101,99,100,2\n"
+                            f"1440,{gm.ns(end)},100,101,99,100,20\n")
+            header = "datetime,open,high,low,close,volume\n"
+            (wh6 / "rb2701_min1.csv").write_text(header +
+                "2026-12-14 09:00:00,100,101,99,100,2\n")
+            (wh6 / "rb2701_day.csv").write_text(header +
+                "2026-12-14 15:00:00,100,101,99,100,20\n"
+                "2026-12-14 22:59:55,101,102,99,101,4\n")
+            with patch.object(gm, "windows", return_value=iter(windows)):
+                self.assertEqual(gm.compare(bars, wh6, "SHFE.rb2701", start, end,
+                                            day, day, root / "compare"), 2)
+            result = json.loads((root / "compare/summary.json").read_text())
+            self.assertEqual(result["counts"]["1"], {"match": 1})
+            self.assertEqual(result["counts"]["1440"], {"reference_conflict": 1})
+            self.assertEqual(result["wh6_conflict_keys"], 1)
+            self.assertTrue(result["incomplete"])
+            self.assertFalse(result["differences"])
+            conflict, = json.loads((root / "compare/wh6-conflicts.json").read_text())
+            self.assertEqual(conflict["key"], "2026-12-14")
+            self.assertEqual([r["raw"]["datetime"] for r in conflict["observations"]],
+                             ["2026-12-14 15:00:00", "2026-12-14 22:59:55"])
+            rows = list(gm.csv_rows(root / "compare/comparison.csv"))
+            self.assertEqual(rows[1]["replay_volume"], "20")
+            self.assertEqual(rows[1]["wh6_volume"], "")
+
+    def test_identical_reference_overlap_is_not_a_conflict(self):
+        day = date(2026, 12, 14)
+        start, end = gm.stamp("2026-12-14 09:00:00"), gm.stamp("2026-12-14 15:00:00")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wh6 = root / "wh6"
+            wh6.mkdir()
+            bars = root / "bars.csv"
+            bars.write_text("period_minutes,end_ns,open,high,low,close,volume\n"
+                            f"1440,{gm.ns(end)},100,101,99,100,20\n")
+            header = "datetime,open,high,low,close,volume\n"
+            for sub in ("a", "b"):
+                (wh6 / sub).mkdir()
+                (wh6 / sub / "rb2701_day.csv").write_text(header +
+                    "2026-12-14 15:00:00,100,101,99,100,20\n")
+            with patch.object(gm, "windows", return_value=iter([(day, 1440, start, end)])):
+                gm.compare(bars, wh6, "SHFE.rb2701", start, end, day, day, root / "compare")
+            result = json.loads((root / "compare/summary.json").read_text())
+            self.assertEqual(result["counts"]["1440"], {"match": 1})
+            self.assertEqual(result["wh6_conflict_keys"], 0)
+            self.assertFalse((root / "compare/wh6-conflicts.json").exists())
+
     def test_conversion_preserves_off_session(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

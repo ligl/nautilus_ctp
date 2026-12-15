@@ -41,7 +41,11 @@ uv run --script tools/goldminer/gm.py run \
 则在显式日期 run 命令增加 `--ticks /path/to/gm-tick-evidence.tar.gz`，用
 `python3 tools/goldminer/gm.py run` 代替 uv；不会调用掘金。离线输入必须明确指定四个日期/时间边界。也可用 `--wh6 /path/to/exported/csv-directory`
 替代 WH6 安装目录。WH6 导出需 min1/min5/min15/min30/hour/day 六种原始周期；
-同一目录内重叠记录必须一致。日内按 WH6 起点标签，日线按业务日期。
+同一目录内重叠记录必须一致。日内按 WH6 起点标签，日线暂按标签自然日建立候选键。
+同键 OHLCV 冲突时保留所有原始记录于 wh6-conflicts.json；受影响窗标
+reference_conflict，不取任一候选作为参考值，不妨碍其余独立窗对账。
+存在冲突时退出 2，不宣称完整一致性。夜盘形成中的日线标签是否代表下一业务日
+必须根据原始标签与独立日线证据确认，不用最新行或回放值自动消歧。
 输出新目录，禁止覆盖旧证据。
 
 ```bash

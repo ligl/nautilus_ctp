@@ -570,6 +570,7 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
     raw = rb_symbol(symbol)
     out.mkdir(parents=True, exist_ok=False)
     ours, refs, evidence = {}, {}, {}
+    conflicts = {}
     for row in csv_rows(bars):
         width, event_ns = int(row["period_minutes"]), int(row["end_ns"])
         if event_ns % 1000:
@@ -579,18 +580,30 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
             raise ValueError(f"duplicate replay key: {key}")
         ours[key] = tuple(dec(row[k]) for k in FIELDS)
     for width, suffix in PERIODS.items():
-        index = {}
+        index, observations = {}, {}
         files = sorted(wh6.rglob(f"{raw}_{suffix}.csv"))
-        evidence[str(width)] = [{"file": p.name, "sha256": sha(p)} for p in files]
+        evidence[str(width)] = [{"file": str(p.relative_to(wh6)), "sha256": sha(p)} for p in files]
         for path in files:
-            for row in csv_rows(path):
+            for record, row in enumerate(csv_rows(path), 1):
                 t = stamp(row["datetime"])
                 key = t.date() if width == 1440 else t
                 v = tuple(dec(row[k]) for k in FIELDS)
-                if key in index and index[key] != v:
-                    raise ValueError(f"conflicting WH6 key: {key}")
-                index[key] = v
+                observations.setdefault(key, []).append({
+                    "file": str(path.relative_to(wh6)), "record": record, "raw": row,
+                    "ohlcv": v,
+                })
+                index.setdefault(key, v)
+        for key, rows in observations.items():
+            if any(row["ohlcv"] != index[key] for row in rows):
+                # Never select latest/earliest or use replay values to resolve
+                # reference identity. Other independent windows remain usable.
+                conflicts[width, key] = rows
+                del index[key]
         refs[width] = index
+    if conflicts:
+        write_json(out / "wh6-conflicts.json", [
+            {"period_minutes": width, "key": key.isoformat(), "observations": rows}
+            for (width, key), rows in sorted(conflicts.items())])
     counts, expected = Counter(), set()
     with (out / "comparison.csv").open("x", newline="") as f:
         writer = csv.writer(f)
@@ -600,9 +613,11 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
         for day, width, a, b in windows(plans(), first, last):
             key = width, b
             expected.add(key)
-            left, right = ours.get(key), refs[width].get(day if width == 1440 else a)
+            reference_key = day if width == 1440 else a
+            left, right = ours.get(key), refs[width].get(reference_key)
             diff = [k for k, x, y in zip(FIELDS, left or (), right or ()) if x != y]
             status = ("outside_request" if a < start or b > end else
+                      "reference_conflict" if (width, reference_key) in conflicts else
                       "both_absent" if left is None and right is None else
                       "missing_replay" if left is None else "missing_wh6" if right is None else
                       "different" if diff else "match")
@@ -611,12 +626,14 @@ def compare(bars, wh6, symbol, start, end, first, last, out):
                              *(left or [""] * 5), *(right or [""] * 5)))
     extras = sorted((w, t.isoformat()) for w, t in ours if (w, t) not in expected)
     summary = {str(w): {s: n for (width, s), n in counts.items() if width == w} for w in PERIODS}
-    incomplete = (not any(s == "match" or s == "different" for _, s in counts)
+    incomplete = (bool(conflicts)
+                  or not any(s == "match" or s == "different" for _, s in counts)
                   or any(not refs[w] for w in PERIODS)
                   or any(s in ("both_absent", "missing_wh6") for _, s in counts))
     difference = bool(extras or any(s in ("different", "missing_replay") for _, s in counts))
     write_json(out / "summary.json", {"counts": summary, "unexpected_replay": extras,
-               "wh6": evidence, "replay_sha256": sha(bars), "incomplete": incomplete,
+               "wh6": evidence, "wh6_conflict_keys": len(conflicts),
+               "replay_sha256": sha(bars), "incomplete": incomplete,
                "differences": difference, "scope": [start, end, first, last]})
     print(json.dumps(summary, indent=2), flush=True)
     return 2 if incomplete else int(difference)
