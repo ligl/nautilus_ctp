@@ -2,7 +2,8 @@ import csv
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -79,29 +80,57 @@ class GoldminerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "owner-only"):
                     gm.load_token(path)
 
-    def test_already_running_terminal_is_reused(self):
-        with patch.object(gm, "service_ready", return_value=True), patch.object(gm.subprocess, "Popen") as start:
-            gm.ensure_terminal()
+    def test_service_address_precedence_and_missing_config(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(gm.os.environ, {}, clear=True):
+            config = Path(folder) / "goldminer.local.toml"
+            with self.assertRaisesRegex(ValueError, "configure the Windows GM endpoint"):
+                gm.resolve_serv_addr(config=config)
+            config.write_text('serv_addr = "192.168.122.10:7001"\n')
+            self.assertEqual(gm.resolve_serv_addr(config=config), "192.168.122.10:7001")
+            with patch.dict(gm.os.environ, {"GM_SERV_ADDR": "guest.local:7002"}):
+                self.assertEqual(gm.resolve_serv_addr(config=config), "guest.local:7002")
+                self.assertEqual(gm.resolve_serv_addr("127.0.0.1:7003", config), "127.0.0.1:7003")
+            config.write_text('serv_addr = "guest:7001"\nextra = 1\n')
+            with self.assertRaisesRegex(ValueError, "expected only serv_addr"):
+                gm.resolve_serv_addr(config=config)
+
+    def test_invalid_service_address_is_rejected(self):
+        for value in ("", "guest", "http://guest:7001", "guest:0", "guest:65536",
+                      "guest:abc", "guest:7001/path", "guest:7001\n", 7001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                gm.parse_serv_addr(value)
+
+    def test_remote_terminal_probe_uses_configured_endpoint(self):
+        with patch.object(gm.socket, "create_connection") as connect:
+            gm.ensure_terminal("guest.local:7002")
+            connect.assert_called_once_with(("guest.local", 7002), timeout=3)
+
+    def test_unreachable_terminal_fails_without_launching_process(self):
+        with patch.object(gm.socket, "create_connection", side_effect=OSError("refused")), \
+                patch.object(gm.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(RuntimeError, "GM RPC not reachable at guest:7001"):
+                gm.ensure_terminal("guest:7001")
             start.assert_not_called()
 
-    def test_terminal_autostart_can_be_disabled(self):
-        with patch.object(gm, "service_ready", return_value=False), patch.object(gm.subprocess, "Popen") as start:
-            with self.assertRaisesRegex(RuntimeError, "not listening"):
-                gm.ensure_terminal(autostart=False)
-            start.assert_not_called()
-
-    def test_terminal_start_uses_local_prefix_and_waits_for_rpc(self):
-        with tempfile.TemporaryDirectory() as folder:
-            prefix = Path(folder)
-            exe = prefix / "drive_c/users/test/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe"
-            exe.parent.mkdir(parents=True)
-            exe.touch()
-            with patch.dict(gm.os.environ, {"GM_WINEPREFIX": str(prefix), "GM_TOKEN": "test-secret"}, clear=True), \
-                    patch.object(gm, "service_ready", side_effect=[False, True]), \
-                    patch.object(gm.subprocess, "Popen") as start:
-                gm.ensure_terminal()
-                self.assertEqual(start.call_args.args[0], ["wine", str(exe), "--disable-gpu"])
-                self.assertNotIn("GM_TOKEN", start.call_args.kwargs["env"])
+    def test_download_sets_remote_address_before_token_and_history(self):
+        calls = Mock()
+        calls.history.side_effect = RuntimeError("stop after SDK configuration")
+        sdk = SimpleNamespace(history=calls.history, set_serv_addr=calls.set_serv_addr,
+                              set_token=calls.set_token)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(gm.sys.modules, {"gm.api": sdk, "pandas": SimpleNamespace()}), \
+                patch.object(gm, "version", return_value="3.0.193"), \
+                patch.object(gm, "load_token", return_value="test-token"), \
+                patch.object(gm, "ensure_terminal") as probe:
+            out = Path(folder) / "download"
+            with self.assertRaisesRegex(RuntimeError, "GM download failed"):
+                gm.download("SHFE.rb2701", gm.stamp("2026-12-14 09:00:00"),
+                            gm.stamp("2026-12-14 09:01:00"), out, "guest:7001")
+            probe.assert_called_once_with("guest:7001")
+            self.assertEqual([call[0] for call in calls.mock_calls],
+                             ["set_serv_addr", "set_token", "history"])
+            calls.set_serv_addr.assert_called_once_with("guest:7001")
+            self.assertEqual(json.loads((out / "manifest.json").read_text())["status"], "error")
 
     def test_automatic_range_preserves_friday_night(self):
         start, end, first, last = gm.recent_scope(self.calendar, date(2026, 12, 15))

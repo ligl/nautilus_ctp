@@ -7,14 +7,16 @@ GM SDK、pandas、six 和正常认证的掘金终端，离线转换、对账只�
 ## 一次完成采集/转换/生产回放/WH6 对账
 
 从仓库根目录运行。掘金终端须已保存正常自动登录；如需要 WH6 对账，请在 WH6 加载目标合约历史周期。
-已验证组合：Ubuntu Wine 10.0、Goldminer 3.23.0.9、Linux Python 3.13、
-gm 3.0.193。独立 Wine prefix 下使用 corefonts 后登录界面恢复，尚未隔离
-最小依赖。账号当前实测授权最近五个交易日（不含当日），不是永久免费承诺；
+目标部署：Ubuntu 宿主机 Linux Python 3.13、gm 3.0.193，KVM Windows
+虚拟机运行并登录 Goldminer 终端。远程 RPC 尚待本机联调，现有历史采集证据
+不代表新部署已通过。账号此前实测授权最近五个交易日（不含当日），不是永久免费承诺；
 最早自然日限制可能截断前一夜盘。不得绕过授权。
 
 首次设置本地 Token 后，日常只需一条命令：
 
 ```bash
+cp config/goldminer.example.toml config/goldminer.local.toml
+# 编辑 serv_addr 为 Windows 虚拟机实际地址
 python3 tools/goldminer/gm.py init-token  # 仅首次或轮换 Token
 uv run --script tools/goldminer/gm.py run
 ```
@@ -87,15 +89,35 @@ python3 -B -m unittest discover -s tools/goldminer
 
 `run` 不再强制指定 WH6。显式 `--wh6` / `--wh6-root` 优先；未指定时读取非空 `WH6_ROOT`，否则复用 WH6 工具的项目 SMB 配置按需挂载，再检查 `/mnt/wh6` 及其直接子目录，只有同时存在 `Data` 和 `WHData/CodeTable` 才接受；多个候选要求明确选择。不会自动使用仓库内旧 WH6 CSV。可显式 `--replay-only` 禁止发现和导出。没有 WH6 时继续转换及生产回放，保存 `run.json` 和 `replay/bars.csv`，以退出码 2 标记 DEFERRED（不是一致性通过）。后续使用 `compare --bars <run>/replay/bars.csv --wh6 <CSV目录> --start ... --end ... --from-day ... --through-day ... --out <run>/compare`，无需重复下载或回放。显式无效路径仍报错；WH6 导出失败也保留已完成回放证据。
 
-## Wine 终端自动启动及本机 Token
+## KVM Windows 终端及本机 Token
 
-先在 Wine 掘金终端完成一次正常登录并启用其自带自动登录。再执行一次 `python3 tools/goldminer/gm.py init-token`，无回显输入 Token，保存至项目 `config/goldminer.local.token`（0600，由 `.gitignore` 排除）。在线 `download` / `run` 自动读取，环境变量 GM_TOKEN 可覆盖；不把 Token 写入命令参数、Git 跟踪文件、研究清单或 Wine 子进程环境。重新执行 init-token 可更新。旧版用户需重新执行一次 init-token；不再读取旧的 `~/.config/nautilus_ctp/goldminer.token`，避免两处配置产生歧义。确认新配置可用后可自行删除旧文件。请妥善保管并轮换已泄露的 Token。
+Windows 虚拟机内启动 Goldminer 并完成正常登录。用 `ipconfig` 查看实际
+IPv4 地址（建议稳定 DHCP 地址），用 PowerShell 的
+`Get-NetTCPConnection -State Listen -LocalPort 7001` 检查 RPC 监听地址。
+若终端仅监听回环地址，需要在虚拟机内核实厂商支持的远程访问配置；不得
+仅凭端口探测声称 SDK 已连通。仅允许 Ubuntu 宿主机访问所需 RPC，避免
+向外网开放端口，不关闭防火墙。工具不启动虚拟机、终端或修改网络规则。
 
-在线采集默认探测本机 127.0.0.1:7001；已有监听则复用，否则使用 Wine prefix `~/.local/share/wineprefixes/myquant`，寻找 `drive_c/users/*/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe` 并启动，最多等待 120 秒监听出现。可设置 GM_WINEPREFIX / GM_TERMINAL_EXE 覆盖，或 `--no-autostart` 禁止启动。需本机图形会话和终端已保存自动登录；不自动操作账号密码，不关闭既有终端。端口监听仅为就绪候选，实际 history 调用验证认证及授权。启动失败或权限错误明确失败，不自动反复登录。离线 `--ticks` 不启动终端。此自动启动候选尚待本机 Wine/SDK 联调。
+在线 download / run 按以下优先级读取终端地址：
+
+1. `--serv-addr 192.168.122.100:7001`（示例，替换实际地址）。
+2. 环境变量 `GM_SERV_ADDR`。
+3. Git 忽略的 `config/goldminer.local.toml` 中的 `serv_addr`。
+
+地址必须明确配置，不隐式回退本机。SDK 在认证前调用
+`gm.api.set_serv_addr`，TCP 探测只检查监听可达，真实 history 请求验证
+认证和权限。无法连接时明确失败，不自动启动或反复登录终端。
+远程监听、SDK 返回的服务地址及历史查询权限仍须实际联调确认。
+
+Token 沿用 `python3 tools/goldminer/gm.py init-token`，无回显保存至
+`config/goldminer.local.token`（0600，由 Git 忽略），已有有效文件无需
+重新初始化。环境变量 GM_TOKEN 可覆盖。不要把 Token 写入命令参数、
+Git 跟踪文件或研究清单。离线 `--ticks`、convert、replay、compare、
+audit 不读取终端地址、不连接终端；WH6 对账仍可能按独立配置访问 SMB。
 
 ## 生产回放诊断审计
 
-新 run 自动在回放成功后、WH6 对账前生成 `audit/summary.json` 与 `audit/missing_windows.csv`。既有 run 可离线执行 `python3 tools/goldminer/gm.py audit <run-directory>`，不下载、不启动 Wine、不编译 Rust、不重复回放。审计记录各交易日首末累计量、首场/二次竞价与盘后正差、六周期诊断、CSV 发布量与诊断一致性、固定请求窗口缺失及源数据与回放诊断量的差额。保留原始证据哈希。不将缺少的窗口自动认作零成交或不完整，不自动解释诊断差额，不宣称 WH6 或生产一致性通过。输出不覆盖旧审计；可用 `--out` 指定新目录。
+新 run 自动在回放成功后、WH6 对账前生成 `audit/summary.json` 与 `audit/missing_windows.csv`。既有 run 可离线执行 `python3 tools/goldminer/gm.py audit <run-directory>`，不下载、不连接掘金终端、不编译 Rust、不重复回放。审计记录各交易日首末累计量、首场/二次竞价与盘后正差、六周期诊断、CSV 发布量与诊断一致性、固定请求窗口缺失及源数据与回放诊断量的差额。保留原始证据哈希。不将缺少的窗口自动认作零成交或不完整，不自动解释诊断差额，不宣称 WH6 或生产一致性通过。输出不覆盖旧审计；可用 `--out` 指定新目录。
 
 ## 2026-12-15 回放研究
 

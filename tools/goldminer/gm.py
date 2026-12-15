@@ -16,7 +16,6 @@ import re
 import runpy
 import socket
 import stat
-import time
 import tomllib
 import subprocess
 import sys
@@ -203,63 +202,54 @@ def load_token(path=None):
     return token
 
 
-def service_ready():
+def parse_serv_addr(value):
+    """Accept an explicit IPv4/DNS host and TCP port, not a URL."""
+    if not isinstance(value, str):
+        raise ValueError("GM service address must be host:port")
+    match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]*):([0-9]{1,5})", value)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise ValueError("GM service address must be host:port (port 1-65535)")
+    return match[1], int(match[2])
+
+
+def resolve_serv_addr(explicit=None, config=None):
+    """CLI > environment > project-local configuration; no implicit localhost."""
+    config = ROOT / "config/goldminer.local.toml" if config is None else config
+    value = explicit if explicit is not None else os.environ.get("GM_SERV_ADDR")
+    if value is None:
+        if not config.is_file():
+            raise ValueError("configure the Windows GM endpoint in config/goldminer.local.toml "
+                             "or set GM_SERV_ADDR / --serv-addr")
+        settings = tomllib.loads(config.read_text(encoding="utf-8"))
+        if set(settings) != {"serv_addr"}:
+            raise ValueError(f"expected only serv_addr in {config}")
+        value = settings["serv_addr"]
+    host, port = parse_serv_addr(value)
+    return f"{host}:{port}"
+
+
+def ensure_terminal(serv_addr):
+    """Probe the configured RPC listener; history still verifies authorization."""
+    host, port = parse_serv_addr(serv_addr)
     try:
-        with socket.create_connection(("127.0.0.1", 7001), timeout=0.5):
-            return True
-    except OSError:
-        return False
+        with socket.create_connection((host, port), timeout=3):
+            pass
+    except OSError as exc:
+        raise RuntimeError(f"GM RPC not reachable at {serv_addr}; check the Windows VM, "
+                           "logged-in Goldminer terminal, listener and firewall") from exc
+    print(f"GM RPC reachable at {serv_addr}; history request will verify authorization", flush=True)
 
 
-def terminal_path(prefix, explicit=None):
-    if explicit:
-        path = Path(explicit).expanduser().resolve()
-        if not path.is_file():
-            raise ValueError(f"Goldminer executable not found: {path}")
-        return path
-    matches = sorted((prefix / "drive_c/users").glob(
-        "*/AppData/Roaming/Hongshu Goldminer3/goldminer3.exe"))
-    matches = [p for p in matches if p.is_file()]
-    if len(matches) != 1:
-        raise ValueError(f"expected one Goldminer executable under {prefix}; "
-                         "set GM_TERMINAL_EXE to the actual local path")
-    return matches[0]
-
-
-def ensure_terminal(timeout=120, autostart=True):
-    """Wait for the local RPC listener, not proof of login or authorization."""
-    if service_ready():
-        print("GM local RPC already listening", flush=True)
-        return
-    if not autostart:
-        raise RuntimeError("GM RPC not listening on localhost:7001; start terminal or allow autostart")
-    prefix = Path(os.environ.get("GM_WINEPREFIX") or
-                  Path.home() / ".local/share/wineprefixes/myquant").expanduser().resolve()
-    exe = terminal_path(prefix, os.environ.get("GM_TERMINAL_EXE"))
-    env = os.environ.copy()
-    env.pop("GM_TOKEN", None)
-    env.update(WINEPREFIX=str(prefix), LIBGL_ALWAYS_SOFTWARE="1")
-    print("Starting local Goldminer Wine terminal (saved auto-login)", flush=True)
-    subprocess.Popen(["wine", str(exe), "--disable-gpu"], env=env,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
-    deadline = time.monotonic() + timeout
-    while not service_ready():
-        if time.monotonic() >= deadline:
-            raise RuntimeError("GM RPC readiness timeout; check Wine terminal and saved login locally")
-        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
-    print("GM local RPC listening; history request will verify authorization", flush=True)
-
-
-def download(symbol, start, end, out, autostart=True):
+def download(symbol, start, end, out, serv_addr=None):
     """Explicit online operation; no order or account API calls."""
+    serv_addr = resolve_serv_addr(serv_addr)
     import pandas as pd
     # This entry point is named gm.py; avoid shadowing the installed SDK package.
     script_dir = str(Path(__file__).resolve().parent)
     original_path = sys.path[:]
     try:
         sys.path[:] = [p for p in sys.path if str(Path(p).resolve()) != script_dir]
-        from gm.api import history, set_token
+        from gm.api import history, set_serv_addr, set_token
     finally:
         sys.path[:] = original_path
     if not re.fullmatch(r"(SHFE|DCE|CZCE|CFFEX|INE|GFEX)\.[A-Za-z0-9]+", symbol):
@@ -312,7 +302,8 @@ def download(symbol, start, end, out, autostart=True):
                 frames.append(frame)
 
     try:
-        ensure_terminal(autostart=autostart)
+        ensure_terminal(serv_addr)
+        set_serv_addr(serv_addr)
         set_token(token)
         a = start
         while a < end:
@@ -791,7 +782,7 @@ def main():
         p.add_argument("--out", required=command not in ("download", "run"), type=nonempty_path,
                        help="new evidence directory; online commands default to local validation storage")
         if command in ("download", "run"):
-            p.add_argument("--no-autostart", action="store_true", help="require an already-running local GM terminal")
+            p.add_argument("--serv-addr", help="Windows GM RPC host:port; defaults to GM_SERV_ADDR or local config")
             p.add_argument("--days", type=int, choices=(1, 2, 3),
                            help="automatic history scope (default: 3 previous trading days; RB only)")
         if command in ("download", "compare", "run"):
@@ -844,7 +835,7 @@ def main():
         elif a.command == "audit":
             audit_run(a.run_dir, a.out)
         elif a.command == "download":
-            download(a.symbol, a.start, a.end, a.out, autostart=not a.no_autostart)
+            download(a.symbol, a.start, a.end, a.out, serv_addr=a.serv_addr)
         elif a.command == "convert":
             convert(a.ticks, a.symbol, a.out)
         elif a.command == "replay":
@@ -865,7 +856,7 @@ def main():
                 raise ValueError(f"WH6 CSV directory not found: {a.wh6}")
             a.out.mkdir(parents=True, exist_ok=False)
             ticks = a.ticks or download(a.symbol, a.start, a.end, a.out / "download",
-                                        autostart=not a.no_autostart)
+                                        serv_addr=a.serv_addr)
             snapshots = convert(ticks, a.symbol, a.out / "convert")
             bars = replay(snapshots, a.symbol, instrument, a.out / "replay")
             wh6 = a.wh6
