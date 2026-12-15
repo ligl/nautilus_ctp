@@ -108,6 +108,7 @@ def interpret(events, summary, exchange, symbol, kind, base=None):
         submission(events,"survey_depth",base,{"ExchangeID":exchange,"ProductClass":"1"})
         ticks=completed(events,"survey_depth",base)
         volumes={}
+        limits={}
         for r in ticks:
             if r.get("ExchangeID")!=exchange or r.get("TradingDay")!=days[0]:
                 continue
@@ -118,8 +119,15 @@ def interpret(events, summary, exchange, symbol, kind, base=None):
             v=r.get("Volume")
             if type(v) is int and 0<=v<2147483647:
                 volumes[name]=v
+            # Only a dated price scenario. Never use a missing band as zero.
+            try:
+                low,high=number(r.get("LowerLimitPrice")),number(r.get("UpperLimitPrice"))
+                if 0<low<high:
+                    limits[name]=str(high)
+            except (ValueError,InvalidOperation):
+                continue
         return dict(trading_day=days[0],status="DEPTH_OBSERVED" if volumes else "NO_SAMPLE",
-                    volume=volumes,query_rows=len(ticks),quote_freshness="UNPROVEN")
+                    volume=volumes,upper_limits=limits,query_rows=len(ticks),quote_freshness="UNPROVEN")
     if base is not None:
         require(type(base) is int and base in range(1000,1024,3), "INVALID_BATCH_ID")
         submission(events, "instrument", base, {"InstrumentID":symbol,"ExchangeID":exchange})
@@ -151,6 +159,23 @@ def interpret(events, summary, exchange, symbol, kind, base=None):
     result = {"trading_day": days[0], "product": d["ProductID"], "multiplier": d["VolumeMultiple"],
               "min_limit_volume": d.get("MinLimitOrderVolume"), "max_limit_volume": d.get("MaxLimitOrderVolume")}
     result.update(is_trading=d.get("IsTrading"), expiry=d.get("ExpireDate"))
+    if kind == "margins":
+        require(base is not None,"MISSING_MARGIN_SELECTOR")
+        rid=base+1
+        submission(events,"margin_rate",rid,{"InstrumentID":symbol,"ExchangeID":exchange,"HedgeFlag":"1"})
+        margins=completed(events,"margin_rate",rid)
+        if not margins:
+            return dict(result,status="EMPTY_MARGIN_RESPONSE")
+        require(len(margins)==1 and scope(margins[0],symbol,exchange) and margins[0].get("HedgeFlag")=="1",
+                "AMBIGUOUS_MARGIN_SCOPE")
+        row=margins[0]
+        relative=row.get("IsRelative")
+        require(type(relative) is int and relative in (0,1),"INVALID_MARGIN_BASIS")
+        fields={side+"MarginRatioBy"+unit for side in ("Long","Short") for unit in ("Money","Volume")}
+        terms={key:row[key] for key in sorted(fields)}
+        require(all(number(v)>=0 for v in terms.values()),"INVALID_MARGIN")
+        return dict(result,status="RELATIVE_MARGIN_OBSERVED" if relative else "ABSOLUTE_MARGIN_OBSERVED",
+                    terms=terms,margin_price_basis="UNPROVEN")
     if kind == "rates":
         rid = base+1 if base else 16
         submission(events, "commission_rate", rid, {"InstrumentID": symbol, "ExchangeID": exchange})
@@ -202,12 +227,32 @@ def day_volumes(cases,exchange,day):
     return sources[0] if len(sources)==1 else {}
 
 
+def margin_scenarios(rows):
+    """Per-lot sensitivity at the observed upper limit, not a broker requirement."""
+    books=[row for row in rows if row["status"]=="DEPTH_OBSERVED"]
+    if len(books)!=1:
+        return {}
+    scenarios={}
+    for symbol,upper in books[0].get("upper_limits",{}).items():
+        matches=[row for row in rows if row.get("symbol")==symbol and row.get("kind")=="margins"]
+        if len(matches)!=1 or matches[0]["status"]!="ABSOLUTE_MARGIN_OBSERVED":
+            continue
+        row=matches[0]
+        terms=row["terms"]
+        notional=number(upper)*row["multiplier"]
+        scenarios[symbol]=dict(upper=upper,per_lot_cny={
+            side:str(notional*number(terms[side+"MarginRatioByMoney"])+number(terms[side+"MarginRatioByVolume"]))
+            for side in ("Long","Short")})
+    return scenarios
+
+
 def aggregate(cases):
     coverage = {}
     for exchange in CANDIDATES:
         # Group by actual Trader day. Never combine conflicting days silently.
         days = sorted({c["trading_day"] for c in cases if c["exchange"] == exchange
-                       and c.get("status") in ("RATE_OBSERVED", "ORDER_RATE_OBSERVED", "PRODUCT_ORDER_RATE_OBSERVED", "DIRECTORY_OBSERVED")})
+                       and c.get("status") in ("RATE_OBSERVED", "ORDER_RATE_OBSERVED", "PRODUCT_ORDER_RATE_OBSERVED", "DIRECTORY_OBSERVED",
+                           "ABSOLUTE_MARGIN_OBSERVED","RELATIVE_MARGIN_OBSERVED")})
         per_day = {}
         for day in days:
             rows = [c for c in cases if c["exchange"] == exchange and c.get("trading_day") == day]
@@ -237,6 +282,8 @@ def aggregate(cases):
                                    "status": "RATE_OBSERVED" if hits else "NO_SAMPLE"}
                 tiers[tier] = modes
             per_day[day] = {"tiers": tiers,"conflicting_rate_contracts":conflicts,
+                "margin_at_upper_limit_only":margin_scenarios(rows),
+                "broker_margin_sufficiency":"UNPROVEN",
                 "product_order_rate_only":sorted({c["product"] for c in rows
                     if c.get("status")=="PRODUCT_ORDER_RATE_OBSERVED"}),
                 "positive_order_rate_contracts": sorted({c["symbol"] for c in rows
@@ -244,7 +291,18 @@ def aggregate(cases):
                 "zero_order_rate_contracts": sorted({c["symbol"] for c in rows
                     if c.get("status") == "ORDER_RATE_OBSERVED" and not c["any_positive"]})}
         coverage[exchange] = per_day
+    # Count each venue/tier/mode once per Trader day. Empty, failed and
+    # unrequested scopes stay separate in cases, never contributing a zero.
+    counts={}
+    for venue,days in coverage.items():
+        for day,data in days.items():
+            total=counts.setdefault(day,{"observed":0,"by_exchange":dict.fromkeys(CANDIDATES,0)})
+            n=sum(cell["status"]=="RATE_OBSERVED" for tier in data["tiers"].values() for cell in tier.values())
+            total["by_exchange"][venue]=n
+            total["observed"]+=n
+            total["no_sample"]=len(CANDIDATES)*len(TIERS)*len(MODES)-total["observed"]
     return {"status": "SURVEY_OBSERVATIONS_ONLY", "account_linkage":"UNPROVEN", "cases": cases, "coverage": coverage,
+            "native_rate_cells_by_day":counts,
             "case_count": len(cases), "not_a_complete_listing": True,
             "rate_effective_time": "UNPROVEN", "settlement_verified": False,
             "production_admission": "NONE"}
@@ -291,7 +349,7 @@ def review_reports(directories):
             exchange, symbol, kind = (item[k] for k in ("exchange","symbol","kind"))
             base = item.get("base")
             require(exchange in CANDIDATES and ((kind in ("directory","depth") and symbol=="" and base==1000)
-                    or (kind in ("rates","orders") and re.fullmatch(r"[A-Za-z0-9]{1,30}",symbol))),
+                    or (kind in ("rates","orders","margins") and re.fullmatch(r"[A-Za-z0-9]{1,30}",symbol))),
                     "INVALID_REVIEW_CANDIDATE")
             capture = item.get("capture")
             if not capture:
@@ -355,6 +413,7 @@ def survey(profile, exchanges, kind, only, directories):
     probe = ROOT/"target/simnow-probe/debug/nautilus-ctp-simnow-probe"
     require(probe.is_file() and os.access(probe, os.X_OK)
             and tomllib.loads(sdk.read_text())["execution"]["orders_enabled"] is False, "MISSING_READ_ONLY_PROBE")
+    require(kind!="margins" or (directories and only),"MARGIN_REQUIRES_EXPLICIT_LISTED_TARGETS")
     batches = []
     unavailable=[]
     if directories:
@@ -396,7 +455,7 @@ def survey(profile, exchanges, kind, only, directories):
             env = {k:v for k,v in os.environ.items() if not k.startswith("CTP_")}
             env.update(CTP_CAPTURE_QUERY_ONLY="1", CTP_CAPTURE_NATIVE_DIAGNOSTICS="1",
                        CTP_CAPTURE_FEE_SURVEY=json.dumps(dict(exchange=exchange,symbols=symbols,
-                           rates="rates" in phases,orders="orders" in phases,depth="depth" in phases)))
+                           rates="rates" in phases,orders="orders" in phases,depth="depth" in phases,margins="margins" in phases)))
             log = out/f"{exchange}-{index}.log"
             with log.open("wb") as stream:
                 try:
@@ -449,7 +508,8 @@ def survey(profile, exchanges, kind, only, directories):
         report["unavailable_directories"]=unavailable
         save(out/"survey.json", report)
         print("Share survey.json only:", out.relative_to(ROOT)/"survey.json", flush=True)
-        return 0 if not unavailable and all(c["status"] in ("RATE_OBSERVED","ORDER_RATE_OBSERVED",
+        return 0 if not unavailable and all(c["status"] in ("ABSOLUTE_MARGIN_OBSERVED","RELATIVE_MARGIN_OBSERVED",
+                        "EMPTY_MARGIN_RESPONSE","RATE_OBSERVED","ORDER_RATE_OBSERVED",
                         "PRODUCT_ORDER_RATE_OBSERVED","DIRECTORY_OBSERVED","DEPTH_OBSERVED","EMPTY_RATE_RESPONSE","EMPTY_ORDER_RATE_RESPONSE") for c in cases) and len(cases)==planned else 2
 
 
@@ -520,7 +580,7 @@ def self_test():
         result=interpret(directory,dict(summary,event_count=len(directory)),exchange,"","directory",1000)
         assert directory_candidates(result,None)==[symbol]
         depth=events[:1]+query("survey_depth",1000,dict(ExchangeID=exchange,ProductClass="1"),
-                                dict(target,Volume=42,TradingDay=day))
+                                dict(target,Volume=42,TradingDay=day,LowerLimitPrice="80",UpperLimitPrice="100"))
         book=interpret(depth,dict(summary,event_count=len(depth)),exchange,"","depth",1000)
         assert book["volume"]=={symbol:42}
         result["futures"].append(dict(future,InstrumentID="later",ExpireDate="20270319"))
@@ -530,8 +590,23 @@ def self_test():
         batch+=query("commission_rate",1004,target,rate)+query("order_commission_rate",1005,{"InstrumentID":symbol},order)
         def decode(group,kind="rates"):
             return interpret(group,dict(summary,event_count=len(group)),exchange,symbol,kind,1003)
+        margin=dict(identity,**target,HedgeFlag="1",IsRelative=0,LongMarginRatioByMoney="0.1",
+                    LongMarginRatioByVolume="0",ShortMarginRatioByMoney="0.2",ShortMarginRatioByVolume="1")
+        for relative,status in ((0,"ABSOLUTE_MARGIN_OBSERVED"),(1,"RELATIVE_MARGIN_OBSERVED")):
+            group=events[:1]+query("instrument",1003,target,future)
+            group+=query("margin_rate",1004,dict(target,HedgeFlag="1"),dict(margin,IsRelative=relative))
+            decoded=dict(decode(group,"margins"),kind="margins",symbol=symbol)
+            assert decoded["status"]==status
+            scenario=margin_scenarios([book,decoded])
+            if relative:
+                assert not scenario
+            else:
+                assert scenario[symbol]["per_lot_cny"]=={"Long":"100.0","Short":"201.0"}
+                assert not margin_scenarios([book,decoded,decoded])
         hit=dict(decode(batch),exchange=exchange,symbol=symbol)
         assert decode(batch,"orders")["any_positive"]
+        counts=aggregate([hit,hit,dict(hit,trading_day="20261216")])["native_rate_cells_by_day"]
+        assert len(counts)==2 and all(c["observed"]==3 and c["no_sample"]==69 for c in counts.values())
         assert aggregate([hit])["coverage"][exchange][day]["tiers"]["Open"]["MIXED"]["screen_candidates"]==([] if symbol=="m2701" else [symbol])
         duplicate=batch.copy()
         duplicate[3]=dict(duplicate[3],data=future)
@@ -595,7 +670,7 @@ def main():
     group.add_argument("--run",type=Path,metavar="FIRST_LOCAL_TOML")
     group.add_argument("--review",type=Path,nargs="+",metavar="SURVEY_DIRECTORY")
     parser.add_argument("--exchange",choices=tuple(CANDIDATES),action="append")
-    parser.add_argument("--kind",choices=("rates","orders","both","directory","depth"),default="both")
+    parser.add_argument("--kind",choices=("rates","orders","both","directory","depth","margins"),default="both")
     parser.add_argument("--from-directory",type=Path,nargs="+")
     parser.add_argument("--only",nargs="+")
     args=parser.parse_args()

@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Read-only explicit-day capture; body remains in private local evidence.
 set -euo pipefail
+selector=default
+if [[ "${1:-}" == --account-cny ]]; then
+    [[ $# == 3 && "$2" =~ ^[0-9]{8}$ ]] || { echo 'Usage: --account-cny YYYYMMDD FIRST_LOCAL'; exit 2; }
+    selector=account_cny
+    shift
+fi
 [[ ( $# == 1 || $# == 2 ) && ( "$1" =~ ^[0-9]{8}$ || "$1" == --status || ( "$1" == --day-snapshot && $# == 2 ) ) ]] || { echo 'Usage: run-m3-settlement.sh YYYYMMDD|--status [SIMNOW_LOCAL.toml] | --day-snapshot FIRST_LOCAL'; exit 2; }
 day="$1"
 umask 077
-unset CTP_CAPTURE_M3_SAMPLE_ACK CTP_CAPTURE_M3_SAMPLE CTP_CAPTURE_FEE_SURVEY CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
+unset CTP_CAPTURE_SETTLEMENT_ACCOUNT_CNY CTP_CAPTURE_M3_SAMPLE_ACK CTP_CAPTURE_M3_SAMPLE CTP_CAPTURE_FEE_SURVEY CTP_CAPTURE_SETTLEMENT_DAY CTP_CAPTURE_SETTLEMENT_BODY CTP_PRIVATE_REPLAY CTP_CAPTURE_COMMISSION_TEST CTP_CAPTURE_COMMISSION_CONFIRM_SETTLEMENT \
       CTP_CAPTURE_M3_TEST CTP_CAPTURE_M3_FREEZE_TEST CTP_CAPTURE_M3_MIXED_TEST CTP_CAPTURE_M3_PATH_TEST \
       CTP_CAPTURE_M3_PATH_SOURCE CTP_CAPTURE_M3_PATH_SHA256 CTP_CAPTURE_SETTLEMENT_STATUS \
       CTP_CAPTURE_M3_RESUME_DCE CTP_CAPTURE_M3_RESUME_SHA256 CTP_CAPTURE_M3_MIXED_SOURCE CTP_CAPTURE_M3_MIXED_SHA256 \
@@ -17,6 +23,7 @@ if [[ "$day" == --status ]]; then
 elif [[ "$day" == --day-snapshot ]]; then
     export CTP_CAPTURE_POSITION_DETAIL=1
 else
+    [[ "$selector" != account_cny ]] || export CTP_CAPTURE_SETTLEMENT_ACCOUNT_CNY=1
     export CTP_CAPTURE_SETTLEMENT_DAY="$day" CTP_CAPTURE_SETTLEMENT_BODY=1
 fi
 probe=target/simnow-probe/debug/nautilus-ctp-simnow-probe
@@ -25,12 +32,12 @@ local_profile="${2:-config/test-environments/simnow.local.toml}"
 [[ -x "$probe" && -f "$local_profile" ]] || exit 2
 # A settlement observation must use the intended source account, not silently
 # fall back to the second fixed-day environment.
-python3 - "$local_profile" "$day" <<'PY'
+python3 - "$local_profile" "$day" "$selector" <<'PY'
 import sys,tomllib
 try:
     c=tomllib.load(open(sys.argv[1],"rb"))["connection"]
     pair=(c["trader_front"],c["md_front"])
-    if sys.argv[2]=="--day-snapshot" and pair!=("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"):
+    if (sys.argv[2]=="--day-snapshot" or sys.argv[3]=="account_cny") and pair!=("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"):
         raise ValueError
     if pair not in {
         ("tcp://182.254.243.31:30001","tcp://182.254.243.31:30011"),

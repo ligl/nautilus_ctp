@@ -18,7 +18,16 @@ def require(condition, reason):
 
 
 def check(events, body, expected_hash):
+    result = inspect_delivery(events, body, expected_hash)
+    require(result["status"] == "BYTES_MATCH", "sequence")
+    return result
+
+
+def inspect_delivery(events, body, expected_hash):
+    """Check captured byte order independently of native sequence continuity."""
     digest = sha256()
+    all_zero = True
+    sequential = True
     query = None
     scope = None
     last = False
@@ -57,7 +66,9 @@ def check(events, body, expected_hash):
                 and type(current[2]) is int and scope in (None, current), "mixed fragments")
         scope = current
         seq = row["SequenceNo"]
-        require(type(seq) is int and (previous is None or seq == previous + 1), "sequence")
+        require(type(seq) is int, "sequence")
+        all_zero = all_zero and seq == 0
+        sequential = sequential and (previous is None or seq == previous + 1)
         previous = seq
         count = row["content_bytes"]
         require(type(count) is int and 0 <= count <= 501, "fragment size")
@@ -68,7 +79,9 @@ def check(events, body, expected_hash):
         dated += bool(day)
     require(digest.hexdigest() == expected_hash, "events hash")
     require(last and size and not body.read(1), "empty, unfinished or trailing data")
-    return {"status": "BYTES_MATCH", "fragments": fragments, "bytes": size,
+    require(sequential or all_zero, "sequence")
+    return {"status": "BYTES_MATCH" if sequential else "CAPTURE_ORDER_ONLY_ALL_ZERO_SEQUENCE",
+            "fragments": fragments, "bytes": size,
             "explicit_day_requested": bool(query["TradingDay"]), "dated_fragments": dated}
 
 
@@ -92,6 +105,16 @@ def self_test():
                     explicit_day_requested=True, dated_fragments=0)
     require(run(valid) == expected, "null terminal")
     require(run([query, rows[0], dict(rows[1], is_last=True)]) == expected, "data terminal")
+    zero = [query, rows[0], dict(rows[1], data=dict(rows[1]["data"],SequenceNo=0)), end]
+    raw = b"".join(json.dumps(r).encode() + b"\n" for r in zero)
+    observed = inspect_delivery(BytesIO(raw),BytesIO(body),sha256(raw).hexdigest())
+    require(observed["status"]=="CAPTURE_ORDER_ONLY_ALL_ZERO_SEQUENCE", "zero sequence diagnostic")
+    for tampered in (body[:-1],body.upper(),body+b"x"):
+        try:
+            inspect_delivery(BytesIO(raw),BytesIO(tampered),sha256(raw).hexdigest())
+        except CaptureMismatch:
+            continue
+        raise AssertionError("accepted corrupt zero sequence")
     bad = [(valid, body[:-1]), (valid, body + b"x"), (valid, body.upper()), (valid, body, "0" * 64),
            (valid[1:],), (valid[:-1],), (valid + [end],), ([query, end], b""),
            (valid + [query],), ([query, *rows, dict(end, error_id=1)],)]

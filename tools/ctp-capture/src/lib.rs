@@ -1826,7 +1826,13 @@ fn run_collector(
                     latest || day.len() == 8 && day.bytes().all(|byte| byte.is_ascii_digit()),
                     "CTP_CAPTURE_SETTLEMENT_DAY must be YYYYMMDD or LATEST"
                 );
-                let currency = if env::var("CTP_CAPTURE_SETTLEMENT_CNY").as_deref() == Ok("1") {
+                let account_cny = env::var("CTP_CAPTURE_SETTLEMENT_ACCOUNT_CNY").as_deref() == Ok("1");
+                #[cfg(not(feature = "simnow"))]
+                ensure!(!account_cny, "Explicit settlement account is SimNow-only");
+                #[cfg(feature = "simnow")]
+                ensure!(!account_cny || (query_only && !latest && native_diagnostics()),
+                    "Explicit settlement account requires a dated SimNow query-only request");
+                let currency = if account_cny || env::var("CTP_CAPTURE_SETTLEMENT_CNY").as_deref() == Ok("1") {
                     "CNY"
                 } else {
                     ""
@@ -1841,9 +1847,13 @@ fn run_collector(
                     "TradingDay",
                 )?;
                 put(&mut req.CurrencyID, currency, "CurrencyID")?;
+                if account_cny {
+                    put(&mut req.AccountID, &credentials.user, "AccountID")?;
+                }
                 collector.record(&json!({
                     "kind":"settlement_query","request_id":17,"received_ns":now_ns().to_string(),
-                    "data":{"TradingDay":if latest {""}else{day.as_str()},"CurrencyID":currency},
+                    "data":{"TradingDay":if latest {""}else{day.as_str()},"CurrencyID":currency,
+                        "account_selector":if account_cny {"LOGIN_USER"} else {"EMPTY"}},
                 }))?;
                 collector.query(
                     "settlement_statement",

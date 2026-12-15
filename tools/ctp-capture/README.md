@@ -341,3 +341,9 @@ SettlementPrice、OpenInterest 及三个 Pre 字段的原始 SDK 文本值。旧
 普适的最终性标志，也不自动推断额外量来自特定业务类型。
 现有录制可能只有 ClosePrice，仍可先离线读取；新增字段尚待采集器编译和
 真实验证。不得将包含私有账户信息的完整原始记录提交 Git。
+
+#### 第一套只读复核补充（2026-12-15）
+
+- run-m3-fee-survey.py --run FIRST --kind margins --from-directory DIR --only SYMBOL ... 单独查询明确的已挂牌备选，按交易所分组，每批至多 8 个，选择合约、交易所和投机。与目录、depth、rates、orders 一起 --review 时，native_rate_cells_by_day 按 Trader 日统计实际观察格数。margin_at_upper_limit_only 仅在同日同所唯一行情和唯一绝对客户保证金率均有效时按方向列示单手估值。不将相对费率、空响应或合约无效价格换算成保证金。
+- run-m3-settlement.sh --account-cny YYYYMMDD FIRST 是只读对照，要求先确认该登录用户对应目标 CNY AccountID。指定 InvestorID、AccountID、CurrencyID 和结算日，与默认空 AccountID、空 CurrencyID 选择器分开。终结和返回身份独立判断。--status 的 reported_confirm_date 只表示原生返回，不能据此认定完整账户范围。
+- check-ctp-settlement.py 的严格序列检查保持不变。verify-ctp-6713-commission.py --settlement-availability-run RUN --day YYYYMMDD 遇到多片段全零序号会额外核对原始接收顺序、各片段 SHA256 和完整长度，返回 BLOCKED 及非零退出码。不得把 CAPTURE_ORDER_ONLY_ALL_ZERO_SEQUENCE 用作逐笔结算证明。

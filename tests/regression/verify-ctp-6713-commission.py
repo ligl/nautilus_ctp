@@ -255,6 +255,13 @@ def confirmation_status(events):
                   identity=settlement_identity(records),settlement_verified=False)
     if records:
         r=records[0]
+        result.update(account_field=r.get("account_vs_login_user"),currency_present=bool(r.get("CurrencyID")),
+                      broker_and_investor_match=r.get("identity_evidence")=={
+                          "broker":"MATCH","subject_vs_login_user":"MATCH"})
+        if DAY.fullmatch(r.get("ConfirmDate","")):
+            from datetime import datetime
+            datetime.strptime(r["ConfirmDate"],"%Y%m%d")
+            result["reported_confirm_date"]=r["ConfirmDate"]
         if result["identity"]=="MATCH" and r.get("CurrencyID")=="CNY" and DAY.fullmatch(r.get("ConfirmDate","")):
             from datetime import datetime
             datetime.strptime(r["ConfirmDate"]+r["ConfirmTime"],"%Y%m%d%H:%M:%S")
@@ -962,6 +969,8 @@ def settlement_availability(run, requested_day):
     require(len(query)==1 and query[0][1].get("request_id")==17
             and query[0][1].get("data",{}).get("TradingDay")==requested_day
             and query[0][1]["data"].get("CurrencyID") in ("","CNY"),"INVALID_SETTLEMENT_QUERY")
+    result["explicit_login_account_requested"]=query[0][1]["data"].get("account_selector")=="LOGIN_USER"
+    result["explicit_cny_requested"]=query[0][1]["data"]["CurrencyID"]=="CNY"
     require(all(i>query[0][0] and e.get("domain")=="Trader"
                 and e.get("connection")=="primary" and e.get("request_id")==17
                 for i,e in responses),"INVALID_SETTLEMENT_RESPONSE_SCOPE")
@@ -988,9 +997,15 @@ def settlement_availability(run, requested_day):
         spec.loader.exec_module(checker)
         with (run/"events.jsonl").open("rb") as stream:
             try:
-                result["integrity"]=checker.check(stream,BytesIO(body),digest)
+                result["integrity"]=checker.inspect_delivery(stream,BytesIO(body),digest)
             except (ValueError,KeyError,TypeError):
                 raise EvidenceError("SETTLEMENT_INTEGRITY_FAILED") from None
+        result.update(currency_present=all(r.get("CurrencyID")=="CNY" for r in fragments),
+                      broker_and_investor_match=all(r.get("identity_evidence")=={
+                          "broker":"MATCH","subject_vs_login_user":"MATCH"} for r in fragments))
+        if result["integrity"]["status"]!="BYTES_MATCH":
+            result.update(status="BLOCKED",reason="NATIVE_SEQUENCE_UNPROVEN")
+            return result
         result["status"]="BODY_BYTES_MATCH"
         # No text/body/account/row IDs in the export. Actual trade matching
         # must be a separate, scope-aware verification with the local body.
@@ -1061,7 +1076,7 @@ def main():
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if result.get("candidate_runs") == 0:
             return 2
-        return int(result.get("status") in ("CANDIDATE_MISMATCH","INCOMPLETE_OBSERVATION"))
+        return int(result.get("status") in ("CANDIDATE_MISMATCH","INCOMPLETE_OBSERVATION","BLOCKED"))
     except EvidenceError as e:
         print(json.dumps({"status": "BLOCKED", "reason": str(e)}))
         return 2

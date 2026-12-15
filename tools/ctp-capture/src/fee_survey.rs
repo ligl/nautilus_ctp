@@ -11,6 +11,8 @@ pub(super) struct Survey {
     orders: bool,
     #[serde(default)]
     depth: bool,
+    #[serde(default)]
+    margins: bool,
 }
 
 impl Survey {
@@ -22,7 +24,8 @@ impl Survey {
                 "SHFE" | "INE" | "DCE" | "CZCE" | "CFFEX" | "GFEX"
             ) && plan.symbols.len() <= 8
                 && (!plan.depth || plan.symbols.is_empty())
-                && plan.symbols.is_empty() == !(plan.rates || plan.orders)
+                && !(plan.margins && (plan.rates || plan.orders))
+                && plan.symbols.is_empty() == !(plan.rates || plan.orders || plan.margins)
                 && plan.symbols.iter().collect::<HashSet<_>>().len() == plan.symbols.len()
                 && plan.symbols.iter().all(|s| !s.is_empty()
                     && s.len() <= 30
@@ -49,7 +52,21 @@ impl Survey {
                 let code = $send;
                 out.record(&json!({"kind":concat!($kind,"_submission"),"request_id":id,
                     "received_ns":now_ns().to_string(),"data":{"return_code":code}}))?;
-                out.query($kind, id, code)?;
+                if self.symbols.is_empty() {
+                    // Exchange-wide replies include thousands of options. The
+                    // 25s single-selector deadline expired mid-stream on SHFE.
+                    // Keep a hard bound below the runner's 210s process limit.
+                    ensure!(code == 0, "{} request returned {code}", $kind);
+                    out.wait_for($kind, Duration::from_secs(165), |e| {
+                        e["domain"] == "Trader"
+                            && e["connection"] == "primary"
+                            && e["kind"] == $kind
+                            && e["request_id"] == id
+                            && e["is_last"] == true
+                    })?;
+                } else {
+                    out.query($kind, id, code)?;
+                }
             }};
         }
         if self.depth {
@@ -82,6 +99,20 @@ impl Survey {
                 selector,
                 td.api.req_qry_instrument(&mut req, base)
             );
+            if self.margins {
+                let mut req = CThostFtdcQryInstrumentMarginRateField::default();
+                put(&mut req.BrokerID, &login.broker, "BrokerID")?;
+                put(&mut req.InvestorID, &login.user, "InvestorID")?;
+                put(&mut req.ExchangeID, &self.exchange, "ExchangeID")?;
+                put(&mut req.InstrumentID, symbol, "InstrumentID")?;
+                req.HedgeFlag = b'1' as i8;
+                query!(
+                    "margin_rate",
+                    base + 1,
+                    json!({"InstrumentID":symbol,"ExchangeID":self.exchange,"HedgeFlag":"1"}),
+                    td.api.req_qry_instrument_margin_rate(&mut req, base + 1)
+                );
+            }
             if self.rates {
                 let mut req = CThostFtdcQryInstrumentCommissionRateField::default();
                 put(&mut req.BrokerID, &login.broker, "BrokerID")?;
@@ -116,6 +147,10 @@ impl Survey {
 
 #[test]
 fn survey_rejects_empty_rate_selector_and_ambiguous_batches() {
+    let mut margin = json!({"exchange":"DCE","symbols":["m2705"],"rates":false,"orders":false,"margins":true});
+    assert!(Survey::parse(&margin.to_string()).is_ok());
+    margin["rates"] = json!(true);
+    assert!(Survey::parse(&margin.to_string()).is_err());
     for (symbols, rates, orders, valid) in [
         (vec![], false, false, true),
         (vec![], true, false, false),
