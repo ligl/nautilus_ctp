@@ -9,6 +9,7 @@ import getpass
 import json
 import os
 import re
+import shlex
 import stat
 import struct
 import subprocess
@@ -23,6 +24,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SMB_CONFIG = ROOT / "config/wh6.local.toml"
 SMB_CREDENTIALS = ROOT / "config/wh6.local.credentials"
 SMB_MOUNT = Path("/mnt/wh6")
+SMB_SYSTEM_DIR = Path("/etc/nautilus-ctp-wh6")
+SMB_PASSWORD = SMB_SYSTEM_DIR / "password"
+SMB_HELPER = Path("/usr/local/sbin/nautilus-ctp-wh6-mount")
+SMB_SUDOERS = Path("/etc/sudoers.d/nautilus-ctp-wh6")
 
 BEIJING = timezone(timedelta(hours=8))
 PERIODS = ("sec10", "min1", "min3", "min5", "min15", "min30", "hour", "hour3", "day", "week", "month")
@@ -53,34 +58,105 @@ def private_write(path, content):
         Path(temporary).unlink(missing_ok=True)
 
 
-def init_smb(config=None, credentials=None):
+def mount_options(username, domain, uid, gid):
+    # Commas delimit mount.cifs options, so they cannot occur in identity values.
+    if (not username or any(c in value for value in (username, domain)
+                            for c in ",\r\n\0")):
+        raise ValueError("invalid SMB username/domain")
+    options = ["username=" + username]
+    if domain:
+        options.append("domain=" + domain)
+    return ",".join((*options, "vers=3.0", "ro", "nosuid", "nodev", "noexec",
+                     f"uid={uid}", f"gid={gid}", "file_mode=0400", "dir_mode=0500"))
+
+
+def mount_helper(source, options):
+    """Generate a fixed root-owned command: no arguments or user-controlled paths."""
+    return f"""#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+[ "$#" -eq 0 ] || exit 2
+exec 9>{SMB_SYSTEM_DIR}/mount.lock
+/usr/bin/flock -w 30 9
+[ ! -L /mnt ] && [ -d /mnt ] && [ "$(/usr/bin/stat -c '%u:%a' /mnt)" = 0:755 ] || exit 2
+[ ! -L {SMB_MOUNT} ] && [ -d {SMB_MOUNT} ] || exit 2
+# The unprivileged caller verifies the identity and flags of any existing mount.
+/usr/bin/mountpoint -q {SMB_MOUNT} && exit 0
+[ "$(/usr/bin/stat -c '%u:%a' {SMB_MOUNT})" = 0:755 ] || exit 2
+[ -z "$(/usr/bin/find {SMB_MOUNT} -mindepth 1 -maxdepth 1 -printf x -quit)" ] || exit 2
+[ -f {SMB_PASSWORD} ] && [ ! -L {SMB_PASSWORD} ] &&
+    [ "$(/usr/bin/stat -c '%u:%a' {SMB_PASSWORD})" = 0:600 ] &&
+    [ -s {SMB_PASSWORD} ] || exit 2
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin PASSWD_FILE={SMB_PASSWORD} \\
+    /usr/sbin/mount.cifs {shlex.quote(source)} {SMB_MOUNT} -o {shlex.quote(options)} </dev/null
+"""
+
+
+def setup_command(*args):
+    subprocess.run(["sudo", "-n", "--", *map(str, args)], check=True, timeout=120,
+                   stdin=subprocess.DEVNULL)
+
+
+def trusted_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError(f"expected root-owned, non-writable system directory: {path}")
+
+
+def install_mount_access(source, username, domain, password):
+    """One explicit administrator authorization; never store the sudo password."""
+    if not sys.platform.startswith("linux") or os.getuid() == 0:
+        raise ValueError("run init-smb as your normal Linux user, not root")
+    if not password or any(c in password for c in "\r\n\0"):
+        raise ValueError("password required; line breaks and NUL are not supported")
+    options = mount_options(username, domain, os.getuid(), os.getgid())
+    for directory in (SMB_MOUNT.parent, SMB_HELPER.parent, SMB_SUDOERS.parent):
+        trusted_directory(directory)
+    if mount_info(SMB_MOUNT) is not None:
+        raise ValueError(f"unmount {SMB_MOUNT} before init-smb (sudo umount {SMB_MOUNT})")
+    if SMB_MOUNT.exists() or SMB_MOUNT.is_symlink():
+        trusted_directory(SMB_MOUNT)
+        if any(SMB_MOUNT.iterdir()):
+            raise ValueError(f"refusing to hide existing files at {SMB_MOUNT}")
+    if SMB_SYSTEM_DIR.exists() or SMB_SYSTEM_DIR.is_symlink():
+        trusted_directory(SMB_SYSTEM_DIR)
+    with tempfile.TemporaryDirectory(prefix="wh6-setup-") as folder:
+        folder = Path(folder)
+        password_file, helper, rule = (folder / name for name in ("password", "mount", "sudoers"))
+        # PASSWD_FILE reads bytes directly: no key, quoting, trimming or trailing newline.
+        private_write(password_file, password)
+        private_write(helper, mount_helper(source, options))
+        private_write(rule, f'#{os.getuid()} ALL=(root) NOPASSWD: {SMB_HELPER} ""\n')
+        print("One-time Ubuntu sudo authorization to install the fixed WH6 mount command.", flush=True)
+        subprocess.run(["sudo", "-v"], check=True, timeout=120)
+        setup_command("/usr/sbin/visudo", "-cf", rule)
+        setup_command("/usr/bin/install", "-d", "-o", "root", "-g", "root", "-m", "0700", SMB_SYSTEM_DIR)
+        setup_command("/usr/bin/install", "-d", "-o", "root", "-g", "root", "-m", "0755", SMB_MOUNT)
+        setup_command("/usr/bin/install", "-o", "root", "-g", "root", "-m", "0600", password_file, SMB_PASSWORD)
+        setup_command("/usr/bin/install", "-o", "root", "-g", "root", "-m", "0755", helper, SMB_HELPER)
+        setup_command("/usr/bin/install", "-o", "root", "-g", "root", "-m", "0440", rule, SMB_SUDOERS)
+
+
+def init_smb(config=None):
     config = SMB_CONFIG if config is None else config
-    credentials = SMB_CREDENTIALS if credentials is None else credentials
-    if config.exists() or credentials.exists():
+    if config.exists():
         if input("Replace existing WH6 local SMB configuration? [y/N] ").strip().lower() != "y":
             raise ValueError("configuration unchanged")
     host = input("Windows IPv4 address or DNS name: ").strip()
     share = input("Windows share name [wh6]: ").strip() or "wh6"
-    smb_source(host, share)
-    user = input("Windows account username: ").strip()
+    source = smb_source(host, share)
+    username = input("Windows account username: ").strip()
     domain = input("Windows computer/domain name [optional]: ").strip()
     password = getpass.getpass("Windows account password (not PIN): ")
-    if not user or not password or any(c in value for value in (user, domain, password) for c in "\r\n\0"):
-        raise ValueError("username and password required; line breaks and NUL are not allowed")
-    # The credentials file uses the native mount.cifs format, not shell syntax.
-    private_write(credentials, f"username={user}\npassword={password}\n" +
-                  (f"domain={domain}\n" if domain else ""))
-    private_write(config, f"host = {json.dumps(host)}\nshare = {json.dumps(share)}\n")
-    print(f"WH6 SMB configuration saved: {config}; credentials: {credentials} (0600)")
-
-
-def validate_credentials(path):
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) & 0o077):
-        raise ValueError(f"SMB credentials must be an owner-only regular file: {path}")
-    if any(c in str(path) for c in ",\n\r"):
-        raise ValueError("SMB credentials path cannot contain commas or line breaks")
+    install_mount_access(source, username, domain, password)
+    private_write(config, "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}\n"
+                                  for key, value in (("host", host), ("share", share),
+                                                     ("username", username), ("domain", domain))))
+    print(f"WH6 SMB configuration saved: {config}; password installed root-only (0600)")
+    if SMB_CREDENTIALS.exists():
+        print("Legacy wh6.local.credentials is no longer used; remove it after verifying the new mount.")
 
 
 def mount_info(mountpoint):
@@ -100,25 +176,29 @@ def mount_info(mountpoint):
 def verify_mount(info, source, mountpoint):
     if (info["source"].casefold() != source.casefold()
             or info["fstype"] not in ("cifs", "smb3")
-            or "ro" not in info["options"].split(",")):
+            or not {"ro", "nosuid", "nodev", "noexec"}.issubset(info["options"].split(","))):
         raise ValueError(f"{mountpoint} is already mounted with a different source or without read-only protection; resolve manually")
 
 
-def privileged(args):
-    # Never run this entire Python program as root or collect sudo passwords.
-    prefix = [] if os.geteuid() == 0 else ["sudo"] + ([] if sys.stdin.isatty() else ["-n"])
-    subprocess.run([*prefix, *args], check=True, timeout=120)
+def mount_authorized():
+    if not SMB_HELPER.is_file():
+        raise ValueError("WH6 mount authorization missing; run init-smb once")
+    try:
+        subprocess.run(["sudo", "-n", "--", str(SMB_HELPER)], check=True, timeout=120,
+                       stdin=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("WH6 mount failed without prompting; check Windows SMB and run init-smb "
+                         "if the fixed mount authorization or endpoint has changed") from exc
 
 
-def ensure_smb(config=None, credentials=None, mountpoint=None):
+def ensure_smb(config=None, mountpoint=None):
     if not sys.platform.startswith("linux"):
         raise ValueError("automatic SMB mounting requires Linux; use --root on Windows")
     config = SMB_CONFIG if config is None else config
-    credentials = SMB_CREDENTIALS if credentials is None else credentials
     mountpoint = SMB_MOUNT if mountpoint is None else mountpoint
     settings = tomllib.loads(config.read_text(encoding="utf-8"))
-    if set(settings) != {"host", "share"}:
-        raise ValueError(f"expected only host and share in {config}")
+    if set(settings) not in ({"host", "share"}, {"host", "share", "username", "domain"}):
+        raise ValueError(f"invalid WH6 SMB configuration: {config}")
     source = smb_source(settings["host"], settings["share"])
     if mountpoint.is_symlink() or mountpoint.resolve() != mountpoint:
         raise ValueError(f"mountpoint must not be a symlink: {mountpoint}")
@@ -126,17 +206,12 @@ def ensure_smb(config=None, credentials=None, mountpoint=None):
     if info is not None:
         verify_mount(info, source, mountpoint)
         return mountpoint
-    validate_credentials(credentials)
-    if not mountpoint.exists():
-        privileged(["mkdir", "-p", "--", str(mountpoint)])
-    if mountpoint.is_symlink() or not mountpoint.is_dir() or any(mountpoint.iterdir()):
-        raise ValueError(f"refusing to hide existing files or mount on an invalid directory: {mountpoint}")
-    options = ",".join(("credentials=" + str(credentials), "vers=3.0",
-                        "ro", "nosuid", "nodev", "noexec",
-                        f"uid={os.getuid()}", f"gid={os.getgid()}",
-                        "file_mode=0400", "dir_mode=0500"))
+    if "username" not in settings:
+        raise ValueError("legacy SMB configuration; run init-smb to install mount authorization")
+    if not mountpoint.is_dir() or any(mountpoint.iterdir()):
+        raise ValueError(f"refusing to hide existing files or mount on an invalid directory: {mountpoint}; run init-smb")
     print(f"wh6: mounting {source} read-only at {mountpoint}", file=sys.stderr, flush=True)
-    privileged(["mount", "-t", "cifs", source, str(mountpoint), "-o", options])
+    mount_authorized()
     info = mount_info(mountpoint)
     if info is None:
         raise ValueError(f"SMB mount not found after mount command: {mountpoint}")
@@ -406,7 +481,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help="explicit installation directory; bypass automatic SMB mount")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init-smb", help="initialize project-local Windows SMB credentials")
+    commands.add_parser("init-smb", help="install fixed read-only Windows SMB mount authorization")
     commands.add_parser("mount", help="ensure WH6 root is accessible and print it")
     listing = commands.add_parser("list", help="list cached futures and time ranges")
     listing.add_argument("contract", nargs="?")

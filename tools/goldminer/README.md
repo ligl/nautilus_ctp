@@ -127,4 +127,4 @@ audit 不读取终端地址、不连接终端；WH6 对账仍可能按独立配�
 
 `replay --baseline <old-run>/replay` 先核对旧 provenance 中 Snapshot 和 Instrument 两个 SHA256，与本次输入不一致即拒绝；运行后逐键比较 OHLCV（不比较模拟发布时钟 ts_init），输出 `baseline-comparison.json`（逐键新增/缺失/变化和各周期量、根数）。退出 1 表示原有效 Bar 缺失或 OHLCV 变化，0 仅表示原有效 Bar 无退化，不表示新增 Bar 已被 WH6 验证。必须使用独立 `--out`，不覆盖旧证据。
 
-WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb`。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。
+WH6 自动 SMB 初始配置：参见 [WH6 工具](../wh6/README.md)，执行一次 `python3 tools/wh6/wh6.py init-smb` 安装固定只读挂载授权（仅初始化需要 Ubuntu sudo 认证，日常不提示密码）。GM 在已有回放和审计保存后才尝试 WH6 挂载；挂载失败不丢失数据，也不误报通过。

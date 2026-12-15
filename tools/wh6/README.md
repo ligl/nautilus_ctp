@@ -41,18 +41,29 @@ python3 tools/wh6/wh6.py mount
 python3 tools/wh6/wh6.py list rb2701
 ```
 
-init-smb 交互保存 config/wh6.local.toml（host/share）和
-config/wh6.local.credentials（mount.cifs 原生凭据格式），两者 0600、Git 忽略；
-密码无回显，使用 Windows 账户密码而非 Windows Hello PIN。
-公开模板见 config/wh6.example.toml，不包含凭据。
+init-smb 仅首次安装或配置变更时执行，以普通 Ubuntu 用户运行。它交互输入
+Windows 账户及密码（非 PIN、无回显），再通过一次 Ubuntu sudo 认证安装固定
+只读挂载命令。Windows 密码支持单个空格，按原始字节写入，不附加换行，
+由 mount.cifs 的 PASSWD_FILE 读取，不通过命令参数传递。
 
-省略 --root / WH6_ROOT 后，list/catalog/export 默认检查配置并按需挂载到
-/mnt/wh6；使用 SMB 3.0、ro/nosuid/nodev/noexec，匹配已有只读共享时复用。
-首次挂载可能需要 sudo 系统认证；非交互执行使用 sudo -n，不保存 sudo 密码，
-不修改 sudoers、fstab 或系统安全设置，不自动卸载其他共享。不匹配的挂载或
-非空本地目录明确拒绝，避免覆盖。显式 --root 或 WH6_ROOT 跳过自动 SMB，
-decode 完全离线。未配置时保留 /mnt/wh6 本地发现。虚拟机未开机、
-共享未启用或缓存未加载时明确失败，不自动启动虚拟机或 WH6。
+- 项目 config/wh6.local.toml 保存 host/share/username/domain（0600，Git 忽略）。
+- /etc/nautilus-ctp-wh6/password 保存原始密码（root:root，0600）。
+- /usr/local/sbin/nautilus-ctp-wh6-mount 为 root 持有、无参数的固定挂载命令。
+- /etc/sudoers.d/nautilus-ctp-wh6 只授权初始化用户无密码执行该固定命令；
+  安装前使用 visudo 校验，不授权通用 mount、shell 或 NOPASSWD: ALL。
+- 不修改 fstab、不自动启动虚拟机、不自动卸载共享。旧版 config/wh6.local.credentials
+  不再读取；验证新挂载后可自行删除。旧配置需重新 init-smb。
+- 如果 /mnt/wh6 已挂载，初始化前需手工执行 sudo umount /mnt/wh6。
+  改地址、用户名、密码或宿主账户时也重新初始化。
+
+省略 --root / WH6_ROOT 后，list/catalog/export 按需挂载到 /mnt/wh6，
+只调用 sudo -n 的固定命令，不再询问 Ubuntu 或 Windows 密码。
+使用 SMB 3.0、ro/nosuid/nodev/noexec，匹配已有安全挂载时复用。
+不匹配的挂载或非空本地目录明确拒绝，避免覆盖。显式 --root 或 WH6_ROOT
+跳过自动 SMB，decode 完全离线。未配置时保留 /mnt/wh6 本地发现。
+虚拟机未开机、共享未启用或缓存未加载时明确失败，不重复提示密码。
+如果不再使用该授权，先卸载共享，再由管理员删除上述 sudoers 文件、固定
+命令及 /etc/nautilus-ctp-wh6 目录，最后删除项目本地配置。
 
 ```bash
 python3 tools/wh6/wh6.py export rb2701 min1 day --market SHME \
