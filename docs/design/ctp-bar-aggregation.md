@@ -686,3 +686,45 @@ HC/BU，记录收盘至盘后及业务日切换；以对应日期官方统计校
 而非从日内量累加；高周期使用相同统计口径，缺日和可信无成交日区别处理。
 现有发布预算、原生 coverage 与生产代码维持不变。GM历史验证和原生
 最终性验收继续分开，不重复已完成的WH6对账。
+
+
+### B4 原厂6.7.13接口边界与已有查询证据复用（2026-12-16）
+
+实际复审锁定 f5d1e32 的 SDK 头文件：
+[MdApi.h](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcMdApi.h#L30-L160)
+MD SPI 无日统计完成回调；OnRtnDepthMarketData 为原有行情回报，
+GetTradingDay 为交易日查询，不是市场结算事件。
+[TraderApi.h](https://github.com/pseudocodes/ctp2rs/blob/f5d1e3244bb1e8831742e0efbe7a707780e39261/ctp-dyn/api/ctp/v6.7.13/v6.7.13_20260225_api_traderapi_se_linux64/ThostFtdcTraderApi.h#L160-L181)
+OnRspQryDepthMarketData 使用与 MD 相同的 DepthMarketDataField；
+QryDepthMarketDataField 仅有 ExchangeID/InstrumentID/ProductClass
+（另有保留字段），不接受历史业务日，bIsLast 为请求回报终结，不是统计最终性。
+InstrumentStatusField 提供交易阶段、进入时间与原因；DataType.h 中 Closed='6'、
+TransactionProcessing='7'，均无日终 OHLCV 完成保证。SettlementInfoField
+属于投资者结算结果，不能作为合约市场量价的最终性标志。
+旧版文档镜像 https://documentation.help/CTP-API-cn/REQQRYDEPTHMARKETDATA.html
+说明查询只取当前快照；其 OnRtnDepthMarketData FAQ 描述郑商所结算价
+可能在夜盘后推送并在日盘持续出现。仅作历史研究线索，不用旧版本行为
+认证6.7.13或外推其他交易所。当前没有找到6.7.13关于全部统计字段最终性的
+明确公开保证；接口不存在专门标志不意味着所有柜台都不能提供终值。
+
+现有生产 src/ctp_api/md/callback.rs 已投影 ClosePrice、SettlementPrice
+等字段；src/data.rs 不支持 SubscribeInstrumentStatus。无需为 B4 扩展
+公开 InstrumentStatus 订阅、启动第二个 Trader 依赖或新增常驻任务。
+现有采证 tools/ctp-capture/src/lib.rs::depth_data 对 MD quote_snapshot
+与 Trader survey_depth 使用同一序列化（含日统计、Pre 字段、源时间）；
+fee_survey.rs 使用 ReqQryDepthMarketData 请求指定交易所 ProductClass=1
+的行情目录，保留请求号、终结和错误。Trader checkpoint 已记录六所849
+合约的只读查询实测，尚未重新读取本机原始行情行。可以离线复用该证据，
+按实际业务日/原生交易所/合约核对，不重复查询整所或新增采集工具。
+Owner 报告 inspect-daily-statistics 2/2 PASS；本机扫描显示16个有 MD
+Snapshot 的 SimNow run，未覆盖真实日盘最终阶段至盘后。两次 RB2701
+周末收到仍标记20261211的3/51条快照，不能认定真实盘后连续行情。
+
+候选决策门禁：先确定服务的是收盘可观测成交聚合，还是已确认的官方
+业务日日统计；后者若可获得，直接由有效统计字段构造 Bar，日历收盘
+作为 ts_event，实际可用时刻作为 ts_init。不得通过固定延迟推定最终性，
+也不得将两个口径以同一标准 BarType 连续发布。若原生终值无法可靠取得，
+保留并明确现有收盘聚合的语义限制；独立历史日线补全可另行研究，不能
+伪造可用性、静默修改已发布 Bar 或把在线外部网站变为默认 MD 依赖。
+日内生产路径保持不变。B4 待实际查询样本及正常交易日日终观察；
+B6 和 Historical Provider 状态不变。此轮仅文档研究，无生产改动。
