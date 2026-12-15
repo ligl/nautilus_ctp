@@ -250,6 +250,13 @@ def ensure_terminal(serv_addr):
     print(f"GM RPC reachable at {serv_addr}; history request will verify authorization", flush=True)
 
 
+def boundary_overlap(previous, incoming):
+    """Only identical, ordered shared-endpoint groups may be collapsed."""
+    if previous != incoming:
+        raise ValueError("ambiguous GM shared timestamp group across pages")
+    return len(incoming)
+
+
 def download(symbol, start, end, out, serv_addr=None):
     """Explicit online operation; no order or account API calls."""
     serv_addr = resolve_serv_addr(serv_addr)
@@ -296,20 +303,28 @@ def download(symbol, start, end, out, serv_addr=None):
                 raise ValueError("missing GM identity/time")
             if not frame["symbol"].eq(symbol).all():
                 raise ValueError("unexpected GM symbol")
+            times = pd.to_datetime(frame["created_at"], utc=True)
+            if times.isna().any() or not times.is_monotonic_increasing:
+                raise ValueError("invalid or unordered GM page timestamps")
             if frames:
-                old = frames[-1]
-                boundary = old["created_at"].iloc[-1]
-                duplicates = Counter(tuple(map(str, row)) for row in
-                                     old[old["created_at"] == boundary].itertuples(index=False, name=None))
-                keep = []
-                for row in frame.itertuples(index=False, name=None):
-                    key = tuple(map(str, row))
-                    keep.append(not duplicates[key])
-                    if duplicates[key]:
-                        duplicates[key] -= 1
-                frame = frame.loc[keep]
+                old, old_times = frames[-1]
+                if not old.columns.equals(frame.columns):
+                    raise ValueError("GM page schema changed")
+                boundary = old_times.iloc[-1]
+                if times.iloc[0] < boundary:
+                    raise ValueError("overlapping GM pages beyond a shared endpoint")
+                if times.iloc[0] == boundary:
+                    if boundary != pd.Timestamp(a):
+                        raise ValueError("GM overlap outside requested shared endpoint")
+                    previous = list(old.loc[old_times == boundary].astype(str)
+                                    .itertuples(index=False, name=None))
+                    incoming = list(frame.loc[times == boundary].astype(str)
+                                    .itertuples(index=False, name=None))
+                    count = boundary_overlap(previous, incoming)
+                    frame = frame.iloc[count:]
+                    times = times.iloc[count:]
             if not frame.empty:
-                frames.append(frame)
+                frames.append((frame, times))
 
     try:
         ensure_terminal(serv_addr)
@@ -322,12 +337,13 @@ def download(symbol, start, end, out, serv_addr=None):
             a = b
         if not frames:
             raise ValueError("no historical snapshots returned")
-        result = pd.concat(frames, ignore_index=True)
-        times = pd.to_datetime(result["created_at"], utc=True)
-        if times.isna().any() or times.duplicated().any() or not times.is_monotonic_increasing:
-            raise ValueError("duplicate, invalid or unordered GM timestamps")
+        result = pd.concat([frame for frame, _ in frames], ignore_index=True)
+        times = pd.concat([times for _, times in frames], ignore_index=True)
+        if times.isna().any() or not times.is_monotonic_increasing:
+            raise ValueError("invalid or unordered GM timestamps")
         result.to_csv(out / "gm_ticks.csv", index=False)
         manifest.update(status="downloaded_not_validated", rows=len(result),
+                        repeated_timestamp_rows=int(times.duplicated().sum()),
                         first=times.iloc[0], last=times.iloc[-1], sha256=sha(out / "gm_ticks.csv"))
     except Exception as exc:
         manifest.update(status="error", error_type=type(exc).__name__)

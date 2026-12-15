@@ -137,6 +137,48 @@ class GoldminerTests(unittest.TestCase):
             calls.set_serv_addr.assert_called_once_with("guest:7001")
             self.assertEqual(json.loads((out / "manifest.json").read_text())["status"], "error")
 
+    def test_boundary_overlap_preserves_order_and_multiplicity(self):
+        a, b = ("same time", "quote A"), ("same time", "quote B")
+        self.assertEqual(gm.boundary_overlap([a, a, b], [a, a, b]), 3)
+        for incoming in ([a, b], [b, a, a], [a, a, b, b], [a, a, a]):
+            with self.subTest(incoming=incoming), self.assertRaisesRegex(ValueError, "ambiguous"):
+                gm.boundary_overlap([a, a, b], incoming)
+
+    def test_download_preserves_same_timestamp_rows(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            self.skipTest("online download integration requires pandas")
+        symbol = "DCE.m2701"
+        def frame(rows):
+            return pd.DataFrame({"symbol": symbol,
+                                 "created_at": [gm.stamp(t) for t, _ in rows],
+                                 "cum_volume": [v for _, v in rows]})
+        start = gm.stamp("2026-12-14 11:00:00")
+        middle = "2026-12-14 13:00:00"
+        end = gm.stamp("2026-12-14 15:00:00")
+        left = frame([("2026-12-14 11:00:00", 1), (middle, 2), (middle, 3)])
+        right = frame([(middle, 2), (middle, 3),
+                       ("2026-12-14 14:00:00", 4), ("2026-12-14 14:00:00", 4)])
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(gm, "version", return_value="3.0.193"), \
+                patch.object(gm, "load_token", return_value="test-token"), \
+                patch.object(gm, "ensure_terminal"):
+            for i, second in enumerate((right, right.iloc[1:])):
+                sdk = SimpleNamespace(history=Mock(side_effect=[left, second]),
+                                      set_serv_addr=Mock(), set_token=Mock())
+                out = Path(folder) / str(i)
+                with patch.dict(gm.sys.modules, {"gm.api": sdk}):
+                    if i == 0:
+                        path = gm.download(symbol, start, end, out, "guest:7001")
+                        self.assertEqual(pd.read_csv(path)["cum_volume"].tolist(), [1, 2, 3, 4, 4])
+                        self.assertEqual(json.loads((out / "manifest.json").read_text())["repeated_timestamp_rows"], 2)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "GM download failed"):
+                            gm.download(symbol, start, end, out, "guest:7001")
+                        self.assertFalse((out / "gm_ticks.csv").exists())
+                        self.assertEqual(json.loads((out / "manifest.json").read_text())["status"], "error")
+
     def test_automatic_range_preserves_friday_night(self):
         start, end, first, last = gm.recent_scope(self.calendar, date(2026, 12, 15))
         self.assertEqual((first, last), (date(2026, 12, 10), date(2026, 12, 14)))

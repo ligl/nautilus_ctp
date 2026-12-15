@@ -61,7 +61,12 @@ python3 -B -m unittest discover -s tools/goldminer
 ```
 
 - download：实际合约，显式北京时间起止；2h 分页、达到 33000 行递归拆分，
-  保存所有原始分页及 SHA256，合并仅删除相邻页完全相同的边界重复。
+  保存所有原始分页及 SHA256。允许非递减时间戳，保留页内同时间戳的全部行
+  及源顺序，不补造毫秒。仅在请求共享端点两页的整组记录按内容、顺序、重数
+  完全一致时消除重复组；不一致则保留原页并失败，不猜测拼接。manifest
+  记录 repeated_timestamp_rows；合并成功并不认证数据完整性。RB专用 convert
+  仍要求严格递增及已研究的时间网格。含 pandas 的离线下载 mock 测试可用
+  uv run --with pandas python -B -m unittest discover -s tools/goldminer 执行。
 - convert：当前仅 SHFE RB，复用现有研究日历读取器；保留盘后记录，
   校验相邻累计量/额与 last_volume/last_amount；原接收时间未知，用源时间
   作为模拟时钟，不伪造 ACK 或柜台字段。只接受单 CSV 或含唯一 gm_ticks.csv 的 tar。
