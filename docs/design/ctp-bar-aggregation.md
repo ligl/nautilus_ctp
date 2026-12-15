@@ -602,3 +602,45 @@ DCE 的零成交收盘规定意味着 valid ClosePrice 并不证明有交易；
 外部CSV仅显式归一化输入，不假定实际官方来源或口径。
 本次尚未收到2026-12-15原始录制，今日上期所指定RB查询页
 无法读取，未补造终值。未修改生产代码，B4维持待原生证据。
+
+
+### B4 继续：日线参考专项结束、Nautilus Composite 适用边界与证据门禁
+
+Owner 的 d58b0de 实际 21/21 PASS 及三日日线逐字段对账见
+[Goldminer RB2701 证据](../testing/goldminer-rb2701-20261215.md)。
+12-11/14 价格四字段精确相同，收盘聚合量分别159222/185071、WH6量
+159232/185291；12-10缺失。该事实独立于WH6日线标签归属，不证明
+原生柜台能收到或辨认结算后终值。将以下三项明确分开：
+
+1. 交易日历最后连续阶段结束：定义Bar ts_event，不能证明最终统计到达。
+2. 现有收盘成交增量聚合：依赖订阅覆盖、可归属成交及已验证日内极值，
+   现行有限发布预算；不是交易所结算后统计。
+3. 外部业务日日统计：若来源及最终性得到验证，可独立使用其 OHLCV，
+   即使没有订阅从开盘开始的完整增量链。ts_init 应为实际取得/发布时刻，
+   不倒填到收盘时刻；不得向同一标准 BarType 静默发送两个口径。
+
+锁定 Nautilus 663695d 源码：
+[engine/bar.rs L822–862](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/engine/bar.rs#L822-L862)
+Composite 通过源 Bar topic 订阅；[aggregation.rs L1704–1825](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/aggregation.rs#L1704-L1825)
+TimeBarAggregator 使用民用时区日/周边界及 origin offset，build delay 为
+边界后时间偏移；[L2010–2065](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/aggregation.rs#L2010-L2065)
+日历 timer 并不接收 CTP 交易日日历；[L2160–2218](https://github.com/nautechsystems/nautilus_trader/blob/663695d39621a249858e2e05c64b1e2035d5b803/crates/data/src/aggregation.rs#L2160-L2218)
+完成的源Bar以ts_init推进历史聚合时钟。故不能仅配置时区、15:00偏移
+就认定其覆盖节假日、跨夜、周内实际最后交易日、延迟获得的日统计。
+保留 CTP CalendarWindow 及标准 EXTERNAL Bar 现有职责；不引入 Core 修改，
+不先实现新的日统计流或通用 Composite 替代器。若日终事实被证明，
+再评估仅复用标准 OHLCV 构建与现有业务日分组的最小改动。
+
+独立上期所日周统计页（例如
+https://www.shfe.com.cn/reports/tradedata/dailyandweeklydata/?query_date=20261016&query_options=1&query_params=kx&query_product_code=rb_f ）
+明确区分结算前后 TAS 统计口径；此次尝试读取 20261210、20261211、20261214
+指定 RB 结果均未取得，不能把一般注释用作 RB2701 额外量来源的证明。
+
+下一项原生验收仅需使用现有 inspect-daily-statistics.py，优先已有实际
+SimNow 6.7.13 MD-only 收盘录制，不足才补录。至少区分：活跃合约、稀疏
+或零成交合约、盘后有统计变化、盘后无帧、字段缺失/sentinel、断线、
+业务日切换。对每个有完整证据的合约逐字段与独立结算后官方行对照；
+相同值只能支持相应样本匹配，无法单独建立发布终值的协议。当前支持
+门禁仅 SHFE RB/HC/BU，六所规则研究与未来扩展不能当作已实现。
+无可靠终值来源前生产行为不变，不将固定等待、夜盘首帧、SettlementPrice
+存在或账户结算回执当作行情统计最终性的充分条件。B4保持待原生证据。
