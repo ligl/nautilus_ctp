@@ -382,3 +382,13 @@ source 填实际来源链接或证据标识，Volume 使用已确认的单边手
 缺失或不一致的原生 ExchangeID 不从合约名称猜测；若柜台字段为空，
 需独立合约身份事实后再设计证据绑定。输入仅是调用者提供的比较基准，
 不会自动证明来源、结算完成或官方发布。工具不抓取网站，不改生产逻辑。
+
+结算行情触发候选的离线复核：report.instruments.*.settlement_candidates
+记录收盘 receipt cutoff 后首次正数有效 SettlementPrice、首次同时有正数
+有效 ClosePrice/SettlementPrice 的原始坐标，以及收盘前是否已见有效结算价。
+--reference CSV 可额外带 SettlementPrice；OHLCV 对账状态仍独立，结算价
+单列比较，并报告候选之后统计签名改变/与参考不符的记录行号。
+适用于当前研究的正价期货；0、缺失、DBL_MAX 不能成为候选。候选使用
+receipt 而非交易所源时间，须人工核对业务日及最终交易阶段。即使候选匹配且
+后面未观测到变化，也不自动认证最终性；报告仍为 NOT_ESTABLISHED。
+不改变原始数据、不增加生产发布条件。

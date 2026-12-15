@@ -37,6 +37,7 @@ def analyze(path, trading_day, close, symbols):
                   "at_or_after_receipt_cutoff": 0,
                   "last_before": None, "first_after": None, "last_after": None,
                   "after_stat_changes": [], "exchange_ids": [],
+                  "first_valid_settlement_before": None,
                   "other_trading_days": {}, "successful_subscription_rows": 0,
                   "receipt_regressions": 0} for s in symbols}
     previous_receipt = {}
@@ -84,6 +85,9 @@ def analyze(path, trading_day, close, symbols):
             if receipt < cutoff:
                 state["before_receipt_cutoff"] += 1
                 state["last_before"] = row
+                if (state["first_valid_settlement_before"] is None
+                        and valid_positive_price(row, "SettlementPrice")):
+                    state["first_valid_settlement_before"] = row
             else:
                 state["at_or_after_receipt_cutoff"] += 1
                 if state["first_after"] is None:
@@ -98,6 +102,7 @@ def analyze(path, trading_day, close, symbols):
         after = quantity(state["last_after"] or {})
         state["volume_change_across_receipt_cutoff"] = (
             after - before if before is not None and after is not None else None)
+        state["settlement_candidates"] = settlement_candidates(state)
     return {"source_sha256": digest.hexdigest(), "trading_day": trading_day,
             "close": close, "close_ns": str(cutoff),
             "instruments": states, "md_disconnects": disconnects,
@@ -131,6 +136,28 @@ def number(value, field):
     return n
 
 
+def valid_positive_price(row, field):
+    # Diagnostic for the positive-price futures under study only.
+    # Zero, DBL_MAX, blank and absent fields cannot qualify.
+    value = number(row.get(field), field)
+    return value is not None and value > 0
+
+
+def settlement_candidates(state):
+    changes = state["after_stat_changes"]
+    first_settlement = next((row for row in changes
+                             if valid_positive_price(row, "SettlementPrice")), None)
+    first_both = next((row for row in changes
+                       if valid_positive_price(row, "SettlementPrice")
+                       and valid_positive_price(row, "ClosePrice")), None)
+    return {
+        "first_valid_settlement_after": first_settlement,
+        "first_valid_close_and_settlement_after": first_both,
+        "valid_settlement_seen_before": state.get("first_valid_settlement_before") is not None,
+        "last_observed_after": state["last_after"],
+    }
+
+
 def load_reference(path, trading_day, symbols):
     raw = path.read_bytes()
     import io
@@ -151,6 +178,9 @@ def load_reference(path, trading_day, symbols):
                 raise ValueError(f"Invalid reference {symbol} {field}")
         if number(row["Volume"], "Volume") is None:
             raise ValueError(f"Missing reference volume for {symbol}")
+        if row.get("SettlementPrice") not in (None, ""):
+            if not valid_positive_price(row, "SettlementPrice"):
+                raise ValueError(f"Invalid reference {symbol} SettlementPrice")
         records[symbol] = row
     if set(records) != set(symbols):
         raise ValueError("Reference must cover every requested instrument")
@@ -177,6 +207,30 @@ def compare_row(row, reference):
             "fields": fields}
 
 
+def compare_settlement_candidate(row, reference, later):
+    result = compare_row(row, reference)
+    if row is None:
+        return result
+    if reference.get("SettlementPrice") not in (None, ""):
+        observed = number(row.get("SettlementPrice"), "SettlementPrice")
+        expected = number(reference["SettlementPrice"], "SettlementPrice")
+        result["settlement_price"] = (
+            "IDENTITY_UNVERIFIED" if result["status"] == "IDENTITY_UNVERIFIED" else
+            "OBSERVATION_MISSING_OR_INVALID" if not valid_positive_price(row, "SettlementPrice") else
+            "MATCH" if observed == expected else "DIFFERENT")
+    else:
+        result["settlement_price"] = "NO_REFERENCE"
+    def signature(item):
+        return tuple(number(item.get(field), field) for field in REFERENCE_FIELDS + ("SettlementPrice",))
+    result["later_changed_lines"] = [
+        item["line"] for item in later if item["line"] > row["line"]
+        and signature(item) != signature(row)]
+    result["later_nonmatching_lines"] = [
+        item["line"] for item in later if item["line"] > row["line"]
+        and compare_row(item, reference)["status"] != "MATCH"]
+    return result
+
+
 def compare_reference(report, path):
     refs, digest = load_reference(path, report["trading_day"], report["instruments"])
     result = {}
@@ -185,7 +239,17 @@ def compare_reference(report, path):
         # Compare all retained statistic-change coordinates, and both
         # ends of the receipt cutoff. A match can precede a later change.
         after = [compare_row(row, reference) for row in state["after_stat_changes"]]
+        candidates = settlement_candidates(state)
         result[symbol] = {
+            "settlement_candidates": {
+                "first_valid_settlement_after": compare_settlement_candidate(
+                    candidates["first_valid_settlement_after"], reference,
+                    state["after_stat_changes"]),
+                "first_valid_close_and_settlement_after": compare_settlement_candidate(
+                    candidates["first_valid_close_and_settlement_after"], reference,
+                    state["after_stat_changes"]),
+                "valid_settlement_seen_before": candidates["valid_settlement_seen_before"],
+            },
             "exchange": reference["ExchangeID"], "source": reference["source"],
             "last_before": compare_row(state["last_before"], reference),
             "first_after": compare_row(state["first_after"], reference),
@@ -197,7 +261,9 @@ def compare_reference(report, path):
         "sha256": digest, "instruments": result,
         "limitations": "Caller-supplied normalized reference; no verification of provenance or finality. "
                        "Missing OHLC, including zero-volume days, is not a match. "
-                       "Blank exchange identity is not inferred from symbol spelling."
+                       "Blank exchange identity is not inferred from symbol spelling. "
+                       "Settlement candidates use positive numeric fields and receipt cutoff only; "
+                       "they are retrospective tests of a trigger, not a finality guarantee."
     }
 
 
